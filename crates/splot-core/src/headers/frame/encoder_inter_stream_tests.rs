@@ -609,15 +609,57 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         )
         .is_err()
     );
-    let points = GrainScaling::new(vec![(16, 40), (112, 64), (240, 9)]).unwrap();
-    let cb = GrainScaling::new(vec![(128, 20)]).unwrap();
-    let none = GrainScaling::default();
-    assert!(GrainScaling::new(vec![(16, 1), (16, 2)]).is_err());
-    assert!(GrainScaling::new((0..15).map(|v| (v, 1)).collect()).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&points, &cb, &none]).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Monochrome, [&points, &cb, &cb]).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Yuv444, [&points, &cb, &none]).is_ok());
-    let model = encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&points, &cb, &cb]).unwrap();
+    let points = |pairs: &[(u32, u32)]| -> Vec<FilmGrainScalingPoint> {
+        pairs
+            .iter()
+            .map(|&(value, scaling)| FilmGrainScalingPoint::new(value, scaling))
+            .collect()
+    };
+    let model = FilmGrainModel {
+        chroma_scaling_from_luma: false,
+        num_y_points: 3,
+        point_y: points(&[(16, 40), (112, 64), (240, 9)]),
+        num_cb_points: 1,
+        point_cb: points(&[(128, 20)]),
+        num_cr_points: 1,
+        point_cr: points(&[(128, 20)]),
+        grain_scaling_minus_8: 1,
+        ar_coeff_lag: 1,
+        ar_coeffs_y: vec![3, -2, 1, 40],
+        ar_coeffs_cb: vec![0, 1, 0, -5, 9],
+        ar_coeffs_cr: vec![0, 0, 0, 0, 0],
+        ar_coeff_shift_minus_6: 1,
+        grain_scale_shift: 0,
+        cb_mult: Some(192),
+        cb_luma_mult: Some(128),
+        cb_offset: Some(256),
+        cr_mult: Some(170),
+        cr_luma_mult: Some(150),
+        cr_offset: Some(200),
+        overlap_flag: false,
+        clip_to_restricted_range: false,
+        mc_identity: false,
+        film_grain_block_size: false,
+    };
+    let refused = |chroma, model: &FilmGrainModel| encode_film_grain_obu(chroma, model).is_err();
+    let mut no_cr = model.clone();
+    (no_cr.num_cr_points, no_cr.point_cr, no_cr.ar_coeffs_cr) = (0, Vec::new(), Vec::new());
+    (no_cr.cr_mult, no_cr.cr_luma_mult, no_cr.cr_offset) = (None, None, None);
+    assert!(refused(ChromaFormatIdc::Yuv420, &no_cr));
+    assert!(!refused(ChromaFormatIdc::Yuv444, &no_cr));
+    assert!(refused(ChromaFormatIdc::Monochrome, &model));
+    let mut equal = model.clone();
+    equal.point_y[1].value = 16;
+    let mut many = model.clone();
+    many.point_y = (0..15)
+        .map(|value| FilmGrainScalingPoint::new(value, 1))
+        .collect();
+    many.num_y_points = 15;
+    let mut wide = model.clone();
+    wide.point_y[2].value = 256;
+    for (name, bad) in [("equal", equal), ("15 points", many), ("256", wide)] {
+        assert!(refused(ChromaFormatIdc::Yuv444, &bad), "{name}");
+    }
     let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());

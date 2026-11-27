@@ -9,9 +9,8 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameHeaderCore,
-    FrameTiles, GrainScaling, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
+    FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
     build_encoder_sequence_header, encode_film_grain_obu, encode_multi_frame_header_obu,
-    encoder_film_grain_model,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, SequenceHeader, SuperblockSize,
@@ -584,8 +583,7 @@ impl FrameCoder for IntraFrameCoder {
             tools.cfl_ds_filter = cfl_ds_filter(first);
         }
         if tools.single_picture && tools.film_grain {
-            let scalings = grain::estimate(first, self.chroma)?;
-            tools.film_grain = !scalings.iter().all(GrainScaling::is_empty);
+            tools.film_grain = grain::estimate(first, self.chroma)?.is_some();
         }
         self.set_tools(tools)
     }
@@ -835,16 +833,13 @@ impl IntraFrameCoder {
             return Ok((None, Vec::new()));
         }
         let (grain_on, obu) = if plan.frame_type == FrameType::Key {
-            let scalings = grain::estimate(source, self.chroma)?;
-            let [y, cb, cr] = &scalings;
-            if scalings.iter().all(GrainScaling::is_empty) {
-                (false, Vec::new())
-            } else {
-                let model = encoder_film_grain_model(self.params.chroma, [y, cb, cr])
-                    .map_err(coding("film grain"))?;
-                let obu = encode_film_grain_obu(self.params.chroma, &model)
-                    .map_err(coding("film grain"))?;
-                (true, obu)
+            match grain::estimate(source, self.chroma)? {
+                Some(model) => {
+                    let obu = encode_film_grain_obu(self.params.chroma, &model)
+                        .map_err(coding("film grain"))?;
+                    (true, obu)
+                }
+                None => (false, Vec::new()),
             }
         } else {
             (self.grain_active, Vec::new())

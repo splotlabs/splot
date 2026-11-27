@@ -1223,113 +1223,35 @@ fn write_tip_weight(w: &mut BitWriter, weight: u8, coded: bool) -> Result<(), En
     }
 }
 
-/// One piecewise-linear `film_grain_model()` scaling function (§ 5.18.10.2):
-/// at most [`Self::MAX_POINTS`] `(point value, scaling)` pairs with strictly
-/// increasing values.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GrainScaling(Vec<(u8, u8)>);
-
-impl GrainScaling {
-    /// The largest `num_*_points` (§ 6.17.10.2).
-    pub const MAX_POINTS: usize = 14;
-
-    /// Checks `points` against the § 6.17.10.2 point rules.
-    ///
-    /// # Errors
-    /// Returns [`EncoderHeaderError`] for more than [`Self::MAX_POINTS`]
-    /// points or values that do not increase.
-    pub fn new(points: Vec<(u8, u8)>) -> Result<Self, EncoderHeaderError> {
-        if points.len() > Self::MAX_POINTS || points.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(unsupported("film grain scaling points"));
-        }
-        Ok(Self(points))
-    }
-
-    /// The `(point value, scaling)` pairs.
-    #[must_use]
-    pub fn points(&self) -> &[(u8, u8)] {
-        &self.0
-    }
-
-    /// Whether the function has no points (the plane gets no grain).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// The `film_grain_model()` (§ 5.18.10.2) of the encoder for `chroma`: the
-/// `[Y, Cb, Cr]` scaling functions, `grain_scaling_minus_8 = 0`,
-/// `ar_coeff_lag = 0` with zero coefficients, and each chroma scaling indexed
-/// by its own sample (`*_mult = 192`, `*_luma_mult = 128`, `*_offset = 256`).
-///
-/// # Errors
-/// Returns [`EncoderHeaderError`] for chroma points in a monochrome model, or
-/// 4:2:0 chroma with points in one of Cb and Cr only (§ 6.17.10.2).
-pub fn encoder_film_grain_model(
-    chroma: ChromaFormatIdc,
-    [y, cb, cr]: [&GrainScaling; 3],
-) -> Result<FilmGrainModel, EncoderHeaderError> {
-    let monochrome = chroma.is_monochrome();
-    if (monochrome && !(cb.is_empty() && cr.is_empty()))
-        || (chroma == ChromaFormatIdc::Yuv420 && cb.is_empty() != cr.is_empty())
-    {
-        return Err(unsupported("film grain chroma points"));
-    }
-    let points = |points: &GrainScaling| {
-        let points: Vec<FilmGrainScalingPoint> = points
-            .points()
-            .iter()
-            .map(|&(value, scaling)| FilmGrainScalingPoint {
-                value: value.into(),
-                scaling: scaling.into(),
-            })
-            .collect();
-        u8::try_from(points.len())
-            .map(|count| (count, points))
-            .map_err(|_| unsupported("film grain scaling points"))
-    };
-    let (num_y_points, point_y) = points(y)?;
-    let (num_cb_points, point_cb) = points(cb)?;
-    let (num_cr_points, point_cr) = points(cr)?;
-    let chroma_coeffs = |num: u8| vec![0; usize::from(num > 0 && num_y_points > 0)];
-    Ok(FilmGrainModel {
-        chroma_scaling_from_luma: false,
-        num_y_points,
-        point_y,
-        num_cb_points,
-        point_cb,
-        num_cr_points,
-        point_cr,
-        grain_scaling_minus_8: 0,
-        ar_coeff_lag: 0,
-        ar_coeffs_y: Vec::new(),
-        ar_coeffs_cb: chroma_coeffs(num_cb_points),
-        ar_coeffs_cr: chroma_coeffs(num_cr_points),
-        ar_coeff_shift_minus_6: 0,
-        grain_scale_shift: 0,
-        cb_mult: (num_cb_points > 0).then_some(192),
-        cb_luma_mult: (num_cb_points > 0).then_some(128),
-        cb_offset: (num_cb_points > 0).then_some(256),
-        cr_mult: (num_cr_points > 0).then_some(192),
-        cr_luma_mult: (num_cr_points > 0).then_some(128),
-        cr_offset: (num_cr_points > 0).then_some(256),
-        overlap_flag: false,
-        clip_to_restricted_range: false,
-        mc_identity: false,
-        film_grain_block_size: false,
-    })
-}
+/// The largest `num_*_points` of a scaling function (§ 6.17.10.2).
+pub const MAX_FILM_GRAIN_POINTS: usize = 14;
 
 /// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in slot 0 for
-/// `chroma`.
+/// `chroma`. The § 6.17.10.2 conformance rules of an encoder model are checked
+/// here: at most [`MAX_FILM_GRAIN_POINTS`] points per scaling function with
+/// strictly increasing values under 256, and 4:2:0 chroma points in both or
+/// neither of Cb and Cr; the writer checks the syntax gates.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a model the OBU cannot code.
+/// Returns [`EncoderHeaderError`] for a model that breaks those rules or that
+/// the OBU cannot code.
 pub fn encode_film_grain_obu(
     chroma: ChromaFormatIdc,
     model: &FilmGrainModel,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let conforms = |points: &[FilmGrainScalingPoint]| {
+        points.len() <= MAX_FILM_GRAIN_POINTS
+            && points.last().is_none_or(|point| point.value < 256)
+            && points.windows(2).all(|pair| pair[0].value < pair[1].value)
+    };
+    if ![&model.point_y, &model.point_cb, &model.point_cr]
+        .iter()
+        .all(|points| conforms(points))
+        || (chroma == ChromaFormatIdc::Yuv420
+            && model.point_cb.is_empty() != model.point_cr.is_empty())
+    {
+        return Err(unsupported("film grain scaling points"));
+    }
     let (sub_x, sub_y) = chroma.subsampling();
     let obu = FilmGrainObu {
         update_flags: 1,

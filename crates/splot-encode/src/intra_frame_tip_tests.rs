@@ -9,7 +9,6 @@ use super::*;
 use crate::preset::PresetParams;
 use splot_core::headers::FilmGrainModel;
 use splot_core::headers::frame::{FrameHeaderCore, TipFrameMode};
-use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
     apply_film_grain,
@@ -647,8 +646,9 @@ fn with_grain(bytes: &[u8], model: &FilmGrainModel, seed: u16) -> Vec<u8> {
 fn tip_output_frames_decode_with_film_grain() {
     let (units, recon, cores) = tip_grain_stream();
     let config = config(72, 40, BitDepth::Eight, 6, 250);
-    let [y, cb, cr] = grain::estimate(&grainy_panning_frame(&config, 0), config.chroma).unwrap();
-    let model = encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&y, &cb, &cr]).unwrap();
+    let model = grain::estimate(&grainy_panning_frame(&config, 0), config.chroma)
+        .unwrap()
+        .unwrap();
     let decoded = decode(&units);
     assert_eq!(decoded.len(), recon.len());
     let frame_len = 72 * 40 * 3 / 2;
