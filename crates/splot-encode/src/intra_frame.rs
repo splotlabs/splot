@@ -13,17 +13,19 @@ use splot_core::headers::frame::{
     build_encoder_sequence_header, encode_film_grain_obu, encode_multi_frame_header_obu,
     encoder_film_grain_model,
 };
-use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
+use splot_core::headers::sequence::{
+    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, SequenceHeader, SuperblockSize,
+};
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
 use splot_decode::encoder_syntax::{
-    CCTX_ROTATIONS, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding,
-    Partition, PartitionNode, TransformBlock, TxType, recon_params, tile_count, tx_log2,
+    EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
+    PartitionNode, TransformBlock, TxType, recon_params, tile_count, tx_log2,
 };
 use splot_parallel::WorkerPool;
 use splot_parallel::prelude::*;
 use splot_recon::{
-    BitDepth, DecodedFrame, DequantBlockParams, DpcmDirection, PixelFormat, PlaneId, PlaneSize,
-    QmFrameLevels, QuantizerDeltas, secondary_transform_layout,
+    BitDepth, CCTX_MTX, DecodedFrame, DequantBlockParams, DpcmDirection, PixelFormat, PlaneId,
+    PlaneSize, QmFrameLevels, QuantizerDeltas, secondary_transform_layout,
 };
 
 use crate::cfl_filter::cfl_ds_filter;
@@ -220,7 +222,7 @@ fn intra_leaves(
 /// sequence of `params` and `view`:
 /// an explicit layout gets the start of each listed size, and one more
 /// column or row when the sizes end inside the frame.
-fn frame_tiles(
+pub(crate) fn frame_tiles(
     config: &Config,
     preset: &PresetParams,
     (params, view): (&EncoderStreamParams, &CoreSeqView),
@@ -292,7 +294,7 @@ impl IntraFrameCoder {
     }
 
     fn stream_params(config: &Config, preset: &PresetParams) -> Result<EncoderStreamParams> {
-        Ok(EncoderStreamParams {
+        let mut params = EncoderStreamParams {
             width: config.width,
             height: config.height,
             bit_depth: match config.bit_depth {
@@ -344,6 +346,18 @@ impl IntraFrameCoder {
                 extended_sdp: preset.sdp && preset.extended_sdp > 0,
                 ext_partitions: preset.ext_partitions > 0,
                 uneven_4way_partitions: preset.ext_partitions > 1,
+                reduce_pb_aspect_ratio: (preset.max_pb_aspect_ratio > 0)
+                    .then_some(preset.max_pb_aspect_ratio == 4),
+                chroma_dct_only: preset.chroma_dct_only,
+                reduced_tx_part_set: preset.reduced_tx_part_set,
+                ccso_unit_matches_sb_size: preset.ccso_unit_sb,
+                gdf_unit_matches_sb_size: preset.gdf_unit_sb,
+                lr_tools_disable: preset.lr_tools_disable,
+                cdef_on_skip_txfm: match preset.cdef_on_skip_mode {
+                    0 => CdefOnSkipTxfm::Adaptive,
+                    1 => CdefOnSkipTxfm::AlwaysOn,
+                    _ => CdefOnSkipTxfm::Disabled,
+                },
                 avg_cdf: preset.cdf_carry.then_some(preset.cdf_avg_across_tiles),
                 ref_frame_mvs: preset.mv_prediction,
                 refmvbank: preset.mv_prediction,
@@ -387,7 +401,9 @@ impl IntraFrameCoder {
                 film_grain: config.film_grain,
                 ..EncoderToolFlags::default()
             },
-        })
+        };
+        crate::level::choose_level(config, preset, &mut params)?;
+        Ok(params)
     }
 
     /// A coder of `config` with the search limits of `preset`; only the
@@ -579,7 +595,7 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
     Ok(())
 }
 
-fn sequence_view(params: &EncoderStreamParams) -> Result<(SequenceHeader, CoreSeqView)> {
+pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<(SequenceHeader, CoreSeqView)> {
     let sequence = build_encoder_sequence_header(params).map_err(coding("sequence header"))?;
     let view = CoreSeqView::from_sequence(&sequence).ok_or(Error::Unsupported {
         what: "an incomplete sequence header",
@@ -1927,7 +1943,7 @@ impl SourceResidualCoder<'_> {
             let (c, s) = (i128::from(c), i128::from(s));
             s * s * i128::from(uu) + c * c * i128::from(vv) - 2 * c * s * i128::from(uv)
         };
-        let mut ranked: Vec<(i128, usize)> = CCTX_ROTATIONS
+        let mut ranked: Vec<(i128, usize)> = CCTX_MTX
             .iter()
             .map(|&rotation| energy(rotation))
             .enumerate()
@@ -1952,7 +1968,7 @@ impl SourceResidualCoder<'_> {
                 u_coeffs.clone_from(plain_u);
                 v_coeffs.clone_from(plain_v);
             }
-            kernels().cctx_rotate(u_coeffs, v_coeffs, CCTX_ROTATIONS[index]);
+            kernels().cctx_rotate(u_coeffs, v_coeffs, CCTX_MTX[index]);
             let cctx =
                 i32::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
             let coded = TransformBlock {
