@@ -712,7 +712,8 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
     }
 }
 
-/// With `switch_type = 2` the switch frame of every second mini-GOP is the
+/// With `switch_type = 2`, with SEF or implicit output (and temporal layers
+/// up to 2), the switch frame of every second mini-GOP is the
 /// first frame of its plan after a key frame alone, finds no hidden frame
 /// waiting for output, makes every held slot restricted and restarts
 /// `OrderHint` at the frame before its mini-GOP, so the order hints stay
@@ -720,9 +721,11 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
 /// restricted slot as its primary reference.
 #[test]
 fn restricted_switch_frames_restart_the_order_hint() {
-    for mini_gop_size in [1u8, 4, 16] {
-        let mut planner =
-            GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop_size).with_switch_frames(2, 2);
+    for (mini_gop_size, implicit) in [1u8, 4, 16].into_iter().flat_map(|size| [(size, false), (size, true)]) {
+        let mut planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop_size)
+            .with_switch_frames(2, 2)
+            .with_implicit_output(implicit)
+            .with_max_tlayer_id(if implicit { 2 } else { 0 });
         let (mut queued, mut base, mut switches) = (400, 0, 0);
         let mut restricted = [false; MAX_REF_SLOTS];
         while let Some(len) = planner.next_len(queued, true) {
@@ -734,7 +737,10 @@ fn restricted_switch_frames_restart_the_order_hint() {
                 let GopStep::Code(frame) = *step else {
                     continue;
                 };
-                let case = format!("mini-GOP {mini_gop_size} frame {}", frame.display_index);
+                let case = format!(
+                    "mini-GOP {mini_gop_size} implicit {implicit} frame {}",
+                    frame.display_index
+                );
                 if frame.frame_type == FrameType::Key {
                     (base, restricted) = (frame.display_index, [false; MAX_REF_SLOTS]);
                 }
