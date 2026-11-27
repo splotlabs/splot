@@ -507,10 +507,18 @@ impl FrameCoder for IntraFrameCoder {
             .map_err(coding("reference update"))
     }
 
-    fn end_leading_frames(&mut self) -> Result<()> {
-        self.references
-            .end_leading_frames()
-            .map_err(coding("leading frames"))
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        if !first.leading {
+            self.references
+                .end_leading_frames()
+                .map_err(coding("leading frames"))?;
+        }
+        if first.switch == Some(gop::SwitchKind::Restricted) {
+            self.references
+                .restrict_for_switch()
+                .map_err(coding("restricted switch frame"))?;
+        }
+        Ok(())
     }
 
     fn show_existing_frame(

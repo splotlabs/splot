@@ -26,7 +26,7 @@ impl FrameCoder for FakeCoder {
         Ok(())
     }
 
-    fn end_leading_frames(&mut self) -> Result<()> {
+    fn start_wave(&mut self, _first: &crate::gop::GopFrame) -> Result<()> {
         Ok(())
     }
 

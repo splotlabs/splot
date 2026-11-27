@@ -711,3 +711,56 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
         }
     }
 }
+
+/// With `switch_type = 2` the switch frame of every second mini-GOP is the
+/// first frame of its plan after a key frame alone, finds no hidden frame
+/// waiting for output, makes every held slot restricted and restarts
+/// `OrderHint` at the frame before its mini-GOP, so the order hints stay
+/// under 256 past display index 256 of one key interval. No frame takes a
+/// restricted slot as its primary reference.
+#[test]
+fn restricted_switch_frames_restart_the_order_hint() {
+    for mini_gop_size in [1u8, 4, 16] {
+        let mut planner =
+            GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop_size).with_switch_frames(2, 2);
+        let (mut queued, mut base, mut switches) = (400, 0, 0);
+        let mut restricted = [false; MAX_REF_SLOTS];
+        while let Some(len) = planner.next_len(queued, true) {
+            queued -= len;
+            let held = planner.slots;
+            let anchor = planner.next_display().saturating_sub(1);
+            let steps = planner.plan(len).unwrap();
+            for (at, step) in steps.iter().enumerate() {
+                let GopStep::Code(frame) = *step else {
+                    continue;
+                };
+                let case = format!("mini-GOP {mini_gop_size} frame {}", frame.display_index);
+                if frame.frame_type == FrameType::Key {
+                    (base, restricted) = (frame.display_index, [false; MAX_REF_SLOTS]);
+                }
+                if frame.switch.is_some() {
+                    assert_eq!(frame.switch, Some(SwitchKind::Restricted), "{case}");
+                    assert_eq!(at, 0, "{case}");
+                    assert!(held.iter().flatten().all(|slot| !slot.awaiting_show));
+                    (base, restricted, switches) = (anchor, [true; MAX_REF_SLOTS], switches + 1);
+                }
+                assert_eq!(
+                    u64::from(frame.order_hint),
+                    frame.display_index - base,
+                    "{case}"
+                );
+                assert!(frame.order_hint < 256, "{case}");
+                if let Some(slot) = frame.primary_slot {
+                    assert!(!restricted[slot as usize], "{case}");
+                }
+                for (slot, flag) in restricted.iter_mut().enumerate() {
+                    *flag &= frame.refresh_frame_flags >> slot & 1 == 0;
+                }
+            }
+        }
+        assert!(
+            switches >= 12,
+            "mini-GOP {mini_gop_size}: {switches} switches"
+        );
+    }
+}

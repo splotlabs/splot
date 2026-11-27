@@ -331,6 +331,10 @@ impl GopFrame {
             None => None,
             Some(SwitchKind::Switch) => Some(SwitchFrameParams::default()),
             Some(SwitchKind::Ras) => Some(ras_params(refs, self.ref_slots)?),
+            Some(SwitchKind::Restricted) => Some(SwitchFrameParams {
+                restricted_prediction_switch: true,
+                ras_long_term_id: None,
+            }),
         };
         Ok(InterFrameParams {
             base_q_idx: qindex,

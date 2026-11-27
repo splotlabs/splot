@@ -103,9 +103,12 @@ pub(crate) trait FrameCoder {
         leading: bool,
         display_index: u64,
     ) -> Result<Vec<u8>>;
-    /// Ends the leading frames of an open-loop key frame before the first
-    /// regular frame after them codes (§ 5.18.1); nothing without them.
-    fn end_leading_frames(&mut self) -> Result<()>;
+    /// Makes the reference changes the decoder makes at the header of
+    /// `first`, the first frame of a wave, before the wave codes: the end of
+    /// the leading frames of an open-loop key frame at a regular frame
+    /// (§ 5.18.1) and the restricted references of a restricted switch frame
+    /// (§ 5.18.2).
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()>;
     /// Fits the sequence to `first`, the first frame in display order,
     /// before any frame is coded.
     fn start_sequence(&mut self, _first: &SourceFrame) -> Result<()> {
@@ -603,8 +606,8 @@ impl Encoder {
             };
             jobs.push((frame, plan, qp));
         }
-        if jobs.first().is_some_and(|(_, plan, _)| !plan.leading) {
-            self.coder.end_leading_frames()?;
+        if let Some((_, first, _)) = jobs.first() {
+            self.coder.start_wave(first)?;
         }
         let mut coded = jobs.iter().zip(self.coder.encode_wave(&jobs)?);
         for step in wave {

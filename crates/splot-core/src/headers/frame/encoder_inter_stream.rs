@@ -152,7 +152,9 @@ pub struct InterFrameParams {
 /// The switch-frame fields of an [`InterFrameParams`] (§ 5.18.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SwitchFrameParams {
-    /// `restricted_prediction_switch`; the builder refuses `true`.
+    /// `restricted_prediction_switch` of an `OBU_SWITCH`: `refs` already
+    /// holds the restricted references (§ 5.18.2); the builder refuses it on
+    /// a RAS frame.
     pub restricted_prediction_switch: bool,
     /// `Some(id)` codes `OBU_RAS_FRAME` with the one `ref_long_term_id` `id`:
     /// its map references the valid slots that hold `id`, and every other
@@ -214,7 +216,7 @@ pub struct EncodedFrameHeader {
 /// Returns [`EncoderHeaderError`] for a zero or too-wide `base_q_idx`, a
 /// single-picture view, `filters` the sequence cannot carry, bits that do not
 /// parse to a complete inter header with `refs`, `refs` without a valid slot,
-/// or a switch frame it cannot code (`restricted_prediction_switch = 1`, a leading
+/// or a switch frame it cannot code (a restricted RAS frame, a leading
 /// frame, or a RAS frame without its long-term reference).
 pub fn build_inter_frame_header(
     seq: &CoreSeqView,
@@ -295,7 +297,7 @@ pub fn build_inter_frame_header(
 /// `use_ref_frame_mvs`, no TIP, and the explicit map of § 5.18.2.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for `restricted_prediction_switch = 1`, a
+/// Returns [`EncoderHeaderError`] for a restricted RAS frame, a
 /// leading switch frame, a RAS frame in a sequence without long-term ids, an
 /// id that is not in a valid slot, or `refresh_frame_flags` other than the
 /// ones a RAS frame derives.
@@ -307,8 +309,8 @@ fn build_switch_frame_header(
     params: &InterFrameParams,
     switch: SwitchFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if switch.restricted_prediction_switch {
-        return Err(unsupported("restricted_prediction_switch = 1"));
+    if switch.restricted_prediction_switch && switch.ras_long_term_id.is_some() {
+        return Err(unsupported("a restricted RAS frame"));
     }
     if params.leading {
         return Err(unsupported("a leading switch frame"));

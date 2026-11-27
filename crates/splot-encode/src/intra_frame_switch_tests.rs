@@ -7,15 +7,17 @@ use super::carry::{encoder_packets, obu_types};
 use super::*;
 use crate::Packet;
 use crate::gop::{GopPlanner, GopStep, SwitchKind};
-use splot_core::headers::frame::{FrameHeaderCore, TipFrameMode};
+use splot_core::headers::frame::{FrameHeaderCore, RESTRICTED_ORDER_HINT, TipFrameMode};
 use splot_core::types::ObuType;
 
 /// `(chroma, bit depth, switch_type)` of the switch streams.
-const SWITCH_CASES: [(PixelFormat, BitDepth, u8); 4] = [
+const SWITCH_CASES: [(PixelFormat, BitDepth, u8); 6] = [
     (PixelFormat::Yuv420, BitDepth::Eight, 0),
     (PixelFormat::Yuv444, BitDepth::Ten, 0),
     (PixelFormat::Yuv420, BitDepth::Eight, 1),
     (PixelFormat::Yuv444, BitDepth::Ten, 1),
+    (PixelFormat::Yuv420, BitDepth::Eight, 2),
+    (PixelFormat::Yuv444, BitDepth::Ten, 2),
 ];
 
 /// The preset overrides of `switch_type` on every second mini-GOP; a RAS
@@ -67,10 +69,10 @@ fn stream_bytes(packets: &[Packet]) -> Vec<u8> {
 
 /// The OBU type of the switch frames of `switch_type`.
 const fn switch_obu(switch_type: u8) -> ObuType {
-    if switch_type == 0 {
-        ObuType::Switch
-    } else {
+    if switch_type == 1 {
         ObuType::RasFrame
+    } else {
+        ObuType::Switch
     }
 }
 
@@ -112,7 +114,7 @@ fn rate_controlled_switch_streams_decode_to_the_encoder_recon() {
     ];
     let cases = modes
         .into_iter()
-        .flat_map(|mode| [0, 1].map(|switch_type| (mode, switch_type)));
+        .flat_map(|mode| [0, 1, 2].map(|switch_type| (mode, switch_type)));
     each_case(cases, |(mode, switch_type)| {
         let case = (PixelFormat::Yuv420, BitDepth::Eight, switch_type);
         let (_, packets, expected) = switch_stream(case, mode, 1, &[]);
@@ -121,26 +123,29 @@ fn rate_controlled_switch_streams_decode_to_the_encoder_recon() {
     });
 }
 
-/// `OBU_SWITCH` frames combine with open-loop key frames: the mini-GOP of
-/// the open-loop key frame 24 codes no switch frame, and the stream decodes
-/// to the encoder recon.
+/// `OBU_SWITCH` frames, restricted or not, combine with open-loop key
+/// frames: the mini-GOP of the open-loop key frame 24 codes no switch frame,
+/// and the stream decodes to the encoder recon.
 #[test]
 fn switch_frames_combine_with_open_loop_keys() {
-    let case = (PixelFormat::Yuv420, BitDepth::Eight, 0);
-    let qp = RateControlMode::ConstantQp { qp: 150 };
-    let (_, packets, expected) = switch_stream(case, qp, 1, &[("open_loop_key", "1")]);
-    let types = obu_types(&packets);
-    let count = |kind| types.iter().filter(|&&obu| obu == kind).count();
-    assert_eq!(
-        (count(ObuType::OpenLoopKey), count(ObuType::Switch)),
-        (1, 2)
-    );
-    assert_same_samples(&decode(&stream_bytes(&packets)), &expected, "olk");
+    for switch_type in [0, 2] {
+        let case = (PixelFormat::Yuv420, BitDepth::Eight, switch_type);
+        let qp = RateControlMode::ConstantQp { qp: 150 };
+        let (_, packets, expected) = switch_stream(case, qp, 1, &[("open_loop_key", "1")]);
+        let types = obu_types(&packets);
+        let count = |kind| types.iter().filter(|&&obu| obu == kind).count();
+        assert_eq!(
+            (count(ObuType::OpenLoopKey), count(ObuType::Switch)),
+            (1, 2)
+        );
+        assert_same_samples(&decode(&stream_bytes(&packets)), &expected, "olk");
+    }
 }
 
 /// `switch_type` needs `switch_frames > 0`; a RAS frame needs
 /// `long_term_id_bits > 0`, so it cannot combine with open-loop key frames,
-/// and a keyint of at most 256 (§ 7.4.5).
+/// and a keyint of at most 256 (§ 7.4.5). A restricted switch frame needs
+/// neither.
 #[test]
 fn switch_types_refuse_what_they_cannot_code() {
     let validates = |overrides: &[(&str, &str)], keyint: u32| {
@@ -161,7 +166,13 @@ fn switch_types_refuse_what_they_cannot_code() {
     assert!(!validates(&ras, 257));
     assert!(!validates(&ras[..2], 30));
     assert!(!validates(&[("switch_type", "1"), ras[2]], 30));
-    assert!(!validates(&[ras[0], ("switch_type", "2"), ras[2]], 30));
+    assert!(!validates(&[ras[0], ("switch_type", "3"), ras[2]], 30));
+    assert!(validates(&[ras[0], ("switch_type", "2")], 300));
+    assert!(validates(
+        &[ras[0], ("switch_type", "2"), ("open_loop_key", "1")],
+        30
+    ));
+    assert!(!validates(&[("switch_type", "2")], 30));
     assert!(!validates(
         &[ras[0], ras[1], ras[2], ("open_loop_key", "1")],
         30
@@ -170,8 +181,8 @@ fn switch_types_refuse_what_they_cannot_code() {
 }
 
 /// One coded frame of [`planned_switch_stream`]: its plan, its header, and
-/// the `RefValid` of the decoder's § 7.23 buffer after it.
-type PlannedFrame = (crate::gop::GopFrame, FrameHeaderCore, Vec<bool>);
+/// the `RefValid` and `RefOrderHint` of the decoder's § 7.23 buffer after it.
+type PlannedFrame = (crate::gop::GopFrame, FrameHeaderCore, Vec<bool>, Vec<u32>);
 
 /// 26 panning frames of `switch_type` through the planner and the frame
 /// coder at preset 6 with a key frame every 24 frames: the units, the recon
@@ -199,12 +210,14 @@ fn planned_switch_stream(
         for step in planner.plan(len).unwrap() {
             match step {
                 GopStep::Code(plan) => {
+                    coder.start_wave(&plan).unwrap();
                     let source = panning_frame(&config, plan.display_index as u32);
                     let mut coded = coder.code_frame(&source, &plan, 150, &[]).unwrap();
                     let core = coded.reference.as_ref().unwrap().0.clone();
                     coder.commit(&mut coded).unwrap();
-                    let valid = coder.references.header_view().ref_valid.unwrap().to_vec();
-                    frames.push((plan, core, valid));
+                    let view = coder.references.header_view();
+                    let valid = view.ref_valid.unwrap().to_vec();
+                    frames.push((plan, core, valid, view.ref_order_hint.unwrap().to_vec()));
                     recons.insert(plan.display_index, recon_bytes(&coded, config.bit_depth));
                     units.extend(coded.temporal_unit);
                 }
@@ -259,7 +272,7 @@ fn frames_after_a_ras_frame_reference_only_it_and_the_key_frame() {
         .collect();
     assert_eq!(ras.len(), 2);
     for &at in &ras {
-        let (plan, core, valid) = &frames[at];
+        let (plan, core, valid, _) = &frames[at];
         assert_eq!(core.obu_type, ObuType::RasFrame);
         let key = frames[..at]
             .iter()
@@ -275,7 +288,7 @@ fn frames_after_a_ras_frame_reference_only_it_and_the_key_frame() {
         let held: Vec<usize> = (0..valid.len()).filter(|&slot| valid[slot]).collect();
         assert_eq!(held, [0, 1], "after {}", plan.display_index);
         let mut holder = [None; 16];
-        for (index, (frame, core, _)) in frames.iter().enumerate() {
+        for (index, (frame, core, ..)) in frames.iter().enumerate() {
             if index > at && frame.frame_type == FrameType::Key {
                 break;
             }
@@ -314,7 +327,7 @@ fn frames_before_a_switch_frame_code_tip() {
         .map(|(plan, ..)| *plan)
         .unwrap();
     let slot = switch.refresh_frame_flags.trailing_zeros();
-    let tip = frames.iter().filter(|(plan, core, _)| {
+    let tip = frames.iter().filter(|(plan, core, ..)| {
         plan.frame_index > switch.frame_index
             && plan.display_index < switch.display_index
             && core.inter.as_ref().is_some_and(|inter| {
@@ -356,6 +369,67 @@ fn hidden_key_unit(units: &[u8]) -> Vec<u8> {
     hidden
 }
 
+/// A restricted switch frame codes `restricted_prediction_switch = 1` and
+/// resets the quantizer matrix levels (`reset_qm()`, here with
+/// `quant_matrices` on). In the decoder's § 7.23 buffer after it the slot it
+/// refreshes holds its `OrderHint`, which restarts at the frame before its
+/// mini-GOP, and every other valid slot holds `RESTRICTED_OH`. Later frames
+/// read restricted slots, never as the primary reference, and the stream
+/// decodes to the encoder recon.
+#[test]
+fn restricted_switch_frames_restrict_every_older_slot() {
+    let (units, expected, frames) = planned_switch_stream(2, &[("quant_matrices", "2")]);
+    assert_same_samples(&decode(&units), &expected, "restricted");
+    let restricted = |hints: &[u32], slot: u32| hints[slot as usize] == RESTRICTED_ORDER_HINT;
+    let mut switches = 0;
+    for (at, (plan, core, valid, hints)) in frames.iter().enumerate().skip(1) {
+        let Some(inter) = core.inter.as_ref() else {
+            continue;
+        };
+        let before = &frames[at - 1];
+        if let Some(primary) = inter.primary_ref_frame.filter(|&primary| primary < 7) {
+            let slot = inter.ref_frame_idx[usize::from(primary)];
+            assert!(!restricted(&before.3, slot), "{}", plan.display_index);
+        }
+        if plan.switch.is_none() {
+            continue;
+        }
+        switches += 1;
+        assert_eq!(plan.switch, Some(SwitchKind::Restricted));
+        assert_eq!(core.obu_type, ObuType::Switch);
+        assert_eq!(core.restricted_prediction_switch, Some(true));
+        assert!(core.reached_qm_reset);
+        assert!(core.setup_qm_params.is_some_and(|qm| qm.using_qmatrix));
+        assert_eq!(core.display_order_hint(), Some(plan.order_hint));
+        let anchor = frames[..at].iter().map(|frame| frame.0.display_index).max();
+        assert_eq!(
+            Some(plan.display_index - u64::from(plan.order_hint)),
+            anchor
+        );
+        for slot in (0..8).filter(|&slot| valid[slot as usize]) {
+            let refreshed = plan.refresh_frame_flags >> slot & 1 == 1;
+            let hint = if refreshed {
+                plan.order_hint
+            } else {
+                RESTRICTED_ORDER_HINT
+            };
+            assert_eq!(
+                hints[slot as usize], hint,
+                "{} slot {slot}",
+                plan.display_index
+            );
+        }
+    }
+    assert_eq!(switches, 2);
+    let reads = frames.iter().any(|(plan, core, ..)| {
+        core.inter.as_ref().is_some_and(|inter| {
+            let count = inter.num_total_refs.unwrap_or(0) as usize;
+            plan.switch.is_none() && inter.order_hints[..count].contains(&RESTRICTED_ORDER_HINT)
+        })
+    });
+    assert!(reads, "no frame reads a restricted slot");
+}
+
 /// AVM decodes the switch streams like splot. A decode that starts at the
 /// temporal unit of the first RAS frame, after a hidden copy of the key frame
 /// (§ 7.3.9.1, § 7.4.5), outputs the frames of the RAS frame's mini-GOP and
@@ -374,7 +448,7 @@ fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
         let name = format!("switch{}{}", case.1 as u8, case.2);
         let avm = avm_decode(&avmdec, &units, size, config.bit_depth, &name);
         assert!(avm == expected, "{case:?}: AVM output differs");
-        if case.2 == 0 {
+        if case.2 != 1 {
             continue;
         }
         let start = packets
