@@ -12,14 +12,14 @@
 //! measures those deviations.
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
+use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize, apply_film_grain,
+    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, FramePlaneSamples, OutputIndex, PixelFormat,
+    PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
 };
 
 use super::{BLOCK, PlaneNoise, plane_noise};
 use crate::error::{Error, Result};
-use crate::intra_frame::visible_planes;
 
 /// The largest `ar_coeff_lag`.
 const MAX_LAG: usize = 3;
@@ -373,19 +373,63 @@ fn synthesize(
             (*count, *points) = (1, point.clone());
         }
     }
-    let coding = |source: splot_recon::ReconError| Error::Coding {
-        stage: "film grain",
-        source: Box::new(source),
-    };
     let size = PlaneSize::new(CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding)?;
     let rect = PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding)?;
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
         .map_err(coding)?;
-    let flat = CurrentFrameWorkspace::new(info, mid(bit_depth))
-        .and_then(CurrentFrameWorkspace::freeze)
-        .map_err(coding)?;
-    let grained = apply_film_grain(&flat, &flat_model, CALIBRATION_SEED).map_err(coding)?;
-    visible_planes(&grained)
+    let backend = resolve_backend(SimdPolicy::Auto).map_err(coding)?;
+    backend.enter(Synthesis {
+        model: &flat_model,
+        info,
+    })
+}
+
+/// The `stage: "film grain"` coding error of `source`.
+fn coding(source: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::Coding {
+        stage: "film grain",
+        source: Box::new(source),
+    }
+}
+
+/// A § 7.21.7 synthesis of `model` on a flat frame of `info`, run on the
+/// decoder's SIMD backends and sample types, whose code it shares.
+struct Synthesis<'a> {
+    model: &'a FilmGrainModel,
+    info: DecodedFrameInfo,
+}
+
+impl SimdScope<Result<[Vec<u16>; 3]>> for Synthesis<'_> {
+    fn run<B: SimdBackend>(self, backend: B) -> Result<[Vec<u16>; 3]> {
+        if self.info.bit_depth() == BitDepth::Eight {
+            self.planes::<_, u8>(backend)
+        } else {
+            self.planes::<_, u16>(backend)
+        }
+    }
+}
+
+impl Synthesis<'_> {
+    fn planes<B: SimdBackend, T: ReconSample>(&self, backend: B) -> Result<[Vec<u16>; 3]> {
+        let mid = T::try_from_u16(mid(self.info.bit_depth())).map_err(coding)?;
+        let flat = CurrentFrameWorkspace::new(self.info, mid)
+            .and_then(CurrentFrameWorkspace::freeze)
+            .map_err(coding)?;
+        let spare = FramePlaneSamples::default();
+        let grained =
+            apply_film_grain_into_with(backend, &flat, self.model, CALIBRATION_SEED, spare)
+                .map_err(coding)?;
+        let view = grained.as_frame_ref();
+        Ok([PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
+            view.plane(id).map_or_else(Vec::new, |plane| {
+                plane
+                    .visible_rows()
+                    .flatten()
+                    .map(|&sample| sample.to_u16())
+                    .collect()
+            })
+        }))
+    }
 }
 
 /// The mid-grey sample of `bit_depth`.
@@ -444,7 +488,10 @@ fn deviations(
         .zip(planes)
         .filter(|(_, s)| !s.is_empty())
     {
-        let energy: f64 = samples.iter().map(|&s| (f64::from(s) - mid).powi(2)).sum();
+        let energy: f64 = samples
+            .iter()
+            .map(|&s| (f64::from(s) - mid) * (f64::from(s) - mid))
+            .sum();
         *deviation = (energy / samples.len() as f64).sqrt() / scaling;
     }
     let mut measured = [0.0; 3];

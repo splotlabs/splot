@@ -451,8 +451,9 @@ fn chroma_index(blocks: &[(f64, f64, f64)]) -> (u8, u8, u16) {
     let chroma_span = span(&mut blocks.iter().map(|block| block.1));
     let (mut total, mut unexplained) = (0.0, 0.0);
     for &(luma, chroma, sigma) in blocks {
-        total += (sigma - mean).powi(2);
-        unexplained += (sigma - u * luma - v * chroma - slopes[2]).powi(2);
+        let error = sigma - u * luma - v * chroma - slopes[2];
+        total += (sigma - mean) * (sigma - mean);
+        unexplained += error * error;
     }
     if u.abs() * luma_span + v.abs() * chroma_span < INDEX_VARIATION * mean
         || unexplained > (1.0 - INDEX_EXPLAINED) * total
@@ -523,8 +524,9 @@ fn fit_error(
 ) -> f64 {
     let (mut sum, mut count) = (0.0, 0usize);
     for (index, sigma) in blocks.filter(|&(_, sigma)| sigma > 0.0) {
-        let predicted = ((scaling_at(points, index) * gain).powi(2) + ROUNDING_VARIANCE).sqrt();
-        sum += ((predicted - sigma) / sigma).powi(2);
+        let noise = scaling_at(points, index) * gain;
+        let error = ((noise * noise + ROUNDING_VARIANCE).sqrt() - sigma) / sigma;
+        sum += error * error;
         count += 1;
     }
     if count == 0 {
