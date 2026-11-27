@@ -1467,8 +1467,8 @@ fn requested_level_and_tier_reach_the_parsed_header_or_are_refused() {
 
 /// The initial display delay and the decoder model (§ 5.4.1, § 5.4.13) reach
 /// the parsed header; a header cut inside `num_units_in_decoding_tick` does
-/// not parse; `seq_decoder_model_info()` without a decoding tick and any of
-/// them in a single-picture header are refused.
+/// not parse; `seq_decoder_model_info()` without a decoding tick, a zero
+/// tick and any of them in a single-picture header are refused.
 #[test]
 fn decoder_model_reaches_the_parsed_header_or_is_refused() {
     let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
@@ -1511,6 +1511,9 @@ fn decoder_model_reaches_the_parsed_header_or_is_refused() {
         )
     };
     assert!(refused(&p));
+    p.tools.num_units_in_decoding_tick = Some(0);
+    assert!(refused(&p));
+    p.tools.num_units_in_decoding_tick = None;
     p.tools.decoder_model_info = None;
     p.tools.single_picture = true;
     assert!(refused(&p));

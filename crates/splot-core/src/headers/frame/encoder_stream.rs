@@ -275,7 +275,7 @@ pub struct EncoderToolFlags {
     /// `seq_initial_display_delay_minus_1`, `0..=15` (§ 5.4.1); `None` codes
     /// `seq_initial_display_delay_present_flag = 0`.
     pub initial_display_delay_minus_1: Option<u8>,
-    /// `num_units_in_decoding_tick` (§ 5.4.1, above 0); `None` codes
+    /// `num_units_in_decoding_tick` (§ 5.4.1), above 0; `None` codes
     /// `decoder_model_info_present_flag = 0`.
     pub num_units_in_decoding_tick: Option<u32>,
     /// `seq_decoder_model_info()` (§ 5.4.13); it needs
@@ -716,7 +716,8 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     let delay = tools.initial_display_delay_minus_1;
     let tick = tools.num_units_in_decoding_tick;
     let info_without_tick = tick.is_none() && tools.decoder_model_info.is_some();
-    if info_without_tick || single && (delay.is_some() || tick.is_some()) {
+    let zero_tick = tick == Some(0);
+    if info_without_tick || zero_tick || single && (delay.is_some() || tick.is_some()) {
         return Err(WriteError::NonCanonicalSequenceValue {
             what: "decoder_model_info_present_flag",
         }
