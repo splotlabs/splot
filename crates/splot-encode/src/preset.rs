@@ -1756,7 +1756,7 @@ preset_table! {
         "Enable optical flow refinement of compound predictions."
         opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Refine all eligible compound predictions. Requires opfl."
-        opfl_refine_all:       [false, false, false, false, false, false, false, false, false, false, false],
+        opfl_refine_all:       [ true, false, false, false, false, false, false, false, false, false, false],
         "Allow decoder-side motion vector refinement."
         refinemv:              [ true, false, false, false, false, false, false, false, false, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
