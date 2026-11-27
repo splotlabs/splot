@@ -79,11 +79,13 @@ pub fn apply_film_grain_into<T: ReconSample>(
 }
 
 /// [`apply_film_grain_into`] using the caller's startup-selected static
-/// SIMD backend `backend`.
+/// SIMD backend `backend`. One copy per backend and sample type serves the
+/// decoder output and the encoder's grain calibration.
 ///
 /// # Errors
 ///
 /// See [`apply_film_grain`].
+#[inline(never)]
 pub fn apply_film_grain_into_with<B: splot_core::simd::SimdBackend, T: ReconSample>(
     backend: B,
     frame: &DecodedFrame<T>,

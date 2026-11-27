@@ -14,8 +14,8 @@
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, FramePlaneSamples, OutputIndex, PixelFormat,
-    PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
+    PixelFormat, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
 };
 
 use super::{BLOCK, PlaneNoise, plane_noise};
@@ -377,10 +377,15 @@ fn synthesize(
     let rect = PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding)?;
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
         .map_err(coding)?;
+    let flat = if bit_depth == BitDepth::Eight {
+        Flat::Eight(flat_frame(info)?)
+    } else {
+        Flat::Ten(flat_frame(info)?)
+    };
     let backend = resolve_backend(SimdPolicy::Auto).map_err(coding)?;
     backend.enter(Synthesis {
         model: &flat_model,
-        info,
+        flat: &flat,
     })
 }
 
@@ -392,43 +397,79 @@ fn coding(source: impl std::error::Error + Send + Sync + 'static) -> Error {
     }
 }
 
-/// A § 7.21.7 synthesis of `model` on a flat frame of `info`, run on the
-/// decoder's SIMD backends and sample types, whose code it shares.
+/// A flat mid-grey frame in the decoder's sample type of its bit depth.
+enum Flat {
+    Eight(DecodedFrame<u8>),
+    Ten(DecodedFrame<u16>),
+}
+
+/// The flat mid-grey frame of `info`.
+fn flat_frame<T: ReconSample>(info: DecodedFrameInfo) -> Result<DecodedFrame<T>> {
+    let mid = T::try_from_u16(mid(info.bit_depth())).map_err(coding)?;
+    let plane = |size: PlaneSize| {
+        let rect = PlaneRect::new(0, 0, size.width(), size.height())?;
+        let samples = vec![mid; size.width() * size.height()];
+        Plane::from_vec(size, size.width(), rect, samples)
+    };
+    let luma = info.storage_luma_size();
+    let chroma = info.pixel_format().chroma_size(luma).map_err(coding)?;
+    let (u, v) = match chroma {
+        Some(size) => (
+            Some(plane(size).map_err(coding)?),
+            Some(plane(size).map_err(coding)?),
+        ),
+        None => (None, None),
+    };
+    let planes = FramePlanes::new(plane(luma).map_err(coding)?, u, v);
+    DecodedFrame::try_new(info, planes).map_err(coding)
+}
+
+/// The visible samples of each plane of `frame`, packed like source planes.
+fn packed<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<u16>; 3] {
+    let view = frame.as_frame_ref();
+    [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
+        view.plane(id).map_or_else(Vec::new, |plane| {
+            plane
+                .visible_rows()
+                .flatten()
+                .map(|&sample| sample.to_u16())
+                .collect()
+        })
+    })
+}
+
+/// The § 7.21.7 synthesis of `model` on `flat`, run on the decoder's SIMD
+/// backends and sample types, whose synthesis code it shares.
 struct Synthesis<'a> {
     model: &'a FilmGrainModel,
-    info: DecodedFrameInfo,
+    flat: &'a Flat,
 }
 
 impl SimdScope<Result<[Vec<u16>; 3]>> for Synthesis<'_> {
     fn run<B: SimdBackend>(self, backend: B) -> Result<[Vec<u16>; 3]> {
-        if self.info.bit_depth() == BitDepth::Eight {
-            self.planes::<_, u8>(backend)
-        } else {
-            self.planes::<_, u16>(backend)
-        }
-    }
-}
-
-impl Synthesis<'_> {
-    fn planes<B: SimdBackend, T: ReconSample>(&self, backend: B) -> Result<[Vec<u16>; 3]> {
-        let mid = T::try_from_u16(mid(self.info.bit_depth())).map_err(coding)?;
-        let flat = CurrentFrameWorkspace::new(self.info, mid)
-            .and_then(CurrentFrameWorkspace::freeze)
-            .map_err(coding)?;
-        let spare = FramePlaneSamples::default();
-        let grained =
-            apply_film_grain_into_with(backend, &flat, self.model, CALIBRATION_SEED, spare)
-                .map_err(coding)?;
-        let view = grained.as_frame_ref();
-        Ok([PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
-            view.plane(id).map_or_else(Vec::new, |plane| {
-                plane
-                    .visible_rows()
-                    .flatten()
-                    .map(|&sample| sample.to_u16())
-                    .collect()
-            })
-        }))
+        let (model, seed) = (self.model, CALIBRATION_SEED);
+        Ok(match self.flat {
+            Flat::Eight(flat) => packed(
+                &apply_film_grain_into_with(
+                    backend,
+                    flat,
+                    model,
+                    seed,
+                    FramePlaneSamples::default(),
+                )
+                .map_err(coding)?,
+            ),
+            Flat::Ten(flat) => packed(
+                &apply_film_grain_into_with(
+                    backend,
+                    flat,
+                    model,
+                    seed,
+                    FramePlaneSamples::default(),
+                )
+                .map_err(coding)?,
+            ),
+        })
     }
 }
 

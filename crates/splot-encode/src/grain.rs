@@ -103,6 +103,8 @@ impl PlaneNoise {
 /// every plane's noise stays under [`MIN_SIGMA`]. 4:2:0 keeps both chroma
 /// planes when either is noisy (§ 6.17.10.2); a chroma plane without noise
 /// then gets one point of scaling 0, which adds no noise (§ 7.21.7.5).
+#[cold]
+#[inline(never)]
 pub(crate) fn estimate(frame: &SourceFrame, chroma: PixelFormat) -> Result<Option<FilmGrainModel>> {
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
