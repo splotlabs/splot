@@ -550,9 +550,12 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     let lane_x = Lanes::from_fn(simd, |lane| (lane * geometry.step) as i32);
     let row = i32::try_from(y8).ok()?;
     let y = Lanes::splat(simd, row);
-    let row_index = |band: BandLanes| {
-        let row = row.wrapping_sub(band.row_base);
-        (row.wrapping_mul(band.width8), row >> 31)
+    let row_index = {
+        #[inline(always)]
+        |band: BandLanes| {
+            let row = row.wrapping_sub(band.row_base);
+            (row.wrapping_mul(band.width8), row >> 31)
+        }
     };
     let (out_base, out_pad) = row_index(geometry.output);
     let (track_base, track_pad) = row_index(track.band);
@@ -610,8 +613,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             let in_band = within & end.bitcast::<u32x16<S>>().simd_lt(track.cells);
             let track_source = row_inside & source_x.simd_lt(track.width8);
             let zero = Lanes::splat(simd, 0);
-            let bit =
-                |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero);
+            let bit = {
+                #[inline(always)]
+                |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero)
+            };
             let bits = bit(within, PROJECT)
                 | bit(track_source, INTERSECT)
                 | bit(within & track_source, OBSERVE)
@@ -631,7 +636,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             } else {
                 (x, geometry.width8)
             };
-            let inside = |position: Lanes<S>| position.bitcast::<u32x16<S>>().simd_lt(limit);
+            let inside = {
+                #[inline(always)]
+                |position: Lanes<S>| position.bitcast::<u32x16<S>>().simd_lt(limit)
+            };
             let unrounded = origin + divide_by_64(projected);
             sampled &= inside(unrounded);
             position[component] = unrounded & !geometry.step_mask;
@@ -648,7 +656,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         let near =
             base[0].simd_eq(y_unit) & column.bitcast::<u32x16<S>>().simd_lt(geometry.window8);
         let zero = Lanes::splat(simd, 0);
-        let bit = |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero);
+        let bit = {
+            #[inline(always)]
+            |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero)
+        };
         let projecting = sampled & near;
         let mut bits = bit(projecting, PROJECT);
         if TRACKED {
@@ -658,7 +669,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             lanes.ints[END_CELL][group] = end_index.into();
             let in_band = ended & end_index.bitcast::<u32x16<S>>().simd_lt(track.cells);
             let reverse = (end[0] & !track.unit_mask).simd_eq(y_track_unit);
-            let unit = position.map(|value| value & !track.unit_mask);
+            let unit = [
+                position[0] & !track.unit_mask,
+                position[1] & !track.unit_mask,
+            ];
             let window = (end[0] - unit[0])
                 .bitcast::<u32x16<S>>()
                 .simd_lt(track.unit8)

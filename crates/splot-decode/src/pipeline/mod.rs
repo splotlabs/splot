@@ -641,7 +641,9 @@ fn run_worker(
     worker_loop: splot_parallel::WorkerLoop<frame_tasks::DecoderWork>,
 ) {
     worker_loop.run(|work, claim, worker| {
-        backend.vectorize(|| work.run_with_backend(backend, claim, worker));
+        splot_core::simd::TargetScope::scope(backend, || {
+            work.run_with_backend(backend, claim, worker);
+        });
     });
 }
 

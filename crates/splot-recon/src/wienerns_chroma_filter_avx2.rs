@@ -54,44 +54,46 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
     (pairs, reads_luma): (&PairVectors, bool),
     max_sample: u16,
 ) -> bool {
-    if width < 16 {
-        return false;
-    }
-    for r in 0..height {
-        let start = r * output_stride;
-        let (Some(target), Some(chroma_rows)) =
-            (output.get_mut(start..start + width), rows(chroma, r, width))
-        else {
+    splot_core::in_scope!(t => {
+        if width < 16 {
             return false;
-        };
-        let Some(luma_rows) = (if reads_luma {
-            rows(luma, r, width)
-        } else {
-            Some([&[][..]; 5])
-        }) else {
-            return false;
-        };
-        let mut c = 0;
-        while c < width {
-            c = c.min(width - 16);
-            let luma = if reads_luma {
-                group(&luma_rows, c)
-            } else {
-                Some(NO_LUMA)
-            };
-            let (Some(chroma), Some(luma), Some(slot)) = (
-                group(&chroma_rows, c),
-                luma,
-                target.get_mut(c..).and_then(<[O]>::first_chunk_mut::<16>),
-            ) else {
+        }
+        for r in 0..height {
+            let start = r * output_stride;
+            let (Some(target), Some(chroma_rows)) =
+                (output.get_mut(start..start + width), rows(chroma, r, width))
+            else {
                 return false;
             };
-            let values = S::filter16(t, &chroma, &luma, pairs, reads_luma, max_sample);
-            O::write_lanes::<16>(slot, values);
-            c += 16;
+            let Some(luma_rows) = (if reads_luma {
+                rows(luma, r, width)
+            } else {
+                Some([&[][..]; 5])
+            }) else {
+                return false;
+            };
+            let mut c = 0;
+            while c < width {
+                c = c.min(width - 16);
+                let luma = if reads_luma {
+                    group(&luma_rows, c)
+                } else {
+                    Some(NO_LUMA)
+                };
+                let (Some(chroma), Some(luma), Some(slot)) = (
+                    group(&chroma_rows, c),
+                    luma,
+                    target.get_mut(c..).and_then(<[O]>::first_chunk_mut::<16>),
+                ) else {
+                    return false;
+                };
+                let values = S::filter16(t, &chroma, &luma, pairs, reads_luma, max_sample);
+                O::write_lanes::<16>(slot, values);
+                c += 16;
+            }
         }
-    }
-    true
+        true
+    })
 }
 
 #[inline]

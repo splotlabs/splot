@@ -1062,10 +1062,13 @@ mod portable {
         #[inline(always)]
         pub(super) fn spread(&self, simd: S, pattern: &[u8; 16]) -> [i16x8<S>; 5] {
             let pattern = u8x16::from_slice(simd, pattern);
-            self.0.map(|words| {
-                simd.swizzle_dyn_within_blocks_u8x16(words.bitcast(), pattern)
-                    .bitcast()
-            })
+            splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |k| {
+                    simd.swizzle_dyn_within_blocks_u8x16(self.0[k].bitcast(), pattern)
+                        .bitcast()
+                },
+            )
         }
     }
 
@@ -1383,28 +1386,39 @@ mod portable {
     ) -> bool {
         let zero = i16x8::splat(simd, 0);
         let high_sample = i16x8::splat(simd, max_sample);
-        let deltas: [i16x8<S>; N] = core::array::from_fn(|h| {
-            let s = |j: isize| halves[h][(REACH as isize + j) as usize];
-            let clamp = ramps[h][0];
-            ((s(-2) - s(1) + (s(0) - s(-1)) * 3) << 2)
-                .max(zero - clamp)
-                .min(clamp)
-        });
-        let diff = |delta: i16x8<S>, weight: i16x8<S>| {
-            let (low, high) = simd.widening_mul_i16x8(delta, weight);
-            (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
+        let deltas: [i16x8<S>; N] = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |h| {
+                let s = {
+                    #[inline(always)]
+                    |j: isize| halves[h][(REACH as isize + j) as usize]
+                };
+                let clamp = ramps[h][0];
+                ((s(-2) - s(1) + (s(0) - s(-1)) * 3) << 2)
+                    .max(zero - clamp)
+                    .min(clamp)
+            },
+        );
+        let diff = {
+            #[inline(always)]
+            |delta: i16x8<S>, weight: i16x8<S>| {
+                let (low, high) = simd.widening_mul_i16x8(delta, weight);
+                (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
+            }
         };
         for j in 0..WIDEST {
             if j == width {
                 break;
             }
-            let diffs: [[i16x8<S>; 2]; N] = core::array::from_fn(|h| {
-                [diff(deltas[h], ramps[h][1]), diff(deltas[h], ramps[h][3])]
-            });
+            let diffs: [[i16x8<S>; 2]; N] = splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |h| [diff(deltas[h], ramps[h][1]), diff(deltas[h], ramps[h][3])],
+            );
             if j == 0 {
-                let moved = diffs
-                    .iter()
-                    .fold(zero, |moved, [curr, prev]| moved | *curr | *prev);
+                let mut moved = zero;
+                for [curr, prev] in diffs {
+                    moved = moved | curr | prev;
+                }
                 if !simd.any_true_mask16x8(moved.simd_ne(zero)) {
                     return false;
                 }

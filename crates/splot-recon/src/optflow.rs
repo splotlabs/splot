@@ -1000,7 +1000,10 @@ fn rows_8x8_sums<S: Simd>(
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
 fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
-    let sums = core::array::from_fn(|sum| (top[sum] + bottom[sum]).reduce_sum());
+    let sums = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |sum| (top[sum] + bottom[sum]).reduce_sum(),
+    );
     unit_sums(sums, 64)
 }
 

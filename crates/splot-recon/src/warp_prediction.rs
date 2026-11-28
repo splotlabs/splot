@@ -1877,16 +1877,20 @@ fn rows_sum<S: Simd>(
 ) -> i32x8<S> {
     #[cfg(target_arch = "x86_64")]
     {
-        let pair = |pair: usize| {
-            let rows = intermediate[row + 2 * pair..]
-                .as_flattened()
-                .first_chunk::<16>();
-            rows.map_or(i16x16::splat(simd, 0), |rows| {
-                i16x16::load_array_ref(simd, rows)
-            })
-            .split()
+        let pair = {
+            #[inline(always)]
+            |pair: usize| {
+                let rows = intermediate[row + 2 * pair..]
+                    .as_flattened()
+                    .first_chunk::<16>();
+                match rows {
+                    Some(rows) => i16x16::load_array_ref(simd, rows),
+                    None => i16x16::splat(simd, 0),
+                }
+                .split()
+            }
         };
-        let [(r0, r1), (r2, r3), (r4, r5), (r6, r7)] = core::array::from_fn(pair);
+        let [(r0, r1), (r2, r3), (r4, r5), (r6, r7)] = [pair(0), pair(1), pair(2), pair(3)];
         tap_sum([r0, r1, r2, r3, r4, r5, r6, r7], weights)
     }
     #[cfg(not(target_arch = "x86_64"))]

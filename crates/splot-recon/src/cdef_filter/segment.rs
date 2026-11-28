@@ -815,10 +815,10 @@ trait QuadLanes<S: SimdToken>: Copy {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn round_single(self, simd: S, taps: i8x32<S>, scale: i16) -> i8x32<S> {
-        self.narrow(
-            simd,
-            self.widen(simd, taps).map(|sum| cdef_round(sum * scale)),
-        )
+        self.narrow(simd, {
+            let [low, high] = self.widen(simd, taps);
+            [cdef_round(low * scale), cdef_round(high * scale)]
+        })
     }
 
     /// Extracts the first eight bytes from each padded 16-byte row.

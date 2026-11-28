@@ -1114,49 +1114,54 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     vectors: &avx2::PairVectors,
     max_sample: u16,
 ) -> bool {
-    let reads_luma = params.reads_luma();
-    let window = |r: usize, c: usize| {
-        let chroma = avx2::half_window(chroma.get(r..)?, c)?;
-        let luma = if reads_luma {
-            avx2::half_window(luma_ds.get(r..)?, c)?
-        } else {
-            avx2::NO_HALF_LUMA
-        };
-        Some((chroma, luma))
-    };
-    let columns = [0, params.width - 8];
-    let rows = params.height;
-    let all_present = (0..rows).all(|r| columns.iter().all(|&c| window(r, c).is_some()));
-    let output_fits = output.len() >= (rows - 1) * params.output_stride + params.width;
-    if !all_present || !output_fits {
-        return false;
-    }
-    for first in (0..rows).step_by(2) {
-        let second = (first + 1).min(rows - 1);
-        for c in columns {
-            let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
-                return false;
+    splot_core::in_scope!(token => {
+        let reads_luma = params.reads_luma();
+        let window = {
+            #[inline(always)]
+            |r: usize, c: usize| {
+            let chroma = avx2::half_window(chroma.get(r..)?, c)?;
+            let luma = if reads_luma {
+                avx2::half_window(luma_ds.get(r..)?, c)?
+            } else {
+                avx2::NO_HALF_LUMA
             };
-            let values = S::filter8x2(
-                token,
-                [&a.0, &b.0],
-                [&a.1, &b.1],
-                vectors,
-                reads_luma,
-                max_sample,
-            );
-            let (low, high) = values.split_at(8);
-            O::write_lanes::<8>(
-                &mut output[first * params.output_stride + c..][..8],
-                low.try_into().unwrap_or([0; 8]),
-            );
-            O::write_lanes::<8>(
-                &mut output[second * params.output_stride + c..][..8],
-                high.try_into().unwrap_or([0; 8]),
-            );
+            Some((chroma, luma))
         }
-    }
-    true
+        };
+        let columns = [0, params.width - 8];
+        let rows = params.height;
+        let all_present = (0..rows).all(|r| columns.iter().all(|&c| window(r, c).is_some()));
+        let output_fits = output.len() >= (rows - 1) * params.output_stride + params.width;
+        if !all_present || !output_fits {
+            return false;
+        }
+        for first in (0..rows).step_by(2) {
+            let second = (first + 1).min(rows - 1);
+            for c in columns {
+                let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
+                    return false;
+                };
+                let values = S::filter8x2(
+                    token,
+                    [&a.0, &b.0],
+                    [&a.1, &b.1],
+                    vectors,
+                    reads_luma,
+                    max_sample,
+                );
+                let (low, high) = values.split_at(8);
+                O::write_lanes::<8>(
+                    &mut output[first * params.output_stride + c..][..8],
+                    low.try_into().unwrap_or([0; 8]),
+                );
+                O::write_lanes::<8>(
+                    &mut output[second * params.output_stride + c..][..8],
+                    high.try_into().unwrap_or([0; 8]),
+                );
+            }
+        }
+        true
+    })
 }
 
 /// [`filter_chroma_rows`] for a block narrower than 16 samples: 8-lane

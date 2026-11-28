@@ -278,12 +278,6 @@ impl SimdBackend {
         self.kind().as_str()
     }
 
-    /// Executes `f` within the target-feature scope this backend guarantees.
-    #[inline]
-    pub fn vectorize<R>(self, f: impl FnOnce() -> R) -> R {
-        crate::with_simd!(self, _simd => f())
-    }
-
     /// The `Avx2` token of an x86-64 backend that runs AVX2.
     #[cfg(target_arch = "x86_64")]
     #[inline]
@@ -336,21 +330,56 @@ impl PartialEq for SimdBackend {
 
 impl Eq for SimdBackend {}
 
-/// Calls `f`, for [`in_scope!`] on a build whose floor already enables the
-/// token's features.
-#[doc(hidden)]
-#[expect(clippy::inline_always, reason = "the body must stay in its caller")]
-#[inline(always)]
-pub fn call_in_place<R>(f: impl FnOnce() -> R) -> R {
-    f()
+/// A token or backend whose target-feature scope [`in_scope!`] and
+/// [`with_simd!`] enter below the v3 floor.
+pub trait TargetScope: Copy {
+    /// Runs `body` with this scope's target features enabled.
+    fn scope<R>(self, body: impl FnOnce() -> R) -> R;
 }
 
-/// [`fearless_simd::Simd::vectorize`] for [`with_simd!`], which expands in
-/// crates that do not name the trait.
-#[doc(hidden)]
-#[inline]
-pub fn vectorize_token<S: Simd, R>(simd: S, f: impl FnOnce() -> R) -> R {
-    simd.vectorize(f)
+impl<S: Simd> TargetScope for S {
+    #[expect(clippy::inline_always, reason = "the body must inline into the scope")]
+    #[inline(always)]
+    fn scope<R>(self, body: impl FnOnce() -> R) -> R {
+        self.vectorize(body)
+    }
+}
+
+impl TargetScope for SimdBackend {
+    #[expect(clippy::inline_always, reason = "the body must inline into the scope")]
+    #[inline(always)]
+    fn scope<R>(self, body: impl FnOnce() -> R) -> R {
+        crate::with_simd!(self, _simd => body())
+    }
+}
+
+/// [`core::array::from_fn`], built in its caller below the v3 floor: there
+/// the core version runs out of line inside a target-feature scope and calls
+/// each vector operation of `element`, so pass `element` as an
+/// `#[inline(always)]` closure. Builds at the floor call the core version.
+#[expect(clippy::inline_always, reason = "the array must build in its caller")]
+#[inline(always)]
+pub fn lanes_from_fn<T: Copy, const N: usize>(mut element: impl FnMut(usize) -> T) -> [T; N] {
+    if cfg!(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+            target_feature = "f16c",
+            target_feature = "lzcnt"
+        ),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )) {
+        return core::array::from_fn(element);
+    }
+    const { assert!(N > 0) };
+    let mut array = [element(0); N];
+    for (index, slot) in array.iter_mut().enumerate().skip(1) {
+        *slot = element(index);
+    }
+    array
 }
 
 /// Runs `$body` with the concrete `fearless_simd` token `$simd` of
@@ -385,7 +414,7 @@ macro_rules! with_simd {
                         target_feature = "lzcnt"
                     )))]
                     {
-                        $crate::simd::vectorize_token(
+                        $crate::simd::TargetScope::scope(
                             $simd,
                             #[inline(always)]
                             || $body,
@@ -394,7 +423,7 @@ macro_rules! with_simd {
                 }
                 $crate::simd::X86Simd::Sse2(__floor) => {
                     let $simd = __floor.token();
-                    $crate::simd::vectorize_token(
+                    $crate::simd::TargetScope::scope(
                         $simd,
                         #[inline(always)]
                         || $body,
@@ -411,7 +440,7 @@ macro_rules! with_simd {
             }
             #[cfg(not(target_feature = "neon"))]
             {
-                $crate::simd::vectorize_token(
+                $crate::simd::TargetScope::scope(
                     $simd,
                     #[inline(always)]
                     || $body,
@@ -421,7 +450,7 @@ macro_rules! with_simd {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let $simd = $crate::simd::SimdBackend::token(__backend);
-            $crate::simd::vectorize_token(
+            $crate::simd::TargetScope::scope(
                 $simd,
                 #[inline(always)]
                 || $body,
@@ -430,12 +459,13 @@ macro_rules! with_simd {
     }};
 }
 
-/// Runs `$body` in the target-feature scope of the token `$simd`, as an
-/// immediately called closure in either case: in place where the build floor
-/// enables its features (x86-64-v3, AArch64), through `Simd::vectorize`
-/// below it. Kernels that a token reaches out of line or outside
-/// [`with_simd!`] enter their scope this way, so a build below the v3 floor
-/// keeps their vector operations inlined.
+/// Runs `$body`, a whole function or closure body, in the target-feature
+/// scope of `$simd`, a [`TargetScope`]: through [`TargetScope::scope`] below
+/// the v3 floor, so kernels that a token reaches out of line or outside
+/// [`with_simd!`] keep their vector operations inlined, and as the body
+/// itself where the build floor enables the features (x86-64-v3, AArch64).
+/// Below the floor `$body` runs as a closure, so a `return` in it only
+/// matches the floor build as the whole body.
 #[macro_export]
 macro_rules! in_scope {
     ($simd:expr => $body:expr) => {{
@@ -453,10 +483,7 @@ macro_rules! in_scope {
         ))]
         {
             let _ = $simd;
-            $crate::simd::call_in_place(
-                #[inline(always)]
-                || $body,
-            )
+            $body
         }
         #[cfg(not(any(
             all(
@@ -471,7 +498,7 @@ macro_rules! in_scope {
             all(target_arch = "aarch64", target_feature = "neon")
         )))]
         {
-            $crate::simd::vectorize_token(
+            $crate::simd::TargetScope::scope(
                 $simd,
                 #[inline(always)]
                 || $body,
@@ -868,7 +895,7 @@ mod tests {
             other => other,
         };
         assert_eq!(backend.kind(), expected);
-        assert_eq!(backend.vectorize(|| backend.name()), expected.as_str());
+        assert_eq!(backend.scope(|| backend.name()), expected.as_str());
         #[cfg(target_arch = "x86_64")]
         {
             assert_eq!(
