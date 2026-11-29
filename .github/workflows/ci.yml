@@ -103,6 +103,57 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+  # The generic x86-64 build: no `target-cpu` floor, so the SSE2 lanes and the
+  # below-floor scope branches that `ci`'s x86-64-v3 build never compiles get
+  # linted and tested. The encoder's own tests stay in `test-encode`: the
+  # kernels it shares are tested here through splot-recon and splot-decode.
+  generic-x86:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - id: cargo-cache
+        name: Restore cargo registry, git, and third-party target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-generic-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-generic-
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --all-targets --locked --exclude splot-encode
+
+      # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
+      - name: Remove workspace artifacts before the cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          find target \( -name '*splot*' -o -name '*xtask*' \) -prune -exec rm -rf {} +
+          find target -path '*/deps/*' -type f ! -name 'lib*' ! -name '*.d' -delete
+
+      - name: Save cargo cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
   # The splot-encode tests that `ci` leaves out, in two shards that together select every test once.
   # The wavefront_search test alone runs for about 4.6 minutes, so it has its own shard.
   test-encode:
