@@ -207,12 +207,11 @@ cargo install --path crates/splot-cli --locked
 splot --help
 ```
 
-> **CPU requirements.** Release builds from this checkout target x86-64-v3.
-> The decoder detects AVX-512 at startup and can use it for selected operations.
-> AArch64 uses NEON. For older x86-64 CPUs, build with
-> `RUSTFLAGS="-C target-cpu=x86-64"`. That build can select SSE2, AVX2 or
-> AVX-512 at runtime. Its surrounding decoder code also targets baseline
-> x86-64, which can reduce throughput even when it selects an AVX2 kernel.
+> **CPU requirements.** Release builds from this checkout target x86-64-v3 by
+> default, and use AVX-512 kernels where the CPU has them. AArch64 uses NEON.
+> Generic x86-64 is supported too: build with `RUSTFLAGS="-C target-cpu=x86-64"`
+> for older CPUs, and the decoder selects SSE2, AVX2 or AVX-512 kernels at
+> startup.
 
 ## Where it stands.
 
