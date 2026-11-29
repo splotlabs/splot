@@ -780,12 +780,9 @@ fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
                 let Some(chunks) = row(row0, row1, out) else {
                     return;
                 };
-                chunks.for_each(
-                    #[inline(always)]
-                    |chunk| {
-                        weights(chunk);
-                    },
-                );
+                for chunk in chunks {
+                    weights(chunk);
+                }
             }
             return;
         };

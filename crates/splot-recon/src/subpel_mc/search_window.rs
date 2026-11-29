@@ -974,7 +974,7 @@ pub(super) mod generic {
         let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
         let sad = {
             #[inline(always)]
-            |dy: i32, dx: i32| -> u32 {
+            |(dy, dx): (i32, i32)| -> u32 {
                 let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
                 let (a, b) = (start(dy, dx), start(-dy, -dx));
                 let (a, b) = (&first[a..a + span], &second[b..b + span]);
@@ -1006,15 +1006,12 @@ pub(super) mod generic {
         };
         super::best_offset(
             #[inline(always)]
-            || sad(0, 0),
+            || sad((0, 0)),
             #[inline(always)]
             || {
                 splot_core::simd::lanes_from_fn(
                     #[inline(always)]
-                    |k| {
-                        let (dy, dx) = super::REFINEMV_NEIGHBORS[k];
-                        sad(dy, dx)
-                    },
+                    |k| sad(super::REFINEMV_NEIGHBORS[k]),
                 )
             },
             (2 * width * SAD_H) as u32,

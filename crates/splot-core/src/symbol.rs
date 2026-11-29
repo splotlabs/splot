@@ -9,16 +9,9 @@
 //! before § 8.3 syntax-element CDF selection, tile CDF bank ownership,
 //! `decode_tile()`, reconstruction, and encoder range writing.
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-use fearless_simd::Avx2;
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-use fearless_simd::Sse2;
-
 #[cfg(feature = "entropy-observation")]
 #[path = "symbol_observation.rs"]
 mod observation;
-#[cfg(target_arch = "aarch64")]
-use fearless_simd::Neon;
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "popcnt"),
     target_arch = "aarch64"
@@ -27,23 +20,112 @@ use fearless_simd::Simd;
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::SimdMask;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use fearless_simd::{
-    Bytes, Level, Select, SimdBase, SimdInt, SimdInto, i16x8, mask16x8, u16x8, u64x2,
-};
+use fearless_simd::{Bytes, Select, SimdBase, SimdInt, i16x8, mask16x8, u16x8, u64x2};
 #[cfg(feature = "entropy-observation")]
 pub use observation::*;
 
-/// The token of the lane reads: AVX2 on an x86-64 build with it at its
-/// floor, SSE2 below that floor, NEON on AArch64. The lanes are 128 bits
-/// wide, so the floor's own token runs them without a runtime selection.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-type LaneToken = Avx2;
-/// The token of the lane reads; see the x86-64 definition.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-type LaneToken = Sse2;
-/// The token of the lane reads; see the x86-64 definition.
+/// The token of the lane reads, from the build floor: AVX2 where the floor
+/// has every feature of `fearless_simd`'s AVX2 level, SSE2 on any other
+/// x86-64 floor, NEON on AArch64. The lanes are 128 bits wide, so every
+/// x86-64 floor runs them without a runtime selection.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "bmi1",
+    target_feature = "bmi2",
+    target_feature = "cmpxchg16b",
+    target_feature = "f16c",
+    target_feature = "fma",
+    target_feature = "fxsr",
+    target_feature = "lzcnt",
+    target_feature = "movbe",
+    target_feature = "popcnt",
+    target_feature = "xsave"
+))]
+mod lanes {
+    use fearless_simd::{Avx2, Level, SimdBase, SimdInto, i16x8};
+
+    pub(super) type Token = Avx2;
+
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub(super) fn token() -> Option<Token> {
+        Level::baseline().as_avx2()
+    }
+
+    fearless_simd::kernel!(
+        /// `(range7 * b) >> 16` in each lane, the signed high half of the
+        /// product (`pmulhw`).
+        #[inline]
+        pub(super) fn mul_high(token: Avx2, range7: u16, b: i16x8<Avx2>) -> i16x8<Avx2> {
+            let a = i16x8::splat(token, range7 as i16);
+            core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
+        }
+    );
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "cmpxchg16b",
+        target_feature = "f16c",
+        target_feature = "fma",
+        target_feature = "fxsr",
+        target_feature = "lzcnt",
+        target_feature = "movbe",
+        target_feature = "popcnt",
+        target_feature = "xsave"
+    ))
+))]
+mod lanes {
+    use fearless_simd::{Level, SimdBase, SimdInto, Sse2, i16x8};
+
+    pub(super) type Token = Sse2;
+
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub(super) fn token() -> Option<Token> {
+        Level::baseline().as_sse2()
+    }
+
+    fearless_simd::kernel!(
+        /// `(range7 * b) >> 16` in each lane, the signed high half of the
+        /// product (`pmulhw`).
+        #[inline]
+        pub(super) fn mul_high(token: Sse2, range7: u16, b: i16x8<Sse2>) -> i16x8<Sse2> {
+            let a = i16x8::splat(token, range7 as i16);
+            core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
+        }
+    );
+}
 #[cfg(target_arch = "aarch64")]
-type LaneToken = Neon;
+mod lanes {
+    use fearless_simd::{Level, Neon, SimdInto, i16x8};
+
+    pub(super) type Token = Neon;
+
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub(super) fn token() -> Option<Token> {
+        Level::baseline().as_neon()
+    }
+
+    fearless_simd::kernel!(
+        /// `(range7 * b) >> 16` in each lane, as `sqdmulh` of `range7 / 2`:
+        /// `range7` is even and below `2^15`, so the doubled product is exact
+        /// and never saturates.
+        #[inline]
+        pub(super) fn mul_high(token: Neon, range7: u16, b: i16x8<Neon>) -> i16x8<Neon> {
+            use core::arch::aarch64::{vdupq_n_s16, vqdmulhq_s16};
+            debug_assert!(range7.is_multiple_of(2) && range7 < 1 << 15);
+            vqdmulhq_s16(vdupq_n_s16((range7 >> 1) as i16), b.into()).simd_into(token)
+        }
+    );
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use lanes::{Token as LaneToken, mul_high, token as lane_token};
 
 use crate::bitio::be_window;
 use crate::error::{Error, Result, SymbolCdfErrorKind, SymbolDecoderErrorKind};
@@ -232,69 +314,6 @@ fn adapt_row_lanes(
     }
 }
 
-/// The lane token of this target, bound directly so the hot reads inline.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn lane_token() -> Option<LaneToken> {
-    Level::baseline().as_avx2()
-}
-
-/// The lane token of this target, bound directly so the hot reads inline.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn lane_token() -> Option<LaneToken> {
-    Level::baseline().as_sse2()
-}
-
-/// The lane token of this target, bound directly so the hot reads inline.
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn lane_token() -> Option<LaneToken> {
-    Level::baseline().as_neon()
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-fearless_simd::kernel!(
-    /// The signed high half of each lane product (`pmulhw`).
-    #[inline]
-    fn mul_high_lanes(token: Avx2, a: i16x8<Avx2>, b: i16x8<Avx2>) -> i16x8<Avx2> {
-        core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
-    }
-);
-
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-fearless_simd::kernel!(
-    /// The signed high half of each lane product (`pmulhw`).
-    #[inline]
-    fn mul_high_lanes(token: Sse2, a: i16x8<Sse2>, b: i16x8<Sse2>) -> i16x8<Sse2> {
-        core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
-    }
-);
-
-/// `(range7 * b) >> 16` in each lane, the signed high half of the product.
-#[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn mul_high(token: LaneToken, range7: u16, b: i16x8<LaneToken>) -> i16x8<LaneToken> {
-    mul_high_lanes(token, i16x8::splat(token, range7 as i16), b)
-}
-
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
-    /// `(range7 * b) >> 16` in each lane, as `sqdmulh` of `range7 / 2`:
-    /// `range7` is even and below `2^15`, so the doubled product is exact
-    /// and never saturates.
-    #[inline]
-    fn mul_high(token: Neon, range7: u16, b: i16x8<Neon>) -> i16x8<Neon> {
-        use core::arch::aarch64::{vdupq_n_s16, vqdmulhq_s16};
-        debug_assert!(range7.is_multiple_of(2) && range7 < 1 << 15);
-        vqdmulhq_s16(vdupq_n_s16((range7 >> 1) as i16), b.into()).simd_into(token)
-    }
-);
-
 /// The shift of the § 8.2.6 use count in the adaptation state `cdf[N - 1]`,
 /// whose low bits hold the `Para_Adjustment_List` row: `index | count << 7`.
 pub const CDF_COUNT_SHIFT: u32 = 7;
@@ -433,7 +452,7 @@ fn search_lanes<const N: usize>(
     let below = scaled.simd_gt(i16x8::splat(token, threshold));
     if N <= 4 {
         let word = |lanes: i16x8<LaneToken>| lanes.bitcast::<u64x2<LaneToken>>().as_array()[0];
-        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "popcnt"))))]
+        #[cfg(any(not(target_arch = "x86_64"), target_feature = "popcnt"))]
         let shift = word(token.to_vector_mask16x8(below)).count_ones();
         #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
         let shift = 16 * bits_set(below.to_bitmask() & 0xf);

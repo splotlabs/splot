@@ -448,10 +448,13 @@ fn line_lanes<S: Simd>(simd: S, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
         out,
         #[inline(always)]
         |at| {
-            let load = |tap: usize| {
-                let (low, high) =
-                    simd.widen_u8x16(u8x16::from_slice(simd, &window[at + tap..at + tap + 16]));
-                simd.combine_u16x8(low, high)
+            let load = {
+                #[inline(always)]
+                |tap: usize| {
+                    let (low, high) =
+                        simd.widen_u8x16(u8x16::from_slice(simd, &window[at + tap..at + tap + 16]));
+                    simd.combine_u16x8(low, high)
+                }
             };
             let sum = load(0) * taps[0]
                 + load(1) * taps[1]
