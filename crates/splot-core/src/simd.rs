@@ -324,8 +324,8 @@ impl PartialEq for SimdBackend {
 
 impl Eq for SimdBackend {}
 
-/// A token or backend whose target-feature scope [`in_scope!`] and
-/// [`with_simd!`] enter below the v3 floor.
+/// A token or backend whose target-feature scope [`in_scope!`](crate::in_scope!) and
+/// [`with_simd!`](crate::with_simd!) enter below the v3 floor.
 pub trait TargetScope: Copy {
     /// Runs `body` with this scope's target features enabled.
     fn scope<R>(self, body: impl FnOnce() -> R) -> R;
@@ -409,7 +409,7 @@ macro_rules! with_simd {
 
 /// Runs `$body` in the target-feature scope of `$simd`, a [`TargetScope`]:
 /// through [`TargetScope::scope`] below the v3 floor, so kernels that a token
-/// reaches out of line or outside [`with_simd!`] keep their vector operations
+/// reaches out of line or outside [`with_simd!`](crate::with_simd!) keep their vector operations
 /// inlined, and as the body itself where the build floor enables the features
 /// (x86-64-v3, AArch64).
 ///
