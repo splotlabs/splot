@@ -105,8 +105,8 @@ jobs:
 
   # The generic x86-64 build: no `target-cpu` floor, so the SSE2 lanes and the
   # below-floor scope branches that `ci`'s x86-64-v3 build never compiles get
-  # linted and tested. The encoder's own tests stay in `test-encode`: the
-  # kernels it shares are tested here through splot-recon and splot-decode.
+  # linted and tested. The encoder and CLI tests stay in `test-encode`: the
+  # kernels they share are tested here through splot-recon and splot-decode.
   generic-x86:
     runs-on: ubuntu-latest
     env:
@@ -135,7 +135,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --locked --exclude splot-encode
+        run: cargo test --workspace --all-targets --locked --exclude splot-encode --exclude splot-cli
 
       # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
       - name: Remove workspace artifacts before the cache save
