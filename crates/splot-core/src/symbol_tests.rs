@@ -579,3 +579,11 @@ fn trusted_mode_survives_reviewer_reproducer_rows() {
     let mut decoder = SymbolDecoder::with_config(&[0xAA, 0x55], trusted).unwrap();
     let _ = decoder.read_symbol(&mut extreme);
 }
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+#[test]
+fn lane_bits_count_like_count_ones() {
+    for bits in 0..=0xffu64 {
+        assert_eq!(bits_set(bits), bits.count_ones(), "{bits:#x}");
+    }
+}

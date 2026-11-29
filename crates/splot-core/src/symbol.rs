@@ -9,27 +9,39 @@
 //! before § 8.3 syntax-element CDF selection, tile CDF bank ownership,
 //! `decode_tile()`, reconstruction, and encoder range writing.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use fearless_simd::Avx2;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use fearless_simd::Sse2;
 
 #[cfg(feature = "entropy-observation")]
 #[path = "symbol_observation.rs"]
 mod observation;
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::Neon;
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "popcnt"),
+    target_arch = "aarch64"
+))]
+use fearless_simd::Simd;
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::SimdMask;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use fearless_simd::{
-    Bytes, Level, Select, Simd, SimdBase, SimdInt, SimdInto, i16x8, mask16x8, u16x8, u64x2,
+    Bytes, Level, Select, SimdBase, SimdInt, SimdInto, i16x8, mask16x8, u16x8, u64x2,
 };
 #[cfg(feature = "entropy-observation")]
 pub use observation::*;
 
-/// The token of the lane reads: AVX2 on x86-64, NEON on AArch64.
-#[cfg(target_arch = "x86_64")]
+/// The token of the lane reads: AVX2 on an x86-64 build with it at its
+/// floor, SSE2 below that floor, NEON on AArch64. The lanes are 128 bits
+/// wide, so the floor's own token runs them without a runtime selection.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 type LaneToken = Avx2;
-/// The token of the lane reads: AVX2 on x86-64, NEON on AArch64.
+/// The token of the lane reads; see the x86-64 definition.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+type LaneToken = Sse2;
+/// The token of the lane reads; see the x86-64 definition.
 #[cfg(target_arch = "aarch64")]
 type LaneToken = Neon;
 
@@ -221,11 +233,19 @@ fn adapt_row_lanes(
 }
 
 /// The lane token of this target, bound directly so the hot reads inline.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn lane_token() -> Option<LaneToken> {
     Level::baseline().as_avx2()
+}
+
+/// The lane token of this target, bound directly so the hot reads inline.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+#[inline(always)]
+fn lane_token() -> Option<LaneToken> {
+    Level::baseline().as_sse2()
 }
 
 /// The lane token of this target, bound directly so the hot reads inline.
@@ -236,11 +256,20 @@ fn lane_token() -> Option<LaneToken> {
     Level::baseline().as_neon()
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 fearless_simd::kernel!(
     /// The signed high half of each lane product (`pmulhw`).
     #[inline]
-    fn mul_high_avx2(token: Avx2, a: i16x8<Avx2>, b: i16x8<Avx2>) -> i16x8<Avx2> {
+    fn mul_high_lanes(token: Avx2, a: i16x8<Avx2>, b: i16x8<Avx2>) -> i16x8<Avx2> {
+        core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
+    }
+);
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+fearless_simd::kernel!(
+    /// The signed high half of each lane product (`pmulhw`).
+    #[inline]
+    fn mul_high_lanes(token: Sse2, a: i16x8<Sse2>, b: i16x8<Sse2>) -> i16x8<Sse2> {
         core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
     }
 );
@@ -250,7 +279,7 @@ fearless_simd::kernel!(
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn mul_high(token: LaneToken, range7: u16, b: i16x8<LaneToken>) -> i16x8<LaneToken> {
-    mul_high_avx2(token, i16x8::splat(token, range7 as i16), b)
+    mul_high_lanes(token, i16x8::splat(token, range7 as i16), b)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -404,15 +433,19 @@ fn search_lanes<const N: usize>(
     let below = scaled.simd_gt(i16x8::splat(token, threshold));
     if N <= 4 {
         let word = |lanes: i16x8<LaneToken>| lanes.bitcast::<u64x2<LaneToken>>().as_array()[0];
-        let mask = word(token.to_vector_mask16x8(below));
-        let shift = mask.count_ones();
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "popcnt"))))]
+        let shift = word(token.to_vector_mask16x8(below)).count_ones();
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+        let shift = 16 * bits_set(below.to_bitmask() & 0xf);
         let low = word(boundaries.bitcast());
         let cur = low.wrapping_shr(shift) as u16;
         let prev = ((low << 16) | u64::from(range)).wrapping_shr(shift) as u16;
         return (shift >> 4, cur, prev, below);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "popcnt"))]
     let above = below.to_bitmask().count_ones();
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+    let above = bits_set(below.to_bitmask());
     // NEON has no `movemask`: one across-lane add of the `-1` lanes counts them.
     #[cfg(target_arch = "aarch64")]
     let above = u32::from(
@@ -424,6 +457,16 @@ fn search_lanes<const N: usize>(
     boundaries.store_slice(&mut lanes[1..]);
     let symbol = above as usize & 7;
     (above, lanes[symbol + 1], lanes[symbol], below)
+}
+
+/// `count_ones` of a lane bitmask of at most eight lanes on an x86-64 floor
+/// without `popcnt`: each nibble's count from one constant.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+#[inline(always)]
+fn bits_set(bits: u64) -> u32 {
+    const NIBBLE_COUNTS: u64 = 0x4332_3221_3221_2110;
+    let nibble = |shift: u64| ((NIBBLE_COUNTS >> (4 * ((bits >> shift) & 0xf))) & 0xf) as u32;
+    nibble(0) + nibble(4)
 }
 
 /// The lane count [`load_row_lanes`] reads for an `N`-ary row.
