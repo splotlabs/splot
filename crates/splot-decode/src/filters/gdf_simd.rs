@@ -1046,9 +1046,10 @@ fn classify_tiled_gradient_row<S: Simd>(
                 });
                 let grad = pair_gradients(simd, rows);
                 store_gradients(grad, out);
-                core::array::from_fn(|d| {
-                    grad[d] + u16x16::from_slice(simd, &previous[d]).bitcast::<i16x16<S>>()
-                })
+                splot_core::simd::lanes_from_fn(
+                    #[inline(always)]
+                    |d| grad[d] + u16x16::from_slice(simd, &previous[d]).bitcast::<i16x16<S>>(),
+                )
             }
         };
         let (first, current) = current.split_first_mut()?;

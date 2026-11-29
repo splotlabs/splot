@@ -486,7 +486,12 @@ pub(crate) fn blend_ibp_lanes<S: Simd>(
             (edge_low, edge_high),
             (weight_low, weight_high),
             (inverse_low, inverse_high),
-        ] = [pred, edge, weight, inverse].map(|lanes| simd.widen_u16x16(lanes));
+        ] = [
+            simd.widen_u16x16(pred),
+            simd.widen_u16x16(edge),
+            simd.widen_u16x16(weight),
+            simd.widen_u16x16(inverse),
+        ];
         let low = (pred_low * weight_low + edge_low * inverse_low + u32::from(round))
             >> u32::from(IBP_WEIGHT_SHIFT);
         let high = (pred_high * weight_high + edge_high * inverse_high + u32::from(round))

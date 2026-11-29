@@ -1193,9 +1193,10 @@ fn row_invariant_intermediate<S: Simd, T: ReconSample>(
     splot_core::in_scope!(simd, {
         let weights = column_weights(
             simd,
-            core::array::from_fn(|col| {
-                warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4))
-            }),
+            splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4)),
+            ),
         );
         for (row, intermediate) in intermediate.iter_mut().enumerate() {
             let [lo, hi] = warp_span(simd, reference.row(first_row + row), first_col);
