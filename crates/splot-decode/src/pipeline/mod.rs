@@ -625,15 +625,6 @@ fn decode_key_frame_with_effects(
     })
 }
 
-fn run_worker(
-    backend: splot_core::simd::SimdBackend,
-    worker_loop: splot_parallel::WorkerLoop<frame_tasks::DecoderWork>,
-) {
-    worker_loop.run(|work, claim, worker| {
-        splot_core::in_scope!(backend, work.run_with_backend(backend, claim, worker));
-    });
-}
-
 /// Starts the row scheduler of a context with more than one worker thread.
 ///
 /// # Errors
@@ -648,7 +639,11 @@ pub(crate) fn row_scheduler(
     let backend = backend.backend();
     Ok(Some(Arc::new(DecoderRowScheduler::new_with(
         threads,
-        move |worker_loop| run_worker(backend, worker_loop),
+        move |worker_loop| {
+            worker_loop.run(|work, claim, worker| {
+                splot_core::in_scope!(backend, work.run_with_backend(backend, claim, worker));
+            });
+        },
     )?)))
 }
 
