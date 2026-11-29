@@ -166,18 +166,21 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                     }
                     let at = (y / STEP + 1) * TIP_GRID + 1;
                     let rows = if fill_holes {
-                        let cross = |plane: &[i32]| -> TipRow<S, C> {
-                            let [c, up, left, down, right] = [
-                                load(plane, at),
-                                load(plane, at - TIP_GRID),
-                                load(plane, at - 1),
-                                load(plane, at + TIP_GRID),
-                                load(plane, at + 1),
-                            ];
-                            splot_core::simd::lanes_from_fn(
-                                #[inline(always)]
-                                |i| c[i] + up[i] + left[i] + down[i] + right[i],
-                            )
+                        let cross = {
+                            #[inline(always)]
+                            |plane: &[i32]| -> TipRow<S, C> {
+                                let [c, up, left, down, right] = [
+                                    load(plane, at),
+                                    load(plane, at - TIP_GRID),
+                                    load(plane, at - 1),
+                                    load(plane, at + TIP_GRID),
+                                    load(plane, at + 1),
+                                ];
+                                splot_core::simd::lanes_from_fn(
+                                    #[inline(always)]
+                                    |i| c[i] + up[i] + left[i] + down[i] + right[i],
+                                )
+                            }
                         };
                         let count = cross(&planes[0]);
                         let weight: TipRow<S, C> = splot_core::simd::lanes_from_fn(
@@ -267,12 +270,17 @@ fn fill_tip_holes<S: Simd>(simd: S, planes: &mut TipPlanes, rows: usize, cols: u
         let load = {
             #[inline(always)]
             |planes: &TipPlanes, at: usize| {
-                let [valid, row, col] = planes.each_ref().map(|plane| {
-                    plane
+                let lanes = {
+                    #[inline(always)]
+                    |plane: &[i32; TIP_GRID * TIP_GRID]| match plane
                         .get(at..)
                         .and_then(<[i32]>::first_chunk::<MAX_TIP_UNIT8>)
-                        .map_or(zero, |lanes| i32x16::from_slice(simd, lanes))
-                });
+                    {
+                        Some(lanes) => i32x16::from_slice(simd, lanes),
+                        None => zero,
+                    }
+                };
+                let [valid, row, col] = [lanes(&planes[0]), lanes(&planes[1]), lanes(&planes[2])];
                 (row << 20) | ((col & 0xfff) << 8) | valid
             }
         };

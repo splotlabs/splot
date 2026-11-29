@@ -972,40 +972,48 @@ pub(super) mod generic {
             span
         };
         let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
-        let sad = |dy: i32, dx: i32| -> u32 {
-            let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
-            let (a, b) = (start(dy, dx), start(-dy, -dx));
-            let (a, b) = (&first[a..a + span], &second[b..b + span]);
-            let mut head = u16x16::splat(simd, 0);
-            let mut tail = u16x8::splat(simd, 0);
-            for row in (0..SAD_H).step_by(2) {
-                let at = row * STRIDE;
-                let x = u16x16::from_slice(simd, &a[at..at + 16]);
-                let y = u16x16::from_slice(simd, &b[at..at + 16]);
-                head += x.max(y) - x.min(y);
-                if STRIDE == 24 {
-                    let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
-                    let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
-                    tail += x.max(y) - x.min(y);
+        let sad = {
+            #[inline(always)]
+            |(dy, dx): (i32, i32)| -> u32 {
+                let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
+                let (a, b) = (start(dy, dx), start(-dy, -dx));
+                let (a, b) = (&first[a..a + span], &second[b..b + span]);
+                let mut head = u16x16::splat(simd, 0);
+                let mut tail = u16x8::splat(simd, 0);
+                for row in (0..SAD_H).step_by(2) {
+                    let at = row * STRIDE;
+                    let x = u16x16::from_slice(simd, &a[at..at + 16]);
+                    let y = u16x16::from_slice(simd, &b[at..at + 16]);
+                    head += x.max(y) - x.min(y);
+                    if STRIDE == 24 {
+                        let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
+                        let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
+                        tail += x.max(y) - x.min(y);
+                    }
                 }
-            }
 
-            let (lo, mut hi) = head.split();
-            if STRIDE == 16 {
-                hi &= !high;
-            }
-            let total = [lo, hi, tail & high].into_iter().fold(
-                fearless_simd::u32x4::splat(simd, 0),
-                |total, lanes| {
+                let (lo, mut hi) = head.split();
+                if STRIDE == 16 {
+                    hi &= !high;
+                }
+                let mut total = fearless_simd::u32x4::splat(simd, 0);
+                for lanes in [lo, hi, tail & high] {
                     let (lo, hi) = lanes.widen();
-                    total + lo + hi
-                },
-            );
-            total.reduce_sum() >> shift
+                    total = total + lo + hi;
+                }
+                total.reduce_sum() >> shift
+            }
         };
         super::best_offset(
-            || sad(0, 0),
-            || super::REFINEMV_NEIGHBORS.map(|(dy, dx)| sad(dy, dx)),
+            #[inline(always)]
+            || sad((0, 0)),
+            #[inline(always)]
+            || {
+                splot_core::simd::lanes_from_fn(
+                    #[inline(always)]
+                    |k| sad(super::REFINEMV_NEIGHBORS[k]),
+                )
+            },
             (2 * width * SAD_H) as u32,
             allow_center,
         )

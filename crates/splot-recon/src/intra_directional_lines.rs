@@ -444,21 +444,28 @@ const LINE_BIAS: u16 = 48;
 fn line_lanes<S: Simd>(simd: S, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
     let taps = taps.map(|tap| i16::from(tap) as u16);
     let bias = u16x16::splat(simd, LINE_BIAS);
-    store_chunks::<u8, 16>(out, |at| {
-        let load = |tap: usize| {
-            let (low, high) =
-                simd.widen_u8x16(u8x16::from_slice(simd, &window[at + tap..at + tap + 16]));
-            simd.combine_u16x8(low, high)
-        };
-        let sum = load(0) * taps[0]
-            + load(1) * taps[1]
-            + load(2) * taps[2]
-            + load(3) * taps[3]
-            + (LINE_BIAS * 128 + 64);
-        let values = simd.saturating_sub_u16x16(sum >> 7, bias).min(255);
-        let (low, high) = simd.split_u16x16(values);
-        simd.relaxed_narrow_u16x8(low, high).into()
-    });
+    store_chunks::<u8, 16>(
+        out,
+        #[inline(always)]
+        |at| {
+            let load = {
+                #[inline(always)]
+                |tap: usize| {
+                    let (low, high) =
+                        simd.widen_u8x16(u8x16::from_slice(simd, &window[at + tap..at + tap + 16]));
+                    simd.combine_u16x8(low, high)
+                }
+            };
+            let sum = load(0) * taps[0]
+                + load(1) * taps[1]
+                + load(2) * taps[2]
+                + load(3) * taps[3]
+                + (LINE_BIAS * 128 + 64);
+            let values = simd.saturating_sub_u16x16(sum >> 7, bias).min(255);
+            let (low, high) = simd.split_u16x16(values);
+            simd.relaxed_narrow_u16x8(low, high).into()
+        },
+    );
 }
 
 /// Writes `out` from the `N`-sample chunks `lanes(at)` of `out[at..at + N]`:
@@ -544,26 +551,30 @@ fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out
         };
         let (taps01, taps23) = (pair(taps[0], taps[1]), pair(taps[2], taps[3]));
         let max = i32::from(max);
-        store_chunks::<u16, 8>(out, |at| {
-            let load = {
-                #[inline(always)]
-                |tap: usize| u16x8::from_slice(simd, &window[at + tap..at + tap + 8])
-            };
-            let madd = {
-                #[inline(always)]
-                |near: u16x8<S>, far: u16x8<S>, weights: i16x16<S>| {
-                    let pairs = simd.combine_u16x8(
-                        simd.zip_low_u16x8(near, far),
-                        simd.zip_high_u16x8(near, far),
-                    );
-                    simd.pairwise_dot_product_i16x16(pairs.bitcast::<i16x16<S>>(), weights)
-                }
-            };
-            let sum = madd(load(0), load(1), taps01) + madd(load(2), load(3), taps23);
-            let values = ((sum + 64) >> 7).max(0).min(max);
-            let (low, high) = simd.split_u32x8(values.bitcast());
-            simd.relaxed_narrow_u32x4(low, high).into()
-        });
+        store_chunks::<u16, 8>(
+            out,
+            #[inline(always)]
+            |at| {
+                let load = {
+                    #[inline(always)]
+                    |tap: usize| u16x8::from_slice(simd, &window[at + tap..at + tap + 8])
+                };
+                let madd = {
+                    #[inline(always)]
+                    |near: u16x8<S>, far: u16x8<S>, weights: i16x16<S>| {
+                        let pairs = simd.combine_u16x8(
+                            simd.zip_low_u16x8(near, far),
+                            simd.zip_high_u16x8(near, far),
+                        );
+                        simd.pairwise_dot_product_i16x16(pairs.bitcast::<i16x16<S>>(), weights)
+                    }
+                };
+                let sum = madd(load(0), load(1), taps01) + madd(load(2), load(3), taps23);
+                let values = ((sum + 64) >> 7).max(0).min(max);
+                let (low, high) = simd.split_u32x8(values.bitcast());
+                simd.relaxed_narrow_u32x4(low, high).into()
+            },
+        );
     });
 }
 
@@ -603,24 +614,32 @@ fn small_lanes_u16<S: Simd>(
                 #[inline(always)]
                 |a: usize, b: usize| {
                     let (samples, weights) = (zip(load(a), load(b)), zip(weight(a), weight(b)));
-                    [0, 1].map(|half| {
-                        simd.pairwise_dot_product_i16x16(
-                            samples[half].bitcast::<i16x16<S>>(),
-                            weights[half].bitcast::<i16x16<S>>(),
-                        )
-                    })
+                    let half = {
+                        #[inline(always)]
+                        |half: usize| {
+                            simd.pairwise_dot_product_i16x16(
+                                samples[half].bitcast::<i16x16<S>>(),
+                                weights[half].bitcast::<i16x16<S>>(),
+                            )
+                        }
+                    };
+                    [half(0), half(1)]
                 }
             };
             let (near, far) = (madd(0, 1), madd(2, 3));
             let max = i32::from(max);
-            let [low, high] = [0, 1].map(|half| {
-                let values: u32x8<S> = ((near[half] + far[half] + 64) >> 7)
-                    .max(0)
-                    .min(max)
-                    .bitcast();
-                let (a, b) = simd.split_u32x8(values);
-                simd.relaxed_narrow_u32x4(a, b)
-            });
+            let narrow = {
+                #[inline(always)]
+                |half: usize| {
+                    let values: u32x8<S> = ((near[half] + far[half] + 64) >> 7)
+                        .max(0)
+                        .min(max)
+                        .bitcast();
+                    let (a, b) = simd.split_u32x8(values);
+                    simd.relaxed_narrow_u32x4(a, b)
+                }
+            };
+            let [low, high] = [narrow(0), narrow(1)];
             simd.combine_u16x8(low, high)
         };
         lanes.clamp_tail(simd, values, last).into()
@@ -638,13 +657,17 @@ fn small_lanes_u16<S: Simd>(
 #[inline(always)]
 fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], out: &mut [u16]) {
     splot_core::in_scope!(simd, {
-        store_chunks::<u16, 16>(out, |at| {
-            let load = {
-                #[inline(always)]
-                |tap: usize| u16x16::from_slice(simd, &window[at + tap..at + tap + 16])
-            };
-            ((load(1) * near + load(2) * far + 16) >> 5).into()
-        });
+        store_chunks::<u16, 16>(
+            out,
+            #[inline(always)]
+            |at| {
+                let load = {
+                    #[inline(always)]
+                    |tap: usize| u16x16::from_slice(simd, &window[at + tap..at + tap + 16])
+                };
+                ((load(1) * near + load(2) * far + 16) >> 5).into()
+            },
+        );
     });
 }
 
@@ -1304,15 +1327,16 @@ fn transpose_tiles_u16<S: Simd>(
         let tile_rows = if height >= 8 { 8 } else { 4 };
         for c0 in (0..width).step_by(tile_width) {
             for r0 in (0..height).step_by(tile_rows) {
-                let mut rows: [u16x8<S>; 8] = core::array::from_fn(|c| {
-                    let at = (c0 + c) * height + r0;
-                    columns
-                        .get(at..at + 8)
-                        .filter(|_| c < tile_width)
-                        .map_or(u16x8::splat(simd, 0), |lanes| {
-                            u16x8::from_slice(simd, lanes)
-                        })
-                });
+                let mut rows: [u16x8<S>; 8] = splot_core::simd::lanes_from_fn(
+                    #[inline(always)]
+                    |c| {
+                        let at = (c0 + c) * height + r0;
+                        match columns.get(at..at + 8).filter(|_| c < tile_width) {
+                            Some(lanes) => u16x8::from_slice(simd, lanes),
+                            None => u16x8::splat(simd, 0),
+                        }
+                    },
+                );
                 for _ in 0..3 {
                     let mut next = rows;
                     for i in 0..4 {

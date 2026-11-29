@@ -828,17 +828,20 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         let index_u8 = {
             #[inline(always)]
             |rows: [&[L]; 3]| -> Option<u8x16<S>> {
-                let [centers, row0, row1] =
-                    rows.map(|row| ccso_luma::<S, u8x16<S>, SUB_X>(simd, L::u8_slice(row)?));
-                let centers = centers?;
+                let [center, row0, row1] = rows;
+                let load = {
+                    #[inline(always)]
+                    |row| ccso_luma::<S, u8x16<S>, SUB_X>(simd, L::u8_slice(row)?)
+                };
+                let centers = load(center)?;
                 let mut index = match config.band_shift {
                     shift @ 0..8 => centers >> u32::from(shift),
                     _ => u8x16::splat(simd, 0),
                 };
                 if offset_rows.is_some() {
                     index = index
-                        + edge_u8(row0?, centers, class_weight0)
-                        + edge_u8(row1?, centers, class_weight1);
+                        + edge_u8(load(row0)?, centers, class_weight0)
+                        + edge_u8(load(row1)?, centers, class_weight1);
                 }
                 Some(index)
             }
