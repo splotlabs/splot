@@ -272,12 +272,6 @@ impl SimdBackend {
         }
     }
 
-    /// Lowercase name matching [`SelectedBackend::as_str`].
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        self.kind().as_str()
-    }
-
     /// The `Avx2` token of an x86-64 backend that runs AVX2.
     #[cfg(target_arch = "x86_64")]
     #[inline]
@@ -394,34 +388,7 @@ macro_rules! with_simd {
         #[cfg(target_arch = "x86_64")]
         {
             match $crate::simd::SimdBackend::x86_simd(__backend) {
-                $crate::simd::X86Simd::Avx2($simd) => {
-                    #[cfg(all(
-                        target_feature = "avx2",
-                        target_feature = "fma",
-                        target_feature = "bmi1",
-                        target_feature = "bmi2",
-                        target_feature = "f16c",
-                        target_feature = "lzcnt"
-                    ))]
-                    {
-                        $body
-                    }
-                    #[cfg(not(all(
-                        target_feature = "avx2",
-                        target_feature = "fma",
-                        target_feature = "bmi1",
-                        target_feature = "bmi2",
-                        target_feature = "f16c",
-                        target_feature = "lzcnt"
-                    )))]
-                    {
-                        $crate::simd::TargetScope::scope(
-                            $simd,
-                            #[inline(always)]
-                            || $body,
-                        )
-                    }
-                }
+                $crate::simd::X86Simd::Avx2($simd) => $crate::in_scope!($simd, $body),
                 $crate::simd::X86Simd::Sse2(__floor) => {
                     let $simd = __floor.token();
                     $crate::simd::TargetScope::scope(
@@ -432,30 +399,10 @@ macro_rules! with_simd {
                 }
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(target_arch = "x86_64"))]
         {
             let $simd = $crate::simd::SimdBackend::token(__backend);
-            #[cfg(target_feature = "neon")]
-            {
-                $body
-            }
-            #[cfg(not(target_feature = "neon"))]
-            {
-                $crate::simd::TargetScope::scope(
-                    $simd,
-                    #[inline(always)]
-                    || $body,
-                )
-            }
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let $simd = $crate::simd::SimdBackend::token(__backend);
-            $crate::simd::TargetScope::scope(
-                $simd,
-                #[inline(always)]
-                || $body,
-            )
+            $crate::in_scope!($simd, $body)
         }
     }};
 }
@@ -899,7 +846,7 @@ mod tests {
             other => other,
         };
         assert_eq!(backend.kind(), expected);
-        assert_eq!(backend.scope(|| backend.name()), expected.as_str());
+        assert_eq!(backend.scope(|| backend.kind()), expected);
         #[cfg(target_arch = "x86_64")]
         {
             assert_eq!(

@@ -82,7 +82,7 @@ impl IntraTileSyntax {
         let (mut u_out, mut v_out) = (Vec::new(), Vec::new());
         let _quant = self.tools.quant_scopes();
         reconstruct_general_intra_chroma_cctx_pair_into_with(
-            self.backend.backend(),
+            self.backend,
             CoeffBlock::new(&u_block, levels[0]).map_err(rule("CCTX block"))?,
             predictions[0],
             CoeffBlock::new(&v_block, levels[1]).map_err(rule("CCTX block"))?,

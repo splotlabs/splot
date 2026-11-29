@@ -1316,92 +1316,86 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            let idtx = InverseTransform2dDim::Identity;
-            let cases = [
-                (
-                    params(3, 3, false, false, dct(), dct(), 7, 10, None),
-                    (0..64).map(|i| (i * 19) % 121 - 60).collect::<Vec<_>>(),
-                    64usize,
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        let idtx = InverseTransform2dDim::Identity;
+        let cases = [
+            (
+                params(3, 3, false, false, dct(), dct(), 7, 10, None),
+                (0..64).map(|i| (i * 19) % 121 - 60).collect::<Vec<_>>(),
+                64usize,
+            ),
+            (
+                params(
+                    3,
+                    3,
+                    true,
+                    true,
+                    idtx,
+                    idtx,
+                    0,
+                    0,
+                    Some(DpcmDirection::Horizontal),
                 ),
-                (
-                    params(
-                        3,
-                        3,
-                        true,
-                        true,
-                        idtx,
-                        idtx,
-                        0,
-                        0,
-                        Some(DpcmDirection::Horizontal),
-                    ),
-                    (0..64).map(|i| (i * 23) % 80 - 40).collect::<Vec<_>>(),
-                    64usize,
+                (0..64).map(|i| (i * 23) % 80 - 40).collect::<Vec<_>>(),
+                64usize,
+            ),
+            (
+                params(
+                    3,
+                    3,
+                    true,
+                    true,
+                    idtx,
+                    idtx,
+                    0,
+                    0,
+                    Some(DpcmDirection::Vertical),
                 ),
-                (
-                    params(
-                        3,
-                        3,
-                        true,
-                        true,
-                        idtx,
-                        idtx,
-                        0,
-                        0,
-                        Some(DpcmDirection::Vertical),
-                    ),
-                    (0..64).map(|i| (i * 31) % 80 - 40).collect::<Vec<_>>(),
-                    64usize,
-                ),
-                (
-                    params(6, 6, false, false, dct(), dct(), 7, 10, None),
-                    (0..1024).map(|i| (i * 13) % 101 - 50).collect::<Vec<_>>(),
-                    4096usize,
-                ),
-            ];
+                (0..64).map(|i| (i * 31) % 80 - 40).collect::<Vec<_>>(),
+                64usize,
+            ),
+            (
+                params(6, 6, false, false, dct(), dct(), 7, 10, None),
+                (0..1024).map(|i| (i * 13) % 101 - 50).collect::<Vec<_>>(),
+                4096usize,
+            ),
+        ];
 
-            for (tx, dequant, out_len) in &cases {
-                let mut compat = vec![0i32; *out_len];
-                let mut typed = vec![0i32; *out_len];
-                inverse_transform_2d_outer(tx, dequant, &mut compat).unwrap();
-                inverse_transform_2d_outer_with(backend, tx, dequant, &mut typed).unwrap();
-                assert_eq!(typed, compat);
-            }
-
-            let tx64 = &cases[3].0;
-            let deq64 = &cases[3].1;
-            let mut adj_compat = [0i32; 1024];
-            let mut adj_typed = [0i32; 1024];
-            let mut scratch_a = [0i32; 32 * 32];
-            let mut scratch_b = [0i32; 32 * 32];
-            inverse_transform_2d_outer_adjusted(tx64, deq64, &mut adj_compat, &mut scratch_a)
-                .unwrap();
-            inverse_transform_2d_outer_adjusted_with(
-                backend,
-                tx64,
-                deq64,
-                &mut adj_typed,
-                &mut scratch_b,
-            )
-            .unwrap();
-            assert_eq!(adj_typed, adj_compat);
-
-            let src: Vec<i32> = (0..32).map(|i| i * 3 - 40).collect();
-            let mut dup_compat = [0i32; 64];
-            let mut dup_typed = [0i32; 64];
-            duplicate_columns(&src, &mut dup_compat);
-            duplicate_columns_with(backend, &src, &mut dup_typed);
-            assert_eq!(dup_typed, dup_compat);
+        for (tx, dequant, out_len) in &cases {
+            let mut compat = vec![0i32; *out_len];
+            let mut typed = vec![0i32; *out_len];
+            inverse_transform_2d_outer(tx, dequant, &mut compat).unwrap();
+            inverse_transform_2d_outer_with(backend, tx, dequant, &mut typed).unwrap();
+            assert_eq!(typed, compat);
         }
 
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
-        );
+        let tx64 = &cases[3].0;
+        let deq64 = &cases[3].1;
+        let mut adj_compat = [0i32; 1024];
+        let mut adj_typed = [0i32; 1024];
+        let mut scratch_a = [0i32; 32 * 32];
+        let mut scratch_b = [0i32; 32 * 32];
+        inverse_transform_2d_outer_adjusted(tx64, deq64, &mut adj_compat, &mut scratch_a).unwrap();
+        inverse_transform_2d_outer_adjusted_with(
+            backend,
+            tx64,
+            deq64,
+            &mut adj_typed,
+            &mut scratch_b,
+        )
+        .unwrap();
+        assert_eq!(adj_typed, adj_compat);
+
+        let src: Vec<i32> = (0..32).map(|i| i * 3 - 40).collect();
+        let mut dup_compat = [0i32; 64];
+        let mut dup_typed = [0i32; 64];
+        duplicate_columns(&src, &mut dup_compat);
+        duplicate_columns_with(backend, &src, &mut dup_typed);
+        assert_eq!(dup_typed, dup_compat);
     }
 }
 

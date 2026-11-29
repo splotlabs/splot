@@ -1002,7 +1002,7 @@ impl IntraTileSyntax {
         let _quant = self.tools.quant_scopes();
         leaf.plan
             .reconstruct_cctx_pair(
-                self.backend.backend(),
+                self.backend,
                 [(u_index, u_levels, u_eob), (v_index, v_levels, v_eob)],
                 (u.tx_type as usize, usize::from(u.cctx)),
                 scratch,
@@ -1104,7 +1104,7 @@ impl IntraTileSyntax {
         let unit_index = leaf.plan_index(index)?;
         leaf.plan
             .reconstruct_unit(
-                self.backend.backend(),
+                self.backend,
                 unit_index,
                 quant,
                 eob,

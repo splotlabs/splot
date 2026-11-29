@@ -698,89 +698,84 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
-
-        fn check(backend: SimdBackend, kernels: crate::KernelSelection) {
-            let params = dct_dequant_params(8, 8, 140);
-            let transform =
-                InverseTransform2dOuter::resolve(0, 3, 3, false, false, BitDepth::Eight, None)
-                    .unwrap();
-            let pred: Vec<u8> = (0..64).map(|i| ((i * 37 + 15) % 251) as u8).collect();
-            let quant: Vec<i32> = (0..64)
-                .map(|i| if i < 16 { ((i * 23) % 61) - 30 } else { 0 })
-                .collect();
-
-            let (mut deq_a, mut res_a, mut out_a) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
-            let (mut deq_b, mut res_b, mut out_b) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
-            reconstruct_transform_block_residual(
-                &pred, &quant, &params, &transform, &mut deq_a, &mut res_a, &mut out_a,
-            )
-            .unwrap();
-            reconstruct_transform_block_residual_with(
-                backend, &pred, &quant, &params, &transform, &mut deq_b, &mut res_b, &mut out_b,
-            )
-            .unwrap();
-            assert_eq!(out_b, out_a);
-
-            let sec = SecondaryInverseTransform {
-                w: 8,
-                h: 8,
-                n: 16,
-                kernel: 1,
-                sec_tx_type: 2,
-                primary_scan_class: crate::TransformClass::TwoD,
-                transpose: false,
-                bit_depth: BitDepth::Eight,
-            };
-            reconstruct_transform_block_residual_with_secondary(
-                &pred,
-                &quant,
-                &params,
-                &transform,
-                Some(&sec),
-                &mut deq_a,
-                &mut res_a,
-                &mut out_a,
-            )
-            .unwrap();
-            reconstruct_transform_block_residual_with_secondary_and_backend(
-                backend,
-                kernels,
-                &pred,
-                &quant,
-                &params,
-                &transform,
-                Some(&sec),
-                &mut deq_b,
-                &mut res_b,
-                &mut out_b,
-            )
-            .unwrap();
-            assert_eq!(out_b, out_a);
-
-            let mut qm_params = dct_dequant_params(8, 8, 140);
-            qm_params.qm = Some(crate::QmDequant {
-                seg_level: 1,
-                plane_is_chroma: false,
-                qm_offset: 0,
-                user: None,
-            });
-            let len_a =
-                dequantize_with_secondary(&qm_params, &quant, Some(&sec), &mut deq_a).unwrap();
-            let len_b = dequantize_with_secondary_and_backend(
-                backend,
-                kernels,
-                &qm_params,
-                &quant,
-                Some(&sec),
-                &mut deq_b,
-            )
-            .unwrap();
-            assert_eq!(len_b, len_a);
-            assert_eq!(deq_b[..len_b], deq_a[..len_a]);
-        }
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
         let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
-        check(resolved.backend(), crate::KernelSelection::of(resolved));
+        let (backend, kernels) = (resolved.backend(), crate::KernelSelection::of(resolved));
+        let params = dct_dequant_params(8, 8, 140);
+        let transform =
+            InverseTransform2dOuter::resolve(0, 3, 3, false, false, BitDepth::Eight, None).unwrap();
+        let pred: Vec<u8> = (0..64).map(|i| ((i * 37 + 15) % 251) as u8).collect();
+        let quant: Vec<i32> = (0..64)
+            .map(|i| if i < 16 { ((i * 23) % 61) - 30 } else { 0 })
+            .collect();
+
+        let (mut deq_a, mut res_a, mut out_a) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
+        let (mut deq_b, mut res_b, mut out_b) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
+        reconstruct_transform_block_residual(
+            &pred, &quant, &params, &transform, &mut deq_a, &mut res_a, &mut out_a,
+        )
+        .unwrap();
+        reconstruct_transform_block_residual_with(
+            backend, &pred, &quant, &params, &transform, &mut deq_b, &mut res_b, &mut out_b,
+        )
+        .unwrap();
+        assert_eq!(out_b, out_a);
+
+        let sec = SecondaryInverseTransform {
+            w: 8,
+            h: 8,
+            n: 16,
+            kernel: 1,
+            sec_tx_type: 2,
+            primary_scan_class: crate::TransformClass::TwoD,
+            transpose: false,
+            bit_depth: BitDepth::Eight,
+        };
+        reconstruct_transform_block_residual_with_secondary(
+            &pred,
+            &quant,
+            &params,
+            &transform,
+            Some(&sec),
+            &mut deq_a,
+            &mut res_a,
+            &mut out_a,
+        )
+        .unwrap();
+        reconstruct_transform_block_residual_with_secondary_and_backend(
+            backend,
+            kernels,
+            &pred,
+            &quant,
+            &params,
+            &transform,
+            Some(&sec),
+            &mut deq_b,
+            &mut res_b,
+            &mut out_b,
+        )
+        .unwrap();
+        assert_eq!(out_b, out_a);
+
+        let mut qm_params = dct_dequant_params(8, 8, 140);
+        qm_params.qm = Some(crate::QmDequant {
+            seg_level: 1,
+            plane_is_chroma: false,
+            qm_offset: 0,
+            user: None,
+        });
+        let len_a = dequantize_with_secondary(&qm_params, &quant, Some(&sec), &mut deq_a).unwrap();
+        let len_b = dequantize_with_secondary_and_backend(
+            backend,
+            kernels,
+            &qm_params,
+            &quant,
+            Some(&sec),
+            &mut deq_b,
+        )
+        .unwrap();
+        assert_eq!(len_b, len_a);
+        assert_eq!(deq_b[..len_b], deq_a[..len_a]);
     }
 }

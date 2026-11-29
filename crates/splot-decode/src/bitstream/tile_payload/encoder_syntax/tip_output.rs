@@ -45,7 +45,7 @@ impl EncoderReferences {
         )
         .map_err(rule("TIP output geometry"))?;
         let frame = reconstruct_tip_output(
-            self.backend.backend(),
+            self.backend,
             &mut InterDecodeScratch::default(),
             FramePlaneSamples::default(),
             &core,

@@ -112,15 +112,13 @@ impl DecodeContext {
     }
 
     /// Runs `decode` over the temporal units of `reader` on the calling
-    /// thread, which drives the row workers, with this context's session.
+    /// thread, which drives the row workers.
     fn run<T>(
-        &self,
         reader: &mut (dyn Read + Send),
         options: &DecodeOptions,
-        decode: impl FnOnce(&mut dyn UnitSource, &crate::pipeline::DecodeSession) -> Result<T>,
+        decode: impl FnOnce(&mut dyn UnitSource) -> Result<T>,
     ) -> Result<T> {
-        let mut source = ReaderUnits::new(reader, options.limits());
-        decode(&mut source, &self.session)
+        decode(&mut ReaderUnits::new(reader, options.limits()))
     }
 
     /// Streams the displayed frames of `reader` into `writer` through `write`.
@@ -131,8 +129,8 @@ impl DecodeContext {
         writer: &mut (dyn std::io::Write + Send),
         write: StreamWriter,
     ) -> Result<()> {
-        self.run(reader, options, |source, session| {
-            write(source, options, session, writer)
+        Self::run(reader, options, |source| {
+            write(source, options, &self.session, writer)
         })
     }
 
@@ -165,12 +163,12 @@ impl DecodeContext {
         mut reader: R,
         options: DecodeOptions,
     ) -> Result<DecodeHashReport> {
-        self.run(&mut reader, &options, |source, session| {
+        Self::run(&mut reader, &options, |source| {
             crate::output::hash::decode_hash_report_from_plan(
                 source,
                 &options,
                 self.threads(),
-                session,
+                &self.session,
             )
         })
     }
@@ -190,8 +188,8 @@ impl DecodeContext {
         mut reader: R,
         options: DecodeOptions,
     ) -> Result<()> {
-        self.run(&mut reader, &options, |source, session| {
-            crate::output::raw::discard_raw_stream_from_plan(source, &options, session)
+        Self::run(&mut reader, &options, |source| {
+            crate::output::raw::discard_raw_stream_from_plan(source, &options, &self.session)
         })
     }
 

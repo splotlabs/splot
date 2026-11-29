@@ -86,26 +86,6 @@ struct ContextOutputs {
     y4m: Vec<u8>,
 }
 
-/// A second pass on a context that has decoded once: its retained state
-/// must give the same outputs, and the discard route must accept the stream.
-fn check_repeated_outputs(
-    ctx: &DecodeContext,
-    bytes: &[u8],
-    expected: &ContextOutputs,
-    label: &str,
-) {
-    let options = DecodeOptions::default();
-    let hash = ctx.decode_hash_report_bytes(bytes, options).unwrap();
-    assert_eq!(hash, expected.hash, "repeated hash {label}");
-    let mut raw = Vec::new();
-    ctx.decode_raw_bytes(bytes, options, &mut raw).unwrap();
-    assert_eq!(raw, expected.raw, "repeated raw {label}");
-    let mut y4m = Vec::new();
-    ctx.decode_y4m_bytes(bytes, options, &mut y4m).unwrap();
-    assert_eq!(y4m, expected.y4m, "repeated y4m {label}");
-    ctx.decode_discard_reader(bytes, options).unwrap();
-}
-
 fn forced_policies() -> [(SimdPolicy, SelectedBackend, bool); 4] {
     #[cfg(target_arch = "x86_64")]
     let (sse2, avx2, avx512) = {
@@ -398,7 +378,10 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                 });
                 assert_eq!(actual.hash, baseline.hash, "thread hash {label}");
 
-                check_repeated_outputs(&ctx, bytes, baseline, &label);
+                let repeated = collect_context_outputs(&ctx, bytes);
+                assert_eq!(repeated.hash, baseline.hash, "repeated hash {label}");
+                assert_eq!(repeated.raw, baseline.raw, "repeated raw {label}");
+                assert_eq!(repeated.y4m, baseline.y4m, "repeated y4m {label}");
 
                 let mut decoder = Decoder::new(
                     DecoderSettings::default()

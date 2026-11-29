@@ -1195,64 +1195,59 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            let colors8 = [10, 42, 99, 128, 200, 211, 240, 255];
-            let colors10 = [10, 310, 520, 610, 740, 880, 990, 1020];
-            let map: Vec<u8> = (0..64).map(|i| (i * 3) as u8 % 7).collect();
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        let colors8 = [10, 42, 99, 128, 200, 211, 240, 255];
+        let colors10 = [10, 310, 520, 610, 740, 880, 990, 1020];
+        let map: Vec<u8> = (0..64).map(|i| (i * 3) as u8 % 7).collect();
 
-            let (mut pal8_compat, mut pal8_typed) = (vec![0u8; 64], vec![0u8; 64]);
-            assert_eq!(
-                predict_intra_palette_into_with(
-                    backend,
-                    KernelSelection::default(),
-                    &colors8,
-                    &map,
-                    &mut pal8_typed
-                )
-                .unwrap(),
-                predict_intra_palette_into(&colors8, &map, &mut pal8_compat).unwrap()
-            );
-            assert_eq!(pal8_typed, pal8_compat);
-
-            let (mut pal10_compat, mut pal10_typed) = (vec![0u16; 64], vec![0u16; 64]);
-            assert_eq!(
-                predict_intra_palette_into_with(
-                    backend,
-                    KernelSelection::default(),
-                    &colors10,
-                    &map,
-                    &mut pal10_typed
-                )
-                .unwrap(),
-                predict_intra_palette_into(&colors10, &map, &mut pal10_compat).unwrap()
-            );
-            assert_eq!(pal10_typed, pal10_compat);
-
-            let sec8: Vec<u8> = (0..64).map(|i| ((i * 19 + 5) % 256) as u8).collect();
-            let (mut avg8_compat, mut avg8_typed) = (
-                Vec::from(pal8_compat.as_slice()),
-                Vec::from(pal8_compat.as_slice()),
-            );
-            average_intra_predictions(&mut avg8_compat, &sec8).unwrap();
-            average_intra_predictions_with(backend, &mut avg8_typed, &sec8).unwrap();
-            assert_eq!(avg8_typed, avg8_compat);
-
-            let sec10: Vec<u16> = (0..64).map(|i| ((i * 71 + 9) % 1024) as u16).collect();
-            let (mut avg10_compat, mut avg10_typed) = (
-                Vec::from(pal10_compat.as_slice()),
-                Vec::from(pal10_compat.as_slice()),
-            );
-            average_intra_predictions(&mut avg10_compat, &sec10).unwrap();
-            average_intra_predictions_with(backend, &mut avg10_typed, &sec10).unwrap();
-            assert_eq!(avg10_typed, avg10_compat);
-        }
-
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
+        let (mut pal8_compat, mut pal8_typed) = (vec![0u8; 64], vec![0u8; 64]);
+        assert_eq!(
+            predict_intra_palette_into_with(
+                backend,
+                KernelSelection::default(),
+                &colors8,
+                &map,
+                &mut pal8_typed
+            )
+            .unwrap(),
+            predict_intra_palette_into(&colors8, &map, &mut pal8_compat).unwrap()
         );
+        assert_eq!(pal8_typed, pal8_compat);
+
+        let (mut pal10_compat, mut pal10_typed) = (vec![0u16; 64], vec![0u16; 64]);
+        assert_eq!(
+            predict_intra_palette_into_with(
+                backend,
+                KernelSelection::default(),
+                &colors10,
+                &map,
+                &mut pal10_typed
+            )
+            .unwrap(),
+            predict_intra_palette_into(&colors10, &map, &mut pal10_compat).unwrap()
+        );
+        assert_eq!(pal10_typed, pal10_compat);
+
+        let sec8: Vec<u8> = (0..64).map(|i| ((i * 19 + 5) % 256) as u8).collect();
+        let (mut avg8_compat, mut avg8_typed) = (
+            Vec::from(pal8_compat.as_slice()),
+            Vec::from(pal8_compat.as_slice()),
+        );
+        average_intra_predictions(&mut avg8_compat, &sec8).unwrap();
+        average_intra_predictions_with(backend, &mut avg8_typed, &sec8).unwrap();
+        assert_eq!(avg8_typed, avg8_compat);
+
+        let sec10: Vec<u16> = (0..64).map(|i| ((i * 71 + 9) % 1024) as u16).collect();
+        let (mut avg10_compat, mut avg10_typed) = (
+            Vec::from(pal10_compat.as_slice()),
+            Vec::from(pal10_compat.as_slice()),
+        );
+        average_intra_predictions(&mut avg10_compat, &sec10).unwrap();
+        average_intra_predictions_with(backend, &mut avg10_typed, &sec10).unwrap();
+        assert_eq!(avg10_typed, avg10_compat);
     }
 }

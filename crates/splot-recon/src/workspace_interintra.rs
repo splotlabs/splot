@@ -1546,142 +1546,129 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            let mut wcompat = vec![0u8; 8 * 8];
-            let mut wtyped = vec![0u8; 8 * 8];
-            wedge_mask_into(&mut wcompat, (8, 8), (16, 16), (3, true), (1, 1)).unwrap();
-            wedge_mask_into_with(backend, &mut wtyped, (8, 8), (16, 16), (3, true), (1, 1))
-                .unwrap();
-            assert_eq!(wtyped, wcompat);
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        let mut wcompat = vec![0u8; 8 * 8];
+        let mut wtyped = vec![0u8; 8 * 8];
+        wedge_mask_into(&mut wcompat, (8, 8), (16, 16), (3, true), (1, 1)).unwrap();
+        wedge_mask_into_with(backend, &mut wtyped, (8, 8), (16, 16), (3, true), (1, 1)).unwrap();
+        assert_eq!(wtyped, wcompat);
 
-            let storage = PlaneSize::new(32, 32).unwrap();
-            let visible = PlaneRect::new(0, 0, 32, 32).unwrap();
-            let info8 = DecodedFrameInfo::new(
-                OutputIndex::new(0),
-                BitDepth::Eight,
-                PixelFormat::Yuv420,
-                storage,
-                visible,
+        let storage = PlaneSize::new(32, 32).unwrap();
+        let visible = PlaneRect::new(0, 0, 32, 32).unwrap();
+        let info8 = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            storage,
+            visible,
+        )
+        .unwrap();
+        let mut ws8_a = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
+        let mut ws8_b = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
+        let size = IntraRectBlockSize::new(3, 3).unwrap();
+        let intra8: Vec<u8> = (0..64).map(|i| ((i * 23 + 9) % 256) as u8).collect();
+        ws8_a
+            .blend_smooth_interintra_rect(PlaneId::Y, 8, 8, size, InterIntraMode::Smooth, &intra8)
+            .unwrap();
+        ws8_b
+            .blend_smooth_interintra_rect_with(
+                backend,
+                PlaneId::Y,
+                8,
+                8,
+                size,
+                InterIntraMode::Smooth,
+                &intra8,
             )
             .unwrap();
-            let mut ws8_a = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
-            let mut ws8_b = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
-            let size = IntraRectBlockSize::new(3, 3).unwrap();
-            let intra8: Vec<u8> = (0..64).map(|i| ((i * 23 + 9) % 256) as u8).collect();
-            ws8_a
-                .blend_smooth_interintra_rect(
-                    PlaneId::Y,
-                    8,
-                    8,
-                    size,
-                    InterIntraMode::Smooth,
-                    &intra8,
-                )
-                .unwrap();
-            ws8_b
-                .blend_smooth_interintra_rect_with(
-                    backend,
-                    PlaneId::Y,
-                    8,
-                    8,
-                    size,
-                    InterIntraMode::Smooth,
-                    &intra8,
-                )
-                .unwrap();
-            ws8_a
-                .blend_wedge_interintra_rect(
-                    PlaneId::U,
-                    4,
-                    4,
-                    IntraRectBlockSize::new(2, 2).unwrap(),
-                    8,
-                    8,
-                    2,
-                    1,
-                    1,
-                    &intra8[..16],
-                )
-                .unwrap();
-            ws8_b
-                .blend_wedge_interintra_rect_with(
-                    backend,
-                    PlaneId::U,
-                    4,
-                    4,
-                    IntraRectBlockSize::new(2, 2).unwrap(),
-                    8,
-                    8,
-                    2,
-                    1,
-                    1,
-                    &intra8[..16],
-                )
-                .unwrap();
-            let rect16 = PlaneRect::new(0, 0, 16, 16).unwrap();
-            ws8_a.apply_bawp_rect(PlaneId::Y, rect16, 12, 320).unwrap();
-            ws8_b
-                .apply_bawp_rect_with(backend, PlaneId::Y, rect16, 12, 320)
-                .unwrap();
-            assert_eq!(
-                ws8_b.samples(PlaneId::Y).unwrap(),
-                ws8_a.samples(PlaneId::Y).unwrap()
-            );
-            assert_eq!(
-                ws8_b.samples(PlaneId::U).unwrap(),
-                ws8_a.samples(PlaneId::U).unwrap()
-            );
-
-            let info10 = DecodedFrameInfo::new(
-                OutputIndex::new(0),
-                BitDepth::Ten,
-                PixelFormat::Monochrome,
-                storage,
-                visible,
+        ws8_a
+            .blend_wedge_interintra_rect(
+                PlaneId::U,
+                4,
+                4,
+                IntraRectBlockSize::new(2, 2).unwrap(),
+                8,
+                8,
+                2,
+                1,
+                1,
+                &intra8[..16],
             )
             .unwrap();
-            let mut ws10_a = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
-            let mut ws10_b = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
-            let intra10: Vec<u16> = (0..64).map(|i| ((i * 89 + 17) % 1024) as u16).collect();
-            ws10_a
-                .blend_smooth_interintra_rect(
-                    PlaneId::Y,
-                    0,
-                    0,
-                    size,
-                    InterIntraMode::Horizontal,
-                    &intra10,
-                )
-                .unwrap();
-            ws10_b
-                .blend_smooth_interintra_rect_with(
-                    backend,
-                    PlaneId::Y,
-                    0,
-                    0,
-                    size,
-                    InterIntraMode::Horizontal,
-                    &intra10,
-                )
-                .unwrap();
-            ws10_a
-                .apply_bawp_rect(PlaneId::Y, rect16, -9, -150)
-                .unwrap();
-            ws10_b
-                .apply_bawp_rect_with(backend, PlaneId::Y, rect16, -9, -150)
-                .unwrap();
-            assert_eq!(
-                ws10_b.samples(PlaneId::Y).unwrap(),
-                ws10_a.samples(PlaneId::Y).unwrap()
-            );
-        }
+        ws8_b
+            .blend_wedge_interintra_rect_with(
+                backend,
+                PlaneId::U,
+                4,
+                4,
+                IntraRectBlockSize::new(2, 2).unwrap(),
+                8,
+                8,
+                2,
+                1,
+                1,
+                &intra8[..16],
+            )
+            .unwrap();
+        let rect16 = PlaneRect::new(0, 0, 16, 16).unwrap();
+        ws8_a.apply_bawp_rect(PlaneId::Y, rect16, 12, 320).unwrap();
+        ws8_b
+            .apply_bawp_rect_with(backend, PlaneId::Y, rect16, 12, 320)
+            .unwrap();
+        assert_eq!(
+            ws8_b.samples(PlaneId::Y).unwrap(),
+            ws8_a.samples(PlaneId::Y).unwrap()
+        );
+        assert_eq!(
+            ws8_b.samples(PlaneId::U).unwrap(),
+            ws8_a.samples(PlaneId::U).unwrap()
+        );
 
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
+        let info10 = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Ten,
+            PixelFormat::Monochrome,
+            storage,
+            visible,
+        )
+        .unwrap();
+        let mut ws10_a = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
+        let mut ws10_b = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
+        let intra10: Vec<u16> = (0..64).map(|i| ((i * 89 + 17) % 1024) as u16).collect();
+        ws10_a
+            .blend_smooth_interintra_rect(
+                PlaneId::Y,
+                0,
+                0,
+                size,
+                InterIntraMode::Horizontal,
+                &intra10,
+            )
+            .unwrap();
+        ws10_b
+            .blend_smooth_interintra_rect_with(
+                backend,
+                PlaneId::Y,
+                0,
+                0,
+                size,
+                InterIntraMode::Horizontal,
+                &intra10,
+            )
+            .unwrap();
+        ws10_a
+            .apply_bawp_rect(PlaneId::Y, rect16, -9, -150)
+            .unwrap();
+        ws10_b
+            .apply_bawp_rect_with(backend, PlaneId::Y, rect16, -9, -150)
+            .unwrap();
+        assert_eq!(
+            ws10_b.samples(PlaneId::Y).unwrap(),
+            ws10_a.samples(PlaneId::Y).unwrap()
         );
     }
 }

@@ -83,7 +83,7 @@ pub struct EncoderReferences {
     state: InterReferenceState<u16>,
     /// An open-loop key frame was stored and no regular frame after it yet.
     leading: bool,
-    backend: splot_core::simd::ResolvedBackend,
+    backend: splot_core::simd::SimdBackend,
 }
 
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
@@ -114,7 +114,8 @@ impl EncoderReferences {
             RuntimeReferenceBuffer::new(usize::from(slots)).map_err(rule("reference buffer"))?;
         let state = settled_state(&buffer, &[])?;
         let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?;
+            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+            .backend();
         Ok(Self {
             sequence: seq.clone(),
             buffer,
@@ -284,7 +285,7 @@ impl EncoderReferences {
             )
             .map_err(rule("initial CDFs"))?,
             temporal: encoder_temporal_context(
-                self.backend.backend(),
+                self.backend,
                 &self.sequence,
                 core,
                 &self.state,
@@ -930,7 +931,7 @@ impl IntraTileSyntax {
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         state.planned = None;
         let workspace = &mut self.recon.workspace;
-        let backend = self.backend.backend();
+        let backend = self.backend;
         let mvs = match intrabc {
             None => state.tile.predict(
                 backend,
@@ -1108,7 +1109,7 @@ impl IntraTileSyntax {
         state
             .tile
             .add_residual(
-                self.backend.backend(),
+                self.backend,
                 &planned.residual,
                 planned.use_intrabc,
                 &mut self.recon.workspace,
@@ -1494,7 +1495,7 @@ impl IntraTileSyntax {
         let resolved = state
             .tile
             .publish(
-                self.backend.backend(),
+                self.backend,
                 &leaf.frontier,
                 planned.motion,
                 skip,

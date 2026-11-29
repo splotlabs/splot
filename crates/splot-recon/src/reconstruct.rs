@@ -1055,77 +1055,72 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            let res: Vec<i32> = (0..37).map(|i| (i * 29) % 181 - 90).collect();
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        let res: Vec<i32> = (0..37).map(|i| (i * 29) % 181 - 90).collect();
 
-            let pred_u8: Vec<u8> = (0..37).map(|i| ((i * 41 + 3) % 251) as u8).collect();
-            let mut compat_u8 = vec![0u8; 37];
-            let mut typed_u8 = vec![0u8; 37];
-            reconstruct_add_residual(&pred_u8, &res, BitDepth::Eight, &mut compat_u8).unwrap();
-            reconstruct_add_residual_with(backend, &pred_u8, &res, BitDepth::Eight, &mut typed_u8)
-                .unwrap();
-            assert_eq!(typed_u8, compat_u8);
-
-            let pred_u16: Vec<u16> = (0..37).map(|i| ((i * 197 + 11) % 1020) as u16).collect();
-            let mut compat_u16 = vec![0u16; 37];
-            let mut typed_u16 = vec![0u16; 37];
-            reconstruct_add_residual(&pred_u16, &res, BitDepth::Ten, &mut compat_u16).unwrap();
-            reconstruct_add_residual_with(backend, &pred_u16, &res, BitDepth::Ten, &mut typed_u16)
-                .unwrap();
-            assert_eq!(typed_u16, compat_u16);
-
-            let block_u8: Vec<u8> = (0..24).map(|i| ((i * 53 + 9) % 251) as u8).collect();
-            let block_res: Vec<i32> = (0..24).map(|i| (i * 37) % 121 - 60).collect();
-            let mut rows_compat = vec![5u8; 3 * 12];
-            let mut rows_typed = vec![5u8; 3 * 12];
-            add_block_residual_into_rows(
-                &block_u8,
-                &block_res,
-                BitDepth::Eight,
-                &mut rows_compat,
-                12,
-                8,
-                3,
-            )
+        let pred_u8: Vec<u8> = (0..37).map(|i| ((i * 41 + 3) % 251) as u8).collect();
+        let mut compat_u8 = vec![0u8; 37];
+        let mut typed_u8 = vec![0u8; 37];
+        reconstruct_add_residual(&pred_u8, &res, BitDepth::Eight, &mut compat_u8).unwrap();
+        reconstruct_add_residual_with(backend, &pred_u8, &res, BitDepth::Eight, &mut typed_u8)
             .unwrap();
-            add_block_residual_into_rows_with(
-                backend,
-                &block_u8,
-                &block_res,
-                BitDepth::Eight,
-                &mut rows_typed,
-                12,
-                8,
-                3,
-            )
+        assert_eq!(typed_u8, compat_u8);
+
+        let pred_u16: Vec<u16> = (0..37).map(|i| ((i * 197 + 11) % 1020) as u16).collect();
+        let mut compat_u16 = vec![0u16; 37];
+        let mut typed_u16 = vec![0u16; 37];
+        reconstruct_add_residual(&pred_u16, &res, BitDepth::Ten, &mut compat_u16).unwrap();
+        reconstruct_add_residual_with(backend, &pred_u16, &res, BitDepth::Ten, &mut typed_u16)
             .unwrap();
-            assert_eq!(rows_typed, rows_compat);
+        assert_eq!(typed_u16, compat_u16);
 
-            let mut ip_compat = pred_u8.clone();
-            let mut ip_typed = pred_u8;
-            add_residual_in_place(&mut ip_compat, &res, 255).unwrap();
-            add_residual_in_place_with(backend, &mut ip_typed, &res, 255).unwrap();
-            assert_eq!(ip_typed, ip_compat);
+        let block_u8: Vec<u8> = (0..24).map(|i| ((i * 53 + 9) % 251) as u8).collect();
+        let block_res: Vec<i32> = (0..24).map(|i| (i * 37) % 121 - 60).collect();
+        let mut rows_compat = vec![5u8; 3 * 12];
+        let mut rows_typed = vec![5u8; 3 * 12];
+        add_block_residual_into_rows(
+            &block_u8,
+            &block_res,
+            BitDepth::Eight,
+            &mut rows_compat,
+            12,
+            8,
+            3,
+        )
+        .unwrap();
+        add_block_residual_into_rows_with(
+            backend,
+            &block_u8,
+            &block_res,
+            BitDepth::Eight,
+            &mut rows_typed,
+            12,
+            8,
+            3,
+        )
+        .unwrap();
+        assert_eq!(rows_typed, rows_compat);
 
-            let mut ip16_compat = pred_u16.clone();
-            let mut ip16_typed = pred_u16;
-            add_residual_in_place(&mut ip16_compat, &res, 1023).unwrap();
-            add_residual_in_place_with(backend, &mut ip16_typed, &res, 1023).unwrap();
-            assert_eq!(ip16_typed, ip16_compat);
+        let mut ip_compat = pred_u8.clone();
+        let mut ip_typed = pred_u8;
+        add_residual_in_place(&mut ip_compat, &res, 255).unwrap();
+        add_residual_in_place_with(backend, &mut ip_typed, &res, 255).unwrap();
+        assert_eq!(ip_typed, ip_compat);
 
-            let mut const_compat: Vec<u8> = (0..60).map(|i| ((i * 19) % 250) as u8).collect();
-            let mut const_typed = const_compat.clone();
-            add_constant_u8_rows(&mut const_compat, (2, 14, 11, 4), -23);
-            add_constant_u8_rows_with(backend, &mut const_typed, (2, 14, 11, 4), -23);
-            assert_eq!(const_typed, const_compat);
-        }
+        let mut ip16_compat = pred_u16.clone();
+        let mut ip16_typed = pred_u16;
+        add_residual_in_place(&mut ip16_compat, &res, 1023).unwrap();
+        add_residual_in_place_with(backend, &mut ip16_typed, &res, 1023).unwrap();
+        assert_eq!(ip16_typed, ip16_compat);
 
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
-        );
+        let mut const_compat: Vec<u8> = (0..60).map(|i| ((i * 19) % 250) as u8).collect();
+        let mut const_typed = const_compat.clone();
+        add_constant_u8_rows(&mut const_compat, (2, 14, 11, 4), -23);
+        add_constant_u8_rows_with(backend, &mut const_typed, (2, 14, 11, 4), -23);
+        assert_eq!(const_typed, const_compat);
     }
 }

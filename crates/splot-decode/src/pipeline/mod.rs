@@ -207,7 +207,6 @@ pub(crate) fn emit_frames(
         options,
         &mut retained,
         session,
-        session.backend().backend(),
         &mut preflight,
         &mut emit,
     );
@@ -626,24 +625,12 @@ fn decode_key_frame_with_effects(
     })
 }
 
-fn spawn_row_scheduler(
-    threads: NonZeroUsize,
-    backend: splot_core::simd::SimdBackend,
-) -> Result<Arc<DecoderRowScheduler>> {
-    Ok(Arc::new(DecoderRowScheduler::new_with(
-        threads,
-        move |worker_loop| run_worker(backend, worker_loop),
-    )?))
-}
-
 fn run_worker(
     backend: splot_core::simd::SimdBackend,
     worker_loop: splot_parallel::WorkerLoop<frame_tasks::DecoderWork>,
 ) {
     worker_loop.run(|work, claim, worker| {
-        splot_core::simd::TargetScope::scope(backend, || {
-            work.run_with_backend(backend, claim, worker);
-        });
+        splot_core::in_scope!(backend, work.run_with_backend(backend, claim, worker));
     });
 }
 
@@ -658,7 +645,11 @@ pub(crate) fn row_scheduler(
     if threads.get() <= 1 {
         return Ok(None);
     }
-    Ok(Some(spawn_row_scheduler(threads, backend.backend())?))
+    let backend = backend.backend();
+    Ok(Some(Arc::new(DecoderRowScheduler::new_with(
+        threads,
+        move |worker_loop| run_worker(backend, worker_loop),
+    )?)))
 }
 
 /// Runs one decode over its retained storage, and resolves the run's outcome
@@ -672,7 +663,6 @@ fn drive_frames(
     options: &DecodeOptions,
     retained: &mut frame_store::RetainedDecode,
     session: &DecodeSession,
-    backend: splot_core::simd::SimdBackend,
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
     emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
 ) -> Result<()> {
@@ -689,7 +679,6 @@ fn drive_frames(
         preflight,
         emit,
         session,
-        backend,
         ring,
         pools,
         frames,
@@ -874,12 +863,12 @@ fn decode_frames_in_order(
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
     emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
     session: &DecodeSession,
-    backend: splot_core::simd::SimdBackend,
     ring: &mut inflight::InflightRing,
     pools: &mut frame_tasks::RowPools,
     frames: &mut FrameStore,
     input_scratch: &mut InputScratch,
 ) -> Result<()> {
+    let backend = session.backend().backend();
     let rows = session.rows();
     options.validate_selections()?;
     let InputScratch {

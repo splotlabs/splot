@@ -756,15 +756,6 @@ struct DriverLaunch {
     resolved: ResolvedBackend,
 }
 
-impl DriverLaunch {
-    fn run(self) -> Result<std::thread::JoinHandle<()>> {
-        splot_parallel::spawn_thread("splot-driver", move || {
-            run_driver_session(self);
-        })
-        .map_err(Into::into)
-    }
-}
-
 fn run_driver_session(launch: DriverLaunch) {
     let options = DecodeOptions::new(launch.limits)
         .with_skip_film_grain(launch.skip_film_grain)
@@ -960,7 +951,7 @@ impl Decoder {
         });
         let driver = Arc::clone(&shared);
         let rows = crate::pipeline::row_scheduler(threads, resolved)?;
-        let driver = DriverLaunch {
+        let launch = DriverLaunch {
             observer,
             #[cfg(feature = "block-evidence")]
             block_evidence,
@@ -975,8 +966,9 @@ impl Decoder {
             frame_delay,
             rows,
             resolved,
-        }
-        .run()?;
+        };
+        let driver =
+            splot_parallel::spawn_thread("splot-driver", move || run_driver_session(launch))?;
         Ok(Self {
             shared,
             limits: settings.limits,

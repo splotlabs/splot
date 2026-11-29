@@ -1140,133 +1140,116 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-                let max = bit_depth.max_sample() as i16;
-                let lin_a: Vec<i16> = (0..18).map(|i| ((i * 5) % max) << 3).collect();
-                let cen_a: Vec<i16> = (0..18).map(|i| ((i * 7) % max) << 3).collect();
-                let lin_l: Vec<i16> = (0..12).map(|i| ((i * 9) % max) << 3).collect();
-                let cen_l: Vec<i16> = (0..12).map(|i| ((i * 11) % max) << 3).collect();
-                let edges = [
-                    MhccpEdge {
-                        linear: &lin_a,
-                        centre: &cen_a,
-                    },
-                    MhccpEdge {
-                        linear: &lin_l,
-                        centre: &cen_l,
-                    },
-                ];
-                let cu0: Vec<u16> = (0..18)
-                    .map(|i| (i as u16 * 13 + 7) % (max as u16 + 1))
-                    .collect();
-                let cu1: Vec<u16> = (0..12)
-                    .map(|i| (i as u16 * 17 + 11) % (max as u16 + 1))
-                    .collect();
-                let cv0: Vec<u16> = (0..18)
-                    .map(|i| (i as u16 * 19 + 3) % (max as u16 + 1))
-                    .collect();
-                let cv1: Vec<u16> = (0..12)
-                    .map(|i| (i as u16 * 23 + 5) % (max as u16 + 1))
-                    .collect();
-                let compat_p = derive_mhccp_params(edges, [[&cu0, &cu1], [&cv0, &cv1]], bit_depth);
-                let typed_p = derive_mhccp_params_with(
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let max = bit_depth.max_sample() as i16;
+            let lin_a: Vec<i16> = (0..18).map(|i| ((i * 5) % max) << 3).collect();
+            let cen_a: Vec<i16> = (0..18).map(|i| ((i * 7) % max) << 3).collect();
+            let lin_l: Vec<i16> = (0..12).map(|i| ((i * 9) % max) << 3).collect();
+            let cen_l: Vec<i16> = (0..12).map(|i| ((i * 11) % max) << 3).collect();
+            let edges = [
+                MhccpEdge {
+                    linear: &lin_a,
+                    centre: &cen_a,
+                },
+                MhccpEdge {
+                    linear: &lin_l,
+                    centre: &cen_l,
+                },
+            ];
+            let cu0: Vec<u16> = (0..18)
+                .map(|i| (i as u16 * 13 + 7) % (max as u16 + 1))
+                .collect();
+            let cu1: Vec<u16> = (0..12)
+                .map(|i| (i as u16 * 17 + 11) % (max as u16 + 1))
+                .collect();
+            let cv0: Vec<u16> = (0..18)
+                .map(|i| (i as u16 * 19 + 3) % (max as u16 + 1))
+                .collect();
+            let cv1: Vec<u16> = (0..12)
+                .map(|i| (i as u16 * 23 + 5) % (max as u16 + 1))
+                .collect();
+            let compat_p = derive_mhccp_params(edges, [[&cu0, &cu1], [&cv0, &cv1]], bit_depth);
+            let typed_p =
+                derive_mhccp_params_with(backend, edges, [[&cu0, &cu1], [&cv0, &cv1]], bit_depth);
+            assert_eq!(typed_p, compat_p);
+
+            let narrow_pred = MhccpPredictor::new([512, -256, 65536], bit_depth);
+            let wide_pred = MhccpPredictor::new([32_768, 16_384, 65536], bit_depth);
+            let (w, h, stride) = (16, 4, 20);
+            let lin_blk: Vec<i16> = (0..w * h)
+                .map(|i| ((i as i16 * 13 + 3) % max) << 3)
+                .collect();
+            let cen_blk: Vec<i16> = (0..w * h)
+                .map(|i| ((i as i16 * 17 + 9) % max) << 3)
+                .collect();
+            if bit_depth == BitDepth::Eight {
+                let (mut compat_a, mut typed_a) = (vec![0u8; stride * h], vec![0u8; stride * h]);
+                assert!(narrow_pred.predict_block(&lin_blk, &cen_blk, w, &mut compat_a, stride));
+                assert!(narrow_pred.predict_block_with(
                     backend,
-                    edges,
-                    [[&cu0, &cu1], [&cv0, &cv1]],
-                    bit_depth,
-                );
-                assert_eq!(typed_p, compat_p);
-
-                let narrow_pred = MhccpPredictor::new([512, -256, 65536], bit_depth);
-                let wide_pred = MhccpPredictor::new([32_768, 16_384, 65536], bit_depth);
-                let (w, h, stride) = (16, 4, 20);
-                let lin_blk: Vec<i16> = (0..w * h)
-                    .map(|i| ((i as i16 * 13 + 3) % max) << 3)
-                    .collect();
-                let cen_blk: Vec<i16> = (0..w * h)
-                    .map(|i| ((i as i16 * 17 + 9) % max) << 3)
-                    .collect();
-                if bit_depth == BitDepth::Eight {
-                    let (mut compat_a, mut typed_a) =
-                        (vec![0u8; stride * h], vec![0u8; stride * h]);
-                    assert!(narrow_pred.predict_block(
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        &mut compat_a,
-                        stride
-                    ));
-                    assert!(narrow_pred.predict_block_with(
-                        backend,
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        &mut typed_a,
-                        stride
-                    ));
-                    assert_eq!(typed_a, compat_a);
-                    let (mut cu, mut cv) = (vec![0u8; stride * h], vec![0u8; stride * h]);
-                    let (mut tu, mut tv) = (vec![0u8; stride * h], vec![0u8; stride * h]);
-                    assert!(MhccpPredictor::predict_planes(
-                        [&narrow_pred, &wide_pred],
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        [(&mut cu, stride), (&mut cv, stride)],
-                    ));
-                    assert!(MhccpPredictor::predict_planes_with(
-                        backend,
-                        [&narrow_pred, &wide_pred],
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        [(&mut tu, stride), (&mut tv, stride)],
-                    ));
-                    assert_eq!(tu, cu);
-                    assert_eq!(tv, cv);
-                } else {
-                    let (mut compat_a, mut typed_a) =
-                        (vec![0u16; stride * h], vec![0u16; stride * h]);
-                    assert!(wide_pred.predict_block(&lin_blk, &cen_blk, w, &mut compat_a, stride));
-                    assert!(wide_pred.predict_block_with(
-                        backend,
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        &mut typed_a,
-                        stride
-                    ));
-                    assert_eq!(typed_a, compat_a);
-                    let (mut cu, mut cv) = (vec![0u16; stride * h], vec![0u16; stride * h]);
-                    let (mut tu, mut tv) = (vec![0u16; stride * h], vec![0u16; stride * h]);
-                    assert!(MhccpPredictor::predict_planes(
-                        [&narrow_pred, &wide_pred],
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        [(&mut cu, stride), (&mut cv, stride)],
-                    ));
-                    assert!(MhccpPredictor::predict_planes_with(
-                        backend,
-                        [&narrow_pred, &wide_pred],
-                        &lin_blk,
-                        &cen_blk,
-                        w,
-                        [(&mut tu, stride), (&mut tv, stride)],
-                    ));
-                    assert_eq!(tu, cu);
-                    assert_eq!(tv, cv);
-                }
+                    &lin_blk,
+                    &cen_blk,
+                    w,
+                    &mut typed_a,
+                    stride
+                ));
+                assert_eq!(typed_a, compat_a);
+                let (mut cu, mut cv) = (vec![0u8; stride * h], vec![0u8; stride * h]);
+                let (mut tu, mut tv) = (vec![0u8; stride * h], vec![0u8; stride * h]);
+                assert!(MhccpPredictor::predict_planes(
+                    [&narrow_pred, &wide_pred],
+                    &lin_blk,
+                    &cen_blk,
+                    w,
+                    [(&mut cu, stride), (&mut cv, stride)],
+                ));
+                assert!(MhccpPredictor::predict_planes_with(
+                    backend,
+                    [&narrow_pred, &wide_pred],
+                    &lin_blk,
+                    &cen_blk,
+                    w,
+                    [(&mut tu, stride), (&mut tv, stride)],
+                ));
+                assert_eq!(tu, cu);
+                assert_eq!(tv, cv);
+            } else {
+                let (mut compat_a, mut typed_a) = (vec![0u16; stride * h], vec![0u16; stride * h]);
+                assert!(wide_pred.predict_block(&lin_blk, &cen_blk, w, &mut compat_a, stride));
+                assert!(wide_pred.predict_block_with(
+                    backend,
+                    &lin_blk,
+                    &cen_blk,
+                    w,
+                    &mut typed_a,
+                    stride
+                ));
+                assert_eq!(typed_a, compat_a);
+                let (mut cu, mut cv) = (vec![0u16; stride * h], vec![0u16; stride * h]);
+                let (mut tu, mut tv) = (vec![0u16; stride * h], vec![0u16; stride * h]);
+                assert!(MhccpPredictor::predict_planes(
+                    [&narrow_pred, &wide_pred],
+                    &lin_blk,
+                    &cen_blk,
+                    w,
+                    [(&mut cu, stride), (&mut cv, stride)],
+                ));
+                assert!(MhccpPredictor::predict_planes_with(
+                    backend,
+                    [&narrow_pred, &wide_pred],
+                    &lin_blk,
+                    &cen_blk,
+                    w,
+                    [(&mut tu, stride), (&mut tv, stride)],
+                ));
+                assert_eq!(tu, cu);
+                assert_eq!(tv, cv);
             }
         }
-
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
-        );
     }
 }

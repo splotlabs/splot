@@ -1643,125 +1643,119 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            let stride = 20usize;
-            let (w, h) = (16usize, 16usize);
-            let pred0_8: Vec<u8> = (0..stride * h)
-                .map(|i| ((i * 17 + (i / stride) * 5 + 3) % 256) as u8)
-                .collect();
-            let pred1_8: Vec<u8> = (0..stride * h)
-                .map(|i| ((i * 23 + (i / stride) * 11 + 7) % 256) as u8)
-                .collect();
-            let mut compat_scratch = OptflowScratch::default();
-            let mut typed_scratch = OptflowScratch::default();
-            let compat_u8 = derive_optflow_mv_deltas_into(
-                [&pred0_8[..], &pred1_8[..]],
-                [0; 2],
-                stride,
-                [w, h],
-                8,
-                BitDepth::Eight,
-                [2, -1],
-                &mut compat_scratch,
-            )
-            .unwrap();
-            let typed_u8 = derive_optflow_mv_deltas_into_with(
-                backend,
-                [&pred0_8[..], &pred1_8[..]],
-                [0; 2],
-                stride,
-                [w, h],
-                8,
-                BitDepth::Eight,
-                [2, -1],
-                &mut typed_scratch,
-            )
-            .unwrap();
-            assert_eq!(typed_u8, compat_u8);
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        let stride = 20usize;
+        let (w, h) = (16usize, 16usize);
+        let pred0_8: Vec<u8> = (0..stride * h)
+            .map(|i| ((i * 17 + (i / stride) * 5 + 3) % 256) as u8)
+            .collect();
+        let pred1_8: Vec<u8> = (0..stride * h)
+            .map(|i| ((i * 23 + (i / stride) * 11 + 7) % 256) as u8)
+            .collect();
+        let mut compat_scratch = OptflowScratch::default();
+        let mut typed_scratch = OptflowScratch::default();
+        let compat_u8 = derive_optflow_mv_deltas_into(
+            [&pred0_8[..], &pred1_8[..]],
+            [0; 2],
+            stride,
+            [w, h],
+            8,
+            BitDepth::Eight,
+            [2, -1],
+            &mut compat_scratch,
+        )
+        .unwrap();
+        let typed_u8 = derive_optflow_mv_deltas_into_with(
+            backend,
+            [&pred0_8[..], &pred1_8[..]],
+            [0; 2],
+            stride,
+            [w, h],
+            8,
+            BitDepth::Eight,
+            [2, -1],
+            &mut typed_scratch,
+        )
+        .unwrap();
+        assert_eq!(typed_u8, compat_u8);
 
-            let pred0_10: Vec<u16> = (0..stride * h)
-                .map(|i| ((i * 61 + (i / stride) * 13 + 9) % 1024) as u16)
-                .collect();
-            let pred1_10: Vec<u16> = (0..stride * h)
-                .map(|i| ((i * 79 + (i / stride) * 19 + 15) % 1024) as u16)
-                .collect();
-            let compat_u16 = derive_optflow_mv_deltas_into(
-                [&pred0_10[..], &pred1_10[..]],
-                [0; 2],
-                stride,
-                [w, h],
-                8,
-                BitDepth::Ten,
-                [1, -2],
-                &mut compat_scratch,
-            )
-            .unwrap();
-            let typed_u16 = derive_optflow_mv_deltas_into_with(
-                backend,
-                [&pred0_10[..], &pred1_10[..]],
-                [0; 2],
-                stride,
-                [w, h],
-                8,
-                BitDepth::Ten,
-                [1, -2],
-                &mut typed_scratch,
-            )
-            .unwrap();
-            assert_eq!(typed_u16, compat_u16);
+        let pred0_10: Vec<u16> = (0..stride * h)
+            .map(|i| ((i * 61 + (i / stride) * 13 + 9) % 1024) as u16)
+            .collect();
+        let pred1_10: Vec<u16> = (0..stride * h)
+            .map(|i| ((i * 79 + (i / stride) * 19 + 15) % 1024) as u16)
+            .collect();
+        let compat_u16 = derive_optflow_mv_deltas_into(
+            [&pred0_10[..], &pred1_10[..]],
+            [0; 2],
+            stride,
+            [w, h],
+            8,
+            BitDepth::Ten,
+            [1, -2],
+            &mut compat_scratch,
+        )
+        .unwrap();
+        let typed_u16 = derive_optflow_mv_deltas_into_with(
+            backend,
+            [&pred0_10[..], &pred1_10[..]],
+            [0; 2],
+            stride,
+            [w, h],
+            8,
+            BitDepth::Ten,
+            [1, -2],
+            &mut typed_scratch,
+        )
+        .unwrap();
+        assert_eq!(typed_u16, compat_u16);
 
-            let strided_compat = derive_optflow_mv_delta_8x8_strided_into(
-                &pred0_10,
-                2,
-                &pred1_10,
-                3,
-                stride,
-                BitDepth::Ten,
-                [1, -1],
-            )
-            .unwrap();
-            let strided_typed = derive_optflow_mv_delta_8x8_strided_into_with(
-                backend,
-                &pred0_10,
-                2,
-                &pred1_10,
-                3,
-                stride,
-                BitDepth::Ten,
-                [1, -1],
-            )
-            .unwrap();
-            assert_eq!(strided_typed, strided_compat);
+        let strided_compat = derive_optflow_mv_delta_8x8_strided_into(
+            &pred0_10,
+            2,
+            &pred1_10,
+            3,
+            stride,
+            BitDepth::Ten,
+            [1, -1],
+        )
+        .unwrap();
+        let strided_typed = derive_optflow_mv_delta_8x8_strided_into_with(
+            backend,
+            &pred0_10,
+            2,
+            &pred1_10,
+            3,
+            stride,
+            BitDepth::Ten,
+            [1, -1],
+        )
+        .unwrap();
+        assert_eq!(strided_typed, strided_compat);
 
-            let rows_u8: [[u64; 8]; 2] = core::array::from_fn(|p| {
-                core::array::from_fn(|r| {
-                    let base = r * 8 + p * 31;
-                    u64::from_le_bytes(core::array::from_fn(|c| ((base + c * 19) % 256) as u8))
-                })
-            });
-            assert_eq!(
-                optflow_unit_8x8_u8_with(backend, rows_u8, [2, -1], Some(16)).unwrap(),
-                optflow_unit_8x8_u8(rows_u8, [2, -1], Some(16)).unwrap(),
-            );
+        let rows_u8: [[u64; 8]; 2] = core::array::from_fn(|p| {
+            core::array::from_fn(|r| {
+                let base = r * 8 + p * 31;
+                u64::from_le_bytes(core::array::from_fn(|c| ((base + c * 19) % 256) as u8))
+            })
+        });
+        assert_eq!(
+            optflow_unit_8x8_u8_with(backend, rows_u8, [2, -1], Some(16)).unwrap(),
+            optflow_unit_8x8_u8(rows_u8, [2, -1], Some(16)).unwrap(),
+        );
 
-            let rows_u16: [[[u16; 8]; 8]; 2] = core::array::from_fn(|p| {
-                core::array::from_fn(|r| {
-                    core::array::from_fn(|c| ((r * 37 + c * 53 + p * 41) % 1024) as u16)
-                })
-            });
-            assert_eq!(
-                optflow_unit_8x8_u16_with(backend, rows_u16, BitDepth::Ten, [1, -2], Some(8))
-                    .unwrap(),
-                optflow_unit_8x8_u16(rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
-            );
-        }
-
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
+        let rows_u16: [[[u16; 8]; 8]; 2] = core::array::from_fn(|p| {
+            core::array::from_fn(|r| {
+                core::array::from_fn(|c| ((r * 37 + c * 53 + p * 41) % 1024) as u16)
+            })
+        });
+        assert_eq!(
+            optflow_unit_8x8_u16_with(backend, rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
+            optflow_unit_8x8_u16(rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
         );
     }
 }

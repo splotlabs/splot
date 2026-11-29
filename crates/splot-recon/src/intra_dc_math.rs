@@ -6,6 +6,8 @@
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
 
 use crate::intra::{IntraDcEdge, IntraRectBlockSize};
+#[cfg(target_arch = "x86_64")]
+use crate::wide_kernels::{PaethFn, WideKernels};
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
 pub(crate) const DIV_LUT_BITS: u8 = 7;
@@ -81,8 +83,7 @@ pub(crate) trait IntraLaneSample: ReconSample + crate::SummedSample {
 
     /// The PAETH entry of `kernels` for this sample type.
     #[cfg(target_arch = "x86_64")]
-    fn wide_paeth(kernels: &crate::wide_kernels::WideKernels)
-    -> crate::wide_kernels::PaethFn<Self>;
+    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self>;
 }
 
 impl IntraLaneSample for u16 {
@@ -120,9 +121,7 @@ impl IntraLaneSample for u16 {
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn wide_paeth(
-        kernels: &crate::wide_kernels::WideKernels,
-    ) -> crate::wide_kernels::PaethFn<Self> {
+    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self> {
         kernels.paeth_u16
     }
 }
@@ -164,9 +163,7 @@ impl IntraLaneSample for u8 {
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn wide_paeth(
-        kernels: &crate::wide_kernels::WideKernels,
-    ) -> crate::wide_kernels::PaethFn<Self> {
+    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self> {
         kernels.paeth_u8
     }
 }

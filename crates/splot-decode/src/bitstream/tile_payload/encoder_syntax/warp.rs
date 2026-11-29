@@ -162,7 +162,7 @@ impl IntraTileSyntax {
         state
             .tile
             .predict_warp_luma(
-                self.backend.backend(),
+                self.backend,
                 &leaf.frontier,
                 motion,
                 &mut self.recon.workspace,

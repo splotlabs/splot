@@ -165,17 +165,7 @@ pub(crate) struct ScalarLr;
 #[cfg(test)]
 impl TargetScope for ScalarLr {
     fn scope<R>(self, body: impl FnOnce() -> R) -> R {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let sse2 = fearless_simd::Level::new()
-                .as_sse2()
-                .expect("x86_64 always supports sse2");
-            sse2.vectorize(body)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            baseline_simd!(simd => simd.scope(body))
-        }
+        body()
     }
 }
 
@@ -1212,7 +1202,7 @@ mod tests {
     use super::{
         BaselineLr, LaneClass, ScalarLr, TapPairs, TypedLr, in_lane_weights, pattern_weights,
     };
-    use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+    use splot_core::simd::{SimdPolicy, resolve_backend};
 
     struct Twelve;
     impl TapPairs for Twelve {
@@ -1229,17 +1219,6 @@ mod tests {
     }
 
     fn check<F: TapPairs>(next: &mut impl FnMut() -> i16) {
-        struct Scope<'a, F>(
-            &'a mut Vec<[super::MaddWeights; 9]>,
-            [&'a LaneClass; 4],
-            core::marker::PhantomData<F>,
-        );
-        impl<F: TapPairs> Scope<'_, F> {
-            fn run(self, backend: SimdBackend) {
-                self.0
-                    .push(pattern_weights::<_, F>(TypedLr(backend), self.1));
-            }
-        }
         let Some(t) = fearless_simd::Level::baseline().as_avx2() else {
             return;
         };
@@ -1252,9 +1231,10 @@ mod tests {
             let in_lane = in_lane_weights(t, cells, pairs);
             assert_eq!(in_lane, pattern_weights::<_, F>(BaselineLr, cells));
             if let Some(backend) = resolved {
-                let mut got = Vec::with_capacity(1);
-                Scope::<F>(&mut got, cells, core::marker::PhantomData).run(backend.backend());
-                assert_eq!(got[0], in_lane);
+                assert_eq!(
+                    pattern_weights::<_, F>(TypedLr(backend.backend()), cells),
+                    in_lane
+                );
             }
             if cells[1] != cells[2] {
                 assert_ne!(pattern_weights::<_, F>(ScalarLr, cells), in_lane);
@@ -1288,7 +1268,7 @@ mod backend_tests {
         Classes, LaneClass, ScalarLr, TapPairs, TypedLr, filter_run, filter16, run_weights,
     };
     use crate::math::round2_i32;
-    use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+    use splot_core::simd::{SimdPolicy, resolve_backend};
 
     struct SmallTaps;
 
@@ -1405,14 +1385,11 @@ mod backend_tests {
 
     #[test]
     fn cell_order_and_lane_layout_match_scalar_across_backends() {
-        fn verify_scope(backend: SimdBackend) {
-            verify_run(TypedLr(backend));
-        }
         verify_run(ScalarLr);
-        verify_scope(
+        verify_run(TypedLr(
             resolve_backend(SimdPolicy::Auto)
                 .expect("supported host baseline")
                 .backend(),
-        );
+        ));
     }
 }

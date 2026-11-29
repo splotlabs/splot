@@ -1082,118 +1082,113 @@ mod tests {
 
     #[test]
     fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-        fn check(backend: SimdBackend) {
-            let (w, h, stride) = (16, 8, 20);
-            let preds16: [Vec<i16>; 2] = [
-                (0..w * h)
-                    .map(|i| ((i * 53) % 8000) as i16 - 2000)
-                    .collect(),
-                (0..w * h)
-                    .map(|i| ((i * 79) % 8000) as i16 - 1500)
-                    .collect(),
-            ];
-            let mask: Vec<u8> = (0..w * h).map(|i| ((i * 11) % 65) as u8).collect();
-            let mut compat_u8 = vec![0x33u8; stride * h];
-            let mut typed_u8 = Vec::from(compat_u8.as_slice());
-            blend_mask_u8(
-                &mut compat_u8,
-                stride,
-                [&preds16[0], &preds16[1]],
-                &mask,
-                (w, h),
-            );
-            blend_mask_u8_with(
-                backend,
-                &mut typed_u8,
-                stride,
-                [&preds16[0], &preds16[1]],
-                &mask,
-                (w, h),
-            );
-            assert_eq!(typed_u8, compat_u8);
-
-            let mut mask_compat = vec![0u8; (w / 2) * (h / 2)];
-            let mut mask_typed = vec![0u8; (w / 2) * (h / 2)];
-            blend_diff_weighted_u8(
-                &mut compat_u8,
-                stride,
-                [&preds16[0], &preds16[1]],
-                (w, h),
-                true,
-                Some((&mut mask_compat, w / 2, (1, 1))),
-            );
-            blend_diff_weighted_u8_with(
-                backend,
-                &mut typed_u8,
-                stride,
-                [&preds16[0], &preds16[1]],
-                (w, h),
-                true,
-                Some((&mut mask_typed, w / 2, (1, 1))),
-            );
-            assert_eq!(typed_u8, compat_u8);
-            assert_eq!(mask_typed, mask_compat);
-
-            let preds32: [Vec<i32>; 2] = [
-                (0..w * h)
-                    .map(|i| (i as i32 * 131) % 16000 - 4000)
-                    .collect(),
-                (0..w * h).map(|i| (i as i32 * 97) % 16000 - 3000).collect(),
-            ];
-            let mut compat_u16 = vec![17u16; stride * h];
-            let mut typed_u16 = Vec::from(compat_u16.as_slice());
-            blend_mask_wide(
-                &mut compat_u16,
-                stride,
-                [&preds32[0], &preds32[1]],
-                &mask,
-                (w, h),
-                BitDepth::Ten,
-            );
-            blend_mask_wide_with(
-                backend,
-                &mut typed_u16,
-                stride,
-                [&preds32[0], &preds32[1]],
-                &mask,
-                (w, h),
-                BitDepth::Ten,
-            );
-            assert_eq!(typed_u16, compat_u16);
-
-            blend_diff_weighted_wide(
-                &mut compat_u16,
-                stride,
-                [&preds32[0], &preds32[1]],
-                (w, h),
-                (false, BitDepth::Ten),
-                Some((&mut mask_compat, w / 2, (1, 0))),
-            );
-            blend_diff_weighted_wide_with(
-                backend,
-                &mut typed_u16,
-                stride,
-                [&preds32[0], &preds32[1]],
-                (w, h),
-                (false, BitDepth::Ten),
-                Some((&mut mask_typed, w / 2, (1, 0))),
-            );
-            assert_eq!(typed_u16, compat_u16);
-            assert_eq!(mask_typed, mask_compat);
-
-            let mut sub_compat = vec![0u8; (w / 2) * (h / 2)];
-            let mut sub_typed = vec![0u8; (w / 2) * (h / 2)];
-            subsample_mask(&mask, w, &mut sub_compat, w / 2, 1);
-            subsample_mask_with(backend, &mask, w, &mut sub_typed, w / 2, 1);
-            assert_eq!(sub_typed, sub_compat);
-        }
-
-        check(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("auto backend")
-                .backend(),
+        let backend = resolve_backend(SimdPolicy::Auto)
+            .expect("auto backend")
+            .backend();
+        let (w, h, stride) = (16, 8, 20);
+        let preds16: [Vec<i16>; 2] = [
+            (0..w * h)
+                .map(|i| ((i * 53) % 8000) as i16 - 2000)
+                .collect(),
+            (0..w * h)
+                .map(|i| ((i * 79) % 8000) as i16 - 1500)
+                .collect(),
+        ];
+        let mask: Vec<u8> = (0..w * h).map(|i| ((i * 11) % 65) as u8).collect();
+        let mut compat_u8 = vec![0x33u8; stride * h];
+        let mut typed_u8 = Vec::from(compat_u8.as_slice());
+        blend_mask_u8(
+            &mut compat_u8,
+            stride,
+            [&preds16[0], &preds16[1]],
+            &mask,
+            (w, h),
         );
+        blend_mask_u8_with(
+            backend,
+            &mut typed_u8,
+            stride,
+            [&preds16[0], &preds16[1]],
+            &mask,
+            (w, h),
+        );
+        assert_eq!(typed_u8, compat_u8);
+
+        let mut mask_compat = vec![0u8; (w / 2) * (h / 2)];
+        let mut mask_typed = vec![0u8; (w / 2) * (h / 2)];
+        blend_diff_weighted_u8(
+            &mut compat_u8,
+            stride,
+            [&preds16[0], &preds16[1]],
+            (w, h),
+            true,
+            Some((&mut mask_compat, w / 2, (1, 1))),
+        );
+        blend_diff_weighted_u8_with(
+            backend,
+            &mut typed_u8,
+            stride,
+            [&preds16[0], &preds16[1]],
+            (w, h),
+            true,
+            Some((&mut mask_typed, w / 2, (1, 1))),
+        );
+        assert_eq!(typed_u8, compat_u8);
+        assert_eq!(mask_typed, mask_compat);
+
+        let preds32: [Vec<i32>; 2] = [
+            (0..w * h)
+                .map(|i| (i as i32 * 131) % 16000 - 4000)
+                .collect(),
+            (0..w * h).map(|i| (i as i32 * 97) % 16000 - 3000).collect(),
+        ];
+        let mut compat_u16 = vec![17u16; stride * h];
+        let mut typed_u16 = Vec::from(compat_u16.as_slice());
+        blend_mask_wide(
+            &mut compat_u16,
+            stride,
+            [&preds32[0], &preds32[1]],
+            &mask,
+            (w, h),
+            BitDepth::Ten,
+        );
+        blend_mask_wide_with(
+            backend,
+            &mut typed_u16,
+            stride,
+            [&preds32[0], &preds32[1]],
+            &mask,
+            (w, h),
+            BitDepth::Ten,
+        );
+        assert_eq!(typed_u16, compat_u16);
+
+        blend_diff_weighted_wide(
+            &mut compat_u16,
+            stride,
+            [&preds32[0], &preds32[1]],
+            (w, h),
+            (false, BitDepth::Ten),
+            Some((&mut mask_compat, w / 2, (1, 0))),
+        );
+        blend_diff_weighted_wide_with(
+            backend,
+            &mut typed_u16,
+            stride,
+            [&preds32[0], &preds32[1]],
+            (w, h),
+            (false, BitDepth::Ten),
+            Some((&mut mask_typed, w / 2, (1, 0))),
+        );
+        assert_eq!(typed_u16, compat_u16);
+        assert_eq!(mask_typed, mask_compat);
+
+        let mut sub_compat = vec![0u8; (w / 2) * (h / 2)];
+        let mut sub_typed = vec![0u8; (w / 2) * (h / 2)];
+        subsample_mask(&mask, w, &mut sub_compat, w / 2, 1);
+        subsample_mask_with(backend, &mask, w, &mut sub_typed, w / 2, 1);
+        assert_eq!(sub_typed, sub_compat);
     }
 }

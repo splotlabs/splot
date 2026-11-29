@@ -416,17 +416,12 @@ fn measure_wide_grain_noise_rows() {
                     .unwrap();
             })
         };
-        let _ = (narrow(), wide());
         println!("depth,width,round,avx2_ns_per_row,avx512_ns_per_row");
-        for round in 0..12 {
-            let (avx2, avx512) = if round % 2 == 0 {
-                (narrow(), wide())
-            } else {
-                let avx512 = wide();
-                (narrow(), avx512)
-            };
-            println!("{depth},{},{},{avx2:.2},{avx512:.2}", row.len(), round + 1);
-        }
+        crate::wide_kernels::test_support::alternate(
+            &format!("{depth},{}", row.len()),
+            narrow,
+            wide,
+        );
     }
 
     let level = Level::new();
@@ -440,10 +435,9 @@ fn measure_wide_grain_noise_rows() {
 #[test]
 fn wide_luma_lookup_matches_the_exact_table() {
     use super::{NoiseParams, add_luma_noise, noisy_row_scalar};
-    use fearless_simd::{Level, Simd};
+    use fearless_simd::Simd;
 
-    let Some(simd) = Level::new().as_avx512() else {
-        assert!(std::env::var_os("SPLOT_REQUIRE_AVX512").is_none());
+    let Some(simd) = crate::wide_kernels::test_support::native_avx512() else {
         return;
     };
     let mut rng = TestRng(0x69c7_1941_9f31_5afa);

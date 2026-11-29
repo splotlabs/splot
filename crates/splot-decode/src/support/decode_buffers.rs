@@ -61,9 +61,7 @@ impl DecodeBuffers {
     /// The kernels of the decode behind `buffers`; work outside a decode,
     /// which has none, selected none.
     pub(crate) fn kernels_of(buffers: Option<&Arc<Self>>) -> splot_recon::KernelSelection {
-        buffers.map_or_else(splot_recon::KernelSelection::default, |buffers| {
-            buffers.kernels
-        })
+        buffers.map(|buffers| buffers.kernels).unwrap_or_default()
     }
 
     /// The frame-sized plane storage, which reconstruction workspaces name so
