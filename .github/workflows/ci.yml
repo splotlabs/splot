@@ -135,7 +135,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
+        # Compiling these crates at the dev profile's opt-level 2, with each
+        # kernel built for both levels, is most of the job; the tests run in seconds.
+        run: >-
+          cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
+          --config 'profile.dev.package.splot-core.opt-level=0'
+          --config 'profile.dev.package.splot-parallel.opt-level=0'
+          --config 'profile.dev.package.splot-recon.opt-level=0'
+          --config 'profile.dev.package.splot-decode.opt-level=0'
 
       # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
       - name: Remove workspace artifacts before the cache save
