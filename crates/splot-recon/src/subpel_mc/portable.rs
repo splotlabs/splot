@@ -161,16 +161,16 @@ pub(super) fn copy_compound_u16<S: Simd>(
     output: &mut [u16],
     stride: usize,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (w, h) = (blocks[0].w, blocks[0].h);
         let max_v = u16x8::splat(simd, max);
         if forward == 8 {
             if w == 4 {
                 for row in 0..h {
-                    let a =
-                        u16::lanes(simd, blocks[0].source, blocks[0].start(row)).bitcast::<u16x8<S>>();
-                    let b =
-                        u16::lanes(simd, blocks[1].source, blocks[1].start(row)).bitcast::<u16x8<S>>();
+                    let a = u16::lanes(simd, blocks[0].source, blocks[0].start(row))
+                        .bitcast::<u16x8<S>>();
+                    let b = u16::lanes(simd, blocks[1].source, blocks[1].start(row))
+                        .bitcast::<u16x8<S>>();
                     let lanes = ((a | b) - ((a ^ b) >> 1)).min(max_v).to_array();
                     if let Some(slot) = output
                         .get_mut(row * stride..)
@@ -183,7 +183,8 @@ pub(super) fn copy_compound_u16<S: Simd>(
             }
             if w.is_multiple_of(8) {
                 for row in 0..h {
-                    let (s0, s1, out_row) = (blocks[0].start(row), blocks[1].start(row), row * stride);
+                    let (s0, s1, out_row) =
+                        (blocks[0].start(row), blocks[1].start(row), row * stride);
                     let (Some(src0), Some(src1), Some(dst)) = (
                         blocks[0].source.get(s0..s0 + w),
                         blocks[1].source.get(s1..s1 + w),
@@ -454,14 +455,14 @@ fn copy_wide<S: Simd>(
     stride: usize,
     max: u16x8<S>,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let clip = {
             #[inline(always)]
             |slot: &mut [u16; 8], lanes: &[u16; 8]| {
-            u16x8::load_array_ref(simd, lanes)
-                .min(max)
-                .store_array(slot);
-        }
+                u16x8::load_array_ref(simd, lanes)
+                    .min(max)
+                    .store_array(slot);
+            }
         };
         let w = block.w;
         for row in 0..block.h {
@@ -485,7 +486,7 @@ fn copy_wide<S: Simd>(
 
 #[inline(never)]
 fn copy<S: Simd, T: Lanes>(simd: S, block: &Block<'_, T>, sink: &mut Sink<'_>) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (w, h) = (block.w, block.h);
         match sink {
             Sink::PutWide {
@@ -598,7 +599,9 @@ fn copy<S: Simd, T: Lanes>(simd: S, block: &Block<'_, T>, sink: &mut Sink<'_>) {
                             _ => {
                                 let (low, high) = (low.to_array(), high.to_array());
                                 let lanes =
-                                    core::array::from_fn(|i| if i < 4 { low[i] } else { high[i - 4] });
+                                    core::array::from_fn(
+                                        |i| if i < 4 { low[i] } else { high[i - 4] },
+                                    );
                                 store(output, at, count, lanes);
                             }
                         }
@@ -847,16 +850,16 @@ fn load4_pred0<S: Simd, P: Copy + Into<i32>>(simd: S, pred0: &[P], at: usize) ->
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
 #[inline(always)]
 fn emit4<S: Simd>(simd: S, sink: &mut Sink<'_>, w: usize, row: usize, low: i32x4<S>) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let blended = {
             #[inline(always)]
             |first: i32x4<S>, forward: i32| {
-            if forward == 8 {
-                (first + low + 16) >> 5
-            } else {
-                (first * forward + low * (16 - forward) + 128) >> 8
+                if forward == 8 {
+                    (first + low + 16) >> 5
+                } else {
+                    (first * forward + low * (16 - forward) + 128) >> 8
+                }
             }
-        }
         };
         match sink {
             Sink::Put { output, stride } => {
@@ -962,33 +965,33 @@ fn emit<S: Simd>(
     col: usize,
     (low, high): (i32x4<S>, i32x4<S>),
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let count = (w - col).min(8);
         let clipped = {
             #[inline(always)]
             |low: i32x4<S>, high: i32x4<S>, max: i32| {
-            low.max(0)
-                .min(max)
-                .narrow(high.max(0).min(max))
-                .bitcast::<u16x8<S>>()
-        }
+                low.max(0)
+                    .min(max)
+                    .narrow(high.max(0).min(max))
+                    .bitcast::<u16x8<S>>()
+            }
         };
         let at = row * w + col;
         let blended = {
             #[inline(always)]
             |(first, second): (i32x4<S>, i32x4<S>), forward: i32| {
-            let blend = {
-            #[inline(always)]
-            |first: i32x4<S>, second: i32x4<S>| {
-                if forward == 8 {
-                    (first + second + 16) >> 5
-                } else {
-                    (first * forward + second * (16 - forward) + 128) >> 8
-                }
+                let blend = {
+                    #[inline(always)]
+                    |first: i32x4<S>, second: i32x4<S>| {
+                        if forward == 8 {
+                            (first + second + 16) >> 5
+                        } else {
+                            (first * forward + second * (16 - forward) + 128) >> 8
+                        }
+                    }
+                };
+                (blend(first, low), blend(second, high))
             }
-        };
-            (blend(first, low), blend(second, high))
-        }
         };
         match sink {
             Sink::Put { output, stride } => {

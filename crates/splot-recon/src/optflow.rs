@@ -242,7 +242,7 @@ fn block_deltas<S: Simd, P: WindowSample>(
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
 ) -> Result<()> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let shift = unit_size.trailing_zeros();
         let columns = width >> shift;
         let mut y = 0;

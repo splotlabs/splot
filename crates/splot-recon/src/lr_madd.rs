@@ -437,89 +437,89 @@ fn filter_run_groups<
     (output, stride): (&mut [O], usize),
     max_sample: u16,
 ) -> bool {
-    splot_core::in_scope!(backend => {
-            const MAX_ROWS: usize = 16;
-            let pairs = F::TAPS.len() / 2;
-            let span = end.saturating_sub(x) & !15;
-            if span == 0 || rows == 0 {
-                return true;
+    splot_core::in_scope!(backend, {
+        const MAX_ROWS: usize = 16;
+        let pairs = F::TAPS.len() / 2;
+        let span = end.saturating_sub(x) & !15;
+        if span == 0 || rows == 0 {
+            return true;
+        }
+        let need = rows + ROWS - 1;
+        let reach = span + REACH - 16;
+        let Some(first) = window.first().and_then(|row| row.get(x..x + reach)) else {
+            return false;
+        };
+        if need > MAX_ROWS || window.len() < need {
+            return false;
+        }
+        let mut source = [first; MAX_ROWS];
+        for (slot, row) in source.iter_mut().zip(window).take(need) {
+            match row.get(x..x + reach) {
+                Some(row) => *slot = row,
+                None => return false,
             }
-            let need = rows + ROWS - 1;
-            let reach = span + REACH - 16;
-            let Some(first) = window.first().and_then(|row| row.get(x..x + reach)) else {
+        }
+        let mut targets: [&mut [O]; MAX_ROWS] = Default::default();
+        let mut rest = output;
+        for (r, slot) in targets.iter_mut().enumerate().take(rows) {
+            let skip = if r == 0 {
+                Some(x)
+            } else {
+                stride.checked_sub(span)
+            };
+            let Some(after) = skip
+                .and_then(|skip| rest.get_mut(skip..))
+                .filter(|after| after.len() >= span)
+            else {
                 return false;
             };
-            if need > MAX_ROWS || window.len() < need {
+            (*slot, rest) = after.split_at_mut(span);
+        }
+        let uniform = match classes {
+            Classes::Uniform(class) => Some(run_weights::<L, F>(backend, [class; 4])),
+            Classes::Cells { .. } => None,
+        };
+        for (index, col) in (0..span).step_by(16).enumerate() {
+            let cell_weights;
+            let weights = match &uniform {
+                Some(weights) => weights,
+                None => match classes.group(index) {
+                    Some(cells) => {
+                        cell_weights = run_weights::<L, F>(backend, cells);
+                        &cell_weights
+                    }
+                    None => return false,
+                },
+            };
+            let Some(head) = first.get(col..).and_then(<[T]>::first_chunk::<REACH>) else {
                 return false;
-            }
-            let mut source = [first; MAX_ROWS];
-            for (slot, row) in source.iter_mut().zip(window).take(need) {
-                match row.get(x..x + reach) {
+            };
+            let mut group = [head; MAX_ROWS];
+            for (slot, row) in group.iter_mut().zip(&source).take(need) {
+                match row.get(col..).and_then(<[T]>::first_chunk::<REACH>) {
                     Some(row) => *slot = row,
                     None => return false,
                 }
             }
-            let mut targets: [&mut [O]; MAX_ROWS] = Default::default();
-            let mut rest = output;
-            for (r, slot) in targets.iter_mut().enumerate().take(rows) {
-                let skip = if r == 0 {
-                    Some(x)
-                } else {
-                    stride.checked_sub(span)
-                };
-                let Some(after) = skip
-                    .and_then(|skip| rest.get_mut(skip..))
-                    .filter(|after| after.len() >= span)
-                else {
+            for (r, target) in targets.iter_mut().enumerate().take(rows) {
+                let (Some(rows_of), Some(target)) = (
+                    group.get(r..).and_then(<[_]>::first_chunk::<ROWS>),
+                    target.get_mut(col..).and_then(<[O]>::first_chunk_mut::<16>),
+                ) else {
                     return false;
                 };
-                (*slot, rest) = after.split_at_mut(span);
+                O::store16(
+                    filter16::<L, F, T, ROWS, REACH>(
+                        backend,
+                        rows_of,
+                        &weights[..=pairs],
+                        max_sample,
+                    ),
+                    target,
+                );
             }
-            let uniform = match classes {
-                Classes::Uniform(class) => Some(run_weights::<L, F>(backend, [class; 4])),
-                Classes::Cells { .. } => None,
-            };
-            for (index, col) in (0..span).step_by(16).enumerate() {
-                let cell_weights;
-                let weights = match &uniform {
-                    Some(weights) => weights,
-                    None => match classes.group(index) {
-                        Some(cells) => {
-                            cell_weights = run_weights::<L, F>(backend, cells);
-                            &cell_weights
-                        }
-                        None => return false,
-                    },
-                };
-                let Some(head) = first.get(col..).and_then(<[T]>::first_chunk::<REACH>) else {
-                    return false;
-                };
-                let mut group = [head; MAX_ROWS];
-                for (slot, row) in group.iter_mut().zip(&source).take(need) {
-                    match row.get(col..).and_then(<[T]>::first_chunk::<REACH>) {
-                        Some(row) => *slot = row,
-                        None => return false,
-                    }
-                }
-                for (r, target) in targets.iter_mut().enumerate().take(rows) {
-                    let (Some(rows_of), Some(target)) = (
-                        group.get(r..).and_then(<[_]>::first_chunk::<ROWS>),
-                        target.get_mut(col..).and_then(<[O]>::first_chunk_mut::<16>),
-                    ) else {
-                        return false;
-                    };
-                    O::store16(
-                        filter16::<L, F, T, ROWS, REACH>(
-                            backend,
-                            rows_of,
-                            &weights[..=pairs],
-                            max_sample,
-                        ),
-                        target,
-                    );
-                }
-            }
-            true
+        }
+        true
     })
 }
 

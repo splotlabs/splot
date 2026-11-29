@@ -137,7 +137,7 @@ fn window_range<S: Simd, W: WindowRows>(
     limit: u16,
     range: impl Fn(u16x16<S>, u16x16<S>) -> u16,
 ) -> u16 {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (mut low, mut high) = (u16x16::splat(simd, u16::MAX), u16x16::splat(simd, 0));
         macro_rules! rows_range {
             ($($row:literal)*) => {
@@ -399,31 +399,31 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
     init: &HalfSums<S>,
     (pos, params): (&mut [[u16; 16]; 2], &GdfSymParams),
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let mut sums = [*init, *init];
         let load = {
-        #[inline(always)]
-        |row: usize, col: usize| -> i16x8<S> {
-            let row = window.row(row);
-            u16x8::from_slice(simd, &row[col + 8 * HALF..col + 8 * HALF + 8]).bitcast()
-        }
-    };
+            #[inline(always)]
+            |row: usize, col: usize| -> i16x8<S> {
+                let row = window.row(row);
+                u16x8::from_slice(simd, &row[col + 8 * HALF..col + 8 * HALF + 8]).bitcast()
+            }
+        };
         let lookup = {
-        #[inline(always)]
-        |table: &[u16; 8], odd: bool| -> i16x8<S> {
-            let table = u16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
-            let index = if odd { index + 8 } else { index };
-            simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
-        }
-    };
+            #[inline(always)]
+            |table: &[u16; 8], odd: bool| -> i16x8<S> {
+                let table = u16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
+                let index = if odd { index + 8 } else { index };
+                simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
+            }
+        };
         let lookup_weight = {
-        #[inline(always)]
-        |table: &[i16; 8], odd: bool| -> i16x8<S> {
-            let table = i16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
-            let index = if odd { index + 8 } else { index };
-            simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
-        }
-    };
+            #[inline(always)]
+            |table: &[i16; 8], odd: bool| -> i16x8<S> {
+                let table = i16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
+                let index = if odd { index + 8 } else { index };
+                simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
+            }
+        };
         let centers = [load(TAP_REACH, TAP_REACH), load(TAP_REACH + 1, TAP_REACH)];
         let zero = i16x8::splat(simd, 0);
         macro_rules! taps {
@@ -509,14 +509,14 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
     block: &GdfBlock,
     params: &GdfSymParams,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let factor = 2 * i32::from(params.scale);
         let odd = (classes & 1).simd_ne(i32x8::splat(simd, 0));
         let [b0, b1, b2] = params.bias.map(|bias| i32x8::splat(simd, bias * factor));
         let spread = {
-        #[inline(always)]
-        |blocks: i32x8<S>| simd.interleave_i32x8(blocks, blocks)
-    };
+            #[inline(always)]
+            |blocks: i32x8<S>| simd.interleave_i32x8(blocks, blocks)
+        };
         let (first, second, third) = (
             spread(odd.select(b1, b0)),
             spread(odd.select(b0, b1)),
@@ -529,15 +529,15 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         let parity =
             index.map(|index| (index.bitcast::<u16x8<S>>() & 2).simd_ne(u16x8::splat(simd, 0)));
         let init = {
-        #[inline(always)]
-        |half: usize| -> HalfSums<S> {
-            let half = {
-        #[inline(always)]
-        |pair: (i32x8<S>, i32x8<S>)| if half == 0 { pair.0 } else { pair.1 }
-    };
-            [half(first), half(second), half(third)]
-        }
-    };
+            #[inline(always)]
+            |half: usize| -> HalfSums<S> {
+                let half = {
+                    #[inline(always)]
+                    |pair: (i32x8<S>, i32x8<S>)| if half == 0 { pair.0 } else { pair.1 }
+                };
+                [half(first), half(second), half(third)]
+            }
+        };
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
             ($clip:literal, $comb:literal) => {{
@@ -645,7 +645,7 @@ impl GdfSample for u16 {
     }
 
     fn add_residuals<S: Simd>(simd: S, residuals: &[i8], output: &mut [Self], block: &GdfBlock) {
-        splot_core::in_scope!(simd => {
+        splot_core::in_scope!(simd, {
             let (residuals, _) = residuals.as_chunks::<16>();
             let (output, _) = output.as_chunks_mut::<16>();
             for (residuals, output) in residuals.iter().zip(output) {
@@ -672,7 +672,7 @@ impl GdfSample for u8 {
     }
 
     fn add_residuals<S: Simd>(simd: S, residuals: &[i8], output: &mut [Self], _block: &GdfBlock) {
-        splot_core::in_scope!(simd => {
+        splot_core::in_scope!(simd, {
             let (residual_pairs, residuals) = residuals.as_chunks::<32>();
             let (output_pairs, output) = output.as_chunks_mut::<32>();
             for (residuals, output) in residual_pairs.iter().zip(output_pairs) {
@@ -788,7 +788,7 @@ pub(super) fn sym_rows<O: GdfSample>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
-        return splot_core::in_scope!(avx2 => {
+        return splot_core::in_scope!(avx2, {
             let classes = i32x8::from_slice(avx2, &classes.map(|class| class.0));
             inlane::InLane.rows(avx2, window, output, classes, (block, params));
         });
@@ -975,7 +975,7 @@ fn padded_gradients<S: Simd>(
     start: usize,
     out: &mut GradChunk,
 ) -> Option<()> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let mut padded = [[0; 18]; 4];
         for (padded, row) in padded.iter_mut().zip(rows) {
             let tail = row.get(start..).unwrap_or_default();
@@ -1034,22 +1034,22 @@ fn classify_tiled_gradient_row<S: Simd>(
     classes: &mut [[i32; 8]],
     tables: &[[i16; 16]; 4],
 ) -> Option<()> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let scan = {
             #[inline(always)]
             |chunk: usize, out: &mut GradChunk, previous: &GradChunk| {
-            let start = TAP_REACH - 2 + 16 * chunk;
-            let rows = rows.each_ref().map(|row| {
-                row.get(start..)
-                    .and_then(<[u16]>::first_chunk::<18>)
-                    .unwrap_or(&[0; 18])
-            });
-            let grad = pair_gradients(simd, rows);
-            store_gradients(grad, out);
-            core::array::from_fn(|d| {
-                grad[d] + u16x16::from_slice(simd, &previous[d]).bitcast::<i16x16<S>>()
-            })
-        }
+                let start = TAP_REACH - 2 + 16 * chunk;
+                let rows = rows.each_ref().map(|row| {
+                    row.get(start..)
+                        .and_then(<[u16]>::first_chunk::<18>)
+                        .unwrap_or(&[0; 18])
+                });
+                let grad = pair_gradients(simd, rows);
+                store_gradients(grad, out);
+                core::array::from_fn(|d| {
+                    grad[d] + u16x16::from_slice(simd, &previous[d]).bitcast::<i16x16<S>>()
+                })
+            }
         };
         let (first, current) = current.split_first_mut()?;
         let (prior, previous) = previous.split_first()?;
@@ -1165,7 +1165,7 @@ pub(super) fn filter_run<O: GdfSample>(
 ) -> Option<()> {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
-        return splot_core::in_scope!(avx2 => {
+        return splot_core::in_scope!(avx2, {
             filter_run_with(backend, avx2, inlane::InLane, source, run, output, scratch)
         });
     }

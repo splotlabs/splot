@@ -1114,19 +1114,19 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     vectors: &avx2::PairVectors,
     max_sample: u16,
 ) -> bool {
-    splot_core::in_scope!(token => {
+    splot_core::in_scope!(token, {
         let reads_luma = params.reads_luma();
         let window = {
             #[inline(always)]
             |r: usize, c: usize| {
-            let chroma = avx2::half_window(chroma.get(r..)?, c)?;
-            let luma = if reads_luma {
-                avx2::half_window(luma_ds.get(r..)?, c)?
-            } else {
-                avx2::NO_HALF_LUMA
-            };
-            Some((chroma, luma))
-        }
+                let chroma = avx2::half_window(chroma.get(r..)?, c)?;
+                let luma = if reads_luma {
+                    avx2::half_window(luma_ds.get(r..)?, c)?
+                } else {
+                    avx2::NO_HALF_LUMA
+                };
+                Some((chroma, luma))
+            }
         };
         let columns = [0, params.width - 8];
         let rows = params.height;

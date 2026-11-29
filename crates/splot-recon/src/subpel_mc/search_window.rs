@@ -795,7 +795,7 @@ pub(super) mod generic {
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
     #[inline(always)]
     fn blend<S: Simd>(simd: S, phase: u8, top: u16x8<S>, bottom: u16x8<S>) -> u16x8<S> {
-        splot_core::in_scope!(simd => {
+        splot_core::in_scope!(simd, {
             let weights = (
                 u16x8::splat(simd, 16 - u16::from(phase)),
                 u16x8::splat(simd, u16::from(phase)),

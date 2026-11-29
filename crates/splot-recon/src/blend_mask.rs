@@ -507,16 +507,16 @@ fn wide_blend<S: Simd>(
     mask: i16x8<S>,
     max: i32,
 ) -> [i32x4<S>; 2] {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (low, high) = mask.widen();
         let half = {
-        #[inline(always)]
-        |half: usize, mask: i32x4<S>| {
-            let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-            let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-            (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max)
-        }
-    };
+            #[inline(always)]
+            |half: usize, mask: i32x4<S>| {
+                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
+                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
+                (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max)
+            }
+        };
         [half(0, low), half(1, high)]
     })
 }
@@ -530,15 +530,15 @@ fn wide_weight<S: Simd>(
     flip: i16x8<S>,
     (round, shift): (i32, u32),
 ) -> i16x8<S> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let half = {
-        #[inline(always)]
-        |half: usize| {
-            let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-            let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-            ((((p0 - p1).abs() + round) >> shift) + 38).min(64)
-        }
-    };
+            #[inline(always)]
+            |half: usize| {
+                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
+                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
+                ((((p0 - p1).abs() + round) >> shift) + 38).min(64)
+            }
+        };
         (flip - half(0).narrow(half(1))).abs()
     })
 }
@@ -714,7 +714,7 @@ fn small_tail<P: Copy + Default, O: Copy + Default, const W: usize>(
 /// 8 == 0`) and stores the weights it returns as the chroma mask.
 #[expect(
     clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
+    reason = "inlines with `weighted` into its caller's target-feature scope"
 )]
 #[inline(always)]
 fn diff_block<S: Simd, P: Copy, O: Copy>(

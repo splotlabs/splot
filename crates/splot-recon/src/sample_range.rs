@@ -137,7 +137,7 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
     samples: &[T],
     every_second: bool,
 ) -> u32 {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (chunks, rest) = samples.as_chunks::<16>();
         let mask = u16x16::from_slice(
             simd,
@@ -150,12 +150,12 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
             }),
         );
         let add = {
-        #[inline(always)]
-        |sum: fearless_simd::u32x8<S>, group: &[T; 16]| {
-            let (low, high) = simd.widen_u16x16(T::lanes(simd, group) & mask);
-            sum + low + high
-        }
-    };
+            #[inline(always)]
+            |sum: fearless_simd::u32x8<S>, group: &[T; 16]| {
+                let (low, high) = simd.widen_u16x16(T::lanes(simd, group) & mask);
+                sum + low + high
+            }
+        };
         let mut sum = chunks
             .iter()
             .fold(fearless_simd::u32x8::splat(simd, 0), add);

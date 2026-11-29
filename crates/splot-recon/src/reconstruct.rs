@@ -523,7 +523,7 @@ fn add_residual_u16_tail<S: Simd>(
     max: i32,
     out: &mut [u16],
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let len = out.len().min(residual.len());
         let mut start = 0;
         if let (Some(slot), Some(res)) = (out.first_chunk::<4>(), residual.first_chunk::<4>()) {

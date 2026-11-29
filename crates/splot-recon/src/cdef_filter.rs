@@ -1457,7 +1457,7 @@ fn cdef_filter_block_to_valid_stride_simd<
     out: &mut [T],
     out_stride: usize,
 ) -> bool {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         const SPAN: usize = 7 * CDEF_PADDED_SIDE + 8;
         let (w, h) = (w.min(8), h.min(8));
         let mut block = [0u16; 64];
@@ -1495,7 +1495,7 @@ fn cdef_publish_block<S: SimdToken, T: ReconSample>(
     out: &mut [T],
     out_stride: usize,
 ) -> Option<()> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         for (row, lanes) in block.as_chunks::<8>().0.iter().enumerate().take(h) {
             let start = row.checked_mul(out_stride)?;
             if let Some(out) = T::u8_slice_mut(&mut *out) {
@@ -1583,7 +1583,7 @@ fn cdef_filter_block_chroma_pair_rows<S: SimdToken>(
     filter: &CdefBlockFilter,
     out: &mut [u16; CDEF_PAIR_OUTPUT],
 ) -> bool {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         if h > 4 {
             return false;
         }

@@ -1163,48 +1163,48 @@ fn filter_luma_segment_simd<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
     class: &PreparedLumaClass,
     max_sample: u16,
 ) {
-    splot_core::in_scope!(backend => {
-            let weights = lr_madd::run_weights::<L, LumaTaps>(backend, [class; 4]);
-            let weights = &weights[..=MADD_PAIRS];
-            let len = filtered.len();
-            let mut copy = [[T::default(); CELL_REACH]; LUMA_WINDOW_ROWS];
-            let mut col = 0usize;
-            while col < len {
-                let at = if len >= 16 { col.min(len - 16) } else { 0 };
-                let window = cell_window(rows, c0 + at);
-                let values = if let Some(window) = window
-                    .as_ref()
-                    .and_then(|window| window.first_chunk::<LUMA_WINDOW_ROWS>())
-                {
-                    lr_madd::filter16::<L, LumaTaps, T, LUMA_WINDOW_ROWS, CELL_REACH>(
-                        backend, window, weights, max_sample,
-                    )
-                } else {
-                    for (row, copy) in rows.iter().zip(&mut copy) {
-                        let source = row.get(c0 + at..).unwrap_or_default();
-                        let source = &source[..source.len().min(CELL_REACH)];
-                        *copy = [T::default(); CELL_REACH];
-                        copy[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-padded window row
-                    }
-                    let window = copy.each_ref();
-                    lr_madd::filter16::<L, LumaTaps, T, LUMA_WINDOW_ROWS, CELL_REACH>(
-                        backend, &window, weights, max_sample,
-                    )
-                };
-                if let Some(slot) = filtered
-                    .get_mut(at..)
-                    .and_then(<[O]>::first_chunk_mut::<16>)
-                {
-                    O::store16(values, slot);
-                } else {
-                    let mut lanes = [O::from_u16(0); 16];
-                    O::store16(values, &mut lanes);
-                    let tail = &mut filtered[at..];
-                    let len = tail.len().min(16);
-                    tail[..len].copy_from_slice(&lanes[..len]); // splot-copy-ok: the columns of a block narrower than one lane group
+    splot_core::in_scope!(backend, {
+        let weights = lr_madd::run_weights::<L, LumaTaps>(backend, [class; 4]);
+        let weights = &weights[..=MADD_PAIRS];
+        let len = filtered.len();
+        let mut copy = [[T::default(); CELL_REACH]; LUMA_WINDOW_ROWS];
+        let mut col = 0usize;
+        while col < len {
+            let at = if len >= 16 { col.min(len - 16) } else { 0 };
+            let window = cell_window(rows, c0 + at);
+            let values = if let Some(window) = window
+                .as_ref()
+                .and_then(|window| window.first_chunk::<LUMA_WINDOW_ROWS>())
+            {
+                lr_madd::filter16::<L, LumaTaps, T, LUMA_WINDOW_ROWS, CELL_REACH>(
+                    backend, window, weights, max_sample,
+                )
+            } else {
+                for (row, copy) in rows.iter().zip(&mut copy) {
+                    let source = row.get(c0 + at..).unwrap_or_default();
+                    let source = &source[..source.len().min(CELL_REACH)];
+                    *copy = [T::default(); CELL_REACH];
+                    copy[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-padded window row
                 }
-                col = at + 16;
+                let window = copy.each_ref();
+                lr_madd::filter16::<L, LumaTaps, T, LUMA_WINDOW_ROWS, CELL_REACH>(
+                    backend, &window, weights, max_sample,
+                )
+            };
+            if let Some(slot) = filtered
+                .get_mut(at..)
+                .and_then(<[O]>::first_chunk_mut::<16>)
+            {
+                O::store16(values, slot);
+            } else {
+                let mut lanes = [O::from_u16(0); 16];
+                O::store16(values, &mut lanes);
+                let tail = &mut filtered[at..];
+                let len = tail.len().min(16);
+                tail[..len].copy_from_slice(&lanes[..len]); // splot-copy-ok: the columns of a block narrower than one lane group
             }
+            col = at + 16;
+        }
     });
 }
 

@@ -450,7 +450,7 @@ fn ibp_dc_lanes<S: Simd>(
     edge: u16x16<S>,
     inverse: u16x16<S>,
 ) -> u16x16<S> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         if wide {
             return blend_ibp_lanes(
                 simd,
@@ -475,7 +475,7 @@ pub(crate) fn blend_ibp_lanes<S: Simd>(
     edge: u16x16<S>,
     weight: u16x16<S>,
 ) -> u16x16<S> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let inverse = u16x16::splat(simd, IBP_WEIGHT_MAX) - weight;
         let round = 1 << (IBP_WEIGHT_SHIFT - 1);
         if !wide {

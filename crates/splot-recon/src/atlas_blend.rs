@@ -151,7 +151,7 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     alpha: &[A],
     depth: u32,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let alpha_max = 1 << depth;
         let bias = u32x4::splat(simd, alpha_max / 2);
         for ((out, foreground), mask) in canvas

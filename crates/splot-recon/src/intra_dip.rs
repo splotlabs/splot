@@ -305,7 +305,7 @@ fn predict_dip_samples<S: Simd, P: IntraLaneSample>(
     above: &[P],
     output: &mut [P],
 ) -> Option<()> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let inputs = (features, rows, left, above);
         match block.size.log2_width() {
             2 => dip_bands::<S, P, 4, 1>(simd, block, inputs, output),

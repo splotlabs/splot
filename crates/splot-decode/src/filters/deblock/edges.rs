@@ -117,7 +117,7 @@ impl<'a> Strengths<'a> {
     #[cold]
     #[inline(never)]
     fn of_distinct<S: Simd>(&mut self, simd: S, sides: [u16x16<S>; 2]) -> [u16x16<S>; 4] {
-        splot_core::in_scope!(simd => {
+        splot_core::in_scope!(simd, {
             let qindexes = sides.map(SimdBase::to_array);
             let mut words = [u16x16::splat(simd, 0); 4];
             let mut pending = u32::MAX;

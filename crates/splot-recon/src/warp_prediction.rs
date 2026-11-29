@@ -487,74 +487,79 @@ impl PreparedWarpPrediction {
         (output, stride): (&mut [T], usize),
         max_sample: i16,
     ) -> Result<()> {
-        splot_core::in_scope!(simd => {
-                if self.translation_two_tap_into(
-                    simd,
-                    reference,
-                    [x, y, width, height],
-                    output,
-                    stride,
-                    max_sample,
-                )? {
-                    return Ok(());
-                }
-                for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
-                    let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
-                    let row = WarpPredictBlockParams {
-                        block_x: x as i32,
-                        block_y: (y + local_y) as i32,
-                        ..self.params
+        splot_core::in_scope!(simd, {
+            if self.translation_two_tap_into(
+                simd,
+                reference,
+                [x, y, width, height],
+                output,
+                stride,
+                max_sample,
+            )? {
+                return Ok(());
+            }
+            for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
+                let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
+                let row = WarpPredictBlockParams {
+                    block_x: x as i32,
+                    block_y: (y + local_y) as i32,
+                    ..self.params
+                };
+                let written = match output.get_mut(local_y * stride..) {
+                    Some(target) if section_h == WARPED_BLOCK_SIZE => {
+                        let sections = width / WARPED_BLOCK_SIZE;
+                        eight_bit::put_row(
+                            runner,
+                            reference,
+                            &row,
+                            &self.shear,
+                            sections,
+                            target,
+                            stride,
+                        )
+                    }
+                    _ => 0,
+                };
+                for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
+                    if section < 64 && written >> section & 1 != 0 {
+                        continue;
+                    }
+                    let params = WarpPredictBlockParams {
+                        block_x: (x + local_x) as i32,
+                        ..row
                     };
-                    let written = match output.get_mut(local_y * stride..) {
-                        Some(target) if section_h == WARPED_BLOCK_SIZE => {
-                            let sections = width / WARPED_BLOCK_SIZE;
-                            eight_bit::put_row(
-                                runner,
-                                reference,
-                                &row,
-                                &self.shear,
-                                sections,
-                                target,
-                                stride,
-                            )
-                        }
-                        _ => 0,
-                    };
-                    for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
-                        if section < 64 && written >> section & 1 != 0 {
-                            continue;
-                        }
-                        let params = WarpPredictBlockParams {
-                            block_x: (x + local_x) as i32,
-                            ..row
-                        };
-                        let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
-                        let store = {
-            #[inline(always)]
-            |row: usize, rounded: i32x8<S>| {
+                    let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
+                    let store = {
+                        #[inline(always)]
+                        |row: usize, rounded: i32x8<S>| {
                             if row >= section_h {
                                 return Ok(());
                             }
                             let start = (local_y + row) * stride + local_x;
                             let (low, high) = rounded.split();
                             let target = &mut output[start..start + section_w];
-                            store_clipped_row(simd, target, low.saturating_narrow(high), max_sample);
+                            store_clipped_row(
+                                simd,
+                                target,
+                                low.saturating_narrow(high),
+                                max_sample,
+                            );
                             Ok(())
                         }
-        };
-                        warp_predict_section(
-                            runner,
-                            simd,
-                            reference,
-                            &params,
-                            &self.shear,
-                            INTER_ROUND1_NON_COMPOUND,
-                            store,
-                        )?;
-                    }
+                    };
+                    warp_predict_section(
+                        runner,
+                        simd,
+                        reference,
+                        &params,
+                        &self.shear,
+                        INTER_ROUND1_NON_COMPOUND,
+                        store,
+                    )?;
                 }
-                Ok(())
-            })
+            }
+            Ok(())
+        })
     }
 
     /// Predicts a whole translation-only block whose two phases both select a
@@ -1185,10 +1190,12 @@ fn row_invariant_intermediate<S: Simd, T: ReconSample>(
     (first_col, first_row): (usize, usize),
     intermediate: &mut Intermediate,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let weights = column_weights(
             simd,
-            core::array::from_fn(|col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4))),
+            core::array::from_fn(|col| {
+                warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4))
+            }),
         );
         for (row, intermediate) in intermediate.iter_mut().enumerate() {
             let [lo, hi] = warp_span(simd, reference.row(first_row + row), first_col);
@@ -1264,14 +1271,14 @@ fn two_tap_intermediate<S: Simd, T: ReconSample>(
     high: usize,
     intermediate: &mut Intermediate,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         for (row, intermediate) in intermediate.iter_mut().enumerate() {
             let source = reference.row(first_row + row);
             let start = first_col + TWO_TAP_FIRST;
             let load = {
-            #[inline(always)]
-            |col| warp_source_lanes(simd, source, col)
-        };
+                #[inline(always)]
+                |col| warp_source_lanes(simd, source, col)
+            };
             *intermediate = two_tap_horizontal(load, start, high).into();
         }
     });
@@ -1611,7 +1618,7 @@ fn build_intermediate<S: Simd, T: ReconSample>(
     projected: &ProjectedCenter,
     intermediate: &mut Intermediate,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let first_col = projected.x4_int.saturating_sub(7);
         let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
         for i1 in -7i32..8 {
@@ -1633,7 +1640,7 @@ fn build_interior_intermediate<S: Simd, T: ReconSample>(
     (first_col, first_row): (usize, usize),
     intermediate: &mut Intermediate,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         for (row, intermediate) in intermediate.iter_mut().enumerate() {
             let sx = projected.sx4 + shear.beta * (row as i32 - 7);
             let span = warp_span(simd, reference.row(first_row + row), first_col);

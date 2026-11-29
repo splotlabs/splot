@@ -279,7 +279,7 @@ pub(super) fn fullpel_u16_simd<S: Simd>(
     output: &mut [u16],
     stride: usize,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (forward, max) = clip;
         match (size, forward) {
             (4, 8) => fullpel_cell_u16::<_, 4>(simd, sources, origins, (8, max), output, stride),

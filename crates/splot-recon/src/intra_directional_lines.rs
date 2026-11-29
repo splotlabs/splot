@@ -534,31 +534,31 @@ fn store_short<P: Copy, const N: usize>(out: &mut [P], lanes: &[P; N]) {
 )]
 #[inline(always)]
 fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out: &mut [u16]) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let pair = {
-        #[inline(always)]
-        |low: i8, high: i8| {
-            i32x8::splat(simd, i32::from(low as i16 as u16) | i32::from(high) << 16)
-                .bitcast::<i16x16<S>>()
-        }
-    };
+            #[inline(always)]
+            |low: i8, high: i8| {
+                i32x8::splat(simd, i32::from(low as i16 as u16) | i32::from(high) << 16)
+                    .bitcast::<i16x16<S>>()
+            }
+        };
         let (taps01, taps23) = (pair(taps[0], taps[1]), pair(taps[2], taps[3]));
         let max = i32::from(max);
         store_chunks::<u16, 8>(out, |at| {
             let load = {
-        #[inline(always)]
-        |tap: usize| u16x8::from_slice(simd, &window[at + tap..at + tap + 8])
-    };
+                #[inline(always)]
+                |tap: usize| u16x8::from_slice(simd, &window[at + tap..at + tap + 8])
+            };
             let madd = {
-        #[inline(always)]
-        |near: u16x8<S>, far: u16x8<S>, weights: i16x16<S>| {
-                let pairs = simd.combine_u16x8(
-                    simd.zip_low_u16x8(near, far),
-                    simd.zip_high_u16x8(near, far),
-                );
-                simd.pairwise_dot_product_i16x16(pairs.bitcast::<i16x16<S>>(), weights)
-            }
-    };
+                #[inline(always)]
+                |near: u16x8<S>, far: u16x8<S>, weights: i16x16<S>| {
+                    let pairs = simd.combine_u16x8(
+                        simd.zip_low_u16x8(near, far),
+                        simd.zip_high_u16x8(near, far),
+                    );
+                    simd.pairwise_dot_product_i16x16(pairs.bitcast::<i16x16<S>>(), weights)
+                }
+            };
             let sum = madd(load(0), load(1), taps01) + madd(load(2), load(3), taps23);
             let values = ((sum + 64) >> 7).max(0).min(max);
             let (low, high) = simd.split_u32x8(values.bitcast());
@@ -577,7 +577,7 @@ fn small_lanes_u16<S: Simd>(
     max: u16,
     last: u16,
 ) -> [u16; 16] {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let load = {
             #[inline(always)]
             |t: usize| u16x16::from_slice(simd, &lanes.taps[t][..16])
@@ -590,27 +590,27 @@ fn small_lanes_u16<S: Simd>(
             (load(1) * (weight(1) >> 2) + load(2) * (weight(2) >> 2) + 16) >> 5
         } else {
             let zip = {
-            #[inline(always)]
-            |x: u16x16<S>, y: u16x16<S>| {
-                let ((x0, x1), (y0, y1)) = (simd.split_u16x16(x), simd.split_u16x16(y));
-                [
-                    simd.combine_u16x8(simd.zip_low_u16x8(x0, y0), simd.zip_high_u16x8(x0, y0)),
-                    simd.combine_u16x8(simd.zip_low_u16x8(x1, y1), simd.zip_high_u16x8(x1, y1)),
-                ]
-            }
-        };
+                #[inline(always)]
+                |x: u16x16<S>, y: u16x16<S>| {
+                    let ((x0, x1), (y0, y1)) = (simd.split_u16x16(x), simd.split_u16x16(y));
+                    [
+                        simd.combine_u16x8(simd.zip_low_u16x8(x0, y0), simd.zip_high_u16x8(x0, y0)),
+                        simd.combine_u16x8(simd.zip_low_u16x8(x1, y1), simd.zip_high_u16x8(x1, y1)),
+                    ]
+                }
+            };
             let madd = {
-            #[inline(always)]
-            |a: usize, b: usize| {
-                let (samples, weights) = (zip(load(a), load(b)), zip(weight(a), weight(b)));
-                [0, 1].map(|half| {
-                    simd.pairwise_dot_product_i16x16(
-                        samples[half].bitcast::<i16x16<S>>(),
-                        weights[half].bitcast::<i16x16<S>>(),
-                    )
-                })
-            }
-        };
+                #[inline(always)]
+                |a: usize, b: usize| {
+                    let (samples, weights) = (zip(load(a), load(b)), zip(weight(a), weight(b)));
+                    [0, 1].map(|half| {
+                        simd.pairwise_dot_product_i16x16(
+                            samples[half].bitcast::<i16x16<S>>(),
+                            weights[half].bitcast::<i16x16<S>>(),
+                        )
+                    })
+                }
+            };
             let (near, far) = (madd(0, 1), madd(2, 3));
             let max = i32::from(max);
             let [low, high] = [0, 1].map(|half| {
@@ -637,12 +637,12 @@ fn small_lanes_u16<S: Simd>(
 )]
 #[inline(always)]
 fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], out: &mut [u16]) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         store_chunks::<u16, 16>(out, |at| {
             let load = {
-            #[inline(always)]
-            |tap: usize| u16x16::from_slice(simd, &window[at + tap..at + tap + 16])
-        };
+                #[inline(always)]
+                |tap: usize| u16x16::from_slice(simd, &window[at + tap..at + tap + 16])
+            };
             ((load(1) * near + load(2) * far + 16) >> 5).into()
         });
     });
@@ -1216,43 +1216,43 @@ fn transpose_tiles<S: Simd>(
     output: &mut [u8],
     stride: usize,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let tile_width = if width >= 8 { 8 } else { 4 };
         let tile_rows = if height >= 8 { 8 } else { 4 };
         for c0 in (0..width).step_by(tile_width) {
             for r0 in (0..height).step_by(tile_rows) {
                 let column = {
-        #[inline(always)]
-        |c: usize| {
-                    let at = (c0 + c) * height + r0;
-                    columns
-                        .get(at..at + 16)
-                        .map_or(u8x16::splat(simd, 0), |lanes| {
-                            u8x16::from_slice(simd, lanes)
-                        })
-                }
-    };
+                    #[inline(always)]
+                    |c: usize| {
+                        let at = (c0 + c) * height + r0;
+                        columns
+                            .get(at..at + 16)
+                            .map_or(u8x16::splat(simd, 0), |lanes| {
+                                u8x16::from_slice(simd, lanes)
+                            })
+                    }
+                };
                 let pairs = {
-        #[inline(always)]
-        |a: usize| {
-                    simd.zip_low_u8x16(column(a), column(a + 1))
-                        .bitcast::<u16x8<S>>()
-                }
-    };
+                    #[inline(always)]
+                    |a: usize| {
+                        simd.zip_low_u8x16(column(a), column(a + 1))
+                            .bitcast::<u16x8<S>>()
+                    }
+                };
                 let (t0, t1) = (pairs(0), pairs(2));
                 let low: [u8x16<S>; 2] = [
                     simd.zip_low_u16x8(t0, t1).bitcast(),
                     simd.zip_high_u16x8(t0, t1).bitcast(),
                 ];
                 let mut store = {
-        #[inline(always)]
-        |row: usize, bytes: &[u8]| {
-                    let start = (r0 + row) * stride + c0;
-                    if let Some(out) = output.get_mut(start..start + bytes.len()) {
-                        out.copy_from_slice(bytes); // splot-copy-ok: publish one transposed tile row
+                    #[inline(always)]
+                    |row: usize, bytes: &[u8]| {
+                        let start = (r0 + row) * stride + c0;
+                        if let Some(out) = output.get_mut(start..start + bytes.len()) {
+                            out.copy_from_slice(bytes); // splot-copy-ok: publish one transposed tile row
+                        }
                     }
-                }
-    };
+                };
                 if tile_width == 4 {
                     for (half, rows) in low.iter().enumerate().take(tile_rows / 4) {
                         let bytes: [u8; 16] = (*rows).into();
@@ -1299,7 +1299,7 @@ fn transpose_tiles_u16<S: Simd>(
     output: &mut [u16],
     stride: usize,
 ) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let tile_width = if width >= 8 { 8 } else { 4 };
         let tile_rows = if height >= 8 { 8 } else { 4 };
         for c0 in (0..width).step_by(tile_width) {

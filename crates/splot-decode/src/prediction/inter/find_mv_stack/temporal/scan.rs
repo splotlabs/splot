@@ -716,7 +716,7 @@ fn deinterleave<S: Simd>(
     group: usize,
     step: usize,
 ) -> Option<[u8x16<S>; 3]> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         if step == 1 {
             let span: &[u8; 112] = window.0.get(96 * group..)?.first_chunk()?;
             let [even_low, even_high, odd_low, odd_high] = [

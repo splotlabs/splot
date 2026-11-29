@@ -46,9 +46,10 @@ RUSTFLAGS="-C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo build --release --locked --target-dir target/baseline -p splot-cli -p splot-capi
 ```
 
-Below the `x86-64-v3` floor each kernel runs its loop in the target-feature
-scope of the selected level (`in_scope!`, `with_simd!`), so its vector
-operations stay inlined; code outside the kernels targets baseline x86-64.
+Below the `x86-64-v3` floor the hot kernels run their loops in the
+target-feature scope of the selected level (`in_scope!`, `with_simd!`), so
+their vector operations stay inlined; code outside the kernels targets
+baseline x86-64.
 
 ## Crates
 

@@ -544,7 +544,7 @@ fn row_index<W: WindowRows, const ROW: usize, const LINEAR: bool, const SWAP_TRA
     gradient: &[i32x8<Avx2>; 2],
     params: &GdfSymParams,
 ) -> [u16; 16] {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let center = samples(simd, window.row(TAP_REACH + ROW), TAP_REACH);
         let centers = (center + ABOVE_OFFSET, center + BELOW_OFFSET);
         let center2 = centers.0 + centers.1;
@@ -557,7 +557,9 @@ fn row_index<W: WindowRows, const ROW: usize, const LINEAR: bool, const SWAP_TRA
                     let (k, t) = if $swap { swap(k, t, $select) } else { (k, t) };
                     [k.bitcast(), t.bitcast()]
                 } else {
-                    paired_combs::<Avx2, W, $k, $t, ROW, $swap>(simd, window, centers, $select, params)
+                    paired_combs::<Avx2, W, $k, $t, ROW, $swap>(
+                        simd, window, centers, $select, params,
+                    )
                 }
             };
         }
@@ -568,15 +570,15 @@ fn row_index<W: WindowRows, const ROW: usize, const LINEAR: bool, const SWAP_TRA
             *gradient,
         ];
         let mut add = |slot: usize, a: i16x16<Avx2>, b: i16x16<Avx2>| {
-            splot_core::in_scope!(simd => {
+            splot_core::in_scope!(simd, {
                 accumulate(simd, &mut sums, (slot, unpack_pairs(simd, a, b)), params);
             });
         };
         let [tap4, tap6, tap7, tap11] = if LINEAR {
             let comb = {
-        #[inline(always)]
-        |tap: u16x16<Avx2>| tap.bitcast::<i16x16<Avx2>>()
-    };
+                #[inline(always)]
+                |tap: u16x16<Avx2>| tap.bitcast::<i16x16<Avx2>>()
+            };
             let (a, b) = swap(
                 linear_comb::<Avx2, W, 4, ROW>(simd, window, center2),
                 linear_comb::<Avx2, W, 6, ROW>(simd, window, center2),
@@ -587,7 +589,8 @@ fn row_index<W: WindowRows, const ROW: usize, const LINEAR: bool, const SWAP_TRA
                 linear_comb::<Avx2, W, 11, ROW>(simd, window, center2),
                 mirrored,
             );
-            let ((first, third), (second, fourth)) = (swap(a, c, transposed), swap(b, d, transposed));
+            let ((first, third), (second, fourth)) =
+                (swap(a, c, transposed), swap(b, d, transposed));
             [comb(first), comb(second), comb(third), comb(fourth)]
         } else {
             cycle_combs::<Avx2, W, 4, 6, 7, 11, ROW, SWAP_TRANSPOSE>(

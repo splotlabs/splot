@@ -103,7 +103,7 @@ impl Load {
         (start, bound): (usize, i32),
         dc: bool,
     ) -> i32x8<S> {
-        splot_core::in_scope!(simd => {
+        splot_core::in_scope!(simd, {
             let v = if let Some(chunk) = row.get(start..start + 8) {
                 i32x8::from_slice(simd, chunk)
             } else {
@@ -1582,7 +1582,7 @@ fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
 
 /// [`row_pass`] of a 4-wide block, two rows per input load.
 fn row_pass_4<S: Simd>(simd: S, kernel: &[[i32; 4]; 4], rows: Rows<'_>, out: &mut [i32]) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let k = kernel.map(|k| i32x4::from_slice(simd, &k));
         let transform = {
             #[inline(always)]
@@ -1599,7 +1599,7 @@ fn row_pass_4<S: Simd>(simd: S, kernel: &[[i32; 4]; 4], rows: Rows<'_>, out: &mu
 /// [`row_pass`] for the § 7.15.2.3 identity transform: each row output is
 /// its own clamped input times the identity scale, in the row `Clip3`.
 fn row_pass_identity<S: Simd>(simd: S, w: usize, rows: Rows<'_>, out: &mut [i32]) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let scale = identity_scale(w);
         let scaled = {
             #[inline(always)]

@@ -887,14 +887,14 @@ fn tip_refinemv_sad<S: Simd>(
     dx: i32,
     dy: i32,
 ) -> u32 {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         const STEP: usize = 2 * TIP_PREDICTION_SIZE;
         const SPAN: usize = 5 * STEP + 16;
         const ACTIVE: [i16; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0];
         let start = {
-        #[inline(always)]
-        |dx: i32, dy: i32| ((2 + dy) * TIP_PREDICTION_SIZE as i32 + 2 + dx) as usize
-    };
+            #[inline(always)]
+            |dx: i32, dy: i32| ((2 + dy) * TIP_PREDICTION_SIZE as i32 + 2 + dx) as usize
+        };
         let (Some(left), Some(right)) = (
             pred0
                 .get(start(dx, dy)..)

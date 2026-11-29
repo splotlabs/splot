@@ -61,7 +61,7 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
     unit: usize,
     fill_holes: bool,
 ) -> crate::Result<()> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let (width8, height8) = (field.width8, field.height8);
         if unit == 0
             || !unit.is_multiple_of(STEP)
@@ -84,7 +84,10 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                 .map_or(splat(0), |lanes| i32x8::from_slice(simd, lanes))
         };
         let load = |plane: &[i32], at: usize| -> TipRow<S, C> {
-            splot_core::simd::lanes_from_fn(#[inline(always)] |chunk| vector(plane, at + 8 * chunk))
+            splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |chunk| vector(plane, at + 8 * chunk),
+            )
         };
         let store = |plane: &mut [i32], at: usize, row: TipRow<S, C>| {
             for (chunk, value) in row.into_iter().enumerate() {
@@ -124,14 +127,17 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                         *count += chunk;
                     }
                     let scale = |mv: TipRow<S, C>| -> TipRow<S, C> {
-                        splot_core::simd::lanes_from_fn(#[inline(always)] |chunk| {
-                            let scaled = mv[chunk] * divisor[chunk];
-                            let negative = (scaled * splat(numerator.signum())) >> 31;
-                            let low = (scaled & splat(0x3fff)) * splat(numerator);
-                            let product = (scaled >> 14) * splat(numerator)
-                                + ((low + splat(1 << 13) + negative) >> 14);
-                            product.max(-limit).min(limit) & -valid[chunk]
-                        })
+                        splot_core::simd::lanes_from_fn(
+                            #[inline(always)]
+                            |chunk| {
+                                let scaled = mv[chunk] * divisor[chunk];
+                                let negative = (scaled * splat(numerator.signum())) >> 31;
+                                let low = (scaled & splat(0x3fff)) * splat(numerator);
+                                let product = (scaled >> 14) * splat(numerator)
+                                    + ((low + splat(1 << 13) + negative) >> 14);
+                                product.max(-limit).min(limit) & -valid[chunk]
+                            },
+                        )
                     };
                     let scaled = [valid, scale(mv_row), scale(mv_col)];
                     let at = (y + 1) * TIP_GRID + 1;
@@ -168,32 +174,48 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                                 load(plane, at + TIP_GRID),
                                 load(plane, at + 1),
                             ];
-                            splot_core::simd::lanes_from_fn(#[inline(always)] |i| c[i] + up[i] + left[i] + down[i] + right[i])
+                            splot_core::simd::lanes_from_fn(
+                                #[inline(always)]
+                                |i| c[i] + up[i] + left[i] + down[i] + right[i],
+                            )
                         };
                         let count = cross(&planes[0]);
-                        let weight: TipRow<S, C> = splot_core::simd::lanes_from_fn(#[inline(always)] |chunk| {
-                            let mut weight = splat(0);
-                            for (index, &value) in TIP_AVERAGE_WEIGHTS.iter().enumerate().skip(1) {
-                                weight = count[chunk]
-                                    .simd_eq(splat(index as i32))
-                                    .select(splat(value), weight);
-                            }
-                            weight
-                        });
+                        let weight: TipRow<S, C> = splot_core::simd::lanes_from_fn(
+                            #[inline(always)]
+                            |chunk| {
+                                let mut weight = splat(0);
+                                for (index, &value) in
+                                    TIP_AVERAGE_WEIGHTS.iter().enumerate().skip(1)
+                                {
+                                    weight = count[chunk]
+                                        .simd_eq(splat(index as i32))
+                                        .select(splat(value), weight);
+                                }
+                                weight
+                            },
+                        );
                         let average = |plane: &[i32]| -> TipRow<S, C> {
                             let sum = cross(plane);
-                            splot_core::simd::lanes_from_fn(#[inline(always)] |i| round2_signed(sum[i] * weight[i], 16))
+                            splot_core::simd::lanes_from_fn(
+                                #[inline(always)]
+                                |i| round2_signed(sum[i] * weight[i], 16),
+                            )
                         };
                         [count, average(&planes[1]), average(&planes[2])]
                     } else {
-                        [load(&planes[0], at), load(&planes[1], at), load(&planes[2], at)]
+                        [
+                            load(&planes[0], at),
+                            load(&planes[1], at),
+                            load(&planes[2], at),
+                        ]
                     };
                     let unpack = |row: TipRow<S, C>| {
                         let mut lanes = [0; MAX_TIP_UNIT8];
                         store(&mut lanes, 0, row);
                         lanes
                     };
-                    let [valid, mv_row, mv_col] = [unpack(rows[0]), unpack(rows[1]), unpack(rows[2])];
+                    let [valid, mv_row, mv_col] =
+                        [unpack(rows[0]), unpack(rows[1]), unpack(rows[2])];
                     if STEP > 1 {
                         cells.fill(ProjectedTemporalMotionCell::default());
                     }
@@ -234,26 +256,26 @@ fn round2_signed<S: Simd>(value: i32x8<S>, shift: u32) -> i32x8<S> {
 /// both components are clamped to `REFMVS_LIMIT`, so they fit 12 bits, and
 /// only an invalid sample packs to zero.
 fn fill_tip_holes<S: Simd>(simd: S, planes: &mut TipPlanes, rows: usize, cols: usize) {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let zero = i32x16::splat(simd, 0);
         let lane = i32x16::load_array(simd, core::array::from_fn(|lane| lane as i32));
         let inside = lane.simd_lt(i32x16::splat(simd, cols as i32));
         let pick = {
-        #[inline(always)]
-        |a: i32x16<S>, b: i32x16<S>| a.simd_ne(zero).select(a, b)
-    };
+            #[inline(always)]
+            |a: i32x16<S>, b: i32x16<S>| a.simd_ne(zero).select(a, b)
+        };
         let load = {
-        #[inline(always)]
-        |planes: &TipPlanes, at: usize| {
-            let [valid, row, col] = planes.each_ref().map(|plane| {
-                plane
-                    .get(at..)
-                    .and_then(<[i32]>::first_chunk::<MAX_TIP_UNIT8>)
-                    .map_or(zero, |lanes| i32x16::from_slice(simd, lanes))
-            });
-            (row << 20) | ((col & 0xfff) << 8) | valid
-        }
-    };
+            #[inline(always)]
+            |planes: &TipPlanes, at: usize| {
+                let [valid, row, col] = planes.each_ref().map(|plane| {
+                    plane
+                        .get(at..)
+                        .and_then(<[i32]>::first_chunk::<MAX_TIP_UNIT8>)
+                        .map_or(zero, |lanes| i32x16::from_slice(simd, lanes))
+                });
+                (row << 20) | ((col & 0xfff) << 8) | valid
+            }
+        };
         let (mut swept_above, mut held_above) = (zero, zero);
         for row in 1..=rows {
             let at = row * TIP_GRID + 1;

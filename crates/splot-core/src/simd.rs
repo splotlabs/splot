@@ -354,9 +354,10 @@ impl TargetScope for SimdBackend {
 }
 
 /// [`core::array::from_fn`], built in its caller below the v3 floor: there
-/// the core version runs out of line inside a target-feature scope and calls
-/// each vector operation of `element`, so pass `element` as an
-/// `#[inline(always)]` closure. Builds at the floor call the core version.
+/// the core version can run out of line, without its caller's target
+/// features, and call each vector operation of `element`, so pass `element`
+/// as an `#[inline(always)]` closure. Builds at the floor call the core
+/// version.
 #[expect(clippy::inline_always, reason = "the array must build in its caller")]
 #[inline(always)]
 pub fn lanes_from_fn<T: Copy, const N: usize>(mut element: impl FnMut(usize) -> T) -> [T; N] {
@@ -459,16 +460,19 @@ macro_rules! with_simd {
     }};
 }
 
-/// Runs `$body`, a whole function or closure body, in the target-feature
-/// scope of `$simd`, a [`TargetScope`]: through [`TargetScope::scope`] below
-/// the v3 floor, so kernels that a token reaches out of line or outside
-/// [`with_simd!`] keep their vector operations inlined, and as the body
-/// itself where the build floor enables the features (x86-64-v3, AArch64).
-/// Below the floor `$body` runs as a closure, so a `return` in it only
-/// matches the floor build as the whole body.
+/// Runs `$body` in the target-feature scope of `$simd`, a [`TargetScope`]:
+/// through [`TargetScope::scope`] below the v3 floor, so kernels that a token
+/// reaches out of line or outside [`with_simd!`] keep their vector operations
+/// inlined, and as the body itself where the build floor enables the features
+/// (x86-64-v3, AArch64).
+///
+/// `$body` must be the entire body of a function or closure. Below the floor
+/// it runs as a closure and at the floor in place, so a `return`, `?`,
+/// `break` or `continue` in it leaves different code in the two builds unless
+/// nothing follows the macro.
 #[macro_export]
 macro_rules! in_scope {
-    ($simd:expr => $body:expr) => {{
+    ($simd:expr, $body:expr) => {{
         #[cfg(any(
             all(
                 target_arch = "x86_64",

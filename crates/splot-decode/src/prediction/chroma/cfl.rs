@@ -1721,13 +1721,13 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         clamp_first: bool,
         periodic: bool,
     ) -> i16x8<S> {
-        splot_core::in_scope!(simd => {
-                let sub_x = if F < RUNTIME_WEIGHTS { 1 } else { self.sub_x };
-                let start = x << sub_x;
-                let lead = usize::from(sub_x == 1);
-                let row_taps = {
-            #[inline(always)]
-            |row: &[P], weights: [i32; 3]| {
+        splot_core::in_scope!(simd, {
+            let sub_x = if F < RUNTIME_WEIGHTS { 1 } else { self.sub_x };
+            let start = x << sub_x;
+            let lead = usize::from(sub_x == 1);
+            let row_taps = {
+                #[inline(always)]
+                |row: &[P], weights: [i32; 3]| {
                     let zero = u16x8::splat(simd, 0);
                     if weights == [0; 3] {
                         return zero;
@@ -1756,7 +1756,8 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                         let (low, high) = P::load_halves(simd, taps);
                         let left = simd.unzip_low_u16x8(low, high);
                         let left = if clamp_first || periodic || x == 0 {
-                            let index = u16x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as u16;
+                            let index =
+                                u16x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as u16;
                             let first = if clamp_first || x == 0 {
                                 x as u16
                             } else {
@@ -1774,11 +1775,12 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                     }
                     acc
                 }
-        };
-                let [top, middle, bottom] = self.weights();
-                let acc = row_taps(rows[0], top) + row_taps(rows[1], middle) + row_taps(rows[2], bottom);
-                acc.bitcast()
-            })
+            };
+            let [top, middle, bottom] = self.weights();
+            let acc =
+                row_taps(rows[0], top) + row_taps(rows[1], middle) + row_taps(rows[2], bottom);
+            acc.bitcast()
+        })
     }
 
     /// The 8-bit 4:2:0 downsampled luma of the chroma rectangle at `(x, y)`,
@@ -1914,7 +1916,7 @@ pub(super) fn gathered_q3<S: Simd>(
     taps: &[[[u16; 8]; 3]; 3],
     weights: [[i32; 3]; 3],
 ) -> [i16; 8] {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let mut acc = u16x8::splat(simd, 0);
         for (taps, weights) in taps.iter().zip(weights) {
             for (taps, weight) in taps.iter().zip(weights) {

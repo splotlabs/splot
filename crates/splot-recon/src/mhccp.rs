@@ -639,7 +639,7 @@ impl<S: Simd> PlaneLanes<S> {
 /// terms fit in `i32`.
 #[inline]
 fn adapt_lanes<S: Simd>(simd: S, param: i32x8<S>, bits: i32, v: i32x8<S>) -> i32x8<S> {
-    splot_core::in_scope!(simd => {
+    splot_core::in_scope!(simd, {
         let zero = i32x8::splat(simd, 0);
         let exponent = simd
             .cvt_f32_i32x8(v.max(i32x8::splat(simd, 1)))

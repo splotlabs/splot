@@ -54,7 +54,7 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
     (pairs, reads_luma): (&PairVectors, bool),
     max_sample: u16,
 ) -> bool {
-    splot_core::in_scope!(t => {
+    splot_core::in_scope!(t, {
         if width < 16 {
             return false;
         }
