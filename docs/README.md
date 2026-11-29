@@ -17,11 +17,9 @@ cargo build --release
 
 Checkout builds target `x86-64-v3` on x86-64. At startup, Auto asks
 `fearless_simd` for its Ice Lake AVX-512 capability, including OS register
-state and the required instruction extensions. On a qualifying host, display
-grain uses AVX-512 to round, add and clip groups of 32 samples on eligible
-8-bit and 10-bit rows, PAETH intra prediction uses it for blocks 32 or 64
-samples wide, the palette lookup for blocks of 64 samples or more, and the
-8x8 secondary transform for its weighted sums. Other work uses AVX2. AArch64
+state and the required instruction extensions. On a qualifying host the
+operations that have an AVX-512 kernel use it, listed in `WideKernels`
+(`crates/splot-recon/src/wide_kernels.rs`); other work uses AVX2. AArch64
 uses NEON.
 
 Rust callers can request a backend through `SimdPolicy`. An unavailable
@@ -37,19 +35,20 @@ variable `SPLOT_AVX512_RUNNER` to a registered wide-capable runner label for
 repeatable access. The default Ubuntu hosted pool contains several CPU models;
 the hardware check fails if the assigned runner lacks the required features.
 
-Cargo uses the consuming workspace's configuration when building splot as a
-dependency. With generic x86-64 flags the decoder can fall back to SSE2.
-On Linux GNU, this command builds a baseline CLI and C library while retaining
-the release's packed relative relocations and glibc 2.36 requirement.
+Generic x86-64 is supported. Cargo uses the consuming workspace's
+configuration when building splot as a dependency, so with generic x86-64
+flags the decoder selects SSE2, AVX2 or AVX-512 kernels at startup. On Linux
+GNU, this command builds a baseline CLI and C library while retaining the
+release's packed relative relocations and glibc 2.36 requirement.
 
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo build --release --locked --target-dir target/baseline -p splot-cli -p splot-capi
 ```
 
-The compiler target also affects parsing, motion prediction and the code
-around SIMD kernels. A generic build can therefore decode more slowly on the
-same AVX2 machine. [Performance measurements and follow-up](https://github.com/splotlabs/splot/issues/1934).
+Below the `x86-64-v3` floor each kernel runs its loop in the target-feature
+scope of the selected level (`in_scope!`, `with_simd!`), so its vector
+operations stay inlined; code outside the kernels targets baseline x86-64.
 
 ## Crates
 
