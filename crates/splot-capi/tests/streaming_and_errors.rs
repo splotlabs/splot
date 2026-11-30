@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 #![expect(clippy::unwrap_used)]
 
+use core::ffi::CStr;
 use core::ptr;
 
 use splot_capi::*;
@@ -347,4 +348,480 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
         }
         assert!(saw_external_local);
     }
+}
+
+#[test]
+fn strerror_covers_all_statuses_and_unknown_values() {
+    let statuses = [
+        SPLOT_OK,
+        SPLOT_EAGAIN,
+        SPLOT_EOF,
+        SPLOT_EINVAL,
+        SPLOT_EDECODE,
+        SPLOT_ESTATE,
+    ];
+    let mut descriptions = Vec::new();
+    for status in statuses {
+        let ptr = splot_strerror(status);
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert!(!text.is_empty(), "empty description for {status}");
+        assert!(
+            !descriptions.contains(&text),
+            "duplicate description `{text}` for {status}"
+        );
+        descriptions.push(text);
+    }
+
+    let unknown = unsafe { CStr::from_ptr(splot_strerror(1)) }
+        .to_str()
+        .unwrap();
+    assert!(!unknown.is_empty());
+    assert!(!descriptions.contains(&unknown));
+    for status in [42, -6, -999, i32::MIN, i32::MAX] {
+        let ptr = splot_strerror(status);
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert_eq!(text, unknown);
+    }
+}
+
+#[test]
+fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instances() {
+    let stream_units = units(EIGHT_FRAME);
+    let missing_local_atlas_suffix = [&ATLAS[1862..1931], &ATLAS[1931 + SIDECAR.len()..]].concat();
+    let missing_atlas_units = units(&missing_local_atlas_suffix);
+    let garbage = [0x01u8, 0x08, 0x05, 0x10];
+
+    let mut dec_a = open_single_thread(1);
+    let mut dec_b = open_single_thread(1);
+
+    unsafe {
+        assert!(splot_decoder_error(ptr::null()).is_null());
+        assert!(splot_decoder_error(dec_a.wrapping_byte_add(1)).is_null());
+        assert!(splot_decoder_error(dec_a).is_null());
+        assert!(splot_decoder_error(dec_b).is_null());
+
+        assert_eq!(
+            splot_send_data(
+                dec_a,
+                stream_units[0].as_ptr(),
+                stream_units[0].len(),
+                ptr::null()
+            ),
+            SPLOT_OK
+        );
+        let mut pic = core::mem::zeroed::<SplotPicture>();
+        assert_eq!(splot_wait_picture(dec_a, &raw mut pic), SPLOT_OK);
+        splot_picture_unref(&raw mut pic);
+        assert_eq!(splot_wait_picture(dec_a, &raw mut pic), SPLOT_EAGAIN);
+        splot_drain(dec_a);
+        assert_eq!(splot_get_picture(dec_a, &raw mut pic), SPLOT_EOF);
+        assert_eq!(
+            splot_send_data(dec_a, ptr::null(), 0, ptr::null()),
+            SPLOT_ESTATE
+        );
+        assert!(splot_decoder_error(dec_a).is_null());
+
+        splot_flush(dec_a);
+        assert!(splot_decoder_error(dec_a).is_null());
+
+        assert_eq!(
+            splot_send_data(dec_a, garbage.as_ptr(), garbage.len(), ptr::null()),
+            SPLOT_OK
+        );
+        assert_eq!(splot_wait_picture(dec_a, &raw mut pic), SPLOT_EDECODE);
+        let err_a_ptr = splot_decoder_error(dec_a);
+        assert!(!err_a_ptr.is_null());
+        let err_a = CStr::from_ptr(err_a_ptr).to_str().unwrap().to_owned();
+        assert!(!err_a.is_empty());
+
+        let mut saw_b_decode_error = false;
+        for unit in &missing_atlas_units {
+            match splot_send_data(dec_b, unit.as_ptr(), unit.len(), ptr::null()) {
+                SPLOT_OK => {}
+                SPLOT_EDECODE => {
+                    saw_b_decode_error = true;
+                    break;
+                }
+                status => panic!("unexpected dec_b send_data status: {status}"),
+            }
+            loop {
+                let mut p = core::mem::zeroed::<SplotPicture>();
+                match splot_wait_picture(dec_b, &raw mut p) {
+                    SPLOT_OK => splot_picture_unref(&raw mut p),
+                    SPLOT_EAGAIN => break,
+                    SPLOT_EDECODE => {
+                        saw_b_decode_error = true;
+                        break;
+                    }
+                    status => panic!("unexpected dec_b wait_picture status: {status}"),
+                }
+            }
+            if saw_b_decode_error {
+                break;
+            }
+        }
+        assert!(saw_b_decode_error);
+        let err_b_ptr = splot_decoder_error(dec_b);
+        assert!(!err_b_ptr.is_null());
+        let err_b = CStr::from_ptr(err_b_ptr).to_str().unwrap().to_owned();
+        assert!(!err_b.is_empty());
+        assert_ne!(err_a, err_b);
+
+        assert_eq!(splot_get_picture(dec_a, &raw mut pic), SPLOT_ESTATE);
+        assert_eq!(splot_wait_picture(dec_a, &raw mut pic), SPLOT_ESTATE);
+        assert_eq!(
+            splot_send_data(dec_a, garbage.as_ptr(), garbage.len(), ptr::null()),
+            SPLOT_ESTATE
+        );
+        assert_eq!(splot_get_picture(dec_a, ptr::null_mut()), SPLOT_EINVAL);
+        assert_eq!(
+            CStr::from_ptr(splot_decoder_error(dec_a)).to_str().unwrap(),
+            err_a
+        );
+        assert_eq!(
+            CStr::from_ptr(splot_decoder_error(dec_b)).to_str().unwrap(),
+            err_b
+        );
+
+        splot_flush(dec_a);
+        assert!(splot_decoder_error(dec_a).is_null());
+        assert_eq!(
+            CStr::from_ptr(splot_decoder_error(dec_b)).to_str().unwrap(),
+            err_b
+        );
+
+        splot_close(&raw mut dec_a);
+        assert_eq!(
+            CStr::from_ptr(splot_decoder_error(dec_b)).to_str().unwrap(),
+            err_b
+        );
+        splot_close(&raw mut dec_b);
+    }
+}
+
+#[test]
+fn decode_example_preserves_failures_and_cleans_up_resources() {
+    use std::process::Command;
+
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scratch =
+        std::env::temp_dir().join(format!("splot-capi-decode-example-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let harness = r#"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "splot.h"
+
+static int g_mode;
+static int g_open_count;
+static int g_close_count;
+static int g_open_files;
+static int g_live_pictures;
+static int g_send_calls;
+static int g_drain_calls;
+static FILE *g_out_stream;
+static unsigned char g_pixel[16];
+static int g_dummy_decoder;
+
+void splot_default_settings(SplotSettings *settings) {
+    memset(settings, 0, sizeof *settings);
+}
+
+int splot_open(SplotDecoder **out, const SplotSettings *settings) {
+    (void)settings;
+    if (g_mode == 5) {
+        *out = NULL;
+        return SPLOT_EINVAL;
+    }
+    g_open_count++;
+    *out = (SplotDecoder *)&g_dummy_decoder;
+    return SPLOT_OK;
+}
+
+int splot_send_data(
+    SplotDecoder *decoder, const uint8_t *data, size_t size, const SplotDataProps *props) {
+    (void)decoder;
+    (void)data;
+    (void)size;
+    (void)props;
+    g_send_calls++;
+    if ((g_mode == 1 || g_mode == 2) && g_send_calls == 1)
+        return SPLOT_EAGAIN;
+    if (g_mode == 2 && g_send_calls > 1)
+        return SPLOT_ESTATE;
+    return SPLOT_OK;
+}
+
+int splot_get_picture(SplotDecoder *decoder, SplotPicture *out) {
+    (void)decoder;
+    memset(out, 0, sizeof *out);
+    if (g_mode == 2)
+        return SPLOT_EDECODE;
+    if (g_mode == 1 && g_live_pictures == 0) {
+        out->planes[0].data = g_pixel;
+        out->planes[0].stride = 4;
+        out->planes[0].width = 4;
+        out->planes[0].height = 1;
+        out->width = 4;
+        out->height = 1;
+        out->bit_depth = 8;
+        out->layout = SPLOT_PIXEL_LAYOUT_I400;
+        out->internal = &g_dummy_decoder;
+        g_live_pictures++;
+        return SPLOT_OK;
+    }
+    return g_drain_calls ? SPLOT_EOF : SPLOT_EAGAIN;
+}
+
+void splot_picture_unref(SplotPicture *picture) {
+    if (picture && picture->internal)
+        g_live_pictures--;
+    if (picture)
+        memset(picture, 0, sizeof *picture);
+}
+
+void splot_drain(SplotDecoder *decoder) {
+    (void)decoder;
+    g_drain_calls++;
+}
+
+void splot_close(SplotDecoder **decoder) {
+    if (decoder && *decoder) {
+        g_close_count++;
+        *decoder = NULL;
+    }
+}
+
+const char *splot_version(void) {
+    return "test";
+}
+
+const char *splot_strerror(int status) {
+    switch (status) {
+        case SPLOT_OK: return "success";
+        case SPLOT_EAGAIN: return "try again";
+        case SPLOT_EOF: return "end of stream";
+        case SPLOT_EINVAL: return "invalid argument";
+        case SPLOT_EDECODE: return "decode error";
+        case SPLOT_ESTATE: return "invalid decoder state";
+        default: return "unknown status code";
+    }
+}
+
+const char *splot_decoder_error(const SplotDecoder *decoder) {
+    assert(decoder != NULL);
+    assert(g_close_count == 0);
+    return g_mode == 2 ? "stubbed bitstream failure" : NULL;
+}
+
+static FILE *stub_fopen(const char *path, const char *mode) {
+    FILE *stream = fopen(path, mode);
+    if (stream) {
+        g_open_files++;
+        if (mode[0] == 'w')
+            g_out_stream = stream;
+    }
+    return stream;
+}
+
+static int stub_fclose(FILE *stream) {
+    assert(g_open_files > 0);
+    g_open_files--;
+    int fail = (g_mode == 4 && stream == g_out_stream);
+    int rc = fclose(stream);
+    return fail ? EOF : rc;
+}
+
+static size_t stub_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    if (g_mode == 1)
+        return 0;
+    return fwrite(ptr, size, nmemb, stream);
+}
+
+static size_t stub_fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    if (g_mode == 3 && size == 1 && nmemb == 12)
+        return 0;
+    return fread(ptr, size, nmemb, stream);
+}
+
+static int stub_ferror(FILE *stream) {
+    if (g_mode == 3)
+        return 1;
+    return ferror(stream);
+}
+
+#undef fopen
+#undef fclose
+#undef fwrite
+#undef fread
+#undef ferror
+#define fopen stub_fopen
+#define fclose stub_fclose
+#define fwrite stub_fwrite
+#define fread stub_fread
+#define ferror stub_ferror
+#define main example_main
+#include "decode.c"
+#undef main
+#undef ferror
+#undef fread
+#undef fwrite
+#undef fclose
+#undef fopen
+
+int main(int argc, char **argv) {
+    assert(argc == 4);
+    g_mode = atoi(argv[1]);
+    char *args[3] = { argv[0], argv[2], argv[3] };
+    int rc = example_main(3, args);
+    assert(g_open_count == g_close_count);
+    assert(g_open_files == 0);
+    assert(g_live_pictures == 0);
+    if (g_mode == 1 || g_mode == 2)
+        assert(g_send_calls == 1);
+    if (g_mode == 5)
+        assert(g_open_count == 0);
+    assert(g_drain_calls == (rc == 0 || g_mode == 4));
+    return rc;
+}
+"#;
+
+    let src = scratch.join("harness.c");
+    let bin = scratch.join("decode_harness");
+    std::fs::write(&src, harness).unwrap();
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let compiled = Command::new(&compiler)
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            "-I",
+        ])
+        .arg(crate_dir.join("include"))
+        .arg("-I")
+        .arg(crate_dir.join("examples"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "failed to compile decode.c harness:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let mut ivf_one_frame = vec![0u8; 32];
+    ivf_one_frame[..4].copy_from_slice(b"DKIF");
+    ivf_one_frame[6] = 32;
+    ivf_one_frame.extend_from_slice(&4u32.to_le_bytes());
+    ivf_one_frame.extend_from_slice(&0u64.to_le_bytes());
+    ivf_one_frame.extend_from_slice(&[1, 2, 3, 4]);
+
+    let mut partial_header = ivf_one_frame.clone();
+    partial_header.extend_from_slice(&[0u8; 5]);
+
+    let truncated_payload = ivf_one_frame[..ivf_one_frame.len() - 2].to_vec();
+
+    let mut truncated_ext_header = vec![0u8; 32];
+    truncated_ext_header[..4].copy_from_slice(b"DKIF");
+    truncated_ext_header[6] = 64;
+
+    let input = scratch.join("input.ivf");
+    let output = scratch.join("output.raw");
+    let cases = [
+        ("clean EOF", "0", ivf_one_frame.as_slice(), 0, None, None),
+        (
+            "write error during EAGAIN",
+            "1",
+            ivf_one_frame.as_slice(),
+            1,
+            Some("output write failed"),
+            Some("-1"),
+        ),
+        (
+            "decode error during EAGAIN",
+            "2",
+            ivf_one_frame.as_slice(),
+            1,
+            Some("decode error (-4): stubbed bitstream failure"),
+            Some("-5"),
+        ),
+        (
+            "input read error",
+            "3",
+            ivf_one_frame.as_slice(),
+            1,
+            Some("input read failed"),
+            None,
+        ),
+        (
+            "output close error",
+            "4",
+            ivf_one_frame.as_slice(),
+            1,
+            Some("output write failed"),
+            None,
+        ),
+        (
+            "failed open status only",
+            "5",
+            ivf_one_frame.as_slice(),
+            1,
+            Some("invalid argument (-3)"),
+            Some("stubbed bitstream failure"),
+        ),
+        (
+            "partial record header",
+            "0",
+            partial_header.as_slice(),
+            1,
+            Some("truncated IVF record header"),
+            None,
+        ),
+        (
+            "truncated payload",
+            "0",
+            truncated_payload.as_slice(),
+            1,
+            Some("truncated IVF frame"),
+            None,
+        ),
+        (
+            "truncated extended IVF header",
+            "0",
+            truncated_ext_header.as_slice(),
+            1,
+            Some("invalid IVF header"),
+            None,
+        ),
+    ];
+
+    for (label, mode, bytes, expected_code, must_contain, must_not_contain) in cases {
+        std::fs::write(&input, bytes).unwrap();
+        let out = Command::new(&bin)
+            .arg(mode)
+            .arg(&input)
+            .arg(&output)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(expected_code), "{label}: {stderr}");
+        if let Some(needle) = must_contain {
+            assert!(stderr.contains(needle), "{label}: {stderr}");
+        }
+        if let Some(forbidden) = must_not_contain {
+            assert!(!stderr.contains(forbidden), "{label}: {stderr}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
 }

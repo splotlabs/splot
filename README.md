@@ -183,7 +183,8 @@ For the codec hash contract, open the decoder with `skip_film_grain`.
 **C.** The decoder exposes a pre-release C API with zero-copy visible plane
 views (`splot_open`, `splot_send_data`, `splot_get_picture`,
 `splot_wait_picture`, `splot_flush`, `splot_drain`, `splot_close`, plus
-`splot_picture_ref` and `splot_picture_plane_storage`). No release has shipped
+`splot_picture_ref`, `splot_picture_plane_storage`, `splot_strerror`, and
+`splot_decoder_error`). No release has shipped
 yet, so C declarations and struct layouts may change before the first release.
 The generated header is [`crates/splot-capi/include/splot.h`](./crates/splot-capi/include/splot.h)
 and documents streaming progress, blocking, ownership, and recovery rules;

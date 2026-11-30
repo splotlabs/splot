@@ -41,10 +41,13 @@
 // After that, `splot_send_data` returns `SPLOT_ESTATE`, while
 // `splot_get_picture` and `splot_wait_picture` yield any pictures already
 // queued before the failure and then return `SPLOT_ESTATE`, until
-// `splot_flush` or `splot_close`. A synchronous input-byte-limit rejection on
-// `splot_send_data` rejects that unit without enqueuing it (`splot_flush`
-// resets the input byte counter). On `splot_apply_grain`, synthesis failed
-// and no decoder is affected.
+// `splot_flush` or `splot_close`. Call `splot_decoder_error` on an open
+// decoder to retrieve a human-readable diagnostic cause for the failure. A
+// synchronous input-byte-limit rejection on `splot_send_data` rejects that
+// unit without enqueuing it (`splot_flush` resets the input byte counter) and
+// also updates `splot_decoder_error`. On `splot_open` /
+// `splot_open_with_atlases` (no decoder handle) and context-free
+// `splot_apply_grain`, only `splot_strerror` status text is available.
 #define SPLOT_EDECODE -4
 
 // The decoder refuses input or further output until `splot_flush`:
@@ -568,6 +571,45 @@ extern "C" {
 // The library version as a NUL-terminated string.
 const char *splot_version(void);
 
+// Returns a static NUL-terminated human-readable description for `status`.
+//
+// Safe for every `int` value: defined `SPLOT_*` codes return their description
+// and any other value returns `"unknown status code"`. Requires no decoder
+// handle and no caller allocation or release; the returned pointer stays valid
+// for the lifetime of the process.
+//
+// The text is intended for human diagnostics and logging, not as a stable
+// machine-parsed taxonomy; branch on the integer `SPLOT_*` codes for control
+// flow.
+const char *splot_strerror(int status);
+
+// Returns the decoder-owned NUL-terminated diagnostic string for the last
+// runtime `SPLOT_EDECODE` reported on `decoder`, or `NULL` if none exists.
+//
+// Returns `NULL` when `decoder` is null or unaligned, when no runtime
+// `SPLOT_EDECODE` has been reported in the current session, or after
+// `splot_flush` clears the session diagnostic. A retained fatal cause stays
+// available across subsequent `SPLOT_ESTATE`, `SPLOT_EINVAL`, `SPLOT_OK`,
+// `SPLOT_EAGAIN`, and `SPLOT_EOF` calls until `splot_flush` or another
+// substantive `SPLOT_EDECODE` replaces it.
+//
+// Pointer lifetime and threading: copy the returned string before the next
+// mutating call on `decoder` (`splot_send_data`, `splot_get_picture`,
+// `splot_wait_picture`, `splot_drain`, `splot_flush`) or `splot_close`.
+// Calls on a single `SplotDecoder` handle must be serialized.
+//
+// Diagnostic text is human-readable and not a stable machine-parsed taxonomy;
+// use the integer `SPLOT_*` status codes for control flow.
+//
+// Scope limits: failed `splot_open` and `splot_open_with_atlases` calls
+// produce no `SplotDecoder`, and `splot_apply_grain` is context-free; those
+// paths expose status descriptions through `splot_strerror` only.
+//
+// # Safety
+// `decoder` is null or points to an open decoder (serialized with all other
+// calls on the same handle).
+const char *splot_decoder_error(const struct SplotDecoder *decoder);
+
 // Returns the canonical `None` `SplotOperatingPoint` selection (all bytes zero).
 struct SplotOperatingPoint splot_op_none(void);
 
@@ -607,7 +649,8 @@ void splot_default_settings(struct SplotSettings *settings);
 // `*out`, a `skip_film_grain` above 1, `temporal_output_mask` above `15`,
 // invalid operating-point settings, or nonzero reserved bytes, or
 // `SPLOT_EDECODE` when the worker pool cannot start. On failure with a valid
-// null-initialized `*out`, `*out` remains `NULL`.
+// null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
+// produced and only `splot_strerror` status text is available.
 //
 // # Safety
 // `out` is null or points to aligned, writable storage initialized to `NULL`
@@ -666,10 +709,11 @@ void splot_drain(struct SplotDecoder *decoder);
 // recover after `SPLOT_EDECODE`.
 //
 // May wait for frames currently in decode to finish (in-flight frame tasks
-// are not interrupted mid-frame). Clears draining and failed states, resets
-// input byte limits, and restores any initial external atlas layouts supplied
-// to `splot_open_with_atlases`. Decoding resumes at a temporal unit starting
-// a random-access point (a sequence header with a closed-loop key, open-loop
+// are not interrupted mid-frame). Clears draining and failed states, clears
+// any diagnostic retained for `splot_decoder_error`, resets input byte limits,
+// and restores any initial external atlas layouts supplied to
+// `splot_open_with_atlases`. Decoding resumes at a temporal unit starting a
+// random-access point (a sequence header with a closed-loop key, open-loop
 // key, or RAS frame). Pictures already returned stay valid until released
 // with `splot_picture_unref`.
 //
@@ -774,7 +818,8 @@ int splot_picture_ref(struct SplotPicture *out, const struct SplotPicture *sourc
 // `SPLOT_OK`, `SPLOT_EINVAL` (leaving `*out` unchanged if `out` is
 // occupied or aliases/overlaps `picture`, or leaving `*out` canonically empty
 // if `picture` is null or empty), or `SPLOT_EDECODE` when synthesis fails
-// (leaving `*out` canonically empty).
+// (leaving `*out` canonically empty; because this call is context-free, only
+// `splot_strerror` status text is available and no decoder error is updated).
 //
 // # Safety
 // `picture` is null or points to a live or empty `SplotPicture` that stays
@@ -849,7 +894,8 @@ void splot_close(struct SplotDecoder **decoder);
 // Returns `SPLOT_EINVAL` for invalid pointers, an occupied `*out`, array
 // lengths or settings. Returns `SPLOT_EDECODE` for invalid atlas data or a
 // decoder initialization failure. On error with a valid null-initialized
-// `*out`, `*out` remains `NULL`.
+// `*out`, `*out` remains `NULL`, so no `SplotDecoder` is produced and only
+// `splot_strerror` status text is available.
 //
 // # Safety
 // Supply writable, aligned storage initialized to `NULL` (or an existing

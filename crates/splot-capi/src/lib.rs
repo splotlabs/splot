@@ -34,7 +34,14 @@
 //!   `splot_wait_picture` return any pictures already queued before the failure
 //!   and then `SPLOT_ESTATE` until `splot_flush` or `splot_close`. `splot_flush`
 //!   waits for in-flight frame tasks, discards queued input/output, restores
-//!   initial external atlases, and resumes at a random-access point.
+//!   initial external atlases, clears any retained decoder diagnostic, and
+//!   resumes at a random-access point.
+//! - Diagnostics: `splot_strerror` maps any integer status to a static
+//!   NUL-terminated string, and `splot_decoder_error` returns the decoder-owned
+//!   diagnostic string for the last reported runtime `SPLOT_EDECODE` (retained
+//!   across `SPLOT_ESTATE` until `splot_flush`). Failed `splot_open` /
+//!   `splot_open_with_atlases` (no decoder handle) and context-free
+//!   `splot_apply_grain` provide status text via `splot_strerror` only.
 //!
 //! Output ownership rules:
 //! - Owning outputs (`splot_open`, `splot_open_with_atlases`,
@@ -84,10 +91,10 @@ use std::sync::Arc;
 use splot_core::headers::content_interpretation::DerivedColorInfo;
 use splot_core::types::ExtendedLayerId;
 use splot_decode::{
-    BitDepth, DataProps, Decoder, DecoderSettings, EmbeddedLayerSelection, ExtendedLayerSelection,
-    ExternalAtlases, FilmGrainState, FrameDelay, FrameType, ObuLocation, OperatingPointSelection,
-    Picture, PictureFrame, PictureProvenance, PictureSamples, PixelFormat, PlaneId, PlaneRef,
-    SendStatus, TemporalLayerSelection, ThreadCount,
+    BitDepth, DataProps, DecodeError, Decoder, DecoderSettings, EmbeddedLayerSelection,
+    ExtendedLayerSelection, ExternalAtlases, FilmGrainState, FrameDelay, FrameType, ObuLocation,
+    OperatingPointSelection, Picture, PictureFrame, PictureProvenance, PictureSamples, PixelFormat,
+    PlaneId, PlaneRef, SendStatus, TemporalLayerSelection, ThreadCount,
 };
 
 /// The call succeeded.
@@ -116,10 +123,13 @@ pub const SPLOT_EINVAL: c_int = -3;
 /// After that, `splot_send_data` returns `SPLOT_ESTATE`, while
 /// `splot_get_picture` and `splot_wait_picture` yield any pictures already
 /// queued before the failure and then return `SPLOT_ESTATE`, until
-/// `splot_flush` or `splot_close`. A synchronous input-byte-limit rejection on
-/// `splot_send_data` rejects that unit without enqueuing it (`splot_flush`
-/// resets the input byte counter). On `splot_apply_grain`, synthesis failed
-/// and no decoder is affected.
+/// `splot_flush` or `splot_close`. Call `splot_decoder_error` on an open
+/// decoder to retrieve a human-readable diagnostic cause for the failure. A
+/// synchronous input-byte-limit rejection on `splot_send_data` rejects that
+/// unit without enqueuing it (`splot_flush` resets the input byte counter) and
+/// also updates `splot_decoder_error`. On `splot_open` /
+/// `splot_open_with_atlases` (no decoder handle) and context-free
+/// `splot_apply_grain`, only `splot_strerror` status text is available.
 pub const SPLOT_EDECODE: c_int = -4;
 /// The decoder refuses input or further output until `splot_flush`:
 /// `splot_send_data` was called after `splot_drain`, or `splot_send_data` /
@@ -204,6 +214,7 @@ pub const SPLOT_ESTATE: c_int = -5;
 pub struct SplotDecoder {
     decoder: Decoder,
     drained: bool,
+    last_error: Option<Box<[u8]>>,
 }
 
 const SCOPE_NONE: u8 = SplotOperatingPointScope::None as u8;
@@ -542,6 +553,67 @@ pub extern "C" fn splot_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
+/// Returns a static NUL-terminated human-readable description for `status`.
+///
+/// Safe for every `int` value: defined `SPLOT_*` codes return their description
+/// and any other value returns `"unknown status code"`. Requires no decoder
+/// handle and no caller allocation or release; the returned pointer stays valid
+/// for the lifetime of the process.
+///
+/// The text is intended for human diagnostics and logging, not as a stable
+/// machine-parsed taxonomy; branch on the integer `SPLOT_*` codes for control
+/// flow.
+#[unsafe(no_mangle)]
+pub extern "C" fn splot_strerror(status: c_int) -> *const c_char {
+    let text = match status {
+        SPLOT_OK => c"success",
+        SPLOT_EAGAIN => c"try again",
+        SPLOT_EOF => c"end of stream",
+        SPLOT_EINVAL => c"invalid argument",
+        SPLOT_EDECODE => c"decode error",
+        SPLOT_ESTATE => c"invalid decoder state",
+        _ => c"unknown status code",
+    };
+    text.as_ptr()
+}
+
+/// Returns the decoder-owned NUL-terminated diagnostic string for the last
+/// runtime `SPLOT_EDECODE` reported on `decoder`, or `NULL` if none exists.
+///
+/// Returns `NULL` when `decoder` is null or unaligned, when no runtime
+/// `SPLOT_EDECODE` has been reported in the current session, or after
+/// `splot_flush` clears the session diagnostic. A retained fatal cause stays
+/// available across subsequent `SPLOT_ESTATE`, `SPLOT_EINVAL`, `SPLOT_OK`,
+/// `SPLOT_EAGAIN`, and `SPLOT_EOF` calls until `splot_flush` or another
+/// substantive `SPLOT_EDECODE` replaces it.
+///
+/// Pointer lifetime and threading: copy the returned string before the next
+/// mutating call on `decoder` (`splot_send_data`, `splot_get_picture`,
+/// `splot_wait_picture`, `splot_drain`, `splot_flush`) or `splot_close`.
+/// Calls on a single `SplotDecoder` handle must be serialized.
+///
+/// Diagnostic text is human-readable and not a stable machine-parsed taxonomy;
+/// use the integer `SPLOT_*` status codes for control flow.
+///
+/// Scope limits: failed `splot_open` and `splot_open_with_atlases` calls
+/// produce no `SplotDecoder`, and `splot_apply_grain` is context-free; those
+/// paths expose status descriptions through `splot_strerror` only.
+///
+/// # Safety
+/// `decoder` is null or points to an open decoder (serialized with all other
+/// calls on the same handle).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn splot_decoder_error(decoder: *const SplotDecoder) -> *const c_char {
+    if decoder.is_null() || !decoder.is_aligned() {
+        return ptr::null();
+    }
+    let decoder = unsafe { &*decoder };
+    decoder
+        .last_error
+        .as_deref()
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast())
+}
+
 /// Returns the canonical `None` `SplotOperatingPoint` selection (all bytes zero).
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_op_none() -> SplotOperatingPoint {
@@ -631,7 +703,8 @@ pub unsafe extern "C" fn splot_default_settings(settings: *mut SplotSettings) {
 /// `*out`, a `skip_film_grain` above 1, `temporal_output_mask` above `15`,
 /// invalid operating-point settings, or nonzero reserved bytes, or
 /// `SPLOT_EDECODE` when the worker pool cannot start. On failure with a valid
-/// null-initialized `*out`, `*out` remains `NULL`.
+/// null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
+/// produced and only `splot_strerror` status text is available.
 ///
 /// # Safety
 /// `out` is null or points to aligned, writable storage initialized to `NULL`
@@ -792,6 +865,7 @@ fn open_decoder(
             *out = Box::into_raw(Box::new(SplotDecoder {
                 decoder,
                 drained: false,
+                last_error: None,
             }));
             SPLOT_OK
         }
@@ -835,7 +909,12 @@ pub unsafe extern "C" fn splot_send_data(
     size: usize,
     props: *const SplotDataProps,
 ) -> c_int {
-    let Some(SplotDecoder { decoder, .. }) = (unsafe { decoder.as_mut() }) else {
+    let Some(SplotDecoder {
+        decoder,
+        last_error,
+        ..
+    }) = (unsafe { decoder.as_mut() })
+    else {
         return SPLOT_EINVAL;
     };
     // SAFETY: The caller keeps the input readable for this call.
@@ -850,7 +929,7 @@ pub unsafe extern "C" fn splot_send_data(
     match decoder.send_data(data, props) {
         Ok(SendStatus::Accepted) => SPLOT_OK,
         Ok(SendStatus::Full) => SPLOT_EAGAIN,
-        Err(error) => error_code(&error),
+        Err(error) => record_decoder_error(last_error, &error),
     }
 }
 
@@ -883,7 +962,10 @@ unsafe fn borrowed_slice<'a, T>(data: *const T, count: usize) -> Option<&'a [T]>
 /// calls on the same handle).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_drain(decoder: *mut SplotDecoder) {
-    if let Some(SplotDecoder { decoder, drained }) = unsafe { decoder.as_mut() } {
+    if let Some(SplotDecoder {
+        decoder, drained, ..
+    }) = unsafe { decoder.as_mut() }
+    {
         decoder.drain();
         *drained = true;
     }
@@ -894,10 +976,11 @@ pub unsafe extern "C" fn splot_drain(decoder: *mut SplotDecoder) {
 /// recover after `SPLOT_EDECODE`.
 ///
 /// May wait for frames currently in decode to finish (in-flight frame tasks
-/// are not interrupted mid-frame). Clears draining and failed states, resets
-/// input byte limits, and restores any initial external atlas layouts supplied
-/// to `splot_open_with_atlases`. Decoding resumes at a temporal unit starting
-/// a random-access point (a sequence header with a closed-loop key, open-loop
+/// are not interrupted mid-frame). Clears draining and failed states, clears
+/// any diagnostic retained for `splot_decoder_error`, resets input byte limits,
+/// and restores any initial external atlas layouts supplied to
+/// `splot_open_with_atlases`. Decoding resumes at a temporal unit starting a
+/// random-access point (a sequence header with a closed-loop key, open-loop
 /// key, or RAS frame). Pictures already returned stay valid until released
 /// with `splot_picture_unref`.
 ///
@@ -906,9 +989,15 @@ pub unsafe extern "C" fn splot_drain(decoder: *mut SplotDecoder) {
 /// calls on the same handle).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_flush(decoder: *mut SplotDecoder) {
-    if let Some(SplotDecoder { decoder, drained }) = unsafe { decoder.as_mut() } {
+    if let Some(SplotDecoder {
+        decoder,
+        drained,
+        last_error,
+    }) = unsafe { decoder.as_mut() }
+    {
         decoder.flush();
         *drained = false;
+        *last_error = None;
     }
 }
 
@@ -1014,7 +1103,11 @@ unsafe fn take_picture(
     if !unsafe { prepare_picture_out(out, decoder.cast_const()) } {
         return SPLOT_EINVAL;
     }
-    let SplotDecoder { decoder, drained } = unsafe { &mut *decoder };
+    let SplotDecoder {
+        decoder,
+        drained,
+        last_error,
+    } = unsafe { &mut *decoder };
     match take(decoder) {
         Ok(Some(picture)) => {
             unsafe { out.write(c_picture(picture)) };
@@ -1026,7 +1119,7 @@ unsafe fn take_picture(
         }
         Err(error) => {
             unsafe { out.write(empty_picture()) };
-            error_code(&error)
+            record_decoder_error(last_error, &error)
         }
     }
 }
@@ -1106,7 +1199,8 @@ pub unsafe extern "C" fn splot_picture_ref(
 /// `SPLOT_OK`, `SPLOT_EINVAL` (leaving `*out` unchanged if `out` is
 /// occupied or aliases/overlaps `picture`, or leaving `*out` canonically empty
 /// if `picture` is null or empty), or `SPLOT_EDECODE` when synthesis fails
-/// (leaving `*out` canonically empty).
+/// (leaving `*out` canonically empty; because this call is context-free, only
+/// `splot_strerror` status text is available and no decoder error is updated).
 ///
 /// # Safety
 /// `picture` is null or points to a live or empty `SplotPicture` that stays
@@ -1230,10 +1324,24 @@ pub unsafe extern "C" fn splot_close(decoder: *mut *mut SplotDecoder) {
     }
 }
 
-fn error_code(error: &splot_decode::DecodeError) -> c_int {
-    match error {
-        splot_decode::DecodeError::State { .. } => SPLOT_ESTATE,
-        _ => SPLOT_EDECODE,
+fn sanitize_c_message(message: &str) -> Box<[u8]> {
+    let mut bytes = Vec::with_capacity(message.len().saturating_add(1));
+    bytes.extend(
+        message
+            .as_bytes()
+            .iter()
+            .map(|&byte| if byte == 0 { b'?' } else { byte }),
+    );
+    bytes.push(0);
+    bytes.into_boxed_slice()
+}
+
+fn record_decoder_error(last_error: &mut Option<Box<[u8]>>, error: &DecodeError) -> c_int {
+    if matches!(error, DecodeError::State { .. }) {
+        SPLOT_ESTATE
+    } else {
+        *last_error = Some(sanitize_c_message(&error.to_string()));
+        SPLOT_EDECODE
     }
 }
 
@@ -1393,5 +1501,27 @@ fn plane_storage<T: splot_decode::ReconSample>(
         visible_y: visible.y() as u32,
         visible_width: visible.width() as u32,
         visible_height: visible.height() as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ffi::CStr;
+
+    use super::sanitize_c_message;
+
+    #[test]
+    fn sanitize_c_message_replaces_interior_nuls_without_panicking() {
+        for (input, expected) in [
+            ("", ""),
+            ("corrupt frame", "corrupt frame"),
+            ("bad\0byte\0end", "bad?byte?end"),
+            ("\0\0", "??"),
+        ] {
+            let sanitized = sanitize_c_message(input);
+            let cstr = CStr::from_bytes_with_nul(&sanitized)
+                .expect("sanitized diagnostic must contain one trailing NUL");
+            assert_eq!(cstr.to_str().expect("UTF-8 diagnostic"), expected);
+        }
     }
 }
