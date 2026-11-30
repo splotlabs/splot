@@ -321,7 +321,7 @@ impl TrajectoryState {
             scratch.reset(cells, reference_count)?;
         }
         let fields = grids.fields.next().unwrap_or_default();
-        Some(grids.band(fields, scratch, 0, cells))
+        grids.band(fields, scratch, 0, cells)
     }
 }
 
@@ -373,7 +373,7 @@ impl<'a> TrajectoryGrids<'a> {
         let cells = rows.checked_mul(self.width8)?;
         scratch.reset(cells, self.reference_count)?;
         let fields = self.fields.next().unwrap_or_default();
-        Some(self.band(fields, scratch, row_base, cells))
+        self.band(fields, scratch, row_base, cells)
     }
 
     fn band<'s>(
@@ -382,11 +382,13 @@ impl<'a> TrajectoryGrids<'a> {
         scratch: &'s mut OwnedTrajectoryScratch,
         row_base: usize,
         cells: usize,
-    ) -> TrajectoryBand<'s> {
-        TrajectoryBand {
+    ) -> Option<TrajectoryBand<'s>> {
+        let total = cells.checked_mul(self.reference_count)?;
+        let positions = scratch.positions.get_mut(..total)?;
+        Some(TrajectoryBand {
             fields,
             reference_count: self.reference_count,
-            positions: &mut scratch.positions,
+            positions,
             cells,
             epoch: scratch.epoch,
             row_base,
@@ -397,7 +399,7 @@ impl<'a> TrajectoryGrids<'a> {
             unit_shift: self.unit_size8.trailing_zeros(),
             width8: self.width8,
             height8: self.height8,
-        }
+        })
     }
 }
 
@@ -614,10 +616,14 @@ impl<'s> OwnedTrajectoryBand<'s> {
 
     pub(super) fn as_band(&mut self) -> TrajectoryBand<'_> {
         let unit_mask = self.unit_size8 - 1;
+        let total = self
+            .cells_per_reference
+            .saturating_mul(self.reference_count)
+            .min(self.scratch.positions.len());
         TrajectoryBand {
             fields: &mut self.fields,
             reference_count: self.reference_count,
-            positions: &mut self.scratch.positions,
+            positions: &mut self.scratch.positions[..total],
             cells: self.cells_per_reference,
             epoch: self.scratch.epoch,
             row_base: self.row_base,
@@ -706,6 +712,11 @@ impl TrajectoryBand<'_> {
     fn positions_at_slot(&self, slot: usize) -> Option<TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
         (slots.epoch == self.epoch && slots.mask != 0).then_some(*slots)
+    }
+
+    #[cfg(test)]
+    pub(super) fn position_slots_len(&self) -> usize {
+        self.positions.len()
     }
 
     #[cfg(test)]
