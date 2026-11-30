@@ -1697,18 +1697,19 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
         rects,
     )?;
     let mut resolve_states = core::mem::take(&mut reusable.resolve_states);
-    resolve_states.clear();
+    resolve_states.truncate(geometry.tiles.len());
     resolve_states
-        .try_reserve(geometry.tiles.len())
+        .try_reserve(geometry.tiles.len() - resolve_states.len())
         .map_err(|_| inter_allocation!("inter admission resolve banks"))?;
-    for tile_geo in &geometry.tiles {
-        resolve_states.push(TileResolveState::new(
+    resolve_states.resize_with(geometry.tiles.len(), TileResolveState::default);
+    for (state, tile_geo) in resolve_states.iter_mut().zip(&geometry.tiles) {
+        state.reset_for_tile(
             &sequence,
             &core,
             tile_geo.mi_rows.clone(),
             tile_geo.mi_cols.clone(),
             params.sb_h4,
-        ));
+        );
     }
     let mut tiles = core::mem::take(&mut reusable.tiles);
     tiles.clone_from(&geometry.tiles);

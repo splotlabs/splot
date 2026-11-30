@@ -372,3 +372,105 @@ fn a_stale_recycled_surface_layout_is_laid_out_over()
     );
     Ok(())
 }
+
+#[test]
+fn tile_resolve_state_reset_clears_banks_and_tracks_refmvbank_toggling() {
+    use crate::prediction::inter::find_mv_stack::{self, MvBlockContext};
+    use crate::prediction::inter::mc::CWP_EQUAL;
+
+    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
+    let (core, _) = splot_core::headers::frame::build_minimal_intra_clk_core().unwrap();
+    sequence.inter.as_mut().unwrap().enable_refmvbank = true;
+
+    let mut resolve = TileResolveState::default();
+    resolve.reset_for_tile(&sequence, &core, 0..16, 0..16, 16);
+    let bank = resolve.ref_mv_bank.as_mut().unwrap();
+    bank.update_for_block(
+        0,
+        None,
+        MotionVector { row: 16, col: -8 },
+        None,
+        CWP_EQUAL,
+        0,
+        0,
+        8,
+        8,
+        16,
+    );
+    assert_eq!(
+        bank.intrabc_candidates().len(),
+        0,
+        "ref frame 0 entry lives in ref bank"
+    );
+    bank.update_for_block(
+        find_mv_stack::INTRABC_REF_FRAME,
+        None,
+        MotionVector { row: 24, col: 32 },
+        None,
+        CWP_EQUAL,
+        0,
+        8,
+        8,
+        8,
+        16,
+    );
+    assert_eq!(bank.intrabc_candidates().len(), 1);
+
+    let grid = NeighbourMvGrid::new_for_tile(0..16, 0..16).unwrap();
+    let probe_block = MvBlockContext {
+        mi_row: 0,
+        mi_col: 0,
+        bw4: 8,
+        bh4: 8,
+        sb_h4: 16,
+        ref_frame0: 0,
+        ref_frame1: None,
+        mi_rows: 16,
+        mi_cols: 16,
+    };
+    let warp_model = [65_536, 1024, -1024, 65_536, 4, -8];
+    resolve.warp_param_bank.update(0, warp_model);
+    assert_eq!(
+        resolve.warp_param_bank.find_candidate(
+            &grid,
+            &probe_block,
+            splot_recon::IDENTITY_WARP_PARAMS,
+            0,
+        ),
+        warp_model
+    );
+
+    resolve.reset_for_tile(&sequence, &core, 16..32, 0..16, 16);
+    assert!(
+        resolve
+            .ref_mv_bank
+            .as_ref()
+            .unwrap()
+            .intrabc_candidates()
+            .is_empty()
+    );
+    assert_eq!(
+        resolve.warp_param_bank.find_candidate(
+            &grid,
+            &probe_block,
+            splot_recon::IDENTITY_WARP_PARAMS,
+            0,
+        ),
+        splot_recon::IDENTITY_WARP_PARAMS
+    );
+
+    sequence.inter.as_mut().unwrap().enable_refmvbank = false;
+    resolve.reset_for_tile(&sequence, &core, 0..16, 0..16, 16);
+    assert!(resolve.ref_mv_bank.is_none());
+
+    sequence.inter.as_mut().unwrap().enable_refmvbank = true;
+    resolve.reset_for_tile(&sequence, &core, 0..16, 0..16, 16);
+    assert!(
+        resolve
+            .ref_mv_bank
+            .as_ref()
+            .unwrap()
+            .intrabc_candidates()
+            .is_empty()
+    );
+}

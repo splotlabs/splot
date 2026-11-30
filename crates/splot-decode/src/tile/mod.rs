@@ -84,9 +84,9 @@ pub(crate) struct SbRowSlide {
 }
 
 impl SbRowSlide {
-    /// Whether this slide retains rows from the preceding superblock row.
-    pub(crate) const fn keeps_above(&self) -> bool {
-        self.keep.start < self.keep.end
+    /// Number of plane rows retained from the preceding superblock row.
+    pub(crate) const fn keep_rows(&self) -> usize {
+        self.keep.end.saturating_sub(self.keep.start)
     }
 
     /// Moves the kept rows of a `cols`-wide plane to its top, then clears the
@@ -149,11 +149,6 @@ impl SbRowWindow {
     /// The superblock height in mode-info rows, a power of two.
     pub(crate) const fn sb_h4(&self) -> usize {
         1 << self.sb_h4_log2
-    }
-
-    /// Base-2 logarithm of [`Self::sb_h4`].
-    pub(crate) const fn sb_h4_log2(&self) -> u32 {
-        self.sb_h4_log2
     }
 
     pub(crate) const fn plane_rows(&self) -> usize {
