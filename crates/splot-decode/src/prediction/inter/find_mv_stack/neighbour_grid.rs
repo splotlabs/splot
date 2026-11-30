@@ -451,14 +451,48 @@ pub(crate) const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = Neighbour
     splat_warp: [None, None],
 };
 
-/// Backing storage of the grid plane and its tables, recycled as one unit.
+const BANK_SHIFT: u32 = 31;
+const SLOT_INDEX_MASK: u32 = (1 << BANK_SHIFT) - 1;
+
+#[inline]
+fn encode_slot(bank: usize, index: usize) -> Option<NonZeroU32> {
+    if bank > 1 || index >= (SLOT_INDEX_MASK as usize - 1) {
+        return None;
+    }
+    NonZeroU32::new(((bank as u32) << BANK_SHIFT) | (index as u32 + 1))
+}
+
+#[inline]
+fn leaf_slot(slot: NonZeroU32) -> (usize, usize) {
+    let raw = slot.get();
+    (
+        (raw >> BANK_SHIFT) as usize,
+        (raw & SLOT_INDEX_MASK).wrapping_sub(1) as usize,
+    )
+}
+
+/// One superblock-row bank of published leaf records and their warp models.
 #[derive(Default)]
-pub(super) struct GridPlanes {
-    /// Index+1 of the leaf covering each cell, `None` where none is published.
-    cells: Vec<Option<NonZeroU32>>,
+struct LeafBank {
     leaves: Vec<LeafRecord>,
     /// Warp models of the resolved leaves that have any.
     models: Vec<[i32; 6]>,
+}
+
+impl LeafBank {
+    fn clear(&mut self) {
+        self.leaves.clear();
+        self.models.clear();
+    }
+}
+
+/// Backing storage of the grid plane and its tables, recycled as one unit.
+#[derive(Default)]
+pub(super) struct GridPlanes {
+    /// `(bank << 31) | (index + 1)` of the leaf covering each cell, `None`
+    /// where none is published.
+    cells: Vec<Option<NonZeroU32>>,
+    banks: [LeafBank; 2],
 }
 
 /// The cells of a grid rectangle and the leaf records and models they name,
@@ -484,18 +518,22 @@ fn edge(line: &[NeighbourFlags], inside: bool, at: usize) -> NeighbourFlags {
 fn reset_grid_planes(
     planes: &mut GridPlanes,
     cells: usize,
-    tile_cells: usize,
+    bank_reserve: usize,
+    two_banks: bool,
 ) -> Result<(), std::collections::TryReserveError> {
-    // A grid the split path builds per frame starts empty, so its storage comes
-    // from the spare set a retired grid left rather than up a growth ladder.
     if cells != 0 {
         take_spare_plane(&mut planes.cells, cells);
-        take_spare_plane(&mut planes.leaves, tile_cells);
-        take_spare_plane(&mut planes.models, tile_cells);
+        take_spare_plane(&mut planes.banks[0].leaves, bank_reserve);
+        take_spare_plane(&mut planes.banks[0].models, bank_reserve);
+        if two_banks {
+            take_spare_plane(&mut planes.banks[1].leaves, bank_reserve);
+            take_spare_plane(&mut planes.banks[1].models, bank_reserve);
+        }
     }
     planes.cells.clear();
-    planes.leaves.clear();
-    planes.models.clear();
+    for bank in &mut planes.banks {
+        bank.clear();
+    }
     planes.cells.try_reserve_exact(cells)?;
     planes.cells.resize(cells, None);
     Ok(())
@@ -512,8 +550,10 @@ impl Drop for NeighbourMvGrid {
     fn drop(&mut self) {
         use crate::support::reusable_scratch::recycle_pooled_vec;
         recycle_pooled_vec(core::mem::take(&mut self.planes.cells));
-        recycle_pooled_vec(core::mem::take(&mut self.planes.leaves));
-        recycle_pooled_vec(core::mem::take(&mut self.planes.models));
+        for bank in &mut self.planes.banks {
+            recycle_pooled_vec(core::mem::take(&mut bank.leaves));
+            recycle_pooled_vec(core::mem::take(&mut bank.models));
+        }
     }
 }
 
@@ -529,6 +569,7 @@ pub(crate) type PublishedLeaf = (
 
 /// A [`NeighbourMvGrid::checkpoint`].
 pub(crate) struct GridCheckpoint {
+    bank: usize,
     leaves: usize,
     models: usize,
     /// Leaf and model records appended after `leaves` and `models`, which
@@ -553,6 +594,8 @@ pub(crate) struct NeighbourMvGrid {
     /// Whether only the edge lines are kept: a resolve pass rebuilds the
     /// plane on its own grid from the parsed leaves.
     edges_only: bool,
+    /// Whether every leaf stays in bank 0 for [`Self::published_leaves`].
+    encoder_mode: bool,
     /// With edge tracking, the last leaf on each tile column and row
     /// (see `TileMiSizeState`), and `above` as the superblock row began.
     above: Vec<NeighbourFlags>,
@@ -565,6 +608,7 @@ pub(crate) enum NeighbourGridMode {
     Motion,
     Edges,
     MotionAndEdges,
+    Encoder,
 }
 
 impl NeighbourMvGrid {
@@ -603,14 +647,23 @@ impl NeighbourMvGrid {
         self.readable = self.window.readable_rows();
         self.sb_row_end = 0;
         self.edges_only = mode == NeighbourGridMode::Edges;
+        self.encoder_mode = mode == NeighbourGridMode::Encoder;
         let cells = if self.edges_only {
             0
         } else {
             self.window.plane_rows() * cols
         };
-        reset_grid_planes(&mut self.planes, cells, tile_cells)
+        let bank_reserve = if self.edges_only {
+            0
+        } else if self.encoder_mode {
+            tile_cells
+        } else {
+            self.window.sb_h4().min(rows) * cols
+        };
+        let two_banks = !self.edges_only && !self.encoder_mode && rows > self.window.sb_h4();
+        reset_grid_planes(&mut self.planes, cells, bank_reserve, two_banks)
             .map_err(|_| TileGridConstructionError::Allocation)?;
-        if mode == NeighbourGridMode::Motion {
+        if matches!(mode, NeighbourGridMode::Motion | NeighbourGridMode::Encoder) {
             self.above.clear();
             return Ok(());
         }
@@ -727,17 +780,16 @@ impl NeighbourMvGrid {
                     crate::support::fill_mi_run(run, flags);
                 }
             }
-            if self.edges_only {
-                return NO_LEAF;
-            }
         }
-        let Some(slot) = u32::try_from(self.planes.leaves.len())
-            .ok()
-            .and_then(|leaf| NonZeroU32::new(leaf.wrapping_add(1)))
-        else {
+        if self.edges_only {
+            return NO_LEAF;
+        }
+        let bank_idx = self.bank_index(rows.start);
+        let bank = &mut self.planes.banks[bank_idx];
+        let Some(slot) = encode_slot(bank_idx, bank.leaves.len()) else {
             return NO_LEAF;
         };
-        self.planes.leaves.push(LeafRecord {
+        bank.leaves.push(LeafRecord {
             flags,
             mv: MotionVector::ZERO,
             mv1: MotionVector::ZERO,
@@ -769,7 +821,7 @@ impl NeighbourMvGrid {
                     crate::support::fill_mi_run(run, Some(slot));
                 }
             }
-            return slot.get() - 1;
+            return slot.get();
         }
         for rr in rows {
             if let Some(span) = self.row_span(rr, &cols)
@@ -778,7 +830,7 @@ impl NeighbourMvGrid {
                 crate::support::fill_mi_run(cells, Some(slot));
             }
         }
-        slot.get() - 1
+        slot.get()
     }
 
     /// Resolves the motion of one leaf whose flags this grid already holds,
@@ -802,7 +854,7 @@ impl NeighbourMvGrid {
             .index_at(rows.start, cols.start)
             .and_then(|index| *self.planes.cells.get(index)?)
         {
-            self.record_leaf_motion(slot.get() - 1, r, c, n4w, n4h, values);
+            self.record_leaf_motion(slot.get(), r, c, n4w, n4h, values);
         }
     }
 
@@ -812,11 +864,14 @@ impl NeighbourMvGrid {
         if let Some(slot) = self
             .index_at(r, c)
             .and_then(|index| *self.planes.cells.get(index)?)
-            && let Some(record) = self.planes.leaves.get_mut(slot.get() as usize - 1)
-            && (record.base_r, record.base_c, record.bw4, record.bh4)
-                == (r as u32, c as u32, n4w as u8, n4h as u8)
         {
-            record.resolved = true;
+            let (bank_idx, leaf_idx) = leaf_slot(slot);
+            if let Some(record) = self.planes.banks[bank_idx].leaves.get_mut(leaf_idx)
+                && (record.base_r, record.base_c, record.bw4, record.bh4)
+                    == (r as u32, c as u32, n4w as u8, n4h as u8)
+            {
+                record.resolved = true;
+            }
         }
     }
 
@@ -831,8 +886,15 @@ impl NeighbourMvGrid {
         n4h: usize,
         values: NeighbourMotionValues,
     ) {
-        let leaf = leaf as usize;
-        let Some(record) = self.planes.leaves.get(leaf) else {
+        if leaf == NO_LEAF {
+            return;
+        }
+        let Some(slot) = NonZeroU32::new(leaf) else {
+            return;
+        };
+        let (bank_idx, leaf_idx) = leaf_slot(slot);
+        let bank = &mut self.planes.banks[bank_idx];
+        let Some(record) = bank.leaves.get(leaf_idx) else {
             return;
         };
         if (record.base_r, record.base_c, record.bw4, record.bh4)
@@ -840,26 +902,26 @@ impl NeighbourMvGrid {
         {
             return;
         }
-        let Ok(models) = u32::try_from(self.planes.models.len()) else {
+        let Ok(models) = u32::try_from(bank.models.len()) else {
             return;
         };
         let mut model_bits = 0;
         let [splat0, splat1] = values.splat_warp;
         for (bit, model) in [(LeafRecord::SPLAT0, splat0), (LeafRecord::SPLAT1, splat1)] {
             if let Some(params) = model {
-                self.planes.models.push(params);
+                bank.models.push(params);
                 model_bits |= bit;
             }
         }
         match values.stored_warp {
             Some(params) if splat0 == Some(params) => model_bits |= LeafRecord::STORED_IS_SPLAT0,
             Some(params) => {
-                self.planes.models.push(params);
+                bank.models.push(params);
                 model_bits |= LeafRecord::STORED_OWN;
             }
             None => {}
         }
-        let Some(record) = self.planes.leaves.get_mut(leaf) else {
+        let Some(record) = bank.leaves.get_mut(leaf_idx) else {
             return;
         };
         record.mv = values.mv[0];
@@ -1124,24 +1186,22 @@ impl NeighbourMvGrid {
                 }
             }
         }
-        let (leaves, models) = since.map_or(
-            (self.planes.leaves.len(), self.planes.models.len()),
-            |since| (since.leaves, since.models),
-        );
+        let bank_idx = footprint
+            .as_ref()
+            .map_or(0, |(rows, _)| self.bank_index(rows.start));
+        let bank = &self.planes.banks[bank_idx];
+        let (leaves, models) = since
+            .filter(|since| since.bank == bank_idx)
+            .map_or((bank.leaves.len(), bank.models.len()), |since| {
+                (since.leaves, since.models)
+            });
         GridCheckpoint {
+            bank: bank_idx,
             leaves,
             models,
             appended: (
-                self.planes
-                    .leaves
-                    .get(leaves..)
-                    .unwrap_or_default()
-                    .to_vec(),
-                self.planes
-                    .models
-                    .get(models..)
-                    .unwrap_or_default()
-                    .to_vec(),
+                bank.leaves.get(leaves..).unwrap_or_default().to_vec(),
+                bank.models.get(models..).unwrap_or_default().to_vec(),
             ),
             footprint,
             cells,
@@ -1150,10 +1210,11 @@ impl NeighbourMvGrid {
 
     /// Puts a [`Self::checkpoint`] back.
     pub(crate) fn rollback(&mut self, checkpoint: &GridCheckpoint) {
-        self.planes.leaves.truncate(checkpoint.leaves);
-        self.planes.models.truncate(checkpoint.models);
-        self.planes.leaves.extend_from_slice(&checkpoint.appended.0);
-        self.planes.models.extend_from_slice(&checkpoint.appended.1);
+        let bank = &mut self.planes.banks[checkpoint.bank];
+        bank.leaves.truncate(checkpoint.leaves);
+        bank.models.truncate(checkpoint.models);
+        bank.leaves.extend_from_slice(&checkpoint.appended.0);
+        bank.models.extend_from_slice(&checkpoint.appended.1);
         let Some((rows, cols)) = &checkpoint.footprint else {
             return;
         };
@@ -1188,11 +1249,13 @@ impl NeighbourMvGrid {
                     if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot.get()) {
                         return Some(name);
                     }
-                    let mut leaf = *self.planes.leaves.get(slot.get() as usize - 1)?;
+                    let (bank_idx, leaf_idx) = leaf_slot(slot);
+                    let bank = &self.planes.banks[bank_idx];
+                    let mut leaf = *bank.leaves.get(leaf_idx)?;
                     let count = (leaf.model_bits
                         & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
                         .count_ones() as usize;
-                    let models = self.planes.models.get(leaf.models as usize..)?;
+                    let models = bank.models.get(leaf.models as usize..)?;
                     leaf.models = u32::try_from(edge.models.len()).ok()?;
                     edge.models.extend_from_slice(models.get(..count)?);
                     edge.leaves.push(leaf);
@@ -1208,26 +1271,30 @@ impl NeighbourMvGrid {
 
     /// Publishes an [`Self::edge`] of another grid over the same cells.
     pub(crate) fn import_edge(&mut self, edge: &GridEdge) {
-        let (Ok(leaves), Ok(models)) = (
-            u32::try_from(self.planes.leaves.len()),
-            u32::try_from(self.planes.models.len()),
-        ) else {
+        let bank_idx = self.bank_index(edge.rows.start);
+        let bank = &mut self.planes.banks[bank_idx];
+        let base_leaves = bank.leaves.len();
+        let Ok(models) = u32::try_from(bank.models.len()) else {
             return;
         };
-        self.planes
-            .leaves
+        if base_leaves.saturating_add(edge.leaves.len()) > (SLOT_INDEX_MASK as usize - 1) {
+            return;
+        }
+        bank.leaves
             .extend(edge.leaves.iter().map(|leaf| LeafRecord {
                 models: leaf.models + models,
                 ..*leaf
             }));
-        self.planes.models.extend_from_slice(&edge.models);
+        bank.models.extend_from_slice(&edge.models);
         let mut saved = edge.cells.chunks(edge.cols.len().max(1));
         for row in edge.rows.clone() {
             if let (Some(span), Some(saved)) = (self.row_span(row, &edge.cols), saved.next())
                 && let Some(cells) = self.planes.cells.get_mut(span)
             {
                 for (cell, name) in cells.iter_mut().zip(saved) {
-                    *cell = name.and_then(|name| name.checked_add(leaves));
+                    *cell = name.and_then(|name| {
+                        encode_slot(bank_idx, base_leaves + (name.get() as usize - 1))
+                    });
                 }
             }
         }
@@ -1235,7 +1302,8 @@ impl NeighbourMvGrid {
 
     /// The published leaves in publication order.
     pub(crate) fn published_leaves(&self) -> impl Iterator<Item = PublishedLeaf> + '_ {
-        self.planes.leaves.iter().map(|leaf| {
+        let bank = &self.planes.banks[0];
+        bank.leaves.iter().map(|leaf| {
             (
                 (
                     leaf.base_r as usize,
@@ -1247,25 +1315,31 @@ impl NeighbourMvGrid {
                     .is_inter()
                     .then_some((leaf.flags.ref_frame0(), leaf.flags.ref_frame1())),
                 [leaf.mv, leaf.mv1],
-                self.splat_models(leaf),
+                Self::splat_models(&bank.models, leaf),
                 [0, 1].map(|list| leaf.global_mv_lists & (1 << list) != 0),
             )
         })
     }
 
     /// The per-list splat warp models of `leaf`.
-    fn splat_models(&self, leaf: &LeafRecord) -> [Option<[i32; 6]>; 2] {
-        let models = self
-            .planes
-            .models
-            .get(leaf.models as usize..)
-            .unwrap_or_default();
+    fn splat_models(models: &[[i32; 6]], leaf: &LeafRecord) -> [Option<[i32; 6]>; 2] {
+        let models = models.get(leaf.models as usize..).unwrap_or_default();
         let splat0 = leaf.model_bits & LeafRecord::SPLAT0 != 0;
         let splat1 = leaf.model_bits & LeafRecord::SPLAT1 != 0;
         [
             models.first().copied().filter(|_| splat0),
             models.get(usize::from(splat0)).copied().filter(|_| splat1),
         ]
+    }
+
+    /// Bank parity (`0` or `1`) of tile row `row`, or `0` in encoder mode.
+    #[inline]
+    const fn bank_index(&self, row: usize) -> usize {
+        if self.encoder_mode {
+            0
+        } else {
+            (row.saturating_sub(self.origin_row) >> self.window.sb_h4_log2()) & 1
+        }
     }
 
     /// Moves the window down to the superblock row holding tile row `row`.
@@ -1289,6 +1363,15 @@ impl NeighbourMvGrid {
             && !self.edges_only
         {
             slide.apply(&mut self.planes.cells, self.mi_cols, None);
+            if !self.encoder_mode {
+                let sb_row = tile_row >> self.window.sb_h4_log2();
+                if slide.keeps_above() {
+                    self.planes.banks[sb_row & 1].clear();
+                } else {
+                    self.planes.banks[0].clear();
+                    self.planes.banks[1].clear();
+                }
+            }
         }
         self.sb_above.clone_from(&self.above);
     }
@@ -1372,9 +1455,11 @@ impl NeighbourMvGrid {
             && c < self.origin_col.saturating_add(self.mi_cols)
     }
 
-    fn leaf_at(&self, r: i32, c: i32) -> Option<&LeafRecord> {
+    fn leaf_at(&self, r: i32, c: i32) -> Option<(&LeafRecord, &[[i32; 6]])> {
         let slot = (*self.planes.cells.get(self.index(r, c)?)?)?;
-        self.planes.leaves.get(slot.get() as usize - 1)
+        let (bank_idx, leaf_idx) = leaf_slot(slot);
+        let bank = &self.planes.banks[bank_idx];
+        Some((bank.leaves.get(leaf_idx)?, &bank.models))
     }
 
     /// [`Self::flags_at`] of each position, negative coordinates wrapped, with
@@ -1388,18 +1473,22 @@ impl NeighbourMvGrid {
         &self,
         positions: [(usize, usize); N],
     ) -> [NeighbourFlags; N] {
-        let (cells, leaves) = (self.planes.cells.as_slice(), self.planes.leaves.as_slice());
+        let cells = self.planes.cells.as_slice();
+        let banks = &self.planes.banks;
         positions.map(|(r, c)| {
             self.index_at(r, c)
                 .and_then(|index| *cells.get(index)?)
-                .and_then(|slot| leaves.get(slot.get() as usize - 1))
+                .and_then(|slot| {
+                    let (bank_idx, leaf_idx) = leaf_slot(slot);
+                    banks[bank_idx].leaves.get(leaf_idx)
+                })
                 .map_or(ABSENT_NEIGHBOUR_FLAGS, |leaf| leaf.flags)
         })
     }
 
     /// Reads the flag half only, published or not resolved yet.
     pub(super) fn flags_at(&self, r: i32, c: i32) -> Option<NeighbourFlags> {
-        self.leaf_at(r, c).map(|leaf| leaf.flags)
+        self.leaf_at(r, c).map(|(leaf, _)| leaf.flags)
     }
 
     /// Reads both halves, and only where the leaf has been resolved: a leaf
@@ -1413,7 +1502,7 @@ impl NeighbourMvGrid {
     )]
     #[inline(always)]
     pub(super) fn get(&self, r: i32, c: i32) -> Option<NeighbourCell> {
-        let leaf = self.leaf_at(r, c)?;
+        let (leaf, models) = self.leaf_at(r, c)?;
         if !leaf.resolved {
             return None;
         }
@@ -1425,7 +1514,7 @@ impl NeighbourMvGrid {
         let (model, sub_mv, sub_mv1) = if leaf.model_bits == 0 {
             (global, leaf.mv, leaf.mv1)
         } else {
-            self.warp_motion(leaf, global, r, c)
+            Self::warp_motion(models, leaf, global, r, c)
         };
         Some(NeighbourCell {
             flags: leaf.flags,
@@ -1448,26 +1537,21 @@ impl NeighbourMvGrid {
     #[expect(clippy::inline_always, reason = "measured: every stack probe")]
     #[inline(always)]
     pub(super) fn probe(&self, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
-        let leaf = self.leaf_at(r, c)?;
-        leaf.resolved.then_some(ProbedLeaf {
-            leaf,
-            models: &self.planes.models,
-            r,
-            c,
-        })
+        let (leaf, models) = self.leaf_at(r, c)?;
+        leaf.resolved.then_some(ProbedLeaf { leaf, models, r, c })
     }
 
     /// Warp-model half of [`Self::get`], out of line so the inlined
     /// translation-only path stays small.
     #[inline(never)]
     fn warp_motion(
-        &self,
+        bank_models: &[[i32; 6]],
         leaf: &LeafRecord,
         global: NeighbourMotionModel,
         r: i32,
         c: i32,
     ) -> (NeighbourMotionModel, MotionVector, MotionVector) {
-        let mut models = self.planes.models.get(leaf.models as usize..);
+        let mut models = bank_models.get(leaf.models as usize..);
         let mut take = |bit: u8| {
             let (first, rest) = models
                 .filter(|_| leaf.model_bits & bit != 0)?
@@ -1497,8 +1581,8 @@ impl NeighbourMvGrid {
     #[inline]
     pub(crate) fn base_c_at(&self, r: i32, c: i32) -> Option<u32> {
         self.leaf_at(r, c)
-            .filter(|leaf| leaf.resolved)
-            .map(|leaf| leaf.base_c)
+            .filter(|(leaf, _)| leaf.resolved)
+            .map(|(leaf, _)| leaf.base_c)
     }
 
     pub(crate) fn intrabc_mv_at(&self, r: usize, c: usize) -> Option<MotionVector> {

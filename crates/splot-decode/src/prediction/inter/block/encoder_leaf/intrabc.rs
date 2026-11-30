@@ -56,7 +56,7 @@ impl EncoderInterTile {
             rows.clone(),
             cols.clone(),
             sb_h4,
-            crate::prediction::inter::find_mv_stack::NeighbourGridMode::Motion,
+            crate::prediction::inter::find_mv_stack::NeighbourGridMode::Encoder,
         )
         .map_err(|_| "neighbour grid size")?;
         let mut intrabc = TileIntrabcPreludeState::default();

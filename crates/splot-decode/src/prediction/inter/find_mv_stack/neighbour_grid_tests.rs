@@ -528,3 +528,168 @@ fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
     }
     assert!(!state.window_violated() && !plane.window_violated());
 }
+
+#[test]
+fn motion_mode_bounds_banks_to_one_sb_row_while_keeping_above_probes_exact() {
+    let mut grid = NeighbourMvGrid::default();
+    grid.reset_for_tile(0..32, 0..16, 8, NeighbourGridMode::Motion)
+        .unwrap();
+    let model = |sb: usize| [65_536 + sb as i32 * 4_096, 0, 0, 65_536, 12, -4];
+    let mv_for = |sb: usize, col: usize| MotionVector {
+        row: (sb as i32 + 1) * 8,
+        col: (col as i32 + 1) * -4,
+    };
+
+    for sb in 0..4 {
+        let base_r = sb * 8;
+        grid.enter_sb_row(base_r);
+        if sb >= 2 {
+            assert_eq!(grid.planes.banks[sb & 1].leaves.len(), 0);
+            assert_eq!(grid.planes.banks[sb & 1].models.len(), 0);
+        }
+        for (idx, c) in [0usize, 8].into_iter().enumerate() {
+            let m = model(sb * 2 + idx);
+            let mv = mv_for(sb, idx);
+            grid.record_flags(
+                base_r,
+                c,
+                8,
+                8,
+                NeighbourFlagSyntax {
+                    is_inter: true,
+                    ref_frame0: 1,
+                    motion_mode: MotionMode::LocalWarp,
+                    ..NON_INTER_FLAG_SYNTAX
+                },
+            );
+            grid.record_motion(
+                base_r,
+                c,
+                8,
+                8,
+                NeighbourMotionValues {
+                    mv: [mv, MotionVector::ZERO],
+                    cwp_weight: CWP_EQUAL,
+                    stored_warp: Some(m),
+                    global_mv: [false, false],
+                    splat_warp: [Some(m), None],
+                },
+            );
+        }
+        assert_eq!(grid.planes.banks[sb & 1].leaves.len(), 2);
+        assert_eq!(grid.planes.banks[sb & 1].models.len(), 2);
+
+        if sb > 0 {
+            let above_r = (base_r - 1) as i32;
+            for (idx, c) in [0i32, 8].into_iter().enumerate() {
+                let probed = grid.probe(above_r, c + 3).unwrap();
+                let expected_model = model((sb - 1) * 2 + idx);
+                assert_eq!(probed.stored_warp(), Some(expected_model));
+                assert_eq!(
+                    probed.sub_mv(0),
+                    warp_sub_mv_at(
+                        expected_model,
+                        (sb - 1) * 8,
+                        c as usize,
+                        above_r as usize,
+                        (c + 3) as usize
+                    )
+                );
+                let cell = grid.get(above_r, c + 3).unwrap();
+                assert_eq!(cell.motion.mv, mv_for(sb - 1, idx));
+                assert_eq!(cell.motion.warp_params(), Some(expected_model));
+            }
+        }
+    }
+    assert!(!grid.window_violated());
+}
+
+#[test]
+fn encoder_mode_retains_all_published_leaves_across_sb_rows() {
+    let mut grid = NeighbourMvGrid::default();
+    grid.reset_for_tile(0..32, 0..16, 8, NeighbourGridMode::Encoder)
+        .unwrap();
+    let model = [65_536, 4_096, -4_096, 65_536, 8, -8];
+    for sb in 0..4 {
+        let base_r = sb * 8;
+        grid.enter_sb_row(base_r);
+        grid.record_flags(
+            base_r,
+            0,
+            8,
+            8,
+            NeighbourFlagSyntax {
+                is_inter: true,
+                ref_frame0: 1,
+                motion_mode: MotionMode::LocalWarp,
+                ..NON_INTER_FLAG_SYNTAX
+            },
+        );
+        grid.record_motion(
+            base_r,
+            0,
+            8,
+            8,
+            NeighbourMotionValues {
+                mv: [
+                    MotionVector {
+                        row: sb as i32 + 1,
+                        col: 4,
+                    },
+                    MotionVector::ZERO,
+                ],
+                cwp_weight: CWP_EQUAL,
+                stored_warp: Some(model),
+                global_mv: [false, false],
+                splat_warp: [Some(model), None],
+            },
+        );
+        publish(
+            &mut grid,
+            (base_r, 8, 8, 8),
+            MotionVector {
+                row: sb as i32 + 1,
+                col: -4,
+            },
+            None,
+        );
+    }
+    assert!(grid.planes.banks[1].leaves.is_empty());
+    assert!(grid.planes.banks[1].models.is_empty());
+    let published: Vec<_> = grid.published_leaves().collect();
+    assert_eq!(published.len(), 8);
+    assert_eq!(published[0].0, (0, 0, 8, 8));
+    assert_eq!(published[0].3, [Some(model), None]);
+    assert_eq!(published[7].0, (24, 8, 8, 8));
+    assert_eq!(published[7].2[0], MotionVector { row: 4, col: -4 });
+
+    let cp = grid.checkpoint((24, 8, 8, 8), None);
+    publish(
+        &mut grid,
+        (24, 8, 8, 8),
+        MotionVector { row: 99, col: 99 },
+        Some(model),
+    );
+    assert_eq!(grid.published_leaves().count(), 9);
+    grid.rollback(&cp);
+    assert_eq!(grid.published_leaves().count(), 8);
+    assert_eq!(
+        grid.get(31, 15).unwrap().motion.mv,
+        MotionVector { row: 4, col: -4 }
+    );
+}
+
+#[test]
+fn edges_mode_allocates_zero_plane_or_bank_storage() {
+    let mut grid = NeighbourMvGrid::default();
+    grid.reset_for_tile(0..64, 0..64, 16, NeighbourGridMode::Edges)
+        .unwrap();
+    for sb in 0..4 {
+        grid.record_flags(sb * 16, 0, 16, 16, NON_INTER_FLAG_SYNTAX);
+    }
+    assert_eq!(grid.planes.cells.capacity(), 0);
+    for bank in &grid.planes.banks {
+        assert_eq!(bank.leaves.capacity(), 0);
+        assert_eq!(bank.models.capacity(), 0);
+    }
+}
