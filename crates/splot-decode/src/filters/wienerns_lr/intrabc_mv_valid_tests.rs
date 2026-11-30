@@ -523,3 +523,60 @@ fn tile_local_ibc_state_handles_large_leaves_out_of_frame_padding_and_colocated_
         "active previous buffer (0, 3) stays valid"
     );
 }
+
+#[test]
+fn local_ibc_state_and_slot_reset_across_tiles_without_stale_state() {
+    let mut state = TileLocalIbcState::new(0..16, 0..32, 16, false).unwrap();
+    state.begin_superblock(0, false);
+    state.enter_leaf(0, 0, 8, 8, false);
+    assert!(state.is_coded(4, 4));
+
+    state.reset_for_tile(16..48, 32..96, 32, true).unwrap();
+    assert!(!state.is_coded(0, 0));
+    assert!(!state.is_coded(4, 4));
+    assert!(!state.is_coded(16, 32));
+    assert_eq!(state.buffers().cur(), (0, 2));
+    assert_eq!(state.buffers().stored(), [None; 4]);
+
+    state.begin_superblock(16, false);
+    state.enter_leaf(16, 32, 8, 8, false);
+    assert!(state.is_coded(20, 36));
+    assert_eq!(state.buffers().cur(), (1, 2));
+
+    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
+    let (mut enabled_core, _) = splot_core::headers::frame::build_minimal_intra_clk_core().unwrap();
+    enabled_core.allow_intrabc = Some(true);
+    enabled_core.intrabc = Some(splot_core::headers::frame::IntrabcParams {
+        allow_intrabc: true,
+        allow_local_intrabc: Some(true),
+        allow_global_intrabc: Some(false),
+        change_bvp_drl: None,
+        max_bvp_drl_bits_minus_1: None,
+    });
+    let mut disabled_core = enabled_core.clone();
+    disabled_core.allow_intrabc = Some(false);
+    disabled_core.intrabc = None;
+
+    let mut slot = TileLocalIbcSlot::default();
+    assert!(slot.ensure_active().unwrap().is_none());
+
+    slot.reset_for_tile(&sequence, &enabled_core, 0..16, 0..32, 16);
+    {
+        let active = slot.ensure_active().unwrap().unwrap();
+        active.begin_superblock(0, false);
+        active.enter_leaf(0, 0, 8, 8, false);
+        assert!(active.is_coded(0, 0));
+    }
+    assert!(slot.ensure_active().unwrap().unwrap().is_coded(0, 0));
+
+    slot.reset_for_tile(&sequence, &disabled_core, 0..16, 0..32, 16);
+    assert!(slot.ensure_active().unwrap().is_none());
+
+    sequence.partition.as_mut().unwrap().enable_sdp = true;
+    slot.reset_for_tile(&sequence, &enabled_core, 16..48, 32..96, 32);
+    let active = slot.ensure_active().unwrap().unwrap();
+    assert!(!active.is_coded(0, 0));
+    assert!(!active.is_coded(16, 32));
+    assert_eq!(active.buffers().cur(), (0, 2));
+    assert_eq!(active.buffers().stored(), [None; 4]);
+}
