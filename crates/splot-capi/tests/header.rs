@@ -3,6 +3,9 @@
 
 //! The committed C header must match what cbindgen generates from the crate.
 
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
 #[test]
 fn the_committed_header_matches_the_rust_api() {
     let crate_dir = env!("CARGO_MANIFEST_DIR");
@@ -20,4 +23,101 @@ fn the_committed_header_matches_the_rust_api() {
         std::fs::read_to_string(&path).unwrap_or_default(),
         "include/splot.h is stale; regenerate it with SPLOT_BLESS_HEADER=1 cargo test -p splot-capi --test header"
     );
+}
+
+#[test]
+fn the_header_compiles_for_c_and_cpp_operating_point_usage() {
+    let include_dir = format!("{}/include", env!("CARGO_MANIFEST_DIR"));
+    let c_source = r#"
+#include "splot.h"
+
+_Static_assert(sizeof(SplotOperatingPoint) == 4, "SplotOperatingPoint size");
+_Static_assert(sizeof(SplotSettings) == 40, "SplotSettings size");
+_Static_assert(offsetof(SplotSettings, operating_point) == 16, "operating_point offset");
+_Static_assert(offsetof(SplotSettings, reserved) == 20, "reserved offset");
+
+int configure_c(SplotDecoder **out) {
+    SplotSettings zeroed = {0};
+    SplotSettings settings;
+    splot_default_settings(&settings);
+    if (zeroed.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_NONE) {
+        return SPLOT_EINVAL;
+    }
+    settings.operating_point = splot_op_local(5, 0, 2);
+    if (settings.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_LOCAL) {
+        return SPLOT_EINVAL;
+    }
+    settings.operating_point = splot_op_global(0, 2);
+    if (settings.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_GLOBAL) {
+        return SPLOT_EINVAL;
+    }
+    settings.operating_point = splot_op_none();
+    return splot_open(out, &settings);
+}
+"#;
+    let cpp_source = r#"
+#include "splot.h"
+
+static_assert(sizeof(SplotOperatingPoint) == 4);
+static_assert(sizeof(SplotSettings) == 40);
+static_assert(offsetof(SplotSettings, operating_point) == 16);
+static_assert(offsetof(SplotSettings, reserved) == 20);
+
+int configure_cpp(SplotDecoder **out) {
+    SplotSettings zeroed{};
+    SplotSettings settings{};
+    splot_default_settings(&settings);
+    if (zeroed.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_NONE) {
+        return SPLOT_EINVAL;
+    }
+    settings.operating_point = splot_op_local(5, 0, 2);
+    if (settings.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_LOCAL) {
+        return SPLOT_EINVAL;
+    }
+    settings.operating_point = splot_op_global(0, 2);
+    if (settings.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_GLOBAL) {
+        return SPLOT_EINVAL;
+    }
+    settings.operating_point = splot_op_none();
+    return splot_open(out, &settings);
+}
+"#;
+
+    for (env_var, default_cc, std_flag, lang, source) in [
+        ("CC", "cc", "-std=c11", "c", c_source),
+        ("CXX", "c++", "-std=c++17", "c++", cpp_source),
+    ] {
+        let compiler = std::env::var(env_var).unwrap_or_else(|_| default_cc.to_owned());
+        let mut child = Command::new(&compiler)
+            .args([
+                std_flag,
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic",
+                "-Werror",
+                "-fsyntax-only",
+                "-I",
+                &include_dir,
+                "-x",
+                lang,
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|err| panic!("failed to invoke `{compiler}` for {lang}: {err}"));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "`{compiler}` ({std_flag}) rejected include/splot.h:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

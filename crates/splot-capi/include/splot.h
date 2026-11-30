@@ -60,12 +60,66 @@ typedef enum SplotFrameType {
   SPLOT_FRAME_TYPE_SWITCH = 4,
 } SplotFrameType;
 
+// The values of [`SplotOperatingPoint::scope`].
+typedef enum SplotOperatingPointScope {
+  // Do not filter by `OBU_OPERATING_POINT_SET`; use the layer output masks.
+  SPLOT_OPERATING_POINT_SCOPE_NONE = 0,
+  // Select an operating point from a global `OBU_OPERATING_POINT_SET`.
+  SPLOT_OPERATING_POINT_SCOPE_GLOBAL = 1,
+  // Select an operating point from a local `OBU_OPERATING_POINT_SET` on `xlayer_id`.
+  SPLOT_OPERATING_POINT_SCOPE_LOCAL = 2,
+} SplotOperatingPointScope;
+
 // An open decoder.
 typedef struct SplotDecoder SplotDecoder;
 
 // Atlas metadata owned by one picture. Pointers into it remain valid until
 // the caller releases that picture with `splot_picture_unref`.
 typedef struct SplotPictureAtlas SplotPictureAtlas;
+
+// Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
+//
+// Zero-initialization (`{0}` in C, `{}` in C++), [`splot_default_settings`],
+// and [`splot_op_none`] all produce the canonical `None` value (every byte `0`).
+// [`splot_op_global`] zeroes `xlayer_id`, and [`splot_op_local`] sets all fields,
+// so reassigning `settings.operating_point` across local, global, and none leaves
+// canonical bytes without manual clearing.
+//
+// Constructor validation is deferred: out-of-range arguments to [`splot_op_global`]
+// or [`splot_op_local`] never wrap or become `None`; they return a canonical invalid
+// selector (`scope = 0xff`) that [`splot_open`] and [`splot_open_with_atlases`]
+// reject with [`SPLOT_EINVAL`]. Direct field edits are validated by the same rules.
+// Range-valid construction does not establish that a set or index exists in the
+// stream. Local selection filters embedded and temporal layers only within
+// `xlayer_id`; other extended layers remain selected.
+//
+// C usage:
+// ```c
+// SplotSettings settings;
+// splot_default_settings(&settings);
+// settings.operating_point = splot_op_global(0, 2);
+// settings.operating_point = splot_op_local(5, 0, 2);
+// settings.operating_point = splot_op_none();
+// ```
+//
+// C++ usage:
+// ```cpp
+// SplotSettings settings{};
+// splot_default_settings(&settings);
+// settings.operating_point = splot_op_global(0, 2);
+// settings.operating_point = splot_op_local(5, 0, 2);
+// settings.operating_point = splot_op_none();
+// ```
+typedef struct SplotOperatingPoint {
+  // A [`SplotOperatingPointScope`] value (`0` = none, `1` = global, `2` = local).
+  uint8_t scope;
+  // Target extended layer (`0..=30`) when `scope` is local; keep zero otherwise.
+  uint8_t xlayer_id;
+  // `ops_id` (`0..=15`) when `scope` is global or local; keep zero for none.
+  uint8_t ops_id;
+  // Operating-point index (`0..=6`) when `scope` is global or local; keep zero for none.
+  uint8_t index;
+} SplotOperatingPoint;
 
 // Settings for [`splot_open`] and [`splot_open_with_atlases`]. Fill them with
 // [`splot_default_settings`] first.
@@ -89,16 +143,10 @@ typedef struct SplotSettings {
   // Bitmask (`1..=0x7fffffff`) of extended layers (`1 << extended_layer_id`) to emit.
   // `0` emits all extended layers (default). Bit 31 (`0x80000000`) is invalid.
   uint32_t extended_output_mask;
-  // Operating-point selection scope: `0` = none (default), `1` = global OPS,
-  // `2` = local OPS on `operating_point_xlayer_id`. Cannot be non-zero when
-  // any output mask is non-zero.
-  uint8_t operating_point_scope;
-  // Target extended layer (`0..=30`) when `operating_point_scope == 2`; keep zero otherwise.
-  uint8_t operating_point_xlayer_id;
-  // `ops_id` (`0..=15`) when `operating_point_scope != 0`; keep zero otherwise.
-  uint8_t operating_point_ops_id;
-  // Operating-point index (`0..=6`) when `operating_point_scope != 0`; keep zero otherwise.
-  uint8_t operating_point_index;
+  // Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
+  // Defaults to [`splot_op_none`]. Cannot select global or local OPS when any
+  // output mask is non-zero.
+  struct SplotOperatingPoint operating_point;
   // Reserved; keep zero.
   uint8_t reserved[20];
 } SplotSettings;
@@ -297,6 +345,25 @@ extern "C" {
 
 // The library version as a NUL-terminated string.
 const char *splot_version(void);
+
+// Returns the canonical `None` [`SplotOperatingPoint`] selection (all bytes zero).
+struct SplotOperatingPoint splot_op_none(void);
+
+// Selects operating point `index` (`0..=6`) from global OPS `ops_id` (`0..=15`).
+//
+// Zeroes `xlayer_id`. If `ops_id > 15` or `index > 6`, returns a canonical
+// invalid selector that [`splot_open`] and [`splot_open_with_atlases`] reject
+// with [`SPLOT_EINVAL`].
+struct SplotOperatingPoint splot_op_global(uint32_t ops_id, uint32_t index);
+
+// Selects operating point `index` (`0..=6`) from local OPS `ops_id` (`0..=15`)
+// on extended layer `xlayer_id` (`0..=30`).
+//
+// Filters embedded and temporal layers only within `xlayer_id`; other extended
+// layers remain selected. If `xlayer_id > 30`, `ops_id > 15`, or `index > 6`,
+// returns a canonical invalid selector that [`splot_open`] and
+// [`splot_open_with_atlases`] reject with [`SPLOT_EINVAL`].
+struct SplotOperatingPoint splot_op_local(uint32_t xlayer_id, uint32_t ops_id, uint32_t index);
 
 // Fills `settings` with the defaults.
 //
