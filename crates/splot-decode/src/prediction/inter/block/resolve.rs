@@ -91,6 +91,23 @@ pub(super) fn resolve_parsed_leaves(
     state: &mut MvResolutionState<'_>,
 ) -> Result<()> {
     if state.ibc_local.is_some() {
+        if !row.has_intrabc && state.sb_h4 == 16 {
+            if let Some(ibc) = state.ibc_local.as_mut() {
+                for superblock in &row.superblocks {
+                    ibc.record_non_intrabc_sb64(
+                        superblock.origin[0],
+                        superblock.origin[1],
+                        superblock.bru_inactive,
+                    );
+                }
+            }
+            return resolve_parsed_leaves_inner::<false>(
+                &row.superblocks,
+                &mut row.entries,
+                &mut row.slots,
+                state,
+            );
+        }
         resolve_parsed_leaves_inner::<true>(
             &row.superblocks,
             &mut row.entries,
