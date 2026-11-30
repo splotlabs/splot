@@ -14,7 +14,7 @@
 #include "splot.h"
 
 static int write_picture(FILE *out, const SplotPicture *picture) {
-    int bytes = picture->bit_depth > 8 ? 2 : 1;
+    size_t bytes = picture->bit_depth > 8 ? 2 : 1;
     int sub_x = picture->layout == SPLOT_PIXEL_LAYOUT_I420 || picture->layout == SPLOT_PIXEL_LAYOUT_I422;
     int sub_y = picture->layout == SPLOT_PIXEL_LAYOUT_I420;
     for (int plane = 0; plane < 3; plane++) {
@@ -33,18 +33,20 @@ static int write_picture(FILE *out, const SplotPicture *picture) {
     return 0;
 }
 
-static int drain_pictures(SplotDecoder *decoder, FILE *out, int *pictures) {
+static int drain_pictures(SplotDecoder *decoder, FILE *out, int *pictures, const char **io_error) {
     for (;;) {
         SplotPicture picture = {0};
         int result = splot_get_picture(decoder, &picture);
         if (result == SPLOT_EAGAIN || result == SPLOT_EOF)
-            return 0;
+            return SPLOT_OK;
         if (result != SPLOT_OK)
             return result;
         int written = write_picture(out, &picture);
         splot_picture_unref(&picture);
-        if (written)
-            return written;
+        if (written != 0) {
+            *io_error = "output write failed";
+            return SPLOT_OK;
+        }
         (*pictures)++;
     }
 }
@@ -55,48 +57,90 @@ int main(int argc, char **argv) {
         return 2;
     }
     FILE *in = fopen(argv[1], "rb");
-    FILE *out = fopen(argv[2], "wb");
+    FILE *out = in ? fopen(argv[2], "wb") : NULL;
+    SplotDecoder *decoder = NULL;
+    int result = SPLOT_OK;
+    const char *io_error = NULL;
+    int pictures = 0;
+
     if (!in || !out) {
-        fprintf(stderr, "cannot open the input or output file\n");
-        return 1;
+        io_error = "cannot open the input or output file";
+        goto cleanup;
     }
     unsigned char header[32];
     if (fread(header, 1, sizeof header, in) != sizeof header || memcmp(header, "DKIF", 4)) {
-        fprintf(stderr, "not an IVF file\n");
-        return 1;
+        io_error = "not an IVF file";
+        goto cleanup;
     }
-    fseek(in, header[6] | header[7] << 8, SEEK_SET);
+    unsigned int header_len = (unsigned int)header[6] | ((unsigned int)header[7] << 8);
+    if (header_len < sizeof header) {
+        io_error = "invalid IVF header";
+        goto cleanup;
+    }
+    for (unsigned int i = sizeof header; i < header_len; i++) {
+        if (fgetc(in) == EOF) {
+            io_error = ferror(in) ? "input read failed" : "invalid IVF header";
+            goto cleanup;
+        }
+    }
 
     SplotSettings settings;
     splot_default_settings(&settings);
-    SplotDecoder *decoder = NULL;
-    int result = splot_open(&decoder, &settings);
-    int pictures = 0;
+    result = splot_open(&decoder, &settings);
+
     unsigned char record[12];
-    while (result == SPLOT_OK && fread(record, 1, sizeof record, in) == sizeof record) {
-        size_t size = record[0] | record[1] << 8 | record[2] << 16 | (size_t)record[3] << 24;
+    while (result == SPLOT_OK && !io_error) {
+        size_t read = fread(record, 1, sizeof record, in);
+        if (read != sizeof record) {
+            if (ferror(in))
+                io_error = "input read failed";
+            else if (read != 0)
+                io_error = "truncated IVF record header";
+            break;
+        }
+        size_t size = (size_t)record[0] | ((size_t)record[1] << 8) |
+                      ((size_t)record[2] << 16) | ((size_t)record[3] << 24);
         unsigned char *data = malloc(size ? size : 1);
-        if (!data || fread(data, 1, size, in) != size) {
+        if (!data) {
+            io_error = "out of memory";
+            break;
+        }
+        if (size > 0 && fread(data, 1, size, in) != size) {
             free(data);
-            fprintf(stderr, "truncated IVF frame\n");
-            return 1;
+            io_error = ferror(in) ? "input read failed" : "truncated IVF frame";
+            break;
         }
         SplotDataProps props = {0};
         memcpy(&props.pts, record + 4, sizeof props.pts);
-        while ((result = splot_send_data(decoder, data, size, &props)) == SPLOT_EAGAIN)
-            result = drain_pictures(decoder, out, &pictures);
+        for (;;) {
+            result = splot_send_data(decoder, data, size, &props);
+            if (result != SPLOT_EAGAIN)
+                break;
+            result = drain_pictures(decoder, out, &pictures, &io_error);
+            if (result != SPLOT_OK || io_error)
+                break;
+        }
         free(data);
-        if (result == SPLOT_OK)
-            result = drain_pictures(decoder, out, &pictures);
+        if (result == SPLOT_OK && !io_error)
+            result = drain_pictures(decoder, out, &pictures, &io_error);
     }
-    if (result == SPLOT_OK) {
+    if (result == SPLOT_OK && !io_error) {
         splot_drain(decoder);
-        result = drain_pictures(decoder, out, &pictures);
+        result = drain_pictures(decoder, out, &pictures, &io_error);
     }
+
+cleanup:
     splot_close(&decoder);
-    fclose(in);
-    if (fclose(out) || result != SPLOT_OK) {
+    if (in && fclose(in) != 0 && !io_error)
+        io_error = "input close failed";
+    if (out && fclose(out) != 0 && !io_error)
+        io_error = "output write failed";
+    if (result != SPLOT_OK) {
         fprintf(stderr, "decode failed: %d\n", result);
+        return 1;
+    }
+    if (io_error) {
+        fprintf(stderr, "%s\n", io_error);
         return 1;
     }
     fprintf(stderr, "splot %s: %d picture(s)\n", splot_version(), pictures);
