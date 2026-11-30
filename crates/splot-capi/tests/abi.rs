@@ -362,8 +362,8 @@ fn external_atlas_input_is_copied_and_flush_restores_it() {
         let entries = [descriptor(90), descriptor(700)];
         assert_eq!(
             splot_open_with_atlases(
-                Some(&mut decoder),
-                Some(&settings),
+                &raw mut decoder,
+                &raw const settings,
                 entries.as_ptr(),
                 entries.len()
             ),
@@ -405,15 +405,15 @@ fn invalid_external_atlas_arguments_leave_the_handle_empty() {
         splot_default_settings(settings.as_mut_ptr());
         let settings = settings.assume_init();
         assert_eq!(
-            splot_open_with_atlases(None, Some(&settings), ptr::null(), 0),
+            splot_open_with_atlases(ptr::null_mut(), &raw const settings, ptr::null(), 0),
             SPLOT_EINVAL
         );
         assert_eq!(
-            splot_open_with_atlases(Some(&mut decoder), None, ptr::null(), 0),
+            splot_open_with_atlases(&raw mut decoder, ptr::null(), ptr::null(), 0),
             SPLOT_EINVAL
         );
         assert_eq!(
-            splot_open_with_atlases(Some(&mut decoder), Some(&settings), ptr::null(), 1),
+            splot_open_with_atlases(&raw mut decoder, &raw const settings, ptr::null(), 1),
             SPLOT_EINVAL
         );
         for (data, size, count, expected) in [
@@ -430,8 +430,8 @@ fn invalid_external_atlas_arguments_leave_the_handle_empty() {
             };
             assert_eq!(
                 splot_open_with_atlases(
-                    Some(&mut decoder),
-                    Some(&settings),
+                    &raw mut decoder,
+                    &raw const settings,
                     &raw const entry,
                     count
                 ),
@@ -440,7 +440,7 @@ fn invalid_external_atlas_arguments_leave_the_handle_empty() {
             assert!(decoder.is_null());
         }
         assert_eq!(
-            splot_open_with_atlases(Some(&mut decoder), Some(&settings), ptr::null(), 0),
+            splot_open_with_atlases(&raw mut decoder, &raw const settings, ptr::null(), 0),
             SPLOT_OK
         );
         splot_close(&raw mut decoder);
@@ -1222,7 +1222,7 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
             assert_eq!(splot_open(&raw mut bad_decoder, &raw const s), SPLOT_EINVAL);
             assert!(bad_decoder.is_null());
             assert_eq!(
-                splot_open_with_atlases(Some(&mut bad_decoder), Some(&s), ptr::null(), 0),
+                splot_open_with_atlases(&raw mut bad_decoder, &raw const s, ptr::null(), 0),
                 SPLOT_EINVAL
             );
             assert!(bad_decoder.is_null());
@@ -1665,4 +1665,304 @@ int main(int argc, char **argv) {
     }
 
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
+    struct SendPic(SplotPicture);
+    unsafe impl Send for SendPic {}
+
+    let expected = batch_raw(FIXTURES[0], false);
+    let stream_units = units(FIXTURES[0]);
+    let mut settings_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
+    unsafe {
+        splot_default_settings(settings_uninit.as_mut_ptr());
+        let mut settings = settings_uninit.assume_init();
+        settings.n_threads = 1;
+
+        let mut decoder = ptr::null_mut();
+        assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
+        let original_decoder = decoder;
+        assert_eq!(
+            splot_open(&raw mut decoder, &raw const settings),
+            SPLOT_EINVAL
+        );
+        assert_eq!(decoder, original_decoder);
+        assert_eq!(
+            splot_open_with_atlases(&raw mut decoder, &raw const settings, ptr::null(), 0),
+            SPLOT_EINVAL
+        );
+        assert_eq!(decoder, original_decoder);
+
+        for unit in &stream_units {
+            assert_eq!(
+                splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()),
+                SPLOT_OK
+            );
+            let mut pic = core::mem::zeroed::<SplotPicture>();
+            match splot_wait_picture(decoder, &raw mut pic) {
+                SPLOT_OK => {
+                    let saved_internal = pic.internal;
+                    let saved_y = pic.data[0];
+
+                    assert_eq!(splot_get_picture(decoder, &raw mut pic), SPLOT_EINVAL);
+                    assert_eq!(pic.internal, saved_internal);
+                    assert_eq!(pic.data[0], saved_y);
+
+                    assert_eq!(
+                        splot_get_picture(ptr::null_mut(), &raw mut pic),
+                        SPLOT_EINVAL
+                    );
+                    assert_eq!(pic.internal, saved_internal);
+
+                    assert_eq!(splot_wait_picture(decoder, &raw mut pic), SPLOT_EINVAL);
+                    assert_eq!(pic.internal, saved_internal);
+                    assert_eq!(pic.data[0], saved_y);
+
+                    assert_eq!(
+                        splot_picture_ref(&raw mut pic, &raw const pic),
+                        SPLOT_EINVAL
+                    );
+                    assert_eq!(pic.internal, saved_internal);
+
+                    assert_eq!(splot_picture_ref(&raw mut pic, ptr::null()), SPLOT_EINVAL);
+                    assert_eq!(pic.internal, saved_internal);
+
+                    assert_eq!(
+                        splot_apply_grain(&raw mut pic, &raw const pic),
+                        SPLOT_EINVAL
+                    );
+                    assert_eq!(pic.internal, saved_internal);
+
+                    assert_eq!(splot_apply_grain(&raw mut pic, ptr::null()), SPLOT_EINVAL);
+                    assert_eq!(pic.internal, saved_internal);
+
+                    let mut other = core::mem::zeroed::<SplotPicture>();
+                    assert_eq!(splot_picture_ref(&raw mut other, &raw const pic), SPLOT_OK);
+                    assert_eq!(
+                        splot_picture_ref(&raw mut other, &raw const pic),
+                        SPLOT_EINVAL
+                    );
+                    assert_eq!(
+                        splot_apply_grain(&raw mut other, &raw const pic),
+                        SPLOT_EINVAL
+                    );
+                    assert_eq!(other.data, pic.data);
+                    assert_eq!(other.stride, pic.stride);
+                    assert_eq!(other.internal, pic.internal);
+
+                    splot_picture_unref(&raw mut other);
+                    assert!(other.internal.is_null());
+                    splot_picture_unref(&raw mut pic);
+                    assert!(pic.internal.is_null());
+                    break;
+                }
+                SPLOT_EAGAIN => {}
+                status => panic!("unexpected wait_picture status: {status}"),
+            }
+        }
+
+        splot_flush(decoder);
+        let mut raw = Vec::new();
+        for unit in &stream_units {
+            loop {
+                match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
+                    SPLOT_OK => break,
+                    SPLOT_EAGAIN => {
+                        let mut early = core::mem::zeroed::<SplotPicture>();
+                        if splot_get_picture(decoder, &raw mut early) == SPLOT_OK {
+                            append(&early, &mut raw);
+                            splot_picture_unref(&raw mut early);
+                        }
+                    }
+                    status => panic!("unexpected send_data status: {status}"),
+                }
+            }
+        }
+        splot_drain(decoder);
+
+        let mut holder = core::mem::zeroed::<SplotPicture>();
+        assert_eq!(splot_get_picture(decoder, &raw mut holder), SPLOT_OK);
+        let holder_internal = holder.internal;
+        let holder_y = holder.data[0];
+
+        assert_eq!(splot_get_picture(decoder, &raw mut holder), SPLOT_EINVAL);
+        assert_eq!(splot_wait_picture(decoder, &raw mut holder), SPLOT_EINVAL);
+        assert_eq!(holder.internal, holder_internal);
+        assert_eq!(holder.data[0], holder_y);
+
+        append(&holder, &mut raw);
+        let mut ref_a = core::mem::zeroed::<SplotPicture>();
+        let mut ref_b = core::mem::zeroed::<SplotPicture>();
+        assert_eq!(
+            splot_picture_ref(&raw mut ref_a, &raw const holder),
+            SPLOT_OK
+        );
+        assert_eq!(
+            splot_picture_ref(&raw mut ref_b, &raw const ref_a),
+            SPLOT_OK
+        );
+        assert_eq!(ref_a.data, holder.data);
+        assert_eq!(ref_b.data, holder.data);
+        assert_eq!(
+            *ref_a.provenance.as_ref().unwrap(),
+            *holder.provenance.as_ref().unwrap()
+        );
+
+        let mut rest = Vec::new();
+        loop {
+            let mut next = core::mem::zeroed::<SplotPicture>();
+            match splot_get_picture(decoder, &raw mut next) {
+                SPLOT_OK => rest.push(next),
+                SPLOT_EOF => break,
+                status => panic!("unexpected drain status: {status}"),
+            }
+        }
+        splot_close(&raw mut decoder);
+        assert!(decoder.is_null());
+
+        for mut pic in rest {
+            append(&pic, &mut raw);
+            splot_picture_unref(&raw mut pic);
+        }
+        assert!(raw == expected);
+
+        splot_picture_unref(&raw mut holder);
+        assert!(holder.internal.is_null());
+        let mut ref_a_raw = Vec::new();
+        append(&ref_a, &mut ref_a_raw);
+        let mut ref_b_raw = Vec::new();
+        append(&ref_b, &mut ref_b_raw);
+        assert_eq!(ref_a_raw, ref_b_raw);
+
+        let moved = SendPic(ref_b);
+        std::thread::spawn(move || {
+            let mut moved = moved;
+            splot_picture_unref(&raw mut moved.0);
+            assert!(moved.0.internal.is_null());
+        })
+        .join()
+        .unwrap();
+        splot_picture_unref(&raw mut ref_a);
+        assert!(ref_a.internal.is_null());
+
+        let mut dirty_empty = core::mem::zeroed::<SplotPicture>();
+        dirty_empty.width = 999;
+        let empty = core::mem::zeroed::<SplotPicture>();
+        assert_eq!(
+            splot_picture_ref(&raw mut dirty_empty, &raw const empty),
+            SPLOT_EINVAL
+        );
+        assert_eq!(dirty_empty.width, 0);
+        assert!(dirty_empty.internal.is_null());
+        assert_eq!(
+            splot_picture_ref(&raw mut dirty_empty, ptr::null()),
+            SPLOT_EINVAL
+        );
+        dirty_empty.width = 555;
+        assert_eq!(
+            splot_picture_ref(&raw mut dirty_empty, &raw const dirty_empty),
+            SPLOT_EINVAL
+        );
+        assert_eq!(dirty_empty.width, 555);
+        assert_eq!(
+            splot_picture_ref(ptr::null_mut(), &raw const empty),
+            SPLOT_EINVAL
+        );
+        dirty_empty.width = 777;
+        assert_eq!(
+            splot_get_picture(ptr::null_mut(), &raw mut dirty_empty),
+            SPLOT_EINVAL
+        );
+        assert_eq!(dirty_empty.width, 0);
+
+        let unaligned_pic = (&raw mut dirty_empty).wrapping_byte_add(1);
+        assert_eq!(
+            splot_picture_ref(unaligned_pic, &raw const empty),
+            SPLOT_EINVAL
+        );
+        let unaligned_dec = (&raw mut decoder).wrapping_byte_add(1);
+        assert_eq!(splot_open(unaligned_dec, &raw const settings), SPLOT_EINVAL);
+        let mut aligned_buf = [0usize; 8];
+        let buf_ptr = aligned_buf.as_mut_ptr();
+        let overlap_settings = buf_ptr.cast::<SplotSettings>();
+        splot_default_settings(overlap_settings);
+        let overlap_dec = buf_ptr.cast::<*mut SplotDecoder>();
+        assert_eq!(splot_open(overlap_dec, overlap_settings), SPLOT_EINVAL);
+    }
+}
+
+#[test]
+fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_order() {
+    let clean = batch_raw(FILM_GRAIN, true);
+    let grained = batch_raw(FILM_GRAIN, false);
+    assert!(clean != grained);
+
+    for release_source_first in [false, true] {
+        let mut orig_raw = Vec::new();
+        let mut ref_raw = Vec::new();
+        let mut post_unref_raw = Vec::new();
+        let mut grained_raw = Vec::new();
+        for mut source in pictures(FILM_GRAIN, 1, 1) {
+            unsafe {
+                let mut retained = core::mem::zeroed::<SplotPicture>();
+                assert_eq!(
+                    splot_picture_ref(&raw mut retained, &raw const source),
+                    SPLOT_OK
+                );
+                assert_eq!(retained.data, source.data);
+                assert_eq!(retained.has_film_grain, 1);
+
+                let mut applied = core::mem::zeroed::<SplotPicture>();
+                assert_eq!(
+                    splot_apply_grain(&raw mut applied, &raw const retained),
+                    SPLOT_OK
+                );
+                assert_ne!(applied.data[0], retained.data[0]);
+                assert_eq!(
+                    *applied.provenance.as_ref().unwrap(),
+                    *source.provenance.as_ref().unwrap()
+                );
+
+                append(&source, &mut orig_raw);
+                append(&retained, &mut ref_raw);
+                append(&applied, &mut grained_raw);
+
+                let (first, second) = if release_source_first {
+                    (&mut source, &mut retained)
+                } else {
+                    (&mut retained, &mut source)
+                };
+                splot_picture_unref(first);
+                append(second, &mut post_unref_raw);
+                splot_picture_unref(second);
+                splot_picture_unref(&raw mut applied);
+            }
+        }
+        assert!(orig_raw == clean);
+        assert!(ref_raw == clean);
+        assert!(post_unref_raw == clean);
+        assert!(grained_raw == grained);
+    }
+
+    let atlas_pics = pictures(ATLAS, 1, 0);
+    assert!(!atlas_pics.is_empty());
+    for mut source in atlas_pics {
+        unsafe {
+            let mut retained = core::mem::zeroed::<SplotPicture>();
+            assert_eq!(
+                splot_picture_ref(&raw mut retained, &raw const source),
+                SPLOT_OK
+            );
+            assert_eq!(retained.atlas_count, source.atlas_count);
+            assert_eq!(retained.atlas, source.atlas);
+            splot_picture_unref(&raw mut source);
+            let mut info = SplotAtlasInfo::default();
+            assert_eq!(
+                splot_atlas_info(retained.atlas.as_ref(), 0, Some(&mut info)),
+                SPLOT_OK
+            );
+            splot_picture_unref(&raw mut retained);
+        }
+    }
 }

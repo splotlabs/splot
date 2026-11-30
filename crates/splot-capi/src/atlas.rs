@@ -11,7 +11,7 @@ use splot_decode::{AtlasAssociation, ExternalAtlases, Picture};
 
 use crate::{
     SPLOT_EDECODE, SPLOT_EINVAL, SPLOT_OK, SplotDecoder, SplotSettings, borrowed_slice,
-    open_decoder,
+    open_decoder, ranges_overlap, slice_overlaps,
 };
 
 /// One caller-supplied Annex B atlas OBU, including its length prefix.
@@ -30,34 +30,50 @@ pub struct SplotAtlasInput {
 /// The final input for each scope and atlas ID takes precedence.
 /// A flush restores these layouts.
 ///
-/// Returns `SPLOT_EINVAL` for invalid pointers, array lengths or settings.
-/// Returns `SPLOT_EDECODE` for invalid atlas data or a decoder initialization failure.
-/// On error, a valid `out` receives a null pointer.
+/// `*out` is an owning output slot and must be initialized to `NULL`. If `out`
+/// is null, unaligned, overlaps `settings` or `inputs`, or already holds a
+/// non-null handle, this returns `SPLOT_EINVAL` and leaves `*out` unchanged.
+///
+/// Returns `SPLOT_EINVAL` for invalid pointers, an occupied `*out`, array
+/// lengths or settings. Returns `SPLOT_EDECODE` for invalid atlas data or a
+/// decoder initialization failure. On error with a valid null-initialized
+/// `*out`, `*out` remains `NULL`.
 ///
 /// # Safety
-/// Supply writable, aligned storage for a null decoder pointer in `out`. Supply initialized, readable
+/// Supply writable, aligned storage initialized to `NULL` (or an existing
+/// handle, which is rejected unchanged) in `out`. Supply initialized, readable
 /// settings. Each nonempty input array must occupy one live allocation.
 /// Supply `count` aligned, initialized descriptors and `size` readable bytes
 /// for each descriptor. Keep all input storage immutable during the call.
 /// Output storage must not overlap any input. A zero count accepts null `inputs`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_open_with_atlases(
-    out: Option<&mut *mut SplotDecoder>,
-    settings: Option<&SplotSettings>,
+    out: *mut *mut SplotDecoder,
+    settings: *const SplotSettings,
     inputs: *const SplotAtlasInput,
     count: usize,
 ) -> c_int {
-    let Some(out) = out else { return SPLOT_EINVAL };
-    *out = core::ptr::null_mut();
-    let Some(settings) = settings else {
+    if out.is_null()
+        || !out.is_aligned()
+        || !(unsafe { *out }).is_null()
+        || settings.is_null()
+        || !settings.is_aligned()
+        || ranges_overlap(out, settings)
+    {
         return SPLOT_EINVAL;
-    };
+    }
+    if slice_overlaps(out, inputs, count) {
+        return SPLOT_EINVAL;
+    }
     // SAFETY: The caller supplies an immutable descriptor array for this call.
     let Some(inputs) = (unsafe { borrowed_slice(inputs, count) }) else {
         return SPLOT_EINVAL;
     };
     let mut atlases = ExternalAtlases::default();
     for input in inputs {
+        if slice_overlaps(out, input.data, input.size) {
+            return SPLOT_EINVAL;
+        }
         // SAFETY: The caller keeps each descriptor's byte array readable for this call.
         let Some(data) = (unsafe { borrowed_slice(input.data, input.size) }) else {
             return SPLOT_EINVAL;
@@ -69,11 +85,14 @@ pub unsafe extern "C" fn splot_open_with_atlases(
             return SPLOT_EDECODE;
         }
     }
+    let out = unsafe { &mut *out };
+    let settings = unsafe { &*settings };
     open_decoder(out, settings, atlases)
 }
 
-/// Atlas metadata owned by one picture. Pointers into it remain valid until
-/// the caller releases that picture with `splot_picture_unref`.
+/// Atlas metadata owned by a picture and any references acquired with
+/// `splot_picture_ref`. Pointers into it remain valid until the caller releases
+/// the picture reference with `splot_picture_unref`.
 pub struct SplotPictureAtlas {
     pub(super) picture: Picture,
     pub(super) provenance: super::SplotPictureProvenance,
@@ -183,8 +202,10 @@ pub struct SplotAtlasSegment {
 }
 
 /// Read association `index` from a picture's atlas snapshot.
-/// Supply zero-initialized output storage. Returns `SPLOT_EINVAL` for null
-/// pointers or an index outside the association array.
+///
+/// `*out` is a plain borrowed view output (no ownership transfer and no release
+/// required). Supply zero-initialized output storage. Returns `SPLOT_EINVAL`
+/// for null pointers or an index outside the association array.
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_atlas_info(
     snapshot: Option<&SplotPictureAtlas>,
@@ -264,8 +285,10 @@ impl From<&AtlasAssociation> for SplotAtlasInfo {
 }
 
 /// Read one segment of association `index` from the picture's atlas snapshot.
-/// Supply zero-initialized output storage. Returns `SPLOT_EINVAL` for null
-/// pointers, an unavailable layout, or an index outside either array.
+///
+/// `*out` is a plain borrowed view output (no ownership transfer and no release
+/// required). Supply zero-initialized output storage. Returns `SPLOT_EINVAL`
+/// for null pointers, an unavailable layout, or an index outside either array.
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_atlas_segment(
     snapshot: Option<&SplotPictureAtlas>,
