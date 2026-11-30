@@ -2230,4 +2230,9 @@ fn trajectory_scratch_reset_preserves_length_across_short_band() {
     scratch.reset(32, 2).unwrap();
     assert_eq!(scratch.positions.len(), full_len);
     assert_eq!(scratch.positions.capacity(), full_cap);
+
+    let mut band = OwnedTrajectoryBand::new(8, 2, 1, 1, 1, 1, 8, None, &mut scratch).unwrap();
+    let view = band.as_band();
+    assert_eq!(view.position_slots_len(), 8);
+    assert!(view.slot(1, 0) >= view.position_slots_len());
 }
