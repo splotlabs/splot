@@ -52,7 +52,19 @@ int configure_c(SplotDecoder **out) {
         return SPLOT_EINVAL;
     }
     settings.operating_point = splot_op_none();
-    return splot_open(out, &settings);
+    int rc = splot_open(out, &settings);
+    if (rc != SPLOT_OK) {
+        return rc;
+    }
+    SplotPicture pic = {0};
+    SplotPicture copy = {0};
+    rc = splot_get_picture(*out, &pic);
+    if (rc == SPLOT_OK) {
+        rc = splot_picture_ref(&copy, &pic);
+        splot_picture_unref(&copy);
+        splot_picture_unref(&pic);
+    }
+    return rc;
 }
 "#;
     let cpp_source = r#"
@@ -79,7 +91,19 @@ int configure_cpp(SplotDecoder **out) {
         return SPLOT_EINVAL;
     }
     settings.operating_point = splot_op_none();
-    return splot_open(out, &settings);
+    int rc = splot_open(out, &settings);
+    if (rc != SPLOT_OK) {
+        return rc;
+    }
+    SplotPicture pic{};
+    SplotPicture copy{};
+    rc = splot_get_picture(*out, &pic);
+    if (rc == SPLOT_OK) {
+        rc = splot_picture_ref(&copy, &pic);
+        splot_picture_unref(&copy);
+        splot_picture_unref(&pic);
+    }
+    return rc;
 }
 "#;
 
