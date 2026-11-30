@@ -20,11 +20,6 @@ use admission::TileCommit;
 pub(super) use admission::prepare_scheduled_tile;
 pub(crate) use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
 
-enum ParserStep<Row> {
-    More(Row),
-    Last(Row),
-}
-
 use super::super::MotionFieldHandle;
 use super::temporal::MotionFieldUnits;
 use crate::prediction::TileGridConstructionError;
@@ -101,8 +96,6 @@ pub(super) struct TileFilterRecords {
     pub(super) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
     pub(super) tx_skip_records: Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
     pub(super) inter_leaves: Vec<([u32; 3], super::filter_records::InterDeblockLeaf)>,
-    /// The list lengths the last publication moved out.
-    pub(super) published: [usize; 4],
 }
 
 /// The frame-level facts every tile phase reads, all owned so a resolve pass
@@ -326,13 +319,6 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
                 .push(ReconRowEntry::new(publication, EntryState::OutOfFrame));
         }
     }
-}
-
-/// How far one [`TileParser::walk_leaves`] call parses.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum WalkSpan {
-    Superblock,
-    Row,
 }
 
 pub(super) struct TileParser<'payload> {
@@ -559,29 +545,15 @@ impl<'payload> TileParser<'payload> {
         })
     }
 
-    /// Parses the next unit into `buffers`.
-    ///
-    /// Row units, the single-thread walk's, reserve the superblock bound up
-    /// front; scheduled units grow their slot's recycled lists instead, so a
-    /// frame in flight holds only what it parsed.
+    /// Parses the next superblock unit into `buffers`, returning the unit and
+    /// whether it ended the tile.
     fn next_unit(
         &mut self,
         tile: &mut DecodeTileWorkUnit,
         context: &TileParseContext<'_>,
-        buffers: Option<ReconRowBuffers>,
-        row_units: bool,
-    ) -> ParserStep<ReconRow> {
+        buffers: ReconRowBuffers,
+    ) -> Result<(ReconRow, bool)> {
         let tile_offset = tile.tile_byte_span().start;
-        let mut buffers = buffers.unwrap_or_default();
-        let reservation = if row_units {
-            superblock_coefficient_capacity(
-                context.params.sb_h4,
-                context.sequence.general.chroma_format_idc,
-            )
-            .and_then(|capacity| buffers.reserve_unit(capacity))
-        } else {
-            Ok(())
-        };
         let ReconRowBuffers {
             superblocks,
             residual_coeffs,
@@ -591,7 +563,6 @@ impl<'payload> TileParser<'payload> {
             temporal,
             residual_planes,
             filter_records,
-            ..
         } = buffers;
         let mut recon_row = ReconRow {
             ordinal: self.numbering.map_or(self.parser_ordinal, |numbering| {
@@ -606,43 +577,33 @@ impl<'payload> TileParser<'payload> {
             temporal,
             residual_planes,
             filter_records,
-            full_sb_row: row_units,
-            last_intrabc_sb: None,
             motion_folded: false,
             failure: ReconRowFailure::None,
         };
-        if let Err(error) = reservation {
-            recon_row.record_terminal_error(error);
-            return ParserStep::Last(recon_row);
-        }
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
         recon_row.filter_records.needs = context.params.filter_record_needs;
-        let span = if row_units {
-            WalkSpan::Row
-        } else {
-            WalkSpan::Superblock
-        };
-        let decoded_row = self.walk_leaves(tile, context, &mut recon_row, span);
-        match decoded_row.and_then(|more| self.close_walk(more, tile_offset).map(|()| more)) {
-            Ok(true) => ParserStep::More(recon_row),
-            Ok(false) => ParserStep::Last(recon_row),
-            Err(error) => {
-                recon_row.record_terminal_error(error);
-                ParserStep::Last(recon_row)
-            }
+        let more = self.walk_leaves(tile, context, &mut recon_row)?;
+        self.close_walk(more, tile_offset)?;
+        Ok((recon_row, !more))
+    }
+
+    #[cfg(test)]
+    pub(super) fn at_row_end(&self) -> bool {
+        match &self.walk {
+            TileParserWalk::Active(walk) => walk.at_row_start(),
+            TileParserWalk::Finished => true,
         }
     }
 
-    /// Parses one superblock or one superblock row and stores every leaf's
-    /// parse record as the next reconstruction entry, in walk order, for the
-    /// resolve and reconstruction stages. Returns whether superblocks remain.
+    /// Parses one superblock and stores every leaf's parse record as the next
+    /// reconstruction entry, in walk order, for the resolve and reconstruction
+    /// stages. Returns whether superblocks remain.
     fn walk_leaves(
         &mut self,
         tile: &mut DecodeTileWorkUnit,
         context: &TileParseContext<'_>,
         row: &mut ReconRow,
-        span: WalkSpan,
     ) -> Result<bool> {
         let tile_offset = tile.tile_byte_span().start;
         let walk = self.walk.active_mut()?;
@@ -661,7 +622,6 @@ impl<'payload> TileParser<'payload> {
                 mv_grid: &mut self.mv_grid,
                 filter_records: &mut row.filter_records,
                 slots: &mut row.slots,
-                sb_has_intrabc: false,
             },
             previous_segment_ids: context.previous_segment_ids,
             gdf_state: &mut self.output.gdf_state,
@@ -676,33 +636,27 @@ impl<'payload> TileParser<'payload> {
             arena: &mut row.residual_planes,
         };
         let mut on_published = |_: DecodedLeafPublication, ()| {};
-        loop {
-            let first = block_context.entries.len();
-            let origin = walk.next_origin();
-            block_context.sink.sb_has_intrabc = false;
-            let next = walk.decode_next_superblock(tile, &mut block_context, &mut on_published);
-            if let Some(superblock) =
-                ReconSuperblock::new(origin, first..block_context.entries.len()).map(|sb| {
-                    sb.with_allow_extra_ibc_range(walk.allow_extra_ibc_range())
-                        .with_bru_inactive(
-                            walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE,
-                        )
-                })
-            {
-                if block_context.sink.sb_has_intrabc {
-                    row.last_intrabc_sb = Some(row.superblocks.len());
-                }
-                row.superblocks.push(superblock);
-            }
-            if let (Ok(Some([sb_row, sb_col])), Some(modes)) = (&next, &context.params.bru_modes) {
-                modes.set(*sb_row, *sb_col, walk.bru_mode());
-            }
-            match next {
-                Ok(Some(_)) if span == WalkSpan::Row && !walk.at_row_start() => {}
-                Ok(next) => return Ok(next.is_some()),
-                Err(error) => return Err(map_inter_multiblock_error(error, tile_offset)),
-            }
+        let first = block_context.entries.len();
+        let Some(origin) = walk
+            .decode_next_superblock(tile, &mut block_context, &mut on_published)
+            .map_err(|error| map_inter_multiblock_error(error, tile_offset))?
+        else {
+            return Ok(false);
+        };
+        if let Some(superblock) = ReconSuperblock::new(origin, first..block_context.entries.len())
+            .map(|sb| {
+                sb.with_allow_extra_ibc_range(walk.allow_extra_ibc_range())
+                    .with_bru_inactive(
+                        walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE,
+                    )
+            })
+        {
+            row.superblocks.push(superblock);
         }
+        if let Some(modes) = &context.params.bru_modes {
+            modes.set(origin[0], origin[1], walk.bru_mode());
+        }
+        Ok(true)
     }
 
     /// Checks the neighbour windows after a walk and, once the tile has no
@@ -793,11 +747,10 @@ impl TileResolveState {
         tile_offset: ByteOffset,
         #[cfg(feature = "block-evidence")] tile: usize,
     ) -> Result<()> {
-        let ibc_local = if row.local_ibc_sb_end() > 0 {
-            self.ibc_local.ensure_active()?
-        } else {
-            None
-        };
+        if row.superblocks.is_empty() {
+            return Ok(());
+        }
+        let ibc_local = self.ibc_local.ensure_active()?;
         resolve_parsed_leaves(
             row,
             &mut MvResolutionState {
@@ -831,28 +784,6 @@ impl TileResolveState {
             return Err(invalid_inter_tile_scheduling_state());
         }
         Ok(())
-    }
-}
-
-/// Runs one parse unit's resolve pass unless parsing has already failed.
-fn resolve_parser_step(
-    step: ParserStep<ReconRow>,
-    resolve: impl FnOnce(&mut ReconRow) -> Result<()>,
-) -> ParserStep<ReconRow> {
-    let (mut row, last) = match step {
-        ParserStep::More(row) => (row, false),
-        ParserStep::Last(row) => (row, true),
-    };
-    if !row.has_terminal_error()
-        && let Err(error) = resolve(&mut row)
-    {
-        row.record_terminal_error(error);
-        return ParserStep::Last(row);
-    }
-    if last {
-        ParserStep::Last(row)
-    } else {
-        ParserStep::More(row)
     }
 }
 
@@ -1017,10 +948,6 @@ pub(super) struct ReconRow {
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     /// The unit's deblock and tx-skip records, published by its resolve.
     pub(super) filter_records: TileFilterRecords,
-    /// Whether this unit covers an entire superblock row of its tile.
-    pub(super) full_sb_row: bool,
-    /// Last superblock index in `superblocks` that contains an IntraBC leaf.
-    pub(super) last_intrabc_sb: Option<usize>,
     /// Whether the prepass derived the entire unit's motion list into
     /// `temporal` for the in-order commit to fold.
     pub(super) motion_folded: bool,
@@ -1028,16 +955,6 @@ pub(super) struct ReconRow {
 }
 
 impl ReconRow {
-    /// Exclusive superblock index bound requiring local IntraBC tracking.
-    #[inline]
-    pub(super) fn local_ibc_sb_end(&self) -> usize {
-        if self.full_sb_row {
-            self.last_intrabc_sb.map_or(0, |last| last + 1)
-        } else {
-            self.superblocks.len()
-        }
-    }
-
     /// Publishes the flags of the unit's luma-tree leaves onto `grid`, in leaf
     /// order, as the parser published them on its own grid.
     /// Each inter command takes its leaf index in `grid`.
@@ -1154,35 +1071,37 @@ pub(crate) struct ReconRowBuffers {
     pub(super) temporal: Vec<TemporalMotionBlock>,
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
-    /// The large lists' lengths in the unit these buffers last held.
-    pub(super) lengths: crate::support::decode_buffers::UnitLengths,
 }
 
 impl ReconRowBuffers {
-    /// Sizes the emptied large lists to the decode's typical unit; see
-    /// [`fit_list`](crate::support::decode_buffers::fit_list).
-    fn fit(&mut self, typical: crate::support::decode_buffers::UnitLengths) {
-        use crate::support::decode_buffers::fit_list;
-        let [
-            coeffs,
-            entries,
-            slots,
-            blocks,
-            temporal,
-            planes,
-            units,
-            luma,
-            chroma,
-            tx_skip,
-            leaves,
-        ] = typical;
-        fit_list(&mut self.residual_coeffs, coeffs);
-        fit_list(&mut self.entries, entries);
-        fit_list(&mut self.slots, slots);
-        fit_list(&mut self.residual_blocks, blocks);
-        fit_list(&mut self.temporal, temporal);
-        self.residual_planes.fit([planes, units]);
-        self.filter_records.fit([luma, chroma, tx_skip, leaves]);
+    /// Total heap bytes currently reserved across this unit's vectors.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.superblocks
+            .capacity()
+            .saturating_mul(size_of::<ReconSuperblock>())
+            .saturating_add(
+                self.residual_coeffs
+                    .capacity()
+                    .saturating_mul(size_of::<i32>()),
+            )
+            .saturating_add(
+                self.entries
+                    .capacity()
+                    .saturating_mul(size_of::<ReconRowEntry>()),
+            )
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<LeafSlot>()))
+            .saturating_add(
+                self.residual_blocks
+                    .capacity()
+                    .saturating_mul(size_of::<InterResidualBlock>()),
+            )
+            .saturating_add(
+                self.temporal
+                    .capacity()
+                    .saturating_mul(size_of::<TemporalMotionBlock>()),
+            )
+            .saturating_add(self.residual_planes.allocated_bytes())
+            .saturating_add(self.filter_records.allocated_bytes())
     }
 
     /// Sizes the unit's coefficient and block lists to a superblock's
@@ -1191,8 +1110,10 @@ impl ReconRowBuffers {
     /// above typical content, but the allocator commits pages only as they
     /// are written, so content never has to grow these lists. The block lists
     /// are only a hint: where the address space is refused they grow instead.
-    fn reserve_unit(&mut self, coefficients: usize) -> Result<()> {
-        reserve_list(&mut self.residual_coeffs, coefficients)?;
+    pub(super) fn reserve_unit(&mut self, coefficients: usize) -> Result<()> {
+        self.residual_coeffs
+            .try_reserve_exact(coefficients.saturating_sub(self.residual_coeffs.len()))
+            .map_err(|_| inter_allocation!("superblock row lists"))?;
         let blocks = coefficients / 16;
         let _ = self
             .entries
@@ -1205,11 +1126,11 @@ impl ReconRowBuffers {
             .try_reserve_exact(blocks.saturating_sub(self.residual_blocks.len()));
         Ok(())
     }
-}
 
-fn reserve_list<E>(list: &mut Vec<E>, capacity: usize) -> Result<()> {
-    list.try_reserve_exact(capacity.saturating_sub(list.len()))
-        .map_err(|_| inter_allocation!("superblock row lists"))
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, coefficients: usize) {
+        self.residual_coeffs.reserve_exact(coefficients);
+    }
 }
 
 fn superblock_coefficient_capacity(sb_h4: usize, chroma: ChromaFormatIdc) -> Result<usize> {
@@ -1315,9 +1236,7 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     parse: TileParseState,
     ordered: Box<deferred_recon::InterReconScratch<T>>,
     workers: InterReconScratchPool<T>,
-    /// The ordinary walk's parsed rows waiting for their replay.
-    pending_rows: Vec<ReconRow>,
-    row_buffers: Vec<ReconRowBuffers>,
+    row_buffers: ReconRowBuffers,
     scheduled_rows: admission::ScheduledRowSlots<T>,
     resolve_state: Option<Box<TileResolveState>>,
     /// The decode's reusable storage, for the row sets.
@@ -1331,8 +1250,7 @@ impl<T: ReconSample> TileDecodeScratch<T> {
             parse: TileParseState::default(),
             ordered,
             workers: InterReconScratchPool::default(),
-            pending_rows: Vec::new(),
-            row_buffers: Vec::new(),
+            row_buffers: ReconRowBuffers::default(),
             scheduled_rows: admission::ScheduledRowSlots::default(),
             resolve_state: None,
             buffers: None,
@@ -1875,19 +1793,16 @@ impl ParseProgress {
             filter_records,
             ..
         } = row;
-        if let Some(shared) = &self.buffers {
-            shared.give_unit_buffers(ReconRowBuffers {
-                superblocks,
-                residual_coeffs,
-                entries,
-                slots,
-                residual_blocks,
-                temporal,
-                residual_planes,
-                filter_records,
-                lengths: Default::default(),
-            });
-        }
+        self.return_row_buffers(ReconRowBuffers {
+            superblocks,
+            residual_coeffs,
+            entries,
+            slots,
+            residual_blocks,
+            temporal,
+            residual_planes,
+            filter_records,
+        });
     }
 
     /// Publishes the frame geometry `fill` lays out, which the parser settles
@@ -1942,14 +1857,10 @@ impl ParseProgress {
     /// set per unit parsed and not yet committed rather than one per unit of
     /// every frame in flight.
     fn take_row_buffers(&self) -> ReconRowBuffers {
-        let Some(shared) = &self.buffers else {
-            return ReconRowBuffers::default();
-        };
-        shared.take_unit_buffers().unwrap_or_else(|| {
-            let mut cold = ReconRowBuffers::default();
-            cold.fit(shared.unit_lengths());
-            cold
-        })
+        self.buffers
+            .as_deref()
+            .and_then(crate::support::decode_buffers::DecodeBuffers::take_unit_buffers)
+            .unwrap_or_default()
     }
 
     /// The kernels this decode selected, for the bands it opens.
@@ -1957,9 +1868,8 @@ impl ParseProgress {
         crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
-    pub(super) fn return_row_buffers(&self, mut buffers: ReconRowBuffers) {
+    pub(super) fn return_row_buffers(&self, buffers: ReconRowBuffers) {
         if let Some(shared) = &self.buffers {
-            buffers.fit(shared.note_unit_lengths(buffers.lengths));
             shared.give_unit_buffers(buffers);
         }
     }
@@ -2102,11 +2012,7 @@ impl<'payload> TileParser<'payload> {
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
         let row_set = parse_progress.take_row_buffers();
-        let (mut row, last) = match self.next_unit(tile, context, Some(row_set), false) {
-            ParserStep::More(row) => (row, false),
-            ParserStep::Last(row) => (row, true),
-        };
-        row.return_terminal_error()?;
+        let (row, last) = self.next_unit(tile, context, row_set)?;
         if last
             && self
                 .numbering
@@ -2283,7 +2189,6 @@ pub(super) fn decode_tiles<T: ReconSample>(
         parse: mut parse_state,
         mut ordered,
         workers,
-        mut pending_rows,
         mut row_buffers,
         scheduled_rows,
         buffers,
@@ -2303,6 +2208,9 @@ pub(super) fn decode_tiles<T: ReconSample>(
     let mut block_decoded = TileBlockDecodedState::default();
     let references =
         reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
+    let coeff_capacity =
+        superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?;
+    row_buffers.reserve_unit(coeff_capacity)?;
     for tile in work_units.iter_mut() {
         let source = if tile.payload_index() == 0 {
             Some(payload)
@@ -2363,7 +2271,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             decoded_any,
             core::mem::take(frame_filter_records),
         );
-        admission::run_ordinary_tile(
+        row_buffers = admission::run_ordinary_tile(
             backend,
             &mut parser,
             tile,
@@ -2373,9 +2281,8 @@ pub(super) fn decode_tiles<T: ReconSample>(
             &context,
             temporal_context,
             &references,
-            &mut row_buffers,
+            row_buffers,
             &motion,
-            &mut pending_rows,
             &mut commit,
         )?;
         let (next_ordered, next_workspace, next_decoded, next_records, spent_block_decoded) =
@@ -2424,7 +2331,6 @@ pub(super) fn decode_tiles<T: ReconSample>(
             parse: parse_state,
             ordered,
             workers,
-            pending_rows,
             row_buffers,
             scheduled_rows,
             resolve_state,

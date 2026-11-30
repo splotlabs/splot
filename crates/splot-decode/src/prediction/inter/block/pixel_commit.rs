@@ -12,13 +12,9 @@
 //! the frame's motion field, and advances the block-decoded availability
 //! grid.
 
-use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::headers::sequence::SequenceHeader;
 use splot_core::simd::SimdBackend;
-use splot_recon::{BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
+use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
 
-use super::super::InterReferenceState;
-use super::super::find_mv_stack::TemporalMvContext;
 use super::deferred_recon;
 use super::temporal::MotionFieldUnits;
 use super::tile::{ReconRow, ReconRowBuffers};
@@ -28,27 +24,16 @@ use crate::bitstream::tile_payload::TileBlockDecodedState;
 
 /// Commits one parsed row into the frame, in tile order.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn replay_recon_row<T: ReconSample>(
+pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     backend: SimdBackend,
     mut row: ReconRow,
-    tile_offset: splot_core::span::ByteOffset,
     expected_ordinal: &mut usize,
     decoded_any: &mut bool,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
     motion: &MotionFieldUnits,
-    temporal_context: &TemporalMvContext,
-    reference: &InterReferenceState<T>,
-    lists: (&[u32], &super::FrameRefFacts),
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-    mi_rows: usize,
-    mi_cols: usize,
-    current_order_hint: u32,
-    luma_use_tcq: bool,
-    residual_use_ddt: bool,
-    bit_depth: BitDepth,
+    shared: &deferred_recon::ReconShared<'_, T>,
 ) -> Result<ReconRowBuffers> {
     let mut folded = std::mem::take(&mut scratch.temporal);
     folded.clear();
@@ -70,23 +55,6 @@ pub(super) fn replay_recon_row<T: ReconSample>(
             mut filter_records,
             ..
         } = row;
-        let shared = deferred_recon::ReconShared {
-            tile_offset,
-            reference,
-            ref_frame_idx: lists.0,
-            ref_facts: lists.1,
-            held: super::super::hold_row_references(reference, lists),
-            temporal_context,
-            sequence,
-            core,
-            luma_use_tcq,
-            residual_use_ddt,
-            bit_depth,
-            mi_rows,
-            mi_cols,
-            current_order_hint,
-            tip: core::cell::OnceCell::new(),
-        };
         if !superblocks.is_empty() {
             let workspace = workspace
                 .as_deref_mut()
@@ -118,9 +86,9 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                         entry.temporal_clear_record(
                             superblock.origin,
                             &slots,
-                            mi_rows,
-                            mi_cols,
-                            current_order_hint,
+                            shared.mi_rows,
+                            shared.mi_cols,
+                            shared.current_order_hint,
                         )
                     } else {
                         None
@@ -131,7 +99,7 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                     if let Some(command) = entry.command_mut(&mut slots) {
                         match command {
                             ReconCommandMut::GeneralIntra(command) => {
-                                if !has_intra {
+                                if !INTRA_INSTALLED && !has_intra {
                                     crate::pipeline::general_intra::swap_general_intra_scratch(
                                         scratch.general_intra_mut(),
                                         workspace,
@@ -145,7 +113,7 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                                     scratch.general_intra_mut(),
                                     workspace,
                                     block_decoded,
-                                    tile_offset,
+                                    shared.tile_offset,
                                 )
                             }
                             ReconCommandMut::Intrabc(command) => command.reconstruct(
@@ -162,7 +130,7 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                                 &mut folded,
                                 &residual_blocks,
                                 &residual_coeffs,
-                                &shared,
+                                shared,
                             ),
                         }?;
                     }
@@ -178,7 +146,10 @@ pub(super) fn replay_recon_row<T: ReconSample>(
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        if has_intra && let Some(workspace) = workspace.as_deref_mut() {
+        if !INTRA_INSTALLED
+            && has_intra
+            && let Some(workspace) = workspace.as_deref_mut()
+        {
             crate::pipeline::general_intra::swap_general_intra_scratch(
                 scratch.general_intra_mut(),
                 workspace,
@@ -195,21 +166,6 @@ pub(super) fn replay_recon_row<T: ReconSample>(
             motion.unit_landed_for(ordinal);
         }
         *decoded_any |= row_has_entries;
-        let [luma, chroma, tx_skip, leaves] = filter_records.published;
-        let [planes, units] = residual_planes.lengths();
-        let lengths = [
-            residual_coeffs.len(),
-            entries.len(),
-            slots.len(),
-            residual_blocks.len(),
-            temporal.len(),
-            planes,
-            units,
-            luma,
-            chroma,
-            tx_skip,
-            leaves,
-        ];
         residual_planes.clear();
         superblocks.clear();
         entries.clear();
@@ -227,10 +183,12 @@ pub(super) fn replay_recon_row<T: ReconSample>(
             temporal,
             residual_planes,
             filter_records,
-            lengths,
         })
     })();
-    if has_intra && let Some(workspace) = workspace {
+    if !INTRA_INSTALLED
+        && has_intra
+        && let Some(workspace) = workspace
+    {
         crate::pipeline::general_intra::swap_general_intra_scratch(
             scratch.general_intra_mut(),
             workspace,

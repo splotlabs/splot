@@ -90,10 +90,6 @@ impl<'payload> GeneralIntraMultiblockCursor<'payload> {
             .map_err(GeneralIntraMultiblockError::Walk)
     }
 
-    pub(crate) const fn next_origin(&self) -> [usize; 2] {
-        self.tree.next_origin()
-    }
-
     pub(crate) const fn sb_mask(&self) -> usize {
         self.tree.sb_mask()
     }
@@ -109,6 +105,7 @@ impl<'payload> GeneralIntraMultiblockCursor<'payload> {
     }
 
     /// Whether the next superblock starts a new superblock row.
+    #[cfg(test)]
     pub(crate) const fn at_row_start(&self) -> bool {
         self.tree.at_row_start()
     }

@@ -90,25 +90,21 @@ pub(super) fn resolve_parsed_leaves(
     row: &mut ReconRow,
     state: &mut MvResolutionState<'_>,
 ) -> Result<()> {
-    let local_ibc_end = row.local_ibc_sb_end().min(row.superblocks.len());
-    if state.ibc_local.is_some() && local_ibc_end > 0 {
+    if state.ibc_local.is_some() {
         resolve_parsed_leaves_inner::<true>(
-            &row.superblocks[..local_ibc_end],
+            &row.superblocks,
             &mut row.entries,
             &mut row.slots,
             state,
-        )?;
-        if local_ibc_end < row.superblocks.len() {
-            resolve_parsed_leaves_inner::<false>(
-                &row.superblocks[local_ibc_end..],
-                &mut row.entries,
-                &mut row.slots,
-                state,
-            )?;
-        }
-        return Ok(());
+        )
+    } else {
+        resolve_parsed_leaves_inner::<false>(
+            &row.superblocks,
+            &mut row.entries,
+            &mut row.slots,
+            state,
+        )
     }
-    resolve_parsed_leaves_inner::<false>(&row.superblocks, &mut row.entries, &mut row.slots, state)
 }
 
 fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(

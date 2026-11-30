@@ -15,6 +15,8 @@ use crate::prediction::inter::{
 
 const MAX_POOLED_ITEMS: usize = 16;
 const MAX_POOLED_BYTES: usize = 16 << 20;
+const MAX_POOLED_UNITS: usize = 256;
+const MAX_UNIT_BYTES: usize = 2 << 20;
 
 /// Byte-capped LIFO pool shared by one decode context.
 #[derive(Debug)]
@@ -55,8 +57,6 @@ pub(crate) struct DecodeBuffers {
     kernels: splot_recon::KernelSelection,
     planes: Arc<splot_recon::PlanePool>,
     tile_records: Mutex<FrameFilterRecordCapacities>,
-    /// Sixteen times the running mean of each large row list's length.
-    unit_lengths: Mutex<UnitLengths>,
     /// Spent superblock units' row buffers, lent to the next unit parsed.
     units: Mutex<Vec<ReconRowBuffers>>,
     pub(crate) parse_states: Mutex<Vec<TileParseState>>,
@@ -70,9 +70,6 @@ pub(crate) struct DecodeBuffers {
     trajectory_fields: BufferPool<OwnedTrajectoryFields>,
     temporal_cells: Arc<TemporalCellPool>,
 }
-
-/// The lengths of a superblock unit's large row lists.
-pub(crate) type UnitLengths = [usize; 11];
 
 impl DecodeBuffers {
     /// Opens the storage for one decode that selected no kernels.
@@ -120,24 +117,17 @@ impl DecodeBuffers {
         self.units.lock().pop()
     }
 
-    /// Takes back a committed unit's row buffers.
+    /// Takes back a committed unit's row buffers, dropping empty, oversized, or
+    /// overflow buffers so a burst cannot pin unbounded memory.
     pub(crate) fn give_unit_buffers(&self, buffers: ReconRowBuffers) {
-        self.units.lock().push(buffers);
-    }
-
-    /// The running mean of each large row list's length.
-    pub(crate) fn unit_lengths(&self) -> UnitLengths {
-        self.unit_lengths.lock().map(|mean| mean / 16)
-    }
-
-    /// Folds one spent unit's list lengths into the decode's running mean,
-    /// over about the last sixteen units, and returns that mean.
-    pub(crate) fn note_unit_lengths(&self, used: UnitLengths) -> UnitLengths {
-        let mut means = self.unit_lengths.lock();
-        for (mean, used) in means.iter_mut().zip(used) {
-            *mean = (*mean - *mean / 16).saturating_add(used);
+        let bytes = buffers.allocated_bytes();
+        if bytes == 0 || bytes > MAX_UNIT_BYTES {
+            return;
         }
-        means.map(|mean| mean / 16)
+        let mut units = self.units.lock();
+        if units.len() < MAX_POOLED_UNITS {
+            units.push(buffers);
+        }
     }
 
     /// Lends the decode's walk temporal state to one walk, or a new one when
@@ -193,20 +183,6 @@ impl Drop for TemporalLease<'_> {
     }
 }
 
-/// Sizes an emptied unit list for the next unit: to twice the decode's
-/// typical length for it when its capacity is under the typical length, or
-/// over three times it and 8 KiB. Pooled buffers otherwise each climb to the
-/// largest unit any of them has held. The list is empty, so a fresh
-/// allocation replaces it without a copy.
-pub(crate) fn fit_list<E>(list: &mut Vec<E>, typical: usize) {
-    debug_assert!(list.is_empty());
-    let keep = typical.saturating_mul(2);
-    let floor = (8 << 10) / core::mem::size_of::<E>().max(1);
-    if list.capacity() < typical || list.capacity() > keep.saturating_add(keep / 2).max(floor) {
-        *list = Vec::with_capacity(keep);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +205,29 @@ mod tests {
         }
         assert_eq!(popped.len(), MAX_POOLED_ITEMS);
         assert_eq!(popped.first().copied(), Some((MAX_POOLED_ITEMS - 1) as u32));
+    }
+
+    #[test]
+    fn unit_buffer_pool_rejects_empty_oversized_and_overflow_units() {
+        let buffers = DecodeBuffers::new();
+        buffers.give_unit_buffers(ReconRowBuffers::default());
+        assert!(buffers.take_unit_buffers().is_none());
+
+        let mut oversized = ReconRowBuffers::default();
+        oversized.reserve_for_test((MAX_UNIT_BYTES / size_of::<i32>()) + 1);
+        assert!(oversized.allocated_bytes() > MAX_UNIT_BYTES);
+        buffers.give_unit_buffers(oversized);
+        assert!(buffers.take_unit_buffers().is_none());
+
+        for _ in 0..(MAX_POOLED_UNITS + 8) {
+            let mut unit = ReconRowBuffers::default();
+            unit.reserve_for_test(64);
+            buffers.give_unit_buffers(unit);
+        }
+        let mut count = 0;
+        while buffers.take_unit_buffers().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, MAX_POOLED_UNITS);
     }
 }
