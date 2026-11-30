@@ -610,39 +610,33 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         context: &TileParseContext<'_>,
         buffers: ReconRowBuffers,
     ) -> Result<(ReconRow, bool)> {
+        let mut recon_row = ReconRow::from_buffers(buffers);
+        let last = self.fill_next_unit(tile, context, &mut recon_row)?;
+        Ok((recon_row, last))
+    }
+
+    /// Parses the next superblock unit into `recon_row` in place, returning
+    /// whether it ended the tile.
+    pub(super) fn fill_next_unit(
+        &mut self,
+        tile: &mut DecodeTileWorkUnit,
+        context: &TileParseContext<'_>,
+        recon_row: &mut ReconRow,
+    ) -> Result<bool> {
         let tile_offset = tile.tile_byte_span().start;
-        let ReconRowBuffers {
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            filter_records,
-        } = buffers;
-        let mut recon_row = ReconRow {
-            ordinal: self.numbering.map_or(self.parser_ordinal, |numbering| {
-                numbering.ordinal(self.parser_ordinal)
-            }),
-            tile: self.tile,
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            filter_records,
-            motion_folded: false,
-            failure: ReconRowFailure::None,
-        };
+        recon_row.ordinal = self.numbering.map_or(self.parser_ordinal, |numbering| {
+            numbering.ordinal(self.parser_ordinal)
+        });
+        recon_row.tile = self.tile;
+        recon_row.has_intrabc = false;
+        recon_row.motion_folded = false;
+        recon_row.failure = ReconRowFailure::None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
         recon_row.filter_records.needs = context.params.filter_record_needs;
-        let more = self.walk_leaves(tile, context, &mut recon_row)?;
+        let more = self.walk_leaves(tile, context, recon_row)?;
         self.close_walk(more, tile_offset)?;
-        Ok((recon_row, !more))
+        Ok(!more)
     }
 
     #[cfg(test)]
@@ -679,6 +673,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 mv_grid: &mut self.mv_grid,
                 filter_records: &mut row.filter_records,
                 slots: &mut row.slots,
+                has_intrabc: &mut row.has_intrabc,
             },
             previous_segment_ids: context.previous_segment_ids,
             gdf_state: &mut self.output.gdf_state,
@@ -1005,6 +1000,8 @@ pub(super) struct ReconRow {
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     /// The unit's deblock and tx-skip records, published by its resolve.
     pub(super) filter_records: TileFilterRecords,
+    /// Whether any leaf parsed into this unit uses IntraBC.
+    pub(super) has_intrabc: bool,
     /// Whether the prepass derived the entire unit's motion list into
     /// `temporal` for the in-order commit to fold.
     pub(super) motion_folded: bool,
@@ -1012,6 +1009,32 @@ pub(super) struct ReconRow {
 }
 
 impl ReconRow {
+    pub(super) fn from_buffers(buffers: ReconRowBuffers) -> Self {
+        Self {
+            superblocks: buffers.superblocks,
+            residual_coeffs: buffers.residual_coeffs,
+            entries: buffers.entries,
+            slots: buffers.slots,
+            residual_blocks: buffers.residual_blocks,
+            temporal: buffers.temporal,
+            residual_planes: buffers.residual_planes,
+            filter_records: buffers.filter_records,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn into_buffers(self) -> ReconRowBuffers {
+        ReconRowBuffers {
+            superblocks: self.superblocks,
+            residual_coeffs: self.residual_coeffs,
+            entries: self.entries,
+            slots: self.slots,
+            residual_blocks: self.residual_blocks,
+            temporal: self.temporal,
+            residual_planes: self.residual_planes,
+            filter_records: self.filter_records,
+        }
+    }
     /// Publishes the flags of the unit's luma-tree leaves onto `grid`, in leaf
     /// order, as the parser published them on its own grid.
     /// Each inter command takes its leaf index in `grid`.
