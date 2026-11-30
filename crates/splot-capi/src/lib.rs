@@ -18,8 +18,9 @@
 //!   for an independent owner and release every owned reference with
 //!   `splot_picture_unref` exactly once.
 //! - Plain value/view outputs (`splot_default_settings`,
-//!   `splot_picture_plane_storage`, `splot_atlas_info`, `splot_atlas_segment`)
-//!   do not transfer ownership and require no release.
+//!   `splot_picture_plane_storage`, `splot_picture_atlas_info`,
+//!   `splot_picture_atlas_segment`) do not transfer ownership and require no
+//!   release.
 //!
 //! Threading and lifetimes:
 //! - Serialize all calls on a single `SplotDecoder` handle.
@@ -392,13 +393,11 @@ pub struct SplotPicture {
     pub embedded_layer_id: u8,
     /// Extended layer id (`obu_xlayer_id`, `0..=30`) of the picture.
     pub extended_layer_id: u8,
-    /// Immutable atlas snapshot. Null when the picture has no atlas association.
-    pub atlas: *const SplotPictureAtlas,
-    /// Number of associations accessible through `splot_atlas_info`.
+    /// Input OBU locations for this picture (all zero on an empty picture).
+    pub provenance: SplotPictureProvenance,
+    /// Number of atlas associations accessible through `splot_picture_atlas_info`.
     pub atlas_count: usize,
-    /// Immutable input locations. The picture owns this data until `splot_picture_unref`.
-    pub provenance: *const SplotPictureProvenance,
-    /// The decoder's handle on the samples; do not touch.
+    /// The decoder's handle on the picture; do not touch.
     pub internal: *mut c_void,
 }
 
@@ -529,10 +528,47 @@ fn slice_overlaps<A, B>(item: *const A, slice: *const B, count: usize) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+type PictureOwner = Picture;
+
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<SplotPictureAtlas>();
+    assert_send_sync::<PictureOwner>();
 };
+
+/// Validates a non-overlapping plain view destination `out`, clears `*out` to
+/// `empty`, borrows the live [`Picture`] behind `picture`, and writes the built
+/// value into `*out`.
+///
+/// # Safety
+/// `picture` is null or points to an initialized live or empty [`SplotPicture`]
+/// that stays alive and is not concurrently released during this call. `out` is
+/// null or points to writable, aligned storage for one `T` that does not
+/// overlap `picture`.
+pub(crate) unsafe fn write_picture_view<T>(
+    picture: *const SplotPicture,
+    out: *mut T,
+    empty: T,
+    build: impl FnOnce(&Picture) -> Option<T>,
+) -> c_int {
+    if out.is_null() || !out.is_aligned() || (!picture.is_null() && ranges_overlap(out, picture)) {
+        return SPLOT_EINVAL;
+    }
+    unsafe { out.write(empty) };
+    if picture.is_null() || !picture.is_aligned() {
+        return SPLOT_EINVAL;
+    }
+    let owner = unsafe { (*picture).internal }
+        .cast::<PictureOwner>()
+        .cast_const();
+    if owner.is_null() {
+        return SPLOT_EINVAL;
+    }
+    let Some(value) = build(unsafe { &*owner }) else {
+        return SPLOT_EINVAL;
+    };
+    unsafe { out.write(value) };
+    SPLOT_OK
+}
 
 fn open_decoder(
     out: &mut *mut SplotDecoder,
@@ -804,12 +840,12 @@ unsafe fn take_picture(
 unsafe fn prepare_picture_source(
     out: *mut SplotPicture,
     source: *const SplotPicture,
-) -> Option<*const SplotPictureAtlas> {
+) -> Option<*const PictureOwner> {
     if !unsafe { prepare_picture_out(out, source) } {
         return None;
     }
     let owner = unsafe { (*source).internal }
-        .cast::<SplotPictureAtlas>()
+        .cast::<PictureOwner>()
         .cast_const();
     if owner.is_null() {
         unsafe { out.write(empty_picture()) };
@@ -876,7 +912,7 @@ pub unsafe extern "C" fn splot_apply_grain(
         return SPLOT_EINVAL;
     };
     let source = unsafe { &*owner };
-    if let Ok(grained) = source.picture.apply_film_grain() {
+    if let Ok(grained) = source.apply_film_grain() {
         unsafe { out.write(c_picture(grained)) };
         SPLOT_OK
     } else {
@@ -919,40 +955,28 @@ pub unsafe extern "C" fn splot_picture_plane_storage(
     plane: u32,
     out: *mut SplotPlaneStorage,
 ) -> c_int {
-    if out.is_null() || !out.is_aligned() || (!picture.is_null() && ranges_overlap(out, picture)) {
-        return SPLOT_EINVAL;
+    unsafe {
+        write_picture_view(picture, out, EMPTY_PLANE_STORAGE, |picture| {
+            let plane_id = match plane {
+                0 => PlaneId::Y,
+                1 => PlaneId::U,
+                2 => PlaneId::V,
+                _ => return None,
+            };
+            let storage = match picture.decoded_frame() {
+                Some(PictureFrame::Eight(frame)) => frame.plane(plane_id).map(|p| {
+                    let size = p.storage_size();
+                    plane_storage(p.as_plane_ref(), size.width(), size.height())
+                }),
+                Some(PictureFrame::Ten(frame)) => frame.plane(plane_id).map(|p| {
+                    let size = p.storage_size();
+                    plane_storage(p.as_plane_ref(), size.width(), size.height())
+                }),
+                None => None,
+            };
+            Some(storage.unwrap_or(EMPTY_PLANE_STORAGE))
+        })
     }
-    unsafe { out.write(EMPTY_PLANE_STORAGE) };
-    let plane_id = match plane {
-        0 => PlaneId::Y,
-        1 => PlaneId::U,
-        2 => PlaneId::V,
-        _ => return SPLOT_EINVAL,
-    };
-    if picture.is_null() || !picture.is_aligned() {
-        return SPLOT_EINVAL;
-    }
-    let owner = unsafe { (*picture).internal }
-        .cast::<SplotPictureAtlas>()
-        .cast_const();
-    if owner.is_null() {
-        return SPLOT_EINVAL;
-    }
-    let storage = match unsafe { &*owner }.picture.decoded_frame() {
-        Some(PictureFrame::Eight(frame)) => frame.plane(plane_id).map(|p| {
-            let size = p.storage_size();
-            plane_storage(p.as_plane_ref(), size.width(), size.height())
-        }),
-        Some(PictureFrame::Ten(frame)) => frame.plane(plane_id).map(|p| {
-            let size = p.storage_size();
-            plane_storage(p.as_plane_ref(), size.width(), size.height())
-        }),
-        None => None,
-    };
-    if let Some(storage) = storage {
-        unsafe { out.write(storage) };
-    }
-    SPLOT_OK
 }
 
 /// Releases one owned picture reference from [`splot_get_picture`],
@@ -972,7 +996,7 @@ pub unsafe extern "C" fn splot_picture_unref(picture: *mut SplotPicture) {
     let internal = unsafe { (*picture).internal };
     unsafe { picture.write(empty_picture()) };
     if !internal.is_null() {
-        drop(unsafe { Arc::from_raw(internal.cast::<SplotPictureAtlas>()) });
+        drop(unsafe { Arc::from_raw(internal.cast::<PictureOwner>()) });
     }
 }
 
@@ -1017,6 +1041,11 @@ const EMPTY_PLANE_STORAGE: SplotPlaneStorage = SplotPlaneStorage {
     visible_height: 0,
 };
 
+const EMPTY_OBU_LOCATION: SplotObuLocation = SplotObuLocation {
+    user_data: 0,
+    offset: 0,
+};
+
 const fn empty_picture() -> SplotPicture {
     SplotPicture {
         planes: [EMPTY_PLANE; 3],
@@ -1040,18 +1069,18 @@ const fn empty_picture() -> SplotPicture {
         temporal_layer_id: 0,
         embedded_layer_id: 0,
         extended_layer_id: 0,
-        atlas: ptr::null(),
+        provenance: SplotPictureProvenance {
+            coded: EMPTY_OBU_LOCATION,
+            display: EMPTY_OBU_LOCATION,
+            sequence_header: EMPTY_OBU_LOCATION,
+        },
         atlas_count: 0,
-        provenance: ptr::null(),
         internal: ptr::null_mut(),
     }
 }
 
 fn c_picture(picture: Picture) -> SplotPicture {
-    let owner = Arc::into_raw(Arc::new(SplotPictureAtlas {
-        provenance: picture.provenance().into(),
-        picture,
-    }));
+    let owner = Arc::into_raw(Arc::new(picture));
     unsafe { c_picture_from_owner(owner) }
 }
 
@@ -1060,9 +1089,9 @@ fn c_picture(picture: Picture) -> SplotPicture {
 ///
 /// # Safety
 /// `owner` must be a valid pointer returned by `Arc::into_raw` for a live
-/// `SplotPictureAtlas`.
-unsafe fn c_picture_from_owner(owner: *const SplotPictureAtlas) -> SplotPicture {
-    let picture = &unsafe { &*owner }.picture;
+/// `PictureOwner`.
+unsafe fn c_picture_from_owner(owner: *const PictureOwner) -> SplotPicture {
+    let picture = unsafe { &*owner };
     let mut out = empty_picture();
     for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
         out.planes[index] = match picture.plane(plane) {
@@ -1112,12 +1141,7 @@ unsafe fn c_picture_from_owner(owner: *const SplotPictureAtlas) -> SplotPicture 
     out.embedded_layer_id = picture.embedded_layer_id().get();
     out.extended_layer_id = picture.extended_layer_id().get();
     out.atlas_count = picture.atlas_associations().len();
-    out.provenance = owner
-        .wrapping_byte_add(core::mem::offset_of!(SplotPictureAtlas, provenance))
-        .cast();
-    if out.atlas_count != 0 {
-        out.atlas = owner;
-    }
+    out.provenance = picture.provenance().into();
     out.internal = owner.cast_mut().cast();
     out
 }

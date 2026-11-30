@@ -7,11 +7,11 @@ use core::ffi::c_int;
 
 use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegment};
 use splot_core::span::ByteOffset;
-use splot_decode::{AtlasAssociation, ExternalAtlases, Picture};
+use splot_decode::{AtlasAssociation, ExternalAtlases};
 
 use crate::{
-    SPLOT_EDECODE, SPLOT_EINVAL, SPLOT_OK, SplotDecoder, SplotSettings, borrowed_slice,
-    open_decoder, ranges_overlap, slice_overlaps,
+    SPLOT_EDECODE, SPLOT_EINVAL, SplotDecoder, SplotPicture, SplotSettings, borrowed_slice,
+    open_decoder, ranges_overlap, slice_overlaps, write_picture_view,
 };
 
 /// One caller-supplied Annex B atlas OBU, including its length prefix.
@@ -88,14 +88,6 @@ pub unsafe extern "C" fn splot_open_with_atlases(
     let out = unsafe { &mut *out };
     let settings = unsafe { &*settings };
     open_decoder(out, settings, atlases)
-}
-
-/// Atlas metadata owned by a picture and any references acquired with
-/// `splot_picture_ref`. Pointers into it remain valid until the caller releases
-/// the picture reference with `splot_picture_unref`.
-pub struct SplotPictureAtlas {
-    pub(super) picture: Picture,
-    pub(super) provenance: super::SplotPictureProvenance,
 }
 
 /// An optional eight-bit atlas field. Read `value` only when `present` is true.
@@ -201,24 +193,38 @@ pub struct SplotAtlasSegment {
     pub bottom_right_region_row_off: u32,
 }
 
-/// Read association `index` from a picture's atlas snapshot.
+/// Read association `index` from a live picture's immutable atlas snapshot.
 ///
 /// `*out` is a plain borrowed view output (no ownership transfer and no release
-/// required). Supply zero-initialized output storage. Returns `SPLOT_EINVAL`
-/// for null pointers or an index outside the association array.
+/// required). Array pointers in `*out` borrow `picture`'s immutable metadata
+/// and remain valid until the caller releases that picture reference with
+/// `splot_picture_unref` (including after in-band layout replacement,
+/// `splot_flush`, and `splot_close`).
+///
+/// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving
+/// overlapping storage untouched), or for a null, unaligned, or empty `picture`
+/// or an `index` outside the picture's associations (zeroing a valid
+/// non-overlapping `*out`).
+///
+/// # Safety
+/// `picture` is null or points to a live or empty `SplotPicture` that stays
+/// alive and is not concurrently released during this call. `out` is null or
+/// points to writable, aligned storage for one `SplotAtlasInfo` that does not
+/// overlap `picture`.
 #[unsafe(no_mangle)]
-pub extern "C" fn splot_atlas_info(
-    snapshot: Option<&SplotPictureAtlas>,
+pub unsafe extern "C" fn splot_picture_atlas_info(
+    picture: *const SplotPicture,
     index: usize,
-    out: Option<&mut SplotAtlasInfo>,
+    out: *mut SplotAtlasInfo,
 ) -> c_int {
-    let Some(out) = out else { return SPLOT_EINVAL };
-    *out = SplotAtlasInfo::default();
-    let Some(association) = snapshot.and_then(|s| s.picture.atlas_associations().get(index)) else {
-        return SPLOT_EINVAL;
-    };
-    *out = SplotAtlasInfo::from(association);
-    SPLOT_OK
+    unsafe {
+        write_picture_view(picture, out, SplotAtlasInfo::default(), |picture| {
+            picture
+                .atlas_associations()
+                .get(index)
+                .map(SplotAtlasInfo::from)
+        })
+    }
 }
 
 impl From<&AtlasAssociation> for SplotAtlasInfo {
@@ -284,31 +290,32 @@ impl From<&AtlasAssociation> for SplotAtlasInfo {
     }
 }
 
-/// Read one segment of association `index` from the picture's atlas snapshot.
+/// Read one segment of association `index` from a live picture's immutable
+/// atlas snapshot.
 ///
 /// `*out` is a plain borrowed view output (no ownership transfer and no release
-/// required). Supply zero-initialized output storage. Returns `SPLOT_EINVAL`
-/// for null pointers, an unavailable layout, or an index outside either array.
+/// required). Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping
+/// `out` (leaving overlapping storage untouched), or for a null, unaligned, or
+/// empty `picture`, an unavailable layout, or an index outside either array
+/// (zeroing a valid non-overlapping `*out`).
+///
+/// # Safety
+/// `picture` is null or points to a live or empty `SplotPicture` that stays
+/// alive and is not concurrently released during this call. `out` is null or
+/// points to writable, aligned storage for one `SplotAtlasSegment` that does
+/// not overlap `picture`.
 #[unsafe(no_mangle)]
-pub extern "C" fn splot_atlas_segment(
-    snapshot: Option<&SplotPictureAtlas>,
+pub unsafe extern "C" fn splot_picture_atlas_segment(
+    picture: *const SplotPicture,
     index: usize,
     segment_index: usize,
-    out: Option<&mut SplotAtlasSegment>,
+    out: *mut SplotAtlasSegment,
 ) -> c_int {
-    let Some(out) = out else { return SPLOT_EINVAL };
-    *out = SplotAtlasSegment::default();
-    let Some(layout) = snapshot
-        .and_then(|s| s.picture.atlas_associations().get(index))
-        .and_then(|association| association.layout.as_deref())
-    else {
-        return SPLOT_EINVAL;
-    };
-    if let Some(segment) = segment_geometry(&layout.atlas, segment_index) {
-        *out = segment;
-        SPLOT_OK
-    } else {
-        SPLOT_EINVAL
+    unsafe {
+        write_picture_view(picture, out, SplotAtlasSegment::default(), |picture| {
+            let layout = picture.atlas_associations().get(index)?.layout.as_deref()?;
+            segment_geometry(&layout.atlas, segment_index)
+        })
     }
 }
 

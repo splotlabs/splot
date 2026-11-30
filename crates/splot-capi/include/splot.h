@@ -77,11 +77,6 @@ typedef enum SplotOperatingPointScope {
 // and `splot_close` and may be used and released on any thread.
 typedef struct SplotDecoder SplotDecoder;
 
-// Atlas metadata owned by a picture and any references acquired with
-// `splot_picture_ref`. Pointers into it remain valid until the caller releases
-// the picture reference with `splot_picture_unref`.
-typedef struct SplotPictureAtlas SplotPictureAtlas;
-
 // Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
 //
 // Zero-initialization (`{0}` in C, `{}` in C++), [`splot_default_settings`],
@@ -261,13 +256,11 @@ typedef struct SplotPicture {
   uint8_t embedded_layer_id;
   // Extended layer id (`obu_xlayer_id`, `0..=30`) of the picture.
   uint8_t extended_layer_id;
-  // Immutable atlas snapshot. Null when the picture has no atlas association.
-  const struct SplotPictureAtlas *atlas;
-  // Number of associations accessible through `splot_atlas_info`.
+  // Input OBU locations for this picture (all zero on an empty picture).
+  struct SplotPictureProvenance provenance;
+  // Number of atlas associations accessible through `splot_picture_atlas_info`.
   size_t atlas_count;
-  // Immutable input locations. The picture owns this data until `splot_picture_unref`.
-  const struct SplotPictureProvenance *provenance;
-  // The decoder's handle on the samples; do not touch.
+  // The decoder's handle on the picture; do not touch.
   void *internal;
 } SplotPicture;
 
@@ -626,24 +619,46 @@ int splot_open_with_atlases(struct SplotDecoder **out,
                             const struct SplotAtlasInput *inputs,
                             size_t count);
 
-// Read association `index` from a picture's atlas snapshot.
+// Read association `index` from a live picture's immutable atlas snapshot.
 //
 // `*out` is a plain borrowed view output (no ownership transfer and no release
-// required). Supply zero-initialized output storage. Returns `SPLOT_EINVAL`
-// for null pointers or an index outside the association array.
-int splot_atlas_info(const struct SplotPictureAtlas *snapshot,
-                     size_t index,
-                     struct SplotAtlasInfo *out);
+// required). Array pointers in `*out` borrow `picture`'s immutable metadata
+// and remain valid until the caller releases that picture reference with
+// `splot_picture_unref` (including after in-band layout replacement,
+// `splot_flush`, and `splot_close`).
+//
+// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving
+// overlapping storage untouched), or for a null, unaligned, or empty `picture`
+// or an `index` outside the picture's associations (zeroing a valid
+// non-overlapping `*out`).
+//
+// # Safety
+// `picture` is null or points to a live or empty `SplotPicture` that stays
+// alive and is not concurrently released during this call. `out` is null or
+// points to writable, aligned storage for one `SplotAtlasInfo` that does not
+// overlap `picture`.
+int splot_picture_atlas_info(const struct SplotPicture *picture,
+                             size_t index,
+                             struct SplotAtlasInfo *out);
 
-// Read one segment of association `index` from the picture's atlas snapshot.
+// Read one segment of association `index` from a live picture's immutable
+// atlas snapshot.
 //
 // `*out` is a plain borrowed view output (no ownership transfer and no release
-// required). Supply zero-initialized output storage. Returns `SPLOT_EINVAL`
-// for null pointers, an unavailable layout, or an index outside either array.
-int splot_atlas_segment(const struct SplotPictureAtlas *snapshot,
-                        size_t index,
-                        size_t segment_index,
-                        struct SplotAtlasSegment *out);
+// required). Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping
+// `out` (leaving overlapping storage untouched), or for a null, unaligned, or
+// empty `picture`, an unavailable layout, or an index outside either array
+// (zeroing a valid non-overlapping `*out`).
+//
+// # Safety
+// `picture` is null or points to a live or empty `SplotPicture` that stays
+// alive and is not concurrently released during this call. `out` is null or
+// points to writable, aligned storage for one `SplotAtlasSegment` that does
+// not overlap `picture`.
+int splot_picture_atlas_segment(const struct SplotPicture *picture,
+                                size_t index,
+                                size_t segment_index,
+                                struct SplotAtlasSegment *out);
 
 #ifdef __cplusplus
 }  // extern "C"
