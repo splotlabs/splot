@@ -11,7 +11,10 @@ use core::ptr;
 
 use splot_capi::*;
 use splot_core::stream_reader::TemporalUnitReader;
-use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, ThreadCount};
+use splot_decode::{
+    DataProps, DecodeContext, DecodeOptions, DecodeRuntimeConfig, Decoder, DecoderSettings,
+    OperatingPointSelection, Picture, PictureSamples, PlaneId, SendStatus, ThreadCount,
+};
 
 const FIXTURES: &[&[u8]] = &[
     include_bytes!(
@@ -88,10 +91,12 @@ fn pictures(stream: &[u8], threads: u32, skip_film_grain: u8) -> Vec<SplotPictur
         embedded_output_mask: 1,
         reserved0: 1,
         extended_output_mask: 1,
-        operating_point_scope: 1,
-        operating_point_xlayer_id: 1,
-        operating_point_ops_id: 1,
-        operating_point_index: 1,
+        operating_point: SplotOperatingPoint {
+            scope: 1,
+            xlayer_id: 1,
+            ops_id: 1,
+            index: 1,
+        },
         reserved: [1; 20],
     };
     let mut decoder = ptr::null_mut();
@@ -447,16 +452,19 @@ fn invalid_external_atlas_arguments_leave_the_handle_empty() {
 #[test]
 fn the_new_fields_keep_the_struct_layouts() {
     use core::mem::offset_of;
+    assert_eq!(size_of::<SplotOperatingPoint>(), 4);
+    assert_eq!(align_of::<SplotOperatingPoint>(), 1);
+    assert_eq!(offset_of!(SplotOperatingPoint, scope), 0);
+    assert_eq!(offset_of!(SplotOperatingPoint, xlayer_id), 1);
+    assert_eq!(offset_of!(SplotOperatingPoint, ops_id), 2);
+    assert_eq!(offset_of!(SplotOperatingPoint, index), 3);
     assert_eq!(size_of::<SplotSettings>(), 40);
     assert_eq!(offset_of!(SplotSettings, skip_film_grain), 8);
     assert_eq!(offset_of!(SplotSettings, temporal_output_mask), 9);
     assert_eq!(offset_of!(SplotSettings, embedded_output_mask), 10);
     assert_eq!(offset_of!(SplotSettings, reserved0), 11);
     assert_eq!(offset_of!(SplotSettings, extended_output_mask), 12);
-    assert_eq!(offset_of!(SplotSettings, operating_point_scope), 16);
-    assert_eq!(offset_of!(SplotSettings, operating_point_xlayer_id), 17);
-    assert_eq!(offset_of!(SplotSettings, operating_point_ops_id), 18);
-    assert_eq!(offset_of!(SplotSettings, operating_point_index), 19);
+    assert_eq!(offset_of!(SplotSettings, operating_point), 16);
     assert_eq!(offset_of!(SplotSettings, reserved), 20);
     assert_eq!(
         offset_of!(SplotPicture, atlas_count),
@@ -561,10 +569,7 @@ fn null_and_bad_arguments_are_refused() {
                 embedded_output_mask,
                 reserved0,
                 extended_output_mask,
-                operating_point_scope: 0,
-                operating_point_xlayer_id: 0,
-                operating_point_ops_id: 0,
-                operating_point_index: 0,
+                operating_point: splot_op_none(),
                 reserved,
             };
             assert_eq!(
@@ -906,6 +911,69 @@ fn extended_output_mask_matches_batch_decoder_and_reports_extended_layer_ids() {
     }
 }
 
+fn append_rust_picture(picture: &Picture, out: &mut Vec<u8>) {
+    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+        match picture.plane(plane) {
+            Some(PictureSamples::Eight(plane)) => {
+                let rect = plane.visible_rect();
+                let stride = plane.stride_samples();
+                let samples = plane.samples();
+                for row in 0..rect.height() {
+                    let start = (rect.y() + row) * stride + rect.x();
+                    out.extend_from_slice(&samples[start..start + rect.width()]);
+                }
+            }
+            Some(PictureSamples::Ten(plane)) => {
+                let rect = plane.visible_rect();
+                let stride = plane.stride_samples();
+                let samples = plane.samples();
+                for row in 0..rect.height() {
+                    let start = (rect.y() + row) * stride + rect.x();
+                    for &sample in &samples[start..start + rect.width()] {
+                        out.extend_from_slice(&sample.to_le_bytes());
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn rust_streaming_outputs(
+    stream_units: &[Vec<u8>],
+    selection: OperatingPointSelection,
+) -> Vec<(u8, u8, u8, Vec<u8>)> {
+    let settings = DecoderSettings::default()
+        .with_threads(ThreadCount::from(1usize))
+        .with_operating_point_selection(selection);
+    let mut decoder = Decoder::new(settings).unwrap();
+    let mut frames = Vec::new();
+    let mut take = |decoder: &mut Decoder| {
+        while let Some(picture) = decoder.get_picture().unwrap() {
+            let mut raw = Vec::new();
+            append_rust_picture(&picture, &mut raw);
+            frames.push((
+                picture.extended_layer_id().get(),
+                picture.embedded_layer_id().get(),
+                picture.temporal_layer_id().get(),
+                raw,
+            ));
+        }
+    };
+    for unit in stream_units {
+        loop {
+            match decoder.send_data(unit, DataProps::default()).unwrap() {
+                SendStatus::Accepted => break,
+                SendStatus::Full => take(&mut decoder),
+            }
+        }
+        take(&mut decoder);
+    }
+    decoder.drain();
+    take(&mut decoder);
+    frames
+}
+
 #[test]
 fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
     const MSDO_OPS: &[u8] =
@@ -917,64 +985,316 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
         stream_units.push(unit.bytes.to_vec());
     }
 
-    for (scope, xlayer, ops_id, op_idx, ext_mask) in [
-        (0u8, 1u8, 0u8, 0u8, 0u32),
-        (3u8, 0u8, 0u8, 0u8, 0u32),
-        (1u8, 1u8, 0u8, 0u8, 0u32),
-        (1u8, 0u8, 16u8, 0u8, 0u32),
-        (1u8, 0u8, 0u8, 7u8, 0u32),
-        (2u8, 31u8, 0u8, 0u8, 0u32),
-        (1u8, 0u8, 0u8, 1u8, 1u32 << 3),
-    ] {
-        let mut s_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        unsafe {
+    let canonical_none = SplotOperatingPoint {
+        scope: SplotOperatingPointScope::None as u8,
+        xlayer_id: 0,
+        ops_id: 0,
+        index: 0,
+    };
+    let canonical_invalid = SplotOperatingPoint {
+        scope: u8::MAX,
+        xlayer_id: 0,
+        ops_id: 0,
+        index: 0,
+    };
+    assert_eq!(splot_op_none(), canonical_none);
+    assert_eq!(SplotOperatingPoint::default(), canonical_none);
+
+    let invalid_constructed = [
+        splot_op_global(16, 0),
+        splot_op_global(0, 7),
+        splot_op_global(256, 0),
+        splot_op_global(0, 256),
+        splot_op_global(u32::MAX, u32::MAX),
+        splot_op_local(31, 0, 0),
+        splot_op_local(0, 16, 0),
+        splot_op_local(0, 0, 7),
+        splot_op_local(256, 0, 0),
+        splot_op_local(0, 256, 0),
+        splot_op_local(0, 0, 256),
+        splot_op_local(u32::MAX, 0, 0),
+    ];
+    for invalid in invalid_constructed {
+        assert_eq!(invalid, canonical_invalid);
+        assert_ne!(invalid, canonical_none);
+    }
+
+    let mut invalid_cases: Vec<(SplotOperatingPoint, u8, u8, u32)> = vec![
+        (
+            SplotOperatingPoint {
+                scope: 0,
+                xlayer_id: 1,
+                ops_id: 0,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 0,
+                xlayer_id: 0,
+                ops_id: 1,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 0,
+                xlayer_id: 0,
+                ops_id: 0,
+                index: 1,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 3,
+                xlayer_id: 0,
+                ops_id: 0,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: u8::MAX,
+                xlayer_id: 0,
+                ops_id: 0,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 1,
+                xlayer_id: 1,
+                ops_id: 0,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 1,
+                xlayer_id: 0,
+                ops_id: 16,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 1,
+                xlayer_id: 0,
+                ops_id: 0,
+                index: 7,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 2,
+                xlayer_id: 31,
+                ops_id: 0,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 2,
+                xlayer_id: 0,
+                ops_id: 16,
+                index: 0,
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            SplotOperatingPoint {
+                scope: 2,
+                xlayer_id: 0,
+                ops_id: 0,
+                index: 7,
+            },
+            0,
+            0,
+            0,
+        ),
+        (splot_op_global(0, 1), 1, 0, 0),
+        (splot_op_global(0, 1), 0, 1, 0),
+        (splot_op_global(0, 1), 0, 0, 1u32 << 3),
+        (splot_op_local(3, 2, 0), 1, 0, 0),
+        (splot_op_local(3, 2, 0), 0, 1, 0),
+        (splot_op_local(3, 2, 0), 0, 0, 1u32 << 3),
+    ];
+    for invalid in invalid_constructed {
+        invalid_cases.push((invalid, 0, 0, 0));
+    }
+
+    unsafe {
+        let zeroed_op = core::mem::zeroed::<SplotOperatingPoint>();
+        assert_eq!(zeroed_op, canonical_none);
+        let zeroed_settings = core::mem::zeroed::<SplotSettings>();
+        assert_eq!(zeroed_settings.operating_point, canonical_none);
+
+        let mut settings_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
+        splot_default_settings(settings_uninit.as_mut_ptr());
+        let mut settings = settings_uninit.assume_init();
+        settings.n_threads = 1;
+        assert_eq!(settings.operating_point, canonical_none);
+
+        for (op, expected) in [
+            (
+                splot_op_local(30, 15, 6),
+                SplotOperatingPoint {
+                    scope: SplotOperatingPointScope::Local as u8,
+                    xlayer_id: 30,
+                    ops_id: 15,
+                    index: 6,
+                },
+            ),
+            (
+                splot_op_global(15, 6),
+                SplotOperatingPoint {
+                    scope: SplotOperatingPointScope::Global as u8,
+                    xlayer_id: 0,
+                    ops_id: 15,
+                    index: 6,
+                },
+            ),
+            (splot_op_none(), canonical_none),
+            (
+                splot_op_global(0, 0),
+                SplotOperatingPoint {
+                    scope: SplotOperatingPointScope::Global as u8,
+                    xlayer_id: 0,
+                    ops_id: 0,
+                    index: 0,
+                },
+            ),
+            (
+                splot_op_local(0, 0, 0),
+                SplotOperatingPoint {
+                    scope: SplotOperatingPointScope::Local as u8,
+                    xlayer_id: 0,
+                    ops_id: 0,
+                    index: 0,
+                },
+            ),
+        ] {
+            settings.operating_point = op;
+            assert_eq!(settings.operating_point, expected);
+            let mut decoder = ptr::null_mut();
+            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
+            splot_close(&raw mut decoder);
+        }
+
+        for (op, temporal_mask, embedded_mask, extended_mask) in invalid_cases {
+            let mut s_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
             splot_default_settings(s_uninit.as_mut_ptr());
             let mut s = s_uninit.assume_init();
-            s.operating_point_scope = scope;
-            s.operating_point_xlayer_id = xlayer;
-            s.operating_point_ops_id = ops_id;
-            s.operating_point_index = op_idx;
-            s.extended_output_mask = ext_mask;
+            s.operating_point = op;
+            s.temporal_output_mask = temporal_mask;
+            s.embedded_output_mask = embedded_mask;
+            s.extended_output_mask = extended_mask;
             let mut bad_decoder = ptr::null_mut();
             assert_eq!(splot_open(&raw mut bad_decoder, &raw const s), SPLOT_EINVAL);
             assert!(bad_decoder.is_null());
+            assert_eq!(
+                splot_open_with_atlases(Some(&mut bad_decoder), Some(&s), ptr::null(), 0),
+                SPLOT_EINVAL
+            );
+            assert!(bad_decoder.is_null());
         }
+
+        let mut absent_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
+        splot_default_settings(absent_uninit.as_mut_ptr());
+        let mut absent_settings = absent_uninit.assume_init();
+        absent_settings.n_threads = 1;
+        absent_settings.operating_point = splot_op_global(15, 6);
+        let mut absent_decoder = ptr::null_mut();
+        assert_eq!(
+            splot_open(&raw mut absent_decoder, &raw const absent_settings),
+            SPLOT_OK
+        );
+        let mut decode_failed = false;
+        for unit in &stream_units {
+            match splot_send_data(absent_decoder, unit.as_ptr(), unit.len(), ptr::null()) {
+                SPLOT_OK => {}
+                SPLOT_EDECODE => {
+                    decode_failed = true;
+                    break;
+                }
+                error => panic!("unexpected send status for absent OPS: {error}"),
+            }
+            let mut picture = core::mem::zeroed::<SplotPicture>();
+            match splot_get_picture(absent_decoder, &raw mut picture) {
+                SPLOT_EAGAIN => {}
+                SPLOT_EDECODE => {
+                    decode_failed = true;
+                    break;
+                }
+                status => panic!("unexpected get status for absent OPS: {status}"),
+            }
+        }
+        if !decode_failed {
+            splot_drain(absent_decoder);
+            let mut picture = core::mem::zeroed::<SplotPicture>();
+            assert_eq!(
+                splot_get_picture(absent_decoder, &raw mut picture),
+                SPLOT_EDECODE
+            );
+        }
+        splot_close(&raw mut absent_decoder);
     }
 
-    for (scope, xlayer, ops_id, op_idx, selection, expected_xlayers) in [
+    for (operating_point, selection, expected_xlayers) in [
+        (splot_op_none(), OperatingPointSelection::None, None),
         (
-            1u8,
-            0u8,
-            0u8,
-            1u8,
-            splot_decode::OperatingPointSelection::Global {
+            splot_op_global(0, 1),
+            OperatingPointSelection::Global {
                 ops_id: 0,
                 op_index: 1,
             },
-            vec![3u8, 3, 3, 3, 3, 3],
+            Some(vec![3u8, 3, 3, 3, 3, 3]),
         ),
         (
-            1u8,
-            0u8,
-            1u8,
-            0u8,
-            splot_decode::OperatingPointSelection::Global {
+            splot_op_global(1, 0),
+            OperatingPointSelection::Global {
                 ops_id: 1,
                 op_index: 0,
             },
-            vec![3u8, 7, 3, 3, 7, 3, 3, 7, 3],
+            Some(vec![3u8, 7, 3, 3, 7, 3, 3, 7, 3]),
         ),
         (
-            2u8,
-            3u8,
-            2u8,
-            0u8,
-            splot_decode::OperatingPointSelection::Local {
+            splot_op_local(3, 2, 0),
+            OperatingPointSelection::Local {
                 xlayer_id: splot_core::types::ExtendedLayerId::from_bits(3),
                 ops_id: 2,
                 op_index: 0,
             },
-            vec![3u8, 7, 7, 3, 7, 7, 3, 7, 7],
+            Some(vec![3u8, 7, 7, 3, 7, 7, 3, 7, 7]),
         ),
     ] {
         let mut s_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
@@ -982,26 +1302,32 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
         let mut raw_x3 = Vec::new();
         let mut raw_x7 = Vec::new();
         let mut seen_xlayers = Vec::new();
+        let mut c_frames = Vec::new();
         unsafe {
             splot_default_settings(s_uninit.as_mut_ptr());
             let mut settings = s_uninit.assume_init();
             settings.n_threads = 1;
-            settings.operating_point_scope = scope;
-            settings.operating_point_xlayer_id = xlayer;
-            settings.operating_point_ops_id = ops_id;
-            settings.operating_point_index = op_idx;
+            settings.operating_point = operating_point;
             assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
 
             let mut take = |decoder: *mut SplotDecoder| loop {
                 let mut picture = core::mem::zeroed::<SplotPicture>();
                 match splot_get_picture(decoder, &raw mut picture) {
                     SPLOT_OK => {
+                        let mut frame_raw = Vec::new();
+                        append(&picture, &mut frame_raw);
                         match picture.extended_layer_id {
-                            3 => append(&picture, &mut raw_x3),
-                            7 => append(&picture, &mut raw_x7),
+                            3 => raw_x3.extend_from_slice(&frame_raw),
+                            7 => raw_x7.extend_from_slice(&frame_raw),
                             other => panic!("unexpected extended_layer_id {other}"),
                         }
                         seen_xlayers.push(picture.extended_layer_id);
+                        c_frames.push((
+                            picture.extended_layer_id,
+                            picture.embedded_layer_id,
+                            picture.temporal_layer_id,
+                            frame_raw,
+                        ));
                         splot_picture_unref(&raw mut picture);
                     }
                     SPLOT_EAGAIN | SPLOT_EOF => break,
@@ -1024,7 +1350,12 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
             splot_close(&raw mut decoder);
         }
 
-        assert_eq!(seen_xlayers, expected_xlayers);
+        if let Some(expected_xlayers) = expected_xlayers {
+            assert_eq!(seen_xlayers, expected_xlayers);
+        } else {
+            assert!(seen_xlayers.contains(&3) && seen_xlayers.contains(&7));
+        }
+        assert_eq!(c_frames, rust_streaming_outputs(&stream_units, selection));
         let report = context
             .decode_hash_report_bytes(
                 MSDO_OPS,

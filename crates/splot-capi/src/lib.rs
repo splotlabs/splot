@@ -67,6 +67,77 @@ pub struct SplotDecoder {
     drained: bool,
 }
 
+const SCOPE_NONE: u8 = SplotOperatingPointScope::None as u8;
+const SCOPE_GLOBAL: u8 = SplotOperatingPointScope::Global as u8;
+const SCOPE_LOCAL: u8 = SplotOperatingPointScope::Local as u8;
+const MAX_XLAYER_ID: u8 = 30;
+const MAX_OPS_ID: u8 = 15;
+const MAX_OP_INDEX: u8 = 6;
+const INVALID_OPERATING_POINT: SplotOperatingPoint = SplotOperatingPoint {
+    scope: u8::MAX,
+    xlayer_id: 0,
+    ops_id: 0,
+    index: 0,
+};
+
+/// The values of [`SplotOperatingPoint::scope`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SplotOperatingPointScope {
+    /// Do not filter by `OBU_OPERATING_POINT_SET`; use the layer output masks.
+    None = 0,
+    /// Select an operating point from a global `OBU_OPERATING_POINT_SET`.
+    Global = 1,
+    /// Select an operating point from a local `OBU_OPERATING_POINT_SET` on `xlayer_id`.
+    Local = 2,
+}
+
+/// Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
+///
+/// Zero-initialization (`{0}` in C, `{}` in C++), [`splot_default_settings`],
+/// and [`splot_op_none`] all produce the canonical `None` value (every byte `0`).
+/// [`splot_op_global`] zeroes `xlayer_id`, and [`splot_op_local`] sets all fields,
+/// so reassigning `settings.operating_point` across local, global, and none leaves
+/// canonical bytes without manual clearing.
+///
+/// Constructor validation is deferred: out-of-range arguments to [`splot_op_global`]
+/// or [`splot_op_local`] never wrap or become `None`; they return a canonical invalid
+/// selector (`scope = 0xff`) that [`splot_open`] and [`splot_open_with_atlases`]
+/// reject with [`SPLOT_EINVAL`]. Direct field edits are validated by the same rules.
+/// Range-valid construction does not establish that a set or index exists in the
+/// stream. Local selection filters embedded and temporal layers only within
+/// `xlayer_id`; other extended layers remain selected.
+///
+/// C usage:
+/// ```c
+/// SplotSettings settings;
+/// splot_default_settings(&settings);
+/// settings.operating_point = splot_op_global(0, 2);
+/// settings.operating_point = splot_op_local(5, 0, 2);
+/// settings.operating_point = splot_op_none();
+/// ```
+///
+/// C++ usage:
+/// ```cpp
+/// SplotSettings settings{};
+/// splot_default_settings(&settings);
+/// settings.operating_point = splot_op_global(0, 2);
+/// settings.operating_point = splot_op_local(5, 0, 2);
+/// settings.operating_point = splot_op_none();
+/// ```
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SplotOperatingPoint {
+    /// A [`SplotOperatingPointScope`] value (`0` = none, `1` = global, `2` = local).
+    pub scope: u8,
+    /// Target extended layer (`0..=30`) when `scope` is local; keep zero otherwise.
+    pub xlayer_id: u8,
+    /// `ops_id` (`0..=15`) when `scope` is global or local; keep zero for none.
+    pub ops_id: u8,
+    /// Operating-point index (`0..=6`) when `scope` is global or local; keep zero for none.
+    pub index: u8,
+}
+
 /// Settings for [`splot_open`] and [`splot_open_with_atlases`]. Fill them with
 /// [`splot_default_settings`] first.
 #[repr(C)]
@@ -91,16 +162,10 @@ pub struct SplotSettings {
     /// Bitmask (`1..=0x7fffffff`) of extended layers (`1 << extended_layer_id`) to emit.
     /// `0` emits all extended layers (default). Bit 31 (`0x80000000`) is invalid.
     pub extended_output_mask: u32,
-    /// Operating-point selection scope: `0` = none (default), `1` = global OPS,
-    /// `2` = local OPS on `operating_point_xlayer_id`. Cannot be non-zero when
-    /// any output mask is non-zero.
-    pub operating_point_scope: u8,
-    /// Target extended layer (`0..=30`) when `operating_point_scope == 2`; keep zero otherwise.
-    pub operating_point_xlayer_id: u8,
-    /// `ops_id` (`0..=15`) when `operating_point_scope != 0`; keep zero otherwise.
-    pub operating_point_ops_id: u8,
-    /// Operating-point index (`0..=6`) when `operating_point_scope != 0`; keep zero otherwise.
-    pub operating_point_index: u8,
+    /// Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
+    /// Defaults to [`splot_op_none`]. Cannot select global or local OPS when any
+    /// output mask is non-zero.
+    pub operating_point: SplotOperatingPoint,
     /// Reserved; keep zero.
     pub reserved: [u8; 20],
 }
@@ -260,6 +325,58 @@ pub extern "C" fn splot_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
+/// Returns the canonical `None` [`SplotOperatingPoint`] selection (all bytes zero).
+#[unsafe(no_mangle)]
+pub extern "C" fn splot_op_none() -> SplotOperatingPoint {
+    SplotOperatingPoint {
+        scope: SCOPE_NONE,
+        xlayer_id: 0,
+        ops_id: 0,
+        index: 0,
+    }
+}
+
+/// Selects operating point `index` (`0..=6`) from global OPS `ops_id` (`0..=15`).
+///
+/// Zeroes `xlayer_id`. If `ops_id > 15` or `index > 6`, returns a canonical
+/// invalid selector that [`splot_open`] and [`splot_open_with_atlases`] reject
+/// with [`SPLOT_EINVAL`].
+#[unsafe(no_mangle)]
+pub extern "C" fn splot_op_global(ops_id: u32, index: u32) -> SplotOperatingPoint {
+    if ops_id > u32::from(MAX_OPS_ID) || index > u32::from(MAX_OP_INDEX) {
+        return INVALID_OPERATING_POINT;
+    }
+    SplotOperatingPoint {
+        scope: SCOPE_GLOBAL,
+        xlayer_id: 0,
+        ops_id: ops_id as u8,
+        index: index as u8,
+    }
+}
+
+/// Selects operating point `index` (`0..=6`) from local OPS `ops_id` (`0..=15`)
+/// on extended layer `xlayer_id` (`0..=30`).
+///
+/// Filters embedded and temporal layers only within `xlayer_id`; other extended
+/// layers remain selected. If `xlayer_id > 30`, `ops_id > 15`, or `index > 6`,
+/// returns a canonical invalid selector that [`splot_open`] and
+/// [`splot_open_with_atlases`] reject with [`SPLOT_EINVAL`].
+#[unsafe(no_mangle)]
+pub extern "C" fn splot_op_local(xlayer_id: u32, ops_id: u32, index: u32) -> SplotOperatingPoint {
+    if xlayer_id > u32::from(MAX_XLAYER_ID)
+        || ops_id > u32::from(MAX_OPS_ID)
+        || index > u32::from(MAX_OP_INDEX)
+    {
+        return INVALID_OPERATING_POINT;
+    }
+    SplotOperatingPoint {
+        scope: SCOPE_LOCAL,
+        xlayer_id: xlayer_id as u8,
+        ops_id: ops_id as u8,
+        index: index as u8,
+    }
+}
+
 /// Fills `settings` with the defaults.
 ///
 /// # Safety
@@ -275,10 +392,7 @@ pub unsafe extern "C" fn splot_default_settings(settings: *mut SplotSettings) {
             embedded_output_mask: 0,
             reserved0: 0,
             extended_output_mask: 0,
-            operating_point_scope: 0,
-            operating_point_xlayer_id: 0,
-            operating_point_ops_id: 0,
-            operating_point_index: 0,
+            operating_point: splot_op_none(),
             reserved: [0; 20],
         };
     }
@@ -323,41 +437,39 @@ fn open_decoder(
     let has_output_masks = settings.temporal_output_mask != 0
         || settings.embedded_output_mask != 0
         || settings.extended_output_mask != 0;
-    let operating_point_selection = match settings.operating_point_scope {
-        0 => {
-            if settings.operating_point_xlayer_id != 0
-                || settings.operating_point_ops_id != 0
-                || settings.operating_point_index != 0
-            {
+    let op = settings.operating_point;
+    let operating_point_selection = match op.scope {
+        SCOPE_NONE => {
+            if op.xlayer_id != 0 || op.ops_id != 0 || op.index != 0 {
                 return SPLOT_EINVAL;
             }
             OperatingPointSelection::None
         }
-        1 => {
+        SCOPE_GLOBAL => {
             if has_output_masks
-                || settings.operating_point_xlayer_id != 0
-                || settings.operating_point_ops_id > 15
-                || settings.operating_point_index > 6
+                || op.xlayer_id != 0
+                || op.ops_id > MAX_OPS_ID
+                || op.index > MAX_OP_INDEX
             {
                 return SPLOT_EINVAL;
             }
             OperatingPointSelection::Global {
-                ops_id: settings.operating_point_ops_id,
-                op_index: settings.operating_point_index,
+                ops_id: op.ops_id,
+                op_index: op.index,
             }
         }
-        2 => {
+        SCOPE_LOCAL => {
             if has_output_masks
-                || settings.operating_point_xlayer_id > 30
-                || settings.operating_point_ops_id > 15
-                || settings.operating_point_index > 6
+                || op.xlayer_id > MAX_XLAYER_ID
+                || op.ops_id > MAX_OPS_ID
+                || op.index > MAX_OP_INDEX
             {
                 return SPLOT_EINVAL;
             }
             OperatingPointSelection::Local {
-                xlayer_id: ExtendedLayerId::from_bits(settings.operating_point_xlayer_id),
-                ops_id: settings.operating_point_ops_id,
-                op_index: settings.operating_point_index,
+                xlayer_id: ExtendedLayerId::from_bits(op.xlayer_id),
+                ops_id: op.ops_id,
+                op_index: op.index,
             }
         }
         _ => return SPLOT_EINVAL,
