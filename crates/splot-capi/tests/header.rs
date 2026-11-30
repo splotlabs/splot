@@ -40,6 +40,14 @@ _Static_assert(SPLOT_ATLAS_MODE_BASIC == 1, "Basic mode");
 _Static_assert(SPLOT_ATLAS_MODE_SINGLE == 2, "Single mode");
 _Static_assert(SPLOT_ATLAS_MODE_MULTISTREAM == 3, "Multistream mode");
 _Static_assert(SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA == 4, "MultistreamAlpha mode");
+_Static_assert(SPLOT_FILM_GRAIN_STATE_NONE == 0, "Grain none");
+_Static_assert(SPLOT_FILM_GRAIN_STATE_PENDING == 1, "Grain pending");
+_Static_assert(SPLOT_FILM_GRAIN_STATE_APPLIED == 2, "Grain applied");
+_Static_assert(SPLOT_FRAME_TYPE_NONE == 0, "Frame type none");
+_Static_assert(SPLOT_FRAME_TYPE_KEY == 1, "Frame type key");
+_Static_assert(SPLOT_FRAME_TYPE_INTER == 2, "Frame type inter");
+_Static_assert(SPLOT_FRAME_TYPE_INTRA_ONLY == 3, "Frame type intra-only");
+_Static_assert(SPLOT_FRAME_TYPE_SWITCH == 4, "Frame type switch");
 
 int configure_c(SplotDecoder **out) {
     SplotSettings zeroed = {0};
@@ -56,6 +64,7 @@ int configure_c(SplotDecoder **out) {
     if (settings.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_GLOBAL) {
         return SPLOT_EINVAL;
     }
+    settings.max_frames_in_flight = 1;
     settings.operating_point = splot_op_none();
     int rc = splot_open(out, &settings);
     if (rc != SPLOT_OK) {
@@ -68,6 +77,10 @@ int configure_c(SplotDecoder **out) {
         SplotPlaneStorage storage;
         SplotAtlasInfo atlas_info;
         SplotAtlasSegment atlas_segment;
+        SplotFilmGrainState grain = pic.film_grain_state;
+        SplotFrameType frame_type = pic.frame_type;
+        (void)grain;
+        (void)frame_type;
         (void)pic.planes[0].width;
         (void)pic.provenance.coded.offset;
         (void)pic.provenance.display.offset;
@@ -100,6 +113,14 @@ static_assert(SPLOT_ATLAS_MODE_BASIC == 1);
 static_assert(SPLOT_ATLAS_MODE_SINGLE == 2);
 static_assert(SPLOT_ATLAS_MODE_MULTISTREAM == 3);
 static_assert(SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA == 4);
+static_assert(SPLOT_FILM_GRAIN_STATE_NONE == 0);
+static_assert(SPLOT_FILM_GRAIN_STATE_PENDING == 1);
+static_assert(SPLOT_FILM_GRAIN_STATE_APPLIED == 2);
+static_assert(SPLOT_FRAME_TYPE_NONE == 0);
+static_assert(SPLOT_FRAME_TYPE_KEY == 1);
+static_assert(SPLOT_FRAME_TYPE_INTER == 2);
+static_assert(SPLOT_FRAME_TYPE_INTRA_ONLY == 3);
+static_assert(SPLOT_FRAME_TYPE_SWITCH == 4);
 
 int configure_cpp(SplotDecoder **out) {
     SplotSettings zeroed{};
@@ -116,6 +137,7 @@ int configure_cpp(SplotDecoder **out) {
     if (settings.operating_point.scope != SPLOT_OPERATING_POINT_SCOPE_GLOBAL) {
         return SPLOT_EINVAL;
     }
+    settings.max_frames_in_flight = 1;
     settings.operating_point = splot_op_none();
     int rc = splot_open(out, &settings);
     if (rc != SPLOT_OK) {
@@ -128,6 +150,10 @@ int configure_cpp(SplotDecoder **out) {
         SplotPlaneStorage storage;
         SplotAtlasInfo atlas_info;
         SplotAtlasSegment atlas_segment;
+        SplotFilmGrainState grain = pic.film_grain_state;
+        SplotFrameType frame_type = pic.frame_type;
+        (void)grain;
+        (void)frame_type;
         (void)pic.planes[0].width;
         (void)pic.provenance.coded.offset;
         (void)pic.provenance.display.offset;
