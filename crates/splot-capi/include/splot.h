@@ -166,6 +166,28 @@ typedef struct SplotDataProps {
   uint64_t user_data;
 } SplotDataProps;
 
+// Visible view of one decoded sample plane.
+//
+// `data` points to the first visible sample (`uint8_t` for 8-bit pictures,
+// native `uint16_t` in the low 10 bits for 10-bit pictures) and guarantees
+// only the alignment of its sample type (`1` byte for 8-bit, `2` bytes for
+// 10-bit), not 64-byte alignment when cropped. Do not overread outside the
+// visible rectangle `(width, height)` through this view. Call
+// [`splot_picture_plane_storage`] when 64-byte-aligned plane origins and
+// stored geometry are required.
+//
+// Absent planes (U and V for [`SplotPixelLayout::I400`]) have all fields zero.
+typedef struct SplotPlane {
+  // First visible sample of this plane, or `NULL` when the plane is absent.
+  const void *data;
+  // Bytes from one visible row to the next (a multiple of 64 when present).
+  ptrdiff_t stride;
+  // Visible width of this plane in samples.
+  uint32_t width;
+  // Visible height of this plane in rows.
+  uint32_t height;
+} SplotPlane;
+
 // Color description of a picture, from AV2 § 5.15 content interpretation.
 typedef struct SplotColor {
   // Color primaries code point.
@@ -206,22 +228,18 @@ typedef struct SplotPictureProvenance {
 // retain ownership; call [`splot_picture_ref`] for an independent owner and
 // release each owned reference exactly once.
 typedef struct SplotPicture {
-  // Y, U and V planes at their first stored sample, 64-byte aligned.
-  // The visible area starts `crop_top` rows and `crop_left` samples in
-  // (both shifted right by the chroma subsampling for U and V). 8-bit
-  // pictures hold one byte per sample, 10-bit pictures one `uint16_t` per
-  // sample in the low bits. U and V are null for [`SplotPixelLayout::I400`].
-  const void *data[3];
-  // Bytes from one row to the next, for each plane; a multiple of 64.
-  ptrdiff_t stride[3];
+  // Visible views of the Y, U, and V planes (`planes[0..3]`).
+  // Each present plane starts at its first visible sample with its own
+  // visible `width` and `height` and a 64-byte-aligned byte `stride`.
+  // 8-bit pictures hold one byte per sample; 10-bit pictures hold one native
+  // `uint16_t` per sample in the low bits. U and V are zeroed for
+  // [`SplotPixelLayout::I400`]. Use [`splot_picture_plane_storage`] for
+  // 64-byte-aligned backing bases and per-plane crop rectangles.
+  struct SplotPlane planes[3];
   // Visible width in luma samples.
   uint32_t width;
   // Visible height in luma samples.
   uint32_t height;
-  // Luma samples between the left of `data` and the visible area.
-  uint32_t crop_left;
-  // Luma rows between the top of `data` and the visible area.
-  uint32_t crop_top;
   // Bits per sample: 8 or 10.
   uint32_t bit_depth;
   // Chroma layout.
@@ -252,6 +270,38 @@ typedef struct SplotPicture {
   // The decoder's handle on the samples; do not touch.
   void *internal;
 } SplotPicture;
+
+// Aligned backing storage and per-plane visible rectangle of one plane.
+//
+// Returned by [`splot_picture_plane_storage`]. Borrows the same immutable
+// sample allocation as [`SplotPicture::planes`] until [`splot_picture_unref`].
+//
+// When `data` is non-null, `data` is 64-byte aligned, `stride` is a positive
+// multiple of 64 bytes, and the readable backing span is
+// `stride * storage_height` bytes. `storage_width` excludes stride-only row
+// padding. Samples and padding outside `(visible_x, visible_y, visible_width,
+// visible_height)` are not display pixels and make no guarantee of coded
+// extent, edge replication, or padding values.
+//
+// Absent planes (U and V for [`SplotPixelLayout::I400`]) have all fields zero.
+typedef struct SplotPlaneStorage {
+  // First stored sample of this plane (64-byte aligned), or `NULL` when absent.
+  const void *data;
+  // Bytes from one stored row to the next (a multiple of 64 when present).
+  ptrdiff_t stride;
+  // Stored width of this plane in samples (excludes stride-only row padding).
+  uint32_t storage_width;
+  // Stored height of this plane in rows.
+  uint32_t storage_height;
+  // Horizontal offset of the first visible sample in this plane's samples.
+  uint32_t visible_x;
+  // Vertical offset of the first visible row in this plane's rows.
+  uint32_t visible_y;
+  // Visible width of this plane in samples.
+  uint32_t visible_width;
+  // Visible height of this plane in rows.
+  uint32_t visible_height;
+} SplotPlaneStorage;
 
 // One caller-supplied Annex B atlas OBU, including its length prefix.
 typedef struct SplotAtlasInput {
@@ -499,6 +549,38 @@ int splot_picture_ref(struct SplotPicture *out, const struct SplotPicture *sourc
 // points to an initialized `SplotPicture` (zeroed, released, or live, which is
 // rejected unchanged).
 int splot_apply_grain(struct SplotPicture *out, const struct SplotPicture *picture);
+
+// Reads the 64-byte-aligned backing storage geometry and visible rectangle of
+// `plane` (`0` = Y, `1` = U, `2` = V) for a live `picture`.
+//
+// `*out` is a plain borrowed view output (no ownership transfer and no release
+// required); writable, aligned, uninitialized storage is permitted. The view
+// borrows `picture`'s existing sample buffer without copying or allocating,
+// remains valid while that picture reference stays live (including after
+// [`splot_flush`] and [`splot_close`]), and describes the actual returned
+// picture (for example, when [`splot_apply_grain`] synthesizes pending grain,
+// the output reports its materialized planes with visible origin `(0, 0)`,
+// while grain-free or already-grained passthrough keeps the shared storage).
+//
+// For every present plane, `picture->planes[plane].data` equals
+// `(const uint8_t *)out->data + out->visible_y * out->stride +
+// out->visible_x * bytes_per_sample`.
+//
+// Returns [`SPLOT_OK`] with a populated descriptor for present planes, or
+// [`SPLOT_OK`] with a zeroed descriptor for valid U/V indices (`1` or `2`) on
+// a monochrome (`SPLOT_PIXEL_LAYOUT_I400`) picture. Returns [`SPLOT_EINVAL`]
+// for a null, unaligned, or overlapping `out` (leaving overlapping storage
+// untouched), or for a null, unaligned, or empty `picture` or `plane > 2`
+// (zeroing a valid non-overlapping `*out`).
+//
+// # Safety
+// `picture` is null or points to a live or empty `SplotPicture` that stays
+// alive and is not concurrently released during this call. `out` is null or
+// points to writable, aligned storage for one [`SplotPlaneStorage`] that does
+// not overlap `picture`.
+int splot_picture_plane_storage(const struct SplotPicture *picture,
+                                uint32_t plane,
+                                struct SplotPlaneStorage *out);
 
 // Releases one owned picture reference from [`splot_get_picture`],
 // [`splot_wait_picture`], [`splot_picture_ref`], or [`splot_apply_grain`] and
