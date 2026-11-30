@@ -156,12 +156,40 @@ fn inspect_and_release(mut picture: SplotPicture, inspect: impl FnOnce(&SplotPic
     assert_eq!(picture.atlas_count, 0);
 }
 
+fn query_view<T>(call: impl FnOnce(*mut T) -> core::ffi::c_int) -> (core::ffi::c_int, T) {
+    let mut out = core::mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        out.as_mut_ptr().write_bytes(0xAA, 1);
+        let rc = call(out.as_mut_ptr());
+        (rc, out.assume_init())
+    }
+}
+
+fn query_atlas_info(
+    picture: *const SplotPicture,
+    index: usize,
+) -> (core::ffi::c_int, SplotAtlasInfo) {
+    query_view(|out| unsafe { splot_picture_atlas_info(picture, index, out) })
+}
+
+fn query_atlas_segment(
+    picture: *const SplotPicture,
+    index: usize,
+    segment_index: usize,
+) -> (core::ffi::c_int, SplotAtlasSegment) {
+    query_view(|out| unsafe { splot_picture_atlas_segment(picture, index, segment_index, out) })
+}
+
+fn atlas_byte(value: u8) -> SplotAtlasByte {
+    SplotAtlasByte {
+        present: true,
+        value,
+    }
+}
+
 fn atlas_info(picture: &SplotPicture, index: usize) -> SplotAtlasInfo {
-    let mut info = SplotAtlasInfo::default();
-    assert_eq!(
-        unsafe { splot_picture_atlas_info(picture, index, &raw mut info) },
-        SPLOT_OK
-    );
+    let (rc, info) = query_atlas_info(picture, index);
+    assert_eq!(rc, SPLOT_OK);
     info
 }
 
@@ -241,49 +269,240 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
 
 #[test]
 fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
+    use SplotAtlasMode::{Basic, Enhanced, Multistream, MultistreamAlpha, Single};
+    use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegment, AtlasSegmentRegion};
+    use splot_core::headers::layer_config_record::LayerConfigurationRecord;
+    use splot_core::obu::{ParsedObu, PayloadStatus};
+    use splot_core::write::{BitWriter, write_complete_obu};
+
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/vectors/valid");
-    for mode in 0..=4 {
-        let stream = std::fs::read(folder.join(format!("syn-atlas-mode-{mode}.obu"))).unwrap();
+    for mode in [Enhanced, Basic, Single, Multistream, MultistreamAlpha] {
+        let stream =
+            std::fs::read(folder.join(format!("syn-atlas-mode-{}.obu", mode as u8))).unwrap();
         let pics = pictures(&stream, 1, 0);
         assert_eq!(pics.len(), 2);
         for picture in pics {
             assert_eq!(picture.atlas_count, 1);
             inspect_and_release(picture, |picture| unsafe {
                 let info = atlas_info(picture, 0);
-                assert_eq!(info.mode, mode);
-                assert!(info.has_layout && info.has_lcr_offset && info.explicit_segment_ids);
-                let ids = core::slice::from_raw_parts(info.segment_ids, info.segment_count);
-                assert_eq!(ids, if mode == 2 { &[41][..] } else { &[41, 77] });
-                if mode == 0 {
-                    assert!(info.uniform_spacing && info.single_region_per_segment);
-                    assert_eq!((info.region_columns, info.region_rows), (2, 1));
-                    assert_eq!(
-                        (*info.column_widths_minus_1, *info.row_heights_minus_1),
-                        (63, 63)
-                    );
+                assert!(info.has_layout && info.has_lcr_offset);
+                let layout = info.layout;
+                assert_eq!(layout.mode, mode);
+                assert!(layout.explicit_segment_ids);
+                let ids = core::slice::from_raw_parts(layout.segment_ids, layout.segment_count);
+                assert_eq!(ids, if mode == Single { &[41][..] } else { &[41, 77] });
+                if mode != Enhanced {
+                    assert_eq!(layout.enhanced, SplotAtlasEnhancedInfo::default());
                 }
-                if mode == 2 {
-                    assert_eq!((info.width, info.height), (64, 64));
-                }
-                if matches!(mode, 1 | 3 | 4) {
-                    assert_eq!((info.width, info.height), (144, 64));
-                    assert_eq!(info.alpha_segments_present, mode == 4);
-                    for (i, expected_stream) in [3, 7].into_iter().enumerate() {
-                        let mut segment = SplotAtlasSegment::default();
+                match mode {
+                    Enhanced => {
+                        let enh = layout.enhanced;
+                        assert!(enh.uniform_spacing && enh.single_region_per_segment);
+                        assert_eq!((enh.region_columns, enh.region_rows), (2, 1));
                         assert_eq!(
-                            splot_picture_atlas_segment(picture, 0, i, &raw mut segment),
-                            SPLOT_OK
+                            (*enh.column_widths_minus_1, *enh.row_heights_minus_1),
+                            (63, 63)
                         );
-                        assert!(segment.input_stream_id.present);
-                        assert_eq!(segment.input_stream_id.value, expected_stream);
-                        assert_eq!(segment.width, if i == 0 { 64 } else { 80 });
-                        assert_eq!(segment.x, if i == 1 && mode != 4 { 64 } else { 0 });
-                        assert_eq!(segment.alpha, mode == 4 && i == 0);
+                        assert_eq!(
+                            query_atlas_segment(picture, 0, 0),
+                            (SPLOT_OK, SplotAtlasSegment::default())
+                        );
+                    }
+                    Single => {
+                        assert_eq!((layout.width, layout.height), (64, 64));
+                        assert_eq!(
+                            query_atlas_segment(picture, 0, 0),
+                            (SPLOT_OK, SplotAtlasSegment::default())
+                        );
+                    }
+                    Basic | Multistream | MultistreamAlpha => {
+                        assert_eq!((layout.width, layout.height), (144, 64));
+                        assert_eq!(layout.alpha_segments_present, mode == MultistreamAlpha);
+                        for (i, expected_stream) in [3, 7].into_iter().enumerate() {
+                            let expected = SplotAtlasSegment {
+                                input_stream_id: atlas_byte(expected_stream),
+                                x: if i == 1 && mode != MultistreamAlpha {
+                                    64
+                                } else {
+                                    0
+                                },
+                                y: 0,
+                                width: if i == 0 { 64 } else { 80 },
+                                height: 64,
+                                alpha: mode == MultistreamAlpha && i == 0,
+                                ..SplotAtlasSegment::default()
+                            };
+                            assert_eq!(query_atlas_segment(picture, 0, i), (SPLOT_OK, expected));
+                        }
                     }
                 }
             });
         }
+    }
+
+    let mode0 = std::fs::read(folder.join("syn-atlas-mode-0.obu")).unwrap();
+    let rewrite_mode0 = |patch_atlas: &dyn Fn(&mut AtlasSegment), lcr_seg_id: Option<u8>| {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for obu in splot_core::annexb::parse_annex_b_obus(&mode0).unwrap() {
+            let end = obu.offset.get() as usize + obu.size as usize;
+            let rewritten = match obu.payload_status().unwrap() {
+                PayloadStatus::Parsed(ParsedObu::AtlasSegment(mut atlas)) => {
+                    patch_atlas(&mut atlas);
+                    Some(ParsedObu::AtlasSegment(atlas))
+                }
+                PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(mut lcr))
+                    if let Some(seg_id) = lcr_seg_id =>
+                {
+                    let xlayers = match &mut *lcr {
+                        LayerConfigurationRecord::Global(g) => {
+                            g.payloads.iter_mut().map(|p| &mut p.xlayer_info).collect()
+                        }
+                        LayerConfigurationRecord::Local(l) => vec![&mut l.xlayer_info],
+                        _ => Vec::new(),
+                    };
+                    for x in xlayers {
+                        if let Some(a) = &mut x.xlayer_atlas {
+                            a.atlas_segment_id = seg_id;
+                        }
+                        if let Some(emb) = &mut x.embedded_layer_info {
+                            for layer in &mut emb.layers {
+                                if layer.atlas_segment_id.is_some() {
+                                    layer.atlas_segment_id = Some(seg_id);
+                                }
+                            }
+                        }
+                    }
+                    Some(ParsedObu::LayerConfigurationRecord(lcr))
+                }
+                _ => None,
+            };
+            if let Some(parsed) = rewritten {
+                let mut complete = BitWriter::new();
+                write_complete_obu(&mut complete, &obu.header, &parsed, &[]).unwrap();
+                let bytes = complete.into_bytes();
+                let mut len = BitWriter::new();
+                len.write_leb128(bytes.len() as u32).unwrap();
+                out.extend_from_slice(&len.into_bytes());
+                out.extend_from_slice(&bytes);
+            } else {
+                out.extend_from_slice(&mode0[start..end]);
+            }
+            start = end;
+        }
+        out
+    };
+
+    let stream_256 = rewrite_mode0(
+        &|atlas| {
+            if let AtlasModeInfo::Enhanced(ref mut enh) = atlas.mode_info {
+                enh.region.num_region_columns_minus_1 = 15;
+                enh.region.num_region_rows_minus_1 = 15;
+                enh.region.num_regions_in_atlas = 256;
+                enh.mapping.single_region_per_atlas_segment = true;
+                enh.mapping.num_atlas_segments_minus_1 = 255;
+            }
+            atlas.num_segments = 256;
+            atlas.label.signaled_atlas_segment_ids = false;
+            atlas.label.segment_ids = (0u8..=255).collect();
+        },
+        Some(255),
+    );
+    let pics_256 = pictures(&stream_256, 1, 0);
+    assert!(!pics_256.is_empty());
+    for picture in pics_256 {
+        inspect_and_release(picture, |picture| unsafe {
+            let info = atlas_info(picture, 0);
+            assert!(info.has_layout && !info.layout.explicit_segment_ids);
+            assert_eq!(info.layout.mode, Enhanced);
+            assert_eq!(info.layout.segment_count, 256);
+            assert_eq!(info.segment_id, atlas_byte(255));
+            assert_eq!(info.segment_index, atlas_byte(255));
+            let ids =
+                core::slice::from_raw_parts(info.layout.segment_ids, info.layout.segment_count);
+            assert!(ids.iter().copied().eq(0u8..=255));
+            assert_eq!(
+                query_atlas_segment(picture, 0, 255),
+                (SPLOT_OK, SplotAtlasSegment::default())
+            );
+            assert_eq!(
+                query_atlas_segment(picture, 0, 256),
+                (SPLOT_EINVAL, SplotAtlasSegment::default())
+            );
+        });
+    }
+
+    let stream_explicit = rewrite_mode0(
+        &|atlas| {
+            if let AtlasModeInfo::Enhanced(ref mut enh) = atlas.mode_info {
+                enh.region.num_region_columns_minus_1 = 1;
+                enh.region.num_region_rows_minus_1 = 1;
+                enh.region.num_regions_in_atlas = 4;
+                enh.region.uniform_spacing = false;
+                enh.region.region_width_minus_1 = None;
+                enh.region.region_height_minus_1 = None;
+                enh.region.column_widths_minus_1 = vec![31, 47];
+                enh.region.row_heights_minus_1 = vec![15, 23];
+                enh.mapping.single_region_per_atlas_segment = false;
+                enh.mapping.num_atlas_segments_minus_1 = 1;
+                enh.mapping.segments = vec![
+                    AtlasSegmentRegion {
+                        top_left_region_column: 0,
+                        top_left_region_row: 0,
+                        bottom_right_region_column_off: 1,
+                        bottom_right_region_row_off: 0,
+                    },
+                    AtlasSegmentRegion {
+                        top_left_region_column: 1,
+                        top_left_region_row: 1,
+                        bottom_right_region_column_off: 0,
+                        bottom_right_region_row_off: 0,
+                    },
+                ];
+            }
+        },
+        None,
+    );
+    let pics_explicit = pictures(&stream_explicit, 1, 0);
+    assert!(!pics_explicit.is_empty());
+    for picture in pics_explicit {
+        inspect_and_release(picture, |picture| unsafe {
+            let info = atlas_info(picture, 0);
+            let enh = info.layout.enhanced;
+            assert!(info.has_layout && info.layout.mode == Enhanced);
+            assert!(!enh.uniform_spacing && !enh.single_region_per_segment);
+            assert_eq!((enh.region_columns, enh.region_rows), (2, 2));
+            assert_eq!(
+                core::slice::from_raw_parts(enh.column_widths_minus_1, 2),
+                &[31, 47]
+            );
+            assert_eq!(
+                core::slice::from_raw_parts(enh.row_heights_minus_1, 2),
+                &[15, 23]
+            );
+            assert_eq!(
+                query_atlas_segment(picture, 0, 0),
+                (
+                    SPLOT_OK,
+                    SplotAtlasSegment {
+                        bottom_right_region_column_off: 1,
+                        ..SplotAtlasSegment::default()
+                    }
+                )
+            );
+            assert_eq!(
+                query_atlas_segment(picture, 0, 1),
+                (
+                    SPLOT_OK,
+                    SplotAtlasSegment {
+                        top_left_region_column: 1,
+                        top_left_region_row: 1,
+                        ..SplotAtlasSegment::default()
+                    }
+                )
+            );
+        });
     }
 }
 
@@ -314,47 +533,61 @@ fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
         } else if n == 1 {
             picture.atlas_count = 0;
         }
-        inspect_and_release(picture, |picture| unsafe {
-            let mut info = atlas_info(picture, 0);
-            let mut segment = SplotAtlasSegment::default();
-            assert!(info.has_layout && !info.external && info.explicit_segment_ids);
+        inspect_and_release(picture, |picture| {
+            let info = atlas_info(picture, 0);
+            assert!(info.has_layout && !info.layout.external && info.layout.explicit_segment_ids);
             assert_eq!(
-                (info.scope_xlayer_id, info.atlas_id, info.segment_count),
+                (
+                    info.scope_xlayer_id,
+                    info.atlas_id,
+                    info.layout.segment_count
+                ),
                 (31, 5, 2)
             );
-            assert_eq!(info.atlas_offset, if n < 4 { 37 } else { 1899 });
-            assert_eq!(info.mode, if n < 4 { 3 } else { 4 });
-            assert!(info.segment_id.present && info.segment_index.present);
-            assert_eq!(info.segment_index.value, u8::from(xlayer == 7));
-            assert_eq!(info.segment_id.value, if xlayer == 3 { 41 } else { 77 });
+            assert_eq!(info.layout.atlas_offset, if n < 4 { 37 } else { 1899 });
             assert_eq!(
-                splot_picture_atlas_segment(picture, 0, usize::from(xlayer == 7), &raw mut segment),
-                SPLOT_OK
+                info.layout.mode,
+                if n < 4 {
+                    SplotAtlasMode::Multistream
+                } else {
+                    SplotAtlasMode::MultistreamAlpha
+                }
             );
-            assert!(segment.input_stream_id.present);
-            assert_eq!(segment.input_stream_id.value, xlayer);
+            assert_eq!(info.segment_index, atlas_byte(u8::from(xlayer == 7)));
             assert_eq!(
-                splot_picture_atlas_segment(picture, 0, 2, &raw mut segment),
-                SPLOT_EINVAL
+                info.segment_id,
+                atlas_byte(if xlayer == 3 { 41 } else { 77 })
             );
-            assert!(!segment.input_stream_id.present && segment.width == 0);
+            let (rc, segment) = query_atlas_segment(picture, 0, usize::from(xlayer == 7));
+            assert_eq!(rc, SPLOT_OK);
+            assert_eq!(segment.input_stream_id, atlas_byte(xlayer));
+            assert_eq!(
+                query_atlas_segment(picture, 0, 2),
+                (SPLOT_EINVAL, SplotAtlasSegment::default())
+            );
             if local {
-                info = atlas_info(picture, 1);
-                assert!(info.has_layout && info.segment_id.present);
-                assert_eq!((info.scope_xlayer_id, info.atlas_id, info.mode), (3, 5, 2));
-                assert_eq!((info.atlas_offset, info.segment_id.value), (1932, 41));
+                let local_info = atlas_info(picture, 1);
+                assert!(local_info.has_layout);
+                assert_eq!(
+                    (
+                        local_info.scope_xlayer_id,
+                        local_info.atlas_id,
+                        local_info.layout.mode
+                    ),
+                    (3, 5, SplotAtlasMode::Single)
+                );
+                assert_eq!(local_info.layout.atlas_offset, 1932);
+                assert_eq!(local_info.segment_id, atlas_byte(41));
             } else {
                 assert_eq!(
-                    splot_picture_atlas_info(picture, 1, &raw mut info),
-                    SPLOT_EINVAL
+                    query_atlas_info(picture, 1),
+                    (SPLOT_EINVAL, SplotAtlasInfo::default())
                 );
-                assert!(!info.has_layout && info.atlas_id == 0);
             }
             assert_eq!(
-                splot_picture_atlas_info(picture, 2, &raw mut info),
-                SPLOT_EINVAL
+                query_atlas_info(picture, 2),
+                (SPLOT_EINVAL, SplotAtlasInfo::default())
             );
-            assert!(!info.has_layout && info.atlas_id == 0);
         });
     }
 
@@ -373,19 +606,15 @@ fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
     assert!(!no_global_pics.is_empty());
     for picture in no_global_pics {
         assert!(picture.atlas_count >= 1);
-        inspect_and_release(picture, |picture| unsafe {
+        inspect_and_release(picture, |picture| {
             let info = atlas_info(picture, 0);
             assert_eq!((info.scope_xlayer_id, info.atlas_id), (31, 5));
             assert!(!info.has_layout);
-            let mut segment = SplotAtlasSegment {
-                width: 99,
-                ..SplotAtlasSegment::default()
-            };
+            assert_eq!(info.layout, SplotAtlasLayoutInfo::default());
             assert_eq!(
-                splot_picture_atlas_segment(picture, 0, 0, &raw mut segment),
-                SPLOT_EINVAL
+                query_atlas_segment(picture, 0, 0),
+                (SPLOT_EINVAL, SplotAtlasSegment::default())
             );
-            assert_eq!(segment.width, 0);
         });
     }
 
@@ -396,28 +625,24 @@ fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
             .as_ptr()
             .cast::<SplotPicture>()
             .wrapping_byte_add(1);
-        let mut info = SplotAtlasInfo::default();
-        let mut segment = SplotAtlasSegment::default();
         for bad_pic in [ptr::null(), &raw const empty, unaligned_pic] {
-            info.atlas_id = 9;
-            segment.width = 9;
             assert_eq!(
-                splot_picture_atlas_info(bad_pic, 0, &raw mut info),
-                SPLOT_EINVAL
+                query_atlas_info(bad_pic, 0),
+                (SPLOT_EINVAL, SplotAtlasInfo::default())
             );
-            assert_eq!(info.atlas_id, 0);
             assert_eq!(
-                splot_picture_atlas_segment(bad_pic, 0, 0, &raw mut segment),
-                SPLOT_EINVAL
+                query_atlas_segment(bad_pic, 0, 0),
+                (SPLOT_EINVAL, SplotAtlasSegment::default())
             );
-            assert_eq!(segment.width, 0);
         }
+        let mut info = core::mem::MaybeUninit::<SplotAtlasInfo>::uninit();
+        let mut segment = core::mem::MaybeUninit::<SplotAtlasSegment>::uninit();
         for (pic, bad_info, bad_seg) in [
             (ptr::null(), ptr::null_mut(), ptr::null_mut()),
             (
                 &raw const empty,
-                (&raw mut info).wrapping_byte_add(1),
-                (&raw mut segment).wrapping_byte_add(1),
+                info.as_mut_ptr().wrapping_byte_add(1),
+                segment.as_mut_ptr().wrapping_byte_add(1),
             ),
         ] {
             assert_eq!(splot_picture_atlas_info(pic, 0, bad_info), SPLOT_EINVAL);
@@ -479,8 +704,11 @@ fn external_atlas_input_is_copied_and_flush_restores_it() {
                 if has_local {
                     let local = atlas_info(picture, 1);
                     assert_eq!(local.scope_xlayer_id, 3);
-                    assert_eq!(local.external, pass == 1);
-                    assert_eq!(local.atlas_offset, if pass == 0 { 1932 } else { 701 });
+                    assert_eq!(local.layout.external, pass == 1);
+                    assert_eq!(
+                        local.layout.atlas_offset,
+                        if pass == 0 { 1932 } else { 701 }
+                    );
                 }
             });
         }
@@ -2048,12 +2276,12 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                 (
                     ref_info.scope_xlayer_id,
                     ref_info.atlas_id,
-                    ref_info.atlas_offset
+                    ref_info.layout.atlas_offset
                 ),
                 (
                     grain_info.scope_xlayer_id,
                     grain_info.atlas_id,
-                    grain_info.atlas_offset
+                    grain_info.layout.atlas_offset
                 )
             );
             splot_picture_unref(&raw mut retained);
@@ -2094,15 +2322,9 @@ fn plane_views_and_aligned_storage_cover_crops_layouts_and_grain() {
     ];
 
     let zero_storage = unsafe { core::mem::zeroed::<SplotPlaneStorage>() };
-    let query_storage =
-        |pic: *const SplotPicture, plane: u32| -> (core::ffi::c_int, SplotPlaneStorage) {
-            let mut out = core::mem::MaybeUninit::<SplotPlaneStorage>::uninit();
-            unsafe {
-                out.as_mut_ptr().write_bytes(0xAA, 1);
-                let rc = splot_picture_plane_storage(pic, plane, out.as_mut_ptr());
-                (rc, out.assume_init())
-            }
-        };
+    let query_storage = |pic: *const SplotPicture, plane: u32| {
+        query_view(|out| unsafe { splot_picture_plane_storage(pic, plane, out) })
+    };
 
     for (name, expect_nonzero_crop, expect_mono) in cases {
         let bytes = std::fs::read(dir.join(name)).unwrap();

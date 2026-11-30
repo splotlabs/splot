@@ -35,6 +35,11 @@ _Static_assert(sizeof(SplotOperatingPoint) == 4, "SplotOperatingPoint size");
 _Static_assert(sizeof(SplotSettings) == 40, "SplotSettings size");
 _Static_assert(offsetof(SplotSettings, operating_point) == 16, "operating_point offset");
 _Static_assert(offsetof(SplotSettings, reserved) == 20, "reserved offset");
+_Static_assert(SPLOT_ATLAS_MODE_ENHANCED == 0, "Enhanced mode");
+_Static_assert(SPLOT_ATLAS_MODE_BASIC == 1, "Basic mode");
+_Static_assert(SPLOT_ATLAS_MODE_SINGLE == 2, "Single mode");
+_Static_assert(SPLOT_ATLAS_MODE_MULTISTREAM == 3, "Multistream mode");
+_Static_assert(SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA == 4, "MultistreamAlpha mode");
 
 int configure_c(SplotDecoder **out) {
     SplotSettings zeroed = {0};
@@ -67,8 +72,12 @@ int configure_c(SplotDecoder **out) {
         (void)pic.provenance.coded.offset;
         (void)pic.provenance.display.offset;
         (void)pic.provenance.sequence_header.offset;
-        (void)splot_picture_atlas_info(&pic, 0, &atlas_info);
-        (void)splot_picture_atlas_segment(&pic, 0, 0, &atlas_segment);
+        if (splot_picture_atlas_info(&pic, 0, &atlas_info) == SPLOT_OK && atlas_info.has_layout) {
+            if (atlas_info.layout.mode == SPLOT_ATLAS_MODE_ENHANCED) {
+                (void)atlas_info.layout.enhanced.region_columns;
+            }
+            (void)splot_picture_atlas_segment(&pic, 0, 0, &atlas_segment);
+        }
         rc = splot_picture_plane_storage(&pic, 0, &storage);
         if (rc == SPLOT_OK) {
             rc = splot_picture_ref(&copy, &pic);
@@ -86,6 +95,11 @@ static_assert(sizeof(SplotOperatingPoint) == 4);
 static_assert(sizeof(SplotSettings) == 40);
 static_assert(offsetof(SplotSettings, operating_point) == 16);
 static_assert(offsetof(SplotSettings, reserved) == 20);
+static_assert(SPLOT_ATLAS_MODE_ENHANCED == 0);
+static_assert(SPLOT_ATLAS_MODE_BASIC == 1);
+static_assert(SPLOT_ATLAS_MODE_SINGLE == 2);
+static_assert(SPLOT_ATLAS_MODE_MULTISTREAM == 3);
+static_assert(SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA == 4);
 
 int configure_cpp(SplotDecoder **out) {
     SplotSettings zeroed{};
@@ -118,8 +132,12 @@ int configure_cpp(SplotDecoder **out) {
         (void)pic.provenance.coded.offset;
         (void)pic.provenance.display.offset;
         (void)pic.provenance.sequence_header.offset;
-        (void)splot_picture_atlas_info(&pic, 0, &atlas_info);
-        (void)splot_picture_atlas_segment(&pic, 0, 0, &atlas_segment);
+        if (splot_picture_atlas_info(&pic, 0, &atlas_info) == SPLOT_OK && atlas_info.has_layout) {
+            if (atlas_info.layout.mode == SPLOT_ATLAS_MODE_ENHANCED) {
+                (void)atlas_info.layout.enhanced.region_columns;
+            }
+            (void)splot_picture_atlas_segment(&pic, 0, 0, &atlas_segment);
+        }
         rc = splot_picture_plane_storage(&pic, 0, &storage);
         if (rc == SPLOT_OK) {
             rc = splot_picture_ref(&copy, &pic);

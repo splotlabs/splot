@@ -46,6 +46,20 @@ typedef enum SplotPixelLayout {
   SPLOT_PIXEL_LAYOUT_I444 = 3,
 } SplotPixelLayout;
 
+// Atlas segment mode (`ats_atlas_segment_mode_idc`, AV2 Table 6.11).
+typedef enum SplotAtlasMode {
+  // `ENHANCED_ATLAS` (0): region grid plus region-to-segment mapping.
+  SPLOT_ATLAS_MODE_ENHANCED = 0,
+  // `BASIC_ATLAS` (1): explicit per-segment rectangles.
+  SPLOT_ATLAS_MODE_BASIC = 1,
+  // `SINGLE_ATLAS` (2): one segment with nominal dimensions.
+  SPLOT_ATLAS_MODE_SINGLE = 2,
+  // `MULTISTREAM_ATLAS` (3): per-segment input-stream composition.
+  SPLOT_ATLAS_MODE_MULTISTREAM = 3,
+  // `MULTISTREAM_ALPHA_ATLAS` (4): multistream plus per-segment alpha flags.
+  SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA = 4,
+} SplotAtlasMode;
+
 // The values of [`SplotPicture::frame_type`].
 typedef enum SplotFrameType {
   // A zeroed picture, or a frame whose type the decoder did not derive.
@@ -307,14 +321,81 @@ typedef struct SplotAtlasInput {
 } SplotAtlasInput;
 
 // An optional eight-bit atlas field. Read `value` only when `present` is true.
+//
+// Every value `0..=255` is valid when `present` is true (`255` is a valid
+// segment ID or index in a 256-segment layout, not an absence sentinel).
 typedef struct SplotAtlasByte {
   // True when the association or layout specifies this field.
   bool present;
-  // The field value.
+  // The field value (`0..=255` when `present` is true).
   uint8_t value;
 } SplotAtlasByte;
 
-// One atlas association for the picture. Array pointers borrow the picture.
+// Enhanced-mode (`SPLOT_ATLAS_MODE_ENHANCED`) region grid metadata.
+//
+// Meaningful only when `SplotAtlasInfo.has_layout` is true and
+// `SplotAtlasLayoutInfo.mode == SPLOT_ATLAS_MODE_ENHANCED`; zeroed otherwise.
+// Array pointers borrow the picture until `splot_picture_unref`.
+typedef struct SplotAtlasEnhancedInfo {
+  // Number of region columns in the grid.
+  uint32_t region_columns;
+  // Number of region rows in the grid.
+  uint32_t region_rows;
+  // True when all regions share the same width and height.
+  bool uniform_spacing;
+  // True when each segment maps implicitly to one region in raster order.
+  bool single_region_per_segment;
+  // Region widths minus one. Uniform spacing has one entry; otherwise
+  // `region_columns` entries. Null when not in enhanced mode.
+  const uint32_t *column_widths_minus_1;
+  // Region heights minus one. Uniform spacing has one entry; otherwise
+  // `region_rows` entries. Null when not in enhanced mode.
+  const uint32_t *row_heights_minus_1;
+} SplotAtlasEnhancedInfo;
+
+// Layout metadata for an atlas association.
+//
+// Meaningful only when `SplotAtlasInfo.has_layout` is true; zeroed otherwise.
+// Array pointers borrow the picture's immutable metadata until
+// `splot_picture_unref`.
+typedef struct SplotAtlasLayoutInfo {
+  // True when the layout comes from caller-supplied external metadata.
+  bool external;
+  // Source byte offset of the atlas OBU.
+  uint64_t atlas_offset;
+  // Atlas segment mode from AV2 Table 6.11.
+  enum SplotAtlasMode mode;
+  // True when the atlas signals explicit segment IDs; false when IDs are
+  // inferred as `0..segment_count`.
+  bool explicit_segment_ids;
+  // Segment IDs in atlas index order (`segment_count` entries, up to 256).
+  const uint8_t *segment_ids;
+  // Number of segments in the layout (`1..=256` when `has_layout` is true).
+  size_t segment_count;
+  // Canvas width for `Basic`, `Multistream`, and `MultistreamAlpha`;
+  // nominal width for `Single`; zero for `Enhanced`.
+  uint64_t width;
+  // Canvas height for `Basic`, `Multistream`, and `MultistreamAlpha`;
+  // nominal height for `Single`; zero for `Enhanced`.
+  uint64_t height;
+  // True when the layout specifies a background color.
+  bool has_background;
+  // Background red, green, and blue values, in order.
+  uint8_t background_rgb[3];
+  // True when `SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA` signals alpha segments.
+  bool alpha_segments_present;
+  // Region grid metadata when `mode == SPLOT_ATLAS_MODE_ENHANCED`;
+  // zeroed for all other modes.
+  struct SplotAtlasEnhancedInfo enhanced;
+} SplotAtlasLayoutInfo;
+
+// One atlas association for a decoded picture.
+//
+// Returned by `splot_picture_atlas_info`. Top-level association fields are
+// populated on `SPLOT_OK`. Read `layout` only when `has_layout` is true (an
+// association referencing an omitted optional global layout is valid and sets
+// `has_layout = false` with `layout` zeroed). Borrowed array pointers inside
+// `layout` remain valid until `splot_picture_unref`.
 typedef struct SplotAtlasInfo {
   // The extended layer ID of the atlas. The global scope has ID 31.
   uint8_t scope_xlayer_id;
@@ -324,73 +405,56 @@ typedef struct SplotAtlasInfo {
   bool has_lcr_offset;
   // Source byte offset of the LCR when `has_lcr_offset` is true.
   uint64_t lcr_offset;
-  // The segment associated with this picture.
+  // The segment ID associated with this picture.
   struct SplotAtlasByte segment_id;
-  // The segment index when the available layout resolves the segment ID.
+  // The resolved segment index (`0..=255`) when a layout is available and
+  // matches `segment_id`.
   struct SplotAtlasByte segment_index;
   // The LCR priority order for this association.
   struct SplotAtlasByte priority_order;
   // The LCR rendering method for this association.
   struct SplotAtlasByte rendering_method;
-  // False when the bitstream omits an optional global layout.
+  // True when `layout` is populated; false when the bitstream omits an
+  // optional global layout.
   bool has_layout;
-  // True when the layout comes from caller-supplied metadata.
-  bool external;
-  // Source byte offset of the atlas OBU when `has_layout` is true.
-  uint64_t atlas_offset;
-  // Atlas mode from AV2 Table 6.11. Valid when `has_layout` is true.
-  uint8_t mode;
-  // True when the atlas signals explicit segment IDs.
-  bool explicit_segment_ids;
-  // Segment IDs in atlas index order. The array has `segment_count` entries.
-  const uint8_t *segment_ids;
-  // Number of segments in the layout.
-  size_t segment_count;
-  // Canvas width for modes 1, 3 and 4. Nominal width for mode 2.
-  uint64_t width;
-  // Canvas height for modes 1, 3 and 4. Nominal height for mode 2.
-  uint64_t height;
-  // True when the layout specifies a background color.
-  bool has_background;
-  // Background red, green and blue, in order.
-  uint8_t background_rgb[3];
-  // True when mode 4 signals alpha segments.
-  bool alpha_segments_present;
-  // Number of region columns for mode 0.
-  uint32_t region_columns;
-  // Number of region rows for mode 0.
-  uint32_t region_rows;
-  // True when all mode 0 regions have the same dimensions.
-  bool uniform_spacing;
-  // Region widths minus one. Uniform spacing has one entry, otherwise one per column.
-  const uint32_t *column_widths_minus_1;
-  // Region heights minus one. Uniform spacing has one entry, otherwise one per row.
-  const uint32_t *row_heights_minus_1;
-  // True when each segment maps to one region in raster order.
-  bool single_region_per_segment;
+  // Layout metadata when `has_layout` is true; zeroed otherwise.
+  struct SplotAtlasLayoutInfo layout;
 } SplotAtlasInfo;
 
-// Geometry and source of one indexed segment.
+// Mode-dependent geometry and source of one indexed segment.
+//
+// Returned by `splot_picture_atlas_segment`. Populated fields depend on
+// `SplotAtlasLayoutInfo.mode`:
+// - `SPLOT_ATLAS_MODE_BASIC`, `SPLOT_ATLAS_MODE_MULTISTREAM`, and
+//   `SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA`: pixel rectangle (`x`, `y`, `width`,
+//   `height`), `input_stream_id`, and `alpha` (for `MultistreamAlpha`).
+// - `SPLOT_ATLAS_MODE_ENHANCED` with `!enhanced.single_region_per_segment`:
+//   explicit region coordinates (`top_left_region_column`,
+//   `top_left_region_row`, `bottom_right_region_column_off`,
+//   `bottom_right_region_row_off`).
+// - `SPLOT_ATLAS_MODE_SINGLE` and implicit `SPLOT_ATLAS_MODE_ENHANCED`
+//   (`enhanced.single_region_per_segment == true`): validly return `SPLOT_OK`
+//   with all geometry fields zeroed.
 typedef struct SplotAtlasSegment {
-  // The extended layer ID of the input stream, if present.
+  // The extended layer ID of the input stream, when signaled.
   struct SplotAtlasByte input_stream_id;
-  // Horizontal position in the canvas for modes 1, 3 and 4.
+  // Horizontal position in the canvas for `Basic`, `Multistream`, and `MultistreamAlpha`.
   uint32_t x;
-  // Vertical position in the canvas for modes 1, 3 and 4.
+  // Vertical position in the canvas for `Basic`, `Multistream`, and `MultistreamAlpha`.
   uint32_t y;
-  // Segment width for modes 1, 3 and 4.
+  // Segment width for `Basic`, `Multistream`, and `MultistreamAlpha`.
   uint32_t width;
-  // Segment height for modes 1, 3 and 4.
+  // Segment height for `Basic`, `Multistream`, and `MultistreamAlpha`.
   uint32_t height;
-  // True for an alpha segment in mode 4.
+  // True for an alpha segment in `MultistreamAlpha`.
   bool alpha;
-  // Mode 0 first column for an explicit region mapping.
+  // First region column for an explicit `Enhanced` region mapping.
   uint32_t top_left_region_column;
-  // Mode 0 first row for an explicit region mapping.
+  // First region row for an explicit `Enhanced` region mapping.
   uint32_t top_left_region_row;
-  // Mode 0 last column relative to the first column.
+  // Last region column relative to `top_left_region_column` (`Enhanced`).
   uint32_t bottom_right_region_column_off;
-  // Mode 0 last row relative to the first row.
+  // Last region row relative to `top_left_region_row` (`Enhanced`).
   uint32_t bottom_right_region_row_off;
 } SplotAtlasSegment;
 
@@ -622,10 +686,11 @@ int splot_open_with_atlases(struct SplotDecoder **out,
 // Read association `index` from a live picture's immutable atlas snapshot.
 //
 // `*out` is a plain borrowed view output (no ownership transfer and no release
-// required). Array pointers in `*out` borrow `picture`'s immutable metadata
-// and remain valid until the caller releases that picture reference with
-// `splot_picture_unref` (including after in-band layout replacement,
-// `splot_flush`, and `splot_close`).
+// required); writable, aligned, uninitialized storage is permitted. Success
+// writes the full view. Array pointers in `out->layout` borrow `picture`'s
+// immutable metadata and remain valid until the caller releases that picture
+// reference with `splot_picture_unref` (including after in-band layout
+// replacement, `splot_flush`, and `splot_close`).
 //
 // Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving
 // overlapping storage untouched), or for a null, unaligned, or empty `picture`
@@ -645,10 +710,15 @@ int splot_picture_atlas_info(const struct SplotPicture *picture,
 // atlas snapshot.
 //
 // `*out` is a plain borrowed view output (no ownership transfer and no release
-// required). Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping
-// `out` (leaving overlapping storage untouched), or for a null, unaligned, or
-// empty `picture`, an unavailable layout, or an index outside either array
-// (zeroing a valid non-overlapping `*out`).
+// required); writable, aligned, uninitialized storage is permitted. Success
+// writes the full view. For `SPLOT_ATLAS_MODE_SINGLE` and implicit
+// `SPLOT_ATLAS_MODE_ENHANCED` (`enhanced.single_region_per_segment == true`),
+// this succeeds with `SPLOT_OK` and zeroed geometry fields.
+//
+// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving
+// overlapping storage untouched), or for a null, unaligned, or empty `picture`,
+// an unavailable layout, or an index outside either array (zeroing a valid
+// non-overlapping `*out`).
 //
 // # Safety
 // `picture` is null or points to a live or empty `SplotPicture` that stays
