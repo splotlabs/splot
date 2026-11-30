@@ -788,6 +788,53 @@ const SV_SHIFT: u32 = 48;
 /// Buffered future bits kept below the `SymbolValue` window after a refill.
 const DIF_BUFFER_BITS: i32 = 48;
 
+/// Owned arithmetic state of a paused [`SymbolDecoder`], detached from its
+/// tile payload slice so it can be stored across scheduler yields.
+#[derive(Clone, Debug)]
+pub struct SymbolDecoderState {
+    base: ByteOffset,
+    dif: u64,
+    buffered: i32,
+    fed_bits: u64,
+    range_hi: u32,
+    payload_bits: i64,
+    frame_symbol_count: u64,
+    config: SymbolDecoderConfig,
+}
+
+impl SymbolDecoderState {
+    /// Reattaches this paused state to the tile payload slice it started with.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidSymbolDecoderState`] if `tile_payload` does not
+    /// match the payload length recorded when the decoder was initialized.
+    pub fn into_decoder(self, tile_payload: &[u8]) -> Result<SymbolDecoder<'_>> {
+        let payload_bits = symbol_max_bits_for_len(tile_payload.len(), self.base)? + 15;
+        if payload_bits != self.payload_bits {
+            return Err(state_error_at(
+                self.base,
+                total_bits(tile_payload.len()),
+                SymbolDecoderErrorKind::InvalidArithmeticRange,
+            ));
+        }
+        Ok(SymbolDecoder {
+            data: tile_payload,
+            base: self.base,
+            dif: self.dif,
+            buffered: self.buffered,
+            fed_bits: self.fed_bits,
+            range_hi: self.range_hi,
+            payload_bits: self.payload_bits,
+            frame_symbol_count: self.frame_symbol_count,
+            config: self.config,
+            #[cfg(feature = "entropy-observation")]
+            observer: None,
+            #[cfg(feature = "entropy-observation")]
+            observe_entropy: false,
+        })
+    }
+}
+
 /// Bounded AV2 § 8.2 symbol decoder over one tile payload byte slice.
 ///
 /// The arithmetic state lives in `dif`: bits `[63:48]` hold the AV2
@@ -1053,6 +1100,22 @@ impl<'a> SymbolDecoder<'a> {
     /// Returns the current AV2 `SymbolRange` register.
     const fn range(&self) -> u32 {
         self.range_hi >> 16
+    }
+
+    /// Detaches this decoder from its payload slice so it can be parked and
+    /// later resumed with [`SymbolDecoderState::into_decoder`].
+    #[must_use]
+    pub const fn into_state(self) -> SymbolDecoderState {
+        SymbolDecoderState {
+            base: self.base,
+            dif: self.dif,
+            buffered: self.buffered,
+            fed_bits: self.fed_bits,
+            range_hi: self.range_hi,
+            payload_bits: self.payload_bits,
+            frame_symbol_count: self.frame_symbol_count,
+            config: self.config,
+        }
     }
 
     /// Returns a lossless checkpoint of the current arithmetic decoder state.

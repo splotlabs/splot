@@ -255,10 +255,11 @@ fn committed_unit_buffers_return_to_the_decode_pool() {
     frames[0].return_row_buffers(spent);
     for cycle in 0..128 {
         let frame = &frames[cycle % 2];
-        let unit = frame.take_row_buffers();
+        let (unit, lease) = frame.take_row_buffers();
         assert_eq!(unit.residual_coeffs.as_ptr(), retained);
         assert!(buffers.take_unit_buffers().is_none());
         frame.return_row_buffers(unit);
+        drop(lease);
     }
 }
 
@@ -270,20 +271,11 @@ fn failed_frame_rows_left_unclaimed_do_not_pin_the_parse_slot() {
     let row = |ordinal| ReconRow {
         ordinal,
         tile: 0,
-        residual_coeffs: Vec::new(),
-        superblocks: Vec::new(),
-        entries: Vec::new(),
-        slots: Vec::new(),
-        residual_blocks: Vec::new(),
-        temporal: Vec::new(),
-        residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
-        filter_records: TileFilterRecords::default(),
-        motion_folded: false,
-        failure: ReconRowFailure::None,
+        ..Default::default()
     };
     progress.reserve(2).expect("parsed rows");
-    progress.publish_row(row(0)).expect("first unit");
-    progress.publish_row(row(1)).expect("second unit");
+    progress.publish_row(row(0), None).expect("first unit");
+    progress.publish_row(row(1), None).expect("second unit");
     let claimed = progress.take_row(0).expect("published row");
     assert!(progress.reset(&buffers));
     drop(claimed);
@@ -300,36 +292,27 @@ fn out_of_order_units_publish_only_their_contiguous_prefix() {
     let row = |ordinal| ReconRow {
         ordinal,
         tile: ordinal % 2,
-        residual_coeffs: Vec::new(),
-        superblocks: Vec::new(),
-        entries: Vec::new(),
-        slots: Vec::new(),
-        residual_blocks: Vec::new(),
-        temporal: Vec::new(),
-        residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
-        filter_records: TileFilterRecords::default(),
-        motion_folded: false,
-        failure: ReconRowFailure::None,
+        ..Default::default()
     };
     progress.reserve(5).expect("parsed rows");
     for (ordinal, watermark) in [(0, 1), (2, 1), (1, 3), (3, 4), (4, 5)] {
-        progress.publish_row(row(ordinal)).expect("unit slot");
+        progress.publish_row(row(ordinal), None).expect("unit slot");
         assert_eq!(progress.cell().current(), watermark);
     }
     assert!(progress.take_row(0).is_some());
     assert!(
-        progress.publish_row(row(0)).is_err(),
+        progress.publish_row(row(0), None).is_err(),
         "a claimed slot stays closed"
     );
     assert!(
-        progress.publish_row(row(3)).is_err(),
+        progress.publish_row(row(3), None).is_err(),
         "a unit publishes once"
     );
     assert!(
-        progress.publish_row(row(5)).is_err(),
+        progress.publish_row(row(5), None).is_err(),
         "no slot past the frame"
     );
-    assert_eq!(progress.take_row(2).map(|row| row.tile), Some(0));
+    assert_eq!(progress.take_row(2).map(|(row, _)| row.tile), Some(0));
 }
 
 #[test]
@@ -451,25 +434,15 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
         );
         progress.reserve(1).expect("parsed rows");
         let row = ReconRow {
-            ordinal: 0,
-            tile: 0,
-            residual_coeffs: Vec::new(),
-            superblocks: Vec::new(),
-            entries: Vec::new(),
-            slots: Vec::new(),
-            residual_blocks: Vec::new(),
-            temporal: Vec::new(),
-            residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
             filter_records: core::mem::take(&mut records),
-            motion_folded: false,
-            failure: ReconRowFailure::None,
+            ..Default::default()
         };
         let mut row = row;
         progress
             .publish_records(&mut row, ChromaFormatIdc::Yuv420)
             .expect("publish records");
         records = core::mem::take(&mut row.filter_records);
-        progress.publish_row(row).expect("unit slot");
+        progress.publish_row(row, None).expect("unit slot");
         assert!(records.tx_skip_records.is_empty());
         assert_eq!(records.tx_skip_records.as_ptr(), storage);
         assert!(records.deblock_blocks.capacity() >= 32);
@@ -553,11 +526,12 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
     progress.return_row_buffers(first);
     progress.return_row_buffers(second);
 
-    let popped_second = progress.take_row_buffers();
+    let (popped_second, second_lease) = progress.take_row_buffers();
     assert_eq!(popped_second.residual_coeffs.as_ptr(), second_ptr);
+    drop(second_lease);
 
     for _ in 0..64 {
-        let popped = progress.take_row_buffers();
+        let (popped, lease) = progress.take_row_buffers();
         assert_eq!(
             (
                 popped.residual_coeffs.as_ptr(),
@@ -585,5 +559,6 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
             first_caps
         );
         progress.return_row_buffers(popped);
+        drop(lease);
     }
 }

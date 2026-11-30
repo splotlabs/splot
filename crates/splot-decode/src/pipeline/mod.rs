@@ -690,6 +690,7 @@ fn drive_frames(
     if let Some(rows) = session.rows() {
         pools.drain(rows);
     }
+    pools.retire_idle();
     match ring.take_failure() {
         Some(failure) => Err(failure),
         None => decoded,

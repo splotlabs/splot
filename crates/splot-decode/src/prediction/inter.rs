@@ -2451,8 +2451,8 @@ pub(crate) use frame_products::{
     CcsoGridHandle, FrameCdfHandle, FrameProductWriters, FrameProducts, SegmentIdMapHandle,
 };
 pub(crate) use frame_walk::{
-    DeferredInterWalk, FrameDecodeGeometry, InterFrameStart, InterWalkEarly, TileParseJobs,
-    splittable_inter_frame,
+    DeferredInterWalk, FrameDecodeGeometry, InterFrameStart, InterWalkEarly, PendingInterWalk,
+    TileParseJobs, splittable_inter_frame,
 };
 use layer_dependencies::{
     validate_inter_layer_dependencies, validate_obu_layer_ids, validate_sef_layer_dependency,

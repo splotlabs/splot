@@ -204,6 +204,7 @@ pub(in crate::prediction::inter::block) fn project_temporal_band(
 enum TileReconRow<T: ReconSample> {
     Unresolved {
         row: ReconRow,
+        lease: Option<crate::support::decode_buffers::LiveUnitLease>,
         surface: Option<splot_recon::OwnedFrameRect<T>>,
     },
     Ready(ReadyReconRow<T>),
@@ -558,12 +559,20 @@ impl<T: ReconSample> TileRecon<T> {
         self.rows.get(range)
     }
 
-    fn accept_resolved(&self, index: usize, ready: ReadyReconRow<T>) -> Result<()> {
+    fn accept_resolved(
+        &self,
+        index: usize,
+        ready: ReadyReconRow<T>,
+        parse_progress: &super::ParseProgress,
+    ) -> Result<()> {
         let mut slot = self
             .rows
             .get(index)
             .ok_or_else(invalid_inter_tile_scheduling_state)?
             .lock();
+        if parse_progress.is_failed() {
+            return Ok(());
+        }
         if !matches!(*slot, TileReconRow::Taken) {
             return Err(invalid_inter_tile_scheduling_state());
         }
@@ -577,6 +586,7 @@ impl<T: ReconSample> TileRecon<T> {
         index: usize,
         worker: usize,
         surfaces: &SurfaceSource<T>,
+        parse_progress: &super::ParseProgress,
     ) -> Result<()> {
         let range = self
             .batch_range(index)
@@ -642,6 +652,9 @@ impl<T: ReconSample> TileRecon<T> {
             })
         })?;
         let mut prepared = self.slots.prepared.lock();
+        if parse_progress.is_failed() {
+            return Ok(());
+        }
         let Some(slot) = prepared.get_mut(index) else {
             return Err(invalid_inter_tile_scheduling_state());
         };
@@ -711,6 +724,7 @@ impl<T: ReconSample> TileRecon<T> {
                 &context,
             )?;
             parse_progress.return_row_buffers(spent);
+            drop(ready.lease);
         }
         *self
             .slots
@@ -758,7 +772,7 @@ impl<T: ReconSample> TileRecon<T> {
 #[expect(clippy::too_many_arguments)]
 pub(super) fn run_ordinary_tile<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    parser: &mut TileParser<'_>,
+    parser: &mut TileParser<SymbolDecoder<'_>>,
     tile: &mut DecodeTileWorkUnit,
     resolve: &mut TileResolveState,
     tile_offset: ByteOffset,
@@ -870,6 +884,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     }
 
     pub(crate) fn retire(mut self) -> ScheduledTileWorkspace<T> {
+        for slot in &mut self.recon.rows {
+            *slot.get_mut() = TileReconRow::Taken;
+        }
         self.recon.motion.retire();
         let resolve = self.resolve.into_inner();
         let mut filters = core::mem::take(&mut self.frontier.get_mut().spare_filters);
@@ -923,8 +940,13 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         index: usize,
         worker: usize,
     ) -> Result<()> {
-        self.recon
-            .precompute(backend, index, worker, &self.pending_surfaces)
+        self.recon.precompute(
+            backend,
+            index,
+            worker,
+            &self.pending_surfaces,
+            &self.parse_progress,
+        )
     }
 
     /// Whether batch `index` is parsed, resolved, and admitted by its
@@ -965,7 +987,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     /// A failed pass drives the watermark past every threshold, so a stalled
     /// step that waited on it again would spin until the failure settles.
     fn parse_failed(&self) -> bool {
-        self.parse_progress.cell().current() == splot_parallel::WatermarkCell::FAILED
+        self.parse_progress.is_failed()
     }
 
     /// Projects temporal band `index`. A band reads only the same band of
@@ -1007,7 +1029,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         let mut resolve = self.resolve.lock();
         loop {
             let next = resolve.next;
-            let (mut row, surface) = {
+            let (mut row, lease, surface) = {
                 let Some(slot) = self.recon.pulled_rows(next..next.saturating_add(1)) else {
                     if next < self.recon.unit_count && !self.parse_failed() {
                         awaiting = Some(next.saturating_add(1));
@@ -1032,12 +1054,15 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 if !final_band && row_end8 > projected_rows.end {
                     break;
                 }
-                let TileReconRow::Unresolved { row, surface } =
-                    core::mem::replace(&mut *slot, TileReconRow::Taken)
+                let TileReconRow::Unresolved {
+                    row,
+                    lease,
+                    surface,
+                } = core::mem::replace(&mut *slot, TileReconRow::Taken)
                 else {
                     break;
                 };
-                (row, surface)
+                (row, lease, surface)
             };
             let ScheduledResolve { grids, states, .. } = &mut *resolve;
             let (Some(grid), Some(state), Some(tile)) = (
@@ -1066,11 +1091,13 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 next,
                 ReadyReconRow {
                     row,
+                    lease,
                     tile_offset: tile.tile_offset,
                     surface,
                     surface_written: false,
                     bounds,
                 },
+                &self.parse_progress,
             )?;
             resolve.next = resolve.next.saturating_add(1);
         }
@@ -1090,6 +1117,12 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     pub(crate) fn fail_temporal(&self) {
         self.parse_progress.fail();
         TemporalBandPlan::fail(&self.recon.temporal);
+        for slot in &self.recon.rows {
+            *slot.lock() = TileReconRow::Taken;
+        }
+        for slot in self.recon.slots.prepared.lock().iter_mut() {
+            slot.take();
+        }
     }
 
     /// Lays out the § 7.17 deblock the frontier advances over the deblock
@@ -1175,7 +1208,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             let Some(slot) = self.recon.rows.get(pulled) else {
                 break;
             };
-            let Some(mut row) = self.parse_progress.take_row(pulled) else {
+            let Some((mut row, lease)) = self.parse_progress.take_row(pulled) else {
                 break;
             };
             if let Err(error) = self
@@ -1184,7 +1217,16 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             {
                 row.record_terminal_error(error);
             }
-            *slot.lock() = TileReconRow::Unresolved { row, surface: None };
+            let mut guard = slot.lock();
+            if self.parse_failed() {
+                break;
+            }
+            *guard = TileReconRow::Unresolved {
+                row,
+                lease,
+                surface: None,
+            };
+            drop(guard);
             pulled += 1;
             self.recon.pulled.store(pulled, Ordering::Release);
         }

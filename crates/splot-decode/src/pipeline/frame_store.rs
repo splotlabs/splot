@@ -235,6 +235,14 @@ impl DecodeSession {
     pub(super) fn keep(&self, retained: RetainedDecode) {
         *self.retained.lock() = Some(retained);
     }
+
+    #[cfg(test)]
+    pub(crate) fn buffers(&self) -> Option<Arc<DecodeBuffers>> {
+        self.retained
+            .lock()
+            .as_ref()
+            .map(|retained| retained.pools.buffers())
+    }
 }
 
 /// The storage one decode leaves for the next decode on its context.

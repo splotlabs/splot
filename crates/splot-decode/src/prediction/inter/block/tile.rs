@@ -321,8 +321,8 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
     }
 }
 
-pub(super) struct TileParser<'payload> {
-    walk: TileParserWalk<GeneralIntraMultiblockCursor<'payload>>,
+pub(super) struct TileParser<S> {
+    walk: TileParserWalk<GeneralIntraMultiblockCursor<S>>,
     coeff_ctx: TileCoeffContextState,
     luma_tx_types: InterLumaTxTypeMap,
     delta_q_state: DeltaQState,
@@ -456,7 +456,64 @@ fn inter_tile_grid_error(
     }
 }
 
-impl<'payload> TileParser<'payload> {
+impl<S> TileParser<S> {
+    fn map_walk<T, E>(
+        self,
+        f: impl FnOnce(
+            GeneralIntraMultiblockCursor<S>,
+        ) -> core::result::Result<GeneralIntraMultiblockCursor<T>, E>,
+    ) -> core::result::Result<TileParser<T>, E> {
+        let walk = match self.walk {
+            TileParserWalk::Active(walk) => TileParserWalk::Active(f(walk)?),
+            TileParserWalk::Finished => TileParserWalk::Finished,
+        };
+        Ok(TileParser {
+            walk,
+            coeff_ctx: self.coeff_ctx,
+            luma_tx_types: self.luma_tx_types,
+            delta_q_state: self.delta_q_state,
+            intrabc_state: self.intrabc_state,
+            mv_grid: self.mv_grid,
+            frame: self.frame,
+            output: self.output,
+            parser_ordinal: self.parser_ordinal,
+            numbering: self.numbering,
+            tile: self.tile,
+        })
+    }
+}
+
+impl TileParser<splot_core::symbol::SymbolDecoderState> {
+    pub(super) fn resume(
+        self,
+        tile_bytes: &[u8],
+        tile_offset: ByteOffset,
+    ) -> Result<TileParser<SymbolDecoder<'_>>> {
+        self.map_walk(|walk| {
+            walk.resume(tile_bytes).map_err(|error| {
+                map_inter_multiblock_error(
+                    GeneralIntraMultiblockError::<crate::DecodeError>::Setup(error),
+                    tile_offset,
+                )
+            })
+        })
+    }
+}
+
+impl<'payload> TileParser<SymbolDecoder<'payload>> {
+    pub(super) fn is_exhausted(&self) -> bool {
+        match &self.walk {
+            TileParserWalk::Active(walk) => walk.is_exhausted(),
+            TileParserWalk::Finished => true,
+        }
+    }
+
+    pub(super) fn suspend(self) -> TileParser<splot_core::symbol::SymbolDecoderState> {
+        let Ok(suspended) =
+            self.map_walk::<_, core::convert::Infallible>(|walk| Ok(walk.suspend()));
+        suspended
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new(
         tile: &mut DecodeTileWorkUnit,
@@ -1154,6 +1211,7 @@ fn superblock_coefficient_capacity(sb_h4: usize, chroma: ChromaFormatIdc) -> Res
 
 struct ReadyReconRow<T: ReconSample> {
     row: ReconRow,
+    lease: Option<crate::support::decode_buffers::LiveUnitLease>,
     tile_offset: ByteOffset,
     surface: Option<splot_recon::OwnedFrameRect<T>>,
     surface_written: bool,
@@ -1634,7 +1692,12 @@ pub(super) struct GeometryTile {
 /// Parsed units stored at their ordinal, which tiles reach out of order.
 #[derive(Default)]
 struct ParsedRows {
-    slots: Vec<Option<ReconRow>>,
+    slots: Vec<
+        Option<(
+            ReconRow,
+            Option<crate::support::decode_buffers::LiveUnitLease>,
+        )>,
+    >,
     /// Every unit before this one has been published.
     prefix: usize,
 }
@@ -1696,13 +1759,17 @@ impl ParseProgress {
     /// Tiles parse one after another, so a later tile fills slots before an
     /// earlier superblock row is complete; the watermark only covers the
     /// contiguous prefix, which is what the scheduler claims in order.
-    pub(super) fn publish_row(&self, row: ReconRow) -> Result<()> {
+    pub(super) fn publish_row(
+        &self,
+        row: ReconRow,
+        lease: Option<crate::support::decode_buffers::LiveUnitLease>,
+    ) -> Result<()> {
         let finished = {
             let mut rows = self.rows.lock();
             let ParsedRows { slots, prefix } = &mut *rows;
             let ordinal = row.ordinal;
             match slots.get_mut(ordinal) {
-                Some(slot @ None) if ordinal >= *prefix => *slot = Some(row),
+                Some(slot @ None) if ordinal >= *prefix => *slot = Some((row, lease)),
                 _ => return Err(invalid_inter_tile_scheduling_state()),
             }
             while slots.get(*prefix).is_some_and(Option::is_some) {
@@ -1733,7 +1800,13 @@ impl ParseProgress {
     }
 
     /// Takes the unit at `index`, which a caller may claim exactly once.
-    pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> {
+    pub(super) fn take_row(
+        &self,
+        index: usize,
+    ) -> Option<(
+        ReconRow,
+        Option<crate::support::decode_buffers::LiveUnitLease>,
+    )> {
         self.rows.lock().slots.get_mut(index).and_then(Option::take)
     }
 
@@ -1845,22 +1918,36 @@ impl ParseProgress {
         }
     }
 
-    /// Releases every waiter after a failed pass.
+    /// Releases every waiter and unconsumed parsed unit after a failed pass.
     ///
     /// Batches and resolve steps wait on unit thresholds the pass will now
     /// never reach, so the watermark is driven past all of them.
     pub(crate) fn fail(&self) {
+        self.rows.lock().slots.clear();
         self.finished.publish(splot_parallel::WatermarkCell::FAILED);
+    }
+
+    /// Whether the entropy pass or its frame has failed.
+    pub(super) fn is_failed(&self) -> bool {
+        self.finished.current() == splot_parallel::WatermarkCell::FAILED
     }
 
     /// Lends one unit the decode's spent row buffers, so the decode holds a
     /// set per unit parsed and not yet committed rather than one per unit of
     /// every frame in flight.
-    fn take_row_buffers(&self) -> ReconRowBuffers {
-        self.buffers
-            .as_deref()
-            .and_then(crate::support::decode_buffers::DecodeBuffers::take_unit_buffers)
-            .unwrap_or_default()
+    fn take_row_buffers(
+        &self,
+    ) -> (
+        ReconRowBuffers,
+        Option<crate::support::decode_buffers::LiveUnitLease>,
+    ) {
+        match &self.buffers {
+            Some(shared) => {
+                let (buffers, lease) = shared.checkout_unit_buffers();
+                (buffers, Some(lease))
+            }
+            None => (ReconRowBuffers::default(), None),
+        }
     }
 
     /// The kernels this decode selected, for the bands it opens.
@@ -1950,7 +2037,7 @@ pub(crate) fn publish_tile_geometry(
     })
 }
 
-impl<'payload> TileParser<'payload> {
+impl<'payload> TileParser<SymbolDecoder<'payload>> {
     /// Opens tile `index` of a scheduled frame of `tiles` tiles.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn scheduled(
@@ -2011,7 +2098,7 @@ impl<'payload> TileParser<'payload> {
         context: &TileParseContext<'_>,
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
-        let row_set = parse_progress.take_row_buffers();
+        let (row_set, lease) = parse_progress.take_row_buffers();
         let (row, last) = self.next_unit(tile, context, row_set)?;
         if last
             && self
@@ -2023,7 +2110,7 @@ impl<'payload> TileParser<'payload> {
             }
             parse_progress.recycle_unpublished(row);
         } else {
-            parse_progress.publish_row(row)?;
+            parse_progress.publish_row(row, lease)?;
         }
         Ok(last)
     }

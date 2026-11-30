@@ -587,3 +587,63 @@ fn lane_bits_count_like_count_ones() {
         assert_eq!(bits_set(bits), bits.count_ones(), "{bits:#x}");
     }
 }
+
+#[test]
+fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
+    use crate::symbol_encoder::SymbolEncoder;
+
+    let mut enc_cdf = default_binary_cdf();
+    let mut encoder = SymbolEncoder::new();
+    for step in 0..16u32 {
+        encoder
+            .write_symbol(&mut enc_cdf, Symbol::new((step & 1) as u8))
+            .unwrap();
+        if step % 3 == 0 {
+            encoder.write_literal(step & 0x1f, 5).unwrap();
+        }
+    }
+    let payload = encoder.finish().unwrap().into_bytes();
+
+    let mut continuous = SymbolDecoder::new(&payload).unwrap();
+    let mut paused = SymbolDecoder::new(&payload).unwrap();
+    let mut cdf_a = default_binary_cdf();
+    let mut cdf_b = default_binary_cdf();
+
+    for step in 0..16 {
+        let sym_a = continuous.read_symbol(&mut cdf_a).unwrap();
+        let sym_b = paused.read_symbol(&mut cdf_b).unwrap();
+        assert_eq!(sym_a, sym_b);
+        if step % 3 == 0 {
+            let lit_a = continuous.read_literal(5).unwrap();
+            let lit_b = paused.read_literal(5).unwrap();
+            assert_eq!(lit_a, lit_b);
+        }
+        let state = paused.into_state();
+        assert!(matches!(
+            state.clone().into_decoder(&payload[..payload.len() - 1]),
+            Err(Error::InvalidSymbolDecoderState { .. })
+        ));
+        paused = state.into_decoder(&payload).unwrap();
+        assert_eq!(continuous.checkpoint(), paused.checkpoint());
+    }
+    let summary_a = continuous.exit_symbol().unwrap();
+    let summary_b = paused.exit_symbol().unwrap();
+    assert_eq!(summary_a, summary_b);
+
+    let mut bad_padding = payload.clone();
+    let last = bad_padding.len() - 1;
+    bad_padding[last] ^= 0x01;
+    let mut resumed_bad = SymbolDecoder::new(&bad_padding).unwrap();
+    let mut cdf_c = default_binary_cdf();
+    for step in 0..16 {
+        let _ = resumed_bad.read_symbol(&mut cdf_c).unwrap();
+        if step % 3 == 0 {
+            let _ = resumed_bad.read_literal(5).unwrap();
+        }
+        resumed_bad = resumed_bad.into_state().into_decoder(&bad_padding).unwrap();
+    }
+    assert!(matches!(
+        resumed_bad.exit_symbol(),
+        Err(Error::InvalidSymbolDecoderState { .. })
+    ));
+}

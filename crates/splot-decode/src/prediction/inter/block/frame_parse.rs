@@ -36,9 +36,10 @@ pub(crate) struct InterFrameParse {
     products: Option<super::super::FrameProductWriters>,
 }
 
-/// Resumable entropy state; input bytes are borrowed, mutable tile state is not.
-pub(crate) struct InterFrameParser<'payload> {
-    parser: Option<Box<tile::TileParser<'payload>>>,
+/// Resumable entropy state; input bytes are passed per parse step.
+pub(crate) struct InterFrameParser {
+    parser: Option<Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>>,
+    single_parsed: Option<tile::ParsedTile>,
     setup: super::InterParseSetup,
     tiles: usize,
     /// Tiles parsed so far.
@@ -51,10 +52,11 @@ pub(crate) struct InterFrameParser<'payload> {
     segment_ids: Vec<TileSegmentIdState>,
 }
 
-impl<'payload> InterFrameParser<'payload> {
+impl InterFrameParser {
     pub(crate) const fn new(setup: super::InterParseSetup, tiles: usize) -> Self {
         Self {
             parser: None,
+            single_parsed: None,
             setup,
             tiles,
             tile: 0,
@@ -62,22 +64,6 @@ impl<'payload> InterFrameParser<'payload> {
             merged_units: 0,
             segment_ids: Vec::new(),
         }
-    }
-
-    /// The parser with no tile open, which borrows no payload.
-    pub(crate) fn detached(self) -> Result<InterFrameParser<'static>> {
-        if self.parser.is_some() {
-            return Err(tile::invalid_inter_tile_scheduling_state());
-        }
-        Ok(InterFrameParser {
-            parser: None,
-            setup: self.setup,
-            tiles: self.tiles,
-            tile: self.tile,
-            kept: self.kept,
-            merged_units: self.merged_units,
-            segment_ids: self.segment_ids,
-        })
     }
 
     /// Lays tile `tile`'s filter states out of the frame's, which no tile
@@ -147,36 +133,40 @@ impl<'payload> InterFrameParser<'payload> {
         Ok(())
     }
 
-    /// The tile the next unit belongs to.
-    pub(crate) const fn tile(&self) -> usize {
-        self.tile
-    }
-
-    /// Parses the next unit of the current tile, returning whether the frame's
-    /// entropy pass has ended.
-    pub(crate) fn parse_unit(
+    /// Parses superblock units in `chunk_units` batches while `continue_parsing`
+    /// holds, returning whether the frame's entropy pass has ended.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn parse_chunks_while(
         &mut self,
         tile: &mut crate::bitstream::tile_payload::DecodeTileWorkUnit,
-        tile_bytes: &'payload [u8],
+        tile_bytes: &[u8],
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
         previous_segment_ids: Option<&SegmentIdMapHandle>,
         parse_progress: &tile::ParseProgress,
+        chunk_units: core::num::NonZeroUsize,
+        mut continue_parsing: impl FnMut() -> bool,
     ) -> Result<bool> {
+        if self.tiles != 1 {
+            return Err(tile::invalid_inter_tile_scheduling_state());
+        }
+        if self.single_parsed.is_some() {
+            return Ok(true);
+        }
         let context = &self
             .setup
             .params
             .parse_context(sequence, core, previous_segment_ids);
-        if self.tiles != 1 {
-            return Err(tile::invalid_inter_tile_scheduling_state());
-        }
-        if self.parser.is_none() {
+        let tile_offset = tile.tile_byte_span().start;
+        let mut parser = if let Some(paused) = self.parser.take() {
+            paused.resume(tile_bytes, tile_offset)?
+        } else {
             let (cdef_state, gdf_state, ccso_state) = self
                 .setup
                 .filter_states
                 .take()
                 .ok_or_else(tile::invalid_inter_tile_scheduling_state)?;
-            self.parser = Some(Box::new(tile::TileParser::scheduled(
+            tile::TileParser::scheduled(
                 tile,
                 tile_bytes,
                 context,
@@ -186,12 +176,20 @@ impl<'payload> InterFrameParser<'payload> {
                 parse_progress.take_parse_state(),
                 parse_progress,
                 (0, 1),
-            )?));
+            )?
+        };
+        loop {
+            for _ in 0..chunk_units.get() {
+                if parser.parse_scheduled_unit(tile, context, parse_progress)? {
+                    self.single_parsed = Some(parser.finish_scheduled(parse_progress)?);
+                    return Ok(true);
+                }
+            }
+            if !parser.is_exhausted() && !continue_parsing() {
+                self.parser = Some(Box::new(parser.suspend()));
+                return Ok(false);
+            }
         }
-        self.parser
-            .as_mut()
-            .ok_or_else(tile::invalid_inter_tile_scheduling_state)?
-            .parse_scheduled_unit(tile, context, parse_progress)
     }
 
     pub(crate) fn finish(
@@ -221,9 +219,8 @@ impl<'payload> InterFrameParser<'payload> {
         };
         let (unit_count, cdef_state, gdf_state, ccso_state) = if self.tiles == 1 {
             let parsed = self
-                .parser
-                .ok_or_else(tile::invalid_inter_tile_scheduling_state)?
-                .finish_scheduled(parse_progress)?;
+                .single_parsed
+                .ok_or_else(tile::invalid_inter_tile_scheduling_state)?;
             records.clear();
             parsed.finish_single_tile_filter_state(parse_progress, &mut records, segment_ids)?
         } else {
