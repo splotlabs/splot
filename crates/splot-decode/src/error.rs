@@ -130,7 +130,11 @@ pub enum DecodeError {
 #[non_exhaustive]
 pub enum DecoderStateError {
     /// The session failed earlier and its error was already returned.
-    #[error("the decoder failed earlier; open a new decoder")]
+    ///
+    /// Call `Decoder::flush` to start a new session after a decode failure, or
+    /// drop and reopen the decoder (which is also required if a caller-supplied
+    /// observer panicked and stopped the driver permanently).
+    #[error("the decoder failed earlier; flush or close the decoder")]
     Failed,
     /// The session is draining and takes no more data.
     #[error("the decoder is draining and takes no more data")]

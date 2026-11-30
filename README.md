@@ -180,15 +180,16 @@ offset of the OBU header within its submitted temporal unit.
 Use the existing `splot_recon` raw, Y4M, and hash routines on this frame.
 For the codec hash contract, open the decoder with `skip_film_grain`.
 
-**C.** The decoder has a stable C ABI with zero-copy pictures:
-`splot_open`, `splot_send_data`, `splot_get_picture`, `splot_wait_picture`,
-`splot_flush`, `splot_drain`, `splot_close`. The header is
-[`crates/splot-capi/include/splot.h`](./crates/splot-capi/include/splot.h), and
+**C.** The decoder exposes a pre-release C API with zero-copy visible plane
+views (`splot_open`, `splot_send_data`, `splot_get_picture`,
+`splot_wait_picture`, `splot_flush`, `splot_drain`, `splot_close`, plus
+`splot_picture_ref` and `splot_picture_plane_storage`). No release has shipped
+yet, so C declarations and struct layouts may change before the first release.
+The generated header is [`crates/splot-capi/include/splot.h`](./crates/splot-capi/include/splot.h)
+and documents streaming progress, blocking, ownership, and recovery rules;
 [`examples/decode.c`](./crates/splot-capi/examples/decode.c) is a complete IVF
-decoder in about 100 lines. `SplotPicture.provenance` gives the same input
-locations as the Rust picture API. The C interface gives hosts the planes,
-strides, and visible geometry. The borrowed Rust frame serves Rust writers
-and inspection.
+decoder using it. `SplotPicture.provenance` gives the same input locations
+inline as the Rust picture API.
 
 ```bash
 cargo build --release -p splot-capi

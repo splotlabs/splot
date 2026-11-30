@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com> */
 
-/* Decodes an IVF file through the splot C ABI and writes the visible samples
+/* Decodes an IVF file through the splot C API and writes the visible samples
  * of every picture to a raw file: Y, U, V rows, 8-bit samples as bytes,
  * 10-bit samples as little-endian uint16_t.
  *
