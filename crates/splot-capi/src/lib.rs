@@ -25,15 +25,16 @@
 //!   more input (even while workers are still decoding submitted units), and
 //!   may block when the input queue is full or after `splot_drain` until a
 //!   picture is ready, draining finishes (`SPLOT_EOF`), or an error occurs.
-//! - `splot_wait_picture` waits until submitted units finish decoding enough to
-//!   yield a picture (`SPLOT_OK`), confirm no further picture is ready yet
-//!   (`SPLOT_EAGAIN`, not end of stream), finish draining (`SPLOT_EOF`), or
-//!   report an error.
-//! - A substantive decode error is reported once as `SPLOT_EDECODE`; subsequent
-//!   send/get/wait calls return `SPLOT_ESTATE` until `splot_flush` or
-//!   `splot_close`. `splot_flush` waits for in-flight frame tasks, discards
-//!   queued input/output, restores initial external atlases, and resumes at a
-//!   random-access point.
+//! - `splot_wait_picture` returns an already-queued picture immediately, or
+//!   waits until submitted units yield a picture (`SPLOT_OK`), settle with no
+//!   further picture ready yet (`SPLOT_EAGAIN`, not end of stream), finish
+//!   draining (`SPLOT_EOF`), or report an error.
+//! - An asynchronous decode failure is reported once as `SPLOT_EDECODE`; after
+//!   that, `splot_send_data` returns `SPLOT_ESTATE`, and `splot_get_picture` /
+//!   `splot_wait_picture` return any pictures already queued before the failure
+//!   and then `SPLOT_ESTATE` until `splot_flush` or `splot_close`. `splot_flush`
+//!   waits for in-flight frame tasks, discards queued input/output, restores
+//!   initial external atlases, and resumes at a random-access point.
 //!
 //! Output ownership rules:
 //! - Owning outputs (`splot_open`, `splot_open_with_atlases`,
@@ -111,17 +112,20 @@ pub const SPLOT_EINVAL: c_int = -3;
 /// The bitstream failed to decode, a resource limit was exceeded, external
 /// atlas metadata was invalid, or worker initialization failed.
 /// On an open decoder, an asynchronous decode or session failure is reported
-/// once by `splot_send_data`, `splot_get_picture`, or `splot_wait_picture`,
-/// and subsequent send/get/wait calls return `SPLOT_ESTATE` until `splot_flush`
-/// or `splot_close`. A synchronous input-byte-limit rejection on
+/// once by `splot_send_data`, `splot_get_picture`, or `splot_wait_picture`.
+/// After that, `splot_send_data` returns `SPLOT_ESTATE`, while
+/// `splot_get_picture` and `splot_wait_picture` yield any pictures already
+/// queued before the failure and then return `SPLOT_ESTATE`, until
+/// `splot_flush` or `splot_close`. A synchronous input-byte-limit rejection on
 /// `splot_send_data` rejects that unit without enqueuing it (`splot_flush`
 /// resets the input byte counter). On `splot_apply_grain`, synthesis failed
 /// and no decoder is affected.
 pub const SPLOT_EDECODE: c_int = -4;
-/// The decoder refuses input or output until `splot_flush`: `splot_send_data`
-/// was called after `splot_drain`, or `splot_send_data` / `splot_get_picture` /
-/// `splot_wait_picture` was called after an earlier `SPLOT_EDECODE` was already
-/// reported.
+/// The decoder refuses input or further output until `splot_flush`:
+/// `splot_send_data` was called after `splot_drain`, or `splot_send_data` /
+/// `splot_get_picture` / `splot_wait_picture` was called after an earlier
+/// `SPLOT_EDECODE` was already reported (and any previously queued output
+/// pictures have been taken).
 pub const SPLOT_ESTATE: c_int = -5;
 
 /// An open streaming AV2 decoder (pre-release C API; declarations and struct
@@ -140,8 +144,8 @@ pub const SPLOT_ESTATE: c_int = -5;
 /// if (splot_open(&dec, &settings) != SPLOT_OK) { return 1; }
 ///
 /// // Send temporal units (handle backpressure without discarding `unit`):
-/// for (size_t i = 0; i < n_units; i++) {
-///     int rc;
+/// int rc = SPLOT_OK;
+/// for (size_t i = 0; i < n_units && rc == SPLOT_OK; i++) {
 ///     do {
 ///         rc = splot_send_data(dec, units[i].data, units[i].size, &units[i].props);
 ///         if (rc == SPLOT_EAGAIN) {
@@ -166,22 +170,30 @@ pub const SPLOT_ESTATE: c_int = -5;
 ///         if (grc == SPLOT_OK) {
 ///             /* consume pic */
 ///             splot_picture_unref(&pic);
+///         } else if (grc == SPLOT_EAGAIN) {
+///             break; // advance by sending next unit
 ///         } else {
-///             break; // SPLOT_EAGAIN: advance by sending next unit (or error)
+///             rc = grc;
+///             break;
 ///         }
 ///     }
 /// }
 ///
-/// // End of stream:
-/// splot_drain(dec);
-/// for (;;) {
-///     SplotPicture pic = {0};
-///     int grc = splot_get_picture(dec, &pic);
-///     if (grc == SPLOT_OK) {
-///         /* consume pic */
-///         splot_picture_unref(&pic);
-///     } else {
-///         break; // SPLOT_EOF when drained, or error
+/// // End of stream (only if no error occurred):
+/// if (rc == SPLOT_OK) {
+///     splot_drain(dec);
+///     for (;;) {
+///         SplotPicture pic = {0};
+///         int grc = splot_get_picture(dec, &pic);
+///         if (grc == SPLOT_OK) {
+///             /* consume pic */
+///             splot_picture_unref(&pic);
+///         } else if (grc == SPLOT_EOF) {
+///             break;
+///         } else {
+///             rc = grc;
+///             break;
+///         }
 ///     }
 /// }
 ///
@@ -919,9 +931,10 @@ pub unsafe extern "C" fn splot_flush(decoder: *mut SplotDecoder) {
 ///
 /// Returns `SPLOT_OK`, `SPLOT_EAGAIN`, `SPLOT_EOF`, `SPLOT_EINVAL`,
 /// `SPLOT_EDECODE` (once for the substantive session failure), or
-/// `SPLOT_ESTATE` (on subsequent calls after `SPLOT_EDECODE` was already
-/// reported, until `splot_flush`). With a valid empty `*out`, any non-`SPLOT_OK`
-/// result leaves `*out` in the canonical empty state.
+/// `SPLOT_ESTATE` (once any previously queued pictures have been taken after
+/// `SPLOT_EDECODE` was already reported, until `splot_flush`). With a valid
+/// empty `*out`, any non-`SPLOT_OK` result leaves `*out` in the canonical empty
+/// state.
 ///
 /// # Safety
 /// `decoder` is null or points to an open decoder (serialized with all other
@@ -937,12 +950,14 @@ pub unsafe extern "C" fn splot_get_picture(
     unsafe { take_picture(decoder, out, Decoder::get_picture) }
 }
 
-/// Takes the next picture in display order, blocking until all temporal units
-/// submitted so far have settled.
+/// Takes the next picture in display order, returning an already-queued
+/// picture immediately or blocking until a picture is ready or all temporal
+/// units submitted so far have settled.
 ///
-/// Unlike `splot_get_picture`, this does not return `SPLOT_EAGAIN` while
-/// submitted units are still decoding:
-/// - `SPLOT_OK`: a display-order picture was stored in `*out`.
+/// Unlike `splot_get_picture`, when no picture is ready yet this does not
+/// return `SPLOT_EAGAIN` while submitted units are still decoding:
+/// - `SPLOT_OK`: a display-order picture was stored in `*out` (returned
+///   immediately if already queued, without waiting for later units to settle).
 /// - `SPLOT_EAGAIN`: every temporal unit submitted so far has finished
 ///   decoding and yields no further display-order picture yet (for example, a
 ///   non-displayed reference frame). Does not declare end of stream.
@@ -950,8 +965,10 @@ pub unsafe extern "C" fn splot_get_picture(
 /// - `SPLOT_EINVAL`: invalid/overlapping/occupied `*out` (leaving `*out`
 ///   unchanged) or null/unaligned `decoder` (leaving valid empty `*out`
 ///   canonically empty).
-/// - `SPLOT_EDECODE`: substantive session failure (reported once).
-/// - `SPLOT_ESTATE`: subsequent calls after `SPLOT_EDECODE` until `splot_flush`.
+/// - `SPLOT_EDECODE`: substantive session failure (reported once, after any
+///   already-queued pictures are taken).
+/// - `SPLOT_ESTATE`: subsequent calls after `SPLOT_EDECODE` (and any
+///   already-queued pictures) until `splot_flush`.
 ///
 /// After `splot_drain`, behaves like `splot_get_picture`.
 ///

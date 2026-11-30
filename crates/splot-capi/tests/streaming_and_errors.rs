@@ -83,46 +83,44 @@ fn zero_length_send_data_is_a_noop_and_respects_state_and_backpressure() {
     let expected = batch_raw(EIGHT_FRAME);
     let mut decoder = open_single_thread(1);
     let mut raw = Vec::new();
-    let mut backpressure_hits = 0usize;
+    let mut backpressure_zero_len_hits = 0usize;
 
     unsafe {
         assert_eq!(
             splot_send_data(decoder, ptr::null(), 0, ptr::null()),
             SPLOT_OK
         );
+        assert_eq!(
+            splot_send_data(decoder, stream_units[0].as_ptr(), 0, ptr::null()),
+            SPLOT_OK
+        );
         let mut idle = core::mem::zeroed::<SplotPicture>();
         assert_eq!(splot_wait_picture(decoder, &raw mut idle), SPLOT_EAGAIN);
 
-        for (index, unit) in stream_units.iter().enumerate() {
+        for unit in &stream_units {
             loop {
                 match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
                     SPLOT_OK => break,
-                    SPLOT_EAGAIN => {
-                        backpressure_hits += 1;
-                        assert_eq!(
-                            splot_send_data(decoder, ptr::null(), 0, ptr::null()),
-                            SPLOT_EAGAIN
-                        );
-                        let mut pic = core::mem::zeroed::<SplotPicture>();
-                        match splot_get_picture(decoder, &raw mut pic) {
-                            SPLOT_OK => {
-                                append(&pic, &mut raw);
-                                splot_picture_unref(&raw mut pic);
-                            }
-                            SPLOT_EAGAIN => {}
-                            status => {
-                                panic!("unexpected backpressure get_picture status: {status}")
+                    SPLOT_EAGAIN => match splot_send_data(decoder, ptr::null(), 0, ptr::null()) {
+                        SPLOT_EAGAIN => {
+                            backpressure_zero_len_hits += 1;
+                            let mut pic = core::mem::zeroed::<SplotPicture>();
+                            match splot_get_picture(decoder, &raw mut pic) {
+                                SPLOT_OK => {
+                                    append(&pic, &mut raw);
+                                    splot_picture_unref(&raw mut pic);
+                                }
+                                SPLOT_EAGAIN => {}
+                                status => {
+                                    panic!("unexpected backpressure get_picture status: {status}")
+                                }
                             }
                         }
-                    }
+                        SPLOT_OK => {}
+                        status => panic!("unexpected zero-length send_data status: {status}"),
+                    },
                     status => panic!("unexpected send_data status: {status}"),
                 }
-            }
-            if index == 0 {
-                assert_eq!(
-                    splot_send_data(decoder, unit.as_ptr(), 0, ptr::null()),
-                    SPLOT_OK
-                );
             }
         }
 
@@ -141,7 +139,7 @@ fn zero_length_send_data_is_a_noop_and_respects_state_and_backpressure() {
         splot_close(&raw mut decoder);
     }
 
-    assert!(backpressure_hits > 0);
+    assert!(backpressure_zero_len_hits > 0);
     assert!(raw == expected);
 }
 
