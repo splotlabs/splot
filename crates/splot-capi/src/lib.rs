@@ -17,8 +17,9 @@
 //!   assignment or `memcpy` does not retain a picture; call `splot_picture_ref`
 //!   for an independent owner and release every owned reference with
 //!   `splot_picture_unref` exactly once.
-//! - Plain value/view outputs (`splot_default_settings`, `splot_atlas_info`,
-//!   `splot_atlas_segment`) do not transfer ownership and require no release.
+//! - Plain value/view outputs (`splot_default_settings`,
+//!   `splot_picture_plane_storage`, `splot_atlas_info`, `splot_atlas_segment`)
+//!   do not transfer ownership and require no release.
 //!
 //! Threading and lifetimes:
 //! - Serialize all calls on a single `SplotDecoder` handle.
@@ -56,7 +57,7 @@ use splot_core::types::ExtendedLayerId;
 use splot_decode::{
     BitDepth, DataProps, Decoder, DecoderSettings, EmbeddedLayerSelection, ExtendedLayerSelection,
     ExternalAtlases, FrameDelay, FrameType, ObuLocation, OperatingPointSelection, Picture,
-    PictureProvenance, PictureSamples, PixelFormat, PlaneId, PlaneRef, SendStatus,
+    PictureFrame, PictureProvenance, PictureSamples, PixelFormat, PlaneId, PlaneRef, SendStatus,
     TemporalLayerSelection, ThreadCount,
 };
 
@@ -288,6 +289,64 @@ impl From<PictureProvenance> for SplotPictureProvenance {
     }
 }
 
+/// Visible view of one decoded sample plane.
+///
+/// `data` points to the first visible sample (`uint8_t` for 8-bit pictures,
+/// native `uint16_t` in the low 10 bits for 10-bit pictures) and guarantees
+/// only the alignment of its sample type (`1` byte for 8-bit, `2` bytes for
+/// 10-bit), not 64-byte alignment when cropped. Do not overread outside the
+/// visible rectangle `(width, height)` through this view. Call
+/// [`splot_picture_plane_storage`] when 64-byte-aligned plane origins and
+/// stored geometry are required.
+///
+/// Absent planes (U and V for [`SplotPixelLayout::I400`]) have all fields zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplotPlane {
+    /// First visible sample of this plane, or `NULL` when the plane is absent.
+    pub data: *const c_void,
+    /// Bytes from one visible row to the next (a multiple of 64 when present).
+    pub stride: isize,
+    /// Visible width of this plane in samples.
+    pub width: u32,
+    /// Visible height of this plane in rows.
+    pub height: u32,
+}
+
+/// Aligned backing storage and per-plane visible rectangle of one plane.
+///
+/// Returned by [`splot_picture_plane_storage`]. Borrows the same immutable
+/// sample allocation as [`SplotPicture::planes`] until [`splot_picture_unref`].
+///
+/// When `data` is non-null, `data` is 64-byte aligned, `stride` is a positive
+/// multiple of 64 bytes, and the readable backing span is
+/// `stride * storage_height` bytes. `storage_width` excludes stride-only row
+/// padding. Samples and padding outside `(visible_x, visible_y, visible_width,
+/// visible_height)` are not display pixels and make no guarantee of coded
+/// extent, edge replication, or padding values.
+///
+/// Absent planes (U and V for [`SplotPixelLayout::I400`]) have all fields zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SplotPlaneStorage {
+    /// First stored sample of this plane (64-byte aligned), or `NULL` when absent.
+    pub data: *const c_void,
+    /// Bytes from one stored row to the next (a multiple of 64 when present).
+    pub stride: isize,
+    /// Stored width of this plane in samples (excludes stride-only row padding).
+    pub storage_width: u32,
+    /// Stored height of this plane in rows.
+    pub storage_height: u32,
+    /// Horizontal offset of the first visible sample in this plane's samples.
+    pub visible_x: u32,
+    /// Vertical offset of the first visible row in this plane's rows.
+    pub visible_y: u32,
+    /// Visible width of this plane in samples.
+    pub visible_width: u32,
+    /// Visible height of this plane in rows.
+    pub visible_height: u32,
+}
+
 /// A decoded picture.
 ///
 /// Returned into an empty owning slot by [`splot_get_picture`],
@@ -300,22 +359,18 @@ impl From<PictureProvenance> for SplotPictureProvenance {
 #[repr(C)]
 #[derive(Debug)]
 pub struct SplotPicture {
-    /// Y, U and V planes at their first stored sample, 64-byte aligned.
-    /// The visible area starts `crop_top` rows and `crop_left` samples in
-    /// (both shifted right by the chroma subsampling for U and V). 8-bit
-    /// pictures hold one byte per sample, 10-bit pictures one `uint16_t` per
-    /// sample in the low bits. U and V are null for [`SplotPixelLayout::I400`].
-    pub data: [*const c_void; 3],
-    /// Bytes from one row to the next, for each plane; a multiple of 64.
-    pub stride: [isize; 3],
+    /// Visible views of the Y, U, and V planes (`planes[0..3]`).
+    /// Each present plane starts at its first visible sample with its own
+    /// visible `width` and `height` and a 64-byte-aligned byte `stride`.
+    /// 8-bit pictures hold one byte per sample; 10-bit pictures hold one native
+    /// `uint16_t` per sample in the low bits. U and V are zeroed for
+    /// [`SplotPixelLayout::I400`]. Use [`splot_picture_plane_storage`] for
+    /// 64-byte-aligned backing bases and per-plane crop rectangles.
+    pub planes: [SplotPlane; 3],
     /// Visible width in luma samples.
     pub width: u32,
     /// Visible height in luma samples.
     pub height: u32,
-    /// Luma samples between the left of `data` and the visible area.
-    pub crop_left: u32,
-    /// Luma rows between the top of `data` and the visible area.
-    pub crop_top: u32,
     /// Bits per sample: 8 or 10.
     pub bit_depth: u32,
     /// Chroma layout.
@@ -830,6 +885,76 @@ pub unsafe extern "C" fn splot_apply_grain(
     }
 }
 
+/// Reads the 64-byte-aligned backing storage geometry and visible rectangle of
+/// `plane` (`0` = Y, `1` = U, `2` = V) for a live `picture`.
+///
+/// `*out` is a plain borrowed view output (no ownership transfer and no release
+/// required); writable, aligned, uninitialized storage is permitted. The view
+/// borrows `picture`'s existing sample buffer without copying or allocating,
+/// remains valid while that picture reference stays live (including after
+/// [`splot_flush`] and [`splot_close`]), and describes the actual returned
+/// picture (for example, when [`splot_apply_grain`] synthesizes pending grain,
+/// the output reports its materialized planes with visible origin `(0, 0)`,
+/// while grain-free or already-grained passthrough keeps the shared storage).
+///
+/// For every present plane, `picture->planes[plane].data` equals
+/// `(const uint8_t *)out->data + out->visible_y * out->stride +
+/// out->visible_x * bytes_per_sample`.
+///
+/// Returns [`SPLOT_OK`] with a populated descriptor for present planes, or
+/// [`SPLOT_OK`] with a zeroed descriptor for valid U/V indices (`1` or `2`) on
+/// a monochrome (`SPLOT_PIXEL_LAYOUT_I400`) picture. Returns [`SPLOT_EINVAL`]
+/// for a null, unaligned, or overlapping `out` (leaving overlapping storage
+/// untouched), or for a null, unaligned, or empty `picture` or `plane > 2`
+/// (zeroing a valid non-overlapping `*out`).
+///
+/// # Safety
+/// `picture` is null or points to a live or empty `SplotPicture` that stays
+/// alive and is not concurrently released during this call. `out` is null or
+/// points to writable, aligned storage for one [`SplotPlaneStorage`] that does
+/// not overlap `picture`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn splot_picture_plane_storage(
+    picture: *const SplotPicture,
+    plane: u32,
+    out: *mut SplotPlaneStorage,
+) -> c_int {
+    if out.is_null() || !out.is_aligned() || (!picture.is_null() && ranges_overlap(out, picture)) {
+        return SPLOT_EINVAL;
+    }
+    unsafe { out.write(EMPTY_PLANE_STORAGE) };
+    let plane_id = match plane {
+        0 => PlaneId::Y,
+        1 => PlaneId::U,
+        2 => PlaneId::V,
+        _ => return SPLOT_EINVAL,
+    };
+    if picture.is_null() || !picture.is_aligned() {
+        return SPLOT_EINVAL;
+    }
+    let owner = unsafe { (*picture).internal }
+        .cast::<SplotPictureAtlas>()
+        .cast_const();
+    if owner.is_null() {
+        return SPLOT_EINVAL;
+    }
+    let storage = match unsafe { &*owner }.picture.decoded_frame() {
+        Some(PictureFrame::Eight(frame)) => frame.plane(plane_id).map(|p| {
+            let size = p.storage_size();
+            plane_storage(p.as_plane_ref(), size.width(), size.height())
+        }),
+        Some(PictureFrame::Ten(frame)) => frame.plane(plane_id).map(|p| {
+            let size = p.storage_size();
+            plane_storage(p.as_plane_ref(), size.width(), size.height())
+        }),
+        None => None,
+    };
+    if let Some(storage) = storage {
+        unsafe { out.write(storage) };
+    }
+    SPLOT_OK
+}
+
 /// Releases one owned picture reference from [`splot_get_picture`],
 /// [`splot_wait_picture`], [`splot_picture_ref`], or [`splot_apply_grain`] and
 /// resets `*picture` to the canonical empty state. Safe on null or empty
@@ -874,14 +999,29 @@ fn error_code(error: &splot_decode::DecodeError) -> c_int {
     }
 }
 
+const EMPTY_PLANE: SplotPlane = SplotPlane {
+    data: ptr::null(),
+    stride: 0,
+    width: 0,
+    height: 0,
+};
+
+const EMPTY_PLANE_STORAGE: SplotPlaneStorage = SplotPlaneStorage {
+    data: ptr::null(),
+    stride: 0,
+    storage_width: 0,
+    storage_height: 0,
+    visible_x: 0,
+    visible_y: 0,
+    visible_width: 0,
+    visible_height: 0,
+};
+
 const fn empty_picture() -> SplotPicture {
     SplotPicture {
-        data: [ptr::null(); 3],
-        stride: [0; 3],
+        planes: [EMPTY_PLANE; 3],
         width: 0,
         height: 0,
-        crop_left: 0,
-        crop_top: 0,
         bit_depth: 0,
         layout: SplotPixelLayout::I400,
         color: SplotColor {
@@ -925,10 +1065,10 @@ unsafe fn c_picture_from_owner(owner: *const SplotPictureAtlas) -> SplotPicture 
     let picture = &unsafe { &*owner }.picture;
     let mut out = empty_picture();
     for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-        (out.data[index], out.stride[index]) = match picture.plane(plane) {
-            Some(PictureSamples::Eight(plane)) => storage_origin(plane),
-            Some(PictureSamples::Ten(plane)) => storage_origin(plane),
-            None => (ptr::null(), 0),
+        out.planes[index] = match picture.plane(plane) {
+            Some(PictureSamples::Eight(plane)) => visible_plane(plane),
+            Some(PictureSamples::Ten(plane)) => visible_plane(plane),
+            None => EMPTY_PLANE,
         };
     }
     let color = picture
@@ -939,13 +1079,6 @@ unsafe fn c_picture_from_owner(owner: *const SplotPictureAtlas) -> SplotPicture 
     let props = picture.props();
     out.width = picture.width() as u32;
     out.height = picture.height() as u32;
-    let crop = match picture.plane(PlaneId::Y) {
-        Some(PictureSamples::Eight(luma)) => Some(luma.visible_rect()),
-        Some(PictureSamples::Ten(luma)) => Some(luma.visible_rect()),
-        None => None,
-    };
-    out.crop_left = crop.map_or(0, |crop| crop.x() as u32);
-    out.crop_top = crop.map_or(0, |crop| crop.y() as u32);
     out.bit_depth = match picture.bit_depth() {
         BitDepth::Eight => 8,
         BitDepth::Ten => 10,
@@ -989,10 +1122,34 @@ unsafe fn c_picture_from_owner(owner: *const SplotPictureAtlas) -> SplotPicture 
     out
 }
 
-/// The address of `plane`'s first stored sample and its stride in bytes.
-fn storage_origin<T: splot_decode::ReconSample>(plane: PlaneRef<'_, T>) -> (*const c_void, isize) {
-    (
-        plane.samples().as_ptr().cast(),
-        (plane.stride_samples() * size_of::<T>()) as isize,
-    )
+/// Visible plane view derived from `plane`'s backing slice and visible rectangle.
+fn visible_plane<T: splot_decode::ReconSample>(plane: PlaneRef<'_, T>) -> SplotPlane {
+    let visible = plane.visible_rect();
+    let stride_samples = plane.stride_samples();
+    let offset_samples = visible.y() * stride_samples + visible.x();
+    SplotPlane {
+        data: plane.samples().as_ptr().wrapping_add(offset_samples).cast(),
+        stride: (stride_samples * size_of::<T>()) as isize,
+        width: visible.width() as u32,
+        height: visible.height() as u32,
+    }
+}
+
+/// Backing storage descriptor for one plane.
+fn plane_storage<T: splot_decode::ReconSample>(
+    plane: PlaneRef<'_, T>,
+    storage_width: usize,
+    storage_height: usize,
+) -> SplotPlaneStorage {
+    let visible = plane.visible_rect();
+    SplotPlaneStorage {
+        data: plane.samples().as_ptr().cast(),
+        stride: (plane.stride_samples() * size_of::<T>()) as isize,
+        storage_width: storage_width as u32,
+        storage_height: storage_height as u32,
+        visible_x: visible.x() as u32,
+        visible_y: visible.y() as u32,
+        visible_width: visible.width() as u32,
+        visible_height: visible.height() as u32,
+    }
 }

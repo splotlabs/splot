@@ -46,34 +46,19 @@ fn units(stream: &[u8]) -> Vec<Vec<u8>> {
 /// Appends the picture's visible rows in the raw output layout.
 fn append(picture: &SplotPicture, out: &mut Vec<u8>) {
     let bytes = (picture.bit_depth as usize).div_ceil(8);
-    let (shift_x, shift_y) = match picture.layout {
-        SplotPixelLayout::I420 => (1, 1),
-        SplotPixelLayout::I422 => (1, 0),
-        SplotPixelLayout::I400 | SplotPixelLayout::I444 => (0, 0),
-    };
-    for plane in 0..3 {
-        if picture.data[plane].is_null() {
+    for plane in &picture.planes {
+        if plane.data.is_null() {
+            assert_eq!((plane.stride, plane.width, plane.height), (0, 0, 0));
             continue;
         }
-        let (shift_x, shift_y) = if plane == 0 {
-            (0, 0)
-        } else {
-            (shift_x, shift_y)
-        };
-        let width = (picture.width as usize).div_ceil(1 << shift_x) * bytes;
-        let height = (picture.height as usize).div_ceil(1 << shift_y);
-        let top = (picture.crop_top >> shift_y) as isize;
-        let left = (picture.crop_left >> shift_x) as usize * bytes;
-        assert_eq!(picture.data[plane] as usize % 64, 0);
-        assert_eq!(picture.stride[plane] % 64, 0);
-        for row in 0..height {
+        assert_eq!(plane.data.addr() % bytes, 0);
+        assert_eq!(plane.stride % 64, 0);
+        let row_bytes = plane.width as usize * bytes;
+        for row in 0..plane.height as usize {
             let row = unsafe {
                 core::slice::from_raw_parts(
-                    picture.data[plane]
-                        .cast::<u8>()
-                        .offset((top + row as isize) * picture.stride[plane])
-                        .add(left),
-                    width,
+                    plane.data.cast::<u8>().offset(row as isize * plane.stride),
+                    row_bytes,
                 )
             };
             out.extend_from_slice(row);
@@ -170,7 +155,9 @@ fn inspect_and_release(
         inspect(picture.atlas.as_ref());
         splot_picture_unref(&raw mut picture);
     }
-    assert!(picture.internal.is_null() && picture.data[0].is_null() && picture.atlas.is_null());
+    assert!(
+        picture.internal.is_null() && picture.planes[0].data.is_null() && picture.atlas.is_null()
+    );
     assert_eq!(picture.atlas_count, 0);
 }
 
@@ -1435,8 +1422,10 @@ int splot_get_picture(SplotDecoder *decoder, SplotPicture *out) {
     if (g_mode == 2)
         return SPLOT_EDECODE;
     if (g_mode == 1 && g_live_pictures == 0) {
-        out->data[0] = g_pixel;
-        out->stride[0] = 4;
+        out->planes[0].data = g_pixel;
+        out->planes[0].stride = 4;
+        out->planes[0].width = 4;
+        out->planes[0].height = 1;
         out->width = 4;
         out->height = 1;
         out->bit_depth = 8;
@@ -1703,11 +1692,11 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
             match splot_wait_picture(decoder, &raw mut pic) {
                 SPLOT_OK => {
                     let saved_internal = pic.internal;
-                    let saved_y = pic.data[0];
+                    let saved_y = pic.planes[0].data;
 
                     assert_eq!(splot_get_picture(decoder, &raw mut pic), SPLOT_EINVAL);
                     assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(pic.data[0], saved_y);
+                    assert_eq!(pic.planes[0].data, saved_y);
 
                     assert_eq!(
                         splot_get_picture(ptr::null_mut(), &raw mut pic),
@@ -1717,7 +1706,7 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
 
                     assert_eq!(splot_wait_picture(decoder, &raw mut pic), SPLOT_EINVAL);
                     assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(pic.data[0], saved_y);
+                    assert_eq!(pic.planes[0].data, saved_y);
 
                     assert_eq!(
                         splot_picture_ref(&raw mut pic, &raw const pic),
@@ -1747,8 +1736,7 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
                         splot_apply_grain(&raw mut other, &raw const pic),
                         SPLOT_EINVAL
                     );
-                    assert_eq!(other.data, pic.data);
-                    assert_eq!(other.stride, pic.stride);
+                    assert_eq!(other.planes, pic.planes);
                     assert_eq!(other.internal, pic.internal);
 
                     splot_picture_unref(&raw mut other);
@@ -1784,12 +1772,12 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
         let mut holder = core::mem::zeroed::<SplotPicture>();
         assert_eq!(splot_get_picture(decoder, &raw mut holder), SPLOT_OK);
         let holder_internal = holder.internal;
-        let holder_y = holder.data[0];
+        let holder_y = holder.planes[0].data;
 
         assert_eq!(splot_get_picture(decoder, &raw mut holder), SPLOT_EINVAL);
         assert_eq!(splot_wait_picture(decoder, &raw mut holder), SPLOT_EINVAL);
         assert_eq!(holder.internal, holder_internal);
-        assert_eq!(holder.data[0], holder_y);
+        assert_eq!(holder.planes[0].data, holder_y);
 
         append(&holder, &mut raw);
         let mut ref_a = core::mem::zeroed::<SplotPicture>();
@@ -1802,8 +1790,8 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
             splot_picture_ref(&raw mut ref_b, &raw const ref_a),
             SPLOT_OK
         );
-        assert_eq!(ref_a.data, holder.data);
-        assert_eq!(ref_b.data, holder.data);
+        assert_eq!(ref_a.planes, holder.planes);
+        assert_eq!(ref_b.planes, holder.planes);
         assert_eq!(
             *ref_a.provenance.as_ref().unwrap(),
             *holder.provenance.as_ref().unwrap()
@@ -1910,7 +1898,7 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                     splot_picture_ref(&raw mut retained, &raw const source),
                     SPLOT_OK
                 );
-                assert_eq!(retained.data, source.data);
+                assert_eq!(retained.planes, source.planes);
                 assert_eq!(retained.has_film_grain, 1);
 
                 let mut applied = core::mem::zeroed::<SplotPicture>();
@@ -1918,7 +1906,7 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                     splot_apply_grain(&raw mut applied, &raw const retained),
                     SPLOT_OK
                 );
-                assert_ne!(applied.data[0], retained.data[0]);
+                assert_ne!(applied.planes[0].data, retained.planes[0].data);
                 assert_eq!(
                     *applied.provenance.as_ref().unwrap(),
                     *source.provenance.as_ref().unwrap()
@@ -1963,6 +1951,176 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                 SPLOT_OK
             );
             splot_picture_unref(&raw mut retained);
+        }
+    }
+}
+
+#[test]
+fn plane_views_and_aligned_storage_cover_crops_layouts_and_grain() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/vectors/valid");
+    let cases = [
+        ("syn-crop-intra-64x64-q80.ivf", true, false),
+        (
+            "syn-2frame-refscale-inter-64x64-51x51-q80.ivf",
+            false,
+            false,
+        ),
+        ("syn-2frame-intra-only-mono-16x16-q255.ivf", false, true),
+        ("syn-422-intra-64x64.ivf", false, false),
+        ("syn-444-intra-64x64.ivf", false, false),
+        (
+            "syn-3frame-padded-filters-420-134x70-10bit-q150.ivf",
+            false,
+            false,
+        ),
+        (
+            "syn-3frame-padded-filters-422-134x69-10bit-q150.ivf",
+            false,
+            false,
+        ),
+        (
+            "syn-3frame-padded-cctx-444-131x67-10bit-q180.ivf",
+            false,
+            false,
+        ),
+    ];
+
+    let zero_storage = unsafe { core::mem::zeroed::<SplotPlaneStorage>() };
+    let query_storage =
+        |pic: *const SplotPicture, plane: u32| -> (core::ffi::c_int, SplotPlaneStorage) {
+            let mut out = core::mem::MaybeUninit::<SplotPlaneStorage>::uninit();
+            unsafe {
+                out.as_mut_ptr().write_bytes(0xAA, 1);
+                let rc = splot_picture_plane_storage(pic, plane, out.as_mut_ptr());
+                (rc, out.assume_init())
+            }
+        };
+
+    for (name, expect_nonzero_crop, expect_mono) in cases {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let expected = batch_raw(&bytes, false);
+        let mut from_visible = Vec::new();
+        let mut from_storage = Vec::new();
+        let mut saw_crop = false;
+
+        for mut pic in pictures(&bytes, 1, 0) {
+            append(&pic, &mut from_visible);
+            let sample_bytes = (pic.bit_depth as usize).div_ceil(8);
+            assert_eq!(pic.layout == SplotPixelLayout::I400, expect_mono);
+
+            for plane in 0u32..3 {
+                let (rc, storage) = query_storage(&raw const pic, plane);
+                assert_eq!(rc, SPLOT_OK, "{name} plane {plane}");
+                let view = pic.planes[plane as usize];
+
+                if expect_mono && plane > 0 {
+                    assert!(view.data.is_null());
+                    assert_eq!(storage, zero_storage);
+                    continue;
+                }
+
+                assert!(!storage.data.is_null());
+                assert_eq!(storage.data.addr() % 64, 0, "{name} plane {plane} align");
+                assert!(storage.stride > 0 && storage.stride % 64 == 0);
+                assert_eq!(view.stride, storage.stride);
+                assert_eq!(view.width, storage.visible_width);
+                assert_eq!(view.height, storage.visible_height);
+                assert!(storage.visible_x + storage.visible_width <= storage.storage_width);
+                assert!(storage.visible_y + storage.visible_height <= storage.storage_height);
+                assert!(storage.storage_width as usize * sample_bytes <= storage.stride as usize);
+
+                if storage.visible_x > 0 || storage.visible_y > 0 {
+                    saw_crop = true;
+                }
+                let expected_ptr = unsafe {
+                    storage
+                        .data
+                        .cast::<u8>()
+                        .offset(storage.visible_y as isize * storage.stride)
+                        .add(storage.visible_x as usize * sample_bytes)
+                };
+                assert_eq!(view.data.cast::<u8>(), expected_ptr, "{name} plane {plane}");
+
+                let span_bytes = storage.stride as usize * storage.storage_height as usize;
+                let backing =
+                    unsafe { core::slice::from_raw_parts(storage.data.cast::<u8>(), span_bytes) };
+                for row in 0..storage.visible_height as usize {
+                    let start = (storage.visible_y as usize + row) * storage.stride as usize
+                        + storage.visible_x as usize * sample_bytes;
+                    let len = storage.visible_width as usize * sample_bytes;
+                    from_storage.extend_from_slice(&backing[start..start + len]);
+                }
+            }
+
+            unsafe {
+                let mut retained = core::mem::zeroed::<SplotPicture>();
+                assert_eq!(
+                    splot_picture_ref(&raw mut retained, &raw const pic),
+                    SPLOT_OK
+                );
+                assert_eq!(
+                    query_storage(&raw const retained, 0),
+                    query_storage(&raw const pic, 0)
+                );
+                splot_picture_unref(&raw mut retained);
+                splot_picture_unref(&raw mut pic);
+            }
+        }
+
+        assert!(from_visible == expected, "{name} visible parity");
+        assert!(from_storage == expected, "{name} storage parity");
+        if expect_nonzero_crop {
+            assert!(saw_crop, "{name} expected nonzero crop");
+        }
+    }
+
+    for mut source in pictures(FILM_GRAIN, 1, 1) {
+        unsafe {
+            let mut grained = core::mem::zeroed::<SplotPicture>();
+            assert_eq!(
+                splot_apply_grain(&raw mut grained, &raw const source),
+                SPLOT_OK
+            );
+            for plane in 0u32..3 {
+                let (src_rc, src_s) = query_storage(&raw const source, plane);
+                let (grn_rc, grn_s) = query_storage(&raw const grained, plane);
+                assert_eq!((src_rc, grn_rc), (SPLOT_OK, SPLOT_OK));
+                assert_ne!(src_s.data, grn_s.data);
+                assert_eq!(grn_s.data.addr() % 64, 0);
+                assert_eq!((grn_s.visible_x, grn_s.visible_y), (0, 0));
+                assert_eq!(grained.planes[plane as usize].data, grn_s.data);
+                assert_eq!(grained.planes[plane as usize].width, grn_s.visible_width);
+                assert_eq!(grained.planes[plane as usize].height, grn_s.visible_height);
+            }
+
+            let empty = core::mem::zeroed::<SplotPicture>();
+            let unaligned_pic = (&raw const source).wrapping_byte_add(1);
+            for (pic_ptr, plane) in [
+                (&raw const source, 3),
+                (&raw const empty, 0),
+                (ptr::null(), 0),
+                (unaligned_pic, 0),
+            ] {
+                assert_eq!(query_storage(pic_ptr, plane), (SPLOT_EINVAL, zero_storage));
+            }
+
+            let saved_planes = source.planes;
+            let mut out = core::mem::MaybeUninit::<SplotPlaneStorage>::uninit();
+            for bad_out in [
+                ptr::null_mut(),
+                out.as_mut_ptr().wrapping_byte_add(1),
+                (&raw mut source).cast::<SplotPlaneStorage>(),
+            ] {
+                assert_eq!(
+                    splot_picture_plane_storage(&raw const source, 0, bad_out),
+                    SPLOT_EINVAL
+                );
+            }
+            assert_eq!(source.planes, saved_planes);
+
+            splot_picture_unref(&raw mut grained);
+            splot_picture_unref(&raw mut source);
         }
     }
 }

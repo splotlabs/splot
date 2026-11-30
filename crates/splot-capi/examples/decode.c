@@ -15,19 +15,13 @@
 
 static int write_picture(FILE *out, const SplotPicture *picture) {
     size_t bytes = picture->bit_depth > 8 ? 2 : 1;
-    int sub_x = picture->layout == SPLOT_PIXEL_LAYOUT_I420 || picture->layout == SPLOT_PIXEL_LAYOUT_I422;
-    int sub_y = picture->layout == SPLOT_PIXEL_LAYOUT_I420;
-    for (int plane = 0; plane < 3; plane++) {
-        if (!picture->data[plane])
+    for (int i = 0; i < 3; i++) {
+        const SplotPlane *plane = &picture->planes[i];
+        if (!plane->data)
             continue;
-        int shift_x = plane ? sub_x : 0, shift_y = plane ? sub_y : 0;
-        size_t width = (picture->width + shift_x) >> shift_x;
-        size_t height = (picture->height + shift_y) >> shift_y;
-        const unsigned char *row = (const unsigned char *)picture->data[plane] +
-                                   (ptrdiff_t)(picture->crop_top >> shift_y) * picture->stride[plane] +
-                                   (size_t)(picture->crop_left >> shift_x) * bytes;
-        for (size_t y = 0; y < height; y++, row += picture->stride[plane])
-            if (fwrite(row, bytes, width, out) != width)
+        const unsigned char *base = (const unsigned char *)plane->data;
+        for (uint32_t y = 0; y < plane->height; y++)
+            if (fwrite(base + (ptrdiff_t)y * plane->stride, bytes, plane->width, out) != plane->width)
                 return -1;
     }
     return 0;

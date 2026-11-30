@@ -60,7 +60,12 @@ int configure_c(SplotDecoder **out) {
     SplotPicture copy = {0};
     rc = splot_get_picture(*out, &pic);
     if (rc == SPLOT_OK) {
-        rc = splot_picture_ref(&copy, &pic);
+        SplotPlaneStorage storage;
+        (void)pic.planes[0].width;
+        rc = splot_picture_plane_storage(&pic, 0, &storage);
+        if (rc == SPLOT_OK) {
+            rc = splot_picture_ref(&copy, &pic);
+        }
         splot_picture_unref(&copy);
         splot_picture_unref(&pic);
     }
@@ -99,7 +104,12 @@ int configure_cpp(SplotDecoder **out) {
     SplotPicture copy{};
     rc = splot_get_picture(*out, &pic);
     if (rc == SPLOT_OK) {
-        rc = splot_picture_ref(&copy, &pic);
+        SplotPlaneStorage storage;
+        (void)pic.planes[0].width;
+        rc = splot_picture_plane_storage(&pic, 0, &storage);
+        if (rc == SPLOT_OK) {
+            rc = splot_picture_ref(&copy, &pic);
+        }
         splot_picture_unref(&copy);
         splot_picture_unref(&pic);
     }
