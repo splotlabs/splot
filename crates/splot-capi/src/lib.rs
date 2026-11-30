@@ -57,9 +57,9 @@ use splot_core::headers::content_interpretation::DerivedColorInfo;
 use splot_core::types::ExtendedLayerId;
 use splot_decode::{
     BitDepth, DataProps, Decoder, DecoderSettings, EmbeddedLayerSelection, ExtendedLayerSelection,
-    ExternalAtlases, FrameDelay, FrameType, ObuLocation, OperatingPointSelection, Picture,
-    PictureFrame, PictureProvenance, PictureSamples, PixelFormat, PlaneId, PlaneRef, SendStatus,
-    TemporalLayerSelection, ThreadCount,
+    ExternalAtlases, FilmGrainState, FrameDelay, FrameType, ObuLocation, OperatingPointSelection,
+    Picture, PictureFrame, PictureProvenance, PictureSamples, PixelFormat, PlaneId, PlaneRef,
+    SendStatus, TemporalLayerSelection, ThreadCount,
 };
 
 /// The call succeeded.
@@ -168,9 +168,13 @@ pub struct SplotOperatingPoint {
 pub struct SplotSettings {
     /// Worker threads; 0 picks one per logical core.
     pub n_threads: u32,
-    /// Frames decoded in parallel; 0 picks a value from `n_threads`. 1 is
-    /// lowest latency.
-    pub max_frame_delay: u32,
+    /// Maximum number of frames admitted in flight for parallel decoding.
+    /// `0` picks an automatic count from `n_threads`; `1` selects minimum
+    /// frame pipelining. Effective concurrency may be capped by worker count.
+    /// This is a frame count, not a time interval in milliseconds, not a
+    /// promise of a one-entry input queue, and does not disable AV2 display
+    /// reordering.
+    pub max_frames_in_flight: u32,
     /// 1 leaves film grain out of the pictures; [`splot_apply_grain`] adds it
     /// to a picture later. 0 applies it.
     pub skip_film_grain: u8,
@@ -219,11 +223,12 @@ pub enum SplotPixelLayout {
     I444 = 3,
 }
 
-/// The values of [`SplotPicture::frame_type`].
+/// Frame type of a decoded picture.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SplotFrameType {
     /// A zeroed picture, or a frame whose type the decoder did not derive.
+    #[default]
     None = 0,
     /// A closed-loop or open-loop key frame.
     Key = 1,
@@ -233,6 +238,20 @@ pub enum SplotFrameType {
     IntraOnly = 3,
     /// A switch frame.
     Switch = 4,
+}
+
+/// Film-grain state of a decoded picture's current samples (AV2 § 7.21).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SplotFilmGrainState {
+    /// The stream signals no film grain for this picture (or an empty picture).
+    #[default]
+    None = 0,
+    /// Film grain is signaled and has not been applied to these samples yet;
+    /// call `splot_apply_grain` to synthesize it.
+    Pending = 1,
+    /// Film grain is signaled and is already applied to these samples.
+    Applied = 2,
 }
 
 /// Color description of a picture, from AV2 § 5.15 content interpretation.
@@ -380,11 +399,11 @@ pub struct SplotPicture {
     pub color: SplotColor,
     /// The caller data of the unit that coded or showed this picture.
     pub props: SplotDataProps,
-    /// 1 when the stream signals film grain for this picture, whether or not
-    /// `skip_film_grain` left it out; else 0.
-    pub has_film_grain: u8,
-    /// A [`SplotFrameType`] value: the type of the frame this picture shows.
-    pub frame_type: u8,
+    /// Film-grain state of this picture's current samples (`NONE`, `PENDING`,
+    /// or `APPLIED`).
+    pub film_grain_state: SplotFilmGrainState,
+    /// The type of the frame this picture shows.
+    pub frame_type: SplotFrameType,
     /// Temporal layer ID (`obu_tlayer_id`, `0..=3`) of the output picture.
     /// A show-existing frame with a derived order hint uses the reference layer ID.
     pub temporal_layer_id: u8,
@@ -473,7 +492,7 @@ pub unsafe extern "C" fn splot_default_settings(settings: *mut SplotSettings) {
         unsafe {
             settings.write(SplotSettings {
                 n_threads: 0,
-                max_frame_delay: 0,
+                max_frames_in_flight: 0,
                 skip_film_grain: 0,
                 temporal_output_mask: 0,
                 embedded_output_mask: 0,
@@ -644,7 +663,7 @@ fn open_decoder(
     let settings = DecoderSettings::default()
         .with_threads(count(settings.n_threads).map_or(ThreadCount::Auto, ThreadCount::Fixed))
         .with_frame_delay(
-            count(settings.max_frame_delay)
+            count(settings.max_frames_in_flight)
                 .map_or(FrameDelay::Auto, |depth| FrameDelay::from(depth.get())),
         )
         .with_skip_film_grain(settings.skip_film_grain == 1)
@@ -890,9 +909,18 @@ pub unsafe extern "C" fn splot_picture_ref(
 }
 
 /// Stores in the empty owning slot `*out` the picture `picture` with the film
-/// grain of AV2 § 7.21.7 applied. A picture that has its grain, or whose stream
-/// signals none, shares its samples with `*out`. `picture` stays valid and
-/// unchanged; release both references independently with [`splot_picture_unref`].
+/// grain of AV2 § 7.21.7 applied.
+///
+/// This operation is context-free (needs no decoder), source-preserving, and
+/// idempotent:
+/// - `SPLOT_FILM_GRAIN_STATE_PENDING`: synthesizes grain into new sample
+///   planes and returns `SPLOT_FILM_GRAIN_STATE_APPLIED` (`picture` stays
+///   unchanged with `SPLOT_FILM_GRAIN_STATE_PENDING`).
+/// - `SPLOT_FILM_GRAIN_STATE_APPLIED` or `SPLOT_FILM_GRAIN_STATE_NONE`: returns
+///   a separately owned picture sharing `picture`'s existing samples without
+///   re-applying grain, preserving `APPLIED` or `NONE`.
+///
+/// Release both references independently with [`splot_picture_unref`].
 ///
 /// `*out` must be initialized and empty (`out->internal == NULL`). Returns
 /// [`SPLOT_OK`], [`SPLOT_EINVAL`] (leaving `*out` unchanged if `out` is
@@ -1066,8 +1094,8 @@ const fn empty_picture() -> SplotPicture {
             duration: 0,
             user_data: 0,
         },
-        has_film_grain: 0,
-        frame_type: SplotFrameType::None as u8,
+        film_grain_state: SplotFilmGrainState::None,
+        frame_type: SplotFrameType::None,
         temporal_layer_id: 0,
         embedded_layer_id: 0,
         extended_layer_id: 0,
@@ -1131,14 +1159,18 @@ unsafe fn c_picture_from_owner(owner: *const PictureOwner) -> SplotPicture {
         duration: props.duration,
         user_data: props.user_data,
     };
-    out.has_film_grain = u8::from(picture.has_film_grain());
+    out.film_grain_state = match picture.film_grain_state() {
+        FilmGrainState::None => SplotFilmGrainState::None,
+        FilmGrainState::Pending => SplotFilmGrainState::Pending,
+        FilmGrainState::Applied => SplotFilmGrainState::Applied,
+    };
     out.frame_type = match picture.frame_type() {
         Some(FrameType::Key) => SplotFrameType::Key,
         Some(FrameType::Inter) => SplotFrameType::Inter,
         Some(FrameType::IntraOnly) => SplotFrameType::IntraOnly,
         Some(FrameType::Switch) => SplotFrameType::Switch,
         _ => SplotFrameType::None,
-    } as u8;
+    };
     out.temporal_layer_id = picture.temporal_layer_id().get();
     out.embedded_layer_id = picture.embedded_layer_id().get();
     out.extended_layer_id = picture.extended_layer_id().get();

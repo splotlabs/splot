@@ -70,7 +70,7 @@ fn append(picture: &SplotPicture, out: &mut Vec<u8>) {
 fn pictures(stream: &[u8], threads: u32, skip_film_grain: u8) -> Vec<SplotPicture> {
     let mut settings = SplotSettings {
         n_threads: 0,
-        max_frame_delay: 0,
+        max_frames_in_flight: 0,
         skip_film_grain: 1,
         temporal_output_mask: 1,
         embedded_output_mask: 1,
@@ -139,7 +139,7 @@ fn decode(ivf: &[u8], threads: u32) -> (Vec<u8>, Vec<SplotDataProps>) {
     for picture in pictures(ivf, threads, 0) {
         append(&picture, &mut raw);
         props.push(picture.props);
-        assert_eq!(picture.has_film_grain, 0);
+        assert_eq!(picture.film_grain_state, SplotFilmGrainState::None);
         assert_eq!(picture.atlas_count, 0);
         inspect_and_release(picture, |_| {});
     }
@@ -221,41 +221,75 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
     let grained = batch_raw(FILM_GRAIN, false);
     let clean = batch_raw(FILM_GRAIN, true);
     assert!(clean != grained);
-    for (skip_film_grain, expected) in [(0, &grained), (1, &clean)] {
-        let (mut decoded, mut applied) = (Vec::new(), Vec::new());
+    let apply_grain = |src: &SplotPicture| -> SplotPicture {
+        unsafe {
+            let mut out = core::mem::zeroed::<SplotPicture>();
+            assert_eq!(splot_apply_grain(&raw mut out, src), SPLOT_OK);
+            out
+        }
+    };
+    for (skip_film_grain, expected, expected_state) in [
+        (0, &grained, SplotFilmGrainState::Applied),
+        (1, &clean, SplotFilmGrainState::Pending),
+    ] {
+        let (mut decoded, mut applied, mut reapplied_raw) = (Vec::new(), Vec::new(), Vec::new());
         for mut picture in pictures(FILM_GRAIN, 1, skip_film_grain) {
-            assert_eq!(picture.has_film_grain, 1);
+            assert_eq!(picture.film_grain_state, expected_state);
             append(&picture, &mut decoded);
             unsafe {
                 assert_eq!(
                     splot_apply_grain(&raw mut picture, &raw const picture),
                     SPLOT_EINVAL
                 );
-                let mut with_grain = core::mem::zeroed::<SplotPicture>();
+                let mut with_grain = apply_grain(&picture);
+                assert_eq!(picture.film_grain_state, expected_state);
+                assert_eq!(with_grain.film_grain_state, SplotFilmGrainState::Applied);
                 assert_eq!(
-                    splot_apply_grain(&raw mut with_grain, &raw const picture),
-                    SPLOT_OK
+                    with_grain.planes[0].data == picture.planes[0].data,
+                    skip_film_grain == 0
                 );
+                let mut reapplied = apply_grain(&with_grain);
+                assert_eq!(reapplied.film_grain_state, SplotFilmGrainState::Applied);
+                assert_eq!(reapplied.planes[0].data, with_grain.planes[0].data);
                 let provenance = picture.provenance;
                 splot_picture_unref(&raw mut picture);
                 assert_eq!(picture.provenance, core::mem::zeroed());
+                assert_eq!(picture.film_grain_state, SplotFilmGrainState::None);
+                assert_eq!(picture.frame_type, SplotFrameType::None);
                 assert_eq!(with_grain.provenance, provenance);
-                assert_eq!(provenance.coded.user_data, 0);
-                assert_eq!(provenance.coded.offset, 138);
+                assert_eq!(
+                    (provenance.coded.user_data, provenance.coded.offset),
+                    (0, 138)
+                );
                 assert_eq!(provenance.display, provenance.coded);
-                assert_eq!(provenance.sequence_header.user_data, 0);
-                assert_eq!(provenance.sequence_header.offset, 3);
-                assert_eq!(with_grain.has_film_grain, 1);
+                assert_eq!(
+                    (
+                        provenance.sequence_header.user_data,
+                        provenance.sequence_header.offset
+                    ),
+                    (0, 3)
+                );
                 append(&with_grain, &mut applied);
+                append(&reapplied, &mut reapplied_raw);
+                splot_picture_unref(&raw mut reapplied);
                 splot_picture_unref(&raw mut with_grain);
             }
         }
         assert!(&decoded == expected, "skip_film_grain={skip_film_grain}");
         assert!(applied == grained, "skip_film_grain={skip_film_grain}");
+        assert!(
+            reapplied_raw == grained,
+            "skip_film_grain={skip_film_grain}"
+        );
     }
 
     let mut saw_distinct_display = false;
     for pic in pictures(FIXTURES[1], 1, 0) {
+        assert_eq!(pic.film_grain_state, SplotFilmGrainState::None);
+        let mut copy = apply_grain(&pic);
+        assert_eq!(copy.film_grain_state, SplotFilmGrainState::None);
+        assert_eq!(copy.planes[0].data, pic.planes[0].data);
+        unsafe { splot_picture_unref(&raw mut copy) };
         let prov = pic.provenance;
         if prov.display != prov.coded {
             saw_distinct_display = true;
@@ -766,8 +800,7 @@ fn invalid_external_atlas_arguments_leave_the_handle_empty() {
     }
 }
 
-/// `skip_film_grain` and `has_film_grain` each took the first reserved byte:
-/// `reserved` was 32 bytes in the settings and 4 `usize` in the picture.
+/// Verifies the declared layouts of `SplotOperatingPoint`, `SplotSettings`, and `SplotPicture`.
 #[test]
 fn the_new_fields_keep_the_struct_layouts() {
     use core::mem::offset_of;
@@ -778,6 +811,7 @@ fn the_new_fields_keep_the_struct_layouts() {
     assert_eq!(offset_of!(SplotOperatingPoint, ops_id), 2);
     assert_eq!(offset_of!(SplotOperatingPoint, index), 3);
     assert_eq!(size_of::<SplotSettings>(), 40);
+    assert_eq!(offset_of!(SplotSettings, max_frames_in_flight), 4);
     assert_eq!(offset_of!(SplotSettings, skip_film_grain), 8);
     assert_eq!(offset_of!(SplotSettings, temporal_output_mask), 9);
     assert_eq!(offset_of!(SplotSettings, embedded_output_mask), 10);
@@ -785,71 +819,65 @@ fn the_new_fields_keep_the_struct_layouts() {
     assert_eq!(offset_of!(SplotSettings, extended_output_mask), 12);
     assert_eq!(offset_of!(SplotSettings, operating_point), 16);
     assert_eq!(offset_of!(SplotSettings, reserved), 20);
+    let fg = offset_of!(SplotPicture, film_grain_state);
+    let ft = offset_of!(SplotPicture, frame_type);
+    let tl = offset_of!(SplotPicture, temporal_layer_id);
+    assert_eq!(ft, fg + size_of::<SplotFilmGrainState>());
+    assert_eq!(tl, ft + size_of::<SplotFrameType>());
+    assert_eq!(offset_of!(SplotPicture, embedded_layer_id), tl + 1);
+    assert_eq!(offset_of!(SplotPicture, extended_layer_id), tl + 2);
+    let ac = offset_of!(SplotPicture, atlas_count);
+    let int = offset_of!(SplotPicture, internal);
     assert_eq!(
-        offset_of!(SplotPicture, atlas_count),
+        ac,
         offset_of!(SplotPicture, provenance) + size_of::<SplotPictureProvenance>()
     );
-    assert_eq!(
-        offset_of!(SplotPicture, internal),
-        offset_of!(SplotPicture, atlas_count) + size_of::<usize>()
-    );
-    assert_eq!(
-        size_of::<SplotPicture>(),
-        offset_of!(SplotPicture, internal) + size_of::<usize>()
-    );
-    assert_eq!(
-        offset_of!(SplotPicture, frame_type),
-        offset_of!(SplotPicture, has_film_grain) + 1
-    );
-    assert_eq!(
-        offset_of!(SplotPicture, temporal_layer_id),
-        offset_of!(SplotPicture, has_film_grain) + 2
-    );
-    assert_eq!(
-        offset_of!(SplotPicture, embedded_layer_id),
-        offset_of!(SplotPicture, has_film_grain) + 3
-    );
-    assert_eq!(
-        offset_of!(SplotPicture, extended_layer_id),
-        offset_of!(SplotPicture, has_film_grain) + 4
-    );
+    assert_eq!(int, ac + size_of::<usize>());
+    assert_eq!(size_of::<SplotPicture>(), int + size_of::<usize>());
 }
 
 /// Sends every unit and takes pictures with `splot_wait_picture` only, then
-/// flushes and decodes the stream again on the same decoder.
+/// flushes and decodes the stream again across `max_frames_in_flight` values.
 #[test]
 fn wait_picture_needs_no_more_input_and_flush_starts_again() {
     let expected = batch_raw(FIXTURES[0], false);
     let units = units(FIXTURES[0]);
-    let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-    let mut decoder = ptr::null_mut();
-    unsafe {
-        splot_default_settings(settings.as_mut_ptr());
-        assert_eq!(splot_open(&raw mut decoder, settings.as_ptr()), SPLOT_OK);
-        for pass in 0..2 {
-            let mut raw = Vec::new();
-            let mut types = Vec::new();
-            for unit in &units {
-                assert_eq!(
-                    splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()),
-                    SPLOT_OK
-                );
-                let mut picture = core::mem::zeroed::<SplotPicture>();
-                while splot_wait_picture(decoder, &raw mut picture) == SPLOT_OK {
-                    append(&picture, &mut raw);
-                    types.push(picture.frame_type);
-                    splot_picture_unref(&raw mut picture);
+    for max_frames_in_flight in [0u32, 1, 4] {
+        let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
+        let mut decoder = ptr::null_mut();
+        unsafe {
+            splot_default_settings(settings.as_mut_ptr());
+            let mut settings = settings.assume_init();
+            settings.max_frames_in_flight = max_frames_in_flight;
+            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
+            for pass in 0..2 {
+                let mut raw = Vec::new();
+                let mut types = Vec::new();
+                for unit in &units {
+                    assert_eq!(
+                        splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()),
+                        SPLOT_OK
+                    );
+                    let mut picture = core::mem::zeroed::<SplotPicture>();
+                    while splot_wait_picture(decoder, &raw mut picture) == SPLOT_OK {
+                        append(&picture, &mut raw);
+                        types.push(picture.frame_type);
+                        splot_picture_unref(&raw mut picture);
+                    }
                 }
+                assert!(
+                    raw == expected,
+                    "max_frames_in_flight={max_frames_in_flight} pass {pass}"
+                );
+                assert_eq!(types[0], SplotFrameType::Key);
+                assert!(!types[1..].contains(&SplotFrameType::None));
+                let mut idle = core::mem::zeroed::<SplotPicture>();
+                assert_eq!(splot_wait_picture(decoder, &raw mut idle), SPLOT_EAGAIN);
+                splot_drain(decoder);
+                splot_flush(decoder);
             }
-            assert!(raw == expected, "pass {pass}");
-            assert_eq!(types[0], SplotFrameType::Key as u8);
-            assert!(!types[1..].contains(&(SplotFrameType::None as u8)));
-            let mut idle = core::mem::zeroed::<SplotPicture>();
-            assert_eq!(splot_wait_picture(decoder, &raw mut idle), SPLOT_EAGAIN);
-            splot_drain(decoder);
-            splot_flush(decoder);
+            splot_close(&raw mut decoder);
         }
-        splot_close(&raw mut decoder);
     }
 }
 
@@ -874,7 +902,7 @@ fn null_and_bad_arguments_are_refused() {
         ] {
             let settings = SplotSettings {
                 n_threads: 1,
-                max_frame_delay: 1,
+                max_frames_in_flight: 1,
                 skip_film_grain,
                 temporal_output_mask,
                 embedded_output_mask,
@@ -2117,6 +2145,7 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
         assert_eq!(ref_a.planes, holder.planes);
         assert_eq!(ref_b.planes, holder.planes);
         assert_eq!(ref_a.provenance, holder.provenance);
+        assert_eq!(ref_a.film_grain_state, SplotFilmGrainState::None);
 
         let mut rest = Vec::new();
         loop {
@@ -2220,13 +2249,21 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                     SPLOT_OK
                 );
                 assert_eq!(retained.planes, source.planes);
-                assert_eq!(retained.has_film_grain, 1);
+                assert_eq!(retained.film_grain_state, SplotFilmGrainState::Pending);
 
                 let mut applied = core::mem::zeroed::<SplotPicture>();
                 assert_eq!(
                     splot_apply_grain(&raw mut applied, &raw const retained),
                     SPLOT_OK
                 );
+                assert_eq!(applied.film_grain_state, SplotFilmGrainState::Applied);
+                let mut applied_ref = core::mem::zeroed::<SplotPicture>();
+                assert_eq!(
+                    splot_picture_ref(&raw mut applied_ref, &raw const applied),
+                    SPLOT_OK
+                );
+                assert_eq!(applied_ref.film_grain_state, SplotFilmGrainState::Applied);
+                splot_picture_unref(&raw mut applied_ref);
                 assert_ne!(applied.planes[0].data, retained.planes[0].data);
                 assert_eq!(applied.provenance, source.provenance);
 

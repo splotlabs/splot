@@ -46,6 +46,31 @@ typedef enum SplotPixelLayout {
   SPLOT_PIXEL_LAYOUT_I444 = 3,
 } SplotPixelLayout;
 
+// Film-grain state of a decoded picture's current samples (AV2 § 7.21).
+typedef enum SplotFilmGrainState {
+  // The stream signals no film grain for this picture (or an empty picture).
+  SPLOT_FILM_GRAIN_STATE_NONE = 0,
+  // Film grain is signaled and has not been applied to these samples yet;
+  // call `splot_apply_grain` to synthesize it.
+  SPLOT_FILM_GRAIN_STATE_PENDING = 1,
+  // Film grain is signaled and is already applied to these samples.
+  SPLOT_FILM_GRAIN_STATE_APPLIED = 2,
+} SplotFilmGrainState;
+
+// Frame type of a decoded picture.
+typedef enum SplotFrameType {
+  // A zeroed picture, or a frame whose type the decoder did not derive.
+  SPLOT_FRAME_TYPE_NONE = 0,
+  // A closed-loop or open-loop key frame.
+  SPLOT_FRAME_TYPE_KEY = 1,
+  // An inter frame.
+  SPLOT_FRAME_TYPE_INTER = 2,
+  // An intra-only frame.
+  SPLOT_FRAME_TYPE_INTRA_ONLY = 3,
+  // A switch frame.
+  SPLOT_FRAME_TYPE_SWITCH = 4,
+} SplotFrameType;
+
 // Atlas segment mode (`ats_atlas_segment_mode_idc`, AV2 Table 6.11).
 typedef enum SplotAtlasMode {
   // `ENHANCED_ATLAS` (0): region grid plus region-to-segment mapping.
@@ -59,20 +84,6 @@ typedef enum SplotAtlasMode {
   // `MULTISTREAM_ALPHA_ATLAS` (4): multistream plus per-segment alpha flags.
   SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA = 4,
 } SplotAtlasMode;
-
-// The values of [`SplotPicture::frame_type`].
-typedef enum SplotFrameType {
-  // A zeroed picture, or a frame whose type the decoder did not derive.
-  SPLOT_FRAME_TYPE_NONE = 0,
-  // A closed-loop or open-loop key frame.
-  SPLOT_FRAME_TYPE_KEY = 1,
-  // An inter frame.
-  SPLOT_FRAME_TYPE_INTER = 2,
-  // An intra-only frame.
-  SPLOT_FRAME_TYPE_INTRA_ONLY = 3,
-  // A switch frame.
-  SPLOT_FRAME_TYPE_SWITCH = 4,
-} SplotFrameType;
 
 // The values of [`SplotOperatingPoint::scope`].
 typedef enum SplotOperatingPointScope {
@@ -140,9 +151,13 @@ typedef struct SplotOperatingPoint {
 typedef struct SplotSettings {
   // Worker threads; 0 picks one per logical core.
   uint32_t n_threads;
-  // Frames decoded in parallel; 0 picks a value from `n_threads`. 1 is
-  // lowest latency.
-  uint32_t max_frame_delay;
+  // Maximum number of frames admitted in flight for parallel decoding.
+  // `0` picks an automatic count from `n_threads`; `1` selects minimum
+  // frame pipelining. Effective concurrency may be capped by worker count.
+  // This is a frame count, not a time interval in milliseconds, not a
+  // promise of a one-entry input queue, and does not disable AV2 display
+  // reordering.
+  uint32_t max_frames_in_flight;
   // 1 leaves film grain out of the pictures; [`splot_apply_grain`] adds it
   // to a picture later. 0 applies it.
   uint8_t skip_film_grain;
@@ -257,11 +272,11 @@ typedef struct SplotPicture {
   struct SplotColor color;
   // The caller data of the unit that coded or showed this picture.
   struct SplotDataProps props;
-  // 1 when the stream signals film grain for this picture, whether or not
-  // `skip_film_grain` left it out; else 0.
-  uint8_t has_film_grain;
-  // A [`SplotFrameType`] value: the type of the frame this picture shows.
-  uint8_t frame_type;
+  // Film-grain state of this picture's current samples (`NONE`, `PENDING`,
+  // or `APPLIED`).
+  enum SplotFilmGrainState film_grain_state;
+  // The type of the frame this picture shows.
+  enum SplotFrameType frame_type;
   // Temporal layer ID (`obu_tlayer_id`, `0..=3`) of the output picture.
   // A show-existing frame with a derived order hint uses the reference layer ID.
   uint8_t temporal_layer_id;
@@ -590,9 +605,18 @@ int splot_wait_picture(struct SplotDecoder *decoder, struct SplotPicture *out);
 int splot_picture_ref(struct SplotPicture *out, const struct SplotPicture *source);
 
 // Stores in the empty owning slot `*out` the picture `picture` with the film
-// grain of AV2 § 7.21.7 applied. A picture that has its grain, or whose stream
-// signals none, shares its samples with `*out`. `picture` stays valid and
-// unchanged; release both references independently with [`splot_picture_unref`].
+// grain of AV2 § 7.21.7 applied.
+//
+// This operation is context-free (needs no decoder), source-preserving, and
+// idempotent:
+// - `SPLOT_FILM_GRAIN_STATE_PENDING`: synthesizes grain into new sample
+//   planes and returns `SPLOT_FILM_GRAIN_STATE_APPLIED` (`picture` stays
+//   unchanged with `SPLOT_FILM_GRAIN_STATE_PENDING`).
+// - `SPLOT_FILM_GRAIN_STATE_APPLIED` or `SPLOT_FILM_GRAIN_STATE_NONE`: returns
+//   a separately owned picture sharing `picture`'s existing samples without
+//   re-applying grain, preserving `APPLIED` or `NONE`.
+//
+// Release both references independently with [`splot_picture_unref`].
 //
 // `*out` must be initialized and empty (`out->internal == NULL`). Returns
 // [`SPLOT_OK`], [`SPLOT_EINVAL`] (leaving `*out` unchanged if `out` is

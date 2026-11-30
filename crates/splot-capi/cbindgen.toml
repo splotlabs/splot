@@ -15,4 +15,4 @@ prefix_with_name = true
 rename_variants = "ScreamingSnakeCase"
 
 [export]
-include = ["SplotPixelLayout", "SplotFrameType", "SplotOperatingPointScope", "SplotAtlasMode"]
+include = ["SplotPixelLayout", "SplotFrameType", "SplotFilmGrainState", "SplotOperatingPointScope", "SplotAtlasMode"]

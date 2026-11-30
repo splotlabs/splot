@@ -289,6 +289,18 @@ pub enum SendStatus {
     Full,
 }
 
+/// Film-grain state of a decoded [`Picture`] (AV2 § 7.21.1 / § 7.21.7).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FilmGrainState {
+    /// The stream signals no film grain for this picture.
+    #[default]
+    None,
+    /// Film grain is signaled and has not yet been applied to these samples.
+    Pending,
+    /// Film grain is signaled and is already applied to these samples.
+    Applied,
+}
+
 /// A decoded picture.
 ///
 /// The planes are the decoder's own sample storage, shared without a copy.
@@ -403,6 +415,18 @@ impl Picture {
     #[must_use]
     pub const fn has_film_grain(&self) -> bool {
         self.has_film_grain
+    }
+
+    /// Film-grain state of this picture's current samples.
+    #[must_use]
+    pub const fn film_grain_state(&self) -> FilmGrainState {
+        if !self.has_film_grain {
+            FilmGrainState::None
+        } else if self.pending_grain.is_some() {
+            FilmGrainState::Pending
+        } else {
+            FilmGrainState::Applied
+        }
     }
 
     /// This picture with the film grain of AV2 § 7.21.7 applied.
