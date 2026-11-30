@@ -347,7 +347,7 @@ impl InterFrameParse {
         {
             return Err(tile::invalid_inter_tile_scheduling_state());
         }
-        tile.take_deblock_records();
+        let lossless_grid = tile.take_deblock_records();
         parse_progress.append_records(&mut records);
         let (filter_setup, _) = filter_sink_setup.deferred_filter_setup(
             info,
@@ -361,6 +361,7 @@ impl InterFrameParse {
                 gdf_grid,
                 motion_field: TemporalMotionField::empty(),
             },
+            lossless_grid,
             core,
             progress,
         )?;
@@ -399,6 +400,7 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     prelude: TemporalPrelude,
     motion_field: TemporalMotionField,
     deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
+    lossless_cells: Option<[Vec<bool>; 2]>,
 ) -> Result<(tile::ScheduledTileRecon<T>, PendingFilterAttach<T>)> {
     let mut parked = scratch;
     let mut tile = parked.tile.take().unwrap_or_default();
@@ -434,7 +436,11 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
         Arc::clone(parse_progress),
     )?;
     if let Some(deblock) = deblock {
-        tile.arm_deblock(deblock, filter_sink_setup.deblock_quant_deltas);
+        tile.arm_deblock(
+            deblock,
+            filter_sink_setup.deblock_quant_deltas,
+            lossless_cells,
+        )?;
     }
     Ok((
         tile,

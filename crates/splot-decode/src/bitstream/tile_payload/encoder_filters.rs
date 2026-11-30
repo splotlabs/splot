@@ -674,6 +674,16 @@ pub fn apply_loop_filters(
         frame.bit_depth(),
     );
     sink.set_filter_records(FrameFilterRecords {
+        has_deblock_sub_pu: [
+            recorder
+                .deblock_blocks
+                .iter()
+                .any(|block| block.sub_pu_size.is_some()),
+            recorder
+                .chroma_blocks
+                .iter()
+                .any(|block| block.sub_pu_size.is_some()),
+        ],
         deblock_blocks: recorder.deblock_blocks.clone(),
         chroma_deblock_blocks: recorder.chroma_blocks.clone(),
         tx_skip_records: recorder.tx_skip.clone(),

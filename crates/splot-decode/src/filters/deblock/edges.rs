@@ -219,6 +219,29 @@ const fn size_code(size: u32) -> u32 {
 }
 
 impl PassEdges {
+    #[cfg(test)]
+    pub(super) fn edges_capacity(&self) -> usize {
+        self.edges.capacity()
+    }
+
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.edges
+            .capacity()
+            .saturating_mul(size_of::<DeblockEdge>())
+            .saturating_add(
+                (self.controls[0].0.capacity()
+                    + self.controls[1].0.capacity()
+                    + self.marks.capacity())
+                .saturating_mul(size_of::<u16>()),
+            )
+            .saturating_add(self.seen.capacity().saturating_mul(size_of::<(
+                MiCell,
+                MiCell,
+                DeblockEdge,
+            )>()))
+            .saturating_add(self.live.capacity() + self.repeat.capacity())
+    }
+
     /// This storage for the next frame, whose tiles may differ.
     pub(super) fn for_frame(mut self) -> Self {
         for (controls, _) in &mut self.controls {
@@ -291,7 +314,7 @@ impl PassEdges {
         let len = self.rows * self.stride;
         if self.edges.len() < len {
             self.edges
-                .try_reserve(len - self.edges.len())
+                .try_reserve_exact(len - self.edges.len())
                 .map_err(|_| DeblockError::Allocation {
                     plane: splot_recon::PlaneId::Y,
                     context: "deblock edge decisions",

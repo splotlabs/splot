@@ -602,7 +602,9 @@ fn arc_owned_filter_jobs_join_out_of_order_restore_records_and_freeze_once() {
             grids: crate::filters::deblock::DeblockGridStorage::default(),
             blocks: restored.clone(),
             chroma: crate::filters::deblock::ChromaDeblockRecords::default(),
+            has_sub_pu: [false; 2],
             bru_modes: None,
+            buffers: None,
         })
         .unwrap();
     drop(rows);
@@ -628,6 +630,51 @@ fn arc_owned_filter_jobs_join_out_of_order_restore_records_and_freeze_once() {
         splot_recon::DecodedFrameHashInput::new(&actual).compute_hash(),
         splot_recon::DecodedFrameHashInput::new(&expected).compute_hash(),
     );
+}
+
+#[test]
+fn lazy_owned_filter_jobs_are_deterministic_in_reverse_and_save_only_border_fringes() {
+    for has_lossless in [false, true] {
+        let mut core = switchable_core();
+        core.deblocking_filter_params = None;
+        if has_lossless {
+            core.lossless_info.as_mut().unwrap().has_lossless_segment = true;
+        }
+        let core = Arc::new(core);
+        let run_order = |order: &[usize]| {
+            let mut sink = final_filter_sink_10bit();
+            let progress = progress_of(&mut sink);
+            let setup = sink
+                .into_owned_filter_setup_published(Arc::clone(&core), false, Arc::clone(&progress))
+                .unwrap();
+            let setup = Arc::new(Some(setup));
+            let mut rows = final_rows(&progress);
+            let margin = owned_setup(&setup).window_margin();
+            let jobs = owned_filter_jobs(&setup, &mut rows, order);
+            for job in &jobs {
+                for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                    if let Some((top, bottom)) = job.window.0.plane_row_counts(plane) {
+                        assert!(
+                            top <= margin && bottom <= margin,
+                            "lazy job must store only border fringes (<= {margin}), got ({top}, {bottom})"
+                        );
+                    }
+                }
+            }
+            for job in jobs {
+                run_filter_job(job).unwrap();
+            }
+            drop((rows, progress));
+            let (outcome, _) = OwnedFilterSetup::owned_finish(setup).finish(None);
+            splot_recon::DecodedFrameHashInput::new(&outcome.unwrap().0.unwrap()).compute_hash()
+        };
+
+        let sequential = run_order(&[0, 1, 2]);
+        let reversed = run_order(&[2, 1, 0]);
+        let interleaved = run_order(&[1, 2, 0]);
+        assert_eq!(reversed, sequential, "lossless={has_lossless}");
+        assert_eq!(interleaved, sequential, "lossless={has_lossless}");
+    }
 }
 
 #[test]

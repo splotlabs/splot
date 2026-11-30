@@ -90,6 +90,7 @@ impl TileFilterRecords {
         &mut self,
         deblock_blocks: &mut Vec<crate::filters::deblock::DeblockBlock>,
         chroma_deblock_blocks: &mut crate::filters::deblock::ChromaDeblockRecords,
+        has_sub_pu: &mut [bool; 2],
         tx_skip_records: &mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
         residual_blocks: &[InterResidualBlock],
         chroma_format: ChromaFormatIdc,
@@ -105,6 +106,9 @@ impl TileFilterRecords {
                 );
                 published = marks;
             }
+            let check_sub_pu = self.needs.deblock && leaf.sub_pu_size.is_some();
+            let luma_before = deblock_blocks.len();
+            let chroma_before = chroma_deblock_blocks.len();
             leaf.record_into(
                 deblock_blocks,
                 chroma_deblock_blocks,
@@ -113,6 +117,14 @@ impl TileFilterRecords {
                 chroma_format,
                 residual_blocks,
             )?;
+            if check_sub_pu {
+                if deblock_blocks.len() > luma_before {
+                    has_sub_pu[0] = true;
+                }
+                if chroma_deblock_blocks.len() > chroma_before {
+                    has_sub_pu[1] = true;
+                }
+            }
         }
         if published == [0; 3] {
             deblock_blocks.append(&mut self.deblock_blocks);
@@ -498,6 +510,7 @@ mod tests {
         unit.publish_into(
             &mut frame.deblock_blocks,
             &mut frame.chroma_deblock_blocks,
+            &mut [false; 2],
             &mut frame.tx_skip_records,
             &[block],
             ChromaFormatIdc::Yuv420,
@@ -581,6 +594,7 @@ mod tests {
         unit.publish_into(
             &mut frame.deblock_blocks,
             &mut frame.chroma_deblock_blocks,
+            &mut [false; 2],
             &mut frame.tx_skip_records,
             &[],
             chroma,

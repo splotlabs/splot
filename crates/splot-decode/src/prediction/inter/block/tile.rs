@@ -1748,6 +1748,10 @@ impl ParseProgress {
         self.finished.reset();
         let records = self.records.get_mut();
         records.clear();
+        crate::filters::deblock::clear_streamed_deblock_records(
+            &mut records.deblock_blocks,
+            &mut records.chroma_deblock_blocks,
+        );
         records.reserve_from(buffers.tile_record_capacities());
         self.buffers = Some(Arc::clone(buffers));
         true
@@ -1793,6 +1797,7 @@ impl ParseProgress {
         row.filter_records.publish_into(
             &mut records.deblock_blocks,
             &mut records.chroma_deblock_blocks,
+            &mut records.has_deblock_sub_pu,
             &mut records.tx_skip_records,
             &row.residual_blocks,
             chroma_format,

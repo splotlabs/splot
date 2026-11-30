@@ -834,6 +834,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 row.filter_records.publish_into(
                     &mut records.deblock_blocks,
                     &mut records.chroma_deblock_blocks,
+                    &mut records.has_deblock_sub_pu,
                     &mut records.tx_skip_records,
                     &row.residual_blocks,
                     context.sequence.general.chroma_format_idc,
@@ -1131,9 +1132,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         &self,
         storage: crate::filters::deblock::OwnedDeblockRecords,
         quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
-    ) {
+        lossless_cells: Option<[Vec<bool>; 2]>,
+    ) -> Result<()> {
         let Some(filter) = self.recon.core.deblocking_filter_params else {
-            return;
+            return Ok(());
         };
         let mut deblock = crate::filters::deblock::FrameDeblock::prepare_owned(
             storage,
@@ -1152,17 +1154,32 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             },
         );
         if let Some(deblock) = deblock.as_mut() {
+            deblock.arm_streamed_facts().map_err(|error| {
+                crate::filters::wienerns_lr::recon::deblock_prepare_error(&error)
+            })?;
+            if let Some(lossless_cells) = lossless_cells {
+                deblock
+                    .enable_lossless_grid(lossless_cells)
+                    .map_err(|error| {
+                        crate::filters::wienerns_lr::recon::deblock_prepare_error(&error)
+                    })?;
+            }
             self.parse_progress.take_deblock_records(deblock);
         }
         self.frontier.lock().deblock = deblock;
+        Ok(())
     }
 
-    /// Hands the frontier every deblock record of the finished parse.
-    pub(in crate::prediction::inter::block) fn take_deblock_records(&self) {
+    /// Hands the frontier every deblock record of the finished parse and
+    /// returns the incrementally built lossless grid, if any.
+    pub(in crate::prediction::inter::block) fn take_deblock_records(
+        &self,
+    ) -> Option<crate::filters::lossless::LosslessBlockGrid> {
         self.materialize_rows(self.recon.unit_count);
-        if let Some(deblock) = self.frontier.lock().deblock.as_mut() {
-            self.parse_progress.take_deblock_records(deblock);
-        }
+        let mut frontier = self.frontier.lock();
+        let deblock = frontier.deblock.as_mut()?;
+        self.parse_progress.take_deblock_records(deblock);
+        deblock.take_lossless_grid()
     }
 
     /// Hands the frontier its final-filter setup.
@@ -1172,17 +1189,13 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     /// frontier deblocks without releasing filter stripes.
     pub(in crate::prediction::inter::block) fn attach_filters(
         &self,
-        mut filter_setup: crate::filters::wienerns_lr::recon::OwnedFilterSetup<T>,
+        filter_setup: crate::filters::wienerns_lr::recon::OwnedFilterSetup<T>,
         mut filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
     ) -> Result<()> {
         if Arc::strong_count(&filter_shell) != 1 || filter_shell.as_ref().is_some() {
             return Err(crate::filters::wienerns_lr::recon::lr_pipeline_state_error());
         }
         let mut frontier = self.frontier.lock();
-        if let Some(deblock) = frontier.deblock.as_ref() {
-            let (blocks, chroma) = deblock.records();
-            filter_setup.set_lossless_grid(blocks, chroma)?;
-        }
         let shell = Arc::get_mut(&mut filter_shell)
             .ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)?;
         *shell = Some(filter_setup);
@@ -1202,7 +1215,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         if self.recon.pulled.load(Ordering::Acquire) >= units {
             return;
         }
-        let _pull = self.recon.pull.lock();
+        let pull = self.recon.pull.lock();
         let mut pulled = self.recon.pulled.load(Ordering::Acquire);
         while pulled < units {
             let Some(slot) = self.recon.rows.get(pulled) else {
@@ -1229,6 +1242,12 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             drop(guard);
             pulled += 1;
             self.recon.pulled.store(pulled, Ordering::Release);
+        }
+        drop(pull);
+        if let Some(mut frontier) = self.frontier.try_lock()
+            && let Some(deblock) = frontier.deblock.as_mut()
+        {
+            self.parse_progress.take_deblock_records(deblock);
         }
     }
 

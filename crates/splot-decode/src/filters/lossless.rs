@@ -36,20 +36,42 @@ impl LosslessBlockGrid {
         )
     }
 
+    /// Allocates an empty grid sized to `(mi_rows, mi_cols)`, reusing the
+    /// storage of `[luma, chroma]`.
+    pub(crate) fn new_reusing(
+        (mi_rows, mi_cols): (usize, usize),
+        [luma, chroma]: [Vec<bool>; 2],
+    ) -> Result<Self, LosslessGridError> {
+        Ok(Self {
+            mi_rows,
+            mi_cols,
+            luma: allocate_cells(mi_rows, mi_cols, luma, PlaneId::Y)?,
+            chroma: allocate_cells(mi_rows, mi_cols, chroma, PlaneId::U)?,
+        })
+    }
+
     /// The grid of `luma_blocks` and `chroma_blocks`, laid out in the
     /// storage of `[luma, chroma]`.
     pub(crate) fn from_deblock_blocks_reusing(
         (mi_rows, mi_cols): (usize, usize),
         luma_blocks: &[DeblockBlock],
         chroma_blocks: &[DeblockBlock],
-        [luma, chroma]: [Vec<bool>; 2],
+        cells: [Vec<bool>; 2],
     ) -> Result<Self, LosslessGridError> {
-        Ok(Self {
-            mi_rows,
-            mi_cols,
-            luma: lossless_cells(mi_rows, mi_cols, luma_blocks, luma)?,
-            chroma: lossless_cells(mi_rows, mi_cols, chroma_blocks, chroma)?,
-        })
+        let mut grid = Self::new_reusing((mi_rows, mi_cols), cells)?;
+        grid.paint_luma(luma_blocks);
+        grid.paint_chroma(chroma_blocks);
+        Ok(grid)
+    }
+
+    /// Marks cells covered by lossless luma `blocks`.
+    pub(crate) fn paint_luma(&mut self, blocks: &[DeblockBlock]) {
+        paint_lossless_cells(&mut self.luma, self.mi_rows, self.mi_cols, blocks);
+    }
+
+    /// Marks cells covered by lossless chroma `blocks`.
+    pub(crate) fn paint_chroma(&mut self, blocks: &[DeblockBlock]) {
+        paint_lossless_cells(&mut self.chroma, self.mi_rows, self.mi_cols, blocks);
     }
 
     pub(crate) fn into_cells(self) -> [Vec<bool>; 2] {
@@ -96,11 +118,11 @@ impl LosslessBlockGrid {
     }
 }
 
-fn lossless_cells(
+fn allocate_cells(
     mi_rows: usize,
     mi_cols: usize,
-    blocks: &[DeblockBlock],
     mut cells: Vec<bool>,
+    plane: PlaneId,
 ) -> Result<Vec<bool>, LosslessGridError> {
     let count = mi_rows
         .checked_mul(mi_cols)
@@ -108,29 +130,31 @@ fn lossless_cells(
     cells.clear();
     cells
         .try_reserve_exact(count)
-        .map_err(|_| LosslessGridError::Allocation(splot_recon::PlaneId::Y))?;
+        .map_err(|_| LosslessGridError::Allocation(plane))?;
     cells.resize(count, false);
+    Ok(cells)
+}
 
+fn paint_lossless_cells(
+    cells: &mut [bool],
+    mi_rows: usize,
+    mi_cols: usize,
+    blocks: &[DeblockBlock],
+) {
     for block in blocks {
         if !block.lossless {
             continue;
         }
         let (r, c) = (block.r as usize, block.c as usize);
-        let row_end = r
-            .checked_add(block.n4h as usize)
-            .ok_or(LosslessGridError::Geometry)?
-            .min(mi_rows);
-        let col_end = c
-            .checked_add(block.n4w as usize)
-            .ok_or(LosslessGridError::Geometry)?
-            .min(mi_cols);
+        let row_end = r.saturating_add(block.n4h as usize).min(mi_rows);
+        let col_end = c.saturating_add(block.n4w as usize).min(mi_cols);
         for row in r.min(mi_rows)..row_end {
-            for col in c.min(mi_cols)..col_end {
-                cells[row * mi_cols + col] = true;
+            let base = row * mi_cols;
+            if let Some(span) = cells.get_mut(base + c.min(mi_cols)..base + col_end) {
+                span.fill(true);
             }
         }
     }
-    Ok(cells)
 }
 
 /// Whether any cell of the 8x8 block at `(row, col)`, clipped to the grid,

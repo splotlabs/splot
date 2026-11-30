@@ -364,6 +364,9 @@ pub(crate) struct InterWalkEarly<T: ReconSample> {
     /// The frame records' deblock storage, which the frontier fills from the
     /// records the parse publishes.
     pub(crate) deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
+    /// Recycled lossless grid storage for frames with a lossless segment when
+    /// deblock streams records incrementally.
+    pub(crate) lossless_cells: Option<[Vec<bool>; 2]>,
 }
 
 pub(crate) struct InterFrameStart<'payload, T: ReconSample> {
@@ -504,6 +507,15 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             }
         };
         let previous_segment_ids = super::previous_segment_handle(&core, &reference).cloned();
+        let deblock_active = core
+            .deblocking_filter_params
+            .is_some_and(|filter| filter.apply_deblocking_filter != [false; 4]);
+        let has_lossless = core
+            .lossless_info
+            .as_ref()
+            .is_some_and(|lossless| lossless.has_lossless_segment);
+        let lossless_cells =
+            (deblock_active && has_lossless).then(|| core::mem::take(&mut records.lossless_cells));
         let early = InterWalkEarly {
             core: Arc::clone(&core),
             motion: motion.clone(),
@@ -517,10 +529,9 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             params,
             prelude,
             motion_field,
-            deblock: core
-                .deblocking_filter_params
-                .is_some_and(|filter| filter.apply_deblocking_filter != [false; 4])
+            deblock: deblock_active
                 .then(|| crate::filters::deblock::OwnedDeblockRecords::take_storage(&mut records)),
+            lossless_cells,
         };
         let pending = PendingInterWalk {
             unit,
@@ -816,6 +827,7 @@ impl<T: ReconSample> InterWalkEarly<T> {
             prelude,
             motion_field,
             deblock,
+            lossless_cells,
         } = self;
         let _quantizer_scopes = quantizer.install_frame();
         let (reconstruction, pending) = block::prepare_scheduled_recon(
@@ -836,6 +848,7 @@ impl<T: ReconSample> InterWalkEarly<T> {
             prelude,
             motion_field,
             deblock,
+            lossless_cells,
         )?;
         Ok((reconstruction, pending))
     }
