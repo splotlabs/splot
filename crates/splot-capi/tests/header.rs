@@ -98,6 +98,17 @@ int configure_c(SplotDecoder **out) {
         splot_picture_unref(&copy);
         splot_picture_unref(&pic);
     }
+    SplotDataProps props = {0};
+    rc = splot_send_data(*out, NULL, 0, &props);
+    if (rc == SPLOT_OK) {
+        rc = splot_wait_picture(*out, &pic);
+        if (rc == SPLOT_OK) {
+            splot_picture_unref(&pic);
+        }
+    }
+    splot_drain(*out);
+    splot_flush(*out);
+    splot_close(out);
     return rc;
 }
 "#;
@@ -171,6 +182,17 @@ int configure_cpp(SplotDecoder **out) {
         splot_picture_unref(&copy);
         splot_picture_unref(&pic);
     }
+    SplotDataProps props{};
+    rc = splot_send_data(*out, nullptr, 0, &props);
+    if (rc == SPLOT_OK) {
+        rc = splot_wait_picture(*out, &pic);
+        if (rc == SPLOT_OK) {
+            splot_picture_unref(&pic);
+        }
+    }
+    splot_drain(*out);
+    splot_flush(*out);
+    splot_close(out);
     return rc;
 }
 "#;
