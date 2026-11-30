@@ -98,7 +98,7 @@ impl<T: ReconSample> TileCommit<T> {
         self.ordered.with_installed(|scratch| {
             pixel_commit::replay_recon_row::<T, false>(
                 backend,
-                row,
+                &mut row,
                 &mut self.next,
                 &mut self.decoded_any,
                 scratch,
@@ -106,7 +106,8 @@ impl<T: ReconSample> TileCommit<T> {
                 &mut self.block_decoded,
                 motion,
                 &shared,
-            )
+            )?;
+            Ok(row.into_buffers())
         })
     }
 
@@ -766,7 +767,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
     context: &TileDecodeContext<'_, T>,
     temporal: &TemporalMvContext,
     references: &crate::prediction::inter::PixelReferenceGate<'_, T>,
-    mut buffers: ReconRowBuffers,
+    buffers: ReconRowBuffers,
     motion: &MotionFieldUnits,
     commit: &mut TileCommit<T>,
 ) -> Result<ReconRowBuffers> {
@@ -794,11 +795,12 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 workspace,
             );
         }
+        let mut row = ReconRow::from_buffers(buffers);
         let result = (|| {
             let mut parsed = 0;
             let mut reached_last = false;
             while !reached_last && parsed < unit_count {
-                let (mut row, last) = parser.next_unit(tile, &parse, buffers)?;
+                let last = parser.fill_next_unit(tile, &parse, &mut row)?;
                 #[cfg(feature = "block-evidence")]
                 let tile_index = tile.tile_num() as usize;
                 resolve.resolve_unit(
@@ -829,9 +831,9 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 if row.ordinal != commit.next {
                     return Err(invalid_inter_tile_scheduling_state());
                 }
-                buffers = pixel_commit::replay_recon_row::<T, true>(
+                pixel_commit::replay_recon_row::<T, true>(
                     backend,
-                    row,
+                    &mut row,
                     &mut commit.next,
                     &mut commit.decoded_any,
                     scratch,
@@ -844,7 +846,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
             if !reached_last {
                 return Err(invalid_inter_tile_scheduling_state());
             }
-            Ok(buffers)
+            Ok(())
         })();
         if let Some(workspace) = commit.workspace.as_mut() {
             crate::pipeline::general_intra::swap_general_intra_scratch(
@@ -852,7 +854,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 workspace,
             );
         }
-        result
+        result.map(|()| row.into_buffers())
     })
 }
 
@@ -2324,9 +2326,10 @@ mod tests {
             splot_recon::BitDepth::Eight,
         );
 
+        let mut empty = super::ReconRow::default();
         let empty_result = super::pixel_commit::replay_recon_row::<u8, false>(
             backend,
-            super::ReconRow::default(),
+            &mut empty,
             &mut expected_ordinal,
             &mut decoded_any,
             &mut scratch,
@@ -2338,7 +2341,7 @@ mod tests {
         assert!(empty_result.is_ok());
         assert_eq!(expected_ordinal, 1);
 
-        let nonempty = super::ReconRow {
+        let mut nonempty = super::ReconRow {
             ordinal: 1,
             superblocks: vec![super::ReconSuperblock {
                 origin: [0, 0],
@@ -2350,7 +2353,7 @@ mod tests {
         };
         let nonempty_result = super::pixel_commit::replay_recon_row::<u8, false>(
             backend,
-            nonempty,
+            &mut nonempty,
             &mut expected_ordinal,
             &mut decoded_any,
             &mut scratch,

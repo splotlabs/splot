@@ -17,16 +17,17 @@ use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
 
 use super::deferred_recon;
 use super::temporal::MotionFieldUnits;
-use super::tile::{ReconRow, ReconRowBuffers};
+use super::tile::ReconRow;
 use super::{ReconCommandMut, ReconCommandRef};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
-/// Commits one parsed row into the frame, in tile order.
+/// Commits one parsed row into the frame, in tile order, clearing its buffers
+/// in place for reuse.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     backend: SimdBackend,
-    mut row: ReconRow,
+    row: &mut ReconRow,
     expected_ordinal: &mut usize,
     decoded_any: &mut bool,
     scratch: &mut deferred_recon::InterReconScratch<T>,
@@ -34,7 +35,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     block_decoded: &mut TileBlockDecodedState,
     motion: &MotionFieldUnits,
     shared: &deferred_recon::ReconShared<'_, T>,
-) -> Result<ReconRowBuffers> {
+) -> Result<()> {
     let mut folded = std::mem::take(&mut scratch.temporal);
     folded.clear();
     let mut has_intra = false;
@@ -45,26 +46,26 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         let motion_owed = !row.motion_folded;
         let mut precompute_error = row.take_precompute_error();
         let ReconRow {
-            mut superblocks,
-            mut residual_coeffs,
-            mut entries,
-            mut slots,
-            mut residual_blocks,
-            mut temporal,
-            mut residual_planes,
-            mut filter_records,
+            superblocks,
+            residual_coeffs,
+            entries,
+            slots,
+            residual_blocks,
+            temporal,
+            residual_planes,
+            filter_records,
             ..
         } = row;
         if !superblocks.is_empty() {
             let workspace = workspace
                 .as_deref_mut()
                 .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            for superblock in &superblocks {
+            for superblock in superblocks.iter() {
                 let superblock_entries = entries
                     .get_mut(superblock.entries.clone())
                     .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
                 let last_decoded_reader = superblock_entries.iter().rposition(|entry| match entry
-                    .command(&slots)
+                    .command(slots)
                 {
                     Some(ReconCommandRef::GeneralIntra) => true,
                     Some(ReconCommandRef::Inter(c)) => c.reads_current_frame(),
@@ -85,7 +86,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                     let temporal_clear = if motion_owed {
                         entry.temporal_clear_record(
                             superblock.origin,
-                            &slots,
+                            slots,
                             shared.mi_rows,
                             shared.mi_cols,
                             shared.current_order_hint,
@@ -96,7 +97,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                     if let Some(clear) = temporal_clear {
                         folded.push(clear);
                     }
-                    if let Some(command) = entry.command_mut(&mut slots) {
+                    if let Some(command) = entry.command_mut(slots) {
                         match command {
                             ReconCommandMut::GeneralIntra(command) => {
                                 if !INTRA_INSTALLED && !has_intra {
@@ -108,8 +109,8 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                                 }
                                 command.reconstruct(
                                     backend,
-                                    &mut residual_planes,
-                                    &residual_coeffs,
+                                    residual_planes,
+                                    residual_coeffs,
                                     scratch.general_intra_mut(),
                                     workspace,
                                     block_decoded,
@@ -118,8 +119,8 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                             }
                             ReconCommandMut::Intrabc(command) => command.reconstruct(
                                 backend,
-                                &residual_blocks,
-                                &residual_coeffs,
+                                residual_blocks,
+                                residual_coeffs,
                                 workspace,
                             ),
                             ReconCommandMut::Inter(command) => scratch.reconstruct(
@@ -128,8 +129,8 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                                 &mut CurrentFrameSurface::Frame(workspace),
                                 block_decoded,
                                 &mut folded,
-                                &residual_blocks,
-                                &residual_coeffs,
+                                residual_blocks,
+                                residual_coeffs,
                                 shared,
                             ),
                         }?;
@@ -157,7 +158,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
             has_intra = false;
         }
         if !motion_owed && row_has_entries && !temporal.is_empty() {
-            motion.fold_unit(ordinal, &temporal)?;
+            motion.fold_unit(ordinal, temporal)?;
         }
         if !folded.is_empty() {
             motion.fold_unit(ordinal, &folded)?;
@@ -174,16 +175,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         residual_coeffs.clear();
         temporal.clear();
         filter_records.clear();
-        Ok(ReconRowBuffers {
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            filter_records,
-        })
+        Ok(())
     })();
     if !INTRA_INSTALLED
         && has_intra

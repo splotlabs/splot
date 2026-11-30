@@ -278,6 +278,7 @@ fn failed_frame_rows_left_unclaimed_do_not_pin_the_parse_slot() {
         temporal: Vec::new(),
         residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
         filter_records: TileFilterRecords::default(),
+        has_intrabc: false,
         motion_folded: false,
         failure: ReconRowFailure::None,
     };
@@ -308,6 +309,7 @@ fn out_of_order_units_publish_only_their_contiguous_prefix() {
         temporal: Vec::new(),
         residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
         filter_records: TileFilterRecords::default(),
+        has_intrabc: false,
         motion_folded: false,
         failure: ReconRowFailure::None,
     };
@@ -461,6 +463,7 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
             temporal: Vec::new(),
             residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
             filter_records: core::mem::take(&mut records),
+            has_intrabc: false,
             motion_folded: false,
             failure: ReconRowFailure::None,
         };

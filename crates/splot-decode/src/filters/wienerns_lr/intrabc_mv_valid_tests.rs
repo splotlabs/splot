@@ -580,3 +580,68 @@ fn local_ibc_state_and_slot_reset_across_tiles_without_stale_state() {
     assert_eq!(active.buffers().cur(), (0, 2));
     assert_eq!(active.buffers().stored(), [None; 4]);
 }
+
+#[test]
+fn record_non_intrabc_sb64_matches_leaf_walk_across_partitions() {
+    let assert_same =
+        |sb_col: usize, bru_inactive: bool, leaves: &[(usize, usize, usize, usize, bool)]| {
+            let mut batched = TileLocalIbcState::default();
+            batched.reset_for_tile(0..16, 0..48, 16, false).unwrap();
+            let mut expected = batched.clone();
+
+            if sb_col > 0 {
+                batched.record_non_intrabc_sb64(0, 0, !bru_inactive);
+                expected.begin_superblock(0, !bru_inactive);
+                expected.enter_leaf(0, 0, 16, 16, !bru_inactive);
+            }
+
+            batched.record_non_intrabc_sb64(0, sb_col, bru_inactive);
+            expected.begin_superblock(0, bru_inactive);
+            for &(r, c, w, h, out_of_frame) in leaves {
+                if out_of_frame {
+                    expected.record_out_of_frame(r, sb_col + c, w, h, bru_inactive);
+                } else {
+                    expected.enter_leaf(r, sb_col + c, w, h, bru_inactive);
+                    expected.finish_large_leaf(r, sb_col + c, w, h, bru_inactive);
+                }
+            }
+
+            assert_eq!(batched.buffers().cur(), expected.buffers().cur());
+            assert_eq!(batched.buffers().stored(), expected.buffers().stored());
+            for r in 0..16 {
+                for c in 0..32 {
+                    assert_eq!(
+                        batched.is_coded(r, c),
+                        expected.is_coded(r, c),
+                        "mismatch at ({r}, {c})"
+                    );
+                }
+            }
+        };
+
+    for bru in [false, true] {
+        assert_same(16, bru, &[(0, 0, 16, 16, false)]);
+        assert_same(16, bru, &[(0, 0, 16, 8, false), (8, 0, 16, 8, false)]);
+        assert_same(16, bru, &[(0, 0, 8, 16, false), (0, 8, 8, 16, false)]);
+        assert_same(
+            16,
+            bru,
+            &[
+                (0, 0, 8, 8, false),
+                (0, 8, 8, 8, false),
+                (8, 0, 8, 8, false),
+                (8, 8, 8, 8, true),
+            ],
+        );
+        assert_same(
+            16,
+            bru,
+            &[
+                (0, 0, 16, 4, false),
+                (4, 0, 16, 4, false),
+                (8, 0, 16, 4, false),
+                (12, 0, 16, 4, false),
+            ],
+        );
+    }
+}
