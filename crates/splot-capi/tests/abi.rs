@@ -141,24 +141,28 @@ fn decode(ivf: &[u8], threads: u32) -> (Vec<u8>, Vec<SplotDataProps>) {
         props.push(picture.props);
         assert_eq!(picture.has_film_grain, 0);
         assert_eq!(picture.atlas_count, 0);
-        assert!(picture.atlas.is_null());
         inspect_and_release(picture, |_| {});
     }
     (raw, props)
 }
 
-fn inspect_and_release(
-    mut picture: SplotPicture,
-    inspect: impl FnOnce(Option<&SplotPictureAtlas>),
-) {
+fn inspect_and_release(mut picture: SplotPicture, inspect: impl FnOnce(&SplotPicture)) {
+    inspect(&picture);
     unsafe {
-        inspect(picture.atlas.as_ref());
         splot_picture_unref(&raw mut picture);
+        assert_eq!(picture.provenance, core::mem::zeroed());
     }
-    assert!(
-        picture.internal.is_null() && picture.planes[0].data.is_null() && picture.atlas.is_null()
-    );
+    assert!(picture.internal.is_null() && picture.planes[0].data.is_null());
     assert_eq!(picture.atlas_count, 0);
+}
+
+fn atlas_info(picture: &SplotPicture, index: usize) -> SplotAtlasInfo {
+    let mut info = SplotAtlasInfo::default();
+    assert_eq!(
+        unsafe { splot_picture_atlas_info(picture, index, &raw mut info) },
+        SPLOT_OK
+    );
+    info
 }
 
 fn batch_raw(ivf: &[u8], skip_film_grain: bool) -> Vec<u8> {
@@ -204,10 +208,10 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
                     splot_apply_grain(&raw mut with_grain, &raw const picture),
                     SPLOT_OK
                 );
-                let provenance = *picture.provenance.as_ref().unwrap();
+                let provenance = picture.provenance;
                 splot_picture_unref(&raw mut picture);
-                assert!(picture.provenance.is_null());
-                assert_eq!(*with_grain.provenance.as_ref().unwrap(), provenance);
+                assert_eq!(picture.provenance, core::mem::zeroed());
+                assert_eq!(with_grain.provenance, provenance);
                 assert_eq!(provenance.coded.user_data, 0);
                 assert_eq!(provenance.coded.offset, 138);
                 assert_eq!(provenance.display, provenance.coded);
@@ -221,6 +225,18 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
         assert!(&decoded == expected, "skip_film_grain={skip_film_grain}");
         assert!(applied == grained, "skip_film_grain={skip_film_grain}");
     }
+
+    let mut saw_distinct_display = false;
+    for pic in pictures(FIXTURES[1], 1, 0) {
+        let prov = pic.provenance;
+        if prov.display != prov.coded {
+            saw_distinct_display = true;
+            assert_ne!(prov.sequence_header, prov.coded);
+            assert_ne!(prov.sequence_header, prov.display);
+        }
+        inspect_and_release(pic, |_| {});
+    }
+    assert!(saw_distinct_display);
 }
 
 #[test]
@@ -233,23 +249,19 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
         assert_eq!(pics.len(), 2);
         for picture in pics {
             assert_eq!(picture.atlas_count, 1);
-            inspect_and_release(picture, |snapshot| {
-                let mut info = SplotAtlasInfo::default();
-                assert_eq!(splot_atlas_info(snapshot, 0, Some(&mut info)), SPLOT_OK);
+            inspect_and_release(picture, |picture| unsafe {
+                let info = atlas_info(picture, 0);
                 assert_eq!(info.mode, mode);
                 assert!(info.has_layout && info.has_lcr_offset && info.explicit_segment_ids);
-                // SAFETY: The picture owns each borrowed array for the duration of this call.
-                unsafe {
-                    let ids = core::slice::from_raw_parts(info.segment_ids, info.segment_count);
-                    assert_eq!(ids, if mode == 2 { &[41][..] } else { &[41, 77] });
-                    if mode == 0 {
-                        assert!(info.uniform_spacing && info.single_region_per_segment);
-                        assert_eq!((info.region_columns, info.region_rows), (2, 1));
-                        assert_eq!(
-                            (*info.column_widths_minus_1, *info.row_heights_minus_1),
-                            (63, 63)
-                        );
-                    }
+                let ids = core::slice::from_raw_parts(info.segment_ids, info.segment_count);
+                assert_eq!(ids, if mode == 2 { &[41][..] } else { &[41, 77] });
+                if mode == 0 {
+                    assert!(info.uniform_spacing && info.single_region_per_segment);
+                    assert_eq!((info.region_columns, info.region_rows), (2, 1));
+                    assert_eq!(
+                        (*info.column_widths_minus_1, *info.row_heights_minus_1),
+                        (63, 63)
+                    );
                 }
                 if mode == 2 {
                     assert_eq!((info.width, info.height), (64, 64));
@@ -260,7 +272,7 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
                     for (i, expected_stream) in [3, 7].into_iter().enumerate() {
                         let mut segment = SplotAtlasSegment::default();
                         assert_eq!(
-                            splot_atlas_segment(snapshot, 0, i, Some(&mut segment)),
+                            splot_picture_atlas_segment(picture, 0, i, &raw mut segment),
                             SPLOT_OK
                         );
                         assert!(segment.input_stream_id.present);
@@ -277,17 +289,34 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
 
 #[test]
 fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
-    let pictures = pictures(ATLAS, 3, 0);
-    assert_eq!(pictures.len(), 8);
-    for (n, picture) in pictures.into_iter().enumerate() {
+    let atlas_pictures = pictures(ATLAS, 3, 0);
+    assert_eq!(atlas_pictures.len(), 8);
+    for (n, mut picture) in atlas_pictures.into_iter().enumerate() {
         let xlayer = if n % 2 == 0 { 3 } else { 7 };
         let local = n >= 4 && xlayer == 3;
         assert_eq!(picture.extended_layer_id, xlayer);
         assert_eq!(picture.atlas_count, 1 + usize::from(local));
-        inspect_and_release(picture, |snapshot| {
-            let mut info = SplotAtlasInfo::default();
+        if n == 0 {
+            picture.atlas_count = 999;
+            let saved_planes = picture.planes;
+            let pic_mut = &raw mut picture;
+            unsafe {
+                assert_eq!(
+                    splot_picture_atlas_info(pic_mut, 0, pic_mut.cast::<SplotAtlasInfo>()),
+                    SPLOT_EINVAL
+                );
+                assert_eq!(
+                    splot_picture_atlas_segment(pic_mut, 0, 0, pic_mut.cast::<SplotAtlasSegment>()),
+                    SPLOT_EINVAL
+                );
+            }
+            assert_eq!(picture.planes, saved_planes);
+        } else if n == 1 {
+            picture.atlas_count = 0;
+        }
+        inspect_and_release(picture, |picture| unsafe {
+            let mut info = atlas_info(picture, 0);
             let mut segment = SplotAtlasSegment::default();
-            assert_eq!(splot_atlas_info(snapshot, 0, Some(&mut info)), SPLOT_OK);
             assert!(info.has_layout && !info.external && info.explicit_segment_ids);
             assert_eq!(
                 (info.scope_xlayer_id, info.atlas_id, info.segment_count),
@@ -299,29 +328,105 @@ fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
             assert_eq!(info.segment_index.value, u8::from(xlayer == 7));
             assert_eq!(info.segment_id.value, if xlayer == 3 { 41 } else { 77 });
             assert_eq!(
-                splot_atlas_segment(snapshot, 0, usize::from(xlayer == 7), Some(&mut segment)),
+                splot_picture_atlas_segment(picture, 0, usize::from(xlayer == 7), &raw mut segment),
                 SPLOT_OK
             );
             assert!(segment.input_stream_id.present);
             assert_eq!(segment.input_stream_id.value, xlayer);
             assert_eq!(
-                splot_atlas_segment(snapshot, 0, 2, Some(&mut segment)),
+                splot_picture_atlas_segment(picture, 0, 2, &raw mut segment),
                 SPLOT_EINVAL
             );
+            assert!(!segment.input_stream_id.present && segment.width == 0);
             if local {
-                assert_eq!(splot_atlas_info(snapshot, 1, Some(&mut info)), SPLOT_OK);
+                info = atlas_info(picture, 1);
                 assert!(info.has_layout && info.segment_id.present);
                 assert_eq!((info.scope_xlayer_id, info.atlas_id, info.mode), (3, 5, 2));
                 assert_eq!((info.atlas_offset, info.segment_id.value), (1932, 41));
+            } else {
+                assert_eq!(
+                    splot_picture_atlas_info(picture, 1, &raw mut info),
+                    SPLOT_EINVAL
+                );
+                assert!(!info.has_layout && info.atlas_id == 0);
             }
-            assert_eq!(splot_atlas_info(snapshot, 2, Some(&mut info)), SPLOT_EINVAL);
+            assert_eq!(
+                splot_picture_atlas_info(picture, 2, &raw mut info),
+                SPLOT_EINVAL
+            );
+            assert!(!info.has_layout && info.atlas_id == 0);
         });
     }
-    assert_eq!(
-        splot_atlas_info(None, 0, Some(&mut SplotAtlasInfo::default())),
-        SPLOT_EINVAL
-    );
-    assert_eq!(splot_atlas_info(None, 0, None), SPLOT_EINVAL);
+
+    let mut no_global = Vec::new();
+    let mut start = 0usize;
+    for obu in splot_core::annexb::parse_annex_b_obus(ATLAS).unwrap() {
+        let end = obu.offset.get() as usize + obu.size as usize;
+        if !(obu.header.obu_type == splot_core::types::ObuType::AtlasSegment
+            && obu.header.extended_layer_id.is_global())
+        {
+            no_global.extend_from_slice(&ATLAS[start..end]);
+        }
+        start = end;
+    }
+    let no_global_pics = pictures(&no_global, 1, 0);
+    assert!(!no_global_pics.is_empty());
+    for picture in no_global_pics {
+        assert!(picture.atlas_count >= 1);
+        inspect_and_release(picture, |picture| unsafe {
+            let info = atlas_info(picture, 0);
+            assert_eq!((info.scope_xlayer_id, info.atlas_id), (31, 5));
+            assert!(!info.has_layout);
+            let mut segment = SplotAtlasSegment {
+                width: 99,
+                ..SplotAtlasSegment::default()
+            };
+            assert_eq!(
+                splot_picture_atlas_segment(picture, 0, 0, &raw mut segment),
+                SPLOT_EINVAL
+            );
+            assert_eq!(segment.width, 0);
+        });
+    }
+
+    unsafe {
+        let empty = core::mem::zeroed::<SplotPicture>();
+        let unaligned_pic_buf = [0u64; 64];
+        let unaligned_pic = unaligned_pic_buf
+            .as_ptr()
+            .cast::<SplotPicture>()
+            .wrapping_byte_add(1);
+        let mut info = SplotAtlasInfo::default();
+        let mut segment = SplotAtlasSegment::default();
+        for bad_pic in [ptr::null(), &raw const empty, unaligned_pic] {
+            info.atlas_id = 9;
+            segment.width = 9;
+            assert_eq!(
+                splot_picture_atlas_info(bad_pic, 0, &raw mut info),
+                SPLOT_EINVAL
+            );
+            assert_eq!(info.atlas_id, 0);
+            assert_eq!(
+                splot_picture_atlas_segment(bad_pic, 0, 0, &raw mut segment),
+                SPLOT_EINVAL
+            );
+            assert_eq!(segment.width, 0);
+        }
+        for (pic, bad_info, bad_seg) in [
+            (ptr::null(), ptr::null_mut(), ptr::null_mut()),
+            (
+                &raw const empty,
+                (&raw mut info).wrapping_byte_add(1),
+                (&raw mut segment).wrapping_byte_add(1),
+            ),
+        ] {
+            assert_eq!(splot_picture_atlas_info(pic, 0, bad_info), SPLOT_EINVAL);
+            assert_eq!(
+                splot_picture_atlas_segment(pic, 0, 0, bad_seg),
+                SPLOT_EINVAL
+            );
+        }
+    }
 }
 
 #[test]
@@ -370,10 +475,9 @@ fn external_atlas_input_is_copied_and_flush_restores_it() {
         for (n, picture) in pictures.into_iter().enumerate() {
             let has_local = picture.extended_layer_id == 3 && (pass == 1 || n >= 4);
             assert_eq!(picture.atlas_count, 1 + usize::from(has_local));
-            inspect_and_release(picture, |snapshot| {
+            inspect_and_release(picture, |picture| {
                 if has_local {
-                    let mut local = SplotAtlasInfo::default();
-                    assert_eq!(splot_atlas_info(snapshot, 1, Some(&mut local)), SPLOT_OK);
+                    let local = atlas_info(picture, 1);
                     assert_eq!(local.scope_xlayer_id, 3);
                     assert_eq!(local.external, pass == 1);
                     assert_eq!(local.atlas_offset, if pass == 0 { 1932 } else { 701 });
@@ -455,23 +559,15 @@ fn the_new_fields_keep_the_struct_layouts() {
     assert_eq!(offset_of!(SplotSettings, reserved), 20);
     assert_eq!(
         offset_of!(SplotPicture, atlas_count),
-        offset_of!(SplotPicture, atlas) + size_of::<usize>()
-    );
-    assert_eq!(
-        offset_of!(SplotPicture, provenance),
-        offset_of!(SplotPicture, atlas) + 2 * size_of::<usize>()
+        offset_of!(SplotPicture, provenance) + size_of::<SplotPictureProvenance>()
     );
     assert_eq!(
         offset_of!(SplotPicture, internal),
-        offset_of!(SplotPicture, atlas) + 3 * size_of::<usize>()
+        offset_of!(SplotPicture, atlas_count) + size_of::<usize>()
     );
     assert_eq!(
         size_of::<SplotPicture>(),
         offset_of!(SplotPicture, internal) + size_of::<usize>()
-    );
-    assert_eq!(
-        offset_of!(SplotPicture, internal),
-        offset_of!(SplotPicture, has_film_grain) + 4 * size_of::<usize>()
     );
     assert_eq!(
         offset_of!(SplotPicture, frame_type),
@@ -1792,10 +1888,7 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
         );
         assert_eq!(ref_a.planes, holder.planes);
         assert_eq!(ref_b.planes, holder.planes);
-        assert_eq!(
-            *ref_a.provenance.as_ref().unwrap(),
-            *holder.provenance.as_ref().unwrap()
-        );
+        assert_eq!(ref_a.provenance, holder.provenance);
 
         let mut rest = Vec::new();
         loop {
@@ -1907,10 +2000,7 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                     SPLOT_OK
                 );
                 assert_ne!(applied.planes[0].data, retained.planes[0].data);
-                assert_eq!(
-                    *applied.provenance.as_ref().unwrap(),
-                    *source.provenance.as_ref().unwrap()
-                );
+                assert_eq!(applied.provenance, source.provenance);
 
                 append(&source, &mut orig_raw);
                 append(&retained, &mut ref_raw);
@@ -1942,15 +2032,32 @@ fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_orde
                 splot_picture_ref(&raw mut retained, &raw const source),
                 SPLOT_OK
             );
-            assert_eq!(retained.atlas_count, source.atlas_count);
-            assert_eq!(retained.atlas, source.atlas);
-            splot_picture_unref(&raw mut source);
-            let mut info = SplotAtlasInfo::default();
+            let mut grained = core::mem::zeroed::<SplotPicture>();
             assert_eq!(
-                splot_atlas_info(retained.atlas.as_ref(), 0, Some(&mut info)),
+                splot_apply_grain(&raw mut grained, &raw const source),
                 SPLOT_OK
             );
+            assert_eq!(retained.atlas_count, source.atlas_count);
+            assert_eq!(grained.atlas_count, source.atlas_count);
+            assert_eq!(retained.provenance, source.provenance);
+            assert_eq!(grained.provenance, source.provenance);
+            splot_picture_unref(&raw mut source);
+            let ref_info = atlas_info(&retained, 0);
+            let grain_info = atlas_info(&grained, 0);
+            assert_eq!(
+                (
+                    ref_info.scope_xlayer_id,
+                    ref_info.atlas_id,
+                    ref_info.atlas_offset
+                ),
+                (
+                    grain_info.scope_xlayer_id,
+                    grain_info.atlas_id,
+                    grain_info.atlas_offset
+                )
+            );
             splot_picture_unref(&raw mut retained);
+            splot_picture_unref(&raw mut grained);
         }
     }
 }

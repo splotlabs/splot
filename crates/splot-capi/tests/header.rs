@@ -61,7 +61,14 @@ int configure_c(SplotDecoder **out) {
     rc = splot_get_picture(*out, &pic);
     if (rc == SPLOT_OK) {
         SplotPlaneStorage storage;
+        SplotAtlasInfo atlas_info;
+        SplotAtlasSegment atlas_segment;
         (void)pic.planes[0].width;
+        (void)pic.provenance.coded.offset;
+        (void)pic.provenance.display.offset;
+        (void)pic.provenance.sequence_header.offset;
+        (void)splot_picture_atlas_info(&pic, 0, &atlas_info);
+        (void)splot_picture_atlas_segment(&pic, 0, 0, &atlas_segment);
         rc = splot_picture_plane_storage(&pic, 0, &storage);
         if (rc == SPLOT_OK) {
             rc = splot_picture_ref(&copy, &pic);
@@ -105,7 +112,14 @@ int configure_cpp(SplotDecoder **out) {
     rc = splot_get_picture(*out, &pic);
     if (rc == SPLOT_OK) {
         SplotPlaneStorage storage;
+        SplotAtlasInfo atlas_info;
+        SplotAtlasSegment atlas_segment;
         (void)pic.planes[0].width;
+        (void)pic.provenance.coded.offset;
+        (void)pic.provenance.display.offset;
+        (void)pic.provenance.sequence_header.offset;
+        (void)splot_picture_atlas_info(&pic, 0, &atlas_info);
+        (void)splot_picture_atlas_segment(&pic, 0, 0, &atlas_segment);
         rc = splot_picture_plane_storage(&pic, 0, &storage);
         if (rc == SPLOT_OK) {
             rc = splot_picture_ref(&copy, &pic);
