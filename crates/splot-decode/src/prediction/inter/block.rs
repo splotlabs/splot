@@ -383,7 +383,7 @@ pub(crate) fn derive_inter_block_setup(
         geometry.motion_field_header(&derived_order_hints)
     } else {
         geometry
-            .new_motion_field_in(&derived_order_hints, cell_pool)
+            .new_motion_field(&derived_order_hints, cell_pool)
             .ok_or(inter_allocation!("inter temporal motion field"))?
     };
     let motion_layout = motion_field.layout();

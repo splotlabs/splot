@@ -942,9 +942,6 @@ impl<T: ReconSample> TipOutputStages<T> {
         publish: Option<MotionFieldHandle>,
     ) -> Result<Self> {
         let (mut temporal, mut output) = spares.take();
-        if let Some(buffers) = progress.buffers() {
-            temporal.set_decode_buffers(buffers);
-        }
         let info = geometry.info();
         let inter = core
             .inter
@@ -1108,7 +1105,7 @@ impl<T: ReconSample> TipOutputStages<T> {
             }
             None => motion.reset(
                 geometry
-                    .new_motion_field_in(
+                    .new_motion_field(
                         &hints,
                         progress
                             .buffers()

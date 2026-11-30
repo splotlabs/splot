@@ -104,7 +104,7 @@ pub(super) struct TrajectoryMotionField {
 impl TrajectoryMotionField {
     pub(super) fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, PackedTrajectoryMv::INVALID)?;
+            allocate_temporal_grid(mi_rows, mi_cols, PackedTrajectoryMv::INVALID, None)?;
         Some(Self {
             width8,
             height8,
@@ -190,6 +190,7 @@ impl TrajectoryState {
     }
 
     /// Reads one reference's trajectory vector at a whole-field cell.
+    #[inline]
     pub(super) fn trajectory_cell(
         &self,
         reference: usize,
@@ -422,22 +423,26 @@ pub(crate) struct OwnedTrajectoryScratch {
 }
 
 impl OwnedTrajectoryScratch {
-    pub(crate) fn capacity(&self) -> usize {
-        self.positions.capacity()
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.positions
+            .capacity()
+            .saturating_mul(core::mem::size_of::<TrajectoryPositions>())
     }
 
     /// Clears the scratch for a band of `cells` cells per reference.
-    fn reset(&mut self, cells: usize, reference_count: usize) -> Option<()> {
+    pub(super) fn reset(&mut self, cells: usize, reference_count: usize) -> Option<()> {
         let total = cells.checked_mul(reference_count)?;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.positions.fill(TrajectoryPositions::EMPTY);
             self.epoch = 1;
         }
-        self.positions
-            .try_reserve_exact(total.saturating_sub(self.positions.len()))
-            .ok()?;
-        self.positions.resize(total, TrajectoryPositions::EMPTY);
+        if total > self.positions.len() {
+            self.positions
+                .try_reserve_exact(total - self.positions.len())
+                .ok()?;
+            self.positions.resize(total, TrajectoryPositions::EMPTY);
+        }
         Some(())
     }
 }
@@ -449,8 +454,10 @@ pub(crate) struct OwnedTrajectoryFields {
 }
 
 impl OwnedTrajectoryFields {
-    pub(crate) fn capacity(&self) -> usize {
-        self.cells.capacity()
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.cells
+            .capacity()
+            .saturating_mul(core::mem::size_of::<PackedTrajectoryMv>())
     }
 
     pub(crate) fn clear(&mut self) {
@@ -464,6 +471,7 @@ impl OwnedTrajectoryFields {
     }
 
     /// One reference's trajectory vector at a whole-field cell of this band.
+    #[inline]
     pub(super) fn cell(&self, reference: usize, y8: usize, x8: usize) -> Option<MotionVector> {
         self.rows.cell(&self.cells, reference, y8, x8)
     }

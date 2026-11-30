@@ -9,13 +9,12 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 
 use super::{
-    ChunkLanes, DecodeBuffers, MotionFieldLayout, MotionVector, MvBlockContext, NeighbourCell,
-    NeighbourMvGrid, OrderHintMvContext, OwnedTrajectoryBand, OwnedTrajectoryFields,
-    OwnedTrajectoryScratch, ProjectedFieldBand, ProjectedTemporalMotionCell,
-    ProjectedTemporalMotionField, RelativeProbe, SharedDecodeBuffers, TemporalMotionBand,
-    TemporalMvContext, TemporalProjectionConfig, TemporalProjectionSource, TipReferencePair,
-    derive_mv_from_trajectories, fill_temporal_sampling_gaps, prepare_tip_field, project_mv,
-    project_temporal_motion_field, selection,
+    ChunkLanes, DecodeBuffers, MotionFieldLayout, MotionVector, OwnedTrajectoryBand,
+    OwnedTrajectoryFields, ProjectedFieldBand, ProjectedTemporalMotionCell,
+    ProjectedTemporalMotionField, TemporalMotionBand, TemporalMvContext, TemporalProjectionConfig,
+    TemporalProjectionSource, TipReferencePair, TrajectoryState, derive_mv_from_trajectories,
+    fill_temporal_sampling_gaps, prepare_tip_field, project_mv, project_temporal_motion_field,
+    selection,
 };
 
 #[derive(Debug)]
@@ -23,7 +22,6 @@ pub(super) struct BandedTemporalContext {
     pub(super) layout: MotionFieldLayout,
     pub(super) bands: Vec<TemporalBandSlot>,
     pub(super) lanes: Mutex<Box<ChunkLanes>>,
-    pub(super) buffers: Option<SharedDecodeBuffers>,
 }
 
 #[derive(Debug, Default)]
@@ -87,52 +85,9 @@ impl BandedTemporalContext {
         self.row(y8)?.get(x8).copied()
     }
 
-    pub(super) fn trajectory_cell(
-        &self,
-        reference: usize,
-        y8: usize,
-        x8: usize,
-    ) -> Option<MotionVector> {
-        if y8 >= self.layout.height8() || x8 >= self.layout.width8() {
-            return None;
-        }
-        let guard = self.bands.get(self.band_index(y8))?.trajectories.lock();
-        guard.as_ref()?.cell(reference, y8, x8)
-    }
-
     fn fail(&self) {
         for band in &self.bands {
             let _ = band.published.set(None);
-        }
-    }
-}
-
-struct TrajectoryScratchLease<'a> {
-    buffers: Option<&'a DecodeBuffers>,
-    scratch: Option<OwnedTrajectoryScratch>,
-}
-
-impl<'a> TrajectoryScratchLease<'a> {
-    fn acquire(buffers: Option<&'a DecodeBuffers>, cells: usize) -> Self {
-        let scratch = buffers
-            .map(|buffers| buffers.take_trajectory_scratch(cells))
-            .unwrap_or_default();
-        Self {
-            buffers,
-            scratch: Some(scratch),
-        }
-    }
-
-    fn scratch_mut(&mut self) -> &mut OwnedTrajectoryScratch {
-        self.scratch
-            .get_or_insert_with(OwnedTrajectoryScratch::default)
-    }
-}
-
-impl Drop for TrajectoryScratchLease<'_> {
-    fn drop(&mut self) {
-        if let (Some(buffers), Some(scratch)) = (self.buffers, self.scratch.take()) {
-            buffers.give_trajectory_scratch(scratch);
         }
     }
 }
@@ -224,104 +179,117 @@ impl TemporalBandPlan {
             height8: row_count,
             cells: field_cells,
         };
-        let buffers = banded.buffers.as_ref().map(|shared| shared.0.as_ref());
-        let mut scratch_lease = if self.config.enable_trajectory {
-            let total_trajectory_cells = cells
-                .checked_mul(context.ref_order_hints.len())
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            Some(TrajectoryScratchLease::acquire(
-                buffers,
-                total_trajectory_cells,
-            ))
-        } else {
-            None
-        };
-        let mut trajectories = if let Some(lease) = scratch_lease.as_mut() {
-            let total_trajectory_cells = cells.saturating_mul(context.ref_order_hints.len());
-            let pooled_fields =
-                buffers.and_then(|b| b.take_trajectory_fields(total_trajectory_cells));
-            Some(OwnedTrajectoryBand::new(
-                width8,
-                self.layout.height8(),
-                rows.start,
-                row_count,
-                context.ref_order_hints.len(),
-                self.config.step,
-                self.config.unit_size8,
-                pooled_fields,
-                lease.scratch_mut(),
-            )?)
-        } else {
-            None
-        };
-        let outcome = (|| -> crate::Result<()> {
-            let mut output = ProjectedFieldBand {
-                cells: &mut field.cells,
-                width8,
-                height8: self.layout.height8(),
-                row_base: rows.start,
+        let buffers = context.buffers.as_ref().map(|shared| shared.0.as_ref());
+        let mut scratch = self.config.enable_trajectory.then(|| {
+            buffers
+                .map(DecodeBuffers::take_trajectory_scratch)
+                .unwrap_or_default()
+        });
+        let outcome = (|| -> crate::Result<Option<OwnedTrajectoryFields>> {
+            let mut trajectories = if let Some(scratch) = scratch.as_mut() {
+                let pooled_fields = buffers.and_then(DecodeBuffers::take_trajectory_fields);
+                Some(OwnedTrajectoryBand::new(
+                    width8,
+                    self.layout.height8(),
+                    rows.start,
+                    row_count,
+                    context.ref_order_hints.len(),
+                    self.config.step,
+                    self.config.unit_size8,
+                    pooled_fields,
+                    scratch,
+                )?)
+            } else {
+                None
             };
-            let mut lanes = banded.lanes.lock();
-            for (pass, projection) in self.projections.iter().flatten().enumerate() {
-                if index >= projection.source_layout.band_count() {
-                    continue;
-                }
-                let source = source_band(projection.slot, index)
-                    .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-                if source.layout != projection.source_layout
-                    || source.row_base8 != projection.source_layout.rows8(index).start
-                {
-                    return Err(
-                        crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
+            let inner = (|| -> crate::Result<()> {
+                let mut output = ProjectedFieldBand {
+                    cells: &mut field.cells,
+                    width8,
+                    height8: self.layout.height8(),
+                    row_base: rows.start,
+                };
+                let mut lanes = banded.lanes.lock();
+                for (pass, projection) in self.projections.iter().flatten().enumerate() {
+                    if index >= projection.source_layout.band_count() {
+                        continue;
+                    }
+                    let source = source_band(projection.slot, index)
+                        .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+                    if source.layout != projection.source_layout
+                        || source.row_base8 != projection.source_layout.rows8(index).start
+                    {
+                        return Err(
+                            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
+                        );
+                    }
+                    let mut trajectory = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
+                    project_temporal_motion_field(
+                        backend,
+                        &mut lanes,
+                        &projection.source,
+                        source,
+                        rows.clone(),
+                        (self.config.step, self.config.unit_size8),
+                        trajectory.as_mut().map(|band| (band, pass != 0)),
+                        &mut output,
                     );
                 }
-                let mut trajectory = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
-                project_temporal_motion_field(
-                    backend,
-                    &mut lanes,
-                    &projection.source,
-                    source,
-                    rows.clone(),
-                    (self.config.step, self.config.unit_size8),
-                    trajectory.as_mut().map(|band| (band, pass != 0)),
-                    &mut output,
-                );
-            }
-            drop(lanes);
-            if self.tip_mode {
-                if let Some(references) = self.tip {
-                    prepare_tip_field(
-                        backend,
+                drop(lanes);
+                if self.tip_mode {
+                    if let Some(references) = self.tip {
+                        prepare_tip_field(
+                            backend,
+                            &mut field,
+                            references,
+                            self.config.step,
+                            self.config.unit_size8,
+                            self.fill_tip_holes,
+                        )?;
+                    }
+                } else {
+                    fill_temporal_sampling_gaps(
                         &mut field,
-                        references,
                         self.config.step,
                         self.config.unit_size8,
-                        self.fill_tip_holes,
-                    )?;
+                    );
                 }
-            } else {
-                fill_temporal_sampling_gaps(&mut field, self.config.step, self.config.unit_size8);
+                Ok(())
+            })();
+            let finished = trajectories.map(OwnedTrajectoryBand::finish);
+            if let Err(error) = inner {
+                if let (Some(fields), Some(buffers)) = (finished, buffers) {
+                    buffers.give_trajectory_fields(fields);
+                }
+                return Err(error);
             }
-            Ok(())
+            Ok(finished)
         })();
-        let finished_trajectories = trajectories.map(OwnedTrajectoryBand::finish);
-        if let Err(error) = outcome {
-            if let (Some(fields), Some(buffers)) = (finished_trajectories, buffers) {
-                buffers.give_trajectory_fields(fields);
-            }
-            *band.spare.lock() = Some(TemporalBandResult {
-                row_base8: rows.start,
-                field: core::mem::take(&mut field.cells),
-            });
-            return Err(error);
+        if let (Some(buffers), Some(scratch)) = (buffers, scratch) {
+            buffers.give_trajectory_scratch(scratch);
         }
-        *band.trajectories.lock() = finished_trajectories;
         let result = TemporalBandResult {
             row_base8: rows.start,
             field: core::mem::take(&mut field.cells),
         };
-        let _ = band.published.set(Some(result));
-        Ok(())
+        match outcome {
+            Ok(finished_trajectories) => {
+                *band.trajectories.lock() = finished_trajectories;
+                if let Err(Some(result)) = band.published.set(Some(result)) {
+                    *band.spare.lock() = Some(result);
+                    if let (Some(fields), Some(buffers)) =
+                        (band.trajectories.lock().take(), buffers)
+                    {
+                        buffers.give_trajectory_fields(fields);
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                *band.spare.lock() = Some(result);
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn fail(context: &TemporalMvContext) {
@@ -331,60 +299,54 @@ impl TemporalBandPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TrajectoryView<'a> {
+    None,
+    Whole(&'a TrajectoryState),
+    Band(&'a OwnedTrajectoryFields),
+}
+
 /// Read-only resolve-pass view of a [`TemporalMvContext`] with the active
 /// band's trajectory grid borrowed directly off the slot.
 #[derive(Clone, Copy)]
 pub(crate) struct TemporalMvView<'a> {
     pub(super) context: &'a TemporalMvContext,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) band_trajectories: Option<&'a OwnedTrajectoryFields>,
+    pub(super) trajectories: TrajectoryView<'a>,
+}
+
+impl core::ops::Deref for TemporalMvView<'_> {
+    type Target = TemporalMvContext;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.context
+    }
 }
 
 impl TemporalMvView<'_> {
-    pub(crate) fn order_hint_mv_context(&self) -> OrderHintMvContext<'_> {
-        self.context.order_hint_mv_context()
-    }
-
-    fn trajectory_cell(&self, reference: usize, y8: usize, x8: usize) -> Option<MotionVector> {
-        if let Some(trajectories) = self.band_trajectories {
-            return trajectories.cell(reference, y8, x8);
+    #[cfg(test)]
+    pub(super) fn band_trajectories(&self) -> Option<&OwnedTrajectoryFields> {
+        match self.trajectories {
+            TrajectoryView::Band(fields) => Some(fields),
+            TrajectoryView::None | TrajectoryView::Whole(_) => None,
         }
-        self.context.trajectory_cell(reference, y8, x8)
     }
 
-    pub(in super::super) fn tip_references(&self) -> Option<TipReferencePair> {
-        self.context.tip_references()
-    }
-
-    pub(in super::super) fn tip_spatial_mvs(
+    #[inline]
+    pub(super) fn trajectory_cell(
         &self,
-        grid: &NeighbourMvGrid,
-        block: &MvBlockContext,
-        probe: RelativeProbe,
-        cell: &NeighbourCell,
-    ) -> Option<[MotionVector; 2]> {
-        self.context.tip_spatial_mvs(grid, block, probe, cell)
-    }
-
-    pub(in super::super) fn tip_spatial_single_candidates(
-        &self,
-        grid: &NeighbourMvGrid,
-        block: &MvBlockContext,
-        probe: RelativeProbe,
-        cell: &NeighbourCell,
-    ) -> Option<[(i8, MotionVector); 2]> {
-        self.context
-            .tip_spatial_single_candidates(grid, block, probe, cell)
-    }
-
-    pub(in super::super) fn derive_tip_base_mv(
-        &self,
-        references: [i8; 2],
-        mvs: [MotionVector; 2],
+        reference: usize,
+        y8: usize,
+        x8: usize,
     ) -> Option<MotionVector> {
-        self.context.derive_tip_base_mv(references, mvs)
+        match self.trajectories {
+            TrajectoryView::None => None,
+            TrajectoryView::Whole(state) => state.trajectory_cell(reference, y8, x8),
+            TrajectoryView::Band(fields) => fields.cell(reference, y8, x8),
+        }
     }
 
+    #[inline]
     pub(in super::super) fn motion_field_mv(
         &self,
         ref_frame: i8,
@@ -451,6 +413,7 @@ impl TemporalMvView<'_> {
         Some(derived)
     }
 
+    #[inline]
     pub(in super::super) fn single_ref_weight(&self, ref_frame: i8) -> Option<u32> {
         let dist = self.context.ref_relative_dist(ref_frame)?;
         Some(if dist.abs() <= 2 { 2 } else { 1 })
@@ -469,7 +432,10 @@ impl BandTrajectoriesGuard<'_> {
     pub(crate) fn view(&self) -> TemporalMvView<'_> {
         TemporalMvView {
             context: self.context,
-            band_trajectories: self.trajectories.as_ref(),
+            trajectories: match &self.trajectories {
+                Some(fields) => TrajectoryView::Band(fields),
+                None => TrajectoryView::None,
+            },
         }
     }
 
@@ -484,8 +450,8 @@ impl BandTrajectoriesGuard<'_> {
 
 impl Drop for BandTrajectoriesGuard<'_> {
     fn drop(&mut self) {
-        if let (Some(trajectories), Some(banded)) = (self.trajectories.take(), &self.context.banded)
-            && let Some(shared) = &banded.buffers
+        if let (Some(trajectories), Some(shared)) =
+            (self.trajectories.take(), &self.context.buffers)
         {
             shared.0.give_trajectory_fields(trajectories);
         }

@@ -63,14 +63,14 @@ fn temporal_grid_cell_count_fits_at_maximum_frame_size() {
     let max_frame_dimension = 1_usize << 16;
     let max_mi_dimension = 2 * ((max_frame_dimension + 7) >> 3);
     let (width8, height8, cells) =
-        allocate_temporal_grid(max_mi_dimension, max_mi_dimension, ()).unwrap();
+        allocate_temporal_grid(max_mi_dimension, max_mi_dimension, (), None).unwrap();
     assert_eq!((width8, height8), (8192, 8192));
     assert_eq!(cells.len(), width8 * height8);
 }
 
 #[test]
 fn temporal_grid_rejects_impossible_capacity() {
-    assert!(allocate_temporal_grid(1, usize::MAX, 0u8).is_none());
+    assert!(allocate_temporal_grid(1, usize::MAX, 0u8, None).is_none());
 }
 
 #[test]
@@ -1858,8 +1858,9 @@ fn trajectories_do_not_change_the_projected_motion_field() {
     let traced = project(true);
     let untraced = project(false);
 
+    let traced_view = traced.view();
     assert!((0..2).any(|reference| {
-        (0..4).any(|y8| (0..4).any(|x8| traced.trajectory_cell(reference, y8, x8).is_some()))
+        (0..4).any(|y8| (0..4).any(|x8| traced_view.trajectory_cell(reference, y8, x8).is_some()))
     }));
     assert!(untraced.trajectories.is_none());
     assert!(traced.field.cells.iter().any(|cell| cell.valid));
@@ -1952,7 +1953,8 @@ fn frame_temporal_storage_reuses_bands_and_clears_previous_products() {
                 .as_ref()
                 .unwrap();
             assert!(result.field.iter().all(|cell| !cell.valid));
-            assert_eq!(context.trajectory_cell(0, result.row_base8, 0), None);
+            let guard = context.acquire_band_trajectories(index);
+            assert_eq!(guard.view().trajectory_cell(0, result.row_base8, 0), None);
             let address = result.field.as_ptr();
             if iteration == 0 {
                 addresses.push(address);
@@ -2086,30 +2088,146 @@ fn banded_trajectory_scratch_and_fields_return_to_decode_buffers() {
     })
     .unwrap();
 
-    // Scratch returned right after projection; fields remain available while resolving.
     let guard = context.acquire_band_trajectories(0);
-    assert!(guard.view().band_trajectories.is_some());
+    assert!(guard.view().band_trajectories().is_some());
     guard.retain();
 
     let guard = context.acquire_band_trajectories(0);
-    let fields_ptr = guard.view().band_trajectories.unwrap().cells_ptr();
+    let fields_ptr = guard.view().band_trajectories().unwrap().cells_ptr();
     drop(guard);
     assert!(
         context
             .acquire_band_trajectories(0)
             .view()
-            .band_trajectories
+            .band_trajectories()
             .is_none()
     );
 
-    // Next band projection reuses the released fields allocation from DecodeBuffers.
     crate::test_support::with_auto_backend!(backend => {
         plan.project(backend, &context, 1, |_, _| None)
     })
     .unwrap();
     let second_guard = context.acquire_band_trajectories(1);
     assert_eq!(
-        second_guard.view().band_trajectories.unwrap().cells_ptr(),
+        second_guard.view().band_trajectories().unwrap().cells_ptr(),
         fields_ptr
     );
+}
+
+#[test]
+fn temporal_motion_field_retire_bands_recycles_without_double_recycle_on_drop() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let pool = Arc::clone(buffers.temporal_cells());
+    let mut field = TemporalMotionField::new_with_metadata_in(
+        32,
+        32,
+        true,
+        (128, 128),
+        &[Some(1)],
+        Some(Arc::clone(&pool)),
+    )
+    .unwrap();
+    let ptr = field.contiguous_cells().as_ptr();
+    field.retire_bands();
+    let recycled = pool.take().unwrap();
+    assert_eq!(recycled.as_ptr(), ptr);
+    assert!(pool.take().is_none());
+
+    drop(field);
+    assert!(pool.take().is_none());
+}
+
+#[test]
+fn banded_projection_returns_scratch_and_fields_on_error() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
+    let mut context = TemporalMvContext::empty();
+    context.set_decode_buffers(&buffers);
+    let source = TemporalMotionField::metadata_only(layout, true, (128, 128), &[Some(1)]);
+    let other = TemporalMotionField::metadata_only(layout, true, (128, 128), &[Some(3)]);
+    let metadata = [Some(source.metadata()), Some(other.metadata())];
+    let plan = context
+        .begin_banded_refresh(
+            layout,
+            2,
+            TemporalProjectionConfig {
+                frame_size: (128, 128),
+                step: 1,
+                unit_size8: 8,
+                enable_tip: false,
+                enable_trajectory: true,
+                reduced: false,
+                bru_ref: None,
+            },
+            &[0, 1],
+            &[true, true],
+            &[3, 1],
+            &metadata,
+            &[Some(layout), Some(layout)],
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    let result = crate::test_support::with_auto_backend!(backend => {
+        plan.project(backend, &context, 0, |_, _| None)
+    });
+    assert!(result.is_err());
+    assert!(buffers.take_trajectory_fields().is_some());
+    assert!(buffers.take_trajectory_scratch().capacity_bytes() > 0);
+}
+
+#[test]
+fn temporal_mv_view_uses_none_trajectory_mode_when_trajectories_disabled() {
+    let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
+    let mut context = TemporalMvContext::empty();
+    let plan = context
+        .begin_banded_refresh(
+            layout,
+            1,
+            TemporalProjectionConfig {
+                frame_size: (128, 128),
+                step: 1,
+                unit_size8: 8,
+                enable_tip: false,
+                enable_trajectory: false,
+                reduced: false,
+                bru_ref: None,
+            },
+            &[0],
+            &[true],
+            &[0],
+            &[None],
+            &[None],
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    crate::test_support::with_auto_backend!(backend => {
+        plan.project(backend, &context, 0, |_, _| None)
+    })
+    .unwrap();
+    let guard = context.acquire_band_trajectories(0);
+    let view = guard.view();
+    assert!(matches!(view.trajectories, TrajectoryView::None));
+    assert!(view.band_trajectories().is_none());
+    assert!(view.trajectory_cell(0, 0, 0).is_none());
+}
+
+#[test]
+fn trajectory_scratch_reset_preserves_length_across_short_band() {
+    let mut scratch = OwnedTrajectoryScratch::default();
+    scratch.reset(32, 2).unwrap();
+    let full_len = scratch.positions.len();
+    let full_cap = scratch.positions.capacity();
+    assert_eq!(full_len, 64);
+
+    scratch.reset(8, 2).unwrap();
+    assert_eq!(scratch.positions.len(), full_len);
+    assert_eq!(scratch.positions.capacity(), full_cap);
+
+    scratch.reset(32, 2).unwrap();
+    assert_eq!(scratch.positions.len(), full_len);
+    assert_eq!(scratch.positions.capacity(), full_cap);
 }

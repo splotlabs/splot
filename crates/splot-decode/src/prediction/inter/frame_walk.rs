@@ -145,13 +145,6 @@ impl FrameDecodeGeometry {
     pub(crate) fn new_motion_field(
         self,
         reference_order_hints: &[Option<u32>],
-    ) -> Option<TemporalMotionField> {
-        self.new_motion_field_in(reference_order_hints, None)
-    }
-
-    pub(crate) fn new_motion_field_in(
-        self,
-        reference_order_hints: &[Option<u32>],
         cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
     ) -> Option<TemporalMotionField> {
         let coded_size = self.info.coded_luma_size();

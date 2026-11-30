@@ -89,7 +89,7 @@ impl CompoundDerivedMvState {
         candidates: [Option<(i8, MotionVector)>; 2],
         global_mv: [bool; 2],
         global_mvs: [MotionVector; 2],
-        temporal: Option<TemporalMvView<'_>>,
+        temporal: Option<&TemporalMvView<'_>>,
     ) {
         let source = CompoundDerivedSource {
             candidates,
@@ -105,7 +105,7 @@ impl CompoundDerivedMvState {
         &mut self,
         block: &MvBlockContext,
         global_mvs: [MotionVector; 2],
-        temporal: Option<TemporalMvView<'_>>,
+        temporal: Option<&TemporalMvView<'_>>,
     ) {
         let pending = core::mem::replace(&mut self.pending, FixedStack::new());
         for source in pending.iter() {
@@ -125,7 +125,7 @@ impl CompoundDerivedMvState {
         candidates: [Option<(i8, MotionVector)>; 2],
         global_mv: [bool; 2],
         global_mvs: [MotionVector; 2],
-        temporal: Option<TemporalMvView<'_>>,
+        temporal: Option<&TemporalMvView<'_>>,
     ) {
         let Some(ref_frame1) = block.ref_frame1 else {
             return;
@@ -202,7 +202,7 @@ impl CompoundDerivedMvState {
         &mut self,
         block: &MvBlockContext,
         global_mvs: [MotionVector; 2],
-        temporal: Option<TemporalMvView<'_>>,
+        temporal: Option<&TemporalMvView<'_>>,
         entries: &mut FixedStack<CompoundMvStackEntry, MAX_REF_MV_STACK_SIZE>,
         max_ref_mv_count: usize,
         prune_count: &mut usize,
@@ -239,7 +239,7 @@ struct DerivedSource {
 const PENDING_SOURCES: usize = 8;
 
 pub(super) struct DerivedMvState<'a> {
-    temporal: Option<TemporalMvView<'a>>,
+    temporal: Option<&'a TemporalMvView<'a>>,
     order_hints: Option<OrderHintMvContext<'a>>,
     entries: FixedStack<MotionVector, MAX_DR_STACK_SIZE>,
     prune_count: usize,
@@ -250,7 +250,7 @@ pub(super) struct DerivedMvState<'a> {
 
 impl<'a> DerivedMvState<'a> {
     pub(super) fn new(
-        temporal: Option<TemporalMvView<'a>>,
+        temporal: Option<&'a TemporalMvView<'a>>,
         order_hints: Option<OrderHintMvContext<'a>>,
         global_mv: MotionVector,
     ) -> Self {
@@ -346,7 +346,7 @@ impl<'a> DerivedMvState<'a> {
         }
     }
 
-    pub(super) const fn temporal(&self) -> Option<TemporalMvView<'a>> {
+    pub(super) const fn temporal(&self) -> Option<&'a TemporalMvView<'a>> {
         self.temporal
     }
 
@@ -519,8 +519,9 @@ mod tests {
             mi_rows: 16,
             mi_cols: 16,
         };
-        let mut deferred = DerivedMvState::new(Some(temporal.view()), None, MotionVector::ZERO);
-        let mut eager = DerivedMvState::new(Some(temporal.view()), None, MotionVector::ZERO);
+        let temporal_view = temporal.view();
+        let mut deferred = DerivedMvState::new(Some(&temporal_view), None, MotionVector::ZERO);
+        let mut eager = DerivedMvState::new(Some(&temporal_view), None, MotionVector::ZERO);
         let mvs = (0..PENDING_SOURCES as i32 + 3).map(|i| MotionVector {
             row: 1,
             col: (i - 1).max(0),

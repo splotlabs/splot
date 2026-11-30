@@ -13,64 +13,36 @@ use crate::prediction::inter::{
     TemporalMotionBlock, TemporalMvContext, TileParseState,
 };
 
-/// Upper bound on items held per context pool.
 const MAX_POOLED_ITEMS: usize = 16;
+const MAX_POOLED_BYTES: usize = 16 << 20;
 
-/// Upper bound on cell count kept in a context pool.
-const MAX_POOLED_CELLS: usize = 1 << 24;
-
-/// Shared bounded capacity pool for a single decode context.
+/// Byte-capped LIFO pool shared by one decode context.
 #[derive(Debug)]
-pub(crate) struct BoundedCapacityPool<T> {
-    items: Mutex<Vec<T>>,
-    limit: usize,
-}
+pub(crate) struct BufferPool<T>(Mutex<Vec<T>>);
 
-impl<T> Default for BoundedCapacityPool<T> {
+impl<T> Default for BufferPool<T> {
     fn default() -> Self {
-        Self {
-            items: Mutex::new(Vec::new()),
-            limit: MAX_POOLED_ITEMS,
-        }
+        Self(Mutex::new(Vec::new()))
     }
 }
 
-impl<T> BoundedCapacityPool<T> {
-    pub(crate) fn take(&self, needed: usize, capacity_of: impl Fn(&T) -> usize) -> Option<T> {
-        let mut items = self.items.lock();
-        let index = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| capacity_of(item) > 0)
-            .min_by_key(|(_, item)| match capacity_of(item) {
-                capacity if capacity >= needed && capacity / 2 <= needed => (0, capacity),
-                capacity if capacity < needed => (1, usize::MAX - capacity),
-                capacity => (2, capacity),
-            })
-            .map(|(index, _)| index)?;
-        Some(items.swap_remove(index))
+impl<T> BufferPool<T> {
+    pub(crate) fn take(&self) -> Option<T> {
+        self.0.lock().pop()
     }
 
-    pub(crate) fn give(&self, item: T, capacity_of: impl Fn(&T) -> usize) {
-        let capacity = capacity_of(&item);
-        if capacity == 0 || capacity > MAX_POOLED_CELLS {
+    pub(crate) fn give(&self, item: T, capacity_bytes: usize) {
+        if capacity_bytes == 0 || capacity_bytes > MAX_POOLED_BYTES {
             return;
         }
-        let mut items = self.items.lock();
-        if items.len() < self.limit {
+        let mut items = self.0.lock();
+        if items.len() < MAX_POOLED_ITEMS {
             items.push(item);
-        } else if let Some((smallest_index, smallest)) = items
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, existing)| capacity_of(existing))
-            && capacity > capacity_of(smallest)
-        {
-            items[smallest_index] = item;
         }
     }
 }
 
-pub(crate) type TemporalCellPool = BoundedCapacityPool<Vec<StoredTemporalCell>>;
+pub(crate) type TemporalCellPool = BufferPool<Vec<StoredTemporalCell>>;
 
 /// A frame walk's temporal context and motion records.
 pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
@@ -94,8 +66,8 @@ pub(crate) struct DecodeBuffers {
     /// One walk's temporal state for the whole decode: the inter and TIP output
     /// walks take turns, so a copy per walk or lane is memory nobody reads.
     walk_temporal: Mutex<Option<WalkTemporal>>,
-    trajectory_scratch: BoundedCapacityPool<OwnedTrajectoryScratch>,
-    trajectory_fields: BoundedCapacityPool<OwnedTrajectoryFields>,
+    trajectory_scratch: BufferPool<OwnedTrajectoryScratch>,
+    trajectory_fields: BufferPool<OwnedTrajectoryFields>,
     temporal_cells: Arc<TemporalCellPool>,
 }
 
@@ -181,26 +153,23 @@ impl DecodeBuffers {
         }
     }
 
-    pub(crate) fn take_trajectory_scratch(&self, cells: usize) -> OwnedTrajectoryScratch {
-        self.trajectory_scratch
-            .take(cells, OwnedTrajectoryScratch::capacity)
-            .unwrap_or_default()
+    pub(crate) fn take_trajectory_scratch(&self) -> OwnedTrajectoryScratch {
+        self.trajectory_scratch.take().unwrap_or_default()
     }
 
     pub(crate) fn give_trajectory_scratch(&self, scratch: OwnedTrajectoryScratch) {
-        self.trajectory_scratch
-            .give(scratch, OwnedTrajectoryScratch::capacity);
+        let bytes = scratch.capacity_bytes();
+        self.trajectory_scratch.give(scratch, bytes);
     }
 
-    pub(crate) fn take_trajectory_fields(&self, cells: usize) -> Option<OwnedTrajectoryFields> {
-        self.trajectory_fields
-            .take(cells, OwnedTrajectoryFields::capacity)
+    pub(crate) fn take_trajectory_fields(&self) -> Option<OwnedTrajectoryFields> {
+        self.trajectory_fields.take()
     }
 
     pub(crate) fn give_trajectory_fields(&self, mut fields: OwnedTrajectoryFields) {
         fields.clear();
-        self.trajectory_fields
-            .give(fields, OwnedTrajectoryFields::capacity);
+        let bytes = fields.capacity_bytes();
+        self.trajectory_fields.give(fields, bytes);
     }
 
     pub(crate) fn temporal_cells(&self) -> &Arc<TemporalCellPool> {
@@ -235,5 +204,30 @@ pub(crate) fn fit_list<E>(list: &mut Vec<E>, typical: usize) {
     let floor = (8 << 10) / core::mem::size_of::<E>().max(1);
     if list.capacity() < typical || list.capacity() > keep.saturating_add(keep / 2).max(floor) {
         *list = Vec::with_capacity(keep);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_pool_rejects_zero_and_oversized_and_caps_item_count() {
+        let pool = BufferPool::<u32>::default();
+        pool.give(1, 0);
+        assert!(pool.take().is_none());
+
+        pool.give(2, MAX_POOLED_BYTES + 1);
+        assert!(pool.take().is_none());
+
+        for value in 0..(MAX_POOLED_ITEMS + 4) {
+            pool.give(value as u32, 64);
+        }
+        let mut popped = Vec::new();
+        while let Some(item) = pool.take() {
+            popped.push(item);
+        }
+        assert_eq!(popped.len(), MAX_POOLED_ITEMS);
+        assert_eq!(popped.first().copied(), Some((MAX_POOLED_ITEMS - 1) as u32));
     }
 }

@@ -747,6 +747,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
 ) -> Result<()> {
     references.wait()?;
     let parse = context.parse();
+    let temporal_view = temporal.view();
     pending.clear();
     let mut parsed = 0;
     let mut reached_last = false;
@@ -759,7 +760,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 resolve.resolve_unit(
                     &mut parser.mv_grid,
                     context,
-                    temporal.view(),
+                    &temporal_view,
                     row,
                     tile_offset,
                     #[cfg(feature = "block-evidence")]
@@ -1002,7 +1003,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             state.resolve_unit(
                 grid,
                 &context,
-                temporal_view,
+                &temporal_view,
                 &mut row,
                 tile.tile_offset,
                 #[cfg(feature = "block-evidence")]
@@ -1022,15 +1023,16 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             )?;
             resolve.next = resolve.next.saturating_add(1);
         }
-        if awaiting.is_some() {
-            band_trajectories.retain();
-        }
         let ready_batches = self
             .recon
             .batches
             .partition_point(|batch| batch.end <= resolve.next);
         let ready = resolve.submitted_batches..ready_batches;
         resolve.submitted_batches = ready_batches;
+        drop(resolve);
+        if awaiting.is_some() {
+            band_trajectories.retain();
+        }
         Ok((ready, awaiting))
     }
 
