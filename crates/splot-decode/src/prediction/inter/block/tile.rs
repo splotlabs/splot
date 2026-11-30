@@ -838,7 +838,7 @@ impl TileResolveState {
         &mut self,
         grid: &mut NeighbourMvGrid,
         context: &TileDecodeContext<'_, T>,
-        temporal_context: &TemporalMvContext,
+        temporal_context: TemporalMvView<'_>,
         row: &mut ReconRow,
         tile_offset: ByteOffset,
         #[cfg(feature = "block-evidence")] tile: usize,

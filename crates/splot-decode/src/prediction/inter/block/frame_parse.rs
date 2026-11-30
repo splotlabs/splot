@@ -408,6 +408,9 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     tile.buffers.clone_from(&parked.buffers);
     let context =
         Arc::get_mut(temporal).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+    if let Some(buffers) = &parked.buffers {
+        context.set_decode_buffers(buffers);
+    }
     let temporal_plan =
         prelude.begin_scheduled(context, &core, ref_frame_idx.as_slice(), &reference)?;
     let info = workspace.info();

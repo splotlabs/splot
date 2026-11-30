@@ -512,7 +512,7 @@ pub(super) struct MvResolutionState<'a> {
     pub(super) ibc_local:
         Option<&'a mut crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcState>,
     pub(super) core: &'a FrameHeaderCore,
-    pub(super) temporal: Option<&'a TemporalMvContext>,
+    pub(super) temporal: Option<TemporalMvView<'a>>,
     pub(super) order_hints: OrderHintMvContext<'a>,
     pub(super) drl_reorder: DrlReorder,
     pub(super) max_drl_bits_minus_1: u32,

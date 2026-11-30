@@ -166,6 +166,7 @@ fn tip_context(
         trajectory_scratch: None,
         tip: None,
         banded: None,
+        buffers: None,
     }
 }
 
@@ -2028,4 +2029,87 @@ fn a_band_projects_once_the_same_band_of_every_reference_field_is_published() {
         .unwrap()
         .publish_builder_band(last.1);
     assert!(plan.sources_settled(band, &fields));
+}
+
+#[test]
+fn pooled_temporal_motion_field_recycles_across_threads() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let pool = Arc::clone(buffers.temporal_cells());
+    let first = TemporalMotionField::new_with_metadata_in(
+        32,
+        32,
+        true,
+        (128, 128),
+        &[Some(1)],
+        Some(Arc::clone(&pool)),
+    )
+    .unwrap();
+    let ptr = first.contiguous_cells().as_ptr();
+    std::thread::spawn(move || drop(first)).join().unwrap();
+    let second =
+        TemporalMotionField::new_with_metadata_in(32, 32, true, (128, 128), &[Some(2)], Some(pool))
+            .unwrap();
+    assert_eq!(second.contiguous_cells().as_ptr(), ptr);
+}
+
+#[test]
+fn banded_trajectory_scratch_and_fields_return_to_decode_buffers() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
+    let mut context = TemporalMvContext::empty();
+    context.set_decode_buffers(&buffers);
+    let plan = context
+        .begin_banded_refresh(
+            layout,
+            1,
+            TemporalProjectionConfig {
+                frame_size: (128, 128),
+                step: 1,
+                unit_size8: 8,
+                enable_tip: false,
+                enable_trajectory: true,
+                reduced: false,
+                bru_ref: None,
+            },
+            &[0],
+            &[true],
+            &[0],
+            &[None],
+            &[None],
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    crate::test_support::with_auto_backend!(backend => {
+        plan.project(backend, &context, 0, |_, _| None)
+    })
+    .unwrap();
+
+    // Scratch returned right after projection; fields remain available while resolving.
+    let guard = context.acquire_band_trajectories(0);
+    assert!(guard.view().band_trajectories.is_some());
+    guard.retain();
+
+    let guard = context.acquire_band_trajectories(0);
+    let fields_ptr = guard.view().band_trajectories.unwrap().cells_ptr();
+    drop(guard);
+    assert!(
+        context
+            .acquire_band_trajectories(0)
+            .view()
+            .band_trajectories
+            .is_none()
+    );
+
+    // Next band projection reuses the released fields allocation from DecodeBuffers.
+    crate::test_support::with_auto_backend!(backend => {
+        plan.project(backend, &context, 1, |_, _| None)
+    })
+    .unwrap();
+    let second_guard = context.acquire_band_trajectories(1);
+    assert_eq!(
+        second_guard.view().band_trajectories.unwrap().cells_ptr(),
+        fields_ptr
+    );
 }

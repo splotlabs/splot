@@ -835,7 +835,7 @@ impl EncoderInterTile {
             warp_param_bank: &mut self.warp_bank,
             ibc_local: None,
             core: &self.core,
-            temporal: self.temporal.as_deref(),
+            temporal: self.temporal.as_deref().map(TemporalMvContext::view),
             order_hints: OrderHintMvContext::new(
                 self.current_order_hint,
                 &self.order_hints,
