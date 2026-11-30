@@ -553,21 +553,23 @@ pub(crate) unsafe fn write_picture_view<T>(
     if out.is_null() || !out.is_aligned() || (!picture.is_null() && ranges_overlap(out, picture)) {
         return SPLOT_EINVAL;
     }
-    unsafe { out.write(empty) };
-    if picture.is_null() || !picture.is_aligned() {
-        return SPLOT_EINVAL;
-    }
-    let owner = unsafe { (*picture).internal }
-        .cast::<PictureOwner>()
-        .cast_const();
-    if owner.is_null() {
-        return SPLOT_EINVAL;
-    }
-    let Some(value) = build(unsafe { &*owner }) else {
-        return SPLOT_EINVAL;
+    let owner = if picture.is_null() || !picture.is_aligned() {
+        ptr::null()
+    } else {
+        unsafe { (*picture).internal }
+            .cast::<PictureOwner>()
+            .cast_const()
     };
-    unsafe { out.write(value) };
-    SPLOT_OK
+    if let Some(value) = (!owner.is_null())
+        .then(|| unsafe { &*owner })
+        .and_then(build)
+    {
+        unsafe { out.write(value) };
+        SPLOT_OK
+    } else {
+        unsafe { out.write(empty) };
+        SPLOT_EINVAL
+    }
 }
 
 fn open_decoder(
