@@ -1261,12 +1261,7 @@ pub(crate) fn encoder_temporal_context(
         expected_tip_pair: derived_tip_reference_pair(core, &hints),
     };
     let mut context = TemporalMvContext::empty();
-    let plan = prelude.begin_scheduled(&mut context, core, ref_frame_idx, reference)?;
-    for band in 0..plan.len() {
-        plan.project(backend, &context, band, |slot, band| {
-            reference.ref_motion_fields.get(slot)?.as_ref()?.band(band)
-        })?;
-    }
+    prelude.run(backend, &mut context, core, ref_frame_idx, reference)?;
     Ok(Some(Arc::new(context)))
 }
 
