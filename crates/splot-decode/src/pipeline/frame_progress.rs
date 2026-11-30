@@ -332,6 +332,16 @@ impl<T: ReconSample> FrameProgress<T> {
         crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
+    /// The decoded frame geometry of this progress owner's workspace.
+    pub(crate) const fn info(&self) -> DecodedFrameInfo {
+        self.info
+    }
+
+    /// The storage sizes of this progress owner's Y, U and V planes.
+    pub(crate) fn plane_storage_sizes(&self) -> [Option<PlaneSize>; 3] {
+        self.planes.map(|plane| plane.map(|storage| storage.size))
+    }
+
     /// Opens the workspace one pending frame's filter phase filters in place
     /// and publishes, before that phase is handed to a worker.
     pub(crate) fn from_workspace(

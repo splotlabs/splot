@@ -483,3 +483,22 @@ fn spent_buffers_return_to_their_own_depth() {
     );
     assert_eq!((ten.as_ptr(), eight.as_ptr()), (ten_at, eight_at));
 }
+
+#[test]
+fn take_stripe_sample_buffer_picks_best_fit_without_inflating_small_slots() {
+    super::with_staging_slots::<u8, _>(|slots| {
+        for slot in slots {
+            *slot = Vec::new();
+        }
+    });
+    let large = take_stripe_sample_buffer::<u8>(16_384).expect("large");
+    let small = take_stripe_sample_buffer::<u8>(256).expect("small");
+    let (large_ptr, small_ptr) = (large.as_ptr(), small.as_ptr());
+    drop(StripePlane::from_samples(128, 128, 0, large));
+    drop(StripePlane::from_samples(16, 16, 0, small));
+
+    let got_small = take_stripe_sample_buffer::<u8>(256).expect("reused small");
+    let got_large = take_stripe_sample_buffer::<u8>(16_384).expect("reused large");
+    assert_eq!(got_small.as_ptr(), small_ptr);
+    assert_eq!(got_large.as_ptr(), large_ptr);
+}

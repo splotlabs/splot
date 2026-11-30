@@ -395,7 +395,7 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     core: Arc<FrameHeaderCore>,
     ref_frame_idx: RefIdxBuf,
     reference: Arc<InterReferenceState<T>>,
-    workspace: CurrentFrameWorkspace<T>,
+    workspace: Option<CurrentFrameWorkspace<T>>,
     motion_handle: MotionFieldHandle,
     parse_progress: &Arc<super::tile::ParseProgress>,
     params: &tile::TileWalkParams,
@@ -413,8 +413,8 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     }
     let temporal_plan =
         prelude.begin_scheduled(context, &core, ref_frame_idx.as_slice(), &reference)?;
-    let info = workspace.info();
-    let plane_sizes = crate::filters::wienerns_lr::recon::plane_storage_sizes(&workspace);
+    let info = progress.info();
+    let plane_sizes = progress.plane_storage_sizes();
     let filter_count = crate::filters::gdf::stripe_ranges(&core, filter_sink_setup.luma_height)
         .try_fold(0, |count, range| range.map(|_| count + 1))?;
     let tile = tile::prepare_scheduled_tile(

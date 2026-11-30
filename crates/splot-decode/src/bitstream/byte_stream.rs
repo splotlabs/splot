@@ -185,25 +185,95 @@ pub(crate) struct InputScratch {
     pub(crate) obus: Vec<ObuEnvelope<'static>>,
 }
 
+const MIN_OVERSIZED_BASE_BYTES: usize = 16 * 1024;
+const OVERSIZED_CAPACITY_FACTOR: usize = 4;
+
+fn oversize_threshold(len: usize) -> usize {
+    len.max(MIN_OVERSIZED_BASE_BYTES)
+        .saturating_mul(OVERSIZED_CAPACITY_FACTOR)
+}
+
 /// Copies `bytes` into a buffer of `buffers` that no task still reads.
 pub(crate) fn fill_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, bytes: &[u8]) -> Arc<Vec<u8>> {
-    let buffer = free_buffer(buffers);
-    if let Some(stored) = Arc::get_mut(buffer) {
+    let index = free_buffer(buffers, bytes.len());
+    if let Some(stored) = Arc::get_mut(&mut buffers[index]) {
         stored.clear();
         stored.extend_from_slice(bytes);
     }
-    Arc::clone(buffer)
+    let filled = Arc::clone(&buffers[index]);
+    trim_excess_oversized_buffers(buffers, bytes.len());
+    filled
 }
 
-fn free_buffer(buffers: &mut Vec<Arc<Vec<u8>>>) -> &mut Arc<Vec<u8>> {
-    let index = buffers
-        .iter_mut()
-        .position(|buffer| Arc::get_mut(buffer).is_some())
-        .unwrap_or_else(|| {
-            buffers.push(Arc::default());
-            buffers.len() - 1
-        });
-    &mut buffers[index]
+/// Picks the tightest free buffer that fits `len` without tying up an
+/// oversized keyframe buffer when a smaller free buffer is available.
+/// Passing `len == 0` selects the smallest free buffer.
+fn free_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, len: usize) -> usize {
+    let limit = oversize_threshold(len);
+    let mut best_fit: Option<(usize, usize)> = None;
+    let mut largest_smaller: Option<(usize, usize)> = None;
+    let mut smallest_oversized: Option<(usize, usize)> = None;
+    for (index, buffer) in buffers.iter_mut().enumerate() {
+        let Some(stored) = Arc::get_mut(buffer) else {
+            continue;
+        };
+        let capacity = stored.capacity();
+        if capacity >= len && capacity <= limit {
+            if best_fit.is_none_or(|(_, best)| capacity < best) {
+                best_fit = Some((index, capacity));
+            }
+        } else if capacity < len {
+            if largest_smaller.is_none_or(|(_, largest)| capacity > largest) {
+                largest_smaller = Some((index, capacity));
+            }
+        } else if smallest_oversized.is_none_or(|(_, smallest)| capacity < smallest) {
+            smallest_oversized = Some((index, capacity));
+        }
+    }
+    if let Some((index, _)) = best_fit.or(largest_smaller).or(smallest_oversized) {
+        return index;
+    }
+    buffers.push(Arc::default());
+    buffers.len() - 1
+}
+
+/// Drops excess free oversized buffers so occasional keyframes do not leave
+/// multiple spare slots inflated; at most one oversized buffer (counting any
+/// live oversized buffer) is kept warm for reuse.
+fn trim_excess_oversized_buffers(buffers: &mut [Arc<Vec<u8>>], active_len: usize) {
+    let limit = oversize_threshold(active_len);
+    let mut kept_free: Option<(usize, usize)> = None;
+    let mut has_live_oversized = false;
+    for index in 0..buffers.len() {
+        let capacity = buffers[index].capacity();
+        if capacity <= limit {
+            continue;
+        }
+        let Some(stored) = Arc::get_mut(&mut buffers[index]) else {
+            has_live_oversized = true;
+            continue;
+        };
+        if has_live_oversized {
+            *stored = Vec::new();
+        } else if let Some((prev, prev_cap)) = kept_free {
+            if capacity > prev_cap {
+                if let Some(prev_stored) = Arc::get_mut(&mut buffers[prev]) {
+                    *prev_stored = Vec::new();
+                }
+                kept_free = Some((index, capacity));
+            } else {
+                *stored = Vec::new();
+            }
+        } else {
+            kept_free = Some((index, capacity));
+        }
+    }
+    if has_live_oversized
+        && let Some((prev, _)) = kept_free
+        && let Some(prev_stored) = Arc::get_mut(&mut buffers[prev])
+    {
+        *prev_stored = Vec::new();
+    }
 }
 
 /// One non-empty temporal unit: an IVF frame record, or the Annex B OBUs from
@@ -298,7 +368,8 @@ impl<R: Read> ReaderUnits<R> {
 impl<R: Read + Send> UnitSource for ReaderUnits<R> {
     fn next_unit(&mut self, buffers: &mut Vec<Arc<Vec<u8>>>) -> Result<Option<SourceUnit>> {
         loop {
-            let buffer = free_buffer(buffers);
+            let index = free_buffer(buffers, 0);
+            let buffer = &mut buffers[index];
             let storage = Arc::get_mut(buffer).ok_or_else(|| {
                 crate::pipeline::unsupported(
                     "shared_input_buffer",
@@ -324,6 +395,7 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
             };
             let mut props = crate::DataProps::default();
             let mut ivf_frame = None;
+            let unit_len = unit.bytes.len();
             if let Some(pts) = unit.pts {
                 self.limits
                     .ensure(DecodeLimitName::MaxIvfFrameRecords, unit.index as u64 + 1)?;
@@ -334,7 +406,7 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
                 ivf_frame = Some(DecodeIvfFrameContext::new(
                     unit.index,
                     unit.offset,
-                    unit.bytes.len() as u32,
+                    unit_len as u32,
                     pts,
                 ));
             }
@@ -344,6 +416,7 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
                 ivf_frame,
                 props,
             };
+            trim_excess_oversized_buffers(buffers, unit_len);
             self.ensure_fourcc()?;
             self.ensure_input()?;
             self.yielded = true;

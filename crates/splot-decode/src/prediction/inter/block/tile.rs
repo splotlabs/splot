@@ -1001,6 +1001,7 @@ impl ReconSuperblock {
     }
 }
 
+#[derive(Default)]
 pub(super) struct ReconRow {
     pub(super) ordinal: usize,
     /// The frame tile whose parser produced this unit.
@@ -2161,12 +2162,11 @@ fn reset_tile_block_decoded(
         .map_err(|error| inter_tile_block_decoded_error(&error))
 }
 
-fn luma_rect<T: ReconSample>(
+fn luma_rect(
     mi_rows: &Range<usize>,
     mi_cols: &Range<usize>,
-    workspace: &CurrentFrameWorkspace<T>,
+    storage: splot_recon::PlaneSize,
 ) -> Result<splot_recon::PlaneRect> {
-    let storage = workspace.plane(PlaneId::Y)?.storage_size();
     let x = (mi_cols.start)
         .checked_mul(4)
         .ok_or(ReconError::ArithmeticOverflow {
@@ -2205,18 +2205,24 @@ fn superblock_luma_rects<T: ReconSample>(
     sb_h4: usize,
 ) -> Result<Vec<splot_recon::PlaneRect>> {
     let mut rects = Vec::new();
-    superblock_luma_rects_into(mi_rows, mi_cols, workspace, sb_h4, &mut rects)?;
+    superblock_luma_rects_into(
+        mi_rows,
+        mi_cols,
+        workspace.plane(PlaneId::Y)?.storage_size(),
+        sb_h4,
+        &mut rects,
+    )?;
     Ok(rects)
 }
 
-fn superblock_luma_rects_into<T: ReconSample>(
+fn superblock_luma_rects_into(
     mi_rows: &Range<usize>,
     mi_cols: &Range<usize>,
-    workspace: &CurrentFrameWorkspace<T>,
+    storage: splot_recon::PlaneSize,
     sb_h4: usize,
     rects: &mut Vec<splot_recon::PlaneRect>,
 ) -> Result<()> {
-    let bounds = luma_rect(mi_rows, mi_cols, workspace)?;
+    let bounds = luma_rect(mi_rows, mi_cols, storage)?;
     let side = sb_h4 * 4;
     let rows = bounds.height().div_ceil(side);
     let cols = bounds.width().div_ceil(side);
@@ -2373,7 +2379,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             &mut commit,
         )?;
         let (next_ordered, next_workspace, next_decoded, next_records, spent_block_decoded) =
-            commit.finish_direct();
+            commit.finish_direct()?;
         ordered = next_ordered;
         workspace = next_workspace;
         decoded_any = next_decoded;

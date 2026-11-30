@@ -351,7 +351,7 @@ pub(crate) struct DeferredInterWalk {
 pub(crate) struct InterWalkEarly<T: ReconSample> {
     pub(crate) core: Arc<FrameHeaderCore>,
     pub(crate) motion: MotionFieldHandle,
-    pub(crate) workspace: CurrentFrameWorkspace<T>,
+    pub(crate) workspace: Option<CurrentFrameWorkspace<T>>,
     pub(crate) setup: FilterSinkSetup,
     pub(crate) sequence: Arc<SequenceHeader>,
     pub(crate) reference: Arc<InterReferenceState<T>>,
@@ -403,12 +403,6 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
         } = self;
         let _scopes = quantizer.install_frame();
         let mut payload_scratch = core::mem::take(&mut reusable.payload);
-        let spare_band = reusable.recon_band.take();
-        let band_rows = if block::global_intrabc_enabled(core.intrabc) {
-            geometry.info().storage_luma_size().height()
-        } else {
-            0
-        };
         let prologue = derive_inter_walk_prologue(
             &candidate,
             bytes,
@@ -422,11 +416,11 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             &mut payload_scratch,
         )
         .and_then(|prologue| {
-            let workspace = CurrentFrameWorkspace::new_band(
+            let workspace = scheduled_recon_band(
+                core.intrabc,
                 geometry.info(),
                 parse_progress.kernels(),
-                band_rows,
-                spare_band,
+                &mut reusable.recon_band,
             )?;
             Ok((prologue, workspace))
         });
@@ -474,6 +468,9 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
         let ((core, reference), parser, params, prelude, motion_field) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                if let Some(band) = workspace {
+                    reusable.recon_band = Some(band);
+                }
                 tile_plan.retire_into(&mut payload_scratch);
                 reusable.payload = payload_scratch;
                 return Err(error);
@@ -615,9 +612,9 @@ impl PendingInterWalk<'_> {
             .map_err(|_| inter_allocation!("inter tile parse rows"))?;
         tiles.extend(work_units.drain(..).map(|tile| Mutex::new(Some(tile))));
         Ok(TileParseJobs {
-            unit: unit.clone(),
             tiles,
             rest: RwLock::new(Some(TileWalkRest {
+                unit: unit.clone(),
                 parser: self.parser.detached()?,
                 work_units,
                 records: self.records,
@@ -638,7 +635,6 @@ impl PendingInterWalk<'_> {
 /// above contexts (§ 8.2.2), so the tiles parse at once; the row that ends
 /// the last tile merges them in tile order and saves the CDFs (§ 8.2.4).
 pub(crate) struct TileParseJobs {
-    unit: UnitBytes,
     tiles: Vec<Mutex<Option<DecodeTileWorkUnit>>>,
     rest: RwLock<Option<TileWalkRest>>,
     core: Arc<FrameHeaderCore>,
@@ -649,6 +645,7 @@ pub(crate) struct TileParseJobs {
 }
 
 struct TileWalkRest {
+    unit: UnitBytes,
     parser: InterFrameParser<'static>,
     work_units: Vec<DecodeTileWorkUnit>,
     records: FrameFilterRecords,
@@ -659,6 +656,14 @@ struct TileWalkRest {
 impl TileParseJobs {
     pub(crate) fn len(&self) -> usize {
         self.tiles.len()
+    }
+
+    /// Releases the shared bitstream unit and remaining tile jobs after a failure.
+    pub(crate) fn fail(&self) {
+        self.rest.write().take();
+        for slot in &self.tiles {
+            slot.lock().take();
+        }
     }
 
     /// Parses tile `index`; the row that parses the last tile returns the
@@ -677,18 +682,19 @@ impl TileParseJobs {
         let slot = self.tiles.get(index).ok_or_else(invalid)?;
         let mut tile = slot.lock().take().ok_or_else(invalid)?;
         let span = tile.tile_byte_span();
-        let view = self.unit.view();
-        let bytes = view
-            .get(span.start.get(), span.end().get())
-            .ok_or_else(invalid)?;
-        let open = self
-            .rest
-            .read()
-            .as_ref()
-            .ok_or_else(invalid)?
-            .parser
-            .open_tile(&tile, &self.parse_progress);
+        let (unit, open) = {
+            let guard = self.rest.read();
+            let rest = guard.as_ref().ok_or_else(invalid)?;
+            (
+                rest.unit.clone(),
+                rest.parser.open_tile(&tile, &self.parse_progress),
+            )
+        };
         let parsed = open.and_then(|open| {
+            let view = unit.view();
+            let bytes = view
+                .get(span.start.get(), span.end().get())
+                .ok_or_else(invalid)?;
             open.parse(
                 &mut tile,
                 bytes,
@@ -699,6 +705,7 @@ impl TileParseJobs {
                 (index, self.tiles.len()),
             )
         });
+        drop(unit);
         *slot.lock() = Some(tile);
         let mut rest = self.rest.write();
         if !rest
@@ -710,6 +717,7 @@ impl TileParseJobs {
             return Ok(None);
         }
         let TileWalkRest {
+            unit: _,
             mut parser,
             mut work_units,
             mut records,
@@ -808,5 +816,75 @@ impl<T: ReconSample> InterWalkEarly<T> {
             deblock,
         )?;
         Ok((reconstruction, pending))
+    }
+}
+
+fn scheduled_recon_band<T: ReconSample>(
+    intrabc: Option<splot_core::headers::frame::IntrabcParams>,
+    info: DecodedFrameInfo,
+    kernels: splot_recon::KernelSelection,
+    spare: &mut Option<CurrentFrameWorkspace<T>>,
+) -> Result<Option<CurrentFrameWorkspace<T>>> {
+    if !block::global_intrabc_enabled(intrabc) {
+        *spare = None;
+        return Ok(None);
+    }
+    Ok(Some(CurrentFrameWorkspace::new_band(
+        info,
+        kernels,
+        info.storage_luma_size().height(),
+        spare.take(),
+    )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use splot_core::headers::frame::IntrabcParams;
+    use splot_recon::{KernelSelection, PlaneRect};
+
+    #[test]
+    fn non_global_intrabc_scheduled_inter_skips_band_workspace_allocation() {
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            PlaneSize::new(64, 64).expect("size"),
+            PlaneRect::new(0, 0, 64, 64).expect("rect"),
+        )
+        .expect("info");
+        let mut spare: Option<CurrentFrameWorkspace<u8>> = None;
+
+        let local_only = IntrabcParams {
+            allow_intrabc: true,
+            allow_global_intrabc: Some(false),
+            allow_local_intrabc: Some(true),
+            change_bvp_drl: None,
+            max_bvp_drl_bits_minus_1: None,
+        };
+        assert!(
+            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+                .expect("none intrabc")
+                .is_none()
+        );
+        assert!(
+            scheduled_recon_band(
+                Some(local_only),
+                info,
+                KernelSelection::default(),
+                &mut spare
+            )
+            .expect("local intrabc")
+            .is_none()
+        );
+
+        let global = IntrabcParams {
+            allow_global_intrabc: Some(true),
+            ..local_only
+        };
+        let band = scheduled_recon_band(Some(global), info, KernelSelection::default(), &mut spare)
+            .expect("global intrabc")
+            .expect("global intrabc allocates full band");
+        assert_eq!(band.info(), info);
     }
 }

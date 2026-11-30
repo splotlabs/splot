@@ -43,7 +43,7 @@ impl EmissionQueue {
     }
 
     /// Emits the queued prefix whose frames have settled, leaving the rest.
-    fn drain_settled(
+    pub(super) fn drain_settled(
         &mut self,
         frames: &FrameStore,
         emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,

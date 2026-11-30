@@ -367,6 +367,7 @@ fn the_lowest_indexed_filter_failure_outranks_later_ones() {
 #[test]
 fn harvesting_recycles_filter_records_into_the_matching_scratch() {
     let mut pools = RowPools::new(1, 1, &test_plane_pool());
+    let _ = u8::pools(&mut pools);
     let mut ring = InflightRing::new(nz(2), test_plane_pool(), 1);
 
     let (writer, mut report) = pending_entry(&mut ring, 0);
