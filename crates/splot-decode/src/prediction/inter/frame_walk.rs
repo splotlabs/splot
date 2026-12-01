@@ -529,8 +529,9 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             params,
             prelude,
             motion_field,
-            deblock: deblock_active
-                .then(|| crate::filters::deblock::OwnedDeblockRecords::take_storage(&mut records)),
+            deblock: deblock_active.then(|| {
+                crate::filters::deblock::OwnedDeblockRecords::take_from(&mut records, true)
+            }),
             lossless_cells,
         };
         let pending = PendingInterWalk {

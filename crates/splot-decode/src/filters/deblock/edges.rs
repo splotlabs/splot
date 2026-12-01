@@ -399,7 +399,6 @@ impl PassEdges {
                             continue;
                         }
                         let prev = grid.record::<PLANE>(id, r, c)?;
-                        // Sub-PU edges of one record are alike unless a tile or frame edge clips.
                         let run = ids[col_index..end].iter().take_while(|&&cell| cell == id);
                         let cells = col_index..col_index + run.count();
                         col_index = cells.end;

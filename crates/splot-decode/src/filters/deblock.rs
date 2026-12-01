@@ -201,18 +201,19 @@ pub(crate) fn clear_streamed_deblock_records(
 ) {
     for buf in [blocks, chroma] {
         buf.clear();
-        if buf.capacity() > MAX_STREAMED_DEBLOCK_CAP {
+        if buf.capacity() > MAX_STREAMED_DEBLOCK_CAP * 2 {
             buf.shrink_to(MAX_STREAMED_DEBLOCK_CAP);
         }
     }
 }
 
 impl OwnedDeblockRecords {
-    /// Takes a frame's deblock storage with its record lists emptied.
-    pub(crate) fn take_storage(
+    /// Takes a frame's deblock storage; `clear_records` empties the record
+    /// lists for streamed split-frame decoding.
+    pub(crate) fn take_from(
         records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+        clear_records: bool,
     ) -> Self {
-        records.has_deblock_sub_pu = [false; 2];
         let buffers = records.buffers.clone();
         let mut grids = core::mem::take(&mut records.deblock_grids);
         if grids.capacity_bytes() == 0
@@ -224,11 +225,14 @@ impl OwnedDeblockRecords {
             grids,
             blocks: core::mem::take(&mut records.deblock_blocks),
             chroma: core::mem::take(&mut records.chroma_deblock_blocks),
-            has_sub_pu: [false; 2],
+            has_sub_pu: core::mem::take(&mut records.has_deblock_sub_pu),
             bru_modes: records.bru_modes.clone(),
             buffers,
         };
-        clear_streamed_deblock_records(&mut storage.blocks, &mut storage.chroma);
+        if clear_records {
+            storage.has_sub_pu = [false; 2];
+            clear_streamed_deblock_records(&mut storage.blocks, &mut storage.chroma);
+        }
         storage
     }
 }
@@ -315,13 +319,7 @@ impl FrameDeblock {
         })
     }
 
-    /// Initializes `PlaneFacts` upfront for streamed split-frame decoding so
-    /// incoming blocks paint straight into `PlaneFacts` without buffering a
-    /// whole-frame `Vec<DeblockBlock>`.
-    pub(crate) fn arm_streamed_facts(&mut self) -> Result<(), DeblockError> {
-        if !self.streamed || self.has_sub_pu || self.facts_initialized {
-            return Ok(());
-        }
+    fn init_facts(&mut self) -> Result<(), DeblockError> {
         if self.luma_active() {
             self.facts[0].reset((self.mi_rows, self.grid.cell_cols), PlaneId::Y)?;
         }
@@ -331,6 +329,16 @@ impl FrameDeblock {
         }
         self.facts_initialized = true;
         Ok(())
+    }
+
+    /// Initializes `PlaneFacts` upfront for streamed split-frame decoding so
+    /// incoming blocks paint straight into `PlaneFacts` without buffering a
+    /// whole-frame `Vec<DeblockBlock>`.
+    pub(crate) fn arm_streamed_facts(&mut self) -> Result<(), DeblockError> {
+        if !self.streamed || self.has_sub_pu || self.facts_initialized {
+            return Ok(());
+        }
+        self.init_facts()
     }
 
     /// Enables incremental population of a [`LosslessBlockGrid`] as deblock
@@ -603,7 +611,8 @@ impl FrameDeblock {
         {
             self.has_sub_pu = true;
         }
-        if !self.has_sub_pu && self.facts_initialized {
+        let painted = !self.has_sub_pu && self.facts_initialized;
+        if painted {
             let extent = (self.mi_rows, self.grid.cell_cols);
             if luma_active {
                 self.facts[0].paint_records(blocks, extent, (0, 0));
@@ -616,18 +625,6 @@ impl FrameDeblock {
                 chroma.clear();
                 return;
             }
-            if luma_active {
-                self.records.blocks.append(blocks);
-            } else {
-                blocks.clear();
-            }
-            if self.chroma.is_some() {
-                self.records.chroma.append(chroma);
-            } else {
-                chroma.clear();
-            }
-            self.laid_out = [self.records.blocks.len(), self.records.chroma.len()];
-            return;
         }
         if luma_active {
             self.records.blocks.append(blocks);
@@ -638,6 +635,9 @@ impl FrameDeblock {
             self.records.chroma.append(chroma);
         } else {
             chroma.clear();
+        }
+        if painted {
+            self.laid_out = [self.records.blocks.len(), self.records.chroma.len()];
         }
     }
 
@@ -652,14 +652,7 @@ impl FrameDeblock {
                 return Ok(());
             }
             if !self.facts_initialized {
-                if luma_active {
-                    self.facts[0].reset((self.mi_rows, extent.1), PlaneId::Y)?;
-                }
-                if let Some(grid) = &self.chroma {
-                    let cell_rows = grid::shr_ceil(self.mi_rows, grid.sub_y);
-                    self.facts[1].reset((cell_rows, grid.cell_cols), PlaneId::U)?;
-                }
-                self.facts_initialized = true;
+                self.init_facts()?;
                 self.laid_out = [0; 2];
             }
             if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {

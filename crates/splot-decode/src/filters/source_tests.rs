@@ -678,3 +678,81 @@ fn take_stripe_sample_buffer_picks_best_fit_without_inflating_small_slots() {
     assert_eq!(got_small.as_ptr(), small_ptr);
     assert_eq!(got_large.as_ptr(), large_ptr);
 }
+
+#[test]
+fn fill_inline_handles_held_gap_skip_and_short_stripe_carry() {
+    let (width, height) = (32, 160);
+    let stripes = [(0, 64), (64, 72), (72, 160)];
+    let source = workspace(width, height);
+    let expected: Vec<Vec<u16>> = [PlaneId::Y, PlaneId::U, PlaneId::V]
+        .into_iter()
+        .map(|plane| {
+            let p = source.plane(plane).unwrap();
+            let (pw, ph) = (p.storage_size().width(), p.storage_size().height());
+            (0..ph)
+                .flat_map(|y| p.rows(y, y + 1).unwrap()[..pw].iter().copied())
+                .collect()
+        })
+        .collect();
+    let (progress, mut rows) = crate::test_support::frontier_rows(source);
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(height));
+
+    let margin = 10;
+    let mut window = DeblockedWindow::default();
+    let configs = [
+        (stripes[0], [false; 3], [true, true, true]),
+        (stripes[1], [true, false, false], [false; 3]),
+        (stripes[2], [false; 3], [false; 3]),
+    ];
+    for (luma, skip, edges) in configs {
+        window
+            .fill_inline(&mut rows, luma, margin, [true; 3], skip, edges)
+            .expect("fill_inline");
+        let planes = window.planes().expect("planes");
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let index = plane.index();
+            if skip[index] {
+                continue;
+            }
+            let shift = usize::from(plane != PlaneId::Y);
+            let pw = width >> shift;
+            let ph = height >> shift;
+            let p_start = luma.0 >> shift;
+            let p_end = luma.1.div_ceil(1 << shift);
+            let win_start = p_start.saturating_sub(margin);
+            let win_end = (p_end + margin).min(ph);
+            let view = match plane {
+                PlaneId::Y => planes.y,
+                PlaneId::U => planes.u.unwrap(),
+                PlaneId::V => planes.v.unwrap(),
+            };
+            let lower = window.lower(plane);
+            let check_row = |y: usize| {
+                let got = if let Some(row) = view.row(y) {
+                    row
+                } else {
+                    lower.and_then(|l| l.row(y)).expect("row in upper or lower")
+                };
+                assert_eq!(
+                    &got[..pw],
+                    &expected[index][y * pw..(y + 1) * pw],
+                    "plane={plane:?} luma={luma:?} row={y}"
+                );
+            };
+            if edges[index] {
+                let block = 8 >> shift;
+                for y in win_start..(p_start + block + margin).min(win_end) {
+                    check_row(y);
+                }
+                for y in p_end.saturating_sub(block + margin).max(win_start)..win_end {
+                    check_row(y);
+                }
+            } else {
+                for y in win_start..win_end {
+                    check_row(y);
+                }
+            }
+        }
+    }
+}

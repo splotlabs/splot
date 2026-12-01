@@ -110,11 +110,14 @@ type WindowPlanes<'a, T> = (
 
 type LrBlockRanges = [core::ops::Range<usize>; 3];
 
-type FilledWindow<T> = (
-    crate::filters::source::DeblockedFringes<T>,
-    LrBlockRanges,
-    [bool; 3],
-);
+struct StripePlan {
+    blocks: LrBlockRanges,
+    in_place: [bool; 3],
+    skip: [bool; 3],
+    edges: [bool; 3],
+}
+
+type FilledWindow<T> = (crate::filters::source::DeblockedFringes<T>, StripePlan);
 
 type ClaimedStripe<'a, T> = (
     &'a (usize, usize),
@@ -574,7 +577,10 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
         if deblock.is_none() && !rows.publish_final_rows(setup.luma_height) {
             return Err(lr_pipeline_state_error());
         }
-        let carry = setup.take_window();
+        let carry = setup
+            .take_spare_planes()
+            .map(crate::filters::source::DeblockedWindow::from_samples)
+            .unwrap_or_default();
         let setup = if let Some(mut shell) = shell
             && let Some(slot) = Arc::get_mut(&mut shell)
         {
@@ -600,15 +606,10 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             .map_or(0, |setup| setup.ranges.len())
     }
 
-    /// Deblocks up to the next stripe's window and returns that stripe's job,
-    /// or `None` once every stripe is out.
-    ///
-    /// # Errors
-    /// Returns the deblock's or the window copy's own diagnostic.
-    pub(crate) fn advance(
+    fn deblock_next_stripe(
         &mut self,
         backend: splot_core::simd::SimdBackend,
-    ) -> Result<Option<OwnedFilterJob<T>>> {
+    ) -> Result<Option<usize>> {
         let setup = self
             .setup
             .as_ref()
@@ -626,10 +627,26 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             setup.subsampling.1,
             setup.bit_depth,
         )?;
-        let job =
-            OwnedFilterSetup::window_job(&self.setup, self.next, &mut self.rows, &mut self.carry)?
-                .ok_or_else(lr_pipeline_state_error)?;
+        let stripe = self.next;
         self.next += 1;
+        Ok(Some(stripe))
+    }
+
+    /// Deblocks up to the next stripe's window and returns that stripe's job,
+    /// or `None` once every stripe is out.
+    ///
+    /// # Errors
+    /// Returns the deblock's or the window copy's own diagnostic.
+    pub(crate) fn advance(
+        &mut self,
+        backend: splot_core::simd::SimdBackend,
+    ) -> Result<Option<OwnedFilterJob<T>>> {
+        let Some(stripe) = self.deblock_next_stripe(backend)? else {
+            return Ok(None);
+        };
+        let job =
+            OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?
+                .ok_or_else(lr_pipeline_state_error)?;
         Ok(Some(job))
     }
 
@@ -637,29 +654,13 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
         mut self,
         backend: splot_core::simd::SimdBackend,
     ) -> Result<OwnedFilterFinish<T>> {
-        let stripes = self.stripes();
-        while self.next < stripes {
-            let stripe = self.next;
+        while let Some(stripe) = self.deblock_next_stripe(backend)? {
             let setup = self
                 .setup
                 .as_ref()
                 .as_ref()
                 .ok_or_else(lr_pipeline_state_error)?;
-            let range = setup
-                .ranges
-                .get(stripe)
-                .ok_or_else(lr_pipeline_state_error)?;
-            advance_deblock_for_stripe(
-                backend,
-                self.deblock.as_mut(),
-                &mut self.rows,
-                range,
-                setup.window_margin(),
-                setup.subsampling.1,
-                setup.bit_depth,
-            )?;
             setup.run_inline_stripe(backend, stripe, &mut self.rows, &mut self.carry)?;
-            self.next += 1;
         }
         self.finish()
     }
@@ -681,7 +682,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             .as_ref()
             .as_ref()
             .ok_or_else(lr_pipeline_state_error)?;
-        owner.give_window(carry);
+        owner.give_spare_planes(carry.into_samples());
         if let Some(deblock) = deblock {
             owner.restore_deblock_records(deblock.finish())?;
         }
@@ -696,21 +697,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
     pub(crate) fn detach_deblock_records(
         &mut self,
     ) -> crate::filters::deblock::OwnedDeblockRecords {
-        let buffers = self.filter_records.buffers.clone();
-        let mut grids = core::mem::take(&mut self.filter_records.deblock_grids);
-        if grids.capacity_bytes() == 0
-            && let Some(pool) = &buffers
-        {
-            grids = pool.take_deblock_grids();
-        }
-        crate::filters::deblock::OwnedDeblockRecords {
-            grids,
-            blocks: core::mem::take(&mut self.filter_records.deblock_blocks),
-            chroma: core::mem::take(&mut self.filter_records.chroma_deblock_blocks),
-            has_sub_pu: core::mem::take(&mut self.filter_records.has_deblock_sub_pu),
-            bru_modes: self.filter_records.bru_modes.clone(),
-            buffers,
-        }
+        crate::filters::deblock::OwnedDeblockRecords::take_from(&mut self.filter_records, false)
     }
 
     fn chain(&self) -> StripeChain<'_> {
@@ -830,24 +817,23 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         }
     }
 
-    fn take_window(&self) -> crate::filters::source::DeblockedWindow<T> {
-        self.take_spare_planes()
-            .map(crate::filters::source::DeblockedWindow::from_samples)
-            .unwrap_or_default()
-    }
-
-    fn give_window(&self, window: crate::filters::source::DeblockedWindow<T>) {
-        self.give_spare_planes(window.into_samples());
-    }
-
-    fn take_fringes(&self) -> crate::filters::source::DeblockedFringes<T> {
-        self.take_spare_planes()
-            .map(crate::filters::source::DeblockedFringes::from_samples)
-            .unwrap_or_default()
-    }
-
     fn give_fringes(&self, fringes: crate::filters::source::DeblockedFringes<T>) {
         self.give_spare_planes(fringes.into_samples());
+    }
+
+    fn stripe_plan(&self, range: (usize, usize)) -> StripePlan {
+        let blocks = self.lr_block_ranges(range);
+        let active_lr = blocks.each_ref().map(|rows| !rows.is_empty());
+        let in_place = self.stripe_in_place(range, active_lr);
+        let [all, chroma, luma] = in_place;
+        let skip = [all || luma, chroma, chroma];
+        let edges = self.edge_planes(range, active_lr, skip);
+        StripePlan {
+            blocks,
+            in_place,
+            skip,
+            edges,
+        }
     }
 
     /// Saves only the inter-stripe overlap border rows (`margin` rows above and
@@ -862,19 +848,23 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let range = self
             .ready_stripe(stripe, frame.final_luma_rows())?
             .ok_or_else(lr_pipeline_state_error)?;
-        let blocks = self.lr_block_ranges(range);
-        let active_lr = blocks.each_ref().map(|rows| !rows.is_empty());
-        let in_place = self.stripe_in_place(range, active_lr);
-        let [all, chroma, luma] = in_place;
-        let skip = [all || luma, chroma, chroma];
-        let margin = self.window_margin();
-        let mut fringes = self.take_fringes();
-        let reads = self.window_reads;
-        if let Err(error) = fringes.capture_fringes(frame, carry, range, margin, reads, skip) {
+        let plan = self.stripe_plan(range);
+        let mut fringes = self
+            .take_spare_planes()
+            .map(crate::filters::source::DeblockedFringes::from_samples)
+            .unwrap_or_default();
+        if let Err(error) = fringes.capture_fringes(
+            frame,
+            carry,
+            range,
+            self.window_margin(),
+            self.window_reads,
+            plan.skip,
+        ) {
             self.give_fringes(fringes);
             return Err(error);
         }
-        Ok((fringes, blocks, in_place))
+        Ok((fringes, plan))
     }
 
     /// The planes whose window holds only the rows the first and the last
@@ -889,7 +879,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         &self,
         range: (usize, usize),
         active_lr: [bool; 3],
-        in_place: [bool; 3],
+        skip: [bool; 3],
     ) -> [bool; 3] {
         let lossless = self
             .core
@@ -899,7 +889,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         if lossless || self.tile_row_fringes(range).contains(&true) {
             return [false; 3];
         }
-        let [luma, u, v] = core::array::from_fn(|index| active_lr[index] && !in_place[index]);
+        let [luma, u, v] = core::array::from_fn(|index| active_lr[index] && !skip[index]);
         [luma, u && v, u && v]
     }
 
@@ -958,22 +948,17 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let range = self
             .ready_stripe(stripe, frame.final_luma_rows())?
             .ok_or_else(lr_pipeline_state_error)?;
-        let blocks = self.lr_block_ranges(range);
-        let active_lr = blocks.each_ref().map(|rows| !rows.is_empty());
-        let in_place = self.stripe_in_place(range, active_lr);
-        let [all, chroma, luma] = in_place;
-        let skip = [all || luma, chroma, chroma];
-        let edges = self.edge_planes(range, active_lr, skip);
+        let plan = self.stripe_plan(range);
         window.fill_inline(
             frame,
             range,
             self.window_margin(),
             self.window_reads,
-            skip,
-            edges,
+            plan.skip,
+            plan.edges,
         )?;
         let (range, direct, mut target) = self.claim_direct_stripe(stripe)?;
-        if in_place[0] && !self.capture_active() {
+        if plan.in_place[0] && !self.capture_active() {
             return self.publish(stripe, take_all_in_place(&mut target)?, direct);
         }
         self.finish_window_stripe(
@@ -982,7 +967,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             range,
             window,
             (target, direct),
-            (blocks, in_place),
+            (plan.blocks, plan.in_place),
         )
     }
 
@@ -992,7 +977,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         &self,
         backend: splot_core::simd::SimdBackend,
         stripe: usize,
-        (fringes, blocks, in_place): FilledWindow<T>,
+        (fringes, plan): FilledWindow<T>,
     ) -> Result<()> {
         let (range, direct, mut target) = match self.claim_direct_stripe(stripe) {
             Ok(claimed) => claimed,
@@ -1001,14 +986,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 return Err(error);
             }
         };
-        if in_place[0] && !self.capture_active() {
+        if plan.in_place[0] && !self.capture_active() {
             self.give_fringes(fringes);
             return self.publish(stripe, take_all_in_place(&mut target)?, direct);
         }
-        let active_lr = blocks.each_ref().map(|rows| !rows.is_empty());
-        let [all, chroma, luma] = in_place;
-        let skip = [all || luma, chroma, chroma];
-        let edges = self.edge_planes(*range, active_lr, skip);
         crate::filters::source::with_worker_deblocked_window(|window| {
             let materialized = window.materialize_from_fringes(
                 &fringes,
@@ -1016,8 +997,8 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 *range,
                 self.window_margin(),
                 self.window_reads,
-                skip,
-                edges,
+                plan.skip,
+                plan.edges,
                 self.subsampling.1,
             );
             self.give_fringes(fringes);
@@ -1028,7 +1009,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 range,
                 window,
                 (target, direct),
-                (blocks, in_place),
+                (plan.blocks, plan.in_place),
             )
         })
     }
@@ -1045,12 +1026,11 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         &self,
         records: crate::filters::deblock::OwnedDeblockRecords,
     ) -> Result<()> {
-        let mut slot = self.deblock_records.lock();
-        if slot.is_some() {
-            return Err(lr_pipeline_state_error());
-        }
-        *slot = Some(records);
-        Ok(())
+        crate::support::decode_buffers::restore_slot(
+            &self.deblock_records,
+            records,
+            lr_pipeline_state_error,
+        )
     }
 
     fn publish(

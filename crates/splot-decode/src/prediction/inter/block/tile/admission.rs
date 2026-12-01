@@ -1418,22 +1418,15 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             .ok_or_else(state)?
             .stripe_ranges()
             .len();
-        while *next_filter_stripe < stripes {
-            let Some(job) = crate::filters::wienerns_lr::recon::OwnedFilterSetup::window_job(
-                filter,
-                *next_filter_stripe,
-                rows,
-                carry,
-            )?
-            else {
-                break;
-            };
-            filters
-                .try_reserve(1)
-                .map_err(|_| inter_allocation!("inter admission filter jobs"))?;
-            filters.push(job);
-            *next_filter_stripe += 1;
-        }
+        Self::push_ready_filter_jobs(
+            filter,
+            stripes,
+            next_filter_stripe,
+            rows,
+            carry,
+            &mut filters,
+            false,
+        )?;
         if !terminal {
             return Ok(ScheduledFrameProgress {
                 filters,
@@ -1442,6 +1435,37 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             });
         }
         Self::finish_frontier(frontier, filters)
+    }
+
+    fn push_ready_filter_jobs(
+        filter: &crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
+        stripes: usize,
+        next_filter_stripe: &mut usize,
+        rows: &mut crate::pipeline::frame_progress::FrontierRows<T>,
+        carry: &mut crate::filters::source::DeblockedWindow<T>,
+        filters: &mut Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
+        require_all: bool,
+    ) -> Result<()> {
+        while *next_filter_stripe < stripes {
+            let Some(job) = crate::filters::wienerns_lr::recon::OwnedFilterSetup::window_job(
+                filter,
+                *next_filter_stripe,
+                rows,
+                carry,
+            )?
+            else {
+                if require_all {
+                    return Err(crate::filters::wienerns_lr::recon::lr_pipeline_state_error());
+                }
+                break;
+            };
+            filters
+                .try_reserve(1)
+                .map_err(|_| inter_allocation!("inter admission filter jobs"))?;
+            filters.push(job);
+            *next_filter_stripe += 1;
+        }
+        Ok(())
     }
 
     /// Takes back a published link's job list, so the next link fills a list
@@ -1480,20 +1504,15 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             .sealed
             .as_mut()
             .ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)?;
-        while frontier.next_filter_stripe < setup.stripe_ranges().len() {
-            let job = crate::filters::wienerns_lr::recon::OwnedFilterSetup::window_job(
-                &filter,
-                frontier.next_filter_stripe,
-                rows,
-                &mut frontier.carry,
-            )?
-            .ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)?;
-            filters
-                .try_reserve(1)
-                .map_err(|_| inter_allocation!("inter admission filter jobs"))?;
-            filters.push(job);
-            frontier.next_filter_stripe += 1;
-        }
+        Self::push_ready_filter_jobs(
+            &filter,
+            setup.stripe_ranges().len(),
+            &mut frontier.next_filter_stripe,
+            rows,
+            &mut frontier.carry,
+            &mut filters,
+            true,
+        )?;
         frontier.sealed = None;
         Ok(ScheduledFrameProgress {
             filters,

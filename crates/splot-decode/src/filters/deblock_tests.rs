@@ -2171,6 +2171,7 @@ fn streamed_facts_direct_paint_drops_records_and_matches_full_frame_oracle() {
     .unwrap();
     streamed_plan.arm_streamed_facts().unwrap();
     let mut max_retained_luma = 0usize;
+    let mut max_retained_chroma = 0usize;
     for sb_row in 0..(mi_rows / 16) {
         let row_start = sb_row * 16;
         let row_end = row_start + 16;
@@ -2196,12 +2197,17 @@ fn streamed_facts_direct_paint_drops_records_and_matches_full_frame_oracle() {
                 .unwrap();
         });
         max_retained_luma = max_retained_luma.max(streamed_plan.records.blocks.len());
+        max_retained_chroma = max_retained_chroma.max(streamed_plan.records.chroma.len());
     }
     copy_rows_to_workspace(&mut streamed_source, &mut streamed_ws);
     assert_workspace_samples_eq(&streamed_ws, &expected);
     assert_eq!(
         max_retained_luma, 0,
         "streamed mode with armed facts should retain zero blocks when allow_df_sub_pu is false"
+    );
+    assert_eq!(
+        max_retained_chroma, 0,
+        "streamed mode with armed facts should retain zero chroma blocks when allow_df_sub_pu is false"
     );
 }
 
@@ -2285,6 +2291,7 @@ fn mi_grid_storage_allocates_lazily_only_when_sub_pu_block_arrives() {
         &mut DeblockGridStorage::default(),
     )
     .unwrap();
+    streamed_plan.arm_streamed_facts().unwrap();
     for sb_row in 0..(mi_rows / 16) {
         let row_start = sb_row * 16;
         let row_end = row_start + 16;
@@ -2378,5 +2385,10 @@ fn streamed_deblock_populates_lossless_block_grid_identically_to_full_frame() {
     }
     let actual = plan.take_lossless_grid().expect("streamed lossless grid");
     assert_eq!(actual, expected);
+    assert!(actual.cdef_luma_lossless(luma_blocks[0].r as usize, luma_blocks[0].c as usize));
+    assert!(!actual.cdef_luma_lossless(luma_blocks[1].r as usize, luma_blocks[1].c as usize));
+    assert!(actual.cdef_chroma_lossless(chroma_blocks[0].r as usize, chroma_blocks[0].c as usize));
+    assert!(!actual.cdef_chroma_lossless(chroma_blocks[1].r as usize, chroma_blocks[1].c as usize));
     assert!(plan.records.blocks.is_empty());
+    assert!(plan.records.chroma.is_empty());
 }

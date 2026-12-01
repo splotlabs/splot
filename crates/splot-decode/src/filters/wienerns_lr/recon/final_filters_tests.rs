@@ -519,7 +519,7 @@ fn arc_owned_filter_setup() -> (OwnedFilterShell<u16>, Arc<FrameProgress<u16>>) 
     (Arc::new(Some(setup)), progress)
 }
 
-fn owned_setup(setup: &OwnedFilterShell<u16>) -> &OwnedFilterSetup<u16> {
+fn owned_setup<T: ReconSample>(setup: &OwnedFilterShell<T>) -> &OwnedFilterSetup<T> {
     setup.as_ref().as_ref().unwrap()
 }
 
@@ -561,18 +561,18 @@ fn owned_setup_derives_lossless_grid_before_deblock_records_move()
     Ok(())
 }
 
-fn final_rows(progress: &Arc<FrameProgress<u16>>) -> FrontierRows<u16> {
+fn final_rows<T: ReconSample>(progress: &Arc<FrameProgress<T>>) -> FrontierRows<T> {
     let mut rows = progress.frontier_rows().unwrap();
     assert!(rows.publish_final_rows(128));
     rows
 }
 
 /// Copies every stripe's window in order, then hands the jobs out in `order`.
-fn owned_filter_jobs(
-    setup: &OwnedFilterShell<u16>,
-    rows: &mut crate::pipeline::frame_progress::FrontierRows<u16>,
+fn owned_filter_jobs<T: ReconSample>(
+    setup: &OwnedFilterShell<T>,
+    rows: &mut crate::pipeline::frame_progress::FrontierRows<T>,
     order: &[usize],
-) -> Vec<OwnedFilterJob<u16>> {
+) -> Vec<OwnedFilterJob<T>> {
     let mut carry = crate::filters::source::DeblockedWindow::default();
     let mut jobs = (0..owned_setup(setup).stripe_ranges().len())
         .map(|stripe| OwnedFilterSetup::window_job(setup, stripe, rows, &mut carry).unwrap())
@@ -634,15 +634,30 @@ fn arc_owned_filter_jobs_join_out_of_order_restore_records_and_freeze_once() {
 
 #[test]
 fn lazy_owned_filter_jobs_are_deterministic_in_reverse_and_save_only_border_fringes() {
+    let unfiltered =
+        splot_recon::DecodedFrameHashInput::new(&unfiltered_reference(128, 128)).compute_hash();
     for has_lossless in [false, true] {
-        let mut core = switchable_core();
+        let mut core = bru_lr_core(LrUnitRestorationType::WienerNonsep, 128, &[(0, 32)]);
         core.deblocking_filter_params = None;
         if has_lossless {
             core.lossless_info.as_mut().unwrap().has_lossless_segment = true;
         }
         let core = Arc::new(core);
         let run_order = |order: &[usize]| {
-            let mut sink = final_filter_sink_10bit();
+            let mut sink = WienerNsLrReconSink::for_final_filtering(
+                bru_contrasting_workspace(128, 128),
+                128,
+                128,
+                BitDepth::Eight,
+            );
+            sink.tx_skip_grid = Some(
+                crate::filters::wienerns_lr::WienerNsLrTxSkipGrid::new(32, 32, vec![0; 32 * 32])
+                    .unwrap(),
+            );
+            let (blocks, filters) =
+                bru_lr_blocks_and_filters(LrUnitRestorationType::WienerNonsep, 128, &[(0, 32)]);
+            sink.filter_records.lr_source_blocks = blocks;
+            sink.filter_records.lr_unit_filters = filters;
             let progress = progress_of(&mut sink);
             let setup = sink
                 .into_owned_filter_setup_published(Arc::clone(&core), false, Arc::clone(&progress))
@@ -672,6 +687,7 @@ fn lazy_owned_filter_jobs_are_deterministic_in_reverse_and_save_only_border_frin
         let sequential = run_order(&[0, 1, 2]);
         let reversed = run_order(&[2, 1, 0]);
         let interleaved = run_order(&[1, 2, 0]);
+        assert_ne!(sequential, unfiltered, "lossless={has_lossless}");
         assert_eq!(reversed, sequential, "lossless={has_lossless}");
         assert_eq!(interleaved, sequential, "lossless={has_lossless}");
     }

@@ -438,18 +438,9 @@ impl<T: ReconSample> DeblockedFringes<T> {
                 carry.rows[index] = None;
                 continue;
             };
-            let shift = usize::from(plane != PlaneId::Y) * sub_y;
-            let (win_start, win_end) =
-                window_bounds(luma, shift, margin, height).map_err(|_| state())?;
-            let p_start = luma.0 >> shift;
-            let p_end = luma.1.div_ceil(1 << shift);
-            if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
-                return Err(state().into());
-            }
-            let alloc = |_| splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "filter stripe fringe",
-            };
+            let (p_start, p_end, win_start, win_end) =
+                plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
+            let alloc = |_| stripe_alloc_error(plane, "filter stripe fringe");
             let samples = &mut self.planes[index];
             samples.clear();
             self.sizes[index] = (width, height);
@@ -511,6 +502,8 @@ impl<T: ReconSample> DeblockedFringes<T> {
                 }
                 carry.rows[index] = Some((next_carry_start, p_end));
                 carry.sizes[index] = (width, height);
+            } else {
+                carry.rows[index] = None;
             }
         }
         frame
@@ -518,6 +511,28 @@ impl<T: ReconSample> DeblockedFringes<T> {
             .then_some(())
             .ok_or_else(|| state().into())
     }
+}
+
+fn plane_stripe_bounds(
+    luma: (usize, usize),
+    plane: PlaneId,
+    sub_y: usize,
+    margin: usize,
+    height: usize,
+) -> crate::Result<(usize, usize, usize, usize)> {
+    let state = || crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+    let shift = usize::from(plane != PlaneId::Y) * sub_y;
+    let (win_start, win_end) = window_bounds(luma, shift, margin, height).map_err(|_| state())?;
+    let p_start = luma.0 >> shift;
+    let p_end = luma.1.div_ceil(1 << shift);
+    if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
+        return Err(state().into());
+    }
+    Ok((p_start, p_end, win_start, win_end))
+}
+
+fn stripe_alloc_error(plane: PlaneId, context: &'static str) -> splot_recon::ReconError {
+    splot_recon::ReconError::WorkspaceAllocationFailed { plane, context }
 }
 
 fn stripe_edge_gap(
@@ -631,19 +646,14 @@ impl<T: ReconSample> DeblockedWindow<T> {
             };
             let (width, height) = fringes.sizes[index];
             let shift = usize::from(plane != PlaneId::Y) * sub_y;
-            let (win_start, win_end) =
-                window_bounds(luma, shift, margin, height).map_err(|_| state())?;
+            let (p_start, p_end, win_start, win_end) =
+                plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
             let samples = &mut self.planes[index];
             samples.clear();
             self.sizes[index] = (width, height);
             if !read[index] || skip[index] {
                 self.rows[index] = Some((win_start, win_start));
                 continue;
-            }
-            let p_start = luma.0 >> shift;
-            let p_end = luma.1.div_ceil(1 << shift);
-            if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
-                return Err(state().into());
             }
             if top_rows != p_start - win_start || bottom_rows != win_end - p_end {
                 return Err(state().into());
@@ -662,10 +672,7 @@ impl<T: ReconSample> DeblockedWindow<T> {
                 Some((top_end, bottom_start)) => (top_end - win_start) + (win_end - bottom_start),
                 None => win_end - win_start,
             };
-            let alloc = |_| splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "filter stripe window",
-            };
+            let alloc = |_| stripe_alloc_error(plane, "filter stripe window");
             samples
                 .try_reserve_exact(total_rows * width)
                 .map_err(alloc)?;
@@ -719,20 +726,12 @@ impl<T: ReconSample> DeblockedWindow<T> {
                 continue;
             };
             let shift = usize::from(plane != PlaneId::Y) * sub_y;
-            let (win_start, win_end) =
-                window_bounds(luma, shift, margin, height).map_err(|_| state())?;
-            let p_start = luma.0 >> shift;
-            let p_end = luma.1.div_ceil(1 << shift);
-            if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
-                return Err(state().into());
-            }
+            let (p_start, p_end, win_start, win_end) =
+                plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
             let held = held.filter(|_| self.sizes[index] == (width, height));
             let samples = &mut self.planes[index];
             self.sizes[index] = (width, height);
-            let alloc = |_| splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "filter stripe window",
-            };
+            let alloc = |_| stripe_alloc_error(plane, "filter stripe window");
             if !read[index] || (skip[index] && luma.1 >= storage_height) {
                 samples.clear();
                 self.rows[index] = Some((win_start, win_start));
