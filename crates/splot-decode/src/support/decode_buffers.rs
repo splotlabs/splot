@@ -134,6 +134,7 @@ impl<T> BufferPool<T> {
 }
 
 pub(crate) type TemporalCellPool = BufferPool<Vec<StoredTemporalCell>>;
+pub(crate) type SegmentIdCellPool = BufferPool<Vec<u8>>;
 
 /// A frame walk's temporal context and motion records.
 pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
@@ -162,6 +163,7 @@ pub(crate) struct DecodeBuffers {
     trajectory_scratch: BufferPool<OwnedTrajectoryScratch>,
     trajectory_fields: BufferPool<OwnedTrajectoryFields>,
     temporal_cells: Arc<TemporalCellPool>,
+    segment_id_cells: Arc<SegmentIdCellPool>,
     deblock_grids: BufferPool<crate::filters::deblock::DeblockGridStorage>,
 }
 
@@ -318,6 +320,10 @@ impl DecodeBuffers {
 
     pub(crate) fn temporal_cells(&self) -> &Arc<TemporalCellPool> {
         &self.temporal_cells
+    }
+
+    pub(crate) fn segment_id_cells(&self) -> &Arc<SegmentIdCellPool> {
+        &self.segment_id_cells
     }
 
     pub(crate) fn take_deblock_grids(&self) -> crate::filters::deblock::DeblockGridStorage {

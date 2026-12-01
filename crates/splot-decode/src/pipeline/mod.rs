@@ -755,7 +755,10 @@ fn push_split_inter<T: SplitSample>(
         .map_or_else(reference_buffer::RefSlots::default, |inter| {
             reference.motion_dependencies(&inter.ref_frame_idx)
         });
-    let writers = frames.reserve_products()?;
+    let mut writers = frames.reserve_products()?;
+    if let Some(buffers) = scratch.buffers() {
+        writers.set_segment_id_pool(Arc::clone(buffers.segment_id_cells()));
+    }
     #[cfg(feature = "block-evidence")]
     let writers = {
         let mut writers = writers;

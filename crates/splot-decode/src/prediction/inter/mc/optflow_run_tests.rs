@@ -44,7 +44,7 @@ fn reference<T: ReconSample>(
 /// candidates when `refine`, optical flow unless the cells are refine-MV
 /// units of 16), with or without merged full-pel runs, and returns the
 /// samples of the whole frame.
-fn predict<T: ReconSample + CompoundAverageOutput + Send>(
+fn predict<T: ReconSample + Send>(
     references: &[DecodedFrame<T>; 2],
     rect: McBlockRect,
     (cells, columns, unit_size): (&[MotionCell], usize, usize),
@@ -101,10 +101,7 @@ fn predict<T: ReconSample + CompoundAverageOutput + Send>(
 /// refine-MV units, whose areas then clip each cell. Merged runs predict
 /// what the cells predict one by one, with and without refine-MV areas and
 /// the implicit mask, inside the frame and at its edges.
-fn merged_runs_match_per_cell<T: ReconSample + CompoundAverageOutput + Send>(
-    bit_depth: BitDepth,
-    format: PixelFormat,
-) {
+fn merged_runs_match_per_cell<T: ReconSample + Send>(bit_depth: BitDepth, format: PixelFormat) {
     let references = [13, 29].map(|seed| reference::<T>(bit_depth, format, (WIDTH, HEIGHT), seed));
     let still = [mv(0, 0); 2];
     let shifted = [mv(16, -32), mv(-16, 32)];
@@ -169,10 +166,7 @@ fn merged_fullpel_runs_match_per_cell_prediction() {
 /// padding, and the blocks sit inside the frame and at its corners. The
 /// block prediction matches the per-cell one, and an interior still block
 /// takes the block path exactly when no area clips it.
-fn uniform_grids_match_per_cell<T: ReconSample + CompoundAverageOutput + Send>(
-    bit_depth: BitDepth,
-    format: PixelFormat,
-) {
+fn uniform_grids_match_per_cell<T: ReconSample + Send>(bit_depth: BitDepth, format: PixelFormat) {
     let references = [13, 29].map(|seed| reference::<T>(bit_depth, format, (WIDTH, HEIGHT), seed));
     let info = references[0].info();
     let rects = [
@@ -570,7 +564,7 @@ fn chroma_implicit_mask_reads_one_motion_cell_per_four_by_four_subblock() {
 }
 
 /// TIP units past the right or bottom storage edge store what a taller and wider storage stores.
-fn edge_units_match_a_larger_storage<T: ReconSample + CompoundAverageOutput + Send>(
+fn edge_units_match_a_larger_storage<T: ReconSample + Send>(
     bit_depth: BitDepth,
     format: PixelFormat,
 ) {

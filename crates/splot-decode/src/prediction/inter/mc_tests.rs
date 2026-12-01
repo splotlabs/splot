@@ -13,8 +13,8 @@ fn compound_recycler_box<T: 'static>() -> Option<*const ()> {
         cell.borrow()
             .iter()
             .flatten()
-            .find(|any| any.is::<Vec<T>>())
-            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(&**any).cast::<()>())
+            .find(|any| (any.as_ref() as &dyn std::any::Any).is::<Vec<T>>())
+            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(any.as_ref()).cast::<()>())
     })
 }
 
@@ -143,7 +143,6 @@ fn compound_sample_recycler_keeps_two_same_type_buffers() {
 #[test]
 fn mc_worker_scratch_reuses_all_installed_buffers() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut scratch = McScratch::default();
     let use_buffers = || {
@@ -154,18 +153,11 @@ fn mc_worker_scratch_reuses_all_installed_buffers() {
             slot.set(Some(buffers));
             pointer
         });
-        let initial = INITIAL_LUMA_PREDICTIONS.with(|slot| {
-            let mut samples = slot.take().unwrap_or_default();
-            samples.resize(64, 0);
-            let pointer = samples.as_ptr() as usize;
-            slot.set(Some(samples));
-            pointer
-        });
         let mut output = take_mc_samples::<u16>();
         output.resize(64, 0);
         let output_pointer = output.as_ptr() as usize;
         recycle_mc_samples(&mut output);
-        [compound, initial, output_pointer]
+        [compound, output_pointer]
     };
 
     let first = scratch.with_installed(use_buffers);
@@ -173,14 +165,12 @@ fn mc_worker_scratch_reuses_all_installed_buffers() {
 
     assert_eq!(second, first);
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
 }
 
 #[test]
 fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut outer = McScratch::default();
     let mut nested = McScratch::default();
@@ -212,14 +202,12 @@ fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     assert_eq!(pointers.0, pointers.1);
     MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
 }
 
 #[test]
 fn panicking_mc_install_restores_worker_buffers_and_depth() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut scratch = McScratch::default();
 
@@ -240,7 +228,6 @@ fn panicking_mc_install_restores_worker_buffers_and_depth() {
     assert!(buffers_restored);
     MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
 }
 

@@ -221,6 +221,10 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         records
     }
 
+    pub(crate) fn buffers(&self) -> Option<&Arc<crate::support::decode_buffers::DecodeBuffers>> {
+        self.buffers.as_ref()
+    }
+
     pub(crate) fn pooled_planes(&self) -> splot_recon::FramePlaneSamples<T> {
         splot_recon::FramePlaneSamples::default()
             .with_pool(self.buffers.as_ref().map(|buffers| buffers.planes()))
@@ -602,6 +606,9 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
         .as_ref()
         .and_then(crate::block_evidence::BlockEvidenceState::stage_capture)
         .map(crate::block_evidence::stages::ReconStageScope::install);
+    if let Some(buffers) = scratch.buffers.as_ref() {
+        products.set_segment_id_pool(Arc::clone(buffers.segment_id_cells()));
+    }
     let segment_ids = if previous.is_some() {
         None
     } else {
@@ -706,6 +713,7 @@ fn final_segment_ids<'a>(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn frame_segment_id_map(mi_rows: usize, mi_cols: usize) -> Result<FrameSegmentIdMap> {
     FrameSegmentIdMap::new(mi_rows, mi_cols).map_err(|error| segment_map_error(&error))
 }

@@ -480,8 +480,6 @@ fn implicit_mask_rows_match_the_sample_oracle_at_every_edge_and_corner() {
                     step_y: 1 << 10,
                     scale_x: 0,
                     scale_y: 0,
-                    first_x: 0,
-                    first_y: 0,
                     last_x: 0,
                     last_y: 0,
                 };

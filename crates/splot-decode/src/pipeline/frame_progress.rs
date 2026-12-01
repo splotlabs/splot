@@ -284,6 +284,7 @@ pub(crate) struct PublishedPlane<'a, T> {
     pub(crate) samples: &'a [T],
     pub(crate) stride: usize,
     pub(crate) size: PlaneSize,
+    pub(crate) rows: usize,
 }
 
 /// One pending frame's filtered workspace and its published-row watermark.
@@ -575,6 +576,7 @@ impl<T: ReconSample> FrameProgress<T> {
             samples,
             stride: storage.stride,
             size: storage.size,
+            rows,
         })
     }
 
