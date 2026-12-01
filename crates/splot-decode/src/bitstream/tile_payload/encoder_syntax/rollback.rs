@@ -339,7 +339,8 @@ impl IntraTileSyntax {
         self.mi_sizes.palettes_mut().clone_from(&snapshot.palettes);
         self.recon.block_decoded.clone_from(&snapshot.block_decoded);
         self.sdp = snapshot.sdp;
-        self.recon.restore_samples(&snapshot.samples)?;
+        self.recon
+            .restore_samples(self.backend, &snapshot.samples)?;
         self.inter_restore(&snapshot.inter);
         self.restore_segment(snapshot.segment);
         #[cfg(debug_assertions)]
@@ -552,7 +553,7 @@ impl IntraTileSyntax {
                 "a superblock edge outside the row windows",
             ));
         }
-        self.recon.restore_samples(&edge.samples)?;
+        self.recon.restore_samples(self.backend, &edge.samples)?;
         if let (Some(inter), Some(grid)) = (&mut self.inter, &edge.inter) {
             inter.tile.import_edge(grid);
         }
@@ -625,11 +626,15 @@ impl Recon {
     }
 
     /// Puts [`Self::save_samples`] back and drops the planned leaf.
-    fn restore_samples(&mut self, samples: &[(PlaneId, PlaneRect, Vec<u16>)]) -> Result<()> {
+    fn restore_samples(
+        &mut self,
+        backend: splot_core::simd::SimdBackend,
+        samples: &[(PlaneId, PlaneRect, Vec<u16>)],
+    ) -> Result<()> {
         self.leaf = None;
         for (plane, rect, samples) in samples {
             self.workspace
-                .write_rect(*plane, *rect, samples, rect.width())
+                .write_rect_with(backend, *plane, *rect, samples, rect.width())
                 .map_err(rule("restore rows"))?;
         }
         Ok(())

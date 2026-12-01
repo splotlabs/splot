@@ -326,7 +326,14 @@ fn blend_compound_wedge<T: ReconSample>(
     let shift = 6 + INTER_POST_ROUND;
     let mut masks = vec![0; w * h];
     let wedge = (usize::from(wedge_index), sign);
-    splot_recon::wedge_mask_into(&mut masks, (w, h), (luma_w, luma_h), wedge, (sub_x, sub_y))?;
+    splot_recon::wedge_mask_into_with(
+        crate::test_support::test_backend(),
+        &mut masks,
+        (w, h),
+        (luma_w, luma_h),
+        wedge,
+        (sub_x, sub_y),
+    )?;
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;

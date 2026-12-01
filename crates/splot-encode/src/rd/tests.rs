@@ -13,7 +13,7 @@ use splot_core::symbol_encoder::SymbolEncoder;
 use splot_decode::encoder_syntax::{
     IntraModes, IntraTileSyntax, TransformBlock, TxType, dct_recon_params,
 };
-use splot_recon::{BitDepth, PlaneId, reconstruct_transform_block_residual};
+use splot_recon::{BitDepth, PlaneId, reconstruct_transform_block_residual_with};
 
 use super::coeff_rate::{RateSink, block_rate};
 use super::*;
@@ -106,7 +106,8 @@ fn lambda_follows_the_sample_domain_step() {
         let mut levels = vec![0; 64];
         levels[1] = 1;
         let (mut dequant, mut residual, mut out) = (vec![0; 64], vec![0; 64], vec![0u16; 64]);
-        reconstruct_transform_block_residual(
+        reconstruct_transform_block_residual_with(
+            crate::test_simd_backend(),
             &prediction,
             &levels,
             &params,

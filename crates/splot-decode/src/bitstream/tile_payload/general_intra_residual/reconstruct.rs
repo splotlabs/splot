@@ -987,10 +987,11 @@ pub(super) fn reconstruct_block_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use splot_recon::{dequantize_block, inverse_transform_2d_outer};
+    use splot_recon::{dequantize_block_with, inverse_transform_2d_outer_with};
 
     #[test]
     fn dct_dc_residual_matches_full_transform_for_every_shape_and_bit_depth() {
+        let backend = crate::test_support::test_backend();
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
             for log2_width in 2..=6 {
                 for log2_height in 2..=6 {
@@ -1015,8 +1016,10 @@ mod tests {
                         quant[0] = quant_dc;
                         let mut dequant = vec![0; setup.adjusted];
                         let mut residual = vec![0; setup.samples];
-                        dequantize_block(&setup.params, &quant, &mut dequant).unwrap();
-                        inverse_transform_2d_outer(
+                        dequantize_block_with(backend, &setup.params, &quant, &mut dequant)
+                            .unwrap();
+                        inverse_transform_2d_outer_with(
+                            backend,
                             &setup.transform().unwrap(),
                             &dequant,
                             &mut residual,

@@ -1422,7 +1422,7 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                     let mut samples = wide.clone();
                     if let Some(angle) = one_sided {
                         write_prediction(
-                            lines::BaselineLines,
+                            crate::test_backend(),
                             bit_depth,
                             size,
                             angle,
@@ -1441,7 +1441,7 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                         }
                         middle_blocks += 1;
                         write_middle_prediction(
-                            lines::BaselineLines,
+                            crate::test_backend(),
                             bit_depth,
                             size,
                             angle,
@@ -1474,7 +1474,7 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                     let mut output = vec![0xa5u8; wide.len()];
                     if let Some(angle) = one_sided {
                         write_prediction(
-                            lines::BaselineLines,
+                            crate::test_backend(),
                             bit_depth,
                             size,
                             angle,
@@ -1486,7 +1486,7 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                     } else if let Some(angle) = middle {
                         let above = &narrow_edge[..=size.width()];
                         write_middle_prediction(
-                            lines::BaselineLines,
+                            crate::test_backend(),
                             bit_depth,
                             size,
                             angle,

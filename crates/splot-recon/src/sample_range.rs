@@ -31,13 +31,12 @@ pub(crate) fn samples_exceed_with<T: ReconSample>(
 }
 
 /// Reports whether any `u16` sample exceeds the active bit depth.
-///
-/// The scan keeps a running lane-wise peak and compares it once at the end, so
-/// a clean buffer costs one load and one `umax` per lane group; it has no early
-/// exit, because the error path rescans to name the offender. A ragged tail
-/// rereads the last full lane group.
+#[inline]
 pub(crate) fn u16_samples_exceed(samples: &[u16], max_sample: u16) -> bool {
-    baseline_simd!(simd => u16_peak_exceeds(simd, samples, max_sample))
+    match crate::auto_backend() {
+        Some(backend) => u16_samples_exceed_with(backend, samples, max_sample),
+        None => samples.iter().any(|&sample| sample > max_sample),
+    }
 }
 
 /// [`u16_samples_exceed`] using caller-selected `backend` with no baseline re-probe.
@@ -115,14 +114,13 @@ impl SummedSample for i16 {
     }
 }
 
-/// The sum of `samples`, or of every second one from the first when
-/// `every_second`, in 16-lane groups; the last group is zero-padded from
-/// fixed-size copies, so no sample is added twice.
-pub fn sum_samples<T: SummedSample>(samples: &[T], every_second: bool) -> u32 {
-    baseline_simd!(simd => sum_lanes(simd, samples, every_second))
+#[cfg(test)]
+pub(crate) fn sum_samples<T: SummedSample>(samples: &[T], every_second: bool) -> u32 {
+    sum_samples_with(crate::test_backend(), samples, every_second)
 }
 
-/// [`sum_samples`] using caller-selected `backend` with no baseline re-probe.
+/// The sum of `samples`, or of every second one from the first when
+/// `every_second`, in 16-lane groups using caller-selected `backend`.
 pub fn sum_samples_with<T: SummedSample>(
     backend: SimdBackend,
     samples: &[T],

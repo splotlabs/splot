@@ -87,19 +87,19 @@ macro_rules! with_pairs {
 }
 
 /// Predicts the block into `sink`; `stage` holds every intermediate row.
-pub(super) fn predict<R: super::SubpelRunner, T: Lanes>(
-    runner: R,
+pub(super) fn predict<T: Lanes>(
+    backend: splot_core::simd::SimdBackend,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
     stage: &mut [i16],
 ) {
-    runner.portable_predict(block, sink, stage);
+    splot_core::with_simd!(backend, simd => run(simd, block, sink, stage));
 }
 
 /// Predicts both blocks of a 16-bit compound cell (`w * h <= 64` or full-pel)
 /// and stores their COMPOUND_AVERAGE clipped to `max` into `output`.
-pub(super) fn compound_u16<R: super::SubpelRunner>(
-    runner: R,
+pub(super) fn compound_u16(
+    backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, u16>; 2],
     forward: i32,
     max: u16,
@@ -111,10 +111,14 @@ pub(super) fn compound_u16<R: super::SubpelRunner>(
         .iter()
         .all(|b| b.horizontal.is_none() && b.vertical.is_none())
     {
-        runner.portable_copy_compound_u16(blocks, forward, max, output, stride);
+        splot_core::with_simd!(backend, simd => {
+            copy_compound_u16(simd, blocks, forward, max, output, stride);
+        });
         return;
     }
-    runner.portable_compound_u16(blocks, forward, max, stage, output, stride);
+    splot_core::with_simd!(backend, simd => {
+        compound_u16_simd(simd, blocks, forward, max, stage, output, stride);
+    });
 }
 
 #[inline]

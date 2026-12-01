@@ -143,7 +143,8 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         })
         .collect();
     workspace
-        .write_rect(
+        .write_rect_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             PlaneRect::new(0, 0, width, height).unwrap(),
             &luma,
@@ -153,7 +154,15 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
     let chroma = vec![128u16 << shift; width * height / 4];
     for id in [PlaneId::U, PlaneId::V] {
         let rect = PlaneRect::new(0, 0, width / 2, height / 2).unwrap();
-        workspace.write_rect(id, rect, &chroma, width / 2).unwrap();
+        workspace
+            .write_rect_with(
+                crate::test_support::test_backend(),
+                id,
+                rect,
+                &chroma,
+                width / 2,
+            )
+            .unwrap();
     }
     let frame = workspace.freeze().unwrap();
     let mut tx_skip = Vec::new();

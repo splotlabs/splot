@@ -104,9 +104,9 @@ impl<'a, T: ReconSample> OwnedPlaneMut<'a, T> {
         self.samples
     }
 
-    pub(super) fn write_rect_with_runner<R: WorkspaceRunner>(
+    pub(super) fn write_rect_with(
         &mut self,
-        runner: R,
+        backend: SimdBackend,
         rect: PlaneRect,
         samples: &[T],
         row_stride_samples: usize,
@@ -114,8 +114,8 @@ impl<'a, T: ReconSample> OwnedPlaneMut<'a, T> {
     ) -> Result<()> {
         let rect = clamp_rect_to_storage(self.region.plane, self.region.storage_size, rect)?;
         self.region.ensure_rect(rect)?;
-        validate_write_source_with_runner(
-            runner,
+        validate_write_source_with(
+            backend,
             self.region.plane,
             rect,
             samples,

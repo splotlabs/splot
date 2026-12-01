@@ -1020,7 +1020,8 @@ fn four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_
     )
     .expect("96x96 workspace is valid");
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             32,
             28,
@@ -1029,7 +1030,8 @@ fn four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_
         )
         .expect("above reference write is in bounds");
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             28,
             32,
@@ -1436,7 +1438,8 @@ fn workspace_with_tile_boundary_edges(above: u8) -> splot_recon::CurrentFrameWor
     )
     .expect("workspace");
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             8,
             4,
@@ -1451,7 +1454,8 @@ fn workspace_with_tile_boundary_edges(above: u8) -> splot_recon::CurrentFrameWor
         }
     }
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             4,
             8,

@@ -502,7 +502,8 @@ fn cfl_luma_sample_uses_422_and_444_filters() {
     for (pixel_format, expected) in [(PixelFormat::Yuv422, 52), (PixelFormat::Yuv444, 40)] {
         let mut frame = workspace(pixel_format);
         frame
-            .write_rect_block(
+            .write_rect_block_with(
+                crate::test_support::test_backend(),
                 PlaneId::Y,
                 0,
                 0,

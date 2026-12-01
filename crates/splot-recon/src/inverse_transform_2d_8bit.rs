@@ -16,8 +16,6 @@
 //! `pmaddwd` pairs instead, and the NEON form in `neon` keeps `i16` lanes
 //! between the passes.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Level;
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt, i16x8, i16x16, i32x4, i32x8, u8x16, u16x8, u16x16,
     u32x8, u64x2,
@@ -29,7 +27,7 @@ use crate::dequant_process::{dequant_coefficient, dequant_lanes};
 use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
 use crate::inverse_transform_2d::InverseTransform2dDim;
 use crate::secondary_transform::{
-    SecondaryInverseTransform, SecondaryOutput, SecondaryQuant, secondary_inverse_transform_quant,
+    SecondaryInverseTransform, SecondaryOutput, SecondaryQuant,
     secondary_inverse_transform_quant_with,
 };
 use crate::{BitDepth, ReconSample};
@@ -464,60 +462,17 @@ impl InverseTransformAdd {
     }
 
     /// Adds the transform of `coeffs` at `bit_depth` to the block at the
-    /// start of `dst`, whose rows are `stride` apart.
+    /// start of `dst`, whose rows are `stride` apart, using `backend`.
     ///
     /// With `dequant`, `coeffs` holds the quantized coefficients in raster
     /// order up to the last nonzero one, dequantized as they load; with
     /// `None` it is an already dequantized prefix of the block. Returns
     /// `false` with `dst` untouched when `coeffs` is longer than the block,
     /// the block does not fit `dst`, or `T` does not hold `bit_depth`.
-    /// Adds the transform of `coeffs` using `backend`.
     #[inline]
     pub fn add_with<T: ReconSample>(
         self,
         backend: SimdBackend,
-        coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_with_runner(
-            TypedTransformRunner(backend),
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
-    /// Runs [`Self::put_prediction`] and adds the transform of `coeffs`,
-    /// returning `false` with `dst` untouched when `coeffs` is longer than the block,
-    /// the block does not fit `dst`, or `T` does not hold `bit_depth`.
-    #[inline]
-    pub fn add<T: ReconSample>(
-        self,
-        coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_with_runner(
-            BaselineTransformRunner,
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
-    #[inline]
-    fn add_with_runner<R: TransformRunner, T: ReconSample>(
-        self,
-        runner: R,
         coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
         dst: &mut [T],
@@ -530,7 +485,7 @@ impl InverseTransformAdd {
         }
         let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
             return self.run_add(
-                runner,
+                backend,
                 self.transform8(dequant, bit_depth),
                 (coeffs, w),
                 dst,
@@ -539,13 +494,13 @@ impl InverseTransformAdd {
             );
         };
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = runner.avx2_token() {
+        if let Some(token) = backend.avx2_token() {
             let sink = avx2::Sink::Add { dst, stride };
             avx2::transform(token, &self, dequant, coeffs, false, sink, &mut scratch[0]);
             return true;
         }
         #[cfg(target_arch = "aarch64")]
-        if let Some(token) = runner.neon_token() {
+        if let Some(token) = backend.neon_token() {
             match coeffs {
                 [] => {}
                 &[dc] if self.flat => neon::add_flat(token, self, (dc, dequant), (dst, stride)),
@@ -561,9 +516,29 @@ impl InverseTransformAdd {
             return true;
         }
         self.run_add(
-            runner,
+            backend,
             self.transform8(dequant, bit_depth),
             (coeffs, w),
+            dst,
+            stride,
+            scratch,
+        )
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn add<T: ReconSample>(
+        self,
+        coeffs: &[i32],
+        dequant_depth: (Option<FlatDequant>, BitDepth),
+        dst: &mut [T],
+        stride: usize,
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.add_with(
+            crate::test_backend(),
+            coeffs,
+            dequant_depth,
             dst,
             stride,
             scratch,
@@ -579,64 +554,40 @@ impl InverseTransformAdd {
         backend: SimdBackend,
         prediction: &[T],
         coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_onto_with_runner(
-            TypedTransformRunner(backend),
-            prediction,
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
-    /// [`Self::put_prediction`], then [`Self::add`] onto it; `false` with
-    /// `dst` untouched where either would return it.
-    #[inline]
-    pub fn add_onto<T: ReconSample>(
-        self,
-        prediction: &[T],
-        coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_onto_with_runner(
-            BaselineTransformRunner,
-            prediction,
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    #[inline]
-    fn add_onto_with_runner<R: TransformRunner, T: ReconSample>(
-        self,
-        runner: R,
-        prediction: &[T],
-        coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
         dst: &mut [T],
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
         coeffs.len() <= self.w() * self.h()
-            && self.put_prediction_with_runner(runner, prediction, bit_depth, dst, stride)
-            && self.add_with_runner(runner, coeffs, (dequant, bit_depth), dst, stride, scratch)
+            && self.put_prediction_with(backend, prediction, bit_depth, dst, stride)
+            && self.add_with(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
     }
 
-    /// Writes `prediction` into `dst` like [`Self::put_prediction`], checking
-    /// sample range with `backend`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn add_onto<T: ReconSample>(
+        self,
+        prediction: &[T],
+        coeffs: &[i32],
+        dequant_depth: (Option<FlatDequant>, BitDepth),
+        dst: &mut [T],
+        stride: usize,
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.add_onto_with(
+            crate::test_backend(),
+            prediction,
+            coeffs,
+            dequant_depth,
+            dst,
+            stride,
+            scratch,
+        )
+    }
+
+    /// Writes the `w x h` block `prediction` (rows `w` apart) into the block
+    /// at the start of `dst`, rows `stride` apart, checking sample range with `backend`.
     #[inline]
     pub fn put_prediction_with<T: ReconSample>(
         self,
@@ -646,44 +597,27 @@ impl InverseTransformAdd {
         dst: &mut [T],
         stride: usize,
     ) -> bool {
-        self.put_prediction_with_runner(
-            TypedTransformRunner(backend),
-            prediction,
-            bit_depth,
-            dst,
-            stride,
-        )
-    }
-
-    /// Writes the `w x h` block `prediction` (rows `w` apart) into the block
-    /// at the start of `dst`, rows `stride` apart. Returns `false` with `dst`
-    /// untouched when the block does not fit `dst`, `prediction` is not the
-    /// block, or a sample of it is above `bit_depth` or `T` does not hold it.
-    #[inline]
-    pub fn put_prediction<T: ReconSample>(
-        self,
-        prediction: &[T],
-        bit_depth: BitDepth,
-        dst: &mut [T],
-        stride: usize,
-    ) -> bool {
-        self.put_prediction_with_runner(BaselineTransformRunner, prediction, bit_depth, dst, stride)
-    }
-
-    #[inline]
-    fn put_prediction_with_runner<R: TransformRunner, T: ReconSample>(
-        self,
-        runner: R,
-        prediction: &[T],
-        bit_depth: BitDepth,
-        dst: &mut [T],
-        stride: usize,
-    ) -> bool {
         let in_range = match T::u16_slice(prediction) {
-            Some(samples) => !runner.u16_samples_exceed(samples, bit_depth.max_sample()),
+            Some(samples) => !crate::sample_range::u16_samples_exceed_with(
+                backend,
+                samples,
+                bit_depth.max_sample(),
+            ),
             None => bit_depth == BitDepth::Eight,
         };
         self.write_prediction_checked(prediction, dst, stride, in_range)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn put_prediction<T: ReconSample>(
+        self,
+        prediction: &[T],
+        bit_depth: BitDepth,
+        dst: &mut [T],
+        stride: usize,
+    ) -> bool {
+        self.put_prediction_with(crate::test_backend(), prediction, bit_depth, dst, stride)
     }
 
     #[inline]
@@ -748,68 +682,15 @@ impl InverseTransformAdd {
     }
 
     /// Adds the secondary and primary inverse transforms using either
-    /// row-major coefficients or the active primary-scan prefix.
+    /// row-major coefficients or the active primary-scan prefix, using `backend`.
     ///
     /// # Errors
-    /// As [`Self::add_secondary`], or if a scan prefix exceeds `secondary.n`.
+    /// Returns the [`secondary_inverse_transform_with`](crate::secondary_inverse_transform_with)
+    /// errors, or if a scan prefix exceeds `secondary.n`.
     #[expect(clippy::too_many_arguments)]
     pub fn add_secondary_quant_with<T: ReconSample>(
         self,
         backend: SimdBackend,
-        kernels: crate::KernelSelection,
-        (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
-        quant: SecondaryQuant<'_>,
-        dequant: &mut [i32],
-        (dst, stride): (&mut [T], usize),
-        scratch: &mut InverseTransformAddScratch,
-    ) -> crate::Result<bool> {
-        self.add_secondary_with_runner(
-            TypedTransformRunner(backend),
-            kernels,
-            (quantizers, secondary),
-            quant,
-            dequant,
-            (dst, stride),
-            scratch,
-        )
-    }
-
-    /// Adds the transform of the § 7.15.3 secondary inverse transform of
-    /// `quant`, under the flat § 7.14.4 dequantization by the `(dc_quant,
-    /// ac_quant, dq_denom)` `quantizers`, to the block at the start of `dst`
-    /// as [`Self::add`] does at the bit depth of `secondary`, with the
-    /// block's `Dequant` in `dequant`.
-    /// A block at least 16 wide, without an identity row pass, keeps only the
-    /// 8 columns the secondary transform writes and runs the row pass
-    /// straight from them.
-    ///
-    /// # Errors
-    /// Returns the [`secondary_inverse_transform`](crate::secondary_inverse_transform)
-    /// errors for invalid `secondary` parameters or a `dequant` that is not
-    /// the block.
-    pub fn add_secondary<T: ReconSample>(
-        self,
-        (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
-        quant: &[i32],
-        dequant: &mut [i32],
-        (dst, stride): (&mut [T], usize),
-        scratch: &mut InverseTransformAddScratch,
-    ) -> crate::Result<bool> {
-        self.add_secondary_with_runner(
-            BaselineTransformRunner,
-            crate::KernelSelection::default(),
-            (quantizers, secondary),
-            SecondaryQuant::Raster(quant),
-            dequant,
-            (dst, stride),
-            scratch,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn add_secondary_with_runner<R: TransformRunner, T: ReconSample>(
-        self,
-        runner: R,
         kernels: crate::KernelSelection,
         (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
         quant: SecondaryQuant<'_>,
@@ -822,7 +703,8 @@ impl InverseTransformAdd {
             && self.fits(dst.len(), stride)
             && let Some(rows) = dequant.first_chunk_mut::<64>()
         {
-            let len = runner.secondary_quant(
+            let len = secondary_inverse_transform_quant_with(
+                backend,
                 kernels,
                 quant,
                 quantizers,
@@ -831,7 +713,7 @@ impl InverseTransformAdd {
             )?;
             #[cfg(target_arch = "x86_64")]
             if let (Some(token), Some(dst), BitDepth::Eight) =
-                (runner.avx2_token(), T::u8_slice_mut(&mut *dst), bit_depth)
+                (backend.avx2_token(), T::u8_slice_mut(&mut *dst), bit_depth)
                 && self.row != InverseTransform2dDim::Identity
             {
                 let sink = avx2::Sink::Add { dst, stride };
@@ -848,7 +730,7 @@ impl InverseTransformAdd {
             }
             #[cfg(target_arch = "aarch64")]
             if let (Some(token), Some(dst), BitDepth::Eight) =
-                (runner.neon_token(), T::u8_slice_mut(&mut *dst), bit_depth)
+                (backend.neon_token(), T::u8_slice_mut(&mut *dst), bit_depth)
             {
                 if len > 0 {
                     let scratch = &mut scratch[0];
@@ -857,17 +739,18 @@ impl InverseTransformAdd {
                 return Ok(true);
             }
             let t = self.transform8(None, bit_depth);
-            return Ok(self.run_add(runner, t, (&rows[..len], 8), dst, stride, scratch));
+            return Ok(self.run_add(backend, t, (&rows[..len], 8), dst, stride, scratch));
         }
-        let coded = runner.secondary_quant(
+        let coded = secondary_inverse_transform_quant_with(
+            backend,
             kernels,
             quant,
             quantizers,
             secondary,
             SecondaryOutput::Full(dequant),
         )?;
-        Ok(self.add_with_runner(
-            runner,
+        Ok(self.add_with(
+            backend,
             &dequant[..coded],
             (None, bit_depth),
             dst,
@@ -876,11 +759,31 @@ impl InverseTransformAdd {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_secondary<T: ReconSample>(
+        self,
+        (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
+        quant: &[i32],
+        dequant: &mut [i32],
+        (dst, stride): (&mut [T], usize),
+        scratch: &mut InverseTransformAddScratch,
+    ) -> crate::Result<bool> {
+        self.add_secondary_with(
+            crate::test_backend(),
+            crate::KernelSelection::default(),
+            (quantizers, secondary),
+            quant,
+            dequant,
+            (dst, stride),
+            scratch,
+        )
+    }
+
     /// Runs `t` over `input` into the tile, then adds it to the `u8` or
     /// `u16` block at the start of `dst`.
-    fn run_add<R: TransformRunner, T: ReconSample>(
+    fn run_add<T: ReconSample>(
         self,
-        runner: R,
+        backend: SimdBackend,
         t: Transform8,
         input: (&[i32], usize),
         dst: &mut [T],
@@ -890,10 +793,10 @@ impl InverseTransformAdd {
         let w = self.w();
         let tile = &mut tile[..w * self.h() / 2];
         if let Some(dst) = T::u8_slice_mut(&mut *dst) {
-            if t.bit_depth != BitDepth::Eight || !run::<R, false>(runner, t, input, tile, rows) {
+            if t.bit_depth != BitDepth::Eight || !run::<false>(backend, t, input, tile, rows) {
                 return false;
             }
-            runner.add_tile_u8(tile, w, dst, stride);
+            splot_core::with_simd!(backend, simd => add_tile_u8(simd, tile, w, dst, stride));
             return true;
         }
         let Some(dst) = T::u16_slice_mut(dst) else {
@@ -905,13 +808,15 @@ impl InverseTransformAdd {
             && let Some(value) = self.flat_residual(input.0, t.dequant, t.bit_depth)
         {
             let geometry = (w, self.h(), stride);
-            runner.add_constant_u16(dst, geometry, (value, max));
+            splot_core::with_simd!(backend, simd => {
+                add_constant_u16(simd, dst, geometry, (value, max));
+            });
             return true;
         }
-        if !run::<R, false>(runner, t, input, tile, rows) {
+        if !run::<false>(backend, t, input, tile, rows) {
             return false;
         }
-        runner.add_tile_u16(tile, w, (dst, stride), max);
+        splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, (dst, stride), max));
         true
     }
 
@@ -971,163 +876,17 @@ impl InverseTransformAdd {
     }
 }
 
-macro_rules! transform_runner_methods {
-    ($runner:ident, $($mode:tt)+) => {
-        simd_runner_methods! {
-            $($mode)+;
-
-            #[inline]
-            (fn run_dc_only<const RESIDUAL: bool>(
-                $runner,
-                t: Transform8,
-                dc: i32,
-                passes: (Pass1d, Pass1d),
-                out: &mut [i32],
-            )) simd =>
-                dc_only_transform::<_, RESIDUAL>(simd, t, dc, passes, out);
-
-            #[inline]
-            (fn run_transform<const RESIDUAL: bool>(
-                $runner,
-                passes: (Pass1d, Pass1d),
-                rows: Rows<'_>,
-                pass: ColPass,
-                out: &mut [i32],
-                scratch: &mut [i32; 32 * 32],
-            )) simd =>
-                transform::<_, RESIDUAL>(simd, passes, rows, pass, out, scratch);
-
-            #[inline]
-            (fn add_tile_u8($runner, tile: &[i32], w: usize, dst: &mut [u8], stride: usize)) simd =>
-                add_tile_u8(simd, tile, w, dst, stride);
-
-            #[inline]
-            (fn add_constant_u16(
-                $runner,
-                dst: &mut [u16],
-                geometry: (usize, usize, usize),
-                values: (i32, i16),
-            )) simd =>
-                add_constant_u16(simd, dst, geometry, values);
-
-            #[inline]
-            (fn add_tile_u16(
-                $runner,
-                tile: &[i32],
-                w: usize,
-                dst_stride: (&mut [u16], usize),
-                max: i16,
-            )) simd =>
-                add_tile_u16(simd, tile, w, dst_stride, max);
-        }
-    };
-}
-
-trait TransformRunner: Copy {
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2>;
-
-    #[cfg(target_arch = "aarch64")]
-    fn neon_token(self) -> Option<fearless_simd::Neon>;
-
-    fn u16_samples_exceed(self, samples: &[u16], max: u16) -> bool;
-
-    fn secondary_quant(
-        self,
-        kernels: crate::KernelSelection,
-        quant: SecondaryQuant<'_>,
-        quantizers: (u32, u32, u32),
-        secondary: &SecondaryInverseTransform,
-        dequant: SecondaryOutput<'_>,
-    ) -> crate::Result<usize>;
-
-    transform_runner_methods!(self, declare);
-}
-
-#[derive(Clone, Copy)]
-struct BaselineTransformRunner;
-
-impl TransformRunner for BaselineTransformRunner {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        Level::baseline().as_avx2()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        fearless_simd::Level::baseline().as_neon()
-    }
-
-    #[inline]
-    fn u16_samples_exceed(self, samples: &[u16], max: u16) -> bool {
-        crate::sample_range::u16_samples_exceed(samples, max)
-    }
-
-    #[inline]
-    fn secondary_quant(
-        self,
-        _kernels: crate::KernelSelection,
-        quant: SecondaryQuant<'_>,
-        quantizers: (u32, u32, u32),
-        secondary: &SecondaryInverseTransform,
-        dequant: SecondaryOutput<'_>,
-    ) -> crate::Result<usize> {
-        secondary_inverse_transform_quant(quant, quantizers, secondary, dequant)
-    }
-
-    transform_runner_methods!(self, baseline);
-}
-
-#[derive(Clone, Copy)]
-struct TypedTransformRunner(SimdBackend);
-
-impl TransformRunner for TypedTransformRunner {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        self.0.avx2_token()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        self.0.neon_token()
-    }
-
-    #[inline]
-    fn u16_samples_exceed(self, samples: &[u16], max: u16) -> bool {
-        crate::sample_range::u16_samples_exceed_with(self.0, samples, max)
-    }
-
-    #[inline]
-    fn secondary_quant(
-        self,
-        kernels: crate::KernelSelection,
-        quant: SecondaryQuant<'_>,
-        quantizers: (u32, u32, u32),
-        secondary: &SecondaryInverseTransform,
-        dequant: SecondaryOutput<'_>,
-    ) -> crate::Result<usize> {
-        secondary_inverse_transform_quant_with(
-            self.0, kernels, quant, quantizers, secondary, dequant,
-        )
-    }
-
-    transform_runner_methods!(self, typed(self.0));
-}
-
 /// Runs the transform of `dequant` (a whole-row prefix of the `w * h` block)
 /// into the `w * h` `residual`, or returns `false` with nothing written when
 /// the shape has no lane form.
+#[cfg(test)]
 pub(crate) fn inverse_transform_2d_8bit(
     t: Transform8,
     dequant: &[i32],
     residual: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
-    inverse_transform_2d_8bit_with_runner(BaselineTransformRunner, t, dequant, residual, scratch)
+    inverse_transform_2d_8bit_with(crate::test_backend(), t, dequant, residual, scratch)
 }
 
 #[inline]
@@ -1138,27 +897,11 @@ pub(crate) fn inverse_transform_2d_8bit_with(
     residual: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
-    inverse_transform_2d_8bit_with_runner(
-        TypedTransformRunner(backend),
-        t,
-        dequant,
-        residual,
-        scratch,
-    )
-}
-
-fn inverse_transform_2d_8bit_with_runner<R: TransformRunner>(
-    runner: R,
-    t: Transform8,
-    dequant: &[i32],
-    residual: &mut [i32],
-    scratch: &mut [i32; 32 * 32],
-) -> bool {
     if residual.len() != t.w * t.h || dequant.len() > t.w * t.h {
         return false;
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(token) = runner.avx2_token()
+    if let Some(token) = backend.avx2_token()
         && t.bit_depth == crate::BitDepth::Eight
         && let Some(shape) = InverseTransformAdd::of(
             t.row,
@@ -1173,7 +916,7 @@ fn inverse_transform_2d_8bit_with_runner<R: TransformRunner>(
         avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
         return true;
     }
-    run::<R, true>(runner, t, (dequant, t.w), residual, scratch)
+    run::<true>(backend, t, (dequant, t.w), residual, scratch)
 }
 
 /// Whether `t` and `dequant` have a lane form.
@@ -1229,8 +972,8 @@ const _: () = assert!(
 /// column 8), into `out`: the `w * h` residual with `RESIDUAL`, else the
 /// `w * h / 2` words of the tile. Returns `false` with nothing written when
 /// the shape or a shift has no lane form.
-fn run<R: TransformRunner, const RESIDUAL: bool>(
-    runner: R,
+fn run<const RESIDUAL: bool>(
+    backend: SimdBackend,
     t: Transform8,
     (dequant, in_w): (&[i32], usize),
     out: &mut [i32],
@@ -1251,7 +994,9 @@ fn run<R: TransformRunner, const RESIDUAL: bool>(
         return false;
     };
     if let Some(dc) = dc_only(&t, dequant, in_w) {
-        runner.run_dc_only::<RESIDUAL>(t, dc, (row, col), out);
+        splot_core::with_simd!(backend, simd => {
+            dc_only_transform::<_, RESIDUAL>(simd, t, dc, (row, col), out);
+        });
         return true;
     }
     let rows = Rows {
@@ -1271,7 +1016,9 @@ fn run<R: TransformRunner, const RESIDUAL: bool>(
         shift: u32::from(t.col_shift).min(31),
         bound: bounds(t.bit_depth).1,
     };
-    runner.run_transform::<RESIDUAL>((row, col), rows, pass, out, scratch);
+    splot_core::with_simd!(backend, simd => {
+        transform::<_, RESIDUAL>(simd, (row, col), rows, pass, out, scratch);
+    });
     true
 }
 

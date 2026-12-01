@@ -34,22 +34,27 @@
 //! primitives take caller-resolved spec-derived values. It does not read frame,
 //! segment, or tile state.
 
+use crate::BitDepth;
 use crate::dequant::quantizer_value;
+#[cfg(any(test, feature = "test-oracle"))]
 use crate::intra_dc_math::validate_sample_type;
+#[cfg(any(test, feature = "test-oracle"))]
 use crate::math::round2_i32;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+#[cfg(any(test, feature = "test-oracle"))]
+use crate::{ReconError, ReconSample, Result};
+#[cfg(any(test, feature = "test-oracle"))]
 use core::num::NonZeroUsize;
 
 mod edges;
 
 pub use edges::{
-    DeblockEdge, deblock_horizontal_edges, deblock_horizontal_edges_with,
-    deblock_vertical_edge_band, deblock_vertical_edge_band_with, deblock_vertical_edges,
+    DeblockEdge, deblock_horizontal_edges_with, deblock_vertical_edge_band_with,
     deblock_vertical_edges_with,
 };
 
 /// AV2 § 3 `DF_SHIFT`: the deblocking-filter ramp shift
 /// (`docs/spec/av2/1.0.0/03-symbols.md`, `DF_SHIFT = 8`).
+#[cfg(any(test, feature = "test-oracle"))]
 const DF_SHIFT: u32 = 8;
 
 /// AV2 § 3 `MAX_SIDE_TABLE`: the length of the § 9.2 `Side_Thresholds` array, the
@@ -61,6 +66,7 @@ const QUANT_TABLE_BITS: u32 = 3;
 
 /// AV2 § 3 `MAX_DBL_FLT_LEN`: the maximum deblocking-filter length, i.e. the
 /// length of `Q_Thresh_Mults` / `W_Mult` and the maximum per-side width.
+#[cfg(any(test, feature = "test-oracle"))]
 const MAX_DBL_FLT_LEN: usize = 8;
 
 /// AV2 § 3 `DBL_REG_DECIS_LEN`: the length of the § 9.2 `Q_First` array
@@ -125,6 +131,7 @@ pub struct DeblockSampleFilter {
 /// if `line` does not contain the previous- and current-side samples the filter
 /// reads and writes around `boundary`. All inputs are validated before any sample
 /// is modified.
+#[cfg(any(test, feature = "test-oracle"))]
 pub fn deblock_sample_filter<T: ReconSample>(
     line: &mut [T],
     params: &DeblockSampleFilter,
@@ -142,6 +149,7 @@ pub fn deblock_sample_filter<T: ReconSample>(
 /// # Errors
 /// Returns the same errors as [`deblock_sample_filter`] when the storage type,
 /// widths, or strided sample span are invalid.
+#[cfg(any(test, feature = "test-oracle"))]
 #[inline]
 pub fn deblock_sample_filter_strided<T: ReconSample>(
     samples: &mut [T],
@@ -164,6 +172,7 @@ pub fn deblock_sample_filter_strided<T: ReconSample>(
 /// # Errors
 /// Returns the same errors as [`deblock_sample_filter_strided`] when the
 /// storage type, widths, or a strided sample span is invalid.
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 pub fn deblock_sample_filter_strided_4<T: ReconSample>(
@@ -196,6 +205,7 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
     deblock_sample_filter_inner_lanes(samples, params, stride, lane_stride.get(), 4)
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
 #[inline]
 fn validate_sample_filter_span(
     len: usize,
@@ -239,6 +249,7 @@ fn validate_sample_filter_span(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn deblock_sample_filter_inner<T: ReconSample>(
@@ -249,6 +260,7 @@ fn deblock_sample_filter_inner<T: ReconSample>(
     deblock_sample_filter_inner_lanes(line, params, stride, 1, 1)
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn deblock_sample_filter_inner_lanes<T: ReconSample>(
@@ -460,6 +472,7 @@ pub struct DeblockFilterChoice {
 /// [`ReconError::DeblockFilterLineTooShort`] if `s` or `t` does not contain the
 /// samples the cascade reads around `boundary`. All inputs are validated before
 /// any sample is read.
+#[cfg(any(test, feature = "test-oracle"))]
 pub fn deblock_filter_choice<T: ReconSample>(
     s: &[T],
     t: &[T],
@@ -519,6 +532,7 @@ pub fn deblock_filter_choice<T: ReconSample>(
 /// # Errors
 /// Returns the same errors as [`deblock_filter_choice`] when widths or either
 /// strided sample span are invalid.
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 pub fn deblock_filter_choice_strided<T: ReconSample>(
@@ -595,6 +609,7 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
     }))
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn deblock_filter_choice_progressive(
@@ -616,11 +631,13 @@ fn deblock_filter_choice_progressive(
 /// second-derivative stage, indexed by tap `n`: lane 0 holds the pre-loop
 /// `n = 3` pair and lanes 1..4 the `n = 4, 6, 7` pairs the widths
 /// `dist = 4, 6, 8` read (`n = Min(dist, 7)`).
+#[cfg(any(test, feature = "test-oracle"))]
 type CascadeDerivatives = [(i32, i32); 4];
 
 /// The [`CascadeDerivatives`] a `load` closure produces over the two lines'
 /// samples at an offset from the edge. Only the cascade's wide stage calls
 /// this, so an edge that stops at a narrower width never reads them.
+#[cfg(any(test, feature = "test-oracle"))]
 fn cascade_reach(mut load: impl FnMut(isize) -> (i32, i32)) -> CascadeDerivatives {
     let (m2, m1, zero, p1) = (load(-2), load(-1), load(0), load(1));
     [
@@ -646,6 +663,7 @@ fn cascade_reach(mut load: impl FnMut(isize) -> (i32, i32)) -> CascadeDerivative
 /// The § 7.17.7.2 threshold cascade over `secondDeriv[-2..=1]`. `reach`
 /// produces the directional derivatives of the wide stage; it runs only when
 /// the cascade gets there, so an edge that stops earlier never pays for it.
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn deblock_filter_choice_cascade(
@@ -695,6 +713,7 @@ fn deblock_filter_choice_cascade(
 /// never read. Kept out of line: inlined, its per-width threshold products
 /// were hoisted into the setup of every edge run, which most runs never
 /// reach.
+#[cfg(any(test, feature = "test-oracle"))]
 #[inline(never)]
 fn deblock_filter_choice_wide(
     params: &DeblockFilterChoice,
@@ -732,6 +751,7 @@ fn deblock_filter_choice_wide(
     max_width_pos
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
 #[inline]
 fn choice_second_deriv(left: (i32, i32), center: (i32, i32), right: (i32, i32)) -> i32 {
     let deriv_s = (left.0 - (center.0 << 1) + right.0).abs();
@@ -739,6 +759,7 @@ fn choice_second_deriv(left: (i32, i32), center: (i32, i32), right: (i32, i32)) 
     (deriv_s + deriv_t + 1) >> 1
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
 #[inline]
 fn choice_directional(i: (i32, i32), j: (i32, i32), g: (i32, i32), n: i32) -> i32 {
     let deriv_s = (i.0 - j.0 - n * (i.0 - g.0)).abs();

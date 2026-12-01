@@ -134,80 +134,33 @@ fn ibp_weights(p_angle: u16) -> Result<IbpWeights> {
     Ok(weights)
 }
 
-#[derive(Clone, Copy)]
-struct BaselineIbpAngular;
-
-#[derive(Clone, Copy)]
-struct TypedIbpAngular(SimdBackend);
-
-trait IbpAngularRunner: Copy {
-    fn blend<O: IntraLaneSample>(
-        self,
-        weights: &IbpWeights,
-        shifts: (u32, u32),
-        width: usize,
-        wide: bool,
-        primary: &mut [O],
-        second: &[O],
-    );
-}
-
-impl IbpAngularRunner for BaselineIbpAngular {
-    #[inline]
-    fn blend<O: IntraLaneSample>(
-        self,
-        weights: &IbpWeights,
-        shifts: (u32, u32),
-        width: usize,
-        wide: bool,
-        primary: &mut [O],
-        second: &[O],
-    ) {
-        blend_rows_lanes(weights, shifts, width, wide, primary, second);
+#[inline]
+fn blend_with_backend<O: IntraLaneSample>(
+    backend: SimdBackend,
+    weights: &IbpWeights,
+    shifts: (u32, u32),
+    width: usize,
+    wide: bool,
+    primary: &mut [O],
+    second: &[O],
+) {
+    if width <= 16 {
+        splot_core::with_simd!(backend, simd => {
+            blend_rows::<_, _, 16>(simd, weights, shifts, width, wide, primary, second);
+        });
+    } else {
+        splot_core::with_simd!(backend, simd => {
+            blend_rows::<_, _, 64>(simd, weights, shifts, width, wide, primary, second);
+        });
     }
 }
 
-impl IbpAngularRunner for TypedIbpAngular {
-    #[inline]
-    fn blend<O: IntraLaneSample>(
-        self,
-        weights: &IbpWeights,
-        shifts: (u32, u32),
-        width: usize,
-        wide: bool,
-        primary: &mut [O],
-        second: &[O],
-    ) {
-        if width <= 16 {
-            splot_core::with_simd!(self.0, simd => {
-                blend_rows::<_, _, 16>(
-                    simd,
-                    weights,
-                    shifts,
-                    width,
-                    wide,
-                    primary,
-                    second,
-                );
-            });
-        } else {
-            splot_core::with_simd!(self.0, simd => {
-                blend_rows::<_, _, 64>(
-                    simd,
-                    weights,
-                    shifts,
-                    width,
-                    wide,
-                    primary,
-                    second,
-                );
-            });
-        }
-    }
-}
-
-fn apply_ibp_dr_blend_rect_with_runner<R: IbpAngularRunner, T: ReconSample>(
-    runner: R,
+/// Blends opposite-zone directional predictions in place using caller-selected `backend`.
+///
+/// # Errors
+/// Returns [`ReconError`] for overflowing sizes, short buffers, or unsupported sample types.
+pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
+    backend: SimdBackend,
     size: IntraRectBlockSize,
     p_angle: u16,
     primary: &mut [T],
@@ -235,11 +188,27 @@ fn apply_ibp_dr_blend_rect_with_runner<R: IbpAngularRunner, T: ReconSample>(
     let r_shift = (height as u32) >> shift;
     let (primary, second) = (&mut primary[..needed], &second[..needed]);
     if let (Some(primary), Some(second)) = (T::u16_slice_mut(primary), T::u16_slice(second)) {
-        runner.blend(weights, (c_shift, r_shift), width, true, primary, second);
+        blend_with_backend(
+            backend,
+            weights,
+            (c_shift, r_shift),
+            width,
+            true,
+            primary,
+            second,
+        );
         return Ok(());
     }
     if let (Some(primary), Some(second)) = (T::u8_slice_mut(primary), T::u8_slice(second)) {
-        runner.blend(weights, (c_shift, r_shift), width, false, primary, second);
+        blend_with_backend(
+            backend,
+            weights,
+            (c_shift, r_shift),
+            width,
+            false,
+            primary,
+            second,
+        );
         return Ok(());
     }
     Err(ReconError::ArithmeticOverflow {
@@ -247,51 +216,14 @@ fn apply_ibp_dr_blend_rect_with_runner<R: IbpAngularRunner, T: ReconSample>(
     })
 }
 
-/// Blends opposite-zone directional predictions in place using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`apply_ibp_dr_blend_rect`].
-pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
-    backend: SimdBackend,
+#[cfg(test)]
+pub(crate) fn apply_ibp_dr_blend_rect<T: ReconSample>(
     size: IntraRectBlockSize,
     p_angle: u16,
     primary: &mut [T],
     second: &[T],
 ) -> Result<()> {
-    apply_ibp_dr_blend_rect_with_runner(TypedIbpAngular(backend), size, p_angle, primary, second)
-}
-
-/// Blends directional prediction in place for AV2 §7.13.2.9 IBP angular modes.
-///
-/// # Errors
-/// Returns [`ReconError`] for overflowing sizes, short buffers, or unsupported sample types.
-pub fn apply_ibp_dr_blend_rect<T: ReconSample>(
-    size: IntraRectBlockSize,
-    p_angle: u16,
-    primary: &mut [T],
-    second: &[T],
-) -> Result<()> {
-    apply_ibp_dr_blend_rect_with_runner(BaselineIbpAngular, size, p_angle, primary, second)
-}
-
-/// The lane form of the blend over `width`-sample rows, 16 lanes at a time:
-/// 16 columns of one row, or `16 / w` rows of a narrower block. The weights of
-/// each distinct weight row expand once. Every `(row, column) >> shift` index
-/// is below `IBP_WEIGHT_SIZE` because the shifts scale a side of at most 64.
-#[inline(never)]
-fn blend_rows_lanes<O: IntraLaneSample>(
-    weights: &IbpWeights,
-    shifts: (u32, u32),
-    width: usize,
-    wide: bool,
-    primary: &mut [O],
-    second: &[O],
-) {
-    if width <= 16 {
-        baseline_simd!(simd => blend_rows::<_, _, 16>(simd, weights, shifts, width, wide, primary, second));
-    } else {
-        baseline_simd!(simd => blend_rows::<_, _, 64>(simd, weights, shifts, width, wide, primary, second));
-    }
+    apply_ibp_dr_blend_rect_with(crate::test_backend(), size, p_angle, primary, second)
 }
 
 /// [`blend_rows_lanes`] for rows of at most `W` samples. Rows of at most 16

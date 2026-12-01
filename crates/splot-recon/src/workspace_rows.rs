@@ -27,7 +27,9 @@ use super::{
     IntraPredictionScratch, block_rect, chroma_plane_geometry, ensure_rect_in_storage,
     subsampled_rect,
 };
-use crate::reconstruct::{add_block_residual_into_rows, add_block_residual_into_rows_with};
+#[cfg(test)]
+use crate::reconstruct::add_block_residual_into_rows;
+use crate::reconstruct::add_block_residual_into_rows_with;
 use crate::{
     BitDepth, DecodedFrameInfo, IntraRectBlockSize, PlaneId, PlaneRect, PlaneRefRows, PlaneSize,
     ReconError, ReconSample, Result,
@@ -436,7 +438,8 @@ impl<T: ReconSample> CurrentFrameRectRowsMut<'_, T> {
     /// Returns [`ReconError`] when `T` cannot represent the active bit depth,
     /// `prediction` or `residual` does not match the rectangle's sample count,
     /// or a prediction sample exceeds the active bit depth.
-    pub fn add_block_residual(&mut self, prediction: &[T], residual: &[i32]) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn add_block_residual(&mut self, prediction: &[T], residual: &[i32]) -> Result<()> {
         add_block_residual_into_rows(
             prediction,
             residual,
@@ -649,16 +652,16 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
     ///
     /// # Errors
     /// Returns [`ReconError`] for a sample type that cannot hold `bit_depth`.
+    #[cfg(test)]
     #[inline]
-    pub fn predict_dc(
+    pub(crate) fn predict_dc(
         &mut self,
         size: IntraRectBlockSize,
         bit_depth: BitDepth,
         edges: [bool; 2],
         ibp: bool,
     ) -> Result<()> {
-        let block = self.dc_block(size, bit_depth, edges, ibp);
-        crate::intra_ibp_dc::predict_dc_in_frame(self.samples, block)
+        self.predict_dc_with(crate::test_backend(), size, bit_depth, edges, ibp)
     }
 
     /// [`Self::predict_dc`] using caller-selected `backend`.
@@ -1013,7 +1016,7 @@ mod tests {
                             );
                             let mut pred = vec![T::default(); size.sample_count()];
                             if ibp {
-                                crate::predict_intra_ibp_dc_rect_into(
+                                crate::intra_ibp_dc::predict_intra_ibp_dc_rect_into(
                                     bit_depth,
                                     size,
                                     dc_edges,

@@ -196,102 +196,6 @@ impl<'a, T: ReconSample> IntraDcEdges<'a, T> {
     }
 }
 
-/// Owned square prediction block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SquareIntraPredictionBlock<T: ReconSample> {
-    size: IntraSquareBlockSize,
-    samples: Vec<T>,
-}
-
-impl<T: ReconSample> SquareIntraPredictionBlock<T> {
-    /// Creates a block filled with one predicted sample value.
-    ///
-    /// # Errors
-    /// Returns [`ReconError::IntraPredictionAllocationFailed`] if the backing
-    /// sample allocation cannot be reserved.
-    pub fn filled(size: IntraSquareBlockSize, sample: T) -> Result<Self> {
-        Self::filled_with_sample_count(size, sample, size.sample_count())
-    }
-
-    fn filled_with_sample_count(
-        size: IntraSquareBlockSize,
-        sample: T,
-        sample_count: usize,
-    ) -> Result<Self> {
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(sample_count).map_err(|_| {
-            ReconError::IntraPredictionAllocationFailed {
-                context: "square DC prediction block samples",
-            }
-        })?;
-        samples.resize(sample_count, sample);
-        Ok(Self { size, samples })
-    }
-
-    /// Returns the block size.
-    pub const fn size(&self) -> IntraSquareBlockSize {
-        self.size
-    }
-
-    /// Returns the block width in samples.
-    pub const fn width(&self) -> usize {
-        self.size.side_len()
-    }
-
-    /// Returns the block height in samples.
-    pub const fn height(&self) -> usize {
-        self.size.side_len()
-    }
-
-    /// Returns the backing samples in row-major order.
-    pub fn samples(&self) -> &[T] {
-        &self.samples
-    }
-
-    /// Consumes the block and returns row-major samples.
-    pub fn into_samples(self) -> Vec<T> {
-        self.samples
-    }
-
-    /// Iterates over prediction rows.
-    pub const fn rows(&self) -> SquareIntraPredictionRows<'_, T> {
-        SquareIntraPredictionRows {
-            block: self,
-            next_row: 0,
-        }
-    }
-}
-
-/// Iterator over square intra prediction rows.
-#[derive(Clone, Debug)]
-pub struct SquareIntraPredictionRows<'a, T: ReconSample> {
-    block: &'a SquareIntraPredictionBlock<T>,
-    next_row: usize,
-}
-
-impl<'a, T: ReconSample> Iterator for SquareIntraPredictionRows<'a, T> {
-    type Item = &'a [T];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.next_row >= self.block.height() {
-            return None;
-        }
-
-        let width = self.block.width();
-        let start = self.next_row * width;
-        let end = start + width;
-        self.next_row += 1;
-        Some(&self.block.samples[start..end])
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.block.height() - self.next_row;
-        (remaining, Some(remaining))
-    }
-}
-
-impl<T: ReconSample> ExactSizeIterator for SquareIntraPredictionRows<'_, T> {}
-
 /// Computes the constant sample value for square AV2 §7.13.2.10 DC prediction.
 ///
 /// Computes the scalar DC value without allocating an output block.
@@ -330,25 +234,6 @@ pub fn predict_intra_dc_rect_value<T: ReconSample>(
     predict_intra_dc_rect_value_from_sums(bit_depth, size, left_sum, above_sum)
 }
 
-/// Writes square AV2 §7.13.2.10 DC prediction into caller-owned storage.
-///
-/// `output` points at the top-left destination sample and `stride_samples` is
-/// the distance between adjacent output rows. Samples outside the predicted
-/// square are left unchanged.
-///
-/// # Errors
-/// Returns [`ReconError`] for invalid prediction inputs, a too-small stride, a
-/// too-small output buffer, or storage conversion failure.
-pub fn predict_intra_dc_square_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraSquareBlockSize,
-    edges: IntraDcEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_dc_rect_into(bit_depth, size.into(), edges, output, stride_samples)
-}
-
 /// Writes rectangular AV2 §7.13.2.10 DC prediction into caller-owned storage.
 ///
 /// `output` points at the top-left destination sample and `stride_samples` is
@@ -376,86 +261,49 @@ pub fn predict_intra_dc_rect_into<T: ReconSample>(
     Ok(())
 }
 
-/// Predicts a square block with AV2 §7.13.2.10 DC intra prediction.
-///
-/// This models only the square subset where `log2W == log2H`. For the both-edge
-/// case, `w + h` is therefore a power of two, so the §7.13.3.22
-/// `resolve_divisor` path used by `approx_divide(sum, w + h)` specializes to
-/// `Round2(sum, log2_size + 1)`.
+#[inline]
+fn run_palette<P: PaletteSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    low: [u8; 16],
+    high: Option<[u8; 16]>,
+    map: &[u8],
+    output: &mut [P],
+) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    if map.len().is_multiple_of(64)
+        && let Some(wide) = kernels.wide()
+    {
+        return P::wide_palette(wide)(low, high, map, output);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
+}
+
+#[cfg(test)]
+pub(crate) fn predict_intra_palette_into<T: ReconSample>(
+    colors: &[u16; 8],
+    map: &[u8],
+    output: &mut [T],
+) -> Result<u8> {
+    predict_intra_palette_into_with(
+        crate::test_backend(),
+        KernelSelection::default(),
+        colors,
+        map,
+        output,
+    )
+}
+
+/// Writes the § 7.11.4 palette prediction `output[i] = colors[map[i]]` using
+/// caller-selected `backend` and `kernels`, returning the largest color index.
 ///
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, or allocation failure.
-pub fn predict_intra_dc_square<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraSquareBlockSize,
-    edges: IntraDcEdges<'_, T>,
-) -> Result<SquareIntraPredictionBlock<T>> {
-    let sample = predict_intra_dc_square_value(bit_depth, size, edges)?;
-    SquareIntraPredictionBlock::filled(size, sample)
-}
-
-#[derive(Clone, Copy)]
-struct BaselineIntra;
-
-#[derive(Clone, Copy)]
-struct TypedIntra(SimdBackend, KernelSelection);
-
-trait IntraRunner: Copy {
-    fn palette<P: PaletteSample>(
-        self,
-        low: [u8; 16],
-        high: Option<[u8; 16]>,
-        map: &[u8],
-        output: &mut [P],
-    ) -> u8;
-    fn average<P: IntraLaneSample>(self, primary: &mut [P], secondary: &[P]);
-}
-
-impl IntraRunner for BaselineIntra {
-    #[inline]
-    fn palette<P: PaletteSample>(
-        self,
-        low: [u8; 16],
-        high: Option<[u8; 16]>,
-        map: &[u8],
-        output: &mut [P],
-    ) -> u8 {
-        baseline_simd!(simd => palette_lanes(simd, low, high, map, output))
-    }
-
-    #[inline]
-    fn average<P: IntraLaneSample>(self, primary: &mut [P], secondary: &[P]) {
-        baseline_simd!(simd => average_lanes(simd, primary, secondary));
-    }
-}
-
-impl IntraRunner for TypedIntra {
-    #[inline]
-    fn palette<P: PaletteSample>(
-        self,
-        low: [u8; 16],
-        high: Option<[u8; 16]>,
-        map: &[u8],
-        output: &mut [P],
-    ) -> u8 {
-        #[cfg(target_arch = "x86_64")]
-        if map.len().is_multiple_of(64)
-            && let Some(wide) = self.1.wide()
-        {
-            return P::wide_palette(wide)(low, high, map, output);
-        }
-        splot_core::with_simd!(self.0, simd => palette_lanes(simd, low, high, map, output))
-    }
-
-    #[inline]
-    fn average<P: IntraLaneSample>(self, primary: &mut [P], secondary: &[P]) {
-        splot_core::with_simd!(self.0, simd => average_lanes(simd, primary, secondary));
-    }
-}
-
-fn predict_intra_palette_into_with_runner<R: IntraRunner, T: ReconSample>(
-    runner: R,
+/// Returns [`ReconError::BufferLengthMismatch`] for non-matching or non-16-aligned lengths.
+pub fn predict_intra_palette_into_with<T: ReconSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
     colors: &[u16; 8],
     map: &[u8],
     output: &mut [T],
@@ -471,45 +319,16 @@ fn predict_intra_palette_into_with_runner<R: IntraRunner, T: ReconSample>(
     };
     let (low, high) = (byte(0), byte(8));
     if let Some(output) = T::u8_slice_mut(output) {
-        return Ok(runner.palette(low, None, map, output));
+        return Ok(run_palette(backend, kernels, low, None, map, output));
     }
     if let Some(output) = T::u16_slice_mut(output) {
-        return Ok(runner.palette(low, Some(high), map, output));
+        return Ok(run_palette(backend, kernels, low, Some(high), map, output));
     }
     Err(ReconError::SampleValueUnsupportedStorage {
         sample_type: T::TYPE_NAME,
         value: 0,
         max: 0,
     })
-}
-
-/// Writes the § 7.11.4 palette prediction `output[i] = colors[map[i]]` and
-/// returns the largest color index of `map`, which the caller checks against
-/// the palette size. `map` and `output` have the same length, a multiple of 16.
-///
-/// # Errors
-/// Returns [`ReconError::BufferLengthMismatch`] for other lengths.
-pub fn predict_intra_palette_into<T: ReconSample>(
-    colors: &[u16; 8],
-    map: &[u8],
-    output: &mut [T],
-) -> Result<u8> {
-    predict_intra_palette_into_with_runner(BaselineIntra, colors, map, output)
-}
-
-/// [`predict_intra_palette_into`] using caller-selected `backend` and
-/// the decoder's `kernels`.
-///
-/// # Errors
-/// Returns [`ReconError::BufferLengthMismatch`] for non-matching or non-16-aligned lengths.
-pub fn predict_intra_palette_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    colors: &[u16; 8],
-    map: &[u8],
-    output: &mut [T],
-) -> Result<u8> {
-    predict_intra_palette_into_with_runner(TypedIntra(backend, kernels), colors, map, output)
 }
 
 /// Sample storage a palette lookup writes: bytes from the low table, or
@@ -640,8 +459,21 @@ pub(crate) fn palette_lanes_wide<S: Simd, P: PaletteSample>(
     simd.reduce_max_u8x64(max)
 }
 
-fn average_intra_predictions_with_runner<R: IntraRunner, T: ReconSample>(
-    runner: R,
+#[cfg(test)]
+pub(crate) fn average_intra_predictions<T: ReconSample>(
+    primary: &mut [T],
+    secondary: &[T],
+) -> Result<()> {
+    average_intra_predictions_with(crate::test_backend(), primary, secondary)
+}
+
+/// Replaces `primary` with the rounded average `(primary + secondary + 1) >>
+/// 1` of two predictions of the same length, a multiple of 16, using `backend`.
+///
+/// # Errors
+/// Returns [`ReconError::BufferLengthMismatch`] for non-matching or non-16-aligned lengths.
+pub fn average_intra_predictions_with<T: ReconSample>(
+    backend: SimdBackend,
     primary: &mut [T],
     secondary: &[T],
 ) -> Result<()> {
@@ -652,38 +484,13 @@ fn average_intra_predictions_with_runner<R: IntraRunner, T: ReconSample>(
         });
     }
     if let (Some(primary), Some(secondary)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
-        runner.average(primary, secondary);
+        splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
     } else if let (Some(primary), Some(secondary)) =
         (T::u16_slice_mut(primary), T::u16_slice(secondary))
     {
-        runner.average(primary, secondary);
+        splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
     }
     Ok(())
-}
-
-/// Replaces `primary` with the rounded average `(primary + secondary + 1) >>
-/// 1` of two predictions of the same length, a multiple of 16.
-///
-/// # Errors
-/// Returns [`ReconError::BufferLengthMismatch`] for other lengths.
-pub fn average_intra_predictions<T: ReconSample>(primary: &mut [T], secondary: &[T]) -> Result<()> {
-    average_intra_predictions_with_runner(BaselineIntra, primary, secondary)
-}
-
-/// [`average_intra_predictions`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns [`ReconError::BufferLengthMismatch`] for non-matching or non-16-aligned lengths.
-pub fn average_intra_predictions_with<T: ReconSample>(
-    backend: SimdBackend,
-    primary: &mut [T],
-    secondary: &[T],
-) -> Result<()> {
-    average_intra_predictions_with_runner(
-        TypedIntra(backend, KernelSelection::default()),
-        primary,
-        secondary,
-    )
 }
 
 #[inline]
@@ -816,13 +623,16 @@ mod tests {
 
     #[test]
     fn dc_prediction_with_no_edges_uses_midpoint_sample() {
-        let block =
-            predict_intra_dc_square::<u8>(BitDepth::Eight, size(2), IntraDcEdges::none()).unwrap();
-
-        assert_eq!(block.width(), 4);
-        assert_eq!(block.height(), 4);
-        assert_eq!(block.samples(), &[128u8; 16]);
-        assert_eq!(block.rows().collect::<Vec<_>>(), vec![&[128u8; 4][..]; 4]);
+        let mut out = [0u8; 16];
+        predict_intra_dc_rect_into(
+            BitDepth::Eight,
+            size(2).into(),
+            IntraDcEdges::none(),
+            &mut out,
+            4,
+        )
+        .unwrap();
+        assert_eq!(out, [128u8; 16]);
     }
 
     #[test]
@@ -922,9 +732,9 @@ mod tests {
         let left = [1u8, 2, 3, 4];
         let mut output = [99u8; 24];
 
-        predict_intra_dc_square_into(
+        predict_intra_dc_rect_into(
             BitDepth::Eight,
-            size(2),
+            size(2).into(),
             IntraDcEdges::left(&left),
             &mut output,
             6,
@@ -940,30 +750,50 @@ mod tests {
     #[test]
     fn dc_prediction_with_left_edge_rounds_left_average() {
         let left = [1u8, 2, 3, 4];
-        let block =
-            predict_intra_dc_square(BitDepth::Eight, size(2), IntraDcEdges::left(&left)).unwrap();
+        let mut out = [0u8; 16];
+        predict_intra_dc_rect_into(
+            BitDepth::Eight,
+            size(2).into(),
+            IntraDcEdges::left(&left),
+            &mut out,
+            4,
+        )
+        .unwrap();
 
-        assert_eq!(block.samples(), &[3u8; 16]);
+        assert_eq!(out, [3u8; 16]);
     }
 
     #[test]
     fn dc_prediction_with_above_edge_rounds_above_average() {
         let above = [100u16, 101, 102, 103];
-        let block =
-            predict_intra_dc_square(BitDepth::Ten, size(2), IntraDcEdges::above(&above)).unwrap();
+        let mut out = [0u16; 16];
+        predict_intra_dc_rect_into(
+            BitDepth::Ten,
+            size(2).into(),
+            IntraDcEdges::above(&above),
+            &mut out,
+            4,
+        )
+        .unwrap();
 
-        assert_eq!(block.samples(), &[102u16; 16]);
+        assert_eq!(out, [102u16; 16]);
     }
 
     #[test]
     fn dc_prediction_with_both_edges_uses_square_power_of_two_average() {
         let left = [0u8, 1, 2, 3, 4, 5, 6, 7];
         let above = [8u8, 9, 10, 11, 12, 13, 14, 15];
-        let block =
-            predict_intra_dc_square(BitDepth::Eight, size(3), IntraDcEdges::both(&left, &above))
-                .unwrap();
+        let mut out = [0u8; 64];
+        predict_intra_dc_rect_into(
+            BitDepth::Eight,
+            size(3).into(),
+            IntraDcEdges::both(&left, &above),
+            &mut out,
+            8,
+        )
+        .unwrap();
 
-        assert_eq!(block.samples(), &[8u8; 64]);
+        assert_eq!(out, [8u8; 64]);
     }
 
     #[test]
@@ -992,7 +822,7 @@ mod tests {
     fn dc_prediction_validates_edge_lengths() {
         let left = [1u8, 2, 3];
         assert!(matches!(
-            predict_intra_dc_square(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
+            predict_intra_dc_square_value(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
             Err(ReconError::IntraPredictionEdgeLengthMismatch {
                 edge: IntraDcEdge::Left,
                 expected: 4,
@@ -1036,7 +866,7 @@ mod tests {
     fn dc_prediction_validates_sample_type_against_bit_depth() {
         let left = [1u8, 2, 3, 4];
         assert!(matches!(
-            predict_intra_dc_square(BitDepth::Ten, size(2), IntraDcEdges::left(&left)),
+            predict_intra_dc_square_value(BitDepth::Ten, size(2), IntraDcEdges::left(&left)),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: BitDepth::Ten
@@ -1048,7 +878,7 @@ mod tests {
     fn dc_prediction_validates_edge_samples_against_bit_depth() {
         let left = [256u16, 2, 3, 4];
         assert!(matches!(
-            predict_intra_dc_square(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
+            predict_intra_dc_square_value(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
             Err(ReconError::IntraPredictionSampleOutOfRange {
                 edge: IntraDcEdge::Left,
                 sample_index: 0,
@@ -1082,9 +912,9 @@ mod tests {
         let mut output = [0u8; 15];
 
         assert!(matches!(
-            predict_intra_dc_square_into(
+            predict_intra_dc_rect_into(
                 BitDepth::Eight,
-                size(2),
+                size(2).into(),
                 IntraDcEdges::left(&left),
                 &mut output,
                 3
@@ -1096,9 +926,9 @@ mod tests {
         ));
 
         assert!(matches!(
-            predict_intra_dc_square_into(
+            predict_intra_dc_rect_into(
                 BitDepth::Eight,
-                size(2),
+                size(2).into(),
                 IntraDcEdges::left(&left),
                 &mut output,
                 4
@@ -1150,25 +980,15 @@ mod tests {
         let mut output = [];
 
         assert!(matches!(
-            predict_intra_dc_square_into(
+            predict_intra_dc_rect_into(
                 BitDepth::Eight,
-                size(2),
+                size(2).into(),
                 IntraDcEdges::left(&left),
                 &mut output,
                 usize::MAX
             ),
             Err(ReconError::ArithmeticOverflow {
                 context: "intra prediction output buffer length"
-            })
-        ));
-    }
-
-    #[test]
-    fn prediction_block_allocation_failure_is_typed() {
-        assert!(matches!(
-            SquareIntraPredictionBlock::filled_with_sample_count(size(2), 0u8, usize::MAX),
-            Err(ReconError::IntraPredictionAllocationFailed {
-                context: "square DC prediction block samples"
             })
         ));
     }

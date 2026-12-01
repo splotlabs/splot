@@ -107,7 +107,8 @@ fn large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right() {
     )
     .expect("valid 10-bit workspace");
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            crate::test_support::test_backend(),
             PlaneId::U,
             0,
             60,
@@ -116,7 +117,8 @@ fn large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right() {
         )
         .expect("write top edge");
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            crate::test_support::test_backend(),
             PlaneId::U,
             64,
             60,

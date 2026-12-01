@@ -137,7 +137,13 @@ mod tests {
         let mut source = CurrentFrameWorkspace::new(info, 0u8)?;
         for (plane, side) in [(PlaneId::Y, 16), (PlaneId::U, 8), (PlaneId::V, 8)] {
             let samples: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
-            source.write_rect(plane, PlaneRect::new(0, 0, side, side)?, &samples, side)?;
+            source.write_rect_with(
+                crate::test_support::test_backend(),
+                plane,
+                PlaneRect::new(0, 0, side, side)?,
+                &samples,
+                side,
+            )?;
         }
         let source = source.freeze()?;
         let bridge = crate::test_support::with_auto_backend!(backend => reconstruct(

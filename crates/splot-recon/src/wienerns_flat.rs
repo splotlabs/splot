@@ -312,7 +312,7 @@ mod tests {
     };
     use super::*;
     use crate::BitDepth;
-    use crate::lr_madd::BaselineLr;
+    use crate::lr_madd::test_lr;
 
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
 
@@ -421,7 +421,7 @@ mod tests {
                 let mut samples = vec![vec![7u16; width + 2 * R]; rows];
                 samples[row][col] = 8;
                 let mut flat = FlatChunks::<R>::new();
-                flat.update(BaselineLr, &window(&samples), 0, width);
+                flat.update(test_lr(), &window(&samples), 0, width);
                 assert_eq!(
                     flat.mask & 1 == 0,
                     col < CHUNK + 2 * R,
@@ -447,7 +447,7 @@ mod tests {
             let mut flat = FlatChunks::<R>::new();
             for first in (0..source.len() - rows).step_by(4) {
                 flat.update(
-                    BaselineLr,
+                    test_lr(),
                     &window(&source[first..first + rows]),
                     first,
                     width,
@@ -458,7 +458,7 @@ mod tests {
         }
         let source = vec![vec![5u16; 64 + 2 * R]; rows];
         let mut flat = FlatChunks::<R>::new();
-        flat.update(BaselineLr, &window(&source), 0, 64);
+        flat.update(test_lr(), &window(&source), 0, 64);
         assert_eq!(flat.split(0, 40), (0, Some((5, 32))));
         assert_eq!(flat.split(32, 40), (32, Some((5, 40))));
     }

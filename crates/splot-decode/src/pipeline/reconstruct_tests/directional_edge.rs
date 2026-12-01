@@ -9,7 +9,8 @@ use super::*;
 fn one_sided_edge_state_failures_do_not_mutate_luma_plane() {
     let mut ws =
         new_general_intra_workspace::<u8>(16, 16, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        crate::test_support::test_backend(),
         PlaneId::Y,
         0,
         0,
@@ -84,7 +85,8 @@ fn one_sided_edge_state_failures_do_not_mutate_luma_plane() {
 fn chroma_mrl_edge_state_failure_does_not_mutate_plane() {
     let mut ws =
         new_general_intra_workspace::<u8>(16, 16, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        crate::test_support::test_backend(),
         PlaneId::U,
         0,
         0,
@@ -131,7 +133,8 @@ fn chroma_mrl_edge_state_failure_does_not_mutate_plane() {
 fn middle_edge_state_failure_does_not_mutate_luma_plane() {
     let mut ws =
         new_general_intra_workspace::<u8>(16, 16, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        crate::test_support::test_backend(),
         PlaneId::Y,
         0,
         0,
@@ -176,7 +179,8 @@ fn middle_edge_state_failure_does_not_mutate_luma_plane() {
 fn dip_edge_state_failure_does_not_mutate_luma_plane() {
     let mut ws =
         new_general_intra_workspace::<u8>(16, 16, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        crate::test_support::test_backend(),
         PlaneId::Y,
         0,
         0,

@@ -169,20 +169,23 @@ pub struct QmUserPlane {
 /// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
 /// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
 /// long.
-pub fn dequantize_block(
+#[cfg(test)]
+pub(crate) fn dequantize_block(
     params: &DequantBlockParams,
     quant: &[i32],
     out: &mut [i32],
 ) -> Result<usize> {
-    let written = dequant_block_prefix(params, quant.len(), out.len())?;
-    baseline_simd!(simd => dequantize_groups(simd, params, quant, &mut out[..written]))?;
-    Ok(written)
+    dequantize_block_with(crate::test_backend(), params, quant, out)
 }
 
-/// [`dequantize_block`] using caller-selected `backend` without baseline re-probing.
+/// AV2 § 7.14.4 dequantization over a `tx_width * tx_height` row-major transform
+/// block using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same shape, buffer, and denominator errors as [`dequantize_block`].
+/// Returns [`ReconError::InvalidDequantBlockShape`] if `tx_width` / `tx_height`
+/// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
+/// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
+/// long.
 #[inline]
 pub fn dequantize_block_with(
     backend: SimdBackend,

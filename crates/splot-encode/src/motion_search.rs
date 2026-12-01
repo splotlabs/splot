@@ -19,7 +19,9 @@
 use std::cell::RefCell;
 
 use splot_decode::encoder_syntax::{IntraTileSyntax, MotionVector};
-use splot_recon::{InterpolationFilter, ReferencePlaneView, subpel_predict_block_strided_into};
+use splot_recon::{
+    InterpolationFilter, ReferencePlaneView, subpel_predict_block_strided_into_with,
+};
 
 use std::sync::Arc;
 
@@ -538,8 +540,11 @@ fn predict_into(
     let width = block.2;
     predicted.clear();
     predicted.resize(width * block.3, 0);
+    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
+        context: "SIMD backend",
+    })?;
     syntax.with_luma_subpel(ref_frame, block, motion, |view, params| {
-        subpel_predict_block_strided_into(view, params, predicted, width)
+        subpel_predict_block_strided_into_with(backend, view, params, predicted, width)
     })??;
     Ok(())
 }

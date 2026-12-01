@@ -60,57 +60,14 @@ pub(crate) trait LrBackend: TargetScope {
     }
 }
 
-/// Legacy baseline-level LR backend used by compatibility wrappers and internal unit tests.
-#[derive(Clone, Copy)]
-pub(crate) struct BaselineLr;
-
-impl LrBackend for BaselineLr {
-    #[cfg(target_arch = "x86_64")]
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        fearless_simd::Level::baseline().as_avx2()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        fearless_simd::Level::baseline().as_neon()
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn run<R>(self, op: impl LrSimdOp<R>) -> R {
-        baseline_simd!(simd => op.run(simd))
-    }
-
-    #[inline]
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool {
-        crate::workspace::u16_samples_exceed(samples, max_sample)
-    }
-}
-
-impl TargetScope for BaselineLr {
-    #[expect(clippy::inline_always, reason = "the body must inline into the scope")]
-    #[inline(always)]
-    fn scope<R>(self, body: impl FnOnce() -> R) -> R {
-        baseline_simd!(simd => simd.scope(body))
-    }
-}
-
 /// Startup-selected `SimdBackend` adapter for loop restoration kernels.
 #[derive(Clone, Copy)]
 pub(crate) struct TypedLr(pub(crate) SimdBackend);
+
+#[cfg(test)]
+pub(crate) fn test_lr() -> TypedLr {
+    TypedLr(crate::test_backend())
+}
 
 impl LrBackend for TypedLr {
     #[cfg(target_arch = "x86_64")]
@@ -1200,7 +1157,7 @@ pub(crate) mod by_lane {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::{
-        BaselineLr, LaneClass, ScalarLr, TapPairs, TypedLr, in_lane_weights, pattern_weights,
+        LaneClass, ScalarLr, TapPairs, TypedLr, in_lane_weights, pattern_weights, test_lr,
     };
     use splot_core::simd::{SimdPolicy, resolve_backend};
 
@@ -1229,7 +1186,7 @@ mod tests {
                 core::array::from_fn(|_| (core::array::from_fn(|_| next()), next()));
             let cells = classes.each_ref();
             let in_lane = in_lane_weights(t, cells, pairs);
-            assert_eq!(in_lane, pattern_weights::<_, F>(BaselineLr, cells));
+            assert_eq!(in_lane, pattern_weights::<_, F>(test_lr(), cells));
             if let Some(backend) = resolved {
                 assert_eq!(
                     pattern_weights::<_, F>(TypedLr(backend.backend()), cells),

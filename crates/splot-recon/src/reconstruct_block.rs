@@ -22,250 +22,18 @@
 
 use splot_core::simd::SimdBackend;
 
-use crate::dequant_process::{DequantBlockParams, dequantize_block, dequantize_block_with};
-use crate::inverse_transform_2d_outer::{
-    InverseTransform2dOuter, inverse_transform_2d_outer, inverse_transform_2d_outer_with,
-};
-use crate::reconstruct::{reconstruct_add_residual, reconstruct_add_residual_with};
+use crate::dequant_process::{DequantBlockParams, dequantize_block_with};
+use crate::inverse_transform_2d_outer::{InverseTransform2dOuter, inverse_transform_2d_outer_with};
+use crate::reconstruct::reconstruct_add_residual_with;
 use crate::secondary_transform::{
-    SecondaryInverseTransform, SecondaryOutput, SecondaryQuant, secondary_inverse_transform_prefix,
-    secondary_inverse_transform_prefix_with, secondary_inverse_transform_quant,
-    secondary_inverse_transform_quant_with,
+    SecondaryInverseTransform, SecondaryOutput, SecondaryQuant,
+    secondary_inverse_transform_prefix_with, secondary_inverse_transform_quant_with,
 };
 use crate::{ReconSample, Result};
 
-trait BlockRunner: Copy {
-    fn dequant(
-        self,
-        params: &DequantBlockParams,
-        quant: &[i32],
-        dequant: &mut [i32],
-    ) -> Result<usize>;
-    fn secondary_quant(
-        self,
-        quant: &[i32],
-        quantizers: (u32, u32, u32),
-        secondary: &SecondaryInverseTransform,
-        dequant: &mut [i32],
-    ) -> Result<usize>;
-    fn secondary_prefix(
-        self,
-        dequant: &mut [i32],
-        coded: usize,
-        secondary: &SecondaryInverseTransform,
-    ) -> Result<usize>;
-    fn outer_transform(
-        self,
-        transform: &InverseTransform2dOuter,
-        dequant: &[i32],
-        residual: &mut [i32],
-    ) -> Result<()>;
-    fn reconstruct_add<T: ReconSample>(
-        self,
-        prediction: &[T],
-        residual: &[i32],
-        bit_depth: crate::BitDepth,
-        out: &mut [T],
-    ) -> Result<()>;
-}
-
-#[derive(Clone, Copy)]
-struct BaselineBlock;
-
-impl BlockRunner for BaselineBlock {
-    #[inline]
-    fn dequant(
-        self,
-        params: &DequantBlockParams,
-        quant: &[i32],
-        dequant: &mut [i32],
-    ) -> Result<usize> {
-        dequantize_block(params, quant, dequant)
-    }
-
-    #[inline]
-    fn secondary_quant(
-        self,
-        quant: &[i32],
-        quantizers: (u32, u32, u32),
-        secondary: &SecondaryInverseTransform,
-        dequant: &mut [i32],
-    ) -> Result<usize> {
-        secondary_inverse_transform_quant(
-            SecondaryQuant::Raster(quant),
-            quantizers,
-            secondary,
-            SecondaryOutput::Full(dequant),
-        )
-    }
-
-    #[inline]
-    fn secondary_prefix(
-        self,
-        dequant: &mut [i32],
-        coded: usize,
-        secondary: &SecondaryInverseTransform,
-    ) -> Result<usize> {
-        secondary_inverse_transform_prefix(dequant, coded, secondary)
-    }
-
-    #[inline]
-    fn outer_transform(
-        self,
-        transform: &InverseTransform2dOuter,
-        dequant: &[i32],
-        residual: &mut [i32],
-    ) -> Result<()> {
-        inverse_transform_2d_outer(transform, dequant, residual)
-    }
-
-    #[inline]
-    fn reconstruct_add<T: ReconSample>(
-        self,
-        prediction: &[T],
-        residual: &[i32],
-        bit_depth: crate::BitDepth,
-        out: &mut [T],
-    ) -> Result<()> {
-        reconstruct_add_residual(prediction, residual, bit_depth, out)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TypedBlock(SimdBackend, crate::KernelSelection);
-
-impl BlockRunner for TypedBlock {
-    #[inline]
-    fn dequant(
-        self,
-        params: &DequantBlockParams,
-        quant: &[i32],
-        dequant: &mut [i32],
-    ) -> Result<usize> {
-        dequantize_block_with(self.0, params, quant, dequant)
-    }
-
-    #[inline]
-    fn secondary_quant(
-        self,
-        quant: &[i32],
-        quantizers: (u32, u32, u32),
-        secondary: &SecondaryInverseTransform,
-        dequant: &mut [i32],
-    ) -> Result<usize> {
-        secondary_inverse_transform_quant_with(
-            self.0,
-            self.1,
-            SecondaryQuant::Raster(quant),
-            quantizers,
-            secondary,
-            SecondaryOutput::Full(dequant),
-        )
-    }
-
-    #[inline]
-    fn secondary_prefix(
-        self,
-        dequant: &mut [i32],
-        coded: usize,
-        secondary: &SecondaryInverseTransform,
-    ) -> Result<usize> {
-        secondary_inverse_transform_prefix_with(self.0, self.1, dequant, coded, secondary)
-    }
-
-    #[inline]
-    fn outer_transform(
-        self,
-        transform: &InverseTransform2dOuter,
-        dequant: &[i32],
-        residual: &mut [i32],
-    ) -> Result<()> {
-        inverse_transform_2d_outer_with(self.0, transform, dequant, residual)
-    }
-
-    #[inline]
-    fn reconstruct_add<T: ReconSample>(
-        self,
-        prediction: &[T],
-        residual: &[i32],
-        bit_depth: crate::BitDepth,
-        out: &mut [T],
-    ) -> Result<()> {
-        reconstruct_add_residual_with(self.0, prediction, residual, bit_depth, out)
-    }
-}
-
-fn dequantize_with_secondary_and_runner<R: BlockRunner>(
-    runner: R,
-    params: &DequantBlockParams,
-    quant: &[i32],
-    secondary: Option<&SecondaryInverseTransform>,
-    dequant: &mut [i32],
-) -> Result<usize> {
-    let Some(secondary) = secondary else {
-        return runner.dequant(params, quant, dequant);
-    };
-    if params.qm.is_none()
-        && (params.tx_width, params.tx_height) == (secondary.w, secondary.h)
-        && quant.len() <= dequant.len()
-    {
-        let quantizers = (params.dc_quant, params.ac_quant, params.dq_denom);
-        return runner.secondary_quant(quant, quantizers, secondary, dequant);
-    }
-    let coded = runner.dequant(params, quant, dequant)?;
-    runner.secondary_prefix(dequant, coded, secondary)
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_with_secondary_and_runner<R: BlockRunner, T: ReconSample>(
-    runner: R,
-    prediction: &[T],
-    quant: &[i32],
-    dequant_params: &DequantBlockParams,
-    transform: &InverseTransform2dOuter,
-    secondary: Option<&SecondaryInverseTransform>,
-    dequant_scratch: &mut [i32],
-    residual_scratch: &mut [i32],
-    out: &mut [T],
-) -> Result<()> {
-    let coded = dequantize_with_secondary_and_runner(
-        runner,
-        dequant_params,
-        quant,
-        secondary,
-        dequant_scratch,
-    )?;
-    runner.outer_transform(transform, &dequant_scratch[..coded], residual_scratch)?;
-    runner.reconstruct_add(prediction, residual_scratch, transform.bit_depth, out)?;
-    Ok(())
-}
-
-/// Reconstructs one transform block from its decoded quantized coefficients,
-/// composing the AV2 § 7.14.4 → § 7.15.4 → § 7.14.3 residual chain over a
-/// prediction: `out = Clip1(prediction + inverse_transform(dequant(quant)))`.
-///
-/// `quant` holds the adjusted `adjW * adjH` decoded quantized coefficients,
-/// matching `dequant_params.tx_width * dequant_params.tx_height` (it may stop at
-/// the last coded coefficient; the missing tail is zero); `prediction`
-/// and `out` are the original `origW * origH` samples (the original size is
-/// `1 << log2` per side of `transform`, the adjusted size `1 << Min(log2, 5)`).
-/// `dequant_scratch` (`adjW * adjH`) and `residual_scratch` (`origW * origH`) are
-/// caller-owned working buffers so the composition allocates nothing. The Clip1
-/// bound is `transform.bit_depth`; resolve `transform` with
-/// [`InverseTransform2dOuter::resolve`] so its shifts, per-pass types, and
-/// dimensions are mutually consistent.
-///
-/// The composition is total and panic-free for consistent inputs: each step is
-/// total, and every buffer-length or geometry inconsistency is rejected by the
-/// underlying primitive before it mutates `out`.
-///
-/// # Errors
-/// Propagates the typed [`crate::ReconError`] of the first failing step:
-/// [`dequantize_block`] for a bad dequant shape or `quant` / `dequant_scratch`
-/// length, [`inverse_transform_2d_outer`] for a bad transform shape or
-/// [`reconstruct_add_residual`] for an unsupported sample type, a `prediction` /
-/// `residual_scratch` / `out` length mismatch, or an out-of-range prediction sample.
-pub fn reconstruct_transform_block_residual<T: ReconSample>(
+/// Reconstructs one transform block from its decoded quantized coefficients.
+#[cfg(test)]
+pub(crate) fn reconstruct_transform_block_residual<T: ReconSample>(
     prediction: &[T],
     quant: &[i32],
     dequant_params: &DequantBlockParams,
@@ -274,23 +42,24 @@ pub fn reconstruct_transform_block_residual<T: ReconSample>(
     residual_scratch: &mut [i32],
     out: &mut [T],
 ) -> Result<()> {
-    reconstruct_transform_block_residual_with_secondary(
+    reconstruct_transform_block_residual_with(
+        crate::test_backend(),
         prediction,
         quant,
         dequant_params,
         transform,
-        None,
         dequant_scratch,
         residual_scratch,
         out,
     )
 }
 
-/// Applies [`reconstruct_transform_block_residual`] using `backend`.
+/// Reconstructs one transform block from its decoded quantized coefficients
+/// using `backend`.
 ///
 /// # Errors
-/// Returns the same validation and transform errors as
-/// [`reconstruct_transform_block_residual`].
+/// Propagates the first failing primitive: dequantization, primary inverse
+/// transform, or residual addition.
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
@@ -316,20 +85,9 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     )
 }
 
-/// Reconstructs one transform block like [`reconstruct_transform_block_residual`],
-/// with an optional AV2 § 7.15.3 secondary inverse transform applied between
-/// § 7.14.4 dequantization and § 7.15.4 primary inverse transform.
-///
-/// `secondary` must already be resolved from the caller's block syntax
-/// (`YMode`, `AngleDeltaY`, `MrlIndex`, `PlaneTxType`, `most_probable_stx_set`,
-/// and `sec_tx_type`). Passing `None` is identical to
-/// [`reconstruct_transform_block_residual`].
-///
-/// # Errors
-/// Propagates the first failing primitive: dequantization, secondary transform,
-/// primary inverse transform, or residual addition.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_transform_block_residual_with_secondary<T: ReconSample>(
+pub(crate) fn reconstruct_transform_block_residual_with_secondary<T: ReconSample>(
     prediction: &[T],
     quant: &[i32],
     dequant_params: &DequantBlockParams,
@@ -339,8 +97,9 @@ pub fn reconstruct_transform_block_residual_with_secondary<T: ReconSample>(
     residual_scratch: &mut [i32],
     out: &mut [T],
 ) -> Result<()> {
-    reconstruct_with_secondary_and_runner(
-        BaselineBlock,
+    reconstruct_transform_block_residual_with_secondary_and_backend(
+        crate::test_backend(),
+        crate::KernelSelection::default(),
         prediction,
         quant,
         dequant_params,
@@ -352,12 +111,12 @@ pub fn reconstruct_transform_block_residual_with_secondary<T: ReconSample>(
     )
 }
 
-/// Applies [`reconstruct_transform_block_residual_with_secondary`] using
-/// `backend` and the wider kernels of `kernels`.
+/// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary
+/// inverse transform using `backend` and the wider kernels of `kernels`.
 ///
 /// # Errors
-/// Returns the same validation and transform errors as
-/// [`reconstruct_transform_block_residual_with_secondary`].
+/// Propagates the first failing primitive: dequantization, secondary transform,
+/// primary inverse transform, or residual addition.
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconSample>(
     backend: SimdBackend,
@@ -371,42 +130,53 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
     residual_scratch: &mut [i32],
     out: &mut [T],
 ) -> Result<()> {
-    reconstruct_with_secondary_and_runner(
-        TypedBlock(backend, kernels),
-        prediction,
-        quant,
+    let coded = dequantize_with_secondary_and_backend(
+        backend,
+        kernels,
         dequant_params,
-        transform,
+        quant,
         secondary,
         dequant_scratch,
+    )?;
+    inverse_transform_2d_outer_with(
+        backend,
+        transform,
+        &dequant_scratch[..coded],
         residual_scratch,
+    )?;
+    reconstruct_add_residual_with(
+        backend,
+        prediction,
+        residual_scratch,
+        transform.bit_depth,
         out,
-    )
+    )?;
+    Ok(())
 }
 
-/// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional
-/// § 7.15.3 secondary inverse transform, and returns the length of the
-/// whole-row prefix of `dequant` that may be nonzero (the rows after it are
-/// zero, and are left unwritten).
-///
-/// # Errors
-/// Propagates the [`dequantize_block`] or [`secondary_inverse_transform`](crate::secondary_inverse_transform) error.
+#[cfg(test)]
 #[inline]
-pub fn dequantize_with_secondary(
+pub(crate) fn dequantize_with_secondary(
     params: &DequantBlockParams,
     quant: &[i32],
     secondary: Option<&SecondaryInverseTransform>,
     dequant: &mut [i32],
 ) -> Result<usize> {
-    dequantize_with_secondary_and_runner(BaselineBlock, params, quant, secondary, dequant)
+    dequantize_with_secondary_and_backend(
+        crate::test_backend(),
+        crate::KernelSelection::default(),
+        params,
+        quant,
+        secondary,
+        dequant,
+    )
 }
 
-/// Applies [`dequantize_with_secondary`] using `backend` and the wider
-/// kernels of `kernels`.
+/// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional
+/// § 7.15.3 secondary inverse transform, using `backend` and `kernels`.
 ///
 /// # Errors
-/// Returns the same validation and transform errors as
-/// [`dequantize_with_secondary`].
+/// Propagates the [`dequantize_block_with`] or secondary transform error.
 #[inline]
 pub fn dequantize_with_secondary_and_backend(
     backend: SimdBackend,
@@ -416,13 +186,25 @@ pub fn dequantize_with_secondary_and_backend(
     secondary: Option<&SecondaryInverseTransform>,
     dequant: &mut [i32],
 ) -> Result<usize> {
-    dequantize_with_secondary_and_runner(
-        TypedBlock(backend, kernels),
-        params,
-        quant,
-        secondary,
-        dequant,
-    )
+    let Some(secondary) = secondary else {
+        return dequantize_block_with(backend, params, quant, dequant);
+    };
+    if params.qm.is_none()
+        && (params.tx_width, params.tx_height) == (secondary.w, secondary.h)
+        && quant.len() <= dequant.len()
+    {
+        let quantizers = (params.dc_quant, params.ac_quant, params.dq_denom);
+        return secondary_inverse_transform_quant_with(
+            backend,
+            kernels,
+            SecondaryQuant::Raster(quant),
+            quantizers,
+            secondary,
+            SecondaryOutput::Full(dequant),
+        );
+    }
+    let coded = dequantize_block_with(backend, params, quant, dequant)?;
+    secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, secondary)
 }
 
 #[cfg(test)]
@@ -686,9 +468,13 @@ mod tests {
                     let len =
                         dequantize_with_secondary(&params, &quant, Some(&secondary), &mut fast)
                             .unwrap();
-                    let coded = dequantize_block(&params, &quant, &mut slow).unwrap();
-                    let slow_len =
-                        secondary_inverse_transform_prefix(&mut slow, coded, &secondary).unwrap();
+                    let coded =
+                        crate::dequant_process::dequantize_block(&params, &quant, &mut slow)
+                            .unwrap();
+                    let slow_len = crate::secondary_transform::secondary_inverse_transform_prefix(
+                        &mut slow, coded, &secondary,
+                    )
+                    .unwrap();
                     assert_eq!(fast[..len], slow[..len], "{w}x{h} {bit_depth:?}");
                     assert!(slow[len..slow_len].iter().all(|&v| v == 0));
                 }

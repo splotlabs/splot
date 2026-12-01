@@ -14,8 +14,8 @@ use super::*;
 /// inner `w - 1` columns and `h - 1` rows, so the outer column and row read
 /// their inner neighbour twice.
 #[must_use]
-pub(super) fn subpel_predict_bilinear_search_window_u8<R: SubpelRunner, T: ReconSample>(
-    runner: R,
+pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
+    backend: SimdBackend,
     view: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u8],
@@ -58,16 +58,18 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<R: SubpelRunner, T: Recon
         return true;
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         avx2::window(t, view.samples, at, [w, h], phases, output);
         return true;
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = runner.neon_token() {
+    if let Some(t) = backend.neon_token() {
         neon::window(t, view.samples, at, [w, h], phases, output);
         return true;
     }
-    runner.search_window_generic(view.samples, at, [w, h], phases, output);
+    splot_core::with_simd!(backend, simd => {
+        generic::window(simd, view.samples, at, [w, h], phases, output);
+    });
     true
 }
 
@@ -90,35 +92,24 @@ pub(super) fn phases(params: &SubpelPredictParams) -> [u8; 2] {
     [params.start_x, params.start_y].map(|start| ((start >> 6) & SUBPEL_MASK) as u8)
 }
 
-/// Predicts a bilinear block of eight-bit storage, `w` a multiple of 8 and
-/// `h` even, whose taps all lie inside its clip bounds and the plane into
-/// `output` at `stride`, or returns `false` without writing for any other
-/// block.
+#[cfg(test)]
 #[must_use]
-pub fn subpel_predict_bilinear_u8<T: ReconSample>(
+pub(crate) fn subpel_predict_bilinear_u8<T: ReconSample>(
     view: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     stride: usize,
 ) -> bool {
-    bilinear_u8(BaselineSubpel, view, params, output, stride)
+    subpel_predict_bilinear_u8_with(crate::test_backend(), view, params, output, stride)
 }
 
-/// [`subpel_predict_bilinear_u8`] using caller-selected `backend`.
+/// Predicts a bilinear block of eight-bit storage, `w` a multiple of 8 and
+/// `h` even, whose taps all lie inside its clip bounds and the plane into
+/// `output` at `stride` using caller-selected `backend`, or returns `false`
+/// without writing for any other block.
 #[must_use]
 pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
     backend: SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-) -> bool {
-    bilinear_u8(TypedSubpel(backend), view, params, output, stride)
-}
-
-#[inline]
-fn bilinear_u8<R: SubpelRunner, T: ReconSample>(
-    runner: R,
     view: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
@@ -129,11 +120,13 @@ fn bilinear_u8<R: SubpelRunner, T: ReconSample>(
         return false;
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         avx2::block(t, samples, geometry, phases, output, stride);
         return true;
     }
-    runner.bilinear_u8_generic(samples, geometry, phases, output, stride);
+    splot_core::with_simd!(backend, simd => {
+        generic::block(simd, samples, geometry, phases, output, stride);
+    });
     true
 }
 
@@ -194,20 +187,19 @@ pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
     out
 };
 
-/// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at
-/// `[x, y]` `corners` of two eight-bit planes, over every other row: the
-/// centre SAD of full-sample search windows, read in place. `None` when an
-/// area row is not published or its 16-byte loads leave the plane storage.
+#[cfg(test)]
 #[must_use]
-pub fn refinemv_area_sad_u8<T: ReconSample>(
+pub(crate) fn refinemv_area_sad_u8<T: ReconSample>(
     views: [&ReferencePlaneView<'_, T>; 2],
     corners: [[usize; 2]; 2],
     size: [usize; 2],
 ) -> Option<u32> {
-    area_sad_u8(BaselineSubpel, views, corners, size)
+    refinemv_area_sad_u8_with(crate::test_backend(), views, corners, size)
 }
 
-/// [`refinemv_area_sad_u8`] using caller-selected `backend`.
+/// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at
+/// `[x, y]` `corners` of two eight-bit planes, over every other row, using
+/// caller-selected `backend`.
 #[must_use]
 pub fn refinemv_area_sad_u8_with<T: ReconSample>(
     backend: SimdBackend,
@@ -215,18 +207,11 @@ pub fn refinemv_area_sad_u8_with<T: ReconSample>(
     corners: [[usize; 2]; 2],
     size: [usize; 2],
 ) -> Option<u32> {
-    area_sad_u8(TypedSubpel(backend), views, corners, size)
-}
-
-#[inline]
-fn area_sad_u8<R: SubpelRunner, T: ReconSample>(
-    runner: R,
-    views: [&ReferencePlaneView<'_, T>; 2],
-    corners: [[usize; 2]; 2],
-    size: [usize; 2],
-) -> Option<u32> {
     let (planes, strides) = prepare_area_sad_u8(views, corners, size)?;
-    Some(runner.refinemv_area_sad_u8(planes, strides, size))
+    Some(splot_core::with_simd!(
+        backend,
+        simd => generic::area_sad(simd, planes, [0; 2], strides, size)
+    ))
 }
 
 #[inline]

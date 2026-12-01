@@ -29,9 +29,7 @@ use fearless_simd::{Bytes as _, Simd, SimdBase as _, i32x4, i64x2};
 use splot_core::simd::SimdBackend;
 
 use crate::inverse_transform::InverseTransform1dType;
-use crate::inverse_transform_2d_8bit::{
-    Transform8, inverse_transform_2d_8bit, inverse_transform_2d_8bit_with,
-};
+use crate::inverse_transform_2d_8bit::{Transform8, inverse_transform_2d_8bit_with};
 use crate::{BitDepth, ReconError, Result};
 
 /// Maximum 1D transform length: the § 7.15.4 adjusted transform size caps each
@@ -112,20 +110,22 @@ pub struct InverseTransform2d {
 /// `log2_height` are not each in `2..=6` (or not both `2` when lossless), and
 /// [`ReconError::InverseTransform2dBufferMismatch`] if `dequant` is not a
 /// whole-row prefix of `w * h` or `residual` is not exactly `w * h` long.
-pub fn inverse_transform_2d(
+#[cfg(test)]
+pub(crate) fn inverse_transform_2d(
     params: &InverseTransform2d,
     dequant: &[i32],
     residual: &mut [i32],
 ) -> Result<()> {
-    let mut intermediate = [0i32; MAX_DIM * MAX_DIM];
-    inverse_transform_2d_with_scratch(params, dequant, residual, &mut intermediate)
+    inverse_transform_2d_with(crate::test_backend(), params, dequant, residual)
 }
 
 /// Applies the § 7.15.4.1 2D inverse transform using `backend`.
 ///
 /// # Errors
-/// Returns the same shape and buffer validation errors as
-/// [`inverse_transform_2d`].
+/// Returns [`ReconError::InvalidInverseTransform2dShape`] if `log2_width` /
+/// `log2_height` are not each in `2..=6` (or not both `2` when lossless), and
+/// [`ReconError::InverseTransform2dBufferMismatch`] if `dequant` is not a
+/// whole-row prefix of `w * h` or `residual` is not exactly `w * h` long.
 #[inline]
 pub fn inverse_transform_2d_with(
     backend: SimdBackend,
@@ -147,59 +147,6 @@ pub fn inverse_transform_2d_with(
 enum Transform2dStage {
     Walsh,
     Matrix(Transform8),
-}
-
-trait Transform2dRunner: Copy {
-    fn walsh(self, dequant: &[i32], residual: &mut [i32]);
-    fn matrix(
-        self,
-        transform: Transform8,
-        dequant: &[i32],
-        residual: &mut [i32],
-        intermediate: &mut [i32; MAX_DIM * MAX_DIM],
-    ) -> bool;
-}
-
-#[derive(Clone, Copy)]
-struct BaselineTransform2d;
-
-impl Transform2dRunner for BaselineTransform2d {
-    #[inline]
-    fn walsh(self, dequant: &[i32], residual: &mut [i32]) {
-        baseline_simd!(simd => walsh_hadamard_4x4(simd, dequant, residual));
-    }
-
-    #[inline]
-    fn matrix(
-        self,
-        transform: Transform8,
-        dequant: &[i32],
-        residual: &mut [i32],
-        intermediate: &mut [i32; MAX_DIM * MAX_DIM],
-    ) -> bool {
-        inverse_transform_2d_8bit(transform, dequant, residual, intermediate)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TypedTransform2d(SimdBackend);
-
-impl Transform2dRunner for TypedTransform2d {
-    #[inline]
-    fn walsh(self, dequant: &[i32], residual: &mut [i32]) {
-        splot_core::with_simd!(self.0, simd => walsh_hadamard_4x4(simd, dequant, residual));
-    }
-
-    #[inline]
-    fn matrix(
-        self,
-        transform: Transform8,
-        dequant: &[i32],
-        residual: &mut [i32],
-        intermediate: &mut [i32; MAX_DIM * MAX_DIM],
-    ) -> bool {
-        inverse_transform_2d_8bit_with(self.0, transform, dequant, residual, intermediate)
-    }
 }
 
 fn prepare_inverse_transform_2d(
@@ -249,8 +196,8 @@ fn prepare_inverse_transform_2d(
 }
 
 #[inline]
-fn run_inverse_transform_2d<R: Transform2dRunner>(
-    runner: R,
+pub(super) fn inverse_transform_2d_with_scratch_and_backend(
+    backend: SimdBackend,
     params: &InverseTransform2d,
     dequant: &[i32],
     residual: &mut [i32],
@@ -259,11 +206,11 @@ fn run_inverse_transform_2d<R: Transform2dRunner>(
     let (expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
     match stage {
         Transform2dStage::Walsh => {
-            runner.walsh(dequant, residual);
+            splot_core::with_simd!(backend, simd => walsh_hadamard_4x4(simd, dequant, residual));
             Ok(())
         }
         Transform2dStage::Matrix(transform) => {
-            if runner.matrix(transform, dequant, residual, intermediate) {
+            if inverse_transform_2d_8bit_with(backend, transform, dequant, residual, intermediate) {
                 return Ok(());
             }
             Err(ReconError::InverseTransform2dBufferMismatch {
@@ -273,32 +220,6 @@ fn run_inverse_transform_2d<R: Transform2dRunner>(
             })
         }
     }
-}
-
-pub(super) fn inverse_transform_2d_with_scratch(
-    params: &InverseTransform2d,
-    dequant: &[i32],
-    residual: &mut [i32],
-    intermediate: &mut [i32; MAX_DIM * MAX_DIM],
-) -> Result<()> {
-    run_inverse_transform_2d(BaselineTransform2d, params, dequant, residual, intermediate)
-}
-
-#[inline]
-pub(super) fn inverse_transform_2d_with_scratch_and_backend(
-    backend: SimdBackend,
-    params: &InverseTransform2d,
-    dequant: &[i32],
-    residual: &mut [i32],
-    intermediate: &mut [i32; MAX_DIM * MAX_DIM],
-) -> Result<()> {
-    run_inverse_transform_2d(
-        TypedTransform2d(backend),
-        params,
-        dequant,
-        residual,
-        intermediate,
-    )
 }
 
 /// The lossless § 7.15.2.2 Walsh-Hadamard row pass (`shift` 3) and column
@@ -905,8 +826,14 @@ mod tests {
                         let mut got = vec![i32::MIN; w * h];
                         let mut scratch = [i32::MAX; MAX_DIM * MAX_DIM];
                         let coded = &dequant[..rows * w];
-                        inverse_transform_2d_with_scratch(&p, coded, &mut got, &mut scratch)
-                            .unwrap();
+                        inverse_transform_2d_with_scratch_and_backend(
+                            crate::test_backend(),
+                            &p,
+                            coded,
+                            &mut got,
+                            &mut scratch,
+                        )
+                        .unwrap();
                         let mut expected = vec![0i32; w * h];
                         reference_transform_2d(&p, &dequant, &mut expected, &mut scratch);
                         assert_eq!(

@@ -381,16 +381,17 @@ fn ccso_plane<T: ReconSample>(
             grid,
             lossless_grid,
             None,
-        )
-    })?;
-    workspace
-        .write_rect(
-            plane_id,
-            PlaneRect::new(0, 0, width, height).map_err(|_| CcsoError::Geometry)?,
-            filtered.samples(),
-            width,
-        )
-        .map_err(|_| CcsoError::Workspace)
+        )?;
+        workspace
+            .write_rect_with(
+                backend,
+                plane_id,
+                PlaneRect::new(0, 0, width, height).map_err(|_| CcsoError::Geometry)?,
+                filtered.samples(),
+                width,
+            )
+            .map_err(|_| CcsoError::Workspace)
+    })
 }
 
 #[expect(clippy::too_many_arguments)]

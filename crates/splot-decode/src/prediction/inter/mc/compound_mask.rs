@@ -139,7 +139,7 @@ fn predict_planes<T: ReconSample>(
                 layout.frame,
             )
         {
-            write_plane(sink, plane, target, |output, stride| {
+            write_plane(backend, sink, plane, target, |output, stride| {
                 if let Some(output) = T::u8_slice_mut(&mut *output) {
                     return predict_unscaled_or_two_call(
                         backend,
@@ -176,7 +176,7 @@ fn predict_planes<T: ReconSample>(
             Preds::Wide([&scratch.wide[0][..len], &scratch.wide[1][..len]])
         };
         let mask = &mut scratch.mask;
-        write_plane(sink, plane, target, |output, stride| {
+        write_plane(backend, sink, plane, target, |output, stride| {
             blend_plane(
                 backend,
                 block,
@@ -314,6 +314,7 @@ const fn unsupported<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
 /// Runs `predict` on the target of `rect`, or on a staged block that is
 /// then written, when the frame edge clips the target.
 fn write_plane<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     plane: PlaneId,
     rect: PlaneRect,
@@ -326,7 +327,7 @@ fn write_plane<T: ReconSample>(
     staged.clear();
     staged.resize(rect.width() * rect.height(), T::default());
     predict(&mut staged, rect.width())?;
-    Ok(sink.write_rect(plane, rect, &staged, rect.width())?)
+    Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
 }
 
 /// The § 7.13.3.14 `get_mask` of each sample times 32, row by row: 64 where

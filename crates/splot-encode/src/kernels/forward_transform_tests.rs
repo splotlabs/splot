@@ -4,7 +4,8 @@
 use proptest::prelude::*;
 use splot_recon::{
     BitDepth, DpcmDirection, InverseTransform1dType, InverseTransform2d, InverseTransform2dDim,
-    InverseTransform2dOuter, inverse_transform_2d, inverse_transform_2d_outer, transform_shift,
+    InverseTransform2dOuter, inverse_transform_2d_outer_with, inverse_transform_2d_with,
+    transform_shift,
 };
 
 use super::super::{EncoderKernels, Quantizer, ScalarKernels, SimdKernels};
@@ -85,7 +86,7 @@ fn round_trip_error(
         bit_depth: bd,
     };
     let mut out = vec![0i32; coeffs.len()];
-    inverse_transform_2d(&params, coeffs, &mut out).unwrap();
+    inverse_transform_2d_with(crate::test_simd_backend(), &params, coeffs, &mut out).unwrap();
     let (px, py) = (usize::from(shape.0 > 5), usize::from(shape.1 > 5));
     let (w, h) = (1usize << shape.0.min(5), 1usize << shape.1.min(5));
     let mut worst = 0.0f64;
@@ -300,7 +301,7 @@ proptest! {
             bit_depth: BitDepth::Ten,
         };
         let mut out = vec![0; 16];
-        inverse_transform_2d(&params, &dequant, &mut out).unwrap();
+        inverse_transform_2d_with(crate::test_simd_backend(), &params, &dequant, &mut out).unwrap();
         prop_assert_eq!(out, residual.to_vec());
     }
 
@@ -328,7 +329,7 @@ proptest! {
             dpcm: Some(dpcm),
         };
         let mut out = vec![0; 16];
-        inverse_transform_2d_outer(&params, &dequant, &mut out).unwrap();
+        inverse_transform_2d_outer_with(crate::test_simd_backend(), &params, &dequant, &mut out).unwrap();
         prop_assert_eq!(out, residual.to_vec());
     }
 }

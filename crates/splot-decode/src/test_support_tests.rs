@@ -16,11 +16,15 @@ use splot_recon::{
 
 use crate::pipeline::frame_progress::{FrameProgress, FrontierRows};
 
+pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
+    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .expect("auto backend")
+        .backend()
+}
+
 macro_rules! with_auto_backend {
     ($backend:ident => $body:expr) => {{
-        let $backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
+        let $backend = crate::test_support::test_backend();
         $body
     }};
 }

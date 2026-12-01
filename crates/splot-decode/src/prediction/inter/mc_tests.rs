@@ -41,7 +41,13 @@ fn intrabc_integer_copy_clips_bottom_edge_to_coded_storage() {
     let target = PlaneRect::new(0, 4, 4, 4).expect("nominal target rect");
     let samples = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     workspace
-        .write_rect(PlaneId::Y, source, &samples, 4)
+        .write_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::Y,
+            source,
+            &samples,
+            4,
+        )
         .expect("source samples");
 
     intrabc_copy_plane_into(&mut workspace, PlaneId::Y, source, target)
@@ -425,7 +431,8 @@ fn converted_prediction_write_is_fail_atomic() {
     samples[63] = 256;
 
     let err = CurrentFrameSurface::Frame(&mut workspace)
-        .write_u16_rect(
+        .write_u16_rect_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             PlaneRect::new(0, 0, 8, 8).expect("full plane"),
             &samples,
@@ -460,7 +467,13 @@ fn converted_prediction_write_is_fail_atomic() {
     samples[63] = 1024;
 
     let err = CurrentFrameSurface::Frame(&mut workspace)
-        .write_u16_rect(PlaneId::Y, plane_rect, &samples, 8)
+        .write_u16_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::Y,
+            plane_rect,
+            &samples,
+            8,
+        )
         .expect_err("out-of-range late sample must reject the whole write");
     assert!(matches!(
         err,
@@ -1291,7 +1304,10 @@ fn edge_clipped_sheared_warp_writes_its_visible_sections() {
             last_y: height as i32 - 1,
             bit_depth: BitDepth::Eight,
         };
-        let section = splot_recon::warp_predict_block(&view, &params, false).expect("section");
+        let section = crate::test_support::with_auto_backend!(backend => {
+            splot_recon::warp_predict_block_with(backend, &view, &params, false)
+        })
+        .expect("section");
         for (row, values) in section.chunks_exact(8).enumerate() {
             let start = (y0 + row) * width + x;
             let want = values.iter().map(|&value| value.clamp(0, 255) as u8);
@@ -1639,7 +1655,8 @@ fn prediction_reads_padded_reference_samples_and_masks_at_storage_edges() {
     .expect("storage bounds");
     let mut reference = CurrentFrameWorkspace::new(info, 20u8).expect("reference workspace");
     reference
-        .write_rect(
+        .write_rect_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             PlaneRect::new(12, 12, 4, 4).expect("padding rect"),
             &[100; 16],

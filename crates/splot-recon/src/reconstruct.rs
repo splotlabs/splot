@@ -12,8 +12,6 @@
 //!
 //! Feature tracking: `RECON-RESIDUAL-ADDITION`.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Level;
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdNarrow as _, SimdWiden as _, i16x16, i32x4,
     i32x8, u8x16, u16x8, u16x16, u32x4, u32x8, u64x2,
@@ -32,136 +30,6 @@ use splot_core::simd::SimdBackend;
 use crate::intra_dc_math::validate_sample_type;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
-trait ResidualRunner: Copy {
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool;
-    fn add_u16(self, prediction: &[u16], residual: &[i32], max: i32, out: &mut [u16]);
-    fn add_u16_in_place(self, samples: &mut [u16], residual: &[i32], max: i32);
-    fn add_u8(self, prediction: Option<&[u8]>, residual: &[i32], max: i32, out: &mut [u8]);
-    fn add_constant_u8_rows(
-        self,
-        samples: &mut [u8],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u8, u8),
-    );
-
-    fn add_constant_u16_rows(
-        self,
-        samples: &mut [u16],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u16, u16, u16),
-    );
-}
-
-#[derive(Clone, Copy)]
-struct BaselineResidual;
-
-impl ResidualRunner for BaselineResidual {
-    #[inline]
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool {
-        crate::workspace::u16_samples_exceed(samples, max_sample)
-    }
-
-    #[inline]
-    fn add_u16(self, prediction: &[u16], residual: &[i32], max: i32, out: &mut [u16]) {
-        baseline_simd!(simd => add_residual_u16_lanes(simd, prediction, residual, max, out));
-    }
-
-    #[inline]
-    fn add_u16_in_place(self, samples: &mut [u16], residual: &[i32], max: i32) {
-        baseline_simd!(simd => add_residual_u16_in_place_lanes(simd, samples, residual, max));
-    }
-
-    #[expect(clippy::inline_always, reason = "per-row residual add hot path")]
-    #[inline(always)]
-    fn add_u8(self, prediction: Option<&[u8]>, residual: &[i32], max: i32, out: &mut [u8]) {
-        baseline_simd!(simd => add_residual_u8_lanes(
-            simd,
-            #[cfg(target_arch = "x86_64")]
-            Level::baseline().as_avx2(),
-            prediction,
-            residual,
-            max,
-            out,
-        ));
-    }
-
-    #[inline]
-    fn add_constant_u8_rows(
-        self,
-        samples: &mut [u8],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u8, u8),
-    ) {
-        baseline_simd!(simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
-    }
-
-    #[inline]
-    fn add_constant_u16_rows(
-        self,
-        samples: &mut [u16],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u16, u16, u16),
-    ) {
-        baseline_simd!(simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TypedResidual(SimdBackend);
-
-impl ResidualRunner for TypedResidual {
-    #[inline]
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool {
-        crate::sample_range::u16_samples_exceed_with(self.0, samples, max_sample)
-    }
-
-    #[inline]
-    fn add_u16(self, prediction: &[u16], residual: &[i32], max: i32, out: &mut [u16]) {
-        splot_core::with_simd!(self.0, simd => add_residual_u16_lanes(simd, prediction, residual, max, out));
-    }
-
-    #[inline]
-    fn add_u16_in_place(self, samples: &mut [u16], residual: &[i32], max: i32) {
-        splot_core::with_simd!(self.0, simd => add_residual_u16_in_place_lanes(simd, samples, residual, max));
-    }
-
-    #[expect(clippy::inline_always, reason = "per-row residual add hot path")]
-    #[inline(always)]
-    fn add_u8(self, prediction: Option<&[u8]>, residual: &[i32], max: i32, out: &mut [u8]) {
-        splot_core::with_simd!(self.0, simd => {
-            add_residual_u8_lanes(
-                simd,
-                #[cfg(target_arch = "x86_64")]
-                self.0.avx2_token(),
-                prediction,
-                residual,
-                max,
-                out,
-            );
-        });
-    }
-
-    #[inline]
-    fn add_constant_u8_rows(
-        self,
-        samples: &mut [u8],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u8, u8),
-    ) {
-        splot_core::with_simd!(self.0, simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
-    }
-
-    #[inline]
-    fn add_constant_u16_rows(
-        self,
-        samples: &mut [u16],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u16, u16, u16),
-    ) {
-        splot_core::with_simd!(self.0, simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
-    }
-}
-
 fn validate_reconstruct_add_residual<T: ReconSample>(
     prediction: &[T],
     residual: &[i32],
@@ -179,57 +47,25 @@ fn validate_reconstruct_add_residual<T: ReconSample>(
     Ok(bit_depth.max_sample())
 }
 
-fn reconstruct_add_residual_with_runner<R: ResidualRunner, T: ReconSample>(
-    runner: R,
+#[cfg(test)]
+pub(crate) fn reconstruct_add_residual<T: ReconSample>(
     prediction: &[T],
     residual: &[i32],
     bit_depth: BitDepth,
     out: &mut [T],
 ) -> Result<()> {
-    let max_sample = validate_reconstruct_add_residual(prediction, residual, bit_depth, out)?;
-    validate_prediction_range(runner, prediction, max_sample)?;
-    add_residual_row(runner, prediction, residual, i32::from(max_sample), out)
+    reconstruct_add_residual_with(crate::test_backend(), prediction, residual, bit_depth, out)
 }
 
 /// Applies the AV2 § 7.14.3 residual-addition step to a block of predicted
-/// samples, writing `out`.
-///
-/// Each output is `Clip1(prediction[i] + residual[i])`, where § 4.8
-/// `Clip1(x) = Clip3(0, (1 << BitDepth) - 1, x)` clamps to the active decoded bit
-/// depth. `prediction` holds the intra/inter predicted samples (the values
-/// § 7.14.3 reads from `CurrFrame` before adding the residual) and `residual`
-/// holds the signed inverse-transform output.
-///
-/// The sum uses saturating `i32` addition, so it is total and never panics; because
-/// `Clip1` bounds the result to `0..=max_sample` for the active bit depth (and
-/// the sample type is validated to represent that depth), every written value
-/// fits the storage type.
-///
-/// Prediction samples are validated up front against the active bit depth — like
-/// the other `splot-recon` caller-buffer primitives — and a wider storage type
-/// holding an out-of-range value (e.g. a `u16` above 255 at 8-bit) is rejected
-/// rather than silently folded by `Clip1`. § 7.14.3 reads in-range prediction
-/// samples from `CurrFrame`, so a conformant caller never trips this check.
+/// samples using `backend`, writing `out`.
 ///
 /// # Errors
 /// Returns [`ReconError::SampleTypeUnsupportedBitDepth`] if `T` cannot represent
 /// `bit_depth`, [`ReconError::ReconstructLengthMismatch`] if `prediction`,
 /// `residual`, and `out` do not all have the same length, and
 /// [`ReconError::ReconstructPredictionOutOfRange`] if a prediction sample exceeds
-/// the active bit depth. All inputs are validated before any output is written.
-pub fn reconstruct_add_residual<T: ReconSample>(
-    prediction: &[T],
-    residual: &[i32],
-    bit_depth: BitDepth,
-    out: &mut [T],
-) -> Result<()> {
-    reconstruct_add_residual_with_runner(BaselineResidual, prediction, residual, bit_depth, out)
-}
-
-/// Applies [`reconstruct_add_residual`] using `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`reconstruct_add_residual`].
+/// the active bit depth.
 pub fn reconstruct_add_residual_with<T: ReconSample>(
     backend: SimdBackend,
     prediction: &[T],
@@ -237,39 +73,12 @@ pub fn reconstruct_add_residual_with<T: ReconSample>(
     bit_depth: BitDepth,
     out: &mut [T],
 ) -> Result<()> {
-    reconstruct_add_residual_with_runner(
-        TypedResidual(backend),
-        prediction,
-        residual,
-        bit_depth,
-        out,
-    )
+    let max_sample = validate_reconstruct_add_residual(prediction, residual, bit_depth, out)?;
+    validate_prediction_range(backend, prediction, max_sample)?;
+    add_residual_row(backend, prediction, residual, i32::from(max_sample), out)
 }
 
-/// Applies the AV2 § 7.14.3 residual-addition step of one contiguous prediction
-/// block directly to strided destination rows.
-///
-/// `out` starts at the destination rectangle's first sample and spans through
-/// its final row, advancing `out_stride` samples per row; `prediction` and
-/// `residual` hold `width * height` samples in block raster order. Callers own
-/// the `out_stride >= width` geometry invariant, which the current-frame
-/// rectangle view establishes before building `out`.
-///
-/// This is [`reconstruct_add_residual`] without the block staging buffer: it
-/// writes `Clip1(prediction + residual)` where the copy-based path would first
-/// fill a block, range-scan it, and copy it row by row into the destination.
-/// Every input is validated before the first destination sample changes, and
-/// `Clip1` bounds each written value to the active bit depth, so no destination
-/// write can fail once those checks pass.
-///
-/// # Errors
-/// Returns [`ReconError::SampleTypeUnsupportedBitDepth`] if `T` cannot represent
-/// `bit_depth`, [`ReconError::ZeroDimension`] for an empty rectangle,
-/// [`ReconError::ReconstructLengthMismatch`] if `prediction` or `residual` is
-/// not `width * height` samples, [`ReconError::ArithmeticOverflow`] or
-/// [`ReconError::BufferLengthMismatch`] if the destination rows do not fit
-/// `out`, and [`ReconError::ReconstructPredictionOutOfRange`] if a prediction
-/// sample exceeds the active bit depth.
+#[cfg(test)]
 pub(crate) fn add_block_residual_into_rows<T: ReconSample>(
     prediction: &[T],
     residual: &[i32],
@@ -279,8 +88,8 @@ pub(crate) fn add_block_residual_into_rows<T: ReconSample>(
     width: usize,
     height: usize,
 ) -> Result<()> {
-    add_block_residual_into_rows_with_runner(
-        BaselineResidual,
+    add_block_residual_into_rows_with(
+        crate::test_backend(),
         prediction,
         residual,
         bit_depth,
@@ -302,16 +111,29 @@ pub(crate) fn add_block_residual_into_rows_with<T: ReconSample>(
     width: usize,
     height: usize,
 ) -> Result<()> {
-    add_block_residual_into_rows_with_runner(
-        TypedResidual(backend),
-        prediction,
-        residual,
+    let max_sample = validate_add_block_residual::<T>(
+        prediction.len(),
+        residual.len(),
         bit_depth,
-        out,
+        out.len(),
         out_stride,
         width,
         height,
-    )
+    )?;
+    validate_prediction_range(backend, prediction, max_sample)?;
+    let max = i32::from(max_sample);
+    for row in 0..height {
+        let source = row * width;
+        let target = row * out_stride;
+        add_residual_row(
+            backend,
+            &prediction[source..source + width],
+            &residual[source..source + width],
+            max,
+            &mut out[target..target + width],
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_add_block_residual<T: ReconSample>(
@@ -357,42 +179,6 @@ fn validate_add_block_residual<T: ReconSample>(
     Ok(bit_depth.max_sample())
 }
 
-#[expect(clippy::too_many_arguments)]
-fn add_block_residual_into_rows_with_runner<R: ResidualRunner, T: ReconSample>(
-    runner: R,
-    prediction: &[T],
-    residual: &[i32],
-    bit_depth: BitDepth,
-    out: &mut [T],
-    out_stride: usize,
-    width: usize,
-    height: usize,
-) -> Result<()> {
-    let max_sample = validate_add_block_residual::<T>(
-        prediction.len(),
-        residual.len(),
-        bit_depth,
-        out.len(),
-        out_stride,
-        width,
-        height,
-    )?;
-    validate_prediction_range(runner, prediction, max_sample)?;
-    let max = i32::from(max_sample);
-    for row in 0..height {
-        let source = row * width;
-        let target = row * out_stride;
-        add_residual_row(
-            runner,
-            &prediction[source..source + width],
-            &residual[source..source + width],
-            max,
-            &mut out[target..target + width],
-        )?;
-    }
-    Ok(())
-}
-
 #[cold]
 fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u16) -> Result<()> {
     for (sample_index, &pred) in prediction.iter().enumerate() {
@@ -410,13 +196,13 @@ fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u1
 
 /// Rejects a prediction sample the active bit depth cannot represent, scanning
 /// `u16` storage a lane group at a time.
-fn validate_prediction_range<R: ResidualRunner, T: ReconSample>(
-    runner: R,
+fn validate_prediction_range<T: ReconSample>(
+    backend: SimdBackend,
     prediction: &[T],
     max_sample: u16,
 ) -> Result<()> {
     if let Some(samples) = T::u16_slice(prediction)
-        && !runner.u16_samples_exceed(samples, max_sample)
+        && !crate::sample_range::u16_samples_exceed_with(backend, samples, max_sample)
     {
         return Ok(());
     }
@@ -424,8 +210,8 @@ fn validate_prediction_range<R: ResidualRunner, T: ReconSample>(
 }
 
 /// Writes `Clip1(prediction + residual)` over one destination row.
-fn add_residual_row<R: ResidualRunner, T: ReconSample>(
-    runner: R,
+fn add_residual_row<T: ReconSample>(
+    backend: SimdBackend,
     prediction: &[T],
     residual: &[i32],
     max: i32,
@@ -435,14 +221,26 @@ fn add_residual_row<R: ResidualRunner, T: ReconSample>(
         && let Some(out) = T::u16_slice_mut(out)
     {
         let len = out.len().min(prediction.len()).min(residual.len());
-        runner.add_u16(&prediction[..len], &residual[..len], max, &mut out[..len]);
+        splot_core::with_simd!(backend, simd => {
+            add_residual_u16_lanes(simd, &prediction[..len], &residual[..len], max, &mut out[..len]);
+        });
         return Ok(());
     }
     if max <= i32::from(u8::MAX)
         && let Some(prediction) = T::u8_slice(prediction)
         && let Some(out) = T::u8_slice_mut(out)
     {
-        runner.add_u8(Some(prediction), residual, max, out);
+        splot_core::with_simd!(backend, simd => {
+            add_residual_u8_lanes(
+                simd,
+                #[cfg(target_arch = "x86_64")]
+                backend.avx2_token(),
+                Some(prediction),
+                residual,
+                max,
+                out,
+            );
+        });
         return Ok(());
     }
     for ((slot, &pred), &res) in out.iter_mut().zip(prediction).zip(residual) {
@@ -452,22 +250,13 @@ fn add_residual_row<R: ResidualRunner, T: ReconSample>(
     Ok(())
 }
 
-/// Adds the § 7.14.3 residual to `samples` in place: `Clip1(sample + residual)`
-/// with saturating `i32` addition, over the samples `residual` covers.
-///
-/// `u16` storage takes 8-lane groups, and `u8` storage with an 8-bit `max`
-/// takes a plain loop that vectorizes; every value they write is the one the
-/// checked conversion of the generic loop writes.
-///
-/// # Errors
-/// Returns the [`ReconSample::try_from_u16`] error when a clipped value does not
-/// fit `T`.
+#[cfg(test)]
 pub(crate) fn add_residual_in_place<T: ReconSample>(
     samples: &mut [T],
     residual: &[i32],
     max: i32,
 ) -> Result<()> {
-    add_residual_in_place_with_runner(BaselineResidual, samples, residual, max)
+    add_residual_in_place_with(crate::test_backend(), samples, residual, max)
 }
 
 pub(crate) fn add_residual_in_place_with<T: ReconSample>(
@@ -476,24 +265,27 @@ pub(crate) fn add_residual_in_place_with<T: ReconSample>(
     residual: &[i32],
     max: i32,
 ) -> Result<()> {
-    add_residual_in_place_with_runner(TypedResidual(backend), samples, residual, max)
-}
-
-fn add_residual_in_place_with_runner<R: ResidualRunner, T: ReconSample>(
-    runner: R,
-    samples: &mut [T],
-    residual: &[i32],
-    max: i32,
-) -> Result<()> {
     if let Some(samples) = T::u16_slice_mut(samples) {
         let len = samples.len().min(residual.len());
-        runner.add_u16_in_place(&mut samples[..len], &residual[..len], max);
+        splot_core::with_simd!(backend, simd => {
+            add_residual_u16_in_place_lanes(simd, &mut samples[..len], &residual[..len], max);
+        });
         return Ok(());
     }
     if max <= i32::from(u8::MAX)
         && let Some(samples) = T::u8_slice_mut(samples)
     {
-        runner.add_u8(None, residual, max, samples);
+        splot_core::with_simd!(backend, simd => {
+            add_residual_u8_lanes(
+                simd,
+                #[cfg(target_arch = "x86_64")]
+                backend.avx2_token(),
+                None,
+                residual,
+                max,
+                samples,
+            );
+        });
         return Ok(());
     }
     for (sample, &res) in samples.iter_mut().zip(residual) {
@@ -649,28 +441,32 @@ fn constant_u8_adjust(residual: i32) -> (u8, u8) {
 
 #[cfg(test)]
 fn add_residual_u8(prediction: Option<&[u8]>, residual: &[i32], max: i32, out: &mut [u8]) {
-    BaselineResidual.add_u8(prediction, residual, max, out);
+    let backend = crate::test_backend();
+    splot_core::with_simd!(backend, simd => {
+        add_residual_u8_lanes(
+            simd,
+            #[cfg(target_arch = "x86_64")]
+            backend.avx2_token(),
+            prediction,
+            residual,
+            max,
+            out,
+        );
+    });
 }
 
 #[cfg(test)]
 fn add_residual_u16(prediction: &[u16], residual: &[i32], max: i32, out: &mut [u16]) {
     let len = out.len().min(prediction.len()).min(residual.len());
-    BaselineResidual.add_u16(&prediction[..len], &residual[..len], max, &mut out[..len]);
+    splot_core::with_simd!(crate::test_backend(), simd => {
+        add_residual_u16_lanes(simd, &prediction[..len], &residual[..len], max, &mut out[..len]);
+    });
 }
 
 /// `Clip1(sample + residual)` over the 8-bit `width x height` block from
 /// `base` of `samples`, rows `stride` apart, as saturating byte adds of the
 /// constant `residual`: 16 lanes at a time, a row's short last group
 /// zero-padded.
-pub(crate) fn add_constant_u8_rows(
-    samples: &mut [u8],
-    geometry: (usize, usize, usize, usize),
-    residual: i32,
-) {
-    BaselineResidual.add_constant_u8_rows(samples, geometry, constant_u8_adjust(residual));
-}
-
-/// Applies [`add_constant_u8_rows`] using `backend`.
 #[inline]
 pub(crate) fn add_constant_u8_rows_with(
     backend: SimdBackend,
@@ -678,7 +474,8 @@ pub(crate) fn add_constant_u8_rows_with(
     geometry: (usize, usize, usize, usize),
     residual: i32,
 ) {
-    TypedResidual(backend).add_constant_u8_rows(samples, geometry, constant_u8_adjust(residual));
+    let adjust = constant_u8_adjust(residual);
+    splot_core::with_simd!(backend, simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
 }
 
 #[inline]
@@ -694,21 +491,6 @@ fn constant_u16_adjust(residual: i32, max_sample: u16) -> (u16, u16, u16) {
 
 /// Adds one constant signed `residual` to a `u16` rectangle clamped to `0..=max_sample`.
 #[inline]
-pub(crate) fn add_constant_u16_rows(
-    samples: &mut [u16],
-    geometry: (usize, usize, usize, usize),
-    residual: i32,
-    max_sample: u16,
-) {
-    BaselineResidual.add_constant_u16_rows(
-        samples,
-        geometry,
-        constant_u16_adjust(residual, max_sample),
-    );
-}
-
-/// Applies [`add_constant_u16_rows`] using `backend`.
-#[inline]
 pub(crate) fn add_constant_u16_rows_with(
     backend: SimdBackend,
     samples: &mut [u16],
@@ -716,11 +498,8 @@ pub(crate) fn add_constant_u16_rows_with(
     residual: i32,
     max_sample: u16,
 ) {
-    TypedResidual(backend).add_constant_u16_rows(
-        samples,
-        geometry,
-        constant_u16_adjust(residual, max_sample),
-    );
+    let adjust = constant_u16_adjust(residual, max_sample);
+    splot_core::with_simd!(backend, simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
 }
 
 #[inline]
@@ -1044,7 +823,12 @@ mod tests {
                 }
                 let mut got = start.clone();
                 let span = 2 + (height - 2) * stride + width;
-                add_constant_u8_rows(&mut got[..span], (2, stride, width, height), residual);
+                add_constant_u8_rows_with(
+                    crate::test_backend(),
+                    &mut got[..span],
+                    (2, stride, width, height),
+                    residual,
+                );
                 assert_eq!(got, expected, "width {width} residual {residual}");
             }
         }
@@ -1236,7 +1020,12 @@ mod tests {
 
         let mut const_compat: Vec<u8> = (0..60).map(|i| ((i * 19) % 250) as u8).collect();
         let mut const_typed = const_compat.clone();
-        add_constant_u8_rows(&mut const_compat, (2, 14, 11, 4), -23);
+        add_constant_u8_rows_with(
+            crate::test_backend(),
+            &mut const_compat,
+            (2, 14, 11, 4),
+            -23,
+        );
         add_constant_u8_rows_with(backend, &mut const_typed, (2, 14, 11, 4), -23);
         assert_eq!(const_typed, const_compat);
     }

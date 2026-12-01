@@ -42,58 +42,15 @@ const IBP_INVERSE: [[u16; 16]; 5] = {
     table
 };
 
-#[derive(Clone, Copy)]
-struct BaselineIbpDc;
-
-#[derive(Clone, Copy)]
-struct TypedIbpDc(SimdBackend);
-
-trait IbpDcRunner: Copy {
-    fn ibp_dc<P: IntraLaneSample>(
-        self,
-        block: IbpDcBlock,
-        edges: (Option<&[P]>, Option<&[P]>),
-        pred: &mut [P],
-    ) -> Option<()>;
-    fn dc_frame<P: IntraLaneSample>(self, block: DcFrameBlock, samples: &mut [P]) -> Option<()>;
-}
-
-impl IbpDcRunner for BaselineIbpDc {
-    #[inline]
-    fn ibp_dc<P: IntraLaneSample>(
-        self,
-        block: IbpDcBlock,
-        edges: (Option<&[P]>, Option<&[P]>),
-        pred: &mut [P],
-    ) -> Option<()> {
-        baseline_simd!(simd => ibp_dc_block(simd, block, edges, pred))
-    }
-
-    #[inline]
-    fn dc_frame<P: IntraLaneSample>(self, block: DcFrameBlock, samples: &mut [P]) -> Option<()> {
-        baseline_simd!(simd => dc_frame_block(simd, block, samples))
-    }
-}
-
-impl IbpDcRunner for TypedIbpDc {
-    #[inline]
-    fn ibp_dc<P: IntraLaneSample>(
-        self,
-        block: IbpDcBlock,
-        edges: (Option<&[P]>, Option<&[P]>),
-        pred: &mut [P],
-    ) -> Option<()> {
-        splot_core::with_simd!(self.0, simd => ibp_dc_block(simd, block, edges, pred))
-    }
-
-    #[inline]
-    fn dc_frame<P: IntraLaneSample>(self, block: DcFrameBlock, samples: &mut [P]) -> Option<()> {
-        splot_core::with_simd!(self.0, simd => dc_frame_block(simd, block, samples))
-    }
-}
-
-fn predict_intra_ibp_dc_rect_into_with_runner<R: IbpDcRunner, T: ReconSample>(
-    runner: R,
+/// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP
+/// blend into caller storage using caller-selected `backend`.
+///
+/// # Errors
+/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
+/// wrong edge lengths, out-of-range edge samples, a too-small stride, or a
+/// too-small output buffer.
+pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
@@ -122,8 +79,7 @@ fn predict_intra_ibp_dc_rect_into_with_runner<R: IbpDcRunner, T: ReconSample>(
                     dc: dc.to_u16(),
                     stride: stride_samples,
                 };
-                return runner
-                    .ibp_dc(block, edges, pred)
+                return splot_core::with_simd!(backend, simd => ibp_dc_block(simd, block, edges, pred))
                     .ok_or(ReconError::ArithmeticOverflow {
                         context: "IBP DC prediction output shape",
                     });
@@ -138,26 +94,16 @@ fn predict_intra_ibp_dc_rect_into_with_runner<R: IbpDcRunner, T: ReconSample>(
     })
 }
 
-/// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP
-/// blend into caller storage.
-///
-/// `pred` points at the top-left destination sample and `stride_samples` is
-/// the distance between adjacent output rows. Samples outside the predicted
-/// rectangle are left unchanged.
-///
-/// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, a too-small stride, or a
-/// too-small output buffer.
-pub fn predict_intra_ibp_dc_rect_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn predict_intra_ibp_dc_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
     pred: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    predict_intra_ibp_dc_rect_into_with_runner(
-        BaselineIbpDc,
+    predict_intra_ibp_dc_rect_into_with(
+        crate::test_backend(),
         bit_depth,
         size,
         edges,
@@ -166,29 +112,7 @@ pub fn predict_intra_ibp_dc_rect_into<T: ReconSample>(
     )
 }
 
-/// [`predict_intra_ibp_dc_rect_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`predict_intra_ibp_dc_rect_into`].
-pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraDcEdges<'_, T>,
-    pred: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_ibp_dc_rect_into_with_runner(
-        TypedIbpDc(backend),
-        bit_depth,
-        size,
-        edges,
-        pred,
-        stride_samples,
-    )
-}
-
-/// One block predicted in place by [`predict_dc_in_frame`]: its first sample
+/// One block predicted in place by [`predict_dc_in_frame_with`]: its first sample
 /// at `origin` of the plane samples, rows `stride` apart, with the edges that
 /// `left` and `above` make available stored beside it.
 #[derive(Clone, Copy)]
@@ -202,41 +126,25 @@ pub(crate) struct DcFrameBlock {
     pub(crate) ibp: bool,
 }
 
-fn predict_dc_in_frame_with_runner<R: IbpDcRunner, T: ReconSample>(
-    runner: R,
+/// Writes the § 7.13.2.10 DC prediction of `block`, with the § 7.13.2.12
+/// IBP blend when `block.ibp`, straight from and into the plane `samples`,
+/// using caller-selected `backend`.
+pub(crate) fn predict_dc_in_frame_with<T: ReconSample>(
+    backend: SimdBackend,
     samples: &mut [T],
     block: DcFrameBlock,
 ) -> Result<()> {
     validate_sample_type::<T>(block.bit_depth)?;
     let written = if let Some(samples) = T::u8_slice_mut(samples) {
-        runner.dc_frame(block, samples)
+        splot_core::with_simd!(backend, simd => dc_frame_block(simd, block, samples))
     } else if let Some(samples) = T::u16_slice_mut(samples) {
-        runner.dc_frame(block, samples)
+        splot_core::with_simd!(backend, simd => dc_frame_block(simd, block, samples))
     } else {
         None
     };
     written.ok_or(ReconError::ArithmeticOverflow {
         context: "DC prediction frame block",
     })
-}
-
-/// Writes the § 7.13.2.10 DC prediction of `block`, with the § 7.13.2.12
-/// IBP blend when `block.ibp`, straight from and into the plane `samples`,
-/// which hold samples of the active bit depth.
-pub(crate) fn predict_dc_in_frame<T: ReconSample>(
-    samples: &mut [T],
-    block: DcFrameBlock,
-) -> Result<()> {
-    predict_dc_in_frame_with_runner(BaselineIbpDc, samples, block)
-}
-
-/// [`predict_dc_in_frame`] using caller-selected `backend`.
-pub(crate) fn predict_dc_in_frame_with<T: ReconSample>(
-    backend: SimdBackend,
-    samples: &mut [T],
-    block: DcFrameBlock,
-) -> Result<()> {
-    predict_dc_in_frame_with_runner(TypedIbpDc(backend), samples, block)
 }
 
 #[inline]
@@ -876,7 +784,7 @@ mod tests {
                     above: true,
                     ibp,
                 };
-                predict_dc_in_frame(&mut frame8_a, block8).unwrap();
+                predict_dc_in_frame_with(crate::test_backend(), &mut frame8_a, block8).unwrap();
                 predict_dc_in_frame_with(backend, &mut frame8_b, block8).unwrap();
                 assert_eq!(frame8_b, frame8_a);
 
@@ -887,7 +795,7 @@ mod tests {
                     bit_depth: BitDepth::Ten,
                     ..block8
                 };
-                predict_dc_in_frame(&mut frame10_a, block10).unwrap();
+                predict_dc_in_frame_with(crate::test_backend(), &mut frame10_a, block10).unwrap();
                 predict_dc_in_frame_with(backend, &mut frame10_b, block10).unwrap();
                 assert_eq!(frame10_b, frame10_a);
             }

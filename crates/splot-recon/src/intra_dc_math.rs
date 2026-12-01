@@ -333,13 +333,14 @@ fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16) -> Option<u32> {
     if samples.len() > 1 << 16 {
         return None;
     }
+    let backend = crate::auto_backend()?;
     if let Some(wide) = T::u16_slice(samples) {
-        return (!crate::sample_range::u16_samples_exceed(wide, max))
-            .then(|| crate::sum_samples(wide, false));
+        return (!crate::sample_range::u16_samples_exceed_with(backend, wide, max))
+            .then(|| crate::sample_range::sum_samples_with(backend, wide, false));
     }
     T::u8_slice(samples)
         .filter(|_| max >= u16::from(u8::MAX))
-        .map(|narrow| crate::sum_samples(narrow, false))
+        .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, false))
 }
 
 /// Validates intra prediction output buffer geometry, returning the required

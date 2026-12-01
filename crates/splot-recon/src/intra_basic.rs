@@ -91,70 +91,37 @@ impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BaselinePaeth;
-
-#[derive(Clone, Copy)]
-struct TypedPaeth(SimdBackend, KernelSelection);
-
-trait PaethRunner: Copy {
-    fn paeth<O: IntraLaneSample>(
-        self,
-        size: IntraRectBlockSize,
-        left: &[O],
-        above: &[O],
-        top_left: u16,
-        output: &mut [O],
-        stride_samples: usize,
-    );
-}
-
-impl PaethRunner for BaselinePaeth {
-    #[inline]
-    fn paeth<O: IntraLaneSample>(
-        self,
-        size: IntraRectBlockSize,
-        left: &[O],
-        above: &[O],
-        top_left: u16,
-        output: &mut [O],
-        stride_samples: usize,
-    ) {
-        baseline_simd!(
-            simd => paeth_rows(simd, size, left, above, top_left, output, stride_samples)
+#[inline]
+#[expect(clippy::too_many_arguments)]
+fn run_paeth<O: IntraLaneSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    size: IntraRectBlockSize,
+    left: &[O],
+    above: &[O],
+    top_left: u16,
+    output: &mut [O],
+    stride_samples: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if size.width() >= 32
+        && let Some(wide) = kernels.wide()
+    {
+        return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    splot_core::with_simd!(backend, simd => {
+        paeth_rows(
+            simd,
+            size,
+            left,
+            above,
+            top_left,
+            output,
+            stride_samples,
         );
-    }
-}
-
-impl PaethRunner for TypedPaeth {
-    #[inline]
-    fn paeth<O: IntraLaneSample>(
-        self,
-        size: IntraRectBlockSize,
-        left: &[O],
-        above: &[O],
-        top_left: u16,
-        output: &mut [O],
-        stride_samples: usize,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if size.width() >= 32
-            && let Some(wide) = self.1.wide()
-        {
-            return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
-        }
-        splot_core::with_simd!(self.0, simd => {
-            paeth_rows(
-                simd,
-                size,
-                left,
-                above,
-                top_left,
-                output,
-                stride_samples,
-            );
-        });
-    }
+    });
 }
 
 fn prepare_paeth_inputs<T: ReconSample>(
@@ -182,8 +149,35 @@ fn prepare_paeth_inputs<T: ReconSample>(
     Ok(())
 }
 
-fn predict_intra_paeth_rect_into_with_runner<R: PaethRunner, T: ReconSample>(
-    runner: R,
+#[cfg(test)]
+pub(crate) fn predict_intra_paeth_rect_into<T: ReconSample>(
+    bit_depth: BitDepth,
+    size: IntraRectBlockSize,
+    edges: IntraPaethEdges<'_, T>,
+    output: &mut [T],
+    stride_samples: usize,
+) -> Result<()> {
+    predict_intra_paeth_rect_into_with(
+        crate::test_backend(),
+        KernelSelection::default(),
+        bit_depth,
+        size,
+        edges,
+        output,
+        stride_samples,
+    )
+}
+
+/// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage
+/// using caller-selected `backend` and `kernels`.
+///
+/// # Errors
+/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
+/// wrong edge lengths, out-of-range edge samples, a too-small stride, or a
+/// too-small output buffer.
+pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraPaethEdges<'_, T>,
@@ -196,7 +190,9 @@ fn predict_intra_paeth_rect_into_with_runner<R: PaethRunner, T: ReconSample>(
         T::u16_slice(edges.above),
         T::u16_slice_mut(output),
     ) {
-        runner.paeth(
+        run_paeth(
+            backend,
+            kernels,
             size,
             left,
             above,
@@ -211,7 +207,9 @@ fn predict_intra_paeth_rect_into_with_runner<R: PaethRunner, T: ReconSample>(
         T::u8_slice(edges.above),
         T::u8_slice_mut(output),
     ) {
-        runner.paeth(
+        run_paeth(
+            backend,
+            kernels,
             size,
             left,
             above,
@@ -226,57 +224,6 @@ fn predict_intra_paeth_rect_into_with_runner<R: PaethRunner, T: ReconSample>(
         sample_type: T::TYPE_NAME,
         bit_depth,
     })
-}
-
-/// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage.
-///
-/// `output` points at the top-left destination sample and `stride_samples` is
-/// the distance between adjacent output rows. Samples outside the predicted
-/// rectangle are left unchanged.
-///
-/// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, a too-small stride, or a
-/// too-small output buffer.
-pub fn predict_intra_paeth_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraPaethEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_paeth_rect_into_with_runner(
-        BaselinePaeth,
-        bit_depth,
-        size,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
-/// [`predict_intra_paeth_rect_into`] using caller-selected `backend`
-/// and the decoder's `kernels`.
-///
-/// # Errors
-/// Returns the same validation errors as [`predict_intra_paeth_rect_into`].
-pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraPaethEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_paeth_rect_into_with_runner(
-        TypedPaeth(backend, kernels),
-        bit_depth,
-        size,
-        edges,
-        output,
-        stride_samples,
-    )
 }
 
 #[inline]

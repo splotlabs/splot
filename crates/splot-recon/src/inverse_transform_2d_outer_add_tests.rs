@@ -183,8 +183,9 @@ fn secondary_add_matches_dequantized_prefix() {
 }
 
 fn check_secondary_add<T: ReconSample + PartialEq + core::fmt::Debug>(bit_depth: BitDepth) {
+    use crate::SecondaryInverseTransform;
     use crate::coefficient_scan::TransformClass;
-    use crate::{SecondaryInverseTransform, dequantize_with_secondary};
+    use crate::reconstruct_block::dequantize_with_secondary;
     let mut rng = Lcg(11);
     let max = u32::from(bit_depth.max_sample());
     for (log2_w, log2_h, tx_type) in [(4, 2, 0), (4, 3, 0), (4, 4, 0), (4, 5, 0), (5, 3, 0)]

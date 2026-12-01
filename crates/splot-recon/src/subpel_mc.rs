@@ -47,231 +47,31 @@ mod search_window;
 mod sixteen_bit;
 mod tip_overlap;
 use block::Sink;
-pub use cell::{CompoundCells, subpel_compound_cells, subpel_compound_cells_with};
+#[cfg(test)]
+pub(crate) use cell::subpel_compound_cells;
+pub use cell::{CompoundCells, subpel_compound_cells_with};
 #[cfg(test)]
 pub(crate) use copy::blend_compound_average_equal;
 pub use copy::{blend_compound_average_weighted, blend_compound_average_weighted_sample};
 pub use fullpel_u8::{
-    UnscaledPut, subpel_compound_block, subpel_compound_block_with,
-    subpel_predict_block_strided_into_u8, subpel_predict_block_strided_into_u8_with,
-    subpel_put_block, subpel_put_block_with,
+    UnscaledPut, subpel_compound_block_with, subpel_predict_block_strided_into_u8_with,
+    subpel_put_block_with,
 };
-pub use refinemv_window::{
-    REFINEMV_SEARCH_AREA, WindowSample, refinemv_search_windows, refinemv_search_windows_with,
+#[cfg(test)]
+pub(crate) use fullpel_u8::{
+    subpel_compound_block, subpel_predict_block_strided_into_u8, subpel_put_block,
 };
+#[cfg(test)]
+pub(crate) use refinemv_window::refinemv_search_windows;
+pub use refinemv_window::{REFINEMV_SEARCH_AREA, WindowSample, refinemv_search_windows_with};
 pub use search_window::{
-    REFINEMV_NEIGHBORS, refinemv_area_sad_u8, refinemv_area_sad_u8_with,
-    subpel_predict_bilinear_u8, subpel_predict_bilinear_u8_with,
+    REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
 };
-pub use tip_overlap::{
-    BilinearOverlapCarry, subpel_predict_12x12_bilinear_overlap_into,
-    subpel_predict_12x12_bilinear_overlap_into_with,
-};
-
-macro_rules! subpel_methods {
-    ($runner:ident, $($mode:tt)+) => {
-        simd_runner_methods! {
-            $($mode)+;
-
-            #[inline]
-            (fn emulate_chunks<T: block::Sample, const PADDED: bool>(
-                $runner,
-                window: &block::Window,
-                view: &ReferencePlaneView<'_, T>,
-                clip: [i32; 4],
-                stride: usize,
-                storage: &mut [T],
-            ) -> Option<()>) simd =>
-                window.emulate_chunks::<_, _, PADDED>(simd, view, clip, stride, storage);
-
-            #[inline]
-            (fn portable_predict<T: portable::Lanes>(
-                $runner,
-                block: &block::Block<'_, T>,
-                sink: &mut Sink<'_>,
-                stage: &mut [i16],
-            )) simd =>
-                portable::run(simd, block, sink, stage);
-
-            #[inline]
-            (fn portable_copy_compound_u16(
-                $runner,
-                blocks: [&block::Block<'_, u16>; 2],
-                forward: i32,
-                max: u16,
-                output: &mut [u16],
-                stride: usize,
-            )) simd =>
-                portable::copy_compound_u16(simd, blocks, forward, max, output, stride);
-
-            #[inline]
-            (fn portable_compound_u16(
-                $runner,
-                blocks: [&block::Block<'_, u16>; 2],
-                forward: i32,
-                max: u16,
-                stage: &mut [i16],
-                output: &mut [u16],
-                stride: usize,
-            )) simd =>
-                portable::compound_u16_simd(simd, blocks, forward, max, stage, output, stride);
-
-            #[inline]
-            (fn fullpel_u8(
-                $runner,
-                sources: [(&[u8], usize); 2],
-                origins: [usize; 2],
-                size: usize,
-                forward: i32,
-                output: &mut [u8],
-                stride: usize,
-            )) simd =>
-                cell::fullpel_u8_simd(simd, sources, origins, size, forward, output, stride);
-
-            #[inline]
-            (fn fullpel_u16(
-                $runner,
-                sources: [(&[u16], usize); 2],
-                origins: [usize; 2],
-                size: usize,
-                clip: (i32, u16),
-                output: &mut [u16],
-                stride: usize,
-            )) simd =>
-                cell::fullpel_u16_simd(simd, sources, origins, size, clip, output, stride);
-
-            #[inline]
-            (fn search_window_generic(
-                $runner,
-                samples: &[u8],
-                at: [usize; 2],
-                size: [usize; 2],
-                phases: [u8; 2],
-                output: &mut [u8],
-            )) simd =>
-                search_window::generic::window(simd, samples, at, size, phases, output);
-
-            #[inline]
-            (fn refinemv_centre_sad($runner, windows: [&[u16]; 2], geometry: [usize; 2]) -> Option<u32>) simd =>
-                refinemv_window::centre_sad_generic(simd, windows, geometry);
-
-            #[inline]
-            (fn refinemv_search_words(
-                $runner,
-                windows: [&[u16]; 2],
-                geometry: [usize; 2],
-                allow_center: bool,
-                shift: u32,
-            ) -> (i32, i32)) simd =>
-                refinemv_window::search_words_generic(simd, windows, geometry, allow_center, shift);
-
-            #[inline]
-            (fn refinemv_search_bytes_generic(
-                $runner,
-                windows: [&[u8]; 2],
-                geometry: [usize; 2],
-                allow_center: bool,
-            ) -> (i32, i32)) simd =>
-                search_window::generic::search(simd, windows, geometry, allow_center);
-
-            #[inline]
-            (fn refinemv_predict_window_generic<T: ReconSample, P: WindowSample>(
-                $runner,
-                samples: &[T],
-                plan: &refinemv_window::Plan,
-                size: [usize; 2],
-                window: &mut [P],
-            )) simd =>
-                refinemv_window::generic::window(simd, samples, plan, size, window);
-
-            #[inline]
-            (fn bilinear_u8_generic(
-                $runner,
-                samples: &[u8],
-                geometry: ([usize; 2], [usize; 2]),
-                phases: [u8; 2],
-                output: &mut [u16],
-                stride: usize,
-            )) simd =>
-                search_window::generic::block(simd, samples, geometry, phases, output, stride);
-
-            #[inline]
-            (fn refinemv_area_sad_u8(
-                $runner,
-                planes: [&[u8]; 2],
-                strides: [usize; 2],
-                size: [usize; 2],
-            ) -> u32) simd =>
-                search_window::generic::area_sad(simd, planes, [0; 2], strides, size);
-
-            #[inline]
-            (fn bilinear_12x12<T: ReconSample>(
-                $runner,
-                block: tip_overlap::Block12x12<'_, T>,
-                phases: (i32, i32),
-                reuse: bool,
-            )) simd => {
-                if reuse {
-                    tip_overlap::bilinear_12x12_block::<_, T, true>(simd, block, phases);
-                } else {
-                    tip_overlap::bilinear_12x12_block::<_, T, false>(simd, block, phases);
-                }
-            };
-        }
-    };
-}
-
-trait SubpelRunner: Copy {
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2>;
-
-    #[cfg(target_arch = "aarch64")]
-    fn neon_token(self) -> Option<fearless_simd::Neon>;
-
-    subpel_methods!(self, declare);
-}
-
-#[derive(Clone, Copy)]
-struct BaselineSubpel;
-
-#[derive(Clone, Copy)]
-struct TypedSubpel(SimdBackend);
-
-impl SubpelRunner for BaselineSubpel {
-    #[cfg(target_arch = "x86_64")]
-    #[expect(clippy::inline_always, reason = "one check per kernel call")]
-    #[inline(always)]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        fearless_simd::Level::baseline().as_avx2()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[expect(clippy::inline_always, reason = "one check per kernel call")]
-    #[inline(always)]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        fearless_simd::Level::baseline().as_neon()
-    }
-
-    subpel_methods!(self, baseline);
-}
-
-impl SubpelRunner for TypedSubpel {
-    #[cfg(target_arch = "x86_64")]
-    #[expect(clippy::inline_always, reason = "one check per kernel call")]
-    #[inline(always)]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        self.0.avx2_token()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[expect(clippy::inline_always, reason = "one check per kernel call")]
-    #[inline(always)]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        self.0.neon_token()
-    }
-
-    subpel_methods!(self, typed(self.0));
-}
+#[cfg(test)]
+pub(crate) use search_window::{refinemv_area_sad_u8, subpel_predict_bilinear_u8};
+#[cfg(test)]
+pub(crate) use tip_overlap::subpel_predict_12x12_bilinear_overlap_into;
+pub use tip_overlap::{BilinearOverlapCarry, subpel_predict_12x12_bilinear_overlap_into_with};
 
 /// AV2 § 3 `SCALE_SUBPEL_BITS`: number of fractional bits in the 1/1024-sample
 /// reference coordinates (`startX` / `startY` / `stepX` / `stepY` units).
@@ -799,7 +599,8 @@ pub(crate) fn subpel_predict_block<T: ReconSample>(
 /// range, [`ReconError::ArithmeticOverflow`] if the intermediate height
 /// cannot be derived, and [`ReconError::BufferLengthMismatch`] when `output` is
 /// too short.
-pub fn subpel_predict_block_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn subpel_predict_block_into<T: ReconSample>(
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
@@ -807,10 +608,13 @@ pub fn subpel_predict_block_into<T: ReconSample>(
     subpel_predict_block_strided_into(reference, params, output, params.w)
 }
 
-/// [`subpel_predict_block_into`] using caller-selected `backend`.
+/// Writes one AV2 § 7.13.3.18 single-reference prediction into caller-owned
+/// contiguous `u16` storage after the final § 4.8 `Clip1` using `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_into`].
+/// Returns [`ReconError::ZeroDimension`], [`ReconError::SubpelBlockDimensionUnsupported`],
+/// [`ReconError::SubpelNegativeStep`], [`ReconError::SubpelReferenceBoundsInvalid`],
+/// [`ReconError::ArithmeticOverflow`], or [`ReconError::BufferLengthMismatch`].
 pub fn subpel_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
@@ -820,24 +624,15 @@ pub fn subpel_predict_block_into_with<T: ReconSample>(
     subpel_predict_block_strided_into_with(backend, reference, params, output, params.w)
 }
 
-/// Writes one single-reference prediction into row-strided `u16` storage.
-///
-/// `output` starts at the prediction's top-left sample. The function writes
-/// `params.w` samples in each of `params.h` rows and leaves row padding and
-/// trailing storage unchanged.
-///
-/// # Errors
-///
-/// Returns the same errors as [`subpel_predict_block_into`] and
-/// [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
-pub fn subpel_predict_block_strided_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn subpel_predict_block_strided_into<T: ReconSample>(
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     output_stride: usize,
 ) -> Result<()> {
-    subpel_predict_block_strided_into_with_runner(
-        BaselineSubpel,
+    subpel_predict_block_strided_into_with(
+        crate::test_backend(),
         reference,
         params,
         output,
@@ -845,28 +640,13 @@ pub fn subpel_predict_block_strided_into<T: ReconSample>(
     )
 }
 
-/// [`subpel_predict_block_strided_into`] using caller-selected `backend`.
+/// Writes one single-reference prediction into row-strided `u16` storage using `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_strided_into`].
+/// Returns the same errors as [`subpel_predict_block_into_with`] and
+/// [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
 pub fn subpel_predict_block_strided_into_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_strided_into_with_runner(
-        TypedSubpel(backend),
-        reference,
-        params,
-        output,
-        output_stride,
-    )
-}
-
-fn subpel_predict_block_strided_into_with_runner<R: SubpelRunner, T: ReconSample>(
-    runner: R,
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
@@ -879,7 +659,7 @@ fn subpel_predict_block_strided_into_with_runner<R: SubpelRunner, T: ReconSample
         stride: output_stride,
         max: params.bit_depth.max_sample(),
     };
-    block::predict(runner, reference, params, sink, None);
+    block::predict(backend, reference, params, sink, None);
     Ok(())
 }
 
@@ -962,15 +742,19 @@ pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
 /// [`ReconError::StrideTooSmall`] when `output_stride < params.w`, and
 /// [`ReconError::BufferLengthMismatch`] when `output` cannot hold the strided
 /// prediction rectangle.
-pub fn subpel_predict_block_compound_intermediate_into<T: ReconSample, P: CompoundPredictor>(
+#[cfg(test)]
+pub(crate) fn subpel_predict_block_compound_intermediate_into<
+    T: ReconSample,
+    P: CompoundPredictor,
+>(
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     scratch: Option<&mut [i16]>,
     output: &mut [P],
     output_stride: usize,
 ) -> Result<()> {
-    subpel_predict_block_compound_intermediate_into_with_runner(
-        BaselineSubpel,
+    subpel_predict_block_compound_intermediate_into_with(
+        crate::test_backend(),
         reference,
         params,
         scratch,
@@ -979,37 +763,19 @@ pub fn subpel_predict_block_compound_intermediate_into<T: ReconSample, P: Compou
     )
 }
 
-/// [`subpel_predict_block_compound_intermediate_into`] using caller-selected `backend`.
+/// Writes one AV2 § 7.13.3.18 compound intermediate predictor into caller-owned
+/// strided storage using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_compound_intermediate_into`].
+/// Returns the parameter errors of [`subpel_predict_block_into_with`],
+/// [`ReconError::StrideTooSmall`] when `output_stride < params.w`, and
+/// [`ReconError::BufferLengthMismatch`] when `output` cannot hold the strided
+/// prediction rectangle.
 pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
     P: CompoundPredictor,
 >(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    scratch: Option<&mut [i16]>,
-    output: &mut [P],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_intermediate_into_with_runner(
-        TypedSubpel(backend),
-        reference,
-        params,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
-fn subpel_predict_block_compound_intermediate_into_with_runner<
-    R: SubpelRunner,
-    T: ReconSample,
-    P: CompoundPredictor,
->(
-    runner: R,
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     scratch: Option<&mut [i16]>,
@@ -1031,7 +797,7 @@ fn subpel_predict_block_compound_intermediate_into_with_runner<
             }
         }
     };
-    block::predict(runner, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch);
     Ok(())
 }
 
@@ -1148,7 +914,8 @@ fn validate_compound_average<P>(
 /// Returns the parameter errors of [`subpel_predict_block_into`],
 /// [`ReconError::BufferLengthMismatch`] when `pred0` or `output` cannot hold the
 /// block, and [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
-pub fn subpel_predict_block_compound_average_strided_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn subpel_predict_block_compound_average_strided_into<T: ReconSample>(
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     pred0: &[i32],
@@ -1157,8 +924,8 @@ pub fn subpel_predict_block_compound_average_strided_into<T: ReconSample>(
     output: &mut [u16],
     output_stride: usize,
 ) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_with_runner(
-        BaselineSubpel,
+    subpel_predict_block_compound_average_strided_into_with(
+        crate::test_backend(),
         reference,
         params,
         pred0,
@@ -1169,39 +936,16 @@ pub fn subpel_predict_block_compound_average_strided_into<T: ReconSample>(
     )
 }
 
-/// [`subpel_predict_block_compound_average_strided_into`] using caller-selected `backend`.
+/// Produces and blends the second compound predictor into caller-owned strided
+/// output using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_compound_average_strided_into`].
+/// Returns the parameter errors of [`subpel_predict_block_into_with`],
+/// [`ReconError::BufferLengthMismatch`] when `pred0` or `output` cannot hold the
+/// block, and [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
 #[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_strided_into_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[i32],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [u16],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_with_runner(
-        TypedSubpel(backend),
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn subpel_predict_block_compound_average_strided_into_with_runner<
-    R: SubpelRunner,
-    T: ReconSample,
->(
-    runner: R,
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     pred0: &[i32],
@@ -1218,15 +962,12 @@ fn subpel_predict_block_compound_average_strided_into_with_runner<
         stride: output_stride,
         max: params.bit_depth.max_sample(),
     };
-    block::predict(runner, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch);
     Ok(())
 }
 
-/// Eight-bit-output variant of [`subpel_predict_block_compound_average_strided_into`].
-///
-/// # Errors
-/// Returns the same validation and output-layout errors as the `u16` variant.
-pub fn subpel_predict_block_compound_average_strided_into_u8<
+#[cfg(test)]
+pub(crate) fn subpel_predict_block_compound_average_strided_into_u8<
     T: ReconSample,
     P: CompoundPredictor,
 >(
@@ -1238,8 +979,8 @@ pub fn subpel_predict_block_compound_average_strided_into_u8<
     output: &mut [u8],
     output_stride: usize,
 ) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_u8_with_runner(
-        BaselineSubpel,
+    subpel_predict_block_compound_average_strided_into_u8_with(
+        crate::test_backend(),
         reference,
         params,
         pred0,
@@ -1250,43 +991,17 @@ pub fn subpel_predict_block_compound_average_strided_into_u8<
     )
 }
 
-/// [`subpel_predict_block_compound_average_strided_into_u8`] using caller-selected `backend`.
+/// Eight-bit-output variant of [`subpel_predict_block_compound_average_strided_into_with`]
+/// using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_compound_average_strided_into_u8`].
+/// Returns the same validation and output-layout errors as the `u16` variant.
 #[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_strided_into_u8_with<
     T: ReconSample,
     P: CompoundPredictor,
 >(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[P],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [u8],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_u8_with_runner(
-        TypedSubpel(backend),
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn subpel_predict_block_compound_average_strided_into_u8_with_runner<
-    R: SubpelRunner,
-    T: ReconSample,
-    P: CompoundPredictor,
->(
-    runner: R,
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     pred0: &[P],
@@ -1315,7 +1030,7 @@ fn subpel_predict_block_compound_average_strided_into_u8_with_runner<
             }
         }
     };
-    block::predict(runner, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch);
     Ok(())
 }
 
@@ -1346,17 +1061,8 @@ fn validate_compound_output<O>(
     Ok(())
 }
 
-/// Validating entry to the compound-average fast dispatch for unscaled blocks.
-///
-/// Returns `Ok(false)` without writing when either reference is scaled, the
-/// blocks differ in size or bit depth, or a clipping range is inverted; the
-/// caller then uses the two-call path.
-///
-/// # Errors
-/// Returns the parameter errors of [`subpel_predict_block_into`], a sample-type
-/// error when `O` cannot hold the bit depth, and the output-layout errors of
-/// [`subpel_predict_block_compound_average_strided_into`].
-pub fn subpel_predict_block_compound_average_unscaled_strided_into<
+#[cfg(test)]
+pub(crate) fn subpel_predict_block_compound_average_unscaled_strided_into<
     T: ReconSample,
     O: ReconSample,
 >(
@@ -1368,8 +1074,8 @@ pub fn subpel_predict_block_compound_average_unscaled_strided_into<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<bool> {
-    subpel_predict_block_compound_average_unscaled_strided_into_with_runner(
-        BaselineSubpel,
+    subpel_predict_block_compound_average_unscaled_strided_into_with(
+        crate::test_backend(),
         reference0,
         params0,
         reference1,
@@ -1380,10 +1086,13 @@ pub fn subpel_predict_block_compound_average_unscaled_strided_into<
     )
 }
 
-/// [`subpel_predict_block_compound_average_unscaled_strided_into`] using caller-selected `backend`.
+/// Validating entry to the compound-average fast dispatch for unscaled blocks
+/// using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_compound_average_unscaled_strided_into`].
+/// Returns the parameter errors of [`subpel_predict_block_into_with`], a sample-type
+/// error when `O` cannot hold the bit depth, and the output-layout errors of
+/// [`subpel_predict_block_compound_average_strided_into_with`].
 #[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_unscaled_strided_into_with<
     T: ReconSample,
@@ -1398,8 +1107,11 @@ pub fn subpel_predict_block_compound_average_unscaled_strided_into_with<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<bool> {
-    subpel_predict_block_compound_average_unscaled_strided_into_with_runner(
-        TypedSubpel(backend),
+    crate::intra_dc_math::validate_sample_type::<O>(params0.bit_depth)?;
+    validate_subpel_params(params0)?;
+    validate_subpel_params(params1)?;
+    subpel_predict_block_compound_average_fast_validated_strided_into_with(
+        backend,
         reference0,
         params0,
         reference1,
@@ -1410,13 +1122,13 @@ pub fn subpel_predict_block_compound_average_unscaled_strided_into_with<
     )
 }
 
-#[expect(clippy::too_many_arguments)]
-fn subpel_predict_block_compound_average_unscaled_strided_into_with_runner<
-    R: SubpelRunner,
+#[cfg(test)]
+#[doc(hidden)]
+#[inline]
+pub(crate) fn subpel_predict_block_compound_average_fast_validated_strided_into<
     T: ReconSample,
     O: ReconSample,
 >(
-    runner: R,
     reference0: &ReferencePlaneView<'_, T>,
     params0: &SubpelPredictParams,
     reference1: &ReferencePlaneView<'_, T>,
@@ -1425,11 +1137,8 @@ fn subpel_predict_block_compound_average_unscaled_strided_into_with_runner<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<bool> {
-    crate::intra_dc_math::validate_sample_type::<O>(params0.bit_depth)?;
-    validate_subpel_params(params0)?;
-    validate_subpel_params(params1)?;
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_runner(
-        runner,
+    subpel_predict_block_compound_average_fast_validated_strided_into_with(
+        crate::test_backend(),
         reference0,
         params0,
         reference1,
@@ -1440,48 +1149,13 @@ fn subpel_predict_block_compound_average_unscaled_strided_into_with_runner<
     )
 }
 
-/// Fast compound dispatch for unscaled blocks of one shape. Returns
-/// `Ok(false)` without writing when a step is not unscaled, the two blocks
-/// differ in size or bit depth, a size is outside `1..=MAX_BLOCK_DIM`, a
-/// clipping range is inverted, the last column overflows, or `O` is neither
-/// 8- nor 16-bit storage; the checked
-/// two-call path then predicts it or reports the parameter error.
+/// Fast compound dispatch for unscaled blocks of one shape using caller-selected `backend`.
 ///
 /// # Errors
 /// Returns [`ReconError::SampleTypeUnsupportedBitDepth`] when `O` cannot hold
 /// the bit depth, and [`ReconError::StrideTooSmall`] or
 /// [`ReconError::BufferLengthMismatch`] when the output rectangle does not fit
 /// the supplied storage.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_predict_block_compound_average_fast_validated_strided_into<
-    T: ReconSample,
-    O: ReconSample,
->(
-    reference0: &ReferencePlaneView<'_, T>,
-    params0: &SubpelPredictParams,
-    reference1: &ReferencePlaneView<'_, T>,
-    params1: &SubpelPredictParams,
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<bool> {
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_runner(
-        BaselineSubpel,
-        reference0,
-        params0,
-        reference1,
-        params1,
-        cwp_weight,
-        output,
-        output_stride,
-    )
-}
-
-/// [`subpel_predict_block_compound_average_fast_validated_strided_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`subpel_predict_block_compound_average_fast_validated_strided_into`].
 #[doc(hidden)]
 #[inline]
 #[expect(clippy::too_many_arguments)]
@@ -1498,41 +1172,13 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<bool> {
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_runner(
-        TypedSubpel(backend),
-        reference0,
-        params0,
-        reference1,
-        params1,
-        cwp_weight,
-        output,
-        output_stride,
-    )
-}
-
-#[inline]
-#[expect(clippy::too_many_arguments)]
-fn subpel_predict_block_compound_average_fast_validated_strided_into_with_runner<
-    R: SubpelRunner,
-    T: ReconSample,
-    O: ReconSample,
->(
-    runner: R,
-    reference0: &ReferencePlaneView<'_, T>,
-    params0: &SubpelPredictParams,
-    reference1: &ReferencePlaneView<'_, T>,
-    params1: &SubpelPredictParams,
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<bool> {
     crate::intra_dc_math::validate_sample_type::<O>(params0.bit_depth)?;
     if !fast_admitted(params0, params1) {
         return Ok(false);
     }
     validate_compound_output(params0, output, output_stride)?;
     Ok(compound_average(
-        runner,
+        backend,
         [reference0, reference1],
         [params0, params1],
         cwp_weight,
@@ -1546,8 +1192,8 @@ fn subpel_predict_block_compound_average_fast_validated_strided_into_with_runner
 /// one depth or `O` is neither 8- nor 16-bit storage.
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
-fn compound_average<R: SubpelRunner, T: ReconSample, O: ReconSample>(
-    runner: R,
+fn compound_average<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
     references: [&ReferencePlaneView<'_, T>; 2],
     params: [&SubpelPredictParams; 2],
     cwp_weight: i16,
@@ -1558,7 +1204,7 @@ fn compound_average<R: SubpelRunner, T: ReconSample, O: ReconSample>(
     let bounds = params.map(SubpelPredictParams::bounds);
     let clip = (i32::from(cwp_weight), params[0].bit_depth.max_sample());
     compound_windows(
-        runner,
+        backend,
         references,
         windows,
         bounds,
@@ -1571,8 +1217,8 @@ fn compound_average<R: SubpelRunner, T: ReconSample, O: ReconSample>(
 /// [`compound_average`] of two windows of one shape within `bounds`.
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
-fn compound_windows<R: SubpelRunner, T: ReconSample, O: ReconSample>(
-    runner: R,
+fn compound_windows<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
     references: [&ReferencePlaneView<'_, T>; 2],
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
@@ -1582,7 +1228,7 @@ fn compound_windows<R: SubpelRunner, T: ReconSample, O: ReconSample>(
 ) -> bool {
     if let [Some(first), Some(second)] = references.map(ReferencePlaneView::as_u8) {
         return block::compound(
-            runner,
+            backend,
             [&first, &second],
             windows,
             bounds,
@@ -1593,7 +1239,7 @@ fn compound_windows<R: SubpelRunner, T: ReconSample, O: ReconSample>(
     }
     if let [Some(first), Some(second)] = references.map(ReferencePlaneView::as_u16) {
         return block::compound(
-            runner,
+            backend,
             [&first, &second],
             windows,
             bounds,
@@ -1670,7 +1316,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     ) {
         let references = [&first, &second];
         return cell::compound_at(
-            BaselineSubpel,
+            crate::test_backend(),
             references,
             interp,
             size,
@@ -1687,7 +1333,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
         return false;
     };
     cell::compound_at(
-        BaselineSubpel,
+        crate::test_backend(),
         [&first, &second],
         interp,
         size,

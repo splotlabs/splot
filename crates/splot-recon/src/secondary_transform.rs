@@ -192,19 +192,26 @@ pub fn secondary_transform_layout(
 /// Returns the [`secondary_transform_layout`] errors, and
 /// [`ReconError::SecondaryTransformBufferMismatch`] if `dequant` is not
 /// `w * h`. All inputs are validated before any coefficient is modified.
-pub fn secondary_inverse_transform(
+#[cfg(test)]
+pub(crate) fn secondary_inverse_transform(
     dequant: &mut [i32],
     params: &SecondaryInverseTransform,
 ) -> Result<()> {
-    let coded = dequant.len();
-    secondary_inverse_transform_prefix(dequant, coded, params).map(|_| ())
+    secondary_inverse_transform_with(
+        crate::test_backend(),
+        KernelSelection::default(),
+        dequant,
+        params,
+    )
 }
 
-/// [`secondary_inverse_transform`] using caller-selected `backend` and the
-/// wider kernels of `kernels`.
+/// Applies the AV2 § 7.15.3 secondary inverse transform to `dequant` using
+/// caller-selected `backend` and the wider kernels of `kernels`.
 ///
 /// # Errors
-/// Returns the same shape, parameter, and buffer errors as [`secondary_inverse_transform`].
+/// Returns the [`secondary_transform_layout`] errors, and
+/// [`ReconError::SecondaryTransformBufferMismatch`] if `dequant` is not
+/// `w * h`. All inputs are validated before any coefficient is modified.
 #[inline]
 pub fn secondary_inverse_transform_with(
     backend: SimdBackend,
@@ -216,36 +223,28 @@ pub fn secondary_inverse_transform_with(
     secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, params).map(|_| ())
 }
 
-/// [`secondary_inverse_transform`] of a block whose samples from `coded` on
-/// are zero and may be unwritten: zeroes only the whole-row prefix that may
-/// be non-zero afterwards, and returns its length.
+#[cfg(test)]
 pub(crate) fn secondary_inverse_transform_prefix(
     dequant: &mut [i32],
     coded: usize,
     params: &SecondaryInverseTransform,
 ) -> Result<usize> {
-    secondary_inverse_transform_prefix_with_runner(BaselineIst, dequant, coded, params)
-}
-
-/// [`secondary_inverse_transform_prefix`] using caller-selected `backend`.
-#[inline]
-pub(crate) fn secondary_inverse_transform_prefix_with(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    dequant: &mut [i32],
-    coded: usize,
-    params: &SecondaryInverseTransform,
-) -> Result<usize> {
-    secondary_inverse_transform_prefix_with_runner(
-        TypedIst(backend, kernels),
+    secondary_inverse_transform_prefix_with(
+        crate::test_backend(),
+        KernelSelection::default(),
         dequant,
         coded,
         params,
     )
 }
 
-fn secondary_inverse_transform_prefix_with_runner<R: IstRunner>(
-    runner: R,
+/// [`secondary_inverse_transform_with`] of a block whose samples from `coded`
+/// on are zero and may be unwritten: zeroes only the whole-row prefix that may
+/// be non-zero afterwards, and returns its length.
+#[inline]
+pub(crate) fn secondary_inverse_transform_prefix_with(
+    backend: SimdBackend,
+    kernels: KernelSelection,
     dequant: &mut [i32],
     coded: usize,
     params: &SecondaryInverseTransform,
@@ -257,8 +256,8 @@ fn secondary_inverse_transform_prefix_with_runner<R: IstRunner>(
             *slot = coeff.clamp(-bound, bound - 1);
         }
     }
-    Ok(transform_into_with_runner(
-        runner, &coefs, params, dequant, coded,
+    Ok(transform_into_with(
+        backend, kernels, &coefs, params, dequant, coded,
     ))
 }
 
@@ -279,32 +278,16 @@ pub(crate) enum SecondaryOutput<'a> {
     Rows8(&'a mut [i32; 64]),
 }
 
-/// [`secondary_inverse_transform_prefix`] of the § 7.14.4 flat dequantization
-/// of the `quant` prefix by `(dc_quant, ac_quant, dq_denom)`: only the
-/// first `n` scan positions feed the transform and every other `Dequant`
-/// entry ends zero, so only those positions are dequantized. Writes the
-/// returned whole-row prefix of `dequant`.
+#[cfg(test)]
 pub(crate) fn secondary_inverse_transform_quant(
     quant: SecondaryQuant<'_>,
     quantizers: (u32, u32, u32),
     params: &SecondaryInverseTransform,
     dequant: SecondaryOutput<'_>,
 ) -> Result<usize> {
-    secondary_inverse_transform_quant_with_runner(BaselineIst, quant, quantizers, params, dequant)
-}
-
-/// [`secondary_inverse_transform_quant`] using caller-selected `backend`.
-#[inline]
-pub(crate) fn secondary_inverse_transform_quant_with(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    quant: SecondaryQuant<'_>,
-    quantizers: (u32, u32, u32),
-    params: &SecondaryInverseTransform,
-    dequant: SecondaryOutput<'_>,
-) -> Result<usize> {
-    secondary_inverse_transform_quant_with_runner(
-        TypedIst(backend, kernels),
+    secondary_inverse_transform_quant_with(
+        crate::test_backend(),
+        KernelSelection::default(),
         quant,
         quantizers,
         params,
@@ -312,33 +295,12 @@ pub(crate) fn secondary_inverse_transform_quant_with(
     )
 }
 
-/// Applies flat dequantization and the secondary inverse transform to a
-/// primary-scan prefix. Returns the length of the written row prefix in `out`.
-///
-/// # Errors
-/// Returns the [`secondary_inverse_transform`] errors, or a buffer mismatch
-/// if `quant` contains more than `params.n` coefficients.
+/// [`secondary_inverse_transform_prefix_with`] of the § 7.14.4 flat
+/// dequantization of the `quant` prefix by `(dc_quant, ac_quant, dq_denom)`.
 #[inline]
-pub fn secondary_inverse_transform_scan_with(
+pub(crate) fn secondary_inverse_transform_quant_with(
     backend: SimdBackend,
     kernels: KernelSelection,
-    quant: &[i32],
-    quantizers: (u32, u32, u32),
-    params: &SecondaryInverseTransform,
-    out: &mut [i32],
-) -> Result<usize> {
-    secondary_inverse_transform_quant_with(
-        backend,
-        kernels,
-        SecondaryQuant::Scan(quant),
-        quantizers,
-        params,
-        SecondaryOutput::Full(out),
-    )
-}
-
-fn secondary_inverse_transform_quant_with_runner<R: IstRunner>(
-    runner: R,
     quant: SecondaryQuant<'_>,
     quantizers: (u32, u32, u32),
     params: &SecondaryInverseTransform,
@@ -360,9 +322,10 @@ fn secondary_inverse_transform_quant_with_runner<R: IstRunner>(
             )
         }
     };
-    let coefs = dequantized_inputs_with_runner(runner, quant, quantizers, params, len)?;
-    Ok(transform_into_with_runner(
-        runner,
+    let coefs = dequantized_inputs_with(backend, quant, quantizers, params, len)?;
+    Ok(transform_into_with(
+        backend,
+        kernels,
         &coefs,
         &output_params,
         dst,
@@ -370,72 +333,29 @@ fn secondary_inverse_transform_quant_with_runner<R: IstRunner>(
     ))
 }
 
-macro_rules! ist_runner_methods {
-    ($runner:ident, $($mode:tt)+) => {
-        simd_runner_methods! {
-            $($mode)+;
-
-            #[inline]
-            (fn dequant_pow2(
-                $runner,
-                coefs: &mut [i32; IST_8X8_HEIGHT],
-                n: usize,
-                quantizers: (u32, u32, u32),
-                bound: i32,
-            )) simd =>
-                dequant_ist_pow2(simd, coefs, n, quantizers, bound);
-
-            #[inline]
-            (fn ist_8x8(
-                $runner,
-                kernel: Option<&IstKernel>,
-                coefs: &[i32],
-                wide: bool,
-                bound: i32,
-                geom: (usize, usize),
-                dequant: &mut [i32],
-            )) simd =>
-                ist_8x8_simd(simd, $runner.kernels(), kernel, coefs, wide, bound, geom, dequant);
-
-            #[inline]
-            (fn ist_4x4(
-                $runner,
-                kernel: usize,
-                stx: usize,
-                coefs: &[i32],
-                wide: bool,
-                bound: i32,
-            ) -> [i32; IST_4X4_WIDTH]) simd =>
-                ist_4x4_simd(simd, kernel, stx, coefs, wide, bound);
-        }
-    };
-}
-
-trait IstRunner: Copy {
-    ist_runner_methods!(self, declare);
-
-    /// The wider kernels the runner may call; none by default.
-    fn kernels(self) -> KernelSelection {
-        KernelSelection::default()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct BaselineIst;
-
-impl IstRunner for BaselineIst {
-    ist_runner_methods!(self, baseline);
-}
-
-#[derive(Clone, Copy)]
-struct TypedIst(SimdBackend, KernelSelection);
-
-impl IstRunner for TypedIst {
-    ist_runner_methods!(self, typed(self.0));
-
-    fn kernels(self) -> KernelSelection {
-        self.1
-    }
+/// Applies flat dequantization and the secondary inverse transform to a
+/// primary-scan prefix. Returns the length of the written row prefix in `out`.
+///
+/// # Errors
+/// Returns the [`secondary_inverse_transform_with`] errors, or a buffer mismatch
+/// if `quant` contains more than `params.n` coefficients.
+#[inline]
+pub fn secondary_inverse_transform_scan_with(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    quant: &[i32],
+    quantizers: (u32, u32, u32),
+    params: &SecondaryInverseTransform,
+    out: &mut [i32],
+) -> Result<usize> {
+    secondary_inverse_transform_quant_with(
+        backend,
+        kernels,
+        SecondaryQuant::Scan(quant),
+        quantizers,
+        params,
+        SecondaryOutput::Full(out),
+    )
 }
 
 #[inline]
@@ -541,10 +461,10 @@ fn ist_4x4_simd<S: Simd>(
     clipped
 }
 
-/// The dequantized inputs of [`secondary_inverse_transform_quant`] into a
+/// The dequantized inputs of [`secondary_inverse_transform_quant_with`] into a
 /// `len`-sample `Dequant`.
-fn dequantized_inputs_with_runner<R: IstRunner>(
-    runner: R,
+fn dequantized_inputs_with(
+    backend: SimdBackend,
     quant: SecondaryQuant<'_>,
     (dc_quant, ac_quant, dq_denom): (u32, u32, u32),
     params: &SecondaryInverseTransform,
@@ -571,7 +491,9 @@ fn dequantized_inputs_with_runner<R: IstRunner>(
     }
     if dq_denom.is_power_of_two() && scan.first() == Some(&0) {
         let shift = dq_denom.trailing_zeros();
-        runner.dequant_pow2(&mut coefs, params.n, (dc_quant, ac_quant, shift), bound);
+        splot_core::with_simd!(backend, simd => {
+            dequant_ist_pow2(simd, &mut coefs, params.n, (dc_quant, ac_quant, shift), bound);
+        });
     } else {
         for (slot, &pos) in coefs[..params.n].iter_mut().zip(scan) {
             let q2 = if pos == 0 { dc_quant } else { ac_quant };
@@ -627,8 +549,9 @@ fn validated(
 /// its first `coded` entries and the output rows, with the outputs scattered
 /// into the top-left sub-block. Returns the written whole-row prefix.
 /// Adding 32768 maps the coefficients that fit in `i16` to `0..=65535`.
-fn transform_into_with_runner<R: IstRunner>(
-    runner: R,
+fn transform_into_with(
+    backend: SimdBackend,
+    kernels: KernelSelection,
     coefs: &[i32; IST_8X8_HEIGHT],
     params: &SecondaryInverseTransform,
     dequant: &mut [i32],
@@ -667,10 +590,14 @@ fn transform_into_with_runner<R: IstRunner>(
             .get(usize::from(transpose))
             .and_then(|sets| sets.get(kernel))
             .and_then(|set| set.get(stx));
-        runner.ist_8x8(kernel, coefs, wide, bound, (w, len), dequant);
+        splot_core::with_simd!(backend, simd => {
+            ist_8x8_simd(simd, kernels, kernel, coefs, wide, bound, (w, len), dequant);
+        });
         return len;
     }
-    let clipped = runner.ist_4x4(kernel, stx, coefs, wide, bound);
+    let clipped = splot_core::with_simd!(backend, simd => {
+        ist_4x4_simd(simd, kernel, stx, coefs, wide, bound)
+    });
     let rows = clipped.as_chunks::<4>().0;
     for (y, (dst, &src)) in dequant[..len].chunks_mut(w).zip(rows).enumerate() {
         if let Some(dst) = dst.first_chunk_mut::<4>() {

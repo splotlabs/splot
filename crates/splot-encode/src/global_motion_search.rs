@@ -19,7 +19,7 @@ use splot_core::write::BitWriter;
 use splot_core::write::global_motion::write_global_param;
 use splot_recon::{
     BitDepth, InterpolationFilter, ReferencePlaneView, SubpelPredictParams, WarpPredictBlockParams,
-    subpel_predict_block_into, warp_predict_block_into, warp_shear_is_valid,
+    subpel_predict_block_into_with, warp_predict_block_into_with, warp_shear_is_valid,
 };
 
 use crate::global_motion::{
@@ -180,7 +180,7 @@ fn block_sad(
         last_y: frames.height as i32 - 1,
         bit_depth: frames.bit_depth,
     };
-    subpel_predict_block_into(&view, &params, predicted).ok()?;
+    subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
     let rows = frames.current[y * frames.width..].chunks(frames.width);
     let sad = rows
         .zip(predicted.chunks_exact(side))
@@ -221,7 +221,14 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
                 last_y: frames.height as i32 - 1,
                 bit_depth: frames.bit_depth,
             };
-            warp_predict_block_into(&view, &block, false, &mut predicted).ok()?;
+            warp_predict_block_into_with(
+                crate::simd_backend()?,
+                &view,
+                &block,
+                false,
+                &mut predicted,
+            )
+            .ok()?;
             for (r, pred) in predicted.chunks_exact(8).enumerate() {
                 let row = &frames.current[(y + r) * frames.width + x..][..8];
                 for (&a, &b) in row.iter().zip(pred) {

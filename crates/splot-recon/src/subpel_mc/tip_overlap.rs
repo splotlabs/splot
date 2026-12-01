@@ -36,30 +36,16 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
 /// Returns [`ReconError::BufferLengthMismatch`] when `output` cannot hold the
 /// strided block, or [`ReconError::ArithmeticOverflow`] when its length
 /// overflows.
-pub fn subpel_predict_12x12_bilinear_overlap_into<'a, T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn subpel_predict_12x12_bilinear_overlap_into<'a, T: ReconSample>(
     reference: &ReferencePlaneView<'a, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     stride: usize,
     carry: &mut BilinearOverlapCarry<'a, T>,
 ) -> Result<bool> {
-    predict_12x12_overlap(BaselineSubpel, reference, params, output, stride, carry)
-}
-
-/// [`subpel_predict_12x12_bilinear_overlap_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`subpel_predict_12x12_bilinear_overlap_into`].
-pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
-    backend: SimdBackend,
-    reference: &ReferencePlaneView<'a, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-    carry: &mut BilinearOverlapCarry<'a, T>,
-) -> Result<bool> {
-    predict_12x12_overlap(
-        TypedSubpel(backend),
+    subpel_predict_12x12_bilinear_overlap_into_with(
+        crate::test_backend(),
         reference,
         params,
         output,
@@ -68,9 +54,17 @@ pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
     )
 }
 
-#[inline]
-fn predict_12x12_overlap<'a, R: SubpelRunner, T: ReconSample>(
-    runner: R,
+/// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both
+/// the clip bounds and the plane, so no sample is clamped, writing it at
+/// `stride` using caller-selected `backend`; returns `Ok(false)` without writing
+/// for any other block.
+///
+/// # Errors
+/// Returns [`ReconError::BufferLengthMismatch`] when `output` cannot hold the
+/// strided block, or [`ReconError::ArithmeticOverflow`] when its length
+/// overflows.
+pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
+    backend: SimdBackend,
     reference: &ReferencePlaneView<'a, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
@@ -84,7 +78,13 @@ fn predict_12x12_overlap<'a, R: SubpelRunner, T: ReconSample>(
     };
     let [_, _, h_phase, v_phase] = geometry;
     let block = (window, ref_stride, output, stride, &mut carry.columns);
-    runner.bilinear_12x12(block, (h_phase, v_phase), reuse);
+    splot_core::with_simd!(backend, simd => {
+        if reuse {
+            bilinear_12x12_block::<_, T, true>(simd, block, (h_phase, v_phase));
+        } else {
+            bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
+        }
+    });
     carry.source = Some((reference.samples, ref_stride, geometry));
     Ok(true)
 }

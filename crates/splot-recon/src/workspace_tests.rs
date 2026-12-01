@@ -3,13 +3,16 @@
 
 use super::*;
 
+use crate::intra_ibp_dc::predict_intra_ibp_dc_rect_into;
+use crate::inverse_transform_2d_outer::{
+    inverse_transform_2d_outer, inverse_transform_2d_outer_adjusted,
+};
+use crate::reconstruct::reconstruct_add_residual;
 use crate::{
     BitDepth, DecodedFrameHash, DecodedFrameHashInput, DpcmDirection, IntraDcEdge, IntraDcEdges,
     InverseTransform1dType, InverseTransform2dDim, InverseTransform2dOuter, OutputIndex,
     PixelFormat, ReferenceFrameStore, ReferenceSlot, Y4mFrameRate, Y4mWriter,
-    inverse_transform_2d_outer, inverse_transform_2d_outer_adjusted, predict_intra_dc_rect_into,
-    predict_intra_dc_subsampled_rect_into, predict_intra_ibp_dc_rect_into,
-    reconstruct_add_residual,
+    predict_intra_dc_rect_into, predict_intra_dc_subsampled_rect_into,
 };
 
 #[test]
