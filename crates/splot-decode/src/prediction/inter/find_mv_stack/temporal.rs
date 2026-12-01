@@ -1024,15 +1024,6 @@ fn tip_projection(references: TipReferencePair) -> (TipReferencePair, [i64; 2]) 
     (references, [past, scale(references.future_offset)])
 }
 
-#[derive(Clone)]
-pub(super) struct SharedDecodeBuffers(pub(super) Arc<DecodeBuffers>);
-
-impl core::fmt::Debug for SharedDecodeBuffers {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.write_str("DecodeBuffers")
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct TemporalMvContext {
     current_order_hint: u32,
@@ -1043,7 +1034,7 @@ pub(crate) struct TemporalMvContext {
     trajectory_scratch: Option<TrajectoryState>,
     tip: Option<(TipReferencePair, [i64; 2])>,
     banded: Option<BandedTemporalContext>,
-    buffers: Option<SharedDecodeBuffers>,
+    buffers: Option<Arc<DecodeBuffers>>,
 }
 
 fn list_ref_order_hint(
@@ -1142,9 +1133,9 @@ impl TemporalMvContext {
         if !self
             .buffers
             .as_ref()
-            .is_some_and(|existing| Arc::ptr_eq(&existing.0, buffers))
+            .is_some_and(|existing| Arc::ptr_eq(existing, buffers))
         {
-            self.buffers = Some(SharedDecodeBuffers(Arc::clone(buffers)));
+            self.buffers = Some(Arc::clone(buffers));
         }
     }
 
@@ -1330,8 +1321,6 @@ impl TemporalMvContext {
                 .or_else(|| self.trajectory_scratch.take());
             None
         };
-        // An `Option` is `Default` whatever it holds, so the bounded list is
-        // inline even though a projection borrows its source field.
         let mut prepared = PreparedProjections::default();
         for projection in projections.iter().copied() {
             let slot = *ref_frame_idx
@@ -1465,12 +1454,27 @@ impl TemporalMvContext {
         );
         for band in &mut banded.bands {
             if let Some(Some(result)) = band.published.take() {
+                let prev_traj = band
+                    .spare
+                    .get_mut()
+                    .as_mut()
+                    .and_then(|spare| spare.spare_trajectories.take());
+                let mut result = result;
+                if result.spare_trajectories.is_none() {
+                    result.spare_trajectories = prev_traj;
+                }
                 *band.spare.get_mut() = Some(result);
             }
-            if let Some(fields) = band.trajectories.get_mut().take()
-                && let Some(shared) = &self.buffers
-            {
-                shared.0.give_trajectory_fields(fields);
+            if let Some(mut fields) = band.trajectories.get_mut().take() {
+                if let Some(shared) = &self.buffers {
+                    shared.give_trajectory_fields(fields);
+                } else {
+                    fields.clear();
+                    band.spare
+                        .get_mut()
+                        .get_or_insert_with(Default::default)
+                        .spare_trajectories = Some(fields);
+                }
             }
         }
         Some(TemporalBandPlan {
