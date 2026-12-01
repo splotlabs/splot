@@ -95,7 +95,8 @@ fn byte_lane_sinks_match_the_oracle_for_every_shape_and_phase() {
                     let pred0_narrow = pred0.iter().map(|&v| v as i16).collect::<Vec<_>>();
                     for weight in [8i16, 4, 11, 0, 16] {
                         let mut narrow = vec![0x5au8; stride * h];
-                        subpel_predict_block_compound_average_strided_into_u8(
+                        subpel_predict_block_compound_average_strided_into_u8_with(
+                            crate::test_backend(),
                             &view,
                             &params,
                             &pred0_narrow,
@@ -106,7 +107,8 @@ fn byte_lane_sinks_match_the_oracle_for_every_shape_and_phase() {
                         )
                         .unwrap();
                         let mut actual = vec![0xa5u8; stride * h];
-                        subpel_predict_block_compound_average_strided_into_u8(
+                        subpel_predict_block_compound_average_strided_into_u8_with(
+                            crate::test_backend(),
                             &view,
                             &params,
                             &pred0,
@@ -456,7 +458,8 @@ fn clamped_cells_match_the_oracle() {
                     .map(|params| reference_subpel_compound(&texture, ref_w, ref_h, params));
                 let mut actual = vec![0u8; size * size];
                 assert_eq!(
-                    subpel_predict_block_compound_average_unscaled_strided_into(
+                    subpel_predict_block_compound_average_unscaled_strided_into_with(
+                        crate::test_backend(),
                         &view,
                         &params,
                         &view,
@@ -757,8 +760,15 @@ fn placed_compound_cells_match_the_compound_entry() {
                     },
                 );
             let mut want = vec![0u8; size * size];
-            subpel_predict_block_compound_average_unscaled_strided_into(
-                &view, &params[0], &view, &params[1], 11, &mut want, size,
+            subpel_predict_block_compound_average_unscaled_strided_into_with(
+                crate::test_backend(),
+                &view,
+                &params[0],
+                &view,
+                &params[1],
+                11,
+                &mut want,
+                size,
             )
             .unwrap();
             let mut got = vec![0u8; size * size];
@@ -882,8 +892,15 @@ fn full_sample_cells_match_the_materialized_average() {
                     .unwrap();
             let stride = w + 3;
             let mut got = vec![u8::MAX; stride * h];
-            subpel_predict_block_compound_average_unscaled_strided_into(
-                &views[0], &params[0], &views[1], &params[1], weight, &mut got, stride,
+            subpel_predict_block_compound_average_unscaled_strided_into_with(
+                crate::test_backend(),
+                &views[0],
+                &params[0],
+                &views[1],
+                &params[1],
+                weight,
+                &mut got,
+                stride,
             )
             .unwrap();
             for row in 0..h {

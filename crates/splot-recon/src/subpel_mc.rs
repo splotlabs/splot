@@ -820,8 +820,15 @@ pub(crate) fn subpel_predict_block_compound_average_into<T: ReconSample>(
             actual: output.len(),
         });
     }
-    subpel_predict_block_compound_average_strided_into(
-        reference, params, pred0, cwp_weight, None, output, params.w,
+    subpel_predict_block_compound_average_strided_into_with(
+        crate::test_backend(),
+        reference,
+        params,
+        pred0,
+        cwp_weight,
+        None,
+        output,
+        params.w,
     )
 }
 
@@ -899,38 +906,6 @@ fn validate_compound_average<P>(
 }
 
 /// Produces and blends the second compound predictor into caller-owned strided
-/// output. `pred0` remains a contiguous `w * h` intermediate block. `scratch`
-/// optionally provides the horizontal-pass intermediate storage; when absent or
-/// too small the convolution falls back to its internal storage.
-///
-/// # Errors
-///
-/// Returns the parameter errors of [`subpel_predict_block_into`],
-/// [`ReconError::BufferLengthMismatch`] when `pred0` or `output` cannot hold the
-/// block, and [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_compound_average_strided_into<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[i32],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [u16],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_with(
-        crate::test_backend(),
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
-/// Produces and blends the second compound predictor into caller-owned strided
 /// output using caller-selected `backend`.
 ///
 /// # Errors
@@ -958,31 +933,6 @@ pub fn subpel_predict_block_compound_average_strided_into_with<T: ReconSample>(
     };
     block::predict(backend, reference, params, sink, scratch);
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_compound_average_strided_into_u8<
-    T: ReconSample,
-    P: CompoundPredictor,
->(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[P],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [u8],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_u8_with(
-        crate::test_backend(),
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-    )
 }
 
 /// Eight-bit-output variant of [`subpel_predict_block_compound_average_strided_into_with`]
@@ -1053,31 +1003,6 @@ fn validate_compound_output<O>(
         });
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_compound_average_unscaled_strided_into<
-    T: ReconSample,
-    O: ReconSample,
->(
-    reference0: &ReferencePlaneView<'_, T>,
-    params0: &SubpelPredictParams,
-    reference1: &ReferencePlaneView<'_, T>,
-    params1: &SubpelPredictParams,
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<bool> {
-    subpel_predict_block_compound_average_unscaled_strided_into_with(
-        crate::test_backend(),
-        reference0,
-        params0,
-        reference1,
-        params1,
-        cwp_weight,
-        output,
-        output_stride,
-    )
 }
 
 /// Validating entry to the compound-average fast dispatch for unscaled blocks

@@ -408,30 +408,6 @@ fn constant_u8_adjust(residual: i32) -> (u8, u8) {
     }
 }
 
-#[cfg(test)]
-fn add_residual_u8(prediction: Option<&[u8]>, residual: &[i32], max: i32, out: &mut [u8]) {
-    let backend = crate::test_backend();
-    splot_core::with_simd!(backend, simd => {
-        add_residual_u8_lanes(
-            simd,
-            #[cfg(target_arch = "x86_64")]
-            backend.avx2_token(),
-            prediction,
-            residual,
-            max,
-            out,
-        );
-    });
-}
-
-#[cfg(test)]
-fn add_residual_u16(prediction: &[u16], residual: &[i32], max: i32, out: &mut [u16]) {
-    let len = out.len().min(prediction.len()).min(residual.len());
-    splot_core::with_simd!(crate::test_backend(), simd => {
-        add_residual_u16_lanes(simd, &prediction[..len], &residual[..len], max, &mut out[..len]);
-    });
-}
-
 /// `Clip1(sample + residual)` over the 8-bit `width x height` block from
 /// `base` of `samples`, rows `stride` apart, as saturating byte adds of the
 /// constant `residual`: 16 lanes at a time, a row's short last group
@@ -746,10 +722,12 @@ mod tests {
                     .map(|(&pred, &res)| i32::from(pred).saturating_add(res).clamp(0, max) as u8)
                     .collect();
                 let mut out = vec![0u8; len];
-                add_residual_u8(Some(&prediction), &residual, max, &mut out);
+                add_residual_row(crate::test_backend(), &prediction, &residual, max, &mut out)
+                    .unwrap();
                 assert_eq!(out, expected, "len {len} max {max}");
                 let mut in_place = prediction.clone();
-                add_residual_u8(None, &residual, max, &mut in_place);
+                add_residual_in_place_with(crate::test_backend(), &mut in_place, &residual, max)
+                    .unwrap();
                 assert_eq!(in_place, expected, "in place len {len} max {max}");
             }
         }
@@ -903,7 +881,14 @@ mod tests {
                     .map(|(&pred, &res)| i32::from(pred).saturating_add(res).clamp(0, max) as u16)
                     .collect();
                 let mut actual = vec![0u16; len];
-                add_residual_u16(&prediction, &residual, max, &mut actual);
+                add_residual_row(
+                    crate::test_backend(),
+                    &prediction,
+                    &residual,
+                    max,
+                    &mut actual,
+                )
+                .unwrap();
                 assert_eq!(actual, expected, "len {len} {bit_depth:?}");
                 let mut in_place = prediction.clone();
                 add_residual_in_place_with(crate::test_backend(), &mut in_place, &residual, max)

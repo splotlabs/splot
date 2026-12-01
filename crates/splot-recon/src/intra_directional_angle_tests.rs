@@ -160,7 +160,8 @@ fn middle_idif_prediction(
     edges: IntraMiddleDirectionalAngleIdifEdges<'_, u8>,
 ) -> [u8; 16] {
     let mut output = [0u8; 16];
-    predict_intra_middle_directional_angle_rect_idif_into(
+    predict_intra_middle_directional_angle_rect_idif_into_with(
+        crate::test_backend(),
         BitDepth::Eight,
         rect_size(2, 2),
         angle,
@@ -753,7 +754,8 @@ fn idif_middle_prediction_accepts_10_bit_u16_samples_and_clips_to_bit_depth() {
     let left_idif = [950u16, 950, 500, 600, 700, 1023, 1023, 1023];
     let mut output = [0u16; 16];
 
-    predict_intra_middle_directional_angle_rect_idif_into(
+    predict_intra_middle_directional_angle_rect_idif_into_with(
+        crate::test_backend(),
         BitDepth::Ten,
         rect_size(2, 2),
         IntraMiddleDirectionalAngle::D135,
@@ -773,7 +775,8 @@ fn idif_middle_prediction_validates_idif_edge_lengths() {
     let left_idif = [110u8; 8];
     let mut output = [9u8; 16];
 
-    let err = predict_intra_middle_directional_angle_rect_idif_into(
+    let err = predict_intra_middle_directional_angle_rect_idif_into_with(
+        crate::test_backend(),
         BitDepth::Eight,
         rect_size(2, 2),
         IntraMiddleDirectionalAngle::D135,
@@ -1336,7 +1339,8 @@ fn middle_idif_u16_rows_match_the_per_sample_reference() {
                     }
                     if mrl_index == 0 {
                         let mut plain = vec![PAD; output.len()];
-                        predict_intra_middle_directional_angle_rect_idif_into(
+                        predict_intra_middle_directional_angle_rect_idif_into_with(
+                            crate::test_backend(),
                             BitDepth::Ten,
                             size,
                             angle,

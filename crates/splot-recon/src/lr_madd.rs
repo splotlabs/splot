@@ -1140,7 +1140,6 @@ pub(crate) mod by_lane {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::{LaneClass, ScalarLr, TapPairs, in_lane_weights, pattern_weights};
-    use splot_core::simd::{SimdPolicy, resolve_backend};
 
     struct Twelve;
     impl TapPairs for Twelve {
@@ -1160,7 +1159,6 @@ mod tests {
         let Some(t) = fearless_simd::Level::baseline().as_avx2() else {
             return;
         };
-        let resolved = resolve_backend(SimdPolicy::Auto).ok();
         let pairs = F::TAPS.len() / 2;
         for _ in 0..200 {
             let classes: [LaneClass; 4] =
@@ -1171,9 +1169,6 @@ mod tests {
                 in_lane,
                 pattern_weights::<_, F>(crate::test_backend(), cells)
             );
-            if let Some(backend) = resolved {
-                assert_eq!(pattern_weights::<_, F>(backend.backend(), cells), in_lane);
-            }
             if cells[1] != cells[2] {
                 assert_ne!(pattern_weights::<_, F>(ScalarLr, cells), in_lane);
             }

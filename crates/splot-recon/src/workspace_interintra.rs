@@ -416,27 +416,6 @@ pub fn wedge_mask_into_with(
 }
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    #[cfg(test)]
-    pub(crate) fn blend_smooth_interintra_rect(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        mode: InterIntraMode,
-        intra: &[T],
-    ) -> Result<()> {
-        self.blend_smooth_interintra_rect_with(
-            crate::test_backend(),
-            plane,
-            x,
-            y,
-            size,
-            mode,
-            intra,
-        )
-    }
-
     /// Blends caller-supplied intra prediction samples over the in-storage
     /// inter prediction with the AV2 § 7.13.3.29 smooth-interintra mask using
     /// caller-selected `backend`.
@@ -1077,7 +1056,15 @@ mod tests {
                 let mut workspace = CurrentFrameWorkspace::new(info, fill).unwrap();
                 if let Some(&mode) = modes.get(blend) {
                     workspace
-                        .blend_smooth_interintra_rect(PlaneId::Y, 0, 0, size, mode, &intra)
+                        .blend_smooth_interintra_rect_with(
+                            crate::test_backend(),
+                            PlaneId::Y,
+                            0,
+                            0,
+                            size,
+                            mode,
+                            &intra,
+                        )
                         .unwrap();
                 } else {
                     let wedge = blend - modes.len();
@@ -1194,7 +1181,8 @@ mod tests {
                         Ok(mode) => {
                             let scale = 128 / w.max(h);
                             workspace
-                                .blend_smooth_interintra_rect(
+                                .blend_smooth_interintra_rect_with(
+                                    crate::test_backend(),
                                     PlaneId::Y,
                                     x,
                                     y,
@@ -1320,7 +1308,15 @@ mod tests {
         let size = IntraRectBlockSize::new(2, 2).unwrap();
 
         workspace
-            .blend_smooth_interintra_rect(PlaneId::Y, 4, 4, size, InterIntraMode::Dc, &[100; 16])
+            .blend_smooth_interintra_rect_with(
+                crate::test_backend(),
+                PlaneId::Y,
+                4,
+                4,
+                size,
+                InterIntraMode::Dc,
+                &[100; 16],
+            )
             .unwrap();
 
         for y in 0..6 {
