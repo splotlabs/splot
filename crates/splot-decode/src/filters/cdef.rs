@@ -84,37 +84,9 @@ pub(crate) struct CdefUnitGrid {
 }
 
 impl CdefUnitGrid {
-    pub(crate) fn from_packed(
-        rows: usize,
-        cols: usize,
-        values: Vec<u8>,
-    ) -> Result<Self, CdefError> {
+    pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         Ok(Self { rows, cols, values })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(
-        rows: usize,
-        cols: usize,
-        values: Vec<Option<usize>>,
-    ) -> Result<Self, CdefError> {
-        validate_grid_len(rows, cols, values.len())?;
-        let packed = values
-            .into_iter()
-            .map(|value| match value {
-                None => Ok(CDEF_UNIT_UNSET),
-                Some(index) => u8::try_from(index)
-                    .ok()
-                    .filter(|&index| index != CDEF_UNIT_UNSET)
-                    .ok_or(CdefError::Geometry),
-            })
-            .collect::<Result<Vec<u8>, CdefError>>()?;
-        Ok(Self {
-            rows,
-            cols,
-            values: packed,
-        })
     }
 
     pub(crate) fn into_values(self) -> Vec<u8> {
@@ -809,80 +781,83 @@ pub(crate) fn cdef_stripe_into<'a, T: ReconSample>(
                 copy_unfiltered_blocks(lookup, plane, source, output, (r, r_end))?;
             }
         }
-        with_cdef_stripe_scratch(|stripe_scratch| -> Result<(), CdefError> {
-            let CdefStripeScratch { pad, segment } = stripe_scratch;
-            while r < r_end {
-                let y = r * MI_SIZE;
-                let reach = |plane: FramePlane<'a, T>, sub: usize| {
-                    let top = (y >> sub).saturating_sub(CDEF_TAP_REACH);
-                    plane.covering(top, ((y + 8) >> sub) + CDEF_TAP_REACH)
-                };
-                let whole_y = reach(frame.deblocked_y, 0);
-                let whole_u = frame.deblocked_u.map(|plane| reach(plane, sub_y));
-                let whole_v = frame.deblocked_v.map(|plane| reach(plane, sub_y));
-                let row_span = tile_span(lookup.tile_row_starts, r, mi_rows);
-                let mut c = 0;
-                while c < mi_cols {
-                    let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
-                    let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
-                        c = unit_end;
-                        continue;
+        crate::support::reusable_scratch::with_reusable_scratch(
+            &CDEF_STRIPE_SCRATCH,
+            |stripe_scratch| -> Result<(), CdefError> {
+                let CdefStripeScratch { pad, segment } = &mut **stripe_scratch;
+                while r < r_end {
+                    let y = r * MI_SIZE;
+                    let reach = |plane: FramePlane<'a, T>, sub: usize| {
+                        let top = (y >> sub).saturating_sub(CDEF_TAP_REACH);
+                        plane.covering(top, ((y + 8) >> sub) + CDEF_TAP_REACH)
                     };
-                    let params = lookup.strengths.get(strength_index).copied();
-                    if let Some(params) = params
-                        && unit_end <= mi_cols
-                        && let Some(values) = flat_segment(
-                            backend,
-                            lookup,
-                            params,
-                            (r, c),
-                            row_span,
-                            whole_y,
-                            whole_u,
-                            whole_v,
-                        )
-                    {
-                        fill_flat_segment(&mut frame, lookup, (r, c), values)?;
-                        c = unit_end;
-                        continue;
-                    }
-                    while c < unit_end.min(mi_cols) {
-                        if c.is_multiple_of(SEGMENT_MI)
-                            && let Some(params) = params
-                            && cdef_segment(
+                    let whole_y = reach(frame.deblocked_y, 0);
+                    let whole_u = frame.deblocked_u.map(|plane| reach(plane, sub_y));
+                    let whole_v = frame.deblocked_v.map(|plane| reach(plane, sub_y));
+                    let row_span = tile_span(lookup.tile_row_starts, r, mi_rows);
+                    let mut c = 0;
+                    while c < mi_cols {
+                        let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
+                        let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
+                            c = unit_end;
+                            continue;
+                        };
+                        let params = lookup.strengths.get(strength_index).copied();
+                        if let Some(params) = params
+                            && unit_end <= mi_cols
+                            && let Some(values) = flat_segment(
                                 backend,
                                 lookup,
-                                (params, strength_index),
+                                params,
                                 (r, c),
                                 row_span,
-                                segment,
-                                (whole_y, whole_u, whole_v),
-                                &mut frame,
-                            )?
-                        {
-                            c += SEGMENT_MI;
-                            continue;
-                        }
-                        if let Some(ctx) = lookup.at(r, c, params, row_span)? {
-                            compute_cdef_block::<T>(
-                                backend,
-                                &ctx,
-                                pad,
                                 whole_y,
                                 whole_u,
                                 whole_v,
-                                &mut frame.filtered_y,
-                                frame.filtered_u.as_mut(),
-                                frame.filtered_v.as_mut(),
-                            )?;
+                            )
+                        {
+                            fill_flat_segment(&mut frame, lookup, (r, c), values)?;
+                            c = unit_end;
+                            continue;
                         }
-                        c += STEP4;
+                        while c < unit_end.min(mi_cols) {
+                            if c.is_multiple_of(SEGMENT_MI)
+                                && let Some(params) = params
+                                && cdef_segment(
+                                    backend,
+                                    lookup,
+                                    (params, strength_index),
+                                    (r, c),
+                                    row_span,
+                                    segment,
+                                    (whole_y, whole_u, whole_v),
+                                    &mut frame,
+                                )?
+                            {
+                                c += SEGMENT_MI;
+                                continue;
+                            }
+                            if let Some(ctx) = lookup.at(r, c, params, row_span)? {
+                                compute_cdef_block::<T>(
+                                    backend,
+                                    &ctx,
+                                    pad,
+                                    whole_y,
+                                    whole_u,
+                                    whole_v,
+                                    &mut frame.filtered_y,
+                                    frame.filtered_u.as_mut(),
+                                    frame.filtered_v.as_mut(),
+                                )?;
+                            }
+                            c += STEP4;
+                        }
                     }
+                    r += STEP4;
                 }
-                r += STEP4;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
     }
     Ok(frame)
 }
@@ -1145,19 +1120,8 @@ impl Default for CdefStripeScratch {
 }
 
 std::thread_local! {
-    static CDEF_STRIPE_SCRATCH: std::cell::Cell<Option<Box<CdefStripeScratch>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn with_cdef_stripe_scratch<R>(f: impl FnOnce(&mut CdefStripeScratch) -> R) -> R {
-    CDEF_STRIPE_SCRATCH.with(|cell| {
-        let mut scratch = cell
-            .take()
-            .unwrap_or_else(|| Box::new(CdefStripeScratch::default()));
-        let result = f(&mut scratch);
-        cell.set(Some(scratch));
-        result
-    })
+    static CDEF_STRIPE_SCRATCH: std::cell::RefCell<Box<CdefStripeScratch>> =
+        std::cell::RefCell::new(Box::default());
 }
 
 /// CDEF over the `CDEF_SEGMENT_BLOCKS` blocks of the row segment at `(r, c)`

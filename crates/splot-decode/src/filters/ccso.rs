@@ -738,21 +738,19 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         let blocks = config.lut_blocks;
         let (class_weight0, class_weight1) =
             (config.max_edge_interval * config.max_band, config.max_band);
-        macro_rules! edge_class {
-            ($vec:ident, $elem:ty, $source:expr, $centers:expr, $q:expr, $weight:expr) => {{
-                let (weight, zero) = ($vec::splat(simd, $weight as $elem), $vec::splat(simd, 0));
-                let class = $source
-                    .saturating_add($q)
-                    .simd_ge($centers)
-                    .select(weight, zero);
-                if config.edge_clf {
-                    class
-                } else {
-                    class
-                        + $source
-                            .simd_gt($centers.saturating_add($q))
-                            .select(weight, zero)
-                }
+        macro_rules! edge_offset {
+            ($vec:ident, $elem:ty, $r0:expr, $r1:expr, $centers:expr, $q:expr) => {{
+                let (centers, q, zero) = ($centers, $q, $vec::splat(simd, 0));
+                let edge = |source: $vec<S>, weight: usize| {
+                    let w = $vec::splat(simd, weight as $elem);
+                    let class = source.saturating_add(q).simd_ge(centers).select(w, zero);
+                    if config.edge_clf {
+                        class
+                    } else {
+                        class + source.simd_gt(centers.saturating_add(q)).select(w, zero)
+                    }
+                };
+                edge($r0, class_weight0) + edge($r1, class_weight1)
             }};
         }
         let quant_step_u16 = u16x16::splat(simd, config.quant_step as u16);
@@ -767,23 +765,14 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 let centers = load(center)?;
                 let mut index = centers >> u32::from(config.band_shift);
                 if offset_rows.is_some() {
-                    index = index
-                        + edge_class!(
-                            u16x16,
-                            u16,
-                            load(row0)?,
-                            centers,
-                            quant_step_u16,
-                            class_weight0
-                        )
-                        + edge_class!(
-                            u16x16,
-                            u16,
-                            load(row1)?,
-                            centers,
-                            quant_step_u16,
-                            class_weight1
-                        );
+                    index += edge_offset!(
+                        u16x16,
+                        u16,
+                        load(row0)?,
+                        load(row1)?,
+                        centers,
+                        quant_step_u16
+                    );
                 }
                 let (low, high) = simd.split_u16x16(index);
                 Some(simd.narrow_u16x8(low, high))
@@ -804,23 +793,8 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                     _ => u8x16::splat(simd, 0),
                 };
                 if offset_rows.is_some() {
-                    index = index
-                        + edge_class!(
-                            u8x16,
-                            u8,
-                            load(row0)?,
-                            centers,
-                            quant_step_u8,
-                            class_weight0
-                        )
-                        + edge_class!(
-                            u8x16,
-                            u8,
-                            load(row1)?,
-                            centers,
-                            quant_step_u8,
-                            class_weight1
-                        );
+                    index +=
+                        edge_offset!(u8x16, u8, load(row0)?, load(row1)?, centers, quant_step_u8);
                 }
                 Some(index)
             }
@@ -870,9 +844,7 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                         _ => u8x32::splat(simd, 0),
                     };
                     if offset_rows.is_some() {
-                        index = index
-                            + edge_class!(u8x32, u8, row0, centers, quant_step, class_weight0)
-                            + edge_class!(u8x32, u8, row1, centers, quant_step, class_weight1);
+                        index += edge_offset!(u8x32, u8, row0, row1, centers, quant_step);
                     }
                     Some(index)
                 }

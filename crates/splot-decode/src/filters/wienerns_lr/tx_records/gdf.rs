@@ -93,18 +93,12 @@ impl GdfState {
         let block_size = usize::try_from(gdf_block_size(filter.gdf_unit_matches_sb_size, geometry))
             .map_err(|_| gdf_state_error())?;
         let sb_size4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
-        let sb_width = sb_size4.checked_mul(4).ok_or_else(gdf_state_error)?;
-        let sb_per_gdf = block_size
-            .checked_div(sb_width)
-            .filter(|&value| value != 0)
-            .ok_or_else(gdf_state_error)?;
         let unit_mi = block_size
             .checked_div(4)
-            .filter(|&value| value != 0 && value.is_power_of_two())
+            .filter(|&value| {
+                value != 0 && value.is_power_of_two() && value.is_multiple_of(sb_size4)
+            })
             .ok_or_else(gdf_state_error)?;
-        if sb_size4.checked_mul(sb_per_gdf) != Some(unit_mi) {
-            return Err(gdf_state_error());
-        }
         let window = UnitWindow::frame(mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
         let cells = window.len().ok_or_else(gdf_state_error)?;
         Ok(Self {

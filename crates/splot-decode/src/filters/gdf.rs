@@ -571,17 +571,14 @@ fn filter_run_tiles<T: ReconSample>(
     let layout = |index: usize| (simd::TILE_STRIDE, simd::TILE_COLS, index);
     let buffer = |index: usize| index % buffers * area..(index % buffers + 1) * area;
     let params_key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
-    if scratch
-        .run_params
-        .as_ref()
-        .is_none_or(|(key, _)| *key != params_key)
-    {
-        scratch.run_params = Some((params_key, Box::new(simd::RunParams::new(run))));
-    }
-    let Some((_, params)) = scratch.run_params.as_ref() else {
-        return Err(gdf_state_error());
+    let params = match &mut scratch.run_params {
+        Some((key, params)) if *key == params_key => &**params,
+        slot => {
+            &*slot
+                .insert((params_key, Box::new(simd::RunParams::new(run))))
+                .1
+        }
     };
-    let params = &**params;
     for index in 0..tiles {
         let first = if index == 0 { 0 } else { index + ahead };
         for staged in first..=(index + ahead).min(tiles - 1) {

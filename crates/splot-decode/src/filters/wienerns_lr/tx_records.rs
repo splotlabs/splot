@@ -587,7 +587,7 @@ impl CdefState {
         if !self.window.is_frame() {
             return Err(selectable_state_error());
         }
-        CdefUnitGrid::from_packed(self.window.rows, self.window.cols, self.values)
+        CdefUnitGrid::new(self.window.rows, self.window.cols, self.values)
             .map_err(|_| selectable_state_error())
     }
 }

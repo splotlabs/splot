@@ -672,7 +672,7 @@ pub fn apply_loop_filters(
             })
             .collect::<Result<Vec<u8>>>()?
     };
-    let cdef_grid = crate::filters::cdef::CdefUnitGrid::from_packed(rows, cols, cdef_indices)
+    let cdef_grid = crate::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
         .map_err(rule("cdef_idx grid"))?;
     let mut workspace = CurrentFrameWorkspace::new(frame.info(), 0).map_err(rule("workspace"))?;
     copy_luma_rect(&mut workspace, frame, (0, 0, usize::MAX, usize::MAX))?;
