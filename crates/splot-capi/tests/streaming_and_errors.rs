@@ -13,7 +13,8 @@ use core::ptr;
 use splot_capi::*;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::{
-    DecodeContext, DecodeOptions, DecodeRuntimeConfig, TemporalLayerSelection, ThreadCount,
+    DataProps, DecodeContext, DecodeOptions, DecodeRuntimeConfig, Decoder, DecoderSettings,
+    TemporalLayerSelection, ThreadCount,
 };
 
 const EIGHT_FRAME: &[u8] = include_bytes!(
@@ -352,38 +353,44 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
 
 #[test]
 fn strerror_covers_all_statuses_and_unknown_values() {
-    let statuses = [
-        SPLOT_OK,
-        SPLOT_EAGAIN,
-        SPLOT_EOF,
-        SPLOT_EINVAL,
-        SPLOT_EDECODE,
-        SPLOT_ESTATE,
-    ];
-    let mut descriptions = Vec::new();
-    for status in statuses {
+    for (status, expected) in [
+        (SPLOT_OK, "success"),
+        (SPLOT_EAGAIN, "try again"),
+        (SPLOT_EOF, "end of stream"),
+        (SPLOT_EINVAL, "invalid argument"),
+        (SPLOT_EDECODE, "decode error"),
+        (SPLOT_ESTATE, "invalid decoder state"),
+    ] {
         let ptr = splot_strerror(status);
         assert!(!ptr.is_null());
         let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
-        assert!(!text.is_empty(), "empty description for {status}");
-        assert!(
-            !descriptions.contains(&text),
-            "duplicate description `{text}` for {status}"
-        );
-        descriptions.push(text);
+        assert_eq!(text, expected, "unexpected description for {status}");
     }
 
-    let unknown = unsafe { CStr::from_ptr(splot_strerror(1)) }
-        .to_str()
-        .unwrap();
-    assert!(!unknown.is_empty());
-    assert!(!descriptions.contains(&unknown));
-    for status in [42, -6, -999, i32::MIN, i32::MAX] {
+    for status in [1, 42, -6, -999, i32::MIN, i32::MAX] {
         let ptr = splot_strerror(status);
         assert!(!ptr.is_null());
         let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
-        assert_eq!(text, unknown);
+        assert_eq!(text, "unknown status code");
     }
+}
+
+fn rust_decoder_error_for_units(stream_units: &[&[u8]]) -> Option<String> {
+    let settings = DecoderSettings::default().with_threads(ThreadCount::from(1usize));
+    let mut decoder = Decoder::new(settings).unwrap();
+    for unit in stream_units {
+        if let Err(err) = decoder.send_data(unit, DataProps::default()) {
+            return Some(err.to_string());
+        }
+        loop {
+            match decoder.wait_picture() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(err) => return Some(err.to_string()),
+            }
+        }
+    }
+    None
 }
 
 #[test]
@@ -392,6 +399,10 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
     let missing_local_atlas_suffix = [&ATLAS[1862..1931], &ATLAS[1931 + SIDECAR.len()..]].concat();
     let missing_atlas_units = units(&missing_local_atlas_suffix);
     let garbage = [0x01u8, 0x08, 0x05, 0x10];
+    let expected_err_a = rust_decoder_error_for_units(&[&garbage]).unwrap();
+    let missing_atlas_slices: Vec<&[u8]> = missing_atlas_units.iter().map(Vec::as_slice).collect();
+    let expected_err_b = rust_decoder_error_for_units(&missing_atlas_slices).unwrap();
+    assert_ne!(expected_err_a, expected_err_b);
 
     let mut dec_a = open_single_thread(1);
     let mut dec_b = open_single_thread(1);
@@ -466,7 +477,8 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
         let err_b_ptr = splot_decoder_error(dec_b);
         assert!(!err_b_ptr.is_null());
         let err_b = CStr::from_ptr(err_b_ptr).to_str().unwrap().to_owned();
-        assert!(!err_b.is_empty());
+        assert_eq!(err_a, expected_err_a);
+        assert_eq!(err_b, expected_err_b);
         assert_ne!(err_a, err_b);
 
         assert_eq!(splot_get_picture(dec_a, &raw mut pic), SPLOT_ESTATE);
