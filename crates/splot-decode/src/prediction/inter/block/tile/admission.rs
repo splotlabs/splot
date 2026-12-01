@@ -640,7 +640,7 @@ impl<T: ReconSample> TileRecon<T> {
                         self.params.bit_depth,
                     );
                 }
-            })
+            });
         })?;
         let mut prepared = self.slots.prepared.lock();
         if parse_progress.is_failed() {
