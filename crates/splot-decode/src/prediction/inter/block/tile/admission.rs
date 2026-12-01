@@ -170,12 +170,7 @@ fn restore_active_commit<T: ReconSample>(
     holder: &Mutex<Option<TileCommit<T>>>,
     state: TileCommit<T>,
 ) -> Result<()> {
-    let mut holder = holder.lock();
-    if holder.is_some() {
-        return Err(invalid_inter_tile_scheduling_state());
-    }
-    *holder = Some(state);
-    Ok(())
+    crate::support::decode_buffers::restore_slot(holder, state, invalid_inter_tile_scheduling_state)
 }
 
 pub(in crate::prediction::inter::block) fn project_temporal_band(
@@ -871,12 +866,11 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         &self,
         scratch: crate::bitstream::tile_payload::TilePayloadScratch,
     ) -> Result<()> {
-        let mut slot = self.payload.lock();
-        if slot.is_some() {
-            return Err(invalid_inter_tile_scheduling_state());
-        }
-        *slot = Some(scratch);
-        Ok(())
+        crate::support::decode_buffers::restore_slot(
+            &self.payload,
+            scratch,
+            invalid_inter_tile_scheduling_state,
+        )
     }
 
     pub(crate) fn retire(mut self) -> ScheduledTileWorkspace<T> {

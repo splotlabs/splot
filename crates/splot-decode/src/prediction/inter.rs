@@ -2452,7 +2452,7 @@ pub(crate) use frame_products::{
 };
 pub(crate) use frame_walk::{
     DeferredInterWalk, FrameDecodeGeometry, InterFrameStart, InterWalkEarly, PendingInterWalk,
-    TileParseJobs, splittable_inter_frame,
+    TileParseJobs, TileParseOutcome, splittable_inter_frame,
 };
 use layer_dependencies::{
     validate_inter_layer_dependencies, validate_obu_layer_ids, validate_sef_layer_dependency,

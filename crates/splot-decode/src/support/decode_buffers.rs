@@ -4,7 +4,7 @@
 //! Shared frame-plane storage and filter-record capacity hints for one decode.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -17,8 +17,23 @@ use crate::prediction::inter::{
 const MAX_POOLED_ITEMS: usize = 16;
 const MAX_POOLED_BYTES: usize = 16 << 20;
 const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
-const MAX_POOLED_UNITS: usize = 256;
+const MAX_POOLED_UNITS: usize = 1024;
+const MAX_UNIT_POOL_BYTES: usize = 32 << 20;
 const MAX_UNIT_BYTES: usize = 2 << 20;
+
+/// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
+pub(crate) fn restore_slot<T>(
+    slot: &Mutex<Option<T>>,
+    value: T,
+    err: fn() -> crate::DecodeError,
+) -> crate::Result<()> {
+    let mut guard = slot.lock();
+    if guard.is_some() {
+        return Err(err());
+    }
+    *guard = Some(value);
+    Ok(())
+}
 
 /// Lease tracking one live superblock unit's row buffers until returned or dropped.
 pub(crate) struct LiveUnitLease(Arc<DecodeBuffers>);
@@ -67,7 +82,7 @@ impl ActiveCommitTracker {
 
     #[inline]
     fn is_oldest(&self, seq: u64) -> bool {
-        seq <= self.oldest.load(Ordering::Acquire)
+        seq == self.oldest.load(Ordering::Acquire)
     }
 }
 
@@ -132,9 +147,10 @@ pub(crate) struct DecodeBuffers {
     planes: Arc<splot_recon::PlanePool>,
     tile_records: Mutex<FrameFilterRecordCapacities>,
     /// Spent superblock units' row buffers, lent to the next unit parsed.
-    units: Mutex<Vec<ReconRowBuffers>>,
+    units: Mutex<PoolState<ReconRowBuffers>>,
     /// Superblock units currently checked out across in-flight frames.
     live_units: AtomicUsize,
+    parse_throttled: AtomicBool,
     active_commits: ActiveCommitTracker,
     pub(crate) parse_states: Mutex<Vec<TileParseState>>,
     /// Spent filter stripe windows of every frame: a frame's frontier fills
@@ -196,16 +212,23 @@ impl DecodeBuffers {
         self.tile_records.lock().cover(reached);
     }
 
+    fn pop_unit_buffers(&self) -> Option<ReconRowBuffers> {
+        let mut state = self.units.lock();
+        let (buffers, bytes) = state.items.pop()?;
+        state.total_bytes = state.total_bytes.saturating_sub(bytes);
+        Some(buffers)
+    }
+
     /// A spent unit's row buffers, if any is free.
     #[cfg(test)]
     pub(crate) fn take_unit_buffers(&self) -> Option<ReconRowBuffers> {
-        self.units.lock().pop()
+        self.pop_unit_buffers()
     }
 
     /// Checks out row buffers for one parsed superblock unit and returns a
     /// lease that tracks it as live until committed or dropped.
     pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRowBuffers, LiveUnitLease) {
-        let buffers = self.units.lock().pop().unwrap_or_default();
+        let buffers = self.pop_unit_buffers().unwrap_or_default();
         self.live_units.fetch_add(1, Ordering::AcqRel);
         (buffers, LiveUnitLease(Arc::clone(self)))
     }
@@ -213,6 +236,18 @@ impl DecodeBuffers {
     /// Number of checked-out superblock unit buffers not yet committed or dropped.
     pub(crate) fn live_units(&self) -> usize {
         self.live_units.load(Ordering::Acquire)
+    }
+
+    /// Records that a non-oldest frame paused parsing on the live-unit budget.
+    #[inline]
+    pub(crate) fn note_parse_throttled(&self) {
+        self.parse_throttled.store(true, Ordering::Release);
+    }
+
+    /// Clears the throttled marker when live units have dropped below `budget`.
+    #[inline]
+    pub(crate) fn take_parse_throttled_below(&self, budget: usize) -> bool {
+        self.live_units() < budget && self.parse_throttled.swap(false, Ordering::AcqRel)
     }
 
     /// Registers one in-flight split frame in decode order for backpressure exemption.
@@ -239,9 +274,12 @@ impl DecodeBuffers {
         if bytes == 0 || bytes > MAX_UNIT_BYTES {
             return;
         }
-        let mut units = self.units.lock();
-        if units.len() < MAX_POOLED_UNITS {
-            units.push(buffers);
+        let mut state = self.units.lock();
+        if state.items.len() < MAX_POOLED_UNITS
+            && state.total_bytes.saturating_add(bytes) <= MAX_UNIT_POOL_BYTES
+        {
+            state.total_bytes += bytes;
+            state.items.push((buffers, bytes));
         }
     }
 
@@ -402,8 +440,10 @@ mod tests {
         assert!(!buffers.is_oldest_commit(third));
 
         assert!(buffers.complete_commit(first));
+        assert!(!buffers.is_oldest_commit(first));
         assert!(buffers.is_oldest_commit(third));
 
         assert!(buffers.complete_commit(third));
+        assert!(!buffers.is_oldest_commit(third));
     }
 }
