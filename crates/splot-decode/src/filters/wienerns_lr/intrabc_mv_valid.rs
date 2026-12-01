@@ -150,6 +150,7 @@ impl TileLocalIbcState {
     /// Allocates one superblock-row `IBCCoded` bitset covering `tile_cols`,
     /// aligned up to `sb_h4` for clipped rightmost superblocks, and retains the
     /// tile bounds for block-vector validation.
+    #[cfg(test)]
     pub(crate) fn new(
         tile_rows: Range<usize>,
         tile_cols: Range<usize>,

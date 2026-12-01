@@ -693,6 +693,10 @@ enum TileJobSlot {
 }
 
 /// Outcome of one scheduled tile parse step.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient return value from parse_tile; FrameDone is moved immediately into deferred"
+)]
 pub(crate) enum TileParseOutcome {
     Paused,
     TileDone,

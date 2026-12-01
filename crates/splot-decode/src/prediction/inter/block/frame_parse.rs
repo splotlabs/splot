@@ -260,6 +260,10 @@ impl InterFrameParser {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient parse step return value; Finished is moved immediately into kept or single_parsed"
+)]
 enum ParserStep {
     Paused(Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>),
     Finished(tile::ParsedTile),
@@ -294,13 +298,19 @@ pub(crate) struct OpenTile {
     parse: tile::TileParseState,
 }
 
-/// A multi-tile parser suspended between superblock rows under backpressure.
-pub(crate) struct PausedTile {
+struct PausedTileState {
     params: tile::TileWalkParams,
-    parser: Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>,
+    parser: tile::TileParser<splot_core::symbol::SymbolDecoderState>,
 }
 
+/// A multi-tile parser suspended between superblock rows under backpressure.
+pub(crate) struct PausedTile(Box<PausedTileState>);
+
 /// Outcome of one bounded parse step on a multi-tile job.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient parse step return value; Finished is moved immediately into kept"
+)]
 pub(crate) enum TileParseStep {
     Paused(PausedTile),
     Finished(TileParse),
@@ -349,7 +359,7 @@ impl OpenTile {
                 continue_parsing,
             )?
         };
-        finish_tile_step(self.params, step)
+        Ok(finish_tile_step(self.params, step))
     }
 }
 
@@ -367,13 +377,10 @@ impl PausedTile {
         chunk_units: core::num::NonZeroUsize,
         continue_parsing: impl FnMut() -> bool,
     ) -> Result<TileParseStep> {
+        let PausedTileState { params, parser } = *self.0;
         let step = {
-            let context = &self
-                .params
-                .parse_context(sequence, core, previous_segment_ids);
-            let parser = self
-                .parser
-                .resume(tile_bytes, tile.tile_byte_span().start)?;
+            let context = &params.parse_context(sequence, core, previous_segment_ids);
+            let parser = parser.resume(tile_bytes, tile.tile_byte_span().start)?;
             step_scheduled_parser(
                 parser,
                 tile,
@@ -383,15 +390,20 @@ impl PausedTile {
                 continue_parsing,
             )?
         };
-        finish_tile_step(self.params, step)
+        Ok(finish_tile_step(params, step))
     }
 }
 
-fn finish_tile_step(params: tile::TileWalkParams, step: ParserStep) -> Result<TileParseStep> {
-    Ok(match step {
-        ParserStep::Paused(parser) => TileParseStep::Paused(PausedTile { params, parser }),
+fn finish_tile_step(params: tile::TileWalkParams, step: ParserStep) -> TileParseStep {
+    match step {
+        ParserStep::Paused(parser) => {
+            TileParseStep::Paused(PausedTile(Box::new(PausedTileState {
+                params,
+                parser: *parser,
+            })))
+        }
         ParserStep::Finished(parsed) => TileParseStep::Finished(TileParse(parsed)),
-    })
+    }
 }
 
 impl InterFrameParse {
