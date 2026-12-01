@@ -193,7 +193,7 @@ pub(crate) struct InterDecodeScratch<T: ReconSample> {
     /// One record set per frame in flight, so none is dropped and rebuilt.
     frame_filter_records: Vec<crate::filters::wienerns_lr::FrameFilterRecords>,
     /// The payload plan's framing, work units and tile CDFs, kept across frames.
-    pub(in crate::prediction::inter) payload: crate::bitstream::tile_payload::TilePayloadScratch,
+    pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
     /// The fused walk's initial CDF cell, reset in place for each frame.
     pub(in crate::prediction::inter) initial_cdfs: Option<Arc<FrameCdfSubset>>,
     /// The TIP output walk's scratch, kept across frames.

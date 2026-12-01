@@ -410,7 +410,6 @@ fn chroma_dc_dispatch_applies_ibp_when_sequence_enables_it() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut via_chroma,
             block.view(&[]),
             PlaneId::U,
@@ -450,7 +449,6 @@ fn chroma_dc_dispatch_applies_ibp_when_sequence_enables_it() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut without_ibp,
             block.view(&[]),
             PlaneId::U,
@@ -1841,7 +1839,6 @@ fn cardinal_horizontal_follow_chroma_top_left_uses_no_neighbour_left_fallback() 
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -1883,7 +1880,6 @@ fn d45_follow_chroma_top_left_uses_no_neighbour_above_fallback() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -1921,7 +1917,6 @@ fn d113_chroma_top_left_uses_no_neighbour_middle_edges() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -2057,7 +2052,6 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::Y,
@@ -2100,7 +2094,6 @@ fn rect_paeth_8x16_top_edge_synthesizes_above_from_left() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::Y,
@@ -2212,7 +2205,6 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             block.view(&quant),
             PlaneId::Y,

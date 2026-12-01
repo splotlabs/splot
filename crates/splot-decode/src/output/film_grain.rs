@@ -7,13 +7,40 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{DecodedFrame, FramePlaneSamples, ReconSample};
 
 use crate::Result;
-use crate::pipeline::ActiveFilmGrain;
+use crate::pipeline::{ActiveFilmGrain, PipelineDecodedFrame};
 
 /// The grained planes of the last displayed frame, kept for the next one.
 #[derive(Default)]
 pub(crate) struct GrainPlanes {
-    pub(crate) eight: FramePlaneSamples<u8>,
-    pub(crate) ten: FramePlaneSamples<u16>,
+    eight: FramePlaneSamples<u8>,
+    ten: FramePlaneSamples<u16>,
+}
+
+impl GrainPlanes {
+    /// Dispatches display film-grain output across 8-bit and 10-bit pipeline frames.
+    pub(crate) fn write_display<C: ?Sized>(
+        &mut self,
+        session: &crate::pipeline::DecodeSession,
+        frame: &PipelineDecodedFrame,
+        grain: Option<&ActiveFilmGrain>,
+        ctx: &mut C,
+        write_eight: impl FnOnce(&mut C, &DecodedFrame<u8>) -> Result<()>,
+        write_ten: impl FnOnce(&mut C, &DecodedFrame<u16>) -> Result<()>,
+    ) -> Result<()> {
+        let (backend, kernels) = (session.backend().backend(), session.kernels());
+        match frame {
+            PipelineDecodedFrame::Eight(frame) => {
+                write_display(backend, kernels, frame.get(), grain, &mut self.eight, |d| {
+                    write_eight(ctx, d)
+                })
+            }
+            PipelineDecodedFrame::Ten(frame) => {
+                write_display(backend, kernels, frame.get(), grain, &mut self.ten, |d| {
+                    write_ten(ctx, d)
+                })
+            }
+        }
+    }
 }
 
 /// Applies `grain` to `frame` into `spare` using `backend` and the wider
@@ -37,7 +64,7 @@ pub(crate) fn apply<T: ReconSample>(
 
 /// Gives `write` the displayed form of `frame`: the frame itself, or a grained
 /// copy in the `spare` planes, which keep its storage for the next frame.
-pub(crate) fn write_display<T: ReconSample>(
+fn write_display<T: ReconSample>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
     frame: &DecodedFrame<T>,

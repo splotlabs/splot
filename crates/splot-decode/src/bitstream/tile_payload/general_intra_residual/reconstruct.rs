@@ -49,10 +49,11 @@ impl ReconstructBlockSetup {
         )
     }
 
-    /// The fused transform and add of the block, when it has one.
-    pub(super) fn fused(&self) -> Option<InverseTransformAdd> {
+    /// The fused transform and add of a block whose coefficients are already
+    /// dequantized (including quantization matrices and CCTX).
+    pub(super) fn fused_pre_dequant(&self) -> Option<InverseTransformAdd> {
         let (plane_tx_type, log2_width, log2_height, use_ddt, lossless, dpcm) = self.resolve;
-        if lossless || dpcm.is_some() || self.params.qm.is_some() {
+        if lossless || dpcm.is_some() {
             return None;
         }
         InverseTransformAdd::new(plane_tx_type, log2_width, log2_height, use_ddt)
@@ -311,9 +312,16 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
                 return Ok(());
             }
             let (setup, secondary) = general()?;
-            let residual =
-                intra_residual(backend, kernels, block, &setup, secondary.as_ref(), scratch)
-                    .map_err(reconstruct_error)?;
+            let residual = intra_residual(
+                backend,
+                kernels,
+                block,
+                &setup,
+                secondary.as_ref(),
+                scratch,
+                false,
+            )
+            .map_err(reconstruct_error)?;
             #[cfg(feature = "block-evidence")]
             if capture {
                 record_residual(plane_id, x, y, block_size, residual, false);
@@ -553,14 +561,22 @@ pub(crate) fn add_general_intra_coeff_block_residual_in_place_with<T: ReconSampl
             return Ok(());
         }
         let (setup, secondary) = general()?;
-        let residual = intra_residual(backend, kernels, block, &setup, secondary.as_ref(), scratch)
-            .map_err(reconstruct_error)?;
+        let residual = intra_residual(
+            backend,
+            kernels,
+            block,
+            &setup,
+            secondary.as_ref(),
+            scratch,
+            true,
+        )
+        .map_err(reconstruct_error)?;
         #[cfg(feature = "block-evidence")]
         if capture {
-            record_residual(plane_id, x, y, block_size, residual, false);
+            record_residual(plane_id, x, y, block_size, residual, true);
         }
         surface
-            .add_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)
+            .add_adjusted_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)
             .map_err(reconstruct_error)
     })
 }
@@ -674,7 +690,7 @@ fn dequantize_residual(
     dequantize_with_secondary_and_backend(backend, kernels, params, quant, secondary, out)
 }
 
-/// Dequantizes and inverse-transforms one intra block into `scratch`.
+/// Dequantizes and inverse-transforms one block into `scratch.residual`.
 pub(super) fn intra_residual<'s>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
@@ -682,6 +698,7 @@ pub(super) fn intra_residual<'s>(
     setup: &ReconstructBlockSetup,
     secondary: Option<&SecondaryInverseTransform>,
     scratch: &'s mut super::ResidualScratch,
+    adjusted: bool,
 ) -> splot_recon::Result<&'s [i32]> {
     let dequant = &mut scratch.dequant[..setup.adjusted];
     let coded = dequantize_residual(
@@ -693,15 +710,28 @@ pub(super) fn intra_residual<'s>(
         &mut scratch.dequant_pair,
         dequant,
     )?;
-    let residual = &mut scratch.residual[..setup.samples];
-    inverse_transform_2d_outer_with_scratch_and_backend(
-        backend,
-        &setup.transform()?,
-        &dequant[..coded],
-        residual,
-        &mut scratch.dequant_pair,
-    )?;
-    Ok(residual)
+    let transform = setup.transform()?;
+    if adjusted {
+        let residual = &mut scratch.residual[..setup.adjusted];
+        inverse_transform_2d_outer_adjusted_with(
+            backend,
+            &transform,
+            &dequant[..coded],
+            residual,
+            &mut scratch.dequant_pair,
+        )?;
+        Ok(residual)
+    } else {
+        let residual = &mut scratch.residual[..setup.samples];
+        inverse_transform_2d_outer_with_scratch_and_backend(
+            backend,
+            &transform,
+            &dequant[..coded],
+            residual,
+            &mut scratch.dequant_pair,
+        )?;
+        Ok(residual)
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -812,23 +842,14 @@ pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSamp
         sink.add_constant_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)?;
         return Ok(());
     }
-    let dequant = &mut scratch.dequant[..setup.adjusted];
-    let coded = dequantize_residual(
+    let residual = intra_residual(
         backend,
         kernels,
         block,
-        &setup.params,
+        &setup,
         secondary.as_ref(),
-        &mut scratch.dequant_pair,
-        dequant,
-    )?;
-    let residual = &mut scratch.residual[..setup.adjusted];
-    inverse_transform_2d_outer_adjusted_with(
-        backend,
-        &setup.transform()?,
-        &dequant[..coded],
-        residual,
-        &mut scratch.dequant_pair,
+        scratch,
+        true,
     )?;
     #[cfg(feature = "block-evidence")]
     if capture {
