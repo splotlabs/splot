@@ -4,7 +4,7 @@
 //! Bounded `pic-scale` plane adapter and plan cache for optional atlas resampling.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use pic_scale::{
@@ -16,10 +16,10 @@ use splot_core::headers::atlas_segment::{AtlasMultistreamInfo, AtlasMultistreamS
 use super::render::{CanvasSample, plane_has_alpha_overlap};
 use super::{
     AtlasCompositionError, AtlasResamplingFilter, BitDepth, DecodeLimitName, DecodeLimits,
-    Geometry, Picture, PictureSamples, PlaneId, PlaneRef, Result, Storage, overwrite_buffer,
+    Geometry, Picture, PictureSamples, PlaneId, PlaneRef, Result, Storage,
 };
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PlanKey {
     pub filter: AtlasResamplingFilter,
     pub depth: BitDepth,
@@ -49,24 +49,22 @@ pub(super) struct CachedPlan {
 
 #[derive(Default)]
 pub(super) struct PlanCache {
-    entries: HashMap<PlanKey, CachedPlan>,
+    entries: Vec<(PlanKey, CachedPlan)>,
     needed: Vec<PlanKey>,
-    missing: Vec<PlanKey>,
 }
 
 impl PlanCache {
     pub(super) fn clear(&mut self) {
-        self.entries = HashMap::new();
+        self.entries = Vec::new();
         self.needed = Vec::new();
-        self.missing = Vec::new();
     }
 
     pub(super) fn retain_only(&mut self, needed: &[PlanKey]) {
         if needed.is_empty() {
-            self.entries = HashMap::new();
+            self.entries = Vec::new();
             return;
         }
-        self.entries.retain(|key, _| needed.contains(key));
+        self.entries.retain(|(key, _)| needed.contains(key));
         let bound = needed.len().saturating_mul(2).max(8);
         if self.entries.capacity() > bound {
             self.entries.shrink_to(needed.len());
@@ -85,57 +83,31 @@ impl PlanCache {
     }
 
     pub(super) fn get(&self, key: &PlanKey) -> Option<&CachedPlan> {
-        self.entries.get(key)
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v))
     }
 
     fn ensure(&mut self, key: PlanKey) -> Result<&CachedPlan> {
-        match self.entries.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::hash_map::Entry::Vacant(entry) => Ok(entry.insert(build_plan(key)?)),
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            return Ok(&self.entries[pos].1);
         }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ScratchBuffers {
-    eight: Vec<u8>,
-    ten: Vec<u16>,
-}
-
-impl ScratchBuffers {
-    pub(super) fn clear(&mut self) {
-        self.eight = Vec::new();
-        self.ten = Vec::new();
-    }
-
-    #[cfg(test)]
-    pub(super) fn capacity_bytes(&self) -> usize {
-        self.eight.capacity() + self.ten.capacity() * 2
-    }
-
-    pub(super) fn shrink_to(&mut self, max_eight: usize, max_ten: usize) {
-        if self.eight.capacity() > max_eight {
-            self.eight = Vec::new();
+        let built = build_plan(key)?;
+        if self.entries.len() == self.entries.capacity() {
+            self.entries
+                .try_reserve(8)
+                .map_err(|_| AtlasCompositionError::Allocation)?;
         }
-        if self.ten.capacity() > max_ten {
-            self.ten = Vec::new();
-        }
-    }
-
-    pub(super) fn eight(&mut self, len: usize) -> Result<&mut [u8]> {
-        overwrite_buffer(&mut self.eight, len)
-    }
-
-    pub(super) fn ten(&mut self, len: usize) -> Result<&mut [u16]> {
-        overwrite_buffer(&mut self.ten, len)
+        self.entries.push((key, built));
+        Ok(&self.entries[self.entries.len() - 1].1)
     }
 }
 
 pub(super) struct FilteredWorkspace<'a> {
     pub canvas: &'a mut Storage,
     pub plane_temp: &'a mut Storage,
-    pub alpha_plane: &'a mut ScratchBuffers,
-    pub scale_scratch: &'a mut ScratchBuffers,
+    pub alpha_plane: &'a mut Storage,
+    pub scale_scratch: &'a mut Storage,
     pub mask_bytes: usize,
 }
 
@@ -146,10 +118,10 @@ pub(super) trait ResampleSample: CanvasSample {
         cached: &CachedPlan,
         source: &ImageStore<'_, Self, 1>,
         dest: &mut ImageStoreMut<'_, Self, 1>,
-        scratch: &mut ScratchBuffers,
+        scratch: &mut Storage,
     ) -> Result<()>;
 
-    fn temp_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]>;
+    fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]>;
 }
 
 impl ResampleSample for u8 {
@@ -159,7 +131,7 @@ impl ResampleSample for u8 {
         cached: &CachedPlan,
         source: &ImageStore<'_, Self, 1>,
         dest: &mut ImageStoreMut<'_, Self, 1>,
-        scratch: &mut ScratchBuffers,
+        scratch: &mut Storage,
     ) -> Result<()> {
         let PlanePlan::Eight(plan) = &cached.plan else {
             return Err(AtlasCompositionError::IncompatibleFormat);
@@ -169,7 +141,7 @@ impl ResampleSample for u8 {
             .map_err(|error| map_pic_scale_error(&error))
     }
 
-    fn temp_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
+    fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
         storage.eight(len)
     }
 }
@@ -181,7 +153,7 @@ impl ResampleSample for u16 {
         cached: &CachedPlan,
         source: &ImageStore<'_, Self, 1>,
         dest: &mut ImageStoreMut<'_, Self, 1>,
-        scratch: &mut ScratchBuffers,
+        scratch: &mut Storage,
     ) -> Result<()> {
         let PlanePlan::Ten(plan) = &cached.plan else {
             return Err(AtlasCompositionError::IncompatibleFormat);
@@ -191,7 +163,7 @@ impl ResampleSample for u16 {
             .map_err(|error| map_pic_scale_error(&error))
     }
 
-    fn temp_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
+    fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
         storage.ten(len)
     }
 }
@@ -282,13 +254,14 @@ fn estimated_kernel_radius(function: ResamplingFunction) -> u64 {
         | ResamplingFunction::Ginseng
         | ResamplingFunction::EwaGinseng
         | ResamplingFunction::EwaLanczosSharp
-        | ResamplingFunction::Lagrange3 => 3,
+        | ResamplingFunction::Lagrange3
+        | ResamplingFunction::Spline36 => 3,
         ResamplingFunction::Lanczos4
         | ResamplingFunction::Lanczos4Jinc
         | ResamplingFunction::EwaLanczos4Sharpest
         | ResamplingFunction::EwaLanczosSoft
         | ResamplingFunction::HaasnSoft
-        | ResamplingFunction::Spline36 => 4,
+        | ResamplingFunction::Spline64 => 4,
         ResamplingFunction::Lanczos5 | ResamplingFunction::Lanczos5Jinc => 5,
         _ => 6,
     }
@@ -422,29 +395,10 @@ pub(super) fn prepare_filtered(
         }
         let mut alpha_used = false;
         for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            let sx = if id == PlaneId::Y {
-                0
-            } else {
-                geometry.format.subsampling_x()
-            };
-            let sy = if id == PlaneId::Y {
-                0
-            } else {
-                geometry.format.subsampling_y()
-            };
-            let vis_w = segment
-                .width
-                .min(geometry.size[0].saturating_sub(segment.top_left_pos_x))
-                >> sx;
-            let vis_h = segment
-                .height
-                .min(geometry.size[1].saturating_sub(segment.top_left_pos_y))
-                >> sy;
-            if vis_w == 0 || vis_h == 0 {
+            let ext = geometry.plane_extent(segment, id);
+            if ext.is_empty() {
                 continue;
             }
-            let full_w = segment.width >> sx;
-            let full_h = segment.height >> sy;
             let source = picture
                 .plane(id)
                 .ok_or(AtlasCompositionError::IncompatibleFormat)?;
@@ -452,11 +406,10 @@ pub(super) fn prepare_filtered(
             if depth != geometry.depth {
                 return Err(AtlasCompositionError::IncompatibleFormat);
             }
-            let has_overlap = pending_alpha.is_some_and(|(mask, _)| {
-                plane_has_alpha_overlap(segment, mask, vis_w, vis_h, sx, sy)
-            });
+            let has_overlap =
+                pending_alpha.is_some_and(|(mask, _)| plane_has_alpha_overlap(segment, mask, ext));
             alpha_used |= has_overlap;
-            if src_w != full_w || src_h != full_h {
+            if src_w != ext.full_w || src_h != ext.full_h {
                 push_unique(
                     &mut needed,
                     PlanKey {
@@ -464,13 +417,13 @@ pub(super) fn prepare_filtered(
                         depth,
                         src_w,
                         src_h,
-                        dst_w: full_w,
-                        dst_h: full_h,
+                        dst_w: ext.full_w,
+                        dst_h: ext.full_h,
                     },
                 )?;
-                if vis_w < full_w || vis_h < full_h || has_overlap {
-                    let area = u64::from(full_w)
-                        .checked_mul(u64::from(full_h))
+                if ext.needs_temp(has_overlap) {
+                    let area = u64::from(ext.full_w)
+                        .checked_mul(u64::from(ext.full_h))
                         .ok_or(AtlasCompositionError::InvalidLayout)?;
                     max_temp_texture_samples = max_temp_texture_samples.max(area);
                 }
@@ -509,8 +462,7 @@ pub(super) fn prepare_filtered(
     let mut max_missing_transient = 0u64;
     let mut scratch_eight = 0usize;
     let mut scratch_ten = 0usize;
-    let mut missing = std::mem::take(&mut cache.missing);
-    missing.clear();
+    let mut has_missing = false;
 
     for &key in &needed {
         if let Some(cached) = cache.get(&key) {
@@ -531,12 +483,7 @@ pub(super) fn prepare_filtered(
                 BitDepth::Eight => scratch_eight = scratch_eight.max(estimate.scratch_samples),
                 BitDepth::Ten => scratch_ten = scratch_ten.max(estimate.scratch_samples),
             }
-            if missing.len() == missing.capacity() {
-                missing
-                    .try_reserve(8)
-                    .map_err(|_| AtlasCompositionError::Allocation)?;
-            }
-            missing.push(key);
+            has_missing = true;
         }
     }
 
@@ -572,120 +519,75 @@ pub(super) fn prepare_filtered(
         usize::try_from(alpha_plane_eight).map_err(|_| AtlasCompositionError::InvalidLayout)?;
     let alpha_ten_cap =
         usize::try_from(alpha_plane_ten).map_err(|_| AtlasCompositionError::InvalidLayout)?;
-    let _ = usize::try_from(max_temp_texture_samples)
+    let temp_texture_cap = usize::try_from(max_temp_texture_samples)
         .map_err(|_| AtlasCompositionError::InvalidLayout)?;
-
-    let shrink_workspace = |s8: usize, s10: usize, ws: &mut FilteredWorkspace<'_>| {
-        if (ws.plane_temp.capacity_bytes() as u64) > temp_texture_bytes {
-            *ws.plane_temp = Storage::default();
-        }
-        ws.alpha_plane.shrink_to(alpha_eight_cap, alpha_ten_cap);
-        ws.scale_scratch.shrink_to(s8, s10);
-        let scratch_bytes = (s10 as u64).saturating_mul(2).saturating_add(s8 as u64);
-        let planned_extra = retained_plan_bytes
-            .saturating_add(temp_texture_bytes)
-            .saturating_add(alpha_plane_bytes)
-            .saturating_add(scratch_bytes);
-        if !limits.max_decoded_frame_bytes().allows(
-            (ws.canvas.capacity_bytes() as u64)
-                .saturating_add(ws.mask_bytes as u64)
-                .saturating_add(planned_extra),
-        ) {
-            *ws.canvas = Storage::default();
-        }
+    let (temp_eight_cap, temp_ten_cap) = match geometry.depth {
+        BitDepth::Eight => (temp_texture_cap, 0),
+        BitDepth::Ten => (0, temp_texture_cap),
     };
+
+    let shrink_workspace =
+        |s8: usize, s10: usize, transient: u64, ws: &mut FilteredWorkspace<'_>| {
+            ws.plane_temp.shrink_to(temp_eight_cap, temp_ten_cap);
+            ws.alpha_plane.shrink_to(alpha_eight_cap, alpha_ten_cap);
+            ws.scale_scratch.shrink_to(s8, s10);
+            let scratch_bytes = (s10 as u64).saturating_mul(2).saturating_add(s8 as u64);
+            let planned_extra = retained_plan_bytes
+                .saturating_add(temp_texture_bytes)
+                .saturating_add(alpha_plane_bytes)
+                .saturating_add(scratch_bytes)
+                .saturating_add(transient);
+            if !limits.max_decoded_frame_bytes().allows(
+                (ws.canvas.capacity_bytes() as u64)
+                    .saturating_add(ws.mask_bytes as u64)
+                    .saturating_add(planned_extra),
+            ) {
+                ws.canvas.clear();
+            }
+        };
 
     let result = (|| -> Result<()> {
         check_total(scratch_eight, scratch_ten, max_missing_transient)?;
-        shrink_workspace(scratch_eight, scratch_ten, workspace);
+        shrink_workspace(scratch_eight, scratch_ten, max_missing_transient, workspace);
+        if !has_missing {
+            return Ok(());
+        }
 
-        let mut built_count = 0usize;
-        for &key in &missing {
+        let prior_len = cache.entries.len();
+        for &key in &needed {
+            if cache.get(&key).is_some() {
+                continue;
+            }
             match cache.ensure(key) {
-                Ok(cached) => {
-                    built_count += 1;
-                    match key.depth {
-                        BitDepth::Eight => {
-                            scratch_eight = scratch_eight.max(cached.scratch_samples);
-                        }
-                        BitDepth::Ten => scratch_ten = scratch_ten.max(cached.scratch_samples),
-                    }
-                }
+                Ok(cached) => match key.depth {
+                    BitDepth::Eight => scratch_eight = scratch_eight.max(cached.scratch_samples),
+                    BitDepth::Ten => scratch_ten = scratch_ten.max(cached.scratch_samples),
+                },
                 Err(error) => {
-                    for &inserted in &missing[..built_count] {
-                        cache.entries.remove(&inserted);
-                    }
+                    cache.entries.truncate(prior_len);
                     return Err(error);
                 }
             }
         }
         if let Err(error) = check_total(scratch_eight, scratch_ten, 0) {
-            for &inserted in &missing[..built_count] {
-                cache.entries.remove(&inserted);
-            }
+            cache.entries.truncate(prior_len);
             return Err(error);
         }
-        shrink_workspace(scratch_eight, scratch_ten, workspace);
+        shrink_workspace(scratch_eight, scratch_ten, 0, workspace);
         Ok(())
     })();
 
     cache.needed = needed;
-    cache.missing = missing;
     result
 }
 
-pub(super) fn visible_source_store<T: ResampleSample>(
-    plane: PlaneRef<'_, T>,
-) -> Result<ImageStore<'_, T, 1>> {
-    let rect = plane.visible_rect();
-    let stride = plane.stride_samples();
-    let width = rect.width();
-    let height = rect.height();
-    if width == 0
-        || height == 0
-        || stride < width
-        || rect
-            .x()
-            .checked_add(width)
-            .is_none_or(|row_end| row_end > stride)
-    {
-        return Err(AtlasCompositionError::InvalidLayout);
-    }
-    let start = rect
-        .y()
-        .checked_mul(stride)
-        .and_then(|v| v.checked_add(rect.x()))
-        .ok_or(AtlasCompositionError::InvalidLayout)?;
-    let span = height
-        .checked_sub(1)
-        .and_then(|hm1| hm1.checked_mul(stride))
-        .and_then(|v| v.checked_add(width))
-        .ok_or(AtlasCompositionError::InvalidLayout)?;
-    let end = start
-        .checked_add(span)
-        .ok_or(AtlasCompositionError::InvalidLayout)?;
-    let slice = plane
-        .samples()
-        .get(start..end)
-        .ok_or(AtlasCompositionError::InvalidLayout)?;
-    Ok(ImageStore {
-        buffer: Cow::Borrowed(slice),
-        channels: 1,
-        width,
-        height,
-        stride,
-        bit_depth: usize::from(T::DEPTH.bits()),
-    })
-}
-
-pub(super) fn strided_dest_store<T: ResampleSample>(
-    samples: &mut [T],
+fn checked_strided_range(
     x0: usize,
     y0: usize,
     width: usize,
     height: usize,
     stride: usize,
-) -> Result<ImageStoreMut<'_, T, 1>> {
+) -> Result<Range<usize>> {
     if width == 0
         || height == 0
         || stride < width
@@ -705,8 +607,40 @@ pub(super) fn strided_dest_store<T: ResampleSample>(
     let end = start
         .checked_add(span)
         .ok_or(AtlasCompositionError::InvalidLayout)?;
+    Ok(start..end)
+}
+
+pub(super) fn visible_source_store<T: ResampleSample>(
+    plane: PlaneRef<'_, T>,
+) -> Result<ImageStore<'_, T, 1>> {
+    let rect = plane.visible_rect();
+    let stride = plane.stride_samples();
+    let range = checked_strided_range(rect.x(), rect.y(), rect.width(), rect.height(), stride)?;
+    let slice = plane
+        .samples()
+        .get(range)
+        .ok_or(AtlasCompositionError::InvalidLayout)?;
+    Ok(ImageStore {
+        buffer: Cow::Borrowed(slice),
+        channels: 1,
+        width: rect.width(),
+        height: rect.height(),
+        stride,
+        bit_depth: usize::from(T::DEPTH.bits()),
+    })
+}
+
+pub(super) fn strided_dest_store<T: ResampleSample>(
+    samples: &mut [T],
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Result<ImageStoreMut<'_, T, 1>> {
+    let range = checked_strided_range(x0, y0, width, height, stride)?;
     let slice = samples
-        .get_mut(start..end)
+        .get_mut(range)
         .ok_or(AtlasCompositionError::InvalidLayout)?;
     Ok(ImageStoreMut {
         buffer: BufferStore::Borrowed(slice),
@@ -732,7 +666,7 @@ pub(super) fn resample_plane<T: ResampleSample>(
     full_width: u32,
     full_height: u32,
     dest_stride: usize,
-    scratch: &mut ScratchBuffers,
+    scratch: &mut Storage,
 ) -> Result<()> {
     let rect = source.visible_rect();
     let key = PlanKey {

@@ -14,7 +14,9 @@ Lanczos3 (radius 3) resampling policies.
 import argparse
 from hashlib import sha256
 import math
+import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 from typing import NamedTuple
@@ -68,9 +70,31 @@ def with_layouts(seed, layouts, alpha, layers):
     return output
 
 
+def resolve_executable(spec):
+    if "/" in spec or os.sep in spec or (os.altsep and os.altsep in spec):
+        resolved = Path(spec).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"executable not found: {spec}")
+        return str(resolved)
+    found = shutil.which(spec)
+    if found is None:
+        raise FileNotFoundError(f"executable not found in PATH: {spec}")
+    return found
+
+
 def native_frames(decoder, path, depth, layers):
-    command = [decoder, "--all-layers", "--rawvideo", "--i420", f"--output-bit-depth={depth}", "-o", "-", path]
-    raw = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+    command = [
+        resolve_executable(decoder),
+        "--all-layers",
+        "--rawvideo",
+        "--i420",
+        f"--output-bit-depth={depth}",
+        "-o",
+        "-",
+        str(path),
+    ]
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    raw = subprocess.run(command, check=True, shell=False, stdout=subprocess.PIPE).stdout
     # The 10-bit seed repeats its five presentation times at a closed key.
     # AVM emits two frames from each layer at a delayed output event.
     emission = [0, 1] * 4 if depth == 8 else [0, 1, 0, 1, 0, 0, 1, 1, 0, 1] * 2
@@ -88,17 +112,19 @@ def native_frames(decoder, path, depth, layers):
             planes.append(struct.unpack(f"<{count}{'B' if depth == 8 else 'H'}", data))
             pos += len(data)
         frames[layer_index].append(planes)
-    assert pos == len(raw)
+    if pos != len(raw):
+        raise ValueError(f"unexpected native raw length: parsed {pos} of {len(raw)} bytes")
     print("  native SHA-256 per xlayer:", [(x, d.hexdigest()) for x, d in zip(layers, digest)])
     return zip(*frames, strict=True)
 
 
 def native_frames_splot(splot_bin, path, depth, layers):
+    executable = resolve_executable(splot_bin)
     frames = [[], []]
     stride = 1 if depth == 8 else 2
     for layer_index, xlayer in enumerate(layers):
         command = [
-            str(splot_bin),
+            executable,
             "decode",
             str(path),
             "--output-format",
@@ -110,15 +136,17 @@ def native_frames_splot(splot_bin, path, depth, layers):
             "-o",
             "-",
         ]
-        raw = subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        raw = subprocess.run(command, check=True, shell=False, stdout=subprocess.PIPE).stdout
         digest = sha256(raw).hexdigest()
-        assert digest == NATIVE_SHA256[depth][xlayer], (
-            f"xlayer {xlayer} native SHA-256 mismatch: {digest} != {NATIVE_SHA256[depth][xlayer]}"
-        )
+        expected = NATIVE_SHA256[depth][xlayer]
+        if digest != expected:
+            raise ValueError(f"xlayer {xlayer} native SHA-256 mismatch: {digest} != {expected}")
         width = (64, 80)[layer_index]
         sizes = (width * 64, width * 16, width * 16)
         frame_bytes = sum(sizes) * stride
-        assert len(raw) % frame_bytes == 0
+        if len(raw) % frame_bytes != 0:
+            raise ValueError(f"xlayer {xlayer} raw byte count {len(raw)} is not a multiple of {frame_bytes}")
         pos = 0
         while pos < len(raw):
             planes = []
@@ -416,16 +444,21 @@ def generate(valid, stage, avmdec, splot_bin, selected_filters, check_float):
         stage.mkdir(parents=True, exist_ok=True)
     for depth, layers in ((8, (3, 7)), (10, (2, 9))):
         seed = (valid / f"syn-atlas-multistream-{depth}bit.obu").read_bytes()
-        assert sha256(seed).hexdigest() == SEED_SHA256[depth]
+        seed_digest = sha256(seed).hexdigest()
+        if seed_digest != SEED_SHA256[depth]:
+            raise ValueError(f"seed {depth}-bit SHA-256 mismatch: {seed_digest} != {SEED_SHA256[depth]}")
         for name, layouts in LAYOUTS.items():
             alpha = name == "alpha-paired"
+            expected_data = bytes(with_layouts(seed, layouts, alpha, layers))
             if stage is not None:
                 path = stage / f"syn-atlas-{name}-{depth}bit.obu"
-                data = with_layouts(seed, layouts, alpha, layers)
+                data = expected_data
                 path.write_bytes(data)
             else:
                 path = valid / f"syn-atlas-{name}-{depth}bit.obu"
                 data = path.read_bytes()
+                if data != expected_data:
+                    raise ValueError(f"{path.name} does not match expected generated layout bytes")
             print(path.name, sha256(data).hexdigest(), flush=True)
             frame_list = list(
                 native_frames(avmdec, path, depth, layers)
@@ -462,8 +495,8 @@ def generate(valid, stage, avmdec, splot_bin, selected_filters, check_float):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     decoder_group = parser.add_mutually_exclusive_group(required=True)
-    decoder_group.add_argument("--avmdec", type=Path)
-    decoder_group.add_argument("--splot", type=Path)
+    decoder_group.add_argument("--avmdec", type=str)
+    decoder_group.add_argument("--splot", type=str)
     parser.add_argument("--stage", type=Path)
     parser.add_argument("--filter", choices=(*FILTERS, "all"), default="nearest")
     parser.add_argument("--check-float", action="store_true")

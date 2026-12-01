@@ -331,9 +331,11 @@ authorised by the maintainer.
 
 ## 14. Approved dependency: `pic-scale`
 
-- **Material:** the `pic-scale` crate from crates.io (workspace dependency
-  `pic-scale = "0.7.14"`, default features off, features `sse`, `avx`, `neon`,
-  `rdm`), used by `splot-decode` only for optional bilinear and Lanczos3
+- **Material:** the `pic-scale` crate (`0.7.14` plus upstream fixes
+  `awxkee/pic-scale#175` and `#176` pinned at
+  `bartekplus/pic-scale@66fb8b275db2f3fc28e7898fa5d13f31e62b6dbe` until `0.7.15`
+  publishes to crates.io, tracked in `#2150`; default features off, features
+  `sse`, `avx`, `neon`, `rdm`), used by `splot-decode` only for optional
   multistream atlas presentation resampling (`DECODE-ATLAS-COMPOSITION`). The
   maintainer approved it on 2026-12-01 for atlas presentation filters.
 - **License:** `BSD-3-Clause OR Apache-2.0` (permissive; on `deny.toml`'s allow

@@ -119,6 +119,11 @@ fn warmed_atlas_composition_performs_zero_allocations_across_all_filters() {
                         "{label} group {group_idx} {filter:?} warmed compose allocated {} times ({} B)",
                         warm.allocations, warm.bytes_allocated
                     );
+                    assert_eq!(
+                        warm.reallocations, 0,
+                        "{label} group {group_idx} {filter:?} warmed compose reallocated {} times ({} B)",
+                        warm.reallocations, warm.bytes_reallocated
+                    );
                 }
             }
         }

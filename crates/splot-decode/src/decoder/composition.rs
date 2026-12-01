@@ -23,7 +23,7 @@ use splot_core::types::GLOBAL_XLAYER_ID;
 use splot_recon::{PlaneRect, ReconError};
 
 use self::render::FilteredWork;
-use self::resample::{FilteredWorkspace, PlanCache, ScratchBuffers, prepare_filtered};
+use self::resample::{FilteredWorkspace, PlanCache, prepare_filtered};
 use super::{ContentInterpretation, Picture, PictureSamples};
 use crate::{
     AtlasLayout, BitDepth, DecodeLimitError, DecodeLimitName, DecodeLimitThreshold, DecodeLimits,
@@ -86,7 +86,7 @@ impl AtlasResamplingFilter {
     #[must_use]
     pub fn supported() -> Vec<Self> {
         let mut filters = vec![Self::NEAREST];
-        for id in 0..256u32 {
+        for id in 0..128u32 {
             let candidate = Self(ResamplingFunction::from(id));
             if !filters.contains(&candidate) {
                 filters.push(candidate);
@@ -120,49 +120,85 @@ impl From<AtlasResamplingFilter> for ResamplingFunction {
     }
 }
 
-fn format_kebab_variant(variant_name: &str) -> String {
-    let bytes = variant_name.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + 4);
-    for (i, &b) in bytes.iter().enumerate() {
-        if b.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = bytes[i - 1];
-                let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
-                if prev.is_ascii_lowercase()
-                    || prev.is_ascii_digit()
-                    || (prev.is_ascii_uppercase() && next_lower)
-                {
-                    out.push('-');
-                }
-            }
-            out.push(char::from(b.to_ascii_lowercase()));
-        } else {
-            out.push(char::from(b));
-        }
-    }
-    out
+struct StackName {
+    buf: [u8; 64],
+    len: usize,
 }
 
-fn normalize_filter_key(name: &str) -> Option<String> {
-    if name.is_empty() || !name.is_ascii() {
-        return None;
+impl StackName {
+    fn format_debug(function: ResamplingFunction) -> Option<Self> {
+        use std::fmt::Write as _;
+        let mut name = Self {
+            buf: [0; 64],
+            len: 0,
+        };
+        write!(name, "{function:?}").ok()?;
+        Some(name)
     }
-    let mut key = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        if byte == b'-' || byte == b'_' {
-            continue;
-        }
-        if !byte.is_ascii_alphanumeric() {
-            return None;
-        }
-        key.push(char::from(byte.to_ascii_lowercase()));
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
-    (!key.is_empty()).then_some(key)
+}
+
+impl fmt::Write for StackName {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+        if end > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn normalized_key_eq(input: &str, candidate: &[u8]) -> bool {
+    let mut a = input.bytes().filter(|&b| b != b'-' && b != b'_');
+    let mut b = candidate
+        .iter()
+        .copied()
+        .filter(|&b| b != b'-' && b != b'_');
+    let mut saw_any = false;
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) => {
+                if !x.is_ascii_alphanumeric() || !x.eq_ignore_ascii_case(&y) {
+                    return false;
+                }
+                saw_any = true;
+            }
+            (None, None) => return saw_any,
+            _ => return false,
+        }
+    }
 }
 
 impl fmt::Display for AtlasResamplingFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&format_kebab_variant(&format!("{:?}", self.0)))
+        let Some(name) = StackName::format_debug(self.0) else {
+            return write!(f, "{:?}", self.0);
+        };
+        let bytes = name.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b.is_ascii_uppercase() {
+                if i > 0 {
+                    let prev = bytes[i - 1];
+                    let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+                    if prev.is_ascii_lowercase()
+                        || prev.is_ascii_digit()
+                        || (prev.is_ascii_uppercase() && next_lower)
+                    {
+                        f.write_str("-")?;
+                    }
+                }
+                fmt::Write::write_char(f, char::from(b.to_ascii_lowercase()))?;
+            } else {
+                fmt::Write::write_char(f, char::from(b))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -170,16 +206,18 @@ impl FromStr for AtlasResamplingFilter {
     type Err = ParseAtlasResamplingFilterError;
 
     fn from_str(input: &str) -> std::result::Result<Self, Self::Err> {
-        let Some(needle) = normalize_filter_key(input) else {
+        if input.is_empty() || !input.is_ascii() {
             return Err(ParseAtlasResamplingFilterError(input.to_owned()));
-        };
-        if needle == "lanczos" {
+        }
+        if normalized_key_eq(input, b"lanczos") {
             return Ok(Self::LANCZOS3);
         }
-        for filter in Self::supported() {
-            let debug_name = format!("{:?}", filter.0);
-            if normalize_filter_key(&debug_name).as_deref() == Some(needle.as_str()) {
-                return Ok(filter);
+        for id in 0..128u32 {
+            let func = ResamplingFunction::from(id);
+            if let Some(name) = StackName::format_debug(func)
+                && normalized_key_eq(input, name.as_bytes())
+            {
+                return Ok(Self(func));
             }
         }
         Err(ParseAtlasResamplingFilterError(input.to_owned()))
@@ -231,8 +269,8 @@ pub struct AtlasCompositor {
     canvas: Storage,
     alpha: Storage,
     plane_temp: Storage,
-    alpha_plane: ScratchBuffers,
-    scale_scratch: ScratchBuffers,
+    alpha_plane: Storage,
+    scale_scratch: Storage,
     plans: PlanCache,
 }
 
@@ -264,8 +302,8 @@ impl AtlasCompositor {
             canvas: Storage::default(),
             alpha: Storage::default(),
             plane_temp: Storage::default(),
-            alpha_plane: ScratchBuffers::default(),
-            scale_scratch: ScratchBuffers::default(),
+            alpha_plane: Storage::default(),
+            scale_scratch: Storage::default(),
             plans: PlanCache::default(),
         }
     }
@@ -286,7 +324,7 @@ impl AtlasCompositor {
         if self.filter != filter {
             self.filter = filter;
             self.plans.clear();
-            self.plane_temp = Storage::default();
+            self.plane_temp.clear();
             self.alpha_plane.clear();
             self.scale_scratch.clear();
         }
@@ -391,11 +429,11 @@ impl AtlasCompositor {
         let needed = geometry.samples + if has_alpha { width } else { 0 };
         let mask_bytes = if has_alpha { 2 * width } else { 0 };
         if self.alpha.capacity_bytes() > mask_bytes {
-            self.alpha = Storage::default();
+            self.alpha.clear();
         }
         if self.filter.is_nearest() {
             self.plans.clear();
-            self.plane_temp = Storage::default();
+            self.plane_temp.clear();
             self.alpha_plane.clear();
             self.scale_scratch.clear();
             if !self
@@ -403,7 +441,7 @@ impl AtlasCompositor {
                 .max_decoded_frame_bytes()
                 .allows((self.canvas.capacity_bytes() as u64).saturating_add(mask_bytes as u64))
             {
-                self.canvas = Storage::default();
+                self.canvas.clear();
             }
         } else {
             let mut workspace = FilteredWorkspace {
@@ -435,7 +473,7 @@ impl AtlasCompositor {
         let planes = match geometry.depth {
             BitDepth::Eight => render::canvas(
                 backend,
-                storage.eight(needed)?,
+                storage.eight_exclusive(needed)?,
                 &mut self.alpha,
                 info,
                 &frames,
@@ -444,7 +482,7 @@ impl AtlasCompositor {
             )?,
             BitDepth::Ten => render::canvas(
                 backend,
-                storage.ten(needed)?,
+                storage.ten_exclusive(needed)?,
                 &mut self.alpha,
                 info,
                 &frames,
@@ -578,6 +616,55 @@ impl Geometry {
             self.chroma
         }
     }
+
+    fn plane_extent(self, segment: &AtlasMultistreamSegment, plane: PlaneId) -> PlaneExtent {
+        let sx = if plane == PlaneId::Y {
+            0
+        } else {
+            self.format.subsampling_x()
+        };
+        let sy = if plane == PlaneId::Y {
+            0
+        } else {
+            self.format.subsampling_y()
+        };
+        let vis_w = segment
+            .width
+            .min(self.size[0].saturating_sub(segment.top_left_pos_x))
+            >> sx;
+        let vis_h = segment
+            .height
+            .min(self.size[1].saturating_sub(segment.top_left_pos_y))
+            >> sy;
+        PlaneExtent {
+            sx,
+            sy,
+            vis_w,
+            vis_h,
+            full_w: segment.width >> sx,
+            full_h: segment.height >> sy,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PlaneExtent {
+    sx: u8,
+    sy: u8,
+    vis_w: u32,
+    vis_h: u32,
+    full_w: u32,
+    full_h: u32,
+}
+
+impl PlaneExtent {
+    const fn is_empty(self) -> bool {
+        self.vis_w == 0 || self.vis_h == 0
+    }
+
+    const fn needs_temp(self, has_overlap: bool) -> bool {
+        self.vis_w < self.full_w || self.vis_h < self.full_h || has_overlap
+    }
 }
 
 /// A borrowed composite in planar Y, U, V order. The next call can reuse its storage.
@@ -632,16 +719,39 @@ impl<'a> AtlasComposite<'a> {
 }
 
 impl Storage {
+    fn clear(&mut self) {
+        self.eight = Vec::new();
+        self.ten = Vec::new();
+    }
+
     fn capacity_bytes(&self) -> usize {
         self.eight.capacity() + self.ten.capacity() * 2
     }
 
-    fn eight(&mut self, len: usize) -> Result<&mut [u8]> {
+    fn shrink_to(&mut self, max_eight: usize, max_ten: usize) {
+        if self.eight.capacity() > max_eight {
+            self.eight = Vec::new();
+        }
+        if self.ten.capacity() > max_ten {
+            self.ten = Vec::new();
+        }
+    }
+
+    fn eight_exclusive(&mut self, len: usize) -> Result<&mut [u8]> {
         self.ten = Vec::new();
         overwrite_buffer(&mut self.eight, len)
     }
-    fn ten(&mut self, len: usize) -> Result<&mut [u16]> {
+
+    fn ten_exclusive(&mut self, len: usize) -> Result<&mut [u16]> {
         self.eight = Vec::new();
+        overwrite_buffer(&mut self.ten, len)
+    }
+
+    fn eight(&mut self, len: usize) -> Result<&mut [u8]> {
+        overwrite_buffer(&mut self.eight, len)
+    }
+
+    fn ten(&mut self, len: usize) -> Result<&mut [u16]> {
         overwrite_buffer(&mut self.ten, len)
     }
 }

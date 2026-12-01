@@ -429,7 +429,7 @@ fn run_single_plane_filter<T: resample::ResampleSample + Into<u16>>(
 ) -> Vec<u16> {
     let rect = source.visible_rect();
     let mut cache = resample::PlanCache::default();
-    let mut scratch = resample::ScratchBuffers::default();
+    let mut scratch = Storage::default();
     let mut out = vec![T::default(); dst_w as usize * dst_h as usize];
     if rect.width() == dst_w as usize && rect.height() == dst_h as usize {
         for y in 0..dst_h as usize {
@@ -698,7 +698,7 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
             .unwrap();
         let mut temp = Storage::default();
         let mut alpha_row = Storage::default();
-        let mut scale_scratch = resample::ScratchBuffers::default();
+        let mut scale_scratch = Storage::default();
 
         let big_g = Geometry {
             size: [24, 18],
@@ -835,7 +835,7 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
         let mut row_scratch = vec![0u16; 16];
         let mut alpha_row = Storage::default();
         let mut temp = Storage::default();
-        let mut scale_scratch = resample::ScratchBuffers::default();
+        let mut scale_scratch = Storage::default();
         let tex_seg = segment(1, 2, 0, 12, 6);
         let alpha_seg = segment(0, 4, 1, 10, 4);
         let mask = PictureSamples::Eight(view(&alpha_resized_u8, 10, 4));
@@ -1130,4 +1130,133 @@ fn spline36_downscale_antialiasing_and_fractional_oracle_match_reference() {
     let got8 = run_single_plane_filter(filter, view(&pattern8, 15, 11), 10, 17);
     let expected8 = oracle_resample_q15(&pattern8_u16, 15, 11, 10, 17, filter, 8);
     assert_eq!(got8, expected8);
+}
+
+#[test]
+fn prepare_filtered_releases_oversized_canvas_when_transient_plan_memory_exceeds_limit() {
+    use splot_core::stream_reader::TemporalUnitReader;
+    use splot_parallel::ThreadCount;
+
+    let stream8 = include_bytes!(
+        "../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
+    );
+    let mut decoder = crate::Decoder::new(
+        crate::DecoderSettings::default().with_threads(ThreadCount::from(1usize)),
+    )
+    .unwrap();
+    let mut units = TemporalUnitReader::new(stream8.as_slice());
+    let mut pics = Vec::new();
+    let mut pts = 0i64;
+    while let Some(unit) = units.next_temporal_unit().unwrap() {
+        let _ = decoder
+            .send_data(unit.bytes, crate::DataProps::default().with_pts(pts))
+            .unwrap();
+        pts += 1;
+        while let Some(p) = decoder.get_picture().unwrap() {
+            pics.push(p);
+        }
+    }
+    decoder.drain();
+    while let Some(p) = decoder.get_picture().unwrap() {
+        pics.push(p);
+    }
+
+    let layout = pics[0]
+        .atlas_associations()
+        .iter()
+        .find(|a| a.scope.is_global())
+        .and_then(|a| a.layout.as_ref())
+        .unwrap();
+    let (AtlasModeInfo::Multistream(info) | AtlasModeInfo::MultistreamAlpha(info)) =
+        &layout.atlas.mode_info
+    else {
+        panic!("expected multistream layout");
+    };
+    let mut frames: [Option<&Picture>; 31] = [None; 31];
+    for pic in [&pics[0], &pics[1]] {
+        frames[usize::from(pic.extended_layer_id().get())] = Some(pic);
+    }
+    let (geometry, base_bytes) = Geometry::new_with_bytes(
+        [info.width, info.height],
+        pics[1].pixel_format(),
+        pics[1].bit_depth(),
+        DecodeLimits::default(),
+        true,
+    )
+    .unwrap();
+    let mask_bytes = 2 * geometry.size[0] as usize;
+    let filter = AtlasResamplingFilter::LANCZOS3;
+    let keys = [
+        resample::PlanKey {
+            filter,
+            depth: BitDepth::Eight,
+            src_w: 64,
+            src_h: 64,
+            dst_w: 64,
+            dst_h: 48,
+        },
+        resample::PlanKey {
+            filter,
+            depth: BitDepth::Eight,
+            src_w: 80,
+            src_h: 64,
+            dst_w: 100,
+            dst_h: 64,
+        },
+        resample::PlanKey {
+            filter,
+            depth: BitDepth::Eight,
+            src_w: 40,
+            src_h: 32,
+            dst_w: 50,
+            dst_h: 32,
+        },
+    ];
+    let mut retained_plans = 0u64;
+    let mut max_transient = 0u64;
+    let mut scratch_eight = 0u64;
+    for key in keys {
+        let est = resample::estimate_plan(key).unwrap();
+        retained_plans += est.retained_bytes;
+        max_transient = max_transient.max(est.transient_bytes);
+        scratch_eight = scratch_eight.max(est.scratch_samples as u64);
+    }
+    assert!(max_transient >= 2);
+    let planned_extra = retained_plans + (100 * 64) + (64 * 48) + scratch_eight;
+    let canvas_cap = (base_bytes + max_transient) as usize;
+    let limit = (canvas_cap as u64) + (mask_bytes as u64) + planned_extra + max_transient / 2;
+
+    let mut cache = resample::PlanCache::default();
+    let mut canvas = Storage::default();
+    let _ = canvas.eight(canvas_cap).unwrap();
+    assert_eq!(canvas.capacity_bytes(), canvas_cap);
+    let mut plane_temp = Storage::default();
+    let mut alpha_plane = Storage::default();
+    let mut scale_scratch = Storage::default();
+    let mut workspace = FilteredWorkspace {
+        canvas: &mut canvas,
+        plane_temp: &mut plane_temp,
+        alpha_plane: &mut alpha_plane,
+        scale_scratch: &mut scale_scratch,
+        mask_bytes,
+    };
+    let limits =
+        DecodeLimits::default().with_max_decoded_frame_bytes(DecodeLimitThreshold::Max(limit));
+    prepare_filtered(
+        &mut cache,
+        &mut workspace,
+        filter,
+        info,
+        &frames,
+        geometry,
+        base_bytes,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(
+        canvas.capacity_bytes(),
+        0,
+        "retained canvas must be cleared before missing plans allocate transient memory"
+    );
+    assert_eq!(cache.len(), 3);
 }
