@@ -90,10 +90,11 @@ pub(super) fn resolve_parsed_leaves(
     row: &mut ReconRow,
     state: &mut MvResolutionState<'_>,
 ) -> Result<()> {
-    if state.ibc_local.is_some() {
-        if !row.has_intrabc && state.sb_h4 == 16 {
+    let local_ibc_end = row.local_ibc_sb_end().min(row.superblocks.len());
+    if state.ibc_local.is_some() && local_ibc_end > 0 {
+        if row.last_intrabc_sb.is_none() && state.sb_h4 == 16 {
             if let Some(ibc) = state.ibc_local.as_mut() {
-                for superblock in &row.superblocks {
+                for superblock in &row.superblocks[..local_ibc_end] {
                     ibc.record_non_intrabc_sb64(
                         superblock.origin[0],
                         superblock.origin[1],
@@ -109,19 +110,22 @@ pub(super) fn resolve_parsed_leaves(
             );
         }
         resolve_parsed_leaves_inner::<true>(
-            &row.superblocks,
+            &row.superblocks[..local_ibc_end],
             &mut row.entries,
             &mut row.slots,
             state,
-        )
-    } else {
-        resolve_parsed_leaves_inner::<false>(
-            &row.superblocks,
-            &mut row.entries,
-            &mut row.slots,
-            state,
-        )
+        )?;
+        if local_ibc_end < row.superblocks.len() {
+            resolve_parsed_leaves_inner::<false>(
+                &row.superblocks[local_ibc_end..],
+                &mut row.entries,
+                &mut row.slots,
+                state,
+            )?;
+        }
+        return Ok(());
     }
+    resolve_parsed_leaves_inner::<false>(&row.superblocks, &mut row.entries, &mut row.slots, state)
 }
 
 fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
