@@ -740,17 +740,19 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
             (config.max_edge_interval * config.max_band, config.max_band);
         macro_rules! edge_offset {
             ($vec:ident, $elem:ty, $r0:expr, $r1:expr, $centers:expr, $q:expr) => {{
-                let (centers, q, zero) = ($centers, $q, $vec::splat(simd, 0));
-                let edge = |source: $vec<S>, weight: usize| {
-                    let w = $vec::splat(simd, weight as $elem);
-                    let class = source.saturating_add(q).simd_ge(centers).select(w, zero);
-                    if config.edge_clf {
-                        class
-                    } else {
-                        class + source.simd_gt(centers.saturating_add(q)).select(w, zero)
-                    }
-                };
-                edge($r0, class_weight0) + edge($r1, class_weight1)
+                let (r0, r1, centers, q, zero) = ($r0, $r1, $centers, $q, $vec::splat(simd, 0));
+                let (w0, w1) = (
+                    $vec::splat(simd, class_weight0 as $elem),
+                    $vec::splat(simd, class_weight1 as $elem),
+                );
+                let mut offset = r0.saturating_add(q).simd_ge(centers).select(w0, zero)
+                    + r1.saturating_add(q).simd_ge(centers).select(w1, zero);
+                if !config.edge_clf {
+                    let threshold = centers.saturating_add(q);
+                    offset += r0.simd_gt(threshold).select(w0, zero)
+                        + r1.simd_gt(threshold).select(w1, zero);
+                }
+                offset
             }};
         }
         let quant_step_u16 = u16x16::splat(simd, config.quant_step as u16);
