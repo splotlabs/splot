@@ -14,7 +14,7 @@ use crate::error::Result;
 
 use super::MotionVector;
 use super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
-use super::mc::{InterBlockParams, McBlockRect, motion_compensate_inter_block_into};
+use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
 use super::reference::HeldFrameSamples;
 
@@ -69,16 +69,14 @@ pub(crate) fn reconstruct<T: ReconSample>(
     .with_storage_luma_size(PlaneSize::new(storage_width, storage_height)?)?;
     let mut workspace =
         CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?; // the § 7.23 copy below covers the whole frame rect
-    motion_compensate_inter_block_into(
+    motion_compensate_single_block_into(
         backend,
         &mut CurrentFrameSurface::Frame(&mut workspace),
-        InterBlockParams::single(
-            reference,
-            McBlockRect::from_luma_rect(0, 0, storage_width, storage_height),
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-        )
-        .with_chroma(!reference_info.pixel_format().is_monochrome()),
+        reference,
+        McBlockRect::from_luma_rect(0, 0, storage_width, storage_height),
+        MotionVector::ZERO,
+        InterpolationFilter::EightTapSharp,
+        !reference_info.pixel_format().is_monochrome(),
         offset,
     )?;
     Ok(workspace.freeze()?)

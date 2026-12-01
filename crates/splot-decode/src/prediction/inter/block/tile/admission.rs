@@ -963,14 +963,12 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 TileReconRow::Unresolved { .. } | TileReconRow::Taken => return false,
             }
         }
-        RowReferenceGate::new(
+        row_gate::bounds_satisfied(
             &self.recon.reference,
             &self.recon.core,
             self.recon.ref_frame_idx.as_slice(),
-            self.info,
-            &self.recon.temporal,
+            &bounds,
         )
-        .is_satisfied(&bounds)
     }
 
     /// Whether the § 8.2 pass failed.

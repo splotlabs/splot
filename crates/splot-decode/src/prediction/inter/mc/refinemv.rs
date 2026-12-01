@@ -17,14 +17,14 @@ pub(super) const TIP_PREDICTION_AREA: usize = TIP_PREDICTION_SIZE * TIP_PREDICTI
 /// caller so that no unit zeroes them: each unit writes what it reads.
 #[derive(Debug)]
 pub(crate) struct TipSearchScratch {
-    predictions: [[u16; TIP_PREDICTION_AREA]; 2],
-    windows: SearchBytes,
+    pub(super) predictions: SearchSamples,
+    pub(super) windows: SearchBytes,
 }
 
 impl Default for TipSearchScratch {
     fn default() -> Self {
         Self {
-            predictions: [[0; TIP_PREDICTION_AREA]; 2],
+            predictions: [[0; SEARCH_AREA]; 2],
             windows: [[0; SEARCH_AREA]; 2],
         }
     }
@@ -296,38 +296,6 @@ pub(super) enum SearchArea {
     None,
     Bytes,
     Samples,
-}
-
-#[inline(never)]
-pub(super) fn search_refinemv<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    luma: &mut [super::optflow::LumaReference<'_, T>; 2],
-    block: &CompoundMcBlock<'_, T>,
-    (rect, candidates): (McBlockRect, [MotionVector; 2]),
-) -> Result<[MotionVector; 2]> {
-    if !search_range_allowed(candidates) {
-        return Ok(candidates);
-    }
-    let search = (search_rect(rect), candidates, !block.refinemv_switchable);
-    if T::u8_slice(&[]).is_some() {
-        let mut windows = [[0u8; SEARCH_AREA]; 2];
-        return Ok(search_bytes(backend, luma, search, &mut windows)?.0);
-    }
-    let (dx, dy) = super::with_initial_luma_predictions(SEARCH_AREA, 1, |first, second| {
-        let (Some(first), Some(second)) = (first.first_chunk_mut(), second.first_chunk_mut())
-        else {
-            return Err(crate::DecodeHeaderStateError::InvalidBlockGeometry.into());
-        };
-        super::optflow::search_windows(
-            backend,
-            luma,
-            search.0,
-            candidates,
-            search.2,
-            [first, second],
-        )
-    })?;
-    Ok(refined_mvs(candidates, dx, dy))
 }
 
 /// The § 7.13.3.6 search of the refine-MV unit `rect` (at most 16x16) from
@@ -775,9 +743,9 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     let base_mvs = refined_mvs(candidates, dx, dy);
     super::optflow::tip_optflow_motion_cell_strided(
         backend,
-        pred0,
+        &pred0[..TIP_PREDICTION_AREA],
         unit_start(dx, dy),
-        pred1,
+        &pred1[..TIP_PREDICTION_AREA],
         unit_start(-dx, -dy),
         PREDICTION_SIZE,
         bit_depth,
@@ -801,7 +769,7 @@ fn tip_search<'a, T: ReconSample>(
     luma: &mut [super::optflow::LumaReference<'a, T>; 2],
     prediction_rect: McBlockRect,
     candidates: [MotionVector; 2],
-    predictions: &mut [[u16; TIP_PREDICTION_AREA]; 2],
+    predictions: &mut SearchSamples,
     carries: &mut [splot_recon::BilinearOverlapCarry<'a, T>; 2],
 ) -> Result<(i32, i32)> {
     const CENTER_SIZE: usize = 8;
@@ -810,6 +778,12 @@ fn tip_search<'a, T: ReconSample>(
         col: candidate.col - SEARCH_PADDING,
     };
     let [pred0, pred1] = predictions;
+    let (Some(pred0), Some(pred1)) = (
+        pred0.first_chunk_mut::<TIP_PREDICTION_AREA>(),
+        pred1.first_chunk_mut::<TIP_PREDICTION_AREA>(),
+    ) else {
+        return Err(crate::DecodeHeaderStateError::InvalidBlockGeometry.into());
+    };
     for (((luma, carry), candidate), prediction) in luma
         .iter_mut()
         .zip(carries.iter_mut())

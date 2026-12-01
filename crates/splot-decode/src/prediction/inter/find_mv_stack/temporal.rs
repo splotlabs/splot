@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use parking_lot::Mutex;
 use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
 use splot_recon::math::{round2_signed, round2_signed_i32};
 use std::ops::Range;
@@ -19,7 +18,8 @@ pub(crate) use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvVi
 use band_plan::{
     BandedTemporalContext, ScheduledTemporalProjection, TemporalBandSlot, TrajectoryView,
 };
-use scan::{ChunkLanes, ProjectionTarget, project_component, project_temporal_motion_field};
+pub(crate) use scan::ChunkLanes;
+use scan::{ProjectionTarget, project_component, project_temporal_motion_field};
 use selection::projection_queue;
 use tip_field::prepare_tip_field;
 #[cfg(test)]
@@ -572,7 +572,11 @@ impl TemporalMotionField {
                 continue;
             }
             for (i8, run) in rows.enumerate() {
-                let mut walks = block.motion.cell_walks(block.mi_row, block.mi_col, i8);
+                let mut walks = block.motion.cell_walks(
+                    usize::from(block.mi_row),
+                    usize::from(block.mi_col),
+                    i8,
+                );
                 for slot in run {
                     let mvs = walks.each_mut().map(CellMvWalk::next);
                     *slot = temporal_cell_from_mvs(&block, resolved, mvs).store();
@@ -633,9 +637,11 @@ fn visit_temporal_block_cells(
         return;
     }
     for y8 in row8_start..row8_end {
-        let mut walks = block
-            .motion
-            .cell_walks(block.mi_row, block.mi_col, y8 - row8_start);
+        let mut walks = block.motion.cell_walks(
+            usize::from(block.mi_row),
+            usize::from(block.mi_col),
+            y8 - row8_start,
+        );
         for x8 in col8_start..col8_end {
             let mvs = walks.each_mut().map(CellMvWalk::next);
             let cell = temporal_cell_from_mvs(&block, refs, mvs);
@@ -652,10 +658,10 @@ fn temporal_block_cells8(
     width8: usize,
     height8: usize,
 ) -> Option<(Range<usize>, Range<usize>)> {
-    let row8_start = block.mi_row >> 1;
-    let col8_start = block.mi_col >> 1;
-    let row8_end = block.row8_end.min(height8);
-    let col8_end = block.col8_end.min(width8);
+    let row8_start = usize::from(block.mi_row) >> 1;
+    let col8_start = usize::from(block.mi_col) >> 1;
+    let row8_end = usize::from(block.row8_end).min(height8);
+    let col8_end = usize::from(block.col8_end).min(width8);
     (row8_start < row8_end && col8_start < col8_end)
         .then_some((row8_start..row8_end, col8_start..col8_end))
 }
@@ -687,10 +693,7 @@ fn temporal_cell_from_mvs(
     let mut cell = TemporalMotionCell::default();
     for list in [0, 1] {
         let mv = mvs[list];
-        if block.ref_order_hints[list].is_none()
-            || mv.row.abs() > REFMVS_LIMIT
-            || mv.col.abs() > REFMVS_LIMIT
-        {
+        if !block.has_ref(list) || mv.row.abs() > REFMVS_LIMIT || mv.col.abs() > REFMVS_LIMIT {
             continue;
         }
         stored[list] = true;
@@ -712,7 +715,7 @@ fn temporal_cell_from_mvs(
 
 /// AV2 § 7.9 list ordering for a block whose two references both survive.
 fn temporal_lists_swap(block: TemporalMotionBlock) -> bool {
-    let [Some(ref0), Some(ref1)] = block.ref_order_hints else {
+    let [Some(ref0), Some(ref1)] = block.ref_order_hints() else {
         return false;
     };
     let ref0 = i32::try_from(ref0).unwrap_or(i32::MAX);
@@ -740,7 +743,7 @@ impl BlockRefs {
     #[inline(never)]
     fn resolve(block: &TemporalMotionBlock, ref_order_hints: &[Option<u32>]) -> Self {
         Self {
-            slots: block.ref_order_hints.map(|hint| {
+            slots: block.ref_order_hints().map(|hint| {
                 hint.and_then(|hint| {
                     ref_order_hints
                         .iter()
@@ -764,15 +767,16 @@ impl BlockRefs {
         block: &TemporalMotionBlock,
         ref_order_hints: &[Option<u32>],
     ) -> Self {
+        let block_hints = block.ref_order_hints();
         match *memo {
             Some((hints, current, refs))
-                if hints == block.ref_order_hints && current == block.current_order_hint =>
+                if hints == block_hints && current == block.current_order_hint =>
             {
                 refs
             }
             _ => {
                 let refs = Self::resolve(block, ref_order_hints);
-                *memo = Some((block.ref_order_hints, block.current_order_hint, refs));
+                *memo = Some((block_hints, block.current_order_hint, refs));
                 refs
             }
         }
@@ -781,19 +785,41 @@ impl BlockRefs {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TemporalMotionBlock {
-    mi_row: usize,
-    mi_col: usize,
-    col8_end: usize,
-    row8_end: usize,
+    mi_row: u16,
+    mi_col: u16,
+    col8_end: u16,
+    row8_end: u16,
     current_order_hint: u32,
-    ref_order_hints: [Option<u32>; 2],
+    ref_order_hints: [u32; 2],
+    ref_valid: u8,
     motion: TemporalBlockMotion,
 }
 
 impl TemporalMotionBlock {
+    #[inline]
+    const fn has_ref(&self, list: usize) -> bool {
+        (self.ref_valid >> list) & 1 != 0
+    }
+
+    #[inline]
+    const fn ref_order_hints(&self) -> [Option<u32>; 2] {
+        [
+            if self.has_ref(0) {
+                Some(self.ref_order_hints[0])
+            } else {
+                None
+            },
+            if self.has_ref(1) {
+                Some(self.ref_order_hints[1])
+            } else {
+                None
+            },
+        ]
+    }
+
     /// The `(MiRow, MiCol)` of the record's top-left unit.
     pub(crate) const fn origin(&self) -> (usize, usize) {
-        (self.mi_row, self.mi_col)
+        (self.mi_row as usize, self.mi_col as usize)
     }
 
     /// Appends `record`, or grows the last record past `first` by it when that
@@ -815,6 +841,7 @@ impl TemporalMotionBlock {
     fn extend_right(&mut self, next: &Self) -> bool {
         let fits = matches!(self.motion, TemporalBlockMotion::Mvs(_))
             && self.motion == next.motion
+            && self.ref_valid == next.ref_valid
             && self.ref_order_hints == next.ref_order_hints
             && self.current_order_hint == next.current_order_hint
             && self.mi_row == next.mi_row
@@ -846,13 +873,19 @@ impl TemporalMotionBlock {
                 .map_or(0, |end| end.min(limit).saturating_sub(start));
             (start >> 1) + extent.div_ceil(2)
         };
+        let ref_valid =
+            u8::from(ref_order_hints[0].is_some()) | (u8::from(ref_order_hints[1].is_some()) << 1);
         Self {
-            mi_row,
-            mi_col,
-            col8_end: cell_end(mi_col, n4w, mi_cols),
-            row8_end: cell_end(mi_row, n4h, mi_rows),
+            mi_row: u16::try_from(mi_row).unwrap_or(u16::MAX),
+            mi_col: u16::try_from(mi_col).unwrap_or(u16::MAX),
+            col8_end: u16::try_from(cell_end(mi_col, n4w, mi_cols)).unwrap_or(u16::MAX),
+            row8_end: u16::try_from(cell_end(mi_row, n4h, mi_rows)).unwrap_or(u16::MAX),
             current_order_hint,
-            ref_order_hints,
+            ref_order_hints: [
+                ref_order_hints[0].unwrap_or(0),
+                ref_order_hints[1].unwrap_or(0),
+            ],
+            ref_valid,
             motion: TemporalBlockMotion::new(mvs, warp_params),
         }
     }
@@ -1445,7 +1478,6 @@ impl TemporalMvContext {
         let banded = self.banded.get_or_insert_with(|| BandedTemporalContext {
             layout: target_layout,
             bands: Vec::new(),
-            lanes: Mutex::new(Box::default()),
         });
         banded.layout = target_layout;
         banded.bands.resize_with(

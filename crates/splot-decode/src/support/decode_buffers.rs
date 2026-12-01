@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 
 use crate::filters::wienerns_lr::FrameFilterRecordCapacities;
 use crate::prediction::inter::{
-    OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRowBuffers, StoredTemporalCell,
+    ChunkLanes, OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRowBuffers, StoredTemporalCell,
     TemporalMotionBlock, TemporalMvContext, TileParseState,
 };
 
@@ -134,6 +134,7 @@ impl<T> BufferPool<T> {
 }
 
 pub(crate) type TemporalCellPool = BufferPool<Vec<StoredTemporalCell>>;
+pub(crate) type SegmentIdCellPool = BufferPool<Vec<u8>>;
 
 /// A frame walk's temporal context and motion records.
 pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
@@ -161,7 +162,9 @@ pub(crate) struct DecodeBuffers {
     walk_temporal: Mutex<Option<WalkTemporal>>,
     trajectory_scratch: BufferPool<OwnedTrajectoryScratch>,
     trajectory_fields: BufferPool<OwnedTrajectoryFields>,
+    temporal_chunk_lanes: BufferPool<Box<ChunkLanes>>,
     temporal_cells: Arc<TemporalCellPool>,
+    segment_id_cells: Arc<SegmentIdCellPool>,
     deblock_grids: BufferPool<crate::filters::deblock::DeblockGridStorage>,
 }
 
@@ -316,8 +319,23 @@ impl DecodeBuffers {
         self.trajectory_fields.give(fields, bytes);
     }
 
+    pub(crate) fn take_temporal_chunk_lanes(&self) -> Box<ChunkLanes> {
+        self.temporal_chunk_lanes
+            .take()
+            .unwrap_or_else(|| Box::new(ChunkLanes::default()))
+    }
+
+    pub(crate) fn give_temporal_chunk_lanes(&self, lanes: Box<ChunkLanes>) {
+        self.temporal_chunk_lanes
+            .give(lanes, core::mem::size_of::<ChunkLanes>());
+    }
+
     pub(crate) fn temporal_cells(&self) -> &Arc<TemporalCellPool> {
         &self.temporal_cells
+    }
+
+    pub(crate) fn segment_id_cells(&self) -> &Arc<SegmentIdCellPool> {
+        &self.segment_id_cells
     }
 
     pub(crate) fn take_deblock_grids(&self) -> crate::filters::deblock::DeblockGridStorage {

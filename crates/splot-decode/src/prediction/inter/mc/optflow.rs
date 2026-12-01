@@ -10,57 +10,19 @@ use splot_recon::{
 use super::blend::{ImplicitMaskBlend, blend_implicit_mask_region};
 use super::*;
 
-pub(super) trait CompoundAverageOutput: ReconSample {
-    #[expect(clippy::too_many_arguments)]
-    fn predict_second<T: ReconSample>(
-        backend: splot_core::simd::SimdBackend,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &SubpelPredictParams,
-        pred0: &[i32],
-        cwp_weight: i16,
-        scratch: Option<&mut [i16]>,
-        output: &mut [Self],
-        output_stride: usize,
-    ) -> splot_recon::Result<()>;
-
-    #[expect(clippy::too_many_arguments)]
-    #[expect(clippy::inline_always, reason = "per-cell grid hot path")]
-    #[inline(always)]
-    fn predict_fast<T: ReconSample>(
-        backend: splot_core::simd::SimdBackend,
-        reference0: &ReferencePlaneView<'_, T>,
-        params0: &SubpelPredictParams,
-        reference1: &ReferencePlaneView<'_, T>,
-        params1: &SubpelPredictParams,
-        cwp_weight: i16,
-        output: &mut [Self],
-        output_stride: usize,
-    ) -> splot_recon::Result<bool> {
-        subpel_predict_block_compound_average_fast_validated_strided_into_with(
-            backend,
-            reference0,
-            params0,
-            reference1,
-            params1,
-            cwp_weight,
-            output,
-            output_stride,
-        )
-    }
-}
-
-impl CompoundAverageOutput for u16 {
-    fn predict_second<T: ReconSample>(
-        backend: splot_core::simd::SimdBackend,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &SubpelPredictParams,
-        pred0: &[i32],
-        cwp_weight: i16,
-        scratch: Option<&mut [i16]>,
-        output: &mut [Self],
-        output_stride: usize,
-    ) -> splot_recon::Result<()> {
-        subpel_predict_block_compound_average_strided_into_with(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn predict_compound_average_second<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    reference: &ReferencePlaneView<'_, T>,
+    params: &SubpelPredictParams,
+    pred0: &[i32],
+    cwp_weight: i16,
+    scratch: Option<&mut [i16]>,
+    output: &mut [T],
+    output_stride: usize,
+) -> splot_recon::Result<()> {
+    if let Some(output) = T::u8_slice_mut(output) {
+        return subpel_predict_block_compound_average_strided_into_u8_with(
             backend,
             reference,
             params,
@@ -69,32 +31,22 @@ impl CompoundAverageOutput for u16 {
             scratch,
             output,
             output_stride,
-        )
+        );
     }
-}
-
-impl CompoundAverageOutput for u8 {
-    fn predict_second<T: ReconSample>(
-        backend: splot_core::simd::SimdBackend,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &SubpelPredictParams,
-        pred0: &[i32],
-        cwp_weight: i16,
-        scratch: Option<&mut [i16]>,
-        output: &mut [Self],
-        output_stride: usize,
-    ) -> splot_recon::Result<()> {
-        subpel_predict_block_compound_average_strided_into_u8_with(
-            backend,
-            reference,
-            params,
-            pred0,
-            cwp_weight,
-            scratch,
-            output,
-            output_stride,
-        )
-    }
+    let output = T::u16_slice_mut(output).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
+        sample_type: T::TYPE_NAME,
+        bit_depth: params.bit_depth,
+    })?;
+    subpel_predict_block_compound_average_strided_into_with(
+        backend,
+        reference,
+        params,
+        pred0,
+        cwp_weight,
+        scratch,
+        output,
+        output_stride,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -408,8 +360,8 @@ pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
         start_y: scaling.start_y + INSET as i32 * scaling.step_y,
         step_x: scaling.step_x,
         step_y: scaling.step_y,
-        first_x: bounds.map_or(scaling.first_x, |bounds| bounds.first_x),
-        first_y: bounds.map_or(scaling.first_y, |bounds| bounds.first_y),
+        first_x: bounds.map_or(0, |bounds| bounds.first_x),
+        first_y: bounds.map_or(0, |bounds| bounds.first_y),
         last_x: bounds.map_or(scaling.last_x, |bounds| bounds.last_x),
         last_y: bounds.map_or(scaling.last_y, |bounds| bounds.last_y),
         bit_depth: luma.bit_depth,
@@ -546,14 +498,14 @@ pub(super) fn search_windows<T: ReconSample, P: WindowSample>(
     .ok_or_else(|| crate::DecodeHeaderStateError::InvalidBlockGeometry.into())
 }
 
-type GridPlane<'a, 'b, T, O> = (&'a [ReferencePlaneView<'b, T>; 2], &'a mut [O], usize);
+type GridPlane<'a, 'b, T> = (&'a [ReferencePlaneView<'b, T>; 2], &'a mut [T], usize);
 
 /// Runs a program of the uniform cells of a grid plane (or U and V) into
 /// each plane and predicts each cell it declines through [`predict_grid_cell`].
-fn run_cell_program<T: ReconSample, O: CompoundAverageOutput>(
+fn run_cell_program<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     program: &mut CompoundCells,
-    mut planes: [Option<GridPlane<'_, '_, T, O>>; 2],
+    mut planes: [Option<GridPlane<'_, '_, T>>; 2],
     (grid, interp, size): (&GridBlock<'_, '_, T>, InterpolationFilter, usize),
     pred_scratch: &mut Pred,
     intermediate_scratch: &mut Intermediate,
@@ -741,14 +693,14 @@ struct GridBlock<'a, 'b, T: ReconSample> {
 #[expect(clippy::too_many_arguments)]
 #[expect(clippy::inline_always, reason = "per-cell motion-grid hot path")]
 #[inline(always)]
-fn predict_grid_cell<T: ReconSample, O: CompoundAverageOutput>(
+fn predict_grid_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     views: &[ReferencePlaneView<'_, T>; 2],
     (params, uniform, [col, row, width, height]): GridCell<'_>,
     block: &GridBlock<'_, '_, T>,
     pred_scratch: &mut Pred,
     intermediate_scratch: &mut Intermediate,
-    output: &mut [O],
+    output: &mut [T],
     output_stride: usize,
 ) -> Result<()> {
     let prediction = block.prediction;

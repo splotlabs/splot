@@ -35,7 +35,7 @@ mod compound_mask;
 mod optflow;
 mod refinemv;
 use blend::{blend_compound_average, clip_samples_into};
-use optflow::{CompoundAverageOutput, CompoundMotionGrid, MotionCell};
+use optflow::{CompoundMotionGrid, MotionCell, predict_compound_average_second};
 pub(crate) use optflow::{
     RefinedUnits, TipUnits, predict_refined_block, predict_tip_units, refine_block_units,
     refine_tip_units,
@@ -54,7 +54,6 @@ pub(crate) const fn mc_planes(pixel_format: PixelFormat) -> [(PlaneId, u32, u32)
 pub(crate) const CWP_EQUAL: i16 = 8;
 pub(crate) const MAX_MC_BLOCK_DIM: usize = 128;
 const MAX_MC_BLOCK_SAMPLES: usize = MAX_MC_BLOCK_DIM * MAX_MC_BLOCK_DIM;
-const MAX_REFINEMV_PREDICTION_DIM: usize = MAX_MC_BLOCK_DIM + 8;
 
 /// The warp samples clipped to `0..=max_sample`; `N` is 16 or 64.
 fn clip_and_pack_warp_samples<T: ReconSample, const N: usize>(
@@ -403,6 +402,7 @@ impl<T: Send + 'static> Drop for RecycledMcSamples<T> {
 
 /// Predicts `block` into `sink`; a compound block that refines its motion
 /// derives it first into a scratch of its own.
+#[cfg(test)]
 pub(crate) fn motion_compensate_inter_block_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -967,17 +967,17 @@ fn predict_compound_plane_output<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn predict_compound_average_into<T: ReconSample, O: CompoundAverageOutput>(
+fn predict_compound_average_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     plane: &CompoundSubpelPlane<'_, T>,
     params: &[SubpelPredictParams; 2],
     cwp_weight: i16,
     pred0_scratch: Option<&mut [i32]>,
     intermediate_scratch: Option<&mut [i16]>,
-    output: &mut [O],
+    output: &mut [T],
     output_stride: usize,
 ) -> splot_recon::Result<()> {
-    if O::predict_fast(
+    if subpel_predict_block_compound_average_fast_validated_strided_into_with(
         backend,
         &plane.views[0],
         &params[0],
@@ -1023,14 +1023,14 @@ fn predict_compound_average_into<T: ReconSample, O: CompoundAverageOutput>(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn predict_compound_average_pred0_into<T: ReconSample, O: CompoundAverageOutput>(
+fn predict_compound_average_pred0_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     plane: &CompoundSubpelPlane<'_, T>,
     params: &[SubpelPredictParams; 2],
     cwp_weight: i16,
     pred0: &mut [i32],
     mut intermediate_scratch: Option<&mut [i16]>,
-    output: &mut [O],
+    output: &mut [T],
     output_stride: usize,
 ) -> splot_recon::Result<()> {
     subpel_predict_block_compound_intermediate_into_with(
@@ -1041,7 +1041,7 @@ fn predict_compound_average_pred0_into<T: ReconSample, O: CompoundAverageOutput>
         pred0,
         plane.block_w,
     )?;
-    O::predict_second(
+    predict_compound_average_second(
         backend,
         &plane.views[1],
         &params[1],
@@ -1065,8 +1065,7 @@ struct CompoundPlanePrediction {
 
 pub(crate) struct McScratch {
     compound_predictions: [Vec<i32>; 2],
-    initial_luma_predictions: Vec<u16>,
-    samples: [Option<Box<dyn std::any::Any + Send>>; 2],
+    samples: [crate::support::reusable_scratch::ErasedVecSlot; 2],
 }
 
 impl Default for McScratch {
@@ -1075,9 +1074,6 @@ impl Default for McScratch {
             compound_predictions: core::array::from_fn(|_| {
                 Vec::with_capacity(MAX_MC_BLOCK_SAMPLES)
             }),
-            initial_luma_predictions: Vec::with_capacity(
-                2 * MAX_REFINEMV_PREDICTION_DIM * MAX_REFINEMV_PREDICTION_DIM,
-            ),
             samples: [None, None],
         }
     }
@@ -1101,7 +1097,6 @@ impl McScratch {
     pub(crate) const fn empty() -> Self {
         Self {
             compound_predictions: [Vec::new(), Vec::new()],
-            initial_luma_predictions: Vec::new(),
             samples: [None, None],
         }
     }
@@ -1129,11 +1124,6 @@ impl McScratch {
             std::mem::swap(&mut active, &mut self.compound_predictions);
             slot.set(Some(active));
         });
-        INITIAL_LUMA_PREDICTIONS.with(|slot| {
-            let mut active = slot.take().unwrap_or_default();
-            std::mem::swap(&mut active, &mut self.initial_luma_predictions);
-            slot.set(Some(active));
-        });
         MC_SAMPLES_RECYCLER.with(|slot| {
             std::mem::swap(&mut *slot.borrow_mut(), &mut self.samples);
         });
@@ -1144,10 +1134,8 @@ std::thread_local! {
     static MC_INSTALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMPOUND_PREDICTION_BUFFERS: std::cell::Cell<Option<[Vec<i32>; 2]>> =
         const { std::cell::Cell::new(None) };
-    static INITIAL_LUMA_PREDICTIONS: std::cell::Cell<Option<Vec<u16>>> =
-        const { std::cell::Cell::new(None) };
-    static MC_SAMPLES_RECYCLER: std::cell::RefCell<[Option<Box<dyn std::any::Any + Send>>; 2]> =
-        std::cell::RefCell::new([None, None]);
+    static MC_SAMPLES_RECYCLER: std::cell::RefCell<[crate::support::reusable_scratch::ErasedVecSlot; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
 }
 
 fn take_mc_samples<T: Send + 'static>() -> Vec<T> {
@@ -1187,29 +1175,6 @@ fn with_compound_primary_prediction<R>(
         }
         let result = predict(&mut buffers[0][..len]);
         slot.set(Some(buffers));
-        result
-    })
-}
-
-fn with_initial_luma_predictions<R>(
-    width: usize,
-    height: usize,
-    predict: impl FnOnce(&mut [u16], &mut [u16]) -> Result<R>,
-) -> Result<R> {
-    let len = width
-        .checked_mul(height)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "initial luma prediction sample count",
-        })?;
-    let storage_len = len.checked_mul(2).ok_or(ReconError::ArithmeticOverflow {
-        context: "paired initial luma prediction sample count",
-    })?;
-    INITIAL_LUMA_PREDICTIONS.with(|slot| {
-        let mut storage = slot.take().unwrap_or_default();
-        storage.resize(storage_len, 0);
-        let (pred0, pred1) = storage.split_at_mut(len);
-        let result = predict(pred0, pred1);
-        slot.set(Some(storage));
         result
     })
 }

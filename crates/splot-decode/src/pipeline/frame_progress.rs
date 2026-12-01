@@ -284,6 +284,7 @@ pub(crate) struct PublishedPlane<'a, T> {
     pub(crate) samples: &'a [T],
     pub(crate) stride: usize,
     pub(crate) size: PlaneSize,
+    pub(crate) rows: usize,
 }
 
 /// One pending frame's filtered workspace and its published-row watermark.
@@ -567,6 +568,11 @@ impl<T: ReconSample> FrameProgress<T> {
         let readable = self.readable_rows(plane, self.published_luma_rows());
         let rows = rows.min(readable).min(storage.height);
         let len = rows.checked_mul(storage.stride)?.min(storage.len);
+        let rows = if len == rows * storage.stride {
+            rows
+        } else {
+            len / storage.stride
+        };
         let samples = unsafe {
             // SAFETY: rows below W of a slot-bounded allocation; see the doc above.
             slice::from_raw_parts(storage.samples.as_ptr(), len)
@@ -575,6 +581,7 @@ impl<T: ReconSample> FrameProgress<T> {
             samples,
             stride: storage.stride,
             size: storage.size,
+            rows,
         })
     }
 

@@ -2441,7 +2441,7 @@ pub(crate) use block::{
 pub use compound::CompoundMode;
 use cross_frame::{ResolvedCdfLoad, resolve_cdf_load};
 pub(crate) use find_mv_stack::{
-    FixedStack, MotionFieldLayout, OwnedTrajectoryFields, OwnedTrajectoryScratch,
+    ChunkLanes, FixedStack, MotionFieldLayout, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalMotionBlock, TemporalMotionField, TemporalMvContext,
 };
 pub(crate) use find_mv_stack::{GridEdge, TIP_REF_FRAME};

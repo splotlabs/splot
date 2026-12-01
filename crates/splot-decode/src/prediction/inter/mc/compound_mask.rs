@@ -140,16 +140,6 @@ fn predict_planes<T: ReconSample>(
             )
         {
             write_plane(sink, plane, target, |output, stride| {
-                if let Some(output) = T::u8_slice_mut(&mut *output) {
-                    return predict_unscaled_or_two_call(
-                        backend,
-                        &translation,
-                        cwp_weight,
-                        output,
-                        stride,
-                    );
-                }
-                let output = T::u16_slice_mut(output).ok_or(unsupported::<T>(bit_depth))?;
                 predict_unscaled_or_two_call(backend, &translation, cwp_weight, output, stride)
             })?;
             continue;
@@ -234,8 +224,7 @@ fn blend_plane<T: ReconSample>(
     }
     let luma_diff = match block.blend {
         CompoundBlend::DiffWeighted { inverse } if layout.plane == PlaneId::Y => Some(inverse),
-        CompoundBlend::DiffWeighted { .. } => None,
-        CompoundBlend::Wedge { index, sign } => {
+        CompoundBlend::Wedge { index, sign } if layout.plane != PlaneId::V => {
             let (luma, wedge) = ((block.rect.luma_w, block.rect.luma_h), (index.into(), sign));
             wedge_mask_into_with(
                 backend,
@@ -247,10 +236,13 @@ fn blend_plane<T: ReconSample>(
             )?;
             None
         }
-        CompoundBlend::Average { .. } => {
+        CompoundBlend::Average { .. } if layout.plane != PlaneId::V => {
             implicit_mask_map(grown(mask, len), w, layout.scalings, layout.frame);
             None
         }
+        CompoundBlend::DiffWeighted { .. }
+        | CompoundBlend::Wedge { .. }
+        | CompoundBlend::Average { .. } => None,
     };
     if let Some(inverse) = luma_diff {
         let chroma = block.has_chroma && !block.sub8x8_chroma;

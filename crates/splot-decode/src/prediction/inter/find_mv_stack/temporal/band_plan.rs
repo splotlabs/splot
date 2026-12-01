@@ -21,7 +21,6 @@ use super::{
 pub(super) struct BandedTemporalContext {
     pub(super) layout: MotionFieldLayout,
     pub(super) bands: Vec<TemporalBandSlot>,
-    pub(super) lanes: Mutex<Box<ChunkLanes>>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +185,9 @@ impl TemporalBandPlan {
                 .map(DecodeBuffers::take_trajectory_scratch)
                 .unwrap_or_default()
         });
+        let mut lanes = buffers
+            .map(DecodeBuffers::take_temporal_chunk_lanes)
+            .unwrap_or_else(|| Box::new(ChunkLanes::default()));
         let mut spare_trajectories = storage.spare_trajectories.take();
         let outcome = (|| -> crate::Result<Option<OwnedTrajectoryFields>> {
             let mut trajectories = if let Some(scratch) = scratch.as_mut() {
@@ -213,7 +215,6 @@ impl TemporalBandPlan {
                     height8: self.layout.height8(),
                     row_base: rows.start,
                 };
-                let mut lanes = banded.lanes.lock();
                 for (pass, projection) in self.projections.iter().flatten().enumerate() {
                     if index >= projection.source_layout.band_count() {
                         continue;
@@ -239,7 +240,6 @@ impl TemporalBandPlan {
                         &mut output,
                     );
                 }
-                drop(lanes);
                 if self.tip_mode {
                     if let Some(references) = self.tip {
                         prepare_tip_field(
@@ -274,8 +274,11 @@ impl TemporalBandPlan {
             }
             Ok(finished)
         })();
-        if let (Some(buffers), Some(scratch)) = (buffers, scratch) {
-            buffers.give_trajectory_scratch(scratch);
+        if let Some(buffers) = buffers {
+            buffers.give_temporal_chunk_lanes(lanes);
+            if let Some(scratch) = scratch {
+                buffers.give_trajectory_scratch(scratch);
+            }
         }
         let mut result = TemporalBandResult {
             row_base8: rows.start,

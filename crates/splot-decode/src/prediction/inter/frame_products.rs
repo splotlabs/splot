@@ -117,6 +117,7 @@ pub(crate) struct FrameProductWriters {
     frame_cdfs: Option<Arc<FrameCdfSubset>>,
     ccso_grid: Option<Arc<CcsoUnitGrid>>,
     segment_ids: Option<Arc<FrameSegmentIdMap>>,
+    segment_id_pool: Option<Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
     settled: bool,
 }
 
@@ -152,6 +153,7 @@ impl FrameProducts {
             frame_cdfs,
             ccso_grid,
             segment_ids,
+            segment_id_pool: None,
             settled: false,
         })
     }
@@ -166,6 +168,13 @@ impl FrameProductWriters {
     pub(crate) fn fresh() -> Option<Self> {
         FrameProducts::default().claim()
     }
+    pub(crate) fn set_segment_id_pool(
+        &mut self,
+        pool: Arc<crate::support::decode_buffers::SegmentIdCellPool>,
+    ) {
+        self.segment_id_pool = Some(pool);
+    }
+
     pub(crate) fn handles(&self) -> FrameProducts {
         self.handles.clone()
     }
@@ -188,15 +197,16 @@ impl FrameProductWriters {
     ) -> crate::Result<Option<&mut FrameSegmentIdMap>> {
         if !enabled {
             match self.segment_ids.as_mut().and_then(Arc::get_mut) {
-                Some(map) => *map = FrameSegmentIdMap::default(),
+                Some(map) => map.clear_empty(),
                 None => self.segment_ids = Some(Arc::default()),
             }
             return Ok(None);
         }
         if self.segment_ids.is_none() {
-            self.segment_ids = Some(Arc::new(super::block::frame_segment_id_map(
-                mi_rows, mi_cols,
-            )?));
+            self.segment_ids = Some(Arc::new(
+                FrameSegmentIdMap::new_pooled(mi_rows, mi_cols, self.segment_id_pool.clone())
+                    .map_err(|error| super::block::segment_map_error(&error))?,
+            ));
         }
         let output = Arc::get_mut(
             self.segment_ids
@@ -216,9 +226,10 @@ impl FrameProductWriters {
     ) -> crate::Result<()> {
         if self.segment_ids.is_none() {
             let (mi_rows, mi_cols) = previous.dimensions();
-            self.segment_ids = Some(Arc::new(super::block::frame_segment_id_map(
-                mi_rows, mi_cols,
-            )?));
+            self.segment_ids = Some(Arc::new(
+                FrameSegmentIdMap::new_pooled(mi_rows, mi_cols, self.segment_id_pool.clone())
+                    .map_err(|error| super::block::segment_map_error(&error))?,
+            ));
         }
         let output = Arc::get_mut(
             self.segment_ids

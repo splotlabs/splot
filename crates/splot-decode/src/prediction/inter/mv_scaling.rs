@@ -18,8 +18,6 @@ pub(crate) struct PlaneScaling {
     pub(crate) step_y: i32,
     pub(crate) scale_x: i32,
     pub(crate) scale_y: i32,
-    pub(crate) first_x: i32,
-    pub(crate) first_y: i32,
     pub(crate) last_x: i32,
     pub(crate) last_y: i32,
 }
@@ -41,8 +39,8 @@ impl PlaneScaling {
             start_y: self.start_y,
             step_x: self.step_x,
             step_y: self.step_y,
-            first_x: self.first_x,
-            first_y: self.first_y,
+            first_x: 0,
+            first_y: 0,
             last_x: self.last_x,
             last_y: self.last_y,
             bit_depth,
@@ -236,8 +234,6 @@ fn derive_plane_scaling_from_scale(
             step_y: 1 << SCALE_SUBPEL_BITS,
             scale_x,
             scale_y,
-            first_x: 0,
-            first_y: 0,
             last_x,
             last_y,
         };
@@ -263,8 +259,6 @@ fn derive_plane_scaling_from_scale(
         step_y: round2_signed_i32(scale_y, REF_SCALE_SHIFT - SCALE_SUBPEL_BITS),
         scale_x,
         scale_y,
-        first_x: 0,
-        first_y: 0,
         last_x,
         last_y,
     }

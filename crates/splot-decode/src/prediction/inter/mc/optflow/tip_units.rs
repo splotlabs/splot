@@ -71,6 +71,7 @@ pub(crate) fn refine_tip_units<T: ReconSample>(
             block,
             candidates,
             cells,
+            search,
             (columns, unit_size),
             offset,
         )?;
@@ -120,6 +121,7 @@ pub(crate) fn refine_tip_units<T: ReconSample>(
 
 /// The cells of units without optical flow: each unit's § 7.13.3.6 search
 /// result when the block searches, else its candidates.
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn search_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -127,6 +129,7 @@ fn search_tip_units<T: ReconSample>(
     block: &CompoundMcBlock<'_, T>,
     candidates: &[[MotionVector; 2]],
     cells: &mut Vec<MotionCell>,
+    search: &mut super::super::refinemv::TipSearchScratch,
     (columns, unit_size): (usize, usize),
     offset: ByteOffset,
 ) -> Result<()> {
@@ -139,7 +142,14 @@ fn search_tip_units<T: ReconSample>(
             unit_size,
         );
         cells.push(MotionCell::from_refinemv(if block.search_refinemv {
-            super::super::refinemv::search_refinemv(backend, &mut luma, block, (rect, mvs))?
+            super::super::refinemv::search_unit(
+                backend,
+                &mut luma,
+                (rect, mvs, !block.refinemv_switchable),
+                &mut search.windows,
+                &mut search.predictions,
+            )?
+            .0
         } else {
             mvs
         }));
@@ -257,52 +267,13 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
     /// Predicts one plane of `W` x `H` cells into the visible rectangle `outputs[0]`, and for U
     /// the V plane into `outputs[1]` from the same placements. A cell past the storage edge is
     /// predicted whole and stored clipped; only `WIDE` (16x16) units merge full-pel runs per row.
+    #[inline(never)]
     fn plane<const W: usize, const H: usize, const WIDE: bool>(
         &self,
         plane: PlaneId,
-        outputs: [(&mut [T], usize); 2],
+        mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
         edge: bool,
-    ) -> Result<()> {
-        if edge {
-            self.typed_plane::<W, H, WIDE, true>(plane, outputs, program)
-        } else {
-            self.typed_plane::<W, H, WIDE, false>(plane, outputs, program)
-        }
-    }
-
-    #[inline(never)]
-    fn typed_plane<const W: usize, const H: usize, const WIDE: bool, const EDGE: bool>(
-        &self,
-        plane: PlaneId,
-        outputs: [(&mut [T], usize); 2],
-        program: &mut GridProgram,
-    ) -> Result<()> {
-        let [(first, first_stride), (second, second_stride)] = outputs;
-        if let (Some(first), Some(second)) = (T::u8_slice_mut(first), T::u8_slice_mut(second)) {
-            let outputs = [(first, first_stride), (second, second_stride)];
-            return self.plane_into::<_, W, H, WIDE, EDGE>(plane, outputs, program);
-        }
-        match (T::u16_slice_mut(first), T::u16_slice_mut(second)) {
-            (Some(first), Some(second)) => {
-                let outputs = [(first, first_stride), (second, second_stride)];
-                self.plane_into::<_, W, H, WIDE, EDGE>(plane, outputs, program)
-            }
-            _ => Err(DecodeHeaderStateError::InvalidInterTipPredictionState.into()),
-        }
-    }
-
-    fn plane_into<
-        O: CompoundAverageOutput,
-        const W: usize,
-        const H: usize,
-        const WIDE: bool,
-        const EDGE: bool,
-    >(
-        &self,
-        plane: PlaneId,
-        mut outputs: [(&mut [O], usize); 2],
-        program: &mut GridProgram,
     ) -> Result<()> {
         let unit = if WIDE { 16 } else { 8 };
         let sub = (u32::from(W < unit), u32::from(H < unit));
@@ -345,7 +316,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                 .block_h
                 .min(frame.1.saturating_sub(prediction.plane_y)),
         ];
-        if EDGE != (visible != [prediction.block_w, prediction.block_h]) {
+        if edge != (visible != [prediction.block_w, prediction.block_h]) {
             return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
         let grid = GridBlock {
@@ -358,7 +329,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
         };
         let views = [Some(&prediction.views), second.as_ref()];
         if self.motion.fullpel_runs
-            && !EDGE
+            && !edge
             && let Some([params0, params1]) = uniform_fullpel_params(
                 &prediction,
                 cells,
@@ -369,7 +340,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
             )
         {
             let whole = |views: Option<&[ReferencePlaneView<'_, T>; 2]>,
-                         (output, stride): &mut (&mut [O], usize)| {
+                         (output, stride): &mut (&mut [T], usize)| {
                 views.map_or(Ok(true), |views| {
                     splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         self.backend,
@@ -395,7 +366,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
         } = program;
         program.clear();
         let run = |program: &mut CompoundCells,
-                   outputs: &mut [(&mut [O], usize); 2],
+                   outputs: &mut [(&mut [T], usize); 2],
                    pred: &mut Pred,
                    intermediate: &mut Intermediate|
          -> Result<()> {
@@ -413,14 +384,14 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
             program.clear();
             Ok(())
         };
-        let runs = WIDE && self.motion.fullpel_runs && !EDGE;
+        let runs = WIDE && self.motion.fullpel_runs && !edge;
         let luma = views[1].is_none();
         let rows = cells
             .chunks_exact(columns)
             .zip(candidates.chunks_exact(columns));
         for (index, (row_cells, row_candidates)) in rows.enumerate() {
             let row = index * H;
-            if EDGE && row >= visible[1] {
+            if edge && row >= visible[1] {
                 break;
             }
             let mut merged = [0, u64::from(WIDE && luma).wrapping_neg()];
@@ -450,7 +421,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                     continue;
                 }
                 let col = col * W;
-                if EDGE && col >= visible[0] {
+                if edge && col >= visible[0] {
                     break;
                 }
                 let (placements, uniform) = unscaled_cell_placements(
@@ -462,8 +433,8 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                     self.check_uniform,
                     frame,
                 );
-                let edge = EDGE && (col + W > visible[0] || row + H > visible[1]);
-                if uniform && W == H && W <= 8 && !edge && (!WIDE || skip == [false, luma]) {
+                let cell_edge = edge && (col + W > visible[0] || row + H > visible[1]);
+                if uniform && W == H && W <= 8 && !cell_edge && (!WIDE || skip == [false, luma]) {
                     if !program.push([row, col], placements) {
                         run(program, &mut outputs, pred, intermediate)?;
                         program.push([row, col], placements);
@@ -482,7 +453,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                     else {
                         continue;
                     };
-                    if !edge {
+                    if !cell_edge {
                         predict_grid_cell(
                             self.backend,
                             views,
@@ -495,7 +466,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                         )?;
                         continue;
                     }
-                    let mut staged = [O::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
+                    let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
                     predict_grid_cell(
                         self.backend,
                         views,
