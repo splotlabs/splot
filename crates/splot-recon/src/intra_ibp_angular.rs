@@ -311,7 +311,6 @@ fn blend_rows<S: Simd, O: IntraLaneSample, const W: usize>(
     let row_weights = |row: usize| &weights[(row >> r_shift) & (IBP_WEIGHT_SIZE - 1)];
     let mut expanded = [0u16; W];
     let mut expanded_row = usize::MAX;
-    let mut group = [0u16; 16];
     for (index, (target, source)) in primary
         .as_chunks_mut::<16>()
         .0
@@ -328,6 +327,7 @@ fn blend_rows<S: Simd, O: IntraLaneSample, const W: usize>(
                         *lanes = row(r);
                     }
                 }
+                let mut group = [0u16; 16];
                 if width == 4 {
                     expand::<4>(&mut group, |r| {
                         row_weights(row + r)

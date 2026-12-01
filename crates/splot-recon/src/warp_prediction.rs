@@ -744,10 +744,6 @@ const EXT_WARP_TAPS: usize = 6;
 /// AV2 § 3 `EXT_WARP_ROUND_BITS` = `WARPEDMODEL_PREC_BITS - EXT_WARP_PHASES_LOG2`.
 const EXT_WARP_ROUND_BITS: u32 = 10;
 /// Horizontal-pass rows the scaled extended warp can need.
-///
-/// § 7.11.3 admits at most a 2x reference-to-current scale, which spans
-/// `3 * 2 + 1 + EXT_WARP_TAPS = 13` rows; the bound leaves room well past that
-/// and turns anything beyond it into a typed error instead of an allocation.
 const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
 
 /// Reports whether the § 7.13.3.21 setup-shear process accepts a warp model,
@@ -958,42 +954,51 @@ fn ext_warp_predict_scaled<T: ReconSample>(
         .ok_or(ReconError::ArithmeticOverflow {
             context: "scaled extended-warp intermediate height",
         })?;
-    let mut storage = [0i32; MAX_EXT_WARP_INTERMEDIATE_ROWS * 4];
-    let intermediate = &mut storage[..intermediate_height * 4];
-    for k in 0..intermediate_height {
+    let mut storage = [[0i32; 4]; MAX_EXT_WARP_INTERMEDIATE_ROWS];
+    let intermediate = &mut storage[..intermediate_height];
+    let mut horiz_cols = [0i64; 4];
+    let mut horiz_taps = [&EXT_WARPED_FILTERS[0]; 4];
+    for l in 0..4 {
+        let sample_x = x4 + step_x * l as i64;
+        horiz_cols[l] = sample_x >> WARPEDMODEL_PREC_BITS;
+        horiz_taps[l] = phase(sample_x & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
+    }
+    for (k, row_out) in intermediate.iter_mut().enumerate() {
+        let int_y = iy4 + k as i64 - 2;
         for l in 0..4 {
-            let sample_x = x4 + step_x * l as i64;
-            let int_x = sample_x >> WARPEDMODEL_PREC_BITS;
-            let taps_x = phase(sample_x & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
-            let int_y = iy4 + k as i64 - 2;
+            let int_x = horiz_cols[l];
             let mut sum = 0i32;
-            for (m, &tap) in taps_x.iter().enumerate() {
+            for (m, &tap) in horiz_taps[l].iter().enumerate() {
                 sum += tap * fetch(int_y, int_x - 2 + m as i64);
             }
-            intermediate[k * 4 + l] = round2_i32(sum, INTER_ROUND0);
+            row_out[l] = round2_i32(sum, INTER_ROUND0);
         }
     }
     let mut out = [0i32; 16];
-    for l in 0..4 {
-        for k in 0..4 {
-            let sample_y = y4 + step_y * k as i64;
-            let row = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4).map_err(|_| {
-                ReconError::ArithmeticOverflow {
-                    context: "scaled extended-warp intermediate row",
-                }
-            })?;
-            let taps_y = phase(sample_y & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
-            let mut sum = 0i32;
-            for (m, &tap) in taps_y.iter().enumerate() {
-                let value =
-                    intermediate
-                        .get((row + m) * 4 + l)
-                        .ok_or(ReconError::ArithmeticOverflow {
-                            context: "scaled extended-warp intermediate access",
-                        })?;
-                sum += tap * value;
+    let round_add = 1i32 << (round1 - 1);
+    for k in 0..4 {
+        let sample_y = y4 + step_y * k as i64;
+        let row = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4).map_err(|_| {
+            ReconError::ArithmeticOverflow {
+                context: "scaled extended-warp intermediate row",
             }
-            out[k * 4 + l] = round2_i32(sum, round1);
+        })?;
+        let taps_y = phase(sample_y & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
+        let window =
+            intermediate
+                .get(row..row + EXT_WARP_TAPS)
+                .ok_or(ReconError::ArithmeticOverflow {
+                    context: "scaled extended-warp intermediate access",
+                })?;
+        let mut sums = [0i32; 4];
+        for (src_row, &tap) in window.iter().zip(taps_y) {
+            for l in 0..4 {
+                sums[l] += tap * src_row[l];
+            }
+        }
+        let dst = &mut out[k * 4..k * 4 + 4];
+        for l in 0..4 {
+            dst[l] = (sums[l] + round_add) >> round1;
         }
     }
     Ok(out)
@@ -1119,7 +1124,6 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
     store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
     let projected = project_section_center(params)?;
-    let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
     let origin = interior_warp_source_origin(reference, params, &projected);
     if !(shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some())
         && let Some(rows) =
@@ -1131,12 +1135,30 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
         }
         return Ok(());
     }
+    let vertical_two_tap = if shear.gamma == 0 && shear.delta == 0 {
+        two_tap_phase(projected.sy4)
+    } else {
+        None
+    };
+    let row_range = if vertical_two_tap.is_some() {
+        TWO_TAP_FIRST..TWO_TAP_FIRST + WARPED_BLOCK_SIZE + 1
+    } else {
+        0..WARP_INTERMEDIATE_ROWS
+    };
+    let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
     if let Some(source_origin) = origin {
         if shear.alpha == 0
             && shear.beta == 0
             && let Some(high) = two_tap_phase(projected.sx4)
         {
-            two_tap_intermediate(simd, reference, source_origin, high, &mut intermediate);
+            two_tap_intermediate(
+                simd,
+                reference,
+                source_origin,
+                high,
+                row_range,
+                &mut intermediate,
+            );
         } else if shear.alpha != 0 && shear.beta == 0 {
             row_invariant_intermediate(
                 simd,
@@ -1144,6 +1166,7 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
                 shear,
                 &projected,
                 source_origin,
+                row_range,
                 &mut intermediate,
             );
         } else {
@@ -1153,6 +1176,7 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
                 shear,
                 &projected,
                 source_origin,
+                row_range,
                 &mut intermediate,
             );
         }
@@ -1163,13 +1187,11 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
             params.bounds(),
             shear,
             &projected,
+            row_range,
             &mut intermediate,
         );
     }
-    if shear.gamma == 0
-        && shear.delta == 0
-        && let Some(high) = two_tap_phase(projected.sy4)
-    {
+    if let Some(high) = vertical_two_tap {
         return two_tap_output(simd, high, &intermediate, round1, store);
     }
     if shear.gamma != 0 && shear.delta == 0 {
@@ -1188,6 +1210,7 @@ fn row_invariant_intermediate<S: Simd, T: ReconSample>(
     shear: &Shear,
     projected: &ProjectedCenter,
     (first_col, first_row): (usize, usize),
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
     splot_core::in_scope!(simd, {
@@ -1198,10 +1221,10 @@ fn row_invariant_intermediate<S: Simd, T: ReconSample>(
                 |col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4)),
             ),
         );
-        for (row, intermediate) in intermediate.iter_mut().enumerate() {
+        for row in row_range {
             let [lo, hi] = warp_span(simd, reference.row(first_row + row), first_col);
             let sum = tap_sum(sliding_windows(lo, hi), &weights);
-            *intermediate = round_intermediate(sum).to_array();
+            intermediate[row] = round_intermediate(sum).to_array();
         }
     });
 }
@@ -1270,17 +1293,18 @@ fn two_tap_intermediate<S: Simd, T: ReconSample>(
     reference: &ReferencePlaneView<'_, T>,
     (first_col, first_row): (usize, usize),
     high: usize,
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
     splot_core::in_scope!(simd, {
-        for (row, intermediate) in intermediate.iter_mut().enumerate() {
+        for row in row_range {
             let source = reference.row(first_row + row);
             let start = first_col + TWO_TAP_FIRST;
             let load = {
                 #[inline(always)]
                 |col| warp_source_lanes(simd, source, col)
             };
-            *intermediate = two_tap_horizontal(load, start, high).into();
+            intermediate[row] = two_tap_horizontal(load, start, high).into();
         }
     });
 }
@@ -1597,10 +1621,10 @@ fn clamped_span<S: Simd, T: ReconSample>(
     source: &[T],
     (start, bytes): (usize, u8x32<S>),
 ) -> (i16x8<S>, i16x8<S>) {
-    let mut padded = [T::default(); 16];
     let [lo, hi] = if source.len() >= 16 {
         warp_span(simd, source, start)
     } else {
+        let mut padded = [T::default(); 16];
         padded[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-pad a plane row narrower than one warp span
         warp_span(simd, &padded, 0)
     };
@@ -1617,17 +1641,18 @@ fn build_intermediate<S: Simd, T: ReconSample>(
     [first_x, first_y, last_x, last_y]: [i32; 4],
     shear: &Shear,
     projected: &ProjectedCenter,
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
     splot_core::in_scope!(simd, {
         let first_col = projected.x4_int.saturating_sub(7);
         let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
-        for i1 in -7i32..8 {
+        for idx in row_range {
+            let i1 = idx as i32 - 7;
             let row = (projected.y4_int + i1).clamp(first_y, last_y);
             let span = clamped_span(simd, reference.row(row as usize), columns);
             let sx = projected.sx4 + shear.beta * i1;
-            intermediate[(i1 + 7) as usize] =
-                horizontal_row(simd, [span.0, span.1], sx, shear.alpha).into();
+            intermediate[idx] = horizontal_row(simd, [span.0, span.1], sx, shear.alpha).into();
         }
     });
 }
@@ -1639,13 +1664,14 @@ fn build_interior_intermediate<S: Simd, T: ReconSample>(
     shear: &Shear,
     projected: &ProjectedCenter,
     (first_col, first_row): (usize, usize),
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
     splot_core::in_scope!(simd, {
-        for (row, intermediate) in intermediate.iter_mut().enumerate() {
+        for row in row_range {
             let sx = projected.sx4 + shear.beta * (row as i32 - 7);
             let span = warp_span(simd, reference.row(first_row + row), first_col);
-            *intermediate = horizontal_row(simd, span, sx, shear.alpha).into();
+            intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
         }
     });
 }

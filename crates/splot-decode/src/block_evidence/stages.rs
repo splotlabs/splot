@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use splot_recon::{
     BitDepth, CurrentFrameSurface, IntraRectBlockSize, PlaneId, PlaneRect, ReconSample,
@@ -220,6 +221,8 @@ pub(super) fn reference<T: ReconSample>(
     });
 }
 
+static ACTIVE_STAGE_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static RECON_CAPTURE: RefCell<Option<Arc<BlockEvidenceState>>> = const { RefCell::new(None) };
 }
@@ -228,6 +231,7 @@ pub(crate) struct ReconStageScope(Option<Arc<BlockEvidenceState>>);
 
 impl ReconStageScope {
     pub(crate) fn install(capture: Arc<BlockEvidenceState>) -> Self {
+        ACTIVE_STAGE_CAPTURES.fetch_add(1, Ordering::Relaxed);
         Self(RECON_CAPTURE.replace(Some(capture)))
     }
 }
@@ -235,14 +239,21 @@ impl ReconStageScope {
 impl Drop for ReconStageScope {
     fn drop(&mut self) {
         RECON_CAPTURE.replace(self.0.take());
+        ACTIVE_STAGE_CAPTURES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 pub(crate) fn selected_plane() -> Option<PlaneId> {
+    if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     RECON_CAPTURE.with_borrow(|state| Some(state.as_ref()?.stage_region()?.0))
 }
 
 pub(crate) fn captures_block(plane: PlaneId, rect: Option<PlaneRect>) -> bool {
+    if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     RECON_CAPTURE.with_borrow(|state| {
         state
             .as_ref()
@@ -264,6 +275,9 @@ pub(crate) fn transform_samples(
     applied: bool,
     mut sample: impl FnMut(usize, usize) -> Option<i32>,
 ) {
+    if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     if let Some(rect) = rect
         && let Some(state) = RECON_CAPTURE.with_borrow(Clone::clone)
     {
@@ -277,6 +291,9 @@ pub(crate) fn skip_inter_residual(
     block: &crate::prediction::inter::InterResidualBlock,
     (log2_width, log2_height): (u32, u32),
 ) {
+    if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     if let Ok(size) = IntraRectBlockSize::new(log2_width as u8, log2_height as u8) {
         skip_residual(
             block.plane,
@@ -294,6 +311,9 @@ pub(crate) fn surface_prediction<T: ReconSample>(
     plane: PlaneId,
     rect: PlaneRect,
 ) {
+    if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let Some(state) = RECON_CAPTURE.with_borrow(Clone::clone) else {
         return;
     };

@@ -36,7 +36,6 @@ pub(crate) struct GeneralIntraReconScratch<T: ReconSample> {
     pub(crate) cfl_luma_ac: Vec<i16>,
     pub(crate) cfl_prediction: Vec<T>,
     pub(crate) mhccp_chroma: [Vec<u16>; 2],
-    pub(crate) paeth_edges: [Vec<T>; 2],
 }
 
 impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
@@ -46,7 +45,6 @@ impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
             cfl_luma_ac: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             cfl_prediction: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             mhccp_chroma: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),
-            paeth_edges: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),
         }
     }
 }

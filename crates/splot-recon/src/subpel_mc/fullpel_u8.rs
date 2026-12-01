@@ -440,14 +440,6 @@ fn validate_subpel_u8_output(
             actual: output.len(),
         });
     }
-    if params.first_x > params.last_x || params.first_y > params.last_y {
-        return Err(ReconError::SubpelReferenceBoundsInvalid {
-            first_x: params.first_x,
-            first_y: params.first_y,
-            last_x: params.last_x,
-            last_y: params.last_y,
-        });
-    }
     Ok(intermediate_height)
 }
 
