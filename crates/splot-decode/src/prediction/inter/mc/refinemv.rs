@@ -777,13 +777,9 @@ fn tip_search<'a, T: ReconSample>(
         row: candidate.row - SEARCH_PADDING,
         col: candidate.col - SEARCH_PADDING,
     };
-    let [pred0, pred1] = predictions;
-    let (Some(pred0), Some(pred1)) = (
-        pred0.first_chunk_mut::<TIP_PREDICTION_AREA>(),
-        pred1.first_chunk_mut::<TIP_PREDICTION_AREA>(),
-    ) else {
-        return Err(crate::DecodeHeaderStateError::InvalidBlockGeometry.into());
-    };
+    let [pred0, pred1] = predictions
+        .each_mut()
+        .map(|prediction| &mut prediction[..TIP_PREDICTION_AREA]);
     for (((luma, carry), candidate), prediction) in luma
         .iter_mut()
         .zip(carries.iter_mut())
@@ -833,8 +829,8 @@ fn tip_search<'a, T: ReconSample>(
 /// `best_sad` did not keep the centre.
 fn search_tip_refinemv_offset<S: Simd>(
     simd: S,
-    pred0: &[u16; TIP_PREDICTION_AREA],
-    pred1: &[u16; TIP_PREDICTION_AREA],
+    pred0: &[u16],
+    pred1: &[u16],
     mut best_sad: u32,
     bit_depth: splot_recon::BitDepth,
 ) -> (i32, i32) {
@@ -854,13 +850,7 @@ fn search_tip_refinemv_offset<S: Simd>(
 /// fixed row offset. Six differences of ten-bit samples fit in a signed lane.
 /// The final dot product counts only the twelve active columns.
 #[inline]
-fn tip_refinemv_sad<S: Simd>(
-    simd: S,
-    pred0: &[u16; TIP_PREDICTION_AREA],
-    pred1: &[u16; TIP_PREDICTION_AREA],
-    dx: i32,
-    dy: i32,
-) -> u32 {
+fn tip_refinemv_sad<S: Simd>(simd: S, pred0: &[u16], pred1: &[u16], dx: i32, dy: i32) -> u32 {
     splot_core::in_scope!(simd, {
         const STEP: usize = 2 * TIP_PREDICTION_SIZE;
         const SPAN: usize = 5 * STEP + 16;
