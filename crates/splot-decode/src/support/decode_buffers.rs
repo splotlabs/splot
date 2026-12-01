@@ -15,29 +15,51 @@ use crate::prediction::inter::{
 
 const MAX_POOLED_ITEMS: usize = 16;
 const MAX_POOLED_BYTES: usize = 16 << 20;
+const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
+
+#[derive(Debug)]
+struct PoolState<T> {
+    items: Vec<(T, usize)>,
+    total_bytes: usize,
+}
+
+impl<T> Default for PoolState<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+}
 
 /// Byte-capped LIFO pool shared by one decode context.
 #[derive(Debug)]
-pub(crate) struct BufferPool<T>(Mutex<Vec<T>>);
+pub(crate) struct BufferPool<T>(Mutex<PoolState<T>>);
 
 impl<T> Default for BufferPool<T> {
     fn default() -> Self {
-        Self(Mutex::new(Vec::new()))
+        Self(Mutex::new(PoolState::default()))
     }
 }
 
 impl<T> BufferPool<T> {
     pub(crate) fn take(&self) -> Option<T> {
-        self.0.lock().pop()
+        let mut state = self.0.lock();
+        let (item, bytes) = state.items.pop()?;
+        state.total_bytes = state.total_bytes.saturating_sub(bytes);
+        Some(item)
     }
 
     pub(crate) fn give(&self, item: T, capacity_bytes: usize) {
         if capacity_bytes == 0 || capacity_bytes > MAX_POOLED_BYTES {
             return;
         }
-        let mut items = self.0.lock();
-        if items.len() < MAX_POOLED_ITEMS {
-            items.push(item);
+        let mut state = self.0.lock();
+        if state.items.len() < MAX_POOLED_ITEMS
+            && state.total_bytes.saturating_add(capacity_bytes) <= MAX_POOL_TOTAL_BYTES
+        {
+            state.total_bytes += capacity_bytes;
+            state.items.push((item, capacity_bytes));
         }
     }
 }
@@ -69,6 +91,14 @@ pub(crate) struct DecodeBuffers {
     trajectory_scratch: BufferPool<OwnedTrajectoryScratch>,
     trajectory_fields: BufferPool<OwnedTrajectoryFields>,
     temporal_cells: Arc<TemporalCellPool>,
+}
+
+impl core::fmt::Debug for DecodeBuffers {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DecodeBuffers")
+            .finish_non_exhaustive()
+    }
 }
 
 /// The lengths of a superblock unit's large row lists.
@@ -229,5 +259,18 @@ mod tests {
         }
         assert_eq!(popped.len(), MAX_POOLED_ITEMS);
         assert_eq!(popped.first().copied(), Some((MAX_POOLED_ITEMS - 1) as u32));
+
+        let per_item = MAX_POOLED_BYTES;
+        let expected_fit = MAX_POOL_TOTAL_BYTES / per_item;
+        for value in 0..(expected_fit + 2) {
+            pool.give(value as u32, per_item);
+        }
+        let mut big = Vec::new();
+        while let Some(item) = pool.take() {
+            big.push(item);
+        }
+        assert_eq!(big.len(), expected_fit);
+        pool.give(99, per_item);
+        assert_eq!(pool.take(), Some(99));
     }
 }

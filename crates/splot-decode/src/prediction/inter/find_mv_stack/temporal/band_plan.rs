@@ -35,6 +35,7 @@ pub(super) struct TemporalBandSlot {
 pub(super) struct TemporalBandResult {
     pub(super) row_base8: usize,
     pub(super) field: Vec<ProjectedTemporalMotionCell>,
+    pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
 }
 
 pub(crate) struct TemporalBandPlan {
@@ -179,15 +180,18 @@ impl TemporalBandPlan {
             height8: row_count,
             cells: field_cells,
         };
-        let buffers = context.buffers.as_ref().map(|shared| shared.0.as_ref());
+        let buffers = context.buffers.as_deref();
         let mut scratch = self.config.enable_trajectory.then(|| {
             buffers
                 .map(DecodeBuffers::take_trajectory_scratch)
                 .unwrap_or_default()
         });
+        let mut spare_trajectories = storage.spare_trajectories.take();
         let outcome = (|| -> crate::Result<Option<OwnedTrajectoryFields>> {
             let mut trajectories = if let Some(scratch) = scratch.as_mut() {
-                let pooled_fields = buffers.and_then(DecodeBuffers::take_trajectory_fields);
+                let pooled_fields = spare_trajectories
+                    .take()
+                    .or_else(|| buffers.and_then(DecodeBuffers::take_trajectory_fields));
                 Some(OwnedTrajectoryBand::new(
                     width8,
                     self.layout.height8(),
@@ -258,8 +262,13 @@ impl TemporalBandPlan {
             })();
             let finished = trajectories.map(OwnedTrajectoryBand::finish);
             if let Err(error) = inner {
-                if let (Some(fields), Some(buffers)) = (finished, buffers) {
-                    buffers.give_trajectory_fields(fields);
+                if let Some(mut fields) = finished {
+                    if let Some(buffers) = buffers {
+                        buffers.give_trajectory_fields(fields);
+                    } else {
+                        fields.clear();
+                        spare_trajectories = Some(fields);
+                    }
                 }
                 return Err(error);
             }
@@ -268,24 +277,33 @@ impl TemporalBandPlan {
         if let (Some(buffers), Some(scratch)) = (buffers, scratch) {
             buffers.give_trajectory_scratch(scratch);
         }
-        let result = TemporalBandResult {
+        let mut result = TemporalBandResult {
             row_base8: rows.start,
             field: core::mem::take(&mut field.cells),
+            spare_trajectories,
         };
         match outcome {
             Ok(finished_trajectories) => {
                 *band.trajectories.lock() = finished_trajectories;
-                if let Err(Some(result)) = band.published.set(Some(result)) {
-                    *band.spare.lock() = Some(result);
-                    if let (Some(fields), Some(buffers)) =
-                        (band.trajectories.lock().take(), buffers)
-                    {
-                        buffers.give_trajectory_fields(fields);
+                if let Err(Some(mut result)) = band.published.set(Some(result)) {
+                    if let Some(mut fields) = band.trajectories.lock().take() {
+                        if let Some(buffers) = buffers {
+                            buffers.give_trajectory_fields(fields);
+                        } else {
+                            fields.clear();
+                            result.spare_trajectories = Some(fields);
+                        }
                     }
+                    *band.spare.lock() = Some(result);
                 }
                 Ok(())
             }
             Err(error) => {
+                if let Some(fields) = result.spare_trajectories.take()
+                    && let Some(buffers) = buffers
+                {
+                    buffers.give_trajectory_fields(fields);
+                }
                 *band.spare.lock() = Some(result);
                 Err(error)
             }
@@ -450,10 +468,22 @@ impl BandTrajectoriesGuard<'_> {
 
 impl Drop for BandTrajectoriesGuard<'_> {
     fn drop(&mut self) {
-        if let (Some(trajectories), Some(shared)) =
-            (self.trajectories.take(), &self.context.buffers)
+        let Some(mut trajectories) = self.trajectories.take() else {
+            return;
+        };
+        if let Some(shared) = &self.context.buffers {
+            shared.give_trajectory_fields(trajectories);
+        } else if let Some(slot) = self
+            .context
+            .banded
+            .as_ref()
+            .and_then(|banded| banded.bands.get(self.band))
         {
-            shared.0.give_trajectory_fields(trajectories);
+            trajectories.clear();
+            slot.spare
+                .lock()
+                .get_or_insert_with(Default::default)
+                .spare_trajectories = Some(trajectories);
         }
     }
 }
