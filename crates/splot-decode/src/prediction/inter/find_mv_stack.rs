@@ -103,8 +103,9 @@ pub(crate) use neighbour_grid::{
     compound_motion_mode,
 };
 pub(crate) use temporal::{
-    MotionFieldLayout, OrderHintMvContext, TemporalBandPlan, TemporalMotionBand,
-    TemporalMotionBlock, TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext,
+    MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields, OwnedTrajectoryScratch,
+    StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
+    TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext, TemporalMvView,
     TemporalProjectionConfig, TipReferencePair, reference_order_hints, restricted_reference_mask,
     tip_reference_pair_from_hints,
 };
@@ -1341,6 +1342,7 @@ pub(crate) fn find_mv_stack_with_temporal(
     order_hints: Option<OrderHintMvContext<'_>>,
     use_temporal_first: bool,
 ) -> MvStack {
+    let temporal_view = temporal.map(TemporalMvContext::view);
     find_mv_stack_upto(
         grid,
         block,
@@ -1350,7 +1352,7 @@ pub(crate) fn find_mv_stack_with_temporal(
         warp_bank,
         derive_wrl,
         drl_reorder,
-        temporal,
+        temporal_view.as_ref(),
         order_hints,
         use_temporal_first,
         ALL_CANDIDATES,
@@ -1370,7 +1372,7 @@ pub(crate) fn find_mv_stack_upto(
     warp_bank: &WarpParamBank,
     derive_wrl: bool,
     drl_reorder: DrlReorder,
-    temporal: Option<&TemporalMvContext>,
+    temporal: Option<&TemporalMvView<'_>>,
     order_hints: Option<OrderHintMvContext<'_>>,
     use_temporal_first: bool,
     need: usize,
@@ -1492,13 +1494,14 @@ pub(crate) fn find_compound_mv_stack_with_temporal(
     drl_reorder: DrlReorder,
     temporal: Option<&TemporalMvContext>,
 ) -> CompoundMvStack {
+    let temporal_view = temporal.map(TemporalMvContext::view);
     find_compound_mv_stack_upto(
         grid,
         block,
         global_mvs,
         bank,
         drl_reorder,
-        temporal,
+        temporal_view.as_ref(),
         ALL_CANDIDATES,
     )
 }
@@ -1510,7 +1513,7 @@ pub(crate) fn find_compound_mv_stack_upto(
     global_mvs: [MotionVector; 2],
     bank: Option<(&RefMvBank, usize)>,
     drl_reorder: DrlReorder,
-    temporal: Option<&TemporalMvContext>,
+    temporal: Option<&TemporalMvView<'_>>,
     need: usize,
 ) -> CompoundMvStack {
     let mut state = CompoundScanState::new(global_mvs);
@@ -1596,7 +1599,7 @@ fn scan_compound_mv_stack_col(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     delta_col: i32,
-    temporal: Option<&TemporalMvContext>,
+    temporal: Option<&TemporalMvView<'_>>,
     state: &mut CompoundScanState,
 ) {
     let delta_col = delta_col + i32::from(block.bw4 == 1 && block.mi_col & 1 == 1);
@@ -1629,7 +1632,7 @@ fn scan_compound_mv_stack_probe(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     probe: RelativeProbe,
-    temporal: Option<&TemporalMvContext>,
+    temporal: Option<&TemporalMvView<'_>>,
     state: &mut CompoundScanState,
 ) {
     let Some(ref_frame1) = block.ref_frame1 else {
@@ -1701,7 +1704,7 @@ fn scan_compound_mv_stack_probe(
 fn scan_compound_temporal_mv_stack(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
-    temporal: Option<&TemporalMvContext>,
+    temporal: Option<&TemporalMvView<'_>>,
     state: &mut CompoundScanState,
 ) {
     let (Some(temporal), Some(ref_frame1)) = (temporal, block.ref_frame1) else {
@@ -1947,7 +1950,7 @@ fn insert_mv_stack_entry(
 fn scan_temporal_mv_stack(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
-    temporal: Option<&TemporalMvContext>,
+    temporal: Option<&TemporalMvView<'_>>,
     entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
     prune_count: &mut usize,
 ) {
@@ -1987,7 +1990,7 @@ fn scan_temporal_mv_stack(
 fn add_temporal_mv_sample(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
-    temporal: &TemporalMvContext,
+    temporal: &TemporalMvView<'_>,
     delta_row: usize,
     delta_col: usize,
     entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,

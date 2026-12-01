@@ -505,8 +505,7 @@ impl EncoderInterTile {
             .into_iter()
             .map(|parsed| parsed.map(|(_, syntax, _)| syntax))
             .collect();
-        let state = self.resolution_state(&block);
-        near_near_mvs(&block, &syntaxes, &state)
+        self.with_resolution_state(&block, |state| near_near_mvs(&block, &syntaxes, state))
     }
 
     /// The vectors `GLOBALMV`, then `NEARMV` and the `NEWMV` bases of the
@@ -543,17 +542,18 @@ impl EncoderInterTile {
             .map(|idx| single(SINGLE_MODE_NEWMV, idx))
             .collect();
         let temporal_first = !tip && self.temporal_first(ref_frame);
-        let state = self.resolution_state(&block);
-        let stack = single_mv_stack(&block, tip, temporal_first, &state, ALL_CANDIDATES);
-        let mv = |single: &SingleMotionSyntax| {
-            single_mode_mv(single, &stack, (precision, false), &block, &state)
-        };
-        Ok(SingleMvs {
-            global: mv(&global),
-            near: near.iter().map(mv).collect(),
-            new_bases: new.iter().map(mv).collect(),
-            stack: stack.candidates().collect(),
-        })
+        Ok(self.with_resolution_state(&block, |state| {
+            let stack = single_mv_stack(&block, tip, temporal_first, state, ALL_CANDIDATES);
+            let mv = |single: &SingleMotionSyntax| {
+                single_mode_mv(single, &stack, (precision, false), &block, state)
+            };
+            SingleMvs {
+                global: mv(&global),
+                near: near.iter().map(mv).collect(),
+                new_bases: new.iter().map(mv).collect(),
+                stack: stack.candidates().collect(),
+            }
+        }))
     }
 
     /// Predicts `frontier` with `motion` into `workspace` (§ 7.11.3) and
@@ -668,8 +668,9 @@ impl EncoderInterTile {
             block.bh4,
             syntax.flag_syntax(block.ref_frame0),
         );
-        let mut state = self.resolution_state(&block);
-        let resolved = resolve_inter_block(&block, &syntax, leaf, &mut state)?;
+        let resolved = self.with_resolution_state(&block, |state| {
+            resolve_inter_block(&block, &syntax, leaf, state)
+        })?;
         let refined = match syntax.motion {
             InterMotionSyntax::Compound(compound)
                 if compound.use_refinemv || compound.use_optflow =>
@@ -808,26 +809,30 @@ impl EncoderInterTile {
         block: &MvBlockContext,
         syntax: &InterBlockSyntax,
     ) -> Result<ResolvedInterBlock> {
-        let state = self.resolution_state(block);
-        match &syntax.motion {
-            InterMotionSyntax::Single(single) => Ok(resolve_single(block, syntax, single, &state)),
+        self.with_resolution_state(block, |state| match &syntax.motion {
+            InterMotionSyntax::Single(single) => Ok(resolve_single(block, syntax, single, state)),
             InterMotionSyntax::Compound(compound) => {
-                compound_motion(block, syntax, compound, &state)
+                compound_motion(block, syntax, compound, state)
             }
-            InterMotionSyntax::Warp(warp) => warp_motion(block, syntax, warp, &state),
+            InterMotionSyntax::Warp(warp) => warp_motion(block, syntax, warp, state),
             InterMotionSyntax::Bru => Ok(ResolvedInterBlock {
                 mv: [MotionVector::ZERO, MotionVector::ZERO],
                 warp_params: [None, None],
                 blend: syntax.blend,
             }),
-        }
+        })
     }
 
     /// The resolution state of a leaf at `block`, with the banks reset for it
     /// as the resolve pass does.
-    fn resolution_state(&mut self, block: &MvBlockContext) -> MvResolutionState<'_> {
+    fn with_resolution_state<R>(
+        &mut self,
+        block: &MvBlockContext,
+        apply: impl FnOnce(&mut MvResolutionState<'_>) -> R,
+    ) -> R {
         self.reset_banks(block);
-        MvResolutionState {
+        let temporal = self.temporal.as_deref().map(TemporalMvContext::view);
+        let mut state = MvResolutionState {
             #[cfg(feature = "block-evidence")]
             evidence: None,
             grid: &mut self.grid,
@@ -835,7 +840,7 @@ impl EncoderInterTile {
             warp_param_bank: &mut self.warp_bank,
             ibc_local: None,
             core: &self.core,
-            temporal: self.temporal.as_deref(),
+            temporal: temporal.as_ref(),
             order_hints: OrderHintMvContext::new(
                 self.current_order_hint,
                 &self.order_hints,
@@ -852,7 +857,8 @@ impl EncoderInterTile {
             sb_h4: self.sb_h4,
             mi_rows: self.mi_rows,
             mi_cols: self.mi_cols,
-        }
+        };
+        apply(&mut state)
     }
 
     /// Resets the banks for a leaf at `block` as the resolve pass does.
@@ -1255,12 +1261,7 @@ pub(crate) fn encoder_temporal_context(
         expected_tip_pair: derived_tip_reference_pair(core, &hints),
     };
     let mut context = TemporalMvContext::empty();
-    let plan = prelude.begin_scheduled(&mut context, core, ref_frame_idx, reference)?;
-    for band in 0..plan.len() {
-        plan.project(backend, &context, band, |slot, band| {
-            reference.ref_motion_fields.get(slot)?.as_ref()?.band(band)
-        })?;
-    }
+    prelude.run(backend, &mut context, core, ref_frame_idx, reference)?;
     Ok(Some(Arc::new(context)))
 }
 
@@ -1285,7 +1286,7 @@ pub(crate) fn encoder_motion_field<'a>(
         &reference.ref_order_hint,
     );
     let mut field = geometry
-        .new_motion_field(&hints)
+        .new_motion_field(&hints, None)
         .ok_or(inter_allocation!("encoder motion field"))?;
     for records in records {
         field.record_blocks(records);

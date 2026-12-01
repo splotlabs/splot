@@ -145,14 +145,16 @@ impl FrameDecodeGeometry {
     pub(crate) fn new_motion_field(
         self,
         reference_order_hints: &[Option<u32>],
+        cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
     ) -> Option<TemporalMotionField> {
         let coded_size = self.info.coded_luma_size();
-        let mut field = TemporalMotionField::new_with_metadata(
+        let mut field = TemporalMotionField::new_with_metadata_in(
             self.mi_rows,
             self.mi_cols,
             !self.frame_is_intra,
             (coded_size.width(), coded_size.height()),
             reference_order_hints,
+            cell_pool,
         )?;
         field.set_band_rows8(self.motion_layout.band_rows8());
         field.set_switch(self.is_switch);
@@ -457,6 +459,7 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
                 ref_frame_idx.as_slice(),
                 &reference,
                 true,
+                None,
                 &mut products,
                 core::mem::take(&mut records.cdef_grid_values),
             )?;

@@ -5,26 +5,30 @@ use parking_lot::Mutex;
 use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
 use splot_recon::math::{round2_signed, round2_signed_i32};
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::super::CompoundOrderHint;
 use super::{
     MotionVector, MvBlockContext, NeighbourCell, NeighbourMvGrid, RelativeProbe, TIP_REF_FRAME,
     WarpSubMvWalk,
 };
+use crate::support::decode_buffers::{BufferPool, DecodeBuffers, TemporalCellPool};
 use band::BandCells;
 pub(crate) use band::TemporalMotionBand;
+pub(crate) use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvView};
+use band_plan::{
+    BandedTemporalContext, ScheduledTemporalProjection, TemporalBandSlot, TrajectoryView,
+};
 use scan::{ChunkLanes, ProjectionTarget, project_component, project_temporal_motion_field};
 use selection::projection_queue;
 use tip_field::prepare_tip_field;
 #[cfg(test)]
 use trajectory::TrajectoryMotionField;
-use trajectory::{
-    OwnedTrajectoryBand, OwnedTrajectoryFields, OwnedTrajectoryScratch, TrajectoryBand,
-    TrajectoryState,
-};
+use trajectory::{OwnedTrajectoryBand, TrajectoryBand, TrajectoryState};
+pub(crate) use trajectory::{OwnedTrajectoryFields, OwnedTrajectoryScratch};
 
 mod band;
+mod band_plan;
 mod scan;
 mod selection;
 mod tip_field;
@@ -69,7 +73,7 @@ impl Default for TemporalMotionCell {
 
 /// A [`TemporalMotionCell`] as a field stores it, one list after the other:
 /// `[ref0, row0, col0, ref1, row1, col1]`, so a row of cells reads as bytes.
-type StoredTemporalCell = [u8; 6];
+pub(crate) type StoredTemporalCell = [u8; 6];
 
 impl TemporalMotionCell {
     const STORED_EMPTY: StoredTemporalCell =
@@ -117,6 +121,7 @@ fn allocate_temporal_grid<T>(
     mi_rows: usize,
     mi_cols: usize,
     fill: T,
+    pool: Option<&BufferPool<Vec<T>>>,
 ) -> Option<(usize, usize, Vec<T>)>
 where
     T: Clone + Send + 'static,
@@ -124,10 +129,29 @@ where
     let width8 = mi_cols.div_ceil(2);
     let height8 = mi_rows.div_ceil(2);
     let cells = width8.checked_mul(height8)?;
-    let mut grid = crate::support::reusable_scratch::take_pooled_vec::<T>(cells);
+    let mut grid = match pool {
+        Some(pool) => pool.take().unwrap_or_default(),
+        None => crate::support::reusable_scratch::take_pooled_vec(cells),
+    };
     grid.try_reserve_exact(cells).ok()?;
     grid.resize(cells, fill);
     Some((width8, height8, grid))
+}
+
+fn recycle_temporal_motion_cells(
+    pool: Option<&TemporalCellPool>,
+    mut cells: Vec<StoredTemporalCell>,
+) {
+    match pool {
+        Some(pool) => {
+            cells.clear();
+            let bytes = cells
+                .capacity()
+                .saturating_mul(core::mem::size_of::<StoredTemporalCell>());
+            pool.give(cells, bytes);
+        }
+        None => crate::support::reusable_scratch::recycle_pooled_vec(cells),
+    }
 }
 
 fn temporal_grid_index(width8: usize, height8: usize, y8: usize, x8: usize) -> Option<usize> {
@@ -137,7 +161,7 @@ fn temporal_grid_index(width8: usize, height8: usize, y8: usize, x8: usize) -> O
     Some(y8 * width8 + x8)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct TemporalMotionField {
     width8: usize,
     height8: usize,
@@ -149,7 +173,25 @@ pub(crate) struct TemporalMotionField {
     ref_order_hints: RefOrderHints,
     /// The cleared band list, kept while the field is contiguous.
     spare_bands: Vec<TemporalMotionBand>,
+    /// Shared context pool receiving released contiguous cell grids.
+    cell_pool: Option<Arc<TemporalCellPool>>,
 }
+
+impl PartialEq for TemporalMotionField {
+    fn eq(&self, other: &Self) -> bool {
+        self.width8 == other.width8
+            && self.height8 == other.height8
+            && self.band_rows8 == other.band_rows8
+            && self.storage == other.storage
+            && self.is_inter == other.is_inter
+            && self.is_switch == other.is_switch
+            && self.frame_size == other.frame_size
+            && self.ref_order_hints == other.ref_order_hints
+            && self.spare_bands == other.spare_bands
+    }
+}
+
+impl Eq for TemporalMotionField {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TemporalMotionStorage {
@@ -163,12 +205,13 @@ impl Default for TemporalMotionStorage {
     }
 }
 
-/// Returns a released field's grid to the per-thread pool. A field outlives its
-/// frame as a reference, so this is the only point where the storage is free.
+/// Returns a released field's grid to its context pool (or thread-local pool).
+/// A field outlives its frame as a reference, so this is the only point where
+/// the storage is free.
 impl Drop for TemporalMotionField {
     fn drop(&mut self) {
         if let TemporalMotionStorage::Contiguous(cells) = core::mem::take(&mut self.storage) {
-            crate::support::reusable_scratch::recycle_pooled_vec(cells);
+            recycle_temporal_motion_cells(self.cell_pool.as_deref(), cells);
         }
     }
 }
@@ -236,13 +279,14 @@ impl TemporalMotionField {
             frame_size: None,
             ref_order_hints: empty_ref_order_hints(),
             spare_bands: Vec::new(),
+            cell_pool: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, TemporalMotionCell::STORED_EMPTY)?;
+            allocate_temporal_grid(mi_rows, mi_cols, TemporalMotionCell::STORED_EMPTY, None)?;
         Some(Self {
             width8,
             height8,
@@ -253,6 +297,7 @@ impl TemporalMotionField {
             frame_size: None,
             ref_order_hints: empty_ref_order_hints(),
             spare_bands: Vec::new(),
+            cell_pool: None,
         })
     }
 
@@ -263,8 +308,30 @@ impl TemporalMotionField {
         frame_size: (usize, usize),
         ref_order_hints: &[Option<u32>],
     ) -> Option<Self> {
-        let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, TemporalMotionCell::STORED_EMPTY)?;
+        Self::new_with_metadata_in(
+            mi_rows,
+            mi_cols,
+            is_inter,
+            frame_size,
+            ref_order_hints,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_metadata_in(
+        mi_rows: usize,
+        mi_cols: usize,
+        is_inter: bool,
+        frame_size: (usize, usize),
+        ref_order_hints: &[Option<u32>],
+        cell_pool: Option<Arc<TemporalCellPool>>,
+    ) -> Option<Self> {
+        let (width8, height8, cells) = allocate_temporal_grid(
+            mi_rows,
+            mi_cols,
+            TemporalMotionCell::STORED_EMPTY,
+            cell_pool.as_deref(),
+        )?;
         let mut owned_ref_order_hints = RefOrderHints::default();
         owned_ref_order_hints.extend_within(ref_order_hints.iter().copied());
         Some(Self {
@@ -277,6 +344,7 @@ impl TemporalMotionField {
             frame_size: Some(frame_size),
             ref_order_hints: owned_ref_order_hints,
             spare_bands: Vec::new(),
+            cell_pool,
         })
     }
 
@@ -384,7 +452,7 @@ impl TemporalMotionField {
                 if let TemporalMotionStorage::Contiguous(cells) =
                     core::mem::replace(&mut self.storage, bands)
                 {
-                    crate::support::reusable_scratch::recycle_pooled_vec(cells);
+                    recycle_temporal_motion_cells(self.cell_pool.take().as_deref(), cells);
                 }
             }
         }
@@ -470,6 +538,7 @@ impl TemporalMotionField {
             frame_size: metadata.frame_size,
             ref_order_hints: metadata.ref_order_hints,
             spare_bands: Vec::new(),
+            cell_pool: None,
         })
     }
 
@@ -879,8 +948,12 @@ impl Drop for ProjectedTemporalMotionField {
 impl ProjectedTemporalMotionField {
     #[cfg(test)]
     fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
-        let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, ProjectedTemporalMotionCell::default())?;
+        let (width8, height8, cells) = allocate_temporal_grid(
+            mi_rows,
+            mi_cols,
+            ProjectedTemporalMotionCell::default(),
+            None,
+        )?;
         Some(Self {
             width8,
             height8,
@@ -961,269 +1034,7 @@ pub(crate) struct TemporalMvContext {
     trajectory_scratch: Option<TrajectoryState>,
     tip: Option<(TipReferencePair, [i64; 2])>,
     banded: Option<BandedTemporalContext>,
-}
-
-#[derive(Debug)]
-struct BandedTemporalContext {
-    layout: MotionFieldLayout,
-    bands: Vec<TemporalBandSlot>,
-    scratch: Mutex<TemporalMvScratch>,
-}
-
-#[derive(Debug, Default)]
-struct TemporalBandSlot {
-    published: OnceLock<Option<TemporalBandResult>>,
-    spare: Mutex<Option<TemporalBandResult>>,
-}
-
-#[derive(Debug, Default)]
-struct TemporalBandResult {
-    row_base8: usize,
-    field: Vec<ProjectedTemporalMotionCell>,
-    trajectories: Option<OwnedTrajectoryFields>,
-}
-
-pub(crate) struct TemporalBandPlan {
-    /// Bounded by the projection queue, so the list is inline; every entry is
-    /// `Some`, the `Option` only supplies the `Default` an inline list needs.
-    projections: splot_core::tile::InlineVec<
-        Option<ScheduledTemporalProjection>,
-        { selection::MFMV_STACK_SIZE },
-    >,
-    config: TemporalProjectionConfig,
-    layout: MotionFieldLayout,
-    tip: Option<TipReferencePair>,
-    tip_mode: bool,
-    fill_tip_holes: bool,
-}
-
-struct ScheduledTemporalProjection {
-    slot: usize,
-    source: TemporalProjectionSource,
-    source_layout: MotionFieldLayout,
-}
-
-impl BandedTemporalContext {
-    /// The band of row `y8`; band heights are powers of two, so a shift
-    /// replaces the division on this per-block read.
-    fn band_index(&self, y8: usize) -> usize {
-        y8 >> self.layout.band_rows8().trailing_zeros()
-    }
-
-    fn row(&self, y8: usize) -> Option<&[ProjectedTemporalMotionCell]> {
-        if y8 >= self.layout.height8() {
-            return None;
-        }
-        let band = self
-            .bands
-            .get(self.band_index(y8))?
-            .published
-            .get()?
-            .as_ref()?;
-        let start = y8
-            .checked_sub(band.row_base8)?
-            .checked_mul(self.layout.width8())?;
-        band.field
-            .get(start..start.checked_add(self.layout.width8())?)
-    }
-
-    fn cell(&self, y8: usize, x8: usize) -> Option<ProjectedTemporalMotionCell> {
-        self.row(y8)?.get(x8).copied()
-    }
-
-    fn trajectory_cell(&self, reference: usize, y8: usize, x8: usize) -> Option<MotionVector> {
-        if y8 >= self.layout.height8() || x8 >= self.layout.width8() {
-            return None;
-        }
-        let band = self
-            .bands
-            .get(self.band_index(y8))?
-            .published
-            .get()?
-            .as_ref()?;
-        band.trajectories.as_ref()?.cell(reference, y8, x8)
-    }
-
-    fn fail(&self) {
-        for band in &self.bands {
-            let _ = band.published.set(None);
-        }
-    }
-}
-
-impl TemporalBandPlan {
-    pub(crate) fn len(&self) -> usize {
-        self.layout.band_count()
-    }
-
-    pub(crate) fn rows8(&self, index: usize) -> Range<usize> {
-        self.layout.rows8(index)
-    }
-
-    /// Reference bands read by this projection, with duplicate slots removed.
-    pub(crate) fn requirements(&self, index: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.projections
-            .iter()
-            .flatten()
-            .enumerate()
-            .filter(move |(position, projection)| {
-                index < projection.source_layout.band_count()
-                    && !self.projections[..*position]
-                        .iter()
-                        .flatten()
-                        .any(|previous| {
-                            previous.slot == projection.slot
-                                && index < previous.source_layout.band_count()
-                        })
-            })
-            .map(move |(_, projection)| (projection.slot, index))
-    }
-
-    /// Whether every reference band projection `index` reads is published
-    /// (or failed); a slot without a field reads nothing.
-    pub(crate) fn sources_settled(
-        &self,
-        index: usize,
-        fields: &[Option<crate::prediction::inter::MotionFieldHandle>],
-    ) -> bool {
-        self.requirements(index).all(|(slot, band)| {
-            fields
-                .get(slot)
-                .and_then(Option::as_ref)
-                .is_none_or(|field| field.band_settled(band))
-        })
-    }
-
-    pub(crate) fn project<'a>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        context: &TemporalMvContext,
-        index: usize,
-        mut source_band: impl FnMut(usize, usize) -> Option<&'a TemporalMotionBand>,
-    ) -> crate::Result<()> {
-        let banded = context
-            .banded
-            .as_ref()
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        let band = banded
-            .bands
-            .get(index)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        if let Some(published) = band.published.get() {
-            return published.as_ref().map(|_| ()).ok_or_else(|| {
-                crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into()
-            });
-        }
-        let rows = self.rows8(index);
-        if rows.is_empty() {
-            return Err(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
-        }
-        let row_count = rows.len();
-        let width8 = self.layout.width8();
-        let cells = width8
-            .checked_mul(row_count)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        let mut storage = band.spare.lock().take().unwrap_or_default();
-        let mut field_cells = core::mem::take(&mut storage.field);
-        field_cells.clear();
-        field_cells.try_reserve_exact(cells).map_err(|_| {
-            crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: splot_recon::PlaneId::Y,
-                context: "inter temporal motion band",
-            })
-        })?;
-        field_cells.resize(cells, ProjectedTemporalMotionCell::default());
-        let mut output = ProjectedFieldBand {
-            cells: &mut field_cells,
-            width8,
-            height8: self.layout.height8(),
-            row_base: rows.start,
-        };
-        let mut scratch = banded.scratch.lock();
-        let mut trajectories = if self.config.enable_trajectory {
-            Some(OwnedTrajectoryBand::new(
-                width8,
-                self.layout.height8(),
-                rows.start,
-                row_count,
-                context.ref_order_hints.len(),
-                self.config.step,
-                self.config.unit_size8,
-                storage.trajectories.take(),
-                &mut scratch.trajectory,
-            )?)
-        } else {
-            None
-        };
-        for (pass, projection) in self.projections.iter().flatten().enumerate() {
-            if index >= projection.source_layout.band_count() {
-                continue;
-            }
-            let source = source_band(projection.slot, index)
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            if source.layout != projection.source_layout
-                || source.row_base8 != projection.source_layout.rows8(index).start
-            {
-                return Err(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
-            }
-            let mut trajectory = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
-            project_temporal_motion_field(
-                backend,
-                &mut scratch.lanes,
-                &projection.source,
-                source,
-                rows.clone(),
-                (self.config.step, self.config.unit_size8),
-                trajectory.as_mut().map(|band| (band, pass != 0)),
-                &mut output,
-            );
-        }
-        let mut field = ProjectedTemporalMotionField {
-            width8,
-            height8: row_count,
-            cells: field_cells,
-        };
-        if self.tip_mode {
-            if let Some(references) = self.tip {
-                prepare_tip_field(
-                    backend,
-                    &mut field,
-                    references,
-                    self.config.step,
-                    self.config.unit_size8,
-                    self.fill_tip_holes,
-                )?;
-            }
-        } else {
-            fill_temporal_sampling_gaps(&mut field, self.config.step, self.config.unit_size8);
-        }
-        let result = TemporalBandResult {
-            row_base8: rows.start,
-            field: core::mem::take(&mut field.cells),
-            trajectories: trajectories
-                .map(|trajectory| trajectory.finish(&mut scratch.trajectory))
-                .or_else(|| {
-                    storage.trajectories.map(|mut fields| {
-                        fields.clear();
-                        fields
-                    })
-                }),
-        };
-        let _ = band.published.set(Some(result));
-        Ok(())
-    }
-
-    pub(crate) fn fail(context: &TemporalMvContext) {
-        if let Some(banded) = &context.banded {
-            banded.fail();
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct TemporalMvScratch {
-    trajectory: OwnedTrajectoryScratch,
-    lanes: Box<ChunkLanes>,
+    buffers: Option<Arc<DecodeBuffers>>,
 }
 
 fn list_ref_order_hint(
@@ -1314,6 +1125,40 @@ impl TemporalMvContext {
             trajectory_scratch: None,
             tip: None,
             banded: None,
+            buffers: None,
+        }
+    }
+
+    pub(crate) fn set_decode_buffers(&mut self, buffers: &Arc<DecodeBuffers>) {
+        if !self
+            .buffers
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, buffers))
+        {
+            self.buffers = Some(Arc::clone(buffers));
+        }
+    }
+
+    pub(crate) fn view(&self) -> TemporalMvView<'_> {
+        TemporalMvView {
+            context: self,
+            trajectories: match &self.trajectories {
+                Some(state) => TrajectoryView::Whole(state),
+                None => TrajectoryView::None,
+            },
+        }
+    }
+
+    pub(crate) fn acquire_band_trajectories(&self, band: usize) -> BandTrajectoriesGuard<'_> {
+        let trajectories = self
+            .banded
+            .as_ref()
+            .and_then(|banded| banded.bands.get(band))
+            .and_then(|slot| slot.trajectories.lock().take());
+        BandTrajectoriesGuard {
+            context: self,
+            band,
+            trajectories,
         }
     }
 
@@ -1476,8 +1321,6 @@ impl TemporalMvContext {
                 .or_else(|| self.trajectory_scratch.take());
             None
         };
-        // An `Option` is `Default` whatever it holds, so the bounded list is
-        // inline even though a projection borrows its source field.
         let mut prepared = PreparedProjections::default();
         for projection in projections.iter().copied() {
             let slot = *ref_frame_idx
@@ -1602,7 +1445,7 @@ impl TemporalMvContext {
         let banded = self.banded.get_or_insert_with(|| BandedTemporalContext {
             layout: target_layout,
             bands: Vec::new(),
-            scratch: Mutex::new(TemporalMvScratch::default()),
+            lanes: Mutex::new(Box::default()),
         });
         banded.layout = target_layout;
         banded.bands.resize_with(
@@ -1611,7 +1454,27 @@ impl TemporalMvContext {
         );
         for band in &mut banded.bands {
             if let Some(Some(result)) = band.published.take() {
+                let prev_traj = band
+                    .spare
+                    .get_mut()
+                    .as_mut()
+                    .and_then(|spare| spare.spare_trajectories.take());
+                let mut result = result;
+                if result.spare_trajectories.is_none() {
+                    result.spare_trajectories = prev_traj;
+                }
                 *band.spare.get_mut() = Some(result);
+            }
+            if let Some(mut fields) = band.trajectories.get_mut().take() {
+                if let Some(shared) = &self.buffers {
+                    shared.give_trajectory_fields(fields);
+                } else {
+                    fields.clear();
+                    band.spare
+                        .get_mut()
+                        .get_or_insert_with(Default::default)
+                        .spare_trajectories = Some(fields);
+                }
             }
         }
         Some(TemporalBandPlan {
@@ -1629,15 +1492,6 @@ impl TemporalMvContext {
             return banded.cell(y8, x8);
         }
         self.field.cell(y8, x8)
-    }
-
-    fn trajectory_cell(&self, reference: usize, y8: usize, x8: usize) -> Option<MotionVector> {
-        if let Some(banded) = &self.banded {
-            return banded.trajectory_cell(reference, y8, x8);
-        }
-        self.trajectories
-            .as_ref()?
-            .trajectory_cell(reference, y8, x8)
     }
 
     pub(crate) fn prepare_tip(
@@ -1778,24 +1632,17 @@ impl TemporalMvContext {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn motion_field_mv(
         &self,
         ref_frame: i8,
         y8: usize,
         x8: usize,
     ) -> Option<MotionVector> {
-        let ref_index = usize::try_from(ref_frame).ok()?;
-        if let Some(mv) = self.trajectory_cell(ref_index, y8, x8) {
-            return Some(mv);
-        }
-        let ref_to_dst = self.ref_relative_dist(ref_frame)?;
-        let cell = self.projected_cell(y8, x8)?;
-        if !cell.valid {
-            return None;
-        }
-        Some(project_mv(cell.mv(), ref_to_dst, cell.ref_offset()))
+        self.view().motion_field_mv(ref_frame, y8, x8)
     }
 
+    #[cfg(test)]
     pub(super) fn derive_spatial_mv(
         &self,
         dst_ref: i8,
@@ -1804,23 +1651,11 @@ impl TemporalMvContext {
         y8: usize,
         x8: usize,
     ) -> Option<MotionVector> {
-        let dst = usize::try_from(dst_ref).ok()?;
-        let candidate = usize::try_from(candidate_ref).ok()?;
-        if let (Some(dst_mv), Some(candidate_trajectory)) = (
-            self.trajectory_cell(dst, y8, x8),
-            self.trajectory_cell(candidate, y8, x8),
-        ) {
-            return Some(derive_mv_from_trajectories(
-                candidate_mv,
-                dst_mv,
-                candidate_trajectory,
-            ));
-        }
-
-        self.order_hint_mv_context()
-            .derive_spatial_mv(dst_ref, candidate_ref, candidate_mv)
+        self.view()
+            .derive_spatial_mv(dst_ref, candidate_ref, candidate_mv, y8, x8)
     }
 
+    #[cfg(test)]
     pub(super) fn derive_compound_spatial_mvs(
         &self,
         dst_refs: [i8; 2],
@@ -1829,23 +1664,8 @@ impl TemporalMvContext {
         y8: usize,
         x8: usize,
     ) -> Option<[MotionVector; 2]> {
-        let candidate = usize::try_from(candidate_ref).ok()?;
-        let candidate_trajectory = self.trajectory_cell(candidate, y8, x8)?;
-        let mut derived = [MotionVector::ZERO; 2];
-        for (index, dst_ref) in dst_refs.into_iter().enumerate() {
-            let dst = usize::try_from(dst_ref).ok()?;
-            derived[index] = derive_mv_from_trajectories(
-                candidate_mv,
-                self.trajectory_cell(dst, y8, x8)?,
-                candidate_trajectory,
-            );
-        }
-        Some(derived)
-    }
-
-    pub(super) fn single_ref_weight(&self, ref_frame: i8) -> Option<u32> {
-        let dist = self.ref_relative_dist(ref_frame)?;
-        Some(if dist.abs() <= 2 { 2 } else { 1 })
+        self.view()
+            .derive_compound_spatial_mvs(dst_refs, candidate_ref, candidate_mv, y8, x8)
     }
 
     /// `get_relative_dist( OrderHint, OrderHints[ ref_frame ] )` of § 5.18.3.1,

@@ -864,7 +864,7 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
                 decode_scratch.kernels(),
                 &mut recycled,
             )?,
-            None,
+            decode_scratch.buffers.as_ref(),
         )?,
     );
     let stages = TipOutputStages::init(
@@ -1103,12 +1103,19 @@ impl<T: ReconSample> TipOutputStages<T> {
                     handle,
                 )?;
             }
-            None => motion.reset(geometry.new_motion_field(&hints).ok_or(
-                ReconError::WorkspaceAllocationFailed {
-                    plane: splot_recon::PlaneId::Y,
-                    context: "TIP-output motion field",
-                },
-            )?),
+            None => motion.reset(
+                geometry
+                    .new_motion_field(
+                        &hints,
+                        progress
+                            .buffers()
+                            .map(|buffers| Arc::clone(buffers.temporal_cells())),
+                    )
+                    .ok_or(ReconError::WorkspaceAllocationFailed {
+                        plane: splot_recon::PlaneId::Y,
+                        context: "TIP-output motion field",
+                    })?,
+            ),
         }
         Ok(Self {
             temporal,

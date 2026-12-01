@@ -28,8 +28,8 @@ use splot_recon::{
 use super::find_mv_stack::{
     BlockNeighbourContext, BlockPrecisionRecord, INTRABC_REF_FRAME, MotionMode, MvBlockContext,
     NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax, NeighbourGridMode, NeighbourMvGrid, TIP_REF_FRAME,
-    TemporalMotionBlock, TemporalMotionField, TemporalMvContext, TemporalProjectionConfig,
-    TipReferencePair, ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx,
+    TemporalMotionBlock, TemporalMotionField, TemporalMvContext, TemporalMvView,
+    TemporalProjectionConfig, TipReferencePair, ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx,
     find_compound_mv_stack_upto, find_mode_ctx, find_mode_ctx_with_tip, find_mv_stack_upto,
     new_mv_ctx_from_neighbours, ref_count_ctx, warp_ctx_from_neighbours, warp_predicted_mv,
 };
@@ -339,6 +339,7 @@ pub(crate) fn derive_inter_block_setup(
     ref_frame_idx: &[u32],
     reference: &ReferenceMetadata,
     deferred_motion: bool,
+    cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
     products: &mut super::FrameProductWriters,
     cdef_grid_values: Vec<Option<usize>>,
 ) -> Result<InterBlockSetup> {
@@ -382,7 +383,7 @@ pub(crate) fn derive_inter_block_setup(
         geometry.motion_field_header(&derived_order_hints)
     } else {
         geometry
-            .new_motion_field(&derived_order_hints)
+            .new_motion_field(&derived_order_hints, cell_pool)
             .ok_or(inter_allocation!("inter temporal motion field"))?
     };
     let motion_layout = motion_field.layout();
@@ -566,6 +567,10 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
         ref_frame_idx,
         reference,
         false,
+        scratch
+            .buffers
+            .as_ref()
+            .map(|buffers| Arc::clone(buffers.temporal_cells())),
         products,
         core::mem::take(&mut records.cdef_grid_values),
     )?;
