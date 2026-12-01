@@ -484,22 +484,16 @@ impl InterChromaGroup {
         (chunk_x, chunk_y): (usize, usize),
         lossless: bool,
     ) -> Result<Self> {
-        let dims = |size: BlockSize| -> Result<(usize, usize)> {
-            Ok((
-                size.num_4x4_wide().map_err(|_| residual_geometry_error())?,
-                size.num_4x4_high().map_err(|_| residual_geometry_error())?,
-            ))
-        };
+        let dims = |size: BlockSize| (size.num_4x4_wide(), size.num_4x4_high());
         let residual_size = |size: BlockSize| {
             get_plane_residual_size(size, 1, subsampling_x, subsampling_y)
-                .map_err(|_| residual_geometry_error())?
                 .ok_or_else(residual_geometry_error)
         };
         let chroma_ref = frontier.chroma_ref_geometry();
         let chroma_mi_size = chroma_ref.size();
         let chroma_ref_size = residual_size(chroma_mi_size)?;
         let tx_size = fixed_inter_residual_tx_size(chroma_ref_size.index(), lossless)?;
-        let (ref_w4, ref_h4) = dims(chroma_ref_size)?;
+        let (ref_w4, ref_h4) = dims(chroma_ref_size);
         let cctx_allowed = is_cctx_geometry_allowed(
             subsampling_x && subsampling_y,
             ref_w4 * MI_SIZE,
@@ -509,9 +503,9 @@ impl InterChromaGroup {
             if chroma_mi_size != frontier.b_size || mi_size_chunk == chroma_mi_size {
                 (ref_w4, ref_h4)
             } else {
-                dims(residual_size(mi_size_chunk)?)?
+                dims(residual_size(mi_size_chunk)?)
             };
-        let (block_w4, block_h4) = dims(frontier.b_size)?;
+        let (block_w4, block_h4) = dims(frontier.b_size);
         if subsampling_x && chunk_x + 1 < (block_w4 >> 4).max(1) && !lossless {
             num4x4_w <<= 1;
         }
@@ -574,14 +568,8 @@ pub(crate) fn inter_residual_units(
     chroma: ChromaFormatIdc,
     lossless: bool,
 ) -> Result<Vec<ResidualUnit>> {
-    let n4w = frontier
-        .b_size
-        .num_4x4_wide()
-        .map_err(|_| residual_geometry_error())?;
-    let n4h = frontier
-        .b_size
-        .num_4x4_high()
-        .map_err(|_| residual_geometry_error())?;
+    let n4w = frontier.b_size.num_4x4_wide();
+    let n4h = frontier.b_size.num_4x4_high();
     let subsampling = chroma.subsampling();
     let (width_chunks, height_chunks) = ((n4w >> 4).max(1), (n4h >> 4).max(1));
     let mi_size_chunk = if width_chunks > 1 || height_chunks > 1 {
@@ -812,9 +800,7 @@ pub(crate) fn reset_inter_skip_coeff_contexts(
     }
     let chroma_ref = frontier.chroma_ref_geometry();
     let size = chroma_ref.size();
-    let (Ok(w4), Ok(h4)) = (size.num_4x4_wide(), size.num_4x4_high()) else {
-        return Err(residual_geometry_error());
-    };
+    let (w4, h4) = (size.num_4x4_wide(), size.num_4x4_high());
     coeff_ctx
         .reset_chroma_block_context(CoeffContextReset {
             plane: 1,

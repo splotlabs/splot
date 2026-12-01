@@ -199,43 +199,37 @@ const CHROMA_EXPLICIT_BY_MODE: [Option<SupportedChromaMode>; 13] = [
 ];
 
 const DEFAULT_MODE_LIST_UV: [u8; 13] = [0, 9, 10, 11, 12, 1, 2, 3, 4, 8, 5, 6, 7];
+const UV_DIR_MODE_POS: [u8; 9] = [0, 5, 6, 7, 8, 10, 11, 12, 9];
 
 pub(crate) fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u8> {
-    let y_directional = y_mode.is_directional();
-    let mut mode_idx = usize::from(uv_mode);
-    if y_directional {
-        if mode_idx == 0 {
-            return u8::try_from(y_mode.value()).ok();
-        }
-        mode_idx -= 1;
+    let idx = usize::from(uv_mode);
+    if idx >= DEFAULT_MODE_LIST_UV.len() {
+        return None;
     }
-    for &mode in &DEFAULT_MODE_LIST_UV {
-        if usize::from(mode) != y_mode.value() || !y_directional {
-            if mode_idx == 0 {
-                return Some(mode);
-            }
-            mode_idx -= 1;
+    if y_mode.is_directional() {
+        let y = y_mode.value();
+        if idx == 0 {
+            return Some(y as u8);
         }
+        let pos = usize::from(UV_DIR_MODE_POS[y]);
+        let table_idx = if idx <= pos { idx - 1 } else { idx };
+        return Some(DEFAULT_MODE_LIST_UV[table_idx]);
     }
-    None
+    Some(DEFAULT_MODE_LIST_UV[idx])
 }
 
-pub(crate) fn supported_chroma_mode(
+pub(crate) fn resolve_chroma_mode(
     y_mode: IntraYMode,
     uv_mode: u8,
-) -> Option<SupportedChromaMode> {
+) -> Option<(u8, SupportedChromaMode)> {
     let uv_mode_value = get_intra_uv_mode_set(y_mode, uv_mode)?;
-    if uv_mode == 0 && y_mode.is_directional() {
-        return CHROMA_FOLLOW_BY_Y_MODE
-            .get(usize::from(uv_mode_value))
-            .copied()
-            .flatten();
-    }
-
-    CHROMA_EXPLICIT_BY_MODE
-        .get(usize::from(uv_mode_value))
-        .copied()
-        .flatten()
+    let table = if uv_mode == 0 && y_mode.is_directional() {
+        &CHROMA_FOLLOW_BY_Y_MODE
+    } else {
+        &CHROMA_EXPLICIT_BY_MODE
+    };
+    let mode = table.get(usize::from(uv_mode_value)).copied().flatten()?;
+    Some((uv_mode_value, mode))
 }
 
 pub(crate) const MODE_INDEX_COUNT: u8 = 8;
@@ -363,7 +357,7 @@ impl MrlSelection {
 }
 
 #[rustfmt::skip]
-const DEFAULT_MODE_LIST_Y: [usize; DIRECTIONAL_MODES_COUNT] = [
+const DEFAULT_MODE_LIST_Y: [u8; DIRECTIONAL_MODES_COUNT] = [
     17, 45, 3, 10, 24, 31, 38, 52,
     15, 19, 43, 47, 1, 5, 8, 12, 22, 26, 29, 33, 36, 40, 50, 54,
     16, 18, 44, 46, 2, 4, 9, 11, 23, 25, 30, 32, 37, 39, 51, 53,
@@ -408,7 +402,7 @@ pub(crate) fn reconstruct_y_mode_with_neighbours(
 pub(crate) fn reconstruct_y_mode_top_left(
     mode_idx: ModeIndex,
 ) -> Result<YModeEscapeResult, IntraModeStateError> {
-    let mode_delta = get_intra_y_mode_set_top_left(mode_idx)?;
+    let mode_delta = get_intra_y_mode_set(mode_idx, [IntraJointMode::DC; 2], 0, 0)?;
     resolve_y_mode_delta(mode_delta)
 }
 
@@ -436,12 +430,6 @@ fn resolve_y_mode_delta(
     })
 }
 
-fn get_intra_y_mode_set_top_left(
-    mode_idx: ModeIndex,
-) -> Result<IntraJointMode, IntraModeStateError> {
-    get_intra_y_mode_set(mode_idx, [IntraJointMode::DC; 2], 0, 0)
-}
-
 fn get_intra_y_mode_set(
     mode_idx: ModeIndex,
     neighbour_joint_modes: [IntraJointMode; 2],
@@ -454,7 +442,7 @@ fn get_intra_y_mode_set(
         return Ok(IntraJointMode::from_bounded(mode_idx));
     }
     mode_idx -= NON_DIRECTIONAL_MODES_COUNT;
-    let mut is_dir_selected = [false; DIRECTIONAL_MODES_COUNT];
+    let mut selected_mask = 0u64;
     let mut dir_modes = [0usize; 2];
     let mut count = 0usize;
 
@@ -469,26 +457,29 @@ fn get_intra_y_mode_set(
                         ));
                     }
                     mode_idx -= 1;
-                    is_dir_selected[mode] = true;
+                    selected_mask |= 1u64 << mode;
                     dir_modes[count] = mode;
                     count += 1;
                 }
             }
         }
 
-        if block_area_exceeds_64_samples(block_n4w, block_n4h) {
+        if count > 0 && block_area_exceeds_64_samples(block_n4w, block_n4h) {
             for i in 1..=4usize {
                 for &base_mode in dir_modes.iter().take(count) {
-                    for sign in [-1isize, 1] {
-                        let mode = wrap_directional_mode(base_mode, i, sign);
-                        if !is_dir_selected[mode] {
+                    for mode in [
+                        wrap_directional_mode_sub(base_mode, i),
+                        wrap_directional_mode_add(base_mode, i),
+                    ] {
+                        let bit = 1u64 << mode;
+                        if selected_mask & bit == 0 {
                             if mode_idx == 0 {
                                 return Ok(IntraJointMode::from_bounded(
                                     mode + NON_DIRECTIONAL_MODES_COUNT,
                                 ));
                             }
                             mode_idx -= 1;
-                            is_dir_selected[mode] = true;
+                            selected_mask |= bit;
                         }
                     }
                 }
@@ -496,8 +487,20 @@ fn get_intra_y_mode_set(
         }
     }
 
+    if selected_mask == 0 {
+        return DEFAULT_MODE_LIST_Y
+            .get(mode_idx)
+            .map(|&mode| {
+                IntraJointMode::from_bounded(usize::from(mode) + NON_DIRECTIONAL_MODES_COUNT)
+            })
+            .ok_or(IntraModeStateError::DirectionalModeListExhausted {
+                mode_index: original_mode_idx,
+            });
+    }
+
     for &mode in &DEFAULT_MODE_LIST_Y {
-        if !is_dir_selected[mode] {
+        let mode = usize::from(mode);
+        if selected_mask & (1u64 << mode) == 0 {
             if mode_idx == 0 {
                 return Ok(IntraJointMode::from_bounded(
                     mode + NON_DIRECTIONAL_MODES_COUNT,
@@ -521,12 +524,20 @@ fn block_area_exceeds_64_samples(block_n4w: usize, block_n4h: usize) -> bool {
         .is_none_or(|area_in_4x4_units| area_in_4x4_units > 4)
 }
 
-fn wrap_directional_mode(base_mode: usize, distance: usize, sign: isize) -> usize {
-    if sign < 0 {
-        (base_mode + DIRECTIONAL_MODES_COUNT - (distance % DIRECTIONAL_MODES_COUNT))
-            % DIRECTIONAL_MODES_COUNT
+const fn wrap_directional_mode_sub(base_mode: usize, distance: usize) -> usize {
+    if base_mode >= distance {
+        base_mode - distance
     } else {
-        (base_mode + distance) % DIRECTIONAL_MODES_COUNT
+        base_mode + DIRECTIONAL_MODES_COUNT - distance
+    }
+}
+
+const fn wrap_directional_mode_add(base_mode: usize, distance: usize) -> usize {
+    let sum = base_mode + distance;
+    if sum >= DIRECTIONAL_MODES_COUNT {
+        sum - DIRECTIONAL_MODES_COUNT
+    } else {
+        sum
     }
 }
 

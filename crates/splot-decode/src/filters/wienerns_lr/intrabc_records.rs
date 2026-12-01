@@ -124,18 +124,12 @@ impl IntrabcBlockGeometry {
         }
     }
 
-    pub(crate) fn from_chroma_ref(row: usize, col: usize, b_size: BlockSize) -> Result<Self> {
-        let n4w = b_size
-            .num_4x4_wide()
-            .map_err(|_| selectable_state_error())?;
-        let n4h = b_size
-            .num_4x4_high()
-            .map_err(|_| selectable_state_error())?;
-        Ok(Self {
+    pub(crate) fn from_chroma_ref(row: usize, col: usize, b_size: BlockSize) -> Self {
+        Self {
             block: IntrabcBlockContext::from_chroma_ref(row, col, b_size),
-            n4w,
-            n4h,
-        })
+            n4w: b_size.num_4x4_wide(),
+            n4h: b_size.num_4x4_high(),
+        }
     }
 }
 

@@ -1101,7 +1101,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         ],
     );
     let cdfs = work_unit.cdf.tile_cdfs_mut();
-    let rows = cdfs.block_rows_mut();
+    let rows = cdfs.coeff_rows_mut();
     #[cfg(feature = "block-evidence")]
     if symbols.observes_entropy() {
         use splot_core::symbol::EntropySyntax;

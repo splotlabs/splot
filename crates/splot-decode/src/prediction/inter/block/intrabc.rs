@@ -106,7 +106,7 @@ impl IntrabcReconPrediction {
                     chroma_ref.row(),
                     chroma_ref.col(),
                     chroma_ref.size(),
-                )?,
+                ),
                 None,
                 info,
                 tile_offset,

@@ -136,10 +136,7 @@ impl IntraTileSyntax {
                 .is_some_and(|p| p.enable_sdp);
             ChromaRef {
                 mi: (geometry.row(), geometry.col()),
-                size: (
-                    chroma_size.width_samples().unwrap_or(size.0),
-                    chroma_size.height_samples().unwrap_or(size.1),
-                ),
+                size: (chroma_size.width_samples(), chroma_size.height_samples()),
                 local: !(sdp && tile.is_intra_frame()),
             }
         });

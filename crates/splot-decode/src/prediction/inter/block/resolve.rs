@@ -155,10 +155,8 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
         for entry in sb_entries {
             if LOCAL_IBC && matches!(entry.state, EntryState::OutOfFrame) {
                 if let Some(ibc) = state.ibc_local.as_mut() {
-                    let (mi_row, mi_col, n4w, n4h) = entry
-                        .publication
-                        .tree_block(superblock.origin)
-                        .ok_or_else(invalid_inter_tile_scheduling_state)?;
+                    let (mi_row, mi_col, n4w, n4h) =
+                        entry.publication.tree_block(superblock.origin);
                     ibc.record_out_of_frame(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                 }
                 continue;
@@ -173,8 +171,7 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
                 }
                 if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() {
                     let (mi_row, mi_col, n4w, n4h) = luma_block
-                        .or_else(|| entry.publication.tree_block(superblock.origin))
-                        .ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        .unwrap_or_else(|| entry.publication.tree_block(superblock.origin));
                     ibc.enter_leaf(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                     ibc.finish_large_leaf(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                 }
@@ -185,16 +182,8 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
             };
             match slot {
                 LeafSlot::PendingInter(command) => {
-                    let tree_block = if LOCAL_IBC {
-                        Some(
-                            entry
-                                .publication
-                                .tree_block(superblock.origin)
-                                .ok_or_else(invalid_inter_tile_scheduling_state)?,
-                        )
-                    } else {
-                        None
-                    };
+                    let tree_block =
+                        LOCAL_IBC.then(|| entry.publication.tree_block(superblock.origin));
                     if LOCAL_IBC
                         && let Some(ibc) = state.ibc_local.as_mut()
                         && let Some((mi_row, mi_col, n4w, n4h)) = tree_block

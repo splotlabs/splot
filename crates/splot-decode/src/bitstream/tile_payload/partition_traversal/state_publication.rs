@@ -66,35 +66,31 @@ impl DecodedLeafPublication {
         if matches!(self.tree_type, PartitionTreeType::ChromaPart) {
             return None;
         }
-        self.tree_block(sb_origin)
+        Some(self.tree_block(sb_origin))
     }
 
     /// The decoded block's coordinates and size for every partition tree.
     /// § 5.20.4.1 updates IntraBC state even for a chroma-only call.
-    pub(crate) fn tree_block(self, [r, c]: [usize; 2]) -> Option<(usize, usize, usize, usize)> {
+    pub(crate) fn tree_block(self, [r, c]: [usize; 2]) -> (usize, usize, usize, usize) {
         let [sr, sc] = self.sub_block_origin();
-        Some((
+        (
             r + sr,
             c + sc,
-            self.block_size.num_4x4_wide().ok()?,
-            self.block_size.num_4x4_high().ok()?,
-        ))
+            self.block_size.num_4x4_wide(),
+            self.block_size.num_4x4_high(),
+        )
     }
 
-    pub(crate) fn publish_block_decoded(
-        self,
-        block_decoded: &mut TileBlockDecodedState,
-    ) -> Result<(), TilePartitionTraversalError> {
+    pub(crate) fn publish_block_decoded(self, block_decoded: &mut TileBlockDecodedState) {
         let (plane_start, plane_end) =
             plane_range_for_tree_type(self.tree_type, block_decoded.num_planes());
         block_decoded.set_leaf(
             plane_start..plane_end,
             self.sub_block_origin()[0],
             self.sub_block_origin()[1],
-            self.block_size.num_4x4_wide()?,
-            self.block_size.num_4x4_high()?,
+            self.block_size.num_4x4_wide(),
+            self.block_size.num_4x4_high(),
         );
-        Ok(())
     }
 }
 
@@ -125,14 +121,7 @@ pub(crate) fn publish_intra_leaf_state<E>(
             None => None,
         };
         if let Some(facts) = facts.filter(|_| tree_type == PartitionTreeType::LumaPart) {
-            let extent = (
-                sub_size
-                    .num_4x4_wide()
-                    .map_err(TilePartitionTraversalError::from)?,
-                sub_size
-                    .num_4x4_high()
-                    .map_err(TilePartitionTraversalError::from)?,
-            );
+            let extent = (sub_size.num_4x4_wide(), sub_size.num_4x4_high());
             intra_facts
                 .grid_mut()
                 .record_block((call.r(), call.c()), extent, facts);
@@ -169,7 +158,7 @@ mod tests {
         let (r, c, _, _) = publication.luma_tree_block(origin).unwrap();
         assert_eq!([r, c], [21, 33]);
         state.clear_superblock(origin[0], origin[1]);
-        publication.publish_block_decoded(&mut state).unwrap();
+        publication.publish_block_decoded(&mut state);
         assert_eq!(state.count_top_right_avail(0, 0, 6, 1), 1);
         assert_eq!(state.count_top_right_avail(0, 0, 5, 1), 0);
     }

@@ -462,8 +462,8 @@ impl CdefIndexMap {
             return Err(EncoderSyntaxError::Unsupported("cdef_idx out of range"));
         }
         let size = leaf.frontier.b_size;
-        let n4w = size.num_4x4_wide().map_err(rule("block size"))?;
-        let n4h = size.num_4x4_high().map_err(rule("block size"))?;
+        let n4w = size.num_4x4_wide();
+        let n4h = size.num_4x4_high();
         self.state
             .fill_units(leaf.row4(), leaf.col4(), n4w, n4h, index)
             .map_err(rule("cdef_idx"))
@@ -577,11 +577,7 @@ impl LrLayout {
     /// # Errors
     /// As [`Self::units`].
     pub fn all_units(&self) -> Result<Vec<LrUnit>> {
-        let sb4 = self
-            .frame
-            .sb_size()
-            .num_4x4_wide()
-            .map_err(rule("superblock size"))?;
+        let sb4 = self.frame.sb_size().num_4x4_wide();
         let mut units = Vec::new();
         for row4 in self.rows.clone().step_by(sb4) {
             for col4 in self.cols.clone().step_by(sb4) {
