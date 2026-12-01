@@ -345,11 +345,13 @@ impl AtlasCompositor {
     /// Resampling policy:
     /// - [`AtlasResamplingFilter::NEAREST`] (and [`ResamplingFunction::Nearest`]) maps
     ///   `(output * source_extent) / segment_extent` (floor) via Splot's SIMD row kernel.
-    /// - Every other [`ResamplingFunction`] uses half-sample centers over the full declared segment
-    ///   plane before canvas clipping, separable Q15 fixed-point coefficients (`(acc + 16384) >> 15`),
-    ///   vertical-then-horizontal pass order when both axes scale, and saturation to
-    ///   `[0, (1 << bit_depth) - 1]` without limited-range clamping. Same-size planes copy
-    ///   directly without building filter plans.
+    /// - Every other [`ResamplingFunction`] maps half-sample centers
+    ///   `(output + 0.5) * source_extent / segment_extent - 0.5` over the full declared segment
+    ///   plane before canvas clipping, truncating taps outside the visible source rectangle and
+    ///   renormalizing retained weights (widening support on downscales). It applies separable Q15
+    ///   fixed-point coefficients (`(acc + 16384) >> 15`) in vertical-then-horizontal pass order
+    ///   when both axes scale, saturating to `[0, (1 << bit_depth) - 1]` without limited-range
+    ///   clamping. Same-size planes copy directly without building filter plans.
     /// - Chroma planes preserve Annex D floor-shifted dimensions and offsets. Alpha streams resample
     ///   independently to the alpha segment's luma dimensions at alpha's own bit depth, then reuse that
     ///   mask across luma and subsampled chroma with Annex D.5 blending and full-opacity (`alphaMax`)
