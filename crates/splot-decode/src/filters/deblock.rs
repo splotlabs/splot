@@ -148,14 +148,13 @@ pub(crate) struct FrameDeblock {
     /// Whether any block with `sub_pu_size.is_some()` has been observed while
     /// `filter.allow_df_sub_pu` is true.
     has_sub_pu: bool,
-    /// Whether the sliding `PlaneFacts` rings have been sized.
+    /// Whether `PlaneFacts` have been sized and cleared for this frame.
     facts_initialized: bool,
-    /// Whether the lazy `MiGridStorage` rings have been sized.
+    /// Whether the lazy `MiGridStorage` grids have been sized and cleared.
     mi_grids_initialized: bool,
-    /// Per-plane scan cursors over non-streamed records.
-    cursors: [BlockCursors; 2],
-    /// How many luma/chroma records have been painted into the active MI rings.
-    mi_laid_out: [usize; 2],
+    /// How many luma, then chroma, records have been laid out into the active
+    /// grid (`facts` or `MiGridStorage`).
+    laid_out: [usize; 2],
     mi_rows: usize,
     filter: DeblockingFilterParams,
     tile_info: Option<TileInfo>,
@@ -263,139 +262,9 @@ pub(crate) const DEBLOCK_PASS_1_REACH: usize = 8;
 /// never reaches back into a row the horizontal pass has already rewritten.
 const PASS_0_LEAD_MI_ROWS: usize = 4;
 
-/// Maximum MI rows advanced per deblock section so [`PassEdges`] stays bounded
-/// to `<= MAX_SECTION_MI_ROWS + PASS_0_LEAD_MI_ROWS` (68) rows even on full-frame
-/// advances or 256x256 superblocks.
-const MAX_SECTION_MI_ROWS: usize = 64;
-
-/// Power-of-two MI row ring height for sliding [`PlaneFacts`] and [`MiGridStorage`]:
-/// holds two 256-sample superblock rows (128 MI rows), allowing every ring advance
-/// to align cleanly on 64-MI-row superblock boundaries without splitting superblocks.
-const RING_MI_ROWS: usize = 128;
-
-/// Maximum AV2 superblock height in MI rows (256 samples / 4), bounding how far
-/// a block's `r` can precede an earlier block within a single tile column.
-const MAX_SB_MI_HEIGHT: usize = 64;
-
-fn ring_rows(cell_rows: usize, sub_y: usize) -> usize {
-    cell_rows
-        .max(1)
-        .next_power_of_two()
-        .min(RING_MI_ROWS >> sub_y)
-}
-
-fn aligned_window_end(
-    needed_start: usize,
-    needed_end: usize,
-    ring_rows: usize,
-    cell_rows: usize,
-    sub_y: usize,
-) -> usize {
-    let max_end = needed_start.saturating_add(ring_rows).min(cell_rows);
-    let sb_cells = (MAX_SB_MI_HEIGHT >> sub_y).max(1);
-    let aligned = max_end & !(sb_cells - 1);
-    if max_end < cell_rows && aligned >= needed_end {
-        aligned
-    } else {
-        max_end
-    }
-}
-
-const fn block_cell_end(block: &DeblockBlock, sub_y: usize) -> usize {
-    grid::shr_ceil((block.r as usize).saturating_add(block.n4h as usize), sub_y)
-}
-
-/// Tracks scan cursors over a non-streamed block slice so each block is
-/// visited O(1) times across sliding-ring advances, including multi-tile frames.
-#[derive(Default)]
-struct BlockCursors {
-    single: usize,
-    runs: Vec<(usize, usize)>,
-}
-
-impl BlockCursors {
-    fn reset(&mut self) {
-        self.single = 0;
-        self.runs.clear();
-    }
-
-    fn init_multi_col(&mut self, blocks: &[DeblockBlock], col_starts: &[u32]) {
-        self.runs.clear();
-        let Some(first) = blocks.first() else {
-            return;
-        };
-        let tile_col = |c: u16| col_starts.partition_point(|&start| start <= u32::from(c));
-        let mut run_start = 0;
-        let mut run_max_r = first.r as usize;
-        let mut prev_tc = tile_col(first.c);
-        for (i, block) in blocks.iter().enumerate().skip(1) {
-            let r = block.r as usize;
-            let tc = tile_col(block.c);
-            if r.saturating_add(MAX_SB_MI_HEIGHT) <= run_max_r || (tc != prev_tc && r < run_max_r) {
-                self.runs.push((run_start, i));
-                run_start = i;
-                run_max_r = r;
-            } else {
-                run_max_r = run_max_r.max(r);
-            }
-            prev_tc = tc;
-        }
-        self.runs.push((run_start, blocks.len()));
-    }
-
-    fn visit_opened(
-        &mut self,
-        blocks: &[DeblockBlock],
-        opened_end: usize,
-        plane: SectionPlane,
-        col_starts: Option<&[u32]>,
-        mut paint: impl FnMut(&[DeblockBlock], usize) -> Result<usize, DeblockError>,
-    ) -> Result<(), DeblockError> {
-        if plane.streamed {
-            let _ = paint(blocks, 0)?;
-            return Ok(());
-        }
-        let end_mi = opened_end << plane.sub.1;
-        let covers_rest = end_mi >= plane.extent.0;
-        let cutoff = if covers_rest {
-            usize::MAX
-        } else {
-            end_mi.next_multiple_of(MAX_SB_MI_HEIGHT)
-        };
-        let mut paint_run = |cursor: &mut usize, run_end: usize| -> Result<(), DeblockError> {
-            let first = *cursor;
-            if first >= run_end {
-                return Ok(());
-            }
-            if covers_rest {
-                *cursor = run_end;
-                let _ = paint(&blocks[first..run_end], first)?;
-                return Ok(());
-            }
-            let tail = &blocks[first..run_end];
-            let stop = tail.partition_point(|block| (block.r as usize) < cutoff);
-            let advance = paint(&tail[..stop], first)?;
-            *cursor = first + advance;
-            Ok(())
-        };
-        match col_starts {
-            None => paint_run(&mut self.single, blocks.len()),
-            Some(col_starts) => {
-                if self.runs.is_empty() && !blocks.is_empty() {
-                    self.init_multi_col(blocks, col_starts);
-                }
-                for (cursor, end) in &mut self.runs {
-                    paint_run(cursor, *end)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 impl FrameDeblock {
     /// Takes ownership of detached deblock records; the first advance lays
-    /// the frame's sliding row rings out from them.
+    /// the frame's mode-info grids out from them.
     #[expect(
         clippy::too_many_arguments,
         reason = "takes the frame's deblock parameters directly from pipeline setup"
@@ -434,8 +303,7 @@ impl FrameDeblock {
             has_sub_pu,
             facts_initialized: false,
             mi_grids_initialized: false,
-            cursors: Default::default(),
-            mi_laid_out: [0; 2],
+            laid_out: [0; 2],
             mi_rows,
             filter,
             tile_info,
@@ -511,26 +379,13 @@ impl FrameDeblock {
         bit_depth: BitDepth,
     ) -> Result<(), DeblockError> {
         let target = mi_row_end.min(self.mi_rows);
-        while self.next_pass_1_mi_row < target
-            || self.next_pass_0_mi_row
-                < target.saturating_add(PASS_0_LEAD_MI_ROWS).min(self.mi_rows)
-        {
-            let step_end = self
-                .next_pass_1_mi_row
-                .saturating_add(MAX_SECTION_MI_ROWS)
-                .min(target);
-            let (ranges, pass_0_end, pass_1_end) = self.next_ranges(step_end);
-            if ranges.iter().all(Range::is_empty) {
-                break;
-            }
-            self.prepare_section(&ranges)?;
-            self.run_ranges_source(backend, source, &ranges, bit_depth)?;
-            self.next_pass_0_mi_row = pass_0_end;
-            self.next_pass_1_mi_row = pass_1_end;
-            if self.streamed {
-                self.retire_streamed_records()?;
-            }
+        let (ranges, pass_0_end, pass_1_end) = self.next_ranges(target);
+        if ranges.iter().any(|rows| !rows.is_empty()) {
+            self.lay_out()?;
         }
+        self.run_ranges_source(backend, source, &ranges, bit_depth)?;
+        self.next_pass_0_mi_row = pass_0_end;
+        self.next_pass_1_mi_row = pass_1_end;
         let sub_y = usize::from(source.info().pixel_format().subsampling_y());
         if !source.publish_final_rows(self.final_luma_rows(sub_y)) {
             return Err(DeblockError::Workspace);
@@ -728,9 +583,9 @@ impl FrameDeblock {
     }
 
     /// Streams newly published records directly into the lossless grid and
-    /// active sliding `PlaneFacts` rings, retaining only blocks still needed
-    /// for future rows (or for lazy `MiGridStorage` fallback if `allow_df_sub_pu`
-    /// is enabled).
+    /// active `PlaneFacts`, dropping records immediately when `allow_df_sub_pu`
+    /// is disabled (and retaining them only while lazy `MiGridStorage` fallback
+    /// may still be needed).
     pub(crate) fn append_records(
         &mut self,
         blocks: &mut Vec<DeblockBlock>,
@@ -750,25 +605,28 @@ impl FrameDeblock {
         }
         if !self.has_sub_pu && self.facts_initialized {
             let extent = (self.mi_rows, self.grid.cell_cols);
-            stream_plane_records(
-                &mut self.facts[0],
-                luma_active,
-                (0, 0),
-                extent,
-                self.filter.allow_df_sub_pu,
-                blocks,
-                &mut self.records.blocks,
-            );
-            let chroma_sub = self.chroma.as_ref().map(|g| (g.sub_x, g.sub_y));
-            stream_plane_records(
-                &mut self.facts[1],
-                chroma_sub.is_some(),
-                chroma_sub.unwrap_or((0, 0)),
-                extent,
-                self.filter.allow_df_sub_pu,
-                chroma,
-                &mut self.records.chroma,
-            );
+            if luma_active {
+                self.facts[0].paint_records(blocks, extent, (0, 0));
+            }
+            if let Some(grid) = &self.chroma {
+                self.facts[1].paint_records(chroma, extent, (grid.sub_x, grid.sub_y));
+            }
+            if !self.filter.allow_df_sub_pu {
+                blocks.clear();
+                chroma.clear();
+                return;
+            }
+            if luma_active {
+                self.records.blocks.append(blocks);
+            } else {
+                blocks.clear();
+            }
+            if self.chroma.is_some() {
+                self.records.chroma.append(chroma);
+            } else {
+                chroma.clear();
+            }
+            self.laid_out = [self.records.blocks.len(), self.records.chroma.len()];
             return;
         }
         if luma_active {
@@ -783,147 +641,60 @@ impl FrameDeblock {
         }
     }
 
-    /// Advances the sliding `PlaneFacts` (or lazy `MiGridStorage`) rings to
-    /// cover `ranges` and paints any pending blocks into newly opened rows.
-    fn prepare_section(&mut self, ranges: &[Range<usize>; 2]) -> Result<(), DeblockError> {
+    /// Lays out any un-painted records into the active flat `PlaneFacts` or
+    /// lazy `MiGridStorage` grids.
+    fn lay_out(&mut self) -> Result<(), DeblockError> {
         let extent = (self.mi_rows, self.grid.cell_cols);
-        let p1_start = self.next_pass_1_mi_row;
-        let p0_end = ranges[0].end.max(ranges[1].end).min(self.mi_rows);
-        let col_starts = self
-            .tile_info
-            .as_ref()
-            .map(|info| info.mi_col_starts.as_ref())
-            .filter(|starts: &&[u32]| starts.len() > 2);
         let luma_active = self.luma_active();
-        let plane_ctx = |sub| SectionPlane {
-            extent,
-            sub,
-            p1_start,
-            p0_end,
-            streamed: self.streamed,
-        };
+        let target = [self.records.blocks.len(), self.records.chroma.len()];
         if !self.has_sub_pu {
+            if self.facts_initialized && self.laid_out == target {
+                return Ok(());
+            }
             if !self.facts_initialized {
                 if luma_active {
-                    self.facts[0].reset_ring((ring_rows(self.mi_rows, 0), extent.1), PlaneId::Y)?;
+                    self.facts[0].reset((self.mi_rows, extent.1), PlaneId::Y)?;
                 }
                 if let Some(grid) = &self.chroma {
-                    let cell_rows = self.mi_rows.div_ceil(1 << grid.sub_y);
-                    self.facts[1].reset_ring(
-                        (ring_rows(cell_rows, grid.sub_y), grid.cell_cols),
-                        PlaneId::U,
-                    )?;
+                    let cell_rows = grid::shr_ceil(self.mi_rows, grid.sub_y);
+                    self.facts[1].reset((cell_rows, grid.cell_cols), PlaneId::U)?;
                 }
                 self.facts_initialized = true;
+                self.laid_out = [0; 2];
             }
-            if luma_active {
-                advance_facts_plane(
-                    &mut self.facts[0],
-                    &self.records.blocks,
-                    &mut self.cursors[0],
-                    col_starts,
-                    plane_ctx((0, 0)),
-                )?;
+            if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {
+                self.facts[0].paint_records(fresh, extent, (0, 0));
             }
-            if let Some(grid) = &self.chroma {
-                advance_facts_plane(
-                    &mut self.facts[1],
-                    &self.records.chroma,
-                    &mut self.cursors[1],
-                    col_starts,
-                    plane_ctx((grid.sub_x, grid.sub_y)),
-                )?;
+            if let Some(grid) = &self.chroma
+                && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..)
+            {
+                self.facts[1].paint_records(fresh, extent, (grid.sub_x, grid.sub_y));
             }
+            self.laid_out = target;
+            return Ok(());
+        }
+        if self.mi_grids_initialized && self.laid_out == target {
             return Ok(());
         }
         if !self.mi_grids_initialized {
             if luma_active {
-                self.grid.reset_ring(ring_rows(self.mi_rows, 0))?;
+                self.grid.reset(self.mi_rows)?;
             }
             if let Some(grid) = self.chroma.as_mut() {
-                let cell_rows = self.mi_rows.div_ceil(1 << grid.sub_y);
-                grid.reset_ring(ring_rows(cell_rows, grid.sub_y))?;
+                grid.reset(self.mi_rows)?;
             }
             self.mi_grids_initialized = true;
-            self.cursors[0].reset();
-            self.cursors[1].reset();
-            self.mi_laid_out = [0; 2];
+            self.laid_out = [0; 2];
         }
-        if luma_active {
-            advance_mi_plane(
-                &mut self.grid,
-                &self.records.blocks,
-                &mut self.cursors[0],
-                &mut self.mi_laid_out[0],
-                col_starts,
-                plane_ctx((0, 0)),
-            )?;
+        if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {
+            self.grid.fill(extent, fresh, self.laid_out[0])?;
         }
-        if let Some(grid) = self.chroma.as_mut() {
-            let sub = (grid.sub_x, grid.sub_y);
-            advance_mi_plane(
-                grid,
-                &self.records.chroma,
-                &mut self.cursors[1],
-                &mut self.mi_laid_out[1],
-                col_starts,
-                plane_ctx(sub),
-            )?;
+        if let Some(grid) = self.chroma.as_mut()
+            && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..)
+        {
+            grid.fill(extent, fresh, self.laid_out[1])?;
         }
-        Ok(())
-    }
-
-    /// Drops streamed deblock blocks whose rows have been retired past the
-    /// active horizontal-pass boundary.
-    fn retire_streamed_records(&mut self) -> Result<(), DeblockError> {
-        let keep_luma_from = self.next_pass_1_mi_row.saturating_sub(1);
-        let luma_active = self.luma_active();
-        if !self.has_sub_pu {
-            if luma_active && !self.records.blocks.is_empty() {
-                let keep_past = if self.filter.allow_df_sub_pu {
-                    keep_luma_from
-                } else {
-                    self.facts[0].valid_end()
-                };
-                self.records
-                    .blocks
-                    .retain(|block| block_cell_end(block, 0) > keep_past);
-            }
-            if let Some(grid) = &self.chroma
-                && !self.records.chroma.is_empty()
-            {
-                let sub_y = grid.sub_y;
-                let keep_past = if self.filter.allow_df_sub_pu {
-                    (self.next_pass_1_mi_row >> sub_y).saturating_sub(1)
-                } else {
-                    self.facts[1].valid_end()
-                };
-                self.records
-                    .chroma
-                    .retain(|block| block_cell_end(block, sub_y) > keep_past);
-            }
-            return Ok(());
-        }
-        let extent = (self.mi_rows, self.grid.cell_cols);
-        if luma_active {
-            retire_mi_plane(
-                &mut self.grid,
-                &mut self.records.blocks,
-                &mut self.mi_laid_out[0],
-                extent,
-                keep_luma_from,
-            )?;
-        }
-        if let Some(grid) = self.chroma.as_mut() {
-            let keep_chroma_from = (self.next_pass_1_mi_row >> grid.sub_y).saturating_sub(1);
-            retire_mi_plane(
-                grid,
-                &mut self.records.chroma,
-                &mut self.mi_laid_out[1],
-                extent,
-                keep_chroma_from,
-            )?;
-        }
+        self.laid_out = target;
         Ok(())
     }
 
@@ -968,131 +739,6 @@ impl Drop for FrameDeblock {
             buffers.give_deblock_grids(grids);
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct SectionPlane {
-    extent: (usize, usize),
-    sub: (usize, usize),
-    p1_start: usize,
-    p0_end: usize,
-    streamed: bool,
-}
-
-fn stream_plane_records(
-    facts: &mut PlaneFacts,
-    active: bool,
-    sub: (usize, usize),
-    extent: (usize, usize),
-    allow_df_sub_pu: bool,
-    incoming: &mut Vec<DeblockBlock>,
-    retained: &mut Vec<DeblockBlock>,
-) {
-    if !active {
-        incoming.clear();
-        return;
-    }
-    let valid = facts.valid_rows();
-    facts.paint_records_in_rows(incoming, extent, sub, valid.clone());
-    if !allow_df_sub_pu && valid.start == 0 && valid.end >= grid::shr_ceil(extent.0, sub.1) {
-        incoming.clear();
-        return;
-    }
-    let keep_past = if allow_df_sub_pu {
-        valid.start
-    } else {
-        valid.end
-    };
-    for block in incoming.drain(..) {
-        if block_cell_end(&block, sub.1) > keep_past {
-            retained.push(block);
-        }
-    }
-}
-
-fn advance_facts_plane(
-    facts: &mut PlaneFacts,
-    blocks: &[DeblockBlock],
-    cursors: &mut BlockCursors,
-    col_starts: Option<&[u32]>,
-    plane: SectionPlane,
-) -> Result<(), DeblockError> {
-    let sub_y = plane.sub.1;
-    let cell_rows = grid::shr_ceil(plane.extent.0, sub_y);
-    if facts.valid_start() == 0 && facts.valid_end() >= cell_rows {
-        return Ok(());
-    }
-    let needed_start = (plane.p1_start >> sub_y).saturating_sub(1);
-    let needed_end = grid::shr_ceil(plane.p0_end, sub_y).min(cell_rows);
-    let new_end = aligned_window_end(
-        needed_start,
-        needed_end,
-        facts.ring_rows(),
-        cell_rows,
-        sub_y,
-    );
-    if needed_end > facts.valid_end()
-        || (plane.streamed && (needed_start > facts.valid_start() || new_end > facts.valid_end()))
-    {
-        let opened = facts.advance_window(needed_start, new_end)?;
-        if !opened.is_empty() {
-            cursors.visit_opened(blocks, opened.end, plane, col_starts, |slice, _| {
-                Ok(facts.paint_records_in_rows(slice, plane.extent, plane.sub, opened.clone()))
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn advance_mi_plane(
-    grid: &mut MiGridStorage,
-    blocks: &[DeblockBlock],
-    cursors: &mut BlockCursors,
-    laid_out: &mut usize,
-    col_starts: Option<&[u32]>,
-    plane: SectionPlane,
-) -> Result<(), DeblockError> {
-    let sub_y = grid.sub_y;
-    let cell_rows = grid::shr_ceil(plane.extent.0, sub_y);
-    let needed_start = (plane.p1_start >> sub_y).saturating_sub(1);
-    let needed_end = grid::shr_ceil(plane.p0_end, sub_y).min(cell_rows);
-    let new_end = aligned_window_end(needed_start, needed_end, grid.ring_rows, cell_rows, sub_y);
-    let old_end = grid.valid_end;
-    if needed_end > old_end
-        || (plane.streamed && (needed_start > grid.valid_start || new_end > grid.valid_end))
-    {
-        let opened = grid.advance_window(needed_start, new_end)?;
-        if !opened.is_empty() {
-            cursors.visit_opened(blocks, opened.end, plane, col_starts, |slice, first| {
-                grid.fill_in_rows(plane.extent, slice, first, opened.clone())
-            })?;
-        }
-    }
-    if plane.streamed && *laid_out < blocks.len() {
-        let fresh = &blocks[*laid_out..];
-        if grid.valid_start < old_end {
-            let _ = grid.fill_in_rows(plane.extent, fresh, *laid_out, grid.valid_start..old_end)?;
-        }
-        *laid_out = blocks.len();
-    }
-    Ok(())
-}
-
-fn retire_mi_plane(
-    grid: &mut MiGridStorage,
-    blocks: &mut Vec<DeblockBlock>,
-    laid_out: &mut usize,
-    extent: (usize, usize),
-    keep_from: usize,
-) -> Result<(), DeblockError> {
-    let before = blocks.len();
-    blocks.retain(|block| block_cell_end(block, grid.sub_y) > keep_from);
-    if blocks.len() != before {
-        grid.clear_active(keep_from);
-        let _ = grid.fill_in_rows(extent, blocks, 0, grid.valid_start..grid.valid_end)?;
-        *laid_out = blocks.len();
-    }
-    Ok(())
 }
 
 #[cfg(test)]

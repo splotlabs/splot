@@ -106,9 +106,10 @@ impl TileFilterRecords {
                 );
                 published = marks;
             }
-            let check_sub_pu = self.needs.deblock && leaf.sub_pu_size.is_some();
-            let luma_before = deblock_blocks.len();
-            let chroma_before = chroma_deblock_blocks.len();
+            let track_sub_pu = leaf.sub_pu_size.is_some()
+                && (!has_sub_pu[0] || !has_sub_pu[1])
+                && self.needs.deblock;
+            let before = [deblock_blocks.len(), chroma_deblock_blocks.len()];
             leaf.record_into(
                 deblock_blocks,
                 chroma_deblock_blocks,
@@ -117,13 +118,9 @@ impl TileFilterRecords {
                 chroma_format,
                 residual_blocks,
             )?;
-            if check_sub_pu {
-                if deblock_blocks.len() > luma_before {
-                    has_sub_pu[0] = true;
-                }
-                if chroma_deblock_blocks.len() > chroma_before {
-                    has_sub_pu[1] = true;
-                }
+            if track_sub_pu {
+                has_sub_pu[0] |= deblock_blocks.len() > before[0];
+                has_sub_pu[1] |= chroma_deblock_blocks.len() > before[1];
             }
         }
         if published == [0; 3] {

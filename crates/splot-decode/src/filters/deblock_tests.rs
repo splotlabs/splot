@@ -2042,7 +2042,7 @@ fn chroma_pass_uses_4x4_tx_for_sub8_luma_records() {
 }
 
 #[test]
-fn plane_facts_sliding_ring_wraparound_and_section_pass_edges_match_full_frame_oracle() {
+fn streamed_facts_direct_paint_drops_records_and_matches_full_frame_oracle() {
     let (mi_rows, mi_cols) = (192, 32);
     let (width, height) = (mi_cols * MI_SIZE, mi_rows * MI_SIZE);
     let mut blocks = Vec::new();
@@ -2153,18 +2153,6 @@ fn plane_facts_sliding_ring_wraparound_and_section_pass_edges_match_full_frame_o
     });
     copy_rows_to_workspace(&mut batch_source, &mut batch_ws);
     assert_workspace_samples_eq(&batch_ws, &expected);
-    let luma_stride = facts::padded_stride(mi_cols);
-    for pass_edges in &batch_plan.edges {
-        assert!(
-            pass_edges.edges_capacity()
-                <= (MAX_SECTION_MI_ROWS + PASS_0_LEAD_MI_ROWS) * luma_stride,
-            "PassEdges grew past section cap: {} vs {}",
-            pass_edges.edges_capacity(),
-            (MAX_SECTION_MI_ROWS + PASS_0_LEAD_MI_ROWS) * luma_stride
-        );
-    }
-    assert_eq!(batch_plan.facts[0].ring_rows(), RING_MI_ROWS);
-    assert_eq!(batch_plan.facts[1].ring_rows(), RING_MI_ROWS / 2);
 
     let mut streamed_ws = patterned_yuv420_workspace(width, height);
     let mut streamed_source = source_from_workspace(&mut streamed_ws);
@@ -2181,6 +2169,7 @@ fn plane_facts_sliding_ring_wraparound_and_section_pass_edges_match_full_frame_o
         &mut DeblockGridStorage::default(),
     )
     .unwrap();
+    streamed_plan.arm_streamed_facts().unwrap();
     let mut max_retained_luma = 0usize;
     for sb_row in 0..(mi_rows / 16) {
         let row_start = sb_row * 16;
@@ -2210,10 +2199,9 @@ fn plane_facts_sliding_ring_wraparound_and_section_pass_edges_match_full_frame_o
     }
     copy_rows_to_workspace(&mut streamed_source, &mut streamed_ws);
     assert_workspace_samples_eq(&streamed_ws, &expected);
-    assert!(
-        max_retained_luma < blocks.len() / 2,
-        "streamed mode should not retain whole-frame blocks: max {max_retained_luma} of {}",
-        blocks.len()
+    assert_eq!(
+        max_retained_luma, 0,
+        "streamed mode with armed facts should retain zero blocks when allow_df_sub_pu is false"
     );
 }
 
@@ -2321,7 +2309,6 @@ fn mi_grid_storage_allocates_lazily_only_when_sub_pu_block_arrives() {
             assert_eq!(streamed_plan.grid.cells.capacity(), 0);
         } else {
             assert!(streamed_plan.grid.cells.capacity() > 0);
-            assert_eq!(streamed_plan.grid.ring_rows, RING_MI_ROWS);
         }
     }
     copy_rows_to_workspace(&mut streamed_source, &mut streamed_ws);
@@ -2362,6 +2349,7 @@ fn streamed_deblock_populates_lossless_block_grid_identically_to_full_frame() {
     )
     .unwrap();
     plan.enable_lossless_grid(Default::default()).unwrap();
+    plan.arm_streamed_facts().unwrap();
     let mut ws = patterned_yuv420_workspace(width, height);
     let mut source = source_from_workspace(&mut ws);
     for sb_row in 0..(mi_rows / 16) {

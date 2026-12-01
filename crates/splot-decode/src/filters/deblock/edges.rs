@@ -219,11 +219,6 @@ const fn size_code(size: u32) -> u32 {
 }
 
 impl PassEdges {
-    #[cfg(test)]
-    pub(super) fn edges_capacity(&self) -> usize {
-        self.edges.capacity()
-    }
-
     pub(super) fn capacity_bytes(&self) -> usize {
         self.edges
             .capacity()
@@ -314,7 +309,7 @@ impl PassEdges {
         let len = self.rows * self.stride;
         if self.edges.len() < len {
             self.edges
-                .try_reserve_exact(len - self.edges.len())
+                .try_reserve(len - self.edges.len())
                 .map_err(|_| DeblockError::Allocation {
                     plane: splot_recon::PlaneId::Y,
                     context: "deblock edge decisions",
