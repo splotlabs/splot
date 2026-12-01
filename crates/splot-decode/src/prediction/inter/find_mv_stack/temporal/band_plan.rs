@@ -35,6 +35,7 @@ pub(super) struct TemporalBandResult {
     pub(super) row_base8: usize,
     pub(super) field: Vec<ProjectedTemporalMotionCell>,
     pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
+    pub(super) spare_lanes: Option<Box<ChunkLanes>>,
 }
 
 pub(crate) struct TemporalBandPlan {
@@ -185,8 +186,10 @@ impl TemporalBandPlan {
                 .map(DecodeBuffers::take_trajectory_scratch)
                 .unwrap_or_default()
         });
-        let mut lanes = buffers
-            .map(DecodeBuffers::take_temporal_chunk_lanes)
+        let mut lanes = storage
+            .spare_lanes
+            .take()
+            .or_else(|| buffers.map(DecodeBuffers::take_temporal_chunk_lanes))
             .unwrap_or_else(|| Box::new(ChunkLanes::default()));
         let mut spare_trajectories = storage.spare_trajectories.take();
         let outcome = (|| -> crate::Result<Option<OwnedTrajectoryFields>> {
@@ -274,16 +277,20 @@ impl TemporalBandPlan {
             }
             Ok(finished)
         })();
-        if let Some(buffers) = buffers {
+        let spare_lanes = if let Some(buffers) = buffers {
             buffers.give_temporal_chunk_lanes(lanes);
             if let Some(scratch) = scratch {
                 buffers.give_trajectory_scratch(scratch);
             }
-        }
+            None
+        } else {
+            Some(lanes)
+        };
         let mut result = TemporalBandResult {
             row_base8: rows.start,
             field: core::mem::take(&mut field.cells),
             spare_trajectories,
+            spare_lanes,
         };
         match outcome {
             Ok(finished_trajectories) => {

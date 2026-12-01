@@ -679,10 +679,38 @@ impl FrameSegmentIdMap {
         })
     }
 
+    pub(crate) fn empty_pooled(
+        cell_pool: Option<std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
+    ) -> Self {
+        Self {
+            mi_rows: 0,
+            mi_cols: 0,
+            cells: Vec::new(),
+            cell_pool,
+        }
+    }
+
+    pub(crate) fn set_cell_pool(
+        &mut self,
+        pool: std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>,
+    ) {
+        self.cell_pool = Some(pool);
+    }
+
     pub(crate) fn clear_empty(&mut self) {
         self.mi_rows = 0;
         self.mi_cols = 0;
-        self.cells.clear();
+        let mut cells = core::mem::take(&mut self.cells);
+        if cells.capacity() == 0 {
+            return;
+        }
+        if let Some(pool) = self.cell_pool.as_deref() {
+            let cap = cells.capacity();
+            cells.clear();
+            pool.give(cells, cap);
+        } else {
+            recycle_pooled_vec(cells);
+        }
     }
 
     pub(crate) fn reset(

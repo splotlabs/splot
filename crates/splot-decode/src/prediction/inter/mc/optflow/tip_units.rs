@@ -267,13 +267,26 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
     /// Predicts one plane of `W` x `H` cells into the visible rectangle `outputs[0]`, and for U
     /// the V plane into `outputs[1]` from the same placements. A cell past the storage edge is
     /// predicted whole and stored clipped; only `WIDE` (16x16) units merge full-pel runs per row.
-    #[inline(never)]
     fn plane<const W: usize, const H: usize, const WIDE: bool>(
+        &self,
+        plane: PlaneId,
+        outputs: [(&mut [T], usize); 2],
+        program: &mut GridProgram,
+        edge: bool,
+    ) -> Result<()> {
+        if edge {
+            self.plane_into::<W, H, WIDE, true>(plane, outputs, program)
+        } else {
+            self.plane_into::<W, H, WIDE, false>(plane, outputs, program)
+        }
+    }
+
+    #[inline(never)]
+    fn plane_into<const W: usize, const H: usize, const WIDE: bool, const EDGE: bool>(
         &self,
         plane: PlaneId,
         mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
-        edge: bool,
     ) -> Result<()> {
         let unit = if WIDE { 16 } else { 8 };
         let sub = (u32::from(W < unit), u32::from(H < unit));
@@ -316,7 +329,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                 .block_h
                 .min(frame.1.saturating_sub(prediction.plane_y)),
         ];
-        if edge != (visible != [prediction.block_w, prediction.block_h]) {
+        if EDGE != (visible != [prediction.block_w, prediction.block_h]) {
             return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
         let grid = GridBlock {
@@ -329,7 +342,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
         };
         let views = [Some(&prediction.views), second.as_ref()];
         if self.motion.fullpel_runs
-            && !edge
+            && !EDGE
             && let Some([params0, params1]) = uniform_fullpel_params(
                 &prediction,
                 cells,
@@ -384,14 +397,14 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
             program.clear();
             Ok(())
         };
-        let runs = WIDE && self.motion.fullpel_runs && !edge;
+        let runs = WIDE && self.motion.fullpel_runs && !EDGE;
         let luma = views[1].is_none();
         let rows = cells
             .chunks_exact(columns)
             .zip(candidates.chunks_exact(columns));
         for (index, (row_cells, row_candidates)) in rows.enumerate() {
             let row = index * H;
-            if edge && row >= visible[1] {
+            if EDGE && row >= visible[1] {
                 break;
             }
             let mut merged = [0, u64::from(WIDE && luma).wrapping_neg()];
@@ -421,7 +434,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                     continue;
                 }
                 let col = col * W;
-                if edge && col >= visible[0] {
+                if EDGE && col >= visible[0] {
                     break;
                 }
                 let (placements, uniform) = unscaled_cell_placements(
@@ -433,8 +446,8 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                     self.check_uniform,
                     frame,
                 );
-                let cell_edge = edge && (col + W > visible[0] || row + H > visible[1]);
-                if uniform && W == H && W <= 8 && !cell_edge && (!WIDE || skip == [false, luma]) {
+                let edge = EDGE && (col + W > visible[0] || row + H > visible[1]);
+                if uniform && W == H && W <= 8 && !edge && (!WIDE || skip == [false, luma]) {
                     if !program.push([row, col], placements) {
                         run(program, &mut outputs, pred, intermediate)?;
                         program.push([row, col], placements);
@@ -453,7 +466,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                     else {
                         continue;
                     };
-                    if !cell_edge {
+                    if !edge {
                         predict_grid_cell(
                             self.backend,
                             views,

@@ -18,10 +18,10 @@ const WARP_BANK_REFS: usize = 7;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WarpParamBank {
     entries: [[[i32; 6]; WARP_PARAM_BANK_SIZE]; WARP_BANK_REFS],
-    sizes: [u8; WARP_BANK_REFS],
-    starts: [u8; WARP_BANK_REFS],
+    sizes: [usize; WARP_BANK_REFS],
+    starts: [usize; WARP_BANK_REFS],
     sb_hits: u32,
-    current_sb: Option<(u32, u32)>,
+    current_sb: Option<(usize, usize)>,
 }
 
 impl Default for WarpParamBank {
@@ -58,16 +58,14 @@ impl WarpParamBank {
         sb_size4: usize,
     ) {
         let sb = superblock_of(mi_row, mi_col, sb_size4);
-        let sb_key = (sb.0 as u32, sb.1 as u32);
-        if self.current_sb != Some(sb_key) {
+        if self.current_sb != Some(sb) {
             self.enter_superblock(grid, sb, sb_size4);
         }
     }
 
     fn enter_superblock(&mut self, grid: &NeighbourMvGrid, sb: (usize, usize), sb_size4: usize) {
-        let sb_key = (sb.0 as u32, sb.1 as u32);
-        let new_sb_row = self.current_sb.is_none_or(|(row, _)| row != sb_key.0);
-        self.current_sb = Some(sb_key);
+        let new_sb_row = self.current_sb.is_none_or(|(row, _)| row != sb.0);
+        self.current_sb = Some(sb);
         self.sb_hits = 0;
         if new_sb_row {
             self.sizes = [0; WARP_BANK_REFS];
@@ -109,8 +107,8 @@ impl WarpParamBank {
         else {
             return;
         };
-        let count = usize::from(self.sizes[ref_idx]);
-        let start = usize::from(self.starts[ref_idx]);
+        let count = self.sizes[ref_idx];
+        let start = self.starts[ref_idx];
         for i in (0..count).rev() {
             let idx = (start + i) % WARP_PARAM_BANK_SIZE;
             warp.insert(self.entries[ref_idx][idx]);

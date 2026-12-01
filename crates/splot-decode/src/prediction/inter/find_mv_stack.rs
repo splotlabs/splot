@@ -895,18 +895,18 @@ const MAX_PR_NUM: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefMvBankEntry {
+    key: i32,
     mv0: MotionVector,
     mv1: MotionVector,
-    key: i16,
     cwp_weight: i16,
 }
 
 impl Default for RefMvBankEntry {
     fn default() -> Self {
         Self {
+            key: 0,
             mv0: MotionVector::ZERO,
             mv1: MotionVector::ZERO,
-            key: 0,
             cwp_weight: CWP_EQUAL,
         }
     }
@@ -915,12 +915,12 @@ impl Default for RefMvBankEntry {
 #[derive(Clone, PartialEq)]
 pub(crate) struct RefMvBank {
     entries: [[RefMvBankEntry; REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-    sizes: [u8; BANK_REFS_PER_FRAME as usize],
-    starts: [u8; BANK_REFS_PER_FRAME as usize],
+    sizes: [usize; BANK_REFS_PER_FRAME as usize],
+    starts: [usize; BANK_REFS_PER_FRAME as usize],
     sb_hits: u32,
     remain_hits: i32,
     unit_hits: i32,
-    current_sb: Option<(u32, u32)>,
+    current_sb: Option<(usize, usize)>,
 }
 
 impl RefMvBank {
@@ -955,10 +955,10 @@ impl RefMvBank {
         }
     }
 
-    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i16 {
+    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i32 {
         match ref_frame1 {
-            Some(r1) => i16::from(ref_frame0) + (i16::from(r1) + 1) * BANK_REFS_PER_FRAME as i16,
-            None => i16::from(ref_frame0),
+            Some(r1) => i32::from(ref_frame0) + (i32::from(r1) + 1) * BANK_REFS_PER_FRAME,
+            None => i32::from(ref_frame0),
         }
     }
 
@@ -972,8 +972,7 @@ impl RefMvBank {
         seed_from_above: bool,
     ) {
         let sb = superblock_of(mi_row, mi_col, sb_size4);
-        let sb_key = (sb.0 as u32, sb.1 as u32);
-        if self.current_sb != Some(sb_key) {
+        if self.current_sb != Some(sb) {
             self.enter_superblock(grid, sb, sb_size4, seed_from_above);
         }
     }
@@ -985,9 +984,8 @@ impl RefMvBank {
         sb_size4: usize,
         seed_from_above: bool,
     ) {
-        let sb_key = (sb.0 as u32, sb.1 as u32);
-        let new_sb_row = self.current_sb.is_none_or(|(row, _)| row != sb_key.0);
-        self.current_sb = Some(sb_key);
+        let new_sb_row = self.current_sb.is_none_or(|(row, _)| row != sb.0);
+        self.current_sb = Some(sb);
         self.sb_hits = 0;
         self.remain_hits = 0;
         self.unit_hits = 0;
@@ -1115,8 +1113,8 @@ impl RefMvBank {
     ) {
         let list = Self::list_index(block.ref_frame0, block.ref_frame1);
         let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let count = usize::from(self.sizes[list]);
-        let start = usize::from(self.starts[list]);
+        let count = self.sizes[list];
+        let start = self.starts[list];
         for i in (0..count).rev() {
             if entries.len() >= max_ref_mv_count {
                 return;
@@ -1163,8 +1161,8 @@ impl RefMvBank {
     pub(crate) fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
         let list = Self::list_index(INTRABC_REF_FRAME, None);
         let key = Self::bank_key(INTRABC_REF_FRAME, None);
-        let count = usize::from(self.sizes[list]);
-        let start = usize::from(self.starts[list]);
+        let count = self.sizes[list];
+        let start = self.starts[list];
         let mut candidates = FixedStack::new();
         for i in (0..count).rev() {
             let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
@@ -1187,8 +1185,8 @@ impl RefMvBank {
     ) {
         let list = Self::list_index(block.ref_frame0, block.ref_frame1);
         let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let count = usize::from(self.sizes[list]);
-        let start = usize::from(self.starts[list]);
+        let count = self.sizes[list];
+        let start = self.starts[list];
         for i in (0..count).rev() {
             if entries.len() >= max_ref_mv_count {
                 return;
@@ -1268,38 +1266,37 @@ fn seed_walk_from_row_above(
 
 fn bank_ring_update<T: Copy>(
     entries: &mut [T],
-    size: &mut u8,
-    start: &mut u8,
+    size: &mut usize,
+    start: &mut usize,
     entry: T,
     matches: impl Fn(&T) -> bool,
 ) {
     let capacity = entries.len();
-    let count = usize::from(*size);
-    let head = usize::from(*start);
+    let count = *size;
     let mut found = None;
     for i in 0..count {
-        let idx = (head + i) % capacity;
+        let idx = (*start + i) % capacity;
         if matches(&entries[idx]) {
             found = Some(i);
             break;
         }
     }
     if let Some(found) = found {
-        let kept = entries[(head + found) % capacity];
+        let kept = entries[(*start + found) % capacity];
         for i in found..count.saturating_sub(1) {
-            let idx0 = (head + i) % capacity;
-            let idx1 = (head + i + 1) % capacity;
+            let idx0 = (*start + i) % capacity;
+            let idx1 = (*start + i + 1) % capacity;
             entries[idx0] = entries[idx1];
         }
-        let tail = (head + count - 1) % capacity;
+        let tail = (*start + count - 1) % capacity;
         entries[tail] = kept;
     } else if count < capacity {
-        let tail = (head + count) % capacity;
+        let tail = (*start + count) % capacity;
         entries[tail] = entry;
-        *size = (count + 1) as u8;
+        *size = count + 1;
     } else {
-        entries[head] = entry;
-        *start = ((head + 1) % capacity) as u8;
+        entries[*start] = entry;
+        *start = (*start + 1) % capacity;
     }
 }
 

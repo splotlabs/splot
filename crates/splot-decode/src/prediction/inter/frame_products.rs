@@ -172,6 +172,9 @@ impl FrameProductWriters {
         &mut self,
         pool: Arc<crate::support::decode_buffers::SegmentIdCellPool>,
     ) {
+        if let Some(map) = self.segment_ids.as_mut().and_then(Arc::get_mut) {
+            map.set_cell_pool(pool.clone());
+        }
         self.segment_id_pool = Some(pool);
     }
 
@@ -198,7 +201,11 @@ impl FrameProductWriters {
         if !enabled {
             match self.segment_ids.as_mut().and_then(Arc::get_mut) {
                 Some(map) => map.clear_empty(),
-                None => self.segment_ids = Some(Arc::default()),
+                None => {
+                    self.segment_ids = Some(Arc::new(FrameSegmentIdMap::empty_pooled(
+                        self.segment_id_pool.clone(),
+                    )));
+                }
             }
             return Ok(None);
         }
