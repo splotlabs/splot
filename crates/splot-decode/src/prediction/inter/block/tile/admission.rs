@@ -754,7 +754,7 @@ impl<T: ReconSample> TileRecon<T> {
     }
 }
 
-/// Parses and replays one tile one superblock at a time through a single
+/// Parses and replays one tile one superblock row at a time through a single
 /// reusable row buffer, once every reference row is settled.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn run_ordinary_tile<T: ReconSample>(
@@ -800,7 +800,8 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
             let mut parsed = 0;
             let mut reached_last = false;
             while !reached_last && parsed < unit_count {
-                let last = parser.fill_next_unit(tile, &parse, &mut row)?;
+                let last =
+                    parser.fill_next_unit(tile, &parse, &mut row, super::WalkSpan::Row)?;
                 #[cfg(feature = "block-evidence")]
                 let tile_index = tile.tile_num() as usize;
                 resolve.resolve_unit(
@@ -813,11 +814,9 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                     tile_index,
                 )?;
                 #[cfg(test)]
-                if parser.at_row_end() {
-                    crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
-                        &parser.mv_grid,
-                    );
-                }
+                crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
+                    &parser.mv_grid,
+                );
                 let records = &mut commit.frame_filter_records;
                 row.filter_records.publish_into(
                     &mut records.deblock_blocks,

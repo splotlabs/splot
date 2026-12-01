@@ -241,7 +241,6 @@ impl<'payload> GeneralIntraPartitionTreeCursor<'payload> {
     }
 
     /// Whether the next superblock starts a new superblock row.
-    #[cfg(test)]
     pub(crate) const fn at_row_start(&self) -> bool {
         self.next_sb_col == self.walker.tile_bounds.mi_col_start
     }
