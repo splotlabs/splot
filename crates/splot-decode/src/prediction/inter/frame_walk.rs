@@ -706,14 +706,13 @@ impl TileParseJobs {
             )
         });
         drop(unit);
-        *slot.lock() = Some(tile);
+        let parsed = parsed?;
         let mut rest = self.rest.write();
-        if !rest
-            .as_mut()
-            .ok_or_else(invalid)?
-            .parser
-            .keep_tile(index, parsed?)?
-        {
+        let Some(rest_inner) = rest.as_mut() else {
+            return Err(invalid());
+        };
+        *slot.lock() = Some(tile);
+        if !rest_inner.parser.keep_tile(index, parsed)? {
             return Ok(None);
         }
         let TileWalkRest {
