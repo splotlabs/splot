@@ -289,27 +289,19 @@ pub(super) type SearchBytes = [[u8; SEARCH_AREA]; 2];
 pub(super) type SearchSamples = [[u16; SEARCH_AREA]; 2];
 pub(super) const SEARCH_AREA: usize = (REFINEMV_UNIT_SIZE + 8) * (REFINEMV_UNIT_SIZE + 8);
 
-/// Which search area of [`search_unit`] holds the bilinear predictions of
-/// the unit's `(w + 8) x (h + 8)` area, at least its centre `w x h` samples.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SearchArea {
-    None,
-    Bytes,
-    Samples,
-}
-
 /// The § 7.13.3.6 search of the refine-MV unit `rect` (at most 16x16) from
-/// `candidates`: the refined motion vectors and which of `bytes` and
-/// `samples` holds the search area they were chosen from.
+/// `candidates`: the refined motion vectors and whether the matching search
+/// area (`bytes` for eight-bit, `samples` otherwise) holds the bilinear
+/// predictions they were chosen from.
 pub(super) fn search_unit<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [super::optflow::LumaReference<'_, T>; 2],
     (rect, candidates, allow_center): (McBlockRect, [MotionVector; 2], bool),
     bytes: &mut SearchBytes,
     samples: &mut SearchSamples,
-) -> Result<([MotionVector; 2], SearchArea)> {
+) -> Result<([MotionVector; 2], bool)> {
     if !search_range_allowed(candidates) {
-        return Ok((candidates, SearchArea::None));
+        return Ok((candidates, false));
     }
     let prediction_rect = search_rect(rect);
     if T::u8_slice(&[]).is_some() {
@@ -328,7 +320,7 @@ pub(super) fn search_unit<T: ReconSample>(
         allow_center,
         samples.each_mut(),
     )?;
-    Ok((refined_mvs(candidates, dx, dy), SearchArea::Samples))
+    Ok((refined_mvs(candidates, dx, dy), true))
 }
 
 /// The `(w + 8) x (h + 8)` search area of the refine-MV unit `rect`.
@@ -347,12 +339,12 @@ fn search_bytes<T: ReconSample>(
     luma: &mut [super::optflow::LumaReference<'_, T>; 2],
     (prediction_rect, candidates, allow_center): (McBlockRect, [MotionVector; 2], bool),
     windows: &mut SearchBytes,
-) -> Result<([MotionVector; 2], SearchArea)> {
+) -> Result<([MotionVector; 2], bool)> {
     if allow_center
         && super::optflow::fullpel_center_ends_search(backend, luma, prediction_rect, candidates)?
             == Some(true)
     {
-        return Ok((candidates, SearchArea::None));
+        return Ok((candidates, false));
     }
     let (dx, dy) = super::optflow::search_windows(
         backend,
@@ -362,7 +354,7 @@ fn search_bytes<T: ReconSample>(
         allow_center,
         windows.each_mut(),
     )?;
-    Ok((refined_mvs(candidates, dx, dy), SearchArea::Bytes))
+    Ok((refined_mvs(candidates, dx, dy), true))
 }
 
 /// The candidates moved by the full-sample search offset `(dx, dy)`, in
@@ -777,14 +769,15 @@ fn tip_search<'a, T: ReconSample>(
         row: candidate.row - SEARCH_PADDING,
         col: candidate.col - SEARCH_PADDING,
     };
-    let [pred0, pred1] = predictions
-        .each_mut()
-        .map(|prediction| &mut prediction[..TIP_PREDICTION_AREA]);
+    let [pred0, pred1] = predictions;
     for (((luma, carry), candidate), prediction) in luma
         .iter_mut()
         .zip(carries.iter_mut())
         .zip(candidates)
-        .zip([&mut *pred0, &mut *pred1])
+        .zip([
+            &mut pred0[..TIP_PREDICTION_AREA],
+            &mut pred1[..TIP_PREDICTION_AREA],
+        ])
     {
         super::optflow::initial_luma_prediction::<_, 2>(
             backend,
@@ -804,11 +797,10 @@ fn tip_search<'a, T: ReconSample>(
     let (dx, dy) = if center_sad < 12 * 12 * 2 {
         (0, 0)
     } else {
-        for ((luma, candidate), prediction) in luma
-            .iter_mut()
-            .zip(candidates)
-            .zip([&mut *pred0, &mut *pred1])
-        {
+        for ((luma, candidate), prediction) in luma.iter_mut().zip(candidates).zip([
+            &mut pred0[..TIP_PREDICTION_AREA],
+            &mut pred1[..TIP_PREDICTION_AREA],
+        ]) {
             super::optflow::initial_luma_prediction::<_, 0>(
                 backend,
                 luma,
@@ -827,10 +819,10 @@ fn tip_search<'a, T: ReconSample>(
 
 /// The § 7.13.3.6 neighbour search of a unit whose biased centre SAD
 /// `best_sad` did not keep the centre.
-fn search_tip_refinemv_offset<S: Simd>(
+fn search_tip_refinemv_offset<S: Simd, const N: usize>(
     simd: S,
-    pred0: &[u16],
-    pred1: &[u16],
+    pred0: &[u16; N],
+    pred1: &[u16; N],
     mut best_sad: u32,
     bit_depth: splot_recon::BitDepth,
 ) -> (i32, i32) {
@@ -850,7 +842,13 @@ fn search_tip_refinemv_offset<S: Simd>(
 /// fixed row offset. Six differences of ten-bit samples fit in a signed lane.
 /// The final dot product counts only the twelve active columns.
 #[inline]
-fn tip_refinemv_sad<S: Simd>(simd: S, pred0: &[u16], pred1: &[u16], dx: i32, dy: i32) -> u32 {
+fn tip_refinemv_sad<S: Simd, const N: usize>(
+    simd: S,
+    pred0: &[u16; N],
+    pred1: &[u16; N],
+    dx: i32,
+    dy: i32,
+) -> u32 {
     splot_core::in_scope!(simd, {
         const STEP: usize = 2 * TIP_PREDICTION_SIZE;
         const SPAN: usize = 5 * STEP + 16;

@@ -6,7 +6,7 @@
 //! every plane predicted cell by cell straight into the frame, with U and V
 //! sharing one pass of placements.
 
-use super::super::refinemv::{SEARCH_AREA, SearchArea, search_unit};
+use super::super::refinemv::{SEARCH_AREA, search_unit};
 use super::*;
 use crate::DecodeHeaderStateError;
 
@@ -211,7 +211,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                 unit_w,
                 unit_h,
             );
-            let (mvs, area) = if block.search_refinemv {
+            let (mvs, searched) = if block.search_refinemv {
                 search_unit(
                     backend,
                     &mut luma,
@@ -220,7 +220,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                     samples,
                 )?
             } else {
-                (candidates, SearchArea::None)
+                (candidates, false)
             };
             let Some(distances) = block.optflow_distances else {
                 if let Some(cell) = cells.get_mut(y / unit_h * *columns + x / unit_w) {
@@ -237,8 +237,32 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                 (4 + sign * offsets[1]) as usize * stride + (4 + sign * offsets[0]) as usize
             });
             let size = [unit_w, unit_h];
-            let deltas = match area {
-                SearchArea::Bytes => derive_optflow_mv_deltas_into_with(
+            let deltas = if !searched {
+                for (reference, prediction) in [&mut *pred0, &mut *pred1].into_iter().enumerate() {
+                    initial_luma_prediction::<_, 0>(
+                        backend,
+                        &mut luma[reference],
+                        rect,
+                        mvs[reference],
+                        InterpolationFilter::Bilinear,
+                        Some((candidates[reference], unit_w, unit_h)),
+                        None,
+                        prediction,
+                    )?;
+                }
+                derive_optflow_mv_deltas_into_with(
+                    backend,
+                    [&*pred0, &*pred1],
+                    [0; 2],
+                    unit_w,
+                    size,
+                    8,
+                    bit_depth,
+                    distances,
+                    optflow,
+                )?
+            } else if T::u8_slice(&[]).is_some() {
+                derive_optflow_mv_deltas_into_with(
                     backend,
                     bytes.each_ref().map(|area| &area[..]),
                     starts,
@@ -248,8 +272,9 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                     bit_depth,
                     distances,
                     optflow,
-                )?,
-                SearchArea::Samples => derive_optflow_mv_deltas_into_with(
+                )?
+            } else {
+                derive_optflow_mv_deltas_into_with(
                     backend,
                     samples.each_ref().map(|area| &area[..]),
                     starts,
@@ -259,34 +284,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                     bit_depth,
                     distances,
                     optflow,
-                )?,
-                SearchArea::None => {
-                    for (reference, prediction) in
-                        [&mut *pred0, &mut *pred1].into_iter().enumerate()
-                    {
-                        initial_luma_prediction::<_, 0>(
-                            backend,
-                            &mut luma[reference],
-                            rect,
-                            mvs[reference],
-                            InterpolationFilter::Bilinear,
-                            Some((candidates[reference], unit_w, unit_h)),
-                            None,
-                            prediction,
-                        )?;
-                    }
-                    derive_optflow_mv_deltas_into_with(
-                        backend,
-                        [&*pred0, &*pred1],
-                        [0; 2],
-                        unit_w,
-                        size,
-                        8,
-                        bit_depth,
-                        distances,
-                        optflow,
-                    )?
-                }
+                )?
             };
             let unit_columns = unit_w / 8;
             for (index, &delta) in deltas.iter().enumerate() {

@@ -100,9 +100,11 @@ impl RowReferenceBounds {
     }
 }
 
+type ListSlot<'a, T> = (&'a RefFrameSlot<T>, Option<[PlaneScaling; 2]>);
+
 /// One frame's reference lists, resolved to the slots its rows read.
 pub(super) struct RowReferenceGate<'a, T: ReconSample> {
-    lists: [Option<(&'a RefFrameSlot<T>, [PlaneScaling; 2])>; MAX_LISTS],
+    lists: [Option<ListSlot<'a, T>>; MAX_LISTS],
     settle: PixelReferenceGate<'a, T>,
     frame: DecodedFrameInfo,
     temporal: &'a TemporalMvContext,
@@ -126,10 +128,9 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
                 .ok()
                 .and_then(|slot| reference.frame(slot))
                 .map(|slot| {
-                    (
-                        slot,
-                        PlaneScaling::of_reference_planes(slot.info(), frame_size),
-                    )
+                    let scalings = (!slot.is_settled())
+                        .then(|| PlaneScaling::of_reference_planes(slot.info(), frame_size));
+                    (slot, scalings)
                 });
         }
         Self {
@@ -298,11 +299,18 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         predict_chroma: bool,
         reach: ListReach,
     ) {
-        let Some((list, (slot, scalings))) = usize::try_from(ref_frame)
-            .ok()
-            .and_then(|list| self.lists.get(list).copied().flatten().map(|s| (list, s)))
+        let Some((list, &(slot, ref scalings))) =
+            usize::try_from(ref_frame).ok().and_then(|list| {
+                self.lists
+                    .get(list)
+                    .and_then(Option::as_ref)
+                    .map(|s| (list, s))
+            })
         else {
             bounds.settle = true;
+            return;
+        };
+        let Some(scalings) = scalings else {
             return;
         };
         if slot.is_settled() {
@@ -311,7 +319,7 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         let Some(rows) = block_published_rows(
             self.frame,
             slot.info(),
-            &scalings,
+            scalings,
             rect,
             predict_chroma,
             mv,

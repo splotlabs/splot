@@ -281,7 +281,10 @@ fn a_tip_batch_waits_for_its_first_candidate_over_the_whole_rectangle() {
         slot.map(|slot| {
             (
                 slot,
-                PlaneScaling::of_reference_planes(slot.info(), frame.coded_luma_size()),
+                Some(PlaneScaling::of_reference_planes(
+                    slot.info(),
+                    frame.coded_luma_size(),
+                )),
             )
         })
     });
