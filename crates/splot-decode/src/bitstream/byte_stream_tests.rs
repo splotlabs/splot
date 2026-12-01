@@ -258,3 +258,20 @@ fn reader_units_bounds_oversized_keyframe_buffers_during_inter_frames() {
         .count();
     assert!(retained_oversized <= 1);
 }
+
+#[test]
+fn input_scratch_trim_idle_drops_extra_oversized_buffers_after_drain() {
+    let keyframe = vec![0xAA; 512 * 1024];
+    let mut scratch = InputScratch::default();
+    let live_a = fill_buffer(&mut scratch.records, &keyframe);
+    let live_b = fill_buffer(&mut scratch.records, &keyframe);
+    assert_eq!(scratch.records.len(), 2);
+    drop((live_a, live_b));
+    scratch.trim_idle();
+    let oversized = scratch
+        .records
+        .iter()
+        .filter(|buf| buf.capacity() >= keyframe.len())
+        .count();
+    assert_eq!(oversized, 1);
+}

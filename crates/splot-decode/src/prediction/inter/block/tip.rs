@@ -864,7 +864,7 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
                 decode_scratch.kernels(),
                 &mut recycled,
             )?,
-            None,
+            decode_scratch.buffers.as_ref(),
         )?,
     );
     let stages = TipOutputStages::init(
