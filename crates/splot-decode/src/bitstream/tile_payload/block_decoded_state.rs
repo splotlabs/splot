@@ -32,27 +32,27 @@ const MAX_CELLS: usize = 64;
 /// `y >= 0`, so they need no storage either.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TileBlockDecodedState {
-    subsampling_x: usize,
-    subsampling_y: usize,
-    num_planes: usize,
-    sb_size4: usize,
-    mi_col_end: usize,
-    mi_row_end: usize,
-    above_len: [usize; MAX_PLANES],
-    left_len: [usize; MAX_PLANES],
-    plane_rows: [usize; MAX_PLANES],
+    mi_col_end: u32,
+    mi_row_end: u32,
+    subsampling_x: u8,
+    subsampling_y: u8,
+    num_planes: u8,
+    sb_size4: u8,
+    above_len: [u8; MAX_PLANES],
+    left_len: [u8; MAX_PLANES],
+    plane_rows: [u8; MAX_PLANES],
     rows: [[u64; MAX_CELLS]; MAX_PLANES],
 }
 
 impl Default for TileBlockDecodedState {
     fn default() -> Self {
         Self {
+            mi_col_end: 0,
+            mi_row_end: 0,
             subsampling_x: 0,
             subsampling_y: 0,
             num_planes: 0,
             sb_size4: 0,
-            mi_col_end: 0,
-            mi_row_end: 0,
             above_len: [0; MAX_PLANES],
             left_len: [0; MAX_PLANES],
             plane_rows: [0; MAX_PLANES],
@@ -115,37 +115,48 @@ impl TileBlockDecodedState {
                 value: subsampling_y,
             });
         }
+        let mi_col_end =
+            u32::try_from(mi_col_end).map_err(|_| TileBlockDecodedStateError::Overflow)?;
+        let mi_row_end =
+            u32::try_from(mi_row_end).map_err(|_| TileBlockDecodedStateError::Overflow)?;
         *self = Self {
-            subsampling_x,
-            subsampling_y,
-            num_planes,
-            sb_size4,
             mi_col_end,
             mi_row_end,
+            subsampling_x: subsampling_x as u8,
+            subsampling_y: subsampling_y as u8,
+            num_planes: num_planes as u8,
+            sb_size4: sb_size4 as u8,
             ..Self::default()
         };
         for plane in 0..num_planes {
-            self.plane_rows[plane] = sb_size4 >> self.subsampling(plane).1;
+            self.plane_rows[plane] = (sb_size4 >> self.subsampling(plane).1) as u8;
         }
         Ok(())
     }
 
     pub(crate) const fn num_planes(&self) -> usize {
-        self.num_planes
+        self.num_planes as usize
     }
 
     pub(crate) const fn subsampling(&self, plane: usize) -> (usize, usize) {
-        plane_subsampling(plane, self.subsampling_x, self.subsampling_y)
+        plane_subsampling(
+            plane,
+            self.subsampling_x as usize,
+            self.subsampling_y as usize,
+        )
     }
 
     #[inline]
     pub(crate) fn clear_superblock(&mut self, r: usize, c: usize) {
-        for plane in 0..self.num_planes {
+        let sb_size4 = usize::from(self.sb_size4);
+        let mi_col_end = self.mi_col_end as usize;
+        let mi_row_end = self.mi_row_end as usize;
+        for plane in 0..usize::from(self.num_planes) {
             let (sub_x, sub_y) = self.subsampling(plane);
-            let rows = self.plane_rows[plane];
-            self.above_len[plane] = (self.mi_col_end.saturating_sub(c) >> sub_x)
-                .min(((2 * self.sb_size4) >> sub_x) + 1);
-            self.left_len[plane] = (self.mi_row_end.saturating_sub(r) >> sub_y).min(rows);
+            let rows = usize::from(self.plane_rows[plane]);
+            self.above_len[plane] =
+                ((mi_col_end.saturating_sub(c) >> sub_x).min(((2 * sb_size4) >> sub_x) + 1)) as u8;
+            self.left_len[plane] = ((mi_row_end.saturating_sub(r) >> sub_y).min(rows)) as u8;
             self.rows[plane][..rows].fill(0);
         }
     }
@@ -159,14 +170,14 @@ impl TileBlockDecodedState {
         step_x4: usize,
         step_y4: usize,
     ) {
-        if plane >= self.num_planes {
+        if plane >= usize::from(self.num_planes) {
             return;
         }
         let (sub_x, sub_y) = self.subsampling(plane);
         let x = sub_block_mi_col >> sub_x;
         let y = sub_block_mi_row >> sub_y;
         let width = step_x4.max(1).min(MAX_CELLS.saturating_sub(x));
-        let end_y = (y + step_y4.max(1)).min(self.plane_rows[plane]);
+        let end_y = (y + step_y4.max(1)).min(usize::from(self.plane_rows[plane]));
         if width == 0 || y >= end_y {
             return;
         }
@@ -190,16 +201,16 @@ impl TileBlockDecodedState {
         if planes.start == 0 {
             self.set_block(0, sub_block_mi_row, sub_block_mi_col, width4, height4);
         }
-        let chroma = planes.start.max(1)..planes.end.min(self.num_planes);
+        let chroma = planes.start.max(1)..planes.end.min(usize::from(self.num_planes));
         if chroma.is_empty() {
             return;
         }
-        let x = sub_block_mi_col >> self.subsampling_x;
-        let y = sub_block_mi_row >> self.subsampling_y;
-        let width = (width4 >> self.subsampling_x)
-            .max(1)
-            .min(MAX_CELLS.saturating_sub(x));
-        let end_y = (y + (height4 >> self.subsampling_y).max(1)).min(self.plane_rows[1]);
+        let sub_x = usize::from(self.subsampling_x);
+        let sub_y = usize::from(self.subsampling_y);
+        let x = sub_block_mi_col >> sub_x;
+        let y = sub_block_mi_row >> sub_y;
+        let width = (width4 >> sub_x).max(1).min(MAX_CELLS.saturating_sub(x));
+        let end_y = (y + (height4 >> sub_y).max(1)).min(usize::from(self.plane_rows[1]));
         if width == 0 || y >= end_y {
             return;
         }
@@ -212,7 +223,7 @@ impl TileBlockDecodedState {
     }
 
     pub(crate) fn set_luma_transform(&mut self, x: usize, y: usize, width4: usize, height4: usize) {
-        let sb_mask = self.sb_size4.saturating_sub(1);
+        let sb_mask = usize::from(self.sb_size4).saturating_sub(1);
         self.set_block(0, (y >> 2) & sb_mask, (x >> 2) & sb_mask, width4, height4);
     }
 
@@ -225,13 +236,13 @@ impl TileBlockDecodedState {
         y4: usize,
         w4: usize,
     ) -> usize {
-        if plane >= self.num_planes {
+        if plane >= usize::from(self.num_planes) {
             return 0;
         }
         let start = x4 + w4;
         let decoded = match y4.checked_sub(1) {
-            None => self.above_len[plane].saturating_sub(start),
-            Some(y) if y < self.plane_rows[plane] && start < MAX_CELLS => {
+            None => usize::from(self.above_len[plane]).saturating_sub(start),
+            Some(y) if y < usize::from(self.plane_rows[plane]) && start < MAX_CELLS => {
                 (self.rows[plane][y] >> start).trailing_ones() as usize
             }
             Some(_) => 0,
@@ -248,14 +259,16 @@ impl TileBlockDecodedState {
         y4: usize,
         h4: usize,
     ) -> usize {
-        if plane >= self.num_planes {
+        if plane >= usize::from(self.num_planes) {
             return 0;
         }
         let start = y4 + h4;
         let Some(x) = x4.checked_sub(1) else {
-            return self.left_len[plane].saturating_sub(start).min(h4);
+            return usize::from(self.left_len[plane])
+                .saturating_sub(start)
+                .min(h4);
         };
-        let end = (start + h4).min(self.plane_rows[plane]);
+        let end = (start + h4).min(usize::from(self.plane_rows[plane]));
         if x >= MAX_CELLS || start >= end {
             return 0;
         }
@@ -266,7 +279,7 @@ impl TileBlockDecodedState {
     }
 
     pub(crate) const fn sb_size4(&self) -> usize {
-        self.sb_size4
+        self.sb_size4 as usize
     }
 }
 

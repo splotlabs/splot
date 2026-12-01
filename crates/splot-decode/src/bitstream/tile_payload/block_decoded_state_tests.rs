@@ -9,9 +9,11 @@ impl TileBlockDecodedState {
     fn flag(&self, plane: usize, x: isize, y: isize) -> bool {
         match (usize::try_from(x), usize::try_from(y)) {
             (_, Err(_)) => x < self.above_len[plane] as isize,
-            (Err(_), Ok(y)) => y < self.left_len[plane],
+            (Err(_), Ok(y)) => y < usize::from(self.left_len[plane]),
             (Ok(x), Ok(y)) => {
-                x < MAX_CELLS && y < self.plane_rows[plane] && self.rows[plane][y] >> x & 1 != 0
+                x < MAX_CELLS
+                    && y < usize::from(self.plane_rows[plane])
+                    && self.rows[plane][y] >> x & 1 != 0
             }
         }
     }

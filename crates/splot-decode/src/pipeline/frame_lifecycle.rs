@@ -51,7 +51,7 @@ pub(crate) enum PipelineDecodedFrame {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ActiveFilmGrain {
-    pub(crate) model: FilmGrainModel,
+    pub(crate) model: std::sync::Arc<FilmGrainModel>,
     pub(crate) grain_seed: u16,
 }
 
@@ -182,7 +182,7 @@ fn mismatched_slot_storage(frame: &PipelineFrameSlot) -> DecodeError {
 
 #[derive(Clone)]
 struct FilmGrainSlot {
-    model: FilmGrainModel,
+    model: std::sync::Arc<FilmGrainModel>,
     embedded_layer_id: EmbeddedLayerId,
     temporal_layer_id: TemporalLayerId,
 }
@@ -265,7 +265,7 @@ impl FilmGrainSlots {
                 ));
             };
             *target = Some(FilmGrainSlot {
-                model: update.model,
+                model: std::sync::Arc::new(update.model),
                 embedded_layer_id: envelope.header.embedded_layer_id,
                 temporal_layer_id: envelope.header.temporal_layer_id,
             });

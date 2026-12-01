@@ -7,14 +7,12 @@
 
 use std::io::Write;
 
-use splot_core::simd::SimdBackend;
 use splot_recon::{DecodedFrame, DecodedFrameHashInput, ReconSample};
 
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
-use crate::output::film_grain::{GrainPlanes, write_display};
-use crate::pipeline::PipelineDecodedFrame;
+use crate::output::film_grain::{GrainPlanes, write_pipeline_display};
 
 pub(crate) fn write_raw_stream_from_plan(
     source: &mut dyn UnitSource,
@@ -33,46 +31,19 @@ pub(crate) fn write_raw_stream_from_plan(
         |output| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let frame = output.ready_frame()?;
-            write_display_frame(
+            write_pipeline_display(
                 backend,
                 kernels,
                 &frame,
                 output.output_grain(options),
                 &mut spare,
-                writer,
+                &mut *writer,
+                |writer, display| write_raw_frame(display, writer),
+                |writer, display| write_raw_frame(display, writer),
             )
         },
     )?;
     Ok(())
-}
-
-/// Writes one displayed frame.
-fn write_display_frame(
-    backend: SimdBackend,
-    kernels: splot_recon::KernelSelection,
-    frame: &PipelineDecodedFrame,
-    display_grain: Option<&crate::pipeline::ActiveFilmGrain>,
-    spare: &mut GrainPlanes,
-    writer: &mut (dyn Write + Send),
-) -> Result<()> {
-    match frame {
-        PipelineDecodedFrame::Eight(frame) => write_display(
-            backend,
-            kernels,
-            frame.get(),
-            display_grain,
-            &mut spare.eight,
-            |display| write_raw_frame(display, writer),
-        ),
-        PipelineDecodedFrame::Ten(frame) => write_display(
-            backend,
-            kernels,
-            frame.get(),
-            display_grain,
-            &mut spare.ten,
-            |display| write_raw_frame(display, writer),
-        ),
-    }
 }
 
 pub(crate) fn discard_raw_stream_from_plan(
@@ -89,21 +60,16 @@ pub(crate) fn discard_raw_stream_from_plan(
         |_| Ok(()),
         |output| {
             let grain = output.output_grain(options);
-            match &output.ready_frame()? {
-                PipelineDecodedFrame::Eight(frame) => write_display(
-                    backend,
-                    kernels,
-                    frame.get(),
-                    grain,
-                    &mut spare.eight,
-                    |_| Ok(()),
-                ),
-                PipelineDecodedFrame::Ten(frame) => {
-                    write_display(backend, kernels, frame.get(), grain, &mut spare.ten, |_| {
-                        Ok(())
-                    })
-                }
-            }
+            write_pipeline_display(
+                backend,
+                kernels,
+                &output.ready_frame()?,
+                grain,
+                &mut spare,
+                &mut (),
+                |(), _| Ok(()),
+                |(), _| Ok(()),
+            )
         },
     )?;
     Ok(())

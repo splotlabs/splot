@@ -7,7 +7,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{DecodedFrame, FramePlaneSamples, ReconSample};
 
 use crate::Result;
-use crate::pipeline::ActiveFilmGrain;
+use crate::pipeline::{ActiveFilmGrain, PipelineDecodedFrame};
 
 /// The grained planes of the last displayed frame, kept for the next one.
 #[derive(Default)]
@@ -52,4 +52,36 @@ pub(crate) fn write_display<T: ReconSample>(
     let written = write(&grained);
     *spare = grained.into_plane_samples();
     written
+}
+
+/// Dispatches [`write_display`] across 8-bit and 10-bit pipeline frames.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn write_pipeline_display<C: ?Sized>(
+    backend: SimdBackend,
+    kernels: splot_recon::KernelSelection,
+    frame: &PipelineDecodedFrame,
+    grain: Option<&ActiveFilmGrain>,
+    spare: &mut GrainPlanes,
+    ctx: &mut C,
+    write_eight: impl FnOnce(&mut C, &DecodedFrame<u8>) -> Result<()>,
+    write_ten: impl FnOnce(&mut C, &DecodedFrame<u16>) -> Result<()>,
+) -> Result<()> {
+    match frame {
+        PipelineDecodedFrame::Eight(frame) => write_display(
+            backend,
+            kernels,
+            frame.get(),
+            grain,
+            &mut spare.eight,
+            |display| write_eight(ctx, display),
+        ),
+        PipelineDecodedFrame::Ten(frame) => write_display(
+            backend,
+            kernels,
+            frame.get(),
+            grain,
+            &mut spare.ten,
+            |display| write_ten(ctx, display),
+        ),
+    }
 }

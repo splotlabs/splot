@@ -5,20 +5,18 @@
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, IntraBlockFrame, IntraDipEdges,
-    IntraMiddleDirectionalAngleEdges, IntraPaethEdges, IntraRectBlockSize, PlaneId, ReconSample,
-    predict_intra_dip_rect_into_with, predict_intra_middle_directional_angle_rect_into_with,
+    BitDepth, CurrentFrameWorkspace, IntraBlockFrame, IntraDipEdges, IntraPaethEdges,
+    IntraRectBlockSize, PlaneId, ReconSample, predict_intra_dip_rect_into_with,
     predict_intra_paeth_rect_into_with,
 };
 
-use super::middle::middle_directional_angle;
 use super::one_sided::{gather_column_clamped, gather_row_clamped};
 use super::sink::{
     IntraEdgeAvailability, invalid_directional_edge_state, noneighbour_above, noneighbour_corner,
     noneighbour_left, predict_intra_block,
 };
 use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext, SupportedDirectionalLumaMode,
+    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext,
     add_general_intra_coeff_block_residual_in_place_with,
 };
 
@@ -143,26 +141,6 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
         bit_depth,
         predict,
     )
-}
-
-pub(crate) fn predict_directional_noneighbour_into<T: ReconSample>(
-    backend: SimdBackend,
-    mode: SupportedDirectionalLumaMode,
-    block_size: IntraRectBlockSize,
-    side: usize,
-    bit_depth: BitDepth,
-    prediction: &mut [T],
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let angle = middle_directional_angle(mode);
-    let mut above = [noneighbour_above::<T>(bit_depth); 65];
-    let mut left = [noneighbour_left::<T>(bit_depth); 65];
-    above[0] = noneighbour_corner::<T>(bit_depth);
-    left[0] = noneighbour_corner::<T>(bit_depth);
-    let edges = IntraMiddleDirectionalAngleEdges::both(&left[..=side], &above[..=side]);
-    predict_intra_middle_directional_angle_rect_into_with(
-        backend, bit_depth, block_size, angle, edges, prediction, side,
-    )?;
-    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -352,71 +330,34 @@ fn neighbour_origin(
         .ok_or_else(invalid_directional_edge_state)
 }
 
-#[expect(clippy::too_many_arguments)]
-fn paeth_reference_edges_into<T: ReconSample>(
+fn paeth_top_left<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,
     x: usize,
     y: usize,
-    width: usize,
-    height: usize,
     bit_depth: BitDepth,
     above_in: Option<&[T]>,
     left_in: Option<&[T]>,
-    above: &mut Vec<T>,
-    left: &mut Vec<T>,
 ) -> core::result::Result<T, GeneralIntraResidualError> {
-    above.clear();
     match (above_in, left_in) {
-        (Some(a), _) => {
-            above.extend(a.iter().take(width).copied());
-        }
-        (None, Some(l)) => {
-            above.resize(
-                width,
-                *l.first().unwrap_or(&noneighbour_above::<T>(bit_depth)),
-            );
-        }
-        (None, None) => {
-            above.resize(width, noneighbour_above::<T>(bit_depth));
-        }
-    }
-    left.clear();
-    match (left_in, above_in) {
-        (Some(l), _) => {
-            left.extend(l.iter().take(height).copied());
-        }
-        (None, Some(a)) => {
-            left.resize(
-                height,
-                *a.first().unwrap_or(&noneighbour_left::<T>(bit_depth)),
-            );
-        }
-        (None, None) => {
-            left.resize(height, noneighbour_left::<T>(bit_depth));
-        }
-    }
-    if above.len() != width || left.len() != height {
-        return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
-    }
-    let top_left = match (above_in, left_in) {
         (Some(_), Some(_)) => {
             let (Some(corner_x), Some(corner_y)) = (x.checked_sub(1), y.checked_sub(1)) else {
                 return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
             };
-            workspace.reconstructed_sample(plane_id, corner_x, corner_y)?
+            workspace
+                .reconstructed_sample(plane_id, corner_x, corner_y)
+                .map_err(Into::into)
         }
-        (Some(above), None) => *above.first().unwrap_or(&noneighbour_corner::<T>(bit_depth)),
-        (None, Some(left)) => *left.first().unwrap_or(&noneighbour_corner::<T>(bit_depth)),
-        (None, None) => noneighbour_corner::<T>(bit_depth),
-    };
-    Ok(top_left)
+        (Some(above), None) => Ok(*above.first().unwrap_or(&noneighbour_corner::<T>(bit_depth))),
+        (None, Some(left)) => Ok(*left.first().unwrap_or(&noneighbour_corner::<T>(bit_depth))),
+        (None, None) => Ok(noneighbour_corner::<T>(bit_depth)),
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_general_intra_luma_paeth_neighbour_block_into<T: ReconSample>(
     backend: SimdBackend,
-    scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
+    _scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     plane_id: PlaneId,
@@ -439,39 +380,58 @@ pub(crate) fn reconstruct_general_intra_luma_paeth_neighbour_block_into<T: Recon
     let above_samples = availability.above.then(|| edges.above_samples()).flatten();
     let left_samples = availability.left.then(|| edges.left_samples()).flatten();
 
-    let [above, left] = &mut scratch.paeth_edges;
-    {
-        let top_left = paeth_reference_edges_into(
-            workspace,
-            plane_id,
-            x,
-            y,
-            width,
-            height,
+    let above_synth;
+    let above = if let Some(a) = above_samples {
+        a.get(..width)
+            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
+    } else {
+        let fill = left_samples
+            .and_then(|l| l.first().copied())
+            .unwrap_or_else(|| noneighbour_above::<T>(bit_depth));
+        above_synth = [fill; 128];
+        above_synth
+            .get(..width)
+            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
+    };
+    let left_synth;
+    let left = if let Some(l) = left_samples {
+        l.get(..height)
+            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
+    } else {
+        let fill = above_samples
+            .and_then(|a| a.first().copied())
+            .unwrap_or_else(|| noneighbour_left::<T>(bit_depth));
+        left_synth = [fill; 128];
+        left_synth
+            .get(..height)
+            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
+    };
+    let top_left = paeth_top_left(
+        workspace,
+        plane_id,
+        x,
+        y,
+        bit_depth,
+        above_samples,
+        left_samples,
+    )?;
+    let kernels = workspace.kernels();
+    let predict = |output: &mut [T], stride: usize| {
+        predict_intra_paeth_rect_into_with(
+            backend,
+            kernels,
             bit_depth,
-            above_samples,
-            left_samples,
-            above,
-            left,
-        )?;
-        let kernels = workspace.kernels();
-        let predict = |output: &mut [T], stride: usize| {
-            predict_intra_paeth_rect_into_with(
-                backend,
-                kernels,
-                bit_depth,
-                block_size,
-                IntraPaethEdges::new(left, above, top_left),
-                output,
-                stride,
-            )
-            .map_err(Into::into)
-        };
-        predict_intra_block(
-            backend, workspace, block, plane_id, x, y, block_size, qindex, use_tcq, None, None,
-            bit_depth, predict,
+            block_size,
+            IntraPaethEdges::new(left, above, top_left),
+            output,
+            stride,
         )
-    }
+        .map_err(Into::into)
+    };
+    predict_intra_block(
+        backend, workspace, block, plane_id, x, y, block_size, qindex, use_tcq, None, None,
+        bit_depth, predict,
+    )
 }
 
 #[cfg(test)]
