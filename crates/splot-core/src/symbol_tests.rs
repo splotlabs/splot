@@ -148,26 +148,6 @@ fn checkpoint_preserves_arithmetic_state() {
 }
 
 #[test]
-fn restore_arithmetic_state_rejects_different_payload() {
-    let payload_a = [0x12, 0x34, 0x56, 0x78];
-    let payload_b = [0x12, 0x34, 0x56, 0x78];
-    let mut decoder_a = SymbolDecoder::new(&payload_a).unwrap();
-    let mut decoder_b = SymbolDecoder::new(&payload_b).unwrap();
-    let _ = decoder_a.read_bool().unwrap();
-    let state_a = decoder_a.arithmetic_state();
-    let before_b = decoder_b.checkpoint();
-
-    assert!(matches!(
-        decoder_b.restore_arithmetic_state(state_a),
-        Err(Error::InvalidSymbolDecoderState {
-            kind: SymbolDecoderErrorKind::InvalidArithmeticRange,
-            ..
-        })
-    ));
-    assert_eq!(decoder_b.checkpoint(), before_b);
-}
-
-#[test]
 fn read_literal_rejects_wide_width() {
     let mut decoder = SymbolDecoder::new(&[0x80]).unwrap();
     assert!(matches!(

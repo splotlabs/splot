@@ -85,30 +85,24 @@ impl CoeffReadQuantState {
             return Ok(CoeffQuantReadInput { quant: input.level });
         }
         let owned = symbols.clone();
-        let (state, read) = self.read_remainder(owned, index, input);
-        symbols.restore_arithmetic_state(state).map_err(|source| {
-            CoeffReadQuantError::LiteralRead {
-                index,
-                syntax: "coeff_remainder",
-                source,
-            }
-        })?;
+        let (owned, read) = self.read_remainder(owned, index, input);
+        *symbols = owned;
         read
     }
 
     #[inline(never)]
-    fn read_remainder(
+    fn read_remainder<'a>(
         &mut self,
-        symbols: SymbolDecoder<'_>,
+        symbols: SymbolDecoder<'a>,
         index: usize,
         input: CoeffReadQuantInput,
     ) -> (
-        splot_core::symbol::SymbolArithmeticState,
+        SymbolDecoder<'a>,
         Result<CoeffQuantReadInput, CoeffReadQuantError>,
     ) {
         let mut owned = symbols;
         let read = self.read_remainder_on_snapshot(index, input, &mut owned);
-        (owned.arithmetic_state(), read)
+        (owned, read)
     }
 
     #[expect(

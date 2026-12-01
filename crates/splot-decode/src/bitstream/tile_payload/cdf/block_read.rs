@@ -6,7 +6,9 @@
 use splot_core::Error as CoreError;
 use splot_core::symbol::{Symbol, SymbolDecoder};
 
-use super::{BlockCdfRows, CoeffCdfRows, TileCdfError, TileCdfSelector, TileCdfSubset};
+use super::{
+    BlockCdfRows, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfSelector, TileCdfSubset,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BlockSymbolTraceReadError {
@@ -57,94 +59,112 @@ impl TileCdfSubset {
         let tile = &mut self.rows;
         let rows = &mut tile.block;
         let symbol = match selector {
-            TileCdfSelector::UseDpcmY => Some(read_row(symbols, rows.use_dpcm_y())),
-            TileCdfSelector::DpcmModeY => Some(read_row(symbols, rows.dpcm_mode_y())),
-            TileCdfSelector::UseDpcmUv => Some(read_row(symbols, rows.use_dpcm_uv())),
-            TileCdfSelector::DpcmModeUv => Some(read_row(symbols, rows.dpcm_mode_uv())),
-            TileCdfSelector::YModeSet => Some(read_row(symbols, rows.y_mode_set())),
+            TileCdfSelector::UseDpcmY => read_row(symbols, rows.use_dpcm_y()),
+            TileCdfSelector::DpcmModeY => read_row(symbols, rows.dpcm_mode_y()),
+            TileCdfSelector::UseDpcmUv => read_row(symbols, rows.use_dpcm_uv()),
+            TileCdfSelector::DpcmModeUv => read_row(symbols, rows.dpcm_mode_uv()),
+            TileCdfSelector::YModeSet => read_row(symbols, rows.y_mode_set()),
             TileCdfSelector::YModeIndex { ctx } => {
-                read_checked(symbols, rows.y_mode_index().get_mut(ctx))
+                let row = checked_row(rows.y_mode_index(), ctx, TileCdfArray::YModeIndex, "ctx")?;
+                read_row(symbols, row)
             }
             TileCdfSelector::YModeOffset { ctx } => {
-                read_checked(symbols, rows.y_mode_offset().get_mut(ctx))
+                let row = checked_row(rows.y_mode_offset(), ctx, TileCdfArray::YModeOffset, "ctx")?;
+                read_row(symbols, row)
             }
-            TileCdfSelector::IsCfl { ctx } => read_checked(symbols, rows.is_cfl().get_mut(ctx)),
+            TileCdfSelector::IsCfl { ctx } => {
+                let row = checked_row(rows.is_cfl(), ctx, TileCdfArray::IsCfl, "ctx")?;
+                read_row(symbols, row)
+            }
             TileCdfSelector::UvModeCflNotAllowed { ctx } => {
-                read_checked(symbols, rows.uv_mode_cfl_not_allowed().get_mut(ctx))
+                let row = checked_row(
+                    rows.uv_mode_cfl_not_allowed(),
+                    ctx,
+                    TileCdfArray::UvModeCflNotAllowed,
+                    "ctx",
+                )?;
+                read_row(symbols, row)
             }
-            TileCdfSelector::UseDip { ctx } => read_checked(symbols, rows.use_dip().get_mut(ctx)),
-            TileCdfSelector::DipMode => Some(read_row(symbols, rows.dip_mode())),
-            TileCdfSelector::CflIndex => Some(read_row(symbols, rows.cfl_index())),
-            TileCdfSelector::CflSign => Some(read_row(symbols, rows.cfl_sign())),
+            TileCdfSelector::UseDip { ctx } => {
+                let row = checked_row(rows.use_dip(), ctx, TileCdfArray::UseDip, "ctx")?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::DipMode => read_row(symbols, rows.dip_mode()),
+            TileCdfSelector::CflIndex => read_row(symbols, rows.cfl_index()),
+            TileCdfSelector::CflSign => read_row(symbols, rows.cfl_sign()),
             TileCdfSelector::CflAlpha { ctx } => {
-                read_checked(symbols, rows.cfl_alpha().get_mut(ctx))
+                let row = checked_row(rows.cfl_alpha(), ctx, TileCdfArray::CflAlpha, "ctx")?;
+                read_row(symbols, row)
             }
-            TileCdfSelector::CflMhccp => Some(read_row(symbols, rows.cfl_mhccp())),
+            TileCdfSelector::CflMhccp => read_row(symbols, rows.cfl_mhccp()),
             TileCdfSelector::CflMhDir { size_group } => {
-                read_checked(symbols, rows.cfl_mh_dir().get_mut(size_group))
+                let row = checked_row(
+                    rows.cfl_mh_dir(),
+                    size_group,
+                    TileCdfArray::CflMhDir,
+                    "size_group",
+                )?;
+                read_row(symbols, row)
             }
-            TileCdfSelector::PaletteYMode => Some(read_row(symbols, rows.palette_y_mode())),
-            TileCdfSelector::PaletteYSize => Some(read_row(symbols, rows.palette_y_size())),
+            TileCdfSelector::PaletteYMode => read_row(symbols, rows.palette_y_mode()),
+            TileCdfSelector::PaletteYSize => read_row(symbols, rows.palette_y_size()),
             TileCdfSelector::LosslessTxSize {
                 size_group,
                 is_inter,
-            } => read_checked(
-                symbols,
-                tile.lossless_tx_size()
-                    .get_mut(size_group)
-                    .and_then(|r| r.get_mut(is_inter)),
-            ),
-            TileCdfSelector::BruMode => Some(read_row(symbols, tile.bru_mode())),
+            } => {
+                let group = checked_row(
+                    tile.lossless_tx_size(),
+                    size_group,
+                    TileCdfArray::LosslessTxSize,
+                    "size_group",
+                )?;
+                let row = checked_row(group, is_inter, TileCdfArray::LosslessTxSize, "is_inter")?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::BruMode => read_row(symbols, tile.bru_mode()),
             TileCdfSelector::RegionType { ctx } => {
-                read_checked(symbols, tile.region_type().get_mut(ctx))
+                let row = checked_row(tile.region_type(), ctx, TileCdfArray::RegionType, "ctx")?;
+                read_row(symbols, row)
             }
-            TileCdfSelector::Skip { ctx } => read_checked(symbols, rows.skip().get_mut(ctx)),
-            TileCdfSelector::FscMode { ctx, bsize_group } => read_checked(
-                symbols,
-                tile.fsc_mode()
-                    .get_mut(ctx)
-                    .and_then(|r| r.get_mut(bsize_group)),
-            ),
-            TileCdfSelector::MrlIndex { ctx } => {
-                read_checked(symbols, tile.mrl_index().get_mut(ctx))
+            TileCdfSelector::Skip { ctx } => read_row(symbols, row_at(rows.skip(), ctx)),
+            TileCdfSelector::FscMode { ctx, bsize_group } => {
+                read_row(symbols, row_at(row_at(tile.fsc_mode(), ctx), bsize_group))
             }
+            TileCdfSelector::MrlIndex { ctx } => read_row(symbols, row_at(tile.mrl_index(), ctx)),
             TileCdfSelector::MrlSecIndex { ctx } => {
-                read_checked(symbols, tile.mrl_sec_index().get_mut(ctx))
+                read_row(symbols, row_at(tile.mrl_sec_index(), ctx))
             }
-            TileCdfSelector::Intrabc { ctx } => read_checked(symbols, tile.intrabc().get_mut(ctx)),
+            TileCdfSelector::Intrabc { ctx } => read_row(symbols, row_at(tile.intrabc(), ctx)),
             TileCdfSelector::CdefIndex0 { ctx } => {
-                read_checked(symbols, tile.cdef_index0().get_mut(ctx))
+                read_row(symbols, row_at(tile.cdef_index0(), ctx))
             }
-            TileCdfSelector::UseAmvd { index, ctx } => read_checked(
-                symbols,
-                rows.use_amvd().get_mut(index).and_then(|r| r.get_mut(ctx)),
-            ),
+            TileCdfSelector::UseAmvd { index, ctx } => {
+                read_row(symbols, row_at(row_at(rows.use_amvd(), index), ctx))
+            }
             TileCdfSelector::ExplicitBawp { ctx } => {
-                read_checked(symbols, rows.explicit_bawp().get_mut(ctx))
+                read_row(symbols, row_at(rows.explicit_bawp(), ctx))
             }
-            TileCdfSelector::ExplicitBawpScale => {
-                Some(read_row(symbols, rows.explicit_bawp_scale()))
-            }
-            TileCdfSelector::UseBawpChroma => Some(read_row(symbols, rows.use_bawp_chroma())),
+            TileCdfSelector::ExplicitBawpScale => read_row(symbols, rows.explicit_bawp_scale()),
+            TileCdfSelector::UseBawpChroma => read_row(symbols, rows.use_bawp_chroma()),
             TileCdfSelector::UseExtendWarp { ctx } => {
-                read_checked(symbols, rows.use_extend_warp().get_mut(ctx))
+                read_row(symbols, row_at(rows.use_extend_warp(), ctx))
             }
             TileCdfSelector::UseLocalWarp { ctx } => {
-                read_checked(symbols, rows.use_local_warp().get_mut(ctx))
+                read_row(symbols, row_at(rows.use_local_warp(), ctx))
             }
             TileCdfSelector::SkipDrlMode { idx } => {
-                read_checked(symbols, rows.skip_drl_mode().get_mut(idx))
+                read_row(symbols, row_at(rows.skip_drl_mode(), idx))
             }
             TileCdfSelector::TipDrlMode { idx } => {
-                read_checked(symbols, rows.tip_drl_mode().get_mut(idx))
+                read_row(symbols, row_at(rows.tip_drl_mode(), idx))
             }
-            _ => None,
+            selector => {
+                return self
+                    .read_block_symbol_trace(selector, symbols)
+                    .map(Symbol::get);
+            }
         };
-        if let Some(symbol) = symbol {
-            return Ok(symbol as u8);
-        }
-        self.read_block_symbol_trace(selector, symbols)
-            .map(Symbol::get)
+        Ok(symbol as u8)
     }
 
     /// The luma palette colour index of context `ctx` (§ 8.3.2), read once
@@ -157,21 +177,21 @@ impl TileCdfSubset {
     ) -> Result<u8, BlockSymbolTraceReadError> {
         let rows = &mut self.rows.block;
         let symbol = match palette_size {
-            2 => read_checked(symbols, rows.palette_size_2_y_color().get_mut(ctx)),
-            3 => read_checked(symbols, rows.palette_size_3_y_color().get_mut(ctx)),
-            4 => read_checked(symbols, rows.palette_size_4_y_color().get_mut(ctx)),
-            5 => read_checked(symbols, rows.palette_size_5_y_color().get_mut(ctx)),
-            6 => read_checked(symbols, rows.palette_size_6_y_color().get_mut(ctx)),
-            7 => read_checked(symbols, rows.palette_size_7_y_color().get_mut(ctx)),
-            8 => read_checked(symbols, rows.palette_size_8_y_color().get_mut(ctx)),
-            _ => None,
+            2 => read_row(symbols, row_at(rows.palette_size_2_y_color(), ctx)),
+            3 => read_row(symbols, row_at(rows.palette_size_3_y_color(), ctx)),
+            4 => read_row(symbols, row_at(rows.palette_size_4_y_color(), ctx)),
+            5 => read_row(symbols, row_at(rows.palette_size_5_y_color(), ctx)),
+            6 => read_row(symbols, row_at(rows.palette_size_6_y_color(), ctx)),
+            7 => read_row(symbols, row_at(rows.palette_size_7_y_color(), ctx)),
+            8 => read_row(symbols, row_at(rows.palette_size_8_y_color(), ctx)),
+            _ => {
+                let selector = TileCdfSelector::PaletteYColorIndex { palette_size, ctx };
+                return self
+                    .read_block_symbol_trace(selector, symbols)
+                    .map(Symbol::get);
+            }
         };
-        if let Some(symbol) = symbol {
-            return Ok(symbol as u8);
-        }
-        let selector = TileCdfSelector::PaletteYColorIndex { palette_size, ctx };
-        self.read_block_symbol_trace(selector, symbols)
-            .map(Symbol::get)
+        Ok(symbol as u8)
     }
 
     #[inline]
@@ -234,11 +254,21 @@ pub(crate) fn read_row<const L: usize>(
 
 #[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
 #[inline(always)]
-fn read_checked<const L: usize>(
-    symbols: &mut SymbolDecoder<'_>,
-    row: Option<&mut [u16; L]>,
-) -> Option<usize> {
-    row.map(|row| read_row(symbols, row))
+fn checked_row<'a, T>(
+    rows: &'a mut [T],
+    actual: usize,
+    array: TileCdfArray,
+    index_name: &'static str,
+) -> Result<&'a mut T, BlockSymbolTraceReadError> {
+    let max_exclusive = rows.len();
+    rows.get_mut(actual).ok_or(BlockSymbolTraceReadError::Cdf(
+        TileCdfError::SelectorOutOfRange {
+            array,
+            index_name,
+            actual,
+            max_exclusive,
+        },
+    ))
 }
 
 /// `rows[ctx]` with the context clamped into the array: every context the
