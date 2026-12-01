@@ -935,6 +935,16 @@ impl RefMvBank {
         }
     }
 
+    /// Clears the active ring metadata for another tile while keeping the backing array.
+    pub(crate) fn reset(&mut self) {
+        self.sizes.fill(0);
+        self.starts.fill(0);
+        self.sb_hits = 0;
+        self.remain_hits = 0;
+        self.unit_hits = 0;
+        self.current_sb = None;
+    }
+
     fn list_index(ref_frame0: i8, ref_frame1: Option<i8>) -> usize {
         match (ref_frame0, ref_frame1) {
             (r0, None) if (0..=5).contains(&r0) => r0 as usize,

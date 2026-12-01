@@ -746,88 +746,38 @@ fn finish_tile_symbols(symbols: SymbolDecoder<'_>, tile_offset: ByteOffset) -> R
         .map_err(|error| crate::pipeline::malformed_tile_payload(tile_offset, "8.2.4", error))
 }
 
-enum TileLocalIbcSlot {
-    Disabled,
-    Unallocated {
-        tile_rows: Range<usize>,
-        tile_cols: Range<usize>,
-        sb_h4: usize,
-        sdp_intra: bool,
-    },
-    Active(Box<crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcState>),
-}
-
-impl TileLocalIbcSlot {
-    fn ensure_active(
-        &mut self,
-    ) -> Result<Option<&mut crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcState>> {
-        match self {
-            Self::Disabled => Ok(None),
-            Self::Unallocated {
-                tile_rows,
-                tile_cols,
-                sb_h4,
-                sdp_intra,
-            } => {
-                let state = Box::new(
-                    crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcState::new(
-                        tile_rows.clone(),
-                        tile_cols.clone(),
-                        *sb_h4,
-                        *sdp_intra,
-                    )?,
-                );
-                *self = Self::Active(state);
-                match self {
-                    Self::Active(state) => Ok(Some(state.as_mut())),
-                    Self::Disabled | Self::Unallocated { .. } => {
-                        Err(invalid_inter_tile_scheduling_state())
-                    }
-                }
-            }
-            Self::Active(state) => Ok(Some(state.as_mut())),
-        }
-    }
-}
-
 /// The § 7.12 banks one tile's resolve pass owns, alongside whichever
 /// neighbour grid the pass publishes its motion plane into.
+#[derive(Default)]
 struct TileResolveState {
     ref_mv_bank: Option<super::super::find_mv_stack::RefMvBank>,
     warp_param_bank: super::super::find_mv_stack::WarpParamBank,
-    ibc_local: TileLocalIbcSlot,
+    ibc_local: crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcSlot,
 }
 
 impl TileResolveState {
-    fn new(
+    fn reset_for_tile(
+        &mut self,
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
         tile_rows: Range<usize>,
         tile_cols: Range<usize>,
         sb_h4: usize,
-    ) -> Self {
-        let ibc_local =
-            if crate::filters::wienerns_lr::intrabc_records::frame_allows_local_intrabc(core) {
-                let sdp_intra = sequence.partition.is_some_and(|p| p.enable_sdp)
-                    && core.frame_is_intra == Some(true);
-                TileLocalIbcSlot::Unallocated {
-                    tile_rows,
-                    tile_cols,
-                    sb_h4,
-                    sdp_intra,
-                }
-            } else {
-                TileLocalIbcSlot::Disabled
-            };
-        Self {
-            ref_mv_bank: sequence
-                .inter
-                .as_ref()
-                .is_some_and(|inter| inter.enable_refmvbank)
-                .then(super::super::find_mv_stack::RefMvBank::new),
-            warp_param_bank: super::super::find_mv_stack::WarpParamBank::new(),
-            ibc_local,
+    ) {
+        if sequence
+            .inter
+            .as_ref()
+            .is_some_and(|inter| inter.enable_refmvbank)
+        {
+            self.ref_mv_bank
+                .get_or_insert_with(super::super::find_mv_stack::RefMvBank::new)
+                .reset();
+        } else {
+            self.ref_mv_bank = None;
         }
+        self.warp_param_bank.reset();
+        self.ibc_local
+            .reset_for_tile(sequence, core, tile_rows, tile_cols, sb_h4);
     }
 
     /// Replays one parsed unit's § 7.12 work, in the leaf order the fused walk
@@ -1368,6 +1318,7 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     pending_rows: Vec<ReconRow>,
     row_buffers: Vec<ReconRowBuffers>,
     scheduled_rows: admission::ScheduledRowSlots<T>,
+    resolve_state: Option<Box<TileResolveState>>,
     /// The decode's reusable storage, for the row sets.
     pub(in crate::prediction::inter) buffers:
         Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
@@ -1382,6 +1333,7 @@ impl<T: ReconSample> TileDecodeScratch<T> {
             pending_rows: Vec::new(),
             row_buffers: Vec::new(),
             scheduled_rows: admission::ScheduledRowSlots::default(),
+            resolve_state: None,
             buffers: None,
         }
     }
@@ -2329,6 +2281,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
         mut row_buffers,
         scheduled_rows,
         buffers,
+        mut resolve_state,
     } = scratch;
     let context = params.context(sequence, core, reference, ref_frame_idx);
     let &TileWalkParams {
@@ -2389,7 +2342,8 @@ pub(super) fn decode_tiles<T: ReconSample>(
             parse_state,
             NeighbourGridMode::MotionAndEdges,
         )?;
-        let mut resolve_state = TileResolveState::new(
+        let resolve = resolve_state.get_or_insert_with(Box::default);
+        resolve.reset_for_tile(
             sequence,
             context.core,
             tile_mi_rows.clone(),
@@ -2407,7 +2361,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             backend,
             &mut parser,
             tile,
-            &mut resolve_state,
+            resolve,
             tile_offset,
             unit_count,
             &context,
@@ -2467,6 +2421,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             pending_rows,
             row_buffers,
             scheduled_rows,
+            resolve_state,
         },
         workspace,
         TileDecodeOutput {

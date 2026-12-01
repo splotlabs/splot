@@ -84,6 +84,11 @@ pub(crate) struct SbRowSlide {
 }
 
 impl SbRowSlide {
+    /// Number of plane rows retained from the preceding superblock row.
+    pub(crate) const fn keep_rows(&self) -> usize {
+        self.keep.end.saturating_sub(self.keep.start)
+    }
+
     /// Moves the kept rows of a `cols`-wide plane to its top, then clears the
     /// current superblock row's rows. An unsized plane is left alone.
     pub(crate) fn apply<T: Copy>(&self, plane: &mut [T], cols: usize, default: T) {

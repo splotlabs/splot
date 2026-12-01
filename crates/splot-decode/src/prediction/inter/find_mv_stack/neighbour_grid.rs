@@ -484,20 +484,24 @@ fn edge(line: &[NeighbourFlags], inside: bool, at: usize) -> NeighbourFlags {
 fn reset_grid_planes(
     planes: &mut GridPlanes,
     cells: usize,
-    tile_cells: usize,
+    table_reserve: usize,
 ) -> Result<(), std::collections::TryReserveError> {
-    // A grid the split path builds per frame starts empty, so its storage comes
-    // from the spare set a retired grid left rather than up a growth ladder.
-    if cells != 0 {
-        take_spare_plane(&mut planes.cells, cells);
-        take_spare_plane(&mut planes.leaves, tile_cells);
-        take_spare_plane(&mut planes.models, tile_cells);
-    }
-    planes.cells.clear();
     planes.leaves.clear();
     planes.models.clear();
-    planes.cells.try_reserve_exact(cells)?;
-    planes.cells.resize(cells, None);
+    if cells == 0 {
+        planes.cells.clear();
+        return Ok(());
+    }
+    take_spare_plane(&mut planes.cells, cells);
+    take_spare_plane(&mut planes.leaves, table_reserve);
+    take_spare_plane(&mut planes.models, 0);
+    if planes.cells.len() == cells {
+        planes.cells.fill(None);
+    } else {
+        planes.cells.clear();
+        planes.cells.try_reserve_exact(cells)?;
+        planes.cells.resize(cells, None);
+    }
     Ok(())
 }
 
@@ -553,6 +557,13 @@ pub(crate) struct NeighbourMvGrid {
     /// Whether only the edge lines are kept: a resolve pass rebuilds the
     /// plane on its own grid from the parsed leaves.
     edges_only: bool,
+    /// Whether every leaf stays retained across superblock rows for
+    /// [`Self::published_leaves`].
+    encoder_mode: bool,
+    /// Start index in `planes.leaves` and `planes.models` of the current
+    /// superblock row, used to drop older rows once tables exceed the budget.
+    sb_start_leaves: usize,
+    sb_start_models: usize,
     /// With edge tracking, the last leaf on each tile column and row
     /// (see `TileMiSizeState`), and `above` as the superblock row began.
     above: Vec<NeighbourFlags>,
@@ -565,6 +576,7 @@ pub(crate) enum NeighbourGridMode {
     Motion,
     Edges,
     MotionAndEdges,
+    Encoder,
 }
 
 impl NeighbourMvGrid {
@@ -602,15 +614,25 @@ impl NeighbourMvGrid {
         self.window = SbRowWindow::new(rows, sb_h4);
         self.readable = self.window.readable_rows();
         self.sb_row_end = 0;
+        self.sb_start_leaves = 0;
+        self.sb_start_models = 0;
         self.edges_only = mode == NeighbourGridMode::Edges;
+        self.encoder_mode = mode == NeighbourGridMode::Encoder;
         let cells = if self.edges_only {
             0
         } else {
             self.window.plane_rows() * cols
         };
-        reset_grid_planes(&mut self.planes, cells, tile_cells)
+        let table_reserve = if self.edges_only {
+            0
+        } else if self.encoder_mode {
+            tile_cells
+        } else {
+            cells / 2
+        };
+        reset_grid_planes(&mut self.planes, cells, table_reserve)
             .map_err(|_| TileGridConstructionError::Allocation)?;
-        if mode == NeighbourGridMode::Motion {
+        if matches!(mode, NeighbourGridMode::Motion | NeighbourGridMode::Encoder) {
             self.above.clear();
             return Ok(());
         }
@@ -619,10 +641,14 @@ impl NeighbourMvGrid {
             (&mut self.sb_above, self.mi_cols),
             (&mut self.left, self.mi_rows),
         ] {
-            line.clear();
-            line.try_reserve_exact(len)
-                .map_err(|_| TileGridConstructionError::Allocation)?;
-            line.resize(len, ABSENT_NEIGHBOUR_FLAGS);
+            if line.len() == len {
+                line.fill(ABSENT_NEIGHBOUR_FLAGS);
+            } else {
+                line.clear();
+                line.try_reserve_exact(len)
+                    .map_err(|_| TileGridConstructionError::Allocation)?;
+                line.resize(len, ABSENT_NEIGHBOUR_FLAGS);
+            }
         }
         Ok(())
     }
@@ -727,9 +753,9 @@ impl NeighbourMvGrid {
                     crate::support::fill_mi_run(run, flags);
                 }
             }
-            if self.edges_only {
-                return NO_LEAF;
-            }
+        }
+        if self.edges_only {
+            return NO_LEAF;
         }
         let Some(slot) = u32::try_from(self.planes.leaves.len())
             .ok()
@@ -1094,7 +1120,6 @@ impl NeighbourMvGrid {
             NeighbourMotionValues {
                 mv: [mv0, mv1],
                 cwp_weight,
-                // Neighbour-facing warp derivations read only the first model (AVM `wm_params[0]`).
                 stored_warp: warp_params[0],
                 global_mv: [false, false],
                 splat_warp: warp_params,
@@ -1214,10 +1239,20 @@ impl NeighbourMvGrid {
         ) else {
             return;
         };
+        if self
+            .planes
+            .models
+            .len()
+            .checked_add(edge.models.len())
+            .and_then(|total| u32::try_from(total).ok())
+            .is_none()
+        {
+            return;
+        }
         self.planes
             .leaves
             .extend(edge.leaves.iter().map(|leaf| LeafRecord {
-                models: leaf.models + models,
+                models: leaf.models.saturating_add(models),
                 ..*leaf
             }));
         self.planes.models.extend_from_slice(&edge.models);
@@ -1289,8 +1324,63 @@ impl NeighbourMvGrid {
             && !self.edges_only
         {
             slide.apply(&mut self.planes.cells, self.mi_cols, None);
+            if !self.encoder_mode {
+                let keep_rows = slide.keep_rows();
+                if keep_rows == 0 {
+                    self.planes.leaves.clear();
+                    self.planes.models.clear();
+                    self.sb_start_leaves = 0;
+                    self.sb_start_models = 0;
+                } else {
+                    if self.sb_start_leaves > 0
+                        && self.planes.leaves.len() >= self.planes.cells.len() / 3
+                    {
+                        self.drop_stale_sb_rows(keep_rows);
+                    }
+                    self.sb_start_leaves = self.planes.leaves.len();
+                    self.sb_start_models = self.planes.models.len();
+                }
+            }
         }
-        self.sb_above.clone_from(&self.above);
+        if !self.above.is_empty() {
+            self.sb_above.clone_from(&self.above);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_stale_sb_rows(&mut self, keep_rows: usize) {
+        let drop_leaves = self.sb_start_leaves;
+        let Ok(leaf_shift) = u32::try_from(drop_leaves) else {
+            return;
+        };
+        let remaining_leaves = self.planes.leaves.len().saturating_sub(drop_leaves);
+        self.planes.leaves.copy_within(drop_leaves.., 0);
+        self.planes.leaves.truncate(remaining_leaves);
+
+        let drop_models = self.sb_start_models;
+        if drop_models > 0
+            && let Ok(model_shift) = u32::try_from(drop_models)
+        {
+            let remaining_models = self.planes.models.len().saturating_sub(drop_models);
+            self.planes.models.copy_within(drop_models.., 0);
+            self.planes.models.truncate(remaining_models);
+            for leaf in &mut self.planes.leaves {
+                leaf.models = leaf.models.saturating_sub(model_shift);
+            }
+        }
+
+        if let Some(kept) = self
+            .planes
+            .cells
+            .get_mut(..keep_rows.saturating_mul(self.mi_cols))
+        {
+            for cell in kept {
+                if let Some(slot) = *cell {
+                    *cell = slot.get().checked_sub(leaf_shift).and_then(NonZeroU32::new);
+                }
+            }
+        }
     }
 
     /// Plane row of tile row `row`, `None` outside the readable window.
