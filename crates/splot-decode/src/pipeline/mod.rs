@@ -2436,18 +2436,18 @@ fn decode_frames_in_order(
                 emit,
             )?;
         }
-        emission_queue.flush(frames, emit)?;
-        ring.harvest_all(pools);
-        reclaim_unowned_frames(
-            frames,
-            &mut xlayers,
-            &emission_queue,
-            ring,
-            &mut retained_frame_bytes,
-        )?;
-    } else {
-        emission_queue.flush(frames, emit)?;
     }
+    emission_queue.flush(frames, emit)?;
+    ring.harvest_all(pools);
+    reclaim_unowned_frames(
+        frames,
+        &mut xlayers,
+        &emission_queue,
+        ring,
+        &mut retained_frame_bytes,
+    )?;
+    drop(stream);
+    input_scratch.trim_idle();
     Ok(())
 }
 

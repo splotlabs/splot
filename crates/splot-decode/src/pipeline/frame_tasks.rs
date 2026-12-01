@@ -65,55 +65,37 @@ pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork;
 }
 
-impl SplitSample for u8 {
-    const BIT_DEPTH: BitDepth = BitDepth::Eight;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Eight(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_eight()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
-        pools
-            .eight
-            .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split8(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip8(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish8(slot)
-    }
+macro_rules! impl_split_sample {
+    ($sample:ty, $depth:ident, $slot_fn:ident, $pool_field:ident, $split:ident, $tip:ident, $finish:ident) => {
+        impl SplitSample for $sample {
+            const BIT_DEPTH: BitDepth = BitDepth::$depth;
+            fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
+                PipelineFrameSlot::$depth(slot)
+            }
+            fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
+                frame.$slot_fn()
+            }
+            fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
+                let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
+                pools
+                    .$pool_field
+                    .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
+            }
+            fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
+                DecoderWork::$split(slot)
+            }
+            fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
+                DecoderWork::$tip(slot)
+            }
+            fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
+                DecoderWork::$finish(slot)
+            }
+        }
+    };
 }
 
-impl SplitSample for u16 {
-    const BIT_DEPTH: BitDepth = BitDepth::Ten;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Ten(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_ten()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
-        pools
-            .ten
-            .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split16(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip16(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish16(slot)
-    }
-}
+impl_split_sample!(u8, Eight, slot_eight, eight, Split8, Tip8, Finish8);
+impl_split_sample!(u16, Ten, slot_ten, ten, Split16, Tip16, Finish16);
 
 /// Concrete handle to an in-flight decode job scheduled onto [`DecoderRowScheduler`].
 #[derive(Clone)]
