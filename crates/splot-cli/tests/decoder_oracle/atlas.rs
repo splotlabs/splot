@@ -8,9 +8,10 @@ use std::sync::Arc;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::types::ExtendedLayerId;
 use splot_decode::{
-    AtlasCompositionError, AtlasCompositor, AtlasLayout, BitDepth, DataProps, DecodeContext,
-    DecodeLimitThreshold, DecodeLimits, DecodeOptions, DecodeRuntimeConfig, Decoder,
-    DecoderSettings, ExtendedLayerSelection, Picture, SendStatus, ThreadCount,
+    AtlasCompositionError, AtlasCompositor, AtlasLayout, AtlasResamplingFilter, BitDepth,
+    DataProps, DecodeContext, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
+    DecodeRuntimeConfig, Decoder, DecoderSettings, ExtendedLayerSelection, Picture, SendStatus,
+    ThreadCount,
 };
 
 use super::{append_raw, sha256_hex};
@@ -91,21 +92,74 @@ fn native_and_composite_output_match_independent_goldens() {
         (
             "multistream-side-by-side",
             BitDepth::Eight,
-            "85b9b854163552e0c00ee6d0acc5b5ce36356da01f4e3b4d0357a303626cc249",
+            [
+                (
+                    AtlasResamplingFilter::Nearest,
+                    "85b9b854163552e0c00ee6d0acc5b5ce36356da01f4e3b4d0357a303626cc249",
+                ),
+                (
+                    AtlasResamplingFilter::Bilinear,
+                    "8a0fcddc45d99c75f499aecf642f62a01df700586ca73c0ae3a234362094dbc8",
+                ),
+                (
+                    AtlasResamplingFilter::Lanczos3,
+                    "8f5d89416113b2ed2c6c8a49422df93de291e53e38cfe164cec438d6e939cf5a",
+                ),
+            ],
         ),
-        ("alpha-paired", BitDepth::Eight, ALPHA_8_SHA256),
+        (
+            "alpha-paired",
+            BitDepth::Eight,
+            [
+                (AtlasResamplingFilter::Nearest, ALPHA_8_SHA256),
+                (
+                    AtlasResamplingFilter::Bilinear,
+                    "33f4ac6a9f939a6d70341eec9b644cdc953d8670c1f025c73e1392d593ce98ed",
+                ),
+                (
+                    AtlasResamplingFilter::Lanczos3,
+                    "6ce0a46ac9a9f131890f16130d0c757605e324c1cb56f0fc8cb9b692430312ea",
+                ),
+            ],
+        ),
         (
             "multistream-side-by-side",
             BitDepth::Ten,
-            "748bcce6e28d05c5bd9348e5dc37a159dd324eeeaca674c45f2d9d88a599c313",
+            [
+                (
+                    AtlasResamplingFilter::Nearest,
+                    "748bcce6e28d05c5bd9348e5dc37a159dd324eeeaca674c45f2d9d88a599c313",
+                ),
+                (
+                    AtlasResamplingFilter::Bilinear,
+                    "0f29123dddbd8b260a8c217a4b664f8b0a012f199012d310b82ff050b22aa881",
+                ),
+                (
+                    AtlasResamplingFilter::Lanczos3,
+                    "08794513fc7bb033ab3b8fafe174121438a75bd4909e51384d1e283ae5ee8ea4",
+                ),
+            ],
         ),
         (
             "alpha-paired",
             BitDepth::Ten,
-            "2286b9dc5c613cf1da66d598a6a67bc2da6ad37095006fd3a19ce4124f49adb4",
+            [
+                (
+                    AtlasResamplingFilter::Nearest,
+                    "2286b9dc5c613cf1da66d598a6a67bc2da6ad37095006fd3a19ce4124f49adb4",
+                ),
+                (
+                    AtlasResamplingFilter::Bilinear,
+                    "51280edab797f00870ecb25f592b217103ad6cf8d75328d3ae27fc7c386461a0",
+                ),
+                (
+                    AtlasResamplingFilter::Lanczos3,
+                    "a455c0851f90701e8eb7f3efa86071f5c22114d20ae59eca1912eb4bfc73f7be",
+                ),
+            ],
         ),
     ];
-    for (name, depth, composite_sha256) in vectors {
+    for (name, depth, filters) in vectors {
         let (bits, pts, native) = match depth {
             BitDepth::Eight => (8, &[0, 1, 2, 3][..], &NATIVE_8),
             BitDepth::Ten => (10, &[0, 3, 1, 2, 4, 5, 8, 6, 7, 9][..], &NATIVE_10),
@@ -132,24 +186,27 @@ fn native_and_composite_output_match_independent_goldens() {
                     .push(picture);
             }
             assert_eq!(at_time.len(), pts.len());
-            let mut output = Vec::new();
-            let mut compositor = AtlasCompositor::new(DecodeLimits::default());
-            for (time, mut group) in at_time {
-                assert_eq!(group.len(), 2);
-                group.reverse();
-                let canvas = compositor
-                    .compose(global_layout(group[0]), time, &group)
-                    .expect("compose");
-                assert_eq!((canvas.width(), canvas.height()), (144, 64));
-                assert_eq!(canvas.pts(), time);
-                assert_eq!(canvas.bit_depth(), depth);
-                canvas.write_raw(&mut output).expect("write composite");
+            for (filter, composite_sha256) in filters {
+                let mut output = Vec::new();
+                let mut compositor =
+                    AtlasCompositor::new(DecodeLimits::default()).with_resampling_filter(filter);
+                for (&time, group) in &at_time {
+                    assert_eq!(group.len(), 2);
+                    let reversed = [group[1], group[0]];
+                    let canvas = compositor
+                        .compose(global_layout(reversed[0]), time, &reversed)
+                        .expect("compose");
+                    assert_eq!((canvas.width(), canvas.height()), (144, 64));
+                    assert_eq!(canvas.pts(), time);
+                    assert_eq!(canvas.bit_depth(), depth);
+                    canvas.write_raw(&mut output).expect("write composite");
+                }
+                assert_eq!(
+                    sha256_hex(&output),
+                    composite_sha256,
+                    "{filename}, {filter:?}, {width} threads"
+                );
             }
-            assert_eq!(
-                sha256_hex(&output),
-                composite_sha256,
-                "{filename}, {width} threads"
-            );
             for &(layer, native_sha256) in native {
                 let mut after_compose = Vec::new();
                 for picture in pictures

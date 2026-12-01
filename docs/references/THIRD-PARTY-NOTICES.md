@@ -328,3 +328,14 @@ authorised by the maintainer.
   the frame hash metadata only.
 - **License:** `MIT OR Apache-2.0` (permissive; on `deny.toml`'s allow list). Not
   vendored or relicensed.
+
+## 14. Approved dependency: `pic-scale`
+
+- **Material:** the `pic-scale` crate from crates.io (workspace dependency
+  `pic-scale = "0.7.14"`, default features off, features `sse`, `avx`, `neon`,
+  `rdm`), used by `splot-decode` only for optional bilinear and Lanczos3
+  multistream atlas presentation resampling (`DECODE-ATLAS-COMPOSITION`). The
+  maintainer approved it on 2026-12-01 for atlas presentation filters.
+- **License:** `BSD-3-Clause OR Apache-2.0` (permissive; on `deny.toml`'s allow
+  list; transitive dependencies `pxfm` under `BSD-3-Clause OR Apache-2.0` and
+  `num-traits` under `MIT OR Apache-2.0`). Not vendored or relicensed.

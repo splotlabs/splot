@@ -16,47 +16,92 @@ use splot_core::stream_reader::TemporalUnitReader;
 
 #[test]
 fn atlas_presentation_matches_independent_raw_planes() {
-    for (fixture, bytes, digest) in [
+    for (fixture, bytes, nearest, bilinear, lanczos3) in [
         (
             "syn-atlas-multistream-side-by-side-8bit.obu",
             55_296,
             "85b9b854163552e0c00ee6d0acc5b5ce36356da01f4e3b4d0357a303626cc249",
+            "8a0fcddc45d99c75f499aecf642f62a01df700586ca73c0ae3a234362094dbc8",
+            "8f5d89416113b2ed2c6c8a49422df93de291e53e38cfe164cec438d6e939cf5a",
         ),
         (
             "syn-atlas-alpha-paired-8bit.obu",
             55_296,
             "20a8e51779232b000421884c4b7e4b8f8fa74780d7c1fa93f9f1259dfe159d2d",
+            "33f4ac6a9f939a6d70341eec9b644cdc953d8670c1f025c73e1392d593ce98ed",
+            "6ce0a46ac9a9f131890f16130d0c757605e324c1cb56f0fc8cb9b692430312ea",
         ),
         (
             "syn-atlas-multistream-side-by-side-10bit.obu",
             276_480,
             "748bcce6e28d05c5bd9348e5dc37a159dd324eeeaca674c45f2d9d88a599c313",
+            "0f29123dddbd8b260a8c217a4b664f8b0a012f199012d310b82ff050b22aa881",
+            "08794513fc7bb033ab3b8fafe174121438a75bd4909e51384d1e283ae5ee8ea4",
         ),
         (
             "syn-atlas-alpha-paired-10bit.obu",
             276_480,
             "2286b9dc5c613cf1da66d598a6a67bc2da6ad37095006fd3a19ce4124f49adb4",
+            "51280edab797f00870ecb25f592b217103ad6cf8d75328d3ae27fc7c386461a0",
+            "a455c0851f90701e8eb7f3efa86071f5c22114d20ae59eca1912eb4bfc73f7be",
         ),
     ] {
         let input = conformance_vector(fixture);
+        let path = input.to_str().unwrap();
         for threads in ["1", "3", "12"] {
+            let default_result = splot(&["compose", path, "--threads", threads, "-o", "-"]);
+            assert!(
+                default_result.status.success(),
+                "{fixture}: {}",
+                String::from_utf8_lossy(&default_result.stderr)
+            );
+            assert_eq!(default_result.stdout.len(), bytes);
+            assert_eq!(sha256_hex(&default_result.stdout), nearest);
+        }
+        for (flag, expected) in [
+            ("nearest", nearest),
+            ("bilinear", bilinear),
+            ("lanczos3", lanczos3),
+            ("lanczos", lanczos3),
+        ] {
             let result = splot(&[
                 "compose",
-                input.to_str().unwrap(),
+                path,
+                "--filter",
+                flag,
                 "--threads",
-                threads,
+                "1",
                 "-o",
                 "-",
             ]);
             assert!(
                 result.status.success(),
-                "{fixture}: {}",
+                "{fixture} {flag}: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
             assert_eq!(result.stdout.len(), bytes);
-            assert_eq!(sha256_hex(&result.stdout), digest);
+            assert_eq!(sha256_hex(&result.stdout), expected, "{fixture} {flag}");
         }
     }
+}
+
+#[test]
+fn unknown_compose_filter_fails_validation_and_preserves_output() {
+    let input = conformance_vector("syn-atlas-alpha-paired-8bit.obu");
+    let output = temp_output("yuv");
+    std::fs::write(&output, b"existing").unwrap();
+    let result = splot(&[
+        "compose",
+        input.to_str().unwrap(),
+        "--filter",
+        "bicubic",
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("invalid value 'bicubic'"), "{stderr}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"existing");
 }
 
 fn atlas_units(fixture: &str) -> anyhow::Result<Vec<Vec<u8>>> {

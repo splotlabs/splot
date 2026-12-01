@@ -4,6 +4,7 @@
 //! Optional multistream presentation according to AV2 Annex D.
 
 mod render;
+mod resample;
 #[cfg(test)]
 mod tests;
 
@@ -17,11 +18,40 @@ use splot_core::simd::SimdBackend;
 use splot_core::types::GLOBAL_XLAYER_ID;
 use splot_recon::{PlaneRect, ReconError};
 
+use self::render::FilteredWork;
+use self::resample::{FilteredWorkspace, PlanCache, ScratchBuffers, prepare_filtered};
 use super::{ContentInterpretation, Picture, PictureSamples};
 use crate::{
     AtlasLayout, BitDepth, DecodeLimitError, DecodeLimitName, DecodeLimitThreshold, DecodeLimits,
     PixelFormat, PlaneId, PlaneRef,
 };
+
+/// Resampling policy for optional multistream atlas presentation.
+///
+/// AV2 Annex D is informative and leaves resampling filter choice to the application.
+/// Outputs produced with [`Self::Bilinear`] or [`Self::Lanczos3`] implement Splot
+/// presentation policy rather than normative AV2 decoded pixels.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum AtlasResamplingFilter {
+    /// Selects the visible source sample at `floor(output * source_extent / segment_extent)`.
+    /// Same-size planes copy directly without constructing a filter plan.
+    #[default]
+    Nearest,
+    /// Separable triangle filter with half-sample center alignment
+    /// `(output + 0.5) * source_extent / segment_extent - 0.5`.
+    /// Upscales clamp centers to the endpoint samples; downscales widen support for
+    /// antialiasing, truncate taps outside the visible source rectangle, and renormalize
+    /// retained weights.
+    Bilinear,
+    /// Separable windowed sinc filter with normalized radius 3 (`sinc(x) * sinc(x / 3)` for
+    /// `|x| < 3`) and half-sample center alignment.
+    /// Downscales widen support proportionally to the downscaling ratio, truncate taps outside
+    /// the visible source rectangle, and renormalize retained weights. Signed `i16` Q15
+    /// quantization clamps renormalized border upscale taps above `32767 / 32768` and
+    /// redistributes the residual to preserve unit DC gain.
+    Lanczos3,
+}
 
 /// A presentation error leaves all decoded pictures available to the caller.
 #[derive(Debug, thiserror::Error)]
@@ -51,8 +81,8 @@ pub enum AtlasCompositionError {
     /// The requested storage exceeds the resource policy.
     #[error(transparent)]
     Limit(#[from] DecodeLimitError),
-    /// The allocator could not reserve storage for the canvas or row scratch.
-    #[error("Cannot allocate the atlas canvas or row scratch.")]
+    /// The allocator could not reserve storage for the compositor workspace.
+    #[error("Cannot allocate the atlas compositor workspace.")]
     Allocation,
     /// The plane or sample storage is invalid.
     #[error(transparent)]
@@ -64,8 +94,13 @@ type Result<T> = std::result::Result<T, AtlasCompositionError>;
 /// A reusable destination for explicit composition. It retains no input pictures.
 pub struct AtlasCompositor {
     limits: DecodeLimits,
+    filter: AtlasResamplingFilter,
     canvas: Storage,
     alpha: Storage,
+    plane_temp: Storage,
+    alpha_plane: ScratchBuffers,
+    scale_scratch: ScratchBuffers,
+    plans: PlanCache,
 }
 
 #[derive(Default)]
@@ -75,8 +110,13 @@ struct Storage {
 }
 
 impl AtlasCompositor {
-    /// Creates an empty compositor. The byte limit covers the canvas and row scratch.
-    /// An unlimited decode byte threshold selects a 256 MiB presentation budget.
+    /// Creates an empty compositor using [`AtlasResamplingFilter::Nearest`].
+    ///
+    /// The byte limit covers the canvas, blend row scratch, temporary full-segment and alpha
+    /// planes, resampling working scratch, and estimated coefficient-plan storage. An unlimited
+    /// decode byte threshold selects a 256 MiB presentation budget. Splot-owned buffers use
+    /// fallible allocation; upstream plan creation still relies on the standard allocator after
+    /// Splot's preflight limit check.
     #[must_use]
     pub fn new(limits: DecodeLimits) -> Self {
         let limits = match limits.max_decoded_frame_bytes() {
@@ -87,9 +127,40 @@ impl AtlasCompositor {
         };
         Self {
             limits,
+            filter: AtlasResamplingFilter::Nearest,
             canvas: Storage::default(),
             alpha: Storage::default(),
+            plane_temp: Storage::default(),
+            alpha_plane: ScratchBuffers::default(),
+            scale_scratch: ScratchBuffers::default(),
+            plans: PlanCache::default(),
         }
+    }
+
+    /// Returns this compositor with its presentation resampling filter updated.
+    ///
+    /// Changing the filter drops incompatible cached plans and filtered temporaries.
+    #[must_use]
+    pub fn with_resampling_filter(mut self, filter: AtlasResamplingFilter) -> Self {
+        self.set_resampling_filter(filter);
+        self
+    }
+
+    /// Updates the presentation resampling filter and drops incompatible cached plans.
+    pub fn set_resampling_filter(&mut self, filter: AtlasResamplingFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.plans.clear();
+            self.plane_temp = Storage::default();
+            self.alpha_plane.clear();
+            self.scale_scratch.clear();
+        }
+    }
+
+    /// Returns the active presentation resampling filter.
+    #[must_use]
+    pub const fn resampling_filter(&self) -> AtlasResamplingFilter {
+        self.filter
     }
 
     /// Composes one group of pictures that share a global layout and a presentation timestamp.
@@ -97,7 +168,21 @@ impl AtlasCompositor {
     ///
     /// This operation selects limited-range BT.709 YCbCr. It interprets unspecified color as BT.709.
     /// All textures must use the same bit depth and chroma format. Alpha can use either bit depth.
-    /// Nearest-neighbor selects the source coordinate at floor(output coordinate × source extent / segment extent).
+    ///
+    /// Resampling policy:
+    /// - [`AtlasResamplingFilter::Nearest`] maps `(output * source_extent) / segment_extent` (floor).
+    /// - [`AtlasResamplingFilter::Bilinear`] and [`AtlasResamplingFilter::Lanczos3`] use half-sample
+    ///   centers over the full declared segment plane before canvas clipping, separable Q15 fixed-point
+    ///   coefficients (`(acc + 16384) >> 15`), vertical-then-horizontal pass order when both axes scale,
+    ///   and saturation to `[0, (1 << bit_depth) - 1]` without limited-range clamping. Same-size planes
+    ///   copy directly without building filter plans.
+    /// - Chroma planes preserve Annex D floor-shifted dimensions and offsets. Alpha streams resample
+    ///   independently to the alpha segment's luma dimensions at alpha's own bit depth, then reuse that
+    ///   mask across luma and subsampled chroma with Annex D.5 blending and full-opacity (`alphaMax`)
+    ///   outside the alpha rectangle.
+    /// - Filtered resampling runs single-threaded with its backend's own CPU feature dispatch
+    ///   (separate from Splot's `SimdBackend`), producing identical Q15 results across scalar, SSE4.1,
+    ///   AVX2, and NEON paths.
     ///
     /// # Errors
     /// Returns immediately if an input is missing, stale, incompatible, or exceeds a limit.
@@ -158,7 +243,7 @@ impl AtlasCompositor {
             }
         }
         let texture = texture.ok_or(AtlasCompositionError::InvalidLayout)?;
-        let geometry = Geometry::new(
+        let (geometry, base_bytes) = Geometry::new_with_bytes(
             [info.width, info.height],
             texture.pixel_format(),
             texture.bit_depth(),
@@ -172,14 +257,46 @@ impl AtlasCompositor {
         if self.alpha.capacity_bytes() > mask_bytes {
             self.alpha = Storage::default();
         }
-        let storage = &mut self.canvas;
-        if !self
-            .limits
-            .max_decoded_frame_bytes()
-            .allows((storage.capacity_bytes() as u64).saturating_add(mask_bytes as u64))
-        {
-            *storage = Storage::default();
+        if self.filter == AtlasResamplingFilter::Nearest {
+            self.plans.clear();
+            self.plane_temp = Storage::default();
+            self.alpha_plane.clear();
+            self.scale_scratch.clear();
+            if !self
+                .limits
+                .max_decoded_frame_bytes()
+                .allows((self.canvas.capacity_bytes() as u64).saturating_add(mask_bytes as u64))
+            {
+                self.canvas = Storage::default();
+            }
+        } else {
+            let mut workspace = FilteredWorkspace {
+                canvas: &mut self.canvas,
+                plane_temp: &mut self.plane_temp,
+                alpha_plane: &mut self.alpha_plane,
+                scale_scratch: &mut self.scale_scratch,
+                mask_bytes,
+            };
+            prepare_filtered(
+                &mut self.plans,
+                &mut workspace,
+                self.filter,
+                info,
+                &frames,
+                geometry,
+                base_bytes,
+                self.limits,
+            )?;
         }
+        let storage = &mut self.canvas;
+        let mut filtered_work =
+            (self.filter != AtlasResamplingFilter::Nearest).then_some(FilteredWork {
+                filter: self.filter,
+                plans: &self.plans,
+                plane_temp: &mut self.plane_temp,
+                alpha_plane: &mut self.alpha_plane,
+                scale_scratch: &mut self.scale_scratch,
+            });
         let planes = match geometry.depth {
             BitDepth::Eight => render::canvas(
                 backend,
@@ -188,6 +305,7 @@ impl AtlasCompositor {
                 info,
                 &frames,
                 geometry,
+                filtered_work.as_mut(),
             )?,
             BitDepth::Ten => render::canvas(
                 backend,
@@ -196,6 +314,7 @@ impl AtlasCompositor {
                 info,
                 &frames,
                 geometry,
+                filtered_work.as_mut(),
             )?,
         };
         Ok(AtlasComposite {
@@ -254,6 +373,7 @@ struct Geometry {
 }
 
 impl Geometry {
+    #[cfg(test)]
     fn new(
         size: [u32; 2],
         format: PixelFormat,
@@ -261,6 +381,16 @@ impl Geometry {
         limits: DecodeLimits,
         has_alpha: bool,
     ) -> Result<Self> {
+        Self::new_with_bytes(size, format, depth, limits, has_alpha).map(|(g, _)| g)
+    }
+
+    fn new_with_bytes(
+        size: [u32; 2],
+        format: PixelFormat,
+        depth: BitDepth,
+        limits: DecodeLimits,
+        has_alpha: bool,
+    ) -> Result<(Self, u64)> {
         let [width, height] = size;
         let chroma = [
             width >> format.subsampling_x(),
@@ -294,13 +424,16 @@ impl Geometry {
             .and_then(|x| x.checked_add(scratch))
             .ok_or(AtlasCompositionError::InvalidLayout)?;
         limits.ensure_allocation_len(DecodeLimitName::MaxDecodedFrameBytes, total)?;
-        Ok(Self {
-            size,
-            chroma,
-            depth,
-            format,
-            samples: samples as usize,
-        })
+        Ok((
+            Self {
+                size,
+                chroma,
+                depth,
+                format,
+                samples: samples as usize,
+            },
+            total,
+        ))
     }
 
     fn plane_size(self, plane: PlaneId) -> [u32; 2] {

@@ -1,11 +1,145 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Nearest-neighbor placement and alpha mapping for Annex D.4 and D.5.
+//! Segment placement, filtered plane staging, and Annex D.4/D.5 alpha blending.
 
+use super::resample::{PlanCache, ResampleSample, ScratchBuffers, resample_plane};
 use super::*;
 use splot_core::headers::atlas_segment::AtlasMultistreamSegment;
 use splot_recon::{AtlasAlphaRow, AtlasSample};
+
+pub(super) struct FilteredWork<'a> {
+    pub filter: AtlasResamplingFilter,
+    pub plans: &'a PlanCache,
+    pub plane_temp: &'a mut Storage,
+    pub alpha_plane: &'a mut ScratchBuffers,
+    pub scale_scratch: &'a mut ScratchBuffers,
+}
+
+pub(super) fn plane_has_alpha_overlap(
+    texture: &AtlasMultistreamSegment,
+    mask: &AtlasMultistreamSegment,
+    vis_width: u32,
+    vis_height: u32,
+    sx: u8,
+    sy: u8,
+) -> bool {
+    let begin_x = mask
+        .top_left_pos_x
+        .saturating_sub(texture.top_left_pos_x)
+        .div_ceil(1 << sx)
+        .min(vis_width);
+    let end_x = (u64::from(mask.top_left_pos_x) + u64::from(mask.width))
+        .saturating_sub(u64::from(texture.top_left_pos_x))
+        .div_ceil(1 << sx)
+        .min(u64::from(vis_width)) as u32;
+    if begin_x >= end_x {
+        return false;
+    }
+    let begin_y = mask
+        .top_left_pos_y
+        .saturating_sub(texture.top_left_pos_y)
+        .div_ceil(1 << sy)
+        .min(vis_height);
+    let end_y = (u64::from(mask.top_left_pos_y) + u64::from(mask.height))
+        .saturating_sub(u64::from(texture.top_left_pos_y))
+        .div_ceil(1 << sy)
+        .min(u64::from(vis_height)) as u32;
+    begin_y < end_y
+}
+
+fn segment_uses_alpha(
+    texture: &AtlasMultistreamSegment,
+    mask: &AtlasMultistreamSegment,
+    geometry: Geometry,
+) -> bool {
+    [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().any(|id| {
+        let sx = if id == PlaneId::Y {
+            0
+        } else {
+            geometry.format.subsampling_x()
+        };
+        let sy = if id == PlaneId::Y {
+            0
+        } else {
+            geometry.format.subsampling_y()
+        };
+        let width = texture
+            .width
+            .min(geometry.size[0].saturating_sub(texture.top_left_pos_x))
+            >> sx;
+        let height = texture
+            .height
+            .min(geometry.size[1].saturating_sub(texture.top_left_pos_y))
+            >> sy;
+        width > 0 && height > 0 && plane_has_alpha_overlap(texture, mask, width, height, sx, sy)
+    })
+}
+
+fn prepare_alpha_samples<'a>(
+    mask: &AtlasMultistreamSegment,
+    samples: PictureSamples<'a>,
+    plans: &PlanCache,
+    filter: AtlasResamplingFilter,
+    alpha_plane: &'a mut ScratchBuffers,
+    scale_scratch: &mut ScratchBuffers,
+) -> Result<PictureSamples<'a>> {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    let len = w
+        .checked_mul(h)
+        .ok_or(AtlasCompositionError::InvalidLayout)?;
+    match samples {
+        PictureSamples::Eight(plane) => {
+            let rect = plane.visible_rect();
+            if rect.width() == w && rect.height() == h {
+                return Ok(PictureSamples::Eight(plane));
+            }
+            let buf = alpha_plane.eight(len)?;
+            resample_plane(
+                plans,
+                filter,
+                plane,
+                buf,
+                0,
+                0,
+                mask.width,
+                mask.height,
+                w,
+                scale_scratch,
+            )?;
+            Ok(PictureSamples::Eight(PlaneRef::new(
+                buf,
+                w,
+                PlaneRect::new(0, 0, w, h)?,
+            )?))
+        }
+        PictureSamples::Ten(plane) => {
+            let rect = plane.visible_rect();
+            if rect.width() == w && rect.height() == h {
+                return Ok(PictureSamples::Ten(plane));
+            }
+            let buf = alpha_plane.ten(len)?;
+            resample_plane(
+                plans,
+                filter,
+                plane,
+                buf,
+                0,
+                0,
+                mask.width,
+                mask.height,
+                w,
+                scale_scratch,
+            )?;
+            Ok(PictureSamples::Ten(PlaneRef::new(
+                buf,
+                w,
+                PlaneRect::new(0, 0, w, h)?,
+            )?))
+        }
+    }
+}
 
 pub(super) trait CanvasSample: AtlasSample {
     fn texture(plane: PictureSamples<'_>) -> Result<PlaneRef<'_, Self>>;
@@ -49,13 +183,14 @@ pub(super) fn background(rgb: Option<(u8, u8, u8)>, depth: BitDepth) -> [u16; 3]
     ]
 }
 
-pub(super) fn canvas<'a, T: CanvasSample>(
+pub(super) fn canvas<'a, T: ResampleSample>(
     backend: SimdBackend,
     storage: &'a mut [T],
     alpha_scratch: &mut Storage,
     info: &AtlasMultistreamInfo,
     frames: &[Option<&Picture>; 31],
     geometry: Geometry,
+    mut work: Option<&mut FilteredWork<'_>>,
 ) -> Result<[PictureSamples<'a>; 3]> {
     let (canvas, scratch) = storage.split_at_mut(geometry.samples);
     let y_len = geometry.size[0] as usize * geometry.size[1] as usize;
@@ -85,24 +220,64 @@ pub(super) fn canvas<'a, T: CanvasSample>(
             ));
             continue;
         }
-        for (&id, out) in [PlaneId::Y, PlaneId::U, PlaneId::V]
-            .iter()
-            .zip(planes.iter_mut())
-        {
-            let source = picture
-                .plane(id)
-                .ok_or(AtlasCompositionError::IncompatibleFormat)?;
-            paint(
-                backend,
-                out,
-                scratch,
-                alpha_scratch,
-                geometry,
-                id,
-                segment,
-                T::texture(source)?,
-                alpha,
-            )?;
+        if let Some(work) = work.as_deref_mut() {
+            let prepared_alpha = match alpha {
+                Some((mask, samples)) if segment_uses_alpha(segment, mask, geometry) => {
+                    let resized = prepare_alpha_samples(
+                        mask,
+                        samples,
+                        work.plans,
+                        work.filter,
+                        work.alpha_plane,
+                        work.scale_scratch,
+                    )?;
+                    Some((mask, resized))
+                }
+                _ => None,
+            };
+            for (&id, out) in [PlaneId::Y, PlaneId::U, PlaneId::V]
+                .iter()
+                .zip(planes.iter_mut())
+            {
+                let source = picture
+                    .plane(id)
+                    .ok_or(AtlasCompositionError::IncompatibleFormat)?;
+                paint_filtered(
+                    backend,
+                    out,
+                    scratch,
+                    alpha_scratch,
+                    geometry,
+                    id,
+                    segment,
+                    T::texture(source)?,
+                    prepared_alpha,
+                    work.filter,
+                    work.plans,
+                    work.plane_temp,
+                    work.scale_scratch,
+                )?;
+            }
+        } else {
+            for (&id, out) in [PlaneId::Y, PlaneId::U, PlaneId::V]
+                .iter()
+                .zip(planes.iter_mut())
+            {
+                let source = picture
+                    .plane(id)
+                    .ok_or(AtlasCompositionError::IncompatibleFormat)?;
+                paint(
+                    backend,
+                    out,
+                    scratch,
+                    alpha_scratch,
+                    geometry,
+                    id,
+                    segment,
+                    T::texture(source)?,
+                    alpha,
+                )?;
+            }
         }
         alpha = None;
     }
@@ -120,6 +295,113 @@ pub(super) fn canvas<'a, T: CanvasSample>(
         view(u, PlaneId::U)?,
         view(v, PlaneId::V)?,
     ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "filtered plane staging takes canvas, scratch, cached plans, and prepared alpha"
+)]
+pub(super) fn paint_filtered<T: ResampleSample>(
+    backend: SimdBackend,
+    canvas: &mut [T],
+    scratch: &mut [T],
+    alpha_scratch: &mut Storage,
+    geometry: Geometry,
+    plane: PlaneId,
+    texture: &AtlasMultistreamSegment,
+    source: PlaneRef<'_, T>,
+    alpha: Option<(&AtlasMultistreamSegment, PictureSamples<'_>)>,
+    filter: AtlasResamplingFilter,
+    plans: &PlanCache,
+    plane_temp: &mut Storage,
+    scale_scratch: &mut ScratchBuffers,
+) -> Result<()> {
+    let sx = if plane == PlaneId::Y {
+        0
+    } else {
+        geometry.format.subsampling_x()
+    };
+    let sy = if plane == PlaneId::Y {
+        0
+    } else {
+        geometry.format.subsampling_y()
+    };
+    let width = texture
+        .width
+        .min(geometry.size[0].saturating_sub(texture.top_left_pos_x))
+        >> sx;
+    let height = texture
+        .height
+        .min(geometry.size[1].saturating_sub(texture.top_left_pos_y))
+        >> sy;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let full_width = texture.width >> sx;
+    let full_height = texture.height >> sy;
+    let rect = source.visible_rect();
+    if rect.width() == full_width as usize && rect.height() == full_height as usize {
+        return paint(
+            backend,
+            canvas,
+            scratch,
+            alpha_scratch,
+            geometry,
+            plane,
+            texture,
+            source,
+            alpha,
+        );
+    }
+    let has_overlap = alpha
+        .is_some_and(|(mask, _)| plane_has_alpha_overlap(texture, mask, width, height, sx, sy));
+    if width == full_width && height == full_height && !has_overlap {
+        let x0 = (texture.top_left_pos_x >> sx) as usize;
+        let y0 = (texture.top_left_pos_y >> sy) as usize;
+        let stride = geometry.plane_size(plane)[0] as usize;
+        return resample_plane(
+            plans,
+            filter,
+            source,
+            canvas,
+            x0,
+            y0,
+            full_width,
+            full_height,
+            stride,
+            scale_scratch,
+        );
+    }
+    let fw = full_width as usize;
+    let fh = full_height as usize;
+    let len = fw
+        .checked_mul(fh)
+        .ok_or(AtlasCompositionError::InvalidLayout)?;
+    let temp = T::temp_slice(plane_temp, len)?;
+    resample_plane(
+        plans,
+        filter,
+        source,
+        temp,
+        0,
+        0,
+        full_width,
+        full_height,
+        fw,
+        scale_scratch,
+    )?;
+    let resized = PlaneRef::new(temp, fw, PlaneRect::new(0, 0, fw, fh)?)?;
+    paint(
+        backend,
+        canvas,
+        scratch,
+        alpha_scratch,
+        geometry,
+        plane,
+        texture,
+        resized,
+        alpha,
+    )
 }
 
 fn row<T: splot_recon::ReconSample>(
