@@ -64,7 +64,14 @@ pub(super) fn predict<R: SubpelRunner, T: ReconSample>(
 ) -> bool {
     let filtered = block.horizontal.is_some() || block.vertical.is_some();
     match T::u16_slice(block.source) {
-        Some(source) if filtered && fits(block) && !sink.is_narrow() => {
+        Some(source)
+            if filtered
+                && fits(block)
+                && matches!(
+                    sink,
+                    Sink::PutWide { .. } | Sink::Prep { .. } | Sink::AverageWide { .. }
+                ) =>
+        {
             kernel_dispatch!(runner, predict(&block.with_source(source), sink));
             true
         }

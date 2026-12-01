@@ -655,17 +655,47 @@ pub(crate) fn add_constant_u8_rows_with(
 }
 
 #[inline]
-fn add_constant_u8_rows_lanes<S: Simd>(
-    simd: S,
-    samples: &mut [u8],
-    (base, stride, width, height): (usize, usize, usize, usize),
-    (plus, minus): (u8, u8),
-) {
-    let (plus, minus) = (u8x16::splat(simd, plus), u8x16::splat(simd, minus));
-    let add = |v: [u8; 16]| -> [u8; 16] {
-        let v = simd.saturating_add_u8x16(u8x16::load_array(simd, v), plus);
-        simd.saturating_sub_u8x16(v, minus).into()
+fn constant_u16_adjust(residual: i32, max_sample: u16) -> (u16, u16, u16) {
+    let plus = residual.clamp(0, i32::from(max_sample)) as u16;
+    let minus = if residual < 0 {
+        residual.unsigned_abs().min(u32::from(u16::MAX)) as u16
+    } else {
+        0
     };
+    (plus, minus, max_sample)
+}
+
+/// Adds one constant signed `residual` to a `u16` rectangle clamped to `0..=max_sample`.
+#[inline]
+pub(crate) fn add_constant_u16_rows(
+    samples: &mut [u16],
+    geometry: (usize, usize, usize, usize),
+    residual: i32,
+    max_sample: u16,
+) {
+    let adjust = constant_u16_adjust(residual, max_sample);
+    baseline_simd!(simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
+}
+
+/// Applies [`add_constant_u16_rows`] using `backend`.
+#[inline]
+pub(crate) fn add_constant_u16_rows_with(
+    backend: SimdBackend,
+    samples: &mut [u16],
+    geometry: (usize, usize, usize, usize),
+    residual: i32,
+    max_sample: u16,
+) {
+    let adjust = constant_u16_adjust(residual, max_sample);
+    splot_core::with_simd!(backend, simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
+}
+
+#[inline]
+fn add_constant_rows<T: Copy + Default, const LANES: usize>(
+    samples: &mut [T],
+    (base, stride, width, height): (usize, usize, usize, usize),
+    add: impl Fn([T; LANES]) -> [T; LANES],
+) {
     macro_rules! rows {
         ($width:expr) => {
             for row in 0..height {
@@ -675,14 +705,14 @@ fn add_constant_u8_rows_lanes<S: Simd>(
                 else {
                     break;
                 };
-                let (groups, tail) = row.as_chunks_mut::<16>();
+                let (groups, tail) = row.as_chunks_mut::<LANES>();
                 for group in groups {
                     *group = add(*group);
                 }
                 if !tail.is_empty() {
-                    let mut lanes = [0u8; 16];
-                    lanes[..tail.len()].copy_from_slice(tail); // splot-copy-ok: zero-padded lane group
+                    let mut lanes = [T::default(); LANES];
                     let len = tail.len();
+                    lanes[..len].copy_from_slice(tail); // splot-copy-ok: zero-padded lane group
                     tail.copy_from_slice(&add(lanes)[..len]); // splot-copy-ok: the group's own lanes
                 }
             }
@@ -695,6 +725,39 @@ fn add_constant_u8_rows_lanes<S: Simd>(
         32 => rows!(32),
         _ => rows!(width),
     }
+}
+
+#[inline]
+fn add_constant_u16_rows_lanes<S: Simd>(
+    simd: S,
+    samples: &mut [u16],
+    geometry: (usize, usize, usize, usize),
+    (plus, minus, max_sample): (u16, u16, u16),
+) {
+    let (plus, minus, max) = (
+        u16x8::splat(simd, plus),
+        u16x8::splat(simd, minus),
+        u16x8::splat(simd, max_sample),
+    );
+    add_constant_rows::<u16, 8>(samples, geometry, |v| {
+        let v = simd.saturating_add_u16x8(u16x8::load_array(simd, v), plus);
+        simd.min_u16x8(simd.saturating_sub_u16x8(v, minus), max)
+            .into()
+    });
+}
+
+#[inline]
+fn add_constant_u8_rows_lanes<S: Simd>(
+    simd: S,
+    samples: &mut [u8],
+    geometry: (usize, usize, usize, usize),
+    (plus, minus): (u8, u8),
+) {
+    let (plus, minus) = (u8x16::splat(simd, plus), u8x16::splat(simd, minus));
+    add_constant_rows::<u8, 16>(samples, geometry, |v| {
+        let v = simd.saturating_add_u8x16(u8x16::load_array(simd, v), plus);
+        simd.saturating_sub_u8x16(v, minus).into()
+    });
 }
 
 /// One lane group of `add_residual_u8_lanes`, `LANES <= 16`. The residual
@@ -934,6 +997,54 @@ mod tests {
     }
 
     #[test]
+    fn constant_u16_rows_match_the_scalar_add() {
+        for max_sample in [1023u16, 4095, u16::MAX] {
+            let modulo = usize::from(max_sample) + 1;
+            for width in [1usize, 3, 4, 7, 8, 12, 16, 23, 32, 40, 64] {
+                for residual in [
+                    i32::MIN,
+                    -65_536,
+                    -4096,
+                    -1023,
+                    -17,
+                    0,
+                    19,
+                    1023,
+                    4096,
+                    65_536,
+                    i32::MAX,
+                ] {
+                    let (stride, height) = (width + 3, 5);
+                    let start: Vec<u16> = (0..stride * height)
+                        .map(|i| ((i * 251 + 17) % modulo) as u16)
+                        .collect();
+                    let mut expected = start.clone();
+                    for (i, sample) in expected.iter_mut().enumerate().skip(2) {
+                        if (i - 2) % stride < width && (i - 2) / stride < height - 1 {
+                            *sample = i32::from(*sample)
+                                .saturating_add(residual)
+                                .clamp(0, i32::from(max_sample))
+                                as u16;
+                        }
+                    }
+                    let mut got = start.clone();
+                    let span = 2 + (height - 2) * stride + width;
+                    add_constant_u16_rows(
+                        &mut got[..span],
+                        (2, stride, width, height),
+                        residual,
+                        max_sample,
+                    );
+                    assert_eq!(
+                        got, expected,
+                        "max {max_sample} width {width} residual {residual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn adds_residual_to_prediction() {
         let mut out = [0u8; 4];
         reconstruct_add_residual(
@@ -1122,5 +1233,11 @@ mod tests {
         add_constant_u8_rows(&mut const_compat, (2, 14, 11, 4), -23);
         add_constant_u8_rows_with(backend, &mut const_typed, (2, 14, 11, 4), -23);
         assert_eq!(const_typed, const_compat);
+
+        let mut const16_compat: Vec<u16> = (0..60).map(|i| ((i * 37) % 1020) as u16).collect();
+        let mut const16_typed = const16_compat.clone();
+        add_constant_u16_rows(&mut const16_compat, (2, 14, 11, 4), -23, 1023);
+        add_constant_u16_rows_with(backend, &mut const16_typed, (2, 14, 11, 4), -23, 1023);
+        assert_eq!(const16_typed, const16_compat);
     }
 }
