@@ -606,6 +606,7 @@ fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
 
     let mut continuous = SymbolDecoder::new(&payload).unwrap();
     let mut paused = SymbolDecoder::new(&payload).unwrap();
+    let cloned_payload = payload.clone();
     let mut cdf_a = default_binary_cdf();
     let mut cdf_b = default_binary_cdf();
 
@@ -621,6 +622,10 @@ fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
         let state = paused.into_state();
         assert!(matches!(
             state.clone().into_decoder(&payload[..payload.len() - 1]),
+            Err(Error::InvalidSymbolDecoderState { .. })
+        ));
+        assert!(matches!(
+            state.clone().into_decoder(&cloned_payload),
             Err(Error::InvalidSymbolDecoderState { .. })
         ));
         paused = state.into_decoder(&payload).unwrap();

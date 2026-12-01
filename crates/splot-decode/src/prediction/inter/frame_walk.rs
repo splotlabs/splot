@@ -546,6 +546,8 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             quantizer,
             products,
             payload_scratch,
+            sb_h4: geometry.sb_h4().max(1),
+            mi_cols: geometry.mi_dimensions().1,
         };
         Ok((early, pending))
     }
@@ -568,6 +570,8 @@ pub(crate) struct PendingInterWalk {
     quantizer: FrameQuantizerSnapshot,
     products: FrameProductWriters,
     payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
+    sb_h4: usize,
+    mi_cols: usize,
 }
 
 impl PendingInterWalk {
@@ -644,23 +648,9 @@ impl PendingInterWalk {
         tiles
             .try_reserve_exact(self.work_units.len())
             .map_err(|_| inter_allocation!("inter tile parse rows"))?;
-        let (sb_h4, mi_cols) = super::FrameDecodeGeometry::new(
-            &self.core,
-            &self.sequence,
-            splot_recon::BitDepth::Eight,
-            false,
-        )
-        .map_or((16, usize::MAX), |geometry| {
-            (geometry.sb_h4().max(1), geometry.mi_dimensions().1)
-        });
+        let (sb_h4, mi_cols) = (self.sb_h4, self.mi_cols);
         tiles.extend(self.work_units.drain(..).map(|tile| {
-            let cols = tile.mi_col_range();
-            let sb_cols = (cols.end as usize)
-                .min(mi_cols)
-                .saturating_sub(cols.start as usize)
-                .div_ceil(sb_h4);
-            let chunk_units =
-                core::num::NonZeroUsize::new(sb_cols).unwrap_or(core::num::NonZeroUsize::MIN);
+            let chunk_units = tile_chunk_units(tile.mi_col_range(), mi_cols, sb_h4);
             Mutex::new(Some(TileJobSlot::Unstarted(tile, chunk_units)))
         }));
         Ok(TileParseJobs {
@@ -680,6 +670,18 @@ impl PendingInterWalk {
             quantizer: self.quantizer,
         })
     }
+}
+
+pub(crate) fn tile_chunk_units(
+    cols: core::ops::Range<u32>,
+    mi_cols: usize,
+    sb_h4: usize,
+) -> core::num::NonZeroUsize {
+    let sb_cols = (cols.end as usize)
+        .min(mi_cols)
+        .saturating_sub(cols.start as usize)
+        .div_ceil(sb_h4.max(1));
+    core::num::NonZeroUsize::new(sb_cols).unwrap_or(core::num::NonZeroUsize::MIN)
 }
 
 enum TileJobSlot {
@@ -729,6 +731,14 @@ struct TileWalkRest {
 impl TileParseJobs {
     pub(crate) fn len(&self) -> usize {
         self.tiles.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initial_chunk_units(&self, index: usize) -> Option<usize> {
+        match self.tiles.get(index)?.lock().as_ref()? {
+            TileJobSlot::Unstarted(_, chunk_units) => Some(chunk_units.get()),
+            TileJobSlot::Paused(..) | TileJobSlot::Done(_) => None,
+        }
     }
 
     /// Releases the shared bitstream unit and remaining tile jobs after a failure.

@@ -208,30 +208,75 @@ mod tests {
         for index in 0..unit_count {
             let (cont, _cont_lease) = progress_cont.take_row(index).ok_or("continuous row")?;
             let (step, _step_lease) = progress_step.take_row(index).ok_or("resumed row")?;
-            assert_eq!(cont.ordinal, step.ordinal);
-            assert_eq!(cont.tile, step.tile);
-            assert_eq!(cont.superblocks.len(), step.superblocks.len());
-            for (c_sb, s_sb) in cont.superblocks.iter().zip(&step.superblocks) {
-                assert_eq!(c_sb.origin, s_sb.origin);
-                assert_eq!(c_sb.entries, s_sb.entries);
-                assert_eq!(c_sb.allow_extra_ibc_range, s_sb.allow_extra_ibc_range);
-                assert_eq!(c_sb.bru_inactive, s_sb.bru_inactive);
-            }
-            assert_eq!(cont.entries.len(), step.entries.len());
-            assert_eq!(cont.residual_blocks.len(), step.residual_blocks.len());
-            assert_eq!(cont.residual_coeffs, step.residual_coeffs);
-            assert_eq!(
-                cont.filter_records.deblock_blocks.len(),
-                step.filter_records.deblock_blocks.len()
-            );
-            assert_eq!(
-                cont.filter_records.chroma_deblock_blocks.len(),
-                step.filter_records.chroma_deblock_blocks.len()
-            );
+            assert_rows_match(&cont, &step);
         }
         assert_eq!(buffers_cont.live_units(), 0);
         assert_eq!(buffers_step.live_units(), 0);
         Ok(())
+    }
+
+    fn assert_rows_match(cont: &super::super::tile::ReconRow, step: &super::super::tile::ReconRow) {
+        use super::super::tile::EntryState;
+
+        assert_eq!(cont.ordinal, step.ordinal);
+        assert_eq!(cont.tile, step.tile);
+        assert_eq!(cont.full_sb_row, step.full_sb_row);
+        assert_eq!(cont.last_intrabc_sb, step.last_intrabc_sb);
+        assert_eq!(cont.superblocks.len(), step.superblocks.len());
+        for (c_sb, s_sb) in cont.superblocks.iter().zip(&step.superblocks) {
+            assert_eq!(c_sb.origin, s_sb.origin);
+            assert_eq!(c_sb.entries, s_sb.entries);
+            assert_eq!(c_sb.allow_extra_ibc_range, s_sb.allow_extra_ibc_range);
+            assert_eq!(c_sb.bru_inactive, s_sb.bru_inactive);
+        }
+        assert_eq!(cont.entries.len(), step.entries.len());
+        for (c_entry, s_entry) in cont.entries.iter().zip(&step.entries) {
+            assert_eq!(c_entry.publication, s_entry.publication);
+            assert_eq!(
+                core::mem::discriminant(&c_entry.state),
+                core::mem::discriminant(&s_entry.state)
+            );
+            if let (EntryState::Slot(c_slot), EntryState::Slot(s_slot)) =
+                (&c_entry.state, &s_entry.state)
+            {
+                assert_eq!(c_slot, s_slot);
+            }
+        }
+        assert_eq!(cont.slots.len(), step.slots.len());
+        for (c_slot, s_slot) in cont.slots.iter().zip(&step.slots) {
+            assert_eq!(
+                core::mem::discriminant(c_slot),
+                core::mem::discriminant(s_slot)
+            );
+        }
+        assert_eq!(cont.residual_coeffs, step.residual_coeffs);
+        assert_eq!(cont.residual_blocks.len(), step.residual_blocks.len());
+        for (c_blk, s_blk) in cont.residual_blocks.iter().zip(&step.residual_blocks) {
+            assert_eq!(
+                (
+                    c_blk.plane,
+                    c_blk.x,
+                    c_blk.y,
+                    c_blk.tx_size,
+                    c_blk.cctx_pair_delta
+                ),
+                (
+                    s_blk.plane,
+                    s_blk.x,
+                    s_blk.y,
+                    s_blk.tx_size,
+                    s_blk.cctx_pair_delta
+                )
+            );
+        }
+        assert_eq!(
+            cont.filter_records.deblock_blocks,
+            step.filter_records.deblock_blocks
+        );
+        assert_eq!(
+            cont.filter_records.chroma_deblock_blocks,
+            step.filter_records.chroma_deblock_blocks
+        );
     }
 
     #[test]
@@ -293,6 +338,26 @@ mod tests {
 
         let buffers_cont = DecodeBuffers::new();
         let (progress_cont, jobs_cont) = start_jobs(&buffers_cont)?;
+        assert_eq!(jobs_cont.initial_chunk_units(0), Some(4));
+        let mut sb128_seq = (*sequence).clone();
+        if let Some(partition) = &mut sb128_seq.partition {
+            partition.use_128x128_superblock = true;
+        }
+        let sb128_geom = FrameDecodeGeometry::new(&core, &sb128_seq, BitDepth::Eight, true)?;
+        assert_eq!(sb128_geom.sb_h4(), 32);
+        assert_eq!(
+            crate::prediction::inter::frame_walk::tile_chunk_units(
+                0..64,
+                sb128_geom.mi_dimensions().1,
+                sb128_geom.sb_h4(),
+            )
+            .get(),
+            2
+        );
+        assert_eq!(
+            crate::prediction::inter::frame_walk::tile_chunk_units(32..64, 48, 32).get(),
+            1
+        );
         let mut deferred_cont = None;
         for tile in 0..jobs_cont.len() {
             if let TileParseOutcome::FrameDone(done) = jobs_cont.parse_tile(tile, || true)? {
@@ -332,10 +397,7 @@ mod tests {
         for index in 0..unit_count {
             let (cont, _c) = progress_cont.take_row(index).ok_or("cont row")?;
             let (step, _s) = progress_step.take_row(index).ok_or("step row")?;
-            assert_eq!(cont.ordinal, step.ordinal);
-            assert_eq!(cont.tile, step.tile);
-            assert_eq!(cont.residual_coeffs, step.residual_coeffs);
-            assert_eq!(cont.entries.len(), step.entries.len());
+            assert_rows_match(&cont, &step);
         }
         assert_eq!(buffers_cont.live_units(), 0);
         assert_eq!(buffers_step.live_units(), 0);
