@@ -94,15 +94,15 @@ fn native_and_composite_output_match_independent_goldens() {
             BitDepth::Eight,
             [
                 (
-                    AtlasResamplingFilter::Nearest,
+                    AtlasResamplingFilter::NEAREST,
                     "85b9b854163552e0c00ee6d0acc5b5ce36356da01f4e3b4d0357a303626cc249",
                 ),
                 (
-                    AtlasResamplingFilter::Bilinear,
+                    AtlasResamplingFilter::BILINEAR,
                     "8a0fcddc45d99c75f499aecf642f62a01df700586ca73c0ae3a234362094dbc8",
                 ),
                 (
-                    AtlasResamplingFilter::Lanczos3,
+                    AtlasResamplingFilter::LANCZOS3,
                     "8f5d89416113b2ed2c6c8a49422df93de291e53e38cfe164cec438d6e939cf5a",
                 ),
             ],
@@ -111,13 +111,13 @@ fn native_and_composite_output_match_independent_goldens() {
             "alpha-paired",
             BitDepth::Eight,
             [
-                (AtlasResamplingFilter::Nearest, ALPHA_8_SHA256),
+                (AtlasResamplingFilter::NEAREST, ALPHA_8_SHA256),
                 (
-                    AtlasResamplingFilter::Bilinear,
+                    AtlasResamplingFilter::BILINEAR,
                     "33f4ac6a9f939a6d70341eec9b644cdc953d8670c1f025c73e1392d593ce98ed",
                 ),
                 (
-                    AtlasResamplingFilter::Lanczos3,
+                    AtlasResamplingFilter::LANCZOS3,
                     "6ce0a46ac9a9f131890f16130d0c757605e324c1cb56f0fc8cb9b692430312ea",
                 ),
             ],
@@ -127,15 +127,15 @@ fn native_and_composite_output_match_independent_goldens() {
             BitDepth::Ten,
             [
                 (
-                    AtlasResamplingFilter::Nearest,
+                    AtlasResamplingFilter::NEAREST,
                     "748bcce6e28d05c5bd9348e5dc37a159dd324eeeaca674c45f2d9d88a599c313",
                 ),
                 (
-                    AtlasResamplingFilter::Bilinear,
+                    AtlasResamplingFilter::BILINEAR,
                     "0f29123dddbd8b260a8c217a4b664f8b0a012f199012d310b82ff050b22aa881",
                 ),
                 (
-                    AtlasResamplingFilter::Lanczos3,
+                    AtlasResamplingFilter::LANCZOS3,
                     "08794513fc7bb033ab3b8fafe174121438a75bd4909e51384d1e283ae5ee8ea4",
                 ),
             ],
@@ -145,15 +145,15 @@ fn native_and_composite_output_match_independent_goldens() {
             BitDepth::Ten,
             [
                 (
-                    AtlasResamplingFilter::Nearest,
+                    AtlasResamplingFilter::NEAREST,
                     "2286b9dc5c613cf1da66d598a6a67bc2da6ad37095006fd3a19ce4124f49adb4",
                 ),
                 (
-                    AtlasResamplingFilter::Bilinear,
+                    AtlasResamplingFilter::BILINEAR,
                     "51280edab797f00870ecb25f592b217103ad6cf8d75328d3ae27fc7c386461a0",
                 ),
                 (
-                    AtlasResamplingFilter::Lanczos3,
+                    AtlasResamplingFilter::LANCZOS3,
                     "a455c0851f90701e8eb7f3efa86071f5c22114d20ae59eca1912eb4bfc73f7be",
                 ),
             ],

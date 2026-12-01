@@ -86,21 +86,45 @@ fn atlas_presentation_matches_independent_raw_planes() {
 }
 
 #[test]
-fn unknown_compose_filter_fails_validation_and_preserves_output() {
+fn passthrough_compose_filters_run_and_unknown_filter_fails_validation() {
     let input = conformance_vector("syn-atlas-alpha-paired-8bit.obu");
+    let path = input.to_str().unwrap();
+    let mut hashes = Vec::new();
+    for flag in ["spline36", "Spline36", "mitchell-netravalli"] {
+        let result = splot(&[
+            "compose",
+            path,
+            "--filter",
+            flag,
+            "--threads",
+            "1",
+            "-o",
+            "-",
+        ]);
+        assert!(
+            result.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout.len(), 55_296);
+        hashes.push(sha256_hex(&result.stdout));
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    assert_ne!(hashes[0], hashes[2]);
+
     let output = temp_output("yuv");
     std::fs::write(&output, b"existing").unwrap();
     let result = splot(&[
         "compose",
-        input.to_str().unwrap(),
+        path,
         "--filter",
-        "bicubic",
+        "not-a-filter",
         "-o",
         output.to_str().unwrap(),
     ]);
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("invalid value 'bicubic'"), "{stderr}");
+    assert!(stderr.contains("invalid value 'not-a-filter'"), "{stderr}");
     assert_eq!(std::fs::read(&output).unwrap(), b"existing");
 }
 

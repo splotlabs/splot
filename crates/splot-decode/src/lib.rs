@@ -93,7 +93,8 @@ use core::fmt;
 pub use decoder::{
     AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter, BaseQuantizer,
     BaseQuantizerOrigin, CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState,
-    ObuLocation, Picture, PictureFrame, PictureProvenance, PictureSamples, SendStatus,
+    ObuLocation, ParseAtlasResamplingFilterError, Picture, PictureFrame, PictureProvenance,
+    PictureSamples, ResamplingFunction, SendStatus,
 };
 pub use diagnostic::{
     DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeMalformedSourceDetails,

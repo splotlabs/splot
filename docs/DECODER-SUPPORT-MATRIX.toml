@@ -741,7 +741,7 @@ status = "supported"
 self_contained_tests = ["crates/splot-decode/src/decoder/composition/tests.rs", "crates/splot-decode/tests/atlas_composition_allocation.rs", "crates/splot-cli/tests/decoder_oracle/atlas.rs", "crates/splot-cli/tests/compose_cli.rs", "cargo test -p splot-cli --test decoder_oracle atlas::"]
 diagnostics = []
 local_reference_evidence = []
-notes = "The presentation vectors compare native stream samples against AVM. Independent calculations supply the composite goldens for the declared Splot rendering policy across nearest-neighbor (default), bilinear, and Lanczos3 (radius 3) filters. Modes 0–2 provide metadata only."
+notes = "The presentation vectors compare native stream samples against AVM. Independent calculations supply the composite goldens for the declared Splot rendering policy across nearest-neighbor (default), bilinear, and Lanczos3 (radius 3), with pass-through support for all pic-scale ResamplingFunction filters (including Spline36). Modes 0–2 provide metadata only."
 
 [[row]]
 id = "decode-reserved-obu-ignore"

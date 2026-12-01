@@ -9,6 +9,7 @@
 mod composition;
 pub use composition::{
     AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter,
+    ParseAtlasResamplingFilterError, ResamplingFunction,
 };
 
 use std::collections::VecDeque;

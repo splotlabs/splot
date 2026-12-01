@@ -239,15 +239,69 @@ fn axis_plan_bytes(in_len: u32, out_len: u32, radius: u64) -> Result<(u64, u64)>
     Ok((retained, transient))
 }
 
+fn estimated_kernel_radius(function: ResamplingFunction) -> u64 {
+    match function {
+        ResamplingFunction::Nearest => 0,
+        ResamplingFunction::Bilinear
+        | ResamplingFunction::Hamming
+        | ResamplingFunction::Bartlett
+        | ResamplingFunction::EwaHanning => 1,
+        ResamplingFunction::Cubic
+        | ResamplingFunction::MitchellNetravalli
+        | ResamplingFunction::CatmullRom
+        | ResamplingFunction::Lanczos2
+        | ResamplingFunction::Hermite
+        | ResamplingFunction::BSpline
+        | ResamplingFunction::Bicubic
+        | ResamplingFunction::Hanning
+        | ResamplingFunction::Welch
+        | ResamplingFunction::Quadric
+        | ResamplingFunction::EwaQuadric
+        | ResamplingFunction::Gaussian
+        | ResamplingFunction::Sphinx
+        | ResamplingFunction::Robidoux
+        | ResamplingFunction::EwaRobidoux
+        | ResamplingFunction::RobidouxSharp
+        | ResamplingFunction::EwaRobidouxSharp
+        | ResamplingFunction::Spline16
+        | ResamplingFunction::Kaiser
+        | ResamplingFunction::BartlettHann
+        | ResamplingFunction::Box
+        | ResamplingFunction::Area
+        | ResamplingFunction::Bohman
+        | ResamplingFunction::Lanczos2Jinc
+        | ResamplingFunction::Blackman
+        | ResamplingFunction::EwaBlackman
+        | ResamplingFunction::Lagrange2
+        | ResamplingFunction::EwaMitchellNetravalli
+        | ResamplingFunction::EwaCatmullRom => 2,
+        ResamplingFunction::Lanczos3
+        | ResamplingFunction::Hann
+        | ResamplingFunction::Lanczos3Jinc
+        | ResamplingFunction::EwaLanczos3
+        | ResamplingFunction::Ginseng
+        | ResamplingFunction::EwaGinseng
+        | ResamplingFunction::EwaLanczosSharp
+        | ResamplingFunction::Lagrange3 => 3,
+        ResamplingFunction::Lanczos4
+        | ResamplingFunction::Lanczos4Jinc
+        | ResamplingFunction::EwaLanczos4Sharpest
+        | ResamplingFunction::EwaLanczosSoft
+        | ResamplingFunction::HaasnSoft
+        | ResamplingFunction::Spline36 => 4,
+        ResamplingFunction::Lanczos5 | ResamplingFunction::Lanczos5Jinc => 5,
+        _ => 6,
+    }
+}
+
 pub(super) fn estimate_plan(key: PlanKey) -> Result<PlanEstimate> {
     if key.src_w == key.dst_w && key.src_h == key.dst_h {
         return Ok(PlanEstimate::default());
     }
-    let radius = match key.filter {
-        AtlasResamplingFilter::Bilinear => 1u64,
-        AtlasResamplingFilter::Lanczos3 => 3u64,
-        AtlasResamplingFilter::Nearest => return Ok(PlanEstimate::default()),
-    };
+    let radius = estimated_kernel_radius(key.filter.function());
+    if radius == 0 {
+        return Ok(PlanEstimate::default());
+    }
     let (rv, tv) = axis_plan_bytes(key.src_h, key.dst_h, radius)?;
     let (rh, th) = axis_plan_bytes(key.src_w, key.dst_w, radius)?;
     let retained_bytes = rv
@@ -272,12 +326,10 @@ pub(super) fn estimate_plan(key: PlanKey) -> Result<PlanEstimate> {
 }
 
 fn build_plan(key: PlanKey) -> Result<CachedPlan> {
-    let function = match key.filter {
-        AtlasResamplingFilter::Bilinear => ResamplingFunction::Bilinear,
-        AtlasResamplingFilter::Lanczos3 => ResamplingFunction::Lanczos3,
-        AtlasResamplingFilter::Nearest => return Err(AtlasCompositionError::InvalidLayout),
-    };
-    let mut scaler = Scaler::new(function);
+    if key.filter.is_nearest() {
+        return Err(AtlasCompositionError::InvalidLayout);
+    }
+    let mut scaler = Scaler::new(key.filter.function());
     scaler.set_workload_strategy(WorkloadStrategy::PreferQuality);
     scaler.set_threading_policy(ThreadingPolicy::Single);
     let src = ImageSize::new(key.src_w as usize, key.src_h as usize);

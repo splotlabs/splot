@@ -7,41 +7,14 @@ Compose a multistream atlas and write raw planar samples
 Usage: splot compose [OPTIONS] --output <OUTPUT> <INPUT>
 
 Arguments:
-  <INPUT>
-          Input AV2 stream in Annex B or IVF format
+  <INPUT>  Input AV2 stream in Annex B or IVF format
 
 Options:
-  -o, --output <OUTPUT>
-          Write the raw composite planes to this file. Use '-' for standard output
-
-      --external-atlas <FILE>
-          Supply one length-framed atlas OBU from this file. Repeat for additional atlases
-
-      --atlas-id <ATLAS_ID>
-          Select a global atlas by ID when several layouts apply to the same picture
-
-      --filter <FILTER>
-          Select the presentation resampling filter (lanczos3 uses radius 3; alias: lanczos)
-
-          Possible values:
-          - nearest:  Nearest-neighbor floor mapping (default)
-          - bilinear: Separable triangle filter with downscale antialiasing
-          - lanczos3: Separable Lanczos windowed sinc filter with normalized radius 3
-          
-          [default: nearest]
-
-      --threads <THREADS>
-          Set the number of decoder threads
-          
-          [default: auto]
-
-      --max-bytes <MAX_BYTES>
-          Set separate byte limits for one decoded frame, all pending pictures, and the compositor workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures within a window of 32 input temporal units
-          
-          [default: 268435456]
-
-  -h, --help
-          Print help (see a summary with '-h')
-
-  -V, --version
-          Print version
+  -o, --output <OUTPUT>        Write the raw composite planes to this file. Use '-' for standard output
+      --external-atlas <FILE>  Supply one length-framed atlas OBU from this file. Repeat for additional atlases
+      --atlas-id <ATLAS_ID>    Select a global atlas by ID when several layouts apply to the same picture
+      --filter <FILTER>        Select the presentation resampling filter (any pic-scale ResamplingFunction name such as nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or catmull-rom) [default: nearest]
+      --threads <THREADS>      Set the number of decoder threads [default: auto]
+      --max-bytes <MAX_BYTES>  Set separate byte limits for one decoded frame, all pending pictures, and the compositor workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures within a window of 32 input temporal units [default: 268435456]
+  -h, --help                   Print help
+  -V, --version                Print version

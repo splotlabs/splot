@@ -244,14 +244,29 @@ fn oracle_quantize_q15(weights: &[f32]) -> Vec<i16> {
     qs.into_iter().map(|v| v as i16).collect()
 }
 
+fn oracle_spline36_f32(x: f32) -> f32 {
+    let x = x.abs();
+    if x >= 3.0 {
+        0.0
+    } else if x < 1.0 {
+        ((13.0 / 11.0 * x - 453.0 / 209.0) * x - 3.0 / 209.0) * x + 1.0
+    } else if x < 2.0 {
+        let t = x - 1.0;
+        ((-6.0 / 11.0 * t + 270.0 / 209.0) * t - 156.0 / 209.0) * t
+    } else {
+        let t = x - 2.0;
+        ((1.0 / 11.0 * t - 45.0 / 209.0) * t + 26.0 / 209.0) * t
+    }
+}
+
 fn oracle_weights_q15(
     in_size: usize,
     out_size: usize,
     filter: AtlasResamplingFilter,
 ) -> Vec<(usize, Vec<i16>)> {
-    match filter {
-        AtlasResamplingFilter::Nearest => Vec::new(),
-        AtlasResamplingFilter::Bilinear => {
+    match filter.function() {
+        ResamplingFunction::Nearest => Vec::new(),
+        ResamplingFunction::Bilinear => {
             if in_size < out_size {
                 let scale = in_size as f64 / out_size as f64;
                 let last = in_size - 1;
@@ -294,7 +309,12 @@ fn oracle_weights_q15(
                     .collect()
             }
         }
-        AtlasResamplingFilter::Lanczos3 => {
+        ResamplingFunction::Lanczos3 | ResamplingFunction::Spline36 => {
+            let kernel = if filter.function() == ResamplingFunction::Lanczos3 {
+                oracle_lanczos3_f32
+            } else {
+                oracle_spline36_f32
+            };
             let denom = 2 * out_size as i128;
             let support = if in_size > out_size {
                 6 * in_size as i128
@@ -318,7 +338,7 @@ fn oracle_weights_q15(
                     let cx = ((i as f32 + 0.5) * scale).min(in_size as f32);
                     let center = cx - 0.5;
                     let vals: Vec<f64> = (start..end)
-                        .map(|k| f64::from(oracle_lanczos3_f32((k as f32 - center).abs() * fscale)))
+                        .map(|k| f64::from(kernel((k as f32 - center).abs() * fscale)))
                         .collect();
                     let inv = vals.iter().sum::<f64>().recip();
                     let ws: Vec<f32> = vals.iter().map(|&v| (v * inv) as f32).collect();
@@ -326,6 +346,7 @@ fn oracle_weights_q15(
                 })
                 .collect()
         }
+        other => panic!("unsupported oracle filter {other:?}"),
     }
 }
 
@@ -456,13 +477,13 @@ fn lanczos3_fractional_impulse_qualification_matches_independent_oracle() {
     );
 
     let actual_h =
-        run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&src_15, 15, 1), 10, 1);
-    let oracle_h = oracle_resample_q15(&src_15, 15, 1, 10, 1, AtlasResamplingFilter::Lanczos3, 10);
+        run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_15, 15, 1), 10, 1);
+    let oracle_h = oracle_resample_q15(&src_15, 15, 1, 10, 1, AtlasResamplingFilter::LANCZOS3, 10);
     assert_eq!(actual_h, oracle_h);
     assert_eq!(actual_h[5], 2);
 
     let actual_v =
-        run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&src_15, 1, 15), 1, 10);
+        run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_15, 1, 15), 1, 10);
     assert_eq!(actual_v, oracle_h);
     assert_eq!(actual_v[5], 2);
 
@@ -471,42 +492,42 @@ fn lanczos3_fractional_impulse_qualification_matches_independent_oracle() {
         src_2d[y * 15 + 12] = 1023;
     }
     let actual_2d = run_single_plane_filter(
-        AtlasResamplingFilter::Lanczos3,
+        AtlasResamplingFilter::LANCZOS3,
         view(&src_2d, 15, 15),
         10,
         10,
     );
     let oracle_2d =
-        oracle_resample_q15(&src_2d, 15, 15, 10, 10, AtlasResamplingFilter::Lanczos3, 10);
+        oracle_resample_q15(&src_2d, 15, 15, 10, 10, AtlasResamplingFilter::LANCZOS3, 10);
     assert_eq!(actual_2d, oracle_2d);
     assert_eq!(actual_2d[5 * 10 + 5], 2);
 
     let mut src_14 = vec![0u16; 14];
     src_14[8] = 1023;
     let actual_14 =
-        run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&src_14, 14, 1), 10, 1);
+        run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_14, 14, 1), 10, 1);
     assert_eq!(
         actual_14,
-        oracle_resample_q15(&src_14, 14, 1, 10, 1, AtlasResamplingFilter::Lanczos3, 10)
+        oracle_resample_q15(&src_14, 14, 1, 10, 1, AtlasResamplingFilter::LANCZOS3, 10)
     );
     assert_eq!(actual_14[3], 14);
 
     let mut src_16 = vec![0u16; 16];
     src_16[13] = 1023;
     let actual_16 =
-        run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&src_16, 16, 1), 10, 1);
+        run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_16, 16, 1), 10, 1);
     assert_eq!(
         actual_16,
-        oracle_resample_q15(&src_16, 16, 1, 10, 1, AtlasResamplingFilter::Lanczos3, 10)
+        oracle_resample_q15(&src_16, 16, 1, 10, 1, AtlasResamplingFilter::LANCZOS3, 10)
     );
 
     let mut src_10 = vec![0u16; 10];
     src_10[6] = 1023;
     let actual_up =
-        run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&src_10, 10, 1), 15, 1);
+        run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_10, 10, 1), 15, 1);
     assert_eq!(
         actual_up,
-        oracle_resample_q15(&src_10, 10, 1, 15, 1, AtlasResamplingFilter::Lanczos3, 10)
+        oracle_resample_q15(&src_10, 10, 1, 15, 1, AtlasResamplingFilter::LANCZOS3, 10)
     );
     assert_eq!(actual_up[5], 3);
 }
@@ -523,8 +544,8 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
         (8, 8, 8, 8),
     ];
     for filter in [
-        AtlasResamplingFilter::Bilinear,
-        AtlasResamplingFilter::Lanczos3,
+        AtlasResamplingFilter::BILINEAR,
+        AtlasResamplingFilter::LANCZOS3,
     ] {
         for (sw, sh, dw, dh) in cases {
             let flat8 = vec![173u8; sw * sh];
@@ -567,7 +588,7 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
     }
 
     let step8 = [16u8, 16, 16, 16, 235, 235, 235, 235];
-    let up8 = run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&step8, 8, 1), 16, 1);
+    let up8 = run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&step8, 8, 1), 16, 1);
     assert!(
         up8.iter().any(|&v| v < 16),
         "expected undershoot below 16: {up8:?}"
@@ -579,7 +600,7 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
     assert!(up8.iter().all(|&v| v <= 255));
 
     let step10 = [64u16, 64, 64, 64, 940, 940, 940, 940];
-    let up10 = run_single_plane_filter(AtlasResamplingFilter::Lanczos3, view(&step10, 8, 1), 16, 1);
+    let up10 = run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&step10, 8, 1), 16, 1);
     assert!(
         up10.iter().any(|&v| v < 64),
         "expected undershoot below 64: {up10:?}"
@@ -616,8 +637,8 @@ fn cropped_strided_padding_never_enters_filter_support() {
     }
     let rect = PlaneRect::new(off_x, off_y, vis_w, vis_h).unwrap();
     for filter in [
-        AtlasResamplingFilter::Bilinear,
-        AtlasResamplingFilter::Lanczos3,
+        AtlasResamplingFilter::BILINEAR,
+        AtlasResamplingFilter::LANCZOS3,
     ] {
         for (dw, dh) in [(11u32, 9u32), (5, 3)] {
             let base8 = run_single_plane_filter(filter, view(&tight8, vis_w, vis_h), dw, dh);
@@ -661,8 +682,8 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
     let src: Vec<u16> = (0..9 * 7).map(|i| ((i * 53 + 17) % 1024) as u16).collect();
     let full_seg = segment(0, 6, 4, 15, 11);
     for filter in [
-        AtlasResamplingFilter::Bilinear,
-        AtlasResamplingFilter::Lanczos3,
+        AtlasResamplingFilter::BILINEAR,
+        AtlasResamplingFilter::LANCZOS3,
     ] {
         let mut cache = resample::PlanCache::default();
         cache
@@ -785,8 +806,8 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
     }
 
     for filter in [
-        AtlasResamplingFilter::Bilinear,
-        AtlasResamplingFilter::Lanczos3,
+        AtlasResamplingFilter::BILINEAR,
+        AtlasResamplingFilter::LANCZOS3,
     ] {
         let g422 = Geometry {
             size: [16, 6],
@@ -905,7 +926,7 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
     };
 
     let mut comp = AtlasCompositor::new(DecodeLimits::default());
-    assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::Nearest);
+    assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::NEAREST);
     let mut nearest_raw = Vec::new();
     comp.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
         .unwrap()
@@ -913,8 +934,8 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .unwrap();
     assert_eq!(comp.plans.len(), 0);
 
-    comp.set_resampling_filter(AtlasResamplingFilter::Lanczos3);
-    assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::Lanczos3);
+    comp.set_resampling_filter(AtlasResamplingFilter::LANCZOS3);
+    assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::LANCZOS3);
     comp.compose(
         layout10_identity,
         pics10[0].props().pts,
@@ -943,7 +964,7 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .unwrap();
     assert!(comp.plans.len() > 0);
 
-    comp.set_resampling_filter(AtlasResamplingFilter::Bilinear);
+    comp.set_resampling_filter(AtlasResamplingFilter::BILINEAR);
     assert_eq!(comp.plans.len(), 0);
     let mut bilinear_raw = Vec::new();
     comp.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
@@ -953,7 +974,7 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
     assert!(comp.plans.len() > 0);
     assert_ne!(bilinear_raw, lanczos_raw);
 
-    comp.set_resampling_filter(AtlasResamplingFilter::Nearest);
+    comp.set_resampling_filter(AtlasResamplingFilter::NEAREST);
     assert_eq!(comp.plans.len(), 0);
     let mut nearest_again = Vec::new();
     comp.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
@@ -971,7 +992,7 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
             .compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
             .is_ok()
     );
-    comp_tight.set_resampling_filter(AtlasResamplingFilter::Lanczos3);
+    comp_tight.set_resampling_filter(AtlasResamplingFilter::LANCZOS3);
     assert!(matches!(
         comp_tight.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]]),
         Err(AtlasCompositionError::Limit(_))
@@ -991,7 +1012,7 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .unwrap();
     let ten_bit_canvas_bytes = comp_transition.canvas.capacity_bytes();
     assert!(ten_bit_canvas_bytes >= 27_648);
-    comp_transition.set_resampling_filter(AtlasResamplingFilter::Bilinear);
+    comp_transition.set_resampling_filter(AtlasResamplingFilter::BILINEAR);
     comp_transition
         .compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
         .unwrap();
@@ -1011,4 +1032,102 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         PictureSamples::Ten(_) => unreachable!(),
     };
     assert_eq!(after_y, before_y);
+}
+
+#[test]
+fn passthrough_filters_roundtrip_and_preserve_dc_across_depths() {
+    let supported = AtlasResamplingFilter::supported();
+    assert!(supported.len() >= 53);
+    assert_eq!(supported[0], AtlasResamplingFilter::NEAREST);
+    assert_eq!(
+        AtlasResamplingFilter::default(),
+        AtlasResamplingFilter::NEAREST
+    );
+    assert_eq!(
+        "lanczos".parse::<AtlasResamplingFilter>().unwrap(),
+        AtlasResamplingFilter::LANCZOS3
+    );
+    assert_eq!(
+        "Spline36".parse::<AtlasResamplingFilter>().unwrap(),
+        AtlasResamplingFilter::SPLINE36
+    );
+    assert_eq!(
+        "spline_36".parse::<AtlasResamplingFilter>().unwrap(),
+        AtlasResamplingFilter::SPLINE36
+    );
+    assert_eq!(
+        "mitchell-netravalli"
+            .parse::<AtlasResamplingFilter>()
+            .unwrap(),
+        AtlasResamplingFilter::from(ResamplingFunction::MitchellNetravalli)
+    );
+    assert_eq!(
+        AtlasResamplingFilter::from(ResamplingFunction::BSpline).to_string(),
+        "b-spline"
+    );
+    assert!("not-a-filter".parse::<AtlasResamplingFilter>().is_err());
+    assert!("".parse::<AtlasResamplingFilter>().is_err());
+
+    let flat8 = vec![128u8; 16 * 12];
+    let flat10 = vec![512u16; 16 * 12];
+    let flat8_small = vec![128u8; 10 * 8];
+    let flat10_small = vec![512u16; 10 * 8];
+
+    for &filter in &supported {
+        let name = filter.to_string();
+        assert_eq!(
+            name.parse::<AtlasResamplingFilter>().unwrap(),
+            filter,
+            "roundtrip failed for {name}"
+        );
+        if filter.is_nearest() {
+            continue;
+        }
+        let down8 = run_single_plane_filter(filter, view(&flat8, 16, 12), 10, 8);
+        assert!(
+            down8.iter().all(|&v| v == 128),
+            "{name} 8b downscale broke DC"
+        );
+        let up8 = run_single_plane_filter(filter, view(&flat8_small, 10, 8), 16, 12);
+        assert!(up8.iter().all(|&v| v == 128), "{name} 8b upscale broke DC");
+        let down10 = run_single_plane_filter(filter, view(&flat10, 16, 12), 10, 8);
+        assert!(
+            down10.iter().all(|&v| v == 512),
+            "{name} 10b downscale broke DC"
+        );
+        let up10 = run_single_plane_filter(filter, view(&flat10_small, 10, 8), 16, 12);
+        assert!(
+            up10.iter().all(|&v| v == 512),
+            "{name} 10b upscale broke DC"
+        );
+    }
+}
+
+#[test]
+fn spline36_downscale_antialiasing_and_fractional_oracle_match_reference() {
+    let filter = AtlasResamplingFilter::from(ResamplingFunction::Spline36);
+
+    let nyquist: Vec<u16> = (0..20).map(|i| if i % 2 == 0 { 0 } else { 1000 }).collect();
+    let down = run_single_plane_filter(filter, view(&nyquist, 20, 1), 10, 1);
+    let expected_down = oracle_resample_q15(&nyquist, 20, 1, 10, 1, filter, 10);
+    assert_eq!(down, expected_down);
+    for (i, &sample) in down[2..8].iter().enumerate() {
+        assert!(
+            (450..=550).contains(&sample),
+            "Spline36 20->10 dst[{}] = {sample} did not low-pass filter Nyquist",
+            i + 2
+        );
+    }
+
+    let mut impulse_15 = vec![0u16; 15];
+    impulse_15[12] = 1023;
+    let frac = run_single_plane_filter(filter, view(&impulse_15, 15, 1), 10, 1);
+    let expected_frac = oracle_resample_q15(&impulse_15, 15, 1, 10, 1, filter, 10);
+    assert_eq!(frac, expected_frac);
+
+    let pattern8: Vec<u8> = (0..15 * 11).map(|i| ((i * 53 + 17) % 256) as u8).collect();
+    let pattern8_u16: Vec<u16> = pattern8.iter().map(|&v| u16::from(v)).collect();
+    let got8 = run_single_plane_filter(filter, view(&pattern8, 15, 11), 10, 17);
+    let expected8 = oracle_resample_q15(&pattern8_u16, 15, 11, 10, 17, filter, 8);
+    assert_eq!(got8, expected8);
 }

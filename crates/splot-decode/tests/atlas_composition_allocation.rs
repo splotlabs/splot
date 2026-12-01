@@ -8,7 +8,7 @@
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::{
     AtlasCompositor, AtlasLayout, AtlasResamplingFilter, DataProps, DecodeLimitThreshold,
-    DecodeLimits, Decoder, DecoderSettings, Picture, SendStatus, ThreadCount,
+    DecodeLimits, Decoder, DecoderSettings, Picture, ResamplingFunction, SendStatus, ThreadCount,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -82,9 +82,10 @@ fn warmed_atlas_composition_performs_zero_allocations_across_all_filters() {
             "{label} fixture must cover multiple layouts"
         );
         for filter in [
-            AtlasResamplingFilter::Nearest,
-            AtlasResamplingFilter::Bilinear,
-            AtlasResamplingFilter::Lanczos3,
+            AtlasResamplingFilter::NEAREST,
+            AtlasResamplingFilter::BILINEAR,
+            AtlasResamplingFilter::LANCZOS3,
+            ResamplingFunction::Spline36.into(),
         ] {
             let total_region = Region::new(ALLOCATOR);
             let mut compositor = AtlasCompositor::new(limits).with_resampling_filter(filter);

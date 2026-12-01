@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use clap::{Args, ValueEnum};
+use clap::Args;
 use splot_core::headers::atlas_segment::AtlasModeInfo;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::{
@@ -22,29 +22,6 @@ use splot_decode::{
 };
 
 const REORDER_WINDOW: usize = 32;
-
-/// Selectable atlas presentation resampling filter.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-enum FilterArg {
-    /// Nearest-neighbor floor mapping (default).
-    #[default]
-    Nearest,
-    /// Separable triangle filter with downscale antialiasing.
-    Bilinear,
-    /// Separable Lanczos windowed sinc filter with normalized radius 3.
-    #[value(alias = "lanczos")]
-    Lanczos3,
-}
-
-impl From<FilterArg> for AtlasResamplingFilter {
-    fn from(value: FilterArg) -> Self {
-        match value {
-            FilterArg::Nearest => Self::Nearest,
-            FilterArg::Bilinear => Self::Bilinear,
-            FilterArg::Lanczos3 => Self::Lanczos3,
-        }
-    }
-}
 
 /// Arguments for optional atlas presentation.
 #[derive(Args, Debug)]
@@ -60,9 +37,11 @@ pub(crate) struct ComposeArgs {
     /// Select a global atlas by ID when several layouts apply to the same picture.
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=7))]
     atlas_id: Option<u8>,
-    /// Select the presentation resampling filter (lanczos3 uses radius 3; alias: lanczos).
-    #[arg(long, value_enum, default_value_t = FilterArg::Nearest)]
-    filter: FilterArg,
+    /// Select the presentation resampling filter (any pic-scale ResamplingFunction name such as
+    /// nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or
+    /// catmull-rom).
+    #[arg(long, default_value_t = AtlasResamplingFilter::NEAREST)]
+    filter: AtlasResamplingFilter,
     /// Set the number of decoder threads.
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
@@ -86,7 +65,7 @@ pub(crate) fn run(args: &ComposeArgs) -> Result<ExitCode> {
         super::decode::read_external_atlases(&args.external_atlas)?,
     )?;
     let mut output = CompositeOutput {
-        compositor: AtlasCompositor::new(limits).with_resampling_filter(args.filter.into()),
+        compositor: AtlasCompositor::new(limits).with_resampling_filter(args.filter),
         atlas_id: args.atlas_id,
         pending: VecDeque::new(),
         retained_bytes: 0,

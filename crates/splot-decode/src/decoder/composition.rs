@@ -8,8 +8,12 @@ mod resample;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::io;
+use std::str::FromStr;
 
+pub use pic_scale::ResamplingFunction;
 use splot_core::headers::atlas_segment::{
     AtlasModeInfo, AtlasMultistreamInfo, AtlasMultistreamSegment,
 };
@@ -26,31 +30,160 @@ use crate::{
     PixelFormat, PlaneId, PlaneRef,
 };
 
+/// Error returned when parsing an [`AtlasResamplingFilter`] from a string fails.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "Unknown atlas resampling filter '{0}'. Use e.g. nearest, bilinear, lanczos3, spline36, or mitchell-netravalli."
+)]
+pub struct ParseAtlasResamplingFilterError(String);
+
 /// Resampling policy for optional multistream atlas presentation.
 ///
+/// Wraps [`ResamplingFunction`] so [`Self::default`] selects Splot's native [`Self::NEAREST`]
+/// floor mapping while accepting every resampling algorithm supported by `pic-scale` through
+/// [`From<ResamplingFunction>`] (for example, [`ResamplingFunction::Bilinear`],
+/// [`ResamplingFunction::Lanczos3`], or [`ResamplingFunction::Spline36`]).
+///
 /// AV2 Annex D is informative and leaves resampling filter choice to the application.
-/// Outputs produced with [`Self::Bilinear`] or [`Self::Lanczos3`] implement Splot
-/// presentation policy rather than normative AV2 decoded pixels.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum AtlasResamplingFilter {
+/// [`ResamplingFunction::Nearest`] always runs through Splot's native SIMD
+/// `floor(output * source_extent / segment_extent)` kernel without constructing a `pic-scale`
+/// plan. Every other [`ResamplingFunction`] runs through `pic-scale`'s single-threaded Q15
+/// planar resampler and implements Splot presentation policy rather than normative AV2 pixels.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct AtlasResamplingFilter(ResamplingFunction);
+
+impl AtlasResamplingFilter {
     /// Selects the visible source sample at `floor(output * source_extent / segment_extent)`.
     /// Same-size planes copy directly without constructing a filter plan.
-    #[default]
-    Nearest,
-    /// Separable triangle filter with half-sample center alignment
-    /// `(output + 0.5) * source_extent / segment_extent - 0.5`.
-    /// Upscales clamp centers to the endpoint samples; downscales widen support for
-    /// antialiasing, truncate taps outside the visible source rectangle, and renormalize
-    /// retained weights.
-    Bilinear,
-    /// Separable windowed sinc filter with normalized radius 3 (`sinc(x) * sinc(x / 3)` for
-    /// `|x| < 3`) and half-sample center alignment.
-    /// Downscales widen support proportionally to the downscaling ratio, truncate taps outside
-    /// the visible source rectangle, and renormalize retained weights. Signed `i16` Q15
-    /// quantization clamps renormalized border upscale taps above `32767 / 32768` and
-    /// redistributes the residual to preserve unit DC gain.
-    Lanczos3,
+    pub const NEAREST: Self = Self(ResamplingFunction::Nearest);
+    /// Separable triangle filter with half-sample center alignment and downscale antialiasing.
+    pub const BILINEAR: Self = Self(ResamplingFunction::Bilinear);
+    /// Separable windowed sinc filter with normalized radius 3 (`sinc(x) * sinc(x / 3)`).
+    pub const LANCZOS3: Self = Self(ResamplingFunction::Lanczos3);
+    /// Separable 6-tap piecewise cubic spline filter (`|x| < 3`).
+    pub const SPLINE36: Self = Self(ResamplingFunction::Spline36);
+
+    /// Wraps a [`ResamplingFunction`] for atlas presentation.
+    #[must_use]
+    pub const fn new(function: ResamplingFunction) -> Self {
+        Self(function)
+    }
+
+    /// Returns the underlying [`ResamplingFunction`].
+    #[must_use]
+    pub const fn function(self) -> ResamplingFunction {
+        self.0
+    }
+
+    /// Reports whether this filter uses Splot's native nearest-neighbor kernel.
+    #[must_use]
+    pub fn is_nearest(self) -> bool {
+        self.0 == ResamplingFunction::Nearest
+    }
+
+    /// Returns all resampling filters exposed by the underlying `pic-scale` backend,
+    /// starting with [`Self::NEAREST`].
+    #[must_use]
+    pub fn supported() -> Vec<Self> {
+        let mut filters = vec![Self::NEAREST];
+        for id in 0..256u32 {
+            let candidate = Self(ResamplingFunction::from(id));
+            if !filters.contains(&candidate) {
+                filters.push(candidate);
+            }
+        }
+        filters
+    }
+}
+
+impl Default for AtlasResamplingFilter {
+    fn default() -> Self {
+        Self::NEAREST
+    }
+}
+
+impl Hash for AtlasResamplingFilter {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(&self.0).hash(state);
+    }
+}
+
+impl From<ResamplingFunction> for AtlasResamplingFilter {
+    fn from(function: ResamplingFunction) -> Self {
+        Self(function)
+    }
+}
+
+impl From<AtlasResamplingFilter> for ResamplingFunction {
+    fn from(filter: AtlasResamplingFilter) -> Self {
+        filter.0
+    }
+}
+
+fn format_kebab_variant(variant_name: &str) -> String {
+    let bytes = variant_name.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 4);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = bytes[i - 1];
+                let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+                if prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_lower)
+                {
+                    out.push('-');
+                }
+            }
+            out.push(char::from(b.to_ascii_lowercase()));
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+fn normalize_filter_key(name: &str) -> Option<String> {
+    if name.is_empty() || !name.is_ascii() {
+        return None;
+    }
+    let mut key = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte == b'-' || byte == b'_' {
+            continue;
+        }
+        if !byte.is_ascii_alphanumeric() {
+            return None;
+        }
+        key.push(char::from(byte.to_ascii_lowercase()));
+    }
+    (!key.is_empty()).then_some(key)
+}
+
+impl fmt::Display for AtlasResamplingFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_kebab_variant(&format!("{:?}", self.0)))
+    }
+}
+
+impl FromStr for AtlasResamplingFilter {
+    type Err = ParseAtlasResamplingFilterError;
+
+    fn from_str(input: &str) -> std::result::Result<Self, Self::Err> {
+        let Some(needle) = normalize_filter_key(input) else {
+            return Err(ParseAtlasResamplingFilterError(input.to_owned()));
+        };
+        if needle == "lanczos" {
+            return Ok(Self::LANCZOS3);
+        }
+        for filter in Self::supported() {
+            let debug_name = format!("{:?}", filter.0);
+            if normalize_filter_key(&debug_name).as_deref() == Some(needle.as_str()) {
+                return Ok(filter);
+            }
+        }
+        Err(ParseAtlasResamplingFilterError(input.to_owned()))
+    }
 }
 
 /// A presentation error leaves all decoded pictures available to the caller.
@@ -110,7 +243,7 @@ struct Storage {
 }
 
 impl AtlasCompositor {
-    /// Creates an empty compositor using [`AtlasResamplingFilter::Nearest`].
+    /// Creates an empty compositor using [`AtlasResamplingFilter::NEAREST`].
     ///
     /// The byte limit covers the canvas, blend row scratch, temporary full-segment and alpha
     /// planes, resampling working scratch, and estimated coefficient-plan storage. An unlimited
@@ -127,7 +260,7 @@ impl AtlasCompositor {
         };
         Self {
             limits,
-            filter: AtlasResamplingFilter::Nearest,
+            filter: AtlasResamplingFilter::NEAREST,
             canvas: Storage::default(),
             alpha: Storage::default(),
             plane_temp: Storage::default(),
@@ -139,15 +272,17 @@ impl AtlasCompositor {
 
     /// Returns this compositor with its presentation resampling filter updated.
     ///
+    /// Accepts either [`AtlasResamplingFilter`] or any [`ResamplingFunction`] directly.
     /// Changing the filter drops incompatible cached plans and filtered temporaries.
     #[must_use]
-    pub fn with_resampling_filter(mut self, filter: AtlasResamplingFilter) -> Self {
+    pub fn with_resampling_filter(mut self, filter: impl Into<AtlasResamplingFilter>) -> Self {
         self.set_resampling_filter(filter);
         self
     }
 
     /// Updates the presentation resampling filter and drops incompatible cached plans.
-    pub fn set_resampling_filter(&mut self, filter: AtlasResamplingFilter) {
+    pub fn set_resampling_filter(&mut self, filter: impl Into<AtlasResamplingFilter>) {
+        let filter = filter.into();
         if self.filter != filter {
             self.filter = filter;
             self.plans.clear();
@@ -170,12 +305,13 @@ impl AtlasCompositor {
     /// All textures must use the same bit depth and chroma format. Alpha can use either bit depth.
     ///
     /// Resampling policy:
-    /// - [`AtlasResamplingFilter::Nearest`] maps `(output * source_extent) / segment_extent` (floor).
-    /// - [`AtlasResamplingFilter::Bilinear`] and [`AtlasResamplingFilter::Lanczos3`] use half-sample
-    ///   centers over the full declared segment plane before canvas clipping, separable Q15 fixed-point
-    ///   coefficients (`(acc + 16384) >> 15`), vertical-then-horizontal pass order when both axes scale,
-    ///   and saturation to `[0, (1 << bit_depth) - 1]` without limited-range clamping. Same-size planes
-    ///   copy directly without building filter plans.
+    /// - [`AtlasResamplingFilter::NEAREST`] (and [`ResamplingFunction::Nearest`]) maps
+    ///   `(output * source_extent) / segment_extent` (floor) via Splot's SIMD row kernel.
+    /// - Every other [`ResamplingFunction`] uses half-sample centers over the full declared segment
+    ///   plane before canvas clipping, separable Q15 fixed-point coefficients (`(acc + 16384) >> 15`),
+    ///   vertical-then-horizontal pass order when both axes scale, and saturation to
+    ///   `[0, (1 << bit_depth) - 1]` without limited-range clamping. Same-size planes copy
+    ///   directly without building filter plans.
     /// - Chroma planes preserve Annex D floor-shifted dimensions and offsets. Alpha streams resample
     ///   independently to the alpha segment's luma dimensions at alpha's own bit depth, then reuse that
     ///   mask across luma and subsampled chroma with Annex D.5 blending and full-opacity (`alphaMax`)
@@ -257,7 +393,7 @@ impl AtlasCompositor {
         if self.alpha.capacity_bytes() > mask_bytes {
             self.alpha = Storage::default();
         }
-        if self.filter == AtlasResamplingFilter::Nearest {
+        if self.filter.is_nearest() {
             self.plans.clear();
             self.plane_temp = Storage::default();
             self.alpha_plane.clear();
@@ -289,14 +425,13 @@ impl AtlasCompositor {
             )?;
         }
         let storage = &mut self.canvas;
-        let mut filtered_work =
-            (self.filter != AtlasResamplingFilter::Nearest).then_some(FilteredWork {
-                filter: self.filter,
-                plans: &self.plans,
-                plane_temp: &mut self.plane_temp,
-                alpha_plane: &mut self.alpha_plane,
-                scale_scratch: &mut self.scale_scratch,
-            });
+        let mut filtered_work = (!self.filter.is_nearest()).then_some(FilteredWork {
+            filter: self.filter,
+            plans: &self.plans,
+            plane_temp: &mut self.plane_temp,
+            alpha_plane: &mut self.alpha_plane,
+            scale_scratch: &mut self.scale_scratch,
+        });
         let planes = match geometry.depth {
             BitDepth::Eight => render::canvas(
                 backend,
