@@ -798,6 +798,7 @@ pub struct SymbolDecoderState {
     fed_bits: u64,
     range_hi: u32,
     payload_bits: i64,
+    payload_addr: usize,
     frame_symbol_count: u64,
     config: SymbolDecoderConfig,
 }
@@ -807,10 +808,10 @@ impl SymbolDecoderState {
     ///
     /// # Errors
     /// Returns [`Error::InvalidSymbolDecoderState`] if `tile_payload` does not
-    /// match the payload length recorded when the decoder was initialized.
+    /// match the payload slice recorded when the decoder was detached.
     pub fn into_decoder(self, tile_payload: &[u8]) -> Result<SymbolDecoder<'_>> {
         let payload_bits = symbol_max_bits_for_len(tile_payload.len(), self.base)? + 15;
-        if payload_bits != self.payload_bits {
+        if payload_bits != self.payload_bits || tile_payload.as_ptr().addr() != self.payload_addr {
             return Err(state_error_at(
                 self.base,
                 total_bits(tile_payload.len()),
@@ -1105,7 +1106,7 @@ impl<'a> SymbolDecoder<'a> {
     /// Detaches this decoder from its payload slice so it can be parked and
     /// later resumed with [`SymbolDecoderState::into_decoder`].
     #[must_use]
-    pub const fn into_state(self) -> SymbolDecoderState {
+    pub fn into_state(self) -> SymbolDecoderState {
         SymbolDecoderState {
             base: self.base,
             dif: self.dif,
@@ -1113,6 +1114,7 @@ impl<'a> SymbolDecoder<'a> {
             fed_bits: self.fed_bits,
             range_hi: self.range_hi,
             payload_bits: self.payload_bits,
+            payload_addr: self.data.as_ptr().addr(),
             frame_symbol_count: self.frame_symbol_count,
             config: self.config,
         }
