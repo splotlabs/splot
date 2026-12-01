@@ -635,7 +635,7 @@ impl<T: ReconSample> TileRecon<T> {
                         self.params.bit_depth,
                     );
                 }
-            })
+            });
         })?;
         let mut prepared = self.slots.prepared.lock();
         let Some(slot) = prepared.get_mut(index) else {
