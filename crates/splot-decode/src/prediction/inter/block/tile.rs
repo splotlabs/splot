@@ -552,19 +552,6 @@ impl<'payload> TileParser<'payload> {
         })
     }
 
-    /// Parses the next superblock unit into `buffers`, returning the unit and
-    /// whether it ended the tile.
-    fn next_unit(
-        &mut self,
-        tile: &mut DecodeTileWorkUnit,
-        context: &TileParseContext<'_>,
-        buffers: ReconRowBuffers,
-    ) -> Result<(ReconRow, bool)> {
-        let mut recon_row = ReconRow::from_buffers(buffers);
-        let last = self.fill_next_unit(tile, context, &mut recon_row, WalkSpan::Superblock)?;
-        Ok((recon_row, last))
-    }
-
     /// Parses the next superblock or superblock row into `recon_row` in place,
     /// returning whether it ended the tile.
     pub(super) fn fill_next_unit(
@@ -1325,7 +1312,7 @@ fn poison_reused_surface<T: ReconSample>(_surface: &mut splot_recon::OwnedFrameR
 #[expect(clippy::too_many_arguments)]
 fn precompute_recon_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    mut ready: ReadyReconRow<T>,
+    ready: &mut ReadyReconRow<T>,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     block_decoded: &TileBlockDecodedState,
     temporal_context: &TemporalMvContext,
@@ -1340,9 +1327,9 @@ fn precompute_recon_row<T: ReconSample>(
     luma_use_tcq: bool,
     residual_use_ddt: bool,
     bit_depth: BitDepth,
-) -> ReadyReconRow<T> {
+) {
     let Some(surface) = ready.surface.as_mut() else {
-        return ready;
+        return;
     };
     let mut surface = CurrentFrameSurface::OwnedRect(surface);
     ready.surface_written = precompute_recon_row_on_surface(
@@ -1365,7 +1352,6 @@ fn precompute_recon_row<T: ReconSample>(
         residual_use_ddt,
         bit_depth,
     );
-    ready
 }
 
 /// Precomputes the row's leading run of independent entries into `surface`,
@@ -1402,23 +1388,20 @@ fn precompute_recon_row_on_surface<T: ReconSample>(
     }
     let mut surface_written = false;
     let info = surface.info();
-    let shared = deferred_recon::ReconShared {
+    let shared = deferred_recon::ReconShared::new(
         tile_offset,
-        reference,
-        ref_frame_idx: lists.0,
-        ref_facts: lists.1,
-        held: super::super::hold_row_references(reference, lists),
         temporal_context,
+        reference,
+        lists,
         sequence,
         core,
-        luma_use_tcq,
-        residual_use_ddt,
-        bit_depth,
         mi_rows,
         mi_cols,
         current_order_hint,
-        tip: core::cell::OnceCell::new(),
-    };
+        luma_use_tcq,
+        residual_use_ddt,
+        bit_depth,
+    );
     'superblocks: for superblock in &row.superblocks {
         let entry_start = superblock.entries.start;
         let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else {
@@ -1552,9 +1535,13 @@ impl ParsedTile {
             &mut output.traversal.unit_filters,
         )?;
         if let Some(mut states) = parse_progress.parse_states()
-            && let Some(state) = states.last_mut()
+            && !states.is_empty()
         {
-            state.traversal = core::mem::take(&mut output.traversal);
+            let index = states
+                .iter()
+                .rposition(|state| state.traversal.active_source_blocks.capacity() == 0)
+                .unwrap_or(states.len() - 1);
+            states[index].traversal = core::mem::take(&mut output.traversal);
         }
         let TileParserOutput {
             cdef_state,
@@ -1831,27 +1818,7 @@ impl ParseProgress {
     /// Hands back the row buffers of a unit that is not published: a tile's
     /// trailing empty unit, which only the frame's last tile keeps.
     fn recycle_unpublished(&self, row: ReconRow) {
-        let ReconRow {
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            filter_records,
-            ..
-        } = row;
-        self.return_row_buffers(ReconRowBuffers {
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            filter_records,
-        });
+        self.return_row_buffers(row.into_buffers());
     }
 
     /// Publishes the frame geometry `fill` lays out, which the parser settles
@@ -2060,8 +2027,8 @@ impl<'payload> TileParser<'payload> {
         context: &TileParseContext<'_>,
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
-        let row_set = parse_progress.take_row_buffers();
-        let (row, last) = self.next_unit(tile, context, row_set)?;
+        let mut row = ReconRow::from_buffers(parse_progress.take_row_buffers());
+        let last = self.fill_next_unit(tile, context, &mut row, WalkSpan::Superblock)?;
         if last
             && self
                 .numbering
