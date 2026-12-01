@@ -255,11 +255,6 @@ impl TileCdfSubset {
         )
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "constant selectors fold into a direct row read"
-    )]
-    #[inline(always)]
     #[cfg(test)]
     pub(crate) fn with_row_mut<R>(
         &mut self,

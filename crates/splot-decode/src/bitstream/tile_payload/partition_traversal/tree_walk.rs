@@ -423,9 +423,7 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         self.walker.sb_inside_frame = sb_height <= self.frame.mi_rows.saturating_sub(sb_row)
             && sb_width <= self.frame.mi_cols.saturating_sub(sb_col);
         let root = TilePartitionCall::root(sb_row, sb_col, self.frame.sb_size, ROOT_HAS_CHROMA);
-        let bru_active = self.walker.bru_mode == BRU_ACTIVE;
-        walk_call(&self.frame, &mut self.walker, &mut hooks, root, bru_active)
-            .map_err(|error| *error)?;
+        walk_call(&self.frame, &mut self.walker, &mut hooks, root).map_err(|error| *error)?;
         self.next_sb_col = self.next_sb_col.saturating_add(self.sb_size4);
         if self.next_sb_col >= tile_bounds.mi_col_end.min(self.frame.mi_cols) {
             self.next_sb_col = tile_bounds.mi_col_start;
@@ -470,7 +468,6 @@ fn walk_call<'payload, L, P>(
     walker: &mut TreeWalker<SymbolDecoder<'payload>>,
     hooks: &mut LeafHooks<'_, L, P>,
     call: TilePartitionCall,
-    bru_active: bool,
 ) -> Result<(), WalkError<L::Error>>
 where
     L: LeafDecoder<'payload>,
@@ -501,9 +498,9 @@ where
     } else {
         if is_intra_sdp_shared_root(frame, call) {
             let luma = call.with_tree_type(PartitionTreeType::LumaPart);
-            walk_detached(frame, walker, hooks, luma, chroma_ref, bru_active)?;
+            walk_detached(frame, walker, hooks, luma, chroma_ref)?;
             let chroma = call.with_tree_type(PartitionTreeType::ChromaPart);
-            return walk_detached(frame, walker, hooks, chroma, chroma_ref, bru_active);
+            return walk_detached(frame, walker, hooks, chroma, chroma_ref);
         }
         let (partition, mut call) = if call.b_size == frame.sb_size {
             read_loop_restoration_for_call(
@@ -518,7 +515,6 @@ where
             walker.read_root_partition_step(
                 frame,
                 call,
-                bru_active,
                 hooks.mi_size_state,
                 hooks.work_unit.cdf_mut().tile_cdfs_mut(),
             )?
@@ -526,7 +522,6 @@ where
             walker.read_partition_step(
                 frame,
                 call,
-                bru_active,
                 hooks.mi_size_state,
                 hooks.work_unit.cdf_mut().tile_cdfs_mut(),
             )?
@@ -538,7 +533,7 @@ where
                 frame,
                 &mut call,
                 partition,
-                bru_active,
+                walker.bru_mode == BRU_ACTIVE,
                 hooks.work_unit.cdf_mut().tile_cdfs_mut(),
                 &mut walker.symbols,
             )?;
@@ -557,7 +552,7 @@ where
             let extended_chroma = visit_partition_children(
                 &mut |child, inherited| {
                     walker.chroma_ref = inherited;
-                    walk_call(frame, walker, hooks, child, bru_active)
+                    walk_call(frame, walker, hooks, child)
                 },
                 call,
                 chroma_ref,
@@ -568,14 +563,9 @@ where
                 using_extended_sdp,
             )?;
             let detached = match extended_chroma {
-                Some(chroma) => walk_detached(
-                    frame,
-                    walker,
-                    hooks,
-                    chroma,
-                    chroma.own_chroma_ref(),
-                    bru_active,
-                ),
+                Some(chroma) => {
+                    walk_detached(frame, walker, hooks, chroma, chroma.own_chroma_ref())
+                }
                 None => Ok(()),
             };
             #[cfg(feature = "block-evidence")]
@@ -590,7 +580,7 @@ where
     let sub_size = call.b_size;
     let part = decode_block_part(call, &walker.intra_facts)?;
     let frontier = decode_block_frontier(call, chroma_ref, frame, sub_size, chroma_offset, part)
-        .with_bru_active(bru_active);
+        .with_bru_active(walker.bru_mode == BRU_ACTIVE);
     let decoded_leaf = DecodedLeafPublication::new(call, sub_size, walker.sb_mask);
     #[cfg(feature = "block-evidence")]
     if let Some(evidence) = hooks.on_leaf.evidence(hooks.work_unit.tile_num() as usize) {
@@ -630,14 +620,13 @@ fn walk_detached<'payload, L, P>(
     hooks: &mut LeafHooks<'_, L, P>,
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,
-    bru_active: bool,
 ) -> Result<(), WalkError<L::Error>>
 where
     L: LeafDecoder<'payload>,
     P: FnMut(DecodedLeafPublication, L::Command),
 {
     walker.chroma_ref = chroma_ref;
-    walk_call(frame, walker, hooks, call, bru_active)
+    walk_call(frame, walker, hooks, call)
 }
 
 /// Hands `sink` the children of `call` in syntax order and returns the
@@ -678,11 +667,10 @@ impl TreeWalker<SymbolDecoder<'_>> {
         &mut self,
         frame: &TilePartitionFrameFacts,
         node: TilePartitionCall,
-        bru_active: bool,
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
     ) -> Result<(PartitionType, TilePartitionCall), TilePartitionTraversalError> {
-        let step = self.read_partition_step(frame, node, bru_active, mi_size_state, cdfs)?;
+        let step = self.read_partition_step(frame, node, mi_size_state, cdfs)?;
         self.allow_extra_ibc_range = frame.sb_size.index() == BLOCK_128X128
             && matches!(step.0, PartitionType::Horz | PartitionType::Split);
         Ok(step)
@@ -699,7 +687,6 @@ impl TreeWalker<SymbolDecoder<'_>> {
         &mut self,
         frame: &TilePartitionFrameFacts,
         node: TilePartitionCall,
-        bru_active: bool,
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
     ) -> Result<(PartitionType, TilePartitionCall), TilePartitionTraversalError> {
@@ -718,7 +705,7 @@ impl TreeWalker<SymbolDecoder<'_>> {
         };
         let partition = if let Some(partition) = facts.unread_partition() {
             partition
-        } else if !bru_active {
+        } else if self.bru_mode != BRU_ACTIVE {
             PartitionType::None
         } else {
             let (partition_context, square_context) =
