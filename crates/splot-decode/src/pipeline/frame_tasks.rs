@@ -401,6 +401,18 @@ impl<T: SplitSample> SplitFrame<T> {
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)
     }
 
+    fn park_pending(&self, pending: Box<inter::PendingInterWalk>) -> bool {
+        let mut slot = self.parse_state.lock();
+        if self.failed.load(Ordering::Acquire) {
+            drop(slot);
+            drop(pending);
+            self.notify();
+            return true;
+        }
+        *slot = Some(ParseState::Pending(pending));
+        false
+    }
+
     fn parse(&self) -> Result<bool> {
         if self.failed.load(Ordering::Acquire) {
             return Ok(true);
@@ -410,12 +422,16 @@ impl<T: SplitSample> SplitFrame<T> {
             .lock()
             .take()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        enum ActivePending {
-            Inline(inter::PendingInterWalk),
-            Boxed(Box<inter::PendingInterWalk>),
-        }
-        let mut active = match state {
-            ParseState::Pending(pending) => ActivePending::Boxed(pending),
+        match state {
+            ParseState::Pending(mut pending) => {
+                if !pending.parse_units_while(self.units_per_row, || {
+                    !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+                })? {
+                    return Ok(self.park_pending(pending));
+                }
+                self.parse_finished((*pending).finish()?)?;
+                Ok(true)
+            }
             ParseState::Armed(inputs) => {
                 let SplitFrameInputs {
                     records,
@@ -449,7 +465,7 @@ impl<T: SplitSample> SplitFrame<T> {
                     quantizer,
                     products,
                 };
-                let (early, pending) = {
+                let (early, mut pending) = {
                     let mut workspace = self.workspace.lock();
                     start.run(unit, &mut workspace)?
                 };
@@ -473,39 +489,15 @@ impl<T: SplitSample> SplitFrame<T> {
                     self.notify();
                     return Ok(true);
                 }
-                ActivePending::Inline(pending)
+                if !pending.parse_units_while(self.units_per_row, || {
+                    !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+                })? {
+                    return Ok(self.park_pending(Box::new(pending)));
+                }
+                self.parse_finished(pending.finish()?)?;
+                Ok(true)
             }
-        };
-        let finished = {
-            let pending = match &mut active {
-                ActivePending::Inline(pending) => pending,
-                ActivePending::Boxed(pending) => pending.as_mut(),
-            };
-            pending.parse_units_while(self.units_per_row, || {
-                !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
-            })?
-        };
-        if !finished {
-            let mut slot = self.parse_state.lock();
-            if self.failed.load(Ordering::Acquire) {
-                drop(slot);
-                drop(active);
-                self.notify();
-                return Ok(true);
-            }
-            let boxed = match active {
-                ActivePending::Inline(pending) => Box::new(pending),
-                ActivePending::Boxed(pending) => pending,
-            };
-            *slot = Some(ParseState::Pending(boxed));
-            return Ok(false);
         }
-        let deferred = match active {
-            ActivePending::Inline(pending) => pending.finish()?,
-            ActivePending::Boxed(pending) => (*pending).finish()?,
-        };
-        self.parse_finished(deferred)?;
-        Ok(true)
     }
 
     fn parse_tile(&self, tile: usize) -> Result<bool> {
