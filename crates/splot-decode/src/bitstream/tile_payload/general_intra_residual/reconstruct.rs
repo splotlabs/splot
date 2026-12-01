@@ -312,32 +312,6 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
                 return Ok(());
             }
             let (setup, secondary) = general()?;
-            if residual_capture_path!(true, !capture)
-                && let Some(fused) = setup.fused_pre_dequant()
-            {
-                let dequant = &mut scratch.dequant[..setup.adjusted];
-                let coded = dequantize_residual(
-                    backend,
-                    kernels,
-                    block,
-                    &setup.params,
-                    secondary.as_ref(),
-                    &mut scratch.dequant_pair,
-                    dequant,
-                )
-                .map_err(reconstruct_error)?;
-                if fused.add_onto_with(
-                    backend,
-                    prediction,
-                    &dequant[..coded],
-                    (None, bit_depth),
-                    dst,
-                    stride,
-                    &mut scratch.transform,
-                ) {
-                    return Ok(());
-                }
-            }
             let residual =
                 intra_residual(backend, kernels, block, &setup, secondary.as_ref(), scratch)
                     .map_err(reconstruct_error)?;
@@ -580,42 +554,9 @@ pub(crate) fn add_general_intra_coeff_block_residual_in_place_with<T: ReconSampl
             return Ok(());
         }
         let (setup, secondary) = general()?;
-        let dequant = &mut scratch.dequant[..setup.adjusted];
-        let coded = dequantize_residual(
-            backend,
-            kernels,
-            block,
-            &setup.params,
-            secondary.as_ref(),
-            &mut scratch.dequant_pair,
-            dequant,
-        )
-        .map_err(reconstruct_error)?;
-        if residual_capture_path!(true, !capture)
-            && let Some(fused) = setup.fused_pre_dequant()
-            && let Some((dst, stride)) = surface
-                .residual_rect_mut(plane_id, x, y, block_size)
-                .map_err(reconstruct_error)?
-            && fused.add_with(
-                backend,
-                &dequant[..coded],
-                (None, bit_depth),
-                dst,
-                stride,
-                &mut scratch.transform,
-            )
-        {
-            return Ok(());
-        }
-        let residual = &mut scratch.residual[..setup.adjusted];
-        inverse_transform_2d_outer_adjusted_with(
-            backend,
-            &setup.transform().map_err(reconstruct_error)?,
-            &dequant[..coded],
-            residual,
-            &mut scratch.dequant_pair,
-        )
-        .map_err(reconstruct_error)?;
+        let residual =
+            intra_residual_adjusted(backend, kernels, block, &setup, secondary.as_ref(), scratch)
+                .map_err(reconstruct_error)?;
         #[cfg(feature = "block-evidence")]
         if capture {
             record_residual(plane_id, x, y, block_size, residual, true);
@@ -733,6 +674,36 @@ fn dequantize_residual(
     }
     let quant = raster_quant(block, params, raster)?;
     dequantize_with_secondary_and_backend(backend, kernels, params, quant, secondary, out)
+}
+
+/// Dequantizes and inverse-transforms one block into `scratch.residual[..setup.adjusted]`.
+fn intra_residual_adjusted<'s>(
+    backend: SimdBackend,
+    kernels: splot_recon::KernelSelection,
+    block: CoeffBlock<'_>,
+    setup: &ReconstructBlockSetup,
+    secondary: Option<&SecondaryInverseTransform>,
+    scratch: &'s mut super::ResidualScratch,
+) -> splot_recon::Result<&'s [i32]> {
+    let dequant = &mut scratch.dequant[..setup.adjusted];
+    let coded = dequantize_residual(
+        backend,
+        kernels,
+        block,
+        &setup.params,
+        secondary,
+        &mut scratch.dequant_pair,
+        dequant,
+    )?;
+    let residual = &mut scratch.residual[..setup.adjusted];
+    inverse_transform_2d_outer_adjusted_with(
+        backend,
+        &setup.transform()?,
+        &dequant[..coded],
+        residual,
+        &mut scratch.dequant_pair,
+    )?;
+    Ok(residual)
 }
 
 /// Dequantizes and inverse-transforms one intra block into `scratch`.
@@ -873,38 +844,8 @@ pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSamp
         sink.add_constant_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)?;
         return Ok(());
     }
-    let dequant = &mut scratch.dequant[..setup.adjusted];
-    let coded = dequantize_residual(
-        backend,
-        kernels,
-        block,
-        &setup.params,
-        secondary.as_ref(),
-        &mut scratch.dequant_pair,
-        dequant,
-    )?;
-    if residual_capture_path!(true, !capture)
-        && let Some(fused) = setup.fused_pre_dequant()
-        && let Some((dst, stride)) = sink.residual_rect_mut(plane_id, x, y, block_size)?
-        && fused.add_with(
-            backend,
-            &dequant[..coded],
-            (None, bit_depth),
-            dst,
-            stride,
-            &mut scratch.transform,
-        )
-    {
-        return Ok(());
-    }
-    let residual = &mut scratch.residual[..setup.adjusted];
-    inverse_transform_2d_outer_adjusted_with(
-        backend,
-        &setup.transform()?,
-        &dequant[..coded],
-        residual,
-        &mut scratch.dequant_pair,
-    )?;
+    let residual =
+        intra_residual_adjusted(backend, kernels, block, &setup, secondary.as_ref(), scratch)?;
     #[cfg(feature = "block-evidence")]
     if capture {
         record_residual(plane_id, x, y, block_size, residual, true);

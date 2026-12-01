@@ -342,9 +342,9 @@ fn preflight(
     {
         return Err(CoeffBaseDerivedLevelPassError::UnsupportedToolClass.into());
     }
-    if usize::from(input.lines.plane) != input.plane {
+    if input.lines.plane != input.plane {
         return Err(TileCoeffStateError::InvalidPlane {
-            plane: usize::from(input.lines.plane),
+            plane: input.lines.plane,
         }
         .into());
     }
@@ -406,10 +406,10 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
             sum_abs1: 0,
             above_dc,
             left_dc,
-            x4: lines.x4 as usize,
-            y4: lines.y4 as usize,
-            w4: usize::from(lines.w4),
-            h4: usize::from(lines.h4),
+            x4: lines.x4,
+            y4: lines.y4,
+            w4: lines.w4,
+            h4: lines.h4,
         },
         lossless: input.lossless,
     };
