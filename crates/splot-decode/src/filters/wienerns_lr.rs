@@ -105,6 +105,8 @@ fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
 pub(crate) struct FrameFilterRecords {
     pub(crate) deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
     pub(crate) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
+    /// Whether any luma / chroma deblock block carries `sub_pu_size.is_some()`.
+    pub(crate) has_deblock_sub_pu: [bool; 2],
     pub(crate) tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
     pub(crate) lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
     pub(crate) lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
@@ -190,6 +192,9 @@ impl FrameFilterRecords {
         self.deblock_blocks.append(&mut other.deblock_blocks);
         self.chroma_deblock_blocks
             .append(&mut other.chroma_deblock_blocks);
+        self.has_deblock_sub_pu[0] |= other.has_deblock_sub_pu[0];
+        self.has_deblock_sub_pu[1] |= other.has_deblock_sub_pu[1];
+        other.has_deblock_sub_pu = [false; 2];
         self.tx_skip_records.append(&mut other.tx_skip_records);
         self.lr_source_blocks.append(&mut other.lr_source_blocks);
         self.lr_unit_filters.append(&mut other.lr_unit_filters);
@@ -198,6 +203,7 @@ impl FrameFilterRecords {
     pub(crate) fn clear(&mut self) {
         self.deblock_blocks.clear();
         self.chroma_deblock_blocks.clear();
+        self.has_deblock_sub_pu = [false; 2];
         self.tx_skip_records.clear();
         self.lr_source_blocks.clear();
         self.lr_unit_filters.clear();

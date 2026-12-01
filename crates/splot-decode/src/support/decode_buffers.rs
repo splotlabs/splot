@@ -162,6 +162,7 @@ pub(crate) struct DecodeBuffers {
     trajectory_scratch: BufferPool<OwnedTrajectoryScratch>,
     trajectory_fields: BufferPool<OwnedTrajectoryFields>,
     temporal_cells: Arc<TemporalCellPool>,
+    deblock_grids: BufferPool<crate::filters::deblock::DeblockGridStorage>,
 }
 
 impl core::fmt::Debug for DecodeBuffers {
@@ -317,6 +318,15 @@ impl DecodeBuffers {
 
     pub(crate) fn temporal_cells(&self) -> &Arc<TemporalCellPool> {
         &self.temporal_cells
+    }
+
+    pub(crate) fn take_deblock_grids(&self) -> crate::filters::deblock::DeblockGridStorage {
+        self.deblock_grids.take().unwrap_or_default()
+    }
+
+    pub(crate) fn give_deblock_grids(&self, grids: crate::filters::deblock::DeblockGridStorage) {
+        let bytes = grids.capacity_bytes();
+        self.deblock_grids.give(grids, bytes);
     }
 }
 

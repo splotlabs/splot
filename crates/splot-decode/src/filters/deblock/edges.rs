@@ -219,6 +219,24 @@ const fn size_code(size: u32) -> u32 {
 }
 
 impl PassEdges {
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.edges
+            .capacity()
+            .saturating_mul(size_of::<DeblockEdge>())
+            .saturating_add(
+                (self.controls[0].0.capacity()
+                    + self.controls[1].0.capacity()
+                    + self.marks.capacity())
+                .saturating_mul(size_of::<u16>()),
+            )
+            .saturating_add(self.seen.capacity().saturating_mul(size_of::<(
+                MiCell,
+                MiCell,
+                DeblockEdge,
+            )>()))
+            .saturating_add(self.live.capacity() + self.repeat.capacity())
+    }
+
     /// This storage for the next frame, whose tiles may differ.
     pub(super) fn for_frame(mut self) -> Self {
         for (controls, _) in &mut self.controls {
@@ -381,7 +399,6 @@ impl PassEdges {
                             continue;
                         }
                         let prev = grid.record::<PLANE>(id, r, c)?;
-                        // Sub-PU edges of one record are alike unless a tile or frame edge clips.
                         let run = ids[col_index..end].iter().take_while(|&&cell| cell == id);
                         let cells = col_index..col_index + run.count();
                         col_index = cells.end;

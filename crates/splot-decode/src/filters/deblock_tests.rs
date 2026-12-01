@@ -16,7 +16,7 @@ fn build_mi_grid(
 ) -> Result<MiGridStorage, DeblockError> {
     let mut grid = MiGridStorage::new(mi_cols, storage);
     grid.reset(mi_rows)?;
-    grid.fill(blocks, 0, mi_rows)?;
+    grid.fill((mi_rows, mi_cols), blocks, 0)?;
     Ok(grid)
 }
 
@@ -25,10 +25,10 @@ fn overlay_mi_grid(
     (mi_rows, mi_cols): (usize, usize),
     (sub_x, sub_y): (usize, usize),
     storage: &mut Vec<MiCell>,
-) -> Result<ChromaMiGridStorage, DeblockError> {
-    let mut grid = ChromaMiGridStorage::new(mi_cols, (sub_x, sub_y), storage);
+) -> Result<MiGridStorage, DeblockError> {
+    let mut grid = MiGridStorage::new_chroma(mi_cols, (sub_x, sub_y), storage);
     grid.reset(mi_rows)?;
-    grid.fill(mi_cols, blocks, 0, mi_rows)?;
+    grid.fill((mi_rows, mi_cols), blocks, 0)?;
     Ok(grid)
 }
 
@@ -534,7 +534,9 @@ fn owned_deblock_records_return_on_finish_and_keep_their_storage() {
             grids: crate::filters::deblock::DeblockGridStorage::default(),
             blocks: owned_blocks,
             chroma: blocks.clone(),
+            has_sub_pu: [false; 2],
             bru_modes: None,
+            buffers: None,
         },
         mi_rows,
         mi_cols,
@@ -946,7 +948,7 @@ fn edge_test_grid_with_metadata(curr_skip: bool, prediction_boundary: bool) -> M
     let mut cells = vec![MiCell::default(); 4 * 16];
     cells[4].base = 1;
     cells[5].base = 2;
-    let storage = Box::leak(Box::new(MiGridStorage { mi_cols: 16, cells }));
+    let storage = Box::leak(Box::new(MiGridStorage::from_cells(16, cells)));
     MiGrid::new(storage, None, blocks, &[])
 }
 
@@ -2037,4 +2039,356 @@ fn chroma_pass_uses_4x4_tx_for_sub8_luma_records() {
         ws.reconstructed_sample(PlaneId::U, 1, 4).unwrap(),
         "sub-8x8 luma records still have a 4x4 chroma transform",
     );
+}
+
+#[test]
+fn streamed_facts_direct_paint_drops_records_and_matches_full_frame_oracle() {
+    let (mi_rows, mi_cols) = (192, 32);
+    let (width, height) = (mi_cols * MI_SIZE, mi_rows * MI_SIZE);
+    let mut blocks = Vec::new();
+    let mut chroma = Vec::new();
+    let mut r = 0;
+    let mut idx = 0usize;
+    while r < mi_rows {
+        let h = if r == 124 { 8 } else { 4 };
+        let h = h.min(mi_rows - r);
+        let mut c = 0;
+        while c < mi_cols {
+            let w = if (r / 4 + c / 4) % 2 == 0 { 4 } else { 8 };
+            let w = w.min(mi_cols - c);
+            let tx = match (w, h) {
+                (4, 4) => 2,
+                (8, 4) => 10,
+                (4, 8) => 9,
+                _ => 3,
+            };
+            let block = DeblockBlock {
+                r: r as u16,
+                c: c as u16,
+                n4w: w as u8,
+                n4h: h as u8,
+                tx,
+                skip: idx.is_multiple_of(5),
+                lossless: idx.is_multiple_of(17),
+                qindex: 90 + ((idx * 13) % 120) as u16,
+                prediction: prediction(r, c, tx as usize),
+                sub_pu_size: None,
+            };
+            blocks.push(block);
+            chroma.push(DeblockBlock {
+                qindex: 80 + ((idx * 17) % 110) as u16,
+                ..block
+            });
+            c += w;
+            idx += 1;
+        }
+        r += h;
+    }
+
+    let params = filter([true; 4]);
+    let mut expected = patterned_yuv420_workspace(width, height);
+    let luma_facts = plane_facts(&blocks, None, (mi_rows, mi_cols));
+    let chroma_facts = plane_facts(&blocks, Some(&chroma), (mi_rows, mi_cols));
+    let mut dummy_storage = DeblockGridStorage::default();
+    let dummy_base = MiGridStorage::new(mi_cols, &mut dummy_storage);
+    for (plane, facts) in [(0, &luma_facts), (1, &chroma_facts), (2, &chroma_facts)] {
+        let plane_id = plane_index_to_id(plane);
+        let grid = MiGrid {
+            facts: Some(facts),
+            ..MiGrid::new(&dummy_base, None, &blocks, &chroma)
+        };
+        with_plane_band(&mut expected, plane_id, |band| {
+            let mut edges = PassEdges::default();
+            for pass in [0, 1] {
+                let plane_pass = PlanePass::active(
+                    plane,
+                    pass,
+                    params,
+                    DeblockQuantDeltas::ZERO,
+                    BitDepth::Eight,
+                    PixelFormat::Yuv420,
+                    &(0..mi_rows),
+                )
+                .unwrap();
+                let geometry = PassGeometry {
+                    mi_rows,
+                    mi_cols,
+                    tile_starts: None,
+                    disable_loopfilters_across_tiles: false,
+                    width: band.width,
+                    height: band.height,
+                };
+                crate::test_support::with_auto_backend!(backend => {
+                    edges.build(backend, &grid, &plane_pass, &geometry).unwrap();
+                    let mut ctx = PlaneCtx::new(band).unwrap();
+                    if pass == 0 {
+                        edges.apply::<u8, 0>(backend, &mut ctx, BitDepth::Eight).unwrap();
+                    } else {
+                        edges.apply::<u8, 1>(backend, &mut ctx, BitDepth::Eight).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    let mut batch_ws = patterned_yuv420_workspace(width, height);
+    let mut batch_source = source_from_workspace(&mut batch_ws);
+    let mut batch_plan = FrameDeblock::prepare(
+        &blocks,
+        &chroma,
+        mi_rows,
+        mi_cols,
+        params,
+        None,
+        false,
+        DeblockQuantDeltas::ZERO,
+        (1, 1),
+        &mut DeblockGridStorage::default(),
+    )
+    .unwrap();
+    crate::test_support::with_auto_backend!(backend => {
+        batch_plan
+            .advance_source(backend, &mut batch_source, mi_rows, BitDepth::Eight)
+            .unwrap();
+    });
+    copy_rows_to_workspace(&mut batch_source, &mut batch_ws);
+    assert_workspace_samples_eq(&batch_ws, &expected);
+
+    let mut streamed_ws = patterned_yuv420_workspace(width, height);
+    let mut streamed_source = source_from_workspace(&mut streamed_ws);
+    let mut streamed_plan = FrameDeblock::prepare(
+        &[],
+        &[],
+        mi_rows,
+        mi_cols,
+        params,
+        None,
+        false,
+        DeblockQuantDeltas::ZERO,
+        (1, 1),
+        &mut DeblockGridStorage::default(),
+    )
+    .unwrap();
+    streamed_plan.arm_streamed_facts().unwrap();
+    let mut max_retained_luma = 0usize;
+    let mut max_retained_chroma = 0usize;
+    for sb_row in 0..(mi_rows / 16) {
+        let row_start = sb_row * 16;
+        let row_end = row_start + 16;
+        let mut luma_part: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|b| (b.r as usize) >= row_start && (b.r as usize) < row_end)
+            .collect();
+        let mut chroma_part: Vec<_> = chroma
+            .iter()
+            .copied()
+            .filter(|b| (b.r as usize) >= row_start && (b.r as usize) < row_end)
+            .collect();
+        streamed_plan.append_records(&mut luma_part, &mut chroma_part);
+        let advance = if row_end == mi_rows {
+            mi_rows
+        } else {
+            row_end - 6
+        };
+        crate::test_support::with_auto_backend!(backend => {
+            streamed_plan
+                .advance_source(backend, &mut streamed_source, advance, BitDepth::Eight)
+                .unwrap();
+        });
+        max_retained_luma = max_retained_luma.max(streamed_plan.records.blocks.len());
+        max_retained_chroma = max_retained_chroma.max(streamed_plan.records.chroma.len());
+    }
+    copy_rows_to_workspace(&mut streamed_source, &mut streamed_ws);
+    assert_workspace_samples_eq(&streamed_ws, &expected);
+    assert_eq!(
+        max_retained_luma, 0,
+        "streamed mode with armed facts should retain zero blocks when allow_df_sub_pu is false"
+    );
+    assert_eq!(
+        max_retained_chroma, 0,
+        "streamed mode with armed facts should retain zero chroma blocks when allow_df_sub_pu is false"
+    );
+}
+
+#[test]
+fn mi_grid_storage_allocates_lazily_only_when_sub_pu_block_arrives() {
+    let (mi_rows, mi_cols) = (160, 32);
+    let (width, height) = (mi_cols * MI_SIZE, mi_rows * MI_SIZE);
+    let mut params = filter([true; 4]);
+    params.allow_df_sub_pu = true;
+
+    let plain_blocks = deblock_blocks(mi_rows, mi_cols);
+    let mut ws_plain = patterned_yuv420_workspace(width, height);
+    let mut source_plain = source_from_workspace(&mut ws_plain);
+    let mut plan_plain = FrameDeblock::prepare(
+        &plain_blocks,
+        &plain_blocks,
+        mi_rows,
+        mi_cols,
+        params,
+        None,
+        false,
+        DeblockQuantDeltas::ZERO,
+        (1, 1),
+        &mut DeblockGridStorage::default(),
+    )
+    .unwrap();
+    crate::test_support::with_auto_backend!(backend => {
+        plan_plain
+            .advance_source(backend, &mut source_plain, mi_rows, BitDepth::Eight)
+            .unwrap();
+    });
+    assert_eq!(plan_plain.grid.cells.capacity(), 0);
+    assert_eq!(
+        plan_plain
+            .chroma
+            .as_ref()
+            .map_or(0, |grid| grid.cells.capacity()),
+        0
+    );
+
+    let mut sub_pu_blocks = plain_blocks.clone();
+    for block in &mut sub_pu_blocks {
+        if block.r >= 96 && block.c < 16 {
+            block.sub_pu_size = Some(DeblockSubPuSize::square(8));
+        }
+    }
+    let mut expected_ws = patterned_yuv420_workspace(width, height);
+    let mut expected_source = source_from_workspace(&mut expected_ws);
+    let mut expected_plan = FrameDeblock::prepare(
+        &sub_pu_blocks,
+        &sub_pu_blocks,
+        mi_rows,
+        mi_cols,
+        params,
+        None,
+        false,
+        DeblockQuantDeltas::ZERO,
+        (1, 1),
+        &mut DeblockGridStorage::default(),
+    )
+    .unwrap();
+    crate::test_support::with_auto_backend!(backend => {
+        expected_plan
+            .advance_source(backend, &mut expected_source, mi_rows, BitDepth::Eight)
+            .unwrap();
+    });
+    copy_rows_to_workspace(&mut expected_source, &mut expected_ws);
+
+    let mut streamed_ws = patterned_yuv420_workspace(width, height);
+    let mut streamed_source = source_from_workspace(&mut streamed_ws);
+    let mut streamed_plan = FrameDeblock::prepare(
+        &[],
+        &[],
+        mi_rows,
+        mi_cols,
+        params,
+        None,
+        false,
+        DeblockQuantDeltas::ZERO,
+        (1, 1),
+        &mut DeblockGridStorage::default(),
+    )
+    .unwrap();
+    streamed_plan.arm_streamed_facts().unwrap();
+    for sb_row in 0..(mi_rows / 16) {
+        let row_start = sb_row * 16;
+        let row_end = row_start + 16;
+        let mut luma_part: Vec<_> = sub_pu_blocks
+            .iter()
+            .copied()
+            .filter(|b| (b.r as usize) >= row_start && (b.r as usize) < row_end)
+            .collect();
+        let mut chroma_part = luma_part.clone();
+        streamed_plan.append_records(&mut luma_part, &mut chroma_part);
+        let advance = if row_end == mi_rows {
+            mi_rows
+        } else {
+            row_end - 6
+        };
+        crate::test_support::with_auto_backend!(backend => {
+            streamed_plan
+                .advance_source(backend, &mut streamed_source, advance, BitDepth::Eight)
+                .unwrap();
+        });
+        if row_start < 96 {
+            assert_eq!(streamed_plan.grid.cells.capacity(), 0);
+        } else {
+            assert!(streamed_plan.grid.cells.capacity() > 0);
+        }
+    }
+    copy_rows_to_workspace(&mut streamed_source, &mut streamed_ws);
+    assert_workspace_samples_eq(&streamed_ws, &expected_ws);
+}
+
+#[test]
+fn streamed_deblock_populates_lossless_block_grid_identically_to_full_frame() {
+    let (mi_rows, mi_cols) = (80, 32);
+    let (width, height) = (mi_cols * MI_SIZE, mi_rows * MI_SIZE);
+    let mut luma_blocks = deblock_blocks(mi_rows, mi_cols);
+    let mut chroma_blocks = deblock_blocks(mi_rows, mi_cols);
+    for (i, block) in luma_blocks.iter_mut().enumerate() {
+        block.lossless = i % 7 == 0;
+    }
+    for (i, block) in chroma_blocks.iter_mut().enumerate() {
+        block.lossless = i % 11 == 0;
+    }
+    let expected = crate::filters::lossless::LosslessBlockGrid::from_deblock_blocks(
+        mi_rows,
+        mi_cols,
+        &luma_blocks,
+        &chroma_blocks,
+    )
+    .unwrap();
+
+    let mut plan = FrameDeblock::prepare(
+        &[],
+        &[],
+        mi_rows,
+        mi_cols,
+        filter([true; 4]),
+        None,
+        false,
+        DeblockQuantDeltas::ZERO,
+        (1, 1),
+        &mut DeblockGridStorage::default(),
+    )
+    .unwrap();
+    plan.enable_lossless_grid(Default::default()).unwrap();
+    plan.arm_streamed_facts().unwrap();
+    let mut ws = patterned_yuv420_workspace(width, height);
+    let mut source = source_from_workspace(&mut ws);
+    for sb_row in 0..(mi_rows / 16) {
+        let row_start = sb_row * 16;
+        let row_end = row_start + 16;
+        let mut luma_part: Vec<_> = luma_blocks
+            .iter()
+            .copied()
+            .filter(|b| (b.r as usize) >= row_start && (b.r as usize) < row_end)
+            .collect();
+        let mut chroma_part: Vec<_> = chroma_blocks
+            .iter()
+            .copied()
+            .filter(|b| (b.r as usize) >= row_start && (b.r as usize) < row_end)
+            .collect();
+        plan.append_records(&mut luma_part, &mut chroma_part);
+        let advance = if row_end == mi_rows {
+            mi_rows
+        } else {
+            row_end - 6
+        };
+        crate::test_support::with_auto_backend!(backend => {
+            plan.advance_source(backend, &mut source, advance, BitDepth::Eight)
+                .unwrap();
+        });
+    }
+    let actual = plan.take_lossless_grid().expect("streamed lossless grid");
+    assert_eq!(actual, expected);
+    assert!(actual.cdef_luma_lossless(luma_blocks[0].r as usize, luma_blocks[0].c as usize));
+    assert!(!actual.cdef_luma_lossless(luma_blocks[1].r as usize, luma_blocks[1].c as usize));
+    assert!(actual.cdef_chroma_lossless(chroma_blocks[0].r as usize, chroma_blocks[0].c as usize));
+    assert!(!actual.cdef_chroma_lossless(chroma_blocks[1].r as usize, chroma_blocks[1].c as usize));
+    assert!(plan.records.blocks.is_empty());
+    assert!(plan.records.chroma.is_empty());
 }

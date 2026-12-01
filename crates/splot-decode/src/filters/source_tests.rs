@@ -4,7 +4,10 @@
 //! Selection and retention policies for the filter-source buffer caches.
 
 use super::StripeInitialization::CopyAll;
-use super::{DeblockedWindow, FramePlane, StripePlane, take_stripe_sample_buffer, window_bounds};
+use super::{
+    DeblockedFringes, DeblockedWindow, FramePlane, StripePlane, take_stripe_sample_buffer,
+    window_bounds,
+};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneId,
     PlaneRect, PlaneSize,
@@ -111,6 +114,23 @@ fn stripe_windows_cover_first_middle_and_terminal_margins_for_all_formats() {
     }
 }
 
+fn capture_and_materialize(
+    progress: &Arc<crate::pipeline::frame_progress::FrameProgress<u16>>,
+    rows: &mut crate::pipeline::frame_progress::FrontierRows<u16>,
+    carry: &mut DeblockedWindow<u16>,
+    window: &mut DeblockedWindow<u16>,
+    (stripe, luma, margin): (usize, (usize, usize), usize),
+    (read, skip, edges): ([bool; 3], [bool; 3], [bool; 3]),
+) -> crate::Result<DeblockedFringes<u16>> {
+    let sub_y = usize::from(rows.info().pixel_format().subsampling_y());
+    let mut fringes = DeblockedFringes::default();
+    fringes.capture_fringes(rows, carry, luma, margin, read, skip)?;
+    let mut lease = progress.direct_stripe(stripe).expect("stripe lease");
+    let target = lease.take_target().expect("stripe target");
+    window.materialize_from_fringes(&fringes, &target, luma, margin, read, skip, edges, sub_y)?;
+    Ok(fringes)
+}
+
 #[test]
 fn unread_window_planes_hold_no_rows_and_a_later_read_fails_closed() {
     let pattern = |y: usize| {
@@ -119,91 +139,90 @@ fn unread_window_planes_hold_no_rows_and_a_later_read_fails_closed() {
             .collect::<Vec<_>>()
     };
     let stripes = [(0, 56), (56, 120), (120, 129)];
-    for slide in [false, true] {
-        let (_progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
-        assert!(rows.publish_final_rows(129));
-        let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
-        for (start, end) in stripes {
-            let carry = (!slide).then_some(&mut carry);
-            window
-                .copy_window(
-                    &mut rows,
-                    carry,
-                    (start, end),
-                    2,
-                    [true, false, false],
-                    [false; 3],
-                    [false; 3],
-                )
-                .expect("luma-only stripe window");
-            let planes = window.planes().expect("window planes");
-            let (first, last) = window_bounds((start, end), 0, 2, 129).expect("luma bounds");
-            for y in first..last {
-                assert_eq!(planes.y.row(y), Some(pattern(y).as_slice()));
-            }
-            for plane in [planes.u.expect("u plane"), planes.v.expect("v plane")] {
-                assert!(plane.samples().is_empty());
-                assert!((0..65).all(|y| plane.row(y).is_none()));
-            }
+    let (progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(129));
+    let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
+    for (stripe, &(start, end)) in stripes.iter().enumerate() {
+        let fringes = capture_and_materialize(
+            &progress,
+            &mut rows,
+            &mut carry,
+            &mut window,
+            (stripe, (start, end), 2),
+            ([true, false, false], [false; 3], [false; 3]),
+        )
+        .expect("luma-only stripe window");
+        assert_eq!(fringes.plane_row_counts(PlaneId::U), Some((0, 0)));
+        assert_eq!(fringes.plane_row_counts(PlaneId::V), Some((0, 0)));
+        let planes = window.planes().expect("window planes");
+        let (first, last) = window_bounds((start, end), 0, 2, 129).expect("luma bounds");
+        for y in first..last {
+            assert_eq!(planes.y.row(y), Some(pattern(y).as_slice()));
         }
-        let (_progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
-        assert!(rows.publish_final_rows(129));
-        let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
-        window
-            .copy_window(
-                &mut rows,
-                Some(&mut carry),
-                stripes[0],
-                2,
-                [true, false, false],
-                [false; 3],
-                [false; 3],
-            )
-            .expect("luma-only stripe window");
-        let carry = (!slide).then_some(&mut carry);
-        assert!(
-            window
-                .copy_window(
-                    &mut rows, carry, stripes[1], 2, [true; 3], [false; 3], [false; 3]
-                )
-                .is_err()
-        );
+        for plane in [planes.u.expect("u plane"), planes.v.expect("v plane")] {
+            assert!(plane.samples().is_empty());
+            assert!((0..65).all(|y| plane.row(y).is_none()));
+        }
     }
+    let (progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(129));
+    let (mut fringes, mut carry) = (DeblockedFringes::default(), DeblockedWindow::default());
+    fringes
+        .capture_fringes(
+            &mut rows,
+            &mut carry,
+            stripes[0],
+            2,
+            [true, false, false],
+            [false; 3],
+        )
+        .expect("luma-only stripe fringe");
+    assert!(
+        fringes
+            .capture_fringes(&mut rows, &mut carry, stripes[1], 2, [true; 3], [false; 3])
+            .is_err()
+    );
 }
 
 #[test]
-fn skipped_window_planes_keep_only_the_rows_the_next_stripe_shares() {
+fn skipped_window_planes_hold_no_fringe_rows_but_carry_for_next_stripe() {
     let pattern = |y: usize| {
         (0..16)
             .map(|x| ((y * 17 + x * 3) & 255) as u16)
             .collect::<Vec<_>>()
     };
-    for slide in [false, true] {
-        let (_progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
-        assert!(rows.publish_final_rows(129));
-        let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
-        for ((start, end), skip) in [((0, 56), true), ((56, 120), false), ((120, 129), true)] {
-            let carry = (!slide).then_some(&mut carry);
-            window
-                .copy_window(
-                    &mut rows,
-                    carry,
-                    (start, end),
-                    2,
-                    [true; 3],
-                    [false, skip, skip],
-                    [false; 3],
-                )
-                .expect("stripe window");
-            let planes = window.planes().expect("window planes");
-            let (first, last) = window_bounds((start, end), 0, 2, 129).expect("luma bounds");
-            assert!((first..last).all(|y| planes.y.row(y) == Some(pattern(y).as_slice())));
-            let (first, last) = window_bounds((start, end), 1, 2, 65).expect("chroma bounds");
-            let tail = ((end >> 1) - 2).clamp(first, last);
-            for plane in [planes.u.expect("u plane"), planes.v.expect("v plane")] {
-                let held = if skip { tail } else { first };
-                assert_eq!((plane.origin_y(), plane.end_y()), (held, last));
-                assert!((held..last).all(|y| plane.row(y) == Some(&pattern(y)[..8])));
+    let stripes = [(0, 56), (56, 120), (120, 129)];
+    let (progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(129));
+    let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
+    for (stripe, ((start, end), skip)) in stripes.into_iter().zip([true, false, true]).enumerate() {
+        let fringes = capture_and_materialize(
+            &progress,
+            &mut rows,
+            &mut carry,
+            &mut window,
+            (stripe, (start, end), 2),
+            ([true; 3], [false, skip, skip], [false; 3]),
+        )
+        .expect("stripe window");
+        let planes = window.planes().expect("window planes");
+        let (first, last) = window_bounds((start, end), 0, 2, 129).expect("luma bounds");
+        assert!((first..last).all(|y| planes.y.row(y) == Some(pattern(y).as_slice())));
+        let (first, last) = window_bounds((start, end), 1, 2, 65).expect("chroma bounds");
+        for (id, plane) in [
+            (PlaneId::U, planes.u.expect("u plane")),
+            (PlaneId::V, planes.v.expect("v plane")),
+        ] {
+            if skip {
+                assert_eq!(fringes.plane_row_counts(id), Some((0, 0)));
+                assert!(plane.samples().is_empty());
+            } else {
+                assert_eq!(fringes.plane_row_counts(id), Some((2, 2)));
+                assert_eq!((plane.origin_y(), plane.end_y()), (first, last));
+                assert!((first..last).all(|y| plane.row(y) == Some(&pattern(y)[..8])));
             }
         }
     }
@@ -216,24 +235,27 @@ fn edge_windows_hold_the_first_and_last_block_rows_and_carry_the_shared_rows() {
             .map(|x| ((y * 17 + x * 3) & 255) as u16)
             .collect::<Vec<_>>()
     };
-    let (_progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
+    let stripes = [(0, 56), (56, 120), (120, 129)];
+    let (progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 129));
+    progress.begin(&stripes).expect("stripe geometry");
     assert!(rows.publish_final_rows(129));
     let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
-    for ((start, end), gaps) in [
+    for (stripe, ((start, end), gaps)) in [
         ((0, 56), [(10, 46), (6, 22)]),
         ((56, 120), [(66, 110), (34, 54)]),
-    ] {
-        window
-            .copy_window(
-                &mut rows,
-                Some(&mut carry),
-                (start, end),
-                2,
-                [true; 3],
-                [false; 3],
-                [true; 3],
-            )
-            .expect("edge window");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        capture_and_materialize(
+            &progress,
+            &mut rows,
+            &mut carry,
+            &mut window,
+            (stripe, (start, end), 2),
+            ([true; 3], [false; 3], [true; 3]),
+        )
+        .expect("edge window");
         let planes = window.planes().expect("window planes");
         let views = [
             planes.y,
@@ -264,17 +286,15 @@ fn edge_windows_hold_the_first_and_last_block_rows_and_carry_the_shared_rows() {
             assert_eq!(both.covering(first, last).origin_y(), first);
         }
     }
-    window
-        .copy_window(
-            &mut rows,
-            Some(&mut carry),
-            (120, 129),
-            2,
-            [true; 3],
-            [false; 3],
-            [true; 3],
-        )
-        .expect("short stripe window");
+    capture_and_materialize(
+        &progress,
+        &mut rows,
+        &mut carry,
+        &mut window,
+        (2, (120, 129), 2),
+        ([true; 3], [false; 3], [true; 3]),
+    )
+    .expect("short stripe window");
     assert!(window.lower(PlaneId::Y).is_none());
     let luma = window.planes().expect("window planes").y;
     assert!((118..129).all(|y| luma.row(y) == Some(pattern(y, 16).as_slice())));
@@ -287,6 +307,7 @@ fn edge_windows_hold_the_first_and_last_block_rows_and_carry_the_shared_rows() {
 #[test]
 fn every_cdef_block_row_reads_one_span() {
     let height = 129;
+    let stripes = [(0, 56), (56, height)];
     for format in [
         PixelFormat::Monochrome,
         PixelFormat::Yuv420,
@@ -295,22 +316,21 @@ fn every_cdef_block_row_reads_one_span() {
     ] {
         let workspace = workspace_with_format(16, height, format);
         for (margin, edges) in [(2, true), (10, false)] {
-            let (_progress, mut rows) =
+            let (progress, mut rows) =
                 crate::test_support::frontier_rows(workspace_with_format(16, height, format));
+            progress.begin(&stripes).expect("stripe geometry");
             assert!(rows.publish_final_rows(height));
             let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
-            for (start, end) in [(0, 56), (56, height)] {
-                window
-                    .copy_window(
-                        &mut rows,
-                        Some(&mut carry),
-                        (start, end),
-                        margin,
-                        [true; 3],
-                        [false; 3],
-                        [edges; 3],
-                    )
-                    .expect("stripe window");
+            for (stripe, &(start, end)) in stripes.iter().enumerate() {
+                capture_and_materialize(
+                    &progress,
+                    &mut rows,
+                    &mut carry,
+                    &mut window,
+                    (stripe, (start, end), margin),
+                    ([true; 3], [false; 3], [edges; 3]),
+                )
+                .expect("stripe window");
                 let planes = window.planes().expect("window planes");
                 for (plane, top) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().zip([
                     Some(planes.y),
@@ -358,6 +378,162 @@ fn every_cdef_block_row_reads_one_span() {
             }
         }
     }
+}
+
+#[test]
+fn short_stripe_carry_preserves_rows_across_stripes_shorter_than_margin() {
+    let pattern = |y: usize, width: usize| {
+        (0..width)
+            .map(|x| ((y * 17 + x * 3) & 255) as u16)
+            .collect::<Vec<_>>()
+    };
+    let stripes = [(0, 16), (16, 20), (20, 40)];
+    let (progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 40));
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(40));
+    let (mut window, mut carry) = (DeblockedWindow::default(), DeblockedWindow::default());
+    for (stripe, &(start, end)) in stripes.iter().enumerate() {
+        let mut fringes = DeblockedFringes::default();
+        fringes
+            .capture_fringes(
+                &mut rows,
+                &mut carry,
+                (start, end),
+                10,
+                [true; 3],
+                [false; 3],
+            )
+            .expect("short-stripe fringes");
+        let mut lease = progress.direct_stripe(stripe).expect("stripe lease");
+        let mut target = lease.take_target().expect("stripe target");
+        window
+            .materialize_from_fringes(
+                &fringes,
+                &target,
+                (start, end),
+                10,
+                [true; 3],
+                [false; 3],
+                [false; 3],
+                1,
+            )
+            .expect("materialize short stripe");
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            target
+                .take(plane)
+                .expect("plane target")
+                .samples_mut()
+                .fill(0xdead);
+        }
+        let planes = window.planes().expect("window planes");
+        let (y0, y1) = window_bounds((start, end), 0, 10, 40).expect("luma bounds");
+        for y in y0..y1 {
+            assert_eq!(
+                planes.y.row(y),
+                Some(pattern(y, 16).as_slice()),
+                "stripe {stripe} y={y}"
+            );
+        }
+        let (c0, c1) = window_bounds((start, end), 1, 10, 20).expect("chroma bounds");
+        for plane in [planes.u.expect("u"), planes.v.expect("v")] {
+            for y in c0..c1 {
+                assert_eq!(
+                    plane.row(y),
+                    Some(pattern(y, 8).as_slice()),
+                    "stripe {stripe} c={y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fringes_and_materialization_reject_malformed_stripe_bounds() {
+    let stripes = [(0, 16), (16, 32)];
+    let (progress, mut rows) = crate::test_support::frontier_rows(workspace(16, 32));
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(32));
+    let (mut fringes, mut carry, mut window) = (
+        DeblockedFringes::default(),
+        DeblockedWindow::default(),
+        DeblockedWindow::default(),
+    );
+    assert!(
+        fringes
+            .capture_fringes(&mut rows, &mut carry, (16, 16), 2, [true; 3], [false; 3])
+            .is_err()
+    );
+    assert!(
+        fringes
+            .capture_fringes(&mut rows, &mut carry, (20, 16), 2, [true; 3], [false; 3])
+            .is_err()
+    );
+    assert!(
+        fringes
+            .capture_fringes(&mut rows, &mut carry, (0, 40), 2, [true; 3], [false; 3])
+            .is_err()
+    );
+    fringes
+        .capture_fringes(&mut rows, &mut carry, (0, 16), 2, [true; 3], [false; 3])
+        .expect("valid stripe 0");
+    let mut lease = progress.direct_stripe(0).expect("stripe lease");
+    let target = lease.take_target().expect("stripe target");
+    assert!(
+        window
+            .materialize_from_fringes(
+                &fringes,
+                &target,
+                (16, 16),
+                2,
+                [true; 3],
+                [false; 3],
+                [false; 3],
+                1
+            )
+            .is_err()
+    );
+    assert!(
+        window
+            .materialize_from_fringes(
+                &fringes,
+                &target,
+                (16, 8),
+                2,
+                [true; 3],
+                [false; 3],
+                [false; 3],
+                1
+            )
+            .is_err()
+    );
+    assert!(
+        window
+            .materialize_from_fringes(
+                &fringes,
+                &target,
+                (0, 40),
+                2,
+                [true; 3],
+                [false; 3],
+                [false; 3],
+                1
+            )
+            .is_err()
+    );
+    assert!(
+        window
+            .materialize_from_fringes(
+                &fringes,
+                &target,
+                (0, 16),
+                4,
+                [true; 3],
+                [false; 3],
+                [false; 3],
+                1
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -501,4 +677,82 @@ fn take_stripe_sample_buffer_picks_best_fit_without_inflating_small_slots() {
     let got_large = take_stripe_sample_buffer::<u8>(16_384).expect("reused large");
     assert_eq!(got_small.as_ptr(), small_ptr);
     assert_eq!(got_large.as_ptr(), large_ptr);
+}
+
+#[test]
+fn fill_inline_handles_held_gap_skip_and_short_stripe_carry() {
+    let (width, height) = (32, 160);
+    let stripes = [(0, 64), (64, 72), (72, 160)];
+    let source = workspace(width, height);
+    let expected: Vec<Vec<u16>> = [PlaneId::Y, PlaneId::U, PlaneId::V]
+        .into_iter()
+        .map(|plane| {
+            let p = source.plane(plane).unwrap();
+            let (pw, ph) = (p.storage_size().width(), p.storage_size().height());
+            (0..ph)
+                .flat_map(|y| p.rows(y, y + 1).unwrap()[..pw].iter().copied())
+                .collect()
+        })
+        .collect();
+    let (progress, mut rows) = crate::test_support::frontier_rows(source);
+    progress.begin(&stripes).expect("stripe geometry");
+    assert!(rows.publish_final_rows(height));
+
+    let margin = 10;
+    let mut window = DeblockedWindow::default();
+    let configs = [
+        (stripes[0], [false; 3], [true, true, true]),
+        (stripes[1], [true, false, false], [false; 3]),
+        (stripes[2], [false; 3], [false; 3]),
+    ];
+    for (luma, skip, edges) in configs {
+        window
+            .fill_inline(&mut rows, luma, margin, [true; 3], skip, edges)
+            .expect("fill_inline");
+        let planes = window.planes().expect("planes");
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let index = plane.index();
+            if skip[index] {
+                continue;
+            }
+            let shift = usize::from(plane != PlaneId::Y);
+            let pw = width >> shift;
+            let ph = height >> shift;
+            let p_start = luma.0 >> shift;
+            let p_end = luma.1.div_ceil(1 << shift);
+            let win_start = p_start.saturating_sub(margin);
+            let win_end = (p_end + margin).min(ph);
+            let view = match plane {
+                PlaneId::Y => planes.y,
+                PlaneId::U => planes.u.unwrap(),
+                PlaneId::V => planes.v.unwrap(),
+            };
+            let lower = window.lower(plane);
+            let check_row = |y: usize| {
+                let got = if let Some(row) = view.row(y) {
+                    row
+                } else {
+                    lower.and_then(|l| l.row(y)).expect("row in upper or lower")
+                };
+                assert_eq!(
+                    &got[..pw],
+                    &expected[index][y * pw..(y + 1) * pw],
+                    "plane={plane:?} luma={luma:?} row={y}"
+                );
+            };
+            if edges[index] {
+                let block = 8 >> shift;
+                for y in win_start..(p_start + block + margin).min(win_end) {
+                    check_row(y);
+                }
+                for y in p_end.saturating_sub(block + margin).max(win_start)..win_end {
+                    check_row(y);
+                }
+            } else {
+                for y in win_start..win_end {
+                    check_row(y);
+                }
+            }
+        }
+    }
 }
