@@ -663,9 +663,12 @@ fn extended_sdp_propagates_through_large_parent_to_eligible_child() {
 
     assert_eq!(child.b_size.index(), BLOCK_64X64);
     assert!(child.extended_sdp_allowed());
-    assert!(
-        should_read_extended_sdp_region_type(&facts, child, PartitionType::Horz, true).unwrap()
-    );
+    assert!(should_read_extended_sdp_region_type(
+        &facts,
+        child,
+        PartitionType::Horz,
+        true
+    ));
 }
 
 #[test]
@@ -793,7 +796,7 @@ fn extended_sdp_region_type_gate_requires_every_spec_term() {
     facts.enable_extended_sdp = true;
     facts.frame_is_intra = false;
     let gate = |facts: &TilePartitionFrameFacts, call, partition, bru_active| {
-        should_read_extended_sdp_region_type(facts, call, partition, bru_active).unwrap()
+        should_read_extended_sdp_region_type(facts, call, partition, bru_active)
     };
     let child = extended_sdp_child(BLOCK_32X32, PartitionTreeType::Shared, true);
     for partition in [

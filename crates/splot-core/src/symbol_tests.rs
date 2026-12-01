@@ -652,3 +652,30 @@ fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
         Err(Error::InvalidSymbolDecoderState { .. })
     ));
 }
+
+#[test]
+fn compacted_trusted_rate_matches_spec_for_all_u16_states() {
+    for state in 0..=u16::MAX {
+        let masked = usize::from(state) & ((1 << (CDF_COUNT_SHIFT + 6)) - 1);
+        let index = masked & RATE_INDEX_MASK as usize;
+        let list = if index < PARA_ADJUSTMENT_LIST.len() {
+            index
+        } else {
+            0
+        };
+        let count = masked >> CDF_COUNT_SHIFT;
+        let time_interval = if count > 31 {
+            2
+        } else {
+            usize::from(count > 15)
+        };
+        let expected_1 = (3 + time_interval as i32 + 1 + PARA_ADJUSTMENT_LIST[list][time_interval])
+            as u32
+            | (u32::from(count < 32) << CDF_COUNT_SHIFT);
+        let expected_2 = (3 + time_interval as i32 + 2 + PARA_ADJUSTMENT_LIST[list][time_interval])
+            as u32
+            | (u32::from(count < 32) << CDF_COUNT_SHIFT);
+        assert_eq!(trusted_rate::<2>(state), expected_1, "state={state:#x}");
+        assert_eq!(trusted_rate::<4>(state), expected_2, "state={state:#x}");
+    }
+}

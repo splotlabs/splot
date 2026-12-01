@@ -167,14 +167,14 @@ impl EncoderInterTile {
     /// The `use_intrabc` and `skip_txfm` contexts of `frontier` in an inter
     /// frame, from the neighbour context as the decoder reads them.
     #[inline(never)]
-    fn grid_intrabc_contexts(&self, frontier: &DecodeBlockFrontier) -> Result<IntrabcContexts> {
-        let block = self.block(frontier, (SINGLE_REF_FRAME0, None))?;
+    fn grid_intrabc_contexts(&self, frontier: &DecodeBlockFrontier) -> IntrabcContexts {
+        let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         let neighbour = block_neighbour_ctx(&self.grid, &block);
-        Ok(IntrabcContexts {
+        IntrabcContexts {
             use_intrabc: neighbour.intrabc_ctx(),
             skip: neighbour.skip_ctx(),
             morph_pred: 0,
-        })
+        }
     }
 
     /// `(allow_global_intrabc, allow_local_intrabc)` of the frame with the
@@ -218,7 +218,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         prelude: IntrabcBlockPrelude,
     ) -> Result<()> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         match &mut self.intrabc {
             Some(state) => state.record_block(frontier.r, frontier.c, n4w, n4h, prelude),
             None => Ok(()),
@@ -231,12 +231,12 @@ impl EncoderInterTile {
         &self,
         frontier: &DecodeBlockFrontier,
     ) -> Result<Option<IntrabcContexts>> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         if !intrabc_use_coded(&self.core, frontier, n4w, n4h) {
             return Ok(None);
         }
         let Some(state) = &self.intrabc else {
-            return self.grid_intrabc_contexts(frontier).map(Some);
+            return Ok(Some(self.grid_intrabc_contexts(frontier)));
         };
         let (r, c) = (frontier.r, frontier.c);
         Ok(Some(IntrabcContexts {
@@ -257,9 +257,9 @@ impl EncoderInterTile {
         &mut self,
         frontier: &DecodeBlockFrontier,
     ) -> Result<Vec<MotionVector>> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let max = self.max_bvp_drl_bits_minus_1()?;
-        let block = self.block(frontier, (INTRABC_REF_FRAME, None))?;
+        let block = self.block(frontier, (INTRABC_REF_FRAME, None));
         self.reset_banks(&block);
         let geometry = IntrabcBlockGeometry::from_frontier(frontier, n4w, n4h);
         let grid = &self.grid;
@@ -304,7 +304,7 @@ impl EncoderInterTile {
         morph: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let info = IntrabcInfo {
             morph_pred: morph,
             block_mv: mv,
@@ -346,7 +346,7 @@ impl EncoderInterTile {
         mv: MotionVector,
         (morph, skip): (bool, bool),
     ) -> Result<()> {
-        let block = self.block(frontier, (INTRABC_REF_FRAME, None))?;
+        let block = self.block(frontier, (INTRABC_REF_FRAME, None));
         self.grid.record_flags(
             block.mi_row,
             block.mi_col,

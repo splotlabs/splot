@@ -94,14 +94,14 @@ fn multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized() {
         type Command = ();
         type Error = crate::DecodeError;
 
-        fn decode_leaf<const ACTIVE: bool>(
+        fn decode_leaf(
             &mut self,
             work_unit: &mut DecodeTileWorkUnit,
             symbols: &mut SymbolDecoder<'payload>,
             frontier: &DecodeBlockFrontier,
             _neighbours: LeafNeighbours<'_>,
         ) -> crate::Result<(GeneralIntraLeafMode, ())> {
-            self.visited.push(ACTIVE);
+            self.visited.push(frontier.bru_active());
             self.gdf_state
                 .read_for_block(work_unit, symbols, frontier, ByteOffset::new(0))?;
             self.ccso_state

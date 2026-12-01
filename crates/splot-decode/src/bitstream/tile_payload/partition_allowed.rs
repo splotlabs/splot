@@ -35,11 +35,11 @@ struct BlockGeometry {
 }
 
 impl BlockGeometry {
-    fn new(block_size: BlockSize) -> Result<Self, PartitionAllowedError> {
-        Ok(Self {
-            wide_4x4: block_size.num_4x4_wide()?,
-            high_4x4: block_size.num_4x4_high()?,
-        })
+    const fn new(block_size: BlockSize) -> Self {
+        Self {
+            wide_4x4: block_size.num_4x4_wide(),
+            high_4x4: block_size.num_4x4_high(),
+        }
     }
 
     const fn half_wide_4x4(self) -> usize {
@@ -368,21 +368,21 @@ pub(crate) fn get_plane_residual_size(
     plane: usize,
     subsampling_x: bool,
     subsampling_y: bool,
-) -> Result<Option<BlockSize>, PartitionAllowedError> {
+) -> Option<BlockSize> {
     let subx = plane > 0 && subsampling_x;
     let suby = plane > 0 && subsampling_y;
-    let raw_width_4x4 = subsampled_4x4(sub_size.num_4x4_wide()?, subx);
-    let raw_height_4x4 = subsampled_4x4(sub_size.num_4x4_high()?, suby);
+    let raw_width_4x4 = subsampled_4x4(sub_size.num_4x4_wide(), subx);
+    let raw_height_4x4 = subsampled_4x4(sub_size.num_4x4_high(), suby);
 
     if (subx && raw_width_4x4 == 0 && !suby && raw_height_4x4 > 1)
         || (suby && raw_height_4x4 == 0 && !subx && raw_width_4x4 > 1)
     {
-        return Ok(None);
+        return None;
     }
 
     let width_4x4 = raw_width_4x4.max(1);
     let height_4x4 = raw_height_4x4.max(1);
-    Ok(BlockSize::from_4x4_dimensions(width_4x4, height_4x4))
+    BlockSize::from_4x4_dimensions(width_4x4, height_4x4)
 }
 
 pub(crate) fn rect_type_implied_by_bsize(
@@ -401,7 +401,7 @@ pub(crate) fn rect_type_implied_by_bsize(
 pub(crate) fn partition_implied_at_boundary(
     input: PartitionAllowedInput,
 ) -> Result<Option<PartitionType>, PartitionAllowedError> {
-    let geometry = BlockGeometry::new(input.b_size)?;
+    let geometry = BlockGeometry::new(input.b_size);
     let has_rows = checked_less_than("r", input.r, geometry.half_high_4x4(), input.mi_rows)?;
     let has_cols = checked_less_than("c", input.c, geometry.half_wide_4x4(), input.mi_cols)?;
     if has_rows && has_cols {
@@ -457,7 +457,7 @@ pub(crate) fn is_partition_allowed(
     input: PartitionAllowedInput,
     partition: PartitionType,
 ) -> Result<bool, PartitionAllowedError> {
-    let Some(sub_size) = partition_subsize(partition, input.b_size)? else {
+    let Some(sub_size) = partition_subsize(partition, input.b_size) else {
         return Ok(false);
     };
     if !input.frame_is_intra && input.mixed_region && sub_size.index() == BLOCK_4X4 {
@@ -470,7 +470,7 @@ pub(crate) fn is_partition_allowed(
         return Ok(false);
     }
 
-    let sub_geometry = BlockGeometry::new(sub_size)?;
+    let sub_geometry = BlockGeometry::new(sub_size);
     let bw = sub_geometry.width_samples();
     let bh = sub_geometry.height_samples();
     if bw > checked_mul("bh * MaxPbAspectRatio", bh, input.max_pb_aspect_ratio)?
@@ -484,14 +484,14 @@ pub(crate) fn is_partition_allowed(
         }
     }
 
-    let block_geometry = BlockGeometry::new(input.b_size)?;
+    let block_geometry = BlockGeometry::new(input.b_size);
     let mut chroma_offset = input.chroma_offset;
     if input.has_chroma && !input.tree_type.is_chroma_part() && !chroma_offset {
-        chroma_offset = is_chroma_offset_for_partition(input, partition, sub_size)?;
+        chroma_offset = is_chroma_offset_for_partition(input, partition, sub_size);
     }
     if ((input.has_chroma && !chroma_offset && !input.tree_type.is_luma_part())
-        || check_chroma(input, block_geometry)?)
-        && get_plane_residual_size(sub_size, 1, input.subsampling_x, input.subsampling_y)?.is_none()
+        || check_chroma(input, block_geometry))
+        && get_plane_residual_size(sub_size, 1, input.subsampling_x, input.subsampling_y).is_none()
     {
         return Ok(false);
     }
@@ -594,45 +594,39 @@ fn is_uneven_4way_partition_allowed(
         || (rect_type == RectPartitionType::Horz && height == 64)
         || (rect_type == RectPartitionType::Vert && width == 64)
 }
-fn check_chroma(
-    input: PartitionAllowedInput,
-    block_geometry: BlockGeometry,
-) -> Result<bool, PartitionAllowedError> {
-    if get_plane_residual_size(input.b_size, 1, input.subsampling_x, input.subsampling_y)?.is_none()
+fn check_chroma(input: PartitionAllowedInput, block_geometry: BlockGeometry) -> bool {
+    if get_plane_residual_size(input.b_size, 1, input.subsampling_x, input.subsampling_y).is_none()
     {
-        return Ok(false);
+        return false;
     }
-    Ok(input.tree_type.is_luma_part()
+    input.tree_type.is_luma_part()
         && block_geometry.width_samples() >= 64
-        && block_geometry.height_samples() >= 64)
+        && block_geometry.height_samples() >= 64
 }
 
 fn is_chroma_offset_for_partition(
     input: PartitionAllowedInput,
     partition: PartitionType,
     sub_size: BlockSize,
-) -> Result<bool, PartitionAllowedError> {
-    if is_chroma_offset_for_subsize(input, sub_size)? {
-        return Ok(true);
+) -> bool {
+    if is_chroma_offset_for_subsize(input, sub_size) {
+        return true;
     }
     if partition == PartitionType::Horz3 {
         let middle_chroma = input.b_size.index() == BLOCK_8X32 && input.subsampling_x;
         if !middle_chroma
-            && let Some(midsize) = h_partition_midsize(input.b_size)?
-            && is_chroma_offset_for_subsize(input, midsize)?
+            && let Some(midsize) = h_partition_midsize(input.b_size)
+            && is_chroma_offset_for_subsize(input, midsize)
         {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
-fn is_chroma_offset_for_subsize(
-    input: PartitionAllowedInput,
-    sub_size: BlockSize,
-) -> Result<bool, PartitionAllowedError> {
-    Ok((input.subsampling_y && sub_size.mi_height_log2()? == 0)
-        || (input.subsampling_x && sub_size.mi_width_log2()? == 0))
+const fn is_chroma_offset_for_subsize(input: PartitionAllowedInput, sub_size: BlockSize) -> bool {
+    (input.subsampling_y && sub_size.mi_height_log2() == 0)
+        || (input.subsampling_x && sub_size.mi_width_log2() == 0)
 }
 
 fn chroma_offset_block_coded(
@@ -643,33 +637,33 @@ fn chroma_offset_block_coded(
     match partition {
         PartitionType::Horz => Ok(block_coded(
             input,
-            checked_add("r", input.r, input.b_size.num_4x4_high()? >> 1)?,
+            checked_add("r", input.r, input.b_size.num_4x4_high() >> 1)?,
             input.c,
         )),
         PartitionType::Vert => Ok(block_coded(
             input,
             input.r,
-            checked_add("c", input.c, input.b_size.num_4x4_wide()? >> 1)?,
+            checked_add("c", input.c, input.b_size.num_4x4_wide() >> 1)?,
         )),
         PartitionType::Horz3 => Ok(block_coded(
             input,
-            checked_scaled_add("r", input.r, 3, (input.b_size.num_4x4_high()? >> 1) >> 1)?,
+            checked_scaled_add("r", input.r, 3, (input.b_size.num_4x4_high() >> 1) >> 1)?,
             input.c,
         )),
         PartitionType::Vert3 => Ok(block_coded(
             input,
             input.r,
-            checked_scaled_add("c", input.c, 3, (input.b_size.num_4x4_wide()? >> 1) >> 1)?,
+            checked_scaled_add("c", input.c, 3, (input.b_size.num_4x4_wide() >> 1) >> 1)?,
         )),
         PartitionType::Horz4A | PartitionType::Horz4B => Ok(block_coded(
             input,
-            checked_scaled_add("r", input.r, 7, sub_size.num_4x4_high()?)?,
+            checked_scaled_add("r", input.r, 7, sub_size.num_4x4_high())?,
             input.c,
         )),
         PartitionType::Vert4A | PartitionType::Vert4B => Ok(block_coded(
             input,
             input.r,
-            checked_scaled_add("c", input.c, 7, sub_size.num_4x4_wide()?)?,
+            checked_scaled_add("c", input.c, 7, sub_size.num_4x4_wide())?,
         )),
         _ => Ok(true),
     }
@@ -837,7 +831,7 @@ mod memo_tests {
         for frame in frame_keys() {
             let mut memo = PartitionDecisionMemo::default();
             for far in slots(frame).into_iter().chain(slots(frame)) {
-                let geometry = BlockGeometry::new(far.b_size).unwrap();
+                let geometry = BlockGeometry::new(far.b_size);
                 let tight = PartitionAllowedInput {
                     r: far.mi_rows - geometry.high_4x4,
                     c: far.mi_cols - geometry.wide_4x4,
@@ -865,7 +859,7 @@ mod memo_tests {
             let mut memo = PartitionDecisionMemo::default();
             for pass in 0..2 {
                 for far in slots(frame) {
-                    let geometry = BlockGeometry::new(far.b_size).unwrap();
+                    let geometry = BlockGeometry::new(far.b_size);
                     for rows in 1..=geometry.high_4x4 {
                         for cols in [1, geometry.wide_4x4 / 2 + 1, geometry.wide_4x4] {
                             let input = PartitionAllowedInput {

@@ -657,13 +657,10 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid block size.
     pub fn tip_allowed(&self, leaf: &LeafBlock) -> Result<bool> {
-        match &self.inter {
-            Some(inter) if self.inter_allowed(leaf) => inter
-                .tile
-                .tip_allowed(&leaf.frontier)
-                .map_err(rule("TIP block size")),
-            _ => Ok(false),
-        }
+        Ok(match &self.inter {
+            Some(inter) if self.inter_allowed(leaf) => inter.tile.tip_allowed(&leaf.frontier),
+            _ => false,
+        })
     }
 
     /// The luma transform blocks of the TIP `NEARMV` prediction of `leaf` with
@@ -726,10 +723,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] in an intra frame.
     pub fn interintra_reads(&self, leaf: &LeafBlock) -> Result<(bool, bool)> {
-        self.inter_ref()?
-            .tile
-            .interintra_reads(&leaf.frontier)
-            .map_err(rule("inter_intra"))
+        Ok(self.inter_ref()?.tile.interintra_reads(&leaf.frontier))
     }
 
     /// Whether the single-reference leaf `leaf` coding `modes` reads
@@ -818,10 +812,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] in an intra frame.
     pub fn newmv_precisions(&self, leaf: &LeafBlock) -> Result<Vec<u8>> {
-        self.inter_ref()?
-            .tile
-            .newmv_precisions(&leaf.frontier)
-            .map_err(rule("block MV precision"))
+        Ok(self.inter_ref()?.tile.newmv_precisions(&leaf.frontier))
     }
 
     /// Whether a `NEWMV` may code adaptive MVD (`enable_adaptive_mvd`).
@@ -873,8 +864,7 @@ impl IntraTileSyntax {
         };
         let drls = self.drl_count();
         let tile = &mut self.inter_state()?.tile;
-        tile.single_mvs(&leaf.frontier, ref_frame, drls)
-            .map_err(rule("motion vector stack"))
+        Ok(tile.single_mvs(&leaf.frontier, ref_frame, drls))
     }
 
     /// Plans the inter leaf `leaf` under `prediction`: predicts it into the
@@ -1153,14 +1143,8 @@ impl IntraTileSyntax {
                 .planned
                 .as_ref()
                 .is_some_and(|planned| planned.motion.skip_mode());
-        let contexts = inter
-            .tile
-            .contexts(frontier, false)
-            .map_err(rule("is_inter context"))?;
-        let (_, reads_skip_mode) = inter
-            .tile
-            .reads_compound_syntax(frontier)
-            .map_err(rule("skip_mode context"))?;
+        let contexts = inter.tile.contexts(frontier, false);
+        let (_, reads_skip_mode) = inter.tile.reads_compound_syntax(frontier);
         if reads_skip_mode {
             let ctx = contexts.skip_mode;
             self.put(
@@ -1200,11 +1184,7 @@ impl IntraTileSyntax {
             .ok_or(NO_INTER_LEAF)?
             .motion
             .skip_mode();
-        let ctx = state
-            .tile
-            .contexts(&leaf.frontier, skip_mode)
-            .map_err(rule("skip_txfm context"))?
-            .skip;
+        let ctx = state.tile.contexts(&leaf.frontier, skip_mode).skip;
         self.put(symbols, TileCdfSelector::Skip { ctx }, usize::from(skip))
     }
 
@@ -1363,11 +1343,11 @@ impl IntraTileSyntax {
         };
         let ref_frame0 =
             i8::try_from(refs.0).map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
-        let selector = self
-            .inter_ref()?
-            .tile
-            .interp_filter_selector(&leaf.frontier, (ref_frame0, refs.1), global)
-            .map_err(rule("interp_filter context"))?;
+        let selector = self.inter_ref()?.tile.interp_filter_selector(
+            &leaf.frontier,
+            (ref_frame0, refs.1),
+            global,
+        );
         let Some(selector) = selector else {
             return Ok(false);
         };
@@ -1638,8 +1618,8 @@ impl IntraTileSyntax {
         )
         .map_err(rule("leaf publication"))?;
         DecodedLeafPublication::new(leaf.call, leaf.call.b_size, self.sb_size4 - 1)
-            .publish_block_decoded(&mut self.recon.block_decoded)
-            .map_err(rule("BlockDecoded update"))
+            .publish_block_decoded(&mut self.recon.block_decoded);
+        Ok(())
     }
 
     /// The decoder's single-reference syntax of `modes` at `leaf`.
