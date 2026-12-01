@@ -317,7 +317,15 @@ fn admit_within_reference_store(
     loop {
         match check(xlayers, *retained_frame_bytes) {
             Err(crate::DecodeError::Limit { .. }) if !drained => {}
-            outcome => return outcome,
+            Ok(()) => {
+                if ring.reserve(pools) {
+                    emission.drain_settled(frames, emit)?;
+                    pools.retire_idle();
+                    reclaim_unowned_frames(frames, xlayers, emission, ring, retained_frame_bytes)?;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
         if !ring.harvest_oldest(pools) {
             if let Some(rows) = rows {
@@ -512,7 +520,6 @@ fn decode_key_frame_with_effects(
         Arc<crate::block_evidence::BlockEvidenceState>,
     >,
 ) -> Result<PipelineFrame> {
-    ring.reserve(pools);
     let _user_qm_scope = crate::bitstream::tile_payload::FrameUserQmScope::install(user_qm);
     let core = frames.share_core(core)?;
     #[cfg(feature = "block-evidence")]
@@ -1593,7 +1600,6 @@ fn decode_frames_in_order(
                         frame_engine::intra::build_frame_qm_levels(&inter_core),
                     );
                     if let Some(rows) = split {
-                        ring.reserve(pools);
                         push_split_inter::<T>(
                             pools,
                             rows,
@@ -1611,7 +1617,6 @@ fn decode_frames_in_order(
                             block_evidence,
                         )?
                     } else if inter_envelope.header.obu_type.is_tip_frame() {
-                        ring.reserve(pools);
                         let (slot, finish, geometry, products, motion) =
                             frame_tasks::reserve_tip_output(
                                 &inter_core,
@@ -1655,7 +1660,6 @@ fn decode_frames_in_order(
                         )?;
                         (slot, core, publications, motion)
                     } else {
-                        ring.reserve(pools);
                         let setup = if inter_core.status
                             == splot_core::headers::frame::FrameHeaderParseStatus::IntraHeaderComplete
                         {
@@ -1877,6 +1881,9 @@ fn decode_frames_in_order(
                     && let Some(frame) = frames.get(frame_index)
                 {
                     evidence.finish_frame(frame);
+                }
+                if rows.is_none() {
+                    ring.harvest_all(pools);
                 }
                 reclaim_unowned_frames(
                     frames,
@@ -2388,6 +2395,9 @@ fn decode_frames_in_order(
                 {
                     evidence.finish_frame(frame);
                 }
+                if rows.is_none() {
+                    ring.harvest_all(pools);
+                }
                 reclaim_unowned_frames(
                     frames,
                     &mut xlayers,
@@ -2426,18 +2436,18 @@ fn decode_frames_in_order(
                 emit,
             )?;
         }
-        emission_queue.flush(frames, emit)?;
-        ring.harvest_all(pools);
-        reclaim_unowned_frames(
-            frames,
-            &mut xlayers,
-            &emission_queue,
-            ring,
-            &mut retained_frame_bytes,
-        )?;
-    } else {
-        emission_queue.flush(frames, emit)?;
     }
+    emission_queue.flush(frames, emit)?;
+    ring.harvest_all(pools);
+    reclaim_unowned_frames(
+        frames,
+        &mut xlayers,
+        &emission_queue,
+        ring,
+        &mut retained_frame_bytes,
+    )?;
+    drop(stream);
+    input_scratch.trim_idle();
     Ok(())
 }
 

@@ -35,7 +35,7 @@ pub(super) fn replay_recon_row<T: ReconSample>(
     expected_ordinal: &mut usize,
     decoded_any: &mut bool,
     scratch: &mut deferred_recon::InterReconScratch<T>,
-    workspace: &mut CurrentFrameWorkspace<T>,
+    mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
     motion: &MotionFieldUnits,
     temporal_context: &TemporalMvContext,
@@ -87,94 +87,98 @@ pub(super) fn replay_recon_row<T: ReconSample>(
             current_order_hint,
             tip: core::cell::OnceCell::new(),
         };
-        for superblock in &superblocks {
-            let superblock_entries = entries
-                .get_mut(superblock.entries.clone())
+        if !superblocks.is_empty() {
+            let workspace = workspace
+                .as_deref_mut()
                 .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            let last_decoded_reader =
-                superblock_entries
-                    .iter()
-                    .rposition(|entry| match entry.command(&slots) {
-                        Some(ReconCommandRef::GeneralIntra) => true,
-                        Some(ReconCommandRef::Inter(c)) => c.reads_current_frame(),
-                        Some(ReconCommandRef::Intrabc) | None => false,
-                    });
-            if last_decoded_reader.is_some() {
-                let [r, c] = superblock.origin;
-                block_decoded.clear_superblock(r, c);
-            }
-            for (offset, entry) in superblock_entries.iter_mut().enumerate() {
-                if precompute_error
-                    .as_ref()
-                    .is_some_and(|(index, _)| *index == superblock.entries.start + offset)
-                    && let Some((_, error)) = precompute_error.take()
+            for superblock in &superblocks {
+                let superblock_entries = entries
+                    .get_mut(superblock.entries.clone())
+                    .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+                let last_decoded_reader = superblock_entries.iter().rposition(|entry| match entry
+                    .command(&slots)
                 {
-                    return Err(error);
+                    Some(ReconCommandRef::GeneralIntra) => true,
+                    Some(ReconCommandRef::Inter(c)) => c.reads_current_frame(),
+                    Some(ReconCommandRef::Intrabc) | None => false,
+                });
+                if last_decoded_reader.is_some() {
+                    let [r, c] = superblock.origin;
+                    block_decoded.clear_superblock(r, c);
                 }
-                let temporal_clear = if motion_owed {
-                    entry.temporal_clear_record(
-                        superblock.origin,
-                        &slots,
-                        mi_rows,
-                        mi_cols,
-                        current_order_hint,
-                    )
-                } else {
-                    None
-                };
-                if let Some(clear) = temporal_clear {
-                    folded.push(clear);
-                }
-                if let Some(command) = entry.command_mut(&mut slots) {
-                    match command {
-                        ReconCommandMut::GeneralIntra(command) => {
-                            if !has_intra {
-                                crate::pipeline::general_intra::swap_general_intra_scratch(
+                for (offset, entry) in superblock_entries.iter_mut().enumerate() {
+                    if precompute_error
+                        .as_ref()
+                        .is_some_and(|(index, _)| *index == superblock.entries.start + offset)
+                        && let Some((_, error)) = precompute_error.take()
+                    {
+                        return Err(error);
+                    }
+                    let temporal_clear = if motion_owed {
+                        entry.temporal_clear_record(
+                            superblock.origin,
+                            &slots,
+                            mi_rows,
+                            mi_cols,
+                            current_order_hint,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(clear) = temporal_clear {
+                        folded.push(clear);
+                    }
+                    if let Some(command) = entry.command_mut(&mut slots) {
+                        match command {
+                            ReconCommandMut::GeneralIntra(command) => {
+                                if !has_intra {
+                                    crate::pipeline::general_intra::swap_general_intra_scratch(
+                                        scratch.general_intra_mut(),
+                                        workspace,
+                                    );
+                                    has_intra = true;
+                                }
+                                command.reconstruct(
+                                    backend,
+                                    &mut residual_planes,
+                                    &residual_coeffs,
                                     scratch.general_intra_mut(),
                                     workspace,
-                                );
-                                has_intra = true;
+                                    block_decoded,
+                                    tile_offset,
+                                )
                             }
-                            command.reconstruct(
+                            ReconCommandMut::Intrabc(command) => command.reconstruct(
                                 backend,
-                                &mut residual_planes,
+                                &residual_blocks,
                                 &residual_coeffs,
-                                scratch.general_intra_mut(),
                                 workspace,
+                            ),
+                            ReconCommandMut::Inter(command) => scratch.reconstruct(
+                                backend,
+                                command,
+                                &mut CurrentFrameSurface::Frame(workspace),
                                 block_decoded,
-                                tile_offset,
-                            )
-                        }
-                        ReconCommandMut::Intrabc(command) => command.reconstruct(
-                            backend,
-                            &residual_blocks,
-                            &residual_coeffs,
-                            workspace,
-                        ),
-                        ReconCommandMut::Inter(command) => scratch.reconstruct(
-                            backend,
-                            command,
-                            &mut CurrentFrameSurface::Frame(workspace),
-                            block_decoded,
-                            &mut folded,
-                            &residual_blocks,
-                            &residual_coeffs,
-                            &shared,
-                        ),
-                    }?;
-                }
-                if offset < last_decoded_reader.unwrap_or(0) {
-                    entry
-                        .publication
-                        .publish_block_decoded(block_decoded)
-                        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+                                &mut folded,
+                                &residual_blocks,
+                                &residual_coeffs,
+                                &shared,
+                            ),
+                        }?;
+                    }
+                    if offset < last_decoded_reader.unwrap_or(0) {
+                        entry
+                            .publication
+                            .publish_block_decoded(block_decoded)
+                            .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+                    }
                 }
             }
         }
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        if has_intra {
+        if has_intra && let Some(workspace) = workspace.as_deref_mut() {
             crate::pipeline::general_intra::swap_general_intra_scratch(
                 scratch.general_intra_mut(),
                 workspace,
@@ -226,7 +230,7 @@ pub(super) fn replay_recon_row<T: ReconSample>(
             lengths,
         })
     })();
-    if has_intra {
+    if has_intra && let Some(workspace) = workspace {
         crate::pipeline::general_intra::swap_general_intra_scratch(
             scratch.general_intra_mut(),
             workspace,

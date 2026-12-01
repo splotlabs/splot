@@ -621,8 +621,13 @@ impl InflightRing {
 
     /// Admits one more frame, harvesting the oldest entries until the frame
     /// about to be walked plus the uncollected filter phases fit the depth.
-    pub(crate) fn reserve(&mut self, pools: &mut RowPools) {
-        while self.entries.len() >= self.capacity && self.harvest_oldest(pools) {}
+    /// Returns whether at least one entry was harvested.
+    pub(crate) fn reserve(&mut self, pools: &mut RowPools) -> bool {
+        let mut harvested = false;
+        while self.entries.len() >= self.capacity && self.harvest_oldest(pools) {
+            harvested = true;
+        }
+        harvested
     }
 
     /// Collects every outstanding filter phase.

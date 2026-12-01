@@ -67,15 +67,26 @@ fn with_staging_slots<T: ReconSample, R>(
     })
 }
 
-/// Takes this worker's largest free staging buffer, or a fresh one, holding
-/// `sample_count` samples of whatever it last held, for a caller that
-/// overwrites every one before reading it.
+/// Takes this worker's tightest free staging buffer that fits `sample_count`
+/// (or its largest smaller free buffer), holding `sample_count` samples of
+/// whatever it last held, for a caller that overwrites every one before reading it.
 fn take_stripe_sample_buffer<T: ReconSample>(
     sample_count: usize,
 ) -> Result<Vec<T>, StripeCopyError> {
     let mut buffer = with_staging_slots(|slots| {
         slots
-            .max_by_key(|slot| slot.capacity())
+            .filter(|slot| slot.capacity() > 0)
+            .min_by_key(|slot| {
+                let cap = slot.capacity();
+                (
+                    cap < sample_count,
+                    if cap >= sample_count {
+                        cap
+                    } else {
+                        usize::MAX - cap
+                    },
+                )
+            })
             .map(core::mem::take)
     })
     .flatten()

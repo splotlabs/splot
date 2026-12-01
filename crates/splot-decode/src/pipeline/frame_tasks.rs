@@ -65,49 +65,37 @@ pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork;
 }
 
-impl SplitSample for u8 {
-    const BIT_DEPTH: BitDepth = BitDepth::Eight;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Eight(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_eight()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        &mut pools.eight
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split8(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip8(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish8(slot)
-    }
+macro_rules! impl_split_sample {
+    ($sample:ty, $depth:ident, $slot_fn:ident, $pool_field:ident, $split:ident, $tip:ident, $finish:ident) => {
+        impl SplitSample for $sample {
+            const BIT_DEPTH: BitDepth = BitDepth::$depth;
+            fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
+                PipelineFrameSlot::$depth(slot)
+            }
+            fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
+                frame.$slot_fn()
+            }
+            fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
+                let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
+                pools
+                    .$pool_field
+                    .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
+            }
+            fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
+                DecoderWork::$split(slot)
+            }
+            fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
+                DecoderWork::$tip(slot)
+            }
+            fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
+                DecoderWork::$finish(slot)
+            }
+        }
+    };
 }
 
-impl SplitSample for u16 {
-    const BIT_DEPTH: BitDepth = BitDepth::Ten;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Ten(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_ten()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        &mut pools.ten
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split16(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip16(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish16(slot)
-    }
-}
+impl_split_sample!(u8, Eight, slot_eight, eight, Split8, Tip8, Finish8);
+impl_split_sample!(u16, Ten, slot_ten, ten, Split16, Tip16, Finish16);
 
 /// Concrete handle to an in-flight decode job scheduled onto [`DecoderRowScheduler`].
 #[derive(Clone)]
@@ -400,7 +388,9 @@ impl<T: SplitSample> SplitFrame<T> {
             return Ok(());
         }
         while !pending.parse_units(core::num::NonZeroUsize::MAX)? {}
-        self.parse_finished(pending.finish()?)
+        let deferred = pending.finish()?;
+        drop(unit);
+        self.parse_finished(deferred)
     }
 
     fn parse_tile(&self, tile: usize) -> Result<()> {
@@ -599,6 +589,10 @@ impl<T: SplitSample> SplitFrame<T> {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
         }
+        if let Some(jobs) = self.tile_jobs.get() {
+            jobs.fail();
+        }
+        self.inputs.lock().take();
         if let Some(recon) = self.recon.get() {
             recon.fail_temporal();
         }
@@ -1551,17 +1545,23 @@ fn release_idle<W>(slots: &mut [Arc<W>], reset: impl Fn(&mut W) -> bool) {
     }
 }
 
-/// The per-sample-type decode state of one decode, for both sample types.
+/// The per-sample-type decode state of one decode, initialized on demand per bit depth.
 pub(crate) struct RowPools {
-    eight: SamplePools<u8>,
-    ten: SamplePools<u16>,
+    depth: usize,
+    threads: usize,
+    buffers: Arc<DecodeBuffers>,
+    eight: Option<SamplePools<u8>>,
+    ten: Option<SamplePools<u16>>,
 }
 
 impl RowPools {
     pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         Self {
-            eight: SamplePools::new(depth, threads, buffers),
-            ten: SamplePools::new(depth, threads, buffers),
+            depth,
+            threads,
+            buffers: Arc::clone(buffers),
+            eight: None,
+            ten: None,
         }
     }
 
@@ -1573,15 +1573,27 @@ impl RowPools {
         records: FrameFilterRecords,
     ) {
         match slot {
-            PipelineFrameSlot::Eight(_) => self.eight.scratch.recycle_frame_filter_records(records),
-            PipelineFrameSlot::Ten(_) => self.ten.scratch.recycle_frame_filter_records(records),
+            PipelineFrameSlot::Eight(_) => {
+                if let Some(eight) = &mut self.eight {
+                    eight.scratch.recycle_frame_filter_records(records);
+                }
+            }
+            PipelineFrameSlot::Ten(_) => {
+                if let Some(ten) = &mut self.ten {
+                    ten.scratch.recycle_frame_filter_records(records);
+                }
+            }
         }
     }
 
-    /// Releases what the finished split frames of both sample types still hold.
+    /// Releases what the finished split frames of initialized sample types still hold.
     pub(crate) fn retire_idle(&mut self) {
-        self.eight.release_idle();
-        self.ten.release_idle();
+        if let Some(eight) = &mut self.eight {
+            eight.release_idle();
+        }
+        if let Some(ten) = &mut self.ten {
+            ten.release_idle();
+        }
     }
 
     /// Hands one TIP output frame to the scheduler, or decodes it inline.
@@ -1651,10 +1663,14 @@ impl RowPools {
         Ok(())
     }
 
-    /// Waits for every work in every pool to finish.
+    /// Waits for every work in every initialized pool to finish.
     pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
-        self.eight.drain(rows);
-        self.ten.drain(rows);
+        if let Some(eight) = &mut self.eight {
+            eight.drain(rows);
+        }
+        if let Some(ten) = &mut self.ten {
+            ten.drain(rows);
+        }
     }
 }
 
@@ -1707,7 +1723,7 @@ mod tests {
         let slot = ReferenceSlot::new(0).expect("slot");
         state.put(slot, pinned.share()).expect("store reference");
         let mut pools = RowPools::new(1, 1, &DecodeBuffers::new());
-        let split = &mut pools.eight.split;
+        let split = &mut u8::pools(&mut pools).split;
         let workers = Arc::clone(&split.workers);
         let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
         let workspace = frame.workspace.get_mut();
@@ -1727,11 +1743,11 @@ mod tests {
         let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
         let mut pools = RowPools::new(2, 1, &DecodeBuffers::new());
         let options = DecodeOptions::default();
-        let (index, first) = pools.eight.split.reserve(&rows, &options);
+        let (index, first) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!(index, 0);
         first.cell().publish(1);
-        let (_, second) = pools.eight.split.reserve(&rows, &options);
-        let (_, ten) = pools.ten.split.reserve(&rows, &options);
+        let (_, second) = u8::pools(&mut pools).split.reserve(&rows, &options);
+        let (_, ten) = u16::pools(&mut pools).split.reserve(&rows, &options);
         assert!(!Arc::ptr_eq(&ten, &first), "the sample types share no slot");
         drop(ten);
         let (pointer, wake) = (Arc::as_ptr(&first) as usize, rows.wake());
@@ -1744,15 +1760,15 @@ mod tests {
             wake.notify();
         })
         .expect("reader thread");
-        let (index, reused) = pools.eight.split.reserve(&rows, &options);
+        let (index, reused) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!((index, Arc::as_ptr(&reused) as usize), (0, pointer));
         assert_eq!(reused.cell().current(), 0);
         reader.join().expect("reader joins");
         drop((reused, second));
         for _ in 0..128 {
-            drop(pools.eight.split.reserve(&rows, &options));
+            drop(u8::pools(&mut pools).split.reserve(&rows, &options));
         }
-        assert_eq!(pools.eight.split.parse.len(), 2);
+        assert_eq!(u8::pools(&mut pools).split.parse.len(), 2);
     }
 
     #[test]
@@ -1791,5 +1807,35 @@ mod tests {
         rows.wait(|| Arc::strong_count(&frame) == 1);
         assert!(frame.done());
         assert!(frame.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn row_pools_initialize_each_bit_depth_lazily() {
+        let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
+        let mut pools = RowPools::new(2, 2, &DecodeBuffers::new());
+        assert!(pools.eight.is_none());
+        assert!(pools.ten.is_none());
+
+        pools.retire_idle();
+        pools.drain(&rows);
+        let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(
+            decoded_frame(8, 8),
+        )));
+        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(
+            crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0)
+                .freeze()
+                .expect("ten frame"),
+        )));
+        pools.recycle_frame_filter_records(&eight_slot, FrameFilterRecords::default());
+        pools.recycle_frame_filter_records(&ten_slot, FrameFilterRecords::default());
+        assert!(pools.eight.is_none());
+        assert!(pools.ten.is_none());
+
+        let _ = u8::pools(&mut pools);
+        assert!(pools.eight.is_some());
+        assert!(pools.ten.is_none());
+
+        let _ = u16::pools(&mut pools);
+        assert!(pools.ten.is_some());
     }
 }

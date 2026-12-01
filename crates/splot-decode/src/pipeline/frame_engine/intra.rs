@@ -91,7 +91,12 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
         bit_depth,
         sequence.general.chroma_format_idc,
     )?;
-    let workspace = CurrentFrameWorkspace::<T>::new_recycled(geometry.info(), scratch.kernels())?; // § 7.11 writes every coded sample before any read
+    let mut recycled = scratch.pooled_planes();
+    let workspace = CurrentFrameWorkspace::<T>::new_recycled_from(
+        geometry.info(),
+        scratch.kernels(),
+        &mut recycled,
+    )?; // § 7.11 writes every coded sample before any read
 
     let reference = InterReferenceState::<T>::empty().map_err(|_| {
         unsupported_at(
