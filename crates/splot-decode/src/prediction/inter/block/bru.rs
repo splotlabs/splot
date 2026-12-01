@@ -28,12 +28,10 @@ pub(super) fn decode_bru_leaf(
     frontier: &DecodeBlockFrontier,
     context: &mut BlockDecodeContext<'_>,
 ) -> Result<GeneralIntraLeafMode> {
-    let (Ok(n4w), Ok(n4h)) = (
+    let (n4w, n4h) = (
         frontier.b_size.num_4x4_wide(),
         frontier.b_size.num_4x4_high(),
-    ) else {
-        return Err(crate::DecodeHeaderStateError::InvalidBlockGeometry.into());
-    };
+    );
     let tile_offset: ByteOffset = context.sink.tile_offset;
     let bru_ref = context
         .sink

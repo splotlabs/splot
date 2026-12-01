@@ -1343,14 +1343,8 @@ fn decode_block(
         work_unit.mi_row_range().start as usize,
         work_unit.mi_col_range().start as usize,
     );
-    let n4w = frontier
-        .b_size
-        .num_4x4_wide()
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
-    let n4h = frontier
-        .b_size
-        .num_4x4_high()
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+    let n4w = frontier.b_size.num_4x4_wide();
+    let n4h = frontier.b_size.num_4x4_high();
     let mi_row = frontier.r;
     let mi_col = frontier.c;
     let mut block_ctx = MvBlockContext {
@@ -2182,7 +2176,7 @@ fn finish_inter_leaf(
         (n4w, n4h),
         sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
         block,
-    )?;
+    );
     let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, flags);
     let index = slots.len() as u32;
     slots.extend(core::iter::once_with(|| {

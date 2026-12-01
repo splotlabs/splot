@@ -349,9 +349,9 @@ impl EncoderInterTile {
     }
 
     /// Whether a block at `frontier` may code `tip_mode`.
-    pub(crate) fn tip_allowed(&self, frontier: &DecodeBlockFrontier) -> Result<bool> {
-        let (n4w, n4h) = block_size4(frontier)?;
-        Ok(self.tip_ref_pair.is_some() && super::tip::tip_block_allowed(frontier, n4w, n4h))
+    pub(crate) fn tip_allowed(&self, frontier: &DecodeBlockFrontier) -> bool {
+        let (n4w, n4h) = block_size4(frontier);
+        self.tip_ref_pair.is_some() && super::tip::tip_block_allowed(frontier, n4w, n4h)
     }
 
     /// `NumTotalRefs`.
@@ -453,14 +453,14 @@ impl EncoderInterTile {
         &self,
         frontier: &DecodeBlockFrontier,
         skip_mode: bool,
-    ) -> Result<EncoderInterContexts> {
-        let block = self.block(frontier, (SINGLE_REF_FRAME0, None))?;
+    ) -> EncoderInterContexts {
+        let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         let neighbour = block_neighbour_ctx(&self.grid, &block);
-        Ok(EncoderInterContexts {
+        EncoderInterContexts {
             is_inter: neighbour.is_inter_ctx(),
             skip_mode: neighbour.skip_mode_ctx(),
             skip: inter_skip_txfm_ctx(neighbour.skip_ctx(), skip_mode),
-        })
+        }
     }
 
     /// The motion vector the decoder resolves for `motion` at `frontier`.
@@ -516,8 +516,8 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         ref_frame: i8,
         drls: usize,
-    ) -> Result<SingleMvs> {
-        let block = self.block(frontier, (ref_frame, None))?;
+    ) -> SingleMvs {
+        let block = self.block(frontier, (ref_frame, None));
         let precision = BlockPrecisionRecord::most_probable(self.precision);
         let tip = ref_frame == TIP_REF_FRAME;
         let single = |mode, ref_mv_idx| {
@@ -542,7 +542,7 @@ impl EncoderInterTile {
             .map(|idx| single(SINGLE_MODE_NEWMV, idx))
             .collect();
         let temporal_first = !tip && self.temporal_first(ref_frame);
-        Ok(self.with_resolution_state(&block, |state| {
+        self.with_resolution_state(&block, |state| {
             let stack = single_mv_stack(&block, tip, temporal_first, state, ALL_CANDIDATES);
             let mv = |single: &SingleMotionSyntax| {
                 single_mode_mv(single, &stack, (precision, false), &block, state)
@@ -553,7 +553,7 @@ impl EncoderInterTile {
                 new_bases: new.iter().map(mv).collect(),
                 stack: stack.candidates().collect(),
             }
-        }))
+        })
     }
 
     /// Predicts `frontier` with `motion` into `workspace` (§ 7.11.3) and
@@ -571,7 +571,7 @@ impl EncoderInterTile {
         let mut resolved = self.resolve_motion(&block, &syntax)?;
         predict_by_translation_under_integer_mv(&syntax, &self.core, &mut resolved);
         let mvs = resolved.mv;
-        let placed = self.placed(frontier, &syntax, parsed, &resolved)?;
+        let placed = self.placed(frontier, &syntax, parsed, &resolved);
         if is_tip(motion) {
             let mut records = core::mem::take(&mut self.tip_trial_records);
             records.clear();
@@ -682,7 +682,7 @@ impl EncoderInterTile {
         let wedge = matches!(syntax.motion, InterMotionSyntax::Compound(_))
             && matches!(syntax.blend, mc::CompoundBlend::Wedge { .. });
         if is_tip(motion) {
-            let placed = self.placed(frontier, &syntax, parsed, &resolved)?;
+            let placed = self.placed(frontier, &syntax, parsed, &resolved);
             let mut records = core::mem::take(&mut self.tip_records);
             let derived = self.tip_motion(backend, &placed, workspace, &mut records, false);
             self.tip_records = records;
@@ -693,7 +693,7 @@ impl EncoderInterTile {
                 compound.refinemv_switchable,
                 compound.use_optflow,
             );
-            let placed = self.placed(frontier, &syntax, parsed, &resolved)?;
+            let placed = self.placed(frontier, &syntax, parsed, &resolved);
             if refine.0 || placed.block.optflow_distances.is_some() {
                 let mut units = core::mem::take(&mut self.refined);
                 let derived = self
@@ -703,7 +703,7 @@ impl EncoderInterTile {
                 derived?;
             }
         } else if wedge {
-            let placed = self.placed(frontier, &syntax, parsed, &resolved)?;
+            let placed = self.placed(frontier, &syntax, parsed, &resolved);
             self.append_compound_records(backend, &placed, None)?;
         }
         Ok(resolved.mv)
@@ -946,7 +946,7 @@ impl EncoderInterTile {
         motion: EncoderMotion,
         skip: bool,
     ) -> Result<(MvBlockContext, InterBlockSyntax, InterBlock)> {
-        let block = self.block(frontier, motion.refs())?;
+        let block = self.block(frontier, motion.refs());
         let mut blend = mc::CompoundBlend::default();
         let (syntax, optflow_distances) = match motion {
             EncoderMotion::Single(single) => {
@@ -1009,7 +1009,7 @@ impl EncoderInterTile {
         if frontier.is_chroma_part() {
             return Ok(());
         }
-        let block = self.block(frontier, (SINGLE_REF_FRAME0, None))?;
+        let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         self.grid.record_flags(
             block.mi_row,
             block.mi_col,
@@ -1096,7 +1096,7 @@ impl EncoderInterTile {
             &mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
         ),
     ) -> Result<()> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let (blocks, range) = residual.map_or((&[][..], None), |residual| {
             (residual.blocks.as_slice(), Some(residual.range()))
         });
@@ -1135,7 +1135,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         coeff_ctx: &mut TileCoeffContextState,
     ) -> Result<()> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         residual::reset_inter_skip_coeff_contexts(
             coeff_ctx,
             frontier,
@@ -1174,9 +1174,9 @@ impl EncoderInterTile {
         &self,
         frontier: &DecodeBlockFrontier,
         (ref_frame0, ref_frame1): (i8, Option<i8>),
-    ) -> Result<MvBlockContext> {
-        let (bw4, bh4) = block_size4(frontier)?;
-        Ok(MvBlockContext {
+    ) -> MvBlockContext {
+        let (bw4, bh4) = block_size4(frontier);
+        MvBlockContext {
             mi_row: frontier.r,
             mi_col: frontier.c,
             bw4,
@@ -1186,7 +1186,7 @@ impl EncoderInterTile {
             ref_frame1,
             mi_rows: self.mi_rows,
             mi_cols: self.mi_cols,
-        })
+        }
     }
 
     fn single_syntax(&self, motion: EncoderSingleMotion) -> SingleMotionSyntax {
@@ -1212,19 +1212,19 @@ impl EncoderInterTile {
         syntax: &InterBlockSyntax,
         mut parsed: InterBlock,
         resolved: &ResolvedInterBlock,
-    ) -> Result<PlacedInterBlock> {
+    ) -> PlacedInterBlock {
         resolved.apply(&mut parsed);
         let mut placed = prediction::placed_inter_block_at(
             frontier,
             self.tile_start,
-            block_size4(frontier)?,
+            block_size4(frontier),
             self.chroma != ChromaFormatIdc::Monochrome,
             parsed,
-        )?;
+        );
         if matches!(syntax.motion, InterMotionSyntax::Compound(_)) {
             placed.interintra_chroma = false;
         }
-        Ok(placed)
+        placed
     }
 }
 
@@ -1391,7 +1391,7 @@ fn chroma_tx_type_from(
     luma: impl IntoIterator<Item = (usize, usize, usize, usize)>,
     ((x, y), current_block): ((usize, usize), bool),
 ) -> Result<usize> {
-    let (n4w, n4h) = block_size4(frontier)?;
+    let (n4w, n4h) = block_size4(frontier);
     map.reset(frontier.r, frontier.c, n4h, n4w)?;
     for (luma_x, luma_y, tx_size, tx_type) in luma {
         map.update(luma_y / MI_SIZE, luma_x / MI_SIZE, tx_size, tx_type)?;
@@ -1406,17 +1406,11 @@ fn chroma_tx_type_from(
     ))
 }
 
-fn block_size4(frontier: &DecodeBlockFrontier) -> Result<(usize, usize)> {
-    Ok((
-        frontier
-            .b_size
-            .num_4x4_wide()
-            .map_err(|_| DecodeHeaderStateError::InvalidBlockGeometry)?,
-        frontier
-            .b_size
-            .num_4x4_high()
-            .map_err(|_| DecodeHeaderStateError::InvalidBlockGeometry)?,
-    ))
+const fn block_size4(frontier: &DecodeBlockFrontier) -> (usize, usize) {
+    (
+        frontier.b_size.num_4x4_wide(),
+        frontier.b_size.num_4x4_high(),
+    )
 }
 
 /// `(use_refinemv, refinemv_switchable, use_optflow)` of `motion`.

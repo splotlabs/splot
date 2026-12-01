@@ -244,11 +244,11 @@ fn neighbour(
 }
 
 fn log2_wide(b_size: BlockSize) -> usize {
-    b_size.mi_width_log2().unwrap_or(0)
+    b_size.mi_width_log2()
 }
 
 fn log2_high(b_size: BlockSize) -> usize {
-    b_size.mi_height_log2().unwrap_or(0)
+    b_size.mi_height_log2()
 }
 
 /// Whether the neighbour coded in `context` has a log2 extent below `log2`.

@@ -38,8 +38,9 @@ use super::block_rows::*;
 
 #[test]
 fn default_banks_hold_valid_rows() {
-    assert!(DEFAULT_TILE_CDF_ROWS.iter().all(TileCdfRows::rows_valid));
-    let mut rows = DEFAULT_TILE_CDF_ROWS[0];
+    assert!(DEFAULT_TILE_CDF_ROWS.rows_valid());
+    assert!(DEFAULT_COEFF_CDF_ROWS.iter().all(CoeffCdfRows::rows_valid));
+    let mut rows = DEFAULT_TILE_CDF_ROWS;
     rows.use_gdf()[0] = CDF_PROB_SCALE as u16 + 1;
     assert!(!rows.rows_valid());
 }

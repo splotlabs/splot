@@ -318,8 +318,9 @@ fn adapt_row_lanes(
 /// whose low bits hold the `Para_Adjustment_List` row: `index | count << 7`.
 pub const CDF_COUNT_SHIFT: u32 = 7;
 const RATE_INDEX_MASK: i32 = (1 << CDF_COUNT_SHIFT) - 1;
-/// The adaptation states a rate table covers: every index and count below 64.
-const RATE_STATES: usize = 1 << (CDF_COUNT_SHIFT + 6);
+/// The adaptation states a rate table covers: every 7-bit index and 2-bit
+/// `count >> 4` time-interval bucket (`0..4`).
+const RATE_STATES: usize = 1 << (CDF_COUNT_SHIFT + 2);
 
 /// The § 8.2.6 adaptation rate `3 + timeInterval + n_term +
 /// Para_Adjustment_List[ index ][ timeInterval ]`, `n_term` being
@@ -337,16 +338,10 @@ const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
         } else {
             0
         };
-        let count = state >> CDF_COUNT_SHIFT;
-        let time_interval = if count > 31 {
-            2
-        } else if count > 15 {
-            1
-        } else {
-            0
-        };
+        let bucket = state >> CDF_COUNT_SHIFT;
+        let time_interval = if bucket >= 2 { 2 } else { bucket };
         let rate = 3 + time_interval as i32 + n_term + PARA_ADJUSTMENT_LIST[list][time_interval];
-        rates[state] = rate as u8 | ((count < 32) as u8) << CDF_COUNT_SHIFT;
+        rates[state] = rate as u8 | ((bucket < 2) as u8) << CDF_COUNT_SHIFT;
         state += 1;
     }
     rates
@@ -558,29 +553,16 @@ fn adapt_lanes<const N: usize>(
 }
 
 /// The [`adaptation_rates`] entry of a trusted `N`-ary row's state
-/// (§ 8.2.6), masked into the table.
+/// (§ 8.2.6), masked into the compacted table.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn trusted_rate<const N: usize>(state: u16) -> u32 {
-    u32::from(arity_rates::<N>()[usize::from(state) & (RATE_STATES - 1)])
+    let key = usize::from((state & RATE_INDEX_MASK as u16) | ((state >> 4) & 0x180));
+    u32::from(arity_rates::<N>()[key])
 }
 
 /// One in each 16-bit lane of a row word.
 const LANES: u64 = 0x0001_0001_0001_0001;
-
-/// `0xffff >> rate` in each probability lane of an `N`-ary row word, by any
-/// `u8` rate entry: the bits of a lane shifted right by the rate that came
-/// from the lane itself.
-const fn keep_lanes<const N: usize>() -> [u64; 256] {
-    let mut keep = [0; 256];
-    let mut entry = 0;
-    while entry < 256 {
-        keep[entry] =
-            ((0xffff_u64 >> (entry & RATE_BITS as usize)) * LANES) & probability_lanes::<N>();
-        entry += 1;
-    }
-    keep
-}
 
 /// The row-word lanes below a symbol, at most four.
 const LOWER_LANES: [u64; 8] = {
@@ -788,6 +770,18 @@ const SV_SHIFT: u32 = 48;
 /// Buffered future bits kept below the `SymbolValue` window after a refill.
 const DIF_BUFFER_BITS: i32 = 48;
 
+/// Compact mutable arithmetic registers of a [`SymbolDecoder`], used to copy
+/// back hot-loop updates without copying payload metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct SymbolArithmeticState {
+    dif: u64,
+    fed_bits: u64,
+    range_hi: u32,
+    buffered: i32,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+    frame_symbol_count: u64,
+}
+
 /// Owned arithmetic state of a paused [`SymbolDecoder`], detached from its
 /// tile payload slice so it can be stored across scheduler yields.
 #[derive(Clone, Debug)]
@@ -799,6 +793,7 @@ pub struct SymbolDecoderState {
     range_hi: u32,
     payload_bits: i64,
     payload_addr: usize,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
     config: SymbolDecoderConfig,
 }
@@ -826,6 +821,7 @@ impl SymbolDecoderState {
             fed_bits: self.fed_bits,
             range_hi: self.range_hi,
             payload_bits: self.payload_bits,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: self.frame_symbol_count,
             config: self.config,
             #[cfg(feature = "entropy-observation")]
@@ -858,6 +854,7 @@ pub struct SymbolDecoder<'a> {
     /// `8 * sz`; `SymbolMaxBits` is derived from it (see
     /// [`Self::symbol_max_bits`]) instead of being updated on every read.
     payload_bits: i64,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
     config: SymbolDecoderConfig,
     #[cfg(feature = "entropy-observation")]
@@ -911,6 +908,7 @@ impl<'a> SymbolDecoder<'a> {
             fed_bits: 63,
             range_hi: SYMBOL_RANGE_INIT << 16,
             payload_bits,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: 0,
             config,
             #[cfg(feature = "entropy-observation")]
@@ -936,11 +934,7 @@ impl<'a> SymbolDecoder<'a> {
         decoder.observer = Some(observer);
         decoder.observe_entropy = true;
         let result = read(&mut decoder);
-        self.dif = decoder.dif;
-        self.buffered = decoder.buffered;
-        self.fed_bits = decoder.fed_bits;
-        self.range_hi = decoder.range_hi;
-        self.frame_symbol_count = decoder.frame_symbol_count;
+        self.restore_arithmetic_state(decoder.arithmetic_state());
         result
     }
 
@@ -1068,14 +1062,51 @@ impl<'a> SymbolDecoder<'a> {
     /// return 0.
     #[must_use]
     pub const fn symbol_count(&self) -> u64 {
-        self.frame_symbol_count
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
+            self.frame_symbol_count
+        }
+        #[cfg(not(any(debug_assertions, test, feature = "symbol-count")))]
+        {
+            0
+        }
     }
 
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     const fn count_symbols(&mut self, n: u64) {
-        if cfg!(any(debug_assertions, test, feature = "symbol-count")) {
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
             self.frame_symbol_count = self.frame_symbol_count.wrapping_add(n);
+        }
+        #[cfg(not(any(debug_assertions, test, feature = "symbol-count")))]
+        let _ = n;
+    }
+
+    /// Captures the mutable arithmetic registers of this decoder.
+    #[must_use]
+    #[inline]
+    pub const fn arithmetic_state(&self) -> SymbolArithmeticState {
+        SymbolArithmeticState {
+            dif: self.dif,
+            fed_bits: self.fed_bits,
+            range_hi: self.range_hi,
+            buffered: self.buffered,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+            frame_symbol_count: self.frame_symbol_count,
+        }
+    }
+
+    /// Restores mutable arithmetic registers captured from a copy of this decoder.
+    #[inline]
+    pub const fn restore_arithmetic_state(&mut self, state: SymbolArithmeticState) {
+        self.dif = state.dif;
+        self.fed_bits = state.fed_bits;
+        self.range_hi = state.range_hi;
+        self.buffered = state.buffered;
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
+            self.frame_symbol_count = state.frame_symbol_count;
         }
     }
 
@@ -1115,6 +1146,7 @@ impl<'a> SymbolDecoder<'a> {
             range_hi: self.range_hi,
             payload_bits: self.payload_bits,
             payload_addr: self.data.as_ptr().addr(),
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: self.frame_symbol_count,
             config: self.config,
         }
@@ -1125,7 +1157,7 @@ impl<'a> SymbolDecoder<'a> {
     pub fn checkpoint(&self) -> SymbolDecoderCheckpoint {
         SymbolDecoderCheckpoint {
             consumed_bits: self.consumed_bits(),
-            symbol_count: self.frame_symbol_count,
+            symbol_count: self.symbol_count(),
             symbol_max_bits: self.symbol_max_bits(),
             symbol_value: self.symbol_value(),
             symbol_range: self.range(),
@@ -1449,6 +1481,30 @@ impl<'a> SymbolDecoder<'a> {
             return 0;
         }
         self.ensure_buffered(15);
+        if N == 2 {
+            let r8 = self.range_hi >> 24;
+            let f = CDF_PROB_SCALE.saturating_sub(u32::from(cdf[0]));
+            let pp = ((f >> EC_PROB_SHIFT) << 4) + PROB_INC_U32[0][0];
+            let boundary = ((r8 * pp) >> 7) << 19;
+            let symbol = usize::from(self.dif < u64::from(boundary) << 32);
+            let (cur, prev) = if symbol != 0 {
+                (0, boundary)
+            } else {
+                (boundary, self.range_hi)
+            };
+            #[cfg(feature = "entropy-observation")]
+            if self.observe_entropy {
+                self.observe_cdf::<u16, N>(cdf, symbol as u32, cur, prev, update);
+            }
+            self.consume(cur, prev);
+            if update {
+                let state = cdf[1];
+                let rate = trusted_rate::<2>(state);
+                u16::adapt_probabilities(cdf, 2, rate & RATE_BITS, symbol);
+                cdf[1] = counted(state, rate);
+            }
+            return symbol as u32;
+        }
         if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
             return self
                 .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
@@ -1529,7 +1585,7 @@ impl<'a> SymbolDecoder<'a> {
                 cdf[N - 1]
             };
             let rate = trusted_rate::<N>(state);
-            let keep = const { keep_lanes::<N>() }[rate as usize];
+            let keep = (0xffff_u64.wrapping_shr(rate) * LANES) & probability_lanes::<N>();
             let (shrink, grow) = (
                 word.wrapping_shr(rate) & keep,
                 gap.wrapping_shr(rate) & keep,
@@ -1675,7 +1731,7 @@ impl<'a> SymbolDecoder<'a> {
 
         Ok(SymbolDecoderSummary {
             consumed_bits: SymbolBitPosition::new(padding_end_position),
-            symbol_count: self.frame_symbol_count,
+            symbol_count: self.symbol_count(),
             trailing_bit_position: SymbolBitPosition::new(trailing_bit_position),
             padding_end_position: SymbolBitPosition::new(padding_end_position),
         })

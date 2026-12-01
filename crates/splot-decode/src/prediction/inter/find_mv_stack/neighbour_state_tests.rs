@@ -124,7 +124,7 @@ fn uv(edges: UvEdges) -> impl Debug {
 }
 
 fn size4(size: BlockSize) -> (usize, usize) {
-    (size.num_4x4_wide().unwrap(), size.num_4x4_high().unwrap())
+    (size.num_4x4_wide(), size.num_4x4_high())
 }
 
 fn clip(start: usize, len: usize, bound: Range<usize>) -> Range<usize> {

@@ -450,7 +450,7 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     };
     let result =
         sign_pass::<CLASS, LUMA, TCQ>(cdfs, &mut owned, levels, quant, &block, facts, nonzero);
-    *symbols = owned;
+    symbols.restore_arithmetic_state(owned.arithmetic_state());
     if result.is_err() {
         levels.fill(0);
     }

@@ -221,7 +221,6 @@ impl InterDeblockLeaf {
         let inherited_chroma_metadata = needs.deblock && self.has_chroma && inherited_chroma;
         if inherited_chroma_metadata {
             let chroma_plane_size = get_plane_residual_size(chroma_ref.size(), 1, sub_x, sub_y)
-                .map_err(|_| super::residual::residual_geometry_error())?
                 .ok_or_else(super::residual::residual_geometry_error)?;
             let chroma_tx =
                 super::residual::fixed_inter_residual_tx_size(chroma_plane_size.index(), lossless)?;
@@ -348,15 +347,10 @@ fn record_skipped_chroma_deblock_geometry(
 ) -> Result<()> {
     let (sub_x, sub_y) = chroma_subsampling;
     let plane_size = get_plane_residual_size(chroma_ref_size, 1, sub_x, sub_y)
-        .map_err(|_| super::residual::residual_geometry_error())?
         .ok_or_else(super::residual::residual_geometry_error)?;
     let chroma_tx = super::residual::fixed_inter_residual_tx_size(plane_size.index(), lossless)?;
-    let width = plane_size
-        .width_samples()
-        .map_err(|_| super::residual::residual_geometry_error())?;
-    let height = plane_size
-        .height_samples()
-        .map_err(|_| super::residual::residual_geometry_error())?;
+    let width = plane_size.width_samples();
+    let height = plane_size.height_samples();
     let tx_width = super::residual::tx_size_dimension(&TX_WIDTH, chroma_tx)?;
     let tx_height = super::residual::tx_size_dimension(&TX_HEIGHT, chroma_tx)?;
     let base_x = (chroma_ref_col >> usize::from(sub_x)) * MI_SIZE;

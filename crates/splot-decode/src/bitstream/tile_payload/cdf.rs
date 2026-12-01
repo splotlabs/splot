@@ -179,9 +179,12 @@ impl FrameCdfSubset {
     /// The default bank of `base_q_idx`: one bank holds the coefficient
     /// rows of the q context the frame reads (§ 6.17.2 `init_coeff_cdfs`).
     pub(crate) fn default_for_base_q(base_q_idx: u32) -> Self {
-        Self {
-            rows: Box::new(*default_tile_cdf_rows(base_q_idx)),
+        let mut rows = Box::new(DEFAULT_TILE_CDF_ROWS);
+        let q = CoeffCdfQContext::from_base_q_idx(base_q_idx).index();
+        if q > 0 {
+            rows.block.coeff = DEFAULT_COEFF_CDF_ROWS[q - 1];
         }
+        Self { rows }
     }
 
     pub(crate) fn reset_from(&mut self, source: &Self) {
@@ -189,7 +192,11 @@ impl FrameCdfSubset {
     }
 
     pub(crate) fn reset_to_defaults(&mut self, base_q_idx: u32) {
-        *self.rows = *default_tile_cdf_rows(base_q_idx);
+        *self.rows = DEFAULT_TILE_CDF_ROWS;
+        let q = CoeffCdfQContext::from_base_q_idx(base_q_idx).index();
+        if q > 0 {
+            self.rows.block.coeff = DEFAULT_COEFF_CDF_ROWS[q - 1];
+        }
     }
 
     pub(crate) fn blend_from_saved(&mut self, saved: &Self) {
@@ -253,6 +260,7 @@ impl TileCdfSubset {
         reason = "constant selectors fold into a direct row read"
     )]
     #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn with_row_mut<R>(
         &mut self,
         selector: TileCdfSelector,
@@ -892,7 +900,7 @@ cdf_rows! {
     /// `Copy` so that resetting a boxed table is one copy into place, never a
     /// 48 KB temporary on the stack.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct TileCdfRows[TileCdfElement](q: CoeffCdfQContext) {
+    pub(crate) struct TileCdfRows[TileCdfElement]() {
         do_split[DO_SPLIT_PLANE_CONTEXTS][DO_SPLIT_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_SPLIT_CDF,
         do_ext_partition[DO_SPLIT_PLANE_CONTEXTS][DO_EXT_PARTITION_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_EXT_PARTITION_CDF,
         do_square_split[DO_SPLIT_PLANE_CONTEXTS][DO_SQUARE_SPLIT_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_SQUARE_SPLIT_CDF,
@@ -928,7 +936,7 @@ cdf_rows! {
         segment_id_predicted[SEGMENT_ID_CONTEXTS]: CDF_ROW_LEN = DEFAULT_SEGMENT_ID_PREDICTED_CDF,
         region_type[INTER_SDP_BSIZE_GROUPS]: CDF_ROW_LEN = DEFAULT_REGION_TYPE_CDF,
         ..
-        block: BlockCdfRows = BlockCdfRows::from_defaults(q),
+        block: BlockCdfRows = BlockCdfRows::from_defaults(),
     }
 }
 
@@ -965,16 +973,13 @@ fn tx_partition_rows_mut(rows: &mut TileCdfRows, reduced: bool) -> &mut TxPartit
     }
 }
 
-static DEFAULT_TILE_CDF_ROWS: [TileCdfRows; 4] = [
-    TileCdfRows::from_defaults(CoeffCdfQContext::Q0),
-    TileCdfRows::from_defaults(CoeffCdfQContext::Q1),
-    TileCdfRows::from_defaults(CoeffCdfQContext::Q2),
-    TileCdfRows::from_defaults(CoeffCdfQContext::Q3),
-];
+static DEFAULT_TILE_CDF_ROWS: TileCdfRows = TileCdfRows::from_defaults();
 
-fn default_tile_cdf_rows(base_q_idx: u32) -> &'static TileCdfRows {
-    &DEFAULT_TILE_CDF_ROWS[CoeffCdfQContext::from_base_q_idx(base_q_idx).index()]
-}
+static DEFAULT_COEFF_CDF_ROWS: [CoeffCdfRows; 3] = [
+    CoeffCdfRows::from_defaults(CoeffCdfQContext::Q1),
+    CoeffCdfRows::from_defaults(CoeffCdfQContext::Q2),
+    CoeffCdfRows::from_defaults(CoeffCdfQContext::Q3),
+];
 
 impl TileCdfRows {
     #[expect(

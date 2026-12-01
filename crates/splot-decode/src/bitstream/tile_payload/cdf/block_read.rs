@@ -57,6 +57,17 @@ impl TileCdfSubset {
         let tile = &mut self.rows;
         let rows = &mut tile.block;
         let symbol = match selector {
+            TileCdfSelector::UseDpcmY => read_row(symbols, rows.use_dpcm_y()),
+            TileCdfSelector::DpcmModeY => read_row(symbols, rows.dpcm_mode_y()),
+            TileCdfSelector::UseDpcmUv => read_row(symbols, rows.use_dpcm_uv()),
+            TileCdfSelector::DpcmModeUv => read_row(symbols, rows.dpcm_mode_uv()),
+            TileCdfSelector::YModeSet => read_row(symbols, rows.y_mode_set()),
+            TileCdfSelector::YModeIndex { ctx } => {
+                read_row(symbols, row_at(rows.y_mode_index(), ctx))
+            }
+            TileCdfSelector::YModeOffset { ctx } => {
+                read_row(symbols, row_at(rows.y_mode_offset(), ctx))
+            }
             TileCdfSelector::IsCfl { ctx } => read_row(symbols, row_at(rows.is_cfl(), ctx)),
             TileCdfSelector::UvModeCflNotAllowed { ctx } => {
                 read_row(symbols, row_at(rows.uv_mode_cfl_not_allowed(), ctx))
@@ -64,7 +75,42 @@ impl TileCdfSubset {
             TileCdfSelector::UseDip { ctx } => read_row(symbols, row_at(rows.use_dip(), ctx)),
             TileCdfSelector::DipMode => read_row(symbols, rows.dip_mode()),
             TileCdfSelector::CflIndex => read_row(symbols, rows.cfl_index()),
+            TileCdfSelector::CflSign => read_row(symbols, rows.cfl_sign()),
+            TileCdfSelector::CflAlpha { ctx } => read_row(symbols, row_at(rows.cfl_alpha(), ctx)),
             TileCdfSelector::CflMhccp => read_row(symbols, rows.cfl_mhccp()),
+            TileCdfSelector::CflMhDir { size_group } => {
+                read_row(symbols, row_at(rows.cfl_mh_dir(), size_group))
+            }
+            TileCdfSelector::PaletteYMode => read_row(symbols, rows.palette_y_mode()),
+            TileCdfSelector::PaletteYSize => read_row(symbols, rows.palette_y_size()),
+            TileCdfSelector::IdentityRowY { ctx } => {
+                read_row(symbols, row_at(rows.identity_row_y(), ctx))
+            }
+            TileCdfSelector::LosslessTxSize {
+                size_group,
+                is_inter,
+            } => read_row(
+                symbols,
+                row_at(row_at(tile.lossless_tx_size(), size_group), is_inter),
+            ),
+            TileCdfSelector::LosslessInterTxType => {
+                read_row(symbols, tile.lossless_inter_tx_type())
+            }
+            TileCdfSelector::BruMode => read_row(symbols, tile.bru_mode()),
+            TileCdfSelector::RegionType { ctx } => {
+                read_row(symbols, row_at(tile.region_type(), ctx))
+            }
+            TileCdfSelector::UsePcWiener => read_row(symbols, rows.use_pc_wiener()),
+            TileCdfSelector::FlexRestorationType { tool, plane } => read_row(
+                symbols,
+                row_at(row_at(rows.flex_restoration_type(), tool), plane),
+            ),
+            TileCdfSelector::UseWienerNs => read_row(symbols, rows.use_wiener_ns()),
+            TileCdfSelector::WienerNsUvSym => read_row(symbols, rows.wiener_ns_uv_sym()),
+            TileCdfSelector::WienerNsLength { plane_ctx } => {
+                read_row(symbols, row_at(rows.wiener_ns_length(), plane_ctx))
+            }
+            TileCdfSelector::WienerNsBase => read_row(symbols, rows.wiener_ns_base()),
             TileCdfSelector::Skip { ctx } => read_row(symbols, row_at(rows.skip(), ctx)),
             TileCdfSelector::FscMode { ctx, bsize_group } => {
                 read_row(symbols, row_at(row_at(tile.fsc_mode(), ctx), bsize_group))

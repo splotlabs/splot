@@ -114,8 +114,8 @@ impl TileMiSizeState {
         if mi_rows == 0 || mi_cols == 0 {
             return Err(TileMiSizeStateError::EmptyDimensions { mi_rows, mi_cols });
         }
-        let padded_rows = padded_dimension("rows", mi_rows, sb_size.num_4x4_high()?)?;
-        let padded_cols = padded_dimension("cols", mi_cols, sb_size.num_4x4_wide()?)?;
+        let padded_rows = padded_dimension("rows", mi_rows, sb_size.num_4x4_high())?;
+        let padded_cols = padded_dimension("cols", mi_cols, sb_size.num_4x4_wide())?;
         let entry_count = checked_mul_usize(
             "padded_cols * planes",
             padded_cols.next_multiple_of(SB_ROW_SPAN),
@@ -150,7 +150,7 @@ impl TileMiSizeState {
             above_stride: allocation.entry_count / PLANE_COUNT,
             tile_rows: mi_rows,
             tile_cols: mi_cols,
-            sb_size4: sb_size.num_4x4_high()?,
+            sb_size4: sb_size.num_4x4_high(),
             left: [[CLEAR_PARTITION_CONTEXT; SB_ROW_SPAN]; PLANE_COUNT],
             above,
             left_facts: [IntraFacts::NONE; SB_ROW_SPAN],
@@ -436,8 +436,8 @@ impl TileMiSizeState {
         };
         let left = mi_size.entry(&PARTITION_CONTEXT_LEFT) as u8;
         let above = mi_size.entry(&PARTITION_CONTEXT_ABOVE) as u8;
-        let rows_end = local_r.saturating_add(mi_size.num_4x4_high()?);
-        let cols_end = local_c.saturating_add(mi_size.num_4x4_wide()?);
+        let rows_end = local_r.saturating_add(mi_size.num_4x4_high());
+        let cols_end = local_c.saturating_add(mi_size.num_4x4_wide());
         if rows_end > self.rows || cols_end > self.above_len {
             return Err(TileMiSizeStateError::BlockOutOfBounds { plane, r, c });
         }
