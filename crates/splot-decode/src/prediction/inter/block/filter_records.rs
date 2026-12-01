@@ -218,7 +218,8 @@ impl InterDeblockLeaf {
         );
         let inherited_chroma =
             chroma_ref.row() != row || chroma_ref.col() != col || chroma_ref.size() != self.size;
-        let inherited_chroma_metadata = needs.deblock && self.has_chroma && inherited_chroma;
+        let inherited_chroma_metadata =
+            needs.deblock && self.has_chroma && inherited_chroma && residual.is_some();
         if inherited_chroma_metadata {
             let chroma_plane_size = get_plane_residual_size(chroma_ref.size(), 1, sub_x, sub_y)
                 .map_err(|_| super::residual::residual_geometry_error())?

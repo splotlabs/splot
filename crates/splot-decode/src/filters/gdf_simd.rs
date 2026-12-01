@@ -754,7 +754,7 @@ impl<O: GdfSample> RowSink for [&mut [O; 16]; 2] {
 /// residual of each entry of the block's error table from index 0, so that
 /// any `u16` index reads it without a mask or bounds check; every residual
 /// fits a byte, as `err` does and `GdfPixScale <= 1 << (12 - BitDepth)`.
-struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
+struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 4096]);
 
 impl RowSink for ErrorRows<'_> {
     #[expect(clippy::inline_always)]
@@ -762,7 +762,7 @@ impl RowSink for ErrorRows<'_> {
     fn row<S: Simd>(&mut self, _simd: S, row: usize, pos: &[u16; 16], _block: &GdfBlock) {
         if let Some(errors) = self.0.get_mut(row) {
             for (error, &pos) in errors.iter_mut().zip(pos) {
-                *error = self.1[usize::from(pos)];
+                *error = self.1[usize::from(pos) & 4095];
             }
         }
     }
@@ -1205,7 +1205,7 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
         block.bit_depth,
     );
     if scratch.table_key != Some(key) {
-        scratch.table.resize(1 << 16, 0);
+        scratch.table.resize(4096, 0);
         let (entries, _) = scratch.table.as_chunks_mut::<16>();
         for (entries, errors) in entries
             .iter_mut()

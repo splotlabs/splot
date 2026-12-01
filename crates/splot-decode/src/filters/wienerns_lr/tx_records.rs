@@ -16,7 +16,7 @@ use crate::bitstream::tile_payload::{
     LumaTxPartition, TileCdfSelector, luma_transform_records_for_partition,
 };
 use crate::error::Result;
-use crate::filters::cdef::CdefUnitGrid;
+use crate::filters::cdef::{CDEF_UNIT_UNSET, CdefUnitGrid};
 
 use super::{frame_sb_size4, selectable_missing_quantization_error, selectable_symbol_read_error};
 
@@ -95,7 +95,7 @@ pub(crate) struct DeltaQState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CdefState {
     window: UnitWindow,
-    values: Vec<Option<usize>>,
+    values: Vec<u8>,
     sb_size4: usize,
 }
 
@@ -352,17 +352,13 @@ impl CdefState {
         )
     }
 
-    fn with_window(
-        window: UnitWindow,
-        mut values: Vec<Option<usize>>,
-        sb_size4: usize,
-    ) -> Result<Self> {
+    fn with_window(window: UnitWindow, mut values: Vec<u8>, sb_size4: usize) -> Result<Self> {
         let len = window.len().ok_or_else(selectable_state_error)?;
         values.clear();
         values
             .try_reserve_exact(len)
             .map_err(|_| selectable_allocation_error())?;
-        values.resize(len, None);
+        values.resize(len, CDEF_UNIT_UNSET);
         Ok(Self {
             window,
             values,
@@ -375,7 +371,7 @@ impl CdefState {
         mi_cols: usize,
         sequence: &SequenceHeader,
         frame_is_intra: bool,
-        values: Vec<Option<usize>>,
+        values: Vec<u8>,
     ) -> Result<Self> {
         let window = UnitWindow::frame(
             mi_rows.div_ceil(CDEF_UNIT_MI),
@@ -535,10 +531,14 @@ impl CdefState {
         } = self.window;
         let row_end = (row_start + rows).min(start_unit_row.saturating_add(unit_rows));
         let col_end = (col_start + cols).min(start_unit_col.saturating_add(unit_cols));
+        let packed = u8::try_from(strength)
+            .ok()
+            .filter(|&value| value != CDEF_UNIT_UNSET)
+            .ok_or_else(selectable_state_error)?;
         for row in start_unit_row.max(row_start)..row_end {
             for col in start_unit_col.max(col_start)..col_end {
                 let index = self.index(row, col)?;
-                self.values[index] = Some(strength);
+                self.values[index] = packed;
             }
         }
         Ok(())
@@ -551,7 +551,8 @@ impl CdefState {
     #[inline(always)]
     pub(crate) fn value(&self, row: usize, col: usize) -> Result<Option<usize>> {
         let index = self.index(row, col)?;
-        Ok(self.values[index])
+        let value = self.values[index];
+        Ok((value != CDEF_UNIT_UNSET).then_some(usize::from(value)))
     }
 
     #[expect(
@@ -586,7 +587,7 @@ impl CdefState {
         if !self.window.is_frame() {
             return Err(selectable_state_error());
         }
-        CdefUnitGrid::new(self.window.rows, self.window.cols, self.values)
+        CdefUnitGrid::from_packed(self.window.rows, self.window.cols, self.values)
             .map_err(|_| selectable_state_error())
     }
 }

@@ -21,8 +21,8 @@ use crate::bitstream::tile_payload::BlockSymbolTraceReadError;
 pub(crate) struct GdfState {
     active: bool,
     block_size: usize,
-    sb_size4: usize,
-    sb_per_gdf: usize,
+    gdf_size4_mask: usize,
+    gdf_size4_shift: u32,
     window: UnitWindow,
     values: Vec<u8>,
 }
@@ -53,8 +53,8 @@ impl GdfState {
         Ok(Self {
             active: self.active,
             block_size: self.block_size,
-            sb_size4: self.sb_size4,
-            sb_per_gdf: self.sb_per_gdf,
+            gdf_size4_mask: self.gdf_size4_mask,
+            gdf_size4_shift: self.gdf_size4_shift,
             window,
             values,
         })
@@ -100,15 +100,18 @@ impl GdfState {
             .ok_or_else(gdf_state_error)?;
         let unit_mi = block_size
             .checked_div(4)
-            .filter(|&value| value != 0)
+            .filter(|&value| value != 0 && value.is_power_of_two())
             .ok_or_else(gdf_state_error)?;
+        if sb_size4.checked_mul(sb_per_gdf) != Some(unit_mi) {
+            return Err(gdf_state_error());
+        }
         let window = UnitWindow::frame(mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
         let cells = window.len().ok_or_else(gdf_state_error)?;
         Ok(Self {
             active: true,
             block_size,
-            sb_size4,
-            sb_per_gdf,
+            gdf_size4_mask: unit_mi - 1,
+            gdf_size4_shift: unit_mi.trailing_zeros(),
             window,
             values: vec![2; cells],
         })
@@ -118,8 +121,8 @@ impl GdfState {
         Self {
             active: false,
             block_size: 0,
-            sb_size4: 0,
-            sb_per_gdf: 0,
+            gdf_size4_mask: 0,
+            gdf_size4_shift: 0,
             window: UnitWindow::default(),
             values: Vec::new(),
         }
@@ -162,15 +165,16 @@ impl GdfState {
     #[expect(clippy::inline_always, reason = "measured: a per-leaf guard")]
     #[inline(always)]
     pub(crate) fn unit_for(&self, frontier: &DecodeBlockFrontier) -> Option<(usize, usize)> {
-        let sb_mask = self.sb_size4.wrapping_sub(1);
-        if !self.active || frontier.is_chroma_part() || (frontier.r | frontier.c) & sb_mask != 0 {
+        if !self.active
+            || frontier.is_chroma_part()
+            || (frontier.r | frontier.c) & self.gdf_size4_mask != 0
+        {
             return None;
         }
-        let (sb_row, sb_col) = crate::tile::superblock_of(frontier.r, frontier.c, self.sb_size4);
-        if !sb_row.is_multiple_of(self.sb_per_gdf) || !sb_col.is_multiple_of(self.sb_per_gdf) {
-            return None;
-        }
-        Some((sb_row / self.sb_per_gdf, sb_col / self.sb_per_gdf))
+        Some((
+            frontier.r >> self.gdf_size4_shift,
+            frontier.c >> self.gdf_size4_shift,
+        ))
     }
 
     /// The units of this tile state in raster order, which is their coding order.
@@ -191,8 +195,8 @@ impl GdfState {
     ) -> Result<()> {
         if self.active != tile.active
             || self.block_size != tile.block_size
-            || self.sb_size4 != tile.sb_size4
-            || self.sb_per_gdf != tile.sb_per_gdf
+            || self.gdf_size4_mask != tile.gdf_size4_mask
+            || self.gdf_size4_shift != tile.gdf_size4_shift
             || !self.window.is_frame()
         {
             return Err(gdf_state_error());

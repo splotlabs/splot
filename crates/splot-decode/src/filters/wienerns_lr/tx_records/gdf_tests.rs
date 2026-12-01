@@ -42,8 +42,8 @@ fn unvisited_gdf_unit_fails_closed() {
     let state = GdfState {
         active: true,
         block_size: 64,
-        sb_size4: 16,
-        sb_per_gdf: 1,
+        gdf_size4_mask: 15,
+        gdf_size4_shift: 4,
         window: UnitWindow::frame(1, 1),
         values: vec![2],
     };
@@ -56,8 +56,8 @@ fn gdf_tile_merge_copies_only_the_owned_region() {
     let mut frame = GdfState {
         active: true,
         block_size: 64,
-        sb_size4: 16,
-        sb_per_gdf: 1,
+        gdf_size4_mask: 15,
+        gdf_size4_shift: 4,
         window: UnitWindow::frame(1, 2),
         values: vec![2; 2],
     };

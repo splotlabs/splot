@@ -297,6 +297,7 @@ fn stripe_outputs_match_full_frame_across_restoration_boundaries() {
             &grid,
             None,
             None,
+            None,
         ))
         .unwrap();
         crate::test_support::with_auto_backend!(backend => ccso_apply(
@@ -306,6 +307,7 @@ fn stripe_outputs_match_full_frame_across_restoration_boundaries() {
             plane,
             &prepared,
             &grid,
+            None,
             None,
             None,
         ))
@@ -508,13 +510,14 @@ fn tiled_ccso<L: ReconSample>(
         &grid,
         None,
         tiles,
+        None,
     ))
     .unwrap();
     let pre8 = pre.iter().map(|&sample| sample as u8).collect();
     let mut bytes = StripePlane::from_samples(pw, ph, 0, pre8).unwrap();
     let luma = FramePlane::window(&stored_luma, lw, lh, 0, lh).unwrap();
     crate::test_support::with_auto_backend!(backend => {
-        ccso_apply(backend, &mut bytes, luma, plane, &prepared, &grid, None, tiles)
+        ccso_apply(backend, &mut bytes, luma, plane, &prepared, &grid, None, tiles, None)
     })
     .unwrap();
     assert!(
@@ -655,6 +658,7 @@ fn ten_bit_vector_rows_match_the_scalar_path_for_every_quant_step() {
                         &prepared,
                         &grid,
                         lossless,
+                        None,
                         None,
                     ))
                     .unwrap();

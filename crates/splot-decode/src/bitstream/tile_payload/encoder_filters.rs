@@ -484,7 +484,12 @@ impl CdefIndexMap {
             .state
             .into_grid()
             .map_err(rule("cdef_idx"))?
-            .into_values())
+            .into_values()
+            .into_iter()
+            .map(|value| {
+                (value != crate::filters::cdef::CDEF_UNIT_UNSET).then_some(usize::from(value))
+            })
+            .collect())
     }
 }
 
@@ -657,12 +662,21 @@ pub fn apply_loop_filters(
     }
     let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
     let (rows, cols) = cdef_unit_grid((frame_facts.mi_rows(), frame_facts.mi_cols()));
-    let cdef_indices = if cdef_indices.is_empty() {
-        vec![None; rows * cols]
+    let cdef_indices: Vec<u8> = if cdef_indices.is_empty() {
+        vec![crate::filters::cdef::CDEF_UNIT_UNSET; rows * cols]
     } else {
-        cdef_indices.to_vec()
+        cdef_indices
+            .iter()
+            .map(|&value| match value {
+                None => Ok(crate::filters::cdef::CDEF_UNIT_UNSET),
+                Some(index) => u8::try_from(index)
+                    .ok()
+                    .filter(|&index| index != crate::filters::cdef::CDEF_UNIT_UNSET)
+                    .ok_or(EncoderSyntaxError::Unsupported("cdef_idx out of range")),
+            })
+            .collect::<Result<Vec<u8>>>()?
     };
-    let cdef_grid = crate::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
+    let cdef_grid = crate::filters::cdef::CdefUnitGrid::from_packed(rows, cols, cdef_indices)
         .map_err(rule("cdef_idx grid"))?;
     let mut workspace = CurrentFrameWorkspace::new(frame.info(), 0).map_err(rule("workspace"))?;
     copy_luma_rect(&mut workspace, frame, (0, 0, usize::MAX, usize::MAX))?;

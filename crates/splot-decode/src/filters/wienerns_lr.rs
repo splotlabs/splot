@@ -117,7 +117,7 @@ pub(crate) struct FrameFilterRecords {
     /// The decode's reusable storage, which the next frame's workspace is taken
     /// from and returns to.
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
-    pub(crate) cdef_grid_values: Vec<Option<usize>>,
+    pub(crate) cdef_grid_values: Vec<u8>,
     pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
     pub(crate) tx_skip_grid_values: Vec<u8>,
     pub(crate) cdef_skip_grid_values: Vec<u8>,

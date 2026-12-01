@@ -279,10 +279,6 @@ pub(crate) fn ccso_stripe<T: ReconSample>(
             continue;
         };
         let destination = destination.ok_or(CcsoError::Workspace)?;
-        let saved = match bru_modes {
-            Some(modes) => Some(bru_inactive_runs(destination, prepared, modes, None)?),
-            None => None,
-        };
         ccso_apply(
             backend,
             destination,
@@ -292,53 +288,10 @@ pub(crate) fn ccso_stripe<T: ReconSample>(
             grid,
             lossless_grid,
             tile_starts,
+            bru_modes,
         )?;
-        if let (Some(modes), Some(saved)) = (bru_modes, saved) {
-            bru_inactive_runs(destination, prepared, modes, Some(&saved))?;
-        }
     }
     Ok(())
-}
-
-/// Saves (`restore == None`) or puts back the samples of `destination` that
-/// lie in superblocks whose `bru_mode` is not `BRU_ACTIVE`, which § 7.19
-/// leaves unfiltered.
-fn bru_inactive_runs<D: ReconSample>(
-    destination: &mut StripePlane<D>,
-    config: &CcsoPlaneConfig,
-    modes: &crate::filters::bru::BruModeMap,
-    restore: Option<&[D]>,
-) -> Result<Vec<D>, CcsoError> {
-    let end_y = destination.end_y().ok_or(CcsoError::Geometry)?;
-    let width = destination.width();
-    let sb_w = (modes.sb_samples() >> config.sub_x).max(1);
-    let mut saved = Vec::new();
-    let mut at = 0;
-    for y in destination.origin_y()..end_y {
-        let row = destination.row_mut(y).ok_or(CcsoError::Workspace)?;
-        for x in (0..width).step_by(sb_w) {
-            if modes.active((y << config.sub_y) / MI_SIZE, (x << config.sub_x) / MI_SIZE) {
-                continue;
-            }
-            let samples = row
-                .get_mut(x..width.min(x + sb_w))
-                .ok_or(CcsoError::Workspace)?;
-            match restore {
-                Some(stored) => {
-                    let stored = stored
-                        .get(at..at + samples.len())
-                        .ok_or(CcsoError::Workspace)?;
-                    samples.copy_from_slice(stored);
-                }
-                None => saved
-                    .try_reserve(samples.len())
-                    .map(|()| saved.extend_from_slice(samples))
-                    .map_err(|_| CcsoError::Workspace)?,
-            }
-            at += samples.len();
-        }
-    }
-    Ok(saved)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -381,6 +334,7 @@ fn ccso_plane<T: ReconSample>(
             grid,
             lossless_grid,
             None,
+            None,
         )
     })?;
     workspace
@@ -403,6 +357,7 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
     grid: &CcsoUnitGrid,
     lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
     tile_starts: Option<(&[u32], &[u32])>,
+    bru_modes: Option<&crate::filters::bru::BruModeMap>,
 ) -> Result<(), CcsoError> {
     let destination_end_y = destination.end_y().ok_or(CcsoError::Geometry)?;
     if destination.width() == 0
@@ -418,7 +373,17 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
     }
 
     let plane_id = plane_id(plane);
-    let first_unit_y = destination.origin_y() / config.blk_h * config.blk_h;
+    let step_h = bru_modes.map_or(config.blk_h, |modes| {
+        config
+            .blk_h
+            .min((modes.sb_samples() >> config.sub_y).max(1))
+    });
+    let step_w = bru_modes.map_or(config.blk_w, |modes| {
+        config
+            .blk_w
+            .min((modes.sb_samples() >> config.sub_x).max(1))
+    });
+    let first_unit_y = destination.origin_y() / step_h * step_h;
     let frame_max_luma_x = curr_luma.width() - 1;
     let frame_max_luma_y = curr_luma.frame_height().saturating_sub(1);
     let (tile_rows, tile_cols) = match tile_starts {
@@ -432,32 +397,35 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
             .try_reserve_exact(width)
             .map_err(|_| CcsoError::Allocation(plane_id))?;
     }
-    for y in (first_unit_y..destination_end_y).step_by(config.blk_h) {
-        let (min_luma_y, max_luma_y) =
-            luma_tile_clamp(tile_rows, (y << config.sub_y) / MI_SIZE, frame_max_luma_y);
+    for y in (first_unit_y..destination_end_y).step_by(step_h) {
+        let mi_row = (y << config.sub_y) / MI_SIZE;
+        let (min_luma_y, max_luma_y) = luma_tile_clamp(tile_rows, mi_row, frame_max_luma_y);
         let unit_row = (y << config.sub_y) >> config.ccso_luma_log2;
         let unit = |x: usize| {
-            let enabled = grid.block_value(
-                plane,
-                unit_row,
-                (x << config.sub_x) >> config.ccso_luma_log2,
-            );
-            let clamp = luma_tile_clamp(tile_cols, (x << config.sub_x) / MI_SIZE, frame_max_luma_x);
-            (enabled != 0, clamp)
+            let mi_col = (x << config.sub_x) / MI_SIZE;
+            let bru_active = bru_modes.is_none_or(|modes| modes.active(mi_row, mi_col));
+            let enabled = bru_active
+                && grid.block_value(
+                    plane,
+                    unit_row,
+                    (x << config.sub_x) >> config.ccso_luma_log2,
+                ) != 0;
+            let clamp = luma_tile_clamp(tile_cols, mi_col, frame_max_luma_x);
+            (enabled, clamp)
         };
         let mut next = 0;
         while next < width {
             let x = next;
             let (enabled, (min_luma_x, max_luma_x)) = unit(x);
-            next = x.saturating_add(config.blk_w);
+            next = x.saturating_add(step_w);
             if !enabled {
                 continue;
             }
             while next < width && unit(next) == (true, (min_luma_x, max_luma_x)) {
-                next = next.saturating_add(config.blk_w);
+                next = next.saturating_add(step_w);
             }
             let y_start = destination.origin_y().max(y);
-            let y_end = destination_end_y.min(y.saturating_add(config.blk_h));
+            let y_end = destination_end_y.min(y.saturating_add(step_h));
             let x_end = width.min(next);
             for y3 in y_start..y_end {
                 let y_luma = y3 << config.sub_y;
@@ -770,24 +738,24 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         let blocks = config.lut_blocks;
         let (class_weight0, class_weight1) =
             (config.max_edge_interval * config.max_band, config.max_band);
-        let quant_step = u16x16::splat(simd, config.quant_step as u16);
-        let edge_u16 = {
-            #[inline(always)]
-            |source: u16x16<S>, centers: u16x16<S>, weight: usize| {
-                let (weight, zero) = (u16x16::splat(simd, weight as u16), u16x16::splat(simd, 0));
-                let class = source
-                    .saturating_add(quant_step)
-                    .simd_ge(centers)
+        macro_rules! edge_class {
+            ($vec:ident, $elem:ty, $source:expr, $centers:expr, $q:expr, $weight:expr) => {{
+                let (weight, zero) = ($vec::splat(simd, $weight as $elem), $vec::splat(simd, 0));
+                let class = $source
+                    .saturating_add($q)
+                    .simd_ge($centers)
                     .select(weight, zero);
                 if config.edge_clf {
-                    return class;
+                    class
+                } else {
+                    class
+                        + $source
+                            .simd_gt($centers.saturating_add($q))
+                            .select(weight, zero)
                 }
-                class
-                    + source
-                        .simd_gt(centers.saturating_add(quant_step))
-                        .select(weight, zero)
-            }
-        };
+            }};
+        }
+        let quant_step_u16 = u16x16::splat(simd, config.quant_step as u16);
         let index_u16 = {
             #[inline(always)]
             |rows: [&[L]; 3]| -> Option<u8x16<S>> {
@@ -800,31 +768,28 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 let mut index = centers >> u32::from(config.band_shift);
                 if offset_rows.is_some() {
                     index = index
-                        + edge_u16(load(row0)?, centers, class_weight0)
-                        + edge_u16(load(row1)?, centers, class_weight1);
+                        + edge_class!(
+                            u16x16,
+                            u16,
+                            load(row0)?,
+                            centers,
+                            quant_step_u16,
+                            class_weight0
+                        )
+                        + edge_class!(
+                            u16x16,
+                            u16,
+                            load(row1)?,
+                            centers,
+                            quant_step_u16,
+                            class_weight1
+                        );
                 }
                 let (low, high) = simd.split_u16x16(index);
                 Some(simd.narrow_u16x8(low, high))
             }
         };
-        let quant_step = u8x16::splat(simd, config.quant_step.clamp(0, 255) as u8);
-        let edge_u8 = {
-            #[inline(always)]
-            |source: u8x16<S>, centers: u8x16<S>, weight: usize| {
-                let (weight, zero) = (u8x16::splat(simd, weight as u8), u8x16::splat(simd, 0));
-                let class = source
-                    .saturating_add(quant_step)
-                    .simd_ge(centers)
-                    .select(weight, zero);
-                if config.edge_clf {
-                    return class;
-                }
-                class
-                    + source
-                        .simd_gt(centers.saturating_add(quant_step))
-                        .select(weight, zero)
-            }
-        };
+        let quant_step_u8 = u8x16::splat(simd, config.quant_step.clamp(0, 255) as u8);
         let index_u8 = {
             #[inline(always)]
             |rows: [&[L]; 3]| -> Option<u8x16<S>> {
@@ -840,8 +805,22 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 };
                 if offset_rows.is_some() {
                     index = index
-                        + edge_u8(load(row0)?, centers, class_weight0)
-                        + edge_u8(load(row1)?, centers, class_weight1);
+                        + edge_class!(
+                            u8x16,
+                            u8,
+                            load(row0)?,
+                            centers,
+                            quant_step_u8,
+                            class_weight0
+                        )
+                        + edge_class!(
+                            u8x16,
+                            u8,
+                            load(row1)?,
+                            centers,
+                            quant_step_u8,
+                            class_weight1
+                        );
                 }
                 Some(index)
             }
@@ -869,23 +848,6 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         if count >= 2 {
             let tables = tables.map(|table| simd.combine_u8x16(table, table));
             let quant_step = u8x32::splat(simd, config.quant_step.clamp(0, 255) as u8);
-            let edge = {
-                #[inline(always)]
-                |source: u8x32<S>, centers: u8x32<S>, weight: usize| {
-                    let (weight, zero) = (u8x32::splat(simd, weight as u8), u8x32::splat(simd, 0));
-                    let class = source
-                        .saturating_add(quant_step)
-                        .simd_ge(centers)
-                        .select(weight, zero);
-                    if config.edge_clf {
-                        return class;
-                    }
-                    class
-                        + source
-                            .simd_gt(centers.saturating_add(quant_step))
-                            .select(weight, zero)
-                }
-            };
             let luma = {
                 #[inline(always)]
                 |row: &[L]| ccso_luma::<S, u8x32<S>, SUB_X>(simd, L::u8_slice(row)?)
@@ -909,8 +871,8 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                     };
                     if offset_rows.is_some() {
                         index = index
-                            + edge(row0, centers, class_weight0)
-                            + edge(row1, centers, class_weight1);
+                            + edge_class!(u8x32, u8, row0, centers, quant_step, class_weight0)
+                            + edge_class!(u8x32, u8, row1, centers, quant_step, class_weight1);
                     }
                     Some(index)
                 }
