@@ -643,7 +643,25 @@ impl PendingInterWalk {
         tiles
             .try_reserve_exact(self.work_units.len())
             .map_err(|_| inter_allocation!("inter tile parse rows"))?;
-        tiles.extend(self.work_units.drain(..).map(|tile| Mutex::new(Some(tile))));
+        let (sb_h4, mi_cols) = super::FrameDecodeGeometry::new(
+            &self.core,
+            &self.sequence,
+            splot_recon::BitDepth::Eight,
+            false,
+        )
+        .map_or((16, usize::MAX), |geometry| {
+            (geometry.sb_h4().max(1), geometry.mi_dimensions().1)
+        });
+        tiles.extend(self.work_units.drain(..).map(|tile| {
+            let cols = tile.mi_col_range();
+            let sb_cols = (cols.end as usize)
+                .min(mi_cols)
+                .saturating_sub(cols.start as usize)
+                .div_ceil(sb_h4);
+            let chunk_units =
+                core::num::NonZeroUsize::new(sb_cols).unwrap_or(core::num::NonZeroUsize::MIN);
+            Mutex::new(Some(TileJobSlot::Unstarted(tile, chunk_units)))
+        }));
         Ok(TileParseJobs {
             tiles,
             rest: RwLock::new(Some(TileWalkRest {
@@ -663,12 +681,29 @@ impl PendingInterWalk {
     }
 }
 
+enum TileJobSlot {
+    Unstarted(DecodeTileWorkUnit, core::num::NonZeroUsize),
+    Paused(
+        DecodeTileWorkUnit,
+        core::num::NonZeroUsize,
+        block::PausedTile,
+    ),
+    Done(DecodeTileWorkUnit),
+}
+
+/// Outcome of one scheduled tile parse step.
+pub(crate) enum TileParseOutcome {
+    Paused,
+    TileDone,
+    FrameDone(DeferredInterWalk),
+}
+
 /// A multi-tile frame's § 8.2 pass as one scheduler row per tile. Every tile
 /// starts from the frame's initial CDFs with its own symbol decoder and
 /// above contexts (§ 8.2.2), so the tiles parse at once; the row that ends
 /// the last tile merges them in tile order and saves the CDFs (§ 8.2.4).
 pub(crate) struct TileParseJobs {
-    tiles: Vec<Mutex<Option<DecodeTileWorkUnit>>>,
+    tiles: Vec<Mutex<Option<TileJobSlot>>>,
     rest: RwLock<Option<TileWalkRest>>,
     core: Arc<FrameHeaderCore>,
     sequence: Arc<SequenceHeader>,
@@ -699,83 +734,140 @@ impl TileParseJobs {
         }
     }
 
-    /// Parses tile `index`; the row that parses the last tile returns the
-    /// finished walk.
-    pub(crate) fn parse_tile(&self, index: usize) -> Result<Option<DeferredInterWalk>> {
-        let parsed = self.parse_one(index);
+    /// Steps tile `index` while `continue_parsing` holds; the row that finishes
+    /// the last tile returns [`TileParseOutcome::FrameDone`].
+    pub(crate) fn parse_tile(
+        &self,
+        index: usize,
+        continue_parsing: impl FnMut() -> bool,
+    ) -> Result<TileParseOutcome> {
+        let parsed = self.parse_one(index, continue_parsing);
         if parsed.is_err() {
             self.parse_progress.fail();
         }
         parsed
     }
 
-    fn parse_one(&self, index: usize) -> Result<Option<DeferredInterWalk>> {
+    fn parse_one(
+        &self,
+        index: usize,
+        continue_parsing: impl FnMut() -> bool,
+    ) -> Result<TileParseOutcome> {
         let invalid = block::invalid_inter_tile_scheduling_state;
         let _quantizer_scopes = self.quantizer.install_frame();
         let slot = self.tiles.get(index).ok_or_else(invalid)?;
-        let mut tile = slot.lock().take().ok_or_else(invalid)?;
-        let span = tile.tile_byte_span();
-        let (unit, open) = {
-            let guard = self.rest.read();
-            let rest = guard.as_ref().ok_or_else(invalid)?;
-            (
-                rest.unit.clone(),
-                rest.parser.open_tile(&tile, &self.parse_progress),
-            )
+        let taken = slot.lock().take().ok_or_else(invalid)?;
+        let (tile, chunk_units, step) = match taken {
+            TileJobSlot::Unstarted(mut tile, chunk_units) => {
+                let span = tile.tile_byte_span();
+                let (unit, open) = {
+                    let guard = self.rest.read();
+                    let rest = guard.as_ref().ok_or_else(invalid)?;
+                    (
+                        rest.unit.clone(),
+                        rest.parser.open_tile(&tile, &self.parse_progress),
+                    )
+                };
+                let step = open.and_then(|open| {
+                    let view = unit.view();
+                    let bytes = view
+                        .get(span.start.get(), span.end().get())
+                        .ok_or_else(invalid)?;
+                    open.parse_chunks_while(
+                        &mut tile,
+                        bytes,
+                        &self.sequence,
+                        &self.core,
+                        self.previous_segment_ids.as_ref(),
+                        &self.parse_progress,
+                        (index, self.tiles.len()),
+                        chunk_units,
+                        continue_parsing,
+                    )
+                });
+                drop(unit);
+                (tile, chunk_units, step)
+            }
+            TileJobSlot::Paused(mut tile, chunk_units, paused) => {
+                let span = tile.tile_byte_span();
+                let unit = {
+                    let guard = self.rest.read();
+                    guard.as_ref().ok_or_else(invalid)?.unit.clone()
+                };
+                let step = {
+                    let view = unit.view();
+                    let bytes = view
+                        .get(span.start.get(), span.end().get())
+                        .ok_or_else(invalid)?;
+                    paused.parse_chunks_while(
+                        &mut tile,
+                        bytes,
+                        &self.sequence,
+                        &self.core,
+                        self.previous_segment_ids.as_ref(),
+                        &self.parse_progress,
+                        chunk_units,
+                        continue_parsing,
+                    )
+                };
+                drop(unit);
+                (tile, chunk_units, step)
+            }
+            TileJobSlot::Done(_) => return Err(invalid()),
         };
-        let parsed = open.and_then(|open| {
-            let view = unit.view();
-            let bytes = view
-                .get(span.start.get(), span.end().get())
-                .ok_or_else(invalid)?;
-            open.parse(
-                &mut tile,
-                bytes,
-                &self.sequence,
-                &self.core,
-                self.previous_segment_ids.as_ref(),
-                &self.parse_progress,
-                (index, self.tiles.len()),
-            )
-        });
-        drop(unit);
-        *slot.lock() = Some(tile);
-        let mut rest = self.rest.write();
-        if !rest
-            .as_mut()
-            .ok_or_else(invalid)?
-            .parser
-            .keep_tile(index, parsed?)?
-        {
-            return Ok(None);
+        match step? {
+            block::TileParseStep::Paused(paused) => {
+                let guard = self.rest.read();
+                if guard.is_none() {
+                    return Err(invalid());
+                }
+                *slot.lock() = Some(TileJobSlot::Paused(tile, chunk_units, paused));
+                Ok(TileParseOutcome::Paused)
+            }
+            block::TileParseStep::Finished(parsed) => {
+                let mut rest = self.rest.write();
+                let Some(rest_inner) = rest.as_mut() else {
+                    return Err(invalid());
+                };
+                *slot.lock() = Some(TileJobSlot::Done(tile));
+                if !rest_inner.parser.keep_tile(index, parsed)? {
+                    return Ok(TileParseOutcome::TileDone);
+                }
+                let TileWalkRest {
+                    unit: _,
+                    mut parser,
+                    mut work_units,
+                    mut records,
+                    products,
+                    mut payload_scratch,
+                } = rest.take().ok_or_else(invalid)?;
+                drop(rest);
+                for slot in &self.tiles {
+                    match slot.lock().take() {
+                        Some(TileJobSlot::Done(tile)) => work_units.push(tile),
+                        _ => return Err(invalid()),
+                    }
+                }
+                parser.merge_tiles(&work_units, &self.parse_progress, &mut records)?;
+                let parse = parser.finish(
+                    &mut work_units,
+                    records,
+                    &self.core,
+                    self.previous_segment_ids.as_ref(),
+                    &self.parse_progress,
+                    products,
+                )?;
+                crate::bitstream::tile_payload::retire_work_units(
+                    &mut work_units,
+                    &mut payload_scratch,
+                );
+                Ok(TileParseOutcome::FrameDone(DeferredInterWalk {
+                    parse,
+                    parse_progress: Arc::clone(&self.parse_progress),
+                    payload_scratch,
+                }))
+            }
         }
-        let TileWalkRest {
-            unit: _,
-            mut parser,
-            mut work_units,
-            mut records,
-            products,
-            mut payload_scratch,
-        } = rest.take().ok_or_else(invalid)?;
-        drop(rest);
-        for slot in &self.tiles {
-            work_units.push(slot.lock().take().ok_or_else(invalid)?);
-        }
-        parser.merge_tiles(&work_units, &self.parse_progress, &mut records)?;
-        let parse = parser.finish(
-            &mut work_units,
-            records,
-            &self.core,
-            self.previous_segment_ids.as_ref(),
-            &self.parse_progress,
-            products,
-        )?;
-        crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch);
-        Ok(Some(DeferredInterWalk {
-            parse,
-            parse_progress: Arc::clone(&self.parse_progress),
-            payload_scratch,
-        }))
     }
 }
 

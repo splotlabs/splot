@@ -87,55 +87,37 @@ pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork;
 }
 
-impl SplitSample for u8 {
-    const BIT_DEPTH: BitDepth = BitDepth::Eight;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Eight(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_eight()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
-        pools
-            .eight
-            .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split8(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip8(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish8(slot)
-    }
+macro_rules! impl_split_sample {
+    ($sample:ty, $depth:ident, $slot_fn:ident, $pool_field:ident, $split:ident, $tip:ident, $finish:ident) => {
+        impl SplitSample for $sample {
+            const BIT_DEPTH: BitDepth = BitDepth::$depth;
+            fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
+                PipelineFrameSlot::$depth(slot)
+            }
+            fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
+                frame.$slot_fn()
+            }
+            fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
+                let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
+                pools
+                    .$pool_field
+                    .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
+            }
+            fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
+                DecoderWork::$split(slot)
+            }
+            fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
+                DecoderWork::$tip(slot)
+            }
+            fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
+                DecoderWork::$finish(slot)
+            }
+        }
+    };
 }
 
-impl SplitSample for u16 {
-    const BIT_DEPTH: BitDepth = BitDepth::Ten;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Ten(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_ten()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
-        pools
-            .ten
-            .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split16(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip16(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish16(slot)
-    }
-}
+impl_split_sample!(u8, Eight, slot_eight, eight, Split8, Tip8, Finish8);
+impl_split_sample!(u16, Ten, slot_ten, ten, Split16, Tip16, Finish16);
 
 /// Concrete handle to an in-flight decode job scheduled onto [`DecoderRowScheduler`].
 #[derive(Clone)]
@@ -397,9 +379,16 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 
     fn parse_budget_allows(&self) -> bool {
-        self.buffers
+        if self
+            .buffers
             .is_oldest_commit(self.frame_seq.load(Ordering::Acquire))
             || self.buffers.live_units() < self.parse_budget
+        {
+            true
+        } else {
+            self.buffers.note_parse_throttled();
+            false
+        }
     }
 
     fn notify(&self) {
@@ -421,8 +410,12 @@ impl<T: SplitSample> SplitFrame<T> {
             .lock()
             .take()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let mut pending = match state {
-            ParseState::Pending(pending) => *pending,
+        enum ActivePending {
+            Inline(inter::PendingInterWalk),
+            Boxed(Box<inter::PendingInterWalk>),
+        }
+        let mut active = match state {
+            ParseState::Pending(pending) => ActivePending::Boxed(pending),
             ParseState::Armed(inputs) => {
                 let SplitFrameInputs {
                     records,
@@ -466,49 +459,84 @@ impl<T: SplitSample> SplitFrame<T> {
                 if pending.tiles() > 1 {
                     let jobs = pending.into_tile_jobs()?;
                     let tiles = jobs.len();
-                    if self.tile_jobs.set(jobs).is_err() {
-                        return Err(inter::invalid_inter_tile_scheduling_state());
+                    {
+                        let _guard = self.deferred.lock();
+                        if self.failed.load(Ordering::Acquire) {
+                            jobs.fail();
+                            return Ok(true);
+                        }
+                        if self.tile_jobs.set(jobs).is_err() {
+                            return Err(inter::invalid_inter_tile_scheduling_state());
+                        }
                     }
                     self.tiles.set_rows(tiles);
                     self.notify();
                     return Ok(true);
                 }
-                pending
+                ActivePending::Inline(pending)
             }
         };
-        let finished = pending.parse_units_while(self.units_per_row, || {
-            !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
-        })?;
+        let finished = {
+            let pending = match &mut active {
+                ActivePending::Inline(pending) => pending,
+                ActivePending::Boxed(pending) => pending.as_mut(),
+            };
+            pending.parse_units_while(self.units_per_row, || {
+                !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+            })?
+        };
         if !finished {
             let mut slot = self.parse_state.lock();
             if self.failed.load(Ordering::Acquire) {
                 drop(slot);
-                drop(pending);
+                drop(active);
                 self.notify();
                 return Ok(true);
             }
-            *slot = Some(ParseState::Pending(Box::new(pending)));
+            let boxed = match active {
+                ActivePending::Inline(pending) => Box::new(pending),
+                ActivePending::Boxed(pending) => pending,
+            };
+            *slot = Some(ParseState::Pending(boxed));
             return Ok(false);
         }
-        let deferred = pending.finish()?;
+        let deferred = match active {
+            ActivePending::Inline(pending) => pending.finish()?,
+            ActivePending::Boxed(pending) => (*pending).finish()?,
+        };
         self.parse_finished(deferred)?;
         Ok(true)
     }
 
-    fn parse_tile(&self, tile: usize) -> Result<()> {
+    fn parse_tile(&self, tile: usize) -> Result<bool> {
+        if self.failed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let jobs = self
             .tile_jobs
             .get()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        match jobs.parse_tile(tile)? {
-            Some(deferred) => self.parse_finished(deferred),
-            None => Ok(()),
+        match jobs.parse_tile(tile, || {
+            !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+        })? {
+            inter::TileParseOutcome::Paused => Ok(false),
+            inter::TileParseOutcome::TileDone => Ok(true),
+            inter::TileParseOutcome::FrameDone(deferred) => {
+                self.parse_finished(deferred)?;
+                Ok(true)
+            }
         }
     }
 
     fn parse_finished(&self, mut deferred: inter::DeferredInterWalk) -> Result<()> {
+        let mut slot = self.deferred.lock();
+        if self.failed.load(Ordering::Acquire) {
+            drop(slot);
+            drop(deferred);
+            return Ok(());
+        }
         deferred.publish_products()?;
-        *self.deferred.lock() = Some(deferred);
+        *slot = Some(deferred);
         self.parse_done.store(true, Ordering::Release);
         Ok(())
     }
@@ -637,7 +665,7 @@ impl<T: SplitSample> SplitFrame<T> {
         };
         self.closed_rows
             .fetch_max(progress.frontier_rows.end, Ordering::AcqRel);
-        if oldest_advanced {
+        if oldest_advanced || self.buffers.take_parse_throttled_below(self.parse_budget) {
             self.notify();
         }
         Ok(())
@@ -697,7 +725,20 @@ impl<T: SplitSample> SplitFrame<T> {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.parse_state.lock().take();
+        let parse_state = self.parse_state.lock().take();
+        let early = self.early.lock().take();
+        let deferred = self.deferred.lock().take();
+        let pending_filters = self.pending_filters.lock().take();
+        let output_filter = self.output_filter.lock().take();
+        let filter_jobs = core::mem::take(&mut *self.filter_jobs.lock());
+        drop((
+            parse_state,
+            early,
+            deferred,
+            pending_filters,
+            output_filter,
+            filter_jobs,
+        ));
         if let Some(jobs) = self.tile_jobs.get() {
             jobs.fail();
         }
@@ -810,7 +851,7 @@ impl<T: SplitSample> SplitFrame<T> {
                 COMMIT => self.commit(backend, claim.row, worker).map(|()| true),
                 FRONTIER => self.frontier(backend, claim.row).map(|()| true),
                 PRECOMPUTE => self.precompute(backend, claim.row, worker).map(|()| true),
-                TILE => self.parse_tile(claim.row).map(|()| true),
+                TILE => self.parse_tile(claim.row),
                 PROJECT => self
                     .recon_state()
                     .and_then(|recon| recon.project(backend, claim.row))
@@ -823,7 +864,10 @@ impl<T: SplitSample> SplitFrame<T> {
             };
             match claim.stage {
                 PRECOMPUTE => self.precompute.finish(claim.row),
-                TILE => self.tiles.finish(claim.row),
+                TILE => match outcome {
+                    Ok(false) => self.tiles.retry(claim.row),
+                    Ok(true) | Err(_) => self.tiles.finish(claim.row),
+                },
                 PROJECT => self.project.finish(claim.row),
                 FILTER => self.filter.finish(claim.row),
                 stage => match outcome {

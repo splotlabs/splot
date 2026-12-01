@@ -492,8 +492,6 @@ fn reset_grid_planes(
         planes.cells.clear();
         return Ok(());
     }
-    // A grid the split path builds per frame starts empty, so its storage comes
-    // from the spare set a retired grid left rather than up a growth ladder.
     take_spare_plane(&mut planes.cells, cells);
     take_spare_plane(&mut planes.leaves, table_reserve);
     take_spare_plane(&mut planes.models, 0);
@@ -1122,7 +1120,6 @@ impl NeighbourMvGrid {
             NeighbourMotionValues {
                 mv: [mv0, mv1],
                 cwp_weight,
-                // Neighbour-facing warp derivations read only the first model (AVM `wm_params[0]`).
                 stored_warp: warp_params[0],
                 global_mv: [false, false],
                 splat_warp: warp_params,

@@ -147,16 +147,6 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        if !INTRA_INSTALLED
-            && has_intra
-            && let Some(workspace) = workspace.as_deref_mut()
-        {
-            crate::pipeline::general_intra::swap_general_intra_scratch(
-                scratch.general_intra_mut(),
-                workspace,
-            );
-            has_intra = false;
-        }
         if !motion_owed && row_has_entries && !temporal.is_empty() {
             motion.fold_unit(ordinal, temporal)?;
         }

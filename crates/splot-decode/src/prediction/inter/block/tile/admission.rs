@@ -170,12 +170,7 @@ fn restore_active_commit<T: ReconSample>(
     holder: &Mutex<Option<TileCommit<T>>>,
     state: TileCommit<T>,
 ) -> Result<()> {
-    let mut holder = holder.lock();
-    if holder.is_some() {
-        return Err(invalid_inter_tile_scheduling_state());
-    }
-    *holder = Some(state);
-    Ok(())
+    crate::support::decode_buffers::restore_slot(holder, state, invalid_inter_tile_scheduling_state)
 }
 
 pub(in crate::prediction::inter::block) fn project_temporal_band(
@@ -488,8 +483,6 @@ impl<T: ReconSample> SurfaceSource<T> {
                     && held.width() == rect.width()
                     && held.height() == rect.height()
             });
-            // A surface of another shape still carries usable storage, so the
-            // set is laid out over rather than added to.
             match reusable {
                 Some(index) => Some(free.swap_remove(index)),
                 None => free.pop(),
@@ -617,39 +610,36 @@ impl<T: ReconSample> TileRecon<T> {
                 _ => return Err(invalid_inter_tile_scheduling_state()),
             }
         }
-        let batch = self.workers.with_scratch(worker, |scratch| {
+        self.workers.with_scratch(worker, |scratch| {
             let _quantizer_scopes = self.quantizer.install_frame();
             scratch.with_installed(|scratch| {
-                ready
-                    .into_iter()
-                    .map(|mut ready| {
-                        if ready.surface.is_none() && !ready.row.superblocks.is_empty() {
-                            ready.surface = surfaces
-                                .take(ready.row.ordinal, worker)
-                                .transpose()
-                                .ok()
-                                .flatten();
-                        }
-                        precompute_recon_row(
-                            backend,
-                            ready,
-                            scratch,
-                            &self.prepass_block_decoded,
-                            &self.temporal,
-                            &self.reference,
-                            (self.ref_frame_idx.as_slice(), &self.params.ref_facts),
-                            &self.sequence,
-                            &self.core,
-                            self.params.sb_h4,
-                            self.params.mi_rows,
-                            self.params.mi_cols,
-                            self.params.current_order_hint,
-                            self.params.luma_use_tcq,
-                            self.params.residual_use_ddt,
-                            self.params.bit_depth,
-                        )
-                    })
-                    .collect()
+                for row in &mut ready {
+                    if row.surface.is_none() && !row.row.superblocks.is_empty() {
+                        row.surface = surfaces
+                            .take(row.row.ordinal, worker)
+                            .transpose()
+                            .ok()
+                            .flatten();
+                    }
+                    precompute_recon_row(
+                        backend,
+                        row,
+                        scratch,
+                        &self.prepass_block_decoded,
+                        &self.temporal,
+                        &self.reference,
+                        (self.ref_frame_idx.as_slice(), &self.params.ref_facts),
+                        &self.sequence,
+                        &self.core,
+                        self.params.sb_h4,
+                        self.params.mi_rows,
+                        self.params.mi_cols,
+                        self.params.current_order_hint,
+                        self.params.luma_use_tcq,
+                        self.params.residual_use_ddt,
+                        self.params.bit_depth,
+                    );
+                }
             })
         })?;
         let mut prepared = self.slots.prepared.lock();
@@ -662,7 +652,7 @@ impl<T: ReconSample> TileRecon<T> {
         if slot.is_some() {
             return Err(invalid_inter_tile_scheduling_state());
         }
-        *slot = Some(batch);
+        *slot = Some(ready);
         Ok(())
     }
 
@@ -877,12 +867,11 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         &self,
         scratch: crate::bitstream::tile_payload::TilePayloadScratch,
     ) -> Result<()> {
-        let mut slot = self.payload.lock();
-        if slot.is_some() {
-            return Err(invalid_inter_tile_scheduling_state());
-        }
-        *slot = Some(scratch);
-        Ok(())
+        crate::support::decode_buffers::restore_slot(
+            &self.payload,
+            scratch,
+            invalid_inter_tile_scheduling_state,
+        )
     }
 
     pub(crate) fn retire(mut self) -> ScheduledTileWorkspace<T> {

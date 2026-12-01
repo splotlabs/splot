@@ -282,6 +282,15 @@ impl ParallelStage {
         }
     }
 
+    /// Returns the claimed `row` to pending so it can be claimed again.
+    pub fn retry(&self, row: usize) {
+        if let Some(state) = self.states().get(row)
+            && exchange(state, RUNNING, PENDING)
+        {
+            self.pending.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Marks the claimed `row` as run.
     pub fn finish(&self, row: usize) {
         if let Some(state) = self.states().get(row)
@@ -1155,6 +1164,22 @@ mod tests {
         assert_eq!(stage.claim(|_| true), Some(0), "a retried row runs again");
         stage.finish(0);
         assert_eq!(stage.claim(|_| true), Some(1));
+        stage.finish(1);
+        assert!(stage.is_finished());
+    }
+
+    #[test]
+    fn parallel_stage_retry_returns_running_row_to_pending() {
+        let stage = ParallelStage::new();
+        stage.set_rows(2);
+        assert_eq!(stage.claim(|_| true), Some(0));
+        assert_eq!(stage.claim(|_| true), Some(1));
+        assert_eq!(stage.claim(|_| true), None);
+        stage.retry(0);
+        assert!(!stage.is_done(0));
+        assert!(!stage.is_finished());
+        assert_eq!(stage.claim(|_| true), Some(0));
+        stage.finish(0);
         stage.finish(1);
         assert!(stage.is_finished());
     }

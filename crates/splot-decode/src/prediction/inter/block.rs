@@ -2246,8 +2246,10 @@ mod deferred_recon;
 pub(super) mod encoder_leaf;
 mod filter_records;
 mod frame_parse;
-pub(in crate::prediction::inter) use frame_parse::prepare_scheduled_recon;
 pub(crate) use frame_parse::{InterFrameParse, InterFrameParser, PendingFilterAttach};
+pub(in crate::prediction::inter) use frame_parse::{
+    PausedTile, TileParseStep, prepare_scheduled_recon,
+};
 pub(crate) use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
 mod bawp_syntax;
 mod interintra;

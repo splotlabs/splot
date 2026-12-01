@@ -441,21 +441,12 @@ impl TileLocalIbcSlot {
             LocalIbcPhase::Active => Ok(self.state.as_deref_mut()),
             LocalIbcPhase::Pending(config) => {
                 let config = config.clone();
-                if let Some(state) = self.state.as_deref_mut() {
-                    state.reset_for_tile(
-                        config.tile_rows,
-                        config.tile_cols,
-                        config.sb_h4,
-                        config.sdp_intra,
-                    )?;
-                } else {
-                    self.state = Some(Box::new(TileLocalIbcState::new(
-                        config.tile_rows,
-                        config.tile_cols,
-                        config.sb_h4,
-                        config.sdp_intra,
-                    )?));
-                }
+                self.state.get_or_insert_with(Box::default).reset_for_tile(
+                    config.tile_rows,
+                    config.tile_cols,
+                    config.sb_h4,
+                    config.sdp_intra,
+                )?;
                 self.phase = LocalIbcPhase::Active;
                 Ok(self.state.as_deref_mut())
             }
