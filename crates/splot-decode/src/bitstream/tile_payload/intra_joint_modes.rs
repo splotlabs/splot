@@ -608,36 +608,81 @@ impl TileSegmentIdState {
 /// The default map is empty: a frame with segmentation off saves only zero
 /// segment ids, and an empty map loads as zeros (§ 6.17.2
 /// `load_previous_segment_ids`).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct FrameSegmentIdMap {
     mi_rows: usize,
     mi_cols: usize,
     cells: Vec<u8>,
+    cell_pool: Option<std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
 }
 
-/// Returns the frame map to the per-thread MI-grid pool; the map outlives its
-/// frame as a published entropy product, so it comes home on drop.
+impl PartialEq for FrameSegmentIdMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.mi_rows == other.mi_rows && self.mi_cols == other.mi_cols && self.cells == other.cells
+    }
+}
+
+impl Eq for FrameSegmentIdMap {}
+
+/// Returns the frame map to the decode's shared pool (or the per-thread
+/// MI-grid pool outside a decode); the map outlives its frame as a published
+/// entropy product, so it comes home on drop across threads.
 impl Drop for FrameSegmentIdMap {
     fn drop(&mut self) {
-        recycle_pooled_vec(core::mem::take(&mut self.cells));
+        self.clear_empty();
     }
 }
 
 impl FrameSegmentIdMap {
+    #[cfg(test)]
     pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
-        let grid = mi_grid_new_for_tile!(
-            TileSegmentIdStateError,
-            0u8,
-            0..mi_rows,
-            0..mi_cols,
-            SbRowWindow::WHOLE_TILE_SB_H4,
-            Ok(())
-        )?;
-        Ok(Self {
-            mi_rows,
-            mi_cols,
-            cells: grid.into_cells(),
-        })
+        let mut map = Self::default();
+        map.reset(mi_rows, mi_cols)?;
+        Ok(map)
+    }
+
+    pub(crate) fn empty_pooled(
+        cell_pool: Option<std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
+    ) -> Self {
+        Self {
+            mi_rows: 0,
+            mi_cols: 0,
+            cells: Vec::new(),
+            cell_pool,
+        }
+    }
+
+    pub(crate) fn set_cell_pool(
+        &mut self,
+        pool: std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>,
+    ) {
+        self.cell_pool = Some(pool);
+    }
+
+    fn ensure_pooled_cells(&mut self, count: usize) {
+        if self.cells.capacity() == 0 && count > 0 {
+            self.cells = self
+                .cell_pool
+                .as_deref()
+                .and_then(crate::support::decode_buffers::BufferPool::take)
+                .unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(count));
+        }
+    }
+
+    pub(crate) fn clear_empty(&mut self) {
+        self.mi_rows = 0;
+        self.mi_cols = 0;
+        let mut cells = core::mem::take(&mut self.cells);
+        if cells.capacity() == 0 {
+            return;
+        }
+        if let Some(pool) = self.cell_pool.as_deref() {
+            let cap = cells.capacity();
+            cells.clear();
+            pool.give(cells, cap);
+        } else {
+            recycle_pooled_vec(cells);
+        }
     }
 
     pub(crate) fn reset(
@@ -656,6 +701,7 @@ impl FrameSegmentIdMap {
         if mi_rows == 0 || mi_cols == 0 {
             return Err(TileSegmentIdStateError::EmptyDimensions { mi_rows, mi_cols });
         }
+        self.ensure_pooled_cells(cells);
         self.cells
             .try_reserve(cells.saturating_sub(self.cells.len()))
             .map_err(|source| TileSegmentIdStateError::Allocation { source })?;
@@ -667,6 +713,7 @@ impl FrameSegmentIdMap {
     }
 
     pub(crate) fn copy_from(&mut self, source: &Self) -> Result<(), TileSegmentIdStateError> {
+        self.ensure_pooled_cells(source.cells.len());
         self.cells
             .try_reserve(source.cells.len().saturating_sub(self.cells.len()))
             .map_err(|source| TileSegmentIdStateError::Allocation { source })?;

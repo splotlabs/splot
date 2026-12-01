@@ -222,23 +222,3 @@ pub(super) fn continuation_structure_start_bits(
     }
     Ok(reader.consumed_bits())
 }
-
-pub(crate) fn derive_tile_plan<'payload>(
-    candidate: &DecodePlannedObu,
-    bytes: SourceBytes<'payload>,
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-    options: &DecodeOptions,
-) -> Result<crate::bitstream::tile_payload::DecodeTilePayloadPlan<'payload>> {
-    let mut scratch = crate::bitstream::tile_payload::TilePayloadScratch::default();
-    derive_tile_plan_with(
-        candidate,
-        bytes,
-        sequence,
-        core,
-        options,
-        TileFactsKind::Intra,
-        None,
-        &mut scratch,
-    )
-}

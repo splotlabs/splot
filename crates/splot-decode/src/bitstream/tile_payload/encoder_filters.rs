@@ -462,8 +462,8 @@ impl CdefIndexMap {
             return Err(EncoderSyntaxError::Unsupported("cdef_idx out of range"));
         }
         let size = leaf.frontier.b_size;
-        let n4w = size.num_4x4_wide().map_err(rule("block size"))?;
-        let n4h = size.num_4x4_high().map_err(rule("block size"))?;
+        let n4w = size.num_4x4_wide();
+        let n4h = size.num_4x4_high();
         self.state
             .fill_units(leaf.row4(), leaf.col4(), n4w, n4h, index)
             .map_err(rule("cdef_idx"))
@@ -484,7 +484,12 @@ impl CdefIndexMap {
             .state
             .into_grid()
             .map_err(rule("cdef_idx"))?
-            .into_values())
+            .into_values()
+            .into_iter()
+            .map(|value| {
+                (value != crate::filters::cdef::CDEF_UNIT_UNSET).then_some(usize::from(value))
+            })
+            .collect())
     }
 }
 
@@ -572,11 +577,7 @@ impl LrLayout {
     /// # Errors
     /// As [`Self::units`].
     pub fn all_units(&self) -> Result<Vec<LrUnit>> {
-        let sb4 = self
-            .frame
-            .sb_size()
-            .num_4x4_wide()
-            .map_err(rule("superblock size"))?;
+        let sb4 = self.frame.sb_size().num_4x4_wide();
         let mut units = Vec::new();
         for row4 in self.rows.clone().step_by(sb4) {
             for col4 in self.cols.clone().step_by(sb4) {
@@ -657,10 +658,19 @@ pub fn apply_loop_filters(
     }
     let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
     let (rows, cols) = cdef_unit_grid((frame_facts.mi_rows(), frame_facts.mi_cols()));
-    let cdef_indices = if cdef_indices.is_empty() {
-        vec![None; rows * cols]
+    let cdef_indices: Vec<u8> = if cdef_indices.is_empty() {
+        vec![crate::filters::cdef::CDEF_UNIT_UNSET; rows * cols]
     } else {
-        cdef_indices.to_vec()
+        cdef_indices
+            .iter()
+            .map(|&value| match value {
+                None => Ok(crate::filters::cdef::CDEF_UNIT_UNSET),
+                Some(index) => u8::try_from(index)
+                    .ok()
+                    .filter(|&index| index != crate::filters::cdef::CDEF_UNIT_UNSET)
+                    .ok_or(EncoderSyntaxError::Unsupported("cdef_idx out of range")),
+            })
+            .collect::<Result<Vec<u8>>>()?
     };
     let cdef_grid = crate::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
         .map_err(rule("cdef_idx grid"))?;

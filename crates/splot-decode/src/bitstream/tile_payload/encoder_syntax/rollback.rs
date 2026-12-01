@@ -381,10 +381,7 @@ impl IntraTileSyntax {
         let (x, y) = (node.col4() * 4, node.row4() * 4);
         let chroma = node.chroma_ref();
         let size = chroma.size();
-        let (n4w, n4h) = (
-            size.num_4x4_wide().map_err(rule("block size"))?,
-            size.num_4x4_high().map_err(rule("block size"))?,
-        );
+        let (n4w, n4h) = (size.num_4x4_wide(), size.num_4x4_high());
         let (sub_x, sub_y) = self.subsampling();
         let rows =
             node.row4().min(chroma.row()) & !sub_y..(node.row4() + h / 4).max(chroma.row() + n4h);

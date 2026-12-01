@@ -124,7 +124,7 @@ impl EncoderInterTile {
         if !self.codes_compound_types() {
             return Ok(CompoundTypeReads::default());
         }
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let tools = CompoundBlendToolConfig::from_sequence(&self.sequence);
         let (ref0, ref1) = compound.ref_frames;
         let input = CompoundBlendInput {
@@ -137,10 +137,8 @@ impl EncoderInterTile {
             comp_group_idx_ctx: 0,
         };
         let group_idx_ctx = if compound_reads_group_idx(tools, input) {
-            let neighbour = block_neighbour_ctx(
-                &self.grid,
-                &self.block(frontier, (SINGLE_REF_FRAME0, None))?,
-            );
+            let neighbour =
+                block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
             Some(compound_group_idx_context(
                 &neighbour,
                 &self.ref_facts,
@@ -256,8 +254,8 @@ impl EncoderInterTile {
 impl EncoderInterTile {
     /// Whether a single-reference block at `frontier` reads `inter_intra`,
     /// and whether it reads `wedge_interintra` (§ 5.20.7.14, § 5.20.7.15).
-    pub(crate) fn interintra_reads(&self, frontier: &DecodeBlockFrontier) -> Result<(bool, bool)> {
-        let (n4w, n4h) = block_size4(frontier)?;
+    pub(crate) fn interintra_reads(&self, frontier: &DecodeBlockFrontier) -> (bool, bool) {
+        let (n4w, n4h) = block_size4(frontier);
         let b_size = frontier.b_size.index();
         let enabled = self
             .core
@@ -268,7 +266,7 @@ impl EncoderInterTile {
         let reads = enabled
             && b_size >= super::super::BLOCK_8X8
             && n4w.max(n4h) <= super::super::CHUNK_64_N4;
-        Ok((reads, reads && super::super::WEDGE_USED_BY_BSIZE[b_size]))
+        (reads, reads && super::super::WEDGE_USED_BY_BSIZE[b_size])
     }
 
     /// Pushes the `inter_intra`, `interintra_mode`, `wedge_interintra` and
@@ -284,7 +282,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         interintra: Option<InterIntraPrediction>,
     ) -> Result<()> {
-        let (reads, reads_wedge) = self.interintra_reads(frontier)?;
+        let (reads, reads_wedge) = self.interintra_reads(frontier);
         if !reads {
             return match interintra {
                 Some(_) => Err(invalid_type()),
@@ -349,7 +347,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         single: EncoderSingleMotion,
     ) -> Result<super::super::BawpParseInput> {
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let (avail_up, avail_left) = super::super::tile_neighbour_availability(
             frontier.r,
             frontier.c,
@@ -440,7 +438,7 @@ impl EncoderInterTile {
         chroma: bool,
     ) -> Result<bool> {
         let mv = self.motion_vector(frontier, single)?;
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let chroma = chroma && frontier.has_chroma && self.chroma != ChromaFormatIdc::Monochrome;
         let planes = [(0, 0), super::super::block_chroma_subsampling(self.chroma)];
         let block = BawpBlock {

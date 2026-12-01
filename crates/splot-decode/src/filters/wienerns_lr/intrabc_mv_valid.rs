@@ -694,8 +694,7 @@ pub(crate) fn check_intrabc_block_vector(
     let chroma = if frontier.has_chroma {
         let geometry = frontier.chroma_ref_geometry();
         let size = geometry.size();
-        let n4 = |n: core::result::Result<usize, _>| n.map_err(|_| selectable_state_error());
-        let samples = (n4(size.num_4x4_wide())? * 4, n4(size.num_4x4_high())? * 4);
+        let samples = (size.width_samples(), size.height_samples());
         Some(((geometry.row(), geometry.col()), samples))
     } else {
         None

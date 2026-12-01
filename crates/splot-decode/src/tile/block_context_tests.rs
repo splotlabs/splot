@@ -37,11 +37,8 @@ fn every_av2_block_size_has_a_transform_shape() {
         let block_size = BlockSize::new(index).expect("valid AV2 block size");
         let tx = TxShape::from_av2_block_size(block_size);
 
-        assert_eq!(tx.width4(), block_size.num_4x4_wide().expect("block width"));
-        assert_eq!(
-            tx.height4(),
-            block_size.num_4x4_high().expect("block height")
-        );
+        assert_eq!(tx.width4(), block_size.num_4x4_wide());
+        assert_eq!(tx.height4(), block_size.num_4x4_high());
     }
 
     assert!(BlockSize::new(MI_WIDTH_LOG2.len()).is_err());

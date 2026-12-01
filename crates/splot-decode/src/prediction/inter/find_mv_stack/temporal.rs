@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use parking_lot::Mutex;
 use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
 use splot_recon::math::{round2_signed, round2_signed_i32};
 use std::ops::Range;
@@ -1445,7 +1444,6 @@ impl TemporalMvContext {
         let banded = self.banded.get_or_insert_with(|| BandedTemporalContext {
             layout: target_layout,
             bands: Vec::new(),
-            lanes: Mutex::new(Box::default()),
         });
         banded.layout = target_layout;
         banded.bands.resize_with(
@@ -1453,15 +1451,13 @@ impl TemporalMvContext {
             TemporalBandSlot::default,
         );
         for band in &mut banded.bands {
-            if let Some(Some(result)) = band.published.take() {
-                let prev_traj = band
-                    .spare
-                    .get_mut()
-                    .as_mut()
-                    .and_then(|spare| spare.spare_trajectories.take());
-                let mut result = result;
+            if let Some(Some(mut result)) = band.published.take() {
                 if result.spare_trajectories.is_none() {
-                    result.spare_trajectories = prev_traj;
+                    result.spare_trajectories = band
+                        .spare
+                        .get_mut()
+                        .as_mut()
+                        .and_then(|spare| spare.spare_trajectories.take());
                 }
                 *band.spare.get_mut() = Some(result);
             }

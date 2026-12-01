@@ -44,8 +44,9 @@ pub(crate) fn apply_intra_edge_filter<T: ReconSample>(
 /// AV2 §7.13.2.18 Intra edge filter process using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::ArithmeticOverflow`] when `sz` exceeds `edge.len()`, or
-/// `strength` is outside `0..=3` for a nonempty edge.
+/// Returns `Ok(())` without validation when `strength == 0` or `sz == 0`.
+/// Otherwise returns [`ReconError::ArithmeticOverflow`] when `sz` exceeds
+/// `edge.len()` or `strength` is outside `1..=3`.
 pub fn apply_intra_edge_filter_with<T: ReconSample>(
     backend: SimdBackend,
     edge: &mut [T],

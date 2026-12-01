@@ -231,7 +231,7 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
     type Command = ();
     type Error = crate::DecodeError;
 
-    fn decode_leaf<const ACTIVE: bool>(
+    fn decode_leaf(
         &mut self,
         work_unit: &mut DecodeTileWorkUnit,
         symbols: &mut SymbolDecoder<'payload>,
@@ -246,7 +246,6 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
             self.sink.params.sb_h4,
             self.sink.core.frame_is_intra == Some(true),
         );
-        debug_assert_eq!(frontier.bru_active(), ACTIVE);
         #[cfg(feature = "block-evidence")]
         let entropy = self
             .evidence(work_unit.tile_num() as usize)
@@ -254,7 +253,7 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         #[cfg(feature = "block-evidence")]
         let mut parse_leaf = |work_unit: &mut DecodeTileWorkUnit,
                               symbols: &mut SymbolDecoder<'_>| {
-            if ACTIVE {
+            if frontier.bru_active() {
                 decode_block(work_unit, symbols, frontier, self, neighbours)
             } else {
                 super::bru::decode_bru_leaf(work_unit, symbols, frontier, self)
@@ -278,7 +277,7 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
             parse_leaf(work_unit, symbols)
         };
         #[cfg(not(feature = "block-evidence"))]
-        let leaf = if ACTIVE {
+        let leaf = if frontier.bru_active() {
             decode_block(work_unit, symbols, frontier, self, neighbours)
         } else {
             super::bru::decode_bru_leaf(work_unit, symbols, frontier, self)

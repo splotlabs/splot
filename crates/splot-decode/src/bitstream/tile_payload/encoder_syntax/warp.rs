@@ -91,10 +91,10 @@ impl IntraTileSyntax {
             return Ok(None);
         }
         let ref_frame = self.list_reference(ref_frame)?;
-        self.inter_ref()?
+        Ok(self
+            .inter_ref()?
             .tile
-            .warp_options(&leaf.frontier, ref_frame)
-            .map_err(rule("warp options"))
+            .warp_options(&leaf.frontier, ref_frame))
     }
 
     /// The vector a difference of `modes` at `leaf` adds to: the DRL

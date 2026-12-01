@@ -6,7 +6,7 @@
 //! every plane predicted cell by cell straight into the frame, with U and V
 //! sharing one pass of placements.
 
-use super::super::refinemv::{SEARCH_AREA, SearchArea, search_unit};
+use super::super::refinemv::{SEARCH_AREA, search_unit};
 use super::*;
 use crate::DecodeHeaderStateError;
 
@@ -211,7 +211,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                 unit_w,
                 unit_h,
             );
-            let (mvs, area) = if block.search_refinemv {
+            let (mvs, searched) = if block.search_refinemv {
                 search_unit(
                     backend,
                     &mut luma,
@@ -220,7 +220,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                     samples,
                 )?
             } else {
-                (candidates, SearchArea::None)
+                (candidates, false)
             };
             let Some(distances) = block.optflow_distances else {
                 if let Some(cell) = cells.get_mut(y / unit_h * *columns + x / unit_w) {
@@ -237,8 +237,32 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                 (4 + sign * offsets[1]) as usize * stride + (4 + sign * offsets[0]) as usize
             });
             let size = [unit_w, unit_h];
-            let deltas = match area {
-                SearchArea::Bytes => derive_optflow_mv_deltas_into_with(
+            let deltas = if !searched {
+                for (reference, prediction) in [&mut *pred0, &mut *pred1].into_iter().enumerate() {
+                    initial_luma_prediction::<_, 0>(
+                        backend,
+                        &mut luma[reference],
+                        rect,
+                        mvs[reference],
+                        InterpolationFilter::Bilinear,
+                        Some((candidates[reference], unit_w, unit_h)),
+                        None,
+                        prediction,
+                    )?;
+                }
+                derive_optflow_mv_deltas_into_with(
+                    backend,
+                    [&*pred0, &*pred1],
+                    [0; 2],
+                    unit_w,
+                    size,
+                    8,
+                    bit_depth,
+                    distances,
+                    optflow,
+                )?
+            } else if T::u8_slice(&[]).is_some() {
+                derive_optflow_mv_deltas_into_with(
                     backend,
                     bytes.each_ref().map(|area| &area[..]),
                     starts,
@@ -248,8 +272,9 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                     bit_depth,
                     distances,
                     optflow,
-                )?,
-                SearchArea::Samples => derive_optflow_mv_deltas_into_with(
+                )?
+            } else {
+                derive_optflow_mv_deltas_into_with(
                     backend,
                     samples.each_ref().map(|area| &area[..]),
                     starts,
@@ -259,34 +284,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
                     bit_depth,
                     distances,
                     optflow,
-                )?,
-                SearchArea::None => {
-                    for (reference, prediction) in
-                        [&mut *pred0, &mut *pred1].into_iter().enumerate()
-                    {
-                        initial_luma_prediction::<_, 0>(
-                            backend,
-                            &mut luma[reference],
-                            rect,
-                            mvs[reference],
-                            InterpolationFilter::Bilinear,
-                            Some((candidates[reference], unit_w, unit_h)),
-                            None,
-                            prediction,
-                        )?;
-                    }
-                    derive_optflow_mv_deltas_into_with(
-                        backend,
-                        [&*pred0, &*pred1],
-                        [0; 2],
-                        unit_w,
-                        size,
-                        8,
-                        bit_depth,
-                        distances,
-                        optflow,
-                    )?
-                }
+                )?
             };
             let unit_columns = unit_w / 8;
             for (index, &delta) in deltas.iter().enumerate() {
@@ -428,27 +426,7 @@ impl<T: ReconSample> RefinedPass<'_, '_, T> {
     fn plane<const W: usize, const H: usize>(
         &self,
         plane: PlaneId,
-        outputs: [(&mut [T], usize); 2],
-        program: &mut GridProgram,
-    ) -> Result<()> {
-        let [(first, first_stride), (second, second_stride)] = outputs;
-        if let (Some(first), Some(second)) = (T::u8_slice_mut(first), T::u8_slice_mut(second)) {
-            let outputs = [(first, first_stride), (second, second_stride)];
-            return self.plane_into::<_, W, H>(plane, outputs, program);
-        }
-        match (T::u16_slice_mut(first), T::u16_slice_mut(second)) {
-            (Some(first), Some(second)) => {
-                let outputs = [(first, first_stride), (second, second_stride)];
-                self.plane_into::<_, W, H>(plane, outputs, program)
-            }
-            _ => Err(DecodeHeaderStateError::InvalidInterBlockModeState.into()),
-        }
-    }
-
-    fn plane_into<O: CompoundAverageOutput, const W: usize, const H: usize>(
-        &self,
-        plane: PlaneId,
-        mut outputs: [(&mut [O], usize); 2],
+        mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
     ) -> Result<()> {
         let [_, (_, sub_x, sub_y), _] = super::super::mc_planes(self.info.pixel_format());
@@ -507,9 +485,9 @@ impl<T: ReconSample> RefinedPass<'_, '_, T> {
                 uniform_fullpel_params(&prediction, self.cells, refine, sub, fullpel, weights)
         {
             let whole = |views: Option<&[ReferencePlaneView<'_, T>; 2]>,
-                         (output, stride): &mut (&mut [O], usize)| {
+                         (output, stride): &mut (&mut [T], usize)| {
                 views.map_or(Ok(true), |views| {
-                    O::predict_fast(
+                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         self.backend,
                         &views[0],
                         &params0,
@@ -541,14 +519,14 @@ impl<T: ReconSample> RefinedPass<'_, '_, T> {
             sub,
         };
         let run = |program: &mut CompoundCells,
-                   outputs: &mut [(&mut [O], usize); 2],
+                   outputs: &mut [(&mut [T], usize); 2],
                    pred: &mut Pred,
                    intermediate: &mut Intermediate|
          -> Result<()> {
             let [first, second] = outputs;
             let planes = [(views[0], first), (views[1], second)]
                 .map(|(views, (output, stride))| Some((views?, &mut **output, *stride)));
-            run_program::<_, _, W>(self.backend, program, planes, &cell_in, pred, intermediate)?;
+            run_program::<_, W>(self.backend, program, planes, &cell_in, pred, intermediate)?;
             program.clear();
             Ok(())
         };
@@ -663,7 +641,7 @@ impl<T: ReconSample> RefinedPass<'_, '_, T> {
                         )?;
                         continue;
                     }
-                    let mut staged = [O::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
+                    let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
                     predict_cell(
                         self.backend,
                         views,
@@ -705,10 +683,10 @@ type Target = (MotionCell, [CellPlacement; 2], bool, [usize; 4]);
 
 /// Runs a program of `SIZE`-square uniform cells into each plane (or U and
 /// V) and predicts each cell it declines through [`predict_cell`].
-fn run_program<T: ReconSample, O: CompoundAverageOutput, const SIZE: usize>(
+fn run_program<T: ReconSample, const SIZE: usize>(
     backend: splot_core::simd::SimdBackend,
     program: &mut CompoundCells,
-    mut planes: [Option<GridPlane<'_, '_, T, O>>; 2],
+    mut planes: [Option<GridPlane<'_, '_, T>>; 2],
     cell_in: &CellInputs<'_, '_, T>,
     pred: &mut Pred,
     intermediate: &mut Intermediate,
@@ -766,14 +744,14 @@ fn run_program<T: ReconSample, O: CompoundAverageOutput, const SIZE: usize>(
 /// mask of the cell's own reference starts.
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
-fn predict_cell<T: ReconSample, O: CompoundAverageOutput>(
+fn predict_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     views: &[ReferencePlaneView<'_, T>; 2],
     (cell, placements, uniform, [col, row, width, height]): Target,
     cell_in: &CellInputs<'_, '_, T>,
     pred: &mut Pred,
     intermediate: &mut Intermediate,
-    output: &mut [O],
+    output: &mut [T],
     output_stride: usize,
 ) -> Result<()> {
     let prediction = cell_in.prediction;

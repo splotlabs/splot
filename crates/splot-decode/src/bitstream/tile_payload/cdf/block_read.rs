@@ -6,7 +6,9 @@
 use splot_core::Error as CoreError;
 use splot_core::symbol::{Symbol, SymbolDecoder};
 
-use super::{BlockCdfRows, CoeffCdfRows, TileCdfError, TileCdfSelector, TileCdfSubset};
+use super::{
+    BlockCdfRows, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfSelector, TileCdfSubset,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BlockSymbolTraceReadError {
@@ -57,14 +59,73 @@ impl TileCdfSubset {
         let tile = &mut self.rows;
         let rows = &mut tile.block;
         let symbol = match selector {
-            TileCdfSelector::IsCfl { ctx } => read_row(symbols, row_at(rows.is_cfl(), ctx)),
-            TileCdfSelector::UvModeCflNotAllowed { ctx } => {
-                read_row(symbols, row_at(rows.uv_mode_cfl_not_allowed(), ctx))
+            TileCdfSelector::UseDpcmY => read_row(symbols, rows.use_dpcm_y()),
+            TileCdfSelector::DpcmModeY => read_row(symbols, rows.dpcm_mode_y()),
+            TileCdfSelector::UseDpcmUv => read_row(symbols, rows.use_dpcm_uv()),
+            TileCdfSelector::DpcmModeUv => read_row(symbols, rows.dpcm_mode_uv()),
+            TileCdfSelector::YModeSet => read_row(symbols, rows.y_mode_set()),
+            TileCdfSelector::YModeIndex { ctx } => {
+                let row = checked_row(rows.y_mode_index(), ctx, TileCdfArray::YModeIndex, "ctx")?;
+                read_row(symbols, row)
             }
-            TileCdfSelector::UseDip { ctx } => read_row(symbols, row_at(rows.use_dip(), ctx)),
+            TileCdfSelector::YModeOffset { ctx } => {
+                let row = checked_row(rows.y_mode_offset(), ctx, TileCdfArray::YModeOffset, "ctx")?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::IsCfl { ctx } => {
+                let row = checked_row(rows.is_cfl(), ctx, TileCdfArray::IsCfl, "ctx")?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::UvModeCflNotAllowed { ctx } => {
+                let row = checked_row(
+                    rows.uv_mode_cfl_not_allowed(),
+                    ctx,
+                    TileCdfArray::UvModeCflNotAllowed,
+                    "ctx",
+                )?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::UseDip { ctx } => {
+                let row = checked_row(rows.use_dip(), ctx, TileCdfArray::UseDip, "ctx")?;
+                read_row(symbols, row)
+            }
             TileCdfSelector::DipMode => read_row(symbols, rows.dip_mode()),
             TileCdfSelector::CflIndex => read_row(symbols, rows.cfl_index()),
+            TileCdfSelector::CflSign => read_row(symbols, rows.cfl_sign()),
+            TileCdfSelector::CflAlpha { ctx } => {
+                let row = checked_row(rows.cfl_alpha(), ctx, TileCdfArray::CflAlpha, "ctx")?;
+                read_row(symbols, row)
+            }
             TileCdfSelector::CflMhccp => read_row(symbols, rows.cfl_mhccp()),
+            TileCdfSelector::CflMhDir { size_group } => {
+                let row = checked_row(
+                    rows.cfl_mh_dir(),
+                    size_group,
+                    TileCdfArray::CflMhDir,
+                    "size_group",
+                )?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::PaletteYMode => read_row(symbols, rows.palette_y_mode()),
+            TileCdfSelector::PaletteYSize => read_row(symbols, rows.palette_y_size()),
+            TileCdfSelector::LosslessTxSize {
+                size_group,
+                is_inter,
+            } => {
+                let group = checked_row(
+                    tile.lossless_tx_size(),
+                    size_group,
+                    TileCdfArray::LosslessTxSize,
+                    "size_group",
+                )?;
+                let row = checked_row(group, is_inter, TileCdfArray::LosslessTxSize, "is_inter")?;
+                read_row(symbols, row)
+            }
+            TileCdfSelector::BruMode => read_row(symbols, tile.bru_mode()),
+            TileCdfSelector::RegionType { ctx } => {
+                let row = checked_row(tile.region_type(), ctx, TileCdfArray::RegionType, "ctx")?;
+                read_row(symbols, row)
+            }
             TileCdfSelector::Skip { ctx } => read_row(symbols, row_at(rows.skip(), ctx)),
             TileCdfSelector::FscMode { ctx, bsize_group } => {
                 read_row(symbols, row_at(row_at(tile.fsc_mode(), ctx), bsize_group))
@@ -189,6 +250,25 @@ pub(crate) fn read_row<const L: usize>(
     row: &mut [u16; L],
 ) -> usize {
     symbols.read_trusted(row) as usize
+}
+
+#[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
+#[inline(always)]
+fn checked_row<'a, T>(
+    rows: &'a mut [T],
+    actual: usize,
+    array: TileCdfArray,
+    index_name: &'static str,
+) -> Result<&'a mut T, BlockSymbolTraceReadError> {
+    let max_exclusive = rows.len();
+    rows.get_mut(actual).ok_or(BlockSymbolTraceReadError::Cdf(
+        TileCdfError::SelectorOutOfRange {
+            array,
+            index_name,
+            actual,
+            max_exclusive,
+        },
+    ))
 }
 
 /// `rows[ctx]` with the context clamped into the array: every context the

@@ -29,7 +29,7 @@ fn valid_index(result: Option<BlockSize>) -> Option<usize> {
 #[test]
 fn partition_none_is_identity_for_valid_block_sizes() {
     for index in 0..BLOCK_SIZES {
-        let result = partition_subsize(PartitionType::None, block(index)).unwrap();
+        let result = partition_subsize(PartitionType::None, block(index));
         assert_eq!(valid_index(result), Some(index));
     }
 }
@@ -37,27 +37,33 @@ fn partition_none_is_identity_for_valid_block_sizes() {
 #[test]
 fn partition_subsize_preserves_valid_and_invalid_entries() {
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz, block(BLOCK_4X8)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Horz, block(BLOCK_4X8))),
         Some(BLOCK_4X4)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert, block(BLOCK_8X4)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Vert, block(BLOCK_8X4))),
         Some(BLOCK_4X4)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Split, block(BLOCK_128X128)).unwrap()),
+        valid_index(partition_subsize(
+            PartitionType::Split,
+            block(BLOCK_128X128)
+        )),
         Some(BLOCK_64X64)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Split, block(BLOCK_256X256)).unwrap()),
+        valid_index(partition_subsize(
+            PartitionType::Split,
+            block(BLOCK_256X256)
+        )),
         Some(BLOCK_128X128)
     );
     assert_eq!(
-        partition_subsize(PartitionType::Horz, block(BLOCK_4X4)).unwrap(),
+        partition_subsize(PartitionType::Horz, block(BLOCK_4X4)),
         None
     );
     assert_eq!(
-        partition_subsize(PartitionType::Vert, block(BLOCK_4X8)).unwrap(),
+        partition_subsize(PartitionType::Vert, block(BLOCK_4X8)),
         None
     );
 }
@@ -65,27 +71,27 @@ fn partition_subsize_preserves_valid_and_invalid_entries() {
 #[test]
 fn extended_partition_subsizes_match_table_entries() {
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz3, block(BLOCK_8X16)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Horz3, block(BLOCK_8X16))),
         Some(BLOCK_8X4)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert3, block(BLOCK_16X8)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Vert3, block(BLOCK_16X8))),
         Some(BLOCK_4X8)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz4A, block(BLOCK_16X32)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Horz4A, block(BLOCK_16X32))),
         Some(BLOCK_16X4)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz4B, block(BLOCK_16X32)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Horz4B, block(BLOCK_16X32))),
         Some(BLOCK_16X4)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert4A, block(BLOCK_32X16)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Vert4A, block(BLOCK_32X16))),
         Some(BLOCK_4X16)
     );
     assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert4B, block(BLOCK_32X16)).unwrap()),
+        valid_index(partition_subsize(PartitionType::Vert4B, block(BLOCK_32X16))),
         Some(BLOCK_4X16)
     );
 }
@@ -93,14 +99,14 @@ fn extended_partition_subsizes_match_table_entries() {
 #[test]
 fn horizontal_partition_midsize_preserves_valid_and_invalid_entries() {
     assert_eq!(
-        valid_index(h_partition_midsize(block(BLOCK_8X16)).unwrap()),
+        valid_index(h_partition_midsize(block(BLOCK_8X16))),
         Some(BLOCK_4X8)
     );
     assert_eq!(
-        valid_index(h_partition_midsize(block(BLOCK_64X64)).unwrap()),
+        valid_index(h_partition_midsize(block(BLOCK_64X64))),
         Some(BLOCK_32X32)
     );
-    assert_eq!(h_partition_midsize(block(BLOCK_4X4)).unwrap(), None);
+    assert_eq!(h_partition_midsize(block(BLOCK_4X4)), None);
 }
 
 #[test]
@@ -125,12 +131,12 @@ fn block_size_constructor_rejects_invalid_sentinel_and_large_values() {
 
 #[test]
 fn block_geometry_helpers_use_generated_tables() {
-    assert_eq!(block(BLOCK_4X4).num_4x4_wide().unwrap(), 1);
-    assert_eq!(block(BLOCK_4X4).num_4x4_high().unwrap(), 1);
-    assert_eq!(block(BLOCK_32X32).width_samples().unwrap(), 32);
-    assert_eq!(block(BLOCK_32X32).height_samples().unwrap(), 32);
-    assert_eq!(block(BLOCK_16X32).mi_width_log2().unwrap(), 2);
-    assert_eq!(block(BLOCK_16X32).mi_height_log2().unwrap(), 3);
+    assert_eq!(block(BLOCK_4X4).num_4x4_wide(), 1);
+    assert_eq!(block(BLOCK_4X4).num_4x4_high(), 1);
+    assert_eq!(block(BLOCK_32X32).width_samples(), 32);
+    assert_eq!(block(BLOCK_32X32).height_samples(), 32);
+    assert_eq!(block(BLOCK_16X32).mi_width_log2(), 2);
+    assert_eq!(block(BLOCK_16X32).mi_height_log2(), 3);
     assert_eq!(
         BlockSize::from_4x4_dimensions(8, 8),
         Some(block(BLOCK_32X32))
@@ -142,9 +148,9 @@ fn block_geometry_helpers_use_generated_tables() {
 fn from_4x4_dimensions_matches_a_table_search() {
     for width in 0..=130 {
         for height in 0..=130 {
-            let searched = (0..29).map(block).find(|size| {
-                size.num_4x4_wide().unwrap() == width && size.num_4x4_high().unwrap() == height
-            });
+            let searched = (0..29)
+                .map(block)
+                .find(|size| size.num_4x4_wide() == width && size.num_4x4_high() == height);
             assert_eq!(BlockSize::from_4x4_dimensions(width, height), searched);
         }
     }
@@ -153,6 +159,6 @@ fn from_4x4_dimensions_matches_a_table_search() {
 #[test]
 fn every_partition_type_has_a_generated_table_row() {
     for partition in PartitionType::ALL {
-        let _ = partition_subsize(partition, block(BLOCK_16X16)).unwrap();
+        let _ = partition_subsize(partition, block(BLOCK_16X16));
     }
 }

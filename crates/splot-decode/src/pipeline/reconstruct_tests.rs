@@ -195,27 +195,11 @@ fn inter_residual_reconstruction_clips_bottom_edge_overhang() {
         new_general_intra_workspace::<u8>(8, 6, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
     let prediction = [100; 16];
     let block_size = IntraRectBlockSize::new(2, 2).unwrap();
-    full.write_rect_block_with(
-        crate::test_support::test_backend(),
-        PlaneId::Y,
-        0,
-        4,
-        block_size,
-        &prediction,
-    )
-    .unwrap();
-    cropped
-        .write_rect_block_with(
-            crate::test_support::test_backend(),
-            PlaneId::Y,
-            0,
-            4,
-            block_size,
-            &prediction,
-        )
-        .unwrap();
-
+    let backend = crate::test_support::test_backend();
     for workspace in [&mut full, &mut cropped] {
+        workspace
+            .write_rect_block_with(backend, PlaneId::Y, 0, 4, block_size, &prediction)
+            .unwrap();
         reconstruct_inter_block_residual_rect_into(
             &mut CurrentFrameSurface::Frame(workspace),
             block.view(&quant),
@@ -449,7 +433,6 @@ fn chroma_dc_dispatch_applies_ibp_when_sequence_enables_it() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut via_chroma,
             block.view(&[]),
             PlaneId::U,
@@ -489,7 +472,6 @@ fn chroma_dc_dispatch_applies_ibp_when_sequence_enables_it() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut without_ibp,
             block.view(&[]),
             PlaneId::U,
@@ -1892,7 +1874,6 @@ fn cardinal_horizontal_follow_chroma_top_left_uses_no_neighbour_left_fallback() 
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -1934,7 +1915,6 @@ fn d45_follow_chroma_top_left_uses_no_neighbour_above_fallback() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -1972,7 +1952,6 @@ fn d113_chroma_top_left_uses_no_neighbour_middle_edges() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -2110,7 +2089,6 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::Y,
@@ -2153,7 +2131,6 @@ fn rect_paeth_8x16_top_edge_synthesizes_above_from_left() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::Y,
@@ -2267,7 +2244,6 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             block.view(&quant),
             PlaneId::Y,

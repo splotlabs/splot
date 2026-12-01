@@ -434,28 +434,31 @@ fn predict_workspace_dc<T: ReconSample>(
         return;
     };
     let mut out = vec![T::default(); size.sample_count()];
-    for result in [
-        predict_intra_dc_rect_into(bit_depth, size, edges.as_dc_edges(), &mut out, size.width()),
-        predict_intra_dc_subsampled_rect_into(
-            bit_depth,
-            size,
-            edges.as_dc_edges(),
-            &mut out,
-            size.width(),
-        ),
-        predict_intra_ibp_dc_rect_into_with(
-            backend,
-            bit_depth,
-            size,
-            edges.as_dc_edges(),
-            &mut out,
-            size.width(),
-        ),
-    ] {
+    let mut write_if_ok = |result: splot_recon::Result<()>, out: &[T]| {
         if result.is_ok() {
-            let _ = workspace.write_rect_block_with(backend, plane, x, y, size, &out);
+            let _ = workspace.write_rect_block_with(backend, plane, x, y, size, out);
         }
-    }
+    };
+    let result =
+        predict_intra_dc_rect_into(bit_depth, size, edges.as_dc_edges(), &mut out, size.width());
+    write_if_ok(result, &out);
+    let result = predict_intra_dc_subsampled_rect_into(
+        bit_depth,
+        size,
+        edges.as_dc_edges(),
+        &mut out,
+        size.width(),
+    );
+    write_if_ok(result, &out);
+    let result = predict_intra_ibp_dc_rect_into_with(
+        backend,
+        bit_depth,
+        size,
+        edges.as_dc_edges(),
+        &mut out,
+        size.width(),
+    );
+    write_if_ok(result, &out);
 }
 
 fn workspace_from_dimensions<T: ReconSample>(

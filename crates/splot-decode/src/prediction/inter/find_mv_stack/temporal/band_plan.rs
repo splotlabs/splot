@@ -21,7 +21,6 @@ use super::{
 pub(super) struct BandedTemporalContext {
     pub(super) layout: MotionFieldLayout,
     pub(super) bands: Vec<TemporalBandSlot>,
-    pub(super) lanes: Mutex<Box<ChunkLanes>>,
 }
 
 #[derive(Debug, Default)]
@@ -29,6 +28,11 @@ pub(super) struct TemporalBandSlot {
     pub(super) published: OnceLock<Option<TemporalBandResult>>,
     pub(super) trajectories: Mutex<Option<OwnedTrajectoryFields>>,
     pub(super) spare: Mutex<Option<TemporalBandResult>>,
+}
+
+std::thread_local! {
+    static TEMPORAL_CHUNK_LANES: std::cell::RefCell<Box<ChunkLanes>> =
+        std::cell::RefCell::new(Box::default());
 }
 
 #[derive(Debug, Default)]
@@ -213,33 +217,40 @@ impl TemporalBandPlan {
                     height8: self.layout.height8(),
                     row_base: rows.start,
                 };
-                let mut lanes = banded.lanes.lock();
-                for (pass, projection) in self.projections.iter().flatten().enumerate() {
-                    if index >= projection.source_layout.band_count() {
-                        continue;
-                    }
-                    let source = source_band(projection.slot, index)
-                        .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-                    if source.layout != projection.source_layout
-                        || source.row_base8 != projection.source_layout.rows8(index).start
-                    {
-                        return Err(
-                            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
-                        );
-                    }
-                    let mut trajectory = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
-                    project_temporal_motion_field(
-                        backend,
-                        &mut lanes,
-                        &projection.source,
-                        source,
-                        rows.clone(),
-                        (self.config.step, self.config.unit_size8),
-                        trajectory.as_mut().map(|band| (band, pass != 0)),
-                        &mut output,
-                    );
-                }
-                drop(lanes);
+                crate::support::reusable_scratch::with_reusable_scratch(
+                    &TEMPORAL_CHUNK_LANES,
+                    |lanes| -> crate::Result<()> {
+                        for (pass, projection) in self.projections.iter().flatten().enumerate() {
+                            if index >= projection.source_layout.band_count() {
+                                continue;
+                            }
+                            let source = source_band(projection.slot, index).ok_or(
+                                crate::DecodeHeaderStateError::InvalidInterTileSchedulingState,
+                            )?;
+                            if source.layout != projection.source_layout
+                                || source.row_base8 != projection.source_layout.rows8(index).start
+                            {
+                                return Err(
+                                    crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+                                        .into(),
+                                );
+                            }
+                            let mut trajectory =
+                                trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
+                            project_temporal_motion_field(
+                                backend,
+                                lanes,
+                                &projection.source,
+                                source,
+                                rows.clone(),
+                                (self.config.step, self.config.unit_size8),
+                                trajectory.as_mut().map(|band| (band, pass != 0)),
+                                &mut output,
+                            );
+                        }
+                        Ok(())
+                    },
+                )?;
                 if self.tip_mode {
                     if let Some(references) = self.tip {
                         prepare_tip_field(

@@ -297,6 +297,7 @@ fn stripe_outputs_match_full_frame_across_restoration_boundaries() {
             &grid,
             None,
             None,
+            None,
         ))
         .unwrap();
         crate::test_support::with_auto_backend!(backend => ccso_apply(
@@ -306,6 +307,7 @@ fn stripe_outputs_match_full_frame_across_restoration_boundaries() {
             plane,
             &prepared,
             &grid,
+            None,
             None,
             None,
         ))
@@ -402,6 +404,7 @@ fn luma_ccso_preserves_lossless_4x4_samples() {
     );
 }
 
+#[expect(clippy::too_many_arguments)]
 fn tile_ref_sample(
     pre: u16,
     curr: &[u16],
@@ -410,8 +413,8 @@ fn tile_ref_sample(
     x_clamp: (usize, usize),
     y_clamp: (usize, usize),
     params: &CcsoPlaneParams,
+    bit_depth: BitDepth,
 ) -> u16 {
-    let bit_depth = BitDepth::Eight;
     let edge_clf = params.ccso_edge_clf.unwrap();
     let bo_only = params.ccso_bo_only.unwrap();
     let mei = if bo_only {
@@ -508,13 +511,14 @@ fn tiled_ccso<L: ReconSample>(
         &grid,
         None,
         tiles,
+        None,
     ))
     .unwrap();
     let pre8 = pre.iter().map(|&sample| sample as u8).collect();
     let mut bytes = StripePlane::from_samples(pw, ph, 0, pre8).unwrap();
     let luma = FramePlane::window(&stored_luma, lw, lh, 0, lh).unwrap();
     crate::test_support::with_auto_backend!(backend => {
-        ccso_apply(backend, &mut bytes, luma, plane, &prepared, &grid, None, tiles)
+        ccso_apply(backend, &mut bytes, luma, plane, &prepared, &grid, None, tiles, None)
     })
     .unwrap();
     assert!(
@@ -533,7 +537,16 @@ fn tiled_ccso<L: ReconSample>(
             let x_clamp = luma_tile_clamp(tiles.map(|(_, cols)| cols), block_mi(x), lw - 1);
             let y_clamp = luma_tile_clamp(tiles.map(|(rows, _)| rows), block_mi(y), lh - 1);
             let at = (x << sub, y << sub);
-            tile_ref_sample(pre[index], &curr_luma, lw, at, x_clamp, y_clamp, params)
+            tile_ref_sample(
+                pre[index],
+                &curr_luma,
+                lw,
+                at,
+                x_clamp,
+                y_clamp,
+                params,
+                BitDepth::Eight,
+            )
         })
         .collect();
     (destination.samples().to_vec(), expected)
@@ -656,14 +669,34 @@ fn ten_bit_vector_rows_match_the_scalar_path_for_every_quant_step() {
                         &grid,
                         lossless,
                         None,
+                        None,
                     ))
                     .unwrap();
                     destination.samples().to_vec()
                 };
+                let expected: Vec<u16> = (0..pw * ph)
+                    .map(|i| {
+                        tile_ref_sample(
+                            pre[i],
+                            &luma,
+                            lw,
+                            ((i % pw) << sub, (i / pw) << sub),
+                            (0, lw - 1),
+                            (0, lh - 1),
+                            &params,
+                            BitDepth::Ten,
+                        )
+                    })
+                    .collect();
                 assert_eq!(
                     run(None),
-                    run(Some(&lossless)),
+                    expected,
                     "scale {scale_idx} quant {quant_idx} edge_clf {edge_clf} sub {sub}"
+                );
+                assert_eq!(
+                    run(Some(&lossless)),
+                    expected,
+                    "lossless scale {scale_idx} quant {quant_idx} edge_clf {edge_clf} sub {sub}"
                 );
             }
         }

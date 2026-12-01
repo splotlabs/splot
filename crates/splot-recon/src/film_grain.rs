@@ -119,7 +119,7 @@ pub fn apply_film_grain_into_with<T: ReconSample>(
             .filter(|_| frame.bit_depth().bits() == 8)
             .map(|wide| wide.luma_grain);
         #[cfg(not(target_arch = "x86_64"))]
-        let wide_luma = None::<PackedLumaNoise>;
+        let wide_luma = None::<fn(&mut [u8], &[u8; 256], &[i16], NoiseParams)>;
         apply_film_grain_simd(simd, frame, model, grain_seed, spare, add_noise, wide_luma)
     })
 }

@@ -74,24 +74,22 @@ pub(crate) fn cdef_frame_strengths(
     Some(())
 }
 
+pub(crate) const CDEF_UNIT_UNSET: u8 = u8::MAX;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CdefUnitGrid {
     rows: usize,
     cols: usize,
-    values: Vec<Option<usize>>,
+    values: Vec<u8>,
 }
 
 impl CdefUnitGrid {
-    pub(crate) fn new(
-        rows: usize,
-        cols: usize,
-        values: Vec<Option<usize>>,
-    ) -> Result<Self, CdefError> {
+    pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         Ok(Self { rows, cols, values })
     }
 
-    pub(crate) fn into_values(self) -> Vec<Option<usize>> {
+    pub(crate) fn into_values(self) -> Vec<u8> {
         self.values
     }
 
@@ -101,10 +99,11 @@ impl CdefUnitGrid {
         if row >= self.rows || col >= self.cols {
             return Ok(None);
         }
-        self.values
+        let &value = self
+            .values
             .get(row * self.cols + col)
-            .copied()
-            .ok_or(CdefError::Geometry)
+            .ok_or(CdefError::Geometry)?;
+        Ok((value != CDEF_UNIT_UNSET).then_some(usize::from(value)))
     }
 }
 

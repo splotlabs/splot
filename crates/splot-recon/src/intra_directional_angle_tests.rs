@@ -1403,6 +1403,12 @@ fn lcg(state: &mut u64) -> u16 {
 #[test]
 fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
     const PAD: u16 = 0xbeef;
+    let mut backends = vec![crate::test_backend()];
+    if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+        && sse2.backend() != backends[0]
+    {
+        backends.push(sse2.backend());
+    }
     let mut state = 5;
     let mut middle_blocks = 0;
     for p_angle in 1..=269u16 {
@@ -1418,19 +1424,8 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                     };
                     let edges = [edge(size.width() + size.height()), edge(size.height() + 1)];
                     let above = &edges[0][..=size.width()];
-                    let mut wide = vec![PAD; stride * size.height()];
-                    let mut samples = wide.clone();
+                    let mut samples = vec![PAD; stride * size.height()];
                     if let Some(angle) = one_sided {
-                        write_prediction(
-                            crate::test_backend(),
-                            bit_depth,
-                            size,
-                            angle,
-                            &edges[0],
-                            &mut wide,
-                            stride,
-                        )
-                        .unwrap();
                         write_prediction_samples(size, angle, &edges[0], &mut samples, stride)
                             .unwrap();
                     } else if let Some(angle) = middle {
@@ -1440,16 +1435,6 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                             continue;
                         }
                         middle_blocks += 1;
-                        write_middle_prediction(
-                            crate::test_backend(),
-                            bit_depth,
-                            size,
-                            angle,
-                            [&edges[1], above],
-                            &mut wide,
-                            stride,
-                        )
-                        .unwrap();
                         write_middle_prediction_samples(
                             size,
                             angle,
@@ -1462,46 +1447,69 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                     } else {
                         continue;
                     }
-                    assert_eq!(
-                        wide, samples,
-                        "u16 p_angle {p_angle} size {size:?} max {max}"
-                    );
-                    if max != 255 {
-                        continue;
-                    }
                     let narrow = |edge: &[u16]| edge.iter().map(|&v| v as u8).collect::<Vec<_>>();
-                    let (narrow_edge, narrow_left) = (narrow(&edges[0]), narrow(&edges[1]));
-                    let mut output = vec![0xa5u8; wide.len()];
-                    if let Some(angle) = one_sided {
-                        write_prediction(
-                            crate::test_backend(),
-                            bit_depth,
-                            size,
-                            angle,
-                            &narrow_edge,
-                            &mut output,
-                            stride,
-                        )
-                        .unwrap();
-                    } else if let Some(angle) = middle {
-                        let above = &narrow_edge[..=size.width()];
-                        write_middle_prediction(
-                            crate::test_backend(),
-                            bit_depth,
-                            size,
-                            angle,
-                            [&narrow_left, above],
-                            &mut output,
-                            stride,
-                        )
-                        .unwrap();
+                    let narrow_edges = (max == 255).then(|| (narrow(&edges[0]), narrow(&edges[1])));
+                    for &backend in &backends {
+                        let mut wide = vec![PAD; stride * size.height()];
+                        if let Some(angle) = one_sided {
+                            write_prediction(
+                                backend, bit_depth, size, angle, &edges[0], &mut wide, stride,
+                            )
+                            .unwrap();
+                        } else if let Some(angle) = middle {
+                            write_middle_prediction(
+                                backend,
+                                bit_depth,
+                                size,
+                                angle,
+                                [&edges[1], above],
+                                &mut wide,
+                                stride,
+                            )
+                            .unwrap();
+                        }
+                        assert_eq!(
+                            wide, samples,
+                            "u16 {backend:?} p_angle {p_angle} size {size:?} max {max}"
+                        );
+                        let Some((narrow_edge, narrow_left)) = narrow_edges.as_ref() else {
+                            continue;
+                        };
+                        let mut output = vec![0xa5u8; wide.len()];
+                        if let Some(angle) = one_sided {
+                            write_prediction(
+                                backend,
+                                bit_depth,
+                                size,
+                                angle,
+                                narrow_edge,
+                                &mut output,
+                                stride,
+                            )
+                            .unwrap();
+                        } else if let Some(angle) = middle {
+                            let above = &narrow_edge[..=size.width()];
+                            write_middle_prediction(
+                                backend,
+                                bit_depth,
+                                size,
+                                angle,
+                                [narrow_left, above],
+                                &mut output,
+                                stride,
+                            )
+                            .unwrap();
+                        }
+                        let widened: Vec<u16> = output
+                            .iter()
+                            .zip(&samples)
+                            .map(|(&got, &want)| if want == PAD { PAD } else { u16::from(got) })
+                            .collect();
+                        assert_eq!(
+                            widened, samples,
+                            "u8 {backend:?} p_angle {p_angle} size {size:?}"
+                        );
                     }
-                    let widened: Vec<u16> = output
-                        .iter()
-                        .zip(&samples)
-                        .map(|(&got, &want)| if want == PAD { PAD } else { u16::from(got) })
-                        .collect();
-                    assert_eq!(widened, samples, "u8 p_angle {p_angle} size {size:?}");
                 }
             }
         }

@@ -179,7 +179,7 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
                     ],
                 ));
             }
-            let rows = row_at(cdfs.block_rows_mut().dc_sign(), selector.plane_type);
+            let rows = row_at(cdfs.coeff_rows_mut().dc_sign(), selector.plane_type);
             let row = row_at(row_at(rows, selector.group), selector.ctx);
             (CoeffSignReadSymbol::Cdf, read_row(symbols, row) != 0)
         }

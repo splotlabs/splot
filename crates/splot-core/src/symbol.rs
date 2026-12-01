@@ -799,6 +799,7 @@ pub struct SymbolDecoderState {
     range_hi: u32,
     payload_bits: i64,
     payload_addr: usize,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
     config: SymbolDecoderConfig,
 }
@@ -826,6 +827,7 @@ impl SymbolDecoderState {
             fed_bits: self.fed_bits,
             range_hi: self.range_hi,
             payload_bits: self.payload_bits,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: self.frame_symbol_count,
             config: self.config,
             #[cfg(feature = "entropy-observation")]
@@ -858,6 +860,7 @@ pub struct SymbolDecoder<'a> {
     /// `8 * sz`; `SymbolMaxBits` is derived from it (see
     /// [`Self::symbol_max_bits`]) instead of being updated on every read.
     payload_bits: i64,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
     config: SymbolDecoderConfig,
     #[cfg(feature = "entropy-observation")]
@@ -911,6 +914,7 @@ impl<'a> SymbolDecoder<'a> {
             fed_bits: 63,
             range_hi: SYMBOL_RANGE_INIT << 16,
             payload_bits,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: 0,
             config,
             #[cfg(feature = "entropy-observation")]
@@ -940,7 +944,10 @@ impl<'a> SymbolDecoder<'a> {
         self.buffered = decoder.buffered;
         self.fed_bits = decoder.fed_bits;
         self.range_hi = decoder.range_hi;
-        self.frame_symbol_count = decoder.frame_symbol_count;
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
+            self.frame_symbol_count = decoder.frame_symbol_count;
+        }
         result
     }
 
@@ -1068,15 +1075,25 @@ impl<'a> SymbolDecoder<'a> {
     /// return 0.
     #[must_use]
     pub const fn symbol_count(&self) -> u64 {
-        self.frame_symbol_count
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
+            self.frame_symbol_count
+        }
+        #[cfg(not(any(debug_assertions, test, feature = "symbol-count")))]
+        {
+            0
+        }
     }
 
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     const fn count_symbols(&mut self, n: u64) {
-        if cfg!(any(debug_assertions, test, feature = "symbol-count")) {
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
             self.frame_symbol_count = self.frame_symbol_count.wrapping_add(n);
         }
+        #[cfg(not(any(debug_assertions, test, feature = "symbol-count")))]
+        let _ = n;
     }
 
     /// Returns the current relative bit position in the tile payload.
@@ -1115,6 +1132,7 @@ impl<'a> SymbolDecoder<'a> {
             range_hi: self.range_hi,
             payload_bits: self.payload_bits,
             payload_addr: self.data.as_ptr().addr(),
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: self.frame_symbol_count,
             config: self.config,
         }
@@ -1125,7 +1143,7 @@ impl<'a> SymbolDecoder<'a> {
     pub fn checkpoint(&self) -> SymbolDecoderCheckpoint {
         SymbolDecoderCheckpoint {
             consumed_bits: self.consumed_bits(),
-            symbol_count: self.frame_symbol_count,
+            symbol_count: self.symbol_count(),
             symbol_max_bits: self.symbol_max_bits(),
             symbol_value: self.symbol_value(),
             symbol_range: self.range(),
@@ -1675,7 +1693,7 @@ impl<'a> SymbolDecoder<'a> {
 
         Ok(SymbolDecoderSummary {
             consumed_bits: SymbolBitPosition::new(padding_end_position),
-            symbol_count: self.frame_symbol_count,
+            symbol_count: self.symbol_count(),
             trailing_bit_position: SymbolBitPosition::new(trailing_bit_position),
             padding_end_position: SymbolBitPosition::new(padding_end_position),
         })

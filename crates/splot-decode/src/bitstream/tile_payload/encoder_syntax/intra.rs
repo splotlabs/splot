@@ -22,7 +22,7 @@ use super::super::block_decoded_state::TileBlockDecodedState;
 use super::super::cdf::TileCdfSelector;
 use super::super::cdf::block_context::{
     IntraJointMode, MODE_INDEX_COUNT, ModeIndex, MrlSelection, get_intra_uv_mode_set,
-    reconstruct_y_mode_top_left, reconstruct_y_mode_with_neighbours, supported_chroma_mode,
+    reconstruct_y_mode_top_left, reconstruct_y_mode_with_neighbours, resolve_chroma_mode,
     uv_mode_ctx,
 };
 use super::super::general_intra_block::{
@@ -455,9 +455,10 @@ impl IntraTileSyntax {
     /// Whether `leaf` may code `fsc_mode` (§ 5.20.5.5 `allow_fsc_intra`).
     #[must_use]
     pub fn fsc_allowed(&self, leaf: &LeafBlock) -> bool {
+        let (n4w, n4h) = leaf_size4(leaf);
         self.tools.fsc_mode
             && !leaf.is_chroma_part()
-            && leaf_size4(leaf).is_ok_and(|(n4w, n4h)| allow_fsc_intra(self.tools.chroma, n4w, n4h))
+            && allow_fsc_intra(self.tools.chroma, n4w, n4h)
     }
 
     /// Whether the planned intra leaf codes `fsc_mode`.
@@ -498,10 +499,9 @@ impl IntraTileSyntax {
         let palette = modes
             .palette
             .and_then(|palette| self.luma_palette(palette).ok());
+        let (n4w, n4h) = leaf_size4(leaf);
         !leaf.is_chroma_part()
-            && leaf_size4(leaf).is_ok_and(|(n4w, n4h)| {
-                dip_mode_info_allowed(self.tools.chroma, modes.y_mode, palette, n4w, n4h)
-            })
+            && dip_mode_info_allowed(self.tools.chroma, modes.y_mode, palette, n4w, n4h)
     }
 
     /// The number of `dip_mode` values.
@@ -528,7 +528,7 @@ impl IntraTileSyntax {
                 None => Ok(()),
             };
         }
-        let ctx = self.intra_neighbours(leaf)?.use_dip_ctx();
+        let ctx = self.intra_neighbours(leaf).use_dip_ctx();
         self.put(
             symbols,
             TileCdfSelector::UseDip { ctx },
@@ -566,7 +566,7 @@ impl IntraTileSyntax {
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
         let (mode_idx, _) = self.y_mode_index(leaf, modes)?;
-        let ctx = self.y_mode_ctx(leaf)?;
+        let ctx = self.y_mode_ctx(leaf);
         let dpcm = self.tools.lossless && self.write_use_dpcm_y(symbols)?;
         if dpcm {
             self.write_dpcm_mode_y(symbols)?;
@@ -596,7 +596,7 @@ impl IntraTileSyntax {
         }
         if self.fsc_allowed(leaf) {
             let ctx = if !self.inter_frame() || !leaf.frontier.is_mixed_region() {
-                self.intra_neighbours(leaf)?.fsc_mode_ctx()
+                self.intra_neighbours(leaf).fsc_mode_ctx()
             } else {
                 INTER_FSC_MODE_CONTEXT
             };
@@ -611,7 +611,7 @@ impl IntraTileSyntax {
         }
         self.mrl_selection(modes)?;
         if self.tools.enable_mrls && modes.y_mode.is_directional() {
-            let neighbours = self.intra_neighbours(leaf)?;
+            let neighbours = self.intra_neighbours(leaf);
             let ctx = neighbours.mrl_index_ctx();
             self.put(
                 symbols,
@@ -802,7 +802,7 @@ impl IntraTileSyntax {
             plan_index.push(index);
             units.push(unit);
         }
-        let (above_smooth, left_smooth) = self.intra_neighbours(leaf)?.smoothness();
+        let (above_smooth, left_smooth) = self.intra_neighbours(leaf).smoothness();
         let chroma_ref = leaf.frontier.chroma_ref_geometry();
         let (chroma_above_smooth, chroma_left_smooth) = self
             .mi_sizes
@@ -1048,8 +1048,7 @@ impl IntraTileSyntax {
         )
         .map_err(rule("leaf publication"))?;
         DecodedLeafPublication::new(leaf.call, leaf.call.b_size, self.sb_size4 - 1)
-            .publish_block_decoded(&mut self.recon.block_decoded)
-            .map_err(rule("BlockDecoded update"))?;
+            .publish_block_decoded(&mut self.recon.block_decoded);
         self.recon.leaf = None;
         self.publish_inter_neighbours(leaf)
     }
@@ -1248,9 +1247,9 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         modes: IntraModes,
     ) -> Result<(usize, IntraJointMode)> {
-        let (n4w, n4h) = leaf_size4(leaf)?;
-        let top_left = self.y_mode_ctx(leaf)? == 0;
-        let neighbours = self.intra_neighbours(leaf)?.joint_modes();
+        let (n4w, n4h) = leaf_size4(leaf);
+        let top_left = self.y_mode_ctx(leaf) == 0;
+        let neighbours = self.intra_neighbours(leaf).joint_modes();
         let key = (top_left, neighbours, n4w, n4h);
         let table = &mut self.y_mode_table;
         if table.key != Some(key) {
@@ -1379,11 +1378,11 @@ fn block_modes(
     let chroma = match modes.uv_mode {
         ChromaMode::Intra(uv_mode) => {
             let symbol = uv_mode_symbol(modes.y_mode, uv_mode)?;
+            let (coeff_uv_mode, mode) = resolve_chroma_mode(modes.y_mode, symbol)
+                .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?;
             GeneralIntraChromaBlockMode::Prediction {
-                mode: supported_chroma_mode(modes.y_mode, symbol)
-                    .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?,
-                coeff_uv_mode: get_intra_uv_mode_set(modes.y_mode, symbol)
-                    .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?,
+                mode,
+                coeff_uv_mode,
                 dpcm: None,
             }
         }
@@ -1411,20 +1410,16 @@ fn uv_mode_symbol(y_mode: IntraMode, uv_mode: IntraMode) -> Result<u8> {
 
 impl IntraTileSyntax {
     /// The intra neighbour facts the mode syntax of `leaf` reads.
-    pub(super) fn intra_neighbours(&self, leaf: &LeafBlock) -> Result<IntraNeighbours> {
-        let (n4w, n4h) = leaf_size4(leaf)?;
-        Ok(self
-            .mi_sizes
-            .intra_neighbours(leaf.frontier.r, leaf.frontier.c, n4w, n4h))
+    pub(super) fn intra_neighbours(&self, leaf: &LeafBlock) -> IntraNeighbours {
+        let (n4w, n4h) = leaf_size4(leaf);
+        self.mi_sizes
+            .intra_neighbours(leaf.frontier.r, leaf.frontier.c, n4w, n4h)
     }
 }
 
-fn leaf_size4(leaf: &LeafBlock) -> Result<(usize, usize)> {
+const fn leaf_size4(leaf: &LeafBlock) -> (usize, usize) {
     let size = leaf.frontier.b_size;
-    Ok((
-        size.num_4x4_wide().map_err(rule("block size"))?,
-        size.num_4x4_high().map_err(rule("block size"))?,
-    ))
+    (size.num_4x4_wide(), size.num_4x4_high())
 }
 
 fn literal(symbols: &mut impl SymbolSink, value: usize, bits: u32) -> Result<()> {

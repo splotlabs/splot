@@ -687,29 +687,27 @@ pub(crate) fn reconstruct_general_intra_cardinal_neighbour_block_into<T: ReconSa
     workspace.intra_dc_edges_for_rect_into(plane_id, x, y, block_size, &mut edges)?;
     let above_samples = availability.above.then(|| edges.above_samples()).flatten();
     let left_samples = availability.left.then(|| edges.left_samples()).flatten();
-    let mut synthesized_edge = [T::default(); 128];
+    let synthesized_edge;
     let cardinal_edges = match direction {
         IntraCardinalDirection::Vertical => {
             if let Some(above) = above_samples {
                 IntraDirectionalAngleEdges::above(above)
-            } else if let Some(left) = left_samples {
-                let fill = *left.first().unwrap_or(&noneighbour_above::<T>(bit_depth));
-                synthesized_edge[..width].fill(fill);
-                IntraDirectionalAngleEdges::above(&synthesized_edge[..width])
             } else {
-                synthesized_edge[..width].fill(noneighbour_above::<T>(bit_depth));
+                let fill = left_samples
+                    .and_then(|left| left.first().copied())
+                    .unwrap_or_else(|| noneighbour_above::<T>(bit_depth));
+                synthesized_edge = [fill; 128];
                 IntraDirectionalAngleEdges::above(&synthesized_edge[..width])
             }
         }
         IntraCardinalDirection::Horizontal => {
             if let Some(left) = left_samples {
                 IntraDirectionalAngleEdges::left(left)
-            } else if let Some(above) = above_samples {
-                let fill = *above.first().unwrap_or(&noneighbour_left::<T>(bit_depth));
-                synthesized_edge[..height].fill(fill);
-                IntraDirectionalAngleEdges::left(&synthesized_edge[..height])
             } else {
-                synthesized_edge[..height].fill(noneighbour_left::<T>(bit_depth));
+                let fill = above_samples
+                    .and_then(|above| above.first().copied())
+                    .unwrap_or_else(|| noneighbour_left::<T>(bit_depth));
+                synthesized_edge = [fill; 128];
                 IntraDirectionalAngleEdges::left(&synthesized_edge[..height])
             }
         }

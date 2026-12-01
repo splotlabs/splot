@@ -31,19 +31,18 @@ pub(super) fn unit_8x8<S: Simd>(
     distances: [i32; 2],
     sad_threshold: u32,
 ) -> Result<Option<[[i32; 2]; 2]>> {
-    let (first, second, difference) = if let Some(avx2) = simd.level().as_avx2() {
+    let avx2 = simd.level().as_avx2();
+    if let Some(avx2) = avx2 {
         if sad_8x8(avx2, rows) < sad_threshold {
             return Ok(None);
         }
         if distances == [0; 2] {
             return Ok(Some([[0; 2]; 2]));
         }
-        let [first, second] = rows.each_ref().map(|rows| byte_rows(simd, rows));
-        let difference: [i16x16<S>; 4] = core::array::from_fn(|pair| first[pair] - second[pair]);
-        (first, second, difference)
-    } else {
-        let [first, second] = rows.each_ref().map(|rows| byte_rows(simd, rows));
-        let difference: [i16x16<S>; 4] = core::array::from_fn(|pair| first[pair] - second[pair]);
+    }
+    let [first, second] = rows.each_ref().map(|rows| byte_rows(simd, rows));
+    let difference: [i16x16<S>; 4] = core::array::from_fn(|pair| first[pair] - second[pair]);
+    if avx2.is_none() {
         let lanes = difference
             .iter()
             .fold(i16x16::splat(simd, 0), |sum, pair| sum + pair.abs());
@@ -53,8 +52,7 @@ pub(super) fn unit_8x8<S: Simd>(
         if distances == [0; 2] {
             return Ok(Some([[0; 2]; 2]));
         }
-        (first, second, difference)
-    };
+    }
     let [near, far] = distances.map(|distance| distance as i16);
     let weighted = core::array::from_fn(|pair| first[pair] * near - second[pair] * far);
     solve_sums(whole_8x8(sums(simd, weighted, difference)), distances).map(Some)

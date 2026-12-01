@@ -68,8 +68,10 @@ pub(super) fn predict<T: ReconSample>(
         Some(source)
             if filtered
                 && fits(block)
-                && !sink.is_narrow()
-                && !matches!(sink, Sink::Put { .. } | Sink::Average { .. }) =>
+                && matches!(
+                    sink,
+                    Sink::PutWide { .. } | Sink::Prep { .. } | Sink::AverageWide { .. }
+                ) =>
         {
             kernel_dispatch!(backend, predict(&block.with_source(source), sink));
             true
