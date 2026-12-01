@@ -108,7 +108,41 @@ pub(super) struct ReconShared<'a, T: ReconSample> {
     pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
 }
 
-impl<T: ReconSample> ReconShared<'_, T> {
+impl<'a, T: ReconSample> ReconShared<'a, T> {
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new(
+        tile_offset: ByteOffset,
+        temporal_context: &'a TemporalMvContext,
+        reference: &'a InterReferenceState<T>,
+        (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
+        sequence: &'a SequenceHeader,
+        core: &'a FrameHeaderCore,
+        mi_rows: usize,
+        mi_cols: usize,
+        current_order_hint: u32,
+        luma_use_tcq: bool,
+        residual_use_ddt: bool,
+        bit_depth: BitDepth,
+    ) -> Self {
+        Self {
+            tile_offset,
+            reference,
+            ref_frame_idx,
+            ref_facts,
+            held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts)),
+            temporal_context,
+            sequence,
+            core,
+            luma_use_tcq,
+            residual_use_ddt,
+            bit_depth,
+            mi_rows,
+            mi_cols,
+            current_order_hint,
+            tip: core::cell::OnceCell::new(),
+        }
+    }
+
     fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> {
         if let Some(plan) = self.tip.get() {
             return Ok(plan);

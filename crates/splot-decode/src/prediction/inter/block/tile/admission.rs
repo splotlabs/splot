@@ -70,39 +70,44 @@ impl<T: ReconSample> TileCommit<T> {
     pub(super) fn replay(
         &mut self,
         backend: splot_core::simd::SimdBackend,
-        mut ready: ReadyReconRow<T>,
+        mut row: ReconRow,
+        tile_offset: ByteOffset,
         motion: &MotionFieldUnits,
         temporal: &TemporalMvContext,
         context: &TileDecodeContext<'_, T>,
     ) -> Result<ReconRowBuffers> {
-        ready.row.return_terminal_error()?;
-        if ready.row.ordinal != self.next {
+        row.return_terminal_error()?;
+        if row.ordinal != self.next {
             return Err(invalid_inter_tile_scheduling_state());
         }
+        let shared = deferred_recon::ReconShared::new(
+            tile_offset,
+            temporal,
+            context.reference,
+            (context.ref_frame_idx, &context.params.ref_facts),
+            context.sequence,
+            context.core,
+            context.params.mi_rows,
+            context.params.mi_cols,
+            context.params.current_order_hint,
+            context.params.luma_use_tcq,
+            context.params.residual_use_ddt,
+            context.params.bit_depth,
+        );
         let workspace = self.workspace.as_mut();
         self.ordered.with_installed(|scratch| {
-            pixel_commit::replay_recon_row(
+            pixel_commit::replay_recon_row::<T, false>(
                 backend,
-                ready.row,
-                ready.tile_offset,
+                &mut row,
                 &mut self.next,
                 &mut self.decoded_any,
                 scratch,
                 workspace,
                 &mut self.block_decoded,
                 motion,
-                temporal,
-                context.reference,
-                (context.ref_frame_idx, &context.params.ref_facts),
-                context.sequence,
-                context.core,
-                context.params.mi_rows,
-                context.params.mi_cols,
-                context.params.current_order_hint,
-                context.params.luma_use_tcq,
-                context.params.residual_use_ddt,
-                context.params.bit_depth,
-            )
+                &shared,
+            )?;
+            Ok(row.into_buffers())
         })
     }
 
@@ -482,8 +487,6 @@ impl<T: ReconSample> SurfaceSource<T> {
                     && held.width() == rect.width()
                     && held.height() == rect.height()
             });
-            // A surface of another shape still carries usable storage, so the
-            // set is laid out over rather than added to.
             match reusable {
                 Some(index) => Some(free.swap_remove(index)),
                 None => free.pop(),
@@ -602,40 +605,37 @@ impl<T: ReconSample> TileRecon<T> {
                 _ => return Err(invalid_inter_tile_scheduling_state()),
             }
         }
-        let batch = self.workers.with_scratch(worker, |scratch| {
+        self.workers.with_scratch(worker, |scratch| {
             let _quantizer_scopes = self.quantizer.install_frame();
             scratch.with_installed(|scratch| {
-                ready
-                    .into_iter()
-                    .map(|mut ready| {
-                        if ready.surface.is_none() && !ready.row.superblocks.is_empty() {
-                            ready.surface = surfaces
-                                .take(ready.row.ordinal, worker)
-                                .transpose()
-                                .ok()
-                                .flatten();
-                        }
-                        precompute_recon_row(
-                            backend,
-                            ready,
-                            scratch,
-                            &self.prepass_block_decoded,
-                            &self.temporal,
-                            &self.reference,
-                            (self.ref_frame_idx.as_slice(), &self.params.ref_facts),
-                            &self.sequence,
-                            &self.core,
-                            self.params.sb_h4,
-                            self.params.mi_rows,
-                            self.params.mi_cols,
-                            self.params.current_order_hint,
-                            self.params.luma_use_tcq,
-                            self.params.residual_use_ddt,
-                            self.params.bit_depth,
-                        )
-                    })
-                    .collect()
-            })
+                for row in &mut ready {
+                    if row.surface.is_none() && !row.row.superblocks.is_empty() {
+                        row.surface = surfaces
+                            .take(row.row.ordinal, worker)
+                            .transpose()
+                            .ok()
+                            .flatten();
+                    }
+                    precompute_recon_row(
+                        backend,
+                        row,
+                        scratch,
+                        &self.prepass_block_decoded,
+                        &self.temporal,
+                        &self.reference,
+                        (self.ref_frame_idx.as_slice(), &self.params.ref_facts),
+                        &self.sequence,
+                        &self.core,
+                        self.params.sb_h4,
+                        self.params.mi_rows,
+                        self.params.mi_cols,
+                        self.params.current_order_hint,
+                        self.params.luma_use_tcq,
+                        self.params.residual_use_ddt,
+                        self.params.bit_depth,
+                    );
+                }
+            });
         })?;
         let mut prepared = self.slots.prepared.lock();
         let Some(slot) = prepared.get_mut(index) else {
@@ -644,7 +644,7 @@ impl<T: ReconSample> TileRecon<T> {
         if slot.is_some() {
             return Err(invalid_inter_tile_scheduling_state());
         }
-        *slot = Some(batch);
+        *slot = Some(ready);
         Ok(())
     }
 
@@ -698,7 +698,14 @@ impl<T: ReconSample> TileRecon<T> {
                 }
                 surfaces.give(surface, worker);
             }
-            let spent = commit.replay(backend, ready, &self.motion, &self.temporal, &context)?;
+            let spent = commit.replay(
+                backend,
+                ready.row,
+                ready.tile_offset,
+                &self.motion,
+                &self.temporal,
+                &context,
+            )?;
             parse_progress.return_row_buffers(spent);
         }
         *self
@@ -742,17 +749,8 @@ impl<T: ReconSample> TileRecon<T> {
     }
 }
 
-/// Superblock rows the ordinary walk parses before it reconstructs them.
-///
-/// Parsing and reconstruction each touch a large code and table footprint
-/// (CDFs and contexts on one side, reference windows and kernels on the
-/// other), so alternating them per leaf or per superblock thrashes the L1
-/// caches; batches of whole rows measured 1.5% fewer cycles than superblock
-/// units, while a row's parsed state still fits the L2.
-pub(super) const PARSE_AHEAD_ROWS: usize = 4;
-
-/// Parses one tile a few superblock rows at a time and replays each batch in
-/// order, once every reference row is settled.
+/// Parses and replays one tile one superblock row at a time through a single
+/// reusable row buffer, once every reference row is settled.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn run_ordinary_tile<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -764,28 +762,48 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
     context: &TileDecodeContext<'_, T>,
     temporal: &TemporalMvContext,
     references: &crate::prediction::inter::PixelReferenceGate<'_, T>,
-    row_buffers: &mut Vec<ReconRowBuffers>,
+    buffers: ReconRowBuffers,
     motion: &MotionFieldUnits,
-    pending: &mut Vec<ReconRow>,
     commit: &mut TileCommit<T>,
-) -> Result<()> {
+) -> Result<ReconRowBuffers> {
     references.wait()?;
     let parse = context.parse();
     let temporal_view = temporal.view();
-    pending.clear();
-    let mut parsed = 0;
-    let mut reached_last = false;
-    while !reached_last && parsed < unit_count {
-        while !reached_last && parsed < unit_count && pending.len() < PARSE_AHEAD_ROWS {
-            let step = parser.next_unit(tile, &parse, row_buffers.pop(), true);
-            let step = resolve_parser_step(step, |row| {
+    let shared = deferred_recon::ReconShared::new(
+        tile_offset,
+        temporal,
+        context.reference,
+        (context.ref_frame_idx, &context.params.ref_facts),
+        context.sequence,
+        context.core,
+        context.params.mi_rows,
+        context.params.mi_cols,
+        context.params.current_order_hint,
+        context.params.luma_use_tcq,
+        context.params.residual_use_ddt,
+        context.params.bit_depth,
+    );
+    commit.ordered.with_installed(|scratch| {
+        if let Some(workspace) = commit.workspace.as_mut() {
+            crate::pipeline::general_intra::swap_general_intra_scratch(
+                scratch.general_intra_mut(),
+                workspace,
+            );
+        }
+        let mut row = ReconRow::from_buffers(buffers);
+        let result = (|| {
+            let mut parsed = 0;
+            let mut reached_last = false;
+            while !reached_last && parsed < unit_count {
+                let last =
+                    parser.fill_next_unit(tile, &parse, &mut row, super::WalkSpan::Row)?;
                 #[cfg(feature = "block-evidence")]
                 let tile_index = tile.tile_num() as usize;
                 resolve.resolve_unit(
                     &mut parser.mv_grid,
                     context,
                     &temporal_view,
-                    row,
+                    &mut row,
                     tile_offset,
                     #[cfg(feature = "block-evidence")]
                     tile_index,
@@ -801,33 +819,37 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                     &mut records.tx_skip_records,
                     &row.residual_blocks,
                     context.sequence.general.chroma_format_idc,
-                )
-            });
-            parsed += 1;
-            pending.push(match step {
-                ParserStep::More(row) => row,
-                ParserStep::Last(row) => {
-                    reached_last = true;
-                    row
+                )?;
+                parsed += 1;
+                reached_last = last;
+                if row.ordinal != commit.next {
+                    return Err(invalid_inter_tile_scheduling_state());
                 }
-            });
+                pixel_commit::replay_recon_row::<T, true>(
+                    backend,
+                    &mut row,
+                    &mut commit.next,
+                    &mut commit.decoded_any,
+                    scratch,
+                    commit.workspace.as_mut(),
+                    &mut commit.block_decoded,
+                    motion,
+                    &shared,
+                )?;
+            }
+            if !reached_last {
+                return Err(invalid_inter_tile_scheduling_state());
+            }
+            Ok(())
+        })();
+        if let Some(workspace) = commit.workspace.as_mut() {
+            crate::pipeline::general_intra::swap_general_intra_scratch(
+                scratch.general_intra_mut(),
+                workspace,
+            );
         }
-        for row in pending.drain(..) {
-            let ready = ReadyReconRow {
-                row,
-                tile_offset,
-                surface: None,
-                surface_written: false,
-                bounds: super::row_gate::RowReferenceBounds::default(),
-            };
-            let buffers = commit.replay(backend, ready, motion, temporal, context)?;
-            row_buffers.push(buffers);
-        }
-    }
-    if !reached_last {
-        return Err(invalid_inter_tile_scheduling_state());
-    }
-    Ok(())
+        result.map(|()| row.into_buffers())
+    })
 }
 
 impl<T: ReconSample> ScheduledTileRecon<T> {
@@ -2283,16 +2305,8 @@ mod tests {
         let mut expected_ordinal = 0;
         let mut decoded_any = true;
 
-        let empty_result = super::pixel_commit::replay_recon_row(
-            backend,
-            super::ReconRow::default(),
+        let shared = super::deferred_recon::ReconShared::new(
             splot_core::span::ByteOffset::new(0),
-            &mut expected_ordinal,
-            &mut decoded_any,
-            &mut scratch,
-            None,
-            &mut block_decoded,
-            &motion,
             &temporal,
             &reference,
             (&[], &ref_facts),
@@ -2305,10 +2319,23 @@ mod tests {
             false,
             splot_recon::BitDepth::Eight,
         );
+
+        let mut empty = super::ReconRow::default();
+        let empty_result = super::pixel_commit::replay_recon_row::<u8, false>(
+            backend,
+            &mut empty,
+            &mut expected_ordinal,
+            &mut decoded_any,
+            &mut scratch,
+            None,
+            &mut block_decoded,
+            &motion,
+            &shared,
+        );
         assert!(empty_result.is_ok());
         assert_eq!(expected_ordinal, 1);
 
-        let nonempty = super::ReconRow {
+        let mut nonempty = super::ReconRow {
             ordinal: 1,
             superblocks: vec![super::ReconSuperblock {
                 origin: [0, 0],
@@ -2318,27 +2345,16 @@ mod tests {
             }],
             ..Default::default()
         };
-        let nonempty_result = super::pixel_commit::replay_recon_row(
+        let nonempty_result = super::pixel_commit::replay_recon_row::<u8, false>(
             backend,
-            nonempty,
-            splot_core::span::ByteOffset::new(0),
+            &mut nonempty,
             &mut expected_ordinal,
             &mut decoded_any,
             &mut scratch,
             None,
             &mut block_decoded,
             &motion,
-            &temporal,
-            &reference,
-            (&[], &ref_facts),
-            &sequence,
-            &core,
-            16,
-            16,
-            0,
-            false,
-            false,
-            splot_recon::BitDepth::Eight,
+            &shared,
         );
         assert!(matches!(
             nonempty_result,

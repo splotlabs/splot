@@ -262,6 +262,26 @@ impl TileLocalIbcState {
         }
     }
 
+    /// Marks an entire 64x64 superblock (`sb_h4 == 16`) coded and advances its
+    /// single 64x64 `IbcBuffers` chunk when the superblock contains no IntraBC
+    /// leaf.
+    ///
+    /// Every block inside a 64x64 superblock maps to the same 64x64 chunk
+    /// `(sb_row >> 4, sb_col >> 4)`, so updating the buffer once and marking
+    /// the whole 16x16 MI square coded is bit-identical to walking any
+    /// partition tree of non-IntraBC leaves.
+    #[inline]
+    pub(crate) fn record_non_intrabc_sb64(
+        &mut self,
+        sb_row: usize,
+        sb_col: usize,
+        bru_inactive: bool,
+    ) {
+        debug_assert_eq!(self.sb_h4, 16);
+        self.begin_superblock(sb_row, bru_inactive);
+        self.enter_leaf(sb_row, sb_col, 16, 16, bru_inactive);
+    }
+
     /// Runs § 5.20.3.1 `if (r >= MiRows || c >= MiCols)` for an out-of-frame
     /// partition node: marks padded 4x4 cells coded and updates 64x64 chunks.
     pub(crate) fn record_out_of_frame(

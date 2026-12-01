@@ -12,44 +12,30 @@
 //! the frame's motion field, and advances the block-decoded availability
 //! grid.
 
-use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::headers::sequence::SequenceHeader;
 use splot_core::simd::SimdBackend;
-use splot_recon::{BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
+use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
 
-use super::super::InterReferenceState;
-use super::super::find_mv_stack::TemporalMvContext;
 use super::deferred_recon;
 use super::temporal::MotionFieldUnits;
-use super::tile::{ReconRow, ReconRowBuffers};
+use super::tile::ReconRow;
 use super::{ReconCommandMut, ReconCommandRef};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
-/// Commits one parsed row into the frame, in tile order.
+/// Commits one parsed row into the frame, in tile order, clearing its buffers
+/// in place for reuse.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn replay_recon_row<T: ReconSample>(
+pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     backend: SimdBackend,
-    mut row: ReconRow,
-    tile_offset: splot_core::span::ByteOffset,
+    row: &mut ReconRow,
     expected_ordinal: &mut usize,
     decoded_any: &mut bool,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
     motion: &MotionFieldUnits,
-    temporal_context: &TemporalMvContext,
-    reference: &InterReferenceState<T>,
-    lists: (&[u32], &super::FrameRefFacts),
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-    mi_rows: usize,
-    mi_cols: usize,
-    current_order_hint: u32,
-    luma_use_tcq: bool,
-    residual_use_ddt: bool,
-    bit_depth: BitDepth,
-) -> Result<ReconRowBuffers> {
+    shared: &deferred_recon::ReconShared<'_, T>,
+) -> Result<()> {
     let mut folded = std::mem::take(&mut scratch.temporal);
     folded.clear();
     let mut has_intra = false;
@@ -60,43 +46,26 @@ pub(super) fn replay_recon_row<T: ReconSample>(
         let motion_owed = !row.motion_folded;
         let mut precompute_error = row.take_precompute_error();
         let ReconRow {
-            mut superblocks,
-            mut residual_coeffs,
-            mut entries,
-            mut slots,
-            mut residual_blocks,
-            mut temporal,
-            mut residual_planes,
-            mut filter_records,
+            superblocks,
+            residual_coeffs,
+            entries,
+            slots,
+            residual_blocks,
+            temporal,
+            residual_planes,
+            filter_records,
             ..
         } = row;
-        let shared = deferred_recon::ReconShared {
-            tile_offset,
-            reference,
-            ref_frame_idx: lists.0,
-            ref_facts: lists.1,
-            held: super::super::hold_row_references(reference, lists),
-            temporal_context,
-            sequence,
-            core,
-            luma_use_tcq,
-            residual_use_ddt,
-            bit_depth,
-            mi_rows,
-            mi_cols,
-            current_order_hint,
-            tip: core::cell::OnceCell::new(),
-        };
         if !superblocks.is_empty() {
             let workspace = workspace
                 .as_deref_mut()
                 .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            for superblock in &superblocks {
+            for superblock in superblocks.iter() {
                 let superblock_entries = entries
                     .get_mut(superblock.entries.clone())
                     .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
                 let last_decoded_reader = superblock_entries.iter().rposition(|entry| match entry
-                    .command(&slots)
+                    .command(slots)
                 {
                     Some(ReconCommandRef::GeneralIntra) => true,
                     Some(ReconCommandRef::Inter(c)) => c.reads_current_frame(),
@@ -117,10 +86,10 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                     let temporal_clear = if motion_owed {
                         entry.temporal_clear_record(
                             superblock.origin,
-                            &slots,
-                            mi_rows,
-                            mi_cols,
-                            current_order_hint,
+                            slots,
+                            shared.mi_rows,
+                            shared.mi_cols,
+                            shared.current_order_hint,
                         )
                     } else {
                         None
@@ -128,10 +97,10 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                     if let Some(clear) = temporal_clear {
                         folded.push(clear);
                     }
-                    if let Some(command) = entry.command_mut(&mut slots) {
+                    if let Some(command) = entry.command_mut(slots) {
                         match command {
                             ReconCommandMut::GeneralIntra(command) => {
-                                if !has_intra {
+                                if !INTRA_INSTALLED && !has_intra {
                                     crate::pipeline::general_intra::swap_general_intra_scratch(
                                         scratch.general_intra_mut(),
                                         workspace,
@@ -140,18 +109,18 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                                 }
                                 command.reconstruct(
                                     backend,
-                                    &mut residual_planes,
-                                    &residual_coeffs,
+                                    residual_planes,
+                                    residual_coeffs,
                                     scratch.general_intra_mut(),
                                     workspace,
                                     block_decoded,
-                                    tile_offset,
+                                    shared.tile_offset,
                                 )
                             }
                             ReconCommandMut::Intrabc(command) => command.reconstruct(
                                 backend,
-                                &residual_blocks,
-                                &residual_coeffs,
+                                residual_blocks,
+                                residual_coeffs,
                                 workspace,
                             ),
                             ReconCommandMut::Inter(command) => scratch.reconstruct(
@@ -160,9 +129,9 @@ pub(super) fn replay_recon_row<T: ReconSample>(
                                 &mut CurrentFrameSurface::Frame(workspace),
                                 block_decoded,
                                 &mut folded,
-                                &residual_blocks,
-                                &residual_coeffs,
-                                &shared,
+                                residual_blocks,
+                                residual_coeffs,
+                                shared,
                             ),
                         }?;
                     }
@@ -178,15 +147,8 @@ pub(super) fn replay_recon_row<T: ReconSample>(
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        if has_intra && let Some(workspace) = workspace.as_deref_mut() {
-            crate::pipeline::general_intra::swap_general_intra_scratch(
-                scratch.general_intra_mut(),
-                workspace,
-            );
-            has_intra = false;
-        }
         if !motion_owed && row_has_entries && !temporal.is_empty() {
-            motion.fold_unit(ordinal, &temporal)?;
+            motion.fold_unit(ordinal, temporal)?;
         }
         if !folded.is_empty() {
             motion.fold_unit(ordinal, &folded)?;
@@ -195,21 +157,6 @@ pub(super) fn replay_recon_row<T: ReconSample>(
             motion.unit_landed_for(ordinal);
         }
         *decoded_any |= row_has_entries;
-        let [luma, chroma, tx_skip, leaves] = filter_records.published;
-        let [planes, units] = residual_planes.lengths();
-        let lengths = [
-            residual_coeffs.len(),
-            entries.len(),
-            slots.len(),
-            residual_blocks.len(),
-            temporal.len(),
-            planes,
-            units,
-            luma,
-            chroma,
-            tx_skip,
-            leaves,
-        ];
         residual_planes.clear();
         superblocks.clear();
         entries.clear();
@@ -218,19 +165,12 @@ pub(super) fn replay_recon_row<T: ReconSample>(
         residual_coeffs.clear();
         temporal.clear();
         filter_records.clear();
-        Ok(ReconRowBuffers {
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            filter_records,
-            lengths,
-        })
+        Ok(())
     })();
-    if has_intra && let Some(workspace) = workspace {
+    if !INTRA_INSTALLED
+        && has_intra
+        && let Some(workspace) = workspace
+    {
         crate::pipeline::general_intra::swap_general_intra_scratch(
             scratch.general_intra_mut(),
             workspace,

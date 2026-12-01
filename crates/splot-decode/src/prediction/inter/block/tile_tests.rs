@@ -51,41 +51,6 @@ fn tile_symbol_exit_accepts_writer_output_and_reports_eof_as_malformed() {
     assert_tile_payload_error(&malformed_tile_error(offset), offset);
 }
 
-#[test]
-fn terminal_parse_error_prevents_resolve_and_commit_side_effects() {
-    let offset = ByteOffset::new(43);
-    let row = ReconRow {
-        ordinal: 0,
-        tile: 0,
-        residual_coeffs: Vec::new(),
-        superblocks: Vec::new(),
-        entries: Vec::new(),
-        slots: Vec::new(),
-        residual_blocks: Vec::new(),
-        temporal: Vec::new(),
-        residual_planes: crate::residual::pipeline::ResidualPlaneArena::new(),
-        filter_records: TileFilterRecords::default(),
-        full_sb_row: false,
-        last_intrabc_sb: None,
-        motion_folded: false,
-        failure: ReconRowFailure::Terminal(malformed_tile_error(offset)),
-    };
-    let mut resolved = false;
-    let step = resolve_parser_step(ParserStep::Last(row), |_| {
-        resolved = true;
-        Err(crate::DecodeHeaderStateError::IncompleteInterFrame.into())
-    });
-    assert!(!resolved);
-    assert!(matches!(&step, ParserStep::Last(_)));
-    let ParserStep::Last(mut row) = step else {
-        return;
-    };
-    let mut published = false;
-    let result = row.return_terminal_error().map(|()| published = true);
-    assert!(!published);
-    assert_tile_payload_error(&result.expect_err("terminal error returned"), offset);
-}
-
 fn assert_terminal_failure_wins(precompute_first: bool) {
     let mut failure = ReconRowFailure::default();
     if precompute_first {
@@ -188,6 +153,9 @@ const LARGE_INTER_FIXTURE: &[u8] = include_bytes!(
 );
 const TWO_TILE_INTER_FIXTURE: &[u8] = include_bytes!(
     "../../../../../../tests/conformance/vectors/valid/syn-2tile-inter-128x64-q80.ivf"
+);
+const TEN_BIT_MULTIROW_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-2frame-multirow-inter-64x256-10bit-q100.ivf"
 );
 
 fn decode_hashes(bytes: &[u8], threads: usize) -> Vec<String> {
@@ -470,7 +438,7 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
     let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let mut records = TileFilterRecords::default();
     records.deblock_blocks.reserve_exact(32);
-    crate::support::decode_buffers::fit_list(&mut records.chroma_deblock_blocks, 16);
+    records.chroma_deblock_blocks.reserve_exact(32);
     records.tx_skip_records.reserve_exact(32);
     let storage = records.tx_skip_records.as_ptr();
     for cycle in 0..1200 {
@@ -528,4 +496,100 @@ fn row_slots_clear_without_an_element_walk() {
                 .max(size_of::<intrabc::IntrabcReconCommand>()),
         "an inline IntraBC block must not grow the row slot"
     );
+}
+
+#[test]
+fn ten_bit_multirow_fixture_decodes_identically_across_thread_counts() {
+    let single = decode_hashes(TEN_BIT_MULTIROW_FIXTURE, 1);
+    assert_eq!(single.len(), 2, "fixture decodes two output frames");
+    for threads in [2, 4] {
+        assert_eq!(
+            single,
+            decode_hashes(TEN_BIT_MULTIROW_FIXTURE, threads),
+            "mismatch at {threads} threads"
+        );
+    }
+}
+
+#[test]
+fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
+    use crate::support::decode_buffers::DecodeBuffers;
+
+    let buffers = DecodeBuffers::new();
+    let mut progress = super::ParseProgress::default();
+    assert!(progress.reset(&buffers));
+
+    let mut first = super::ReconRowBuffers::default();
+    first.residual_coeffs.reserve_exact(16_384);
+    first.entries.reserve_exact(1024);
+    first.slots.reserve_exact(1024);
+    first.residual_blocks.reserve_exact(1024);
+    first.temporal.reserve_exact(512);
+    first.filter_records.deblock_blocks.reserve_exact(512);
+    first
+        .filter_records
+        .chroma_deblock_blocks
+        .reserve_exact(512);
+    first.filter_records.tx_skip_records.reserve_exact(512);
+    let first_ptrs = (
+        first.residual_coeffs.as_ptr(),
+        first.entries.as_ptr(),
+        first.slots.as_ptr(),
+        first.residual_blocks.as_ptr(),
+        first.temporal.as_ptr(),
+        first.filter_records.deblock_blocks.as_ptr(),
+        first.filter_records.chroma_deblock_blocks.as_ptr(),
+        first.filter_records.tx_skip_records.as_ptr(),
+    );
+    let first_caps = (
+        first.residual_coeffs.capacity(),
+        first.entries.capacity(),
+        first.slots.capacity(),
+        first.residual_blocks.capacity(),
+        first.temporal.capacity(),
+        first.filter_records.deblock_blocks.capacity(),
+        first.filter_records.chroma_deblock_blocks.capacity(),
+        first.filter_records.tx_skip_records.capacity(),
+    );
+
+    let mut second = super::ReconRowBuffers::default();
+    second.residual_coeffs.reserve_exact(4096);
+    let second_ptr = second.residual_coeffs.as_ptr();
+
+    progress.return_row_buffers(first);
+    progress.return_row_buffers(second);
+
+    let popped_second = progress.take_row_buffers();
+    assert_eq!(popped_second.residual_coeffs.as_ptr(), second_ptr);
+
+    for _ in 0..64 {
+        let popped = progress.take_row_buffers();
+        assert_eq!(
+            (
+                popped.residual_coeffs.as_ptr(),
+                popped.entries.as_ptr(),
+                popped.slots.as_ptr(),
+                popped.residual_blocks.as_ptr(),
+                popped.temporal.as_ptr(),
+                popped.filter_records.deblock_blocks.as_ptr(),
+                popped.filter_records.chroma_deblock_blocks.as_ptr(),
+                popped.filter_records.tx_skip_records.as_ptr(),
+            ),
+            first_ptrs
+        );
+        assert_eq!(
+            (
+                popped.residual_coeffs.capacity(),
+                popped.entries.capacity(),
+                popped.slots.capacity(),
+                popped.residual_blocks.capacity(),
+                popped.temporal.capacity(),
+                popped.filter_records.deblock_blocks.capacity(),
+                popped.filter_records.chroma_deblock_blocks.capacity(),
+                popped.filter_records.tx_skip_records.capacity(),
+            ),
+            first_caps
+        );
+        progress.return_row_buffers(popped);
+    }
 }

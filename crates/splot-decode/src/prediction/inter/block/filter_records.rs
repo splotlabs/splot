@@ -10,7 +10,6 @@ use super::tile::TileFilterRecords;
 use super::*;
 use crate::bitstream::tile_payload::ChromaRefGeometry;
 use crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
-use crate::support::decode_buffers::fit_list;
 
 /// One inter leaf's deblock and tx-skip geometry, which the parse queues and
 /// the in-order resolve expands, so the record building leaves the parse.
@@ -95,13 +94,6 @@ impl TileFilterRecords {
         residual_blocks: &[InterResidualBlock],
         chroma_format: ChromaFormatIdc,
     ) -> Result<()> {
-        let marks = self.marks();
-        self.published = [
-            marks[0] as usize,
-            marks[1] as usize,
-            marks[2] as usize,
-            self.inter_leaves.len(),
-        ];
         let mut published = [0; 3];
         for &(marks, ref leaf) in &self.inter_leaves {
             if published != marks {
@@ -128,7 +120,7 @@ impl TileFilterRecords {
             tx_skip_records.append(&mut self.tx_skip_records);
         } else {
             self.copy_parsed(
-                published..marks,
+                published..self.marks(),
                 deblock_blocks,
                 chroma_deblock_blocks,
                 tx_skip_records,
@@ -148,13 +140,21 @@ impl TileFilterRecords {
         self.inter_leaves.clear();
     }
 
-    /// Sizes the emptied lists to the decode's typical unit; see
-    /// [`fit_list`].
-    pub(super) fn fit(&mut self, [luma, chroma, tx_skip, leaves]: [usize; 4]) {
-        fit_list(&mut self.deblock_blocks, luma);
-        fit_list(&mut self.chroma_deblock_blocks, chroma);
-        fit_list(&mut self.tx_skip_records, tx_skip);
-        fit_list(&mut self.inter_leaves, leaves);
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.deblock_blocks
+            .capacity()
+            .saturating_add(self.chroma_deblock_blocks.capacity())
+            .saturating_mul(size_of::<crate::filters::deblock::DeblockBlock>())
+            .saturating_add(
+                self.tx_skip_records
+                    .capacity()
+                    .saturating_mul(size_of::<WienerNsLrTxSkipTransformRecord>()),
+            )
+            .saturating_add(
+                self.inter_leaves
+                    .capacity()
+                    .saturating_mul(size_of::<([u32; 3], InterDeblockLeaf)>()),
+            )
     }
 
     fn copy_parsed(
