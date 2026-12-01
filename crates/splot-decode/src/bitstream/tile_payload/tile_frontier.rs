@@ -128,7 +128,6 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
     }
 
     /// Whether the next superblock starts a new superblock row.
-    #[cfg(test)]
     pub(crate) const fn at_row_start(&self) -> bool {
         self.tree.at_row_start()
     }
