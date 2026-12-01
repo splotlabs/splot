@@ -43,13 +43,6 @@ trait ResidualRunner: Copy {
         geometry: (usize, usize, usize, usize),
         adjust: (u8, u8),
     );
-
-    fn add_constant_u16_rows(
-        self,
-        samples: &mut [u16],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u16, u16, u16),
-    );
 }
 
 #[derive(Clone, Copy)]
@@ -93,16 +86,6 @@ impl ResidualRunner for BaselineResidual {
         adjust: (u8, u8),
     ) {
         baseline_simd!(simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
-    }
-
-    #[inline]
-    fn add_constant_u16_rows(
-        self,
-        samples: &mut [u16],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u16, u16, u16),
-    ) {
-        baseline_simd!(simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
     }
 }
 
@@ -149,16 +132,6 @@ impl ResidualRunner for TypedResidual {
         adjust: (u8, u8),
     ) {
         splot_core::with_simd!(self.0, simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
-    }
-
-    #[inline]
-    fn add_constant_u16_rows(
-        self,
-        samples: &mut [u16],
-        geometry: (usize, usize, usize, usize),
-        adjust: (u16, u16, u16),
-    ) {
-        splot_core::with_simd!(self.0, simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
     }
 }
 
@@ -700,11 +673,8 @@ pub(crate) fn add_constant_u16_rows(
     residual: i32,
     max_sample: u16,
 ) {
-    BaselineResidual.add_constant_u16_rows(
-        samples,
-        geometry,
-        constant_u16_adjust(residual, max_sample),
-    );
+    let adjust = constant_u16_adjust(residual, max_sample);
+    baseline_simd!(simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
 }
 
 /// Applies [`add_constant_u16_rows`] using `backend`.
@@ -716,11 +686,8 @@ pub(crate) fn add_constant_u16_rows_with(
     residual: i32,
     max_sample: u16,
 ) {
-    TypedResidual(backend).add_constant_u16_rows(
-        samples,
-        geometry,
-        constant_u16_adjust(residual, max_sample),
-    );
+    let adjust = constant_u16_adjust(residual, max_sample);
+    splot_core::with_simd!(backend, simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
 }
 
 #[inline]

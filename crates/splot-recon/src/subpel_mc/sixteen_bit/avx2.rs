@@ -166,14 +166,6 @@ pub(super) fn store_u16(t: Avx2, a: &mut [u16], b: Option<&mut [u16]>, values: _
     }
 }
 
-/// Stores sixteen `u16` samples into `row`.
-#[inline(always)]
-fn store16_u16(t: Avx2, row: &mut [u16], values: __m256i) {
-    if let Some(slot) = row.first_chunk_mut::<16>() {
-        u16x16::<Avx2>::simd_from(t, values).store_array(slot);
-    }
-}
-
 impl WordOut for Put<'_, u16> {
     #[inline(always)]
     fn words(t: Avx2, a: &mut [u16], b: Option<&mut [u16]>, values: __m128i) {
@@ -181,7 +173,9 @@ impl WordOut for Put<'_, u16> {
     }
     #[inline(always)]
     fn words16(t: Avx2, row: &mut [u16], values: __m256i) {
-        store16_u16(t, row, values);
+        if let Some(slot) = row.first_chunk_mut::<16>() {
+            u16x16::<Avx2>::simd_from(t, values).store_array(slot);
+        }
     }
 }
 
