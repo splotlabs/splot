@@ -341,7 +341,7 @@ pub(crate) fn derive_inter_block_setup(
     deferred_motion: bool,
     cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
     products: &mut super::FrameProductWriters,
-    cdef_grid_values: Vec<Option<usize>>,
+    cdef_grid_values: Vec<u8>,
 ) -> Result<InterBlockSetup> {
     let InterBlockFacts {
         geometry,

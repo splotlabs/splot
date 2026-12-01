@@ -100,7 +100,7 @@ pub(super) fn constant_cdef_grid(
     let rows = mi_rows.div_ceil(CDEF_UNIT_MI);
     let cols = mi_cols.div_ceil(CDEF_UNIT_MI);
     let values_len = rows.checked_mul(cols).ok_or(CdefError::Geometry)?;
-    CdefUnitGrid::new(rows, cols, vec![Some(value); values_len])
+    CdefUnitGrid::new(rows, cols, vec![value as u8; values_len])
 }
 
 fn cdef_general_intra_frame<T: ReconSample>(
@@ -813,7 +813,7 @@ fn stripe_identity_follows_strengths_and_skipped_blocks() {
         damping: 4,
     };
     let strengths = [params(0, 0), params(2, 0), params(0, 3)];
-    let grid = CdefUnitGrid::new(2, 1, vec![Some(1), Some(2)]).unwrap();
+    let grid = CdefUnitGrid::new(2, 1, vec![1, 2]).unwrap();
     let identity = |strengths: Option<&[CdefFrameParams]>, skip: Option<&CdefSkipGrid>, rows| {
         cdef_stripe_identity(strengths, Some(&grid), skip, (32, 16), rows)
     };
@@ -993,7 +993,9 @@ fn run_reference_case<T: ReconSample>(case: &ReferenceCase<'_>, bit_depth: BitDe
     let grid = CdefUnitGrid::new(
         units.0,
         units.1,
-        (0..units.0 * units.1).map(case.unit_index).collect(),
+        (0..units.0 * units.1)
+            .map(|i| (case.unit_index)(i).map_or(CDEF_UNIT_UNSET, |v| v as u8))
+            .collect(),
     )
     .unwrap();
     let skip = case.skip.map(|skip| {

@@ -258,7 +258,7 @@ fn complete_direct_u16_cdef_matches_owned_for_chroma_subsampling() {
 fn one_disabled_cdef_unit_copies_its_blocks() {
     let workspace = patterned_10bit_workspace(PixelFormat::Yuv420, 68, 18);
     let params = active_params();
-    let grid = CdefUnitGrid::new(1, 2, vec![Some(0), None]).unwrap();
+    let grid = CdefUnitGrid::new(1, 2, vec![0, CDEF_UNIT_UNSET]).unwrap();
     assert_eq!(
         direct_cdef_10bit(
             &workspace,
