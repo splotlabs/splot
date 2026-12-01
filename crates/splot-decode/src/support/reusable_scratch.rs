@@ -9,23 +9,11 @@ use std::thread::LocalKey;
 
 pub(crate) trait PooledVec: Any + Send {
     fn is_empty_capacity(&self) -> bool;
-    #[cfg(test)]
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 impl<T: Send + 'static> PooledVec for Vec<T> {
     fn is_empty_capacity(&self) -> bool {
         self.capacity() == 0
-    }
-
-    #[cfg(test)]
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -60,7 +48,7 @@ pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
             slots
                 .borrow_mut()
                 .iter_mut()
-                .filter_map(|slot| slot.as_mut()?.as_any_mut().downcast_mut::<Vec<T>>())
+                .filter_map(|slot| (slot.as_deref_mut()? as &mut dyn Any).downcast_mut::<Vec<T>>())
                 .filter(|spare| spare.capacity() > 0)
                 .min_by_key(|spare| match spare.capacity() {
                     capacity if capacity >= cells && capacity / 2 <= cells => (0, capacity),
@@ -87,7 +75,7 @@ pub(crate) fn take_reusable_vec<T: Send + 'static, const N: usize>(
 ) -> Vec<T> {
     let mut samples = Vec::new();
     if let Some(cached) = cell.borrow_mut().iter_mut().flatten().find_map(|slot| {
-        slot.as_any_mut()
+        (slot.as_mut() as &mut dyn Any)
             .downcast_mut::<Vec<T>>()
             .filter(|samples| samples.capacity() > 0)
     }) {
@@ -105,7 +93,7 @@ pub(crate) fn recycle_reusable_vec<T: Send + 'static, const N: usize>(
     }
     let mut slots = cell.borrow_mut();
     if let Some(cached) = slots.iter_mut().flatten().find_map(|slot| {
-        slot.as_any_mut()
+        (slot.as_mut() as &mut dyn Any)
             .downcast_mut::<Vec<T>>()
             .filter(|samples| samples.capacity() == 0)
     }) {

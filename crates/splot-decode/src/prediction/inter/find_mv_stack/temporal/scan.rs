@@ -80,7 +80,7 @@ const LANE_SPAN: usize = (INT_ROWS - 1) * CHUNK + 1;
 /// Scratch values for up to [`CHUNK`] sampled cells of one source row.
 /// Only lanes in the walk mask need initialized scratch values.
 #[derive(Debug, Default)]
-pub(crate) struct ChunkLanes {
+pub(super) struct ChunkLanes {
     window: Window,
     refs: Grid<u8>,
     /// One row per integer value, so one lane reads every value at a fixed

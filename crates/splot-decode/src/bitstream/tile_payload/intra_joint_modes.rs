@@ -629,54 +629,16 @@ impl Eq for FrameSegmentIdMap {}
 /// entropy product, so it comes home on drop across threads.
 impl Drop for FrameSegmentIdMap {
     fn drop(&mut self) {
-        let mut cells = core::mem::take(&mut self.cells);
-        if let Some(pool) = self.cell_pool.take() {
-            let cap = cells.capacity();
-            cells.clear();
-            pool.give(cells, cap);
-        } else {
-            recycle_pooled_vec(cells);
-        }
+        self.clear_empty();
     }
 }
 
 impl FrameSegmentIdMap {
     #[cfg(test)]
     pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
-        Self::new_pooled(mi_rows, mi_cols, None)
-    }
-
-    pub(crate) fn new_pooled(
-        mi_rows: usize,
-        mi_cols: usize,
-        cell_pool: Option<std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
-    ) -> Result<Self, TileSegmentIdStateError> {
-        let count =
-            mi_rows
-                .checked_mul(mi_cols)
-                .ok_or(TileSegmentIdStateError::ArithmeticOverflow {
-                    operation: "frame segment-id map size",
-                    left: mi_rows,
-                    right: mi_cols,
-                })?;
-        if mi_rows == 0 || mi_cols == 0 {
-            return Err(TileSegmentIdStateError::EmptyDimensions { mi_rows, mi_cols });
-        }
-        let mut cells = cell_pool
-            .as_deref()
-            .and_then(crate::support::decode_buffers::BufferPool::take)
-            .unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(count));
-        cells.clear();
-        cells
-            .try_reserve(count)
-            .map_err(|source| TileSegmentIdStateError::Allocation { source })?;
-        cells.resize(count, 0);
-        Ok(Self {
-            mi_rows,
-            mi_cols,
-            cells,
-            cell_pool,
-        })
+        let mut map = Self::default();
+        map.reset(mi_rows, mi_cols)?;
+        Ok(map)
     }
 
     pub(crate) fn empty_pooled(
@@ -695,6 +657,16 @@ impl FrameSegmentIdMap {
         pool: std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>,
     ) {
         self.cell_pool = Some(pool);
+    }
+
+    fn ensure_pooled_cells(&mut self, count: usize) {
+        if self.cells.capacity() == 0 && count > 0 {
+            self.cells = self
+                .cell_pool
+                .as_deref()
+                .and_then(crate::support::decode_buffers::BufferPool::take)
+                .unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(count));
+        }
     }
 
     pub(crate) fn clear_empty(&mut self) {
@@ -729,6 +701,7 @@ impl FrameSegmentIdMap {
         if mi_rows == 0 || mi_cols == 0 {
             return Err(TileSegmentIdStateError::EmptyDimensions { mi_rows, mi_cols });
         }
+        self.ensure_pooled_cells(cells);
         self.cells
             .try_reserve(cells.saturating_sub(self.cells.len()))
             .map_err(|source| TileSegmentIdStateError::Allocation { source })?;
@@ -740,6 +713,7 @@ impl FrameSegmentIdMap {
     }
 
     pub(crate) fn copy_from(&mut self, source: &Self) -> Result<(), TileSegmentIdStateError> {
+        self.ensure_pooled_cells(source.cells.len());
         self.cells
             .try_reserve(source.cells.len().saturating_sub(self.cells.len()))
             .map_err(|source| TileSegmentIdStateError::Allocation { source })?;

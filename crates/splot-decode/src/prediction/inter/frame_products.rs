@@ -209,17 +209,11 @@ impl FrameProductWriters {
             }
             return Ok(None);
         }
-        if self.segment_ids.is_none() {
-            self.segment_ids = Some(Arc::new(
-                FrameSegmentIdMap::new_pooled(mi_rows, mi_cols, self.segment_id_pool.clone())
-                    .map_err(|error| super::block::segment_map_error(&error))?,
-            ));
-        }
-        let output = Arc::get_mut(
-            self.segment_ids
-                .as_mut()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
-        )
+        let output = Arc::get_mut(self.segment_ids.get_or_insert_with(|| {
+            Arc::new(FrameSegmentIdMap::empty_pooled(
+                self.segment_id_pool.clone(),
+            ))
+        }))
         .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         output
             .reset(mi_rows, mi_cols)
@@ -231,18 +225,11 @@ impl FrameProductWriters {
         &mut self,
         previous: &FrameSegmentIdMap,
     ) -> crate::Result<()> {
-        if self.segment_ids.is_none() {
-            let (mi_rows, mi_cols) = previous.dimensions();
-            self.segment_ids = Some(Arc::new(
-                FrameSegmentIdMap::new_pooled(mi_rows, mi_cols, self.segment_id_pool.clone())
-                    .map_err(|error| super::block::segment_map_error(&error))?,
-            ));
-        }
-        let output = Arc::get_mut(
-            self.segment_ids
-                .as_mut()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
-        )
+        let output = Arc::get_mut(self.segment_ids.get_or_insert_with(|| {
+            Arc::new(FrameSegmentIdMap::empty_pooled(
+                self.segment_id_pool.clone(),
+            ))
+        }))
         .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         output
             .copy_from(previous)

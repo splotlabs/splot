@@ -102,8 +102,7 @@ impl RowReferenceBounds {
 
 /// One frame's reference lists, resolved to the slots its rows read.
 pub(super) struct RowReferenceGate<'a, T: ReconSample> {
-    lists: [Option<&'a RefFrameSlot<T>>; MAX_LISTS],
-    scalings: [Option<[PlaneScaling; 2]>; MAX_LISTS],
+    lists: [Option<(&'a RefFrameSlot<T>, [PlaneScaling; 2])>; MAX_LISTS],
     settle: PixelReferenceGate<'a, T>,
     frame: DecodedFrameInfo,
     temporal: &'a TemporalMvContext,
@@ -121,17 +120,20 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         temporal: &'a TemporalMvContext,
     ) -> Self {
         let mut lists = [None; MAX_LISTS];
-        let mut scalings = [None; MAX_LISTS];
         let frame_size = frame.coded_luma_size();
-        for ((entry, scaling), slot) in lists.iter_mut().zip(&mut scalings).zip(ref_frame_idx) {
+        for (entry, slot) in lists.iter_mut().zip(ref_frame_idx) {
             *entry = ReferenceSlot::new(*slot as usize)
                 .ok()
-                .and_then(|slot| reference.frame(slot));
-            *scaling = entry.map(|slot| PlaneScaling::of_reference_planes(slot.info(), frame_size));
+                .and_then(|slot| reference.frame(slot))
+                .map(|slot| {
+                    (
+                        slot,
+                        PlaneScaling::of_reference_planes(slot.info(), frame_size),
+                    )
+                });
         }
         Self {
             lists,
-            scalings,
             settle: reference.pixel_reference_gate(named_pixel_reference_slots(core)),
             frame,
             temporal,
@@ -296,19 +298,16 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         predict_chroma: bool,
         reach: ListReach,
     ) {
-        let list = usize::try_from(ref_frame).ok();
-        let slot = list.and_then(|list| self.lists.get(list).copied().flatten());
-        let Some((list, slot)) = list.zip(slot) else {
+        let Some((list, (slot, scalings))) = usize::try_from(ref_frame)
+            .ok()
+            .and_then(|list| self.lists.get(list).copied().flatten().map(|s| (list, s)))
+        else {
             bounds.settle = true;
             return;
         };
         if slot.is_settled() {
             return;
         }
-        let Some(scalings) = self.scalings.get(list).copied().flatten() else {
-            bounds.settle = true;
-            return;
-        };
         let Some(rows) = block_published_rows(
             self.frame,
             slot.info(),

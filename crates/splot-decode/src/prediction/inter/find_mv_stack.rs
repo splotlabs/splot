@@ -103,11 +103,11 @@ pub(crate) use neighbour_grid::{
     compound_motion_mode,
 };
 pub(crate) use temporal::{
-    ChunkLanes, MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields,
-    OwnedTrajectoryScratch, StoredTemporalCell, TemporalBandPlan, TemporalMotionBand,
-    TemporalMotionBlock, TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext,
-    TemporalMvView, TemporalProjectionConfig, TipReferencePair, reference_order_hints,
-    restricted_reference_mask, tip_reference_pair_from_hints,
+    MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields, OwnedTrajectoryScratch,
+    StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
+    TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext, TemporalMvView,
+    TemporalProjectionConfig, TipReferencePair, reference_order_hints, restricted_reference_mask,
+    tip_reference_pair_from_hints,
 };
 pub(crate) use warp_bank::{WarpParamBank, WarpParamStack};
 

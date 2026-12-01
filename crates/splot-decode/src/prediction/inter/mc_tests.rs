@@ -13,8 +13,8 @@ fn compound_recycler_box<T: 'static>() -> Option<*const ()> {
         cell.borrow()
             .iter()
             .flatten()
-            .find(|any| any.as_any().is::<Vec<T>>())
-            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(any.as_any()).cast::<()>())
+            .find(|any| (any.as_ref() as &dyn std::any::Any).is::<Vec<T>>())
+            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(any.as_ref()).cast::<()>())
     })
 }
 

@@ -276,13 +276,17 @@ fn a_tip_batch_waits_for_its_first_candidate_over_the_whole_rectangle() {
         None,
         None,
         None,
-    ];
-    let scalings = lists.map(|slot| {
-        slot.map(|slot| PlaneScaling::of_reference_planes(slot.info(), frame.coded_luma_size()))
+    ]
+    .map(|slot| {
+        slot.map(|slot| {
+            (
+                slot,
+                PlaneScaling::of_reference_planes(slot.info(), frame.coded_luma_size()),
+            )
+        })
     });
     let gate = RowReferenceGate {
         lists,
-        scalings,
         settle: PixelReferenceGate {
             slots: crate::reference::buffer::RefSlots::default(),
         },

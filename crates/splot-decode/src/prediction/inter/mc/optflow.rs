@@ -10,45 +10,6 @@ use splot_recon::{
 use super::blend::{ImplicitMaskBlend, blend_implicit_mask_region};
 use super::*;
 
-#[expect(clippy::too_many_arguments)]
-pub(super) fn predict_compound_average_second<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[i32],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [T],
-    output_stride: usize,
-) -> splot_recon::Result<()> {
-    if let Some(output) = T::u8_slice_mut(output) {
-        return subpel_predict_block_compound_average_strided_into_u8_with(
-            backend,
-            reference,
-            params,
-            pred0,
-            cwp_weight,
-            scratch,
-            output,
-            output_stride,
-        );
-    }
-    let output = T::u16_slice_mut(output).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth: params.bit_depth,
-    })?;
-    subpel_predict_block_compound_average_strided_into_with(
-        backend,
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MotionCell {
     base_mvs: [MotionVector; 2],

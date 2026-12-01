@@ -35,7 +35,7 @@ mod compound_mask;
 mod optflow;
 mod refinemv;
 use blend::{blend_compound_average, clip_samples_into};
-use optflow::{CompoundMotionGrid, MotionCell, predict_compound_average_second};
+use optflow::{CompoundMotionGrid, MotionCell};
 pub(crate) use optflow::{
     RefinedUnits, TipUnits, predict_refined_block, predict_tip_units, refine_block_units,
     refine_tip_units,
@@ -1041,7 +1041,23 @@ fn predict_compound_average_pred0_into<T: ReconSample>(
         pred0,
         plane.block_w,
     )?;
-    predict_compound_average_second(
+    if let Some(output) = T::u8_slice_mut(output) {
+        return subpel_predict_block_compound_average_strided_into_u8_with(
+            backend,
+            &plane.views[1],
+            &params[1],
+            pred0,
+            cwp_weight,
+            intermediate_scratch,
+            output,
+            output_stride,
+        );
+    }
+    let output = T::u16_slice_mut(output).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
+        sample_type: T::TYPE_NAME,
+        bit_depth: params[1].bit_depth,
+    })?;
+    subpel_predict_block_compound_average_strided_into_with(
         backend,
         &plane.views[1],
         &params[1],
@@ -1050,8 +1066,7 @@ fn predict_compound_average_pred0_into<T: ReconSample>(
         intermediate_scratch,
         output,
         output_stride,
-    )?;
-    Ok(())
+    )
 }
 
 struct CompoundPlanePrediction {

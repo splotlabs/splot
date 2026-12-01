@@ -18,8 +18,7 @@ pub(crate) use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvVi
 use band_plan::{
     BandedTemporalContext, ScheduledTemporalProjection, TemporalBandSlot, TrajectoryView,
 };
-pub(crate) use scan::ChunkLanes;
-use scan::{ProjectionTarget, project_component, project_temporal_motion_field};
+use scan::{ChunkLanes, ProjectionTarget, project_component, project_temporal_motion_field};
 use selection::projection_queue;
 use tip_field::prepare_tip_field;
 #[cfg(test)]
@@ -1453,18 +1452,12 @@ impl TemporalMvContext {
         );
         for band in &mut banded.bands {
             if let Some(Some(mut result)) = band.published.take() {
-                if let Some(spare) = band.spare.get_mut().as_mut() {
-                    if result.spare_trajectories.is_none() {
-                        result.spare_trajectories = spare.spare_trajectories.take();
-                    }
-                    if result.spare_lanes.is_none() {
-                        result.spare_lanes = spare.spare_lanes.take();
-                    }
-                }
-                if let Some(shared) = &self.buffers
-                    && let Some(lanes) = result.spare_lanes.take()
-                {
-                    shared.give_temporal_chunk_lanes(lanes);
+                if result.spare_trajectories.is_none() {
+                    result.spare_trajectories = band
+                        .spare
+                        .get_mut()
+                        .as_mut()
+                        .and_then(|spare| spare.spare_trajectories.take());
                 }
                 *band.spare.get_mut() = Some(result);
             }

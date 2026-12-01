@@ -30,12 +30,16 @@ pub(super) struct TemporalBandSlot {
     pub(super) spare: Mutex<Option<TemporalBandResult>>,
 }
 
+std::thread_local! {
+    static TEMPORAL_CHUNK_LANES: std::cell::RefCell<Box<ChunkLanes>> =
+        std::cell::RefCell::new(Box::default());
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TemporalBandResult {
     pub(super) row_base8: usize,
     pub(super) field: Vec<ProjectedTemporalMotionCell>,
     pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
-    pub(super) spare_lanes: Option<Box<ChunkLanes>>,
 }
 
 pub(crate) struct TemporalBandPlan {
@@ -186,11 +190,6 @@ impl TemporalBandPlan {
                 .map(DecodeBuffers::take_trajectory_scratch)
                 .unwrap_or_default()
         });
-        let mut lanes = storage
-            .spare_lanes
-            .take()
-            .or_else(|| buffers.map(DecodeBuffers::take_temporal_chunk_lanes))
-            .unwrap_or_else(|| Box::new(ChunkLanes::default()));
         let mut spare_trajectories = storage.spare_trajectories.take();
         let outcome = (|| -> crate::Result<Option<OwnedTrajectoryFields>> {
             let mut trajectories = if let Some(scratch) = scratch.as_mut() {
@@ -218,31 +217,40 @@ impl TemporalBandPlan {
                     height8: self.layout.height8(),
                     row_base: rows.start,
                 };
-                for (pass, projection) in self.projections.iter().flatten().enumerate() {
-                    if index >= projection.source_layout.band_count() {
-                        continue;
-                    }
-                    let source = source_band(projection.slot, index)
-                        .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-                    if source.layout != projection.source_layout
-                        || source.row_base8 != projection.source_layout.rows8(index).start
-                    {
-                        return Err(
-                            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
-                        );
-                    }
-                    let mut trajectory = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
-                    project_temporal_motion_field(
-                        backend,
-                        &mut lanes,
-                        &projection.source,
-                        source,
-                        rows.clone(),
-                        (self.config.step, self.config.unit_size8),
-                        trajectory.as_mut().map(|band| (band, pass != 0)),
-                        &mut output,
-                    );
-                }
+                crate::support::reusable_scratch::with_reusable_scratch(
+                    &TEMPORAL_CHUNK_LANES,
+                    |lanes| -> crate::Result<()> {
+                        for (pass, projection) in self.projections.iter().flatten().enumerate() {
+                            if index >= projection.source_layout.band_count() {
+                                continue;
+                            }
+                            let source = source_band(projection.slot, index).ok_or(
+                                crate::DecodeHeaderStateError::InvalidInterTileSchedulingState,
+                            )?;
+                            if source.layout != projection.source_layout
+                                || source.row_base8 != projection.source_layout.rows8(index).start
+                            {
+                                return Err(
+                                    crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+                                        .into(),
+                                );
+                            }
+                            let mut trajectory =
+                                trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
+                            project_temporal_motion_field(
+                                backend,
+                                lanes,
+                                &projection.source,
+                                source,
+                                rows.clone(),
+                                (self.config.step, self.config.unit_size8),
+                                trajectory.as_mut().map(|band| (band, pass != 0)),
+                                &mut output,
+                            );
+                        }
+                        Ok(())
+                    },
+                )?;
                 if self.tip_mode {
                     if let Some(references) = self.tip {
                         prepare_tip_field(
@@ -277,20 +285,13 @@ impl TemporalBandPlan {
             }
             Ok(finished)
         })();
-        let spare_lanes = if let Some(buffers) = buffers {
-            buffers.give_temporal_chunk_lanes(lanes);
-            if let Some(scratch) = scratch {
-                buffers.give_trajectory_scratch(scratch);
-            }
-            None
-        } else {
-            Some(lanes)
-        };
+        if let (Some(buffers), Some(scratch)) = (buffers, scratch) {
+            buffers.give_trajectory_scratch(scratch);
+        }
         let mut result = TemporalBandResult {
             row_base8: rows.start,
             field: core::mem::take(&mut field.cells),
             spare_trajectories,
-            spare_lanes,
         };
         match outcome {
             Ok(finished_trajectories) => {
