@@ -552,6 +552,12 @@ fn motion_mode_compacts_leaves_and_models_across_sb_rows_while_keeping_above_pro
                 grid.planes.leaves.len(),
                 grid.planes.cells.len()
             );
+            assert!(
+                grid.planes.models.len() < grid.planes.cells.len(),
+                "sb {sb}: models {} reached cells {}",
+                grid.planes.models.len(),
+                grid.planes.cells.len()
+            );
         }
         let mut tag = sb * 100;
         for rr in base_r..base_r + 4 {

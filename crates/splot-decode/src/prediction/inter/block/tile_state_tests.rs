@@ -430,6 +430,25 @@ fn tile_resolve_state_reset_clears_banks_and_tracks_refmvbank_toggling() {
     };
     let warp_model = [65_536, 1024, -1024, 65_536, 4, -8];
     resolve.warp_param_bank.update(0, warp_model);
+    let lookup_ref0 = |resolve: &TileResolveState| {
+        find_mv_stack::find_mv_stack(
+            &grid,
+            &probe_block,
+            MotionVector::ZERO,
+            resolve.ref_mv_bank.as_ref().map(|bank| (bank, 8)),
+            &resolve.warp_param_bank,
+            false,
+            splot_core::headers::sequence::DrlReorder::Disabled,
+            false,
+        )
+    };
+    let expected_ref0_mv = MotionVector { row: 16, col: -8 };
+    assert!(
+        lookup_ref0(&resolve)
+            .candidates()
+            .any(|mv| mv == expected_ref0_mv),
+        "ref frame 0 entry should be visible in normal lookup before reset"
+    );
     assert_eq!(
         resolve.warp_param_bank.find_candidate(
             &grid,
@@ -441,6 +460,12 @@ fn tile_resolve_state_reset_clears_banks_and_tracks_refmvbank_toggling() {
     );
 
     resolve.reset_for_tile(&sequence, &core, 16..32, 0..16, 16);
+    assert!(
+        !lookup_ref0(&resolve)
+            .candidates()
+            .any(|mv| mv == expected_ref0_mv),
+        "ref frame 0 entry should be cleared after reset"
+    );
     assert!(
         resolve
             .ref_mv_bank
