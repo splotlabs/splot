@@ -107,6 +107,8 @@ int configure_c(SplotDecoder **out) {
         }
     }
     splot_drain(*out);
+    (void)splot_strerror(rc);
+    (void)splot_decoder_error(*out);
     splot_flush(*out);
     splot_close(out);
     return rc;
@@ -191,6 +193,8 @@ int configure_cpp(SplotDecoder **out) {
         }
     }
     splot_drain(*out);
+    (void)splot_strerror(rc);
+    (void)splot_decoder_error(*out);
     splot_flush(*out);
     splot_close(out);
     return rc;

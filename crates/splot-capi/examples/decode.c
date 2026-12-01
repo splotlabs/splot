@@ -124,15 +124,20 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
-    splot_close(&decoder);
     if (in && fclose(in) != 0 && !io_error)
         io_error = "input close failed";
     if (out && fclose(out) != 0 && !io_error)
         io_error = "output write failed";
     if (result != SPLOT_OK) {
-        fprintf(stderr, "decode failed: %d\n", result);
+        const char *detail = decoder ? splot_decoder_error(decoder) : NULL;
+        if (detail)
+            fprintf(stderr, "decode failed: %s (%d): %s\n", splot_strerror(result), result, detail);
+        else
+            fprintf(stderr, "decode failed: %s (%d)\n", splot_strerror(result), result);
+        splot_close(&decoder);
         return 1;
     }
+    splot_close(&decoder);
     if (io_error) {
         fprintf(stderr, "%s\n", io_error);
         return 1;

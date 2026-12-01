@@ -38,7 +38,8 @@ pub struct SplotAtlasInput {
 /// Returns `SPLOT_EINVAL` for invalid pointers, an occupied `*out`, array
 /// lengths or settings. Returns `SPLOT_EDECODE` for invalid atlas data or a
 /// decoder initialization failure. On error with a valid null-initialized
-/// `*out`, `*out` remains `NULL`.
+/// `*out`, `*out` remains `NULL`, so no `SplotDecoder` is produced and only
+/// `splot_strerror` status text is available.
 ///
 /// # Safety
 /// Supply writable, aligned storage initialized to `NULL` (or an existing
