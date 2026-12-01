@@ -2480,7 +2480,7 @@ mod general_intra_tests;
 
 #[cfg(test)]
 use tile_plan::continuation_structure_start_bits;
-pub(crate) use tile_plan::{TileFactsKind, derive_tile_plan, derive_tile_plan_with};
+pub(crate) use tile_plan::{TileFactsKind, derive_tile_plan_with};
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

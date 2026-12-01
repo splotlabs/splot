@@ -7,10 +7,8 @@
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraCardinalDirection,
-    IntraDirectionalAngleEdges, IntraPredictionScratchBuffer, IntraRectBlockSize,
+    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraCardinalDirection, IntraRectBlockSize,
     IntraSmoothFrameRequest, IntraSmoothMode, PlaneId, ReconSample,
-    predict_intra_cardinal_directional_rect_into,
 };
 
 use crate::bitstream::tile_payload::{
@@ -22,7 +20,6 @@ use crate::pipeline::reconstruct::*;
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
     backend: SimdBackend,
-    scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     plane_id: PlaneId,
@@ -79,7 +76,6 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
         ),
         SupportedChromaMode::Paeth => reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            scratch,
             workspace,
             block,
             plane_id,
@@ -91,20 +87,6 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
             false,
             availability,
         ),
-        SupportedChromaMode::D135Follow | SupportedChromaMode::D135 if x == 0 && y == 0 => {
-            reconstruct_general_intra_chroma_directional_first_into(
-                backend,
-                workspace,
-                block,
-                SupportedDirectionalLumaMode::D135,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                qindex,
-                bit_depth,
-            )
-        }
         SupportedChromaMode::D135Follow | SupportedChromaMode::D135 => {
             reconstruct_general_intra_directional_neighbour_block_into(
                 backend,
@@ -135,20 +117,6 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
                 false,
                 None,
                 availability,
-            )
-        }
-        SupportedChromaMode::D157 if x == 0 && y == 0 => {
-            reconstruct_general_intra_chroma_directional_first_into(
-                backend,
-                workspace,
-                block,
-                SupportedDirectionalLumaMode::D157,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                qindex,
-                bit_depth,
             )
         }
         SupportedChromaMode::D157Follow | SupportedChromaMode::D157 => {
@@ -183,21 +151,6 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
                 None,
                 dpcm,
                 availability,
-            )
-        }
-        SupportedChromaMode::Horizontal if x == 0 && y == 0 => {
-            reconstruct_general_intra_chroma_cardinal_horizontal_first_into(
-                backend,
-                workspace,
-                block,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                log2_height,
-                qindex,
-                dpcm,
-                bit_depth,
             )
         }
         SupportedChromaMode::HorizontalFollow | SupportedChromaMode::Horizontal => {
@@ -271,80 +224,6 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
             )
         }
     }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_general_intra_chroma_directional_first_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    mode: SupportedDirectionalLumaMode,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_side: u32,
-    qindex: u32,
-    bit_depth: BitDepth,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let side = 1usize << log2_side;
-    let log2 = u8::try_from(log2_side).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2, log2)?;
-    let mut prediction = workspace.take_intra_prediction_buffer(
-        IntraPredictionScratchBuffer::Primary,
-        plane_id,
-        side * side,
-    )?;
-    predict_directional_noneighbour_into(
-        backend,
-        mode,
-        block_size,
-        side,
-        bit_depth,
-        &mut prediction,
-    )?;
-    write_intra_prediction_block(
-        backend, workspace, block, prediction, plane_id, x, y, block_size, qindex, false, None,
-        None, bit_depth,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_general_intra_chroma_cardinal_horizontal_first_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    dpcm: Option<DpcmDirection>,
-    bit_depth: BitDepth,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let width = 1usize << log2_width;
-    let height = 1usize << log2_height;
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
-    let left = [noneighbour_left::<T>(bit_depth); 64];
-    let mut prediction = workspace.take_intra_prediction_buffer(
-        IntraPredictionScratchBuffer::Primary,
-        plane_id,
-        width * height,
-    )?;
-    predict_intra_cardinal_directional_rect_into(
-        bit_depth,
-        block_size,
-        IntraCardinalDirection::Horizontal,
-        IntraDirectionalAngleEdges::left(&left[..height]),
-        &mut prediction,
-        width,
-    )?;
-    write_intra_prediction_block(
-        backend, workspace, block, prediction, plane_id, x, y, block_size, qindex, false, None,
-        dpcm, bit_depth,
-    )
 }
 
 #[expect(clippy::too_many_arguments)]

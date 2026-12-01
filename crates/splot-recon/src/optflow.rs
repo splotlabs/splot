@@ -316,8 +316,11 @@ fn tile_sums<S: Simd, P: WindowSample, const W: usize, const H: usize>(
             weighted_difference_row(first, second, weights.distances, weights.downshift)
         }
     };
-    let (tmp0, tmp1, tmp2) = (row(0).0, row(1).0, row(2).0);
+    let (tmp0, d0) = row(0);
+    let (tmp1, d1) = row(1);
+    let (tmp2, d2) = row(2);
     let mut tmp = [tmp0, tmp0, tmp0, tmp1, tmp2];
+    let mut diffs = [d0, d1, d2];
     let mut units = [[0; 5]; 4];
     for half in 0..H / 8 {
         let mut sums = [i32x8::splat(simd, 0); 5];
@@ -328,9 +331,14 @@ fn tile_sums<S: Simd, P: WindowSample, const W: usize, const H: usize>(
             let v = gradient_16([next, prev], [next2, prev2], |magnitude| {
                 (magnitude + (64 >> edge)) >> (7 - edge)
             });
-            accumulate_unit_sums(&mut sums, u, v, row(line).1);
-            let incoming = if line + 3 < H { row(line + 3).0 } else { next2 };
+            accumulate_unit_sums(&mut sums, u, v, diffs[0]);
+            let (incoming, incoming_diff) = if line + 3 < H {
+                row(line + 3)
+            } else {
+                (next2, diffs[2])
+            };
             tmp = [prev, current, next, next2, incoming];
+            diffs = [diffs[1], diffs[2], incoming_diff];
         }
         for (sum, lanes) in sums.into_iter().enumerate() {
             let (left, right) = lanes.split();

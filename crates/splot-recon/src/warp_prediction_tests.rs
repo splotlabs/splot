@@ -250,7 +250,15 @@ fn compound_intermediate_affine_matches_round7_spec_trace() {
     let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
     let bounds = params.bounds();
     baseline_simd!(simd => {
-        build_intermediate(simd, &view, bounds, &shear, &projected, &mut intermediate);
+        build_intermediate(
+            simd,
+            &view,
+            bounds,
+            &shear,
+            &projected,
+            0..WARP_INTERMEDIATE_ROWS,
+            &mut intermediate,
+        );
     });
     let mut want = vec![0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
     for i1 in -4i32..4 {
@@ -428,16 +436,48 @@ fn interior_intermediate_matches_the_clamped_pass_over_the_ten_bit_range() {
             let mut want = fast;
             let bounds = params.bounds();
             baseline_simd!(simd => {
-                build_interior_intermediate(simd, &view, &shear, &projected, origin, &mut fast);
-                build_intermediate(simd, &view, bounds, &shear, &projected, &mut want);
+                build_interior_intermediate(
+                    simd,
+                    &view,
+                    &shear,
+                    &projected,
+                    origin,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut fast,
+                );
+                build_intermediate(
+                    simd,
+                    &view,
+                    bounds,
+                    &shear,
+                    &projected,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut want,
+                );
             });
             assert_eq!(
                 fast, want,
                 "model {warp_params:?} at ({block_x}, {block_y})"
             );
             baseline_simd!(simd => {
-                build_interior_intermediate(simd, &view8, &shear, &projected, origin, &mut fast);
-                build_intermediate(simd, &view8, bounds, &shear, &projected, &mut want);
+                build_interior_intermediate(
+                    simd,
+                    &view8,
+                    &shear,
+                    &projected,
+                    origin,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut fast,
+                );
+                build_intermediate(
+                    simd,
+                    &view8,
+                    bounds,
+                    &shear,
+                    &projected,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut want,
+                );
             });
             assert_eq!(fast, want, "8-bit model {warp_params:?}");
         }

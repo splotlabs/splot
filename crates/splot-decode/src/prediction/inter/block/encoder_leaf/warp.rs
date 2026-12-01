@@ -76,9 +76,9 @@ impl EncoderInterTile {
     }
 
     /// Whether a non-TIP single-reference block at `frontier` reads `is_warp`.
-    pub(crate) fn reads_is_warp(&self, frontier: &DecodeBlockFrontier) -> Result<bool> {
-        let (n4w, n4h) = block_size4(frontier)?;
-        Ok(self.allow_warpmv_mode() && n4w >= 2 && n4h >= 2)
+    pub(crate) fn reads_is_warp(&self, frontier: &DecodeBlockFrontier) -> bool {
+        let (n4w, n4h) = block_size4(frontier);
+        self.allow_warpmv_mode() && n4w >= 2 && n4h >= 2
     }
 
     /// The warp tools a block at `frontier` from list reference `ref_frame`
@@ -87,11 +87,11 @@ impl EncoderInterTile {
         &self,
         frontier: &DecodeBlockFrontier,
         ref_frame: i8,
-    ) -> Result<Option<WarpOptions>> {
-        if !self.reads_is_warp(frontier)? {
-            return Ok(None);
+    ) -> Option<WarpOptions> {
+        if !self.reads_is_warp(frontier) {
+            return None;
         }
-        let block = self.block(frontier, (ref_frame, None))?;
+        let block = self.block(frontier, (ref_frame, None));
         let found = find_mode_ctx(&self.grid, &block).warp_sample_found;
         let modes = self
             .core
@@ -100,7 +100,7 @@ impl EncoderInterTile {
             .and_then(|inter| inter.frame_enabled_motion_modes)
             .unwrap_or_default();
         let newmv = !effective_force_integer_mv(&self.core);
-        Ok(Some(WarpOptions {
+        Some(WarpOptions {
             newmv,
             local: newmv && found && modes[splot_core::headers::frame::LOCALWARP],
             extend: newmv && found && modes[splot_core::headers::frame::EXTENDWARP],
@@ -109,7 +109,7 @@ impl EncoderInterTile {
                 .inter
                 .as_ref()
                 .is_some_and(|inter| inter.enable_six_param_warp_delta),
-        }))
+        })
     }
 
     /// The decoder's parse record of `warp` at `frontier` and `block`.
@@ -171,7 +171,7 @@ impl EncoderInterTile {
         let invalid =
             || -> crate::DecodeError { DecodeHeaderStateError::InvalidInterBlockModeState.into() };
         let options = self
-            .warp_options(frontier, warp.ref_frame)?
+            .warp_options(frontier, warp.ref_frame)
             .ok_or_else(invalid)?;
         out.push((
             TileCdfSelector::IsWarp {
@@ -251,7 +251,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         warp: EncoderWarpMotion,
     ) -> Result<Vec<(TileCdfSelector, u8)>> {
-        let block = self.block(frontier, (warp.ref_frame, None))?;
+        let block = self.block(frontier, (warp.ref_frame, None));
         let mut out = Vec::new();
         let (n4w, n4h) = (block.bw4, block.bh4);
         let reads_interintra = warp.source == EncoderWarpSource::Candidate
@@ -343,7 +343,7 @@ impl EncoderInterTile {
             (block.bw4, block.bh4),
             false,
             parsed,
-        )?;
+        );
         prediction::reconstruct_pure_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),

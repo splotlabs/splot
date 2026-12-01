@@ -402,11 +402,9 @@ impl IntraTileSyntax {
 
     fn compound_tool(&self, leaf: &LeafBlock, tool: impl Fn((bool, bool)) -> bool) -> bool {
         self.inter_allowed(leaf)
-            && self.inter.as_ref().is_some_and(|inter| {
-                inter
-                    .tile
-                    .reads_compound_syntax(&leaf.frontier)
-                    .is_ok_and(tool)
-            })
+            && self
+                .inter
+                .as_ref()
+                .is_some_and(|inter| tool(inter.tile.reads_compound_syntax(&leaf.frontier)))
     }
 }

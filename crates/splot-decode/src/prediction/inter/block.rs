@@ -193,7 +193,7 @@ pub(crate) struct InterDecodeScratch<T: ReconSample> {
     /// One record set per frame in flight, so none is dropped and rebuilt.
     frame_filter_records: Vec<crate::filters::wienerns_lr::FrameFilterRecords>,
     /// The payload plan's framing, work units and tile CDFs, kept across frames.
-    pub(in crate::prediction::inter) payload: crate::bitstream::tile_payload::TilePayloadScratch,
+    pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
     /// The fused walk's initial CDF cell, reset in place for each frame.
     pub(in crate::prediction::inter) initial_cdfs: Option<Arc<FrameCdfSubset>>,
     /// The TIP output walk's scratch, kept across frames.
@@ -1351,14 +1351,8 @@ fn decode_block(
         work_unit.mi_row_range().start as usize,
         work_unit.mi_col_range().start as usize,
     );
-    let n4w = frontier
-        .b_size
-        .num_4x4_wide()
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
-    let n4h = frontier
-        .b_size
-        .num_4x4_high()
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+    let n4w = frontier.b_size.num_4x4_wide();
+    let n4h = frontier.b_size.num_4x4_high();
     let mi_row = frontier.r;
     let mi_col = frontier.c;
     let mut block_ctx = MvBlockContext {
@@ -2190,7 +2184,7 @@ fn finish_inter_leaf(
         (n4w, n4h),
         sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
         block,
-    )?;
+    );
     let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, flags);
     let index = slots.len() as u32;
     slots.extend(core::iter::once_with(|| {

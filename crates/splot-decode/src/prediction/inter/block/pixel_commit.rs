@@ -136,10 +136,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                         }?;
                     }
                     if offset < last_decoded_reader.unwrap_or(0) {
-                        entry
-                            .publication
-                            .publish_block_decoded(block_decoded)
-                            .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+                        entry.publication.publish_block_decoded(block_decoded);
                     }
                 }
             }
