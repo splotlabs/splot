@@ -271,45 +271,6 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     let height = size.height();
     let max = bit_depth.max_sample();
     let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
-    if !ibp {
-        let left_sum = if left {
-            let rows = samples.get(origin.checked_sub(1)?..)?;
-            let mut acc = 0u32;
-            let mut count = 0usize;
-            for row in rows.chunks(stride).take(height) {
-                acc += u32::from((*row.first()?).to_u16());
-                count += 1;
-            }
-            (count == height).then_some(acc)?
-        } else {
-            0
-        };
-        let (before, target) = samples.split_at_mut_checked(origin)?;
-        let above_sum = if above {
-            let row = before
-                .get(origin.checked_sub(stride)?..)?
-                .first_chunk::<W>()?;
-            Some(sum(row))
-        } else {
-            None
-        };
-        let dc = match (left, above_sum) {
-            (true, Some(above_sum)) => {
-                let (shift, scale) =
-                    crate::intra_dc_math::resolve_divisor_32((W + height) as u32).ok()?;
-                round2_u32((left_sum + above_sum).wrapping_mul(u32::from(scale)), shift)
-            }
-            (true, None) => round2_u32(left_sum, size.log2_height()),
-            (false, Some(above_sum)) => round2_u32(above_sum, size.log2_width()),
-            (false, None) => u32::from(dc_midpoint(bit_depth)),
-        }
-        .min(u32::from(max)) as u16;
-        let fill = [P::from_lane(dc); W];
-        for row in target.chunks_mut(stride).take(height) {
-            *row.first_chunk_mut::<W>()? = fill;
-        }
-        return Some(());
-    }
     let mut column = [P::default(); 64];
     let left = if left {
         let rows = samples.get(origin.checked_sub(1)?..)?;
@@ -348,6 +309,13 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
         (None, None) => u32::from(dc_midpoint(bit_depth)),
     }
     .min(u32::from(max)) as u16;
+    if !ibp {
+        let fill = [P::from_lane(dc); W];
+        for row in target.chunks_mut(stride).take(height) {
+            *row.first_chunk_mut::<W>()? = fill;
+        }
+        return Some(());
+    }
     let block = IbpDcBlock {
         wide: max > MAX_NARROW_BLEND_SAMPLE,
         size,

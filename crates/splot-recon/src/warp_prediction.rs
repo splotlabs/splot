@@ -744,11 +744,7 @@ const EXT_WARP_TAPS: usize = 6;
 /// AV2 § 3 `EXT_WARP_ROUND_BITS` = `WARPEDMODEL_PREC_BITS - EXT_WARP_PHASES_LOG2`.
 const EXT_WARP_ROUND_BITS: u32 = 10;
 /// Horizontal-pass rows the scaled extended warp can need.
-///
-/// § 7.11.3 admits at most a 2x reference-to-current scale, which spans
-/// `3 * 2 + 1 + EXT_WARP_TAPS = 13` rows; 16 leaves headroom while keeping
-/// the intermediate buffer compact on the stack.
-const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 16;
+const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
 
 /// Reports whether the § 7.13.3.21 setup-shear process accepts a warp model,
 /// deciding the § 7.13.3.15 `skipPred` fallback to the extended block warp.
