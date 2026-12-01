@@ -10,7 +10,9 @@ use super::super::super::block::{Block, Geometry, Taps, Window};
 use super::super::super::cell::{Cell as ProgramCell, Plane, Written, fullpel_u16_simd};
 use super::super::super::rows;
 use super::super::super::{CellPlacement, ReferencePlaneView};
-use super::{Word, average, interleave, load8, madds, pair, pairs_of, round, sums_of, weights};
+use super::{
+    average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
+};
 use core::arch::x86_64::*;
 use fearless_simd::Avx2;
 
@@ -304,7 +306,7 @@ fn store_cell<const W: usize>(
         } else {
             None
         };
-        u16::store(t, row, next, values);
+        store_u16(t, row, next, values);
     }
     true
 }

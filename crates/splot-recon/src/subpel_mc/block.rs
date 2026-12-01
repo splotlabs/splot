@@ -84,11 +84,6 @@ impl Sink<'_> {
         matches!(self, Self::Put { .. } | Self::PutWide { .. })
     }
 
-    /// Whether the sink takes `i16` eight-bit compound predictors.
-    pub(super) const fn is_narrow(&self) -> bool {
-        matches!(self, Self::PrepNarrow { .. } | Self::AverageNarrow { .. })
-    }
-
     /// `InterRound1` of the values the sink takes.
     pub(super) const fn inter_round1(&self) -> u32 {
         if self.is_put() {
@@ -963,29 +958,6 @@ pub(super) fn two_pass<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
-    if T::u8_slice(blocks[0].source).is_some()
-        && let Some(output) = O::u8_slice_mut(&mut *output)
-    {
-        return with_subpel_intermediate(w * h, |pred0| {
-            kernels(
-                runner,
-                blocks[0],
-                &mut Sink::PrepNarrow {
-                    output: pred0,
-                    stride: w,
-                },
-                None,
-            );
-            let mut sink = Sink::AverageNarrow {
-                pred0,
-                forward,
-                output,
-                stride,
-            };
-            kernels(runner, blocks[1], &mut sink, None);
-            true
-        });
-    }
     with_compound_pred0(w * h, |pred0| {
         kernels(
             runner,

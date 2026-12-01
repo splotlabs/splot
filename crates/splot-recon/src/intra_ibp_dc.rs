@@ -269,8 +269,6 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     samples: &mut [P],
 ) -> Option<()> {
     let height = size.height();
-    let max = bit_depth.max_sample();
-    let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
     let mut column = [P::default(); 64];
     let left = if left {
         let rows = samples.get(origin.checked_sub(1)?..)?;
@@ -295,6 +293,8 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     } else {
         None
     };
+    let max = bit_depth.max_sample();
+    let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
     let dc = match (left, above) {
         (Some(left), Some(above)) => {
             let (shift, scale) =
@@ -309,20 +309,20 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
         (None, None) => u32::from(dc_midpoint(bit_depth)),
     }
     .min(u32::from(max)) as u16;
-    if !ibp {
-        let fill = [P::from_lane(dc); W];
-        for row in target.chunks_mut(stride).take(height) {
-            *row.first_chunk_mut::<W>()? = fill;
-        }
-        return Some(());
+    if ibp {
+        let block = IbpDcBlock {
+            wide: max > MAX_NARROW_BLEND_SAMPLE,
+            size,
+            dc,
+            stride,
+        };
+        return ibp_dc_rows::<S, P, W, C>(simd, block, (left, above.map(|a| &a[..])), target);
     }
-    let block = IbpDcBlock {
-        wide: max > MAX_NARROW_BLEND_SAMPLE,
-        size,
-        dc,
-        stride,
-    };
-    ibp_dc_rows::<S, P, W, C>(simd, block, (left, above.map(|a| &a[..])), target)
+    let fill = [P::from_lane(dc); W];
+    for row in target.chunks_mut(stride).take(height) {
+        *row.first_chunk_mut::<W>()? = fill;
+    }
+    Some(())
 }
 
 /// Largest sample whose § 7.13.2.12 blend sum `128 * sample + 64` fits `u16`.

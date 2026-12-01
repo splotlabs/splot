@@ -67,8 +67,10 @@ pub(super) fn predict<R: SubpelRunner, T: ReconSample>(
         Some(source)
             if filtered
                 && fits(block)
-                && !sink.is_narrow()
-                && !matches!(sink, Sink::Put { .. } | Sink::Average { .. }) =>
+                && matches!(
+                    sink,
+                    Sink::PutWide { .. } | Sink::Prep { .. } | Sink::AverageWide { .. }
+                ) =>
         {
             kernel_dispatch!(runner, predict(&block.with_source(source), sink));
             true

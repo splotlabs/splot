@@ -1073,31 +1073,22 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         residual: i32,
     ) -> Result<()> {
         let rect = block_rect(x, y, size)?;
-        let mut target = self.residual_rect_target(plane, rect)?;
+        let target = self.residual_rect_target(plane, rect)?;
         let (base, stride, width, height) = (
             target.base,
             target.stride,
             target.rect.width(),
             target.rect.height(),
         );
-        if target.max_sample == u16::from(u8::MAX)
-            && let Some(samples) = T::u8_slice_mut(&mut *target.samples)
-        {
+        if let Some(samples) = T::u8_slice_mut(&mut *target.samples) {
             runner.add_constant_u8_rows(samples, (base, stride, width, height), residual);
-            return Ok(());
-        }
-        if let Some(samples) = T::u16_slice_mut(&mut *target.samples) {
+        } else if let Some(samples) = T::u16_slice_mut(&mut *target.samples) {
             runner.add_constant_u16_rows(
                 samples,
                 (base, stride, width, height),
                 residual,
                 target.max_sample,
             );
-            return Ok(());
-        }
-        let constant = [residual; 64];
-        for row in 0..height {
-            target.add_row(runner, row, &constant)?;
         }
         Ok(())
     }
