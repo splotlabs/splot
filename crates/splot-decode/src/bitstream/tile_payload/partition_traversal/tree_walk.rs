@@ -3,6 +3,8 @@
 
 //! AV2 § 5.20.3.1 partition-tree syntax walk.
 
+use splot_core::symbol::SymbolDecoderState;
+
 use super::lr_records::{WienerNsLrSourceBlock, WienerNsLrUnitActivity, WienerNsLrUnitFilter};
 use super::lr_syntax::read_loop_restoration_for_call;
 use super::state_publication::{DecodedLeafPublication, publish_intra_leaf_state};
@@ -111,9 +113,9 @@ pub(crate) struct GeneralIntraPartitionTreeOutput<'payload> {
 }
 
 /// Parser-owned superblock-row boundary for `INFRA-DECODE-PARALLEL-STAGES`.
-pub(crate) struct GeneralIntraPartitionTreeCursor<'payload> {
+pub(crate) struct GeneralIntraPartitionTreeCursor<S> {
     frame: TilePartitionFrameFacts,
-    walker: TreeWalker<'payload>,
+    walker: TreeWalker<S>,
     sb_size4: usize,
     next_sb_row: usize,
     next_sb_col: usize,
@@ -121,8 +123,8 @@ pub(crate) struct GeneralIntraPartitionTreeCursor<'payload> {
 
 /// The state a superblock's recursive walk updates, apart from the frame
 /// facts it reads beside it.
-struct TreeWalker<'payload> {
-    symbols: SymbolDecoder<'payload>,
+struct TreeWalker<S> {
+    symbols: S,
     lr_activity: WienerNsLrUnitActivity,
     tile_bounds: TilePartitionBounds,
     intra_facts: TileIntraFactsState,
@@ -234,7 +236,65 @@ pub(crate) struct TileTraversalStorage {
     pub(crate) unit_filters: Vec<WienerNsLrUnitFilter>,
 }
 
-impl<'payload> GeneralIntraPartitionTreeCursor<'payload> {
+impl<S> TreeWalker<S> {
+    fn map_symbols<T, E>(self, f: impl FnOnce(S) -> Result<T, E>) -> Result<TreeWalker<T>, E> {
+        Ok(TreeWalker {
+            symbols: f(self.symbols)?,
+            lr_activity: self.lr_activity,
+            tile_bounds: self.tile_bounds,
+            intra_facts: self.intra_facts,
+            sb_mask: self.sb_mask,
+            sb_inside_frame: self.sb_inside_frame,
+            limits: self.limits,
+            step_count: self.step_count,
+            step_max: self.step_max,
+            sdp_state: self.sdp_state,
+            partition_memo: self.partition_memo,
+            chroma_ref: self.chroma_ref,
+            bru_mode: self.bru_mode,
+            allow_extra_ibc_range: self.allow_extra_ibc_range,
+        })
+    }
+}
+
+impl<S> GeneralIntraPartitionTreeCursor<S> {
+    fn map_symbols<T, E>(
+        self,
+        f: impl FnOnce(S) -> Result<T, E>,
+    ) -> Result<GeneralIntraPartitionTreeCursor<T>, E> {
+        Ok(GeneralIntraPartitionTreeCursor {
+            frame: self.frame,
+            walker: self.walker.map_symbols(f)?,
+            sb_size4: self.sb_size4,
+            next_sb_row: self.next_sb_row,
+            next_sb_col: self.next_sb_col,
+        })
+    }
+}
+
+impl GeneralIntraPartitionTreeCursor<SymbolDecoderState> {
+    pub(crate) fn resume(
+        self,
+        tile_bytes: &[u8],
+    ) -> Result<GeneralIntraPartitionTreeCursor<SymbolDecoder<'_>>, TilePartitionTraversalError>
+    {
+        self.map_symbols(|symbols| symbols.into_decoder(tile_bytes))
+            .map_err(TilePartitionTraversalError::from)
+    }
+}
+
+impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
+    /// Whether every superblock in this tile has already been decoded.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.next_sb_row >= self.walker.tile_bounds.mi_row_end.min(self.frame.mi_rows)
+    }
+
+    pub(crate) fn suspend(self) -> GeneralIntraPartitionTreeCursor<SymbolDecoderState> {
+        let Ok(suspended) =
+            self.map_symbols::<_, core::convert::Infallible>(|symbols| Ok(symbols.into_state()));
+        suspended
+    }
+
     /// Whether the intra facts grid touched a row its window had reused.
     pub(crate) fn window_violated(&self) -> bool {
         self.walker.intra_facts.window_violated()
@@ -411,7 +471,7 @@ impl<E> From<TilePartitionTraversalError> for WalkError<E> {
 /// active superblock folds the § 5.20.3.1 / § 5.20.3.2 BRU gates.
 fn walk_call<'payload, L, P, const ACTIVE: bool>(
     frame: &TilePartitionFrameFacts,
-    walker: &mut TreeWalker<'payload>,
+    walker: &mut TreeWalker<SymbolDecoder<'payload>>,
     hooks: &mut LeafHooks<'_, L, P>,
     call: TilePartitionCall,
 ) -> Result<(), WalkError<L::Error>>
@@ -566,7 +626,7 @@ where
 #[inline(never)]
 fn walk_detached<'payload, L, P, const ACTIVE: bool>(
     frame: &TilePartitionFrameFacts,
-    walker: &mut TreeWalker<'payload>,
+    walker: &mut TreeWalker<SymbolDecoder<'payload>>,
     hooks: &mut LeafHooks<'_, L, P>,
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,
@@ -609,7 +669,7 @@ fn visit_partition_children<S: ChildCallSink>(
     Ok(using_extended_sdp.then(|| extended_sdp_chroma_call(call)))
 }
 
-impl TreeWalker<'_> {
+impl TreeWalker<SymbolDecoder<'_>> {
     /// [`Self::read_partition_step`] for the superblock root, which also sets
     /// the § 5.20.3.1 `AllowExtraIBCRange` of the superblock.
     #[inline(never)]

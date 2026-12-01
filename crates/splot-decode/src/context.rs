@@ -284,6 +284,13 @@ impl DecodeContext {
     ) -> Result<DecodeStreamPlan> {
         plan_stream(input, &options)
     }
+
+    #[cfg(test)]
+    pub(crate) fn decode_buffers(
+        &self,
+    ) -> Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>> {
+        self.session.buffers()
+    }
 }
 
 #[cfg(test)]

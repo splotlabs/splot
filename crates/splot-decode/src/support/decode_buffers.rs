@@ -4,6 +4,7 @@
 //! Shared frame-plane storage and filter-record capacity hints for one decode.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -16,8 +17,74 @@ use crate::prediction::inter::{
 const MAX_POOLED_ITEMS: usize = 16;
 const MAX_POOLED_BYTES: usize = 16 << 20;
 const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
-const MAX_POOLED_UNITS: usize = 256;
+const MAX_POOLED_UNITS: usize = 1024;
+const MAX_UNIT_POOL_BYTES: usize = 32 << 20;
 const MAX_UNIT_BYTES: usize = 2 << 20;
+
+/// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
+pub(crate) fn restore_slot<T>(
+    slot: &Mutex<Option<T>>,
+    value: T,
+    err: fn() -> crate::DecodeError,
+) -> crate::Result<()> {
+    let mut guard = slot.lock();
+    if guard.is_some() {
+        return Err(err());
+    }
+    *guard = Some(value);
+    Ok(())
+}
+
+/// Lease tracking one live superblock unit's row buffers until returned or dropped.
+pub(crate) struct LiveUnitLease(Arc<DecodeBuffers>);
+
+impl Drop for LiveUnitLease {
+    fn drop(&mut self) {
+        self.0.live_units.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct ActiveCommitState {
+    next_seq: u64,
+    /// Uncommitted split-frame sequence numbers in ascending order.
+    active: Vec<u64>,
+}
+
+/// Tracks uncommitted split frames so parse backpressure always exempts the
+/// oldest uncommitted frame even when later frames commit or fail out of order.
+#[derive(Default)]
+struct ActiveCommitTracker {
+    oldest: AtomicU64,
+    state: Mutex<ActiveCommitState>,
+}
+
+impl ActiveCommitTracker {
+    fn register(&self) -> u64 {
+        let mut state = self.state.lock();
+        let seq = state.next_seq;
+        state.next_seq = seq.saturating_add(1);
+        state.active.push(seq);
+        if state.active.len() == 1 {
+            self.oldest.store(seq, Ordering::Release);
+        }
+        seq
+    }
+
+    fn complete(&self, seq: u64) -> bool {
+        let mut state = self.state.lock();
+        if let Ok(pos) = state.active.binary_search(&seq) {
+            state.active.remove(pos);
+        }
+        let next_oldest = state.active.first().copied().unwrap_or(state.next_seq);
+        self.oldest.swap(next_oldest, Ordering::AcqRel) != next_oldest
+    }
+
+    #[inline]
+    fn is_oldest(&self, seq: u64) -> bool {
+        seq == self.oldest.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug)]
 struct PoolState<T> {
@@ -80,7 +147,11 @@ pub(crate) struct DecodeBuffers {
     planes: Arc<splot_recon::PlanePool>,
     tile_records: Mutex<FrameFilterRecordCapacities>,
     /// Spent superblock units' row buffers, lent to the next unit parsed.
-    units: Mutex<Vec<ReconRowBuffers>>,
+    units: Mutex<PoolState<ReconRowBuffers>>,
+    /// Superblock units currently checked out across in-flight frames.
+    live_units: AtomicUsize,
+    parse_throttled: AtomicBool,
+    active_commits: ActiveCommitTracker,
     pub(crate) parse_states: Mutex<Vec<TileParseState>>,
     /// Spent filter stripe windows of every frame: a frame's frontier fills
     /// only the few stripes its filters have not run yet.
@@ -141,9 +212,59 @@ impl DecodeBuffers {
         self.tile_records.lock().cover(reached);
     }
 
+    fn pop_unit_buffers(&self) -> Option<ReconRowBuffers> {
+        let mut state = self.units.lock();
+        let (buffers, bytes) = state.items.pop()?;
+        state.total_bytes = state.total_bytes.saturating_sub(bytes);
+        Some(buffers)
+    }
+
     /// A spent unit's row buffers, if any is free.
+    #[cfg(test)]
     pub(crate) fn take_unit_buffers(&self) -> Option<ReconRowBuffers> {
-        self.units.lock().pop()
+        self.pop_unit_buffers()
+    }
+
+    /// Checks out row buffers for one parsed superblock unit and returns a
+    /// lease that tracks it as live until committed or dropped.
+    pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRowBuffers, LiveUnitLease) {
+        let buffers = self.pop_unit_buffers().unwrap_or_default();
+        self.live_units.fetch_add(1, Ordering::AcqRel);
+        (buffers, LiveUnitLease(Arc::clone(self)))
+    }
+
+    /// Number of checked-out superblock unit buffers not yet committed or dropped.
+    pub(crate) fn live_units(&self) -> usize {
+        self.live_units.load(Ordering::Acquire)
+    }
+
+    /// Records that a non-oldest frame paused parsing on the live-unit budget.
+    #[inline]
+    pub(crate) fn note_parse_throttled(&self) {
+        self.parse_throttled.store(true, Ordering::Release);
+    }
+
+    /// Clears the throttled marker when live units have dropped below `budget`.
+    #[inline]
+    pub(crate) fn take_parse_throttled_below(&self, budget: usize) -> bool {
+        self.live_units() < budget && self.parse_throttled.swap(false, Ordering::AcqRel)
+    }
+
+    /// Registers one in-flight split frame in decode order for backpressure exemption.
+    pub(crate) fn register_commit(&self) -> u64 {
+        self.active_commits.register()
+    }
+
+    /// Marks split frame `seq` as committed or failed; returns whether the oldest
+    /// uncommitted frame advanced.
+    pub(crate) fn complete_commit(&self, seq: u64) -> bool {
+        self.active_commits.complete(seq)
+    }
+
+    /// Whether `seq` is the oldest uncommitted split frame (always exempt from parse backpressure).
+    #[inline]
+    pub(crate) fn is_oldest_commit(&self, seq: u64) -> bool {
+        self.active_commits.is_oldest(seq)
     }
 
     /// Takes back a committed unit's row buffers, dropping empty, oversized, or
@@ -153,9 +274,12 @@ impl DecodeBuffers {
         if bytes == 0 || bytes > MAX_UNIT_BYTES {
             return;
         }
-        let mut units = self.units.lock();
-        if units.len() < MAX_POOLED_UNITS {
-            units.push(buffers);
+        let mut state = self.units.lock();
+        if state.items.len() < MAX_POOLED_UNITS
+            && state.total_bytes.saturating_add(bytes) <= MAX_UNIT_POOL_BYTES
+        {
+            state.total_bytes += bytes;
+            state.items.push((buffers, bytes));
         }
     }
 
@@ -271,5 +395,55 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, MAX_POOLED_UNITS);
+    }
+
+    #[test]
+    fn live_units_track_checkout_return_and_drop_without_leaking() {
+        let buffers = DecodeBuffers::new();
+        assert_eq!(buffers.live_units(), 0);
+
+        buffers.give_unit_buffers(ReconRowBuffers::default());
+        assert_eq!(buffers.live_units(), 0);
+
+        let (mut returned, returned_lease) = buffers.checkout_unit_buffers();
+        returned.reserve_for_test(64);
+        let (_dropped, dropped_lease) = buffers.checkout_unit_buffers();
+        let (mut oversized, oversized_lease) = buffers.checkout_unit_buffers();
+        oversized.reserve_for_test((MAX_UNIT_BYTES / size_of::<i32>()) + 1);
+        assert_eq!(buffers.live_units(), 3);
+
+        buffers.give_unit_buffers(returned);
+        drop(returned_lease);
+        assert_eq!(buffers.live_units(), 2);
+
+        buffers.give_unit_buffers(oversized);
+        drop(oversized_lease);
+        assert_eq!(buffers.live_units(), 1);
+
+        drop(dropped_lease);
+        assert_eq!(buffers.live_units(), 0);
+    }
+
+    #[test]
+    fn active_commit_tracker_exempts_oldest_across_out_of_order_completions() {
+        let buffers = DecodeBuffers::new();
+        let first = buffers.register_commit();
+        let second = buffers.register_commit();
+        let third = buffers.register_commit();
+
+        assert!(buffers.is_oldest_commit(first));
+        assert!(!buffers.is_oldest_commit(second));
+        assert!(!buffers.is_oldest_commit(third));
+
+        assert!(!buffers.complete_commit(second));
+        assert!(buffers.is_oldest_commit(first));
+        assert!(!buffers.is_oldest_commit(third));
+
+        assert!(buffers.complete_commit(first));
+        assert!(!buffers.is_oldest_commit(first));
+        assert!(buffers.is_oldest_commit(third));
+
+        assert!(buffers.complete_commit(third));
+        assert!(!buffers.is_oldest_commit(third));
     }
 }

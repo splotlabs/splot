@@ -3,6 +3,7 @@
 
 use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, LrParams};
 use splot_core::headers::sequence::{SequenceHeader, SuperblockSize};
+use splot_core::symbol::{SymbolDecoder, SymbolDecoderState};
 
 use super::DecodeTileWorkUnit;
 use super::mi_size_state::{TileMiSizeState, TileMiSizeStateError};
@@ -39,12 +40,34 @@ pub(crate) enum GeneralIntraMultiblockError<E> {
     Walk(GeneralIntraTreeWalkError<E>),
 }
 
-pub(crate) struct GeneralIntraMultiblockCursor<'payload> {
-    tree: GeneralIntraPartitionTreeCursor<'payload>,
+pub(crate) struct GeneralIntraMultiblockCursor<S> {
+    tree: GeneralIntraPartitionTreeCursor<S>,
     mi_size_state: TileMiSizeState,
 }
 
-impl<'payload> GeneralIntraMultiblockCursor<'payload> {
+impl GeneralIntraMultiblockCursor<SymbolDecoderState> {
+    pub(crate) fn resume(
+        self,
+        tile_bytes: &[u8],
+    ) -> Result<GeneralIntraMultiblockCursor<SymbolDecoder<'_>>, TilePartitionFrontierError> {
+        Ok(GeneralIntraMultiblockCursor {
+            tree: self.tree.resume(tile_bytes)?,
+            mi_size_state: self.mi_size_state,
+        })
+    }
+}
+
+impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.tree.is_exhausted()
+    }
+
+    pub(crate) fn suspend(self) -> GeneralIntraMultiblockCursor<SymbolDecoderState> {
+        GeneralIntraMultiblockCursor {
+            tree: self.tree.suspend(),
+            mi_size_state: self.mi_size_state,
+        }
+    }
     pub(crate) fn new(
         work_unit: &DecodeTileWorkUnit,
         tile_bytes: &'payload [u8],
