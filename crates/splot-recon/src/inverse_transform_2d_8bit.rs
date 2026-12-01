@@ -525,26 +525,6 @@ impl InverseTransformAdd {
         )
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn add<T: ReconSample>(
-        self,
-        coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_with(
-            crate::test_backend(),
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
     /// [`Self::put_prediction_with`], then [`Self::add_with`] onto it using
     /// `backend`; `false` with `dst` untouched where either would return it.
     #[expect(clippy::too_many_arguments)]

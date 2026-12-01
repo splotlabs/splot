@@ -142,10 +142,24 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
     let exact = pred.len() - stride + block.len() / (pred.len() / stride);
     for (coeffs, flat) in inputs {
         let mut dst = pred.to_vec(); // splot-copy-ok: test destination copy
-        assert!(table.add(coeffs, (flat, bit_depth), &mut dst, stride, &mut scratch));
+        assert!(table.add_with(
+            crate::test_backend(),
+            coeffs,
+            (flat, bit_depth),
+            &mut dst,
+            stride,
+            &mut scratch
+        ));
         assert_eq!(dst[..], *expected, "{label} add");
         let mut dst = pred[..exact].to_vec(); // splot-copy-ok: test destination copy
-        assert!(table.add(coeffs, (flat, bit_depth), &mut dst, stride, &mut scratch));
+        assert!(table.add_with(
+            crate::test_backend(),
+            coeffs,
+            (flat, bit_depth),
+            &mut dst,
+            stride,
+            &mut scratch
+        ));
         assert_eq!(dst[..], expected[..exact], "{label} add, block at the end");
         let mut dst = vec![T::default(); pred.len()];
         let fused = (flat, bit_depth);
@@ -261,7 +275,14 @@ fn check_secondary_add<T: ReconSample + PartialEq + core::fmt::Debug>(bit_depth:
             .unwrap();
             let mut expected = pred.clone();
             let flat = (None, bit_depth);
-            assert!(table.add(&dequant[..coded], flat, &mut expected, stride, &mut scratch));
+            assert!(table.add_with(
+                crate::test_backend(),
+                &dequant[..coded],
+                flat,
+                &mut expected,
+                stride,
+                &mut scratch
+            ));
             let mut dst = pred.clone();
             let added = table
                 .add_secondary_with(

@@ -1261,17 +1261,6 @@ fn compound_average_into_matches_materialized_second_predictor() {
             let expected =
                 blend_compound_average_weighted(&pred0, &pred1, params.bit_depth, cwp_weight)
                     .unwrap();
-            let mut actual = vec![0; pred0.len()];
-            subpel_predict_block_compound_average_into(
-                &view,
-                &params,
-                &pred0,
-                cwp_weight,
-                &mut actual,
-            )
-            .unwrap();
-            assert_eq!(actual, expected, "{params:?}, cwp_weight={cwp_weight}");
-
             let stride = params.w + 3;
             let sentinel = u16::MAX;
             let mut strided = vec![sentinel; stride * params.h + 2];
@@ -1304,21 +1293,6 @@ fn compound_average_into_matches_materialized_second_predictor() {
             );
         }
     }
-
-    let mut oversized = vec![0; pred0.len() + 1];
-    assert!(matches!(
-        subpel_predict_block_compound_average_into(
-            &view,
-            &base,
-            &pred0,
-            8,
-            &mut oversized,
-        ),
-        Err(ReconError::BufferLengthMismatch {
-            expected,
-            actual
-        }) if expected == pred0.len() && actual == pred0.len() + 1
-    ));
 }
 
 #[test]
@@ -1357,8 +1331,17 @@ fn clipped_one_axis_compound_average_preserves_column_order() {
             blend_compound_average_weighted(&pred0, &pred1, params.bit_depth, 12).unwrap();
         let mut actual = vec![0; pred0.len()];
 
-        subpel_predict_block_compound_average_into(&view, &params, &pred0, 12, &mut actual)
-            .unwrap();
+        subpel_predict_block_compound_average_strided_into_with(
+            crate::test_backend(),
+            &view,
+            &params,
+            &pred0,
+            12,
+            None,
+            &mut actual,
+            params.w,
+        )
+        .unwrap();
 
         assert_eq!(actual, expected);
     }

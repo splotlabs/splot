@@ -1339,34 +1339,6 @@ fn cdef_filter_block_rows<
     )
 }
 
-/// AV2 § 7.18.3 CDEF filter for one fully-interior block written to a strided output.
-///
-/// Returns `false` when the output geometry cannot hold the 8- or 4-sample-wide
-/// CDEF block. The padded input layout matches [`cdef_direction_padded`].
-#[cfg(test)]
-pub(crate) fn cdef_filter_block_interior_to<T: ReconSample>(
-    pad: &[u16; CDEF_PADDED_AREA],
-    w: usize,
-    h: usize,
-    filter: &CdefBlockFilter,
-    out: &mut [T],
-    out_stride: usize,
-) -> bool {
-    let w = w.min(8);
-    if out_stride < w {
-        return false;
-    }
-    cdef_filter_block_interior_to_valid_stride_with(
-        crate::test_backend(),
-        pad,
-        w,
-        h,
-        filter,
-        out,
-        out_stride,
-    )
-}
-
 /// SIMD CDEF filtering for an interior block written to an already-validated output view.
 #[doc(hidden)]
 pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
@@ -1872,8 +1844,14 @@ mod tests {
                         };
                         for (w, h) in [(8usize, 8usize), (4, 8), (4, 4)] {
                             let mut out = [u16::MAX; 104];
-                            assert!(cdef_filter_block_interior_to(
-                                &pad, w, h, &filter, &mut out, 13,
+                            assert!(cdef_filter_block_interior_to_valid_stride_with(
+                                crate::test_backend(),
+                                &pad,
+                                w,
+                                h,
+                                &filter,
+                                &mut out,
+                                13,
                             ));
                             for i in 0..h {
                                 for j in 0..w {
@@ -1890,20 +1868,6 @@ mod tests {
                 }
             }
         }
-
-        let pad = [128u16; CDEF_PADDED_AREA];
-        let filter = CdefBlockFilter {
-            pri_str: 4,
-            sec_str: 2,
-            damping: 3,
-            dir: 0,
-            coeff_shift: 0,
-        };
-        let mut out = [u16::MAX; 64];
-        assert!(!cdef_filter_block_interior_to(
-            &pad, 8, 8, &filter, &mut out, 7,
-        ));
-        assert!(out.iter().all(|&sample| sample == u16::MAX));
     }
 
     #[test]
@@ -2373,8 +2337,14 @@ mod tests {
                                 coeff_shift: 2,
                             };
                             let mut out = [0u16; 64];
-                            assert!(cdef_filter_block_interior_to(
-                                &pad, 8, 8, &filter, &mut out, 8
+                            assert!(cdef_filter_block_interior_to_valid_stride_with(
+                                crate::test_backend(),
+                                &pad,
+                                8,
+                                8,
+                                &filter,
+                                &mut out,
+                                8,
                             ));
                             for (i, j) in (0..8).flat_map(|i| (0..8).map(move |j| (i, j))) {
                                 assert_eq!(
@@ -2431,7 +2401,15 @@ mod tests {
                                 8,
                             )
                         } else {
-                            cdef_filter_block_interior_to(&pad, 8, 8, &filter, &mut out, 8)
+                            cdef_filter_block_interior_to_valid_stride_with(
+                                crate::test_backend(),
+                                &pad,
+                                8,
+                                8,
+                                &filter,
+                                &mut out,
+                                8,
+                            )
                         });
                         assert!(out.iter().all(|&sample| sample <= 1023), "{filter:?}");
                     }

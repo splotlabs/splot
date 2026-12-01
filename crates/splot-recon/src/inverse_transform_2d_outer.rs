@@ -492,13 +492,6 @@ pub(crate) fn duplicate_columns_with(backend: SimdBackend, src: &[i32], dst: &mu
 }
 
 #[cfg(test)]
-fn apply_dpcm(res: &mut [i32], w: usize, h: usize, direction: DpcmDirection) {
-    splot_core::with_simd!(crate::test_backend(), simd => {
-        apply_dpcm_lanes(simd, res, w, h, direction);
-    });
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::inverse_transform::InverseTransform1dType;
@@ -635,7 +628,7 @@ mod tests {
                     }
                 }
                 let mut got = block.clone();
-                apply_dpcm(&mut got, w, h, direction);
+                baseline_simd!(simd => apply_dpcm_lanes(simd, &mut got, w, h, direction));
                 assert_eq!(got, expected, "{w}x{h} {direction:?}");
             }
             let mut wide = vec![0; 2 * w];

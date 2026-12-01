@@ -795,43 +795,6 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
     Ok(())
 }
 
-/// Produces one compound intermediate predictor and blends it directly with
-/// the caller-owned first predictor using a uniform § 7.13.3.16 weight.
-///
-/// Both `pred0` and `output` are contiguous row-major `params.w * params.h`
-/// blocks. The second intermediate is passed directly from the convolution to
-/// the average and is never materialized.
-///
-/// # Errors
-///
-/// Returns the same errors as [`subpel_predict_block`] and
-/// [`ReconError::BufferLengthMismatch`] when either block has the wrong length.
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_compound_average_into<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[i32],
-    cwp_weight: i16,
-    output: &mut [u16],
-) -> Result<()> {
-    if output.len() != pred0.len() {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: pred0.len(),
-            actual: output.len(),
-        });
-    }
-    subpel_predict_block_compound_average_strided_into_with(
-        crate::test_backend(),
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        None,
-        output,
-        params.w,
-    )
-}
-
 /// A § 7.13.3.18 compound predictor sample: `i32` at every bit depth, or
 /// `i16` for eight-bit references, whose predictors span `-5132..=9212`.
 pub trait CompoundPredictor: Copy + sealed::Sealed {
