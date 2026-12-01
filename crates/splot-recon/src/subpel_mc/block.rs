@@ -429,10 +429,10 @@ pub(super) struct Window {
     pub(super) vertical: Option<&'static Taps>,
     pub(super) column: i32,
     pub(super) row: i32,
-    columns: usize,
-    rows: usize,
-    pub(super) w: usize,
-    pub(super) h: usize,
+    columns: u16,
+    rows: u16,
+    pub(super) w: u16,
+    pub(super) h: u16,
 }
 
 /// The `[stride, width, readable rows, storage length]` of a plane.
@@ -457,7 +457,7 @@ impl Window {
             (
                 taps,
                 (start >> SCALE_SUBPEL_BITS) + offset,
-                size + extent as usize,
+                (size + extent as usize) as u16,
             )
         };
         let (horizontal, column, columns) = pass(filters[0], w, x);
@@ -469,8 +469,8 @@ impl Window {
             row,
             columns,
             rows,
-            w,
-            h,
+            w: w as u16,
+            h: h as u16,
         }
     }
 
@@ -485,14 +485,15 @@ impl Window {
         [first_x, first_y, last_x, last_y]: [i32; 4],
     ) -> Option<usize> {
         let inside = self.column >= first_x.max(0)
-            && self.column + self.columns as i32 <= last_x.min(width as i32 - 1) + 1
+            && self.column + i32::from(self.columns) <= last_x.min(width as i32 - 1) + 1
             && self.row >= first_y.max(0)
-            && self.row + self.rows as i32 <= last_y.min(rows as i32 - 1) + 1;
+            && self.row + i32::from(self.rows) <= last_y.min(rows as i32 - 1) + 1;
         if !inside {
             return None;
         }
         let origin = self.row as usize * stride + self.column as usize;
-        let end = origin + self.rows.checked_sub(1)? * stride + reach(self.w);
+        let end =
+            origin + usize::from(self.rows).checked_sub(1)? * stride + reach(usize::from(self.w));
         (end <= len).then_some(origin)
     }
 
@@ -509,8 +510,8 @@ impl Window {
             source,
             stride,
             origin,
-            w: self.w,
-            h: self.h,
+            w: usize::from(self.w),
+            h: usize::from(self.h),
             horizontal: self.horizontal,
             vertical: self.vertical,
         }
@@ -536,7 +537,7 @@ impl Window {
             return None;
         }
         let clip = [first_x, first_y, last_x, last_y];
-        let stride = reach(self.w);
+        let stride = reach(usize::from(self.w));
         if view.width * size_of::<T>() < 16 {
             runner.emulate_chunks::<T, true>(self, view, clip, stride, storage)?;
         } else {
@@ -580,7 +581,7 @@ impl Window {
             (offset / size, chunk * per, indices)
         };
         let rows = [first_y, last_y];
-        match self.columns.div_ceil(per) {
+        match usize::from(self.columns).div_ceil(per) {
             1 => self.copy_rows::<S, T, 1, PADDED>(simd, view, rows, stride, storage, [plan(0)]),
             2 => {
                 let plans = [plan(0), plan(1)];
@@ -621,9 +622,11 @@ impl Window {
                 T::put_bytes(line, at, value);
             }
         };
-        let mut lines = storage.chunks_exact_mut(stride).take(self.rows);
-        let above = (first_y - self.row).clamp(0, self.rows as i32);
-        let inside = (last_y + 1 - self.row).clamp(above, self.rows as i32) - above;
+        let mut lines = storage
+            .chunks_exact_mut(stride)
+            .take(usize::from(self.rows));
+        let above = (first_y - self.row).clamp(0, i32::from(self.rows));
+        let inside = (last_y + 1 - self.row).clamp(above, i32::from(self.rows)) - above;
         let edge = gather(first_y)?;
         for line in lines.by_ref().take(above as usize) {
             put(line, edge);
@@ -668,7 +671,7 @@ fn emulated<R: super::SubpelRunner, T: Sample, Res>(
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
-    let len = window.rows * reach(window.w);
+    let len = usize::from(window.rows) * reach(usize::from(window.w));
     T::with_storage(slot, len, |storage| {
         Some(f(&window.emulate(runner, view, bounds, storage)?))
     })
@@ -808,7 +811,13 @@ fn compound_emulated<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     let cell = windows.iter().all(|window| {
-        window.w == windows[0].w && is_cell(window.w, window.h, window.horizontal, window.vertical)
+        window.w == windows[0].w
+            && is_cell(
+                usize::from(window.w),
+                usize::from(window.h),
+                window.horizontal,
+                window.vertical,
+            )
     });
     if cell
         && clamped_cell(
@@ -954,6 +963,29 @@ pub(super) fn two_pass<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
+    if T::u8_slice(blocks[0].source).is_some()
+        && let Some(output) = O::u8_slice_mut(&mut *output)
+    {
+        return with_subpel_intermediate(w * h, |pred0| {
+            kernels(
+                runner,
+                blocks[0],
+                &mut Sink::PrepNarrow {
+                    output: pred0,
+                    stride: w,
+                },
+                None,
+            );
+            let mut sink = Sink::AverageNarrow {
+                pred0,
+                forward,
+                output,
+                stride,
+            };
+            kernels(runner, blocks[1], &mut sink, None);
+            true
+        });
+    }
     with_compound_pred0(w * h, |pred0| {
         kernels(
             runner,

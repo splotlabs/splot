@@ -29,8 +29,6 @@ const MAX_RECT_BLOCK_LOG2: u8 = 6;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct IntraSquareBlockSize {
     log2_size: u8,
-    side_len: usize,
-    sample_count: usize,
 }
 
 impl IntraSquareBlockSize {
@@ -48,13 +46,7 @@ impl IntraSquareBlockSize {
             });
         }
 
-        let side_len = 1usize << log2_size;
-        let sample_count = side_len * side_len;
-        Ok(Self {
-            log2_size,
-            side_len,
-            sample_count,
-        })
+        Ok(Self { log2_size })
     }
 
     /// Returns `log2(width) == log2(height)`.
@@ -64,12 +56,12 @@ impl IntraSquareBlockSize {
 
     /// Returns the square block width and height in samples.
     pub const fn side_len(self) -> usize {
-        self.side_len
+        1usize << self.log2_size
     }
 
     /// Returns the number of samples in the square block.
     pub const fn sample_count(self) -> usize {
-        self.sample_count
+        1usize << (2 * self.log2_size)
     }
 }
 
@@ -78,9 +70,6 @@ impl IntraSquareBlockSize {
 pub struct IntraRectBlockSize {
     log2_width: u8,
     log2_height: u8,
-    width: usize,
-    height: usize,
-    sample_count: usize,
 }
 
 impl IntraRectBlockSize {
@@ -103,15 +92,9 @@ impl IntraRectBlockSize {
             });
         }
 
-        let width = 1usize << log2_width;
-        let height = 1usize << log2_height;
-        let sample_count = width * height;
         Ok(Self {
             log2_width,
             log2_height,
-            width,
-            height,
-            sample_count,
         })
     }
 
@@ -127,17 +110,17 @@ impl IntraRectBlockSize {
 
     /// Returns the block width in samples.
     pub const fn width(self) -> usize {
-        self.width
+        1usize << self.log2_width
     }
 
     /// Returns the block height in samples.
     pub const fn height(self) -> usize {
-        self.height
+        1usize << self.log2_height
     }
 
     /// Returns the number of samples in the rectangular block.
     pub const fn sample_count(self) -> usize {
-        self.sample_count
+        1usize << (self.log2_width + self.log2_height)
     }
 }
 
@@ -146,9 +129,6 @@ impl From<IntraSquareBlockSize> for IntraRectBlockSize {
         Self {
             log2_width: size.log2_size,
             log2_height: size.log2_size,
-            width: size.side_len,
-            height: size.side_len,
-            sample_count: size.sample_count,
         }
     }
 }
@@ -230,7 +210,7 @@ impl<T: ReconSample> SquareIntraPredictionBlock<T> {
     /// Returns [`ReconError::IntraPredictionAllocationFailed`] if the backing
     /// sample allocation cannot be reserved.
     pub fn filled(size: IntraSquareBlockSize, sample: T) -> Result<Self> {
-        Self::filled_with_sample_count(size, sample, size.sample_count)
+        Self::filled_with_sample_count(size, sample, size.sample_count())
     }
 
     fn filled_with_sample_count(

@@ -123,17 +123,6 @@ fearless_simd::kernel!(
     fn predict_lanes(t: Neon, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
-            Sink::Put { output, stride } => {
-                shapes(
-                    t,
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                    255,
-                );
-            }
             Sink::PutWide {
                 output,
                 stride,
@@ -160,26 +149,6 @@ fearless_simd::kernel!(
                     0,
                 );
             }
-            Sink::Average {
-                pred0,
-                forward,
-                output,
-                stride,
-            } => {
-                let (forward, stride) = (*forward, *stride);
-                shapes(
-                    t,
-                    block,
-                    &mut Average {
-                        pred0,
-                        w,
-                        forward,
-                        output,
-                        stride,
-                    },
-                    255,
-                );
-            }
             Sink::AverageWide {
                 pred0,
                 forward,
@@ -201,7 +170,10 @@ fearless_simd::kernel!(
                     *max,
                 );
             }
-            Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {}
+            Sink::Put { .. }
+            | Sink::Average { .. }
+            | Sink::PrepNarrow { .. }
+            | Sink::AverageNarrow { .. } => {}
         }
     }
 );

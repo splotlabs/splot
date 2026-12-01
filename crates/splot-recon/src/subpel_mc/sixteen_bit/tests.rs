@@ -63,18 +63,18 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
         output
     };
     assert_eq!(words(true), words(false), "put wide {label}");
-    let bytes = |neon: bool| {
-        let mut output = vec![0xa5_u8; stride * h];
-        run(
-            neon,
+    let mut byte_out = vec![0xa5_u8; stride * h];
+    assert!(
+        !super::predict(
+            crate::subpel_mc::BaselineSubpel,
+            block,
             &mut Sink::Put {
-                output: &mut output,
+                output: &mut byte_out,
                 stride,
             },
-        );
-        output
-    };
-    assert_eq!(bytes(true), bytes(false), "put {label}");
+        ),
+        "expected u8 put sink to decline to portable {label}"
+    );
     let prep = |neon: bool| {
         let mut output = vec![i32::MIN; stride * h];
         run(
@@ -104,19 +104,23 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
                     max,
                 },
             );
-            let mut bytes = vec![0xa5_u8; stride * h];
-            run(
-                neon,
+            wide
+        };
+        assert_eq!(average(true), average(false), "average {forward} {label}");
+        let mut bytes = vec![0xa5_u8; stride * h];
+        assert!(
+            !super::predict(
+                crate::subpel_mc::BaselineSubpel,
+                block,
                 &mut Sink::Average {
                     pred0: &pred0,
                     forward,
                     output: &mut bytes,
                     stride,
                 },
-            );
-            (wide, bytes)
-        };
-        assert_eq!(average(true), average(false), "average {forward} {label}");
+            ),
+            "expected u8 average sink to decline to portable {forward} {label}"
+        );
     }
 }
 

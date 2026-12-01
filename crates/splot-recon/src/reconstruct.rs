@@ -43,6 +43,13 @@ trait ResidualRunner: Copy {
         geometry: (usize, usize, usize, usize),
         adjust: (u8, u8),
     );
+
+    fn add_constant_u16_rows(
+        self,
+        samples: &mut [u16],
+        geometry: (usize, usize, usize, usize),
+        adjust: (u16, u16, u16),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +93,16 @@ impl ResidualRunner for BaselineResidual {
         adjust: (u8, u8),
     ) {
         baseline_simd!(simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
+    }
+
+    #[inline]
+    fn add_constant_u16_rows(
+        self,
+        samples: &mut [u16],
+        geometry: (usize, usize, usize, usize),
+        adjust: (u16, u16, u16),
+    ) {
+        baseline_simd!(simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
     }
 }
 
@@ -132,6 +149,16 @@ impl ResidualRunner for TypedResidual {
         adjust: (u8, u8),
     ) {
         splot_core::with_simd!(self.0, simd => add_constant_u8_rows_lanes(simd, samples, geometry, adjust));
+    }
+
+    #[inline]
+    fn add_constant_u16_rows(
+        self,
+        samples: &mut [u16],
+        geometry: (usize, usize, usize, usize),
+        adjust: (u16, u16, u16),
+    ) {
+        splot_core::with_simd!(self.0, simd => add_constant_u16_rows_lanes(simd, samples, geometry, adjust));
     }
 }
 
@@ -652,6 +679,96 @@ pub(crate) fn add_constant_u8_rows_with(
     residual: i32,
 ) {
     TypedResidual(backend).add_constant_u8_rows(samples, geometry, constant_u8_adjust(residual));
+}
+
+#[inline]
+fn constant_u16_adjust(residual: i32, max_sample: u16) -> (u16, u16, u16) {
+    let plus = residual.clamp(0, i32::from(max_sample)) as u16;
+    let minus = if residual < 0 {
+        residual.unsigned_abs().min(u32::from(u16::MAX)) as u16
+    } else {
+        0
+    };
+    (plus, minus, max_sample)
+}
+
+/// Adds one constant signed `residual` to a `u16` rectangle clamped to `0..=max_sample`.
+#[inline]
+pub(crate) fn add_constant_u16_rows(
+    samples: &mut [u16],
+    geometry: (usize, usize, usize, usize),
+    residual: i32,
+    max_sample: u16,
+) {
+    BaselineResidual.add_constant_u16_rows(
+        samples,
+        geometry,
+        constant_u16_adjust(residual, max_sample),
+    );
+}
+
+/// Applies [`add_constant_u16_rows`] using `backend`.
+#[inline]
+pub(crate) fn add_constant_u16_rows_with(
+    backend: SimdBackend,
+    samples: &mut [u16],
+    geometry: (usize, usize, usize, usize),
+    residual: i32,
+    max_sample: u16,
+) {
+    TypedResidual(backend).add_constant_u16_rows(
+        samples,
+        geometry,
+        constant_u16_adjust(residual, max_sample),
+    );
+}
+
+#[inline]
+fn add_constant_u16_rows_lanes<S: Simd>(
+    simd: S,
+    samples: &mut [u16],
+    (base, stride, width, height): (usize, usize, usize, usize),
+    (plus, minus, max_sample): (u16, u16, u16),
+) {
+    let (plus, minus, max) = (
+        u16x8::splat(simd, plus),
+        u16x8::splat(simd, minus),
+        u16x8::splat(simd, max_sample),
+    );
+    let add = |v: [u16; 8]| -> [u16; 8] {
+        let v = simd.saturating_add_u16x8(u16x8::load_array(simd, v), plus);
+        simd.min_u16x8(simd.saturating_sub_u16x8(v, minus), max)
+            .into()
+    };
+    macro_rules! rows {
+        ($width:expr) => {
+            for row in 0..height {
+                let Some(row) = samples
+                    .get_mut(base + row * stride..)
+                    .and_then(|r| r.get_mut(..$width))
+                else {
+                    break;
+                };
+                let (groups, tail) = row.as_chunks_mut::<8>();
+                for group in groups {
+                    *group = add(*group);
+                }
+                if !tail.is_empty() {
+                    let mut lanes = [0u16; 8];
+                    lanes[..tail.len()].copy_from_slice(tail); // splot-copy-ok: zero-padded lane group
+                    let len = tail.len();
+                    tail.copy_from_slice(&add(lanes)[..len]); // splot-copy-ok: the group's own lanes
+                }
+            }
+        };
+    }
+    match width {
+        4 => rows!(4),
+        8 => rows!(8),
+        16 => rows!(16),
+        32 => rows!(32),
+        _ => rows!(width),
+    }
 }
 
 #[inline]

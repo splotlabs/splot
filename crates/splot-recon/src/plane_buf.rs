@@ -193,7 +193,7 @@ pub(crate) fn plane_buf_from<T: ReconSample>(samples: &[T]) -> PlaneBuf<T> {
 pub struct LentRows<T: 'static> {
     samples: NonNull<T>,
     len: usize,
-    _lender: Arc<dyn Send + Sync>,
+    _lender: Option<Arc<dyn Send + Sync>>,
 }
 
 unsafe impl<T: Send + 'static> Send for LentRows<T> {} // SAFETY: the rows are reached only through `&self` / `&mut self`, as with an owned `&mut [T]`.
@@ -211,7 +211,20 @@ impl<T: Copy> LentRows<T> {
         Self {
             samples,
             len,
-            _lender: lender,
+            _lender: Some(lender),
+        }
+    }
+
+    /// Lends `len` samples from `samples` held beside this value with no extra lender `Arc`.
+    ///
+    /// # Safety
+    /// Safety: the holder keeps the `len` initialized samples live and exclusive until this value drops.
+    #[must_use]
+    const unsafe fn owned(samples: NonNull<T>, len: usize) -> Self {
+        Self {
+            samples,
+            len,
+            _lender: None,
         }
     }
 }
@@ -251,17 +264,11 @@ impl<T> core::fmt::Debug for PlaneSamples<T> {
     }
 }
 
-/// The lender of rows whose buffer their value holds beside them.
-fn held_beside() -> Arc<dyn Send + Sync> {
-    static LENDER: std::sync::OnceLock<Arc<dyn Send + Sync>> = std::sync::OnceLock::new();
-    Arc::clone(LENDER.get_or_init(|| Arc::new(())))
-}
-
 impl<T: ReconSample> PlaneSamples<T> {
     /// The samples of `buf`, which the value owns until [`Self::take`].
     pub(crate) fn owned(mut owned: PlaneBuf<T>) -> Self {
         let (len, samples) = (owned.len(), NonNull::from(&mut owned[..]).cast::<T>());
-        let rows = unsafe { LentRows::lend(samples, len, held_beside()) }; // SAFETY: `samples` are the `len` initialized samples of `owned`'s heap blocks, which stay in place while `owned` moves and outlive `rows` (declared after it; `take` drops `rows` first), and only `rows` reaches them.
+        let rows = unsafe { LentRows::owned(samples, len) }; // SAFETY: `samples` are the `len` initialized samples of `owned`'s heap blocks, which stay in place while `owned` moves and outlive `rows` (declared after it; `take` drops `rows` first), and only `rows` reaches them.
         Self { rows, owned }
     }
 

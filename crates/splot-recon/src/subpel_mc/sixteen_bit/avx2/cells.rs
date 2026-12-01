@@ -66,7 +66,7 @@ type Placed = (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
 #[inline]
 fn place<const W: usize>(window: &Window, geometry: Geometry, bounds: [i32; 4]) -> Option<Placed> {
     let small = |taps: Option<&Taps>| W == 8 || taps.is_none_or(|taps| taps.count <= 2);
-    if window.w != W || !small(window.horizontal) || !small(window.vertical) {
+    if usize::from(window.w) != W || !small(window.horizontal) || !small(window.vertical) {
         return None;
     }
     let taps = (window.horizontal, window.vertical);

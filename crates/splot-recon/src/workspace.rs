@@ -59,6 +59,14 @@ trait WorkspaceRunner: Copy {
         geometry: (usize, usize, usize, usize),
         residual: i32,
     );
+
+    fn add_constant_u16_rows(
+        self,
+        samples: &mut [u16],
+        geometry: (usize, usize, usize, usize),
+        residual: i32,
+        max_sample: u16,
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +131,17 @@ impl WorkspaceRunner for BaselineWorkspace {
     ) {
         crate::reconstruct::add_constant_u8_rows(samples, geometry, residual);
     }
+
+    #[inline]
+    fn add_constant_u16_rows(
+        self,
+        samples: &mut [u16],
+        geometry: (usize, usize, usize, usize),
+        residual: i32,
+        max_sample: u16,
+    ) {
+        crate::reconstruct::add_constant_u16_rows(samples, geometry, residual, max_sample);
+    }
 }
 
 impl WorkspaceRunner for TypedWorkspace {
@@ -159,6 +178,19 @@ impl WorkspaceRunner for TypedWorkspace {
         residual: i32,
     ) {
         crate::reconstruct::add_constant_u8_rows_with(self.0, samples, geometry, residual);
+    }
+
+    #[inline]
+    fn add_constant_u16_rows(
+        self,
+        samples: &mut [u16],
+        geometry: (usize, usize, usize, usize),
+        residual: i32,
+        max_sample: u16,
+    ) {
+        crate::reconstruct::add_constant_u16_rows_with(
+            self.0, samples, geometry, residual, max_sample,
+        );
     }
 }
 
@@ -1042,16 +1074,29 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     ) -> Result<()> {
         let rect = block_rect(x, y, size)?;
         let mut target = self.residual_rect_target(plane, rect)?;
-        let (base, stride, width) = (target.base, target.stride, target.rect.width());
+        let (base, stride, width, height) = (
+            target.base,
+            target.stride,
+            target.rect.width(),
+            target.rect.height(),
+        );
         if target.max_sample == u16::from(u8::MAX)
             && let Some(samples) = T::u8_slice_mut(&mut *target.samples)
         {
-            let height = target.rect.height();
             runner.add_constant_u8_rows(samples, (base, stride, width, height), residual);
             return Ok(());
         }
+        if let Some(samples) = T::u16_slice_mut(&mut *target.samples) {
+            runner.add_constant_u16_rows(
+                samples,
+                (base, stride, width, height),
+                residual,
+                target.max_sample,
+            );
+            return Ok(());
+        }
         let constant = [residual; 64];
-        for row in 0..target.rect.height() {
+        for row in 0..height {
             target.add_row(runner, row, &constant)?;
         }
         Ok(())
