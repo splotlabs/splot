@@ -17,11 +17,9 @@ pub(super) fn sub8x8_chroma_disables_compound(
 
 /// § 7.11.3.1 `is_thin_4xn_nx4_block`: a block with a four-sample side whose
 /// long side reaches 16.
-const fn is_thin_4xn_nx4_block(size: BlockSize) -> bool {
+fn is_thin_4xn_nx4_block(size: BlockSize) -> bool {
     let (width, height) = (size.width_samples(), size.height_samples());
-    let min = if width < height { width } else { height };
-    let max = if width > height { width } else { height };
-    min == 4 && max >= 16
+    width.min(height) == 4 && width.max(height) >= 16
 }
 
 /// `block` placed at its leaf in a tile that starts at 4x4 position `(row, col)`.

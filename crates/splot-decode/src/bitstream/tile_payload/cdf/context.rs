@@ -133,8 +133,8 @@ impl PartitionContextInput {
     #[expect(clippy::inline_always, reason = "measured: once per partition read")]
     #[inline(always)]
     fn neighbour_context(self, size_adjustments: &[u8; 32]) -> usize {
-        let bsw = log2_wide(self.b_size).max(1);
-        let bsh = log2_high(self.b_size).max(1);
+        let bsw = self.b_size.mi_width_log2().max(1);
+        let bsh = self.b_size.mi_height_log2().max(1);
         partition_context(
             self.b_size.entry(size_adjustments),
             smaller(self.left[0], bsh),
@@ -144,8 +144,8 @@ impl PartitionContextInput {
 
     fn extended_context(self, rect_type: RectPartitionType) -> usize {
         let (line, log2) = match rect_type {
-            RectPartitionType::Horz => (self.left, log2_high(self.b_size)),
-            RectPartitionType::Vert => (self.above, log2_wide(self.b_size)),
+            RectPartitionType::Horz => (self.left, self.b_size.mi_height_log2()),
+            RectPartitionType::Vert => (self.above, self.b_size.mi_width_log2()),
         };
         let threshold = log2.saturating_sub(1).max(1);
         partition_context(
@@ -202,8 +202,8 @@ impl SquareSplitContextInput {
 
     #[inline]
     pub(crate) fn do_square_split_selector(self) -> TileCdfSelector {
-        let bsw = log2_wide(self.b_size);
-        let bsh = log2_high(self.b_size);
+        let bsw = self.b_size.mi_width_log2();
+        let bsh = self.b_size.mi_height_log2();
         let above = smaller(self.above, bsw);
         let left = smaller(self.left, bsh);
         TileCdfSelector::DoSquareSplit {
@@ -241,14 +241,6 @@ fn neighbour(
             index,
             len: line.len(),
         })
-}
-
-fn log2_wide(b_size: BlockSize) -> usize {
-    b_size.mi_width_log2()
-}
-
-fn log2_high(b_size: BlockSize) -> usize {
-    b_size.mi_height_log2()
 }
 
 /// Whether the neighbour coded in `context` has a log2 extent below `log2`.

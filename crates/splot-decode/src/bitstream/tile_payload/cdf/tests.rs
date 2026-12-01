@@ -199,9 +199,13 @@ fn default_bank_holds_the_coefficient_rows_of_its_q_context() {
     for (q, base_q_idx) in Q_CONTEXT_BASE_Q_IDX.into_iter().enumerate() {
         let mut frame = FrameCdfSubset::default_for_base_q(base_q_idx);
         let block = &mut frame.rows.block;
-        assert_eq!(*block.txb_skip(), DEFAULT_TXB_SKIP_CDF[q], "q {q}");
-        assert_eq!(*block.dc_sign(), DEFAULT_DC_SIGN_CDF[q], "q {q}");
-        assert_eq!(*block.eob_pt_1024(), DEFAULT_EOB_PT_1024_CDF[q], "q {q}");
+        assert_eq!(*block.coeff.txb_skip(), DEFAULT_TXB_SKIP_CDF[q], "q {q}");
+        assert_eq!(*block.coeff.dc_sign(), DEFAULT_DC_SIGN_CDF[q], "q {q}");
+        assert_eq!(
+            *block.coeff.eob_pt_1024(),
+            DEFAULT_EOB_PT_1024_CDF[q],
+            "q {q}"
+        );
         assert_eq!(
             *block.coeff.coeff_base(),
             DEFAULT_COEFF_BASE_CDF[q],
@@ -247,7 +251,7 @@ fn frame_cdf_subset_copies_generated_defaults_without_aliasing() {
     assert_eq!(*frame.rows.mrl_sec_index(), DEFAULT_MRL_SEC_INDEX_CDF);
     assert_eq!(*frame.rows.block.y_mode_set(), DEFAULT_Y_MODE_SET_CDF);
     assert_eq!(*frame.rows.block.y_mode_index(), DEFAULT_Y_MODE_INDEX_CDF);
-    assert_eq!(*frame.rows.block.txb_skip(), DEFAULT_TXB_SKIP_CDF[0]);
+    assert_eq!(*frame.rows.block.coeff.txb_skip(), DEFAULT_TXB_SKIP_CDF[0]);
     assert_eq!(
         *frame.rows.block.intra_tx_type_set1(),
         DEFAULT_INTRA_TX_TYPE_SET1_CDF
@@ -290,8 +294,14 @@ fn frame_cdf_subset_copies_generated_defaults_without_aliasing() {
         *frame.rows.block.palette_y_mode(),
         DEFAULT_PALETTE_Y_MODE_CDF
     );
-    assert_eq!(*frame.rows.block.v_txb_skip(), DEFAULT_V_TXB_SKIP_CDF[0]);
-    assert_eq!(*frame.rows.block.eob_extra(), DEFAULT_EOB_EXTRA_CDF[0]);
+    assert_eq!(
+        *frame.rows.block.coeff.v_txb_skip(),
+        DEFAULT_V_TXB_SKIP_CDF[0]
+    );
+    assert_eq!(
+        *frame.rows.block.coeff.eob_extra(),
+        DEFAULT_EOB_EXTRA_CDF[0]
+    );
     assert_eq!(*frame.rows.block.comp_mode(), DEFAULT_COMP_MODE_CDF);
     assert_eq!(*frame.rows.block.is_joint(), DEFAULT_IS_JOINT_CDF);
     assert_eq!(
@@ -1016,7 +1026,7 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
     *tile.rows.block.jmvd_scale_mode() = [20_000, 21_000, 22_000, 23_000, 11 + (12 << 7), 0];
     *tile.rows.block.jmvd_adaptive_scale_mode() = [20_000, 21_000, 11 + (12 << 7), 0];
     tile.rows.block.use_optflow()[0] = [25_000, 31 + (12 << 7), 0];
-    tile.rows.block.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
+    tile.rows.block.coeff.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
     tile.rows.block.uv_mode_cfl_not_allowed()[0] = [
         20_000,
         21_000,
@@ -1053,7 +1063,7 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
     ];
     *tile.rows.block.cfl_mhccp() = [26_000, 14 + (24 << 7), 0];
     tile.rows.block.cfl_mh_dir()[2] = [20_000, 21_000, 22 + (9 << 7), 0];
-    tile.rows.block.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
+    tile.rows.block.coeff.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
     tile.rows.block.coeff.coeff_base()[2][3][1] = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
     tile.rows.block.coeff.coeff_base_idtx()[2][3] = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
     tile.rows.block.coeff.idtx_sign()[2][3] = [20_000, 9 + (8 << 7), 0];
@@ -1158,7 +1168,7 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
         [30_826, 31 + (3 << 7), 0]
     );
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.txb_skip()[0][0][0],
+        saved.as_mut().unwrap().rows.block.coeff.txb_skip()[0][0][0],
         [30_826, 13 + (5 << 7), 0]
     );
     assert_eq!(
@@ -1216,7 +1226,7 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
         [29_576, 29_826, 22 + (2 << 7), 0]
     );
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.v_txb_skip()[3],
+        saved.as_mut().unwrap().rows.block.coeff.v_txb_skip()[3],
         [31_076, 14 + (6 << 7), 0]
     );
     assert_eq!(
@@ -1325,7 +1335,7 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
     *tile.rows.block.jmvd_scale_mode() = [20_000, 21_000, 22_000, 23_000, 11 + (12 << 7), 0];
     *tile.rows.block.jmvd_adaptive_scale_mode() = [20_000, 21_000, 11 + (12 << 7), 0];
     tile.rows.block.use_optflow()[0] = [25_000, 31 + (12 << 7), 0];
-    tile.rows.block.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
+    tile.rows.block.coeff.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
     tile.rows.block.uv_mode_cfl_not_allowed()[0] = [
         20_000,
         21_000,
@@ -1362,7 +1372,7 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
     ];
     *tile.rows.block.cfl_mhccp() = [26_000, 14 + (24 << 7), 0];
     tile.rows.block.cfl_mh_dir()[2] = [20_000, 21_000, 22 + (20 << 7), 0];
-    tile.rows.block.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
+    tile.rows.block.coeff.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
     tile.rows.block.coeff.coeff_base()[2][3][1] = [20_000, 21_000, 22_000, 9 + (20 << 7), 0];
     tile.rows.block.coeff.coeff_base_bob()[2][1] = [20_000, 21_000, 9 + (20 << 7), 0];
     tile.rows.block.coeff.coeff_br_idtx()[2][3] = [20_000, 21_000, 22_000, 9 + (20 << 7), 0];
@@ -1457,7 +1467,7 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
         [25_000, 31 + (9 << 7), 0]
     );
     assert_eq!(
-        frame.rows.block.txb_skip()[0][0][0],
+        frame.rows.block.coeff.txb_skip()[0][0][0],
         [25_000, 13 + (15 << 7), 0]
     );
     assert_eq!(
@@ -1509,7 +1519,7 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
         [20_000, 21_000, 22 + (15 << 7), 0]
     );
     assert_eq!(
-        frame.rows.block.v_txb_skip()[3],
+        frame.rows.block.coeff.v_txb_skip()[3],
         [26_000, 14 + (18 << 7), 0]
     );
     assert_eq!(
@@ -1631,9 +1641,12 @@ fn eob_extra_selector_returns_the_row_of_the_bank_q_context() {
 fn eob_extra_tile_copy_does_not_alias_the_frame() {
     let mut frame = FrameCdfSubset::from_defaults();
     let mut tile = frame.tile_copy();
-    *tile.rows.block.eob_extra() = [12_345, 0, 7];
-    assert_eq!(*tile.rows.block.eob_extra(), [12_345, 0, 7]);
-    assert_eq!(*frame.rows.block.eob_extra(), DEFAULT_EOB_EXTRA_CDF[0]);
+    *tile.rows.block.coeff.eob_extra() = [12_345, 0, 7];
+    assert_eq!(*tile.rows.block.coeff.eob_extra(), [12_345, 0, 7]);
+    assert_eq!(
+        *frame.rows.block.coeff.eob_extra(),
+        DEFAULT_EOB_EXTRA_CDF[0]
+    );
 }
 
 fn assert_eob_pt_bank<const N: usize>(size: EobPtSize, expected: &[[[u16; N]; 3]; 4]) {
@@ -1682,9 +1695,15 @@ fn eob_pt_selector_rejects_out_of_range_contexts() {
 fn eob_pt_tile_copy_does_not_alias_the_frame() {
     let mut frame = FrameCdfSubset::from_defaults();
     let mut tile = frame.tile_copy();
-    tile.rows.block.eob_pt_16()[2] = [10, 20, 30, 40, 50, 7];
-    assert_eq!(tile.rows.block.eob_pt_16()[2], [10, 20, 30, 40, 50, 7]);
-    assert_eq!(frame.rows.block.eob_pt_16()[2], DEFAULT_EOB_PT_16_CDF[0][2]);
+    tile.rows.block.coeff.eob_pt_16()[2] = [10, 20, 30, 40, 50, 7];
+    assert_eq!(
+        tile.rows.block.coeff.eob_pt_16()[2],
+        [10, 20, 30, 40, 50, 7]
+    );
+    assert_eq!(
+        frame.rows.block.coeff.eob_pt_16()[2],
+        DEFAULT_EOB_PT_16_CDF[0][2]
+    );
 }
 
 #[test]
@@ -1757,10 +1776,10 @@ fn dc_sign_selector_rejects_out_of_range_indices() {
 fn dc_sign_tile_copy_does_not_alias_the_frame() {
     let mut frame = FrameCdfSubset::from_defaults();
     let mut tile = frame.tile_copy();
-    tile.rows.block.dc_sign()[1][0][1] = [111, 5, 9];
-    assert_eq!(tile.rows.block.dc_sign()[1][0][1], [111, 5, 9]);
+    tile.rows.block.coeff.dc_sign()[1][0][1] = [111, 5, 9];
+    assert_eq!(tile.rows.block.coeff.dc_sign()[1][0][1], [111, 5, 9]);
     assert_eq!(
-        frame.rows.block.dc_sign()[1][0][1],
+        frame.rows.block.coeff.dc_sign()[1][0][1],
         DEFAULT_DC_SIGN_CDF[0][1][0][1]
     );
 }

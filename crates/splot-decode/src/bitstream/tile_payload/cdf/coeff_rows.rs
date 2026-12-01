@@ -31,10 +31,10 @@ use super::{
 pub(super) const EOB_PLANE_CTXS: usize = 3;
 pub(super) const PLANE_TYPES: usize = 2;
 pub(super) const TX_SIZE_CONTEXTS: usize = 5;
-pub(super) const TXB_SKIP_CONTEXTS: usize = 10;
-pub(super) const V_TXB_SKIP_CONTEXTS: usize = 12;
+const TXB_SKIP_CONTEXTS: usize = 10;
+const V_TXB_SKIP_CONTEXTS: usize = 12;
 pub(super) const DC_SIGN_GROUPS: usize = 2;
-pub(super) const DC_SIGN_CONTEXTS: usize = 3;
+const DC_SIGN_CONTEXTS: usize = 3;
 const FSC_TX_SIZE_CONTEXTS: usize = 3;
 const COEFF_BASE_CONTEXTS: usize = 20;
 const COEFF_BASE_PH_CONTEXTS: usize = 5;

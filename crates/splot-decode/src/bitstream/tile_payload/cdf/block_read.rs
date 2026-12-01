@@ -85,9 +85,6 @@ impl TileCdfSubset {
             }
             TileCdfSelector::PaletteYMode => Some(read_row(symbols, rows.palette_y_mode())),
             TileCdfSelector::PaletteYSize => Some(read_row(symbols, rows.palette_y_size())),
-            TileCdfSelector::IdentityRowY { ctx } => {
-                read_checked(symbols, rows.identity_row_y().get_mut(ctx))
-            }
             TileCdfSelector::LosslessTxSize {
                 size_group,
                 is_inter,
@@ -97,26 +94,10 @@ impl TileCdfSubset {
                     .get_mut(size_group)
                     .and_then(|r| r.get_mut(is_inter)),
             ),
-            TileCdfSelector::LosslessInterTxType => {
-                Some(read_row(symbols, tile.lossless_inter_tx_type()))
-            }
             TileCdfSelector::BruMode => Some(read_row(symbols, tile.bru_mode())),
             TileCdfSelector::RegionType { ctx } => {
                 read_checked(symbols, tile.region_type().get_mut(ctx))
             }
-            TileCdfSelector::UsePcWiener => Some(read_row(symbols, rows.use_pc_wiener())),
-            TileCdfSelector::FlexRestorationType { tool, plane } => read_checked(
-                symbols,
-                rows.flex_restoration_type()
-                    .get_mut(tool)
-                    .and_then(|r| r.get_mut(plane)),
-            ),
-            TileCdfSelector::UseWienerNs => Some(read_row(symbols, rows.use_wiener_ns())),
-            TileCdfSelector::WienerNsUvSym => Some(read_row(symbols, rows.wiener_ns_uv_sym())),
-            TileCdfSelector::WienerNsLength { plane_ctx } => {
-                read_checked(symbols, rows.wiener_ns_length().get_mut(plane_ctx))
-            }
-            TileCdfSelector::WienerNsBase => Some(read_row(symbols, rows.wiener_ns_base())),
             TileCdfSelector::Skip { ctx } => read_checked(symbols, rows.skip().get_mut(ctx)),
             TileCdfSelector::FscMode { ctx, bsize_group } => read_checked(
                 symbols,

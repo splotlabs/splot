@@ -10,7 +10,7 @@ use std::collections::TryReserveError;
 use std::ops::Range;
 
 use super::intra_joint_modes::{IntraFacts, IntraNeighbours, LumaPalette, PALETTE_MAX_SIZE};
-use super::partition_size::{BlockSize, PartitionSizeError};
+use super::partition_size::BlockSize;
 use crate::support::reusable_scratch::{recycle_pooled_vec, take_pooled_vec};
 
 const PLANE_COUNT: usize = 2;
@@ -504,8 +504,6 @@ pub(crate) enum TileMiSizeStateError {
     },
     #[error("MI-size state allocation failed: {0}")]
     Allocation(#[from] TryReserveError),
-    #[error("MI-size state block-size lookup failed: {0}")]
-    Size(#[from] PartitionSizeError),
     #[error("MI-size state plane {plane} block at ({r},{c}) leaves the tile's padded extent")]
     BlockOutOfBounds { plane: usize, r: usize, c: usize },
     #[error(

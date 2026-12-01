@@ -402,7 +402,7 @@ pub(crate) fn reconstruct_y_mode_with_neighbours(
 pub(crate) fn reconstruct_y_mode_top_left(
     mode_idx: ModeIndex,
 ) -> Result<YModeEscapeResult, IntraModeStateError> {
-    let mode_delta = get_intra_y_mode_set_top_left(mode_idx)?;
+    let mode_delta = get_intra_y_mode_set(mode_idx, [IntraJointMode::DC; 2], 0, 0)?;
     resolve_y_mode_delta(mode_delta)
 }
 
@@ -428,22 +428,6 @@ fn resolve_y_mode_delta(
         angle_delta_y,
         intra_joint_mode,
     })
-}
-
-fn get_intra_y_mode_set_top_left(
-    mode_idx: ModeIndex,
-) -> Result<IntraJointMode, IntraModeStateError> {
-    let idx = mode_idx.value();
-    if idx < NON_DIRECTIONAL_MODES_COUNT {
-        return Ok(IntraJointMode::from_bounded(idx));
-    }
-    let dir_idx = idx - NON_DIRECTIONAL_MODES_COUNT;
-    let Some(&mode) = DEFAULT_MODE_LIST_Y.get(dir_idx) else {
-        return Err(IntraModeStateError::DirectionalModeListExhausted { mode_index: idx });
-    };
-    Ok(IntraJointMode::from_bounded(
-        usize::from(mode) + NON_DIRECTIONAL_MODES_COUNT,
-    ))
 }
 
 fn get_intra_y_mode_set(
@@ -480,7 +464,7 @@ fn get_intra_y_mode_set(
             }
         }
 
-        if block_area_exceeds_64_samples(block_n4w, block_n4h) {
+        if count > 0 && block_area_exceeds_64_samples(block_n4w, block_n4h) {
             for i in 1..=4usize {
                 for &base_mode in dir_modes.iter().take(count) {
                     for mode in [
@@ -501,6 +485,17 @@ fn get_intra_y_mode_set(
                 }
             }
         }
+    }
+
+    if selected_mask == 0 {
+        return DEFAULT_MODE_LIST_Y
+            .get(mode_idx)
+            .map(|&mode| {
+                IntraJointMode::from_bounded(usize::from(mode) + NON_DIRECTIONAL_MODES_COUNT)
+            })
+            .ok_or(IntraModeStateError::DirectionalModeListExhausted {
+                mode_index: original_mode_idx,
+            });
     }
 
     for &mode in &DEFAULT_MODE_LIST_Y {

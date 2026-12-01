@@ -27,6 +27,15 @@ pub(crate) const MIXED_REGION: u8 = 1;
 pub(crate) const BRU_INACTIVE: u8 = 0;
 pub(crate) const BRU_ACTIVE: u8 = 2;
 
+impl From<super::cdf::block_read::BlockSymbolTraceReadError> for TilePartitionTraversalError {
+    fn from(error: super::cdf::block_read::BlockSymbolTraceReadError) -> Self {
+        match error {
+            super::cdf::block_read::BlockSymbolTraceReadError::Cdf(error) => Self::Cdf(error),
+            super::cdf::block_read::BlockSymbolTraceReadError::Symbol(error) => Self::Symbol(error),
+        }
+    }
+}
+
 /// The § 5.20.2.1 `bru_mode` of the superblock that starts at the walk's
 /// symbol position: `BRU_ACTIVE` when `use_bru == 0`, `BRU_INACTIVE` in an
 /// inactive tile, else the `bru_mode` symbol (§ 8.3.2 `TileBruModeCdf`).
@@ -37,21 +46,10 @@ fn superblock_bru_mode(
     match work_unit.bru_tile_active() {
         None => Ok(BRU_ACTIVE),
         Some(false) => Ok(BRU_INACTIVE),
-        Some(true) => {
-            let mode = work_unit
-                .cdf_mut()
-                .tile_cdfs_mut()
-                .read_block_symbol(super::cdf::TileCdfSelector::BruMode, symbols)
-                .map_err(|error| match error {
-                    super::cdf::block_read::BlockSymbolTraceReadError::Cdf(error) => {
-                        TilePartitionTraversalError::Cdf(error)
-                    }
-                    super::cdf::block_read::BlockSymbolTraceReadError::Symbol(error) => {
-                        TilePartitionTraversalError::Symbol(error)
-                    }
-                })?;
-            Ok(mode)
-        }
+        Some(true) => Ok(work_unit
+            .cdf_mut()
+            .tile_cdfs_mut()
+            .read_block_symbol(super::cdf::TileCdfSelector::BruMode, symbols)?),
     }
 }
 
@@ -1274,16 +1272,7 @@ fn read_region_type(
 ) -> Result<bool, TilePartitionTraversalError> {
     let ctx = intra_region_context(b_size)?;
     let selector = super::cdf::TileCdfSelector::RegionType { ctx };
-    let region_type = cdfs
-        .read_block_symbol(selector, symbols)
-        .map_err(|error| match error {
-            super::cdf::block_read::BlockSymbolTraceReadError::Cdf(error) => {
-                TilePartitionTraversalError::Cdf(error)
-            }
-            super::cdf::block_read::BlockSymbolTraceReadError::Symbol(error) => {
-                TilePartitionTraversalError::Symbol(error)
-            }
-        })?;
+    let region_type = cdfs.read_block_symbol(selector, symbols)?;
     match region_type {
         INTRA_REGION => Ok(true),
         MIXED_REGION => Ok(false),

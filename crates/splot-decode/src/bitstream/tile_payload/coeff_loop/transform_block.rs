@@ -1028,7 +1028,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             }
             read_row(
                 symbols,
-                row_at(&mut cdfs.block_rows_mut().dc_sign()[0][0], ctx),
+                row_at(&mut cdfs.coeff_rows_mut().dc_sign()[0][0], ctx),
             ) != 0
         } else {
             #[cfg(feature = "block-evidence")]

@@ -47,8 +47,7 @@ pub use self::mv::MvCdfSelector;
 #[cfg(any(debug_assertions, fuzzing, test))]
 use super::cdf_store_valid;
 use super::coeff_rows::{
-    CoeffCdfRows, DC_SIGN_CONTEXTS, DC_SIGN_GROUPS, EOB_PLANE_CTXS, PLANE_TYPES, TX_SIZE_CONTEXTS,
-    TXB_SKIP_CONTEXTS, V_TXB_SKIP_CONTEXTS,
+    CoeffCdfRows, DC_SIGN_GROUPS, EOB_PLANE_CTXS, PLANE_TYPES, TX_SIZE_CONTEXTS,
 };
 use super::{
     CDF_ROW_LEN, CoeffCdfQContext, TileCdfArray, TileCdfError, TileCdfSelector, avg_cdf_store,
@@ -260,67 +259,6 @@ cdf_rows! {
     }
 }
 
-impl BlockCdfRows {
-    #[inline]
-    pub(crate) fn txb_skip(
-        &mut self,
-    ) -> &mut [[[[u16; CDF_ROW_LEN]; TXB_SKIP_CONTEXTS]; TX_SIZE_CONTEXTS]; PLANE_TYPES] {
-        self.coeff.txb_skip()
-    }
-
-    #[inline]
-    pub(crate) fn v_txb_skip(&mut self) -> &mut [[u16; CDF_ROW_LEN]; V_TXB_SKIP_CONTEXTS] {
-        self.coeff.v_txb_skip()
-    }
-
-    #[inline]
-    pub(crate) fn eob_extra(&mut self) -> &mut [u16; CDF_ROW_LEN] {
-        self.coeff.eob_extra()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_16(&mut self) -> &mut [[u16; 6]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_16()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_32(&mut self) -> &mut [[u16; 7]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_32()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_64(&mut self) -> &mut [[u16; 8]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_64()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_128(&mut self) -> &mut [[u16; 9]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_128()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_256(&mut self) -> &mut [[u16; 9]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_256()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_512(&mut self) -> &mut [[u16; 9]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_512()
-    }
-
-    #[inline]
-    pub(crate) fn eob_pt_1024(&mut self) -> &mut [[u16; 9]; EOB_PLANE_CTXS] {
-        self.coeff.eob_pt_1024()
-    }
-
-    #[inline]
-    pub(crate) fn dc_sign(
-        &mut self,
-    ) -> &mut [[[[u16; CDF_ROW_LEN]; DC_SIGN_CONTEXTS]; DC_SIGN_GROUPS]; PLANE_TYPES] {
-        self.coeff.dc_sign()
-    }
-}
-
 macro_rules! checked_block_row {
     ($rows:expr, $index:expr, $index_name:literal, $array:expr) => {{
         let max_exclusive = $rows.len();
@@ -372,7 +310,7 @@ impl BlockCdfRows {
                 let plane_type = checked_plane_type(TileCdfArray::TxbSkip, plane_type)?;
                 let tx_size = checked_tx_size(TileCdfArray::TxbSkip, tx_size)?;
                 block_row_slice!(
-                    self.txb_skip()[plane_type][tx_size],
+                    self.coeff.txb_skip()[plane_type][tx_size],
                     ctx,
                     "ctx",
                     TileCdfArray::TxbSkip
@@ -404,19 +342,19 @@ impl BlockCdfRows {
             }
             TileCdfSelector::DipMode => Ok(self.dip_mode().as_mut_slice()),
             TileCdfSelector::VTxbSkip { ctx } => {
-                block_row_slice!(self.v_txb_skip(), ctx, "ctx", TileCdfArray::VTxbSkip)
+                block_row_slice!(self.coeff.v_txb_skip(), ctx, "ctx", TileCdfArray::VTxbSkip)
             }
-            TileCdfSelector::EobExtra => Ok(self.eob_extra().as_mut_slice()),
+            TileCdfSelector::EobExtra => Ok(self.coeff.eob_extra().as_mut_slice()),
             TileCdfSelector::EobPt { size, eob_ctx } => {
                 let c = checked_eob_plane_ctx(eob_ctx)?;
                 Ok(match size {
-                    EobPtSize::Pt16 => self.eob_pt_16()[c].as_mut_slice(),
-                    EobPtSize::Pt32 => self.eob_pt_32()[c].as_mut_slice(),
-                    EobPtSize::Pt64 => self.eob_pt_64()[c].as_mut_slice(),
-                    EobPtSize::Pt128 => self.eob_pt_128()[c].as_mut_slice(),
-                    EobPtSize::Pt256 => self.eob_pt_256()[c].as_mut_slice(),
-                    EobPtSize::Pt512 => self.eob_pt_512()[c].as_mut_slice(),
-                    EobPtSize::Pt1024 => self.eob_pt_1024()[c].as_mut_slice(),
+                    EobPtSize::Pt16 => self.coeff.eob_pt_16()[c].as_mut_slice(),
+                    EobPtSize::Pt32 => self.coeff.eob_pt_32()[c].as_mut_slice(),
+                    EobPtSize::Pt64 => self.coeff.eob_pt_64()[c].as_mut_slice(),
+                    EobPtSize::Pt128 => self.coeff.eob_pt_128()[c].as_mut_slice(),
+                    EobPtSize::Pt256 => self.coeff.eob_pt_256()[c].as_mut_slice(),
+                    EobPtSize::Pt512 => self.coeff.eob_pt_512()[c].as_mut_slice(),
+                    EobPtSize::Pt1024 => self.coeff.eob_pt_1024()[c].as_mut_slice(),
                 })
             }
             TileCdfSelector::DcSign {
@@ -427,7 +365,7 @@ impl BlockCdfRows {
                 let plane_type = checked_plane_type(TileCdfArray::DcSign, plane_type)?;
                 let group = checked_dc_sign_group(group)?;
                 block_row_slice!(
-                    self.dc_sign()[plane_type][group],
+                    self.coeff.dc_sign()[plane_type][group],
                     ctx,
                     "ctx",
                     TileCdfArray::DcSign
