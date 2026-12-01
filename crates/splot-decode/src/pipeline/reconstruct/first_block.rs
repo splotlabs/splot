@@ -330,34 +330,9 @@ fn neighbour_origin(
         .ok_or_else(invalid_directional_edge_state)
 }
 
-fn paeth_top_left<T: ReconSample>(
-    workspace: &CurrentFrameWorkspace<T>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    bit_depth: BitDepth,
-    above_in: Option<&[T]>,
-    left_in: Option<&[T]>,
-) -> core::result::Result<T, GeneralIntraResidualError> {
-    match (above_in, left_in) {
-        (Some(_), Some(_)) => {
-            let (Some(corner_x), Some(corner_y)) = (x.checked_sub(1), y.checked_sub(1)) else {
-                return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
-            };
-            workspace
-                .reconstructed_sample(plane_id, corner_x, corner_y)
-                .map_err(Into::into)
-        }
-        (Some(above), None) => Ok(*above.first().unwrap_or(&noneighbour_corner::<T>(bit_depth))),
-        (None, Some(left)) => Ok(*left.first().unwrap_or(&noneighbour_corner::<T>(bit_depth))),
-        (None, None) => Ok(noneighbour_corner::<T>(bit_depth)),
-    }
-}
-
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_general_intra_luma_paeth_neighbour_block_into<T: ReconSample>(
     backend: SimdBackend,
-    _scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     plane_id: PlaneId,
@@ -406,15 +381,19 @@ pub(crate) fn reconstruct_general_intra_luma_paeth_neighbour_block_into<T: Recon
             .get(..height)
             .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
     };
-    let top_left = paeth_top_left(
-        workspace,
-        plane_id,
-        x,
-        y,
-        bit_depth,
-        above_samples,
-        left_samples,
-    )?;
+    let top_left = match (above_samples, left_samples) {
+        (Some(_), Some(_)) => {
+            let (Some(corner_x), Some(corner_y)) = (x.checked_sub(1), y.checked_sub(1)) else {
+                return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
+            };
+            workspace.reconstructed_sample(plane_id, corner_x, corner_y)?
+        }
+        (Some(edge), None) | (None, Some(edge)) => edge
+            .first()
+            .copied()
+            .unwrap_or_else(|| noneighbour_corner(bit_depth)),
+        (None, None) => noneighbour_corner(bit_depth),
+    };
     let kernels = workspace.kernels();
     let predict = |output: &mut [T], stride: usize| {
         predict_intra_paeth_rect_into_with(

@@ -20,7 +20,6 @@ use crate::pipeline::reconstruct::*;
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
     backend: SimdBackend,
-    scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     plane_id: PlaneId,
@@ -77,7 +76,6 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
         ),
         SupportedChromaMode::Paeth => reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            scratch,
             workspace,
             block,
             plane_id,

@@ -13,7 +13,7 @@ use splot_recon::{BitDepth, DecodedFrame, ReconSample, Y4mError, Y4mFrameRate, Y
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
-use crate::output::film_grain::{GrainPlanes, write_pipeline_display};
+use crate::output::film_grain::GrainPlanes;
 use crate::pipeline::PipelineDecodedFrame;
 
 pub(crate) fn write_y4m_stream_to_writer(
@@ -28,7 +28,6 @@ pub(crate) fn write_y4m_stream_to_writer(
     let mut seen_xlayer = None;
     let frame_rate_override = options.y4m_frame_rate_override();
     let mut spare = GrainPlanes::default();
-    let (backend, kernels) = (session.backend().backend(), session.kernels());
     crate::pipeline::emit_frames(
         source,
         options,
@@ -49,12 +48,10 @@ pub(crate) fn write_y4m_stream_to_writer(
             ensure_y4m_sample_bit_depth(&mut sample_bit_depth, bit_depth)?;
             let grain = output.output_grain(options);
             let mut y4m = (&mut writer, &mut target);
-            write_pipeline_display(
-                backend,
-                kernels,
+            spare.write_display(
+                session,
                 &frame,
                 grain,
-                &mut spare,
                 &mut y4m,
                 |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
                 |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),

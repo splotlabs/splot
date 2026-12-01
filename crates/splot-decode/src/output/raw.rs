@@ -12,7 +12,7 @@ use splot_recon::{DecodedFrame, DecodedFrameHashInput, ReconSample};
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
-use crate::output::film_grain::{GrainPlanes, write_pipeline_display};
+use crate::output::film_grain::GrainPlanes;
 
 pub(crate) fn write_raw_stream_from_plan(
     source: &mut dyn UnitSource,
@@ -21,7 +21,6 @@ pub(crate) fn write_raw_stream_from_plan(
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     let mut spare = GrainPlanes::default();
-    let (backend, kernels) = (session.backend().backend(), session.kernels());
     let mut seen_xlayer = None;
     crate::pipeline::emit_frames(
         source,
@@ -31,12 +30,10 @@ pub(crate) fn write_raw_stream_from_plan(
         |output| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let frame = output.ready_frame()?;
-            write_pipeline_display(
-                backend,
-                kernels,
+            spare.write_display(
+                session,
                 &frame,
                 output.output_grain(options),
-                &mut spare,
                 &mut *writer,
                 |writer, display| write_raw_frame(display, writer),
                 |writer, display| write_raw_frame(display, writer),
@@ -52,7 +49,6 @@ pub(crate) fn discard_raw_stream_from_plan(
     session: &crate::pipeline::DecodeSession,
 ) -> Result<()> {
     let mut spare = GrainPlanes::default();
-    let (backend, kernels) = (session.backend().backend(), session.kernels());
     crate::pipeline::emit_frames(
         source,
         options,
@@ -60,12 +56,10 @@ pub(crate) fn discard_raw_stream_from_plan(
         |_| Ok(()),
         |output| {
             let grain = output.output_grain(options);
-            write_pipeline_display(
-                backend,
-                kernels,
+            spare.write_display(
+                session,
                 &output.ready_frame()?,
                 grain,
-                &mut spare,
                 &mut (),
                 |(), _| Ok(()),
                 |(), _| Ok(()),
