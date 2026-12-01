@@ -318,9 +318,8 @@ fn adapt_row_lanes(
 /// whose low bits hold the `Para_Adjustment_List` row: `index | count << 7`.
 pub const CDF_COUNT_SHIFT: u32 = 7;
 const RATE_INDEX_MASK: i32 = (1 << CDF_COUNT_SHIFT) - 1;
-/// The adaptation states a rate table covers: every 7-bit index and 2-bit
-/// `count >> 4` time-interval bucket (`0..4`).
-const RATE_STATES: usize = 1 << (CDF_COUNT_SHIFT + 2);
+/// The adaptation states a rate table covers: every index and count below 64.
+const RATE_STATES: usize = 1 << (CDF_COUNT_SHIFT + 6);
 
 /// The § 8.2.6 adaptation rate `3 + timeInterval + n_term +
 /// Para_Adjustment_List[ index ][ timeInterval ]`, `n_term` being
@@ -338,10 +337,16 @@ const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
         } else {
             0
         };
-        let bucket = state >> CDF_COUNT_SHIFT;
-        let time_interval = if bucket >= 2 { 2 } else { bucket };
+        let count = state >> CDF_COUNT_SHIFT;
+        let time_interval = if count > 31 {
+            2
+        } else if count > 15 {
+            1
+        } else {
+            0
+        };
         let rate = 3 + time_interval as i32 + n_term + PARA_ADJUSTMENT_LIST[list][time_interval];
-        rates[state] = rate as u8 | ((bucket < 2) as u8) << CDF_COUNT_SHIFT;
+        rates[state] = rate as u8 | ((count < 32) as u8) << CDF_COUNT_SHIFT;
         state += 1;
     }
     rates
@@ -553,16 +558,28 @@ fn adapt_lanes<const N: usize>(
 }
 
 /// The [`adaptation_rates`] entry of a trusted `N`-ary row's state
-/// (§ 8.2.6), masked into the compacted table.
+/// (§ 8.2.6), masked into the table.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn trusted_rate<const N: usize>(state: u16) -> u32 {
-    let key = usize::from((state & RATE_INDEX_MASK as u16) | ((state >> 4) & 0x180));
-    u32::from(arity_rates::<N>()[key])
+    u32::from(arity_rates::<N>()[usize::from(state) & (RATE_STATES - 1)])
 }
 
 /// One in each 16-bit lane of a row word.
 const LANES: u64 = 0x0001_0001_0001_0001;
+
+/// `0xffff >> rate` in each probability lane of an `N`-ary row word, for the
+/// 4-bit shift rates `0..16`: the bits of a lane shifted right by the rate
+/// that came from the lane itself.
+const fn keep_lanes<const N: usize>() -> [u64; 16] {
+    let mut keep = [0; 16];
+    let mut rate = 0;
+    while rate < 16 {
+        keep[rate] = ((0xffff_u64 >> rate) * LANES) & probability_lanes::<N>();
+        rate += 1;
+    }
+    keep
+}
 
 /// The row-word lanes below a symbol, at most four.
 const LOWER_LANES: [u64; 8] = {
@@ -1483,10 +1500,11 @@ impl<'a> SymbolDecoder<'a> {
         self.ensure_buffered(15);
         if N == 2 {
             let r8 = self.range_hi >> 24;
-            let f = CDF_PROB_SCALE.saturating_sub(u32::from(cdf[0]));
+            let p = u32::from(cdf[0]);
+            let f = CDF_PROB_SCALE.saturating_sub(p);
             let pp = ((f >> EC_PROB_SHIFT) << 4) + PROB_INC_U32[0][0];
             let boundary = ((r8 * pp) >> 7) << 19;
-            let symbol = usize::from(self.dif < u64::from(boundary) << 32);
+            let symbol = u32::from(((self.dif >> 32) as u32) < boundary);
             let (cur, prev) = if symbol != 0 {
                 (0, boundary)
             } else {
@@ -1494,16 +1512,21 @@ impl<'a> SymbolDecoder<'a> {
             };
             #[cfg(feature = "entropy-observation")]
             if self.observe_entropy {
-                self.observe_cdf::<u16, N>(cdf, symbol as u32, cur, prev, update);
+                self.observe_cdf::<u16, N>(cdf, symbol, cur, prev, update);
             }
             self.consume(cur, prev);
             if update {
                 let state = cdf[1];
                 let rate = trusted_rate::<2>(state);
-                u16::adapt_probabilities(cdf, 2, rate & RATE_BITS, symbol);
+                let r = rate & RATE_BITS;
+                cdf[0] = if symbol != 0 {
+                    p.saturating_sub(p >> r)
+                } else {
+                    p + (f >> r)
+                } as u16;
                 cdf[1] = counted(state, rate);
             }
-            return symbol as u32;
+            return symbol;
         }
         if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
             return self
@@ -1585,7 +1608,7 @@ impl<'a> SymbolDecoder<'a> {
                 cdf[N - 1]
             };
             let rate = trusted_rate::<N>(state);
-            let keep = (0xffff_u64.wrapping_shr(rate) * LANES) & probability_lanes::<N>();
+            let keep = const { keep_lanes::<N>() }[rate as usize & 15];
             let (shrink, grow) = (
                 word.wrapping_shr(rate) & keep,
                 gap.wrapping_shr(rate) & keep,
