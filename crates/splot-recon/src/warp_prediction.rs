@@ -143,25 +143,6 @@ impl PreparedWarpPrediction {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn predict_block_into<T: ReconSample>(
-        &self,
-        reference: &ReferencePlaneView<'_, T>,
-        block_x: i32,
-        block_y: i32,
-        is_compound: bool,
-        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-    ) -> Result<()> {
-        self.predict_block_into_with(
-            crate::test_backend(),
-            reference,
-            block_x,
-            block_y,
-            is_compound,
-            output,
-        )
-    }
-
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
     ///
     /// # Errors
@@ -815,7 +796,13 @@ pub(crate) fn warp_predict_block<T: ReconSample>(
     is_compound: bool,
 ) -> Result<Vec<i32>> {
     let mut output = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-    warp_predict_block_into(reference, params, is_compound, &mut output)?;
+    warp_predict_block_into_with(
+        crate::test_backend(),
+        reference,
+        params,
+        is_compound,
+        &mut output,
+    )?;
     Ok(output.into())
 }
 
@@ -833,32 +820,6 @@ pub fn warp_predict_block_with<T: ReconSample>(
     let mut output = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
     warp_predict_block_into_with(backend, reference, params, is_compound, &mut output)?;
     Ok(output.into())
-}
-
-/// Writes one AV2 § 7.13.3.19 block-warp prediction into a caller-owned 8x8
-/// array.
-///
-/// The prediction semantics match [`warp_predict_block`], including the
-/// compound `InterRound1` selection and unclipped `i32` output. The output may
-/// be partially modified when a derived vertical filter phase is invalid.
-///
-/// # Errors
-/// Returns the same errors as [`warp_predict_block`].
-#[cfg(test)]
-pub(crate) fn warp_predict_block_into<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &WarpPredictBlockParams,
-    is_compound: bool,
-    output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-) -> Result<()> {
-    PreparedWarpPrediction::new(params)?.predict_block_into_with(
-        crate::test_backend(),
-        reference,
-        params.block_x,
-        params.block_y,
-        is_compound,
-        output,
-    )
 }
 
 /// [`warp_predict_block_into_with`] using caller-selected `backend`.

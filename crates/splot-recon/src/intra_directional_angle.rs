@@ -601,28 +601,6 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample
     )
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_middle_directional_angle_rect_idif_mrl_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
-    mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
-        output,
-        stride_samples,
-    )
-}
-
 /// Writes a luma IDIF middle directional prediction with AV2 §5.20.5.5
 /// `MrlIndex` using caller-selected `backend`.
 ///

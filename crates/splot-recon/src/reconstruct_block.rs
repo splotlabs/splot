@@ -85,32 +85,6 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     )
 }
 
-#[cfg(test)]
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_transform_block_residual_with_secondary<T: ReconSample>(
-    prediction: &[T],
-    quant: &[i32],
-    dequant_params: &DequantBlockParams,
-    transform: &InverseTransform2dOuter,
-    secondary: Option<&SecondaryInverseTransform>,
-    dequant_scratch: &mut [i32],
-    residual_scratch: &mut [i32],
-    out: &mut [T],
-) -> Result<()> {
-    reconstruct_transform_block_residual_with_secondary_and_backend(
-        crate::test_backend(),
-        crate::KernelSelection::default(),
-        prediction,
-        quant,
-        dequant_params,
-        transform,
-        secondary,
-        dequant_scratch,
-        residual_scratch,
-        out,
-    )
-}
-
 /// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary
 /// inverse transform using `backend` and the wider kernels of `kernels`.
 ///
@@ -152,24 +126,6 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
         out,
     )?;
     Ok(())
-}
-
-#[cfg(test)]
-#[inline]
-pub(crate) fn dequantize_with_secondary(
-    params: &DequantBlockParams,
-    quant: &[i32],
-    secondary: Option<&SecondaryInverseTransform>,
-    dequant: &mut [i32],
-) -> Result<usize> {
-    dequantize_with_secondary_and_backend(
-        crate::test_backend(),
-        crate::KernelSelection::default(),
-        params,
-        quant,
-        secondary,
-        dequant,
-    )
 }
 
 /// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional
@@ -465,16 +421,27 @@ mod tests {
                         *value = (seed >> 20) as i32 % 300 - 150;
                     }
                     let (mut fast, mut slow) = (vec![7; w * h], vec![0; w * h]);
-                    let len =
-                        dequantize_with_secondary(&params, &quant, Some(&secondary), &mut fast)
-                            .unwrap();
+                    let len = dequantize_with_secondary_and_backend(
+                        crate::test_backend(),
+                        crate::KernelSelection::default(),
+                        &params,
+                        &quant,
+                        Some(&secondary),
+                        &mut fast,
+                    )
+                    .unwrap();
                     let coded =
                         crate::dequant_process::dequantize_block(&params, &quant, &mut slow)
                             .unwrap();
-                    let slow_len = crate::secondary_transform::secondary_inverse_transform_prefix(
-                        &mut slow, coded, &secondary,
-                    )
-                    .unwrap();
+                    let slow_len =
+                        crate::secondary_transform::secondary_inverse_transform_prefix_with(
+                            crate::test_backend(),
+                            crate::KernelSelection::default(),
+                            &mut slow,
+                            coded,
+                            &secondary,
+                        )
+                        .unwrap();
                     assert_eq!(fast[..len], slow[..len], "{w}x{h} {bit_depth:?}");
                     assert!(slow[len..slow_len].iter().all(|&v| v == 0));
                 }
@@ -498,15 +465,6 @@ mod tests {
 
         let (mut deq_a, mut res_a, mut out_a) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
         let (mut deq_b, mut res_b, mut out_b) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
-        reconstruct_transform_block_residual(
-            &pred, &quant, &params, &transform, &mut deq_a, &mut res_a, &mut out_a,
-        )
-        .unwrap();
-        reconstruct_transform_block_residual_with(
-            backend, &pred, &quant, &params, &transform, &mut deq_b, &mut res_b, &mut out_b,
-        )
-        .unwrap();
-        assert_eq!(out_b, out_a);
 
         let sec = SecondaryInverseTransform {
             w: 8,
@@ -518,7 +476,9 @@ mod tests {
             transpose: false,
             bit_depth: BitDepth::Eight,
         };
-        reconstruct_transform_block_residual_with_secondary(
+        reconstruct_transform_block_residual_with_secondary_and_backend(
+            crate::test_backend(),
+            crate::KernelSelection::default(),
             &pred,
             &quant,
             &params,
@@ -551,7 +511,15 @@ mod tests {
             qm_offset: 0,
             user: None,
         });
-        let len_a = dequantize_with_secondary(&qm_params, &quant, Some(&sec), &mut deq_a).unwrap();
+        let len_a = dequantize_with_secondary_and_backend(
+            crate::test_backend(),
+            crate::KernelSelection::default(),
+            &qm_params,
+            &quant,
+            Some(&sec),
+            &mut deq_a,
+        )
+        .unwrap();
         let len_b = dequantize_with_secondary_and_backend(
             backend,
             kernels,

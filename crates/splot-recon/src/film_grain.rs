@@ -64,23 +64,6 @@ pub fn apply_film_grain<T: ReconSample>(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn apply_film_grain_into<T: ReconSample>(
-    frame: &DecodedFrame<T>,
-    model: &FilmGrainModel,
-    grain_seed: u16,
-    spare: FramePlaneSamples<T>,
-) -> Result<DecodedFrame<T>> {
-    apply_film_grain_into_with(
-        crate::test_backend(),
-        crate::KernelSelection::default(),
-        frame,
-        model,
-        grain_seed,
-        spare,
-    )
-}
-
 /// [`apply_film_grain_into`] using the caller's startup-selected static
 /// SIMD backend `backend`.
 ///

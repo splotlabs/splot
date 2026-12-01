@@ -43,9 +43,6 @@ use fearless_simd::{
 use crate::ReconSample;
 use splot_core::simd::SimdBackend;
 
-mod direction_backend;
-pub use direction_backend::cdef_direction_padded_with;
-
 /// AV2 § 7.18.2 `Div_Table[9]`: reciprocal-scaling weights for the direction cost.
 const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
 
@@ -108,32 +105,32 @@ pub fn cdef_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
     ))
 }
 
-/// AV2 § 7.18.2 CDEF direction process over the interior padded block layout.
-#[cfg(test)]
-pub(crate) fn cdef_direction_padded(
+#[inline]
+pub(crate) fn cdef_direction_with_stride<const STRIDE: usize, const AREA: usize>(
+    backend: SimdBackend,
+    pad: &[u16; AREA],
+    coeff_shift: u32,
+) -> (usize, i32) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = backend.avx2_token() {
+        return splot_core::in_scope!(avx2, {
+            let rows = cdef_direction_input::<_, STRIDE, _>(avx2, pad, coeff_shift);
+            cdef_direction_avx2(avx2, rows)
+        });
+    }
+    splot_core::with_simd!(backend, simd => {
+        cdef_direction_rows(simd, cdef_direction_input::<_, STRIDE, _>(simd, pad, coeff_shift))
+    })
+}
+
+/// AV2 § 7.18.2 CDEF direction search over the interior padded block layout
+/// using the caller's startup-selected SIMD backend `backend`.
+pub fn cdef_direction_padded_with(
+    backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
     coeff_shift: u32,
 ) -> (usize, i32) {
-    cdef_direction_padded_with(crate::test_backend(), pad, coeff_shift)
-}
-
-/// [`cdef_direction_padded`] for a block of a luma segment, as
-/// [`CdefLumaSegment::block`] gives it.
-#[cfg(test)]
-pub(crate) fn cdef_direction_segment(
-    pad: &[u16; CDEF_SEGMENT_BLOCK_AREA],
-    coeff_shift: u32,
-) -> (usize, i32) {
-    let backend = crate::test_backend();
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = backend.avx2_token() {
-        let rows = cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(avx2, pad, coeff_shift);
-        return cdef_direction_avx2(avx2, rows);
-    }
-    splot_core::with_simd!(backend, simd => cdef_direction_rows(
-        simd,
-        cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(simd, pad, coeff_shift),
-    ))
+    cdef_direction_with_stride::<CDEF_PADDED_SIDE, CDEF_PADDED_AREA>(backend, pad, coeff_shift)
 }
 
 /// The eight pre-shifted rows of the block at row 2, column 2 of `pad`.
@@ -1370,26 +1367,6 @@ pub(crate) fn cdef_filter_block_interior_to<T: ReconSample>(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn cdef_filter_block_interior_to_valid_stride<T: ReconSample>(
-    pad: &[u16; CDEF_PADDED_AREA],
-    w: usize,
-    h: usize,
-    filter: &CdefBlockFilter,
-    out: &mut [T],
-    out_stride: usize,
-) -> bool {
-    cdef_filter_block_interior_to_valid_stride_with(
-        crate::test_backend(),
-        pad,
-        w,
-        h,
-        filter,
-        out,
-        out_stride,
-    )
-}
-
 /// SIMD CDEF filtering for an interior block written to an already-validated output view.
 #[doc(hidden)]
 pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
@@ -1406,26 +1383,6 @@ pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
             simd, pad, w, h, filter, out, out_stride,
         )
     })
-}
-
-#[cfg(test)]
-pub(crate) fn cdef_filter_block_boundary_to_valid_stride<T: ReconSample>(
-    pad: &[u16; CDEF_PADDED_AREA],
-    w: usize,
-    h: usize,
-    filter: &CdefBlockFilter,
-    out: &mut [T],
-    out_stride: usize,
-) -> bool {
-    cdef_filter_block_boundary_to_valid_stride_with(
-        crate::test_backend(),
-        pad,
-        w,
-        h,
-        filter,
-        out,
-        out_stride,
-    )
 }
 
 /// SIMD CDEF filtering for a padded boundary block using `backend`.
@@ -1541,28 +1498,6 @@ pub const CDEF_PAIR_STRIDE: usize = 16;
 /// Sample count of one interleaved chroma-pair filter result: four rows of four
 /// U and four V samples, U and V alternating.
 pub const CDEF_PAIR_OUTPUT: usize = 32;
-
-/// AV2 § 7.18.3 CDEF over one 4x4 chroma block of both chroma planes at once.
-///
-/// The two chroma planes of a block share every § 7.18.1 filter parameter, and
-/// the § 7.18.3 kernel is per sample, so filtering them as one 16-lane vector is
-/// the same arithmetic as two 8-lane vectors. `pad` holds the two planes'
-/// neighbourhoods interleaved at `CDEF_PAIR_STRIDE` lanes per row, sample
-/// `(col, row)` of plane `p` at `row * CDEF_PAIR_STRIDE + col * 2 + p`, so a
-/// lane pair carries one position of both planes and every tap displacement is
-/// the § 7.18.3 one with its column term doubled. `out` receives the filtered
-/// `4 x 4` block in the same interleaved order.
-///
-/// Returns `false` when `h` exceeds the four rows the scratch covers.
-#[cfg(test)]
-pub(crate) fn cdef_filter_block_chroma_pair(
-    pad: &[u16; CDEF_PADDED_AREA],
-    h: usize,
-    filter: &CdefBlockFilter,
-    out: &mut [u16; CDEF_PAIR_OUTPUT],
-) -> bool {
-    cdef_filter_block_chroma_pair_with(crate::test_backend(), pad, h, filter, out)
-}
 
 /// Variant of [`cdef_filter_block_chroma_pair`] using the caller's
 /// startup-selected SIMD backend `backend`.
@@ -1763,7 +1698,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                cdef_direction_padded(&pad, 0),
+                cdef_direction_padded_with(crate::test_backend(), &pad, 0),
                 expected,
                 "padded case {case}"
             );
@@ -1786,7 +1721,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                cdef_direction_padded(&pad, coeff_shift),
+                cdef_direction_padded_with(crate::test_backend(), &pad, coeff_shift),
                 cdef_direction(&block),
                 "coeff_shift={coeff_shift}"
             );
@@ -1994,7 +1929,8 @@ mod tests {
                     coeff_shift: 2,
                 };
                 let mut output = [u16::MAX; 88];
-                assert!(cdef_filter_block_boundary_to_valid_stride(
+                assert!(cdef_filter_block_boundary_to_valid_stride_with(
+                    crate::test_backend(),
                     &pad,
                     8,
                     8,
@@ -2038,7 +1974,8 @@ mod tests {
                     coeff_shift: 2,
                 };
                 let mut output = [u16::MAX; 80];
-                assert!(cdef_filter_block_boundary_to_valid_stride(
+                assert!(cdef_filter_block_boundary_to_valid_stride_with(
+                    crate::test_backend(),
                     &pad,
                     w,
                     h,
@@ -2093,7 +2030,8 @@ mod tests {
                     coeff_shift,
                 };
                 let mut paired = [0u16; CDEF_PAIR_OUTPUT];
-                assert!(cdef_filter_block_chroma_pair(
+                assert!(cdef_filter_block_chroma_pair_with(
+                    crate::test_backend(),
                     &pair,
                     4,
                     &filter,
@@ -2101,7 +2039,8 @@ mod tests {
                 ));
                 for (plane, single) in planes.iter().enumerate() {
                     let mut expected = [0u16; 64];
-                    assert!(cdef_filter_block_interior_to_valid_stride(
+                    assert!(cdef_filter_block_interior_to_valid_stride_with(
+                        crate::test_backend(),
                         single,
                         4,
                         4,
@@ -2187,8 +2126,12 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    cdef_direction_segment(luma_block, coeff_shift),
-                    cdef_direction_padded(&single, coeff_shift)
+                    cdef_direction_with_stride::<CDEF_SEGMENT_STRIDE, CDEF_SEGMENT_BLOCK_AREA>(
+                        crate::test_backend(),
+                        luma_block,
+                        coeff_shift,
+                    ),
+                    cdef_direction_padded_with(crate::test_backend(), &single, coeff_shift)
                 );
                 for dir in 0..8 {
                     for (pri_str, sec_str) in [(0, 0), (12, 0), (0, 8), (12, 8), (16, 4), (5, 3)] {
@@ -2200,8 +2143,14 @@ mod tests {
                             coeff_shift,
                         };
                         let mut want = [0u16; 80];
-                        assert!(cdef_filter_block_interior_to_valid_stride(
-                            &single, 8, 8, &filter, &mut want, 10
+                        assert!(cdef_filter_block_interior_to_valid_stride_with(
+                            crate::test_backend(),
+                            &single,
+                            8,
+                            8,
+                            &filter,
+                            &mut want,
+                            10
                         ));
                         for use_range in [false, true] {
                             let mut got = [0u16; 80];
@@ -2215,7 +2164,8 @@ mod tests {
                         assert!(cdef_filter_block_chroma_pair_segment(
                             &pair, block, &filter, &mut got
                         ));
-                        assert!(cdef_filter_block_chroma_pair(
+                        assert!(cdef_filter_block_chroma_pair_with(
+                            crate::test_backend(),
                             &single_pair,
                             4,
                             &filter,
@@ -2338,8 +2288,12 @@ mod tests {
                         assert!(cdef_filter_block_chroma_pair_segment(
                             &segment, 0, &filter, &mut got
                         ));
-                        assert!(cdef_filter_block_chroma_pair(
-                            &single, 4, &filter, &mut want
+                        assert!(cdef_filter_block_chroma_pair_with(
+                            crate::test_backend(),
+                            &single,
+                            4,
+                            &filter,
+                            &mut want
                         ));
                         assert_eq!(got, want, "spread={spread} dir={dir} pri={pri_str}");
                     }
@@ -2467,8 +2421,14 @@ mod tests {
                         };
                         let mut out = [u16::MAX; 64];
                         assert!(if boundary {
-                            cdef_filter_block_boundary_to_valid_stride(
-                                &pad, 8, 8, &filter, &mut out, 8,
+                            cdef_filter_block_boundary_to_valid_stride_with(
+                                crate::test_backend(),
+                                &pad,
+                                8,
+                                8,
+                                &filter,
+                                &mut out,
+                                8,
                             )
                         } else {
                             cdef_filter_block_interior_to(&pad, 8, 8, &filter, &mut out, 8)

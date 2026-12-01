@@ -22,7 +22,7 @@ use crate::PlaneId;
 use crate::dequant::quantizer_value;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::PaddedRows;
-use crate::lr_madd::{LrBackend, LrSimdOp, TypedLr};
+use crate::lr_madd::{LrBackend, LrSimdOp};
 use crate::math::{round2_i32, round2_signed_i32};
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 use crate::wienerns_filter::{FlatChunks, LumaSimdOutput, LumaSimdSource};
@@ -382,7 +382,7 @@ where
         context: "PC-Wiener SIMD backend",
     })?;
     classify_grid_from_cache(
-        TypedLr(backend),
+        backend,
         params,
         cell_cols,
         cell_rows,
@@ -414,7 +414,7 @@ where
     FT: FnMut(PcWienerTxSkipLookup) -> Result<i32>,
 {
     classify_grid_padded_mapped_into(
-        TypedLr(crate::test_backend()),
+        crate::test_backend(),
         params,
         cell_cols,
         cell_rows,
@@ -483,15 +483,7 @@ where
     FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
 {
     classify_grid_padded_classes_with_backend(
-        TypedLr(backend),
-        params,
-        cell_cols,
-        cell_rows,
-        source,
-        tx_skip,
-        subclasses,
-        scratch,
-        output,
+        backend, params, cell_cols, cell_rows, source, tx_skip, subclasses, scratch, output,
     )
 }
 
@@ -1793,7 +1785,7 @@ pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     params: &PcWienerFilter<'_>,
     source: &PcWienerPaddedSource<'_, T>,
 ) -> Result<()> {
-    pc_wiener_filter_block_padded_with_backend(TypedLr(backend), output, params, source)
+    pc_wiener_filter_block_padded_with_backend(backend, output, params, source)
 }
 
 fn pc_wiener_filter_block_padded_with_backend<L: LrBackend, T: ReconSample>(

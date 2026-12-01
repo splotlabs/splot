@@ -281,7 +281,7 @@ fn byte_search_window_and_sads_match_the_general_path() {
                     u32::from(texture[at(corners[0])].abs_diff(texture[at(corners[1])]))
                 })
                 .sum();
-            let sad = refinemv_area_sad_u8([&view; 2], corners, [w, h]);
+            let sad = refinemv_area_sad_u8_with(crate::test_backend(), [&view; 2], corners, [w, h]);
             assert_eq!(sad, Some(scalar), "{w}x{h} {corners:?}");
         }
     }
@@ -379,7 +379,8 @@ fn byte_bilinear_blocks_match_the_general_path() {
                 let mut expected = vec![0x5a5au16; stride * size[1]];
                 subpel_predict_block_strided_into(&view, &params, &mut expected, stride).unwrap();
                 let mut actual = vec![0x5a5au16; stride * size[1]];
-                assert!(subpel_predict_bilinear_u8(
+                assert!(subpel_predict_bilinear_u8_with(
+                    crate::test_backend(),
                     &view,
                     &params,
                     &mut actual,
@@ -394,7 +395,13 @@ fn byte_bilinear_blocks_match_the_general_path() {
         last_x: 39,
         ..params(32, 4, 7, [8, 8])
     };
-    assert!(!subpel_predict_bilinear_u8(&view, &clamped, &mut output, 8));
+    assert!(!subpel_predict_bilinear_u8_with(
+        crate::test_backend(),
+        &view,
+        &clamped,
+        &mut output,
+        8
+    ));
 }
 
 /// 4x4 and 8x8 put and compound cells whose windows cross tighter clip
@@ -554,7 +561,8 @@ fn block_entries_match<T: ReconSample>(bit_depth: BitDepth) {
                     crate::CurrentFrameWorkspace::<T>::new(info, T::default()).unwrap();
                 let mut surface = crate::CurrentFrameSurface::Frame(&mut workspace);
                 let written = if compound {
-                    subpel_compound_block(
+                    subpel_compound_block_with(
+                        crate::test_backend(),
                         &mut surface,
                         interp,
                         6,
@@ -565,7 +573,8 @@ fn block_entries_match<T: ReconSample>(bit_depth: BitDepth) {
                         )),
                     )
                 } else {
-                    subpel_put_block(
+                    subpel_put_block_with(
+                        crate::test_backend(),
                         &mut surface,
                         interp,
                         (&views[0][0], put(0, 0)),

@@ -373,17 +373,6 @@ pub fn wedge_mask_unit(
     Ok(unit)
 }
 
-#[cfg(test)]
-pub(crate) fn wedge_mask_into(
-    mask: &mut [u8],
-    size: (usize, usize),
-    luma: (usize, usize),
-    wedge: (usize, bool),
-    sub: (u32, u32),
-) -> Result<()> {
-    wedge_mask_into_with(crate::test_backend(), mask, size, luma, wedge, sub)
-}
-
 /// Writes the wedge mask of a `luma` block for a `w x h` plane block, as
 /// § 7.13.3.30 subsamples it by `(sub_x, sub_y)`, into the packed `mask`
 /// using caller-selected `backend`.
@@ -469,36 +458,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     ) -> Result<()> {
         let (rect, target) = self.interintra_target_rect(plane, x, y, size, intra.len())?;
         target.blend_smooth_interintra_rect(backend, rect, size, mode, intra)
-    }
-
-    #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn blend_wedge_interintra_rect(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        luma_width: usize,
-        luma_height: usize,
-        wedge_index: usize,
-        sub_x: u32,
-        sub_y: u32,
-        intra: &[T],
-    ) -> Result<()> {
-        self.blend_wedge_interintra_rect_with(
-            crate::test_backend(),
-            plane,
-            x,
-            y,
-            size,
-            luma_width,
-            luma_height,
-            wedge_index,
-            sub_x,
-            sub_y,
-            intra,
-        )
     }
 
     /// Blends caller-supplied intra prediction samples over the in-storage inter
@@ -744,17 +703,6 @@ fn blend_interintra_u16<S: Simd>(
 }
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    #[cfg(test)]
-    pub(crate) fn apply_bawp_rect(
-        &mut self,
-        plane: PlaneId,
-        rect: crate::PlaneRect,
-        alpha: i16,
-        beta: i32,
-    ) -> Result<()> {
-        self.apply_bawp_rect_with(crate::test_backend(), plane, rect, alpha, beta)
-    }
-
     /// AV2 § 7.13.3.25 block adaptive weighted prediction application using
     /// caller-selected `backend`: `CurrFrame = Clip1((orig * alpha + beta) >> 8)`
     /// in place over the rect, dropping frame-edge overhang like the
@@ -1030,8 +978,15 @@ mod tests {
                     for (sub_x, sub_y) in [(0, 0), (1, 0), (1, 1)] {
                         let (w, h) = (lw >> sub_x, lh >> sub_y);
                         let wedge = (index, sign);
-                        wedge_mask_into(&mut mask, (w, h), (lw, lh), wedge, (sub_x, sub_y))
-                            .unwrap();
+                        wedge_mask_into_with(
+                            crate::test_backend(),
+                            &mut mask,
+                            (w, h),
+                            (lw, lh),
+                            wedge,
+                            (sub_x, sub_y),
+                        )
+                        .unwrap();
                         for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
                             let want =
                                 wedge_mask_plane_sample(lw, lh, index, sign, sub_x, sub_y, x, y);
@@ -1047,8 +1002,28 @@ mod tests {
         }
         assert!(wedge_mask_rows(8, 8, MAX_WEDGE_TYPES, false).is_err());
         assert!(wedge_mask_rows(128, 128, 0, false).is_err());
-        assert!(wedge_mask_into(&mut mask[..63], (8, 8), (8, 8), (0, false), (0, 0)).is_err());
-        assert!(wedge_mask_into(&mut mask, (8, 8), (8, 8), (0, false), (1, 1)).is_err());
+        assert!(
+            wedge_mask_into_with(
+                crate::test_backend(),
+                &mut mask[..63],
+                (8, 8),
+                (8, 8),
+                (0, false),
+                (0, 0)
+            )
+            .is_err()
+        );
+        assert!(
+            wedge_mask_into_with(
+                crate::test_backend(),
+                &mut mask,
+                (8, 8),
+                (8, 8),
+                (0, false),
+                (1, 1)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1107,7 +1082,8 @@ mod tests {
                 } else {
                     let wedge = blend - modes.len();
                     workspace
-                        .blend_wedge_interintra_rect(
+                        .blend_wedge_interintra_rect_with(
+                            crate::test_backend(),
                             PlaneId::Y,
                             0,
                             0,
@@ -1238,7 +1214,8 @@ mod tests {
                                     .unwrap()
                             };
                             workspace
-                                .blend_wedge_interintra_rect(
+                                .blend_wedge_interintra_rect_with(
+                                    crate::test_backend(),
                                     PlaneId::Y,
                                     x,
                                     y,
@@ -1291,7 +1268,13 @@ mod tests {
                 let frame = (w + 3, h + 1);
                 let (mut workspace, mut want) = noisy_workspace::<T>(bit_depth, frame, w as u32);
                 let rect = PlaneRect::new(3, 1, w + 4, h).unwrap();
-                let scaled = workspace.apply_bawp_rect(PlaneId::Y, rect, alpha, beta);
+                let scaled = workspace.apply_bawp_rect_with(
+                    crate::test_backend(),
+                    PlaneId::Y,
+                    rect,
+                    alpha,
+                    beta,
+                );
                 assert_eq!(scaled.is_ok(), w % 4 == 0, "{w}x{h}");
                 for (i, sample) in want.iter_mut().enumerate() {
                     if w % 4 != 0 {
@@ -1349,133 +1332,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        let mut wcompat = vec![0u8; 8 * 8];
-        let mut wtyped = vec![0u8; 8 * 8];
-        wedge_mask_into(&mut wcompat, (8, 8), (16, 16), (3, true), (1, 1)).unwrap();
-        wedge_mask_into_with(backend, &mut wtyped, (8, 8), (16, 16), (3, true), (1, 1)).unwrap();
-        assert_eq!(wtyped, wcompat);
-
-        let storage = PlaneSize::new(32, 32).unwrap();
-        let visible = PlaneRect::new(0, 0, 32, 32).unwrap();
-        let info8 = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Eight,
-            PixelFormat::Yuv420,
-            storage,
-            visible,
-        )
-        .unwrap();
-        let mut ws8_a = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
-        let mut ws8_b = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
-        let size = IntraRectBlockSize::new(3, 3).unwrap();
-        let intra8: Vec<u8> = (0..64).map(|i| ((i * 23 + 9) % 256) as u8).collect();
-        ws8_a
-            .blend_smooth_interintra_rect(PlaneId::Y, 8, 8, size, InterIntraMode::Smooth, &intra8)
-            .unwrap();
-        ws8_b
-            .blend_smooth_interintra_rect_with(
-                backend,
-                PlaneId::Y,
-                8,
-                8,
-                size,
-                InterIntraMode::Smooth,
-                &intra8,
-            )
-            .unwrap();
-        ws8_a
-            .blend_wedge_interintra_rect(
-                PlaneId::U,
-                4,
-                4,
-                IntraRectBlockSize::new(2, 2).unwrap(),
-                8,
-                8,
-                2,
-                1,
-                1,
-                &intra8[..16],
-            )
-            .unwrap();
-        ws8_b
-            .blend_wedge_interintra_rect_with(
-                backend,
-                PlaneId::U,
-                4,
-                4,
-                IntraRectBlockSize::new(2, 2).unwrap(),
-                8,
-                8,
-                2,
-                1,
-                1,
-                &intra8[..16],
-            )
-            .unwrap();
-        let rect16 = PlaneRect::new(0, 0, 16, 16).unwrap();
-        ws8_a.apply_bawp_rect(PlaneId::Y, rect16, 12, 320).unwrap();
-        ws8_b
-            .apply_bawp_rect_with(backend, PlaneId::Y, rect16, 12, 320)
-            .unwrap();
-        assert_eq!(
-            ws8_b.samples(PlaneId::Y).unwrap(),
-            ws8_a.samples(PlaneId::Y).unwrap()
-        );
-        assert_eq!(
-            ws8_b.samples(PlaneId::U).unwrap(),
-            ws8_a.samples(PlaneId::U).unwrap()
-        );
-
-        let info10 = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Ten,
-            PixelFormat::Monochrome,
-            storage,
-            visible,
-        )
-        .unwrap();
-        let mut ws10_a = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
-        let mut ws10_b = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
-        let intra10: Vec<u16> = (0..64).map(|i| ((i * 89 + 17) % 1024) as u16).collect();
-        ws10_a
-            .blend_smooth_interintra_rect(
-                PlaneId::Y,
-                0,
-                0,
-                size,
-                InterIntraMode::Horizontal,
-                &intra10,
-            )
-            .unwrap();
-        ws10_b
-            .blend_smooth_interintra_rect_with(
-                backend,
-                PlaneId::Y,
-                0,
-                0,
-                size,
-                InterIntraMode::Horizontal,
-                &intra10,
-            )
-            .unwrap();
-        ws10_a
-            .apply_bawp_rect(PlaneId::Y, rect16, -9, -150)
-            .unwrap();
-        ws10_b
-            .apply_bawp_rect_with(backend, PlaneId::Y, rect16, -9, -150)
-            .unwrap();
-        assert_eq!(
-            ws10_b.samples(PlaneId::Y).unwrap(),
-            ws10_a.samples(PlaneId::Y).unwrap()
-        );
     }
 }

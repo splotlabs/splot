@@ -564,28 +564,6 @@ impl InverseTransformAdd {
             && self.add_with(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn add_onto<T: ReconSample>(
-        self,
-        prediction: &[T],
-        coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_onto_with(
-            crate::test_backend(),
-            prediction,
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
     /// Writes the `w x h` block `prediction` (rows `w` apart) into the block
     /// at the start of `dst`, rows `stride` apart, checking sample range with `backend`.
     #[inline]
@@ -606,18 +584,6 @@ impl InverseTransformAdd {
             None => bit_depth == BitDepth::Eight,
         };
         self.write_prediction_checked(prediction, dst, stride, in_range)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn put_prediction<T: ReconSample>(
-        self,
-        prediction: &[T],
-        bit_depth: BitDepth,
-        dst: &mut [T],
-        stride: usize,
-    ) -> bool {
-        self.put_prediction_with(crate::test_backend(), prediction, bit_depth, dst, stride)
     }
 
     #[inline]
@@ -759,26 +725,6 @@ impl InverseTransformAdd {
         ))
     }
 
-    #[cfg(test)]
-    pub(crate) fn add_secondary<T: ReconSample>(
-        self,
-        (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
-        quant: &[i32],
-        dequant: &mut [i32],
-        (dst, stride): (&mut [T], usize),
-        scratch: &mut InverseTransformAddScratch,
-    ) -> crate::Result<bool> {
-        self.add_secondary_with(
-            crate::test_backend(),
-            crate::KernelSelection::default(),
-            (quantizers, secondary),
-            quant,
-            dequant,
-            (dst, stride),
-            scratch,
-        )
-    }
-
     /// Runs `t` over `input` into the tile, then adds it to the `u8` or
     /// `u16` block at the start of `dst`.
     fn run_add<T: ReconSample>(
@@ -874,19 +820,6 @@ impl InverseTransformAdd {
         let row = round(dc * 64, self.row_shift).clamp(-row_bound, row_bound - 1);
         Some(round(row * 64, self.col_shift).clamp(-col_bound, col_bound - 1))
     }
-}
-
-/// Runs the transform of `dequant` (a whole-row prefix of the `w * h` block)
-/// into the `w * h` `residual`, or returns `false` with nothing written when
-/// the shape has no lane form.
-#[cfg(test)]
-pub(crate) fn inverse_transform_2d_8bit(
-    t: Transform8,
-    dequant: &[i32],
-    residual: &mut [i32],
-    scratch: &mut [i32; 32 * 32],
-) -> bool {
-    inverse_transform_2d_8bit_with(crate::test_backend(), t, dequant, residual, scratch)
 }
 
 #[inline]
@@ -1642,50 +1575,16 @@ mod tests {
 
         let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
         let (backend, kernels) = (resolved.backend(), crate::KernelSelection::of(resolved));
-        let dq = FlatDequant {
-            dc: 12,
-            ac: 9,
-            denom_shift: 1,
-        };
         for (w_log2, h_log2) in [(3, 3), (4, 3), (4, 4)] {
             let add = InverseTransformAdd::new(0, w_log2, h_log2, false).unwrap();
             let w = add.w();
             let h = add.h();
             let stride = w + 5;
             let len = (h - 1) * stride + w;
-            let coeffs: Vec<i32> = (0..w * h)
-                .map(|i| {
-                    if i < 12 {
-                        ((i as i32 * 17) % 91) - 45
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-
-            let pred_u8: Vec<u8> = (0..w * h).map(|i| ((i * 29 + 11) % 251) as u8).collect();
             let mut compat_u8 = vec![7u8; len];
             let mut typed_u8 = vec![7u8; len];
             let mut scratch_a = Box::new([[0i32; 32 * 32]; 2]);
             let mut scratch_b = Box::new([[0i32; 32 * 32]; 2]);
-            assert!(add.add_onto(
-                &pred_u8,
-                &coeffs,
-                (Some(dq), BitDepth::Eight),
-                &mut compat_u8,
-                stride,
-                &mut scratch_a,
-            ));
-            assert!(add.add_onto_with(
-                backend,
-                &pred_u8,
-                &coeffs,
-                (Some(dq), BitDepth::Eight),
-                &mut typed_u8,
-                stride,
-                &mut scratch_b,
-            ));
-            assert_eq!(typed_u8, compat_u8);
 
             let sec = SecondaryInverseTransform {
                 w,
@@ -1737,7 +1636,9 @@ mod tests {
             let mut deq_a = vec![0i32; w * h];
             let mut deq_b = vec![0i32; w * h];
             assert!(
-                add.add_secondary(
+                add.add_secondary_with(
+                    crate::test_backend(),
+                    crate::KernelSelection::default(),
                     ((8, 12, 2), &sec),
                     &quant,
                     &mut deq_a,
@@ -1759,84 +1660,6 @@ mod tests {
                 .unwrap()
             );
             assert_eq!(typed_u8, compat_u8);
-
-            let pred_u16: Vec<u16> = (0..w * h).map(|i| ((i * 113 + 7) % 1020) as u16).collect();
-            let dc_only = [37i32; 1];
-            let mut compat_u16 = vec![3u16; len];
-            let mut typed_u16 = vec![3u16; len];
-            assert!(add.put_prediction(&pred_u16, BitDepth::Ten, &mut compat_u16, stride,));
-            assert!(add.put_prediction_with(
-                backend,
-                &pred_u16,
-                BitDepth::Ten,
-                &mut typed_u16,
-                stride,
-            ));
-            assert!(add.add(
-                &dc_only,
-                (Some(dq), BitDepth::Ten),
-                &mut compat_u16,
-                stride,
-                &mut scratch_a,
-            ));
-            assert!(add.add_with(
-                backend,
-                &dc_only,
-                (Some(dq), BitDepth::Ten),
-                &mut typed_u16,
-                stride,
-                &mut scratch_b,
-            ));
-            assert_eq!(typed_u16, compat_u16);
-
-            assert!(add.add_onto(
-                &pred_u16,
-                &coeffs,
-                (Some(dq), BitDepth::Ten),
-                &mut compat_u16,
-                stride,
-                &mut scratch_a,
-            ));
-            assert!(add.add_onto_with(
-                backend,
-                &pred_u16,
-                &coeffs,
-                (Some(dq), BitDepth::Ten),
-                &mut typed_u16,
-                stride,
-                &mut scratch_b,
-            ));
-            assert_eq!(typed_u16, compat_u16);
-
-            let t = Transform8 {
-                bit_depth: BitDepth::Eight,
-                row: InverseTransform2dDim::Kernel(InverseTransform1dType::Dct),
-                col: InverseTransform2dDim::Kernel(InverseTransform1dType::Dct),
-                w,
-                h,
-                rescale: w != h,
-                row_shift: 7,
-                col_shift: 10,
-                dequant: Some(dq),
-            };
-            let mut res_a = vec![0i32; w * h];
-            let mut res_b = vec![0i32; w * h];
-            let mut scratch_r_a = [0i32; 32 * 32];
-            let mut scratch_r_b = [0i32; 32 * 32];
-            assert!(inverse_transform_2d_8bit(
-                t,
-                &coeffs,
-                &mut res_a,
-                &mut scratch_r_a,
-            ));
-            assert!(inverse_transform_2d_8bit_with(
-                backend,
-                t,
-                &coeffs,
-                &mut res_b,
-                &mut scratch_r_b,
-            ));
-            assert_eq!(res_b, res_a);
         }
     }
 }

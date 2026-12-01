@@ -53,13 +53,11 @@ pub use cell::{CompoundCells, subpel_compound_cells_with};
 #[cfg(test)]
 pub(crate) use copy::blend_compound_average_equal;
 pub use copy::{blend_compound_average_weighted, blend_compound_average_weighted_sample};
+#[cfg(test)]
+pub(crate) use fullpel_u8::subpel_predict_block_strided_into_u8;
 pub use fullpel_u8::{
     UnscaledPut, subpel_compound_block_with, subpel_predict_block_strided_into_u8_with,
     subpel_put_block_with,
-};
-#[cfg(test)]
-pub(crate) use fullpel_u8::{
-    subpel_compound_block, subpel_predict_block_strided_into_u8, subpel_put_block,
 };
 #[cfg(test)]
 pub(crate) use refinemv_window::refinemv_search_windows;
@@ -67,10 +65,6 @@ pub use refinemv_window::{REFINEMV_SEARCH_AREA, WindowSample, refinemv_search_wi
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
 };
-#[cfg(test)]
-pub(crate) use search_window::{refinemv_area_sad_u8, subpel_predict_bilinear_u8};
-#[cfg(test)]
-pub(crate) use tip_overlap::subpel_predict_12x12_bilinear_overlap_into;
 pub use tip_overlap::{BilinearOverlapCarry, subpel_predict_12x12_bilinear_overlap_into_with};
 
 /// AV2 § 3 `SCALE_SUBPEL_BITS`: number of fractional bits in the 1/1024-sample

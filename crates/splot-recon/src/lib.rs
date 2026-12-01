@@ -21,9 +21,7 @@ pub(crate) fn auto_backend() -> Option<splot_core::simd::SimdBackend> {
 #[cfg(test)]
 #[inline]
 pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
-    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .expect("supported host SIMD backend")
-        .backend()
+    auto_backend().expect("supported host SIMD backend")
 }
 
 /// Runs `$body` with the active test SIMD token bound to `$simd`.

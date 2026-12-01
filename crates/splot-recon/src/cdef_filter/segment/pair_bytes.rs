@@ -23,18 +23,6 @@ impl CdefUnitFilters {
 }
 
 impl CdefPairSegment {
-    #[cfg(test)]
-    pub(crate) fn gather_bytes(
-        &mut self,
-        u: &[u8],
-        v: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_bytes_with(crate::test_backend(), u, v, width, stride, origin)
-    }
-
     /// Gathers the chroma pair as bytes for [`cdef_filter_segment_with`] using `backend`.
     #[inline]
     pub fn gather_bytes_with(

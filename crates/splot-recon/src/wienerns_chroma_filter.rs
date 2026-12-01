@@ -15,7 +15,7 @@
 use crate::PlaneId;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::PaddedRows;
-use crate::lr_madd::{LrBackend, LrSimdOp, TypedLr};
+use crate::lr_madd::{LrBackend, LrSimdOp};
 #[cfg(test)]
 use crate::math::round2_i32;
 use crate::wienerns_filter::{LumaSimdSource, validated_source_sample};
@@ -324,7 +324,7 @@ pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSa
     source: &WienerNsChromaPaddedSource<'_, T>,
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
-    wiener_ns_filter_chroma_padded_with_backend(TypedLr(backend), output, params, source, scratch)
+    wiener_ns_filter_chroma_padded_with_backend(backend, output, params, source, scratch)
 }
 
 fn wiener_ns_filter_chroma_padded_with_backend<L: LrBackend, O: ReconSample, T: ReconSample>(

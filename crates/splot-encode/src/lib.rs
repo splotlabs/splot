@@ -26,9 +26,7 @@ pub(crate) fn simd_backend() -> Option<splot_core::simd::SimdBackend> {
 
 #[cfg(test)]
 pub(crate) fn test_simd_backend() -> splot_core::simd::SimdBackend {
-    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .expect("supported host SIMD backend")
-        .backend()
+    simd_backend().expect("supported host SIMD backend")
 }
 
 pub mod cancel;

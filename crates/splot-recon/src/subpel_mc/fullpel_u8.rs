@@ -110,17 +110,6 @@ impl UnscaledPut {
     }
 }
 
-#[cfg(test)]
-#[inline]
-pub(crate) fn subpel_put_block<T: ReconSample>(
-    surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
-    interp: InterpolationFilter,
-    luma: (&ReferencePlaneView<'_, T>, UnscaledPut),
-    chroma: Option<([&ReferencePlaneView<'_, T>; 2], UnscaledPut)>,
-) -> [bool; 2] {
-    subpel_put_block_with(crate::test_backend(), surface, interp, luma, chroma)
-}
-
 /// Stores the single-reference prediction, clipped to the frame bit depth,
 /// of a block's luma plane straight into `surface`, and with `chroma` that
 /// of both chroma planes, using caller-selected `backend`.
@@ -155,25 +144,6 @@ pub fn subpel_put_block_with<T: ReconSample>(
 
 /// Both references' views of one plane.
 type Views<'a, 'b, T> = [&'a ReferencePlaneView<'b, T>; 2];
-
-#[cfg(test)]
-#[inline]
-pub(crate) fn subpel_compound_block<T: ReconSample>(
-    surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
-    interp: InterpolationFilter,
-    cwp_weight: i16,
-    luma: (Views<'_, '_, T>, [UnscaledPut; 2]),
-    chroma: Option<([Views<'_, '_, T>; 2], [UnscaledPut; 2])>,
-) -> [bool; 2] {
-    subpel_compound_block_with(
-        crate::test_backend(),
-        surface,
-        interp,
-        cwp_weight,
-        luma,
-        chroma,
-    )
-}
 
 /// The COMPOUND_AVERAGE of an unscaled block from two references using `backend`.
 #[inline]

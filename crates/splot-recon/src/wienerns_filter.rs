@@ -312,7 +312,6 @@ pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
     source: &WienerNsLumaPaddedSource<'_, T>,
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
-    let backend = lr_madd::TypedLr(backend);
     let subclasses = params
         .subclasses
         .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
@@ -355,7 +354,6 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
-    let backend = lr_madd::TypedLr(backend);
     wiener_ns_filter_luma_block_padded_layout_into(
         backend,
         output,
@@ -380,7 +378,7 @@ fn wiener_ns_filter_luma_block_padded_u8_into<T: ReconSample>(
         .subclasses
         .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
     wiener_ns_filter_luma_block_padded_layout_u8_into(
-        lr_madd::test_lr(),
+        crate::test_backend(),
         output,
         params,
         source,
@@ -398,7 +396,7 @@ fn wiener_ns_filter_luma_block_padded_cells_u8_into<T: ReconSample>(
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
     wiener_ns_filter_luma_block_padded_layout_u8_into(
-        lr_madd::test_lr(),
+        crate::test_backend(),
         output,
         params,
         source,

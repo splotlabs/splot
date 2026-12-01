@@ -92,17 +92,6 @@ pub(super) fn phases(params: &SubpelPredictParams) -> [u8; 2] {
     [params.start_x, params.start_y].map(|start| ((start >> 6) & SUBPEL_MASK) as u8)
 }
 
-#[cfg(test)]
-#[must_use]
-pub(crate) fn subpel_predict_bilinear_u8<T: ReconSample>(
-    view: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-) -> bool {
-    subpel_predict_bilinear_u8_with(crate::test_backend(), view, params, output, stride)
-}
-
 /// Predicts a bilinear block of eight-bit storage, `w` a multiple of 8 and
 /// `h` even, whose taps all lie inside its clip bounds and the plane into
 /// `output` at `stride` using caller-selected `backend`, or returns `false`
@@ -186,16 +175,6 @@ pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
     }
     out
 };
-
-#[cfg(test)]
-#[must_use]
-pub(crate) fn refinemv_area_sad_u8<T: ReconSample>(
-    views: [&ReferencePlaneView<'_, T>; 2],
-    corners: [[usize; 2]; 2],
-    size: [usize; 2],
-) -> Option<u32> {
-    refinemv_area_sad_u8_with(crate::test_backend(), views, corners, size)
-}
 
 /// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at
 /// `[x, y]` `corners` of two eight-bit planes, over every other row, using

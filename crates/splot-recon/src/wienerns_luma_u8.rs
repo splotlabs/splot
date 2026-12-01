@@ -407,7 +407,7 @@ impl ByteLaneOutput for u16 {
 mod tests {
     use super::super::WIENER_NS_CONFIG_Y_PAIRS;
     use super::*;
-    use crate::lr_madd::test_lr;
+    use crate::test_backend;
 
     /// Rows of every width 1..=64, in range and with one sample above 255
     /// at each position, narrow like the per-sample `as u8` oracle.
@@ -423,7 +423,7 @@ mod tests {
                     row[at] = 256 + at as u16;
                 }
                 let mut staged = vec![7u8; len + 1];
-                let fits = narrow_row(test_lr(), &mut staged[..len], &row);
+                let fits = narrow_row(test_backend(), &mut staged[..len], &row);
                 assert_eq!(fits, spike.is_none(), "{len} {spike:?}");
                 if spike.is_none() {
                     let want: Vec<u8> = row.iter().map(|&sample| sample as u8).collect();
@@ -495,15 +495,15 @@ mod tests {
                 }
             };
             assert!(luma.stage(
-                test_lr(),
+                test_backend(),
                 |index| rows.get(index).map(Vec::as_slice),
                 width,
                 height
             ));
-            let prepared = luma.prepare(test_lr(), width, &coeffs, layout);
+            let prepared = luma.prepare(test_backend(), width, &coeffs, layout);
             #[cfg(target_arch = "aarch64")]
             assert!(prepared, "case {case}");
-            if case == 1 && kernel_available(test_lr()) {
+            if case == 1 && kernel_available(test_backend()) {
                 assert!(prepared);
             }
             if !prepared {
@@ -513,7 +513,7 @@ mod tests {
             for first in (0..height).step_by(4) {
                 let end = (first + 4).min(height);
                 let done = luma.filter_cell_rows(
-                    test_lr(),
+                    test_backend(),
                     &mut output[first * width..],
                     width,
                     (first, end, first),

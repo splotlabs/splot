@@ -514,36 +514,6 @@ fn validate_strided_8x8<'a>(
     }))
 }
 
-/// Derives one 8x8 optical-flow delta from strided predictors.
-///
-/// # Errors
-///
-/// Returns [`ReconError::BufferLengthMismatch`] when either predictor does not
-/// contain the requested 8x8 region, or the same arithmetic errors as
-/// [`derive_optflow_mv_deltas_into`].
-#[doc(hidden)]
-#[cfg(test)]
-pub(crate) fn derive_optflow_mv_delta_8x8_strided_into(
-    pred0: &[u16],
-    start0: usize,
-    pred1: &[u16],
-    start1: usize,
-    stride: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-) -> Result<[[i32; 2]; 2]> {
-    derive_optflow_mv_delta_8x8_strided_into_with(
-        crate::test_backend(),
-        pred0,
-        start0,
-        pred1,
-        start1,
-        stride,
-        bit_depth,
-        distances,
-    )
-}
-
 /// [`derive_optflow_mv_delta_8x8_strided_into`] using caller-selected `backend`.
 ///
 /// # Errors
@@ -673,15 +643,6 @@ fn unit_8x8_u8_params(distances: [i32; 2], sad_threshold: Option<u32>) -> ([i32;
     (reduced, threshold)
 }
 
-#[cfg(test)]
-pub(crate) fn optflow_unit_8x8_u8(
-    rows: [[u64; 8]; 2],
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-) -> Result<Option<[[i32; 2]; 2]>> {
-    optflow_unit_8x8_u8_with(crate::test_backend(), rows, distances, sad_threshold)
-}
-
 /// [`optflow_unit_8x8_u8`] using caller-selected `backend`.
 ///
 /// # Errors
@@ -740,22 +701,6 @@ fn unit_8x8<S: Simd>(
         distances,
     )
     .map(Some)
-}
-
-#[cfg(test)]
-pub(crate) fn optflow_unit_8x8_u16(
-    rows: [[[u16; 8]; 8]; 2],
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-) -> Result<Option<[[i32; 2]; 2]>> {
-    optflow_unit_8x8_u16_with(
-        crate::test_backend(),
-        rows,
-        bit_depth,
-        distances,
-        sad_threshold,
-    )
 }
 
 /// [`optflow_unit_8x8_u16`] using caller-selected `backend`.
@@ -1366,7 +1311,8 @@ mod tests {
                     .zip(&b)
                     .map(|(&x, &y)| u32::from(x.abs_diff(y)))
                     .sum();
-                let delta = derive_optflow_mv_delta_8x8_strided_into(
+                let delta = derive_optflow_mv_delta_8x8_strided_into_with(
+                    crate::test_backend(),
                     &a,
                     0,
                     &b,
@@ -1384,7 +1330,9 @@ mod tests {
                 for threshold in [None, Some(sad), Some(sad + 1)] {
                     let expected =
                         (threshold.is_none_or(|threshold| sad >= threshold)).then_some(delta);
-                    let actual = optflow_unit_8x8_u8(rows, distances, threshold).unwrap();
+                    let actual =
+                        optflow_unit_8x8_u8_with(crate::test_backend(), rows, distances, threshold)
+                            .unwrap();
                     assert_eq!(
                         actual, expected,
                         "{distances:?} {first}/{second} {threshold:?}"
@@ -1426,7 +1374,8 @@ mod tests {
                     .zip(&b)
                     .map(|(&x, &y)| u32::from(x.abs_diff(y)))
                     .sum();
-                let delta = derive_optflow_mv_delta_8x8_strided_into(
+                let delta = derive_optflow_mv_delta_8x8_strided_into_with(
+                    crate::test_backend(),
                     &a,
                     0,
                     &b,
@@ -1442,8 +1391,14 @@ mod tests {
                 for threshold in [None, Some(sad >> 2), Some((sad >> 2) + 1)] {
                     let expected =
                         (threshold.is_none_or(|threshold| sad >> 2 >= threshold)).then_some(delta);
-                    let actual =
-                        optflow_unit_8x8_u16(rows, BitDepth::Ten, distances, threshold).unwrap();
+                    let actual = optflow_unit_8x8_u16_with(
+                        crate::test_backend(),
+                        rows,
+                        BitDepth::Ten,
+                        distances,
+                        threshold,
+                    )
+                    .unwrap();
                     assert_eq!(
                         actual, expected,
                         "{distances:?} {first}/{second} {threshold:?}"
@@ -1614,7 +1569,8 @@ mod tests {
         left[STRIDE + 1] = 257;
 
         assert!(matches!(
-            derive_optflow_mv_delta_8x8_strided_into(
+            derive_optflow_mv_delta_8x8_strided_into_with(
+                crate::test_backend(),
                 &left,
                 0,
                 &right,
@@ -1630,123 +1586,5 @@ mod tests {
                 max: 255,
             })
         ));
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        let stride = 20usize;
-        let (w, h) = (16usize, 16usize);
-        let pred0_8: Vec<u8> = (0..stride * h)
-            .map(|i| ((i * 17 + (i / stride) * 5 + 3) % 256) as u8)
-            .collect();
-        let pred1_8: Vec<u8> = (0..stride * h)
-            .map(|i| ((i * 23 + (i / stride) * 11 + 7) % 256) as u8)
-            .collect();
-        let mut compat_scratch = OptflowScratch::default();
-        let mut typed_scratch = OptflowScratch::default();
-        let compat_u8 = derive_optflow_mv_deltas_into(
-            [&pred0_8[..], &pred1_8[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Eight,
-            [2, -1],
-            &mut compat_scratch,
-        )
-        .unwrap();
-        let typed_u8 = derive_optflow_mv_deltas_into_with(
-            backend,
-            [&pred0_8[..], &pred1_8[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Eight,
-            [2, -1],
-            &mut typed_scratch,
-        )
-        .unwrap();
-        assert_eq!(typed_u8, compat_u8);
-
-        let pred0_10: Vec<u16> = (0..stride * h)
-            .map(|i| ((i * 61 + (i / stride) * 13 + 9) % 1024) as u16)
-            .collect();
-        let pred1_10: Vec<u16> = (0..stride * h)
-            .map(|i| ((i * 79 + (i / stride) * 19 + 15) % 1024) as u16)
-            .collect();
-        let compat_u16 = derive_optflow_mv_deltas_into(
-            [&pred0_10[..], &pred1_10[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Ten,
-            [1, -2],
-            &mut compat_scratch,
-        )
-        .unwrap();
-        let typed_u16 = derive_optflow_mv_deltas_into_with(
-            backend,
-            [&pred0_10[..], &pred1_10[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Ten,
-            [1, -2],
-            &mut typed_scratch,
-        )
-        .unwrap();
-        assert_eq!(typed_u16, compat_u16);
-
-        let strided_compat = derive_optflow_mv_delta_8x8_strided_into(
-            &pred0_10,
-            2,
-            &pred1_10,
-            3,
-            stride,
-            BitDepth::Ten,
-            [1, -1],
-        )
-        .unwrap();
-        let strided_typed = derive_optflow_mv_delta_8x8_strided_into_with(
-            backend,
-            &pred0_10,
-            2,
-            &pred1_10,
-            3,
-            stride,
-            BitDepth::Ten,
-            [1, -1],
-        )
-        .unwrap();
-        assert_eq!(strided_typed, strided_compat);
-
-        let rows_u8: [[u64; 8]; 2] = core::array::from_fn(|p| {
-            core::array::from_fn(|r| {
-                let base = r * 8 + p * 31;
-                u64::from_le_bytes(core::array::from_fn(|c| ((base + c * 19) % 256) as u8))
-            })
-        });
-        assert_eq!(
-            optflow_unit_8x8_u8_with(backend, rows_u8, [2, -1], Some(16)).unwrap(),
-            optflow_unit_8x8_u8(rows_u8, [2, -1], Some(16)).unwrap(),
-        );
-
-        let rows_u16: [[[u16; 8]; 8]; 2] = core::array::from_fn(|p| {
-            core::array::from_fn(|r| {
-                core::array::from_fn(|c| ((r * 37 + c * 53 + p * 41) % 1024) as u16)
-            })
-        });
-        assert_eq!(
-            optflow_unit_8x8_u16_with(backend, rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
-            optflow_unit_8x8_u16(rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
-        );
     }
 }

@@ -223,21 +223,6 @@ pub fn secondary_inverse_transform_with(
     secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, params).map(|_| ())
 }
 
-#[cfg(test)]
-pub(crate) fn secondary_inverse_transform_prefix(
-    dequant: &mut [i32],
-    coded: usize,
-    params: &SecondaryInverseTransform,
-) -> Result<usize> {
-    secondary_inverse_transform_prefix_with(
-        crate::test_backend(),
-        KernelSelection::default(),
-        dequant,
-        coded,
-        params,
-    )
-}
-
 /// [`secondary_inverse_transform_with`] of a block whose samples from `coded`
 /// on are zero and may be unwritten: zeroes only the whole-row prefix that may
 /// be non-zero afterwards, and returns its length.
@@ -276,23 +261,6 @@ pub(crate) enum SecondaryOutput<'a> {
     Full(&'a mut [i32]),
     /// The leading eight columns of a block at least 16 samples wide.
     Rows8(&'a mut [i32; 64]),
-}
-
-#[cfg(test)]
-pub(crate) fn secondary_inverse_transform_quant(
-    quant: SecondaryQuant<'_>,
-    quantizers: (u32, u32, u32),
-    params: &SecondaryInverseTransform,
-    dequant: SecondaryOutput<'_>,
-) -> Result<usize> {
-    secondary_inverse_transform_quant_with(
-        crate::test_backend(),
-        KernelSelection::default(),
-        quant,
-        quantizers,
-        params,
-        dequant,
-    )
 }
 
 /// [`secondary_inverse_transform_prefix_with`] of the § 7.14.4 flat
@@ -1125,9 +1093,18 @@ mod tests {
             let mut c_full = dequant_init.clone();
             secondary_inverse_transform(&mut c_full, &p).unwrap();
             let mut c_pref = dequant_init.clone();
-            let c_pref_len = secondary_inverse_transform_prefix(&mut c_pref, coded, &p).unwrap();
+            let c_pref_len = secondary_inverse_transform_prefix_with(
+                crate::test_backend(),
+                KernelSelection::default(),
+                &mut c_pref,
+                coded,
+                &p,
+            )
+            .unwrap();
             let mut c_q = vec![0i32; w * h];
-            let c_q_len = secondary_inverse_transform_quant(
+            let c_q_len = secondary_inverse_transform_quant_with(
+                crate::test_backend(),
+                KernelSelection::default(),
                 SecondaryQuant::Raster(&quant),
                 quantizers,
                 &p,
@@ -1136,7 +1113,9 @@ mod tests {
             .unwrap();
             let mut c_rows = [0i32; 64];
             let c_r_len = if w >= 16 {
-                secondary_inverse_transform_quant(
+                secondary_inverse_transform_quant_with(
+                    crate::test_backend(),
+                    KernelSelection::default(),
                     SecondaryQuant::Raster(&quant),
                     quantizers,
                     &p,

@@ -1015,32 +1015,4 @@ mod tests {
             })
         ));
     }
-
-    #[test]
-    fn typed_backend_matches_compatibility_route() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        let cases = [
-            (
-                params(2, 2, true, dct(), dct(), 0, 0),
-                vec![40, -17, 9, 13, -5, 22, -31, 8, 12, 0, -4, 19, 3, -9, 14, -2],
-                16usize,
-            ),
-            (
-                params(4, 3, false, dct(), adst(), 7, 11),
-                (0..64).map(|i| ((i * 73) % 401) - 200).collect::<Vec<_>>(),
-                128usize,
-            ),
-        ];
-        for (tx, dequant, out_len) in cases {
-            let mut expected = vec![0i32; out_len];
-            inverse_transform_2d(&tx, &dequant, &mut expected).unwrap();
-            let mut got = vec![0i32; out_len];
-            inverse_transform_2d_with(backend, &tx, &dequant, &mut got).unwrap();
-            assert_eq!(got, expected);
-        }
-    }
 }

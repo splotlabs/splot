@@ -80,7 +80,7 @@ fn padded_u16_chroma_lanes_match_the_scalar_kernel() {
             let mut lanes = vec![0u16; width * height];
             let mut scalar = vec![0u16; width * height];
             filter_chroma_padded_simd(
-                crate::lr_madd::test_lr(),
+                crate::test_backend(),
                 &mut lanes,
                 &params,
                 &rows(&chroma, stride),
@@ -99,7 +99,7 @@ fn padded_u16_chroma_lanes_match_the_scalar_kernel() {
                 let bytes: Vec<u8> = chroma.iter().map(|&s| s as u8).collect();
                 let mut from_bytes = vec![0u16; width * height];
                 filter_chroma_padded_simd(
-                    crate::lr_madd::test_lr(),
+                    crate::test_backend(),
                     &mut from_bytes,
                     &params,
                     &rows(&bytes, stride),
@@ -109,7 +109,7 @@ fn padded_u16_chroma_lanes_match_the_scalar_kernel() {
                 assert_eq!(from_bytes, scalar, "u8 chroma width {width}");
                 let mut into_bytes = vec![0u8; width * height];
                 filter_chroma_padded_simd(
-                    crate::lr_madd::test_lr(),
+                    crate::test_backend(),
                     &mut into_bytes,
                     &params,
                     &rows(&bytes, stride),
@@ -120,7 +120,7 @@ fn padded_u16_chroma_lanes_match_the_scalar_kernel() {
                 assert_eq!(widened, scalar, "u8 chroma into u8 width {width}");
                 let mut words_into_bytes = vec![0u8; width * height];
                 filter_chroma_padded_simd(
-                    crate::lr_madd::test_lr(),
+                    crate::test_backend(),
                     &mut words_into_bytes,
                     &params,
                     &rows(&chroma, stride),

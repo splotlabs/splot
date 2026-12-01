@@ -252,28 +252,6 @@ pub fn deblock_vertical_edges_with<T: ReconSample>(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn deblock_vertical_edge_band<T: ReconSample>(
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    runs: (usize, usize),
-    live: &[bool],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_vertical_edge_band_with(
-        crate::test_backend(),
-        samples,
-        stride,
-        first,
-        edges,
-        runs,
-        live,
-        bit_depth,
-    )
-}
-
 /// Filters a vertical edge band over `live.len()` columns 4 samples apart
 /// using caller-selected `backend`.
 ///

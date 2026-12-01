@@ -475,23 +475,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_u16_rect(
-        &mut self,
-        plane: PlaneId,
-        rect: PlaneRect,
-        samples: &[u16],
-        row_stride_samples: usize,
-    ) -> Result<()> {
-        self.write_u16_rect_with(
-            crate::test_backend(),
-            plane,
-            rect,
-            samples,
-            row_stride_samples,
-        )
-    }
-
     /// Writes row-strided `u16` prediction samples directly into this surface
     /// using caller-selected `backend`.
     ///
@@ -665,19 +648,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         contiguous_span(samples, stride, local_x, local_y, rect).map(Some)
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_rect_block(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        samples: &[T],
-    ) -> Result<()> {
-        let rect = checked_sample_block_rect(plane, x, y, size, samples.len())?;
-        self.write_rect(plane, rect, samples, size.width())
-    }
-
     /// Writes one contiguous rectangular prediction block using caller-selected `backend`.
     ///
     /// # Errors
@@ -766,26 +736,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             .map(|samples| (samples, stride)))
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn add_adjusted_residual_rect_block(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        residual: &[i32],
-    ) -> Result<()> {
-        self.add_adjusted_residual_rect_block_with(
-            crate::test_backend(),
-            plane,
-            x,
-            y,
-            size,
-            residual,
-        )
-    }
-
     /// Adds an adjusted-size signed residual block directly to reconstructed
     /// samples using caller-selected `backend`, applying the AV2 § 7.15.4 sample
     /// duplication for a 64-sample transform side while writing.
@@ -836,26 +786,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             target.add_row(backend, row, &duplicated)?;
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn add_constant_residual_rect_block(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        residual: i32,
-    ) -> Result<()> {
-        self.add_constant_residual_rect_block_with(
-            crate::test_backend(),
-            plane,
-            x,
-            y,
-            size,
-            residual,
-        )
     }
 
     /// Adds one constant signed residual directly to a rectangular block using

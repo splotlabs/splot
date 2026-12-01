@@ -1390,7 +1390,7 @@ fn luma_runs_match_the_scalar_filter() {
                 LUMA_WINDOW_ROWS,
                 CELL_REACH,
             >(
-                lr_madd::test_lr(),
+                crate::test_backend(),
                 &byte_window,
                 rows,
                 span,
@@ -1409,7 +1409,7 @@ fn luma_runs_match_the_scalar_filter() {
                 LUMA_WINDOW_ROWS,
                 CELL_REACH,
             >(
-                lr_madd::test_lr(),
+                crate::test_backend(),
                 &window,
                 rows,
                 span,
@@ -1428,7 +1428,7 @@ fn luma_runs_match_the_scalar_filter() {
                 LUMA_WINDOW_ROWS,
                 CELL_REACH,
             >(
-                lr_madd::test_lr(),
+                crate::test_backend(),
                 &window,
                 rows,
                 span,

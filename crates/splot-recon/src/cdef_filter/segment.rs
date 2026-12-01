@@ -97,18 +97,6 @@ impl CdefLumaSegment {
         ranges.is_some()
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn gather_bytes(
-        &mut self,
-        samples: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_bytes_with(crate::test_backend(), samples, width, stride, origin)
-    }
-
     /// Gathers 8-bit samples into the byte scratch alone using `backend`.
     #[inline]
     pub fn gather_bytes_with(
@@ -2184,7 +2172,11 @@ mod tests {
             let (y_dir, var) = if flat {
                 (0, 0)
             } else {
-                cdef_direction_segment(pad, 0)
+                cdef_direction_with_stride::<CDEF_SEGMENT_STRIDE, CDEF_SEGMENT_BLOCK_AREA>(
+                    crate::test_backend(),
+                    pad,
+                    0,
+                )
             };
             let [y_filter, uv_filter] = strengths.filters(y_dir, var);
             if flat {
@@ -2248,7 +2240,14 @@ mod tests {
         let mut pair = CdefPairSegment::default();
         let mut packed_pair = CdefPairSegment::default();
         assert!(pair.gather(&chroma, &chroma[1..], 22, 24, (3, 3)));
-        assert!(packed_pair.gather_bytes(&chroma, &chroma[1..], 22, 24, (3, 3)));
+        assert!(packed_pair.gather_bytes_with(
+            crate::test_backend(),
+            &chroma,
+            &chroma[1..],
+            22,
+            24,
+            (3, 3)
+        ));
         assert_eq!(packed_pair.ranges, pair.ranges);
         assert_eq!(packed_pair.range(1), Some(0));
         for (y_pri, y_sec, uv_pri, uv_sec, damping) in [
@@ -2278,7 +2277,13 @@ mod tests {
                 let pair = if bytes_only { &packed_pair } else { &pair };
                 let mut segment = CdefLumaSegment::default();
                 if bytes_only {
-                    assert!(segment.gather_bytes(&luma, width, stride, (4, 3)));
+                    assert!(segment.gather_bytes_with(
+                        crate::test_backend(),
+                        &luma,
+                        width,
+                        stride,
+                        (4, 3)
+                    ));
                     assert!(segment.block(0).is_none());
                 } else {
                     assert!(segment.gather(&luma, width, stride, (4, 3)));

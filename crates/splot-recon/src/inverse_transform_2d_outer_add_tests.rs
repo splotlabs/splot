@@ -149,7 +149,15 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
         assert_eq!(dst[..], expected[..exact], "{label} add, block at the end");
         let mut dst = vec![T::default(); pred.len()];
         let fused = (flat, bit_depth);
-        assert!(table.add_onto(block, coeffs, fused, &mut dst, stride, &mut scratch));
+        assert!(table.add_onto_with(
+            crate::test_backend(),
+            block,
+            coeffs,
+            fused,
+            &mut dst,
+            stride,
+            &mut scratch
+        ));
         let w = block.len() / (pred.len() / stride);
         for (row, want) in expected.chunks(stride).enumerate() {
             assert_eq!(
@@ -167,7 +175,15 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
         let mut dst = pred.to_vec(); // splot-copy-ok: test destination copy
         let (coeffs, flat) = inputs[0];
         let fused = (flat, bit_depth);
-        assert!(!table.add_onto(&high, coeffs, fused, &mut dst, stride, &mut scratch));
+        assert!(!table.add_onto_with(
+            crate::test_backend(),
+            &high,
+            coeffs,
+            fused,
+            &mut dst,
+            stride,
+            &mut scratch
+        ));
         assert_eq!(dst[..], *pred, "{label} rejected prediction leaves dst");
     }
 }
@@ -185,7 +201,7 @@ fn secondary_add_matches_dequantized_prefix() {
 fn check_secondary_add<T: ReconSample + PartialEq + core::fmt::Debug>(bit_depth: BitDepth) {
     use crate::SecondaryInverseTransform;
     use crate::coefficient_scan::TransformClass;
-    use crate::reconstruct_block::dequantize_with_secondary;
+    use crate::reconstruct_block::dequantize_with_secondary_and_backend;
     let mut rng = Lcg(11);
     let max = u32::from(bit_depth.max_sample());
     for (log2_w, log2_h, tx_type) in [(4, 2, 0), (4, 3, 0), (4, 4, 0), (4, 5, 0), (5, 3, 0)]
@@ -234,14 +250,23 @@ fn check_secondary_add<T: ReconSample + PartialEq + core::fmt::Debug>(bit_depth:
                 .collect();
             let mut dequant = vec![0; w * h];
             let mut scratch = [[i32::MAX; 32 * 32]; 2];
-            let coded =
-                dequantize_with_secondary(&dq, &quant, Some(&secondary), &mut dequant).unwrap();
+            let coded = dequantize_with_secondary_and_backend(
+                crate::test_backend(),
+                crate::KernelSelection::default(),
+                &dq,
+                &quant,
+                Some(&secondary),
+                &mut dequant,
+            )
+            .unwrap();
             let mut expected = pred.clone();
             let flat = (None, bit_depth);
             assert!(table.add(&dequant[..coded], flat, &mut expected, stride, &mut scratch));
             let mut dst = pred.clone();
             let added = table
-                .add_secondary(
+                .add_secondary_with(
+                    crate::test_backend(),
+                    crate::KernelSelection::default(),
                     ((dq.dc_quant, dq.ac_quant, dq.dq_denom), &secondary),
                     &quant,
                     &mut dequant,

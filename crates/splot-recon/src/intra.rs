@@ -281,21 +281,6 @@ fn run_palette<P: PaletteSample>(
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_palette_into<T: ReconSample>(
-    colors: &[u16; 8],
-    map: &[u8],
-    output: &mut [T],
-) -> Result<u8> {
-    predict_intra_palette_into_with(
-        crate::test_backend(),
-        KernelSelection::default(),
-        colors,
-        map,
-        output,
-    )
-}
-
 /// Writes the § 7.11.4 palette prediction `output[i] = colors[map[i]]` using
 /// caller-selected `backend` and `kernels`, returning the largest color index.
 ///
@@ -459,14 +444,6 @@ pub(crate) fn palette_lanes_wide<S: Simd, P: PaletteSample>(
     simd.reduce_max_u8x64(max)
 }
 
-#[cfg(test)]
-pub(crate) fn average_intra_predictions<T: ReconSample>(
-    primary: &mut [T],
-    secondary: &[T],
-) -> Result<()> {
-    average_intra_predictions_with(crate::test_backend(), primary, secondary)
-}
-
 /// Replaces `primary` with the rounded average `(primary + secondary + 1) >>
 /// 1` of two predictions of the same length, a multiple of 16, using `backend`.
 ///
@@ -522,7 +499,14 @@ mod tests {
             let map: Vec<u8> = (0..len).map(|i| ((i * 5 + i / 7) % 6) as u8).collect();
             let mut wide = vec![0u16; len];
             assert_eq!(
-                predict_intra_palette_into(&colors, &map, &mut wide).unwrap(),
+                predict_intra_palette_into_with(
+                    crate::test_backend(),
+                    KernelSelection::default(),
+                    &colors,
+                    &map,
+                    &mut wide
+                )
+                .unwrap(),
                 5
             );
             assert!(
@@ -532,7 +516,14 @@ mod tests {
             );
             let narrow_colors = colors.map(|c| c >> 2);
             let mut narrow = vec![0u8; len];
-            predict_intra_palette_into(&narrow_colors, &map, &mut narrow).unwrap();
+            predict_intra_palette_into_with(
+                crate::test_backend(),
+                KernelSelection::default(),
+                &narrow_colors,
+                &map,
+                &mut narrow,
+            )
+            .unwrap();
             assert!(
                 narrow
                     .iter()
@@ -546,7 +537,7 @@ mod tests {
                 .zip(&other)
                 .map(|(&a, &b)| (a + b + 1) >> 1)
                 .collect();
-            average_intra_predictions(&mut wide, &other).unwrap();
+            average_intra_predictions_with(crate::test_backend(), &mut wide, &other).unwrap();
             assert_eq!(wide, want);
             let other8: Vec<u8> = other.iter().map(|&v| (v >> 2) as u8).collect();
             let want8: Vec<u8> = narrow
@@ -554,10 +545,19 @@ mod tests {
                 .zip(&other8)
                 .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
                 .collect();
-            average_intra_predictions(&mut narrow, &other8).unwrap();
+            average_intra_predictions_with(crate::test_backend(), &mut narrow, &other8).unwrap();
             assert_eq!(narrow, want8);
         }
-        assert!(predict_intra_palette_into(&colors, &[0; 15], &mut [0u16; 15]).is_err());
+        assert!(
+            predict_intra_palette_into_with(
+                crate::test_backend(),
+                KernelSelection::default(),
+                &colors,
+                &[0; 15],
+                &mut [0u16; 15]
+            )
+            .is_err()
+        );
     }
 
     fn size(log2_size: u8) -> IntraSquareBlockSize {
@@ -991,63 +991,5 @@ mod tests {
                 context: "intra prediction output buffer length"
             })
         ));
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        let colors8 = [10, 42, 99, 128, 200, 211, 240, 255];
-        let colors10 = [10, 310, 520, 610, 740, 880, 990, 1020];
-        let map: Vec<u8> = (0..64).map(|i| (i * 3) as u8 % 7).collect();
-
-        let (mut pal8_compat, mut pal8_typed) = (vec![0u8; 64], vec![0u8; 64]);
-        assert_eq!(
-            predict_intra_palette_into_with(
-                backend,
-                KernelSelection::default(),
-                &colors8,
-                &map,
-                &mut pal8_typed
-            )
-            .unwrap(),
-            predict_intra_palette_into(&colors8, &map, &mut pal8_compat).unwrap()
-        );
-        assert_eq!(pal8_typed, pal8_compat);
-
-        let (mut pal10_compat, mut pal10_typed) = (vec![0u16; 64], vec![0u16; 64]);
-        assert_eq!(
-            predict_intra_palette_into_with(
-                backend,
-                KernelSelection::default(),
-                &colors10,
-                &map,
-                &mut pal10_typed
-            )
-            .unwrap(),
-            predict_intra_palette_into(&colors10, &map, &mut pal10_compat).unwrap()
-        );
-        assert_eq!(pal10_typed, pal10_compat);
-
-        let sec8: Vec<u8> = (0..64).map(|i| ((i * 19 + 5) % 256) as u8).collect();
-        let (mut avg8_compat, mut avg8_typed) = (
-            Vec::from(pal8_compat.as_slice()),
-            Vec::from(pal8_compat.as_slice()),
-        );
-        average_intra_predictions(&mut avg8_compat, &sec8).unwrap();
-        average_intra_predictions_with(backend, &mut avg8_typed, &sec8).unwrap();
-        assert_eq!(avg8_typed, avg8_compat);
-
-        let sec10: Vec<u16> = (0..64).map(|i| ((i * 71 + 9) % 1024) as u16).collect();
-        let (mut avg10_compat, mut avg10_typed) = (
-            Vec::from(pal10_compat.as_slice()),
-            Vec::from(pal10_compat.as_slice()),
-        );
-        average_intra_predictions(&mut avg10_compat, &sec10).unwrap();
-        average_intra_predictions_with(backend, &mut avg10_typed, &sec10).unwrap();
-        assert_eq!(avg10_typed, avg10_compat);
     }
 }

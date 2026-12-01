@@ -1291,9 +1291,12 @@ fn edge_clipped_sheared_warp_writes_its_visible_sections() {
             last_y: height as i32 - 1,
             bit_depth: BitDepth::Eight,
         };
-        let section = crate::test_support::with_auto_backend!(backend => {
-            splot_recon::warp_predict_block_with(backend, &view, &params, false)
-        })
+        let section = splot_recon::warp_predict_block_with(
+            crate::test_support::test_backend(),
+            &view,
+            &params,
+            false,
+        )
         .expect("section");
         for (row, values) in section.chunks_exact(8).enumerate() {
             let start = (y0 + row) * width + x;

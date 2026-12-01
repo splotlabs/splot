@@ -60,16 +60,7 @@ pub(crate) trait LrBackend: TargetScope {
     }
 }
 
-/// Startup-selected `SimdBackend` adapter for loop restoration kernels.
-#[derive(Clone, Copy)]
-pub(crate) struct TypedLr(pub(crate) SimdBackend);
-
-#[cfg(test)]
-pub(crate) fn test_lr() -> TypedLr {
-    TypedLr(crate::test_backend())
-}
-
-impl LrBackend for TypedLr {
+impl LrBackend for SimdBackend {
     #[cfg(target_arch = "x86_64")]
     #[expect(
         clippy::inline_always,
@@ -77,7 +68,7 @@ impl LrBackend for TypedLr {
     )]
     #[inline(always)]
     fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        self.0.avx2_token()
+        SimdBackend::avx2_token(self)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -87,7 +78,7 @@ impl LrBackend for TypedLr {
     )]
     #[inline(always)]
     fn neon_token(self) -> Option<fearless_simd::Neon> {
-        self.0.neon_token()
+        SimdBackend::neon_token(self)
     }
 
     #[expect(
@@ -96,20 +87,12 @@ impl LrBackend for TypedLr {
     )]
     #[inline(always)]
     fn run<R>(self, op: impl LrSimdOp<R>) -> R {
-        splot_core::with_simd!(self.0, simd => op.run(simd))
+        splot_core::with_simd!(self, simd => op.run(simd))
     }
 
     #[inline]
     fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool {
-        crate::sample_range::u16_samples_exceed_with(self.0, samples, max_sample)
-    }
-}
-
-impl TargetScope for TypedLr {
-    #[expect(clippy::inline_always, reason = "the body must inline into the scope")]
-    #[inline(always)]
-    fn scope<R>(self, body: impl FnOnce() -> R) -> R {
-        self.0.scope(body)
+        crate::sample_range::u16_samples_exceed_with(self, samples, max_sample)
     }
 }
 
@@ -1156,9 +1139,7 @@ pub(crate) mod by_lane {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::{
-        LaneClass, ScalarLr, TapPairs, TypedLr, in_lane_weights, pattern_weights, test_lr,
-    };
+    use super::{LaneClass, ScalarLr, TapPairs, in_lane_weights, pattern_weights};
     use splot_core::simd::{SimdPolicy, resolve_backend};
 
     struct Twelve;
@@ -1186,12 +1167,12 @@ mod tests {
                 core::array::from_fn(|_| (core::array::from_fn(|_| next()), next()));
             let cells = classes.each_ref();
             let in_lane = in_lane_weights(t, cells, pairs);
-            assert_eq!(in_lane, pattern_weights::<_, F>(test_lr(), cells));
+            assert_eq!(
+                in_lane,
+                pattern_weights::<_, F>(crate::test_backend(), cells)
+            );
             if let Some(backend) = resolved {
-                assert_eq!(
-                    pattern_weights::<_, F>(TypedLr(backend.backend()), cells),
-                    in_lane
-                );
+                assert_eq!(pattern_weights::<_, F>(backend.backend(), cells), in_lane);
             }
             if cells[1] != cells[2] {
                 assert_ne!(pattern_weights::<_, F>(ScalarLr, cells), in_lane);
@@ -1221,11 +1202,8 @@ mod tests {
 
 #[cfg(test)]
 mod backend_tests {
-    use super::{
-        Classes, LaneClass, ScalarLr, TapPairs, TypedLr, filter_run, filter16, run_weights,
-    };
+    use super::{Classes, LaneClass, ScalarLr, TapPairs, filter_run, filter16, run_weights};
     use crate::math::round2_i32;
-    use splot_core::simd::{SimdPolicy, resolve_backend};
 
     struct SmallTaps;
 
@@ -1343,10 +1321,6 @@ mod backend_tests {
     #[test]
     fn cell_order_and_lane_layout_match_scalar_across_backends() {
         verify_run(ScalarLr);
-        verify_run(TypedLr(
-            resolve_backend(SimdPolicy::Auto)
-                .expect("supported host baseline")
-                .backend(),
-        ));
+        verify_run(crate::test_backend());
     }
 }
