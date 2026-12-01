@@ -86,7 +86,13 @@ impl CoeffReadQuantState {
         }
         let owned = symbols.clone();
         let (state, read) = self.read_remainder(owned, index, input);
-        symbols.restore_arithmetic_state(state);
+        symbols.restore_arithmetic_state(state).map_err(|source| {
+            CoeffReadQuantError::LiteralRead {
+                index,
+                syntax: "coeff_remainder",
+                source,
+            }
+        })?;
         read
     }
 

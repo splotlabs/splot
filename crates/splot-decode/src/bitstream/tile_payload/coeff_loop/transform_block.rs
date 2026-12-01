@@ -450,7 +450,10 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     };
     let result =
         sign_pass::<CLASS, LUMA, TCQ>(cdfs, &mut owned, levels, quant, &block, facts, nonzero);
-    symbols.restore_arithmetic_state(owned.arithmetic_state());
+    symbols
+        .restore_arithmetic_state(owned.arithmetic_state())
+        .map_err(|error| CoeffBaseSymbolReadError::from(BlockSymbolTraceReadError::from(error)))
+        .map_err(CoeffBaseDerivedLevelPassError::from)?;
     if result.is_err() {
         levels.fill(0);
     }

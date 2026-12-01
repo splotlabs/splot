@@ -232,14 +232,6 @@ pub(crate) fn resolve_chroma_mode(
     Some((uv_mode_value, mode))
 }
 
-#[cfg(test)]
-pub(crate) fn supported_chroma_mode(
-    y_mode: IntraYMode,
-    uv_mode: u8,
-) -> Option<SupportedChromaMode> {
-    resolve_chroma_mode(y_mode, uv_mode).map(|(_, mode)| mode)
-}
-
 pub(crate) const MODE_INDEX_COUNT: u8 = 8;
 
 #[cfg(test)]

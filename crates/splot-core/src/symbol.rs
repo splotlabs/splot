@@ -788,14 +788,16 @@ const SV_SHIFT: u32 = 48;
 /// Buffered future bits kept below the `SymbolValue` window after a refill.
 const DIF_BUFFER_BITS: i32 = 48;
 
-/// Compact mutable arithmetic registers of a [`SymbolDecoder`], used to copy
-/// back hot-loop updates without copying payload metadata.
+/// Compact mutable arithmetic registers of a [`SymbolDecoder`], bound to the
+/// originating tile payload slice so snapshots cannot cross decoders.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolArithmeticState {
     dif: u64,
     fed_bits: u64,
     range_hi: u32,
     buffered: i32,
+    payload_addr: usize,
+    payload_len: usize,
     #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
 }
@@ -952,7 +954,7 @@ impl<'a> SymbolDecoder<'a> {
         decoder.observer = Some(observer);
         decoder.observe_entropy = true;
         let result = read(&mut decoder);
-        self.restore_arithmetic_state(decoder.arithmetic_state());
+        self.copy_arithmetic_registers(decoder.arithmetic_state());
         result
     }
 
@@ -1104,20 +1106,21 @@ impl<'a> SymbolDecoder<'a> {
     /// Captures the mutable arithmetic registers of this decoder.
     #[must_use]
     #[inline]
-    pub const fn arithmetic_state(&self) -> SymbolArithmeticState {
+    pub fn arithmetic_state(&self) -> SymbolArithmeticState {
         SymbolArithmeticState {
             dif: self.dif,
             fed_bits: self.fed_bits,
             range_hi: self.range_hi,
             buffered: self.buffered,
+            payload_addr: self.data.as_ptr().addr(),
+            payload_len: self.data.len(),
             #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: self.frame_symbol_count,
         }
     }
 
-    /// Restores mutable arithmetic registers captured from a copy of this decoder.
     #[inline]
-    pub const fn restore_arithmetic_state(&mut self, state: SymbolArithmeticState) {
+    const fn copy_arithmetic_registers(&mut self, state: SymbolArithmeticState) {
         self.dif = state.dif;
         self.fed_bits = state.fed_bits;
         self.range_hi = state.range_hi;
@@ -1126,6 +1129,24 @@ impl<'a> SymbolDecoder<'a> {
         {
             self.frame_symbol_count = state.frame_symbol_count;
         }
+    }
+
+    /// Restores mutable arithmetic registers captured from a copy of this decoder.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidSymbolDecoderState`] if `state` was captured from
+    /// a decoder over a different payload slice.
+    #[inline]
+    pub fn restore_arithmetic_state(&mut self, state: SymbolArithmeticState) -> Result<()> {
+        if self.data.as_ptr().addr() != state.payload_addr || self.data.len() != state.payload_len {
+            return Err(state_error_at(
+                self.base,
+                total_bits(self.data.len()),
+                SymbolDecoderErrorKind::InvalidArithmeticRange,
+            ));
+        }
+        self.copy_arithmetic_registers(state);
+        Ok(())
     }
 
     /// Returns the current relative bit position in the tile payload.
