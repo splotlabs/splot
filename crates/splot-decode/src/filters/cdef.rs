@@ -910,14 +910,6 @@ fn flat_segment<S: ReconSample>(
     if !luma && chroma.is_none() {
         return Some([None; 3]);
     }
-    if luma {
-        let x = c * MI_SIZE;
-        let row = y_plane.row(r * MI_SIZE)?;
-        let first = row.get(x)?.to_u16();
-        if first != row.get(x + 63)?.to_u16() || first != row.get(x + 32)?.to_u16() {
-            return None;
-        }
-    }
     let (col_start, col_end) = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
     let start = (col_start * MI_SIZE, row_start * MI_SIZE);
     let end = (col_end * MI_SIZE, row_end * MI_SIZE);

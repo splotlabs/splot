@@ -664,10 +664,49 @@ fn ten_bit_vector_rows_match_the_scalar_path_for_every_quant_step() {
                     .unwrap();
                     destination.samples().to_vec()
                 };
+                let edge_class = |tap: i32, center: i32| {
+                    let q = prepared.quant_step;
+                    let ge = usize::from(tap + q >= center);
+                    if prepared.edge_clf {
+                        ge
+                    } else {
+                        ge + usize::from(tap > center + q)
+                    }
+                };
+                let luma_at = |x: isize, y: isize| {
+                    let x = x.clamp(0, (lw - 1) as isize) as usize;
+                    let y = y.clamp(0, (lh - 1) as isize) as usize;
+                    i32::from(luma[y * lw + x])
+                };
+                let pre_slice = pre.as_slice();
+                let expected: Vec<u16> = (0..ph)
+                    .flat_map(|y| {
+                        let y_luma = (y << sub) as isize;
+                        (0..pw).map(move |x| {
+                            let x_luma = (x << sub) as isize;
+                            let center = luma_at(x_luma, y_luma);
+                            let mut index = (center as usize) >> prepared.band_shift;
+                            if !prepared.bo_only {
+                                let [(dx0, dy0), (dx1, dy1)] = prepared.sample_offsets;
+                                let c0 = edge_class(luma_at(x_luma + dx0, y_luma + dy0), center);
+                                let c1 = edge_class(luma_at(x_luma + dx1, y_luma + dy1), center);
+                                index += (c0 * prepared.max_edge_interval + c1) * prepared.max_band;
+                            }
+                            let offset = i32::from(prepared.offset_lut[index] as i8);
+                            (i32::from(pre_slice[y * pw + x]) + offset)
+                                .clamp(0, prepared.max_sample) as u16
+                        })
+                    })
+                    .collect();
                 assert_eq!(
                     run(None),
-                    run(Some(&lossless)),
+                    expected,
                     "scale {scale_idx} quant {quant_idx} edge_clf {edge_clf} sub {sub}"
+                );
+                assert_eq!(
+                    run(Some(&lossless)),
+                    expected,
+                    "lossless scale {scale_idx} quant {quant_idx} edge_clf {edge_clf} sub {sub}"
                 );
             }
         }
