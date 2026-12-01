@@ -14,6 +14,7 @@ use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
 use crate::output::film_grain::{GrainPlanes, write_pipeline_display};
+use crate::pipeline::PipelineDecodedFrame;
 
 pub(crate) fn write_y4m_stream_to_writer(
     source: &mut dyn UnitSource,
@@ -40,23 +41,23 @@ pub(crate) fn write_y4m_stream_to_writer(
                 frame_rate_override
                     .map_or_else(|| Y4mFrameRate::new(rate.numerator, rate.denominator), Ok)
             };
+            let frame = output.ready_frame()?;
+            let bit_depth = match &frame {
+                PipelineDecodedFrame::Eight(_) => BitDepth::Eight,
+                PipelineDecodedFrame::Ten(_) => BitDepth::Ten,
+            };
+            ensure_y4m_sample_bit_depth(&mut sample_bit_depth, bit_depth)?;
             let grain = output.output_grain(options);
-            let mut y4m = (&mut sample_bit_depth, &mut writer, &mut target);
+            let mut y4m = (&mut writer, &mut target);
             write_pipeline_display(
                 backend,
                 kernels,
-                &output.ready_frame()?,
+                &frame,
                 grain,
                 &mut spare,
                 &mut y4m,
-                |(depth, writer, target), display| {
-                    ensure_y4m_sample_bit_depth(depth, BitDepth::Eight)?;
-                    write_y4m_frame(writer, target, display, frame_rate)
-                },
-                |(depth, writer, target), display| {
-                    ensure_y4m_sample_bit_depth(depth, BitDepth::Ten)?;
-                    write_y4m_frame(writer, target, display, frame_rate)
-                },
+                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
+                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
             )
         },
     )?;

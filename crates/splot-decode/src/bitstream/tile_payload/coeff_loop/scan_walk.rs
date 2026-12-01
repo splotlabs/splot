@@ -7,39 +7,39 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CoeffScanEntry {
-    scan_index: u16,
-    pos: u16,
-    row: u8,
-    col: u8,
+    scan_index: usize,
+    pos: usize,
+    row: usize,
+    col: usize,
 }
 
 impl CoeffScanEntry {
     pub(crate) const fn new(scan_index: usize, pos: usize, row: usize, col: usize) -> Self {
         Self {
-            scan_index: scan_index as u16,
-            pos: pos as u16,
-            row: row as u8,
-            col: col as u8,
+            scan_index,
+            pos,
+            row,
+            col,
         }
     }
 
     #[must_use]
     pub(crate) const fn scan_index(self) -> usize {
-        self.scan_index as usize
+        self.scan_index
     }
 
     #[must_use]
     pub(crate) const fn pos(self) -> usize {
-        self.pos as usize
+        self.pos
     }
 
     #[must_use]
     pub(crate) const fn row(self) -> usize {
-        self.row as usize
+        self.row
     }
 
     #[must_use]
     pub(crate) const fn col(self) -> usize {
-        self.col as usize
+        self.col
     }
 }
