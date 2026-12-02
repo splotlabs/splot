@@ -149,7 +149,7 @@ impl From<Option<u8>> for SplotAtlasByte {
 /// `SplotAtlasLayoutInfo.mode == SPLOT_ATLAS_MODE_ENHANCED`; zeroed otherwise.
 /// Array pointers borrow the picture until `splot_picture_unref`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotAtlasEnhancedInfo {
     /// Number of region columns in the grid.
     pub region_columns: u32,
@@ -167,26 +167,13 @@ pub struct SplotAtlasEnhancedInfo {
     pub row_heights_minus_1: *const u32,
 }
 
-impl Default for SplotAtlasEnhancedInfo {
-    fn default() -> Self {
-        Self {
-            region_columns: 0,
-            region_rows: 0,
-            uniform_spacing: false,
-            single_region_per_segment: false,
-            column_widths_minus_1: ptr::null(),
-            row_heights_minus_1: ptr::null(),
-        }
-    }
-}
-
 /// Layout metadata for an atlas association.
 ///
 /// Meaningful only when `SplotAtlasInfo.has_layout` is true; zeroed otherwise.
 /// Array pointers borrow the picture's immutable metadata until
 /// `splot_picture_unref`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotAtlasLayoutInfo {
     /// True when the layout comes from caller-supplied external metadata.
     pub external: bool,
@@ -216,25 +203,6 @@ pub struct SplotAtlasLayoutInfo {
     /// Region grid metadata when `mode == SPLOT_ATLAS_MODE_ENHANCED`;
     /// zeroed for all other modes.
     pub enhanced: SplotAtlasEnhancedInfo,
-}
-
-impl Default for SplotAtlasLayoutInfo {
-    fn default() -> Self {
-        Self {
-            external: false,
-            atlas_offset: 0,
-            mode: SplotAtlasMode::Enhanced,
-            explicit_segment_ids: false,
-            segment_ids: ptr::null(),
-            segment_count: 0,
-            width: 0,
-            height: 0,
-            has_background: false,
-            background_rgb: [0; 3],
-            alpha_segments_present: false,
-            enhanced: SplotAtlasEnhancedInfo::default(),
-        }
-    }
 }
 
 /// One atlas association for a decoded picture.
@@ -336,7 +304,7 @@ pub unsafe extern "C" fn splot_picture_atlas_info(
     out: *mut SplotAtlasInfo,
 ) -> c_int {
     unsafe {
-        write_picture_view(picture, out, SplotAtlasInfo::default(), |picture| {
+        write_picture_view(picture, out, |picture| {
             picture
                 .atlas_associations()
                 .get(index)
@@ -448,7 +416,7 @@ pub unsafe extern "C" fn splot_picture_atlas_segment(
     out: *mut SplotAtlasSegment,
 ) -> c_int {
     unsafe {
-        write_picture_view(picture, out, SplotAtlasSegment::default(), |picture| {
+        write_picture_view(picture, out, |picture| {
             let layout = picture.atlas_associations().get(index)?.layout.as_deref()?;
             segment_geometry(&layout.atlas, segment_index)
         })
