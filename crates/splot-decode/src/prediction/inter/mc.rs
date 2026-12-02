@@ -52,8 +52,6 @@ pub(crate) const fn mc_planes(pixel_format: PixelFormat) -> [(PlaneId, u32, u32)
     ]
 }
 pub(crate) const CWP_EQUAL: i16 = 8;
-pub(crate) const MAX_MC_BLOCK_DIM: usize = 128;
-const MAX_MC_BLOCK_SAMPLES: usize = MAX_MC_BLOCK_DIM * MAX_MC_BLOCK_DIM;
 
 /// The warp samples clipped to `0..=max_sample`; `N` is 16 or 64.
 fn clip_and_pack_warp_samples<T: ReconSample, const N: usize>(
@@ -1078,20 +1076,10 @@ struct CompoundPlanePrediction {
     scaling1: PlaneScaling,
 }
 
+#[derive(Default)]
 pub(crate) struct McScratch {
     compound_predictions: [Vec<i32>; 2],
     samples: [crate::support::reusable_scratch::ErasedVecSlot; 2],
-}
-
-impl Default for McScratch {
-    fn default() -> Self {
-        Self {
-            compound_predictions: core::array::from_fn(|_| {
-                Vec::with_capacity(MAX_MC_BLOCK_SAMPLES)
-            }),
-            samples: [None, None],
-        }
-    }
 }
 
 struct McInstallGuard<'a> {
@@ -1109,13 +1097,6 @@ impl Drop for McInstallGuard<'_> {
 }
 
 impl McScratch {
-    pub(crate) const fn empty() -> Self {
-        Self {
-            compound_predictions: [Vec::new(), Vec::new()],
-            samples: [None, None],
-        }
-    }
-
     pub(crate) fn with_installed<R>(&mut self, f: impl FnOnce() -> R) -> R {
         let nested = MC_INSTALL_DEPTH.with(|depth| {
             let nested = depth.get() != 0;

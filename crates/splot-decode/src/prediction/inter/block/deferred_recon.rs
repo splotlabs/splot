@@ -762,7 +762,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         &mut self,
         f: impl FnOnce(&mut InterReconScratch<T>) -> R,
     ) -> R {
-        let mut mc = core::mem::replace(&mut self.mc, mc::McScratch::empty());
+        let mut mc = core::mem::take(&mut self.mc);
         let result = mc.with_installed(|| f(self));
         self.mc = mc;
         result
