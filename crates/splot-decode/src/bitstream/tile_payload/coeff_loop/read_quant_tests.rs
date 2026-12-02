@@ -54,7 +54,7 @@ fn below_threshold_consumes_no_bits() {
 
     let quant = state.read_one(&mut symbols, 0, input(2, 5)).unwrap();
 
-    assert_eq!(quant.quant, 2);
+    assert_eq!(quant, 2);
     assert_eq!(symbols.consumed_bits(), consumed_before);
 }
 
@@ -63,18 +63,12 @@ fn finite_and_golomb_extensions_decode_expected_quant() {
     let finite = encode_extended(2, 6, 0, 4, 10);
     let mut symbols = symbol_decoder(&finite);
     let mut state = CoeffReadQuantState::new(config(16));
-    assert_eq!(
-        state.read_one(&mut symbols, 0, input(3, 3)).unwrap().quant,
-        45
-    );
+    assert_eq!(state.read_one(&mut symbols, 0, input(3, 3)).unwrap(), 45);
 
     let golomb = encode_extended(5, 5, 1, 3, 5);
     let mut symbols = symbol_decoder(&golomb);
     let mut state = CoeffReadQuantState::new(config(1));
-    assert_eq!(
-        state.read_one(&mut symbols, 0, input(2, 2)).unwrap().quant,
-        21
-    );
+    assert_eq!(state.read_one(&mut symbols, 0, input(2, 2)).unwrap(), 21);
 }
 
 #[test]
@@ -100,8 +94,8 @@ fn state_carries_hr_average_between_entries() {
         )
         .unwrap();
 
-    assert_eq!(first.quant, 11);
-    assert_eq!(second.quant, 11);
+    assert_eq!(first, 11);
+    assert_eq!(second, 11);
     assert!(symbols.finish().is_ok());
 }
 

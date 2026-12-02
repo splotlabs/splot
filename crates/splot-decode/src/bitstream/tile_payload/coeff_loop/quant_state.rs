@@ -5,7 +5,6 @@
 //!
 //! Feature tracking: `DECODE-COEFF-QUANT-STATE-WRITE`.
 
-use super::super::coeff_state::TileCoeffStateError;
 use super::scan_walk::CoeffScanEntry;
 
 const TCQ_STATES: usize = 8;
@@ -24,30 +23,6 @@ pub(crate) struct CoeffQuantStateConfig {
     pub(crate) sum_abs1: u32,
     pub(crate) use_tcq: bool,
     pub(crate) lossless: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffQuantReadInput {
-    pub(crate) quant: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffQuantStateWrite {
-    entry: CoeffScanEntry,
-    quant: i32,
-}
-
-impl CoeffQuantStateWrite {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn entry(self) -> CoeffScanEntry {
-        self.entry
-    }
-
-    #[must_use]
-    pub(crate) const fn quant(self) -> i32 {
-        self.quant
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,8 +57,6 @@ pub(crate) enum CoeffQuantStateWriteError {
         index: usize,
         operation: &'static str,
     },
-    #[error("coefficient quant state error: {0}")]
-    State(#[from] TileCoeffStateError),
     #[error(
         "coefficient quant input {index} has nonconforming magnitude {magnitude}; expected less than 1 << 20"
     )]
@@ -114,10 +87,6 @@ impl CoeffQuantStateAccumulator {
         }
     }
 
-    /// Sets a TCQ state whose `(tcqState >> 1) & 1` is `q0`, for a pass
-    /// that skips zero levels and takes each entry's state from the base
-    /// pass. [`Self::apply_entry`] reads only that bit before the next call
-    /// sets it again.
     /// The accumulator with `culLevel` taken from the sum of the levels so
     /// far: `Min(4, culLevel + quant)` per level is `Min(4, sum)`.
     #[must_use]
@@ -134,18 +103,19 @@ impl CoeffQuantStateAccumulator {
         self.dc_category = if sign { 1 } else { 2 };
     }
 
+    /// Sets a TCQ state whose `(tcqState >> 1) & 1` is `q0`, for a pass
+    /// that skips zero levels and takes each entry's state from the base
+    /// pass. [`Self::apply_entry`] reads only that bit before the next call
+    /// sets it again.
     #[inline]
     pub(crate) fn set_tcq_q0(&mut self, q0: bool) {
         self.tcq_state = usize::from(q0) << 1;
     }
 
-    /// [`Self::apply_entry`] for an entry above scan index 0, which is
-    /// neither the DC nor parity-hidden; returns its magnitude.
-    /// [`Self::ac_magnitude`] of a level below `maxLevel - allowTcq`, which
-    /// read no remainder and so cannot leave the conforming range.
+    /// Accumulate the level and return the checked reconstruction magnitude.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient quant step")]
     #[inline(always)]
-    pub(crate) fn ac_magnitude(
+    pub(crate) fn quant_magnitude(
         &mut self,
         index: usize,
         quant: u32,
@@ -171,38 +141,20 @@ impl CoeffQuantStateAccumulator {
         index: usize,
         entry: CoeffScanEntry,
         sign: bool,
-        input: CoeffQuantReadInput,
-    ) -> Result<CoeffQuantStateWrite, CoeffQuantStateWriteError> {
-        let mut quant = input.quant;
-
+        mut quant: u32,
+    ) -> Result<i32, CoeffQuantStateWriteError> {
         if self.is_hidden && entry.scan_index() == 0 {
             quant = checked_mul_add(index, quant, 2, self.sum_abs1, "2 * quant + sumAbs1")?;
         }
         if entry.pos() == 0 && quant > 0 {
-            self.dc_category = if sign { 1 } else { 2 };
+            self.set_dc_sign(sign);
         }
-        self.cul_level = 4.min(u32::from(self.cul_level).saturating_add(quant)) as u8;
-
+        let q0 = (self.tcq_state >> 1) & 1 != 0;
         if !self.lossless && self.use_tcq {
-            let q0 = ((self.tcq_state >> 1) & 1) as u32;
             self.tcq_state = next_tcq_state(self.tcq_state, quant);
-            if quant > 0 {
-                quant = checked_mul_sub(index, quant, 2, q0, "quant * 2 - q0")?;
-            }
         }
-
-        if quant >= MAX_CONFORMING_QUANT_MAGNITUDE {
-            return Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
-                index,
-                magnitude: quant,
-            });
-        }
-
-        let magnitude = quant as i32;
-        Ok(CoeffQuantStateWrite {
-            entry,
-            quant: if sign { -magnitude } else { magnitude },
-        })
+        let magnitude = self.quant_magnitude(index, quant, q0)? as i32;
+        Ok(if sign { -magnitude } else { magnitude })
     }
 }
 

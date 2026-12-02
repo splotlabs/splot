@@ -34,7 +34,7 @@ use super::coeff_loop::max_level::{
 };
 use super::coeff_loop::scan_walk::CoeffScanEntry;
 use super::coeff_loop::sign_symbol::{
-    CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_nonzero_coeff_sign_input,
+    CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_coeff_sign_source,
 };
 use super::coeff_loop::{TX_GEOMETRY, eob_context};
 use super::coeff_state::{
@@ -523,7 +523,7 @@ impl CoeffLevels {
         }
         let entry = CoeffScanEntry::new(0, 0, row, col);
         matches!(
-            derive_nonzero_coeff_sign_input(entry, 1, self.sign_config(plane)).source,
+            derive_coeff_sign_source(entry, 1, self.sign_config(plane)),
             CoeffSignReadSource::Cdf(_)
         )
     }
@@ -1208,7 +1208,7 @@ impl IntraTileSyntax {
         config.x4 = self.coeff.local_x4(plane, x4).map_err(context)?;
         config.y4 = self.coeff.local_y4(plane, y4).map_err(context)?;
         (config.w4, config.h4) = (w4, h4);
-        match derive_nonzero_coeff_sign_input(entry, 1, config).source {
+        match derive_coeff_sign_source(entry, 1, config) {
             CoeffSignReadSource::Cdf(selector) => self.tile_row(selector.tile_selector()).map(Some),
             CoeffSignReadSource::None | CoeffSignReadSource::SignBit => Ok(None),
         }

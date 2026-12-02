@@ -211,8 +211,8 @@ impl Block<'_> {
                     level,
                     max_level: FSC_MAX_LEVEL,
                 };
-                let value = read_quant.read_one(symbols, index, input)?.quant;
-                summary.ac_magnitude(index, value, false)?
+                let value = read_quant.read_one(symbols, index, input)?;
+                summary.quant_magnitude(index, value, false)?
             };
             if pos == 0 {
                 summary.set_dc_sign(sign);

@@ -48,13 +48,13 @@ fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
 
 #[test]
 fn derives_dc_axis_hidden_and_zero_sources() {
-    let dc = derive_nonzero_coeff_sign_input(
+    let dc = derive_coeff_sign_source(
         entry(0, 0, 0),
         0,
         source_config(0, TransformClass::TwoD, true, 3),
     );
     assert_eq!(
-        dc.source,
+        dc,
         CoeffSignReadSource::Cdf(CoeffDcSignSelector {
             plane_type: 0,
             group: 1,
@@ -62,13 +62,13 @@ fn derives_dc_axis_hidden_and_zero_sources() {
         })
     );
 
-    let horizontal_axis = derive_nonzero_coeff_sign_input(
+    let horizontal_axis = derive_coeff_sign_source(
         entry(2, 5, 0),
         1,
         source_config(0, TransformClass::Horizontal, false, 0),
     );
     assert_eq!(
-        horizontal_axis.source,
+        horizontal_axis,
         CoeffSignReadSource::Cdf(CoeffDcSignSelector {
             plane_type: 0,
             group: 0,
@@ -76,13 +76,13 @@ fn derives_dc_axis_hidden_and_zero_sources() {
         })
     );
 
-    let vertical_axis = derive_nonzero_coeff_sign_input(
+    let vertical_axis = derive_coeff_sign_source(
         entry(2, 0, 5),
         1,
         source_config(0, TransformClass::Vertical, false, 0),
     );
     assert_eq!(
-        vertical_axis.source,
+        vertical_axis,
         CoeffSignReadSource::Cdf(CoeffDcSignSelector {
             plane_type: 0,
             group: 0,
@@ -90,12 +90,12 @@ fn derives_dc_axis_hidden_and_zero_sources() {
         })
     );
 
-    let zero = derive_nonzero_coeff_sign_input(
+    let zero = derive_coeff_sign_source(
         entry(3, 1, 1),
         0,
         source_config(0, TransformClass::TwoD, false, 0),
     );
-    assert_eq!(zero.source, CoeffSignReadSource::None);
+    assert_eq!(zero, CoeffSignReadSource::None);
 }
 
 #[test]
@@ -103,26 +103,18 @@ fn reads_none_and_literal_sources_in_syntax_order() {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
     let mut symbols = symbol_decoder(&[0xff, 0x80]);
     let before = symbols.consumed_bits();
-    let none = read_preflighted_nonzero_coeff_sign(
-        &mut tile,
-        &mut symbols,
-        CoeffSignReadInput {
-            source: CoeffSignReadSource::None,
-        },
-    )
-    .unwrap();
-    assert_eq!(none.symbol(), CoeffSignReadSymbol::None);
-    assert!(!none.sign());
+    let none =
+        read_preflighted_nonzero_coeff_sign(&mut tile, &mut symbols, CoeffSignReadSource::None)
+            .unwrap();
+    assert!(!none);
     assert_eq!(symbols.consumed_bits(), before);
 
-    let literal = read_preflighted_nonzero_coeff_sign(
-        &mut tile,
-        &mut symbols,
-        CoeffSignReadInput {
-            source: CoeffSignReadSource::SignBit,
-        },
-    )
-    .unwrap();
-    assert_eq!(literal.symbol(), CoeffSignReadSymbol::SignBit);
+    let literal =
+        read_preflighted_nonzero_coeff_sign(&mut tile, &mut symbols, CoeffSignReadSource::SignBit)
+            .unwrap();
+    assert_eq!(
+        literal,
+        symbol_decoder(&[0xff, 0x80]).read_literal(1).unwrap() != 0
+    );
     assert!(symbols.consumed_bits() > before);
 }
