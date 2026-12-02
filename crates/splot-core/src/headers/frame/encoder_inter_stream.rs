@@ -955,12 +955,7 @@ fn write_group_tiles(
         .tile_info
         .as_ref()
         .ok_or(EncoderHeaderError::Incomplete)?;
-    let layout = TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    );
+    let layout = TileGroupLayout::from(tile_info);
     write_tile_group_structure(payload, structure, layout)?;
     write_tile_group_payload(
         payload,

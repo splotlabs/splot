@@ -91,7 +91,7 @@ use std::sync::Arc;
 use splot_core::headers::content_interpretation::DerivedColorInfo;
 use splot_core::types::ExtendedLayerId;
 use splot_decode::{
-    BitDepth, DataProps, DecodeError, Decoder, DecoderSettings, EmbeddedLayerSelection,
+    DataProps, DecodeError, Decoder, DecoderSettings, EmbeddedLayerSelection,
     ExtendedLayerSelection, ExternalAtlases, FilmGrainState, FrameDelay, FrameType, ObuLocation,
     OperatingPointSelection, Picture, PictureFrame, PictureProvenance, PictureSamples, PixelFormat,
     PlaneId, PlaneRef, SendStatus, TemporalLayerSelection, ThreadCount,
@@ -338,9 +338,10 @@ pub struct SplotDataProps {
 
 /// Chroma layout of a picture.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SplotPixelLayout {
     /// Luma only.
+    #[default]
     I400 = 0,
     /// 4:2:0.
     I420 = 1,
@@ -383,7 +384,7 @@ pub enum SplotFilmGrainState {
 
 /// Color description of a picture, from AV2 § 5.15 content interpretation.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SplotColor {
     /// Color primaries code point.
     pub primaries: u8,
@@ -397,7 +398,7 @@ pub struct SplotColor {
 
 /// An OBU location in one temporal unit.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotObuLocation {
     /// The `SplotDataProps.user_data` value of the unit.
     pub user_data: u64,
@@ -416,7 +417,7 @@ impl From<ObuLocation> for SplotObuLocation {
 
 /// The AV2 input locations for a decoded picture.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotPictureProvenance {
     /// The frame OBU that coded the samples. This is the first tile group for a tiled frame.
     pub coded: SplotObuLocation,
@@ -448,7 +449,7 @@ impl From<PictureProvenance> for SplotPictureProvenance {
 ///
 /// Absent planes (U and V for `SPLOT_PIXEL_LAYOUT_I400`) have all fields zero.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotPlane {
     /// First visible sample of this plane, or `NULL` when the plane is absent.
     pub data: *const c_void,
@@ -474,7 +475,7 @@ pub struct SplotPlane {
 ///
 /// Absent planes (U and V for `SPLOT_PIXEL_LAYOUT_I400`) have all fields zero.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotPlaneStorage {
     /// First stored sample of this plane (64-byte aligned), or `NULL` when absent.
     pub data: *const c_void,
@@ -504,7 +505,7 @@ pub struct SplotPlaneStorage {
 /// retain ownership; call `splot_picture_ref` for an independent owner and
 /// release each owned reference exactly once.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SplotPicture {
     /// Visible views of the Y, U, and V planes (`planes[0..3]`).
     /// Each present plane starts at its first visible sample with its own
@@ -736,26 +737,22 @@ fn slice_overlaps<A, B>(item: *const A, slice: *const B, count: usize) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-type PictureOwner = Picture;
-
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<PictureOwner>();
+    assert_send_sync::<Picture>();
 };
 
-/// Validates a non-overlapping plain view destination `out`, clears `*out` to
-/// `empty`, borrows the live [`Picture`] behind `picture`, and writes the built
-/// value into `*out`.
+/// Writes the borrowed picture view to a valid destination. Writes the default
+/// view when the picture or the requested view is unavailable.
 ///
 /// # Safety
 /// `picture` is null or points to an initialized live or empty [`SplotPicture`]
 /// that stays alive and is not concurrently released during this call. `out` is
 /// null or points to writable, aligned storage for one `T` that does not
 /// overlap `picture`.
-pub(crate) unsafe fn write_picture_view<T>(
+pub(crate) unsafe fn write_picture_view<T: Default>(
     picture: *const SplotPicture,
     out: *mut T,
-    empty: T,
     build: impl FnOnce(&Picture) -> Option<T>,
 ) -> c_int {
     if out.is_null() || !out.is_aligned() || (!picture.is_null() && ranges_overlap(out, picture)) {
@@ -765,7 +762,7 @@ pub(crate) unsafe fn write_picture_view<T>(
         ptr::null()
     } else {
         unsafe { (*picture).internal }
-            .cast::<PictureOwner>()
+            .cast::<Picture>()
             .cast_const()
     };
     if let Some(value) = (!owner.is_null())
@@ -775,7 +772,7 @@ pub(crate) unsafe fn write_picture_view<T>(
         unsafe { out.write(value) };
         SPLOT_OK
     } else {
-        unsafe { out.write(empty) };
+        unsafe { out.write(T::default()) };
         SPLOT_EINVAL
     }
 }
@@ -1087,7 +1084,7 @@ unsafe fn prepare_picture_out<T>(out: *mut SplotPicture, other: *const T) -> boo
         return false;
     }
     if other.is_null() || !other.is_aligned() {
-        unsafe { out.write(empty_picture()) };
+        unsafe { out.write(SplotPicture::default()) };
         return false;
     }
     true
@@ -1114,11 +1111,11 @@ unsafe fn take_picture(
             SPLOT_OK
         }
         Ok(None) => {
-            unsafe { out.write(empty_picture()) };
+            unsafe { out.write(SplotPicture::default()) };
             if *drained { SPLOT_EOF } else { SPLOT_EAGAIN }
         }
         Err(error) => {
-            unsafe { out.write(empty_picture()) };
+            unsafe { out.write(SplotPicture::default()) };
             record_decoder_error(last_error, &error)
         }
     }
@@ -1134,15 +1131,13 @@ unsafe fn take_picture(
 unsafe fn prepare_picture_source(
     out: *mut SplotPicture,
     source: *const SplotPicture,
-) -> Option<*const PictureOwner> {
+) -> Option<*const Picture> {
     if !unsafe { prepare_picture_out(out, source) } {
         return None;
     }
-    let owner = unsafe { (*source).internal }
-        .cast::<PictureOwner>()
-        .cast_const();
+    let owner = unsafe { (*source).internal }.cast::<Picture>().cast_const();
     if owner.is_null() {
-        unsafe { out.write(empty_picture()) };
+        unsafe { out.write(SplotPicture::default()) };
         return None;
     }
     Some(owner)
@@ -1220,7 +1215,7 @@ pub unsafe extern "C" fn splot_apply_grain(
         unsafe { out.write(c_picture(grained)) };
         SPLOT_OK
     } else {
-        unsafe { out.write(empty_picture()) };
+        unsafe { out.write(SplotPicture::default()) };
         SPLOT_EDECODE
     }
 }
@@ -1260,7 +1255,7 @@ pub unsafe extern "C" fn splot_picture_plane_storage(
     out: *mut SplotPlaneStorage,
 ) -> c_int {
     unsafe {
-        write_picture_view(picture, out, EMPTY_PLANE_STORAGE, |picture| {
+        write_picture_view(picture, out, |picture| {
             let plane_id = match plane {
                 0 => PlaneId::Y,
                 1 => PlaneId::U,
@@ -1278,7 +1273,7 @@ pub unsafe extern "C" fn splot_picture_plane_storage(
                 }),
                 None => None,
             };
-            Some(storage.unwrap_or(EMPTY_PLANE_STORAGE))
+            Some(storage.unwrap_or_default())
         })
     }
 }
@@ -1298,9 +1293,9 @@ pub unsafe extern "C" fn splot_picture_unref(picture: *mut SplotPicture) {
         return;
     }
     let internal = unsafe { (*picture).internal };
-    unsafe { picture.write(empty_picture()) };
+    unsafe { picture.write(SplotPicture::default()) };
     if !internal.is_null() {
-        drop(unsafe { Arc::from_raw(internal.cast::<PictureOwner>()) });
+        drop(unsafe { Arc::from_raw(internal.cast::<Picture>()) });
     }
 }
 
@@ -1345,62 +1340,6 @@ fn record_decoder_error(last_error: &mut Option<Box<[u8]>>, error: &DecodeError)
     }
 }
 
-const EMPTY_PLANE: SplotPlane = SplotPlane {
-    data: ptr::null(),
-    stride: 0,
-    width: 0,
-    height: 0,
-};
-
-const EMPTY_PLANE_STORAGE: SplotPlaneStorage = SplotPlaneStorage {
-    data: ptr::null(),
-    stride: 0,
-    storage_width: 0,
-    storage_height: 0,
-    visible_x: 0,
-    visible_y: 0,
-    visible_width: 0,
-    visible_height: 0,
-};
-
-const EMPTY_OBU_LOCATION: SplotObuLocation = SplotObuLocation {
-    user_data: 0,
-    offset: 0,
-};
-
-const fn empty_picture() -> SplotPicture {
-    SplotPicture {
-        planes: [EMPTY_PLANE; 3],
-        width: 0,
-        height: 0,
-        bit_depth: 0,
-        layout: SplotPixelLayout::I400,
-        color: SplotColor {
-            primaries: 0,
-            transfer: 0,
-            matrix: 0,
-            full_range: 0,
-        },
-        props: SplotDataProps {
-            pts: 0,
-            duration: 0,
-            user_data: 0,
-        },
-        film_grain_state: SplotFilmGrainState::None,
-        frame_type: SplotFrameType::None,
-        temporal_layer_id: 0,
-        embedded_layer_id: 0,
-        extended_layer_id: 0,
-        provenance: SplotPictureProvenance {
-            coded: EMPTY_OBU_LOCATION,
-            display: EMPTY_OBU_LOCATION,
-            sequence_header: EMPTY_OBU_LOCATION,
-        },
-        atlas_count: 0,
-        internal: ptr::null_mut(),
-    }
-}
-
 fn c_picture(picture: Picture) -> SplotPicture {
     let owner = Arc::into_raw(Arc::new(picture));
     unsafe { c_picture_from_owner(owner) }
@@ -1411,15 +1350,15 @@ fn c_picture(picture: Picture) -> SplotPicture {
 ///
 /// # Safety
 /// `owner` must be a valid pointer returned by `Arc::into_raw` for a live
-/// `PictureOwner`.
-unsafe fn c_picture_from_owner(owner: *const PictureOwner) -> SplotPicture {
+/// `Picture`.
+unsafe fn c_picture_from_owner(owner: *const Picture) -> SplotPicture {
     let picture = unsafe { &*owner };
-    let mut out = empty_picture();
+    let mut out = SplotPicture::default();
     for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
         out.planes[index] = match picture.plane(plane) {
             Some(PictureSamples::Eight(plane)) => visible_plane(plane),
             Some(PictureSamples::Ten(plane)) => visible_plane(plane),
-            None => EMPTY_PLANE,
+            None => SplotPlane::default(),
         };
     }
     let color = picture
@@ -1430,10 +1369,7 @@ unsafe fn c_picture_from_owner(owner: *const PictureOwner) -> SplotPicture {
     let props = picture.props();
     out.width = picture.width() as u32;
     out.height = picture.height() as u32;
-    out.bit_depth = match picture.bit_depth() {
-        BitDepth::Eight => 8,
-        BitDepth::Ten => 10,
-    };
+    out.bit_depth = u32::from(picture.bit_depth().bits());
     out.layout = match picture.pixel_format() {
         PixelFormat::Monochrome => SplotPixelLayout::I400,
         PixelFormat::Yuv420 => SplotPixelLayout::I420,
