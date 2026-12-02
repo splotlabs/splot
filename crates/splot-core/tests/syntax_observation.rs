@@ -274,12 +274,7 @@ fn sequence_and_frame_headers_observe_full_syntax_and_inferred_fields() {
     assert!(fh_trace.fields_read().any(|f| f.name == "base_q_idx"));
 
     let tile_info = core.tile_info.as_ref().expect("tile info");
-    let layout = TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    );
+    let layout = TileGroupLayout::from(tile_info);
     let mut tg_struct_rec = SyntaxRecorder::with_default_limits();
     let tg_struct = parse_tile_group_structure_observed(
         &mut fh_reader,

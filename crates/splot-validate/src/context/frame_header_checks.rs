@@ -138,8 +138,10 @@ pub(super) fn frame_header_core_checks(
         None
     };
 
+    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
     let parsed = parse_frame_core(
-        obu,
+        &mut reader,
+        obu.header,
         first_picture_in_tu,
         active_sequence,
         mfh_record,
@@ -355,15 +357,20 @@ pub(super) fn frame_header_core_checks(
 
     if let Some(tile_info) = core.tile_info.as_ref() {
         frame_tile_info_checks(tile_info, obu, report);
+        if obu.header.obu_type.is_tile_group()
+            && core.status == FrameHeaderParseStatus::IntraHeaderComplete
+            && core.frame_is_intra == Some(true)
+        {
+            tile_group_structure_checks(
+                obu,
+                &mut reader,
+                TileGroupLayout::from(tile_info),
+                tile_info.tile_size_bytes,
+                true,
+                report,
+            );
+        }
     }
-
-    tile_group_range_checks(
-        obu,
-        first_picture_in_tu,
-        active_sequence,
-        mfh_record,
-        report,
-    );
 
     let qm_rap_levels = if let Some(setup_qm) = core.setup_qm_params.as_ref() {
         frame_qm_reference_checks(setup_qm, active_sequence, qm_state, options, obu, report)

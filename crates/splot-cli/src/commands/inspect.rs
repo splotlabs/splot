@@ -667,18 +667,7 @@ fn parse_inspect_tile_structure(
         return None;
     }
     let tile_info = core.tile_info.as_ref()?;
-    parse_tile_group_structure(reader, inspect_tile_layout(tile_info), payload_len as u64).ok()
-}
-
-/// The frame's tile layout derived from a parsed `tile_info()` (AV2 § 5.18.7.2), shared
-/// by the structure parse and [`tile_group_structure_view`]'s `num_tiles`.
-fn inspect_tile_layout(tile_info: &TileInfo) -> TileGroupLayout {
-    TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    )
+    parse_tile_group_structure(reader, TileGroupLayout::from(tile_info), payload_len as u64).ok()
 }
 
 /// Surfaces the `frame_header_copy()` region of a non-first tile group (AV2 § 5.18.1).
@@ -838,7 +827,7 @@ fn tile_group_structure_view(
     let structure = cache.structure?;
     let core = cache.core.as_ref()?;
     let tile_info = core.tile_info.as_ref()?;
-    let layout = inspect_tile_layout(tile_info);
+    let layout = TileGroupLayout::from(tile_info);
 
     let (mut tile_framing, mut tile_framing_defect) = (Vec::new(), None);
     if let (Some(header_bytes), Some(payload_size)) =
