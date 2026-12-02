@@ -681,10 +681,9 @@ struct Shared {
 #[derive(Debug)]
 struct State {
     input: VecDeque<SourceUnit>,
-    input_capacity: usize,
     buffers: Vec<Arc<Vec<u8>>>,
     output: VecDeque<Picture>,
-    output_capacity: usize,
+    queue_limit: usize,
     sent_bytes: u64,
     draining: bool,
     closing: bool,
@@ -957,14 +956,12 @@ impl Decoder {
         let selected_backend = resolved.kind();
         let threads = settings.threads.resolve();
         let frame_delay = settings.frame_delay.resolve(threads);
-        let capacity = frame_delay.get().max(2);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                input: VecDeque::with_capacity(capacity),
-                input_capacity: capacity,
+                input: VecDeque::new(),
                 buffers: Vec::new(),
-                output: VecDeque::with_capacity(capacity + MAX_OUTPUTS_PER_UNIT),
-                output_capacity: capacity,
+                output: VecDeque::new(),
+                queue_limit: frame_delay.get().max(2),
                 sent_bytes: 0,
                 draining: false,
                 closing: false,
@@ -1024,7 +1021,7 @@ impl Decoder {
         if state.draining || !matches!(state.outcome, Outcome::Running) {
             return Err(DecoderStateError::Draining.into());
         }
-        if state.input.len() >= state.input_capacity {
+        if state.input.len() >= state.queue_limit {
             return Ok(SendStatus::Full);
         }
         state.settle = Settle::Idle;
@@ -1067,7 +1064,7 @@ impl Decoder {
                 Outcome::Finished => return Ok(None),
                 Outcome::Failed(_) => return state.take_failure().map(|()| None),
             }
-            if !state.draining && state.input.len() < state.input_capacity {
+            if !state.draining && state.input.len() < state.queue_limit {
                 return Ok(None);
             }
             self.shared.caller.wait(&mut state);
@@ -1156,10 +1153,6 @@ impl State {
     }
 }
 
-/// The most pictures one temporal unit can release at once: a new sequence
-/// flushes every pending and referenced frame.
-const MAX_OUTPUTS_PER_UNIT: usize = 2 * splot_core::headers::sequence::MAX_REF_FRAMES + 2;
-
 impl Shared {
     fn push_picture(&self, picture: Picture) {
         let mut state = self.state.lock();
@@ -1182,7 +1175,7 @@ impl UnitSource for ChannelUnits {
             if state.closing || state.flushing {
                 return Ok(None);
             }
-            if state.output.len() < state.output_capacity {
+            if state.output.len() < state.queue_limit {
                 if let Some(unit) = state.input.pop_front() {
                     drop(state);
                     shared.caller.notify_all();
@@ -1204,7 +1197,7 @@ impl UnitSource for ChannelUnits {
         let shared = &self.0;
         let mut state = shared.state.lock();
         loop {
-            let ready = state.output.len() < state.output_capacity && !state.input.is_empty();
+            let ready = state.output.len() < state.queue_limit && !state.input.is_empty();
             if ready || state.closing || state.flushing || state.draining {
                 return false;
             }

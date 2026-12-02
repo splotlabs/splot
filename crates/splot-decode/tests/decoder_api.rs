@@ -200,6 +200,13 @@ fn batch_raw_with(bytes: &[u8], options: &DecodeOptions) -> Vec<u8> {
 }
 
 #[test]
+fn a_large_queue_limit_accepts_and_drains_a_short_stream() {
+    let mut decoder = decoder(2, usize::MAX);
+    let pictures = decode(&mut decoder, &units(MULTIREF), |_| DataProps::default());
+    assert_eq!(raw_of(&pictures), batch_raw(MULTIREF));
+}
+
+#[test]
 fn borrowed_frames_match_batch_raw_y4m_and_hash_output() {
     fn write_frame<T: ReconSample>(
         frame: &DecodedFrame<T>,
