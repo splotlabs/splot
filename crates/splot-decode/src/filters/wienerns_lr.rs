@@ -110,8 +110,7 @@ pub(crate) struct FrameFilterRecords {
     pub(crate) tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
     pub(crate) lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
     pub(crate) lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
-    /// The per-stripe lists the filter phase borrows and hands back.
-    pub(crate) stripes: FilterStripeLists,
+    pub(crate) stripe_ranges: Vec<(usize, usize)>,
     /// The deblock grid vectors, borrowed and handed back the same way.
     pub(crate) deblock_grids: crate::filters::deblock::DeblockGridStorage,
     /// The decode's reusable storage, which the next frame's workspace is taken
@@ -126,17 +125,6 @@ pub(crate) struct FrameFilterRecords {
     pub(crate) filter_windows: Vec<splot_recon::RetiredFramePlanes>,
     /// The frame's `BruModes`, `None` when `use_bru == 0`.
     pub(crate) bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
-}
-
-/// The per-stripe lists one frame's filter phase works through.
-///
-/// The phase borrows them from the records and hands them back when it
-/// finishes, so they ride the same channel to the decoder's scratch and a
-/// steady-state frame opens its filter setup without allocating.
-#[derive(Default)]
-pub(crate) struct FilterStripeLists {
-    pub(crate) ranges: Vec<(usize, usize)>,
-    pub(crate) lifecycles: Vec<recon::StripeLifecycle>,
 }
 
 /// The capacities one tile's spent frame-sized record lists reached.

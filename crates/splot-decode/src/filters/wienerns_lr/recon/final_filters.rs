@@ -813,15 +813,6 @@ impl LrWindowGeometry {
         }
     }
 
-    /// The source samples of `row` themselves when no window column is
-    /// clipped.
-    fn borrowed<'a, T>(&self, row: &'a [T]) -> Option<&'a [T]> {
-        if self.mid != self.stride {
-            return None;
-        }
-        row.get(self.mid_start..self.mid_start.checked_add(self.stride)?)
-    }
-
     fn write<T: Copy>(&self, source_row: &[T], output: &mut [T]) -> ReconResult<()> {
         let edge = |x: usize| {
             source_row
@@ -852,10 +843,8 @@ impl LrWindowGeometry {
 }
 
 /// A § 7.20.1 stripe is 64 luma rows and no LR block spans two, so a luma
-/// source window never holds more rows than this, and a `u128` row mask
-/// covers it.
+/// source window never holds more rows than this.
 const MAX_LR_WINDOW_ROWS: usize = 64 + 2 * PC_WIENER_CLASSIFY_READ_RADIUS;
-const _: () = assert!(MAX_LR_WINDOW_ROWS <= 128);
 
 /// A padded § 7.20.2 source window as rows: an unclipped row borrows its
 /// source plane row, and only a clipped row is resolved into the
@@ -890,47 +879,48 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
         if len > MAX_LR_WINDOW_ROWS {
             return Err(OVERFLOW_WINDOW);
         }
-        reserve_window(
-            scratch,
-            plane,
-            stride.checked_mul(len).ok_or(OVERFLOW_WINDOW)?,
-        )?;
-        let cdef_origin = usize_to_isize_recon(cdef_plane.origin_y(), "LR source window rows")?;
-        let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
-        let cdef_first = cdef_first.max(cdef_origin);
-        let cdef_start = |y: isize| {
-            let row = usize::try_from(y.checked_sub(cdef_origin)?).ok()?;
-            row.checked_mul(cdef_plane.stride())?
-                .checked_add(geometry.mid_start)
-        };
-        let unclipped = geometry.mid == stride;
         let mut rows: [&'a [T]; MAX_LR_WINDOW_ROWS] = [&[]; MAX_LR_WINDOW_ROWS];
-        let mut in_scratch = 0u128;
-        for (row_index, row) in rows.iter_mut().enumerate().take(len) {
-            let y = geometry.y0 + row_index as isize;
-            if unclipped
-                && (cdef_first..=cdef_last).contains(&y)
-                && let Some(samples) = cdef_start(y)
-                    .and_then(|start| cdef_plane.samples().get(start..start.checked_add(stride)?))
-            {
-                *row = samples;
-                continue;
+        if geometry.mid == stride {
+            let cdef_origin = usize_to_isize_recon(cdef_plane.origin_y(), "LR source window rows")?;
+            let (first, last) = geometry.resolved.cdef_rows();
+            let cdef_rows = first.max(cdef_origin)..=last;
+            let end = geometry
+                .mid_start
+                .checked_add(stride)
+                .ok_or(OVERFLOW_WINDOW)?;
+            for (index, row) in rows[..len].iter_mut().enumerate() {
+                let y = geometry.y0 + index as isize;
+                if cdef_rows.contains(&y)
+                    && let Some(samples) = cdef_plane
+                        .row(y as usize)
+                        .and_then(|row| row.get(geometry.mid_start..end))
+                {
+                    *row = samples;
+                    continue;
+                }
+                let source = geometry.row(index, curr_plane, cdef_plane, cdef_overlap)?;
+                *row = source.get(geometry.mid_start..end).ok_or(
+                    ReconError::BufferLengthMismatch {
+                        expected: end,
+                        actual: source.len(),
+                    },
+                )?;
             }
-            let source = geometry.row(row_index, curr_plane, cdef_plane, cdef_overlap)?;
-            if let Some(samples) = geometry.borrowed(source) {
-                *row = samples;
-                continue;
-            }
-            geometry.write(
-                source,
-                &mut scratch[row_index * stride..(row_index + 1) * stride],
+        } else {
+            reserve_window(
+                scratch,
+                plane,
+                stride.checked_mul(len).ok_or(OVERFLOW_WINDOW)?,
             )?;
-            in_scratch |= 1 << row_index;
-        }
-        let scratch: &'a [T] = scratch;
-        for (row_index, row) in rows.iter_mut().enumerate().take(len) {
-            if in_scratch & (1 << row_index) != 0 {
-                *row = &scratch[row_index * stride..(row_index + 1) * stride];
+            // A clipped window has at least one padding column.
+            for (index, (row, padded)) in rows[..len]
+                .iter_mut()
+                .zip(scratch.chunks_exact_mut(stride))
+                .enumerate()
+            {
+                let source = geometry.row(index, curr_plane, cdef_plane, cdef_overlap)?;
+                geometry.write(source, padded)?;
+                *row = padded;
             }
         }
         Ok(Self {

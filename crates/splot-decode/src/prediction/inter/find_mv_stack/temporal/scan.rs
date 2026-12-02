@@ -16,8 +16,6 @@ use super::{
 const LANES: usize = 16;
 const GROUPS: usize = 4;
 const CHUNK: usize = LANES * GROUPS;
-/// Bytes of the stored cells a chunk spans at the widest step.
-const WINDOW: usize = CHUNK * 2 * size_of::<StoredTemporalCell>();
 
 type Lanes<S> = i32x16<S>;
 type Grid<T> = [[T; LANES]; GROUPS];
@@ -81,7 +79,6 @@ const LANE_SPAN: usize = (INT_ROWS - 1) * CHUNK + 1;
 /// Only lanes in the walk mask need initialized scratch values.
 #[derive(Debug, Default)]
 pub(super) struct ChunkLanes {
-    window: Window,
     refs: Grid<u8>,
     /// One row per integer value, so one lane reads every value at a fixed
     /// offset from one address.
@@ -342,12 +339,12 @@ fn project_rows<S: Simd>(
         let Some(row) = source.row(y8) else {
             continue;
         };
-        for (chunk_index, chunk) in row.chunks(CHUNK * step).enumerate() {
-            let x_base = chunk_index * CHUNK * step;
+        for x_base in (0..row.len()).step_by(CHUNK * step) {
+            let row_tail = &row[x_base..];
             if let Some(trajectories) = trajectories.as_deref_mut() {
                 let Some(walk) = tables.simd.vectorize(
                     #[inline(always)]
-                    || chunk_lanes::<S, true>(lanes, chunk, side, tables, y8, x_base, geometry),
+                    || chunk_lanes::<S, true>(lanes, row_tail, side, tables, y8, x_base, geometry),
                 ) else {
                     return;
                 };
@@ -360,7 +357,7 @@ fn project_rows<S: Simd>(
             } else {
                 let Some(walk) = tables.simd.vectorize(
                     #[inline(always)]
-                    || chunk_lanes::<S, false>(lanes, chunk, side, tables, y8, x_base, geometry),
+                    || chunk_lanes::<S, false>(lanes, row_tail, side, tables, y8, x_base, geometry),
                 ) else {
                     return;
                 };
@@ -518,10 +515,8 @@ fn write_projection(
 /// decompressed vector, its projection, its sampled position and its band
 /// cell; a `TRACKED` scan also places the § 7.9.8 trajectory end. A group
 /// of sub-cell projection and end offsets keeps its scanned positions, so
-/// its output and trajectory indices share one row base per band. The lane
-/// window only needs the scanned list's `count * step` cells: a step-1 group
-/// spans one six-byte list per cell and a step-2 group skips every other
-/// cell, so lanes past that read stale bytes that the walk mask drops.
+/// its output and trajectory indices share one row base per band. The walk mask
+/// excludes lanes past the end of the source row.
 #[expect(
     clippy::inline_always,
     reason = "compile the chunk inside its SIMD entry"
@@ -529,7 +524,7 @@ fn write_projection(
 #[inline(always)]
 fn chunk_lanes<S: Simd, const TRACKED: bool>(
     lanes: &mut ChunkLanes,
-    chunk: &[StoredTemporalCell],
+    row_tail: &[StoredTemporalCell],
     side: usize,
     tables: &TargetTables<S>,
     y8: usize,
@@ -537,15 +532,11 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     geometry: LaneGeometry,
 ) -> Option<u64> {
     let simd = tables.simd;
-    let count = chunk.len().div_ceil(geometry.step).min(CHUNK);
-    let stored = chunk
+    let count = row_tail.len().div_ceil(geometry.step).min(CHUNK);
+    let stored = row_tail
         .as_flattened()
         .get(side * size_of::<StoredTemporalCell>() / 2..)
         .unwrap_or_default();
-    let window = &mut lanes.window.0;
-    let needed = count * geometry.step * size_of::<StoredTemporalCell>();
-    let copied = stored.len().min(window.len()).min(needed);
-    window[..copied].copy_from_slice(&stored[..copied]);
     let track = geometry.track;
     let lane_x = Lanes::from_fn(simd, |lane| (lane * geometry.step) as i32);
     let row = i32::try_from(y8).ok()?;
@@ -573,8 +564,7 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     for group in 0..count.div_ceil(LANES) {
         let first = i32::try_from(x_base + group * LANES * geometry.step).ok()?;
         let x = lane_x + first;
-        let [refs, saved_rows, saved_cols] =
-            deinterleave(simd, &lanes.window, group, geometry.step)?;
+        let [refs, saved_rows, saved_cols] = deinterleave(simd, stored, group, geometry.step)?;
         let allow = tables.allow.swizzle_dyn_precise(refs);
         if (allow & walk_flags).simd_ne(0).to_bitmask() == 0 {
             continue;
@@ -695,14 +685,14 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     Some(walk & live)
 }
 
-/// A chunk's stored cells from the scanned list's first byte on.
-#[derive(Debug)]
-struct Window([u8; WINDOW]);
-
-impl Default for Window {
-    fn default() -> Self {
-        Self([0; WINDOW])
+/// SIMD reads a complete group. At the end of a row the walk mask excludes
+/// the lanes that read padding.
+fn group_bytes<'a, const N: usize>(source: &'a [u8], tail: &'a mut [u8; N]) -> &'a [u8; N] {
+    if let Some(full) = source.first_chunk() {
+        return full;
     }
+    tail[..source.len()].copy_from_slice(source); // splot-copy-ok: only the last short SIMD load needs padding.
+    tail
 }
 
 /// The stored reference and saved row and column of each lane of `group`,
@@ -712,13 +702,14 @@ impl Default for Window {
 #[inline]
 fn deinterleave<S: Simd>(
     simd: S,
-    window: &Window,
+    source: &[u8],
     group: usize,
     step: usize,
 ) -> Option<[u8x16<S>; 3]> {
     splot_core::in_scope!(simd, {
         if step == 1 {
-            let span: &[u8; 112] = window.0.get(96 * group..)?.first_chunk()?;
+            let mut tail = [0; 112];
+            let span = group_bytes(source.get(96 * group..)?, &mut tail);
             let [even_low, even_high, odd_low, odd_high] = [
                 compact(simd, span, 0)?,
                 compact(simd, span, 48)?,
@@ -730,7 +721,8 @@ fn deinterleave<S: Simd>(
                 [even_low.zip_high(odd_low), even_high.zip_high(odd_high)],
             ))
         } else {
-            let span: &[u8; 192] = window.0.get(192 * group..)?.first_chunk()?;
+            let mut tail = [0; 192];
+            let span = group_bytes(source.get(192 * group..)?, &mut tail);
             let [first, second, third, fourth] = [
                 compact(simd, span, 0)?.bitcast::<u32x4<S>>(),
                 compact(simd, span, 48)?.bitcast(),
@@ -1034,7 +1026,7 @@ mod tests {
             let y8 = next(height8) & !(step - 1);
             let x_base = next(width8.div_ceil(CHUNK * step)) * CHUNK * step;
             let wide = next(2) == 0;
-            let cells: Vec<super::super::TemporalMotionCell> = (0..=next(CHUNK * step))
+            let cells: Vec<super::super::TemporalMotionCell> = (0..=next(2 * CHUNK * step))
                 .map(|_| {
                     let mut component = || {
                         if wide {
@@ -1088,7 +1080,7 @@ mod tests {
                 y8.checked_sub(base)
                     .map_or(u32::MAX as usize, |row| row * width8 + x8)
             };
-            for (lane, cell) in cells.iter().step_by(step).enumerate() {
+            for (lane, cell) in cells.iter().step_by(step).take(CHUNK).enumerate() {
                 let x8 = x_base + lane * step;
                 let raw = usize::from(cell.ref_indices[side]);
                 let reference = raw.min(MAX_SORTED_REFS);

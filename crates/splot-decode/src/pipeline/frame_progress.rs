@@ -47,7 +47,6 @@ struct StripeProgress {
     end: usize,
     /// Whether the stripe has landed.
     landed: bool,
-    leased: bool,
     /// Live holders of the stripe's direct lease: the lease itself plus one per
     /// plane target. The lease is released when this reaches zero.
     holds: u32,
@@ -466,19 +465,16 @@ impl<T: ReconSample> FrameProgress<T> {
     ) -> Option<DirectStripeLease<T>> {
         let layout = self.layout.get()?;
         let mut layout = layout.lock();
-        if layout.freezing
-            || !layout.direct_aligned
-            || layout.stripes.get(stripe)?.landed
-            || layout.stripes.get(stripe)?.leased
-        {
+        let entry = layout.stripes.get(stripe)?;
+        if layout.freezing || !layout.direct_aligned || entry.landed || entry.holds != 0 {
             return None;
         }
+        let end = entry.end;
         let start = if stripe == 0 {
             0
         } else {
-            layout.stripes.get(stripe - 1)?.end
+            layout.stripes[stripe - 1].end
         };
-        let end = layout.stripes.get(stripe)?.end;
         let frontier = self.frontier.load(Ordering::Acquire);
         if end > frontier {
             return None;
@@ -492,15 +488,7 @@ impl<T: ReconSample> FrameProgress<T> {
         if u.is_some() != v.is_some() {
             return None;
         }
-        layout.stripes[stripe].leased = true;
-        let holds = 2 + u32::from(u.is_some()) + u32::from(v.is_some());
-        if let Some(slot) = layout
-            .stripes
-            .get_mut(stripe)
-            .map(|stripe| &mut stripe.holds)
-        {
-            *slot = holds;
-        }
+        layout.stripes[stripe].holds = 2 + u32::from(u.is_some()) + u32::from(v.is_some());
         drop(layout);
         let y = y.into_target(Arc::clone(self), stripe, deblocked);
         let u = u.map(|region| region.into_target(Arc::clone(self), stripe, deblocked));
@@ -590,9 +578,6 @@ impl<T: ReconSample> FrameProgress<T> {
             return;
         };
         stripe.holds = stripe.holds.saturating_sub(1);
-        if stripe.holds == 0 {
-            stripe.leased = false;
-        }
     }
 
     /// Records that one stripe's samples have landed in the workspace and
@@ -620,11 +605,17 @@ impl<T: ReconSample> FrameProgress<T> {
             return false;
         }
         entry.holds = 0;
-        entry.leased = false;
         let rows = complete_stripe(&mut layout, stripe);
         drop(layout);
         self.published_luma_rows.publish(rows);
         true
+    }
+
+    pub(crate) fn all_stripes_published(&self) -> bool {
+        self.layout.get().is_some_and(|layout| {
+            let layout = layout.lock();
+            layout.prefix == layout.stripes.len()
+        })
     }
 
     /// The number of luma rows from the frame top whose samples are final.
@@ -659,7 +650,7 @@ impl<T: ReconSample> FrameProgress<T> {
         );
         if layout
             .as_ref()
-            .is_some_and(|layout| layout.stripes.iter().any(|stripe| stripe.leased))
+            .is_some_and(|layout| layout.stripes.iter().any(|stripe| stripe.holds != 0))
             || released.is_err_and(|frontier| frontier != RELEASED)
             || self.published_luma_rows.current() != 0
         {
@@ -692,7 +683,7 @@ impl<T: ReconSample> FrameProgress<T> {
         }
         if let Some(layout) = self.layout.get() {
             let mut layout = layout.lock();
-            if layout.stripes.iter().any(|stripe| stripe.leased) {
+            if layout.stripes.iter().any(|stripe| stripe.holds != 0) {
                 return Err(live_direct_lease());
             }
             layout.freezing = true;

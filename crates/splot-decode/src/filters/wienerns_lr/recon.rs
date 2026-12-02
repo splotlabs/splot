@@ -93,7 +93,6 @@ pub(crate) struct OwnedFilterSetup<T: ReconSample> {
     /// frame's slot already shares, or a private one over an inline frame's
     /// workspace, so both keep one in-place filter path.
     progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
-    stripe_state: Mutex<Vec<StripeLifecycle>>,
     deblock_records: Mutex<Option<crate::filters::deblock::OwnedDeblockRecords>>,
     /// Spent stripe windows of a frame that has no decode-wide pool.
     windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
@@ -142,14 +141,6 @@ pub(crate) struct OwnedFilterJob<T: ReconSample> {
 /// The sole setup owner after every scheduled stripe has settled.
 pub(crate) struct OwnedFilterFinish<T: ReconSample> {
     setup: OwnedFilterShell<T>,
-}
-
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(crate) enum StripeLifecycle {
-    #[default]
-    Pending,
-    Claimed,
-    Submitted,
 }
 
 pub(crate) fn intra_edge_filter_strength(w: u32, h: u32, filter_type: u8, delta: i32) -> u8 {
@@ -395,10 +386,8 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             &mut self.filter_records.cdef_strengths,
         )
         .map(|()| core::mem::take(&mut self.filter_records.cdef_strengths));
-        let mut stripes = core::mem::take(&mut self.filter_records.stripes);
-        let mut ranges = core::mem::take(&mut stripes.ranges);
+        let mut ranges = core::mem::take(&mut self.filter_records.stripe_ranges);
         crate::filters::gdf::stripe_ranges_into(&core, self.luma_height, &mut ranges)?;
-        let mut stripe_lifecycles = core::mem::take(&mut stripes.lifecycles);
         let ccso_config = self
             .ccso_grid
             .as_ref()
@@ -426,7 +415,6 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             _ => return Err(lr_pipeline_state_error()),
         };
         progress.begin(&ranges)?;
-        let stripe_count = ranges.len();
         let plane_sizes = self.plane_sizes;
 
         let Self {
@@ -482,11 +470,6 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             ranges,
             filter_records,
             progress,
-            stripe_state: Mutex::new({
-                stripe_lifecycles.clear();
-                stripe_lifecycles.resize(stripe_count, StripeLifecycle::Pending);
-                stripe_lifecycles
-            }),
             deblock_records: Mutex::new(None),
             windows,
         };
@@ -894,7 +877,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
     }
 
     fn claim_direct_stripe(&self, stripe: usize) -> Result<ClaimedStripe<'_, T>> {
-        let range = self.claim(stripe)?;
+        let range = self
+            .ranges
+            .get(stripe)
+            .ok_or_else(lr_pipeline_state_error)?;
         let mut direct = self
             .progress
             .direct_stripe(stripe)
@@ -920,7 +906,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
     fn finish_window_stripe(
         &self,
         backend: splot_core::simd::SimdBackend,
-        stripe: usize,
         range: &(usize, usize),
         window: &crate::filters::source::DeblockedWindow<T>,
         (target, direct): (
@@ -932,7 +917,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let planes = window.planes().ok_or_else(lr_pipeline_state_error)?;
         let lower = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| window.lower(plane));
         let frame = self.run_planes(backend, range, &(planes, lower), target, blocks, in_place)?;
-        self.publish(stripe, frame, direct)
+        self.publish(frame, direct)
     }
 
     /// Fills, filters, and publishes one sequential inline stripe using a
@@ -959,11 +944,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         )?;
         let (range, direct, mut target) = self.claim_direct_stripe(stripe)?;
         if plan.in_place[0] && !self.capture_active() {
-            return self.publish(stripe, take_all_in_place(&mut target)?, direct);
+            return self.publish(take_all_in_place(&mut target)?, direct);
         }
         self.finish_window_stripe(
             backend,
-            stripe,
             range,
             window,
             (target, direct),
@@ -988,7 +972,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         };
         if plan.in_place[0] && !self.capture_active() {
             self.give_fringes(fringes);
-            return self.publish(stripe, take_all_in_place(&mut target)?, direct);
+            return self.publish(take_all_in_place(&mut target)?, direct);
         }
         crate::filters::source::with_worker_deblocked_window(|window| {
             let materialized = window.materialize_from_fringes(
@@ -1005,7 +989,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             materialized?;
             self.finish_window_stripe(
                 backend,
-                stripe,
                 range,
                 window,
                 (target, direct),
@@ -1035,7 +1018,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
 
     fn publish(
         &self,
-        stripe: usize,
         frame: final_filters::FilteredStripe<T>,
         direct: crate::pipeline::frame_progress::DirectStripeLease<T>,
     ) -> Result<()> {
@@ -1046,16 +1028,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         }
         if let Some(plane) = frame.v.as_ref() {
             chain.validate_filter_stripe(PlaneId::V, plane)?;
-        }
-        {
-            let mut state = self.stripe_state.lock();
-            let Some(lifecycle) = state.get_mut(stripe) else {
-                return Err(lr_pipeline_state_error());
-            };
-            if *lifecycle != StripeLifecycle::Claimed {
-                return Err(lr_pipeline_state_error());
-            }
-            *lifecycle = StripeLifecycle::Submitted;
         }
         if !frame.y.is_direct()
             || frame.u.as_ref().is_some_and(|plane| !plane.is_direct())
@@ -1068,20 +1040,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             .submit()
             .then_some(())
             .ok_or_else(lr_pipeline_state_error)
-    }
-
-    fn claim(&self, stripe: usize) -> Result<&(usize, usize)> {
-        let range = self
-            .ranges
-            .get(stripe)
-            .ok_or_else(lr_pipeline_state_error)?;
-        let mut state = self.stripe_state.lock();
-        let lifecycle = state.get_mut(stripe).ok_or_else(lr_pipeline_state_error)?;
-        if *lifecycle != StripeLifecycle::Pending {
-            return Err(lr_pipeline_state_error());
-        }
-        *lifecycle = StripeLifecycle::Claimed;
-        Ok(range)
     }
 
     /// Tile MI starts when § 7.5's in-loop filters must stay inside their tile.
@@ -1562,18 +1520,12 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
     /// Publishes every completed stripe, then consumes the sole output owner to
     /// freeze exactly once.
     pub(crate) fn finish(mut self, writer: Option<FrameSlotWriter<T>>) -> FrozenFrame<T> {
-        let complete = self
-            .stripe_state
-            .get_mut()
-            .iter()
-            .all(|lifecycle| *lifecycle == StripeLifecycle::Submitted);
-        if !complete {
+        if !self.progress.all_stripes_published() {
             return Err(lr_pipeline_state_error());
         }
         self.filter_records.lr_source_blocks = self.lr_source_blocks;
         self.filter_records.lr_unit_filters = self.lr_unit_filters;
-        self.filter_records.stripes.ranges = core::mem::take(&mut self.ranges);
-        self.filter_records.stripes.lifecycles = core::mem::take(self.stripe_state.get_mut());
+        self.filter_records.stripe_ranges = core::mem::take(&mut self.ranges);
         self.filter_records.filter_windows = core::mem::take(self.windows.get_mut());
         let has_restored_deblock = self.deblock_records.get_mut().is_some();
         if has_restored_deblock

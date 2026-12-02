@@ -1642,6 +1642,7 @@ fn lr_source_rows_resolve_in_stripe_rows_from_overlap_planes() {
     assert_eq!(window.rows[2][2], 27);
     assert_eq!(window.rows[4][2], 43);
     assert_eq!(window.rows[5][3], 52);
+    assert_eq!(storage.capacity(), 0, "unclipped rows borrow their samples");
 }
 
 #[test]
@@ -1731,8 +1732,8 @@ fn lr_source_rows_reuse_storage_after_an_error() {
     let short_cdef = StripePlane::copy_from_into(cdef_source, 0, 1, None, CopyAll).unwrap();
     let mut storage = Vec::new();
 
-    let window = resolve_rows(&mut storage, curr, &cdef, &[], &bounds, (2, 2), (4, 4)).unwrap();
-    assert_eq!(window.rows[1][1], 18);
+    let window = resolve_rows(&mut storage, curr, &cdef, &[], &bounds, (0, 2), (4, 4)).unwrap();
+    assert_eq!(window.rows[1][1], 16);
     let allocation = storage.as_ptr();
 
     assert!(
@@ -1742,13 +1743,13 @@ fn lr_source_rows_reuse_storage_after_an_error() {
             &short_cdef,
             &[],
             &bounds,
-            (2, 2),
+            (0, 2),
             (2, 2)
         )
         .is_err()
     );
-    let window = resolve_rows(&mut storage, curr, &cdef, &[], &bounds, (2, 2), (2, 2)).unwrap();
-    assert_eq!(window.rows[2][2], 27);
+    let window = resolve_rows(&mut storage, curr, &cdef, &[], &bounds, (0, 2), (2, 2)).unwrap();
+    assert_eq!(window.rows[2][2], 25);
     assert_eq!(storage.as_ptr(), allocation);
 }
 
