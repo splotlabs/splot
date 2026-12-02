@@ -298,8 +298,7 @@ const fn unsigned_bits(num_values: usize) -> usize {
 
 type ColorOrder = [u8; PALETTE_MAX_SIZE];
 
-// § 5.20.8.5 gives the left and top colors two votes and the diagonal one.
-// A positive tie goes to the left color. Unused colors stay in index order.
+/// The § 5.20.8.5 context and color order indexed by left, top and diagonal color.
 static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];
     PALETTE_MAX_SIZE] = {
     let mut contexts =
