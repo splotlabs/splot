@@ -312,7 +312,7 @@ mod tests {
         let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, true)?;
         let unit = UnitBytes::new(Arc::new(MULTITILE_FIXTURE.to_vec()), 0);
 
-        let start_jobs = |buffers: &Arc<DecodeBuffers>| {
+        let start_jobs = |buffers: &Arc<DecodeBuffers>, unit: UnitBytes| {
             let mut progress = ParseProgress::default();
             assert!(progress.reset(buffers));
             let parse_progress = Arc::new(progress);
@@ -331,13 +331,31 @@ mod tests {
                 quantizer: FrameQuantizerSnapshot::capture(),
                 products: FrameProductWriters::fresh().expect("fresh product writers"),
             };
-            let (_early, pending) = start.run(unit.clone(), &mut workspace)?;
+            let (_early, pending) = start.run(unit, &mut workspace)?;
             assert!(pending.tiles() > 1);
             Ok::<_, crate::DecodeError>((parse_progress, pending.into_tile_jobs()?))
         };
 
+        let mut damaged = MULTITILE_FIXTURE.to_vec();
+        let end = usize::try_from(candidate.offset().get())? + usize::try_from(candidate.size())?;
+        damaged[end - 1] ^= u8::MAX;
+        let (progress, jobs) =
+            start_jobs(&DecodeBuffers::new(), UnitBytes::new(Arc::new(damaged), 0))?;
+        let last = jobs.len() - 1;
+        let before = progress.cell().current();
+        assert!(matches!(
+            jobs.parse_tile(last, || true),
+            Err(crate::DecodeError::MalformedSource { issue })
+                if issue.kind() == crate::DecodeSourceIssueKind::TilePayloadParseError
+        ));
+        assert_eq!(progress.cell().current(), before);
+        assert!(matches!(
+            jobs.parse_tile(0, || true)?,
+            TileParseOutcome::TileDone
+        ));
+
         let buffers_cont = DecodeBuffers::new();
-        let (progress_cont, jobs_cont) = start_jobs(&buffers_cont)?;
+        let (progress_cont, jobs_cont) = start_jobs(&buffers_cont, unit.clone())?;
         assert_eq!(jobs_cont.initial_chunk_units(0), Some(4));
         let mut sb128_seq = (*sequence).clone();
         if let Some(partition) = &mut sb128_seq.partition {
@@ -369,7 +387,7 @@ mod tests {
             .publish_products()?;
 
         let buffers_step = DecodeBuffers::new();
-        let (progress_step, jobs_step) = start_jobs(&buffers_step)?;
+        let (progress_step, jobs_step) = start_jobs(&buffers_step, unit)?;
         let mut paused = 0usize;
         let mut deferred_step = None;
         for tile in 0..jobs_step.len() {
