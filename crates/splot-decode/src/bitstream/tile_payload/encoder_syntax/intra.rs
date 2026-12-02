@@ -55,7 +55,7 @@ use crate::pipeline::general_intra::{
     sequence_cfl_ds_filter_index,
 };
 use crate::prediction::intra_edge::IntraEdgeCtx;
-use crate::residual::pipeline::GeneralIntraResidualPlan;
+use crate::residual::pipeline::{GeneralIntraResidualPlan, ResidualPlanInput};
 use crate::tile::block_context::{BlockCtx, ChromaSampling, FrameTileCtx};
 
 /// `CFL_ALPHABET_SIZE` (§ 3): the largest `|CflAlphaU|` and `|CflAlphaV|`.
@@ -387,9 +387,18 @@ pub(super) struct Recon {
     pub(super) leaf: Option<PlannedLeaf>,
     /// The `plan_index` and `units` buffers of the leaf planned before, reused.
     spare_units: (Vec<usize>, Vec<TransformBlock>),
+    spare_plan: Option<GeneralIntraResidualPlan>,
 }
 
 impl Recon {
+    /// Retains the displaced leaf's buffers for the next trial, including after rollback.
+    pub(super) fn set_leaf(&mut self, leaf: Option<PlannedLeaf>) {
+        if let Some(old) = core::mem::replace(&mut self.leaf, leaf) {
+            self.spare_plan = Some(old.plan);
+            self.spare_units = (old.plan_index, old.units);
+        }
+    }
+
     /// A frame of the decoder's geometry: `FrameWidth x FrameHeight`
     /// samples over `MiCols * 4 x MiRows * 4` storage, with the prediction
     /// state of the tile over luma 4x4 `rows` and `cols`.
@@ -437,6 +446,7 @@ impl Recon {
             block_decoded,
             leaf: None,
             spare_units: (Vec::new(), Vec::new()),
+            spare_plan: None,
         })
     }
 }
@@ -715,9 +725,12 @@ impl IntraTileSyntax {
             } else {
                 modes.fsc
             };
-        let mut plan = if leaf.is_chroma_part() {
+        let input = if leaf.is_chroma_part() {
             let chroma = chroma.ok_or(EncoderSyntaxError::Unsupported("chroma-part plan"))?;
-            GeneralIntraResidualPlan::chroma(block_ctx, chroma, lossless_chroma_fsc)
+            ResidualPlanInput::Chroma {
+                chroma_plan: chroma,
+                lossless_luma_fsc: lossless_chroma_fsc,
+            }
         } else {
             let luma = rect_luma_plan(&block_modes, &block_ctx, self.tools.tcq, self.sb_size4)
                 .map_err(rule("luma plan"))?;
@@ -730,16 +743,17 @@ impl IntraTileSyntax {
             } else {
                 None
             };
-            GeneralIntraResidualPlan::rect(
-                block_ctx,
-                luma,
-                chroma,
-                modes.fsc,
-                lossless_tx_size,
-                self.tools.lossless,
-            )
-        }
-        .map_err(rule("residual plan"))?;
+            ResidualPlanInput::Rect {
+                luma_plan: luma,
+                chroma_plan: chroma,
+                luma_fsc_mode: modes.fsc,
+                luma_lossless_tx_size: lossless_tx_size,
+                lossless: self.tools.lossless,
+            }
+        };
+        let mut plan =
+            GeneralIntraResidualPlan::collect(self.recon.spare_plan.take(), block_ctx, input)
+                .map_err(rule("residual plan"))?;
         if let Some(tx_size) = self.partitioned_tx_size(leaf, partition)? {
             plan.partition_luma(tx_size, partition)
                 .map_err(rule("transform partition"))?;
@@ -809,7 +823,7 @@ impl IntraTileSyntax {
             .uv_edges(chroma_ref.row(), chroma_ref.col())
             .smoothness();
         let planned = units.clone();
-        let replaced = self.recon.leaf.replace(PlannedLeaf {
+        self.recon.set_leaf(Some(PlannedLeaf {
             plan,
             palette,
             units,
@@ -823,10 +837,7 @@ impl IntraTileSyntax {
                 chroma_left_smooth,
             },
             luma_context: luma_transform_type_context(&block_modes),
-        });
-        if let Some(old) = replaced {
-            self.recon.spare_units = (old.plan_index, old.units);
-        }
+        }));
         Ok(planned)
     }
 
@@ -1049,7 +1060,7 @@ impl IntraTileSyntax {
         .map_err(rule("leaf publication"))?;
         DecodedLeafPublication::new(leaf.call, leaf.call.b_size, self.sb_size4 - 1)
             .publish_block_decoded(&mut self.recon.block_decoded);
-        self.recon.leaf = None;
+        self.recon.set_leaf(None);
         self.publish_inter_neighbours(leaf)
     }
 

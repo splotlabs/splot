@@ -67,14 +67,17 @@ impl ResidualPlanInput {
 
 impl GeneralIntraResidualPlan {
     pub(super) fn take(
+        spare: Option<Self>,
         capacity: usize,
         frame: FrameTileCtx,
     ) -> core::result::Result<Self, std::collections::TryReserveError> {
-        let mut planes = Vec::new();
+        let mut planes = spare.map(|plan| plan.planes).unwrap_or_default();
+        planes.clear();
         planes.try_reserve(capacity)?;
         Ok(Self { planes, frame })
     }
 
+    #[cfg(test)]
     pub(crate) fn rect(
         block_ctx: BlockCtx,
         luma_plan: RectLumaPlan,
@@ -84,6 +87,7 @@ impl GeneralIntraResidualPlan {
         lossless: bool,
     ) -> core::result::Result<Self, ResidualPlanError> {
         Self::collect(
+            None,
             block_ctx,
             ResidualPlanInput::Rect {
                 luma_plan,
@@ -95,12 +99,14 @@ impl GeneralIntraResidualPlan {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn chroma(
         block_ctx: BlockCtx,
         chroma_plan: RectChromaPlan,
         lossless_luma_fsc: bool,
     ) -> core::result::Result<Self, ResidualPlanError> {
         Self::collect(
+            None,
             block_ctx,
             ResidualPlanInput::Chroma {
                 chroma_plan,
@@ -109,8 +115,12 @@ impl GeneralIntraResidualPlan {
         )
     }
 
-    fn collect(block_ctx: BlockCtx, input: ResidualPlanInput) -> Result<Self, ResidualPlanError> {
-        let mut plan = Self::take(MAX_RESIDUAL_PLANES, block_ctx.frame()).map_err(|_| {
+    pub(crate) fn collect(
+        spare: Option<Self>,
+        block_ctx: BlockCtx,
+        input: ResidualPlanInput,
+    ) -> Result<Self, ResidualPlanError> {
+        let mut plan = Self::take(spare, MAX_RESIDUAL_PLANES, block_ctx.frame()).map_err(|_| {
             ResidualPlanError::Allocation {
                 plane: match input {
                     ResidualPlanInput::Rect { .. } => PlaneId::Y,
@@ -142,7 +152,7 @@ impl GeneralIntraResidualPlan {
     }
 }
 
-/// [`GeneralIntraResidualPlan::chroma`] into `sink`, in syntax order.
+/// [`ResidualPlanInput::Chroma`] into `sink`, in syntax order.
 fn plan_chroma<E: From<ResidualPlanError>>(
     sink: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
     block_ctx: BlockCtx,
@@ -236,7 +246,7 @@ impl ResidualPlanePlan {
     }
 }
 
-/// [`GeneralIntraResidualPlan::rect`] into `planes`, in syntax order.
+/// [`ResidualPlanInput::Rect`] into `planes`, in syntax order.
 fn plan_rect<E: From<ResidualPlanError>>(
     planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
     block_ctx: BlockCtx,

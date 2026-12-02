@@ -79,18 +79,28 @@ fn plans_square_and_rectangular_residual_planes() {
 }
 
 #[test]
-fn omits_chroma_plans_for_luma_only_blocks() {
+fn luma_only_plan_drops_chroma_from_the_previous_trial() {
     let block = BlockRect::new(0, 0, 16, 8);
     let ctx = ctx(block, BitDepth::Eight);
-    let plan = GeneralIntraResidualPlan::rect(
+    let previous = GeneralIntraResidualPlan::chroma(
         ctx,
-        RectLumaPlan::Dc { use_tcq: true },
-        None,
-        false,
-        None,
+        RectChromaPlan::Mode(SupportedChromaMode::Dc, None),
         false,
     )
-    .expect("rect luma plan");
+    .unwrap();
+    let plan = GeneralIntraResidualPlan::collect(
+        Some(previous),
+        ctx,
+        ResidualPlanInput::Rect {
+            luma_plan: RectLumaPlan::Dc { use_tcq: true },
+            chroma_plan: None,
+            luma_fsc_mode: false,
+            luma_lossless_tx_size: None,
+            lossless: false,
+        },
+    )
+    .unwrap();
+    assert!(plan.plane_plan(PlaneId::Y).is_some());
     assert!(plan.plane_plan(PlaneId::U).is_none());
     assert!(plan.plane_plan(PlaneId::V).is_none());
 }
@@ -632,6 +642,7 @@ fn max_residual_plan_fills_its_bound_and_rejects_a_wider_block() {
 #[test]
 fn residual_plan_storage_allocation_is_fallible() {
     GeneralIntraResidualPlan::take(
+        None,
         usize::MAX,
         ctx(BlockRect::new(0, 0, 1, 1), BitDepth::Eight).frame(),
     )
