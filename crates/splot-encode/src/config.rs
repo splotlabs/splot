@@ -616,6 +616,10 @@ impl Config {
     /// # Errors
     /// Returns [`Error::InvalidDimensions`] for a zero dimension.
     pub fn plane_sizes(&self) -> Result<Vec<PlaneSize>> {
+        self.with_plane_sizes(<[PlaneSize]>::to_vec)
+    }
+
+    pub(crate) fn with_plane_sizes<R>(&self, read: impl FnOnce(&[PlaneSize]) -> R) -> Result<R> {
         let invalid = || Error::InvalidDimensions {
             width: self.width,
             height: self.height,
@@ -623,7 +627,10 @@ impl Config {
         let luma =
             PlaneSize::new(self.width as usize, self.height as usize).map_err(|_| invalid())?;
         let chroma = self.chroma.chroma_size(luma).map_err(|_| invalid())?;
-        Ok(chroma.map_or(vec![luma], |chroma| vec![luma, chroma, chroma]))
+        Ok(match chroma {
+            Some(chroma) => read(&[luma, chroma, chroma]),
+            None => read(&[luma]),
+        })
     }
 }
 
