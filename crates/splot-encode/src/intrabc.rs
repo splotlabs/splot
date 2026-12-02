@@ -14,7 +14,7 @@ use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::{LeafChoice, Result};
 use splot_recon::{
     BitDepth, InterpolationFilter, ReferencePlaneView, SubpelPredictParams,
-    subpel_predict_block_into,
+    subpel_predict_block_into_with,
 };
 
 /// The side of the hashed blocks.
@@ -209,7 +209,8 @@ fn refine_quarter(
             last_y: i32::try_from(height).ok()? - 1,
             bit_depth,
         };
-        subpel_predict_block_into(&view, &params, &mut predicted).ok()?;
+        subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, &mut predicted)
+            .ok()?;
         Some(kernels().sse(block, stride, &predicted, w, dims))
     };
     for step in SUBPEL_STEPS {

@@ -59,23 +59,19 @@ impl Default for CdefLumaSegment {
 }
 
 impl CdefLumaSegment {
-    /// Copies the tap rows of the segment whose first block starts at column
-    /// `origin.0`, row `origin.1` of `samples` (rows `stride` apart, `width`
-    /// samples wide) and records each block's window range. Returns `false`,
-    /// with every range set to `[0, u16::MAX]`, when the tap reach leaves
-    /// the rows.
-    pub fn gather<T: crate::ReconSample>(
+    #[cfg(test)]
+    pub(crate) fn gather<T: crate::ReconSample>(
         &mut self,
         samples: &[T],
         width: usize,
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        self.gather_with_simd(BaselineSegment, samples, width, stride, origin)
+        self.gather_with(crate::test_backend(), samples, width, stride, origin)
     }
 
-    /// Variant of [`Self::gather`] using the caller's startup-selected
-    /// SIMD backend `backend`.
+    /// Copies the tap rows of the segment whose first block starts at column
+    /// `origin.0`, row `origin.1` of `samples` using `backend`.
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
         backend: SimdBackend,
@@ -84,48 +80,24 @@ impl CdefLumaSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        self.gather_with_simd(TypedSegment(backend), samples, width, stride, origin)
-    }
-
-    fn gather_with_simd<S: SegmentSimd, T: crate::ReconSample>(
-        &mut self,
-        simd: S,
-        samples: &[T],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        let ranges = simd.gather(LumaPadGather {
-            samples,
-            width,
-            stride,
-            pad: &mut self.pad,
-            bytes: &mut self.bytes,
-            origin,
-        });
+        let ranges = run_gather(
+            backend,
+            LumaPadGather {
+                samples,
+                width,
+                stride,
+                pad: &mut self.pad,
+                bytes: &mut self.bytes,
+                origin,
+            },
+        );
         self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
         self.has_bytes = ranges.is_some() && T::u8_slice(samples).is_some();
         self.has_pad = ranges.is_some();
         ranges.is_some()
     }
 
-    /// [`CdefLumaSegment::gather`] of 8-bit samples into the byte scratch
-    /// alone: [`CdefLumaSegment::block`] then holds nothing, and
-    /// [`cdef_filter_segment`] filters the segment's luma only through the
-    /// 32-lane kernel, which [`CdefUnitFilters::luma_bytes_suffice`] checks.
-    #[inline]
-    pub fn gather_bytes(
-        &mut self,
-        samples: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_bytes_with_simd(BaselineSegment, samples, width, stride, origin)
-    }
-
-    /// Variant of [`Self::gather_bytes`] using the caller's startup-selected
-    /// SIMD backend `backend`.
+    /// Gathers 8-bit samples into the byte scratch alone using `backend`.
     #[inline]
     pub fn gather_bytes_with(
         &mut self,
@@ -135,25 +107,16 @@ impl CdefLumaSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        self.gather_bytes_with_simd(TypedSegment(backend), samples, width, stride, origin)
-    }
-
-    #[inline]
-    fn gather_bytes_with_simd<S: SegmentSimd>(
-        &mut self,
-        simd: S,
-        samples: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        let ranges = simd.gather(LumaBytesGather {
-            samples,
-            width,
-            stride,
-            bytes: &mut self.bytes,
-            origin,
-        });
+        let ranges = run_gather(
+            backend,
+            LumaBytesGather {
+                samples,
+                width,
+                stride,
+                bytes: &mut self.bytes,
+                origin,
+            },
+        );
         self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
         self.has_bytes = ranges.is_some();
         self.has_pad = false;
@@ -205,7 +168,7 @@ impl CdefLumaSegment {
 }
 
 /// The tap rows of one row segment of both chroma planes, interleaved as
-/// for [`cdef_filter_block_chroma_pair`] at [`CDEF_PAIR_SEGMENT_STRIDE`]
+/// for [`cdef_filter_block_chroma_pair_with`] at [`CDEF_PAIR_SEGMENT_STRIDE`]
 /// lanes per row, and for each 4x4 block the larger of its two planes'
 /// window ranges (greatest minus least sample).
 pub struct CdefPairSegment {
@@ -230,10 +193,8 @@ impl Default for CdefPairSegment {
 }
 
 impl CdefPairSegment {
-    /// [`CdefLumaSegment::gather`] for the two chroma planes `u` and `v`,
-    /// which share `width` and `stride`. A failed gather sets every range to
-    /// `u16::MAX`.
-    pub fn gather<T: crate::ReconSample>(
+    #[cfg(test)]
+    pub(crate) fn gather<T: crate::ReconSample>(
         &mut self,
         u: &[T],
         v: &[T],
@@ -241,11 +202,10 @@ impl CdefPairSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        self.gather_with_mode::<_, T, false>(BaselineSegment, u, v, width, stride, origin)
+        self.gather_with(crate::test_backend(), u, v, width, stride, origin)
     }
 
-    /// Variant of [`Self::gather`] using the caller's startup-selected
-    /// SIMD backend `backend`.
+    /// Gathers the two chroma planes `u` and `v` using `backend`.
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
         backend: SimdBackend,
@@ -255,27 +215,30 @@ impl CdefPairSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        self.gather_with_mode::<_, T, false>(TypedSegment(backend), u, v, width, stride, origin)
+        self.gather_with_mode::<T, false>(backend, u, v, width, stride, origin)
     }
 
-    fn gather_with_mode<S: SegmentSimd, T: crate::ReconSample, const PACKED: bool>(
+    fn gather_with_mode<T: crate::ReconSample, const PACKED: bool>(
         &mut self,
-        simd: S,
+        backend: SimdBackend,
         u: &[T],
         v: &[T],
         width: usize,
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        let ranges = simd.gather(PairGather::<T, PACKED> {
-            u,
-            v,
-            width,
-            stride,
-            pad: &mut self.pad,
-            bytes: &mut self.bytes,
-            origin,
-        });
+        let ranges = run_gather(
+            backend,
+            PairGather::<T, PACKED> {
+                u,
+                v,
+                width,
+                stride,
+                pad: &mut self.pad,
+                bytes: &mut self.bytes,
+                origin,
+            },
+        );
         self.ranges = ranges.unwrap_or([u16::MAX; CDEF_SEGMENT_BLOCKS]);
         self.has_bytes = ranges.is_some() && (PACKED || T::u8_slice(u).is_some());
         self.bytes_only = PACKED;
@@ -396,36 +359,13 @@ trait SegmentGather<O> {
     fn run<S: SimdToken, R: LaneBounds<S>>(self, simd: S, reduce: R) -> Option<O>;
 }
 
-trait SegmentSimd: Copy {
-    fn gather<O>(self, op: impl SegmentGather<O>) -> Option<O>;
-}
-
-#[derive(Clone, Copy)]
-struct BaselineSegment;
-
-#[derive(Clone, Copy)]
-struct TypedSegment(SimdBackend);
-
-impl SegmentSimd for BaselineSegment {
-    #[inline]
-    fn gather<O>(self, op: impl SegmentGather<O>) -> Option<O> {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(avx2) = Level::baseline().as_avx2() {
-            return splot_core::in_scope!(avx2, op.run(avx2, MinPos));
-        }
-        baseline_simd!(simd => op.run(simd, Reduced))
+#[inline]
+fn run_gather<O>(backend: SimdBackend, op: impl SegmentGather<O>) -> Option<O> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = backend.avx2_token() {
+        return splot_core::in_scope!(avx2, op.run(avx2, MinPos));
     }
-}
-
-impl SegmentSimd for TypedSegment {
-    #[inline]
-    fn gather<O>(self, op: impl SegmentGather<O>) -> Option<O> {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(avx2) = self.0.avx2_token() {
-            return splot_core::in_scope!(avx2, op.run(avx2, MinPos));
-        }
-        splot_core::with_simd!(self.0, simd => op.run(simd, Reduced))
-    }
+    splot_core::with_simd!(backend, simd => op.run(simd, Reduced))
 }
 
 struct LumaPadGather<'a, T> {
@@ -697,7 +637,7 @@ fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] 
     [eighth(0), eighth(8), eighth(PAIR_SPAN - 8)]
 }
 
-/// [`cdef_filter_block_chroma_pair`] for block `block` of `segment`. The
+/// [`cdef_filter_block_chroma_pair_with`] for block `block` of `segment`. The
 /// block's window range selects the kernel: the linear kernel, which skips
 /// `constrain`, when `cdef_window_mode` calls the range linear; its `CLAMP`
 /// mode, which clips each tap to the centre -/+ strength, when it calls it
@@ -718,11 +658,12 @@ pub(crate) fn cdef_filter_block_chroma_pair_segment(
     };
     let bytes = segment.block_bytes(block);
     let plan = &CdefFilterPlan::new(*filter);
+    let backend = crate::test_backend();
     #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = Level::baseline().as_avx2() {
+    if let Some(avx2) = backend.avx2_token() {
         return pair_segment_with(avx2, InLane, (pad, bytes), range, plan, out);
     }
-    baseline_simd!(simd => pair_segment_with(
+    splot_core::with_simd!(backend, simd => pair_segment_with(
         simd,
         Ordered,
         (pad, bytes),
@@ -1019,11 +960,12 @@ pub(crate) fn cdef_filter_block_segment<T: crate::ReconSample>(
     let range = use_range.then_some(range);
     let pad = (pad, segment.block_bytes(block));
     let plan = &CdefFilterPlan::new(*filter);
+    let backend = crate::test_backend();
     #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = Level::baseline().as_avx2() {
+    if let Some(avx2) = backend.avx2_token() {
         return luma_segment_with(avx2, InLane, pad, range, plan, (out, out_stride));
     }
-    baseline_simd!(simd => luma_segment_with(
+    splot_core::with_simd!(backend, simd => luma_segment_with(
         simd,
         Ordered,
         pad,
@@ -1311,7 +1253,7 @@ impl CdefUnitFilters {
 
     /// Whether every luma filter of the unit, over every variance, fits the
     /// 32-lane kernel of 8-bit samples, so that a segment gathered with
-    /// [`CdefLumaSegment::gather_bytes`] filters.
+    /// [`CdefLumaSegment::gather_bytes_with`] filters.
     pub fn luma_bytes_suffice(&self) -> bool {
         self.luma_bytes
     }
@@ -1359,27 +1301,25 @@ pub type CdefSegmentOutput<'a, T> = (
 /// `cdef_filter_block_chroma_pair_segment`; a block whose window is flat
 /// filters to itself, and is written only for the planes `fill_flat` marks
 /// (luma, U, V). Returns `false` when the rows cannot hold the segment.
-#[inline(never)]
-pub fn cdef_filter_segment<T: crate::ReconSample>(
+#[cfg(test)]
+pub(crate) fn cdef_filter_segment<T: crate::ReconSample>(
     segment: &CdefLumaSegment,
     unit: &CdefUnitFilters,
     blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
     fill_flat: [bool; 3],
     output: CdefSegmentOutput<'_, T>,
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = Level::baseline().as_avx2() {
-        return splot_core::in_scope!(
-            avx2,
-            segment_with(avx2, InLane, segment, unit, blocks, fill_flat, output)
-        );
-    }
-    baseline_simd!(simd => segment_with(
-        simd, Ordered, segment, unit, blocks, fill_flat, output,
-    ))
+    cdef_filter_segment_with(
+        crate::test_backend(),
+        segment,
+        unit,
+        blocks,
+        fill_flat,
+        output,
+    )
 }
 
-/// Variant of [`cdef_filter_segment`] using the caller's startup-selected
+/// Variant of [`cdef_filter_segment_with`] using the caller's startup-selected
 /// SIMD backend `backend`. Kept out of line: inlined into its one caller, the
 /// block loop sits deep enough that LLVM rates the call of the direction
 /// kernel, a `kernel!` body that can only be `#[inline]`, cold and leaves it
@@ -1548,17 +1488,9 @@ fn fill_rows<T: crate::ReconSample>(
 }
 
 /// Writes the interleaved chroma pair `output` of
-/// [`super::cdef_filter_block_chroma_pair`] into the four rows of the U and V
-/// `planes`; `false` when a plane cannot hold them.
-pub fn cdef_publish_chroma_pair<T: crate::ReconSample>(
-    output: &[u16; CDEF_PAIR_OUTPUT],
-    planes: [(&mut [T], usize); 2],
-) -> bool {
-    baseline_simd!(simd => publish_pair(simd, output, planes)).is_some()
-}
-
-/// Variant of [`cdef_publish_chroma_pair`] using the caller's startup-selected
-/// SIMD backend `backend`.
+/// `cdef_filter_block_chroma_pair` into the four rows of the U and V `planes`
+/// using the caller's startup-selected SIMD backend `backend`; `false` when a
+/// plane cannot hold them.
 pub fn cdef_publish_chroma_pair_with<T: crate::ReconSample>(
     backend: SimdBackend,
     output: &[u16; CDEF_PAIR_OUTPUT],
@@ -1751,7 +1683,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn wide8_lane_orders_agree() {
-        let Some(avx2) = Level::baseline().as_avx2() else {
+        let Some(avx2) = crate::test_backend().avx2_token() else {
             return;
         };
         for seed in 0..4 {
@@ -2018,7 +1950,7 @@ mod tests {
                                 reference_block(&luma, 48, (4 + 8 * block, 3), (8, 8), &filter);
                             let mut results = Vec::new();
                             #[cfg(target_arch = "x86_64")]
-                            if let Some(avx2) = Level::baseline().as_avx2() {
+                            if let Some(avx2) = crate::test_backend().avx2_token() {
                                 results.push(u8_quad(avx2, InLane, &segment, block, &plan));
                                 results.push(u8_quad(avx2, Ordered, &segment, block, &plan));
                             }
@@ -2240,7 +2172,11 @@ mod tests {
             let (y_dir, var) = if flat {
                 (0, 0)
             } else {
-                cdef_direction_segment(pad, 0)
+                cdef_direction_with_stride::<CDEF_SEGMENT_STRIDE, CDEF_SEGMENT_BLOCK_AREA>(
+                    crate::test_backend(),
+                    pad,
+                    0,
+                )
             };
             let [y_filter, uv_filter] = strengths.filters(y_dir, var);
             if flat {
@@ -2304,7 +2240,14 @@ mod tests {
         let mut pair = CdefPairSegment::default();
         let mut packed_pair = CdefPairSegment::default();
         assert!(pair.gather(&chroma, &chroma[1..], 22, 24, (3, 3)));
-        assert!(packed_pair.gather_bytes(&chroma, &chroma[1..], 22, 24, (3, 3)));
+        assert!(packed_pair.gather_bytes_with(
+            crate::test_backend(),
+            &chroma,
+            &chroma[1..],
+            22,
+            24,
+            (3, 3)
+        ));
         assert_eq!(packed_pair.ranges, pair.ranges);
         assert_eq!(packed_pair.range(1), Some(0));
         for (y_pri, y_sec, uv_pri, uv_sec, damping) in [
@@ -2334,7 +2277,13 @@ mod tests {
                 let pair = if bytes_only { &packed_pair } else { &pair };
                 let mut segment = CdefLumaSegment::default();
                 if bytes_only {
-                    assert!(segment.gather_bytes(&luma, width, stride, (4, 3)));
+                    assert!(segment.gather_bytes_with(
+                        crate::test_backend(),
+                        &luma,
+                        width,
+                        stride,
+                        (4, 3)
+                    ));
                     assert!(segment.block(0).is_none());
                 } else {
                     assert!(segment.gather(&luma, width, stride, (4, 3)));

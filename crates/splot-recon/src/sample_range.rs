@@ -31,13 +31,12 @@ pub(crate) fn samples_exceed_with<T: ReconSample>(
 }
 
 /// Reports whether any `u16` sample exceeds the active bit depth.
-///
-/// The scan keeps a running lane-wise peak and compares it once at the end, so
-/// a clean buffer costs one load and one `umax` per lane group; it has no early
-/// exit, because the error path rescans to name the offender. A ragged tail
-/// rereads the last full lane group.
+#[inline]
 pub(crate) fn u16_samples_exceed(samples: &[u16], max_sample: u16) -> bool {
-    baseline_simd!(simd => u16_peak_exceeds(simd, samples, max_sample))
+    match crate::auto_backend() {
+        Some(backend) => u16_samples_exceed_with(backend, samples, max_sample),
+        None => samples.iter().any(|&sample| sample > max_sample),
+    }
 }
 
 /// [`u16_samples_exceed`] using caller-selected `backend` with no baseline re-probe.
@@ -86,7 +85,7 @@ fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     }
 }
 
-/// Samples [`sum_samples`] adds: `u8`, `u16` and non-negative `i16`, each
+/// Samples [`sum_samples_with`] adds: `u8`, `u16` and non-negative `i16`, each
 /// widened to `u16` lanes.
 pub trait SummedSample: Copy + Default {
     #[doc(hidden)]
@@ -116,13 +115,7 @@ impl SummedSample for i16 {
 }
 
 /// The sum of `samples`, or of every second one from the first when
-/// `every_second`, in 16-lane groups; the last group is zero-padded from
-/// fixed-size copies, so no sample is added twice.
-pub fn sum_samples<T: SummedSample>(samples: &[T], every_second: bool) -> u32 {
-    baseline_simd!(simd => sum_lanes(simd, samples, every_second))
-}
-
-/// [`sum_samples`] using caller-selected `backend` with no baseline re-probe.
+/// `every_second`, in 16-lane groups using caller-selected `backend`.
 pub fn sum_samples_with<T: SummedSample>(
     backend: SimdBackend,
     samples: &[T],
@@ -188,60 +181,26 @@ mod tests {
             for every_second in [false, true] {
                 let step = if every_second { 2 } else { 1 };
                 let want = |values: &[u32]| values.iter().step_by(step).sum::<u32>();
-                assert_eq!(sum_samples(&wide, every_second), want(&as_u32(&wide)));
+                assert_eq!(
+                    sum_samples_with(crate::test_backend(), &wide, every_second),
+                    want(&as_u32(&wide))
+                );
                 let n: Vec<u16> = narrow.iter().map(|&v| u16::from(v)).collect();
-                assert_eq!(sum_samples(&narrow, every_second), want(&as_u32(&n)));
+                assert_eq!(
+                    sum_samples_with(crate::test_backend(), &narrow, every_second),
+                    want(&as_u32(&n))
+                );
                 let q: Vec<u16> = signed.iter().map(|&v| v as u16).collect();
-                assert_eq!(sum_samples(&signed, every_second), want(&as_u32(&q)));
+                assert_eq!(
+                    sum_samples_with(crate::test_backend(), &signed, every_second),
+                    want(&as_u32(&q))
+                );
             }
             for hot in 0..len {
                 let mut samples = wide.iter().map(|&v| v.min(1000)).collect::<Vec<_>>();
                 assert!(!u16_samples_exceed(&samples, 1000));
                 samples[hot] = 1001;
                 assert!(u16_samples_exceed(&samples, 1000), "len {len} hot {hot}");
-            }
-        }
-    }
-
-    #[test]
-    fn typed_backend_entry_matches_compatibility_scans() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        fn check(backend: SimdBackend, wide: &[u16], narrow: &[u8], signed: &[i16]) {
-            for every_second in [false, true] {
-                assert_eq!(
-                    sum_samples_with(backend, wide, every_second),
-                    sum_samples(wide, every_second)
-                );
-                assert_eq!(
-                    sum_samples_with(backend, narrow, every_second),
-                    sum_samples(narrow, every_second)
-                );
-                assert_eq!(
-                    sum_samples_with(backend, signed, every_second),
-                    sum_samples(signed, every_second)
-                );
-            }
-            assert!(!samples_exceed_with(backend, narrow, 255));
-            assert_eq!(
-                samples_exceed_with(backend, wide, 1000),
-                samples_exceed(wide, 1000)
-            );
-            assert_eq!(
-                u16_samples_exceed_with(backend, wide, 1000),
-                u16_samples_exceed(wide, 1000)
-            );
-        }
-
-        let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
-        for len in [0usize, 1, 7, 15, 16, 17, 63] {
-            let mut wide: Vec<u16> = (0..len).map(|i| ((i * 7919 + 13) % 1024) as u16).collect();
-            let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
-            let signed: Vec<i16> = wide.iter().map(|&v| (v * 8) as i16).collect();
-            check(resolved.backend(), &wide, &narrow, &signed);
-            if let Some(last) = wide.last_mut() {
-                *last = 1001;
-                check(resolved.backend(), &wide, &narrow, &signed);
             }
         }
     }

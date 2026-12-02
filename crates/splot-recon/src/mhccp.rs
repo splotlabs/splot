@@ -78,98 +78,6 @@ impl NormalEquations {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BaselineMhccp;
-
-#[derive(Clone, Copy)]
-struct TypedMhccp(SimdBackend);
-
-trait MhccpRunner: Copy {
-    fn gather_sums<const N: usize>(
-        self,
-        edges: [MhccpEdge<'_>; 2],
-        chroma: [[&[u16]; 2]; N],
-        bits: u32,
-    ) -> (LumaSums, [[i32; 3]; N]);
-
-    #[expect(clippy::too_many_arguments)]
-    fn predict<P: PredictedSample, const N: usize, const WIDE: bool>(
-        self,
-        bits: u32,
-        predictors: [&MhccpPredictor; N],
-        linear: &[i16],
-        centre: &[i16],
-        width: usize,
-        outs: [&mut [P]; N],
-        strides: [usize; N],
-    );
-}
-
-impl MhccpRunner for BaselineMhccp {
-    #[inline]
-    fn gather_sums<const N: usize>(
-        self,
-        edges: [MhccpEdge<'_>; 2],
-        chroma: [[&[u16]; 2]; N],
-        bits: u32,
-    ) -> (LumaSums, [[i32; 3]; N]) {
-        baseline_simd!(simd => gather_mhccp_sums(simd, edges, chroma, bits))
-    }
-
-    #[inline]
-    fn predict<P: PredictedSample, const N: usize, const WIDE: bool>(
-        self,
-        bits: u32,
-        predictors: [&MhccpPredictor; N],
-        linear: &[i16],
-        centre: &[i16],
-        width: usize,
-        outs: [&mut [P]; N],
-        strides: [usize; N],
-    ) {
-        baseline_simd!(
-            simd => predict_rows::<_, _, N, WIDE>(simd, bits, predictors, linear, centre, width, outs, strides)
-        );
-    }
-}
-
-impl MhccpRunner for TypedMhccp {
-    #[inline]
-    fn gather_sums<const N: usize>(
-        self,
-        edges: [MhccpEdge<'_>; 2],
-        chroma: [[&[u16]; 2]; N],
-        bits: u32,
-    ) -> (LumaSums, [[i32; 3]; N]) {
-        splot_core::with_simd!(self.0, simd => gather_mhccp_sums(simd, edges, chroma, bits))
-    }
-
-    #[inline]
-    fn predict<P: PredictedSample, const N: usize, const WIDE: bool>(
-        self,
-        bits: u32,
-        predictors: [&MhccpPredictor; N],
-        linear: &[i16],
-        centre: &[i16],
-        width: usize,
-        outs: [&mut [P]; N],
-        strides: [usize; N],
-    ) {
-        splot_core::with_simd!(self.0, simd => {
-            predict_rows::<_, _, N, WIDE>(
-                simd,
-                bits,
-                predictors,
-                linear,
-                centre,
-                width,
-                outs,
-                strides,
-            );
-        });
-    }
-}
-
 #[inline]
 fn gather_mhccp_sums<S: Simd, const N: usize>(
     simd: S,
@@ -194,14 +102,20 @@ fn gather_mhccp_sums<S: Simd, const N: usize>(
     (luma, cross)
 }
 
-fn derive_mhccp_params_with_runner<R: MhccpRunner, const N: usize>(
-    runner: R,
+/// Derives the three MHCCP model parameters of each chroma plane in
+/// `chroma` from the § 7.13.7 reference samples of `edges` (above, then
+/// left), whose targets `CflRef[1]` are `chroma[plane][edge]`, at least as
+/// long as the edge; the luma statistics are gathered once for all planes.
+#[must_use]
+pub fn derive_mhccp_params_with<const N: usize>(
+    backend: SimdBackend,
     edges: [MhccpEdge<'_>; 2],
     chroma: [[&[u16]; 2]; N],
     bit_depth: BitDepth,
 ) -> [[i32; MHCCP_PARAM_COUNT]; N] {
     let bits = u32::from(bit_depth.bits());
-    let (luma, cross) = runner.gather_sums(edges, chroma, bits);
+    let (luma, cross) =
+        splot_core::with_simd!(backend, simd => gather_mhccp_sums(simd, edges, chroma, bits));
     let mid = 1i32 << (bits - 1);
     if luma.count == 0 {
         return [[0, 0, 1i32 << MHCCP_BITS]; N];
@@ -215,30 +129,6 @@ fn derive_mhccp_params_with_runner<R: MhccpRunner, const N: usize>(
         equations
     });
     solve_mhccp(&equations, bit_depth)
-}
-
-/// Derives the three MHCCP model parameters of each chroma plane in
-/// `chroma` from the § 7.13.7 reference samples of `edges` (above, then
-/// left), whose targets `CflRef[1]` are `chroma[plane][edge]`, at least as
-/// long as the edge; the luma statistics are gathered once for all planes.
-#[must_use]
-pub fn derive_mhccp_params<const N: usize>(
-    edges: [MhccpEdge<'_>; 2],
-    chroma: [[&[u16]; 2]; N],
-    bit_depth: BitDepth,
-) -> [[i32; MHCCP_PARAM_COUNT]; N] {
-    derive_mhccp_params_with_runner(BaselineMhccp, edges, chroma, bit_depth)
-}
-
-/// [`derive_mhccp_params`] using caller-selected `backend`.
-#[must_use]
-pub fn derive_mhccp_params_with<const N: usize>(
-    backend: SimdBackend,
-    edges: [MhccpEdge<'_>; 2],
-    chroma: [[&[u16]; 2]; N],
-    bit_depth: BitDepth,
-) -> [[i32; MHCCP_PARAM_COUNT]; N] {
-    derive_mhccp_params_with_runner(TypedMhccp(backend), edges, chroma, bit_depth)
 }
 
 /// Wrapping sums of the § 7.13.7 luma products `v0 * v0`, `v0 * v1`,
@@ -462,8 +352,9 @@ impl MhccpPredictor {
     /// multiple of 8) from its `v[0]` luma `linear`, both in Q3, into `out`,
     /// row `r` at `out[r * stride..]`; `false`, writing nothing, when `out`
     /// or `linear` is too short or the block shape is not one MHCCP codes.
+    #[cfg(test)]
     #[must_use]
-    pub fn predict_block<T: ReconSample>(
+    pub(crate) fn predict_block<T: ReconSample>(
         &self,
         linear: &[i16],
         centre: &[i16],
@@ -471,10 +362,20 @@ impl MhccpPredictor {
         out: &mut [T],
         stride: usize,
     ) -> bool {
-        Self::predict_planes([self], linear, centre, width, [(out, stride)])
+        Self::predict_planes_with(
+            crate::test_backend(),
+            [self],
+            linear,
+            centre,
+            width,
+            [(out, stride)],
+        )
     }
 
-    /// [`Self::predict_block`] using caller-selected `backend`.
+    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a
+    /// multiple of 8) from its `v[0]` luma `linear`, both in Q3, into `out`,
+    /// row `r` at `out[r * stride..]`; `false`, writing nothing, when `out`
+    /// or `linear` is too short or the block shape is not one MHCCP codes.
     #[must_use]
     pub fn predict_block_with<T: ReconSample>(
         &self,
@@ -488,41 +389,11 @@ impl MhccpPredictor {
         Self::predict_planes_with(backend, [self], linear, centre, width, [(out, stride)])
     }
 
-    /// [`Self::predict_block`] of the `N` planes of `predictors`, which share
+    /// [`Self::predict_block_with`] of the `N` planes of `predictors`, which share
     /// the block's luma, in one pass over it.
-    #[must_use]
-    pub fn predict_planes<T: ReconSample, const N: usize>(
-        predictors: [&Self; N],
-        linear: &[i16],
-        centre: &[i16],
-        width: usize,
-        outs: [(&mut [T], usize); N],
-    ) -> bool {
-        Self::predict_planes_with_runner(BaselineMhccp, predictors, linear, centre, width, outs)
-    }
-
-    /// [`Self::predict_planes`] using caller-selected `backend`.
     #[must_use]
     pub fn predict_planes_with<T: ReconSample, const N: usize>(
         backend: SimdBackend,
-        predictors: [&Self; N],
-        linear: &[i16],
-        centre: &[i16],
-        width: usize,
-        outs: [(&mut [T], usize); N],
-    ) -> bool {
-        Self::predict_planes_with_runner(
-            TypedMhccp(backend),
-            predictors,
-            linear,
-            centre,
-            width,
-            outs,
-        )
-    }
-
-    fn predict_planes_with_runner<R: MhccpRunner, T: ReconSample, const N: usize>(
-        runner: R,
         predictors: [&Self; N],
         linear: &[i16],
         centre: &[i16],
@@ -546,20 +417,24 @@ impl MhccpPredictor {
         if T::u16_slice(&[T::default()]).is_some() {
             let outs = outs.map(|out| T::u16_slice_mut(out.0).unwrap_or_default());
             if wide {
-                runner
-                    .predict::<_, N, true>(bits, predictors, linear, centre, width, outs, strides);
+                splot_core::with_simd!(backend, simd => {
+                    predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides);
+                });
             } else {
-                runner
-                    .predict::<_, N, false>(bits, predictors, linear, centre, width, outs, strides);
+                splot_core::with_simd!(backend, simd => {
+                    predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides);
+                });
             }
         } else {
             let outs = outs.map(|out| T::u8_slice_mut(out.0).unwrap_or_default());
             if wide {
-                runner
-                    .predict::<_, N, true>(bits, predictors, linear, centre, width, outs, strides);
+                splot_core::with_simd!(backend, simd => {
+                    predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides);
+                });
             } else {
-                runner
-                    .predict::<_, N, false>(bits, predictors, linear, centre, width, outs, strides);
+                splot_core::with_simd!(backend, simd => {
+                    predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides);
+                });
             }
         }
         true
@@ -913,7 +788,12 @@ mod tests {
             },
         ];
 
-        let [params] = derive_mhccp_params(edges, [[&chroma, &chroma]], BitDepth::Ten);
+        let [params] = derive_mhccp_params_with(
+            crate::test_backend(),
+            edges,
+            [[&chroma, &chroma]],
+            BitDepth::Ten,
+        );
         assert_eq!(params, [-162, 64_418, 2_689]);
     }
 
@@ -959,7 +839,12 @@ mod tests {
                     .iter()
                     .map(|plane| [plane[0].as_slice(), plane[1].as_slice()])
                     .collect();
-                let got = derive_mhccp_params(edges, [planes[0], planes[1]], bit_depth);
+                let got = derive_mhccp_params_with(
+                    crate::test_backend(),
+                    edges,
+                    [planes[0], planes[1]],
+                    bit_depth,
+                );
                 let spec = spec_params(
                     [0, 1].map(|e| (luma[e][0].as_slice(), luma[e][1].as_slice())),
                     &planes,
@@ -1009,7 +894,8 @@ mod tests {
                         (first.as_mut_slice(), stride),
                         (second.as_mut_slice(), 2 * width),
                     ];
-                    assert!(MhccpPredictor::predict_planes(
+                    assert!(MhccpPredictor::predict_planes_with(
+                        crate::test_backend(),
                         [&predictor, &other],
                         &linear,
                         &centre,
@@ -1133,123 +1019,13 @@ mod tests {
     #[test]
     fn no_edge_references_use_identity_offset() {
         assert_eq!(
-            derive_mhccp_params([MhccpEdge::default(); 2], [[&[], &[]]], BitDepth::Eight),
+            derive_mhccp_params_with(
+                crate::test_backend(),
+                [MhccpEdge::default(); 2],
+                [[&[], &[]]],
+                BitDepth::Eight
+            ),
             [[0, 0, 1 << MHCCP_BITS]]
         );
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let max = bit_depth.max_sample() as i16;
-            let lin_a: Vec<i16> = (0..18).map(|i| ((i * 5) % max) << 3).collect();
-            let cen_a: Vec<i16> = (0..18).map(|i| ((i * 7) % max) << 3).collect();
-            let lin_l: Vec<i16> = (0..12).map(|i| ((i * 9) % max) << 3).collect();
-            let cen_l: Vec<i16> = (0..12).map(|i| ((i * 11) % max) << 3).collect();
-            let edges = [
-                MhccpEdge {
-                    linear: &lin_a,
-                    centre: &cen_a,
-                },
-                MhccpEdge {
-                    linear: &lin_l,
-                    centre: &cen_l,
-                },
-            ];
-            let cu0: Vec<u16> = (0..18)
-                .map(|i| (i as u16 * 13 + 7) % (max as u16 + 1))
-                .collect();
-            let cu1: Vec<u16> = (0..12)
-                .map(|i| (i as u16 * 17 + 11) % (max as u16 + 1))
-                .collect();
-            let cv0: Vec<u16> = (0..18)
-                .map(|i| (i as u16 * 19 + 3) % (max as u16 + 1))
-                .collect();
-            let cv1: Vec<u16> = (0..12)
-                .map(|i| (i as u16 * 23 + 5) % (max as u16 + 1))
-                .collect();
-            let compat_p = derive_mhccp_params(edges, [[&cu0, &cu1], [&cv0, &cv1]], bit_depth);
-            let typed_p =
-                derive_mhccp_params_with(backend, edges, [[&cu0, &cu1], [&cv0, &cv1]], bit_depth);
-            assert_eq!(typed_p, compat_p);
-
-            let narrow_pred = MhccpPredictor::new([512, -256, 65536], bit_depth);
-            let wide_pred = MhccpPredictor::new([32_768, 16_384, 65536], bit_depth);
-            let (w, h, stride) = (16, 4, 20);
-            let lin_blk: Vec<i16> = (0..w * h)
-                .map(|i| ((i as i16 * 13 + 3) % max) << 3)
-                .collect();
-            let cen_blk: Vec<i16> = (0..w * h)
-                .map(|i| ((i as i16 * 17 + 9) % max) << 3)
-                .collect();
-            if bit_depth == BitDepth::Eight {
-                let (mut compat_a, mut typed_a) = (vec![0u8; stride * h], vec![0u8; stride * h]);
-                assert!(narrow_pred.predict_block(&lin_blk, &cen_blk, w, &mut compat_a, stride));
-                assert!(narrow_pred.predict_block_with(
-                    backend,
-                    &lin_blk,
-                    &cen_blk,
-                    w,
-                    &mut typed_a,
-                    stride
-                ));
-                assert_eq!(typed_a, compat_a);
-                let (mut cu, mut cv) = (vec![0u8; stride * h], vec![0u8; stride * h]);
-                let (mut tu, mut tv) = (vec![0u8; stride * h], vec![0u8; stride * h]);
-                assert!(MhccpPredictor::predict_planes(
-                    [&narrow_pred, &wide_pred],
-                    &lin_blk,
-                    &cen_blk,
-                    w,
-                    [(&mut cu, stride), (&mut cv, stride)],
-                ));
-                assert!(MhccpPredictor::predict_planes_with(
-                    backend,
-                    [&narrow_pred, &wide_pred],
-                    &lin_blk,
-                    &cen_blk,
-                    w,
-                    [(&mut tu, stride), (&mut tv, stride)],
-                ));
-                assert_eq!(tu, cu);
-                assert_eq!(tv, cv);
-            } else {
-                let (mut compat_a, mut typed_a) = (vec![0u16; stride * h], vec![0u16; stride * h]);
-                assert!(wide_pred.predict_block(&lin_blk, &cen_blk, w, &mut compat_a, stride));
-                assert!(wide_pred.predict_block_with(
-                    backend,
-                    &lin_blk,
-                    &cen_blk,
-                    w,
-                    &mut typed_a,
-                    stride
-                ));
-                assert_eq!(typed_a, compat_a);
-                let (mut cu, mut cv) = (vec![0u16; stride * h], vec![0u16; stride * h]);
-                let (mut tu, mut tv) = (vec![0u16; stride * h], vec![0u16; stride * h]);
-                assert!(MhccpPredictor::predict_planes(
-                    [&narrow_pred, &wide_pred],
-                    &lin_blk,
-                    &cen_blk,
-                    w,
-                    [(&mut cu, stride), (&mut cv, stride)],
-                ));
-                assert!(MhccpPredictor::predict_planes_with(
-                    backend,
-                    [&narrow_pred, &wide_pred],
-                    &lin_blk,
-                    &cen_blk,
-                    w,
-                    [(&mut tu, stride), (&mut tv, stride)],
-                ));
-                assert_eq!(tu, cu);
-                assert_eq!(tv, cv);
-            }
-        }
     }
 }

@@ -7,7 +7,10 @@
 
 use splot_core::headers::frame::{KeyFrameTxParams, TxMode};
 use splot_decode::encoder_syntax::{IntraTileSyntax, TransformBlock, recon_params, tx_log2};
-use splot_recon::{BitDepth, PlaneId, reconstruct_transform_block_residual_with_secondary};
+use splot_recon::{
+    BitDepth, KernelSelection, PlaneId,
+    reconstruct_transform_block_residual_with_secondary_and_backend,
+};
 
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{Result, coeffs::adjusted_log2};
@@ -105,7 +108,12 @@ pub(crate) fn reconstruct(
     dequant.resize(1 << (adj_w + adj_h), 0);
     residual.clear();
     residual.resize(prediction.len(), 0);
-    reconstruct_transform_block_residual_with_secondary(
+    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
+        context: "SIMD backend",
+    })?;
+    reconstruct_transform_block_residual_with_secondary_and_backend(
+        backend,
+        KernelSelection::default(),
         prediction,
         &syntax.decoder_quant(tx, levels)?,
         &params,

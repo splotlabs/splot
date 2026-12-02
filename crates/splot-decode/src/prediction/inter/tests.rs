@@ -507,10 +507,22 @@ fn inter_residual_cctx_pairs_chroma_blocks_and_applies_ddt() {
     let u_prediction = vec![128; 32];
     let v_prediction = vec![128; 32];
     workspace
-        .write_rect(PlaneId::U, rect, &u_prediction, 8)
+        .write_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::U,
+            rect,
+            &u_prediction,
+            8,
+        )
         .unwrap();
     workspace
-        .write_rect(PlaneId::V, rect, &v_prediction, 8)
+        .write_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::V,
+            rect,
+            &v_prediction,
+            8,
+        )
         .unwrap();
 
     let mut u_quant = vec![0; 32];
@@ -590,7 +602,13 @@ fn intrabc_residual_keeps_adst_when_inter_ddt_is_enabled() {
     .unwrap();
     let rect = PlaneRect::new(0, 0, 16, 16).unwrap();
     workspace
-        .write_rect(PlaneId::Y, rect, &[84; 256], 16)
+        .write_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::Y,
+            rect,
+            &[84; 256],
+            16,
+        )
         .unwrap();
 
     let mut quant = vec![0; 256];

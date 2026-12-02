@@ -627,7 +627,7 @@ pub(super) fn predict_compound_into<T: ReconSample>(
             staged.clear();
             staged.resize(block_w * block_h, T::default());
             predict(&mut staged, block_w)?;
-            sink.write_rect(plane, rect, &staged, block_w)?;
+            sink.write_rect_with(backend, plane, rect, &staged, block_w)?;
         }
     }
     Ok(())
@@ -721,7 +721,7 @@ fn predict_plane<T: ReconSample>(
     } else if let Some(output) = T::u16_slice_mut(&mut staged) {
         subpel_predict_block_into_with(backend, &view, &params, output)?;
     }
-    Ok(sink.write_rect(plane, target, &staged, params.w)?)
+    Ok(sink.write_rect_with(backend, plane, target, &staged, params.w)?)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -859,7 +859,7 @@ fn predict_warp_plane<T: ReconSample>(
                 let predicted = ext_warp_predict_unit_with(backend, &view, params, i4, j4, false)?;
                 let packed: [T; 16] = clip_and_pack_warp_samples(backend, &predicted, max_sample);
                 let rect = PlaneRect::new(write_x, write_y, 4, 4)?;
-                sink.write_rect(plane, rect, &packed, 4)?;
+                sink.write_rect_with(backend, plane, rect, &packed, 4)?;
                 Ok(())
             },
         );
@@ -902,7 +902,7 @@ fn predict_warp_plane<T: ReconSample>(
             let packed: [T; 64] =
                 clip_and_pack_warp_samples(backend, &predicted, i32::from(bit_depth.max_sample()));
             let rect = PlaneRect::new(write_x, write_y, write_w, write_h)?;
-            sink.write_rect(plane, rect, &packed, WARPED_BLOCK_SIZE)?;
+            sink.write_rect_with(backend, plane, rect, &packed, WARPED_BLOCK_SIZE)?;
         }
     }
     Ok(())
@@ -1709,7 +1709,7 @@ pub(crate) fn intrabc_predict_subpel_plane_into<T: ReconSample>(
         subpel_predict_block_into_with(backend, &view, &params, output)?;
     }
     let mut surface = CurrentFrameSurface::Frame(workspace);
-    Ok(surface.write_rect(plane, target, &staged, target.width())?)
+    Ok(surface.write_rect_with(backend, plane, target, &staged, target.width())?)
 }
 
 #[cfg(test)]

@@ -8,8 +8,6 @@
 //! § 7.17.7.2 width choice of every segment becomes lane masks and the
 //! § 7.17.7.1 ramp applies to all sixteen lines at once: no per-edge branch.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Level;
 use fearless_simd::{Bytes, Simd, SimdBase, i16x8, i16x16, u8x16, u16x8, u16x16, u64x4};
 use splot_core::simd::SimdBackend;
 use splot_core::tables::conversion::{Q_FIRST, Q_THRESH_MULTS, W_MULT};
@@ -208,103 +206,32 @@ const fn chunk_writes(reach: usize) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BaselineDeblock;
-
-#[derive(Clone, Copy)]
-struct TypedDeblock(SimdBackend);
-
-trait DeblockRunner: Copy {
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2>;
-
-    fn portable_chunk<E: EdgeSample, const VERTICAL: bool>(
-        self,
-        samples: &mut [E],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    );
-}
-
-impl DeblockRunner for BaselineDeblock {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        Level::baseline().as_avx2()
-    }
-
-    #[inline]
-    fn portable_chunk<E: EdgeSample, const VERTICAL: bool>(
-        self,
-        samples: &mut [E],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    ) {
-        baseline_simd!(simd => portable_chunk::<_, E, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample,
-        ));
-    }
-}
-
-impl DeblockRunner for TypedDeblock {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        self.0.avx2_token()
-    }
-
-    #[inline]
-    fn portable_chunk<E: EdgeSample, const VERTICAL: bool>(
-        self,
-        samples: &mut [E],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    ) {
-        splot_core::with_simd!(self.0, simd => portable_chunk::<_, E, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample,
-        ));
-    }
-}
-
-/// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments
-/// stacked down one column: segment `k` is the four sample rows from
-/// `first + 4 * k * stride`, with `first` the index of its first row's `q0`.
-/// Each row is read and written within 8 samples either side of the edge.
-///
-/// # Errors
-/// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold
-/// `bit_depth`, [`ReconError::StrideTooSmall`] when a row is narrower than
-/// the 16 samples one edge spans, and [`ReconError::DeblockFilterLineTooShort`]
-/// when a row's 16 samples leave its row or `samples`.
-pub fn deblock_vertical_edges<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn deblock_vertical_edges<T: ReconSample>(
     samples: &mut [T],
     stride: usize,
     first: usize,
     edges: &[DeblockEdge],
     bit_depth: BitDepth,
 ) -> Result<()> {
-    deblock_vertical_edge_band(
+    deblock_vertical_edges_with(
+        crate::test_backend(),
         samples,
         stride,
         first,
         edges,
-        (edges.len(), 1),
-        &[true],
         bit_depth,
     )
 }
 
-/// Filters vertical edges like [`deblock_vertical_edges`] using the caller's
-/// startup-selected SIMD backend `backend`.
+/// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments
+/// stacked down one column using caller-selected `backend`.
 ///
 /// # Errors
-/// As [`deblock_vertical_edges`].
+/// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold
+/// `bit_depth`, [`ReconError::StrideTooSmall`] when a row is narrower than
+/// the 16 samples one edge spans, and [`ReconError::DeblockFilterLineTooShort`]
+/// when a row's 16 samples leave its row or `samples`.
 pub fn deblock_vertical_edges_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -325,70 +252,17 @@ pub fn deblock_vertical_edges_with<T: ReconSample>(
     )
 }
 
-/// [`deblock_vertical_edges`] over `live.len()` columns 4 samples apart
-/// whose edges are interleaved row by row: with `(segments, edge_stride)` =
-/// `runs`, segment `k` of column `c` is `edges[c + k * edge_stride]`, its
-/// first row's `q0` is `first + 4 * c + 4 * k * stride`, and the column
-/// filters only when `live[c]`. Columns filter left to right within each
-/// row of segments, as § 7.17.1 orders them.
+/// Filters a vertical edge band over `live.len()` columns 4 samples apart
+/// using caller-selected `backend`.
 ///
 /// # Errors
-/// As [`deblock_vertical_edges`], for every column, and
+/// As [`deblock_vertical_edges_with`], for every column, and
 /// [`ReconError::DeblockFilterLineTooShort`] when `edges` holds fewer
 /// segments than the columns name or a row of `live` columns overlaps the
-/// next (`edge_stride < live.len()` with more than one segment).
-pub fn deblock_vertical_edge_band<T: ReconSample>(
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    runs: (usize, usize),
-    live: &[bool],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_vertical_edge_band_with_runner(
-        BaselineDeblock,
-        samples,
-        stride,
-        first,
-        edges,
-        runs,
-        live,
-        bit_depth,
-    )
-}
-
-/// Filters a vertical edge band like [`deblock_vertical_edge_band`] using
-/// the caller's startup-selected SIMD backend `backend`.
-///
-/// # Errors
-/// As [`deblock_vertical_edge_band`].
+/// next.
 #[expect(clippy::too_many_arguments)]
 pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     backend: SimdBackend,
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    runs: (usize, usize),
-    live: &[bool],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_vertical_edge_band_with_runner(
-        TypedDeblock(backend),
-        samples,
-        stride,
-        first,
-        edges,
-        runs,
-        live,
-        bit_depth,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn deblock_vertical_edge_band_with_runner<R: DeblockRunner, T: ReconSample>(
-    runner: R,
     samples: &mut [T],
     stride: usize,
     first: usize,
@@ -429,23 +303,23 @@ fn deblock_vertical_edge_band_with_runner<R: DeblockRunner, T: ReconSample>(
     let runs = (edges, segments, edge_stride);
     if let Some(samples) = T::u8_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = runner.avx2_token() {
+        if let Some(token) = backend.avx2_token() {
             avx2_u8::band(token, samples, stride, first, runs, live);
             return Ok(());
         }
-        band::<R, u8>(runner, samples, stride, first, runs, live, max_sample);
+        band::<u8>(backend, samples, stride, first, runs, live, max_sample);
     } else if let Some(samples) = T::u16_slice_mut(samples) {
-        band::<R, u16>(runner, samples, stride, first, runs, live, max_sample);
+        band::<u16>(backend, samples, stride, first, runs, live, max_sample);
     } else {
         return Err(too_short(first, samples.len()));
     }
     Ok(())
 }
 
-/// [`deblock_vertical_edge_band`] through [`run`], one live column at a
+/// [`deblock_vertical_edge_band_with`] through [`run`], one live column at a
 /// time.
-fn band<R: DeblockRunner, E: Chunk>(
-    runner: R,
+fn band<E: Chunk>(
+    backend: SimdBackend,
     samples: &mut [E],
     stride: usize,
     first: usize,
@@ -457,43 +331,20 @@ fn band<R: DeblockRunner, E: Chunk>(
         let column_edges = edges.get(column..).unwrap_or_default();
         let first = first + LINES * column;
         let runs = (column_edges, segments, edge_stride);
-        run::<R, E, true>(runner, samples, stride, first, runs, max_sample);
+        run::<E, true>(backend, samples, stride, first, runs, max_sample);
     }
 }
 
-/// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments
-/// side by side along one row: segment `k` is the four sample columns from
-/// `first + 4 * k`, with `first` the index of its first column's `q0`. Each
-/// column is read and written within 8 rows either side of the edge.
-///
-/// # Errors
-/// As [`deblock_vertical_edges`], with [`ReconError::StrideTooSmall`] when a
-/// row is narrower than the run's columns.
-pub fn deblock_horizontal_edges<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn deblock_horizontal_edges<T: ReconSample>(
     samples: &mut [T],
     stride: usize,
     first: usize,
     edges: &[DeblockEdge],
     bit_depth: BitDepth,
 ) -> Result<()> {
-    deblock_horizontal_edges_with_runner(BaselineDeblock, samples, stride, first, edges, bit_depth)
-}
-
-/// Filters horizontal edges like [`deblock_horizontal_edges`] using the
-/// caller's startup-selected SIMD backend `backend`.
-///
-/// # Errors
-/// As [`deblock_horizontal_edges`].
-pub fn deblock_horizontal_edges_with<T: ReconSample>(
-    backend: SimdBackend,
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_horizontal_edges_with_runner(
-        TypedDeblock(backend),
+    deblock_horizontal_edges_with(
+        crate::test_backend(),
         samples,
         stride,
         first,
@@ -502,8 +353,14 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
     )
 }
 
-fn deblock_horizontal_edges_with_runner<R: DeblockRunner, T: ReconSample>(
-    runner: R,
+/// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments
+/// side by side along one row using caller-selected `backend`.
+///
+/// # Errors
+/// As [`deblock_vertical_edges_with`], with [`ReconError::StrideTooSmall`] when a
+/// row is narrower than the run's columns.
+pub fn deblock_horizontal_edges_with<T: ReconSample>(
+    backend: SimdBackend,
     samples: &mut [T],
     stride: usize,
     first: usize,
@@ -528,13 +385,13 @@ fn deblock_horizontal_edges_with_runner<R: DeblockRunner, T: ReconSample>(
     let runs = (edges, edges.len(), 1);
     if let Some(samples) = T::u8_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = runner.avx2_token() {
+        if let Some(token) = backend.avx2_token() {
             avx2_u8::horizontal_run(token, samples, stride, first, edges);
             return Ok(());
         }
-        run::<R, u8, false>(runner, samples, stride, first, runs, max_sample);
+        run::<u8, false>(backend, samples, stride, first, runs, max_sample);
     } else if let Some(samples) = T::u16_slice_mut(samples) {
-        run::<R, u16, false>(runner, samples, stride, first, runs, max_sample);
+        run::<u16, false>(backend, samples, stride, first, runs, max_sample);
     } else {
         return Err(too_short(first, samples.len()));
     }
@@ -712,8 +569,8 @@ impl EdgeSample for u16 {
 /// Runs the `count` validated segments `edges[k * edge_stride]`, `k <
 /// count`, in chunks of [`SEGMENTS`]. A last partial chunk filters a copy of
 /// its window, so no load or store leaves the run.
-fn run<R: DeblockRunner, E: Chunk, const VERTICAL: bool>(
-    runner: R,
+fn run<E: Chunk, const VERTICAL: bool>(
+    backend: SimdBackend,
     samples: &mut [E],
     stride: usize,
     first: usize,
@@ -735,7 +592,7 @@ fn run<R: DeblockRunner, E: Chunk, const VERTICAL: bool>(
             [edge(k), edge(k + 1), edge(k + 2), edge(k + 3)]
         };
         if chunk.iter().fold(0, |any, edge| any | edge.0) != 0 {
-            E::chunk::<R, VERTICAL>(runner, samples, stride, at, &chunk, max_sample);
+            E::chunk::<VERTICAL>(backend, samples, stride, at, &chunk, max_sample);
         }
         at += step;
     }
@@ -762,8 +619,8 @@ fn run<R: DeblockRunner, E: Chunk, const VERTICAL: bool>(
     } else {
         (REACH * ROWS, ROWS)
     };
-    E::chunk::<R, VERTICAL>(
-        runner,
+    E::chunk::<VERTICAL>(
+        backend,
         &mut window,
         window_stride,
         window_first,
@@ -800,8 +657,8 @@ const fn window_line<const VERTICAL: bool>(
 trait Chunk: EdgeSample {
     /// Filters the [`SEGMENTS`] edges at `first`, which need not lie in a
     /// run: the window is `first ± 8` across the edge and 16 lines along it.
-    fn chunk<R: DeblockRunner, const VERTICAL: bool>(
-        runner: R,
+    fn chunk<const VERTICAL: bool>(
+        backend: SimdBackend,
         samples: &mut [Self],
         stride: usize,
         first: usize,
@@ -811,21 +668,23 @@ trait Chunk: EdgeSample {
 }
 
 impl Chunk for u8 {
-    fn chunk<R: DeblockRunner, const VERTICAL: bool>(
-        runner: R,
+    fn chunk<const VERTICAL: bool>(
+        backend: SimdBackend,
         samples: &mut [Self],
         stride: usize,
         first: usize,
         edges: &[DeblockEdge; SEGMENTS],
         max_sample: i16,
     ) {
-        runner.portable_chunk::<Self, VERTICAL>(samples, stride, first, edges, max_sample);
+        splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
+            simd, samples, stride, first, edges, max_sample,
+        ));
     }
 }
 
 impl Chunk for u16 {
-    fn chunk<R: DeblockRunner, const VERTICAL: bool>(
-        runner: R,
+    fn chunk<const VERTICAL: bool>(
+        backend: SimdBackend,
         samples: &mut [Self],
         stride: usize,
         first: usize,
@@ -833,7 +692,7 @@ impl Chunk for u16 {
         max_sample: i16,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if !VERTICAL && let Some(token) = runner.avx2_token() {
+        if !VERTICAL && let Some(token) = backend.avx2_token() {
             let packed = edges.map(|edge| edge.0 as i64);
             avx2::horizontal_u16(
                 token,
@@ -846,7 +705,9 @@ impl Chunk for u16 {
             );
             return;
         }
-        runner.portable_chunk::<Self, VERTICAL>(samples, stride, first, edges, max_sample);
+        splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
+            simd, samples, stride, first, edges, max_sample,
+        ));
     }
 }
 

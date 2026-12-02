@@ -148,8 +148,9 @@ fn prepare_optflow_deltas<P: WindowSample>(
 /// [`ReconError::BufferLengthMismatch`] when `stride` is below `width` or a
 /// prediction ends before the block's last sample, or the arithmetic errors
 /// of the solve.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-pub fn derive_optflow_mv_deltas_into<'a, P: WindowSample>(
+pub(crate) fn derive_optflow_mv_deltas_into<'a, P: WindowSample>(
     preds: [&[P]; 2],
     starts: [usize; 2],
     stride: usize,
@@ -159,31 +160,29 @@ pub fn derive_optflow_mv_deltas_into<'a, P: WindowSample>(
     distances: [i32; 2],
     scratch: &'a mut OptflowScratch,
 ) -> Result<&'a [[[i32; 2]; 2]]> {
-    let Some(weights) = prepare_optflow_deltas(
+    derive_optflow_mv_deltas_into_with(
+        crate::test_backend(),
         preds,
         starts,
-        (stride, [width, height], unit_size),
+        stride,
+        [width, height],
+        unit_size,
         bit_depth,
         distances,
         scratch,
-    )?
-    else {
-        return Ok(&scratch.deltas);
-    };
-    let block = (preds, starts, stride, [width, height], unit_size);
-    if let Err(error) =
-        baseline_simd!(simd => block_deltas(simd, block, weights, &mut scratch.deltas))
-    {
-        scratch.deltas.clear();
-        return Err(error);
-    }
-    Ok(&scratch.deltas)
+    )
 }
 
-/// [`derive_optflow_mv_deltas_into`] using caller-selected `backend`.
+/// Derives the AV2 § 7.13.3.9 optical-flow deltas of each `unit_size` square
+/// of a `width` x `height` block into reusable buffers using `backend`.
 ///
 /// # Errors
-/// Returns the same validation and solve errors as [`derive_optflow_mv_deltas_into`].
+/// Returns [`ReconError::ZeroDimension`] for an empty block,
+/// [`ReconError::InvalidOptflowUnitSize`] unless both dimensions are
+/// multiples of 8 and the unit size is 8, or 4 in an 8x8 block,
+/// [`ReconError::BufferLengthMismatch`] when `stride` is below `width` or a
+/// prediction ends before the block's last sample, or the arithmetic errors
+/// of the solve.
 #[expect(clippy::too_many_arguments)]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: WindowSample>(
     backend: SimdBackend,
@@ -515,42 +514,12 @@ fn validate_strided_8x8<'a>(
     }))
 }
 
-/// Derives one 8x8 optical-flow delta from strided predictors.
+/// Derives the AV2 § 7.13.3.9 optical-flow delta for one 8x8 strided unit using
+/// caller-selected `backend`.
 ///
 /// # Errors
-///
-/// Returns [`ReconError::BufferLengthMismatch`] when either predictor does not
-/// contain the requested 8x8 region, or the same arithmetic errors as
-/// [`derive_optflow_mv_deltas_into`].
-#[doc(hidden)]
-pub fn derive_optflow_mv_delta_8x8_strided_into(
-    pred0: &[u16],
-    start0: usize,
-    pred1: &[u16],
-    start1: usize,
-    stride: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-) -> Result<[[i32; 2]; 2]> {
-    let Some(v) = validate_strided_8x8(
-        (pred0, start0),
-        (pred1, start1),
-        stride,
-        bit_depth,
-        distances,
-    )?
-    else {
-        return Ok([[0; 2]; 2]);
-    };
-    baseline_simd!(simd => strided_8x8_delta(
-        simd, v.pred0, v.pred1, stride, v.distances, v.downshift, v.max_sample,
-    ))
-}
-
-/// [`derive_optflow_mv_delta_8x8_strided_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation and solve errors as [`derive_optflow_mv_delta_8x8_strided_into`].
+/// Returns [`ReconError`] when `stride` or buffer lengths are too short or the
+/// solve overflows.
 #[doc(hidden)]
 #[expect(clippy::too_many_arguments)]
 #[inline]
@@ -587,7 +556,7 @@ pub fn derive_optflow_mv_delta_8x8_strided_into_with(
     })
 }
 
-/// [`derive_optflow_mv_delta_8x8_strided_into`] over its validated spans.
+/// [`derive_optflow_mv_delta_8x8_strided_into_with`] over its validated spans.
 #[inline]
 fn strided_8x8_delta<S: Simd>(
     simd: S,
@@ -676,28 +645,12 @@ fn unit_8x8_u8_params(distances: [i32; 2], sad_threshold: Option<u32>) -> ([i32;
     (reduced, threshold)
 }
 
-/// The § 7.13.3.8 refinement of an eight-bit 8x8 optical-flow unit whose two
-/// predictions are `rows`, eight little-endian samples per row: `None` when
-/// their SAD is below `sad_threshold`, else the § 7.13.3.12 delta of
-/// [`derive_optflow_mv_delta_8x8_strided_into`].
+/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using
+/// caller-selected `backend`, returning `Ok(None)` when its SAD falls below
+/// `sad_threshold`.
 ///
 /// # Errors
-///
-/// Returns the arithmetic errors of the solve.
-#[doc(hidden)]
-pub fn optflow_unit_8x8_u8(
-    rows: [[u64; 8]; 2],
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-) -> Result<Option<[[i32; 2]; 2]>> {
-    let (reduced, threshold) = unit_8x8_u8_params(distances, sad_threshold);
-    baseline_simd!(simd => unit_8x8(simd, &rows, reduced, threshold))
-}
-
-/// [`optflow_unit_8x8_u8`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same arithmetic errors as [`optflow_unit_8x8_u8`].
+/// Returns [`ReconError`] if the optical-flow solve overflows.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u8_with(
@@ -710,7 +663,7 @@ pub fn optflow_unit_8x8_u8_with(
     splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, threshold))
 }
 
-/// [`optflow_unit_8x8_u8`] of its eight-byte rows and reduced `distances`:
+/// [`optflow_unit_8x8_u8_with`] of its eight-byte rows and reduced `distances`:
 /// the SAD from the `i16` differences, then the sums of [`rows_8x8_sums`].
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
@@ -754,31 +707,12 @@ fn unit_8x8<S: Simd>(
     .map(Some)
 }
 
-/// [`optflow_unit_8x8_u8`] of two 16-bit 8x8 predictions, each sample
-/// clipped to `bit_depth` first. The SAD fits in `u16` and is compared at eight
-/// bits. Differences that round to zero give a zero delta, as in
-/// [`derive_optflow_mv_delta_8x8_strided_into`].
+/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 `u16` unit using
+/// caller-selected `backend`, returning `Ok(None)` when its SAD falls below
+/// `sad_threshold`.
 ///
 /// # Errors
-///
-/// Returns the arithmetic errors of the solve.
-#[doc(hidden)]
-pub fn optflow_unit_8x8_u16(
-    rows: [[[u16; 8]; 8]; 2],
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-) -> Result<Option<[[i32; 2]; 2]>> {
-    let threshold = sad_threshold.unwrap_or(0);
-    let downshift = u32::from(bit_depth.bits().saturating_sub(8));
-    let max = bit_depth.max_sample();
-    baseline_simd!(simd => unit_8x8_u16_simd(simd, &rows, downshift, max, distances, threshold))
-}
-
-/// [`optflow_unit_8x8_u16`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same arithmetic errors as [`optflow_unit_8x8_u16`].
+/// Returns [`ReconError`] if the optical-flow solve overflows.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u16_with(
@@ -1383,7 +1317,8 @@ mod tests {
                     .zip(&b)
                     .map(|(&x, &y)| u32::from(x.abs_diff(y)))
                     .sum();
-                let delta = derive_optflow_mv_delta_8x8_strided_into(
+                let delta = derive_optflow_mv_delta_8x8_strided_into_with(
+                    crate::test_backend(),
                     &a,
                     0,
                     &b,
@@ -1401,7 +1336,9 @@ mod tests {
                 for threshold in [None, Some(sad), Some(sad + 1)] {
                     let expected =
                         (threshold.is_none_or(|threshold| sad >= threshold)).then_some(delta);
-                    let actual = optflow_unit_8x8_u8(rows, distances, threshold).unwrap();
+                    let actual =
+                        optflow_unit_8x8_u8_with(crate::test_backend(), rows, distances, threshold)
+                            .unwrap();
                     assert_eq!(
                         actual, expected,
                         "{distances:?} {first}/{second} {threshold:?}"
@@ -1443,7 +1380,8 @@ mod tests {
                     .zip(&b)
                     .map(|(&x, &y)| u32::from(x.abs_diff(y)))
                     .sum();
-                let delta = derive_optflow_mv_delta_8x8_strided_into(
+                let delta = derive_optflow_mv_delta_8x8_strided_into_with(
+                    crate::test_backend(),
                     &a,
                     0,
                     &b,
@@ -1459,8 +1397,14 @@ mod tests {
                 for threshold in [None, Some(sad >> 2), Some((sad >> 2) + 1)] {
                     let expected =
                         (threshold.is_none_or(|threshold| sad >> 2 >= threshold)).then_some(delta);
-                    let actual =
-                        optflow_unit_8x8_u16(rows, BitDepth::Ten, distances, threshold).unwrap();
+                    let actual = optflow_unit_8x8_u16_with(
+                        crate::test_backend(),
+                        rows,
+                        BitDepth::Ten,
+                        distances,
+                        threshold,
+                    )
+                    .unwrap();
                     assert_eq!(
                         actual, expected,
                         "{distances:?} {first}/{second} {threshold:?}"
@@ -1631,7 +1575,8 @@ mod tests {
         left[STRIDE + 1] = 257;
 
         assert!(matches!(
-            derive_optflow_mv_delta_8x8_strided_into(
+            derive_optflow_mv_delta_8x8_strided_into_with(
+                crate::test_backend(),
                 &left,
                 0,
                 &right,
@@ -1647,123 +1592,5 @@ mod tests {
                 max: 255,
             })
         ));
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        let stride = 20usize;
-        let (w, h) = (16usize, 16usize);
-        let pred0_8: Vec<u8> = (0..stride * h)
-            .map(|i| ((i * 17 + (i / stride) * 5 + 3) % 256) as u8)
-            .collect();
-        let pred1_8: Vec<u8> = (0..stride * h)
-            .map(|i| ((i * 23 + (i / stride) * 11 + 7) % 256) as u8)
-            .collect();
-        let mut compat_scratch = OptflowScratch::default();
-        let mut typed_scratch = OptflowScratch::default();
-        let compat_u8 = derive_optflow_mv_deltas_into(
-            [&pred0_8[..], &pred1_8[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Eight,
-            [2, -1],
-            &mut compat_scratch,
-        )
-        .unwrap();
-        let typed_u8 = derive_optflow_mv_deltas_into_with(
-            backend,
-            [&pred0_8[..], &pred1_8[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Eight,
-            [2, -1],
-            &mut typed_scratch,
-        )
-        .unwrap();
-        assert_eq!(typed_u8, compat_u8);
-
-        let pred0_10: Vec<u16> = (0..stride * h)
-            .map(|i| ((i * 61 + (i / stride) * 13 + 9) % 1024) as u16)
-            .collect();
-        let pred1_10: Vec<u16> = (0..stride * h)
-            .map(|i| ((i * 79 + (i / stride) * 19 + 15) % 1024) as u16)
-            .collect();
-        let compat_u16 = derive_optflow_mv_deltas_into(
-            [&pred0_10[..], &pred1_10[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Ten,
-            [1, -2],
-            &mut compat_scratch,
-        )
-        .unwrap();
-        let typed_u16 = derive_optflow_mv_deltas_into_with(
-            backend,
-            [&pred0_10[..], &pred1_10[..]],
-            [0; 2],
-            stride,
-            [w, h],
-            8,
-            BitDepth::Ten,
-            [1, -2],
-            &mut typed_scratch,
-        )
-        .unwrap();
-        assert_eq!(typed_u16, compat_u16);
-
-        let strided_compat = derive_optflow_mv_delta_8x8_strided_into(
-            &pred0_10,
-            2,
-            &pred1_10,
-            3,
-            stride,
-            BitDepth::Ten,
-            [1, -1],
-        )
-        .unwrap();
-        let strided_typed = derive_optflow_mv_delta_8x8_strided_into_with(
-            backend,
-            &pred0_10,
-            2,
-            &pred1_10,
-            3,
-            stride,
-            BitDepth::Ten,
-            [1, -1],
-        )
-        .unwrap();
-        assert_eq!(strided_typed, strided_compat);
-
-        let rows_u8: [[u64; 8]; 2] = core::array::from_fn(|p| {
-            core::array::from_fn(|r| {
-                let base = r * 8 + p * 31;
-                u64::from_le_bytes(core::array::from_fn(|c| ((base + c * 19) % 256) as u8))
-            })
-        });
-        assert_eq!(
-            optflow_unit_8x8_u8_with(backend, rows_u8, [2, -1], Some(16)).unwrap(),
-            optflow_unit_8x8_u8(rows_u8, [2, -1], Some(16)).unwrap(),
-        );
-
-        let rows_u16: [[[u16; 8]; 8]; 2] = core::array::from_fn(|p| {
-            core::array::from_fn(|r| {
-                core::array::from_fn(|c| ((r * 37 + c * 53 + p * 41) % 1024) as u16)
-            })
-        });
-        assert_eq!(
-            optflow_unit_8x8_u16_with(backend, rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
-            optflow_unit_8x8_u16(rows_u16, BitDepth::Ten, [1, -2], Some(8)).unwrap(),
-        );
     }
 }

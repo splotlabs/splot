@@ -9,7 +9,7 @@ use splot_core::types::ObuType;
 use super::template::tests::scalar_templates;
 use super::{
     ActiveFilmGrain, GrainDestination, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain,
-    apply_film_grain_into, fill_stripe, init_scaling_lut, output_ranges, plane_axis_lengths,
+    apply_film_grain_into_with, fill_stripe, init_scaling_lut, output_ranges, plane_axis_lengths,
     plane_from_visible, round2, scale_lut, scaling_points_for_plane, stripe_count,
     stripe_row_slice,
 };
@@ -167,8 +167,15 @@ fn grain_into_a_retired_frame_reuses_its_storage_and_matches_a_new_buffer() {
     let retired = apply_film_grain(&first, &model, 0x1234).unwrap();
     let luma = retired.y().samples().as_ptr();
 
-    let reused =
-        apply_film_grain_into(&second, &model, 0x4321, retired.into_plane_samples()).unwrap();
+    let reused = apply_film_grain_into_with(
+        crate::test_backend(),
+        crate::KernelSelection::default(),
+        &second,
+        &model,
+        0x4321,
+        retired.into_plane_samples(),
+    )
+    .unwrap();
 
     assert_eq!(reused.y().samples().as_ptr(), luma);
     assert_eq!(reused, apply_film_grain(&second, &model, 0x4321).unwrap());

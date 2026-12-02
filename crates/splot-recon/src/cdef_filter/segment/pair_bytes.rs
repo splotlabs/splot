@@ -16,28 +16,14 @@ const PAIR_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(
 );
 
 impl CdefUnitFilters {
-    /// Whether [`CdefPairSegment::gather_bytes`] suffices for the unit's chroma filter.
+    /// Whether [`CdefPairSegment::gather_bytes_with`] suffices for the unit's chroma filter.
     pub fn chroma_bytes_suffice(&self) -> bool {
         self.chroma.filter.coeff_shift == 0 && self.chroma.wide8
     }
 }
 
 impl CdefPairSegment {
-    /// Gathers the chroma pair as bytes for [`cdef_filter_segment`], when
-    /// [`CdefUnitFilters::chroma_bytes_suffice`] admits its filter.
-    pub fn gather_bytes(
-        &mut self,
-        u: &[u8],
-        v: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_with_mode::<_, u8, true>(BaselineSegment, u, v, width, stride, origin)
-    }
-
-    /// Variant of [`Self::gather_bytes`] using the caller's startup-selected
-    /// SIMD backend `backend`.
+    /// Gathers the chroma pair as bytes for [`cdef_filter_segment_with`] using `backend`.
     #[inline]
     pub fn gather_bytes_with(
         &mut self,
@@ -48,7 +34,7 @@ impl CdefPairSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        self.gather_with_mode::<_, u8, true>(TypedSegment(backend), u, v, width, stride, origin)
+        self.gather_with_mode::<u8, true>(backend, u, v, width, stride, origin)
     }
 
     #[inline]

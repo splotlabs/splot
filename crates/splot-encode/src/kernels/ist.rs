@@ -105,8 +105,8 @@ pub(crate) fn forward_simd(
 mod tests {
     use proptest::prelude::*;
     use splot_recon::{
-        BitDepth, SecondaryInverseTransform, TransformClass, secondary_inverse_transform,
-        secondary_transform_layout,
+        BitDepth, KernelSelection, SecondaryInverseTransform, TransformClass,
+        secondary_inverse_transform_with, secondary_transform_layout,
     };
 
     use super::*;
@@ -175,7 +175,13 @@ mod tests {
             for (&value, &pos) in forward[..layout.n].iter().zip(&layout.inputs) {
                 coeffs[usize::from(pos)] = value;
             }
-            secondary_inverse_transform(&mut coeffs, &params).unwrap();
+            secondary_inverse_transform_with(
+                crate::test_simd_backend(),
+                KernelSelection::default(),
+                &mut coeffs,
+                &params,
+            )
+            .unwrap();
             forward_simd(&layout, &mut coeffs).unwrap();
             let leak = forward.iter().map(|v| v.abs()).sum::<i32>() / 64;
             for (r, &pos) in layout.inputs[..layout.n].iter().enumerate() {

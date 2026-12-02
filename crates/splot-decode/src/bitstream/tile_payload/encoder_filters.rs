@@ -674,8 +674,16 @@ pub fn apply_loop_filters(
     };
     let cdef_grid = crate::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
         .map_err(rule("cdef_idx grid"))?;
+    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+        .backend();
     let mut workspace = CurrentFrameWorkspace::new(frame.info(), 0).map_err(rule("workspace"))?;
-    copy_luma_rect(&mut workspace, frame, (0, 0, usize::MAX, usize::MAX))?;
+    copy_luma_rect(
+        backend,
+        &mut workspace,
+        frame,
+        (0, 0, usize::MAX, usize::MAX),
+    )?;
     let luma = frame.coded_luma_size();
     let mut sink = crate::filters::wienerns_lr::recon_final_filter_sink(
         workspace,
@@ -706,9 +714,6 @@ pub fn apply_loop_filters(
     let (grid, reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
     sink.set_gdf_grid(grid);
     sink.set_gdf_reference_context(reference);
-    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-        .backend();
     sink.into_filtered_frame(
         backend,
         Arc::new(core.clone()),
@@ -905,10 +910,14 @@ pub fn merge_tiles(
         .first()
         .filter(|_| tiles.len() == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
+    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+        .backend();
     let mut workspace = CurrentFrameWorkspace::new(first.info(), 0).map_err(rule("workspace"))?;
     for (tile, frame) in tiles.iter().enumerate() {
         let (rows, cols) = tile_ranges(core, tile)?;
         copy_luma_rect(
+            backend,
             &mut workspace,
             frame,
             (
@@ -925,6 +934,7 @@ pub fn merge_tiles(
 /// Copies the samples of `frame` over the luma rectangle `(x, y, width,
 /// height)`, and the chroma rectangles under it, into `workspace`.
 fn copy_luma_rect(
+    backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<u16>,
     frame: &DecodedFrame<u16>,
     (x, y, width, height): (usize, usize, usize, usize),
@@ -958,7 +968,13 @@ fn copy_luma_rect(
         let rect = PlaneRect::new(left, top, right - left, bottom - top).map_err(rule("plane"))?;
         let stride = plane.stride_samples();
         workspace
-            .write_rect(id, rect, &plane.samples()[top * stride + left..], stride)
+            .write_rect_with(
+                backend,
+                id,
+                rect,
+                &plane.samples()[top * stride + left..],
+                stride,
+            )
             .map_err(rule("plane"))?;
     }
     Ok(())

@@ -95,7 +95,8 @@ fn byte_lane_sinks_match_the_oracle_for_every_shape_and_phase() {
                     let pred0_narrow = pred0.iter().map(|&v| v as i16).collect::<Vec<_>>();
                     for weight in [8i16, 4, 11, 0, 16] {
                         let mut narrow = vec![0x5au8; stride * h];
-                        subpel_predict_block_compound_average_strided_into_u8(
+                        subpel_predict_block_compound_average_strided_into_u8_with(
+                            crate::test_backend(),
                             &view,
                             &params,
                             &pred0_narrow,
@@ -106,7 +107,8 @@ fn byte_lane_sinks_match_the_oracle_for_every_shape_and_phase() {
                         )
                         .unwrap();
                         let mut actual = vec![0xa5u8; stride * h];
-                        subpel_predict_block_compound_average_strided_into_u8(
+                        subpel_predict_block_compound_average_strided_into_u8_with(
+                            crate::test_backend(),
                             &view,
                             &params,
                             &pred0,
@@ -169,7 +171,7 @@ fn byte_search_window_and_sads_match_the_general_path() {
                 subpel_predict_block_strided_into(&view, &params, &mut expected, w).unwrap();
                 let mut actual = vec![0u8; w * h];
                 assert!(search_window::subpel_predict_bilinear_search_window_u8(
-                    BaselineSubpel,
+                    crate::test_backend(),
                     &view,
                     &params,
                     &mut actual
@@ -253,7 +255,7 @@ fn byte_search_window_and_sads_match_the_general_path() {
                 let pair = [&windows[0][..], &windows[1][..]];
                 assert_eq!(
                     refinemv_window::search_bytes(
-                        BaselineSubpel,
+                        crate::test_backend(),
                         pair,
                         [stride, sad_h],
                         allow_center,
@@ -281,7 +283,7 @@ fn byte_search_window_and_sads_match_the_general_path() {
                     u32::from(texture[at(corners[0])].abs_diff(texture[at(corners[1])]))
                 })
                 .sum();
-            let sad = refinemv_area_sad_u8([&view; 2], corners, [w, h]);
+            let sad = refinemv_area_sad_u8_with(crate::test_backend(), [&view; 2], corners, [w, h]);
             assert_eq!(sad, Some(scalar), "{w}x{h} {corners:?}");
         }
     }
@@ -337,7 +339,7 @@ fn word_search_matches_a_scalar_search() {
                     let shift = u32::from(bit_depth.bits() - 8);
                     assert_eq!(
                         refinemv_window::search_words(
-                            BaselineSubpel,
+                            crate::test_backend(),
                             pair,
                             [stride, sad_h],
                             allow_center,
@@ -379,7 +381,8 @@ fn byte_bilinear_blocks_match_the_general_path() {
                 let mut expected = vec![0x5a5au16; stride * size[1]];
                 subpel_predict_block_strided_into(&view, &params, &mut expected, stride).unwrap();
                 let mut actual = vec![0x5a5au16; stride * size[1]];
-                assert!(subpel_predict_bilinear_u8(
+                assert!(subpel_predict_bilinear_u8_with(
+                    crate::test_backend(),
                     &view,
                     &params,
                     &mut actual,
@@ -394,7 +397,13 @@ fn byte_bilinear_blocks_match_the_general_path() {
         last_x: 39,
         ..params(32, 4, 7, [8, 8])
     };
-    assert!(!subpel_predict_bilinear_u8(&view, &clamped, &mut output, 8));
+    assert!(!subpel_predict_bilinear_u8_with(
+        crate::test_backend(),
+        &view,
+        &clamped,
+        &mut output,
+        8
+    ));
 }
 
 /// 4x4 and 8x8 put and compound cells whose windows cross tighter clip
@@ -449,7 +458,8 @@ fn clamped_cells_match_the_oracle() {
                     .map(|params| reference_subpel_compound(&texture, ref_w, ref_h, params));
                 let mut actual = vec![0u8; size * size];
                 assert_eq!(
-                    subpel_predict_block_compound_average_unscaled_strided_into(
+                    subpel_predict_block_compound_average_unscaled_strided_into_with(
+                        crate::test_backend(),
                         &view,
                         &params,
                         &view,
@@ -554,7 +564,8 @@ fn block_entries_match<T: ReconSample>(bit_depth: BitDepth) {
                     crate::CurrentFrameWorkspace::<T>::new(info, T::default()).unwrap();
                 let mut surface = crate::CurrentFrameSurface::Frame(&mut workspace);
                 let written = if compound {
-                    subpel_compound_block(
+                    subpel_compound_block_with(
+                        crate::test_backend(),
                         &mut surface,
                         interp,
                         6,
@@ -565,7 +576,8 @@ fn block_entries_match<T: ReconSample>(bit_depth: BitDepth) {
                         )),
                     )
                 } else {
-                    subpel_put_block(
+                    subpel_put_block_with(
+                        crate::test_backend(),
                         &mut surface,
                         interp,
                         (&views[0][0], put(0, 0)),
@@ -748,8 +760,15 @@ fn placed_compound_cells_match_the_compound_entry() {
                     },
                 );
             let mut want = vec![0u8; size * size];
-            subpel_predict_block_compound_average_unscaled_strided_into(
-                &view, &params[0], &view, &params[1], 11, &mut want, size,
+            subpel_predict_block_compound_average_unscaled_strided_into_with(
+                crate::test_backend(),
+                &view,
+                &params[0],
+                &view,
+                &params[1],
+                11,
+                &mut want,
+                size,
             )
             .unwrap();
             let mut got = vec![0u8; size * size];
@@ -873,8 +892,15 @@ fn full_sample_cells_match_the_materialized_average() {
                     .unwrap();
             let stride = w + 3;
             let mut got = vec![u8::MAX; stride * h];
-            subpel_predict_block_compound_average_unscaled_strided_into(
-                &views[0], &params[0], &views[1], &params[1], weight, &mut got, stride,
+            subpel_predict_block_compound_average_unscaled_strided_into_with(
+                crate::test_backend(),
+                &views[0],
+                &params[0],
+                &views[1],
+                &params[1],
+                weight,
+                &mut got,
+                stride,
             )
             .unwrap();
             for row in 0..h {
@@ -913,7 +939,7 @@ fn fullpel_cells_refuse_weights_outside_7_13_3_14_range() {
                 let sources = [(&textures[0][..], step), (&textures[1][..], step)];
                 let mut got = vec![0xabcd_u16; stride * size];
                 let stored = super::super::cell::fullpel_u16(
-                    BaselineSubpel,
+                    crate::test_backend(),
                     sources,
                     origins,
                     size,
@@ -924,7 +950,7 @@ fn fullpel_cells_refuse_weights_outside_7_13_3_14_range() {
                 let mut narrow = vec![0xa5_u8; stride * size];
                 let narrow_stored = depth == BitDepth::Eight
                     && super::super::cell::fullpel_u8(
-                        BaselineSubpel,
+                        crate::test_backend(),
                         [(&bytes[0][..], step), (&bytes[1][..], step)],
                         origins,
                         size,
@@ -1112,9 +1138,9 @@ fn check_byte_lanes() {
                     let mut stage = vec![0i16; len];
                     let fits = eight_bit::fits(&block);
                     let run = |sink: &mut block::Sink<'_>, stage: &mut [i16], neon: bool| {
-                        if !neon || !eight_bit::predict(BaselineSubpel, &block, sink) {
+                        if !neon || !eight_bit::predict(crate::test_backend(), &block, sink) {
                             assert!(!neon || !fits, "declined {label}");
-                            portable::predict(BaselineSubpel, &block, sink, stage);
+                            portable::predict(crate::test_backend(), &block, sink, stage);
                         }
                     };
                     let out_stride = w + 5;
@@ -1163,11 +1189,11 @@ fn check_byte_lanes() {
                     assert_eq!(put[0], put[1], "put {label}");
                     assert_eq!(wide[0], wide[1], "put wide {label}");
                     let mut direct = [vec![7u8; out_stride * h], vec![7u8; out_stride * h]];
-                    eight_bit::put(BaselineSubpel, &block, &mut direct[0], out_stride);
+                    eight_bit::put(crate::test_backend(), &block, &mut direct[0], out_stride);
                     assert_eq!(direct[0], put[0], "direct put {label}");
                     let [first, second] = &mut direct;
                     let outputs = [(&mut first[..], out_stride), (&mut second[..], out_stride)];
-                    eight_bit::put_pair(BaselineSubpel, [&block, &block], outputs);
+                    eight_bit::put_pair(crate::test_backend(), [&block, &block], outputs);
                     assert_eq!(direct, [put[0].clone(), put[0].clone()], "put pair {label}");
                     let pred0: Vec<i32> =
                         (0..w * h).map(|i| (i as i32 * 397) % 8200 - 1100).collect();
@@ -1208,7 +1234,7 @@ fn check_byte_lanes() {
                             output: &mut first,
                             stride: w,
                         };
-                        portable::predict(BaselineSubpel, &block, sink, &mut stage);
+                        portable::predict(crate::test_backend(), &block, sink, &mut stage);
                         let mut other_stage = vec![0i16; 4096];
                         let sink = &mut block::Sink::AverageNarrow {
                             pred0: &first,
@@ -1216,9 +1242,9 @@ fn check_byte_lanes() {
                             output: &mut fused[0],
                             stride: out_stride,
                         };
-                        portable::predict(BaselineSubpel, &other, sink, &mut other_stage);
+                        portable::predict(crate::test_backend(), &other, sink, &mut other_stage);
                         eight_bit::compound(
-                            BaselineSubpel,
+                            crate::test_backend(),
                             [&block, &other],
                             forward,
                             &mut fused[1],

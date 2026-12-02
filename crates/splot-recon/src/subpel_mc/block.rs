@@ -515,9 +515,9 @@ impl Window {
     /// The block over a copy of the window in `storage`, each sample the
     /// § 7.13.3.18 `Clip3` read of `view` within `bounds` clamped to the
     /// plane, or `None` when that clip range is empty.
-    fn emulate<'s, R: super::SubpelRunner, T: Sample>(
+    fn emulate<'s, T: Sample>(
         &self,
-        runner: R,
+        backend: splot_core::simd::SimdBackend,
         view: &ReferencePlaneView<'_, T>,
         bounds: [i32; 4],
         storage: &'s mut [T],
@@ -534,9 +534,13 @@ impl Window {
         let clip = [first_x, first_y, last_x, last_y];
         let stride = reach(usize::from(self.w));
         if view.width * size_of::<T>() < 16 {
-            runner.emulate_chunks::<T, true>(self, view, clip, stride, storage)?;
+            splot_core::with_simd!(backend, simd => {
+                self.emulate_chunks::<_, T, true>(simd, view, clip, stride, storage)
+            })?;
         } else {
-            runner.emulate_chunks::<T, false>(self, view, clip, stride, storage)?;
+            splot_core::with_simd!(backend, simd => {
+                self.emulate_chunks::<_, T, false>(simd, view, clip, stride, storage)
+            })?;
         }
         Some(self.block(storage, stride, 0))
     }
@@ -641,8 +645,8 @@ impl Window {
 /// range of `bounds` is empty.
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
 #[inline(always)]
-pub(super) fn with_block<R: super::SubpelRunner, T: Sample, Res>(
-    runner: R,
+pub(super) fn with_block<T: Sample, Res>(
+    backend: splot_core::simd::SimdBackend,
     window: &Window,
     view: &ReferencePlaneView<'_, T>,
     bounds: [i32; 4],
@@ -652,14 +656,14 @@ pub(super) fn with_block<R: super::SubpelRunner, T: Sample, Res>(
     if let Some(origin) = window.origin(view.geometry(), bounds) {
         return Some(f(&window.block(view.samples, view.stride, origin)));
     }
-    emulated(runner, *window, view, bounds, slot, f)
+    emulated(backend, *window, view, bounds, slot, f)
 }
 
 /// [`with_block`] of a window that is not read in place.
 #[cold]
 #[inline(never)]
-fn emulated<R: super::SubpelRunner, T: Sample, Res>(
-    runner: R,
+fn emulated<T: Sample, Res>(
+    backend: splot_core::simd::SimdBackend,
     window: Window,
     view: &ReferencePlaneView<'_, T>,
     bounds: [i32; 4],
@@ -668,13 +672,13 @@ fn emulated<R: super::SubpelRunner, T: Sample, Res>(
 ) -> Option<Res> {
     let len = usize::from(window.rows) * reach(usize::from(window.w));
     T::with_storage(slot, len, |storage| {
-        Some(f(&window.emulate(runner, view, bounds, storage)?))
+        Some(f(&window.emulate(backend, view, bounds, storage)?))
     })
 }
 
 /// Predicts a validated block whose sink fits it.
-pub(super) fn predict<R: super::SubpelRunner, T: ReconSample>(
-    runner: R,
+pub(super) fn predict<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     mut sink: Sink<'_>,
@@ -693,14 +697,14 @@ pub(super) fn predict<R: super::SubpelRunner, T: ReconSample>(
     );
     let bounds = params.bounds();
     if unscaled && let Some(view) = reference.as_u8() {
-        with_block(runner, &window, &view, bounds, 0, |block| {
-            kernels(runner, block, &mut sink, scratch);
+        with_block(backend, &window, &view, bounds, 0, |block| {
+            kernels(backend, block, &mut sink, scratch);
         });
         return;
     }
     if unscaled && let Some(view) = reference.as_u16() {
-        with_block(runner, &window, &view, bounds, 0, |block| {
-            kernels(runner, block, &mut sink, scratch);
+        with_block(backend, &window, &view, bounds, 0, |block| {
+            kernels(backend, block, &mut sink, scratch);
         });
         return;
     }
@@ -733,19 +737,19 @@ const PUT_STAGE: usize = 23 * 16 + 64;
 
 /// Runs the kernels of `block`: the eight-bit or 16-bit kernels of its
 /// shape and sink, else the portable kernels on a stage.
-pub(super) fn kernels<R: super::SubpelRunner, T: Sample>(
-    runner: R,
+pub(super) fn kernels<T: Sample>(
+    backend: splot_core::simd::SimdBackend,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
-    if super::eight_bit::predict(runner, block, sink)
-        || super::sixteen_bit::predict(runner, block, sink)
+    if super::eight_bit::predict(backend, block, sink)
+        || super::sixteen_bit::predict(backend, block, sink)
     {
         return;
     }
     with_stage(stage_needed(block), scratch, |stage| {
-        super::portable::predict(runner, block, sink, stage);
+        super::portable::predict(backend, block, sink, stage);
     });
 }
 
@@ -770,8 +774,8 @@ pub(super) fn is_cell(
 /// are neither 8- nor 16-bit.
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
-pub(super) fn compound<R: super::SubpelRunner, T: Sample, O: ReconSample>(
-    runner: R,
+pub(super) fn compound<T: Sample, O: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     references: [&ReferencePlaneView<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
@@ -788,16 +792,16 @@ pub(super) fn compound<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     ) {
         let first = windows[0].block(references[0].samples, references[0].stride, first);
         let second = windows[1].block(references[1].samples, references[1].stride, second);
-        return compound_blocks(runner, [&first, &second], clip, output, stride);
+        return compound_blocks(backend, [&first, &second], clip, output, stride);
     }
-    compound_emulated(runner, references, windows, bounds, clip, output, stride)
+    compound_emulated(backend, references, windows, bounds, clip, output, stride)
 }
 
 /// [`compound`] of a pair with a window that is not read in place.
 #[cold]
 #[inline(never)]
-fn compound_emulated<R: super::SubpelRunner, T: Sample, O: ReconSample>(
-    runner: R,
+fn compound_emulated<T: Sample, O: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     references: [&ReferencePlaneView<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
@@ -816,7 +820,7 @@ fn compound_emulated<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     });
     if cell
         && clamped_cell(
-            runner,
+            backend,
             references,
             &windows,
             bounds,
@@ -827,12 +831,12 @@ fn compound_emulated<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     {
         return true;
     }
-    copied(runner, references, &windows, bounds, clip, output, stride)
+    copied(backend, references, &windows, bounds, clip, output, stride)
 }
 
 /// [`compound_emulated`] of each window copied with its reads clamped.
-pub(super) fn copied<R: super::SubpelRunner, T: Sample, O: ReconSample>(
-    runner: R,
+pub(super) fn copied<T: Sample, O: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     references: [&ReferencePlaneView<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
@@ -840,10 +844,15 @@ pub(super) fn copied<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     output: &mut [O],
     stride: usize,
 ) -> bool {
-    with_block(runner, &windows[0], references[0], bounds[0], 0, |first| {
-        with_block(runner, &windows[1], references[1], bounds[1], 1, |second| {
-            compound_blocks(runner, [first, second], clip, output, stride)
-        })
+    with_block(backend, &windows[0], references[0], bounds[0], 0, |first| {
+        with_block(
+            backend,
+            &windows[1],
+            references[1],
+            bounds[1],
+            1,
+            |second| compound_blocks(backend, [first, second], clip, output, stride),
+        )
     })
     .flatten()
     .unwrap_or(false)
@@ -852,8 +861,8 @@ pub(super) fn copied<R: super::SubpelRunner, T: Sample, O: ReconSample>(
 /// The register-cell kernel of a 4x4 or 8x8 compound pair of [`is_cell`]
 /// windows read by clamped rows and columns, `false` without writing for a
 /// pair it does not cover.
-fn clamped_cell<R: super::SubpelRunner, T: Sample, O: ReconSample>(
-    runner: R,
+fn clamped_cell<T: Sample, O: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     references: [&ReferencePlaneView<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
@@ -867,7 +876,7 @@ fn clamped_cell<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     ) {
         let views = [&first, &second];
         return super::eight_bit::compound_windows(
-            runner, views, windows, bounds, clip.0, output, stride,
+            backend, views, windows, bounds, clip.0, output, stride,
         );
     }
     if let ([Some(first), Some(second)], Some(output)) = (
@@ -876,7 +885,7 @@ fn clamped_cell<R: super::SubpelRunner, T: Sample, O: ReconSample>(
     ) {
         let views = [&first, &second];
         return super::sixteen_bit::compound_windows(
-            runner, views, windows, bounds, clip, output, stride,
+            backend, views, windows, bounds, clip, output, stride,
         );
     }
     false
@@ -885,8 +894,8 @@ fn clamped_cell<R: super::SubpelRunner, T: Sample, O: ReconSample>(
 /// [`compound`] of two blocks read in place.
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
-fn compound_blocks<R: super::SubpelRunner, T: Sample, O: ReconSample>(
-    runner: R,
+fn compound_blocks<T: Sample, O: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
     output: &mut [O],
@@ -904,7 +913,7 @@ fn compound_blocks<R: super::SubpelRunner, T: Sample, O: ReconSample>(
             O::u8_slice_mut(&mut *output),
         ) {
             let sources = [(first, blocks[0].stride), (second, blocks[1].stride)];
-            if super::cell::fullpel_u8(runner, sources, origins, w, forward, output, stride) {
+            if super::cell::fullpel_u8(backend, sources, origins, w, forward, output, stride) {
                 return true;
             }
         }
@@ -914,8 +923,15 @@ fn compound_blocks<R: super::SubpelRunner, T: Sample, O: ReconSample>(
             O::u16_slice_mut(&mut *output),
         ) {
             let sources = [(first, blocks[0].stride), (second, blocks[1].stride)];
-            if super::cell::fullpel_u16(runner, sources, origins, w, (forward, max), output, stride)
-            {
+            if super::cell::fullpel_u16(
+                backend,
+                sources,
+                origins,
+                w,
+                (forward, max),
+                output,
+                stride,
+            ) {
                 return true;
             }
         }
@@ -926,7 +942,7 @@ fn compound_blocks<R: super::SubpelRunner, T: Sample, O: ReconSample>(
         O::u8_slice_mut(&mut *output),
     ) {
         let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
-        super::eight_bit::compound(runner, [&blocks[0], &blocks[1]], forward, output, stride);
+        super::eight_bit::compound(backend, [&blocks[0], &blocks[1]], forward, output, stride);
         return true;
     }
     if let (Some(first), Some(second), Some(output)) = (
@@ -938,29 +954,52 @@ fn compound_blocks<R: super::SubpelRunner, T: Sample, O: ReconSample>(
         let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
         let blocks = [&blocks[0], &blocks[1]];
         if still {
-            super::portable::compound_u16(runner, blocks, forward, max, &mut [], output, stride);
+            super::portable::compound_u16(backend, blocks, forward, max, &mut [], output, stride);
             return true;
         }
-        if super::sixteen_bit::compound(runner, blocks, (forward, max), output, stride) {
+        if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
             return true;
         }
     }
-    two_pass(runner, blocks, (forward, max), output, stride)
+    two_pass(backend, blocks, (forward, max), output, stride)
 }
 
 /// [`compound_blocks`] through the first predictor staged for the second:
 /// `false` without writing for output samples neither 8- nor 16-bit.
-pub(super) fn two_pass<R: super::SubpelRunner, T: Sample, O: ReconSample>(
-    runner: R,
+pub(super) fn two_pass<T: Sample, O: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
     output: &mut [O],
     stride: usize,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
+    if T::u8_slice(blocks[0].source).is_some()
+        && let Some(output) = O::u8_slice_mut(&mut *output)
+    {
+        return with_subpel_intermediate(w * h, |pred0| {
+            kernels(
+                backend,
+                blocks[0],
+                &mut Sink::PrepNarrow {
+                    output: pred0,
+                    stride: w,
+                },
+                None,
+            );
+            let mut sink = Sink::AverageNarrow {
+                pred0,
+                forward,
+                output,
+                stride,
+            };
+            kernels(backend, blocks[1], &mut sink, None);
+            true
+        });
+    }
     with_compound_pred0(w * h, |pred0| {
         kernels(
-            runner,
+            backend,
             blocks[0],
             &mut Sink::Prep {
                 output: pred0,
@@ -987,7 +1026,7 @@ pub(super) fn two_pass<R: super::SubpelRunner, T: Sample, O: ReconSample>(
         } else {
             return false;
         };
-        kernels(runner, blocks[1], &mut sink, None);
+        kernels(backend, blocks[1], &mut sink, None);
         true
     })
 }

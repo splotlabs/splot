@@ -27,8 +27,7 @@ use splot_core::simd::SimdBackend;
 #[cfg(test)]
 use crate::inverse_transform_2d::inverse_transform_2d;
 use crate::inverse_transform_2d::{
-    InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_with_scratch,
-    inverse_transform_2d_with_scratch_and_backend,
+    InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_with_scratch_and_backend,
 };
 use crate::transform_params::{TransformPass, get_transform_1d_type, transform_shift};
 use crate::{BitDepth, ReconError, Result};
@@ -222,24 +221,23 @@ const _RESOLVE_CONST_EVAL_CHECK: () = assert!(matches!(
 /// and [`ReconError::InverseTransform2dOuterBufferMismatch`] if `dequant` is not
 /// a whole-row prefix of the adjusted `adjW * adjH` or `residual` is not the
 /// original `w * h`.
-pub fn inverse_transform_2d_outer(
+#[cfg(test)]
+pub(crate) fn inverse_transform_2d_outer(
     params: &InverseTransform2dOuter,
     dequant: &[i32],
     residual: &mut [i32],
 ) -> Result<()> {
-    inverse_transform_2d_outer_with_scratch(
-        params,
-        dequant,
-        residual,
-        &mut [0i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-    )
+    inverse_transform_2d_outer_with(crate::test_backend(), params, dequant, residual)
 }
 
-/// Applies [`inverse_transform_2d_outer`] using `backend`.
+/// Applies the AV2 § 7.15.4 outer 2D inverse transform using `backend`.
 ///
 /// # Errors
-/// Returns the same shape and buffer validation errors as
-/// [`inverse_transform_2d_outer`].
+/// Returns [`ReconError::InvalidInverseTransform2dShape`] if `log2_width` /
+/// `log2_height` are not each in `2..=6` (or not both `2` for lossless non-IDTX),
+/// and [`ReconError::InverseTransform2dOuterBufferMismatch`] if `dequant` is not
+/// a whole-row prefix of the adjusted `adjW * adjH` or `residual` is not the
+/// original `w * h`.
 #[inline]
 pub fn inverse_transform_2d_outer_with(
     backend: SimdBackend,
@@ -256,49 +254,14 @@ pub fn inverse_transform_2d_outer_with(
     )
 }
 
-/// [`inverse_transform_2d_outer`] with a caller-supplied 32x32 matrix-transform
-/// scratch block, whose contents need not be initialised.
+/// [`inverse_transform_2d_outer_with`] with a caller-supplied 32x32
+/// matrix-transform scratch block, whose contents need not be initialised.
 ///
 /// # Errors
-/// Returns the [`inverse_transform_2d_outer`] errors.
-pub fn inverse_transform_2d_outer_with_scratch(
-    params: &InverseTransform2dOuter,
-    dequant: &[i32],
-    residual: &mut [i32],
-    transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-) -> Result<()> {
-    inverse_transform_2d_outer_with_scratch_and_runner(
-        BaselineOuter,
-        params,
-        dequant,
-        residual,
-        transform_scratch,
-    )
-}
-
-/// [`inverse_transform_2d_outer_with_scratch`] using `backend`.
-///
-/// # Errors
-/// Returns the [`inverse_transform_2d_outer`] errors.
+/// Returns the [`inverse_transform_2d_outer_with`] errors.
 #[inline]
 pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     backend: SimdBackend,
-    params: &InverseTransform2dOuter,
-    dequant: &[i32],
-    residual: &mut [i32],
-    transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-) -> Result<()> {
-    inverse_transform_2d_outer_with_scratch_and_runner(
-        TypedOuter(backend),
-        params,
-        dequant,
-        residual,
-        transform_scratch,
-    )
-}
-
-fn inverse_transform_2d_outer_with_scratch_and_runner<R: OuterRunner>(
-    runner: R,
     params: &InverseTransform2dOuter,
     dequant: &[i32],
     residual: &mut [i32],
@@ -318,7 +281,7 @@ fn inverse_transform_2d_outer_with_scratch_and_runner<R: OuterRunner>(
 
     if orig_pels == adj_pels {
         return inverse_transform_2d_outer_adjusted_inner(
-            runner,
+            backend,
             params,
             dequant,
             residual,
@@ -331,7 +294,7 @@ fn inverse_transform_2d_outer_with_scratch_and_runner<R: OuterRunner>(
     let mut adjusted = [0i32; MAX_ADJ_DIM * MAX_ADJ_DIM];
     let adj = &mut adjusted[..adj_pels];
     inverse_transform_2d_outer_adjusted_inner(
-        runner,
+        backend,
         params,
         dequant,
         adj,
@@ -346,65 +309,22 @@ fn inverse_transform_2d_outer_with_scratch_and_runner<R: OuterRunner>(
         if orig_w == adj_w {
             dst.copy_from_slice(src); // splot-copy-ok: § 7.15.4 sample duplication row
         } else {
-            runner.duplicate_columns(src, dst);
+            duplicate_columns_with(backend, src, dst);
         }
     }
     Ok(())
 }
 
-/// Applies AV2 § 7.15.4 through the adjusted-size residual, before the final
-/// sample-duplication expansion for a 64-sample transform side.
-///
-/// `dequant` and `residual` must each contain the adjusted `adjW * adjH`
-/// samples. The caller supplies one reusable 32x32 matrix-transform scratch
-/// block and applies the § 7.15.4 duplication when writing an original-size
-/// output.
+/// Applies AV2 § 7.15.4 through the adjusted-size residual using `backend`,
+/// before the final sample-duplication expansion for a 64-sample transform side.
 ///
 /// # Errors
-/// Returns the same shape and transform errors as [`inverse_transform_2d_outer`],
+/// Returns the same shape and transform errors as [`inverse_transform_2d_outer_with`],
 /// [`ReconError::InverseTransform2dBufferMismatch`] when `dequant` is not a
 /// whole-row prefix of the adjusted size or `residual` does not match it.
 #[inline]
-pub fn inverse_transform_2d_outer_adjusted(
-    params: &InverseTransform2dOuter,
-    dequant: &[i32],
-    residual: &mut [i32],
-    transform_scratch: &mut [i32; 32 * 32],
-) -> Result<()> {
-    inverse_transform_2d_outer_adjusted_with_runner(
-        BaselineOuter,
-        params,
-        dequant,
-        residual,
-        transform_scratch,
-    )
-}
-
-/// Applies [`inverse_transform_2d_outer_adjusted`] using `backend`.
-///
-/// # Errors
-/// Returns the same shape, buffer, and transform errors as
-/// [`inverse_transform_2d_outer_adjusted`].
-#[inline]
 pub fn inverse_transform_2d_outer_adjusted_with(
     backend: SimdBackend,
-    params: &InverseTransform2dOuter,
-    dequant: &[i32],
-    residual: &mut [i32],
-    transform_scratch: &mut [i32; 32 * 32],
-) -> Result<()> {
-    inverse_transform_2d_outer_adjusted_with_runner(
-        TypedOuter(backend),
-        params,
-        dequant,
-        residual,
-        transform_scratch,
-    )
-}
-
-#[inline]
-fn inverse_transform_2d_outer_adjusted_with_runner<R: OuterRunner>(
-    runner: R,
     params: &InverseTransform2dOuter,
     dequant: &[i32],
     residual: &mut [i32],
@@ -420,7 +340,7 @@ fn inverse_transform_2d_outer_adjusted_with_runner<R: OuterRunner>(
         });
     }
     inverse_transform_2d_outer_adjusted_inner(
-        runner,
+        backend,
         params,
         dequant,
         residual,
@@ -430,88 +350,8 @@ fn inverse_transform_2d_outer_adjusted_with_runner<R: OuterRunner>(
     )
 }
 
-macro_rules! outer_runner_methods {
-    ($runner:ident, $($mode:tt)+) => {
-        simd_runner_methods! {
-            $($mode)+;
-
-            #[inline]
-            (fn idtx_shift($runner, dequant: &[i32], coded: &mut [i32], down: u32)) simd =>
-                idtx_shift_lanes(simd, dequant, coded, down);
-
-            #[inline]
-            (fn apply_dpcm(
-                $runner,
-                res: &mut [i32],
-                w: usize,
-                h: usize,
-                direction: DpcmDirection,
-            )) simd =>
-                apply_dpcm_lanes(simd, res, w, h, direction);
-
-            #[inline]
-            (fn duplicate_columns($runner, src: &[i32], dst: &mut [i32])) simd =>
-                duplicate_columns_lanes(simd, src, dst);
-        }
-    };
-}
-
-trait OuterRunner: Copy {
-    fn inner_transform(
-        self,
-        inner: &InverseTransform2d,
-        dequant: &[i32],
-        residual: &mut [i32],
-        transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-    ) -> Result<()>;
-
-    outer_runner_methods!(self, declare);
-}
-
-#[derive(Clone, Copy)]
-struct BaselineOuter;
-
-impl OuterRunner for BaselineOuter {
-    #[inline]
-    fn inner_transform(
-        self,
-        inner: &InverseTransform2d,
-        dequant: &[i32],
-        residual: &mut [i32],
-        transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-    ) -> Result<()> {
-        inverse_transform_2d_with_scratch(inner, dequant, residual, transform_scratch)
-    }
-
-    outer_runner_methods!(self, baseline);
-}
-
-#[derive(Clone, Copy)]
-struct TypedOuter(SimdBackend);
-
-impl OuterRunner for TypedOuter {
-    #[inline]
-    fn inner_transform(
-        self,
-        inner: &InverseTransform2d,
-        dequant: &[i32],
-        residual: &mut [i32],
-        transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-    ) -> Result<()> {
-        inverse_transform_2d_with_scratch_and_backend(
-            self.0,
-            inner,
-            dequant,
-            residual,
-            transform_scratch,
-        )
-    }
-
-    outer_runner_methods!(self, typed(self.0));
-}
-
-fn inverse_transform_2d_outer_adjusted_inner<R: OuterRunner>(
-    runner: R,
+fn inverse_transform_2d_outer_adjusted_inner(
+    backend: SimdBackend,
     params: &InverseTransform2dOuter,
     dequant: &[i32],
     residual: &mut [i32],
@@ -526,7 +366,7 @@ fn inverse_transform_2d_outer_adjusted_inner<R: OuterRunner>(
         let shift = u32::from(adj_pels > 256) + u32::from(adj_pels > 1024);
         let down = 3 - shift;
         let (coded, zero) = residual.split_at_mut(dequant.len());
-        runner.idtx_shift(dequant, coded, down);
+        splot_core::with_simd!(backend, simd => idtx_shift_lanes(simd, dequant, coded, down));
         zero.fill(0);
     } else {
         let inner = InverseTransform2d {
@@ -539,11 +379,19 @@ fn inverse_transform_2d_outer_adjusted_inner<R: OuterRunner>(
             col_shift: params.col_shift,
             bit_depth: params.bit_depth,
         };
-        runner.inner_transform(&inner, dequant, residual, transform_scratch)?;
+        inverse_transform_2d_with_scratch_and_backend(
+            backend,
+            &inner,
+            dequant,
+            residual,
+            transform_scratch,
+        )?;
     }
 
     if let Some(direction) = params.dpcm {
-        runner.apply_dpcm(residual, adj_w, adj_h, direction);
+        splot_core::with_simd!(backend, simd => {
+            apply_dpcm_lanes(simd, residual, adj_w, adj_h, direction);
+        });
     }
     Ok(())
 }
@@ -637,25 +485,10 @@ fn duplicate_columns_lanes<S: Simd>(simd: S, src: &[i32], dst: &mut [i32]) {
     }
 }
 
-/// The § 7.15.4 sample duplication of one adjusted row `src` (a multiple of
-/// 4 samples) into the twice as wide `dst`.
-pub(crate) fn duplicate_columns(src: &[i32], dst: &mut [i32]) {
-    BaselineOuter.duplicate_columns(src, dst);
-}
-
-/// Applies [`duplicate_columns`] using `backend`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired in follow-up intra/inter PR")
-)]
+/// Writes each source sample twice into `dst` using `backend`.
 #[inline]
 pub(crate) fn duplicate_columns_with(backend: SimdBackend, src: &[i32], dst: &mut [i32]) {
-    TypedOuter(backend).duplicate_columns(src, dst);
-}
-
-#[cfg(test)]
-fn apply_dpcm(res: &mut [i32], w: usize, h: usize, direction: DpcmDirection) {
-    BaselineOuter.apply_dpcm(res, w, h, direction);
+    splot_core::with_simd!(backend, simd => duplicate_columns_lanes(simd, src, dst));
 }
 
 #[cfg(test)]
@@ -795,11 +628,11 @@ mod tests {
                     }
                 }
                 let mut got = block.clone();
-                apply_dpcm(&mut got, w, h, direction);
+                baseline_simd!(simd => apply_dpcm_lanes(simd, &mut got, w, h, direction));
                 assert_eq!(got, expected, "{w}x{h} {direction:?}");
             }
             let mut wide = vec![0; 2 * w];
-            duplicate_columns(&block[..w], &mut wide);
+            duplicate_columns_with(crate::test_backend(), &block[..w], &mut wide);
             let expected: Vec<i32> = block[..w].iter().flat_map(|&v| [v, v]).collect();
             assert_eq!(wide, expected, "width {w}");
         }
@@ -1312,90 +1145,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .backend();
-        let idtx = InverseTransform2dDim::Identity;
-        let cases = [
-            (
-                params(3, 3, false, false, dct(), dct(), 7, 10, None),
-                (0..64).map(|i| (i * 19) % 121 - 60).collect::<Vec<_>>(),
-                64usize,
-            ),
-            (
-                params(
-                    3,
-                    3,
-                    true,
-                    true,
-                    idtx,
-                    idtx,
-                    0,
-                    0,
-                    Some(DpcmDirection::Horizontal),
-                ),
-                (0..64).map(|i| (i * 23) % 80 - 40).collect::<Vec<_>>(),
-                64usize,
-            ),
-            (
-                params(
-                    3,
-                    3,
-                    true,
-                    true,
-                    idtx,
-                    idtx,
-                    0,
-                    0,
-                    Some(DpcmDirection::Vertical),
-                ),
-                (0..64).map(|i| (i * 31) % 80 - 40).collect::<Vec<_>>(),
-                64usize,
-            ),
-            (
-                params(6, 6, false, false, dct(), dct(), 7, 10, None),
-                (0..1024).map(|i| (i * 13) % 101 - 50).collect::<Vec<_>>(),
-                4096usize,
-            ),
-        ];
-
-        for (tx, dequant, out_len) in &cases {
-            let mut compat = vec![0i32; *out_len];
-            let mut typed = vec![0i32; *out_len];
-            inverse_transform_2d_outer(tx, dequant, &mut compat).unwrap();
-            inverse_transform_2d_outer_with(backend, tx, dequant, &mut typed).unwrap();
-            assert_eq!(typed, compat);
-        }
-
-        let tx64 = &cases[3].0;
-        let deq64 = &cases[3].1;
-        let mut adj_compat = [0i32; 1024];
-        let mut adj_typed = [0i32; 1024];
-        let mut scratch_a = [0i32; 32 * 32];
-        let mut scratch_b = [0i32; 32 * 32];
-        inverse_transform_2d_outer_adjusted(tx64, deq64, &mut adj_compat, &mut scratch_a).unwrap();
-        inverse_transform_2d_outer_adjusted_with(
-            backend,
-            tx64,
-            deq64,
-            &mut adj_typed,
-            &mut scratch_b,
-        )
-        .unwrap();
-        assert_eq!(adj_typed, adj_compat);
-
-        let src: Vec<i32> = (0..32).map(|i| i * 3 - 40).collect();
-        let mut dup_compat = [0i32; 64];
-        let mut dup_typed = [0i32; 64];
-        duplicate_columns(&src, &mut dup_compat);
-        duplicate_columns_with(backend, &src, &mut dup_typed);
-        assert_eq!(dup_typed, dup_compat);
     }
 }
 

@@ -45,9 +45,9 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
     let run = |neon: bool, sink: &mut Sink<'_>| {
         let mut stage = vec![0x5a5a_u16 as i16; len];
         let filtered = block.horizontal.is_some() || block.vertical.is_some();
-        if !neon || !super::predict(crate::subpel_mc::BaselineSubpel, block, sink) {
+        if !neon || !super::predict(crate::test_backend(), block, sink) {
             assert!(!neon || !filtered, "declined {label}");
-            portable::predict(crate::subpel_mc::BaselineSubpel, block, sink, &mut stage);
+            portable::predict(crate::test_backend(), block, sink, &mut stage);
         }
     };
     let words = |neon: bool| {
@@ -66,7 +66,7 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
     let mut byte_out = vec![0xa5_u8; stride * h];
     assert!(
         !super::predict(
-            crate::subpel_mc::BaselineSubpel,
+            crate::test_backend(),
             block,
             &mut Sink::Put {
                 output: &mut byte_out,
@@ -110,7 +110,7 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
         let mut bytes = vec![0xa5_u8; stride * h];
         assert!(
             !super::predict(
-                crate::subpel_mc::BaselineSubpel,
+                crate::test_backend(),
                 block,
                 &mut Sink::Average {
                     pred0: &pred0,
@@ -230,7 +230,7 @@ fn neon_compound_matches_portable() {
                         let blocks = [&first, &second];
                         let taken = neon
                             && super::compound(
-                                crate::subpel_mc::BaselineSubpel,
+                                crate::test_backend(),
                                 blocks,
                                 (forward, max),
                                 &mut output,
@@ -242,7 +242,7 @@ fn neon_compound_matches_portable() {
                         assert_eq!(taken, neon && cell);
                         if !taken {
                             portable::compound_u16(
-                                crate::subpel_mc::BaselineSubpel,
+                                crate::test_backend(),
                                 blocks,
                                 forward,
                                 max,

@@ -24,10 +24,11 @@
 //! x86_64 and the portable ones elsewhere; blocks no kernel takes decline
 //! to the portable kernels.
 
+use super::ReferencePlaneView;
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
-use super::{ReferencePlaneView, SubpelRunner};
 use crate::format::ReconSample;
+use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) mod avx2;
@@ -36,8 +37,8 @@ pub(super) mod neon;
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! kernel_or {
-    ($runner:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
-        if let Some(t) = $runner.avx2_token() {
+    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
+        if let Some(t) = $backend.avx2_token() {
             if !avx2::$f(t, $($arg),*) {
                 $fallback
             }
@@ -49,8 +50,8 @@ macro_rules! kernel_or {
 
 #[cfg(target_arch = "aarch64")]
 macro_rules! kernel_or {
-    ($runner:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
-        if let Some(t) = $runner.neon_token() {
+    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
+        if let Some(t) = $backend.neon_token() {
             if !neon::$f(t, $($arg),*) {
                 $fallback
             }
@@ -62,7 +63,7 @@ macro_rules! kernel_or {
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 macro_rules! kernel_or {
-    ($runner:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
+    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
         $fallback
     };
 }
@@ -86,8 +87,8 @@ pub(super) fn pairs(taps: Option<&Taps>) -> usize {
 /// Predicts an eight-bit block in byte lanes and returns `true`, or returns
 /// `false` without writing for a block the kernels do not cover or a sink
 /// wider than eight bits.
-pub(super) fn predict<R: SubpelRunner, T: ReconSample>(
-    runner: R,
+pub(super) fn predict<T: ReconSample>(
+    backend: SimdBackend,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
 ) -> bool {
@@ -100,9 +101,9 @@ pub(super) fn predict<R: SubpelRunner, T: ReconSample>(
         Some(source) if admitted && fits(block) => {
             let block = block.with_source(source);
             kernel_or!(
-                runner,
+                backend,
                 predict(&block, sink),
-                generic::predict(runner, &block, sink)
+                generic::predict(backend, &block, sink)
             );
             true
         }
@@ -114,47 +115,42 @@ pub(super) fn predict<R: SubpelRunner, T: ReconSample>(
 /// rows `stride` apart.
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
-pub(super) fn put<R: SubpelRunner>(
-    runner: R,
-    block: &Block<'_, u8>,
-    output: &mut [u8],
-    stride: usize,
-) {
+pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
     if block.horizontal.is_none() && block.vertical.is_none() && copy(block, output, stride) {
         return;
     }
     if fits(block) {
         kernel_or!(
-            runner,
+            backend,
             put(block, output, stride),
-            generic::put(runner, block, output, stride)
+            generic::put(backend, block, output, stride)
         );
         return;
     }
-    block::kernels(runner, block, &mut Sink::Put { output, stride }, None);
+    block::kernels(backend, block, &mut Sink::Put { output, stride }, None);
 }
 
 /// [`put`] of two blocks of one window, the U and V planes of a block, each
 /// into its `(output, stride)`: a filtered pair in one call of the pair
 /// kernel.
 #[inline]
-pub(super) fn put_pair<R: SubpelRunner>(
-    runner: R,
+pub(super) fn put_pair(
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     mut outputs: [(&mut [u8], usize); 2],
 ) {
     let filtered = blocks[0].horizontal.is_some() || blocks[0].vertical.is_some();
     if filtered && fits(blocks[0]) {
         kernel_or!(
-            runner,
+            backend,
             put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
-            generic::put_pair(runner, blocks, outputs)
+            generic::put_pair(backend, blocks, outputs)
         );
         return;
     }
     let [(first, first_stride), (second, second_stride)] = outputs;
-    put(runner, blocks[0], first, first_stride);
-    put(runner, blocks[1], second, second_stride);
+    put(backend, blocks[0], first, first_stride);
+    put(backend, blocks[1], second, second_stride);
 }
 
 /// Stores a zero-phase block (no filter pass): its prediction is its
@@ -214,8 +210,8 @@ fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
 /// COMPOUND_AVERAGE into `output`: a 4x4 or 8x8 register cell, two
 /// full-sample blocks averaged directly, else the first predictor staged
 /// for the second.
-pub(super) fn compound<R: SubpelRunner>(
-    runner: R,
+pub(super) fn compound(
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
     output: &mut [u8],
@@ -224,28 +220,28 @@ pub(super) fn compound<R: SubpelRunner>(
     let mut outputs = [(output, stride)];
     match path(blocks) {
         Path::Cell => kernel_or!(
-            runner,
+            backend,
             compound_cell(
                 [blocks],
                 forward,
                 outputs.each_mut().map(|(o, s)| (&mut **o, *s))
             ),
-            generic::compound_cell(runner, [blocks], forward, outputs)
+            generic::compound_cell(backend, [blocks], forward, outputs)
         ),
-        Path::Staged => staged(runner, blocks, forward, outputs[0].0, outputs[0].1),
+        Path::Staged => staged(backend, blocks, forward, outputs[0].0, outputs[0].1),
         Path::Fullpel => kernel_or!(
-            runner,
+            backend,
             compound_fullpel(blocks, forward, outputs[0].0, outputs[0].1),
-            generic::compound_fullpel(runner, blocks, forward, outputs[0].0, outputs[0].1)
+            generic::compound_fullpel(backend, blocks, forward, outputs[0].0, outputs[0].1)
         ),
         Path::Strips => kernel_or!(
-            runner,
+            backend,
             compound_strips(
                 [blocks],
                 forward,
                 outputs.each_mut().map(|(o, s)| (&mut **o, *s))
             ),
-            generic::compound_strips(runner, [blocks], forward, outputs)
+            generic::compound_strips(backend, [blocks], forward, outputs)
         ),
     }
 }
@@ -284,34 +280,34 @@ fn path(blocks: [&Block<'_, u8>; 2]) -> Path {
 /// windows, each into its `(output, stride)`: filtered pairs in one call of
 /// the pair kernel.
 #[inline]
-pub(super) fn compound_pair<R: SubpelRunner>(
-    runner: R,
+pub(super) fn compound_pair(
+    backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; 2],
     forward: i32,
     mut outputs: [(&mut [u8], usize); 2],
 ) {
     match path(pairs[0]) {
         Path::Cell => kernel_or!(
-            runner,
+            backend,
             compound_cell(
                 pairs,
                 forward,
                 outputs.each_mut().map(|(o, s)| (&mut **o, *s))
             ),
-            generic::compound_cell(runner, pairs, forward, outputs)
+            generic::compound_cell(backend, pairs, forward, outputs)
         ),
         Path::Strips => kernel_or!(
-            runner,
+            backend,
             compound_strips(
                 pairs,
                 forward,
                 outputs.each_mut().map(|(o, s)| (&mut **o, *s))
             ),
-            generic::compound_strips(runner, pairs, forward, outputs)
+            generic::compound_strips(backend, pairs, forward, outputs)
         ),
         Path::Staged | Path::Fullpel => {
             for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-                compound(runner, blocks, forward, output, stride);
+                compound(backend, blocks, forward, output, stride);
             }
         }
     }
@@ -319,8 +315,8 @@ pub(super) fn compound_pair<R: SubpelRunner>(
 
 /// [`compound`] through the `i16` first predictor staged for the second.
 #[inline(never)]
-fn staged<R: SubpelRunner>(
-    runner: R,
+fn staged(
+    backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
     output: &mut [u8],
@@ -332,14 +328,14 @@ fn staged<R: SubpelRunner>(
             output: pred0,
             stride: w,
         };
-        block::kernels(runner, blocks[0], sink, None);
+        block::kernels(backend, blocks[0], sink, None);
         let sink = &mut Sink::AverageNarrow {
             pred0,
             forward,
             output,
             stride,
         };
-        block::kernels(runner, blocks[1], sink, None);
+        block::kernels(backend, blocks[1], sink, None);
     });
 }
 
@@ -347,8 +343,8 @@ fn staged<R: SubpelRunner>(
 /// `windows` within `bounds`, read in place or by clamped rows and columns
 /// of `views`, or returns `false` without writing when the cell kernel
 /// does not cover it.
-pub(super) fn compound_windows<R: SubpelRunner>(
-    runner: R,
+pub(super) fn compound_windows(
+    backend: SimdBackend,
     views: [&ReferencePlaneView<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
@@ -357,34 +353,34 @@ pub(super) fn compound_windows<R: SubpelRunner>(
     stride: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         return avx2::compound_windows(t, views, windows, bounds, forward, output, stride);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = runner.neon_token() {
+    if let Some(t) = backend.neon_token() {
         return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
     }
-    generic::compound_windows(runner, views, windows, bounds, forward, output, stride)
+    generic::compound_windows(backend, views, windows, bounds, forward, output, stride)
 }
 
 /// Runs the cells of a program of `size`-square cells that the program
 /// kernel covers into `planes`, and returns their bits.
-pub(super) fn program<R: SubpelRunner>(
-    runner: R,
+pub(super) fn program(
+    backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
     (filter, size): (usize, usize),
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         return avx2::program(t, planes, (filter, size), cells, clip);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = runner.neon_token() {
+    if let Some(t) = backend.neon_token() {
         return neon::program(t, planes, (filter, size), cells, clip);
     }
-    generic::program(runner, planes, (filter, size), cells, clip)
+    generic::program(backend, planes, (filter, size), cells, clip)
 }
 
 /// The kernels of this module on targets without [`neon`], and those
@@ -398,68 +394,69 @@ pub(super) fn program<R: SubpelRunner>(
     )
 )]
 mod generic {
+    use super::super::ReferencePlaneView;
     use super::super::block::{self, Block, Sink, Window};
     use super::super::cell::{self, Cell, Plane, Written};
-    use super::super::{ReferencePlaneView, SubpelRunner};
+    use splot_core::simd::SimdBackend;
 
-    pub(super) fn predict<R: SubpelRunner>(runner: R, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
+    pub(super) fn predict(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
         let len = block::stage_needed(block);
         block::with_stage(len, None, |stage| {
-            super::super::portable::predict(runner, block, sink, stage);
+            super::super::portable::predict(backend, block, sink, stage);
         });
     }
 
-    pub(super) fn put<R: SubpelRunner>(
-        runner: R,
+    pub(super) fn put(
+        backend: SimdBackend,
         block: &Block<'_, u8>,
         output: &mut [u8],
         stride: usize,
     ) {
-        predict(runner, block, &mut Sink::Put { output, stride });
+        predict(backend, block, &mut Sink::Put { output, stride });
     }
 
-    pub(super) fn put_pair<R: SubpelRunner>(
-        runner: R,
+    pub(super) fn put_pair(
+        backend: SimdBackend,
         blocks: [&Block<'_, u8>; 2],
         outputs: [(&mut [u8], usize); 2],
     ) {
         for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-            put(runner, block, output, stride);
+            put(backend, block, output, stride);
         }
     }
 
-    pub(super) fn compound_cell<R: SubpelRunner, const P: usize>(
-        runner: R,
+    pub(super) fn compound_cell<const P: usize>(
+        backend: SimdBackend,
         pairs: [[&Block<'_, u8>; 2]; P],
         forward: i32,
         outputs: [(&mut [u8], usize); P],
     ) {
-        compound_strips(runner, pairs, forward, outputs);
+        compound_strips(backend, pairs, forward, outputs);
     }
 
-    pub(super) fn compound_fullpel<R: SubpelRunner>(
-        runner: R,
+    pub(super) fn compound_fullpel(
+        backend: SimdBackend,
         blocks: [&Block<'_, u8>; 2],
         forward: i32,
         output: &mut [u8],
         stride: usize,
     ) {
-        super::staged(runner, blocks, forward, output, stride);
+        super::staged(backend, blocks, forward, output, stride);
     }
 
-    pub(super) fn compound_strips<R: SubpelRunner, const P: usize>(
-        runner: R,
+    pub(super) fn compound_strips<const P: usize>(
+        backend: SimdBackend,
         pairs: [[&Block<'_, u8>; 2]; P],
         forward: i32,
         outputs: [(&mut [u8], usize); P],
     ) {
         for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-            super::staged(runner, blocks, forward, output, stride);
+            super::staged(backend, blocks, forward, output, stride);
         }
     }
 
-    pub(super) fn compound_windows<R: SubpelRunner>(
-        runner: R,
+    pub(super) fn compound_windows(
+        backend: SimdBackend,
         views: [&ReferencePlaneView<'_, u8>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
@@ -468,16 +465,16 @@ mod generic {
         stride: usize,
     ) -> bool {
         let clip = (forward, u16::from(u8::MAX));
-        block::copied(runner, views, windows, bounds, clip, output, stride)
+        block::copied(backend, views, windows, bounds, clip, output, stride)
     }
 
-    pub(super) fn program<R: SubpelRunner>(
-        runner: R,
+    pub(super) fn program(
+        backend: SimdBackend,
         planes: &mut [Option<Plane<'_, '_, u8>>; 2],
         shape: (usize, usize),
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        cell::cell_by_cell(runner, planes, shape, cells, clip, [[0; 4]; 2])
+        cell::cell_by_cell(backend, planes, shape, cells, clip, [[0; 4]; 2])
     }
 }

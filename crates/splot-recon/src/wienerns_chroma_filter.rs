@@ -15,7 +15,7 @@
 use crate::PlaneId;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::PaddedRows;
-use crate::lr_madd::{BaselineLr, LrBackend, LrSimdOp, TypedLr};
+use crate::lr_madd::{LrBackend, LrSimdOp};
 #[cfg(test)]
 use crate::math::round2_i32;
 use crate::wienerns_filter::{LumaSimdSource, validated_source_sample};
@@ -295,21 +295,27 @@ where
 /// # Errors
 /// Returns typed parameter, source-range, output-shape, and allocation
 /// errors, and rejects a bit depth that `O` cannot represent.
-#[inline(never)]
-pub fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: ReconSample>(
     output: &mut [O],
     params: &WienerNsChromaFilter<'_>,
     source: &WienerNsChromaPaddedSource<'_, T>,
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
-    wiener_ns_filter_chroma_padded_with_backend(BaselineLr, output, params, source, scratch)
+    wiener_ns_filter_chroma_block_padded_into_with(
+        crate::test_backend(),
+        output,
+        params,
+        source,
+        scratch,
+    )
 }
 
-/// Applies [`wiener_ns_filter_chroma_block_padded_into`] using startup-selected
+/// Applies [`wiener_ns_filter_chroma_block_padded_into_with`] using startup-selected
 /// `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`wiener_ns_filter_chroma_block_padded_into`].
+/// Returns the same errors as [`wiener_ns_filter_chroma_block_padded_into_with`].
 #[inline]
 pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
     backend: SimdBackend,
@@ -318,7 +324,7 @@ pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSa
     source: &WienerNsChromaPaddedSource<'_, T>,
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
-    wiener_ns_filter_chroma_padded_with_backend(TypedLr(backend), output, params, source, scratch)
+    wiener_ns_filter_chroma_padded_with_backend(backend, output, params, source, scratch)
 }
 
 fn wiener_ns_filter_chroma_padded_with_backend<L: LrBackend, O: ReconSample, T: ReconSample>(

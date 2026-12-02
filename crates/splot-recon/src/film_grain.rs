@@ -39,9 +39,8 @@ struct ActiveFilmGrain<'a> {
     grain_seed: u16,
 }
 
-type PackedLumaNoise = fn(&mut [u8], &[u8; 256], &[i16], NoiseParams);
-
-/// Applies AV2 § 7.21.7 display film grain to a decoded frame.
+/// Applies AV2 § 7.21.7 display film grain to a decoded frame using the
+/// runtime-selected SIMD backend.
 ///
 /// # Errors
 ///
@@ -52,34 +51,20 @@ pub fn apply_film_grain<T: ReconSample>(
     model: &FilmGrainModel,
     grain_seed: u16,
 ) -> Result<DecodedFrame<T>> {
-    apply_film_grain_into(frame, model, grain_seed, FramePlaneSamples::default())
-}
-
-/// [`apply_film_grain`] into the plane buffers of `spare`, so the grained frame
-/// reuses a retired frame's storage. A buffer too small for its plane is
-/// replaced from the pool `spare` names, or newly allocated without one.
-///
-/// # Errors
-///
-/// See [`apply_film_grain`].
-pub fn apply_film_grain_into<T: ReconSample>(
-    frame: &DecodedFrame<T>,
-    model: &FilmGrainModel,
-    grain_seed: u16,
-    spare: FramePlaneSamples<T>,
-) -> Result<DecodedFrame<T>> {
-    baseline_simd!(simd => apply_film_grain_simd(
-        simd,
+    let backend = crate::auto_backend().ok_or(ReconError::ArithmeticOverflow {
+        context: "film grain SIMD backend",
+    })?;
+    apply_film_grain_into_with(
+        backend,
+        crate::KernelSelection::default(),
         frame,
         model,
         grain_seed,
-        spare,
-        |row, scale, noise, params| add_noise_row::<_, _, false>(simd, row, scale, noise, params),
-        None::<PackedLumaNoise>,
-    ))
+        FramePlaneSamples::default(),
+    )
 }
 
-/// [`apply_film_grain_into`] using the caller's startup-selected static
+/// [`apply_film_grain`] using the caller's startup-selected static
 /// SIMD backend `backend`.
 ///
 /// # Errors
@@ -117,7 +102,7 @@ pub fn apply_film_grain_into_with<T: ReconSample>(
             .filter(|_| frame.bit_depth().bits() == 8)
             .map(|wide| wide.luma_grain);
         #[cfg(not(target_arch = "x86_64"))]
-        let wide_luma = None::<PackedLumaNoise>;
+        let wide_luma = None::<fn(&mut [u8], &[u8; 256], &[i16], NoiseParams)>;
         apply_film_grain_simd(simd, frame, model, grain_seed, spare, add_noise, wide_luma)
     })
 }
