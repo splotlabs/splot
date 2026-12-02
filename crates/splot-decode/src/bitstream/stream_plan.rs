@@ -7,12 +7,12 @@
 
 use core::fmt;
 
-use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope, PartialParse};
+use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
 use splot_core::bitio::BitReader;
 use splot_core::headers::sequence::{
     MLayerDependencyMap, TLayerDependencyMap, parse_sequence_header_general,
 };
-use splot_core::ivf::{IvfError, IvfWarning};
+use splot_core::ivf::{IvfError, IvfHeader, IvfWarning};
 use splot_core::obu::ObuHeader;
 use splot_core::span::ByteOffset;
 use splot_core::stream::{BitstreamFormat, ParsedBitstream};
@@ -29,9 +29,6 @@ use crate::{DecodeLimitName, DecodeOptions, UNSUPPORTED_FEATURE_RULE_ID};
 pub const DECODE_STREAM_STATE_FEATURE_ID: &str = "DECODE-STREAM-STATE-PLANNER";
 
 /// Parsed stream input for [`crate::DecodeContext::plan_stream`].
-///
-/// This type deliberately holds parser output, not raw bytes. Raw-byte planning
-/// performs bounded pre-parse traversal before reusing this parsed input shape.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeStreamInput<'a> {
     parsed: &'a ParsedBitstream<'a>,
@@ -1259,222 +1256,174 @@ pub(crate) fn plan_stream(
     input: DecodeStreamInput<'_>,
     options: &DecodeOptions,
 ) -> Result<DecodeStreamPlan> {
-    options.validate_selections()?;
-    let limits = options.limits();
-    limits.ensure(DecodeLimitName::MaxInputBytes, input.input_len_bytes)?;
-
+    let mut builder = PlanBuilder::new(input.parsed.format(), input.input_len_bytes, options)?;
     match input.parsed {
         ParsedBitstream::AnnexB(partial) => {
-            plan_annex_b(partial, input.input_len_bytes, options, true)
+            if let Some(error) = &partial.error {
+                return Err(payload_error(None, error));
+            }
+            for &obu in &partial.obus {
+                builder.push_parsed(obu, None)?;
+                if builder.first_unsupported.is_some() {
+                    break;
+                }
+            }
+            builder.finish(&[])
         }
         ParsedBitstream::Ivf(ivf) => {
-            let mut builder =
-                PlanBuilder::new(BitstreamFormat::Ivf, input.input_len_bytes, options, true);
-            let mut planner = IvfPlanner::default();
-            for frame in &ivf.frames {
-                planner.push_frame(&mut builder, frame.frame, &frame.obus, frame.error.as_ref());
+            if let Some(error) = &ivf.error {
+                return Err(DecodeError::MalformedSource {
+                    issue: issue_from_ivf_error(error),
+                });
             }
-            planner.finish(builder, ivf.header, &ivf.warnings, ivf.error.as_ref())
+            if let Some(header) = ivf.header {
+                check_ivf_codec(header)?;
+            }
+            for parsed in &ivf.frames {
+                let frame = parsed.frame;
+                builder
+                    .limits
+                    .ensure(DecodeLimitName::MaxIvfFrameRecords, frame.index as u64 + 1)?;
+                if let Some(error) = &parsed.error {
+                    return Err(payload_error(Some(frame.index), error));
+                }
+                let context = Some(ivf_frame_context(frame));
+                for &obu in &parsed.obus {
+                    builder.push_parsed(obu, context)?;
+                }
+            }
+            builder.finish(&ivf.warnings)
         }
     }
 }
 
-pub(crate) fn plan_annex_b(
-    partial: &PartialParse<'_>,
-    input_len_bytes: u64,
-    options: &DecodeOptions,
-    keep_obus: bool,
-) -> Result<DecodeStreamPlan> {
-    options.validate_selections()?;
-    if let Some(error) = &partial.error {
-        return Err(DecodeError::MalformedSource {
-            issue: issue_from_core_error(DecodeSourceIssueKind::AnnexBParseError, None, error),
-        });
-    }
-    let mut builder =
-        PlanBuilder::new(BitstreamFormat::AnnexB, input_len_bytes, options, keep_obus);
-    for &obu in &partial.obus {
-        builder.push_obu(obu, DecodeObuSourceKind::AnnexB, None)?;
-    }
-    builder.finish()
-}
-
-/// Plans IVF frame records one at a time. A record's planning error waits for
-/// [`Self::finish`], so container errors found later in the stream still win,
-/// as they do when the whole stream is parsed before it is planned.
-#[derive(Default)]
-pub(crate) struct IvfPlanner {
-    first_unsupported: Option<DecodeUnsupportedStructure>,
-    error: Option<DecodeError>,
-}
-
-impl IvfPlanner {
-    pub(crate) fn push_frame(
-        &mut self,
-        builder: &mut PlanBuilder,
-        frame: splot_core::ivf::IvfFrame<'_>,
-        obus: &[ObuEnvelope<'_>],
-        error: Option<&splot_core::Error>,
-    ) {
-        if self.error.is_none()
-            && let Err(error) = self.try_push_frame(builder, frame, obus, error)
-        {
-            self.error = Some(error);
-        }
-    }
-
-    fn try_push_frame(
-        &mut self,
-        builder: &mut PlanBuilder,
-        frame: splot_core::ivf::IvfFrame<'_>,
-        obus: &[ObuEnvelope<'_>],
-        error: Option<&splot_core::Error>,
-    ) -> Result<()> {
-        builder
-            .limits
-            .ensure(DecodeLimitName::MaxIvfFrameRecords, frame.index as u64 + 1)?;
-        if let Some(error) = error {
-            return Err(DecodeError::MalformedSource {
-                issue: issue_from_core_error(
-                    DecodeSourceIssueKind::IvfFramePayloadError,
-                    Some(frame.index),
-                    error,
-                ),
-            });
-        }
-        let context = Some(ivf_frame_context(frame));
-        for &obu in obus {
-            builder.push_obu_or_first_unsupported(
-                obu,
-                DecodeObuSourceKind::Ivf,
-                context,
-                &mut self.first_unsupported,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish(
-        self,
-        mut builder: PlanBuilder,
-        header: Option<splot_core::ivf::IvfHeader>,
-        warnings: &[IvfWarning],
-        error: Option<&IvfError>,
-    ) -> Result<DecodeStreamPlan> {
-        for warning in warnings {
-            builder
-                .source_warnings
-                .push(issue_from_ivf_warning(warning));
-        }
-        if let Some(error) = error {
-            return Err(DecodeError::MalformedSource {
-                issue: issue_from_ivf_error(error),
-            });
-        }
-        if let Some(header) = header
-            && header.fourcc != *b"AV02"
-        {
-            return Err(DecodeError::MalformedSource {
-                issue: issue_from_unsupported_ivf_codec(header.fourcc),
-            });
-        }
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        if let Some(unsupported) = self.first_unsupported {
-            return Err(DecodeError::UnsupportedStructure { unsupported });
-        }
-        builder.finish()
+pub(super) fn payload_error(frame: Option<usize>, error: &splot_core::Error) -> DecodeError {
+    let kind = if frame.is_some() {
+        DecodeSourceIssueKind::IvfFramePayloadError
+    } else {
+        DecodeSourceIssueKind::AnnexBParseError
+    };
+    DecodeError::MalformedSource {
+        issue: issue_from_core_error(kind, frame, error),
     }
 }
 
-pub(crate) struct PlanBuilder {
+pub(super) struct PlanBuilder {
     format: BitstreamFormat,
     first_selected_xlayer: Option<ExtendedLayerId>,
     layer_filter: ActiveLayerFilter,
-    pub(crate) input_len_bytes: u64,
+    input_len_bytes: u64,
     limits: crate::DecodeLimits,
-    keep_obus: bool,
     obus: Vec<DecodePlannedObu>,
-    obu_count: u64,
     traversed_obu_count: u64,
     frame_candidate_count: u64,
     saw_any_frame: bool,
-    source_warnings: Vec<DecodeSourceIssue>,
+    first_unsupported: Option<DecodeUnsupportedStructure>,
 }
 
 impl PlanBuilder {
-    pub(crate) fn new(
+    pub(super) fn new(
         format: BitstreamFormat,
         input_len_bytes: u64,
         options: &DecodeOptions,
-        keep_obus: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        options.validate_selections()?;
+        let limits = options.limits();
+        limits.ensure(DecodeLimitName::MaxInputBytes, input_len_bytes)?;
+        Ok(Self {
             format,
             first_selected_xlayer: None,
             layer_filter: ActiveLayerFilter::from_options(options),
             input_len_bytes,
-            limits: options.limits(),
-            keep_obus,
+            limits,
             obus: Vec::new(),
-            obu_count: 0,
             traversed_obu_count: 0,
             frame_candidate_count: 0,
             saw_any_frame: false,
-            source_warnings: Vec::new(),
-        }
+            first_unsupported: None,
+        })
     }
 
-    fn push_obu(
+    /// Stages roles until all payload envelopes parse. Returns an envelope error
+    /// separately so the caller can check the IVF codec before reporting it.
+    pub(super) fn read_obus(
         &mut self,
-        envelope: ObuEnvelope<'_>,
-        source_kind: DecodeObuSourceKind,
-        ivf_frame: Option<DecodeIvfFrameContext>,
+        bytes: &[u8],
+        frame: Option<DecodeIvfFrameContext>,
+        roles: &mut Vec<DecodePlannedObuRole>,
+    ) -> Result<Option<splot_core::Error>> {
+        let base = frame.map_or(
+            ByteOffset::new(0),
+            DecodeIvfFrameContext::frame_payload_offset,
+        );
+        let mut cursor = AnnexBObuCursor::new(bytes, base);
+        while cursor.has_remaining() {
+            self.begin_obu()?;
+            match cursor.next_obu() {
+                Ok(Some(obu)) => {
+                    if let Some(role) = self.classify(obu)? {
+                        roles.push(role);
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => return Ok(Some(error)),
+            }
+        }
+        if self.first_unsupported.is_none() {
+            let mut cursor = AnnexBObuCursor::new(bytes, base);
+            for role in roles.drain(..) {
+                match cursor.next_obu() {
+                    Ok(Some(obu)) => self.append(obu, role, frame),
+                    Ok(None) => break,
+                    Err(error) => return Ok(Some(error)),
+                }
+            }
+        } else {
+            roles.clear();
+        }
+        Ok(None)
+    }
+
+    fn push_parsed(
+        &mut self,
+        obu: ObuEnvelope<'_>,
+        frame: Option<DecodeIvfFrameContext>,
     ) -> Result<()> {
-        let role = self.classify_limited_obu(envelope)?;
-        self.push_classified_obu(envelope, source_kind, ivf_frame, role);
+        self.begin_obu()?;
+        if let Some(role) = self.classify(obu)? {
+            self.append(obu, role, frame);
+        }
         Ok(())
     }
 
-    fn push_obu_or_first_unsupported(
-        &mut self,
-        envelope: ObuEnvelope<'_>,
-        source_kind: DecodeObuSourceKind,
-        ivf_frame: Option<DecodeIvfFrameContext>,
-        first_unsupported: &mut Option<DecodeUnsupportedStructure>,
-    ) -> Result<()> {
-        match self.push_obu(envelope, source_kind, ivf_frame) {
-            Ok(()) => Ok(()),
-            Err(DecodeError::UnsupportedStructure { unsupported }) => {
-                if first_unsupported.is_none() {
-                    *first_unsupported = Some(unsupported);
-                }
-                Ok(())
-            }
-            Err(DecodeError::Limit { source }) => {
-                if let Some(unsupported) = first_unsupported.as_ref() {
-                    Err(DecodeError::UnsupportedStructure {
-                        unsupported: unsupported.clone(),
-                    })
-                } else {
-                    Err(DecodeError::Limit { source })
-                }
-            }
-            Err(error) => Err(error),
-        }
+    // Check the OBU limit before the cursor reads a potentially malformed envelope.
+    fn begin_obu(&mut self) -> Result<()> {
+        self.traversed_obu_count = self.traversed_obu_count.saturating_add(1);
+        self.ensure_limit(DecodeLimitName::MaxObus, self.traversed_obu_count)
     }
 
-    fn classify_limited_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<DecodePlannedObuRole> {
-        let next_obu_count = self.traversed_obu_count.saturating_add(1);
-        self.limits
-            .ensure(DecodeLimitName::MaxObus, next_obu_count)?;
-        self.traversed_obu_count = next_obu_count;
+    fn ensure_limit(&mut self, name: DecodeLimitName, count: u64) -> Result<()> {
+        if let Err(source) = self.limits.ensure(name, count) {
+            return Err(match self.first_unsupported.take() {
+                Some(unsupported) => DecodeError::UnsupportedStructure { unsupported },
+                None => source.into(),
+            });
+        }
+        Ok(())
+    }
 
+    fn classify(&mut self, envelope: ObuEnvelope<'_>) -> Result<Option<DecodePlannedObuRole>> {
         if is_coded_frame_obu(envelope.header.obu_type) {
             self.saw_any_frame = true;
         }
-        let role = classify_obu(envelope, &mut self.layer_filter)?;
+        let role = match classify_obu(envelope, &mut self.layer_filter) {
+            Ok(role) => role,
+            Err(DecodeError::UnsupportedStructure { unsupported }) => {
+                self.first_unsupported.get_or_insert(unsupported);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let xlayer = envelope.header.extended_layer_id;
         if self.first_selected_xlayer.is_none()
             && xlayer != GLOBAL_XLAYER_ID
@@ -1483,35 +1432,38 @@ impl PlanBuilder {
             self.first_selected_xlayer = Some(xlayer);
         }
         if role.is_frame_candidate() {
-            let next_frame_count = self.frame_candidate_count.saturating_add(1);
-            self.limits
-                .ensure(DecodeLimitName::MaxFramesToDecode, next_frame_count)?;
-            self.frame_candidate_count = next_frame_count;
+            self.frame_candidate_count = self.frame_candidate_count.saturating_add(1);
+            self.ensure_limit(
+                DecodeLimitName::MaxFramesToDecode,
+                self.frame_candidate_count,
+            )?;
         }
-
-        Ok(role)
+        Ok(self.first_unsupported.is_none().then_some(role))
     }
 
-    fn push_classified_obu(
+    fn append(
         &mut self,
         envelope: ObuEnvelope<'_>,
-        source_kind: DecodeObuSourceKind,
-        ivf_frame: Option<DecodeIvfFrameContext>,
         role: DecodePlannedObuRole,
+        frame: Option<DecodeIvfFrameContext>,
     ) {
-        if self.keep_obus {
-            self.obus.push(DecodePlannedObu::new(
-                self.obu_count,
-                source_kind,
-                ivf_frame,
-                envelope,
-                role,
-            ));
-        }
-        self.obu_count += 1;
+        let source_kind = match self.format {
+            BitstreamFormat::AnnexB => DecodeObuSourceKind::AnnexB,
+            BitstreamFormat::Ivf => DecodeObuSourceKind::Ivf,
+        };
+        self.obus.push(DecodePlannedObu::new(
+            self.obus.len() as u64,
+            source_kind,
+            frame,
+            envelope,
+            role,
+        ));
     }
 
-    fn finish(self) -> Result<DecodeStreamPlan> {
+    pub(super) fn finish(self, warnings: &[IvfWarning]) -> Result<DecodeStreamPlan> {
+        if let Some(unsupported) = self.first_unsupported {
+            return Err(DecodeError::UnsupportedStructure { unsupported });
+        }
         self.layer_filter.ensure_operating_point_at_eof(
             self.saw_any_frame,
             ByteOffset::new(self.input_len_bytes),
@@ -1528,10 +1480,10 @@ impl PlanBuilder {
             .with_embedded_selection(self.layer_filter.embedded_selection())
             .with_extended_selection(self.layer_filter.extended_selection()),
             input_len_bytes: self.input_len_bytes,
-            obu_count: self.obu_count,
+            obu_count: self.obus.len() as u64,
             obus: self.obus,
             frame_candidate_count: self.frame_candidate_count,
-            source_warnings: self.source_warnings,
+            source_warnings: warnings.iter().map(issue_from_ivf_warning).collect(),
         })
     }
 }
@@ -1553,7 +1505,7 @@ pub(crate) fn is_coded_frame_obu(obu_type: ObuType) -> bool {
     )
 }
 
-pub(crate) fn classify_obu(
+fn classify_obu(
     envelope: ObuEnvelope<'_>,
     layer_filter: &mut ActiveLayerFilter,
 ) -> Result<DecodePlannedObuRole> {
@@ -1828,18 +1780,24 @@ fn issue_from_ivf_warning(warning: &IvfWarning) -> DecodeSourceIssue {
     )
 }
 
-pub(crate) fn issue_from_unsupported_ivf_codec(fourcc: [u8; 4]) -> DecodeSourceIssue {
-    DecodeSourceIssue {
-        kind: DecodeSourceIssueKind::IvfUnsupportedCodec,
-        rule_id: Some("decode/unsupported-ivf-codec"),
-        spec_section: None,
-        offset: Some(ByteOffset::new(8)),
-        frame_index: None,
-        message: format!(
-            "IVF codec fourcc 0x{:02X}{:02X}{:02X}{:02X} is not AV02",
-            fourcc[0], fourcc[1], fourcc[2], fourcc[3]
-        ),
+pub(super) fn check_ivf_codec(header: IvfHeader) -> Result<()> {
+    let fourcc = header.fourcc;
+    if fourcc == *b"AV02" {
+        return Ok(());
     }
+    Err(DecodeError::MalformedSource {
+        issue: DecodeSourceIssue {
+            kind: DecodeSourceIssueKind::IvfUnsupportedCodec,
+            rule_id: Some("decode/unsupported-ivf-codec"),
+            spec_section: None,
+            offset: Some(ByteOffset::new(8)),
+            frame_index: None,
+            message: format!(
+                "IVF codec fourcc 0x{:02X}{:02X}{:02X}{:02X} is not AV02",
+                fourcc[0], fourcc[1], fourcc[2], fourcc[3]
+            ),
+        },
+    })
 }
 
 fn issue_from_ivf_source(
@@ -1859,7 +1817,7 @@ fn issue_from_ivf_source(
     }
 }
 
-fn ivf_frame_context(frame: splot_core::ivf::IvfFrame<'_>) -> DecodeIvfFrameContext {
+pub(super) fn ivf_frame_context(frame: splot_core::ivf::IvfFrame<'_>) -> DecodeIvfFrameContext {
     DecodeIvfFrameContext::new(frame.index, frame.payload_offset, frame.size, frame.pts)
 }
 

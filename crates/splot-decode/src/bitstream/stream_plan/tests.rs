@@ -660,6 +660,41 @@ fn malformed_later_ivf_payload_wins_over_earlier_unsupported_obu() {
 }
 
 #[test]
+fn wrong_ivf_codec_preserves_byte_and_parsed_error_order() {
+    let options =
+        DecodeOptions::default().with_operating_point_selection(OperatingPointSelection::Global {
+            ops_id: 0,
+            op_index: 0,
+        });
+    for (payload, byte_kind) in [
+        (
+            obu(OBU_OPERATING_POINT_SET),
+            DecodeSourceIssueKind::ObuPayloadParseError,
+        ),
+        (
+            [5, OBU_CLOSED_LOOP_KEY],
+            DecodeSourceIssueKind::IvfUnsupportedCodec,
+        ),
+    ] {
+        let mut bytes = ivf_with_payloads(&[&payload]);
+        bytes[8..12].copy_from_slice(b"AV01");
+        let parsed = parse_bitstream_partial(&bytes);
+        let input = DecodeStreamInput::new(&parsed, bytes.len() as u64);
+        for (result, expected) in [
+            (DecodeContext::plan_bytes(&bytes, options), byte_kind),
+            (
+                DecodeContext::plan_stream(input, options),
+                DecodeSourceIssueKind::IvfUnsupportedCodec,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(DecodeError::MalformedSource { issue }) if issue.kind() == expected)
+            );
+        }
+    }
+}
+
+#[test]
 fn parsed_ivf_obu_limits_win_before_later_payload_errors() {
     let accepted = [
         obu(OBU_TEMPORAL_DELIMITER).as_slice(),
