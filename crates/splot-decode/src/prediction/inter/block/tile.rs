@@ -1196,17 +1196,34 @@ impl ReconRowBuffers {
             .saturating_add(self.filter_records.allocated_bytes())
     }
 
-    /// Sizes the unit's coefficient and block lists to a superblock's
-    /// geometric bound, as dav2d sizes its frame-thread block arrays: every
-    /// leaf and transform block covers at least 16 samples. The bound is far
-    /// above typical content, but the allocator commits pages only as they
-    /// are written, so content never has to grow these lists. The block lists
-    /// are only a hint: where the address space is refused they grow instead.
-    pub(super) fn reserve_unit(&mut self, coefficients: usize) -> Result<()> {
+    /// Reserve a full superblock of coefficients for padded transforms. Seed
+    /// the block lists from at most one row's coverage and reuse them as they grow.
+    fn reserve_ordinary_row(
+        &mut self,
+        sb_h4: usize,
+        mi_cols: usize,
+        mi_rows: usize,
+        chroma: ChromaFormatIdc,
+    ) -> Result<()> {
+        let superblock = sb_h4
+            .checked_mul(sb_h4)
+            .ok_or(crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+        let row = mi_cols
+            .checked_mul(mi_rows.min(sb_h4))
+            .ok_or(crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+        let samples_per_mi = if chroma == ChromaFormatIdc::Monochrome {
+            16
+        } else {
+            let (sx, sy) = chroma.subsampling();
+            16 + 2 * (16 >> (usize::from(sx) + usize::from(sy)))
+        };
+        let coefficients = superblock
+            .checked_mul(samples_per_mi)
+            .ok_or(crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+        let blocks = row.min(superblock) * samples_per_mi / 16;
         self.residual_coeffs
             .try_reserve_exact(coefficients.saturating_sub(self.residual_coeffs.len()))
             .map_err(|_| inter_allocation!("superblock row lists"))?;
-        let blocks = coefficients / 16;
         let _ = self
             .entries
             .try_reserve_exact(blocks.saturating_sub(self.entries.len()));
@@ -1223,25 +1240,6 @@ impl ReconRowBuffers {
     pub(crate) fn reserve_for_test(&mut self, coefficients: usize) {
         self.residual_coeffs.reserve_exact(coefficients);
     }
-}
-
-fn superblock_coefficient_capacity(sb_h4: usize, chroma: ChromaFormatIdc) -> Result<usize> {
-    let side = sb_h4
-        .checked_mul(4)
-        .ok_or(crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
-    let luma = side
-        .checked_mul(side)
-        .ok_or(crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
-    let (sx, sy) = chroma.subsampling();
-    let chroma = if chroma == ChromaFormatIdc::Monochrome {
-        0
-    } else {
-        (luma >> (usize::from(sx) + usize::from(sy)))
-            .checked_mul(2)
-            .ok_or(crate::DecodeHeaderStateError::InvalidBlockGeometry)?
-    };
-    luma.checked_add(chroma)
-        .ok_or_else(|| crate::DecodeHeaderStateError::InvalidBlockGeometry.into())
 }
 
 struct ReadyReconRow<T: ReconSample> {
@@ -2316,9 +2314,12 @@ pub(super) fn decode_tiles<T: ReconSample>(
     let mut block_decoded = TileBlockDecodedState::default();
     let references =
         reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
-    let coeff_capacity =
-        superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?;
-    row_buffers.reserve_unit(coeff_capacity)?;
+    row_buffers.reserve_ordinary_row(
+        sb_h4,
+        mi_cols,
+        mi_rows,
+        sequence.general.chroma_format_idc,
+    )?;
     for tile in work_units.iter_mut() {
         let source = if tile.payload_index() == 0 {
             Some(payload)

@@ -394,22 +394,46 @@ fn superblock_coefficients_reserve_plane_coverage_once() {
         (ChromaFormatIdc::Yuv422, 8192),
         (ChromaFormatIdc::Yuv444, 12288),
     ] {
-        let capacity = superblock_coefficient_capacity(16, chroma).expect("coefficient bound");
-        assert_eq!(capacity, samples);
         let mut row = ReconRowBuffers::default();
-        row.reserve_unit(capacity).expect("reserve coefficients");
-        assert!(row.entries.capacity() >= capacity / 16);
-        assert!(row.residual_blocks.capacity() >= capacity / 16);
+        row.reserve_ordinary_row(16, 48, 32, chroma)
+            .expect("reserve coefficients");
+        assert!(row.residual_coeffs.capacity() >= samples);
+        assert!(row.entries.capacity() >= samples / 16);
+        assert!(row.residual_blocks.capacity() >= samples / 16);
         let storage = row.residual_coeffs.as_ptr();
         for cycle in 0..1200 {
             row.residual_coeffs.clear();
-            row.reserve_unit(capacity).expect("reuse coefficients");
+            row.reserve_ordinary_row(16, 48, 32, chroma)
+                .expect("reuse coefficients");
             row.residual_coeffs
                 .resize(if cycle % 2 == 0 { samples } else { 16 }, 1);
             assert_eq!(row.residual_coeffs.as_ptr(), storage);
         }
     }
-    assert!(superblock_coefficient_capacity(usize::MAX, ChromaFormatIdc::Yuv444).is_err());
+    assert!(
+        ReconRowBuffers::default()
+            .reserve_ordinary_row(usize::MAX, 48, 32, ChromaFormatIdc::Yuv444)
+            .is_err()
+    );
+}
+
+#[test]
+fn short_and_narrow_rows_reserve_block_lists_by_row_coverage() {
+    // The short row includes both superblocks. The tall frame contributes
+    // only one row of superblocks.
+    for (cols, rows, needed) in [(24, 8, 288), (4, 48, 96)] {
+        let mut row = ReconRowBuffers::default();
+        row.reserve_ordinary_row(16, cols, rows, ChromaFormatIdc::Yuv420)
+            .unwrap();
+        assert!(row.residual_coeffs.capacity() >= 6144);
+        for capacity in [
+            row.entries.capacity(),
+            row.slots.capacity(),
+            row.residual_blocks.capacity(),
+        ] {
+            assert!((needed..384).contains(&capacity));
+        }
+    }
 }
 
 #[test]
