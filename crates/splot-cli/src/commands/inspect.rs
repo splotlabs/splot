@@ -116,7 +116,13 @@ impl InspectRecord {
             Err(_) | Ok(PayloadStatus::Unimplemented { .. }) => (None, partial_payload(obu)),
             _ => (None, None),
         };
-        let frame_cache = FrameInspectCache::new(obu, prefix, sequences, multi_frame_headers);
+        let frame_prefix = match prefix {
+            Some(FramePayloadPrefix::FrameHeader(prefix)) => Some(prefix),
+            Some(FramePayloadPrefix::TileGroup(group)) => group.frame_header,
+            _ => None,
+        };
+        let (frame_header_core, tile_group_structure) =
+            inspect_frame_views(obu, frame_prefix.as_ref(), sequences, multi_frame_headers);
         let syntax = parsed.and_then(|parsed| {
             InspectSyntax::from_payload(parsed, obu, sequences, multi_frame_headers)
         });
@@ -129,10 +135,10 @@ impl InspectRecord {
             ivf_frame: ivf_frame.map(InspectIvfFrame::new),
             payload_status,
             syntax,
-            frame_header_prefix: frame_cache.prefix.as_ref().map(FrameHeaderPrefixView::new),
-            frame_header_core: frame_cache.core.as_ref().map(FrameHeaderCoreView::new),
+            frame_header_prefix: frame_prefix.as_ref().map(FrameHeaderPrefixView::new),
+            frame_header_core,
             frame_header_copy: frame_header_copy_view(obu, prefix),
-            tile_group_structure: tile_group_structure_view(obu, &frame_cache),
+            tile_group_structure,
             header: obu.header,
         }
     }
@@ -566,61 +572,22 @@ struct FilmGrainModelView {
     film_grain_block_size: bool,
 }
 
-/// Cached AV2 § 5.18 / § 5.19 state for the prefix, core and tile-structure views.
-/// Only first tile groups and SEF / TIP / bridge frames carry an activation prefix.
-struct FrameInspectCache {
-    /// The parsed `frame_header_info()` activation prefix (AV2 § 5.18.2).
-    prefix: Option<FrameHeaderPrefix>,
-    /// The frame-header core parse against the resolved active sequence (AV2 § 5.18.2).
-    core: Option<FrameHeaderCore>,
-    /// The § 5.19 `tile_group_obu()` structure parsed from the same reader continuation
-    /// as [`Self::core`], for the first tile group of an intra-complete coded frame.
-    structure: Option<TileGroupStructure>,
-}
-
-impl FrameInspectCache {
-    /// Resolves the prefix's sequence/MFH state before parsing the core and structure.
-    fn new(
-        obu: &ObuEnvelope<'_>,
-        prefix: Option<FramePayloadPrefix>,
-        sequences: &BTreeMap<u8, SequenceHeader>,
-        multi_frame_headers: &BTreeMap<u32, MultiFrameHeaderRecord>,
-    ) -> Self {
-        let prefix = match prefix {
-            Some(FramePayloadPrefix::FrameHeader(prefix)) => Some(prefix),
-            Some(FramePayloadPrefix::TileGroup(group)) => group.frame_header,
-            _ => None,
-        };
-        let mfh_record = prefix
-            .as_ref()
-            .and_then(|prefix| resolve_inspect_mfh(prefix, multi_frame_headers));
-        let active_sequence = prefix
-            .as_ref()
-            .and_then(|prefix| resolve_inspect_sequence(prefix, sequences, mfh_record));
-        let (core, structure) = parse_inspect_core_and_structure(obu, active_sequence, mfh_record);
-        Self {
-            prefix,
-            core,
-            structure,
-        }
-    }
-}
-
-/// Parses the frame core and § 5.19 structure using one reader continuation.
-/// Missing sequence/MFH state leaves the core at its activation-only stop.
-fn parse_inspect_core_and_structure(
+/// Parses the frame core and tile structure against the state selected by its prefix.
+fn inspect_frame_views(
     obu: &ObuEnvelope<'_>,
-    active_sequence: Option<&SequenceHeader>,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-) -> (Option<FrameHeaderCore>, Option<TileGroupStructure>) {
+    prefix: Option<&FrameHeaderPrefix>,
+    sequences: &BTreeMap<u8, SequenceHeader>,
+    multi_frame_headers: &BTreeMap<u32, MultiFrameHeaderRecord>,
+) -> (Option<FrameHeaderCoreView>, Option<TileGroupStructureView>) {
+    let Some(prefix) = prefix else {
+        return (None, None);
+    };
+    let mfh_record = resolve_inspect_mfh(prefix, multi_frame_headers);
+    let active_sequence = resolve_inspect_sequence(prefix, sequences, mfh_record);
     let obu_type = obu.header.obu_type;
     let mut reader = BitReader::new(obu.payload, obu.payload_offset());
     let is_tile_group = obu_type.is_tile_group();
-    if is_tile_group {
-        if !matches!(reader.read_bit(), Ok(bit) if bit != 0) {
-            return (None, None);
-        }
-    } else if !(obu_type.is_sef() || obu_type.is_tip_frame() || obu_type == ObuType::BridgeFrame) {
+    if is_tile_group && reader.read_bit().is_err() {
         return (None, None);
     }
     let input = FrameHeaderParseInput {
@@ -637,7 +604,9 @@ fn parse_inspect_core_and_structure(
     };
     let structure =
         parse_inspect_tile_structure(&mut reader, &core, is_tile_group, obu.payload.len());
-    (Some(core), structure)
+    let tile_view =
+        structure.and_then(|structure| tile_group_structure_view(obu, &core, structure));
+    (Some(FrameHeaderCoreView::new(&core)), tile_view)
 }
 
 /// Parses the § 5.19 `tile_group_obu()` structure from the reader continuation left by
@@ -824,10 +793,9 @@ fn resolve_inspect_sequence<'a>(
 /// residual of `AV2-5.20-TILE-GROUP-PAYLOAD`.
 fn tile_group_structure_view(
     obu: &ObuEnvelope<'_>,
-    cache: &FrameInspectCache,
+    core: &FrameHeaderCore,
+    structure: TileGroupStructure,
 ) -> Option<TileGroupStructureView> {
-    let structure = cache.structure?;
-    let core = cache.core.as_ref()?;
     let tile_info = core.tile_info.as_ref()?;
     let layout = inspect_tile_layout(tile_info);
 
