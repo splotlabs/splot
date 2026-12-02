@@ -399,7 +399,9 @@ impl Encoder {
             State::Failed => return Err(Error::Failed),
         }
         if frame.bit_depth() != self.config.bit_depth
-            || frame.plane_sizes() != self.config.plane_sizes()?.as_slice()
+            || !self
+                .config
+                .with_plane_sizes(|sizes| sizes == frame.plane_sizes())?
         {
             return Err(Error::FrameConfigMismatch);
         }
