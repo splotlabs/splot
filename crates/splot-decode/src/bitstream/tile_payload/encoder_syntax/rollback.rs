@@ -628,7 +628,7 @@ impl Recon {
         backend: splot_core::simd::SimdBackend,
         samples: &[(PlaneId, PlaneRect, Vec<u16>)],
     ) -> Result<()> {
-        self.leaf = None;
+        self.set_leaf(None);
         for (plane, rect, samples) in samples {
             self.workspace
                 .write_rect_with(backend, *plane, *rect, samples, rect.width())
