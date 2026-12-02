@@ -105,11 +105,11 @@ impl SourceFrame {
                     actual: samples.len(),
                 });
             }
-            owned[plane] = samples
-                .chunks(stride)
-                .take(height)
-                .flat_map(|row| row[..width].iter().map(|&sample| sample.into()))
-                .collect();
+            let mut packed = Vec::with_capacity(width * height);
+            for row in samples.chunks(stride).take(height) {
+                packed.extend(row[..width].iter().copied().map(Into::into));
+            }
+            owned[plane] = packed;
         }
         Self::new(config, pts, owned)
     }
@@ -162,6 +162,16 @@ mod tests {
         assert_eq!(frame.planes()[0], [1, 2, 3, 4, 5, 6]);
         assert_eq!(frame.planes()[1], [8, 8]);
         assert_eq!(frame.pts(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn strided_u16_input_ignores_padding_above_the_bit_depth() -> Result<()> {
+        let mut config = Config::new(3, 2);
+        config.bit_depth = BitDepth::Ten;
+        let y = [1000, 900, 800, u16::MAX, 700, 600, 500];
+        let frame = SourceFrame::from_u16(&config, 0, [(&y, 4), (&[0; 2], 2), (&[0; 2], 2)])?;
+        assert_eq!(frame.planes()[0], [1000, 900, 800, 700, 600, 500]);
         Ok(())
     }
 
