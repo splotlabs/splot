@@ -91,9 +91,10 @@ pub use bitstream::stream_plan;
 pub use context::DecodeContext;
 use core::fmt;
 pub use decoder::{
-    AtlasComposite, AtlasCompositionError, AtlasCompositor, BaseQuantizer, BaseQuantizerOrigin,
-    CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState, ObuLocation, Picture,
-    PictureFrame, PictureProvenance, PictureSamples, SendStatus,
+    AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter, BaseQuantizer,
+    BaseQuantizerOrigin, CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState,
+    ObuLocation, ParseAtlasResamplingFilterError, Picture, PictureFrame, PictureProvenance,
+    PictureSamples, ResamplingFunction, SendStatus,
 };
 pub use diagnostic::{
     DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeMalformedSourceDetails,

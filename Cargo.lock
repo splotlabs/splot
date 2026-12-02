@@ -492,6 +492,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pic-scale"
+version = "0.7.14"
+source = "git+https://github.com/bartekplus/pic-scale?rev=66fb8b275db2f3fc28e7898fa5d13f31e62b6dbe#66fb8b275db2f3fc28e7898fa5d13f31e62b6dbe"
+dependencies = [
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -528,6 +537,12 @@ dependencies = [
  "tempfile",
  "unarray",
 ]
+
+[[package]]
+name = "pxfm"
+version = "0.1.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quick-error"
@@ -760,6 +775,7 @@ version = "0.0.0"
 dependencies = [
  "fearless_simd",
  "parking_lot",
+ "pic-scale",
  "splot-core",
  "splot-parallel",
  "splot-recon",

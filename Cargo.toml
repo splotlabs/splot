@@ -51,6 +51,8 @@ insta = "1"
 rayon = "1"
 # Safe portable SIMD and token-gated arch intrinsics on stable Rust.
 fearless_simd = "1.3"
+# Planar atlas presentation resampling (pinned 0.7.14 + upstream #175/#176; see #2150).
+pic-scale = { version = "0.7.14", git = "https://github.com/bartekplus/pic-scale", rev = "66fb8b275db2f3fc28e7898fa5d13f31e62b6dbe", default-features = false, features = ["sse", "avx", "neon", "rdm"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

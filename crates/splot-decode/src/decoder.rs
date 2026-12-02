@@ -7,7 +7,10 @@
 //! Feature tracking: `DECODE-STREAMING-API`, `DECODE-ZERO-COPY-PICTURE`.
 
 mod composition;
-pub use composition::{AtlasComposite, AtlasCompositionError, AtlasCompositor};
+pub use composition::{
+    AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter,
+    ParseAtlasResamplingFilterError, ResamplingFunction,
+};
 
 use std::collections::VecDeque;
 use std::sync::Arc;

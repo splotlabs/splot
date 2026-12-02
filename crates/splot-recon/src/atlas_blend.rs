@@ -107,30 +107,52 @@ impl<T: IntraLaneSample> AtlasSample for T {
             out.copy_from_slice(&source[first as usize..][..out.len()]); // splot-copy-ok: place a native row in the presentation canvas
             return Ok(());
         }
-        splot_core::with_simd!(backend, simd => {
-            for (group, out) in out.chunks_mut(8).enumerate() {
-                let mut indices = [0; 8];
-                for (lane, index) in indices.iter_mut().take(out.len()).enumerate() {
-                    let x = first + (group * 8 + lane) as u32 * step;
-                    *index = (u64::from(x) * u64::from(source_width) / u64::from(width)) as usize;
+        splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+            if width == source_width && step == 2 {
+                let even_lo = u8x16::load_array(
+                    simd,
+                    [
+                        0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                    ],
+                );
+                let even_hi = u8x16::load_array(
+                    simd,
+                    [
+                        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 4, 5, 8, 9, 12, 13,
+                    ],
+                );
+                for (group, out) in out.chunks_mut(8).enumerate() {
+                    let start = first as usize + group * 16;
+                    let lo = load(simd, &source[start..]).bitcast::<u8x16<_>>();
+                    let hi = load(simd, source.get(start + 8..).unwrap_or(&[])).bitcast::<u8x16<_>>();
+                    let value = lo.swizzle_dyn(even_lo) | hi.swizzle_dyn(even_hi);
+                    store(simd, value.bitcast(), out);
                 }
-                let mut value = u8x16::splat(simd, 0);
-                let mut lane = 0;
-                while lane < out.len() {
-                    let start = indices[lane];
-                    let mut select = [0x80; 16];
-                    while lane < out.len() && indices[lane] - start < 8 {
-                        let byte = 2 * (indices[lane] - start) as u8;
-                        select[2 * lane] = byte;
-                        select[2 * lane + 1] = byte + 1;
-                        lane += 1;
+            } else {
+                for (group, out) in out.chunks_mut(8).enumerate() {
+                    let mut indices = [0; 8];
+                    for (lane, index) in indices.iter_mut().take(out.len()).enumerate() {
+                        let x = first + (group * 8 + lane) as u32 * step;
+                        *index = (u64::from(x) * u64::from(source_width) / u64::from(width)) as usize;
                     }
-                    let samples = load(simd, &source[start..]).bitcast::<u8x16<_>>();
-                    value |= samples.swizzle_dyn(u8x16::load_array(simd, select));
+                    let mut value = u8x16::splat(simd, 0);
+                    let mut lane = 0;
+                    while lane < out.len() {
+                        let start = indices[lane];
+                        let mut select = [0x80; 16];
+                        while lane < out.len() && indices[lane] - start < 8 {
+                            let byte = 2 * (indices[lane] - start) as u8;
+                            select[2 * lane] = byte;
+                            select[2 * lane + 1] = byte + 1;
+                            lane += 1;
+                        }
+                        let samples = load(simd, &source[start..]).bitcast::<u8x16<_>>();
+                        value |= samples.swizzle_dyn(u8x16::load_array(simd, select));
+                    }
+                    store(simd, value.bitcast(), out);
                 }
-                store(simd, value.bitcast(), out);
             }
-        });
+        }));
         Ok(())
     }
 }
@@ -212,5 +234,29 @@ mod tests {
                     }
                 }
         });
+    }
+
+    #[test]
+    fn nearest_atlas_row_deinterleaves_subsampled_same_width_across_tails_and_offsets() {
+        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+            .unwrap()
+            .backend();
+        let src8: Vec<u8> = (0..80).map(|i| (i * 3 + 7) as u8).collect();
+        let src16: Vec<u16> = (0..80).map(|i| (i * 13 + 5) as u16).collect();
+        for first in [0u32, 1, 2, 7, 15] {
+            let max_len = (80u32 - first).div_ceil(2) as usize;
+            for len in 0..=max_len.min(33) {
+                let mut out8 = vec![0u8; len];
+                u8::nearest_atlas_row(backend, &mut out8, &src8, 80, first, true).unwrap();
+                for (i, &got) in out8.iter().enumerate() {
+                    assert_eq!(got, src8[first as usize + i * 2]);
+                }
+                let mut out16 = vec![0u16; len];
+                u16::nearest_atlas_row(backend, &mut out16, &src16, 80, first, true).unwrap();
+                for (i, &got) in out16.iter().enumerate() {
+                    assert_eq!(got, src16[first as usize + i * 2]);
+                }
+            }
+        }
     }
 }
