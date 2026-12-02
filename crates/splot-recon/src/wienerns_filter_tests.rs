@@ -850,13 +850,15 @@ fn padded_center_scale_outside_i16_is_rejected() {
     let mut actual = vec![0u16; width * height];
     let source_lines: Vec<_> = padded.chunks(stride).collect();
     let source = WienerNsLumaPaddedSource::from_rows(&source_lines, 0, width, height).unwrap();
-    let error = wiener_ns_filter_luma_block_padded_into(
-        &mut actual,
-        &params,
-        &source,
-        &mut WienerNsLumaScratch::default(),
-    )
-    .unwrap_err();
+    let mut scratch = WienerNsLumaScratch::default();
+    let valid = WienerNsLumaFilter {
+        coeffs_by_class: &[ZERO],
+        ..params
+    };
+    wiener_ns_filter_luma_block_padded_into(&mut actual, &valid, &source, &mut scratch).unwrap();
+    let error =
+        wiener_ns_filter_luma_block_padded_into(&mut actual, &params, &source, &mut scratch)
+            .unwrap_err();
     assert_eq!(
         error,
         ReconError::WienerNsFilterCenterScaleOutOfRange {

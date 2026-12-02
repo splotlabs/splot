@@ -856,30 +856,22 @@ pub(super) fn sym_rows_narrow<O: GdfSample>(
     Some(())
 }
 
-/// Writes `src << shift` into `dst`, as long as `src`, and returns the
-/// largest sample of `src`.
+/// Copies source samples into the 10-bit GDF window.
 pub(super) fn copy_shifted<T: GdfSample>(
     backend: splot_core::simd::SimdBackend,
     src: &[T],
     dst: &mut [u16],
     shift: u32,
-) -> u16 {
-    splot_core::with_simd!(backend, simd => copy_shifted_with(simd, src, dst, shift))
+) {
+    splot_core::with_simd!(backend, simd => copy_shifted_with(simd, src, dst, shift));
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn copy_shifted_with<S: Simd, T: GdfSample>(
-    simd: S,
-    src: &[T],
-    dst: &mut [u16],
-    shift: u32,
-) -> u16 {
+fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
     let len = src.len().min(dst.len());
-    let mut max = u16x16::splat(simd, 0);
-    let mut chunk = |samples: &[T; 16], out: &mut [u16; 16]| {
+    let chunk = |samples: &[T; 16], out: &mut [u16; 16]| {
         let samples = T::load(simd, samples);
-        max = max.max(samples);
         (samples << shift).store_array(out);
     };
     let (src, dst) = (&src[..len], &mut dst[..len]);
@@ -895,7 +887,6 @@ fn copy_shifted_with<S: Simd, T: GdfSample>(
         chunk(&padded, &mut out);
         dst[..len].copy_from_slice(&out[..len]);
     }
-    simd.reduce_max_u16x16(max)
 }
 
 /// Gradient sums of 16 columns, one row per direction.
@@ -1338,11 +1329,11 @@ fn band_classes_with<S: Simd>(
 
 #[cfg(test)]
 #[test]
-fn copy_shifted_matches_scalar_shift_and_max() {
+fn copy_shifted_matches_scalar_shift() {
     fn check<T: GdfSample + Into<u16>>(src: &[T], shift: u32) {
         let mut dst = vec![u16::MAX; src.len() + 3];
-        let max = crate::test_support::with_auto_backend!(backend => {
-            copy_shifted(backend, src, &mut dst[..src.len()], shift)
+        crate::test_support::with_auto_backend!(backend => {
+            copy_shifted(backend, src, &mut dst[..src.len()], shift);
         });
         let expected: Vec<u16> = src.iter().map(|&sample| sample.into() << shift).collect();
         assert_eq!(
@@ -1352,10 +1343,6 @@ fn copy_shifted_matches_scalar_shift_and_max() {
             src.len()
         );
         assert_eq!(&dst[src.len()..], [u16::MAX; 3]);
-        assert_eq!(
-            max,
-            src.iter().map(|&sample| sample.into()).max().unwrap_or(0)
-        );
     }
     let mut seed = 0x1234_5678_u32;
     let mut next = || {
