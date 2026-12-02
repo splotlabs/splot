@@ -1032,6 +1032,13 @@ impl Decoder {
         let sent = base.saturating_add(data.len() as u64);
         self.limits.ensure(DecodeLimitName::MaxInputBytes, sent)?;
         state.sent_bytes = sent;
+        if state.input.capacity() == 0 {
+            // Reserve both queues on the first unit. An unreservable delay
+            // still controls backpressure while the queues grow on insertion.
+            let limit = state.queue_limit;
+            let _ = state.input.try_reserve_exact(limit);
+            let _ = state.output.try_reserve_exact(limit);
+        }
         let bytes = UnitBytes::new(fill_buffer(&mut state.buffers, data), base);
         state.input.push_back(SourceUnit {
             bytes,
