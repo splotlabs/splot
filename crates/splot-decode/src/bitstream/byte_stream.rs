@@ -16,9 +16,9 @@ use splot_core::stream::BitstreamFormat;
 use splot_core::stream_reader::{ReaderError, StreamUnit, TemporalUnitReader};
 
 use crate::bitstream::stream_plan::{
-    ActiveLayerFilter, DecodeIvfFrameContext, DecodeLayerSelection, DecodeStreamPlan,
-    DecodeUnsupportedStructure, IvfPlanner, PlanBuilder, classify_obu, issue_from_ivf_error,
-    issue_from_unsupported_ivf_codec, plan_annex_b,
+    ActiveLayerFilter, DecodeIvfFrameContext, DecodeStreamPlan, DecodeUnsupportedStructure,
+    IvfPlanner, PlanBuilder, classify_obu, issue_from_ivf_error, issue_from_unsupported_ivf_codec,
+    plan_annex_b,
 };
 use crate::error::{DecodeError, Result};
 use crate::{DecodeLimitName, DecodeLimits, DecodeOptions};
@@ -110,7 +110,6 @@ fn plan_ivf(bytes: &[u8], options: &DecodeOptions) -> Result<DecodeStreamPlan> {
     let mut planner = IvfPlanner::default();
     let mut counts = (0u64, 0u64);
     let mut first_unsupported = None;
-    let mut selected_layer = None;
     let mut layer_filter = ActiveLayerFilter::from_options(options);
     let mut spare = Vec::new();
     let mut warning = None;
@@ -143,7 +142,6 @@ fn plan_ivf(bytes: &[u8], options: &DecodeOptions) -> Result<DecodeStreamPlan> {
             payload,
             payload_offset,
             limits,
-            &mut selected_layer,
             &mut layer_filter,
             &mut counts.0,
             &mut counts.1,
@@ -460,14 +458,12 @@ fn parse_bounded_annex_b<'a>(bytes: &'a [u8], options: &DecodeOptions) -> Result
     let mut obu_count = 0u64;
     let mut frame_candidate_count = 0u64;
     let mut first_unsupported = None;
-    let mut selected_layer = None;
     let mut layer_filter = ActiveLayerFilter::from_options(options);
     let mut obus = Vec::new();
     let error = parse_bounded_annex_b_at(
         bytes,
         ByteOffset::new(0),
         options.limits(),
-        &mut selected_layer,
         &mut layer_filter,
         &mut obu_count,
         &mut frame_candidate_count,
@@ -482,7 +478,6 @@ fn parse_bounded_annex_b_at<'a>(
     input: &'a [u8],
     base_offset: ByteOffset,
     limits: DecodeLimits,
-    selected_layer: &mut Option<DecodeLayerSelection>,
     layer_filter: &mut ActiveLayerFilter,
     obu_count: &mut u64,
     frame_candidate_count: &mut u64,
@@ -502,13 +497,7 @@ fn parse_bounded_annex_b_at<'a>(
 
         match cursor.next_obu() {
             Ok(Some(envelope)) => {
-                let current_layer = selected_layer.unwrap_or_default();
-                let classification = classify_obu(envelope, current_layer, layer_filter);
-                DecodeLayerSelection::adopt_with_filter(
-                    selected_layer,
-                    envelope.header.extended_layer_id,
-                    layer_filter,
-                );
+                let classification = classify_obu(envelope, layer_filter);
                 if matches!(classification, Ok(role) if role.is_frame_candidate()) {
                     let next_frame_candidate_count = frame_candidate_count.saturating_add(1);
                     ensure_or_first_unsupported(
