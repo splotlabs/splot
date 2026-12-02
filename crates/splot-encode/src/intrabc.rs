@@ -121,6 +121,9 @@ impl BvSearch {
             let Some(found) = cost(sy - ay as i64, sx - ax as i64) else {
                 continue;
             };
+            if found.1 == 0 {
+                return Some(found);
+            }
             if best.is_none_or(|(_, sse)| found.1 < sse) {
                 best = Some(found);
             }
@@ -251,14 +254,14 @@ pub(crate) fn intrabc_choices(
     let (luma, stride, _, height) = coder.source.luma();
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    let mut found = search.search((luma, stride), rect, valid, small);
-    if subpel && let Some(best) = found {
-        let plane = (luma, stride, height, coder.bit_depth);
-        found = Some(refine_quarter(plane, rect, valid, best));
-    }
-    let Some(([row, col], _)) = found else {
+    let Some(mut best) = search.search((luma, stride), rect, valid, small) else {
         return Ok(Vec::new());
     };
+    if subpel && best.1 != 0 {
+        let plane = (luma, stride, height, coder.bit_depth);
+        best = refine_quarter(plane, rect, valid, best);
+    }
+    let ([row, col], _) = best;
     #[cfg(test)]
     let [row, col] = quarter_moved([row, col], valid);
     let bv = MotionVector { row, col };
@@ -335,6 +338,15 @@ mod tests {
         let search = BvSearch::new(&plane, 64, (64, 32));
         let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false);
         assert_eq!(found, Some(([-16 * 8, -32 * 8], 0)));
+    }
+
+    #[test]
+    fn keeps_the_first_of_two_exact_copies() {
+        let mut plane = plane();
+        plane[(12 + 7) * 64 + 24 + 15] = plane[(4 + 7) * 64 + 8 + 15];
+        let search = BvSearch::new(&plane, 64, (64, 32));
+        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false);
+        assert_eq!(found, Some(([-8 * 8, -16 * 8], 0)));
     }
 
     /// Without the exact copy, the hash of the top-left 8x8 still finds the
