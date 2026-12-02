@@ -585,7 +585,7 @@ fn filter_run_tiles<T: ReconSample>(
             let cdef_luma = separate_cdef_luma.unwrap_or(&*post_lr_luma);
             let rows = stripe_rows(deblocked_luma, cdef_luma, cdef_overlap);
             let samples = source.get_mut(buffer(staged)).ok_or_else(gdf_state_error)?;
-            fill_tile::<T, T>(backend, samples, layout(staged), bounds, run, rows)?;
+            fill_tile(backend, samples, layout(staged), bounds, run, rows)?;
         }
         let samples = source.get(buffer(index)).ok_or_else(gdf_state_error)?;
         let tile = tile(index);
@@ -944,50 +944,24 @@ struct GdfSource<'a> {
     origin_y: isize,
 }
 
-/// One § 7.20.5 source row: deblocked or CDEF samples.
-struct GdfSourceRow<'a, T>(&'a [T]);
-
-impl<T: ReconSample> GdfSourceRow<'_, T> {
-    const fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn copy_range_as<U: ReconSample>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        start: usize,
-        dst: &mut [u16],
-        shift: u32,
-    ) -> Option<()> {
-        let src = self.0.get(start..start.checked_add(dst.len())?)?;
-        let max = if let Some(src) = T::u8_slice(src) {
-            simd::copy_shifted(backend, src, dst, shift)
-        } else {
-            simd::copy_shifted(backend, T::u16_slice(src)?, dst, shift)
-        };
-        (max <= U::MAX_VALUE).then_some(())
-    }
-}
-
 /// The § 7.20.5 source rows of a stripe: deblocked rows, or the CDEF rows of
 /// the stripe or of its fringes.
 fn stripe_rows<'b, T: ReconSample>(
     deblocked_luma: FramePlane<'b, T>,
     cdef_luma: &'b StripePlane<T>,
     cdef_overlap: &'b [StripePlane<T>],
-) -> impl Fn(LoopRestorationSource, usize) -> Option<GdfSourceRow<'b, T>> {
+) -> impl Fn(LoopRestorationSource, usize) -> Option<&'b [T]> {
     move |source, y| match source {
-        LoopRestorationSource::CurrFrame => deblocked_luma.row(y).map(GdfSourceRow),
+        LoopRestorationSource::CurrFrame => deblocked_luma.row(y),
         LoopRestorationSource::CdefFrame => cdef_luma
             .row(y)
-            .or_else(|| cdef_overlap.iter().find_map(|plane| plane.row(y)))
-            .map(GdfSourceRow),
+            .or_else(|| cdef_overlap.iter().find_map(|plane| plane.row(y))),
     }
 }
 
 #[cfg(test)]
 impl<'a> GdfSource<'a> {
-    fn materialize<T: ReconSample>(
+    fn materialize(
         samples: &'a mut Vec<u16>,
         curr_luma: &[u16],
         cdef_luma: &[u16],
@@ -996,30 +970,28 @@ impl<'a> GdfSource<'a> {
     ) -> Result<Self> {
         let bounds =
             LoopRestorationPlaneBounds::new(PlaneId::Y, bounds).map_err(|_| gdf_state_error())?;
-        Self::materialize_rows::<u16, T>(samples, &bounds, block, |source, y| {
+        Self::materialize_rows(samples, &bounds, block, |source, y| {
             let plane = match source {
                 LoopRestorationSource::CurrFrame => curr_luma,
                 LoopRestorationSource::CdefFrame => cdef_luma,
             };
             let start = y.checked_mul(block.frame_width)?;
-            plane
-                .get(start..start.checked_add(block.frame_width)?)
-                .map(GdfSourceRow)
+            plane.get(start..start.checked_add(block.frame_width)?)
         })
     }
 
-    fn materialize_rows<'b, S: ReconSample, T: ReconSample>(
+    fn materialize_rows<'b, S: ReconSample>(
         samples: &'a mut Vec<u16>,
         bounds: &LoopRestorationPlaneBounds,
         block: &GdfBlock,
-        source_row: impl Fn(LoopRestorationSource, usize) -> Option<GdfSourceRow<'b, S>>,
+        source_row: impl Fn(LoopRestorationSource, usize) -> Option<&'b [S]>,
     ) -> Result<Self> {
         let (width, height) = window_size(block)?;
         let sample_count = width.checked_mul(height).ok_or_else(gdf_state_error)?;
         resize_overwrite_scratch(samples, sample_count)?;
         let layout = (width, block.width.max(1), 0);
         let (origin_x, origin_y) = crate::test_support::with_auto_backend!(backend => {
-            fill_tile::<S, T>(backend, samples, layout, bounds, block, source_row)
+            fill_tile(backend, samples, layout, bounds, block, source_row)
         })?;
         Ok(Self {
             samples: samples.as_slice(),
@@ -1084,13 +1056,13 @@ fn window_size(block: &GdfBlock) -> Result<(usize, usize)> {
 /// is the § 7.20.2 source row; a row that § 7.20.2 clips to the row above
 /// copies that row, and the columns it clips repeat the row's edge sample.
 #[inline(never)]
-fn fill_tile<'b, S: ReconSample, T: ReconSample>(
+fn fill_tile<'b, S: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     samples: &mut [u16],
     (stride, tile_cols, tile): (usize, usize, usize),
     bounds: &LoopRestorationPlaneBounds,
     block: &GdfBlock,
-    source_row: impl Fn(LoopRestorationSource, usize) -> Option<GdfSourceRow<'b, S>>,
+    source_row: impl Fn(LoopRestorationSource, usize) -> Option<&'b [S]>,
 ) -> Result<(isize, isize)> {
     let skipped = tile.checked_mul(tile_cols).ok_or_else(gdf_state_error)?;
     let cols = block.width.saturating_sub(skipped).min(tile_cols);
@@ -1134,9 +1106,19 @@ fn fill_tile<'b, S: ReconSample, T: ReconSample>(
             .ok_or_else(gdf_state_error)?;
         let (pads, rest) = dst.split_at_mut(pre);
         let (copied, posts) = rest.split_at_mut(mid);
-        source_row
-            .copy_range_as::<T>(backend, mid_start, copied, shift)
+        let src = source_row
+            .get(mid_start..mid_start + mid)
             .ok_or_else(gdf_state_error)?;
+        if let Some(bytes) = S::u8_slice(src) {
+            simd::copy_shifted(backend, bytes, copied, shift);
+        } else {
+            let words = S::u16_slice(src).ok_or_else(gdf_state_error)?;
+            if shift == 0 {
+                copied.copy_from_slice(words);
+            } else {
+                simd::copy_shifted(backend, words, copied, shift);
+            }
+        }
         pads.fill(copied[0]);
         posts.fill(copied[mid - 1]);
     }
@@ -1490,9 +1472,9 @@ mod wide_tests;
 mod tests {
     use super::{
         ClassScratch, GDF_COORDS, GDF_WEIGHT, GdfBlock, GdfBlockGrid, GdfClass,
-        GdfReferenceContext, GdfSource, GdfSourceRow, LoopRestorationSource, RESTRICTED_ORDER_HINT,
-        TAP_REACH, band_classes, band_classes_from_source, band_gradients, compute_enabled_segment,
-        fill_tile, gdf_band_segment, gdf_band_segments, gdf_inter_ref_dst_idx,
+        GdfReferenceContext, GdfSource, LoopRestorationSource, RESTRICTED_ORDER_HINT, TAP_REACH,
+        band_classes, band_classes_from_source, band_gradients, compute_enabled_segment, fill_tile,
+        gdf_band_segment, gdf_band_segments, gdf_inter_ref_dst_idx,
         gdf_inter_ref_dst_idx_from_max_dist, gdf_stripe_end_for_tile, gdf_stripe_row_for_tile_end,
         grad_sum, lossless_spans, resize_overwrite_scratch, simd, tile_axis_bounds, window_size,
     };
@@ -1702,13 +1684,8 @@ mod tests {
             max_sample: 1_023,
         };
         let mut stripe_samples = Vec::new();
-        let stripe_result = GdfSource::materialize::<u16>(
-            &mut stripe_samples,
-            &curr,
-            &cdef,
-            &bounds,
-            &stripe_block,
-        );
+        let stripe_result =
+            GdfSource::materialize(&mut stripe_samples, &curr, &cdef, &bounds, &stripe_block);
         let stripe_source = stripe_result.expect("valid stripe result");
 
         for y in (0..56).step_by(4) {
@@ -1721,13 +1698,8 @@ mod tests {
                     ..stripe_block
                 };
                 let mut local_samples = Vec::new();
-                let local_result = GdfSource::materialize::<u16>(
-                    &mut local_samples,
-                    &curr,
-                    &cdef,
-                    &bounds,
-                    &block,
-                );
+                let local_result =
+                    GdfSource::materialize(&mut local_samples, &curr, &cdef, &bounds, &block);
                 let local_source = local_result.expect("valid local result");
                 let radius = TAP_REACH as isize;
                 for sample_y in
@@ -1777,18 +1749,15 @@ mod tests {
                 LoopRestorationSource::CurrFrame => planes[0],
                 LoopRestorationSource::CdefFrame => planes[1],
             };
-            let rows = |source, y: usize| {
-                select(source)
-                    .get(y * frame_width..(y + 1) * frame_width)
-                    .map(GdfSourceRow)
-            };
+            let rows =
+                |source, y: usize| select(source).get(y * frame_width..(y + 1) * frame_width);
             let shift = 10 - u32::from(bit_depth.bits());
             let area = window_size(&run).expect("window").1 * simd::TILE_STRIDE;
             for index in 0..run.width.div_ceil(simd::TILE_COLS) {
                 let mut samples = vec![u16::MAX; area];
                 let layout = (simd::TILE_STRIDE, simd::TILE_COLS, index);
                 crate::test_support::with_auto_backend!(backend => {
-                    fill_tile::<S, S>(backend, &mut samples, layout, &plane, &run, rows)
+                    fill_tile(backend, &mut samples, layout, &plane, &run, rows)
                 })
                 .expect("valid tile window");
                 let tile = GdfBlock {
@@ -1976,7 +1945,7 @@ mod tests {
         };
         let mut source_samples = Vec::new();
         let source_result =
-            GdfSource::materialize::<u16>(&mut source_samples, &curr, &curr, &bounds, &block);
+            GdfSource::materialize(&mut source_samples, &curr, &curr, &bounds, &block);
         let source = source_result.expect("valid source result");
         let origin = source
             .relative_position(block.x, block.y)
@@ -2016,13 +1985,8 @@ mod tests {
         assert!(filtered.iter().all(|&sample| sample <= 1023));
 
         let mut reused_source_samples = vec![u16::MAX; source.samples.len() + 8];
-        let reused_source = GdfSource::materialize::<u16>(
-            &mut reused_source_samples,
-            &curr,
-            &curr,
-            &bounds,
-            &block,
-        );
+        let reused_source =
+            GdfSource::materialize(&mut reused_source_samples, &curr, &curr, &bounds, &block);
         let reused_source = reused_source.expect("valid reused source");
         assert_eq!(reused_source.samples, source.samples);
 

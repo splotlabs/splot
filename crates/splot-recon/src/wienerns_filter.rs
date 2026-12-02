@@ -439,7 +439,6 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<PreparedLumaFilter> {
-    scratch.prepared_classes.clear();
     validate_sample_type::<T>(params.bit_depth)?;
     let sample_count = validate_luma_params(output_len, params)?;
     validate_subclass_layout(params, sample_count, subclasses)?;
@@ -448,19 +447,28 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
     let max_sample = params.bit_depth.max_sample();
     let padded_width = params.width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
     let padded_rows = params.height + 2 * WIENER_NS_LUMA_TAP_RADIUS;
-    scratch
-        .prepared_classes
-        .try_reserve_exact(params.coeffs_by_class.len())
-        .map_err(|_| ReconError::WorkspaceAllocationFailed {
-            plane: PlaneId::Y,
-            context: "Wiener NS prepared-class scratch",
-        })?;
-    for &coeffs in params.coeffs_by_class {
-        let center_scale = (1 << WIENER_NS_PREC_BITS)
-            - 2 * coeffs.iter().map(|&coeff| i32::from(coeff)).sum::<i32>();
-        let center = i16::try_from(center_scale)
-            .map_err(|_| ReconError::WienerNsFilterCenterScaleOutOfRange { center_scale })?;
-        scratch.prepared_classes.push((coeffs, center));
+    if scratch.prepared_classes.len() != params.coeffs_by_class.len()
+        || scratch
+            .prepared_classes
+            .iter()
+            .zip(params.coeffs_by_class)
+            .any(|((prepared, _), coeffs)| prepared != coeffs)
+    {
+        scratch.prepared_classes.clear();
+        scratch
+            .prepared_classes
+            .try_reserve_exact(params.coeffs_by_class.len())
+            .map_err(|_| ReconError::WorkspaceAllocationFailed {
+                plane: PlaneId::Y,
+                context: "Wiener NS prepared-class scratch",
+            })?;
+        for &coeffs in params.coeffs_by_class {
+            let center_scale = (1 << WIENER_NS_PREC_BITS)
+                - 2 * coeffs.iter().map(|&coeff| i32::from(coeff)).sum::<i32>();
+            let center = i16::try_from(center_scale)
+                .map_err(|_| ReconError::WienerNsFilterCenterScaleOutOfRange { center_scale })?;
+            scratch.prepared_classes.push((coeffs, center));
+        }
     }
     let eight_bit = params.bit_depth == BitDepth::Eight
         && scratch

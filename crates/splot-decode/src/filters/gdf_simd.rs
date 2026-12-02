@@ -856,30 +856,22 @@ pub(super) fn sym_rows_narrow<O: GdfSample>(
     Some(())
 }
 
-/// Writes `src << shift` into `dst`, as long as `src`, and returns the
-/// largest sample of `src`.
+/// Copies source samples into the 10-bit GDF window.
 pub(super) fn copy_shifted<T: GdfSample>(
     backend: splot_core::simd::SimdBackend,
     src: &[T],
     dst: &mut [u16],
     shift: u32,
-) -> u16 {
-    splot_core::with_simd!(backend, simd => copy_shifted_with(simd, src, dst, shift))
+) {
+    splot_core::with_simd!(backend, simd => copy_shifted_with(simd, src, dst, shift));
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn copy_shifted_with<S: Simd, T: GdfSample>(
-    simd: S,
-    src: &[T],
-    dst: &mut [u16],
-    shift: u32,
-) -> u16 {
+fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
     let len = src.len().min(dst.len());
-    let mut max = u16x16::splat(simd, 0);
-    let mut chunk = |samples: &[T; 16], out: &mut [u16; 16]| {
+    let chunk = |samples: &[T; 16], out: &mut [u16; 16]| {
         let samples = T::load(simd, samples);
-        max = max.max(samples);
         (samples << shift).store_array(out);
     };
     let (src, dst) = (&src[..len], &mut dst[..len]);
@@ -895,7 +887,6 @@ fn copy_shifted_with<S: Simd, T: GdfSample>(
         chunk(&padded, &mut out);
         dst[..len].copy_from_slice(&out[..len]);
     }
-    simd.reduce_max_u16x16(max)
 }
 
 /// Gradient sums of 16 columns, one row per direction.
@@ -939,7 +930,7 @@ fn gradients<S: Simd>(simd: S, rows: [&[u16; 18]; 3]) -> [i16x16<S>; 4] {
     let [above, center, below] = rows;
     let mid = load(center, 1);
     let twice = mid + mid;
-    let grad = |before: i16x16<S>, after: i16x16<S>| (twice - before - after).abs();
+    let grad = |before: i16x16<S>, after: i16x16<S>| (twice - (before + after)).abs();
     [
         grad(load(above, 1), load(below, 1)),
         grad(load(center, 0), load(center, 2)),
@@ -1066,13 +1057,10 @@ fn classify_tiled_gradient_row<S: Simd>(
     })
 }
 
-/// The classes and gradient biases of the 8 class columns of a chunk from
-/// the gradients `sums` of its columns and `next` of the next chunk over
-/// both gradient row pairs: each direction strength sums four columns from
-/// `2j`, at most `8 * 4092`, so it fits an `i16` multiply-add, which by 4096
-/// also moves `strength >> 4` to the upper half. `tables` holds the clip
-/// bounds and the weights of directions 0 and 1, then of 2 and 3, in
-/// alternating lanes.
+/// Each direction strength sums four columns across two gradient row pairs.
+/// The maximum is `8 * 4092`, which fits in an `i16`. Compare the full
+/// strengths to select the class, then shift by four for the gradient bias.
+/// The clip bounds and weights alternate by direction in each lane pair.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn classify_chunk<S: Simd>(
@@ -1081,23 +1069,26 @@ fn classify_chunk<S: Simd>(
     next: [i16x16<S>; 4],
     tables: &[[i16; 16]; 4],
 ) -> i32x8<S> {
-    let strengths: [i32x8<S>; 4] = core::array::from_fn(|d| {
-        let columns = sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]);
-        simd.pairwise_dot_product_i16x16(columns, i16x16::splat(simd, 4096))
-    });
-    let bit = |a: i32x8<S>, b: i32x8<S>, value: i32| {
-        a.simd_le(b)
-            .select(i32x8::splat(simd, value), i32x8::splat(simd, 0))
+    let columns = |d: usize| sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]);
+    let pair = |d: usize, class_bit: i16| {
+        let (a, b) = (columns(d), columns(d + 1));
+        let strengths = simd.unzip_low_i16x16(a, b) + simd.unzip_high_i16x16(a, b);
+        let (a, b) = simd.split_i16x16(strengths);
+        let index = a
+            .simd_le(b)
+            .select(i16x8::splat(simd, class_bit), i16x8::splat(simd, 0));
+        let packed = simd.combine_i16x8(a.zip_low(b), a.zip_high(b)) >> 4;
+        let clipped = packed.min(i16x16::from_slice(simd, &tables[d]));
+        (
+            index,
+            simd.pairwise_dot_product_i16x16(clipped, i16x16::from_slice(simd, &tables[d + 1])),
+        )
     };
-    let index = bit(strengths[0], strengths[1], 1) | bit(strengths[2], strengths[3], 2);
-    let high = i32x8::splat(simd, -65536);
-    let combs = |low: i32x8<S>, high_half: i32x8<S>, [alpha, weight]: [&[i16; 16]; 2]| {
-        let packed: i16x16<S> = ((low >> 16) | (high_half & high)).bitcast();
-        let alpha = i16x16::from_slice(simd, alpha);
-        simd.pairwise_dot_product_i16x16(packed.min(alpha), i16x16::from_slice(simd, weight))
-    };
-    let bias = combs(strengths[0], strengths[1], [&tables[0], &tables[1]])
-        + combs(strengths[2], strengths[3], [&tables[2], &tables[3]]);
+    let (first, bias0) = pair(0, 1);
+    let (second, bias1) = pair(2, 2);
+    let (low, high) = (first | second).widen();
+    let index = simd.combine_i32x4(low, high);
+    let bias = bias0 + bias1;
     (bias << 2) | index
 }
 
@@ -1338,11 +1329,11 @@ fn band_classes_with<S: Simd>(
 
 #[cfg(test)]
 #[test]
-fn copy_shifted_matches_scalar_shift_and_max() {
+fn copy_shifted_matches_scalar_shift() {
     fn check<T: GdfSample + Into<u16>>(src: &[T], shift: u32) {
         let mut dst = vec![u16::MAX; src.len() + 3];
-        let max = crate::test_support::with_auto_backend!(backend => {
-            copy_shifted(backend, src, &mut dst[..src.len()], shift)
+        crate::test_support::with_auto_backend!(backend => {
+            copy_shifted(backend, src, &mut dst[..src.len()], shift);
         });
         let expected: Vec<u16> = src.iter().map(|&sample| sample.into() << shift).collect();
         assert_eq!(
@@ -1352,10 +1343,6 @@ fn copy_shifted_matches_scalar_shift_and_max() {
             src.len()
         );
         assert_eq!(&dst[src.len()..], [u16::MAX; 3]);
-        assert_eq!(
-            max,
-            src.iter().map(|&sample| sample.into()).max().unwrap_or(0)
-        );
     }
     let mut seed = 0x1234_5678_u32;
     let mut next = || {
