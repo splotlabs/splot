@@ -303,12 +303,12 @@ mod tests {
     fn equally_supported_models_keep_the_first_inlier_set_in_input_order() {
         let pairs: Vec<Pair> = (0..32)
             .map(|i| {
-                let x = f64::from(i * 16);
+                let x = f64::from((i * 13 % 32) * 16);
                 let shift = if i % 2 == 0 { 4.0 } else { -4.0 };
                 [x, 0.0, x + shift, 0.0]
             })
             .collect();
-        let expected: Vec<_> = pairs.iter().copied().step_by(2).collect();
+        let expected: Vec<_> = pairs.iter().copied().filter(|p| p[2] > p[0]).collect();
         let selected = select_inliers(
             pairs,
             1,
