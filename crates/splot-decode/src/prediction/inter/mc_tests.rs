@@ -187,6 +187,7 @@ fn primary_only_prediction_reuses_one_buffer_and_leaves_the_other_empty() {
     let first = scratch.with_installed(|| predict(64));
     let second = scratch.with_installed(|| predict(16));
     assert_eq!(first, second);
+    assert_eq!(scratch.compound_predictions[0].as_ptr(), first);
     assert_eq!(scratch.compound_predictions[1].capacity(), 0);
 }
 
@@ -223,6 +224,7 @@ fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     });
 
     assert_eq!(pointers.0, pointers.1);
+    assert_eq!(outer.compound_predictions[0], [7]);
     MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
