@@ -25,7 +25,7 @@ use splot_recon::{
 
 use std::sync::Arc;
 
-use crate::hme::FrameMotion;
+use crate::hme::{FrameMotion, Plane};
 use crate::intra_frame::PaddedSource;
 use crate::kernels::motion::Motion;
 use crate::kernels::{BlockDims, kernels};
@@ -53,80 +53,32 @@ pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
     (1, 1),
 ];
 
-/// One pyramid level: a plane padded by `pad` replicated samples per side.
-struct Level {
-    samples: Vec<u16>,
-    stride: usize,
-    width: usize,
-    height: usize,
-    pad: usize,
+type Pyramid = [Plane<u16>; MAX_LEVEL + 1];
+
+/// The full luma plane and its half- and quarter-resolution levels.
+fn pyramid(base: Plane<u16>) -> Pyramid {
+    let half = half_level(&base, (EDGE >> 1) + 4);
+    let quarter = half_level(&half, (EDGE >> 2) + 4);
+    [base, half, quarter]
 }
 
-impl Level {
-    /// The level of `width x height` samples read through `sample`, which
-    /// clamps its arguments to the plane.
-    fn padded(
-        width: usize,
-        height: usize,
-        pad: usize,
-        sample: impl Fn(usize, usize) -> u16,
-    ) -> Self {
-        let stride = width + 2 * pad;
-        let mut samples = Vec::with_capacity(stride * (height + 2 * pad));
-        for y in 0..height + 2 * pad {
-            let row = y.saturating_sub(pad).min(height - 1);
-            samples.extend((0..stride).map(|x| sample(row, x.saturating_sub(pad).min(width - 1))));
-        }
-        Self {
-            samples,
-            stride,
-            width,
-            height,
-            pad,
-        }
-    }
-
-    /// The 2x2 average of `self`.
-    fn halved(&self, pad: usize) -> Self {
-        let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
-        Self::padded(width, height, pad, |y, x| {
-            let at = |yy: usize, xx: usize| {
-                let (yy, xx) = (yy.min(self.height - 1), xx.min(self.width - 1));
-                u32::from(self.samples[(yy + self.pad) * self.stride + xx + self.pad])
-            };
-            ((at(2 * y, 2 * x)
-                + at(2 * y, 2 * x + 1)
-                + at(2 * y + 1, 2 * x)
-                + at(2 * y + 1, 2 * x + 1)
-                + 2)
-                >> 2) as u16
-        })
-    }
-
-    /// The samples from position `(x, y)` on, which may lie in the padding;
-    /// `None` when a `w x h` block there leaves the padded plane.
-    fn at(&self, x: i32, y: i32, w: usize, h: usize) -> Option<&[u16]> {
-        let px = usize::try_from(x + self.pad as i32).ok()?;
-        let py = usize::try_from(y + self.pad as i32).ok()?;
-        (px + w <= self.stride && py + h <= self.height + 2 * self.pad)
-            .then(|| &self.samples[py * self.stride + px..])
-    }
-}
-
-/// A plane and its 2x2-average levels.
-struct Pyramid {
-    levels: Vec<Level>,
-}
-
-impl Pyramid {
-    fn new(base: Level) -> Self {
-        let mut levels = vec![base];
-        for level in 1..=MAX_LEVEL {
-            let next = levels[level - 1].halved((EDGE >> level) + 4);
-            levels.push(next);
-        }
-        Self { levels }
-    }
+fn half_level(source: &Plane<u16>, pad: usize) -> Plane<u16> {
+    Plane::build(
+        source.width.div_ceil(2),
+        source.height.div_ceil(2),
+        pad,
+        |y, out| {
+            let top = source.row(2 * y);
+            let bottom = source.row((2 * y + 1).min(source.height - 1));
+            for ((value, a), b) in out.iter_mut().zip(top.chunks(2)).zip(bottom.chunks(2)) {
+                let sum = u32::from(a[0])
+                    + u32::from(a[a.len() - 1])
+                    + u32::from(b[0])
+                    + u32::from(b[b.len() - 1]);
+                *value = ((sum + 2) >> 2) as u16;
+            }
+        },
+    )
 }
 
 /// The motion search state of one frame.
@@ -193,16 +145,18 @@ impl MotionSearch {
                 (0, 0, 8, 8),
                 (MotionVector::default(), InterpolationFilter::EightTap),
                 |view: &ReferencePlaneView<'_, u16>, _| {
-                    Level::padded(view.width(), view.height(), EDGE, |y, x| {
-                        view.sample(y, x) as u16
+                    Plane::build(view.width(), view.height(), EDGE, |y, row| {
+                        row.copy_from_slice(view.row(y));
                     })
                 },
             )?;
-            references.push(Pyramid::new(base));
+            references.push(pyramid(base));
         }
         let (luma, stride, width, height) = source.luma();
         let mv_step = syntax.mv_step().unsigned_abs();
-        let source = Pyramid::new(Level::padded(width, height, 0, |y, x| luma[y * stride + x]));
+        let source = pyramid(Plane::build(width, height, 0, |y, row| {
+            row.copy_from_slice(&luma[y * stride..][..width]);
+        }));
         Ok(Some(Self {
             references,
             source,
@@ -254,12 +208,12 @@ impl MotionSearch {
         let cost = |level: usize, (dx, dy): (i32, i32)| -> Option<u64> {
             let dims = BlockDims::new(width >> level, height >> level).ok()?;
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
-            let source = &self.source.levels[level];
-            let candidate = &reference.levels[level];
+            let source = &self.source[level];
+            let candidate = &reference[level];
             let sad = kernels().sad(
-                source.at(sx, sy, dims.width(), dims.height())?,
+                source.block(sx, sy, dims.width(), dims.height())?,
                 source.stride,
-                candidate.at(sx + dx, sy + dy, dims.width(), dims.height())?,
+                candidate.block(sx + dx, sy + dy, dims.width(), dims.height())?,
                 candidate.stride,
                 dims,
             );
@@ -287,11 +241,11 @@ impl MotionSearch {
             };
             let (w, h) = (dims.width(), dims.height());
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
-            let (source, candidate) = (&self.source.levels[level], &reference.levels[level]);
-            let Some(src) = source.at(sx, sy, w, h) else {
+            let (source, candidate) = (&self.source[level], &reference[level]);
+            let Some(src) = source.block(sx, sy, w, h) else {
                 return;
             };
-            let valid = |x: i32| candidate.at(sx + x, sy + y, w, h).is_some();
+            let valid = |x: i32| candidate.block(sx + x, sy + y, w, h).is_some();
             let Some(first) = (cx - radius..=cx + radius).find(|&x| valid(x)) else {
                 return;
             };
@@ -299,7 +253,7 @@ impl MotionSearch {
                 .take_while(|&x| valid(x))
                 .last()
                 .unwrap_or(first);
-            let Some(pred) = candidate.at(sx + first, sy + y, w, h) else {
+            let Some(pred) = candidate.block(sx + first, sy + y, w, h) else {
                 return;
             };
             sads.clear();
@@ -435,8 +389,8 @@ impl MotionSearch {
         [rows, p0, p1]: [&mut Vec<u16>; 3],
     ) -> Result<()> {
         let (left, top, width, height) = block;
-        let source = &self.source.levels[0];
-        let samples = source.at(left as i32, top as i32, width, height).ok_or(
+        let source = &self.source[0];
+        let samples = source.block(left as i32, top as i32, width, height).ok_or(
             TileWriterError::Unsupported("source block outside the plane"),
         )?;
         rows.clear();
@@ -459,8 +413,8 @@ impl MotionSearch {
         (left, top, width, height): (usize, usize, usize, usize),
         predicted: &[u16],
     ) -> Result<u64> {
-        let source = &self.source.levels[0];
-        let samples = source.at(left as i32, top as i32, width, height).ok_or(
+        let source = &self.source[0];
+        let samples = source.block(left as i32, top as i32, width, height).ok_or(
             TileWriterError::Unsupported("source block outside the plane"),
         )?;
         let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
@@ -553,6 +507,19 @@ fn predict_into(
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn odd_levels_repeat_the_last_sample_and_row() {
+        let input = [[1, 8, 2], [5, 7, 9], [3, 10, 6]];
+        let full = Plane::build(3, 3, 0, |y, out| out.copy_from_slice(&input[y]));
+        let [_, half, quarter] = pyramid(full);
+
+        assert_eq!(half.row(0), &[5, 6]);
+        assert_eq!(half.row(1), &[7, 6]);
+        assert_eq!(quarter.row(0), &[6]);
+        assert_eq!(half.block(-1, -1, 3, 1).unwrap()[..3], [5, 5, 6]);
+        assert_eq!(half.block(-1, 2, 4, 1).unwrap()[..4], [7, 7, 6, 6]);
+    }
 
     /// A field of 2x2 superblocks whose cells tell their size and position:
     /// vector `[col + 10 * size, row]`, SAD `1000 * size + 100 * row + col`;
