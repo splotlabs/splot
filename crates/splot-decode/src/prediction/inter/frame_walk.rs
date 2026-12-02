@@ -584,49 +584,37 @@ impl PendingInterWalk {
     ) -> Result<bool> {
         let _quantizer_scopes = self.quantizer.install_frame();
         let view = self.unit.view();
-        let parsed = self
+        let tile = self
             .work_units
             .first_mut()
-            .ok_or_else(block::invalid_inter_tile_scheduling_state)
-            .and_then(|tile| {
-                let span = tile.tile_byte_span();
-                let tile_bytes = view
-                    .get(span.start.get(), span.end().get())
-                    .ok_or_else(block::invalid_inter_tile_scheduling_state)?;
-                self.parser.parse_chunks_while(
-                    tile,
-                    tile_bytes,
-                    &self.sequence,
-                    &self.core,
-                    self.previous_segment_ids.as_ref(),
-                    &self.parse_progress,
-                    chunk_units,
-                    continue_parsing,
-                )
-            });
-        if parsed.is_err() {
-            self.parse_progress.fail();
-        }
-        parsed
+            .ok_or_else(block::invalid_inter_tile_scheduling_state)?;
+        let span = tile.tile_byte_span();
+        let tile_bytes = view
+            .get(span.start.get(), span.end().get())
+            .ok_or_else(block::invalid_inter_tile_scheduling_state)?;
+        self.parser.parse_chunks_while(
+            tile,
+            tile_bytes,
+            &self.sequence,
+            &self.core,
+            self.previous_segment_ids.as_ref(),
+            &self.parse_progress,
+            chunk_units,
+            continue_parsing,
+        )
     }
 
     /// Finalizes entropy products after the last parsed unit.
     pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> {
         let _quantizer_scopes = self.quantizer.install_frame();
-        let parse = match self.parser.finish(
+        let parse = self.parser.finish(
             &mut self.work_units,
             self.records,
             &self.core,
             self.previous_segment_ids.as_ref(),
             &self.parse_progress,
             self.products,
-        ) {
-            Ok(parse) => parse,
-            Err(error) => {
-                self.parse_progress.fail();
-                return Err(error);
-            }
-        };
+        )?;
         crate::bitstream::tile_payload::retire_work_units(
             &mut self.work_units,
             &mut self.payload_scratch,
@@ -752,18 +740,6 @@ impl TileParseJobs {
     /// Steps tile `index` while `continue_parsing` holds; the row that finishes
     /// the last tile returns [`TileParseOutcome::FrameDone`].
     pub(crate) fn parse_tile(
-        &self,
-        index: usize,
-        continue_parsing: impl FnMut() -> bool,
-    ) -> Result<TileParseOutcome> {
-        let parsed = self.parse_one(index, continue_parsing);
-        if parsed.is_err() {
-            self.parse_progress.fail();
-        }
-        parsed
-    }
-
-    fn parse_one(
         &self,
         index: usize,
         continue_parsing: impl FnMut() -> bool,

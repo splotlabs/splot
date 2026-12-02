@@ -230,6 +230,7 @@ fn corrupted_tile_payload_error(bytes: &[u8], threads: usize) -> crate::DecodeEr
 #[test]
 fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
     let expected = corrupted_tile_payload_error(TWO_TILE_INTER_FIXTURE, 1);
+    assert_tile_payload_error(&expected, ByteOffset::new(124));
     for threads in [2, 3, 4, 8, 10] {
         let actual = corrupted_tile_payload_error(TWO_TILE_INTER_FIXTURE, threads);
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));

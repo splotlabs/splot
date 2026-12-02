@@ -712,7 +712,7 @@ impl<T: SplitSample> SplitFrame<T> {
         Ok(())
     }
 
-    /// Settles every product of a failed frame so its dependents fail closed.
+    /// Claims the frame's error before clearing rows or waking dependent workers.
     fn fail(&self, error: DecodeError) {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
