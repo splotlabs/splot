@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use super::super::coeff_loop::quant_state::{
-    CoeffQuantReadInput, CoeffQuantStateAccumulator, CoeffQuantStateConfig, next_tcq_state,
+    CoeffQuantStateAccumulator, CoeffQuantStateConfig, next_tcq_state,
 };
 use super::super::coeff_loop::scan_walk::CoeffScanEntry;
 use super::{EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, coefficient_scan, rule};
@@ -36,16 +36,9 @@ pub const fn tcq_quantizer(state: usize) -> usize {
 /// # Errors
 /// Returns [`EncoderSyntaxError::Rule`] for a magnitude the decoder rejects.
 pub fn tcq_index(state: usize, quant: u32) -> Result<u32> {
-    let mut walk = quant_walk();
-    walk.set_tcq_q0(tcq_quantizer(state) == 1);
-    walk.apply_entry(
-        0,
-        CoeffScanEntry::new(1, 1, 0, 1),
-        false,
-        CoeffQuantReadInput { quant },
-    )
-    .map(|write| write.quant().unsigned_abs())
-    .map_err(rule("TCQ reconstruction index"))
+    quant_walk()
+        .quant_magnitude(0, quant, tcq_quantizer(state) == 1)
+        .map_err(rule("TCQ reconstruction index"))
 }
 
 impl IntraTileSyntax {
@@ -117,13 +110,9 @@ impl IntraTileSyntax {
             let pos = usize::from(pos);
             let level = *levels.get(pos).ok_or_else(short)?;
             let entry = CoeffScanEntry::new(c, pos, 0, 0);
-            let input = CoeffQuantReadInput {
-                quant: level.unsigned_abs(),
-            };
             out[pos] = walk
-                .apply_entry(c, entry, level < 0, input)
-                .map_err(rule("TCQ reconstruction index"))?
-                .quant();
+                .apply_entry(c, entry, level < 0, level.unsigned_abs())
+                .map_err(rule("TCQ reconstruction index"))?;
         }
         Ok(Cow::Owned(out))
     }

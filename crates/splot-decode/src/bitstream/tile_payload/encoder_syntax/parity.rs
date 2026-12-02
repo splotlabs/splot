@@ -81,7 +81,7 @@ impl ParityHiding {
 #[cfg(test)]
 mod tests {
     use super::super::super::coeff_loop::sign_symbol::{
-        CoeffSignReadSource, derive_nonzero_coeff_sign_input,
+        CoeffSignReadSource, derive_coeff_sign_source,
     };
     use super::super::{CoeffLevels, TxType};
     use super::CoeffScanEntry;
@@ -99,7 +99,7 @@ mod tests {
                 {
                     let entry = CoeffScanEntry::new(0, 0, row, col);
                     let cdf = matches!(
-                        derive_nonzero_coeff_sign_input(entry, 1, grid.sign_config(plane)).source,
+                        derive_coeff_sign_source(entry, 1, grid.sign_config(plane)),
                         CoeffSignReadSource::Cdf(_)
                     );
                     assert_eq!(grid.sign_has_cdf(row, col, plane), cdf);
