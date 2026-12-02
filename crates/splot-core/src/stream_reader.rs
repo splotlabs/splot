@@ -456,25 +456,25 @@ impl<R: Read> TemporalUnitReader<R> {
             self.pos += take as u64;
             got += take;
         }
+        let mut filled = self.buf.len();
         while got < want {
-            let need = (want - got).min(READ_CHUNK_BYTES);
-            let start = self.buf.len();
-            self.buf.resize(start + need, 0);
-            match self.inner.read(&mut self.buf[start..]) {
+            if filled == self.buf.len() {
+                self.buf
+                    .resize(filled + (want - got).min(READ_CHUNK_BYTES), 0);
+            }
+            match self.inner.read(&mut self.buf[filled..]) {
                 Ok(0) => {
-                    self.buf.truncate(start);
+                    self.buf.truncate(filled);
                     break;
                 }
                 Ok(n) => {
-                    self.buf.truncate(start + n);
+                    filled += n;
                     self.pos += n as u64;
                     got += n;
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
-                    self.buf.truncate(start);
-                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.buf.truncate(start);
+                    self.buf.truncate(filled);
                     return Err(ReaderError::Io(e));
                 }
             }
@@ -862,8 +862,9 @@ mod tests {
     }
 
     #[test]
-    fn ivf_one_byte_at_a_time_reassembles_frame() {
-        let data = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
+    fn ivf_short_reads_reassemble_a_frame_across_chunk_boundaries() {
+        let expected: Vec<u8> = (0..=u8::MAX).cycle().take(READ_CHUNK_BYTES + 3).collect();
+        let data = ivf_with_frame(&expected);
         let mut reader = TemporalUnitReader::new(OneByteAtATime {
             data: &data,
             pos: 0,
@@ -871,7 +872,7 @@ mod tests {
         assert!(matches!(
             reader.next_unit().unwrap(),
             Some(StreamUnit::IvfFrame { payload, .. })
-                if payload == [0x01u8, 0x08, 0x02, 0x04, 0xAB].as_slice()
+                if payload == expected
         ));
         assert!(reader.next_unit().unwrap().is_none());
     }
