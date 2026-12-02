@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use crate::hme::{FrameMotion, Plane};
 use crate::intra_frame::PaddedSource;
-use crate::kernels::motion::Motion;
+use crate::kernels::motion::{Motion, rounded_half_row};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, log2_q8};
@@ -70,13 +70,7 @@ fn half_level(source: &Plane<u16>, pad: usize) -> Plane<u16> {
         |y, out| {
             let top = source.row(2 * y);
             let bottom = source.row((2 * y + 1).min(source.height - 1));
-            for ((value, a), b) in out.iter_mut().zip(top.chunks(2)).zip(bottom.chunks(2)) {
-                let sum = u32::from(a[0])
-                    + u32::from(a[a.len() - 1])
-                    + u32::from(b[0])
-                    + u32::from(b[b.len() - 1]);
-                *value = ((sum + 2) >> 2) as u16;
-            }
+            rounded_half_row(top, bottom, out);
         },
     )
 }
