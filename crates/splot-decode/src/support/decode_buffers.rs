@@ -4,7 +4,7 @@
 //! Shared frame-plane storage and filter-record capacity hints for one decode.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -151,7 +151,6 @@ pub(crate) struct DecodeBuffers {
     units: Mutex<PoolState<ReconRowBuffers>>,
     /// Superblock units currently checked out across in-flight frames.
     live_units: AtomicUsize,
-    parse_throttled: AtomicBool,
     active_commits: ActiveCommitTracker,
     pub(crate) parse_states: Mutex<Vec<TileParseState>>,
     /// Spent filter stripe windows of every frame: a frame's frontier fills
@@ -239,18 +238,6 @@ impl DecodeBuffers {
     /// Number of checked-out superblock unit buffers not yet committed or dropped.
     pub(crate) fn live_units(&self) -> usize {
         self.live_units.load(Ordering::Acquire)
-    }
-
-    /// Records that a non-oldest frame paused parsing on the live-unit budget.
-    #[inline]
-    pub(crate) fn note_parse_throttled(&self) {
-        self.parse_throttled.store(true, Ordering::Release);
-    }
-
-    /// Clears the throttled marker when live units have dropped below `budget`.
-    #[inline]
-    pub(crate) fn take_parse_throttled_below(&self, budget: usize) -> bool {
-        self.live_units() < budget && self.parse_throttled.swap(false, Ordering::AcqRel)
     }
 
     /// Registers one in-flight split frame in decode order for backpressure exemption.

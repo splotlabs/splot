@@ -939,7 +939,7 @@ fn gradients<S: Simd>(simd: S, rows: [&[u16; 18]; 3]) -> [i16x16<S>; 4] {
     let [above, center, below] = rows;
     let mid = load(center, 1);
     let twice = mid + mid;
-    let grad = |before: i16x16<S>, after: i16x16<S>| (twice - before - after).abs();
+    let grad = |before: i16x16<S>, after: i16x16<S>| (twice - (before + after)).abs();
     [
         grad(load(above, 1), load(below, 1)),
         grad(load(center, 0), load(center, 2)),

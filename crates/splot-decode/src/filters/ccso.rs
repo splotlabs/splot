@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use fearless_simd::{Simd, i8x32, i16x16, prelude::*, u8x16, u8x32, u16x16};
+use fearless_simd::{Simd, i8x16, i8x32, i16x16, prelude::*, u8x16, u8x32, u16x16};
 
 use splot_core::headers::frame::{CcsoPlaneParams, FrameHeaderCore, ccso_quant_step};
 use splot_recon::{BitDepth, PlaneId, ReconSample};
@@ -149,7 +149,7 @@ struct CcsoPlaneConfig {
     max_sample: i32,
     band_shift: u8,
     offset_lut: [u8; CCSO_LUT_LEN],
-    table_count: usize,
+    lut_blocks: usize,
 }
 
 /// Offset table entries a CCSO index reaches: § 5.18.7.12 codes at most
@@ -249,7 +249,7 @@ fn prepare_ccso_plane(
         max_sample: i32::from(bit_depth.max_sample()),
         band_shift,
         offset_lut: ccso_offset_lut(params)?,
-        table_count: expected_offsets.div_ceil(32),
+        lut_blocks: expected_offsets.div_ceil(16),
     })
 }
 
@@ -672,7 +672,7 @@ type CcsoRowArgs<'a, D, L> = (
 /// either compare. With 8-bit luma, `q` saturates to 255, which flips
 /// neither compare either, because no 8-bit difference reaches 256. Each
 /// class adds its weight in the offset table index once per compare that
-/// holds. Byte shuffles select the offsets from up to three 32-byte tables.
+/// holds, and the offsets come from 16-entry table blocks by byte shuffles.
 ///
 /// After the whole chunks, one more chunk ends at the last column whose taps
 /// stay in range. It overlaps the filtered columns, and only its lanes past
@@ -733,13 +733,10 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         ) else {
             return (first, first);
         };
-        let tail = u8x16::from_slice(simd, &config.offset_lut[64..]);
-        let tables = [
-            u8x32::from_slice(simd, &config.offset_lut[..32]),
-            u8x32::from_slice(simd, &config.offset_lut[32..64]),
-            simd.combine_u8x16(tail, tail),
-        ];
-        let table_count = config.table_count;
+        let tables: [u8x16<S>; CCSO_LUT_LEN / 16] = core::array::from_fn(|block| {
+            u8x16::from_slice(simd, &config.offset_lut[16 * block..16 * block + 16])
+        });
+        let blocks = config.lut_blocks;
         let (class_weight0, class_weight1) =
             (config.max_edge_interval * config.max_band, config.max_band);
         macro_rules! edge_offset {
@@ -814,9 +811,8 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 } else {
                     index_u16(rows)
                 }?;
-                let index = simd.combine_u8x16(index, index);
-                let offset = ccso_lookup(&tables, table_count, index).bitcast::<i8x32<S>>();
-                let offset = simd.widen_i8x32(offset).0;
+                let offset = ccso_lookup(&tables, blocks, index).bitcast::<i8x16<S>>();
+                let offset = simd.widen_i8x32(simd.combine_i8x16(offset, offset)).0;
                 Some(
                     (load_lanes(simd, output)?.bitcast::<i16x16<S>>() + offset)
                         .max(i16x16::splat(simd, 0))
@@ -827,6 +823,7 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         };
         let mut x = first;
         if count >= 2 {
+            let tables = tables.map(|table| simd.combine_u8x16(table, table));
             let quant_step = u8x32::splat(simd, config.quant_step.clamp(0, 255) as u8);
             let luma = {
                 #[inline(always)]
@@ -887,10 +884,12 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 }
             };
             let chunk = (&tables, wide_index, add);
-            x += match table_count {
+            x += match blocks {
                 1 => ccso_wide_chunks::<_, D, L, 1>(wide_lanes, chunk),
                 2 => ccso_wide_chunks::<_, D, L, 2>(wide_lanes, chunk),
-                _ => ccso_wide_chunks::<_, D, L, 3>(wide_lanes, chunk),
+                3 => ccso_wide_chunks::<_, D, L, 3>(wide_lanes, chunk),
+                4 => ccso_wide_chunks::<_, D, L, 4>(wide_lanes, chunk),
+                _ => ccso_wide_chunks::<_, D, L, 5>(wide_lanes, chunk),
             };
         }
         let done = (x - first) / CCSO_LANES * step;
@@ -981,29 +980,36 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
     })
 }
 
-/// Looks up 32 sample offsets in the active part of the 80-entry CCSO table.
+/// The offsets that `index` picks from the first `blocks` 16-entry blocks
+/// of `tables`; an index below 80 compares the same signed or unsigned.
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn ccso_lookup<S: Simd>(tables: &[u8x32<S>; 3], table_count: usize, index: u8x32<S>) -> u8x32<S> {
-    if table_count == 1 {
-        return tables[0].swizzle_dyn(index);
+fn ccso_lookup<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
+    tables: &[V; CCSO_LUT_LEN / 16],
+    blocks: usize,
+    index: V,
+) -> V {
+    let low = index & 15;
+    let mut offset = tables[0].swizzle_dyn_within_blocks(low);
+    for (block, &table) in (1u8..).zip(&tables[1..]) {
+        if usize::from(block) >= blocks {
+            break;
+        }
+        let entries = table.swizzle_dyn_within_blocks(low);
+        offset = index.simd_gt(16 * block - 1).select(entries, offset);
     }
-    let first = tables[0].concat_swizzle_dyn_precise(tables[1], index);
-    if table_count == 3 {
-        first | tables[2].swizzle_dyn_precise(index - 64)
-    } else {
-        first
-    }
+    offset
 }
 
-/// Filters 32 columns per iteration. The number of offset tables is fixed
-/// for the row. Returns the number of filtered columns.
+/// Filters the 32-column chunks of `chunks` with a `BLOCKS`-block offset
+/// table, fixed per instance so the loop does not branch on it, and returns
+/// the columns it filtered.
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn ccso_wide_chunks<'a, S: Simd, D: ReconSample, L: ReconSample, const TABLES: usize>(
+fn ccso_wide_chunks<'a, S: Simd, D: ReconSample, L: ReconSample, const BLOCKS: usize>(
     chunks: impl Iterator<Item = (((&'a [L], &'a [L]), &'a [L]), &'a mut [D; 2 * CCSO_LANES])>,
     (tables, index, add): (
-        &[u8x32<S>; 3],
+        &[u8x32<S>; CCSO_LUT_LEN / 16],
         impl Fn(&[L], &[L], &[L]) -> Option<u8x32<S>>,
         impl Fn(u8x32<S>, &mut [D; 2 * CCSO_LANES]),
     ),
@@ -1013,7 +1019,7 @@ fn ccso_wide_chunks<'a, S: Simd, D: ReconSample, L: ReconSample, const TABLES: u
         let Some(index) = index(centers, taps0, taps1) else {
             break;
         };
-        add(ccso_lookup(tables, TABLES, index), output);
+        add(ccso_lookup(tables, BLOCKS, index), output);
         done += 2 * CCSO_LANES;
     }
     done
