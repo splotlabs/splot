@@ -1650,7 +1650,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         for (row, weights) in rows.iter().zip(&self.weights()) {
             for (&column, &weight) in columns.iter().zip(weights) {
                 if weight != 0 {
-                    total += weight * i32::from(row[column].into());
+                    total += weight * i32::from(row[column].to_u16());
                 }
             }
         }
@@ -1816,7 +1816,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
             && width > 0
             && height > 0
             && let Some(token) = luma_token_for(backend)
-            && let Some(samples) = P::as_u8(self.plane.samples)
+            && let Some(samples) = P::u8_slice(self.plane.samples)
             && 2 * (x + width) <= self.plane.width
             && 2 * (y + height) <= self.plane.height
             && let Some(local_y) = (2 * y).checked_sub(self.plane.origin_y)
@@ -1901,7 +1901,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
             for ((taps, tap_row), weights) in taps.iter_mut().zip(left_rows).zip(weights) {
                 for ((taps, &column), weight) in taps.iter_mut().zip(&columns).zip(weights) {
                     if weight != 0 {
-                        taps[row % 8] = tap_row[column].into();
+                        taps[row % 8] = tap_row[column].to_u16();
                     }
                 }
             }
@@ -1935,24 +1935,15 @@ pub(super) fn gathered_q3<S: Simd>(
 }
 
 /// A luma sample type the CfL lane forms load as `u16` lanes.
-trait CflLaneSample: PredictedSample + Into<u16> {
+trait CflLaneSample: PredictedSample {
     /// Loads `row[..16]` as two halves of eight.
     fn load_halves<S: Simd>(simd: S, row: &[Self]) -> (u16x8<S>, u16x8<S>);
-    /// `samples` as bytes, for 8-bit planes.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn as_u8(samples: &[Self]) -> Option<&[u8]>;
 }
 
 impl CflLaneSample for u8 {
     #[inline]
     fn load_halves<S: Simd>(simd: S, row: &[Self]) -> (u16x8<S>, u16x8<S>) {
         simd.widen_u8x16(fearless_simd::u8x16::from_slice(simd, &row[..16]))
-    }
-
-    #[inline]
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn as_u8(samples: &[Self]) -> Option<&[u8]> {
-        Some(samples)
     }
 }
 
@@ -1963,12 +1954,6 @@ impl CflLaneSample for u16 {
             u16x8::from_slice(simd, &row[..8]),
             u16x8::from_slice(simd, &row[8..16]),
         )
-    }
-
-    #[inline]
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn as_u8(_samples: &[Self]) -> Option<&[u8]> {
-        None
     }
 }
 
