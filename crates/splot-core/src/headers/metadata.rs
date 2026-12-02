@@ -622,7 +622,7 @@ fn parse_metadata_group_unit<O: SyntaxObserver>(
 
     let header_extension_len = header_remaining as usize;
     if header_extension_len > 0 {
-        let _ = sr.read_raw_bytes("muh_header_extension_byte", header_extension_len)?;
+        sr.read_raw_bytes("muh_header_extension_byte", header_extension_len, |_, _| {})?;
     }
 
     let unit = match muh_payload_size {
@@ -910,9 +910,8 @@ fn read_hash16<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     name: &'static str,
 ) -> Result<[u8; 16]> {
-    let bytes = sr.read_raw_bytes(name, 16)?;
     let mut hash = [0u8; 16];
-    hash.copy_from_slice(&bytes);
+    sr.read_raw_bytes(name, hash.len(), |i, byte| hash[i] = byte)?;
     Ok(hash)
 }
 
@@ -1285,7 +1284,8 @@ mod tests {
     #[test]
     fn short_decoded_frame_hash_single() {
         let mut unit = vec![0b0000_0000u8];
-        unit.extend_from_slice(&[0xAB; 16]);
+        let expected = *b"0123456789abcdef";
+        unit.extend_from_slice(&expected);
         let payload = short_payload(SHORT_HEADER, 5, &unit);
         let parsed = short_reader(&payload);
         let MetadataPayload::DecodedFrameHash(hash) = parsed.unit.unwrap().payload else {
@@ -1293,7 +1293,7 @@ mod tests {
         };
         assert!(!hash.per_plane);
         assert!(hash.plane_hashes.is_empty());
-        assert_eq!(hash.frame_hash, Some([0xAB; 16]));
+        assert_eq!(hash.frame_hash, Some(expected));
     }
 
     #[test]
