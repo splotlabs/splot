@@ -21,7 +21,7 @@ use super::super::eight_bit::neon::{Reads, Sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put, rows_mut, store_pair};
 use super::super::{CellPlacement, ReferencePlaneView};
 use core::arch::aarch64::*;
-use fearless_simd::{Neon, Simd, SimdBase, SimdFrom, i16x8, i32x4, u16x8};
+use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, u16x8};
 
 /// Both references' samples, the output and its stride of one plane of a
 /// cell program.
