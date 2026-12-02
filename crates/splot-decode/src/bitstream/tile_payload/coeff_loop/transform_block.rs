@@ -917,7 +917,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         allow_tcq: TCQ,
         hr_level_avg: 0,
     });
-    let mut quant_state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
+    let quant_state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
         is_hidden: facts.is_hidden,
         sum_abs1: facts.sum_abs1,
         use_tcq: TCQ,
@@ -985,10 +985,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
                 .read_remainder(symbols, index, pos, level)
                 .map_err(CoeffQuantPassError::from)?;
             run = symbols.bypass_run();
-            level_sum = level_sum.saturating_add(read);
-            quant_state
+            let magnitude = quant_state
                 .quant_magnitude(index, read, tcq_q0)
-                .map_err(CoeffQuantPassError::from)?
+                .map_err(CoeffQuantPassError::from)?;
+            level_sum += read;
+            magnitude
         } as i32;
         let output = if scan_order { scan_index } else { pos };
         if let Some(slot) = quant.get_mut(output) {
@@ -1038,6 +1039,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
                 .map_err(CoeffQuantPassError::from)?
         };
         quant_state.set_dc_sign(sign);
+        quant_state.add_level(dc_quant);
         let magnitude = quant_state
             .quant_magnitude(index, dc_quant, facts.dc_q0)
             .map_err(CoeffQuantPassError::from)? as i32;

@@ -112,16 +112,20 @@ impl CoeffQuantStateAccumulator {
         self.tcq_state = usize::from(q0) << 1;
     }
 
-    /// Accumulate the level and return the checked reconstruction magnitude.
+    #[inline]
+    pub(crate) fn add_level(&mut self, quant: u32) {
+        self.cul_level = 4.min(u32::from(self.cul_level).saturating_add(quant)) as u8;
+    }
+
+    /// Return the checked reconstruction magnitude.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient quant step")]
     #[inline(always)]
     pub(crate) fn quant_magnitude(
-        &mut self,
+        &self,
         index: usize,
         quant: u32,
         tcq_q0: bool,
     ) -> Result<u32, CoeffQuantStateWriteError> {
-        self.cul_level = 4.min(u32::from(self.cul_level).saturating_add(quant)) as u8;
         let mut quant = quant;
         if !self.lossless && self.use_tcq && quant > 0 {
             quant = checked_mul_sub(index, quant, 2, u32::from(tcq_q0), "quant * 2 - q0")?;
@@ -149,6 +153,7 @@ impl CoeffQuantStateAccumulator {
         if entry.pos() == 0 && quant > 0 {
             self.set_dc_sign(sign);
         }
+        self.add_level(quant);
         let q0 = (self.tcq_state >> 1) & 1 != 0;
         if !self.lossless && self.use_tcq {
             self.tcq_state = next_tcq_state(self.tcq_state, quant);
