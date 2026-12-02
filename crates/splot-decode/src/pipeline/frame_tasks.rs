@@ -1896,8 +1896,15 @@ mod tests {
         for stripe in 1..64 {
             stripes.publish(stripe);
         }
+        let start = std::sync::Barrier::new(2);
         let mut claimed = std::thread::scope(|scope| {
-            let claim = || std::iter::from_fn(|| stripes.claim()).collect::<Vec<_>>();
+            let claim = || {
+                let first = stripes.claim().expect("each worker has a stripe");
+                start.wait();
+                std::iter::once(first)
+                    .chain(std::iter::from_fn(|| stripes.claim()))
+                    .collect::<Vec<_>>()
+            };
             let other = scope.spawn(claim);
             let mut rows = claim();
             rows.extend(other.join().unwrap());
