@@ -362,6 +362,34 @@ const PROBE_VALUES: [&str; 16] = [
     "1,1,1",
 ];
 
+fn encode_tiny_frames(config: &Config) -> crate::Result<usize> {
+    let mut encoder = Encoder::new(config.clone())?;
+    for pts in 0..2 {
+        let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
+        let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
+        encoder.send_frame(SourceFrame::new(config, pts as u64, planes)?)?;
+    }
+    encoder.flush()?;
+    let mut bytes = 0;
+    while let Some(packet) = encoder.receive_packet()? {
+        bytes += packet.data.len();
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn restoration_unit_sizes_with_disabled_luma_tools() {
+    for mask in ["1,1,1", "1,1,0"] {
+        let mut config = Config::new(24, 16);
+        config.preset = Preset::new(0).unwrap();
+        config.preset_overrides = vec![
+            ("lr_unit_sizes".into(), "2".into()),
+            ("lr_tools_disable".into(), mask.into()),
+        ];
+        assert!(encode_tiny_frames(&config).unwrap() > 0, "{mask}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -387,21 +415,7 @@ proptest! {
             config.preset_overrides.extend(value.map(|value| (name.into(), value.into())));
         }
         if config.validate().is_ok() {
-            let encode = || -> crate::Result<usize> {
-                let mut encoder = Encoder::new(config.clone())?;
-                for pts in 0..2 {
-                    let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
-                    let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
-                    encoder.send_frame(SourceFrame::new(&config, pts as u64, planes)?)?;
-                }
-                encoder.flush()?;
-                let mut bytes = 0;
-                while let Some(packet) = encoder.receive_packet()? {
-                    bytes += packet.data.len();
-                }
-                Ok(bytes)
-            };
-            let result = encode();
+            let result = encode_tiny_frames(&config);
             prop_assert!(result.is_ok(), "{:?}: {:?}", config.preset_overrides, result);
         }
     }
