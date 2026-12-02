@@ -20,7 +20,7 @@ use crate::frame::SourceFrame;
 use crate::gop::{self, GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
-use crate::preset::{FrameKind, PresetContext, ResolutionClass};
+use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
     Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, max_qindex,
@@ -230,9 +230,9 @@ impl Encoder {
     /// Returns a configuration error from [`Config::validate`], or a coding
     /// error when the frame coder cannot be set up for `config`.
     pub fn new(config: Config) -> Result<Self> {
-        config.validate()?;
+        let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
-        Self::with_rate_controller(config, rate_control)
+        Self::open(config, &presets, rate_control)
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead
@@ -247,27 +247,63 @@ impl Encoder {
         config: Config,
         rate_control: Box<dyn RateController + Send>,
     ) -> Result<Self> {
-        config.validate()?;
-        let (cancel, progress) = (CancelToken::default(), Progress::default());
-        let coder = frame_coder(&config.coded(), cancel.clone(), progress.clone())?;
-        Self::with_parts(config, coder, rate_control, (cancel, progress))
+        let presets = config.validated_presets(|_, _| {})?;
+        Self::open(config, &presets, rate_control)
+    }
+
+    fn open(
+        config: Config,
+        [normal, screen]: &[PresetParams; 2],
+        rate_control: Box<dyn RateController + Send>,
+    ) -> Result<Self> {
+        let resized = config.resized();
+        let coder = IntraFrameCoder::from_presets(
+            resized.as_ref().unwrap_or(&config),
+            normal,
+            normal.screen_detect.then_some(screen),
+        )?;
+        let handles = (coder.cancel.clone(), coder.progress.clone());
+        Ok(Self::with_parts(
+            config,
+            resized,
+            normal,
+            Box::new(coder),
+            rate_control,
+            handles,
+        ))
     }
 
     #[cfg(test)]
     pub(crate) fn with_coder(config: Config, coder: Box<dyn FrameCoder + Send>) -> Result<Self> {
         let rate_control = rate_controller(&config)?;
+        let params = config.override_preset(config.preset.params())?;
+        let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
-        Self::with_parts(config, coder, rate_control, handles)
+        Ok(Self::with_parts(
+            config,
+            resized,
+            &params,
+            coder,
+            rate_control,
+            handles,
+        ))
     }
 
     fn with_parts(
         config: Config,
+        resized: Option<Config>,
+        params: &PresetParams,
         coder: Box<dyn FrameCoder + Send>,
         rate_control: Box<dyn RateController + Send>,
         (cancel, progress): (CancelToken, Progress),
-    ) -> Result<Self> {
-        let params = config.override_preset(config.preset.params())?;
-        let mut lookahead = Lookahead::new(&config.coded(), &params, coder.pool());
+    ) -> Self {
+        let coded = resized.as_ref().unwrap_or(&config);
+        let key = PresetContext {
+            frame: FrameKind::Key,
+            resolution: ResolutionClass::of(coded.width, coded.height),
+            ..PresetContext::default()
+        };
+        let mut lookahead = Lookahead::new(coded, params, coder.pool());
         lookahead.cancel = cancel.clone();
         let mini_gop_size = match config.rate_control {
             RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => {
@@ -287,7 +323,7 @@ impl Encoder {
             .with_implicit_output(params.implicit_output)
             .with_sef_repeat(params.sef_repeat)
             .with_max_tlayer_id(params.max_tlayer_id);
-        Ok(Self {
+        Self {
             rate_control,
             stats_sink: None,
             pending: VecDeque::new(),
@@ -299,26 +335,13 @@ impl Encoder {
             tpl_delta_q: params.tpl_delta_q,
             global_motion: params.global_motion,
             temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
-                let coded = config.coded();
-                let context = PresetContext {
-                    resolution: ResolutionClass::of(coded.width, coded.height),
-                    frame,
-                    ..PresetContext::default()
-                };
+                let context = PresetContext { frame, ..key };
                 (params.tf_frames.at(context), params.tf_strength.at(context))
             }),
-            key_boost: {
-                let coded = config.coded();
-                let context = PresetContext {
-                    resolution: ResolutionClass::of(coded.width, coded.height),
-                    frame: FrameKind::Key,
-                    ..PresetContext::default()
-                };
-                i16::from(params.key_qindex_boost.at(context))
-            },
+            key_boost: i16::from(params.key_qindex_boost.at(key)),
             last_qindex: None,
             buffer: DecoderBuffer::new(&config),
-            resized: config.resize_denominator.map(|_| config.coded()),
+            resized,
             config,
             coder,
             coding: None,
@@ -329,7 +352,7 @@ impl Encoder {
             frames_coded: 0,
             packets: 0,
             trace: None,
-        })
+        }
     }
 
     /// Returns the configuration.
@@ -948,17 +971,6 @@ fn frames_later_in_unit(steps: &[GopStep]) -> (u64, u64) {
         }
     }
     later
-}
-
-fn frame_coder(
-    config: &Config,
-    cancel: CancelToken,
-    progress: Progress,
-) -> Result<Box<dyn FrameCoder + Send>> {
-    let mut coder = IntraFrameCoder::new(config)?;
-    coder.cancel = cancel;
-    coder.progress = progress;
-    Ok(Box::new(coder))
 }
 
 #[cfg(test)]
