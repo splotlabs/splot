@@ -114,7 +114,7 @@ pub(crate) fn estimate(
             }
             let pairs = pairs(motion, &intra, (cols, rows), block);
             let frame = ((cols * block) as f64, (rows * block) as f64);
-            if let Some(model) = fit(&pairs, frame, display ^ reference.rotate_left(32)) {
+            if let Some(model) = fit(pairs, frame, display ^ reference.rotate_left(32)) {
                 models.insert((display, reference), model);
             }
         }
@@ -161,33 +161,23 @@ type Model = [f64; 4];
 
 /// The `gm_params` that RANSAC over `pairs` of a `(width, height)` frame
 /// finds, if any; `seed` makes the sampling deterministic.
-fn fit(pairs: &[Pair], (width, height): (f64, f64), seed: u64) -> Option<[i32; 6]> {
-    if pairs.len() < MIN_PAIRS {
-        return None;
-    }
+fn fit(pairs: Vec<Pair>, (width, height): (f64, f64), seed: u64) -> Option<[i32; 6]> {
+    let total = pairs.len();
     let mut next = sampler(seed);
-    let mut best: Option<(usize, Model)> = None;
-    for _ in 0..ITERATIONS {
-        let (i, j) = (next(pairs.len()), next(pairs.len()));
-        let [x, y, u, v] = pairs[i];
-        let translation = [1.0, 0.0, u - x, v - y];
-        for model in [Some(translation), two_point(pairs[i], pairs[j])]
-            .into_iter()
-            .flatten()
-        {
-            let count = pairs.iter().filter(|pair| fits(&model, pair)).count();
-            if best.is_none_or(|(most, _)| count > most) {
-                best = Some((count, model));
-            }
-        }
-    }
-    let (_, model) = best?;
-    let inliers: Vec<Pair> = pairs
-        .iter()
-        .copied()
-        .filter(|pair| fits(&model, pair))
-        .collect();
-    if inliers.len() * 100 < pairs.len() * MIN_INLIER_PERCENT {
+    let inliers = select_inliers(
+        pairs,
+        ITERATIONS,
+        |pairs| {
+            let (i, j) = (next(pairs.len()), next(pairs.len()));
+            let [x, y, u, v] = pairs[i];
+            [
+                Some([1.0, 0.0, u - x, v - y]),
+                two_point(pairs[i], pairs[j]),
+            ]
+        },
+        fits,
+    )?;
+    if inliers.len() * 100 < total * MIN_INLIER_PERCENT {
         return None;
     }
     let model = least_squares(&inliers)?;
@@ -199,6 +189,36 @@ fn fit(pairs: &[Pair], (width, height): (f64, f64), seed: u64) -> Option<[i32; 6
         return None;
     }
     quantize(model)
+}
+
+/// Keeps the pairs accepted by the first highest-scoring hypothesis.
+pub(super) fn select_inliers<M: PartialEq>(
+    mut pairs: Vec<Pair>,
+    iterations: usize,
+    mut sample: impl FnMut(&[Pair]) -> [Option<M>; 2],
+    fits: impl Fn(&M, &Pair) -> bool,
+) -> Option<Vec<Pair>> {
+    if pairs.len() < MIN_PAIRS {
+        return None;
+    }
+    let mut best = None;
+    for _ in 0..iterations {
+        for model in sample(&pairs).into_iter().flatten() {
+            if best.as_ref().is_some_and(|(_, winner)| *winner == model) {
+                continue;
+            }
+            let count = pairs.iter().filter(|pair| fits(&model, pair)).count();
+            if count == pairs.len() {
+                return Some(pairs);
+            }
+            if best.as_ref().is_none_or(|(most, _)| count > *most) {
+                best = Some((count, model));
+            }
+        }
+    }
+    let (_, model) = best?;
+    pairs.retain(|pair| fits(&model, pair));
+    Some(pairs)
 }
 
 /// A deterministic xorshift sampler of indices below its argument, seeded by
@@ -270,6 +290,25 @@ fn quantize([a, c, tx, ty]: Model) -> Option<[i32; 6]> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn equally_supported_models_keep_the_first_inlier_set_in_input_order() {
+        let pairs: Vec<Pair> = (0..32)
+            .map(|i| {
+                let x = f64::from(i * 16);
+                let shift = if i % 2 == 0 { 4.0 } else { -4.0 };
+                [x, 0.0, x + shift, 0.0]
+            })
+            .collect();
+        let expected: Vec<_> = pairs.iter().copied().step_by(2).collect();
+        let selected = select_inliers(
+            pairs,
+            1,
+            |_| [Some([1.0, 0.0, 4.0, 0.0]), Some([1.0, 0.0, -4.0, 0.0])],
+            fits,
+        );
+        assert_eq!(selected, Some(expected));
+    }
+
     /// Pairs moved by a known zoom, rotation and shift, with a third of them
     /// outliers, give back that model on the coded lattice.
     #[test]
@@ -285,7 +324,7 @@ mod tests {
                 pairs.push([x, y, (u + shift).round(), (v - shift).round()]);
             }
         }
-        let params = fit(&pairs, (256.0, 192.0), 7).unwrap();
+        let params = fit(pairs, (256.0, 192.0), 7).unwrap();
         let step = |value: f64| (value * PREC / 64.0).round() as i32 * 64;
         assert!(
             (params[2] - (1 << 16) - step(a - 1.0)).abs() <= 64,
@@ -307,8 +346,8 @@ mod tests {
         let still: Vec<Pair> = (0..40)
             .map(|i| [f64::from(i) * 8.0, 4.0, f64::from(i) * 8.0, 4.0])
             .collect();
-        assert_eq!(fit(&still, (320.0, 8.0), 1), None);
-        assert_eq!(fit(&still[..8], (320.0, 8.0), 1), None);
+        assert_eq!(fit(still[..8].to_vec(), (320.0, 8.0), 1), None);
+        assert_eq!(fit(still, (320.0, 8.0), 1), None);
         let noise: Vec<Pair> = (0..40)
             .map(|i| {
                 let x = f64::from(i) * 8.0;
@@ -320,12 +359,12 @@ mod tests {
                 ]
             })
             .collect();
-        assert_eq!(fit(&noise, (320.0, 8.0), 1), None);
+        assert_eq!(fit(noise, (320.0, 8.0), 1), None);
         let pan: Vec<Pair> = (0..40)
             .map(|i| [f64::from(i) * 8.0, 4.0, f64::from(i) * 8.0 + 3.0, 2.0])
             .collect();
         assert_eq!(
-            fit(&pan, (320.0, 8.0), 1),
+            fit(pan, (320.0, 8.0), 1),
             None,
             "a pan is a translational vector"
         );
