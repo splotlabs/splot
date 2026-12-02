@@ -41,20 +41,20 @@ use splot_core::headers::frame::{
     GdfParams, InterControl, InterStop, InterpolationFilter, LosslessInfo, LrParams, LrPlaneParams,
     MvPrecision, QuantizationParams, SefTrailingBits, SegmentationParams, SetupQmParams, TileInfo,
     TipFrameMode, WienerNsFrameFilterBank, WienerNsFrameFilterClass, parse_frame_header_core,
-    parse_frame_header_prefix,
 };
-use splot_core::headers::metadata::{MetadataUnit, parse_metadata_group, parse_metadata_short};
+use splot_core::headers::metadata::{
+    MetadataGroupObu, MetadataShortObu, MetadataUnit, parse_metadata_group, parse_metadata_short,
+};
 use splot_core::headers::operating_point_set::{OperatingPointSet, parse_operating_point_set};
-use splot_core::headers::padding::parse_padding_obu;
 use splot_core::headers::quantizer_matrix::{QuantizerMatrixObu, parse_quantizer_matrix};
 use splot_core::headers::sequence::{SequenceHeader, SequenceHeaderId, parse_sequence_header};
 use splot_core::headers::tile_group::{
     TileFramingDefect, TileGroupLayout, TileGroupStructure, parse_tile_group_framing,
-    parse_tile_group_prefix, parse_tile_group_structure,
+    parse_tile_group_structure,
 };
 use splot_core::hls::{MfhId, MultiFrameHeaderRecord, parse_multi_frame_header};
 use splot_core::ivf::{IvfFrame, IvfHeader, IvfWarning};
-use splot_core::obu::{ObuHeader, ParsedObu, PayloadStatus};
+use splot_core::obu::{FramePayloadPrefix, ObuHeader, ParsedObu, PayloadStatus};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 use splot_core::types::ObuType;
 
@@ -86,26 +86,8 @@ struct InspectRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     ivf_frame: Option<InspectIvfFrame>,
     payload_status: InspectPayloadStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sequence_header: Option<SequenceHeaderView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content_interpretation: Option<ContentInterpretationView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operating_point_set: Option<OperatingPointSetView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    atlas_segment: Option<AtlasSegmentView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    buffer_removal_timing: Option<BufferRemovalTimingView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    quantizer_matrix: Option<QuantizerMatrixView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    film_grain: Option<FilmGrainView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    padding: Option<PaddingView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata_short: Option<MetadataShortView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata_group: Option<MetadataGroupView>,
+    #[serde(flatten)]
+    syntax: Option<InspectSyntax>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frame_header_prefix: Option<FrameHeaderPrefixView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,19 +103,23 @@ impl InspectRecord {
     fn new(
         index: usize,
         obu: &ObuEnvelope<'_>,
-        sequences: &BTreeMap<u8, SequenceHeader>,
-        multi_frame_headers: &BTreeMap<u32, MultiFrameHeaderRecord>,
+        sequences: &mut BTreeMap<u8, SequenceHeader>,
+        multi_frame_headers: &mut BTreeMap<u32, MultiFrameHeaderRecord>,
         ivf_header: Option<IvfHeader>,
         ivf_frame: Option<IvfFrame<'_>>,
     ) -> Self {
-        let frame_cache = FrameInspectCache::new(obu, sequences, multi_frame_headers);
         let payload = obu.payload_status();
-        let atlas_segment = match &payload {
-            Ok(PayloadStatus::Parsed(ParsedObu::AtlasSegment(atlas))) => {
-                Some(AtlasSegmentView::new(atlas))
-            }
-            _ => None,
+        let payload_status = InspectPayloadStatus::new(&payload);
+        let (prefix, parsed) = match payload {
+            Ok(PayloadStatus::Parsed(parsed)) => (None, Some(parsed)),
+            Ok(PayloadStatus::PrefixParsed { prefix, .. }) => (Some(prefix), None),
+            Err(_) | Ok(PayloadStatus::Unimplemented { .. }) => (None, partial_payload(obu)),
+            _ => (None, None),
         };
+        let frame_cache = FrameInspectCache::new(obu, prefix, sequences, multi_frame_headers);
+        let syntax = parsed.and_then(|parsed| {
+            InspectSyntax::from_payload(parsed, obu, sequences, multi_frame_headers)
+        });
         Self {
             index,
             byte_offset: obu.offset.get(),
@@ -141,24 +127,131 @@ impl InspectRecord {
             payload_len: obu.payload.len(),
             ivf_header: ivf_header.map(InspectIvfHeader::new),
             ivf_frame: ivf_frame.map(InspectIvfFrame::new),
-            payload_status: InspectPayloadStatus::new(payload),
-            atlas_segment,
-            sequence_header: sequence_header_view(obu),
-            content_interpretation: content_interpretation_view(obu),
-            operating_point_set: operating_point_set_view(obu),
-            buffer_removal_timing: buffer_removal_timing_view(obu),
-            quantizer_matrix: quantizer_matrix_view(obu),
-            film_grain: film_grain_view(obu),
-            padding: padding_view(obu),
-            metadata_short: metadata_short_view(obu),
-            metadata_group: metadata_group_view(obu),
+            payload_status,
+            syntax,
             frame_header_prefix: frame_cache.prefix.as_ref().map(FrameHeaderPrefixView::new),
             frame_header_core: frame_cache.core.as_ref().map(FrameHeaderCoreView::new),
-            frame_header_copy: frame_header_copy_view(obu),
+            frame_header_copy: frame_header_copy_view(obu, prefix),
             tile_group_structure: tile_group_structure_view(obu, &frame_cache),
             header: obu.header,
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InspectSyntax {
+    SequenceHeader(SequenceHeaderView),
+    ContentInterpretation(ContentInterpretationView),
+    OperatingPointSet(OperatingPointSetView),
+    AtlasSegment(AtlasSegmentView),
+    BufferRemovalTiming(BufferRemovalTimingView),
+    QuantizerMatrix(QuantizerMatrixView),
+    FilmGrain(FilmGrainView),
+    Padding(PaddingView),
+    MetadataShort(MetadataShortView),
+    MetadataGroup(MetadataGroupView),
+}
+
+impl InspectSyntax {
+    fn from_payload(
+        parsed: ParsedObu,
+        obu: &ObuEnvelope<'_>,
+        sequences: &mut BTreeMap<u8, SequenceHeader>,
+        multi_frame_headers: &mut BTreeMap<u32, MultiFrameHeaderRecord>,
+    ) -> Option<Self> {
+        Some(match parsed {
+            ParsedObu::SequenceHeader(sequence) => {
+                let view = SequenceHeaderView::new(&sequence);
+                sequences.insert(sequence.general.seq_header_id.get(), *sequence);
+                Self::SequenceHeader(view)
+            }
+            ParsedObu::MultiFrameHeader(mfh) => {
+                if mfh.mfh_id_in_range()
+                    && mfh.seq_header_id_in_range()
+                    && let Some(seq_id) = SequenceHeaderId::try_new(mfh.mfh_seq_header_id)
+                    && let Ok(id) = u32::try_from(mfh.mfh_id())
+                {
+                    multi_frame_headers.insert(
+                        id,
+                        MultiFrameHeaderRecord {
+                            mfh_id: MfhId::from_raw(id),
+                            mfh_seq_header_id: seq_id,
+                            mfh_tlayer_id: obu.header.temporal_layer_id,
+                            mfh_mlayer_id: obu.header.embedded_layer_id,
+                            mfh_frame_size: mfh.mfh_frame_size,
+                            mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
+                            mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
+                            mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
+                            mfh_segment_info: mfh.segment_info,
+                            mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
+                            mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
+                            offset: obu.offset,
+                        },
+                    );
+                }
+                return None;
+            }
+            ParsedObu::AtlasSegment(atlas) => Self::AtlasSegment(AtlasSegmentView::new(&atlas)),
+            ParsedObu::BufferRemovalTiming(brt) => {
+                Self::BufferRemovalTiming(BufferRemovalTimingView::new(&brt))
+            }
+            ParsedObu::OperatingPointSet(ops) => {
+                Self::OperatingPointSet(OperatingPointSetView::new(&ops))
+            }
+            ParsedObu::QuantizationMatrix(qm) => {
+                Self::QuantizerMatrix(QuantizerMatrixView::new(&qm))
+            }
+            ParsedObu::FilmGrain(fg) => Self::FilmGrain(FilmGrainView::new(&fg)),
+            ParsedObu::ContentInterpretation(ci) => {
+                Self::ContentInterpretation(ContentInterpretationView::new(&ci))
+            }
+            ParsedObu::Padding(padding) => Self::Padding(PaddingView {
+                padding_len: padding.padding_len,
+                trailing_len: padding.trailing_len,
+            }),
+            ParsedObu::MetadataShort(metadata) => {
+                Self::MetadataShort(MetadataShortView::new(&metadata))
+            }
+            ParsedObu::MetadataGroup(group) => Self::MetadataGroup(MetadataGroupView::new(&group)),
+            _ => return None,
+        })
+    }
+}
+
+/// The body can still describe a view or supply frame state when its tail is invalid
+/// or the sequence parser stops at an unsupported feature.
+fn partial_payload(obu: &ObuEnvelope<'_>) -> Option<ParsedObu> {
+    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
+    let layer = obu.header.extended_layer_id;
+    Some(match obu.header.obu_type {
+        ObuType::SequenceHeader => {
+            ParsedObu::SequenceHeader(Box::new(parse_sequence_header(&mut reader).ok()?))
+        }
+        ObuType::MultiFrameHeader => {
+            ParsedObu::MultiFrameHeader(Box::new(parse_multi_frame_header(&mut reader).ok()?))
+        }
+        ObuType::OperatingPointSet => ParsedObu::OperatingPointSet(Box::new(
+            parse_operating_point_set(&mut reader, layer).ok()?,
+        )),
+        ObuType::BufferRemovalTiming => {
+            ParsedObu::BufferRemovalTiming(parse_buffer_removal_timing(&mut reader).ok()?)
+        }
+        ObuType::QuantizationMatrix => {
+            ParsedObu::QuantizationMatrix(Box::new(parse_quantizer_matrix(&mut reader).ok()?))
+        }
+        ObuType::FilmGrain => ParsedObu::FilmGrain(Box::new(parse_film_grain(&mut reader).ok()?)),
+        ObuType::ContentInterpretation => {
+            ParsedObu::ContentInterpretation(parse_content_interpretation(&mut reader).ok()?)
+        }
+        ObuType::MetadataShort => ParsedObu::MetadataShort(Box::new(
+            parse_metadata_short(&mut reader, obu.payload.len()).ok()?,
+        )),
+        ObuType::MetadataGroup => {
+            ParsedObu::MetadataGroup(Box::new(parse_metadata_group(&mut reader, layer).ok()?))
+        }
+        _ => return None,
+    })
 }
 
 /// IVF header metadata attached to OBU records from an IVF input.
@@ -220,20 +313,6 @@ fn fourcc_string(fourcc: [u8; 4]) -> String {
         .collect()
 }
 
-/// Re-parses a `padding_obu()` so `--json` can expose its padding and trailing lengths.
-fn padding_view(obu: &ObuEnvelope<'_>) -> Option<PaddingView> {
-    if obu.header.obu_type != ObuType::Padding {
-        return None;
-    }
-    parse_padding_obu(obu.payload, obu.payload_offset())
-        .ok()
-        .map(|padding| PaddingView {
-            padding_len: padding.padding_len,
-            trailing_len: padding.trailing_len,
-        })
-}
-
-/// A compact, machine-readable view of a parsed `padding_obu()`.
 #[derive(Serialize)]
 struct PaddingView {
     padding_len: usize,
@@ -259,33 +338,9 @@ impl MetadataUnitView {
     }
 }
 
-/// Re-parses an `obu` payload of the `expected` type into a compact `--json`
-/// view. Folds the skeleton every reader-based `*_view` helper repeated: guard
-/// on `obu_type`, build a [`BitReader`] over the payload, parse, then project the
-/// parsed value. Returns `None` for a type mismatch or a parse error; the views
-/// are best-effort and never surface parse failures.
-fn reparse_view<P, E, V>(
-    obu: &ObuEnvelope<'_>,
-    expected: ObuType,
-    parse: impl FnOnce(&mut BitReader<'_>) -> Result<P, E>,
-    view: impl FnOnce(&P) -> V,
-) -> Option<V> {
-    if obu.header.obu_type != expected {
-        return None;
-    }
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    parse(&mut reader).ok().map(|parsed| view(&parsed))
-}
-
-/// Re-parses a `metadata_short_obu()` so `--json` can expose its header fields and the
-/// metadata unit summary.
-fn metadata_short_view(obu: &ObuEnvelope<'_>) -> Option<MetadataShortView> {
-    let payload_len = obu.payload.len();
-    reparse_view(
-        obu,
-        ObuType::MetadataShort,
-        |reader| parse_metadata_short(reader, payload_len),
-        |metadata| MetadataShortView {
+impl MetadataShortView {
+    fn new(metadata: &MetadataShortObu) -> Self {
+        Self {
             is_suffix: metadata.metadata_is_suffix,
             layer_idc: metadata.muh_layer_idc,
             cancel: metadata.muh_cancel_flag,
@@ -293,8 +348,8 @@ fn metadata_short_view(obu: &ObuEnvelope<'_>) -> Option<MetadataShortView> {
             metadata_type: metadata.metadata_type.value(),
             metadata_type_name: metadata.metadata_type.spec_name(),
             unit: metadata.unit.as_ref().map(MetadataUnitView::new),
-        },
-    )
+        }
+    }
 }
 
 /// A compact, machine-readable view of a parsed `metadata_short_obu()`.
@@ -310,15 +365,9 @@ struct MetadataShortView {
     unit: Option<MetadataUnitView>,
 }
 
-/// Re-parses a `metadata_group_obu()` so `--json` can expose its header fields and a
-/// per-unit summary.
-fn metadata_group_view(obu: &ObuEnvelope<'_>) -> Option<MetadataGroupView> {
-    let xlayer_id = obu.header.extended_layer_id;
-    reparse_view(
-        obu,
-        ObuType::MetadataGroup,
-        |reader| parse_metadata_group(reader, xlayer_id),
-        |group| MetadataGroupView {
+impl MetadataGroupView {
+    fn new(group: &MetadataGroupObu) -> Self {
+        Self {
             is_suffix: group.metadata_is_suffix,
             necessity_idc: group.metadata_necessity_idc,
             application_id: group.metadata_application_id,
@@ -334,8 +383,8 @@ fn metadata_group_view(obu: &ObuEnvelope<'_>) -> Option<MetadataGroupView> {
                     layer_idc: unit.muh_layer_idc,
                 })
                 .collect(),
-        },
-    )
+        }
+    }
 }
 
 /// A compact, machine-readable view of a parsed `metadata_group_obu()`.
@@ -358,17 +407,6 @@ struct MetadataGroupUnitView {
     payload_size: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     layer_idc: Option<u8>,
-}
-
-/// Re-parses an `operating_point_set_obu()` so `--json` can expose its key fields.
-fn operating_point_set_view(obu: &ObuEnvelope<'_>) -> Option<OperatingPointSetView> {
-    let xlayer_id = obu.header.extended_layer_id;
-    reparse_view(
-        obu,
-        ObuType::OperatingPointSet,
-        |reader| parse_operating_point_set(reader, xlayer_id),
-        OperatingPointSetView::new,
-    )
 }
 
 /// A compact, machine-readable view of a parsed `operating_point_set_obu()`.
@@ -401,16 +439,6 @@ impl OperatingPointSetView {
     }
 }
 
-/// Re-parses a `buffer_removal_timing_obu()` so `--json` can expose its key fields.
-fn buffer_removal_timing_view(obu: &ObuEnvelope<'_>) -> Option<BufferRemovalTimingView> {
-    reparse_view(
-        obu,
-        ObuType::BufferRemovalTiming,
-        parse_buffer_removal_timing,
-        BufferRemovalTimingView::new,
-    )
-}
-
 /// A compact, machine-readable view of a parsed `buffer_removal_timing_obu()`.
 #[derive(Serialize)]
 struct BufferRemovalTimingView {
@@ -436,17 +464,6 @@ impl BufferRemovalTimingView {
             br_time: brt.extended_layer_time(),
         }
     }
-}
-
-/// Re-parses a `quantizer_matrix_obu()` so `--json` can expose its key fields. Large
-/// matrices are summarized as shape labels only, never dumped by default.
-fn quantizer_matrix_view(obu: &ObuEnvelope<'_>) -> Option<QuantizerMatrixView> {
-    reparse_view(
-        obu,
-        ObuType::QuantizationMatrix,
-        parse_quantizer_matrix,
-        QuantizerMatrixView::new,
-    )
 }
 
 /// A compact, machine-readable view of a parsed `quantizer_matrix_obu()`. Coefficient
@@ -496,17 +513,6 @@ struct QuantizerMatrixLevelView {
     /// Fundamental transform shapes present for a user-defined level (empty for a
     /// default level).
     matrix_shapes: Vec<&'static str>,
-}
-
-/// Re-parses a `film_grain_obu()` so `--json` can expose its key fields. Scaling
-/// points and AR-coefficient arrays are summarized by count, not dumped.
-fn film_grain_view(obu: &ObuEnvelope<'_>) -> Option<FilmGrainView> {
-    reparse_view(
-        obu,
-        ObuType::FilmGrain,
-        parse_film_grain,
-        FilmGrainView::new,
-    )
 }
 
 /// A compact, machine-readable view of a parsed `film_grain_obu()`.
@@ -576,10 +582,15 @@ impl FrameInspectCache {
     /// Resolves the prefix's sequence/MFH state before parsing the core and structure.
     fn new(
         obu: &ObuEnvelope<'_>,
+        prefix: Option<FramePayloadPrefix>,
         sequences: &BTreeMap<u8, SequenceHeader>,
         multi_frame_headers: &BTreeMap<u32, MultiFrameHeaderRecord>,
     ) -> Self {
-        let prefix = parse_inspect_prefix(obu);
+        let prefix = match prefix {
+            Some(FramePayloadPrefix::FrameHeader(prefix)) => Some(prefix),
+            Some(FramePayloadPrefix::TileGroup(group)) => group.frame_header,
+            _ => None,
+        };
         let mfh_record = prefix
             .as_ref()
             .and_then(|prefix| resolve_inspect_mfh(prefix, multi_frame_headers));
@@ -592,26 +603,6 @@ impl FrameInspectCache {
             core,
             structure,
         }
-    }
-}
-
-/// Parses the `frame_header_info()` activation prefix (AV2 § 5.18.2) carried by a
-/// first-header OBU: the first tile group of the tile-group family (via
-/// `parse_tile_group_prefix`), or a SEF / TIP / bridge frame (via
-/// `parse_frame_header_prefix`). `None` for any other OBU, a truncated prefix, or a
-/// non-first tile group (whose `frame_header_copy()` is surfaced by
-/// [`frame_header_copy_view`]).
-fn parse_inspect_prefix(obu: &ObuEnvelope<'_>) -> Option<FrameHeaderPrefix> {
-    let obu_type = obu.header.obu_type;
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    if obu_type.is_tile_group() {
-        parse_tile_group_prefix(&mut reader, obu_type, None)
-            .ok()
-            .and_then(|tile_group| tile_group.frame_header)
-    } else if obu_type.is_sef() || obu_type.is_tip_frame() || obu_type == ObuType::BridgeFrame {
-        parse_frame_header_prefix(&mut reader, obu_type, None).ok()
-    } else {
-        None
     }
 }
 
@@ -689,23 +680,23 @@ fn inspect_tile_layout(tile_info: &TileInfo) -> TileGroupLayout {
 /// *presence* and start position of the copy region; the § 6.17.1 bit-identity comparison
 /// against the first header (`frame-header/copy-bits-mismatch` /
 /// `frame-header/copy-bits-truncated`) is a stateful validator check, not surfaced here.
-fn frame_header_copy_view(obu: &ObuEnvelope<'_>) -> Option<FrameHeaderCopyView> {
-    if !obu.header.obu_type.is_tile_group() {
+fn frame_header_copy_view(
+    obu: &ObuEnvelope<'_>,
+    prefix: Option<FramePayloadPrefix>,
+) -> Option<FrameHeaderCopyView> {
+    let Some(FramePayloadPrefix::TileGroup(group)) = prefix else {
         return None;
-    }
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    let is_first_tile_group = reader.read_bit().ok()? != 0;
-    if is_first_tile_group {
-        return None;
-    }
-    let frame_header_present_flag = reader.read_bit().ok()? != 0;
-    if !frame_header_present_flag {
+    };
+    if group.is_first_tile_group || !group.frame_header_present_flag {
         return None;
     }
     Some(FrameHeaderCopyView {
         payload_kind: "frame_header_copy",
-        copy_region_start_byte: reader.byte_offset().get(),
-        copy_region_start_bit: reader.bit_offset().get(),
+        copy_region_start_byte: obu
+            .payload_offset()
+            .saturating_add(group.consumed_bits / 8)
+            .get(),
+        copy_region_start_bit: (group.consumed_bits % 8) as u8,
         compared: false,
     })
 }
@@ -1603,17 +1594,6 @@ impl FrameHeaderCoreView {
     }
 }
 
-/// Re-parses a content-interpretation OBU so `--json` can expose its parsed flags
-/// and timing status.
-fn content_interpretation_view(obu: &ObuEnvelope<'_>) -> Option<ContentInterpretationView> {
-    reparse_view(
-        obu,
-        ObuType::ContentInterpretation,
-        parse_content_interpretation,
-        ContentInterpretationView::new,
-    )
-}
-
 /// A compact, machine-readable view of a parsed `content_interpretation_obu()`.
 #[derive(Serialize)]
 struct ContentInterpretationView {
@@ -1636,17 +1616,6 @@ impl ContentInterpretationView {
             reserved_2bit: ci.reserved_2bit,
         }
     }
-}
-
-/// Re-parses a sequence-header OBU so `--json` can expose which `§5.4` child
-/// sections were parsed and which (if any) are bounded as unimplemented.
-fn sequence_header_view(obu: &ObuEnvelope<'_>) -> Option<SequenceHeaderView> {
-    reparse_view(
-        obu,
-        ObuType::SequenceHeader,
-        parse_sequence_header,
-        SequenceHeaderView::new,
-    )
 }
 
 /// A compact, machine-readable view of a parsed `sequence_header_obu()`.
@@ -1729,7 +1698,7 @@ struct InspectPayloadStatus {
 }
 
 impl InspectPayloadStatus {
-    fn new(payload: splot_core::error::Result<PayloadStatus<'_, ParsedObu>>) -> Self {
+    fn new(payload: &splot_core::error::Result<PayloadStatus<'_, ParsedObu>>) -> Self {
         match payload {
             Ok(PayloadStatus::Parsed(parsed)) => Self {
                 status: "parsed",
@@ -1811,14 +1780,14 @@ fn inspect_records(parsed: &ParsedBitstream<'_>) -> Vec<InspectRecord> {
         ParsedBitstream::AnnexB(parsed) => {
             records.reserve(parsed.obus.len());
             for obu in &parsed.obus {
-                push_inspect_record(
-                    &mut records,
+                records.push(InspectRecord::new(
+                    records.len(),
                     obu,
                     &mut sequences,
                     &mut multi_frame_headers,
                     None,
                     None,
-                );
+                ));
             }
         }
         ParsedBitstream::Ivf(parsed) => {
@@ -1827,75 +1796,20 @@ fn inspect_records(parsed: &ParsedBitstream<'_>) -> Vec<InspectRecord> {
             records.reserve(capacity);
             for frame in &parsed.frames {
                 for obu in &frame.obus {
-                    push_inspect_record(
-                        &mut records,
+                    records.push(InspectRecord::new(
+                        records.len(),
                         obu,
                         &mut sequences,
                         &mut multi_frame_headers,
                         ivf_header,
                         Some(frame.frame),
-                    );
+                    ));
                 }
             }
         }
     }
 
     records
-}
-
-fn push_inspect_record(
-    records: &mut Vec<InspectRecord>,
-    obu: &ObuEnvelope<'_>,
-    sequences: &mut BTreeMap<u8, SequenceHeader>,
-    multi_frame_headers: &mut BTreeMap<u32, MultiFrameHeaderRecord>,
-    ivf_header: Option<IvfHeader>,
-    ivf_frame: Option<IvfFrame<'_>>,
-) {
-    let index = records.len();
-    records.push(InspectRecord::new(
-        index,
-        obu,
-        sequences,
-        multi_frame_headers,
-        ivf_header,
-        ivf_frame,
-    ));
-    match obu.header.obu_type {
-        ObuType::SequenceHeader => {
-            let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-            if let Ok(sequence) = parse_sequence_header(&mut reader) {
-                sequences.insert(sequence.general.seq_header_id.get(), sequence);
-            }
-        }
-        ObuType::MultiFrameHeader => {
-            let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-            if let Ok(mfh) = parse_multi_frame_header(&mut reader)
-                && mfh.mfh_id_in_range()
-                && mfh.seq_header_id_in_range()
-                && let Some(seq_id) = SequenceHeaderId::try_new(mfh.mfh_seq_header_id)
-                && let Ok(mfh_id_value) = u32::try_from(mfh.mfh_id())
-            {
-                multi_frame_headers.insert(
-                    mfh_id_value,
-                    MultiFrameHeaderRecord {
-                        mfh_id: MfhId::from_raw(mfh_id_value),
-                        mfh_seq_header_id: seq_id,
-                        mfh_tlayer_id: obu.header.temporal_layer_id,
-                        mfh_mlayer_id: obu.header.embedded_layer_id,
-                        mfh_frame_size: mfh.mfh_frame_size,
-                        mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
-                        mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
-                        mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
-                        mfh_segment_info: mfh.segment_info,
-                        mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
-                        mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
-                        offset: obu.offset,
-                    },
-                );
-            }
-        }
-        _ => {}
-    }
 }
 
 fn print_human(parsed: &ParsedBitstream<'_>, headers_only: bool) {

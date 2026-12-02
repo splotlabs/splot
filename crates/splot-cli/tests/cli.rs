@@ -474,6 +474,25 @@ fn inspect_json_exposes_mfh_backed_frame_header_core() {
 }
 
 #[test]
+fn inspect_keeps_header_state_when_trailing_bits_are_invalid() {
+    let mut bytes = std::fs::read(fixture("frame-header-core-mfh.av2")).unwrap();
+    // Set the final trailing_zero_bit in the sequence header and the multi-frame header.
+    bytes[21] |= 1;
+    bytes[24] |= 1;
+    let path = temp_input("av2", &bytes);
+    let records = inspect_json(&path);
+    std::fs::remove_file(path).unwrap();
+
+    assert_eq!(records[1]["payload_status"]["status"], "invalid");
+    assert_eq!(records[1]["sequence_header"]["fully_parsed"], true);
+    assert_eq!(records[2]["payload_status"]["status"], "invalid");
+    assert_eq!(
+        records[3]["frame_header_core"]["status"],
+        "intra_header_complete"
+    );
+}
+
+#[test]
 fn validate_frame_header_core_mfh_fixture_exits_zero() {
     let out = validate("frame-header-core-mfh.av2", &[]);
     assert_eq!(out.status.code(), Some(0));
