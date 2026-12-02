@@ -22,9 +22,10 @@ use crate::runtime::DecodeRuntimeConfig;
 /// `docs/DECODER-SUPPORT-MATRIX.toml`). It does not touch the filesystem or
 /// invoke any external decoder.
 ///
-/// A context keeps the decoder state of its last successful decode, sized
-/// for the largest stream it has decoded, so the next call reuses it instead
-/// of allocating it again. Drop the context to release that memory.
+/// A context reuses frame storage and work buffers across calls. After a
+/// large stream, smaller streams can keep much of that capacity allocated.
+/// Drop the context to release its buffers and stop its workers. Scratch
+/// buffers on the calling thread can remain allocated until that thread exits.
 #[derive(Debug)]
 pub struct DecodeContext {
     runtime: DecodeRuntimeConfig,
