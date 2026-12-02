@@ -773,6 +773,9 @@ impl<T: SplitSample> SplitFrame<T> {
             return None;
         }
         let claim = |stage: usize, row: usize| Claim { stage, row };
+        if let Some(stripe) = self.filter.claim_ready() {
+            return Some(claim(FILTER, stripe));
+        }
         if let Some(row) = self.stages[PREPARE].claim(|_| {
             self.early_ready.load(Ordering::Acquire)
                 && self.motion_deps.get().is_none_or(|deps| {
@@ -809,9 +812,6 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(row) = self.stages[FRONTIER].claim(|row| self.frontier_ready(row)) {
             return Some(claim(FRONTIER, row));
         }
-        if let Some(stripe) = self.filter.claim_ready() {
-            return Some(claim(FILTER, stripe));
-        }
         if let Some(row) = self.claim_precompute(recon) {
             return Some(claim(PRECOMPUTE, row));
         }
@@ -829,10 +829,8 @@ impl<T: SplitSample> SplitFrame<T> {
         self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished()
     }
 
-    /// Runs the claimed row, then the row it released when that one is next
-    /// (a projected band's resolve, a resolved band's first batch or the next
-    /// band, a batch's commit, a commit's frontier row or the next commit),
-    /// without a scan or a wake.
+    /// Runs a row and claims its next stage directly when ready. After the
+    /// deblock frontier advances, the worker can take a ready filter stripe.
     fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
         loop {
             let outcome = match claim.stage {
@@ -897,7 +895,11 @@ impl<T: SplitSample> SplitFrame<T> {
                 PRECOMPUTE => self.stages[COMMIT]
                     .claim(|batch| batch == claim.row)
                     .map(|row| Claim { stage: COMMIT, row }),
-                COMMIT | FRONTIER => self.stages[FRONTIER]
+                FRONTIER => self
+                    .filter
+                    .claim_ready()
+                    .map(|row| Claim { stage: FILTER, row }),
+                COMMIT => self.stages[FRONTIER]
                     .claim(|row| self.frontier_ready(row))
                     .map(|row| Claim {
                         stage: FRONTIER,
