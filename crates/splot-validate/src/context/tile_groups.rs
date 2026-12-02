@@ -72,19 +72,12 @@ pub(super) fn tile_group_range_checks(
         return;
     };
 
-    let layout = TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    );
-    let sz = obu.payload.len() as u64;
+    let layout = TileGroupLayout::from(tile_info);
     tile_group_structure_checks(
         obu,
         &mut reader,
         layout,
         tile_info.tile_size_bytes,
-        sz,
         true,
         report,
     );
@@ -98,9 +91,7 @@ pub(super) fn tile_group_range_checks(
 /// (first tile group) or `frame_header_copy()` / `frame_header_present_flag == 0` flag
 /// (non-first tile group), and constructed at the OBU payload start so
 /// [`parse_tile_group_structure`] derives `headerBytes` from `reader.consumed_bits()`.
-/// `layout` is the coded frame's tile layout (always the first tile group's `tile_info()`,
-/// §5.18.1), `tile_size_bytes_field` is that header's `TileSizeBytes`, and `sz` is the OBU
-/// payload size in bytes.
+/// The first tile group's header supplies the coded frame's layout and `TileSizeBytes` (§5.18.1).
 ///
 /// `is_first` gates the first-tile-group `tg_start == 0` clause (§6.18 mirror :6215-6216):
 /// it is `true` for the first tile group (`TileNum == 0`) and `false` for a continuation,
@@ -113,12 +104,11 @@ pub(super) fn tile_group_structure_checks(
     reader: &mut BitReader<'_>,
     layout: TileGroupLayout,
     tile_size_bytes_field: Option<u32>,
-    sz: u64,
     is_first: bool,
     report: &mut ValidationReport,
 ) {
     let num_tiles = layout.num_tiles;
-    let Ok(structure) = parse_tile_group_structure(reader, layout, sz) else {
+    let Ok(structure) = parse_tile_group_structure(reader, layout, obu.payload.len() as u64) else {
         report.push(frame_header_error(
             "tile-group/byte-alignment-zero-bit",
             "6.2.4",

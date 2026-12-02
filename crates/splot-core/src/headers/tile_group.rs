@@ -8,7 +8,7 @@
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result};
-use crate::headers::frame::{FrameHeaderPrefix, parse_frame_header_prefix_with_reader};
+use crate::headers::frame::{FrameHeaderPrefix, TileInfo, parse_frame_header_prefix_with_reader};
 use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 use crate::types::ObuType;
 
@@ -118,6 +118,17 @@ pub struct TileGroupLayout {
     pub tile_cols_log2: u8,
     /// `TileRowsLog2` (AV2 § 5.18.7.2), used to size `tg_start`/`tg_end`.
     pub tile_rows_log2: u8,
+}
+
+impl From<&TileInfo> for TileGroupLayout {
+    fn from(info: &TileInfo) -> Self {
+        Self::new(
+            info.tile_cols,
+            info.tile_rows,
+            info.tile_cols_log2,
+            info.tile_rows_log2,
+        )
+    }
 }
 
 impl TileGroupLayout {
