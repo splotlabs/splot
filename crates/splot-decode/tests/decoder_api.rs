@@ -202,8 +202,15 @@ fn batch_raw_with(bytes: &[u8], options: &DecodeOptions) -> Vec<u8> {
 #[test]
 fn a_large_queue_limit_accepts_and_drains_a_short_stream() {
     let mut decoder = decoder(2, usize::MAX);
-    let pictures = decode(&mut decoder, &units(MULTIREF), |_| DataProps::default());
-    assert_eq!(raw_of(&pictures), batch_raw(MULTIREF));
+    for unit in units(EIGHT_FRAME) {
+        assert_eq!(
+            decoder.send_data(&unit, DataProps::default()).unwrap(),
+            SendStatus::Accepted
+        );
+    }
+    decoder.drain();
+    let pictures: Vec<_> = core::iter::from_fn(|| decoder.get_picture().unwrap()).collect();
+    assert_eq!(raw_of(&pictures), batch_raw(EIGHT_FRAME));
 }
 
 #[test]
