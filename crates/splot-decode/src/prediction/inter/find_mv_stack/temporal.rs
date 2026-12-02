@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, ReferenceOrder};
+use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
 use splot_recon::math::{round2_signed, round2_signed_i32};
 use std::ops::Range;
 use std::sync::Arc;
@@ -1719,17 +1719,17 @@ pub(crate) fn tip_reference_pair_from_hints(
     ref_order_hints: &[Option<u32>],
 ) -> Option<TipReferencePair> {
     let current = i32::try_from(current_order_hint).ok()?;
-    let mut sorted_buffer = [(0usize, 0u32); MAX_SORTED_REFS];
-    let order = reference_order(ref_order_hints, current_order_hint, &mut sorted_buffer);
-    let [(past_ref, past_hint), (future_ref, future_hint)] = order.tip_pair()?;
-    let past_hint = i32::try_from(past_hint).ok()?;
-    let future_hint = i32::try_from(future_hint).ok()?;
+    let mut sorted_buffer = [ReferenceOrderEntry::default(); MAX_SORTED_REFS];
+    let order = reference_order(ref_order_hints, current, &mut sorted_buffer);
+    let [past, future] = order.tip_pair()?;
+    let past_hint = past.order_hint();
+    let future_hint = future.order_hint();
     let past_offset = super::super::get_relative_dist(current, past_hint);
     let future_offset = super::super::get_relative_dist(current, future_hint);
     let ref_offset = super::super::get_relative_dist(future_hint, past_hint).abs();
     Some(TipReferencePair {
-        past_ref: i8::try_from(past_ref).ok()?,
-        future_ref: i8::try_from(future_ref).ok()?,
+        past_ref: i8::try_from(past.index).ok()?,
+        future_ref: i8::try_from(future.index).ok()?,
         past_offset,
         future_offset,
         ref_offset: ref_offset.min(MAX_FRAME_DISTANCE),
@@ -1741,18 +1741,18 @@ const MAX_SORTED_REFS: usize = TIP_REF_FRAME as usize + 1;
 
 fn reference_order<'a>(
     ref_order_hints: &[Option<u32>],
-    current: u32,
-    out: &'a mut [(usize, u32); MAX_SORTED_REFS],
+    current: i32,
+    out: &'a mut [ReferenceOrderEntry; MAX_SORTED_REFS],
 ) -> ReferenceOrder<'a> {
     let mut len = 0;
     for (index, hint) in ref_order_hints.iter().copied().enumerate() {
         if len == MAX_SORTED_REFS {
             break;
         }
-        let Some(hint) = hint.filter(|&hint| i32::try_from(hint).is_ok()) else {
+        let Some(entry) = hint.and_then(|hint| ReferenceOrderEntry::new(index, hint)) else {
             continue;
         };
-        out[len] = (index, hint);
+        out[len] = entry;
         len += 1;
     }
     ReferenceOrder::new(&mut out[..len], current)

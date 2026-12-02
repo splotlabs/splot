@@ -445,27 +445,28 @@ fn tip_reference_pair<'a>(
     xlayer: ExtendedLayerId,
     reference_state: &'a ReferenceStateTracker,
 ) -> Option<[(u32, &'a SlotFacts); 2]> {
-    use splot_core::headers::frame::{REFS_PER_FRAME, ReferenceOrder};
+    use splot_core::headers::frame::{REFS_PER_FRAME, ReferenceOrder, ReferenceOrderEntry};
     use splot_core::tile::InlineVec;
 
-    let current = core.order_hint?;
-    i32::try_from(current).ok()?;
+    let current = i32::try_from(core.order_hint?).ok()?;
     let slots = reference_state.layer_slots(xlayer);
     let facts = |index: usize| match slots.get(index)? {
         SlotState::Valid(facts) => Some(facts),
         SlotState::Unknown | SlotState::ProvenInvalid => None,
     };
-    let mut refs = InlineVec::<(usize, u32), REFS_PER_FRAME>::default();
+    let mut refs = InlineVec::<ReferenceOrderEntry, REFS_PER_FRAME>::default();
     for &slot in &inter.ref_frame_idx {
         let index = slot as usize;
         let hint = facts(index)?.order_hint;
         if hint != RESTRICTED_ORDER_HINT {
-            i32::try_from(hint).ok()?;
-            refs.push((index, hint))?;
+            refs.push(ReferenceOrderEntry::new(index, hint)?)?;
         }
     }
-    let [(past, _), (future, _)] = ReferenceOrder::new(&mut refs, current).tip_pair()?;
-    Some([(past as u32, facts(past)?), (future as u32, facts(future)?)])
+    let [past, future] = ReferenceOrder::new(&mut refs, current).tip_pair()?;
+    Some([
+        (past.index as u32, facts(past.index)?),
+        (future.index as u32, facts(future.index)?),
+    ])
 }
 
 /// Infers `base_q_idx`, `DeltaQUAc`, and `DeltaQVAc` for a TIP-as-output frame when

@@ -62,7 +62,8 @@ pub use filtering::{
     read_interpolation_filter,
 };
 pub use get_ref_frames::{
-    RESTRICTED_OH, RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceOrder, get_relative_dist,
+    RESTRICTED_OH, RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceOrder, ReferenceOrderEntry,
+    get_relative_dist,
 };
 pub use global_motion::{
     GlobalMotionInput, GlobalMotionParams, GlobalMotionRef, GlobalMotionReferenceState,

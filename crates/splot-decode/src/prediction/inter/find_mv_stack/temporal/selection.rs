@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::{
-    MAX_FRAME_DISTANCE, MotionFieldLayout, TemporalMotionFieldMetadata, TemporalProjectionConfig,
-    reference_order,
+    MAX_FRAME_DISTANCE, MotionFieldLayout, ReferenceOrderEntry, TemporalMotionFieldMetadata,
+    TemporalProjectionConfig, reference_order,
 };
 use crate::reference::buffer::RefSlots;
 
@@ -161,10 +161,10 @@ pub(super) fn projection_queue(
     ref_motion_fields: &[Option<TemporalMotionFieldMetadata>],
     ref_motion_layouts: &[Option<MotionFieldLayout>],
 ) -> ProjectionQueue {
-    let mut sorted_buffer = [(0usize, 0u32); super::MAX_SORTED_REFS];
+    let mut sorted_buffer = [ReferenceOrderEntry::default(); super::MAX_SORTED_REFS];
     let order = reference_order(
         ref_order_hints,
-        current_hint.min(i32::MAX as u32),
+        i32::try_from(current_hint).unwrap_or(i32::MAX),
         &mut sorted_buffer,
     );
     let sorted = order.sorted;
@@ -209,8 +209,9 @@ pub(super) fn projection_queue(
     };
 
     if config.enable_tip
-        && let Some([(past, _), (future, _)]) = order.tip_pair()
+        && let Some([past, future]) = order.tip_pair()
     {
+        let (past, future) = (past.index, future.index);
         let past_depth = stack.iter().position(|&index| index == past).unwrap_or(0);
         let future_depth = stack.iter().position(|&index| index == future).unwrap_or(0);
         let (start, target) = if past_depth > future_depth {
@@ -236,7 +237,7 @@ pub(super) fn projection_queue(
     for group in 0..2isize {
         let past = usize::try_from(cur_idx - group)
             .ok()
-            .and_then(|position| sorted.get(position).map(|&(index, _)| index))
+            .and_then(|position| sorted.get(position).map(|entry| entry.index))
             .filter(|&index| {
                 let hint = ref_order_hints[index].unwrap_or(0);
                 reference_motion_field(index, ref_frame_idx, ref_motion_fields)
@@ -244,7 +245,7 @@ pub(super) fn projection_queue(
             });
         let future = usize::try_from(cur_idx + 1 + group)
             .ok()
-            .and_then(|position| sorted.get(position).map(|&(index, _)| index))
+            .and_then(|position| sorted.get(position).map(|entry| entry.index))
             .filter(|&index| {
                 let hint = ref_order_hints[index].unwrap_or(0);
                 reference_motion_field(index, ref_frame_idx, ref_motion_fields)
@@ -282,7 +283,7 @@ pub(super) fn projection_queue(
     for position in [cur_idx, cur_idx - 1] {
         if let Some(ref_index) = usize::try_from(position)
             .ok()
-            .and_then(|position| sorted.get(position).map(|&(index, _)| index))
+            .and_then(|position| sorted.get(position).map(|entry| entry.index))
         {
             add(
                 TemporalProjection {
