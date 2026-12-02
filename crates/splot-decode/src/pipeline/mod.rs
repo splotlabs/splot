@@ -2478,9 +2478,10 @@ mod general_intra_lossless_smooth_tests;
 #[cfg(test)]
 mod general_intra_tests;
 
+pub(crate) use crate::bitstream::tile_payload::TileFactsKind;
 #[cfg(test)]
 use tile_plan::continuation_structure_start_bits;
-pub(crate) use tile_plan::{TileFactsKind, derive_tile_plan_with};
+pub(crate) use tile_plan::derive_tile_plan_with;
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

@@ -95,10 +95,9 @@ pub(crate) use general_intra_residual::{
 #[cfg(test)]
 pub(crate) use input::plan_derived_tile_payload_boundary;
 pub(crate) use input::{
-    FrameCandidateCdfFacts, FrameCandidateCoeffFacts, FrameCandidateTileBoundaryError,
-    FrameCandidateTileBoundaryInput, FrameCandidateTileFacts, FrameCandidateTileMalformed,
-    FrameCandidateTileUnsupportedReason, TileGroupPositionFacts,
-    plan_derived_tile_payload_boundary_with_scratch,
+    FrameCandidateCdfFacts, FrameCandidateTileBoundaryError, FrameCandidateTileBoundaryInput,
+    FrameCandidateTileFacts, FrameCandidateTileMalformed, FrameCandidateTileUnsupportedReason,
+    TileFactsKind, TileGroupPositionFacts, plan_derived_tile_payload_boundary_with_scratch,
 };
 #[cfg(test)]
 pub(crate) use intra_joint_modes::IntraNeighbours;
