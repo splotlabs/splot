@@ -144,9 +144,12 @@ mod tests {
                 let mut cropped = Config::new(62, 46);
                 cropped.bit_depth = BitDepth::Ten;
                 cropped.chroma = chroma;
-                let [y, u, v] = frame.planes();
+                let [y, mut u, mut v] = frame.planes().clone();
+                // Flat chroma ties all filters in the first strip.
+                u[..BLOCK * 32].fill(512);
+                v[..BLOCK * 32].fill(512);
                 let partial =
-                    SourceFrame::from_u16(&cropped, 0, [(y, 64), (u, 32), (v, 32)]).unwrap();
+                    SourceFrame::from_u16(&cropped, 0, [(&y, 64), (&u, 32), (&v, 32)]).unwrap();
                 assert_eq!(usize::from(cfl_ds_filter(&partial)), index, "{chroma:?}");
             }
         }
