@@ -202,21 +202,30 @@ pub(super) fn select_inliers<M: PartialEq>(
         return None;
     }
     let mut best = None;
+    let mut most = 0;
     for _ in 0..iterations {
         for model in sample(&pairs).into_iter().flatten() {
-            if best.as_ref().is_some_and(|(_, winner)| *winner == model) {
+            if best.as_ref() == Some(&model) {
                 continue;
             }
-            let count = pairs.iter().filter(|pair| fits(&model, pair)).count();
+            // Even a perfect suffix cannot win if the prefix explains too few pairs.
+            let (prefix, suffix) = pairs.split_at(pairs.len() - most / 2);
+            let score = |part: &[Pair]| part.iter().filter(|pair| fits(&model, pair)).count();
+            let score_prefix = score(prefix);
+            if score_prefix + suffix.len() <= most {
+                continue;
+            }
+            let count = score_prefix + score(suffix);
             if count == pairs.len() {
                 return Some(pairs);
             }
-            if best.as_ref().is_none_or(|(most, _)| count > *most) {
-                best = Some((count, model));
+            if count > most {
+                most = count;
+                best = Some(model);
             }
         }
     }
-    let (_, model) = best?;
+    let model = best?;
     pairs.retain(|pair| fits(&model, pair));
     Some(pairs)
 }
