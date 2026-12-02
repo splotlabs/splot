@@ -1412,6 +1412,9 @@ impl<'a> SymbolDecoder<'a> {
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub const fn end_bypass_run(&mut self, run: BypassRun) {
+        if run.len == 0 {
+            return;
+        }
         let bits = run.len.saturating_sub(run.left);
         let bits = if bits < BYPASS_RUN_CHUNK_BITS {
             bits

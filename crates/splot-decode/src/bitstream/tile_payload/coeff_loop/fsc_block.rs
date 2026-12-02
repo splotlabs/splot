@@ -24,10 +24,7 @@ use super::ordinary_pass::CoeffOrdinaryPassError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, CoeffQuantStateWriteError,
 };
-use super::read_quant::{
-    CoeffReadQuantConfig, CoeffReadQuantError, CoeffReadQuantInput, CoeffReadQuantState,
-};
-use super::scan_walk::CoeffScanEntry;
+use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantError, CoeffReadQuantState};
 use super::transform_block::{LEVEL_WORD, entry_grid, entry_pos, grid_scan};
 
 const FSC_MAX_LEVEL: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
@@ -75,7 +72,6 @@ pub(crate) fn decode_fsc_transform_block(
         entries,
         bob,
         seg_eob,
-        width_log2: u32::from(tx.width_log2),
         size_ctx: usize::from(tx.size_ctx).min(2),
     };
     let mut nonzero_len = 0;
@@ -93,7 +89,6 @@ struct Block<'s> {
     entries: &'s [u32],
     bob: usize,
     seg_eob: usize,
-    width_log2: u32,
     size_ctx: usize,
 }
 
@@ -200,18 +195,7 @@ impl Block<'_> {
             } else {
                 let scan_index = (entry >> 22) as usize;
                 let index = scan_index - self.bob;
-                let column = (1 << self.width_log2) - 1;
-                let input = CoeffReadQuantInput {
-                    entry: CoeffScanEntry::new(
-                        scan_index,
-                        pos,
-                        pos >> self.width_log2,
-                        pos & column,
-                    ),
-                    level,
-                    max_level: FSC_MAX_LEVEL,
-                };
-                let value = read_quant.read_one(symbols, index, input)?;
+                let value = read_quant.read_remainder(symbols, index, pos, level)?;
                 summary.quant_magnitude(index, value, false)?
             };
             if pos == 0 {
