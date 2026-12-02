@@ -938,7 +938,7 @@ fn unsupported_layers_and_obu_types_are_typed() {
 fn replanned(
     units: &[(SourceBytes<'_>, Option<DecodeIvfFrameContext>)],
 ) -> (Vec<DecodePlannedObu>, Vec<DecodePlannedObu>) {
-    let mut scan = CandidateScan::default();
+    let mut scan = CandidateScan::new(&DecodeOptions::default());
     let (mut candidates, mut continuations) = (Vec::new(), Vec::new());
     for &(bytes, frame) in units {
         while let Some(candidate) = scan

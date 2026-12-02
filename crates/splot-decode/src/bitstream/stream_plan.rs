@@ -633,55 +633,6 @@ impl DecodeLayerSelection {
         Self::BASE
     }
 
-    pub(crate) fn adopt_with_filter(
-        selected: &mut Option<Self>,
-        layer: ExtendedLayerId,
-        filter: &ActiveLayerFilter,
-    ) -> Self {
-        if selected.is_none() && layer != GLOBAL_XLAYER_ID && filter.is_xlayer_selected(layer) {
-            *selected = Some(
-                Self {
-                    extended_layer_id: layer,
-                    ..Self::BASE
-                }
-                .with_temporal_selection(filter.selection())
-                .with_embedded_selection(filter.embedded_selection())
-                .with_extended_selection(filter.extended_selection()),
-            );
-        }
-        selected.unwrap_or_else(|| {
-            Self::default()
-                .with_temporal_selection(filter.selection())
-                .with_embedded_selection(filter.embedded_selection())
-                .with_extended_selection(filter.extended_selection())
-        })
-    }
-
-    /// The selection of a bitstream: the first selected non-global extended layer
-    /// in `layers`, or the target / layer 0 when there is none.
-    pub(crate) fn of_stream(
-        mut layers: impl Iterator<Item = ExtendedLayerId>,
-        temporal_selection: TemporalLayerSelection,
-        embedded_selection: EmbeddedLayerSelection,
-        extended_selection: ExtendedLayerSelection,
-    ) -> Self {
-        let extended_layer_id = layers
-            .find(|&layer| {
-                layer != GLOBAL_XLAYER_ID && extended_selection.is_xlayer_selected(layer)
-            })
-            .unwrap_or(match extended_selection {
-                ExtendedLayerSelection::Target(target) => target,
-                _ => Self::BASE.extended_layer_id,
-            });
-        Self {
-            extended_layer_id,
-            ..Self::BASE
-        }
-        .with_temporal_selection(temporal_selection)
-        .with_embedded_selection(embedded_selection)
-        .with_extended_selection(extended_selection)
-    }
-
     /// Selected temporal layer id.
     #[must_use]
     pub const fn temporal_layer_id(self) -> TemporalLayerId {
@@ -1455,7 +1406,7 @@ impl IvfPlanner {
 
 pub(crate) struct PlanBuilder {
     format: BitstreamFormat,
-    selected_layer: Option<DecodeLayerSelection>,
+    first_selected_xlayer: Option<ExtendedLayerId>,
     layer_filter: ActiveLayerFilter,
     pub(crate) input_len_bytes: u64,
     limits: crate::DecodeLimits,
@@ -1477,7 +1428,7 @@ impl PlanBuilder {
     ) -> Self {
         Self {
             format,
-            selected_layer: None,
+            first_selected_xlayer: None,
             layer_filter: ActiveLayerFilter::from_options(options),
             input_len_bytes,
             limits: options.limits(),
@@ -1539,13 +1490,14 @@ impl PlanBuilder {
         if is_coded_frame_obu(envelope.header.obu_type) {
             self.saw_any_frame = true;
         }
-        let selected_layer = self.selected_layer.unwrap_or_default();
-        let role = classify_obu(envelope, selected_layer, &mut self.layer_filter)?;
-        DecodeLayerSelection::adopt_with_filter(
-            &mut self.selected_layer,
-            envelope.header.extended_layer_id,
-            &self.layer_filter,
-        );
+        let role = classify_obu(envelope, &mut self.layer_filter)?;
+        let xlayer = envelope.header.extended_layer_id;
+        if self.first_selected_xlayer.is_none()
+            && xlayer != GLOBAL_XLAYER_ID
+            && self.layer_filter.is_xlayer_selected(xlayer)
+        {
+            self.first_selected_xlayer = Some(xlayer);
+        }
         if role.is_frame_candidate() {
             let next_frame_count = self.frame_candidate_count.saturating_add(1);
             self.limits
@@ -1582,12 +1534,15 @@ impl PlanBuilder {
         )?;
         Ok(DecodeStreamPlan {
             format: self.format,
-            selected_layer: self.selected_layer.unwrap_or_else(|| {
-                DecodeLayerSelection::default()
-                    .with_temporal_selection(self.layer_filter.selection())
-                    .with_embedded_selection(self.layer_filter.embedded_selection())
-                    .with_extended_selection(self.layer_filter.extended_selection())
-            }),
+            selected_layer: DecodeLayerSelection {
+                extended_layer_id: self
+                    .first_selected_xlayer
+                    .unwrap_or(DecodeLayerSelection::BASE.extended_layer_id),
+                ..DecodeLayerSelection::BASE
+            }
+            .with_temporal_selection(self.layer_filter.selection())
+            .with_embedded_selection(self.layer_filter.embedded_selection())
+            .with_extended_selection(self.layer_filter.extended_selection()),
             input_len_bytes: self.input_len_bytes,
             obu_count: self.obu_count,
             obus: self.obus,
@@ -1616,7 +1571,6 @@ pub(crate) fn is_coded_frame_obu(obu_type: ObuType) -> bool {
 
 pub(crate) fn classify_obu(
     envelope: ObuEnvelope<'_>,
-    _selected_layer: DecodeLayerSelection,
     layer_filter: &mut ActiveLayerFilter,
 ) -> Result<DecodePlannedObuRole> {
     let header = envelope.header;
@@ -1716,13 +1670,11 @@ pub(crate) fn classify_obu(
 
 /// The OBUs of `bytes` from absolute offset `from` to `end`, planned again as
 /// the planner planned them; the first one gets plan index `index`.
-#[derive(Clone)]
-struct Replan<'a, F = ActiveLayerFilter> {
+struct Replan<'a, F> {
     cursor: AnnexBObuCursor<'a>,
     index: u64,
     source_kind: DecodeObuSourceKind,
     ivf_frame: Option<DecodeIvfFrameContext>,
-    selected_layer: Option<DecodeLayerSelection>,
     layer_filter: F,
 }
 
@@ -1733,11 +1685,9 @@ impl<'a, F> Replan<'a, F> {
         end: u64,
         index: u64,
         ivf_frame: Option<DecodeIvfFrameContext>,
-        selected_layer: Option<DecodeLayerSelection>,
         layer_filter: F,
     ) -> Self {
         Self {
-            selected_layer,
             layer_filter,
             cursor: AnnexBObuCursor::new(
                 bytes.get(from, end).unwrap_or_default(),
@@ -1773,17 +1723,11 @@ impl<F: core::borrow::BorrowMut<ActiveLayerFilter>> Iterator for Replan<'_, F> {
         };
         let index = self.index;
         self.index += 1;
-        let filter = self.layer_filter.borrow_mut();
-        let selected_layer = self.selected_layer.unwrap_or_default();
-        let planned = classify_obu(envelope, selected_layer, filter).map(|role| {
-            DecodePlannedObu::new(index, self.source_kind, self.ivf_frame, envelope, role)
-        });
-        DecodeLayerSelection::adopt_with_filter(
-            &mut self.selected_layer,
-            envelope.header.extended_layer_id,
-            filter,
-        );
-        Some(planned)
+        Some(
+            classify_obu(envelope, self.layer_filter.borrow_mut()).map(|role| {
+                DecodePlannedObu::new(index, self.source_kind, self.ivf_frame, envelope, role)
+            }),
+        )
     }
 }
 
@@ -1794,47 +1738,17 @@ pub(crate) struct CandidateScan {
     index: u64,
     frames: u64,
     saw_any_frame: bool,
-    selected_layer: Option<DecodeLayerSelection>,
     layer_filter: ActiveLayerFilter,
 }
 
-impl Default for CandidateScan {
-    fn default() -> Self {
-        Self::new(
-            TemporalLayerSelection::All,
-            EmbeddedLayerSelection::All,
-            ExtendedLayerSelection::All,
-        )
-    }
-}
-
 impl CandidateScan {
-    pub(crate) fn new(
-        temporal: TemporalLayerSelection,
-        embedded: EmbeddedLayerSelection,
-        extended: ExtendedLayerSelection,
-    ) -> Self {
-        Self::new_with_selections(temporal, embedded, extended, OperatingPointSelection::None)
-    }
-
-    pub(crate) fn new_with_selections(
-        temporal: TemporalLayerSelection,
-        embedded: EmbeddedLayerSelection,
-        extended: ExtendedLayerSelection,
-        operating_point: OperatingPointSelection,
-    ) -> Self {
+    pub(crate) fn new(options: &DecodeOptions) -> Self {
         Self {
             resume: 0,
             index: 0,
             frames: 0,
             saw_any_frame: false,
-            selected_layer: None,
-            layer_filter: ActiveLayerFilter::new_with_selections(
-                temporal,
-                embedded,
-                extended,
-                operating_point,
-            ),
+            layer_filter: ActiveLayerFilter::from_options(options),
         }
     }
 
@@ -1856,16 +1770,15 @@ impl CandidateScan {
         limits: crate::DecodeLimits,
     ) -> Result<Option<DecodePlannedObu>> {
         let from = self.resume.max(bytes.base());
-        let mut replan = Replan::new(
+        let replan = Replan::new(
             bytes,
             from,
             bytes.end(),
             self.index,
             ivf_frame,
-            self.selected_layer,
             &mut self.layer_filter,
         );
-        for planned in replan.by_ref() {
+        for planned in replan {
             let planned = planned?;
             if is_coded_frame_obu(planned.header.obu_type) {
                 self.saw_any_frame = true;
@@ -1876,11 +1789,9 @@ impl CandidateScan {
             if planned.role.is_frame_candidate() {
                 self.frames += 1;
                 limits.ensure(DecodeLimitName::MaxFramesToDecode, self.frames)?;
-                self.selected_layer = replan.selected_layer;
                 return Ok(Some(planned));
             }
         }
-        self.selected_layer = replan.selected_layer;
         Ok(None)
     }
 }
@@ -1890,7 +1801,7 @@ impl CandidateScan {
 pub(crate) fn tile_group_continuations<'a>(
     bytes: SourceBytes<'a>,
     candidate: &'a DecodePlannedObu,
-) -> impl Iterator<Item = DecodePlannedObu> + Clone + 'a {
+) -> impl Iterator<Item = DecodePlannedObu> + 'a {
     let end = candidate.ivf_frame.map_or(bytes.end(), |frame| {
         frame
             .frame_payload_offset
@@ -1907,12 +1818,6 @@ pub(crate) fn tile_group_continuations<'a>(
         end,
         candidate.index + 1,
         candidate.ivf_frame,
-        Some(DecodeLayerSelection::of_stream(
-            core::iter::once(candidate.header.extended_layer_id),
-            temporal_selection,
-            embedded_selection,
-            extended_selection,
-        )),
         ActiveLayerFilter::new_with_extended(
             temporal_selection,
             embedded_selection,

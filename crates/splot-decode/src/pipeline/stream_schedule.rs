@@ -47,12 +47,7 @@ impl<'a> RuntimeStream<'a> {
             current: None,
             checked_rap_flags: None,
             record: 0,
-            scan: CandidateScan::new_with_selections(
-                options.temporal_layer_selection(),
-                options.embedded_layer_selection(),
-                options.extended_layer_selection(),
-                options.operating_point_selection(),
-            ),
+            scan: CandidateScan::new(options),
         }
     }
 
