@@ -230,7 +230,7 @@ where
     Ok(())
 }
 
-/// § 7.20.2-pre-resolved source samples for [`wiener_ns_filter_luma_block_padded_into`].
+/// § 7.20.2-pre-resolved source samples for [`wiener_ns_filter_luma_block_padded_into_with`].
 ///
 /// Rows covering the output block extended by [`WIENER_NS_LUMA_TAP_RADIUS`]
 /// on every side: sample `0` of row `0` is at block-relative

@@ -604,7 +604,7 @@ impl InverseTransformAdd {
     ///
     /// # Errors
     /// Returns the same secondary-transform validation errors as
-    /// [`Self::add_secondary`].
+    /// [`Self::add_secondary_with`].
     #[expect(clippy::too_many_arguments)]
     pub fn add_secondary_with<T: ReconSample>(
         self,
@@ -769,7 +769,7 @@ impl InverseTransformAdd {
     }
 
     /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only
-    /// nonzero coefficient is the first of `coeffs` (as [`Self::add`] takes
+    /// nonzero coefficient is the first of `coeffs` (as [`Self::add_with`] takes
     /// them), or `None` when the block's residual is not constant.
     #[inline]
     #[must_use]

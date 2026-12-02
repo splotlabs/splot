@@ -9,7 +9,7 @@
 //! it into the plane.
 //!
 //! Fail-atomicity survives the loss of the staging buffer. Every failure mode of
-//! the copy-based [`CurrentFrameWorkspace::write_rect_block`] is either checked
+//! the copy-based [`CurrentFrameWorkspace::write_rect_block_with`] is either checked
 //! before the view exists — plane presence, rectangle geometry, storage span,
 //! source length — or impossible once it does: the view is handed out only for a
 //! rectangle lying wholly inside plane storage, and its write helpers produce
@@ -401,7 +401,7 @@ impl<T: ReconSample> ExactSizeIterator for WorkspaceRectRows<'_, T> {}
 /// The rows are the reconstruction target itself rather than a staging buffer,
 /// so every sample written through this view is immediately part of the current
 /// frame and must already be clamped to the active bit depth.
-/// [`Self::add_block_residual`] guarantees that by construction.
+/// [`Self::add_block_residual_with`] guarantees that by construction.
 #[derive(Debug)]
 pub struct CurrentFrameRectRowsMut<'a, T: ReconSample> {
     samples: &'a mut [T],
@@ -423,10 +423,12 @@ impl<T: ReconSample> CurrentFrameRectRowsMut<'_, T> {
         (&mut *self.samples, self.stride_samples)
     }
 
-    /// [`Self::add_block_residual`] using caller-selected `backend`.
+    /// Adds `residual` to `prediction` and writes clamped samples into these
+    /// rows using caller-selected `backend`.
     ///
     /// # Errors
-    /// Returns the same validation errors as [`Self::add_block_residual`].
+    /// Returns [`ReconError`] on sample-type/bit-depth mismatch, out-of-range
+    /// prediction samples, or short buffers.
     pub fn add_block_residual_with(
         &mut self,
         backend: SimdBackend,
@@ -451,7 +453,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     ///
     /// Returns `Ok(None)` without running `write` when the block overhangs the
     /// frame edge, because a write-through view cannot reproduce the in-frame
-    /// clamp [`CurrentFrameWorkspace::write_rect_block`] applies to a block
+    /// clamp [`CurrentFrameWorkspace::write_rect_block_with`] applies to a block
     /// buffer; the caller keeps its buffered path for those blocks. The whole
     /// target geometry is resolved and bounds-checked before `write` runs, so
     /// the view it receives addresses only in-storage samples.
@@ -618,7 +620,8 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         }
     }
 
-    /// [`Self::predict_dc`] using caller-selected `backend`.
+    /// Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using
+    /// caller-selected `backend`.
     ///
     /// # Errors
     /// Returns [`ReconError`] for a sample type that cannot hold `bit_depth`.

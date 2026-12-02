@@ -115,7 +115,7 @@ pub struct QmFrameLevels {
 
 /// § 7.14.4 built-in quantization-matrix selection for a transform block, resolved
 /// by the caller from `segLvl`, `plane`, and `txSz`. Applied per coefficient by
-/// [`dequantize_block`] via [`quantization_matrix_weight`].
+/// [`dequantize_block_with`] via [`quantization_matrix_weight`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QmDequant {
     /// `segLvl` quantization-matrix level (`< NUM_CUSTOM_QMS`).

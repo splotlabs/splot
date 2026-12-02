@@ -204,7 +204,7 @@ impl Default for PcWienerClassifyScratch {
     }
 }
 
-/// § 7.20.2-pre-resolved source samples for [`pc_wiener_classify_grid_padded_classes_into`].
+/// § 7.20.2-pre-resolved source samples for [`pc_wiener_classify_grid_padded_classes_into_with`].
 ///
 /// Padded rows covering the classified block extended on every side, whose
 /// first sample is current-plane luma coordinate `(origin_x, origin_y)`.
@@ -460,11 +460,11 @@ where
     )
 }
 
-/// Executes [`pc_wiener_classify_grid_padded_classes_into`] using startup-selected
+/// Executes [`pc_wiener_classify_grid_padded_classes_into_with`] using startup-selected
 /// `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`pc_wiener_classify_grid_padded_classes_into`].
+/// Returns the same errors as [`pc_wiener_classify_grid_padded_classes_into_with`].
 #[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
@@ -1652,7 +1652,7 @@ where
     Ok(())
 }
 
-/// § 7.20.2-pre-resolved source samples for [`pc_wiener_filter_block_padded`].
+/// § 7.20.2-pre-resolved source samples for [`pc_wiener_filter_block_padded_with`].
 ///
 /// Rows covering the output block extended by [`PC_WIENER_FILTER_TAP_RADIUS`]
 /// on every side: sample `0` of row `0` is at block-relative
@@ -1773,11 +1773,11 @@ pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
     pc_wiener_filter_block_padded_with(crate::test_backend(), output, params, source)
 }
 
-/// Applies [`pc_wiener_filter_block_padded`] using startup-selected `backend`.
+/// Applies [`pc_wiener_filter_block_padded_with`] using startup-selected `backend`.
 ///
 /// # Errors
 /// Returns the same typed [`ReconError`] values as
-/// [`pc_wiener_filter_block_padded`].
+/// [`pc_wiener_filter_block_padded_with`].
 #[inline]
 pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     backend: SimdBackend,

@@ -31,13 +31,13 @@ pub const CCTX_MTX: [[i32; 2]; 6] = [
 /// `Dequant` blocks of U and V (`params`, `quant` and `out` in that order),
 /// rotated by `rotation`, the pair's [`CCTX_MTX`] row.
 ///
-/// Each `quant` may stop early as in [`dequantize_block`](super::dequantize_block).
+/// Each `quant` may stop early as in [`dequantize_block_with`](super::dequantize_block_with).
 /// The pair is written over the whole rows that the longer `quant` reaches,
 /// the shorter one counting as zero there; the returned length is that prefix
 /// of both `out` blocks, and the rest of them is left untouched.
 ///
 /// # Errors
-/// Returns the errors of [`dequantize_block`](super::dequantize_block) for
+/// Returns the errors of [`dequantize_block_with`](super::dequantize_block_with) for
 /// either block, and [`ReconError::InvalidDequantBlockShape`] if the V block
 /// does not have the shape of the U block.
 #[inline]

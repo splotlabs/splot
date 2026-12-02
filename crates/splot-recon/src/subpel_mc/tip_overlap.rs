@@ -5,7 +5,7 @@ use super::*;
 use fearless_simd::{Simd, SimdBase, SimdIntWiden, SimdNarrow, SimdWiden, u8x16, u16x8, u32x4};
 
 /// Output columns 4..12 of the last block that
-/// [`subpel_predict_12x12_bilinear_overlap_into`] predicted, with the reference
+/// [`subpel_predict_12x12_bilinear_overlap_into_with`] predicted, with the reference
 /// and geometry it read them at. Only that function writes it; the held
 /// reference borrow keeps those samples unchanged while the carry lives.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {

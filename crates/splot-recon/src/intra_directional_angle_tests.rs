@@ -1507,15 +1507,20 @@ fn bilinear_lines_match_the_per_sample_writers_over_random_edges() {
                             )
                             .unwrap();
                         }
-                        let widened: Vec<u16> = output
-                            .iter()
-                            .zip(&samples)
-                            .map(|(&got, &want)| if want == PAD { PAD } else { u16::from(got) })
-                            .collect();
-                        assert_eq!(
-                            widened, samples,
-                            "u8 {backend:?} p_angle {p_angle} size {size:?}"
-                        );
+                        for (&got, &want) in output.iter().zip(&samples) {
+                            if want == PAD {
+                                assert_eq!(
+                                    got, 0xa5,
+                                    "u8 pad {backend:?} p_angle {p_angle} size {size:?}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    u16::from(got),
+                                    want,
+                                    "u8 {backend:?} p_angle {p_angle} size {size:?}"
+                                );
+                            }
+                        }
                     }
                 }
             }

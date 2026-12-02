@@ -514,10 +514,12 @@ fn validate_strided_8x8<'a>(
     }))
 }
 
-/// [`derive_optflow_mv_delta_8x8_strided_into`] using caller-selected `backend`.
+/// Derives the AV2 § 7.13.3.9 optical-flow delta for one 8x8 strided unit using
+/// caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same validation and solve errors as [`derive_optflow_mv_delta_8x8_strided_into`].
+/// Returns [`ReconError`] when `stride` or buffer lengths are too short or the
+/// solve overflows.
 #[doc(hidden)]
 #[expect(clippy::too_many_arguments)]
 #[inline]
@@ -554,7 +556,7 @@ pub fn derive_optflow_mv_delta_8x8_strided_into_with(
     })
 }
 
-/// [`derive_optflow_mv_delta_8x8_strided_into`] over its validated spans.
+/// [`derive_optflow_mv_delta_8x8_strided_into_with`] over its validated spans.
 #[inline]
 fn strided_8x8_delta<S: Simd>(
     simd: S,
@@ -643,10 +645,12 @@ fn unit_8x8_u8_params(distances: [i32; 2], sad_threshold: Option<u32>) -> ([i32;
     (reduced, threshold)
 }
 
-/// [`optflow_unit_8x8_u8`] using caller-selected `backend`.
+/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using
+/// caller-selected `backend`, returning `Ok(None)` when its SAD falls below
+/// `sad_threshold`.
 ///
 /// # Errors
-/// Returns the same arithmetic errors as [`optflow_unit_8x8_u8`].
+/// Returns [`ReconError`] if the optical-flow solve overflows.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u8_with(
@@ -659,7 +663,7 @@ pub fn optflow_unit_8x8_u8_with(
     splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, threshold))
 }
 
-/// [`optflow_unit_8x8_u8`] of its eight-byte rows and reduced `distances`:
+/// [`optflow_unit_8x8_u8_with`] of its eight-byte rows and reduced `distances`:
 /// the SAD from the `i16` differences, then the sums of [`rows_8x8_sums`].
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
@@ -703,10 +707,12 @@ fn unit_8x8<S: Simd>(
     .map(Some)
 }
 
-/// [`optflow_unit_8x8_u16`] using caller-selected `backend`.
+/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 `u16` unit using
+/// caller-selected `backend`, returning `Ok(None)` when its SAD falls below
+/// `sad_threshold`.
 ///
 /// # Errors
-/// Returns the same arithmetic errors as [`optflow_unit_8x8_u16`].
+/// Returns [`ReconError`] if the optical-flow solve overflows.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u16_with(

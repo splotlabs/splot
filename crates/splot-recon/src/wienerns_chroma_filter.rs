@@ -311,11 +311,11 @@ pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: Recon
     )
 }
 
-/// Applies [`wiener_ns_filter_chroma_block_padded_into`] using startup-selected
+/// Applies [`wiener_ns_filter_chroma_block_padded_into_with`] using startup-selected
 /// `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`wiener_ns_filter_chroma_block_padded_into`].
+/// Returns the same errors as [`wiener_ns_filter_chroma_block_padded_into_with`].
 #[inline]
 pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
     backend: SimdBackend,

@@ -64,7 +64,7 @@ pub fn apply_film_grain<T: ReconSample>(
     )
 }
 
-/// [`apply_film_grain_into`] using the caller's startup-selected static
+/// [`apply_film_grain`] using the caller's startup-selected static
 /// SIMD backend `backend`.
 ///
 /// # Errors

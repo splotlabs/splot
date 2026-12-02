@@ -113,7 +113,7 @@ impl PreparedWarpPrediction {
     /// Validates the invariant warp parameters and derives the § 7.13.3.21 shear.
     ///
     /// `block_x` and `block_y` in `params` are the initial section coordinates;
-    /// [`Self::predict_block_into`] accepts each reused section's coordinates.
+    /// [`Self::predict_block_into_with`] accepts each reused section's coordinates.
     ///
     /// # Errors
     /// Returns [`ReconError`] for invalid bounds, scaling, subsampling, or shear.

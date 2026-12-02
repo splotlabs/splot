@@ -486,7 +486,7 @@ pub fn cdef_filter_sample(
 }
 
 /// Side length of the padded per-block scratch consumed by
-/// [`cdef_filter_block_interior_to`]: an 8x8 block plus the § 7.18.3
+/// [`cdef_filter_block_interior_to_valid_stride_with`]: an 8x8 block plus the § 7.18.3
 /// `Cdef_Directions` tap reach of 2 on every side.
 pub const CDEF_PADDED_SIDE: usize = 12;
 
@@ -520,7 +520,7 @@ pub const CDEF_PAIR_SEGMENT_STRIDE: usize = 8 * CDEF_SEGMENT_BLOCKS + 8;
 /// [`CDEF_SEGMENT_BLOCK_AREA`] for the chroma-pair segment scratch.
 pub const CDEF_PAIR_SEGMENT_BLOCK_AREA: usize = u8::MAX as usize + 3 * CDEF_PAIR_SEGMENT_STRIDE + 8;
 
-/// Per-block § 7.18.3 filter constants for [`cdef_filter_block_interior_to`].
+/// Per-block § 7.18.3 filter constants for [`cdef_filter_block_interior_to_valid_stride_with`].
 #[derive(Clone, Copy, Debug)]
 pub struct CdefBlockFilter {
     /// Bit-depth-scaled (and, for luma, variance-adjusted) primary strength.
@@ -1463,7 +1463,7 @@ fn cdef_publish_row<E: Copy>(lanes: &[E; 8], w: usize, out: &mut [E]) -> Option<
 }
 
 /// Lanes per padded row of the interleaved chroma-pair scratch consumed by
-/// [`cdef_filter_block_chroma_pair`]: four block columns plus the tap reach of
+/// [`cdef_filter_block_chroma_pair_with`]: four block columns plus the tap reach of
 /// two on each side, two planes deep.
 pub const CDEF_PAIR_STRIDE: usize = 16;
 
@@ -1471,7 +1471,7 @@ pub const CDEF_PAIR_STRIDE: usize = 16;
 /// U and four V samples, U and V alternating.
 pub const CDEF_PAIR_OUTPUT: usize = 32;
 
-/// Variant of [`cdef_filter_block_chroma_pair`] using the caller's
+/// Variant of [`cdef_filter_block_chroma_pair_with`] using the caller's
 /// startup-selected SIMD backend `backend`.
 #[inline]
 pub fn cdef_filter_block_chroma_pair_with(

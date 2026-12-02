@@ -168,7 +168,7 @@ impl CdefLumaSegment {
 }
 
 /// The tap rows of one row segment of both chroma planes, interleaved as
-/// for [`cdef_filter_block_chroma_pair`] at [`CDEF_PAIR_SEGMENT_STRIDE`]
+/// for [`cdef_filter_block_chroma_pair_with`] at [`CDEF_PAIR_SEGMENT_STRIDE`]
 /// lanes per row, and for each 4x4 block the larger of its two planes'
 /// window ranges (greatest minus least sample).
 pub struct CdefPairSegment {
@@ -637,7 +637,7 @@ fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] 
     [eighth(0), eighth(8), eighth(PAIR_SPAN - 8)]
 }
 
-/// [`cdef_filter_block_chroma_pair`] for block `block` of `segment`. The
+/// [`cdef_filter_block_chroma_pair_with`] for block `block` of `segment`. The
 /// block's window range selects the kernel: the linear kernel, which skips
 /// `constrain`, when `cdef_window_mode` calls the range linear; its `CLAMP`
 /// mode, which clips each tap to the centre -/+ strength, when it calls it
@@ -1253,7 +1253,7 @@ impl CdefUnitFilters {
 
     /// Whether every luma filter of the unit, over every variance, fits the
     /// 32-lane kernel of 8-bit samples, so that a segment gathered with
-    /// [`CdefLumaSegment::gather_bytes`] filters.
+    /// [`CdefLumaSegment::gather_bytes_with`] filters.
     pub fn luma_bytes_suffice(&self) -> bool {
         self.luma_bytes
     }
@@ -1319,7 +1319,7 @@ pub(crate) fn cdef_filter_segment<T: crate::ReconSample>(
     )
 }
 
-/// Variant of [`cdef_filter_segment`] using the caller's startup-selected
+/// Variant of [`cdef_filter_segment_with`] using the caller's startup-selected
 /// SIMD backend `backend`. Kept out of line: inlined into its one caller, the
 /// block loop sits deep enough that LLVM rates the call of the direction
 /// kernel, a `kernel!` body that can only be `#[inline]`, cold and leaves it

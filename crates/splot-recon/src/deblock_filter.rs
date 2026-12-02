@@ -5,7 +5,7 @@
 //!
 //! This module implements the scheduler-free per-edge AV2 deblocking primitives
 //! ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)):
-//! the § 7.17.7.1 sample filter ([`deblock_sample_filter`], `#s-7-17-7-1`), which
+//! the § 7.17.7.1 sample filter (`deblock_sample_filter`, `#s-7-17-7-1`), which
 //! modifies up to `maxWidthNeg` samples on the previous (`p`) side and
 //! `Max(maxWidthNeg, maxWidthPos)` samples on the current (`q`) side using the
 //! `deltaM2` ramp, the `Q_Thresh_Mults` / `W_Mult` § 9.2 weights, `Round2`, and
@@ -141,13 +141,13 @@ pub fn deblock_sample_filter<T: ReconSample>(
     deblock_sample_filter_inner(line, params, 1)
 }
 
-/// Applies [`deblock_sample_filter`] directly to samples separated by `stride`.
+/// Applies `deblock_sample_filter` directly to samples separated by `stride`.
 ///
 /// `params.boundary` is the index of `q0` in `samples`. This is the same sample
 /// process as the contiguous API, without gathering a perpendicular line first.
 ///
 /// # Errors
-/// Returns the same errors as [`deblock_sample_filter`] when the storage type,
+/// Returns the same errors as `deblock_sample_filter` when the storage type,
 /// widths, or strided sample span are invalid.
 #[cfg(any(test, feature = "test-oracle"))]
 #[inline]
@@ -329,7 +329,7 @@ fn deblock_sample_filter_inner_lanes<T: ReconSample>(
 /// `filter_size` is the § 7.17.4 maximum filter size (a transform dimension);
 /// `is_chroma` is the spec `plane != 0`; `sb_edge` is whether the edge is at a
 /// super-block boundary. The result is the pair of caller-resolved widths the
-/// § 7.17.7.1 sample filter ([`deblock_sample_filter`]) takes as `max_width_neg`
+/// § 7.17.7.1 sample filter (`deblock_sample_filter`) takes as `max_width_neg`
 /// / `max_width_pos`.
 ///
 /// `maxWidthPos` is `1` for `filter_size <= 4`, `3` for `8`, `is_chroma ? 4 : 6`
@@ -397,7 +397,7 @@ pub const fn deblock_side_threshold_index(lvl: u32, bit_depth: BitDepth) -> usiz
 /// quantizer-value lookup; [`quantizer_value`](crate::quantizer_value)), and
 /// `side = Max(side_threshold + (1 << (12 - BitDepth)), 0) >> (13 - BitDepth)`.
 /// `qThr` is the threshold the § 7.17.7.1 sample filter
-/// ([`deblock_sample_filter`]) takes as `q_thr`; `side` is the side threshold the
+/// (`deblock_sample_filter`) takes as `q_thr`; `side` is the side threshold the
 /// § 7.17.7.2 filter-choice process uses.
 ///
 /// The computation is total and panic-free: the quantizer lookup is total, and
@@ -456,7 +456,7 @@ pub struct DeblockFilterChoice {
 /// `q_thr` or `side_thr` is `0`.
 ///
 /// `s` / `t` are read-only; this is the width decision that the § 7.17.7.1
-/// [`deblock_sample_filter`] consumes, not the sample modification.
+/// `deblock_sample_filter` consumes, not the sample modification.
 ///
 /// The computation is total and panic-free: every sample access stays within the
 /// `[boundary - maxSamplesNeg, boundary + maxSamplesPos - 1]` window (with the

@@ -485,7 +485,7 @@ fn duplicate_columns_lanes<S: Simd>(simd: S, src: &[i32], dst: &mut [i32]) {
     }
 }
 
-/// Applies [`duplicate_columns`] using `backend`.
+/// Writes each source sample twice into `dst` using `backend`.
 #[inline]
 pub(crate) fn duplicate_columns_with(backend: SimdBackend, src: &[i32], dst: &mut [i32]) {
     splot_core::with_simd!(backend, simd => duplicate_columns_lanes(simd, src, dst));

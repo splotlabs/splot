@@ -85,7 +85,7 @@ fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     }
 }
 
-/// Samples [`sum_samples`] adds: `u8`, `u16` and non-negative `i16`, each
+/// Samples [`sum_samples_with`] adds: `u8`, `u16` and non-negative `i16`, each
 /// widened to `u16` lanes.
 pub trait SummedSample: Copy + Default {
     #[doc(hidden)]
