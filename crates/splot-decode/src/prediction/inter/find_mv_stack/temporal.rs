@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
+use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, ReferenceOrder};
 use splot_recon::math::{round2_signed, round2_signed_i32};
 use std::ops::Range;
 use std::sync::Arc;
@@ -1719,29 +1719,14 @@ pub(crate) fn tip_reference_pair_from_hints(
     ref_order_hints: &[Option<u32>],
 ) -> Option<TipReferencePair> {
     let current = i32::try_from(current_order_hint).ok()?;
-    let mut sorted_buffer = [(0usize, 0i32); MAX_SORTED_REFS];
-    let sorted_len = sorted_reference_hints(ref_order_hints, &mut sorted_buffer);
-    let sorted = &sorted_buffer[..sorted_len];
-    let past_index = sorted
-        .iter()
-        .rposition(|&(_, hint)| super::super::get_relative_dist(hint, current) < 0)?;
-    let has_future = sorted
-        .iter()
-        .any(|&(_, hint)| super::super::get_relative_dist(hint, current) > 0);
-    let future_index = if has_future {
-        past_index.checked_add(1)?
-    } else {
-        past_index.checked_sub(1)?
-    };
-    let &(past_ref, past_hint) = sorted.get(past_index)?;
-    let &(future_ref, future_hint) = sorted.get(future_index)?;
+    let mut sorted_buffer = [(0usize, 0u32); MAX_SORTED_REFS];
+    let order = reference_order(ref_order_hints, current_order_hint, &mut sorted_buffer);
+    let [(past_ref, past_hint), (future_ref, future_hint)] = order.tip_pair()?;
+    let past_hint = i32::try_from(past_hint).ok()?;
+    let future_hint = i32::try_from(future_hint).ok()?;
     let past_offset = super::super::get_relative_dist(current, past_hint);
     let future_offset = super::super::get_relative_dist(current, future_hint);
-    let ref_offset = if has_future {
-        super::super::get_relative_dist(future_hint, past_hint)
-    } else {
-        super::super::get_relative_dist(past_hint, future_hint)
-    };
+    let ref_offset = super::super::get_relative_dist(future_hint, past_hint).abs();
     Some(TipReferencePair {
         past_ref: i8::try_from(past_ref).ok()?,
         future_ref: i8::try_from(future_ref).ok()?,
@@ -1751,33 +1736,26 @@ pub(crate) fn tip_reference_pair_from_hints(
     })
 }
 
-/// Reference slots AV2 § 6.8.2 `NUM_REF_FRAMES` allows, so the sort fits a
-/// caller's array and needs no heap.
-const MAX_SORTED_REFS: usize = 8;
+/// Reference indices through the special TIP reference.
+const MAX_SORTED_REFS: usize = TIP_REF_FRAME as usize + 1;
 
-fn sorted_reference_hints(
+fn reference_order<'a>(
     ref_order_hints: &[Option<u32>],
-    out: &mut [(usize, i32); MAX_SORTED_REFS],
-) -> usize {
+    current: u32,
+    out: &'a mut [(usize, u32); MAX_SORTED_REFS],
+) -> ReferenceOrder<'a> {
     let mut len = 0;
     for (index, hint) in ref_order_hints.iter().copied().enumerate() {
         if len == MAX_SORTED_REFS {
             break;
         }
-        let Some(hint) = hint.and_then(|hint| i32::try_from(hint).ok()) else {
+        let Some(hint) = hint.filter(|&hint| i32::try_from(hint).is_ok()) else {
             continue;
         };
         out[len] = (index, hint);
-        len = len.saturating_add(1);
+        len += 1;
     }
-    for i in 0..len {
-        for j in i + 1..len {
-            if super::super::get_relative_dist(out[j].1, out[i].1) < 0 {
-                out.swap(i, j);
-            }
-        }
-    }
-    len
+    ReferenceOrder::new(&mut out[..len], current)
 }
 
 fn fill_temporal_sampling_gaps(

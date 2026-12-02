@@ -257,6 +257,48 @@ pub fn get_relative_dist(a: i32, b: i32) -> i32 {
     }
 }
 
+/// Reference indices and order hints in the AV2 § 7.9.1 `sortRef` order.
+#[derive(Debug)]
+pub struct ReferenceOrder<'a> {
+    /// Each reference retains its caller's index.
+    pub sorted: &'a [(usize, u32)],
+    /// The position of the final past reference in `sorted` (`curIdx`).
+    pub past_index: Option<usize>,
+    current: u32,
+}
+
+impl<'a> ReferenceOrder<'a> {
+    /// Orders the available references using the specified swaps, including their tie order.
+    pub fn new(refs: &'a mut [(usize, u32)], current: u32) -> Self {
+        for i in 0..refs.len() {
+            for j in i + 1..refs.len() {
+                if refs[j].1 < refs[i].1 {
+                    refs.swap(i, j);
+                }
+            }
+        }
+        let past_index = refs.iter().rposition(|&(_, hint)| hint < current);
+        Self {
+            sorted: refs,
+            past_index,
+            current,
+        }
+    }
+
+    /// The closest past reference and its TIP partner from § 7.9.1.
+    #[must_use]
+    pub fn tip_pair(&self) -> Option<[(usize, u32); 2]> {
+        let past = self.past_index?;
+        let &(_, last) = self.sorted.last()?;
+        let partner = if last > self.current {
+            past.checked_add(1)?
+        } else {
+            past.checked_sub(1)?
+        };
+        Some([*self.sorted.get(past)?, *self.sorted.get(partner)?])
+    }
+}
+
 /// `first_slot_with_ref( i )` (AV2 v1.0.0 § 7.7): `true` when slot `i` is the lowest-indexed
 /// valid slot holding its distinct decoded frame (deduplicated by `RefCounter`).
 fn first_slot_with_ref(slots: &[RefSlot], i: usize) -> bool {
@@ -711,6 +753,16 @@ mod tests {
         let res = get_ref_frames(&input, false);
         assert_eq!(res.num_total_refs, 0);
         assert!(res.ref_frame_idx.is_empty());
+    }
+
+    #[test]
+    fn tip_partner_at_the_current_hint_depends_on_a_later_reference() {
+        let mut refs = [(1, 10), (4, 9), (0, 7), (3, 12)];
+        let order = ReferenceOrder::new(&mut refs, 10);
+        assert_eq!(order.tip_pair(), Some([(4, 9), (1, 10)]));
+
+        let order = ReferenceOrder::new(&mut refs[..3], 10);
+        assert_eq!(order.tip_pair(), Some([(4, 9), (0, 7)]));
     }
 
     /// AV2 § 7.7 / § 5.18.3.1 — `get_relative_dist` clamps and handles the RESTRICTED_OH arms.

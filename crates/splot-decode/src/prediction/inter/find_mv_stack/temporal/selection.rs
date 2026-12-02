@@ -3,7 +3,7 @@
 
 use super::{
     MAX_FRAME_DISTANCE, MotionFieldLayout, TemporalMotionFieldMetadata, TemporalProjectionConfig,
-    sorted_reference_hints,
+    reference_order,
 };
 use crate::reference::buffer::RefSlots;
 
@@ -161,24 +161,19 @@ pub(super) fn projection_queue(
     ref_motion_fields: &[Option<TemporalMotionFieldMetadata>],
     ref_motion_layouts: &[Option<MotionFieldLayout>],
 ) -> ProjectionQueue {
-    let mut sorted_buffer = [(0usize, 0i32); super::MAX_SORTED_REFS];
-    let sorted_len = sorted_reference_hints(ref_order_hints, &mut sorted_buffer);
-    let mut sorted_slots = [0usize; super::MAX_SORTED_REFS];
-    for (slot, &(index, _)) in sorted_slots.iter_mut().zip(&sorted_buffer[..sorted_len]) {
-        *slot = index;
-    }
-    let sorted = &sorted_slots[..sorted_len];
+    let mut sorted_buffer = [(0usize, 0u32); super::MAX_SORTED_REFS];
+    let order = reference_order(
+        ref_order_hints,
+        current_hint.min(i32::MAX as u32),
+        &mut sorted_buffer,
+    );
+    let sorted = order.sorted;
     let stack = reference_stack(ref_frame_idx, ref_order_hints, ref_motion_fields);
     if stack.len() < 2 {
         return ProjectionQueue::default();
     }
 
-    let cur_idx = sorted
-        .iter()
-        .rposition(|&index| {
-            ref_order_hints[index].is_some_and(|hint| relative_distance(hint, current_hint) < 0)
-        })
-        .map_or(-1, |index| index as isize);
+    let cur_idx = order.past_index.map_or(-1, |i| i as isize);
     let mut checked = RefSlots::<[bool; 2]>::default();
     checked.extend_within(core::iter::repeat_n([false; 2], ref_order_hints.len()));
     let mut queue = ProjectionQueue::default();
@@ -213,28 +208,9 @@ pub(super) fn projection_queue(
         let _ = queue.push(projection);
     };
 
-    let past_count = sorted
-        .iter()
-        .filter(|&&index| {
-            ref_order_hints[index].is_some_and(|hint| relative_distance(hint, current_hint) < 0)
-        })
-        .count();
-    let future_count = sorted
-        .iter()
-        .filter(|&&index| {
-            ref_order_hints[index].is_some_and(|hint| relative_distance(hint, current_hint) > 0)
-        })
-        .count();
     if config.enable_tip
-        && ((past_count > 0 && future_count > 0) || past_count >= 2)
-        && cur_idx >= 0
+        && let Some([(past, _), (future, _)]) = order.tip_pair()
     {
-        let past = sorted[cur_idx as usize];
-        let future = if future_count > 0 {
-            sorted[cur_idx as usize + 1]
-        } else {
-            sorted[cur_idx as usize - 1]
-        };
         let past_depth = stack.iter().position(|&index| index == past).unwrap_or(0);
         let future_depth = stack.iter().position(|&index| index == future).unwrap_or(0);
         let (start, target) = if past_depth > future_depth {
@@ -260,7 +236,7 @@ pub(super) fn projection_queue(
     for group in 0..2isize {
         let past = usize::try_from(cur_idx - group)
             .ok()
-            .and_then(|position| sorted.get(position).copied())
+            .and_then(|position| sorted.get(position).map(|&(index, _)| index))
             .filter(|&index| {
                 let hint = ref_order_hints[index].unwrap_or(0);
                 reference_motion_field(index, ref_frame_idx, ref_motion_fields)
@@ -268,7 +244,7 @@ pub(super) fn projection_queue(
             });
         let future = usize::try_from(cur_idx + 1 + group)
             .ok()
-            .and_then(|position| sorted.get(position).copied())
+            .and_then(|position| sorted.get(position).map(|&(index, _)| index))
             .filter(|&index| {
                 let hint = ref_order_hints[index].unwrap_or(0);
                 reference_motion_field(index, ref_frame_idx, ref_motion_fields)
@@ -306,7 +282,7 @@ pub(super) fn projection_queue(
     for position in [cur_idx, cur_idx - 1] {
         if let Some(ref_index) = usize::try_from(position)
             .ok()
-            .and_then(|position| sorted.get(position).copied())
+            .and_then(|position| sorted.get(position).map(|&(index, _)| index))
         {
             add(
                 TemporalProjection {
