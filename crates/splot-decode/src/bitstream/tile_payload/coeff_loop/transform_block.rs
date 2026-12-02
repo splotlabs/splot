@@ -33,7 +33,7 @@ use super::quant_pass::CoeffQuantPassError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState, next_tcq_state,
 };
-use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantInput, CoeffReadQuantState};
+use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantState};
 use super::scan_walk::CoeffScanEntry;
 use super::sign_symbol::{
     CoeffSignSourceDeriveConfig, derive_coeff_sign_source, read_preflighted_nonzero_coeff_sign,
@@ -982,15 +982,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             let index = eob - scan_index - 1;
             symbols.end_bypass_run(run);
             let read = read_quant
-                .read_one(
-                    symbols,
-                    index,
-                    CoeffReadQuantInput {
-                        entry,
-                        level,
-                        max_level,
-                    },
-                )
+                .read_remainder(symbols, index, pos, level)
                 .map_err(CoeffQuantPassError::from)?;
             run = symbols.bypass_run();
             level_sum = level_sum.saturating_add(read);
@@ -1041,14 +1033,8 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         let dc_quant = if level + u32::from(TCQ) < max_lf {
             level
         } else {
-            let entry = CoeffScanEntry::new(0, pos, pos >> wl, pos & col_mask);
-            let input = CoeffReadQuantInput {
-                entry,
-                level,
-                max_level: max_lf,
-            };
             read_quant
-                .read_one(symbols, index, input)
+                .read_remainder(symbols, index, pos, level)
                 .map_err(CoeffQuantPassError::from)?
         };
         quant_state.set_dc_sign(sign);
@@ -1073,15 +1059,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         );
         let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, source)?;
         let read = read_quant
-            .read_one(
-                symbols,
-                index,
-                CoeffReadQuantInput {
-                    entry,
-                    level,
-                    max_level,
-                },
-            )
+            .read_one(symbols, index, pos, level, max_level)
             .map_err(CoeffQuantPassError::from)?;
         quant_state.set_tcq_q0(facts.dc_q0);
         let signed_quant = quant_state
