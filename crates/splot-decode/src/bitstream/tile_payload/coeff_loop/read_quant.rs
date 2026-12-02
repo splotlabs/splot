@@ -8,7 +8,6 @@
 use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
 
-use super::quant_state::CoeffQuantReadInput;
 use super::scan_walk::CoeffScanEntry;
 
 const MIN_M: u32 = 1;
@@ -79,10 +78,10 @@ impl CoeffReadQuantState {
         symbols: &mut SymbolDecoder<'_>,
         index: usize,
         input: CoeffReadQuantInput,
-    ) -> Result<CoeffQuantReadInput, CoeffReadQuantError> {
+    ) -> Result<u32, CoeffReadQuantError> {
         let threshold = quant_threshold(index, input.max_level, self.allow_tcq)?;
         if input.level < threshold {
-            return Ok(CoeffQuantReadInput { quant: input.level });
+            return Ok(input.level);
         }
         let owned = symbols.clone();
         let (owned, read) = self.read_remainder(owned, index, input);
@@ -96,10 +95,7 @@ impl CoeffReadQuantState {
         symbols: SymbolDecoder<'a>,
         index: usize,
         input: CoeffReadQuantInput,
-    ) -> (
-        SymbolDecoder<'a>,
-        Result<CoeffQuantReadInput, CoeffReadQuantError>,
-    ) {
+    ) -> (SymbolDecoder<'a>, Result<u32, CoeffReadQuantError>) {
         let mut owned = symbols;
         let read = self.read_remainder_on_snapshot(index, input, &mut owned);
         (owned, read)
@@ -115,7 +111,7 @@ impl CoeffReadQuantState {
         index: usize,
         input: CoeffReadQuantInput,
         symbols: &mut SymbolDecoder<'_>,
-    ) -> Result<CoeffQuantReadInput, CoeffReadQuantError> {
+    ) -> Result<u32, CoeffReadQuantError> {
         let lvl_shift = u32::from(input.entry.pos() == 0 && self.is_hidden);
         let pred_level = self.hr_level_avg >> lvl_shift;
         let m = get_msb(pred_level).clamp(MIN_M, MAX_M);
@@ -175,7 +171,7 @@ impl CoeffReadQuantState {
             .ok_or_else(|| quant_overflow(index, "quant + x << allowTcq"))?;
         self.hr_level_avg = next_hr;
 
-        Ok(CoeffQuantReadInput { quant })
+        Ok(quant)
     }
 }
 
