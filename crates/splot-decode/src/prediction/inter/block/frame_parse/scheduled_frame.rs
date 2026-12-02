@@ -359,6 +359,12 @@ mod tests {
             1
         );
         let mut deferred_cont = None;
+        assert!(jobs_cont.parse_tile(jobs_cont.len(), || true).is_err());
+        assert_eq!(
+            progress_cont.cell().current(),
+            0,
+            "only the frame owner can cancel sibling tiles after a parse error"
+        );
         for tile in 0..jobs_cont.len() {
             if let TileParseOutcome::FrameDone(done) = jobs_cont.parse_tile(tile, || true)? {
                 deferred_cont = Some(done);
