@@ -348,19 +348,15 @@ pub(crate) fn palette_color_index_context(
     col: usize,
 ) -> Result<(usize, &'static ColorOrder), u8> {
     let at = row * stride + col;
-    let (left, top, diagonal) = match (row, col) {
-        (0, 0) => (0, 0, 0),
-        (0, _) => (color_map[at - 1], color_map[at - 1], color_map[at - 1]),
-        (_, 0) => (
-            color_map[at - stride],
-            color_map[at - stride],
-            color_map[at - stride],
-        ),
-        _ => (
+    let [left, top, diagonal] = match (row, col) {
+        (0, 0) => [0; 3],
+        (0, _) => [color_map[at - 1]; 3],
+        (_, 0) => [color_map[at - stride]; 3],
+        _ => [
             color_map[at - 1],
             color_map[at - stride],
             color_map[at - stride - 1],
-        ),
+        ],
     };
     let (context, order) = COLOR_CONTEXTS
         .get(usize::from(left))
