@@ -211,7 +211,7 @@ impl ExtendedLayerSelection {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LayerDependencyFilter {
+struct LayerDependencyFilter {
     temporal: TemporalLayerSelection,
     embedded: EmbeddedLayerSelection,
     max_mlayer_id: EmbeddedLayerId,
@@ -258,7 +258,7 @@ impl LayerDependencyFilter {
         filter
     }
 
-    pub(crate) fn set_output_tlayer_masks(&mut self, masks: [u8; 8]) {
+    fn set_output_tlayer_masks(&mut self, masks: [u8; 8]) {
         self.output_tlayer_masks = masks;
         self.recompute_masks();
     }
@@ -353,18 +353,15 @@ pub(crate) struct ActiveLayerFilter {
 impl ActiveLayerFilter {
     #[cfg(test)]
     pub(crate) fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
-        Self::new_with_extended(temporal, embedded, ExtendedLayerSelection::All)
+        Self::new_with_selections(
+            temporal,
+            embedded,
+            ExtendedLayerSelection::All,
+            OperatingPointSelection::None,
+        )
     }
 
-    pub(crate) fn new_with_extended(
-        temporal: TemporalLayerSelection,
-        embedded: EmbeddedLayerSelection,
-        extended: ExtendedLayerSelection,
-    ) -> Self {
-        Self::new_with_selections(temporal, embedded, extended, OperatingPointSelection::None)
-    }
-
-    pub(crate) fn new_with_selections(
+    fn new_with_selections(
         temporal: TemporalLayerSelection,
         embedded: EmbeddedLayerSelection,
         extended: ExtendedLayerSelection,
@@ -440,10 +437,10 @@ impl ActiveLayerFilter {
     }
 
     pub(crate) fn observe_envelope(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
-        if OperatingPointTracker::accepts(&envelope) && self.ops.is_some() {
-            if let Some(ops) = &mut self.ops {
-                ops.apply_obu(envelope)?;
-            }
+        if OperatingPointTracker::accepts(&envelope)
+            && let Some(ops) = &mut self.ops
+        {
+            ops.apply_obu(envelope)?;
             self.sync_ops_masks();
             return Ok(());
         }
@@ -456,18 +453,8 @@ impl ActiveLayerFilter {
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         if let Ok(general) = parse_sequence_header_general(&mut reader) {
-            let xlayer = envelope.header.extended_layer_id;
-            let masks = self.ops.as_ref().and_then(|ops| {
-                ops.resolved_entries()
-                    .iter()
-                    .find(|(id, _)| *id == xlayer)
-                    .map(|(_, masks)| *masks)
-            });
-            let filter = self.filter_for_mut(xlayer);
-            if let Some(masks) = masks {
-                filter.set_output_tlayer_masks(masks);
-            }
-            filter.apply_sequence_general(&general);
+            self.filter_for_mut(envelope.header.extended_layer_id)
+                .apply_sequence_general(&general);
         }
         Ok(())
     }
@@ -484,9 +471,6 @@ impl ActiveLayerFilter {
                 filter.reset_default_output_masks();
             }
             return;
-        }
-        for (id, filter) in self.first.iter_mut().chain(self.rest.iter_mut()) {
-            ops.apply_masks_to_filter(*id, filter);
         }
         let entries: Vec<(ExtendedLayerId, [u8; 8])> = ops.resolved_entries().to_vec();
         for (xlayer, masks) in entries {
@@ -1633,9 +1617,7 @@ pub(crate) fn classify_obu(
 
     match header.obu_type {
         ObuType::Padding => Ok(DecodePlannedObuRole::Global),
-        obu_type if obu_type.is_tile_group() && is_tile_group_continuation(envelope) => {
-            Ok(DecodePlannedObuRole::FrameContinuation)
-        }
+        _ if is_tile_group_continuation(&envelope) => Ok(DecodePlannedObuRole::FrameContinuation),
         ObuType::ClosedLoopKey | ObuType::OpenLoopKey => Ok(DecodePlannedObuRole::FrameCandidate),
         ObuType::LeadingTileGroup
         | ObuType::RegularTileGroup
@@ -1665,69 +1647,6 @@ pub(crate) fn classify_obu(
         ObuType::Msdo | ObuType::Reserved0 | ObuType::Reserved(_) | ObuType::TemporalDelimiter => {
             Ok(DecodePlannedObuRole::Global)
         }
-    }
-}
-
-/// The OBUs of `bytes` from absolute offset `from` to `end`, planned again as
-/// the planner planned them; the first one gets plan index `index`.
-struct Replan<'a, F> {
-    cursor: AnnexBObuCursor<'a>,
-    index: u64,
-    source_kind: DecodeObuSourceKind,
-    ivf_frame: Option<DecodeIvfFrameContext>,
-    layer_filter: F,
-}
-
-impl<'a, F> Replan<'a, F> {
-    fn new(
-        bytes: SourceBytes<'a>,
-        from: u64,
-        end: u64,
-        index: u64,
-        ivf_frame: Option<DecodeIvfFrameContext>,
-        layer_filter: F,
-    ) -> Self {
-        Self {
-            layer_filter,
-            cursor: AnnexBObuCursor::new(
-                bytes.get(from, end).unwrap_or_default(),
-                ByteOffset::new(from),
-            ),
-            index,
-            source_kind: if ivf_frame.is_some() {
-                DecodeObuSourceKind::Ivf
-            } else {
-                DecodeObuSourceKind::AnnexB
-            },
-            ivf_frame,
-        }
-    }
-}
-
-impl<F: core::borrow::BorrowMut<ActiveLayerFilter>> Iterator for Replan<'_, F> {
-    type Item = Result<DecodePlannedObu>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let envelope = match self.cursor.next_obu() {
-            Ok(envelope) => envelope?,
-            Err(error) => {
-                self.cursor = AnnexBObuCursor::new(&[], ByteOffset::new(0));
-                return Some(Err(DecodeError::MalformedSource {
-                    issue: issue_from_core_error(
-                        DecodeSourceIssueKind::AnnexBParseError,
-                        None,
-                        &error,
-                    ),
-                }));
-            }
-        };
-        let index = self.index;
-        self.index += 1;
-        Some(
-            classify_obu(envelope, self.layer_filter.borrow_mut()).map(|role| {
-                DecodePlannedObu::new(index, self.source_kind, self.ivf_frame, envelope, role)
-            }),
-        )
     }
 }
 
@@ -1770,16 +1689,28 @@ impl CandidateScan {
         limits: crate::DecodeLimits,
     ) -> Result<Option<DecodePlannedObu>> {
         let from = self.resume.max(bytes.base());
-        let replan = Replan::new(
-            bytes,
-            from,
-            bytes.end(),
-            self.index,
-            ivf_frame,
-            &mut self.layer_filter,
+        let mut cursor = AnnexBObuCursor::new(
+            bytes.get(from, bytes.end()).unwrap_or_default(),
+            ByteOffset::new(from),
         );
-        for planned in replan {
-            let planned = planned?;
+        let source_kind = if ivf_frame.is_some() {
+            DecodeObuSourceKind::Ivf
+        } else {
+            DecodeObuSourceKind::AnnexB
+        };
+        while let Some(envelope) =
+            cursor
+                .next_obu()
+                .map_err(|error| DecodeError::MalformedSource {
+                    issue: issue_from_core_error(
+                        DecodeSourceIssueKind::AnnexBParseError,
+                        None,
+                        &error,
+                    ),
+                })?
+        {
+            let role = classify_obu(envelope, &mut self.layer_filter)?;
+            let planned = DecodePlannedObu::new(self.index, source_kind, ivf_frame, envelope, role);
             if is_coded_frame_obu(planned.header.obu_type) {
                 self.saw_any_frame = true;
             }
@@ -1809,37 +1740,40 @@ pub(crate) fn tile_group_continuations<'a>(
             .saturating_add(u64::from(frame.frame_payload_size))
             .min(bytes.end())
     });
-    let temporal_selection = TemporalLayerSelection::Target(candidate.header.temporal_layer_id);
-    let embedded_selection = EmbeddedLayerSelection::Target(candidate.header.embedded_layer_id);
-    let extended_selection = ExtendedLayerSelection::Target(candidate.header.extended_layer_id);
-    Replan::new(
-        bytes,
-        candidate.end(),
-        end,
-        candidate.index + 1,
-        candidate.ivf_frame,
-        ActiveLayerFilter::new_with_extended(
-            temporal_selection,
-            embedded_selection,
-            extended_selection,
-        ),
-    )
-    .map_while(Result::ok)
-    .filter(|planned| planned.obu_type() != ObuType::Padding)
-    .take_while(move |planned| {
-        planned.role.is_frame_continuation()
-            && planned.obu_type() == candidate.obu_type()
-            && planned.header.temporal_layer_id == candidate.header.temporal_layer_id
-            && planned.header.embedded_layer_id == candidate.header.embedded_layer_id
-            && planned.header.extended_layer_id == candidate.header.extended_layer_id
-    })
+    let from = candidate.end();
+    let mut cursor = AnnexBObuCursor::new(
+        bytes.get(from, end).unwrap_or_default(),
+        ByteOffset::new(from),
+    );
+    core::iter::from_fn(move || cursor.next_obu().ok().flatten())
+        .enumerate()
+        .filter(|(_, envelope)| envelope.header.obu_type != ObuType::Padding)
+        .take_while(move |(_, envelope)| {
+            let header = envelope.header;
+            header.obu_type == candidate.obu_type()
+                && header.temporal_layer_id == candidate.header.temporal_layer_id
+                && header.embedded_layer_id == candidate.header.embedded_layer_id
+                && header.extended_layer_id == candidate.header.extended_layer_id
+                && is_tile_group_continuation(envelope)
+        })
+        .map(move |(offset, envelope)| {
+            DecodePlannedObu::new(
+                candidate.index + 1 + offset as u64,
+                candidate.source_kind,
+                candidate.ivf_frame,
+                envelope,
+                DecodePlannedObuRole::FrameContinuation,
+            )
+        })
 }
 
-fn is_tile_group_continuation(envelope: ObuEnvelope<'_>) -> bool {
-    envelope
-        .payload
-        .first()
-        .is_some_and(|first| first & 0x80 == 0)
+/// A tile group continues an open frame when its first payload bit is zero (§ 5.19).
+pub(crate) fn is_tile_group_continuation(envelope: &ObuEnvelope<'_>) -> bool {
+    envelope.header.obu_type.is_tile_group()
+        && envelope
+            .payload
+            .first()
+            .is_some_and(|first| first & 0x80 == 0)
 }
 
 fn unsupported(
