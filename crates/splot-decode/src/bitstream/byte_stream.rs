@@ -90,6 +90,7 @@ pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<
         let header = parse_ivf_header(bytes).map_err(malformed)?;
         let mut cursor = IvfFrameCursor::new(bytes, header);
         let mut warning = None;
+        let mut roles = Vec::new();
         loop {
             let frame = match cursor.next_frame_record() {
                 Ok(IvfFrameRead::Frame(frame)) => frame,
@@ -110,7 +111,9 @@ pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<
             options
                 .limits()
                 .ensure(DecodeLimitName::MaxIvfFrameRecords, frame.index as u64 + 1)?;
-            if let Some(error) = builder.read_obus(frame.payload, Some(ivf_frame_context(frame)))? {
+            if let Some(error) =
+                builder.read_obus(frame.payload, Some(ivf_frame_context(frame)), &mut roles)?
+            {
                 check_ivf_codec(header)?;
                 return Err(payload_error(Some(frame.index), &error));
             }
@@ -119,7 +122,7 @@ pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<
         builder.finish(warning.as_slice())
     } else {
         let mut builder = PlanBuilder::new(BitstreamFormat::AnnexB, input_len, options)?;
-        if let Some(error) = builder.read_obus(bytes, None)? {
+        if let Some(error) = builder.read_obus(bytes, None, &mut Vec::new())? {
             return Err(payload_error(None, &error));
         }
         builder.finish(&[])

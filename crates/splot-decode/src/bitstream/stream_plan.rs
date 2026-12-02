@@ -1279,8 +1279,7 @@ pub(crate) fn plan_stream(
                 return Err(payload_error(None, error));
             }
             for &obu in &partial.obus {
-                builder.begin_obu()?;
-                builder.push_obu(obu, None)?;
+                builder.push_parsed(obu, None)?;
                 if builder.first_unsupported.is_some() {
                     break;
                 }
@@ -1306,8 +1305,7 @@ pub(crate) fn plan_stream(
                 }
                 let context = Some(ivf_frame_context(frame));
                 for &obu in &parsed.obus {
-                    builder.begin_obu()?;
-                    builder.push_obu(obu, context)?;
+                    builder.push_parsed(obu, context)?;
                 }
             }
             builder.finish(&ivf.warnings)
@@ -1362,12 +1360,13 @@ impl PlanBuilder {
         })
     }
 
-    /// Returns an envelope parse error separately so the caller can check the IVF
-    /// codec before reporting a malformed frame payload. Planning errors stop the scan.
+    /// Stages roles until all payload envelopes parse. Returns an envelope error
+    /// separately so the caller can check the IVF codec before reporting it.
     pub(super) fn read_obus(
         &mut self,
         bytes: &[u8],
         frame: Option<DecodeIvfFrameContext>,
+        roles: &mut Vec<DecodePlannedObuRole>,
     ) -> Result<Option<splot_core::Error>> {
         let base = frame.map_or(
             ByteOffset::new(0),
@@ -1377,12 +1376,40 @@ impl PlanBuilder {
         while cursor.has_remaining() {
             self.begin_obu()?;
             match cursor.next_obu() {
-                Ok(Some(obu)) => self.push_obu(obu, frame)?,
+                Ok(Some(obu)) => {
+                    if let Some(role) = self.classify(obu)? {
+                        roles.push(role);
+                    }
+                }
                 Ok(None) => break,
                 Err(error) => return Ok(Some(error)),
             }
         }
+        if self.first_unsupported.is_none() {
+            let mut cursor = AnnexBObuCursor::new(bytes, base);
+            for role in roles.drain(..) {
+                match cursor.next_obu() {
+                    Ok(Some(obu)) => self.append(obu, role, frame),
+                    Ok(None) => break,
+                    Err(error) => return Ok(Some(error)),
+                }
+            }
+        } else {
+            roles.clear();
+        }
         Ok(None)
+    }
+
+    fn push_parsed(
+        &mut self,
+        obu: ObuEnvelope<'_>,
+        frame: Option<DecodeIvfFrameContext>,
+    ) -> Result<()> {
+        self.begin_obu()?;
+        if let Some(role) = self.classify(obu)? {
+            self.append(obu, role, frame);
+        }
+        Ok(())
     }
 
     // Check the OBU limit before the cursor reads a potentially malformed envelope.
@@ -1401,11 +1428,7 @@ impl PlanBuilder {
         Ok(())
     }
 
-    fn push_obu(
-        &mut self,
-        envelope: ObuEnvelope<'_>,
-        frame: Option<DecodeIvfFrameContext>,
-    ) -> Result<()> {
+    fn classify(&mut self, envelope: ObuEnvelope<'_>) -> Result<Option<DecodePlannedObuRole>> {
         if is_coded_frame_obu(envelope.header.obu_type) {
             self.saw_any_frame = true;
         }
@@ -1413,7 +1436,7 @@ impl PlanBuilder {
             Ok(role) => role,
             Err(DecodeError::UnsupportedStructure { unsupported }) => {
                 self.first_unsupported.get_or_insert(unsupported);
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
@@ -1431,6 +1454,15 @@ impl PlanBuilder {
                 self.frame_candidate_count,
             )?;
         }
+        Ok(self.first_unsupported.is_none().then_some(role))
+    }
+
+    fn append(
+        &mut self,
+        envelope: ObuEnvelope<'_>,
+        role: DecodePlannedObuRole,
+        frame: Option<DecodeIvfFrameContext>,
+    ) {
         let source_kind = match self.format {
             BitstreamFormat::AnnexB => DecodeObuSourceKind::AnnexB,
             BitstreamFormat::Ivf => DecodeObuSourceKind::Ivf,
@@ -1442,7 +1474,6 @@ impl PlanBuilder {
             envelope,
             role,
         ));
-        Ok(())
     }
 
     pub(super) fn finish(self, warnings: &[IvfWarning]) -> Result<DecodeStreamPlan> {
