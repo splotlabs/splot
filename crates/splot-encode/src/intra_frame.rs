@@ -1731,17 +1731,20 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let count = if self.candidate {
-            1
-        } else {
-            tx_choice::tx_type_candidates(self.preset).min(tx_types.len())
-        };
+        let count = tx_choice::tx_type_candidates(self.preset).min(tx_types.len());
         let inter = syntax.leaf_is_inter();
-        let ist_sets = match (self.candidate, inter) {
-            (true, _) => 0,
-            (false, true) => u8::from(self.preset.inter_ist && !self.trial),
-            (false, false) => self.preset.ist_sets,
+        let ist_sets = if inter {
+            u8::from(self.preset.inter_ist && !self.trial)
+        } else {
+            self.preset.ist_sets
         };
+        if self.candidate || (count == 1 && ist_sets == 0) {
+            let tx = TransformBlock {
+                tx_type: tx_types[0],
+                ..*tx
+            };
+            return self.code(syntax, &tx, prediction);
+        }
         let (ist_probe, ist_rd) = if inter {
             (4, self.preset.inter_ist_rd)
         } else {
@@ -1752,10 +1755,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             0 => count,
             keep => usize::from(keep).min(count),
         };
+        let offered = &tx_types[..count];
+        let ranked;
         let order = if keep < count {
-            self.model_order(syntax, tx, prediction, &tx_types[..count], keep)?
+            ranked = self.model_order(syntax, tx, prediction, offered, keep)?;
+            ranked.as_slice()
         } else {
-            tx_types[..count].to_vec()
+            offered
         };
         let scalar_types = (keep > 1 || ist_sets > 0) && !self.preset.tcq_type_trellis;
         let scalar = self.scalar;
