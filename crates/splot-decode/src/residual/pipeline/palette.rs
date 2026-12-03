@@ -8,14 +8,15 @@ use core::num::NonZeroU32;
 use splot_core::symbol::SymbolDecoder;
 
 use crate::bitstream::tile_payload::{
-    DecodeTileWorkUnit, GeneralIntraResidualError, PositionedLumaCoeffBlock, TileCdfSelector,
+    DecodeTileWorkUnit, GeneralIntraResidualError, PALETTE_MAX_SIZE, PositionedLumaCoeffBlock,
+    TileCdfSelector,
 };
 
 use super::transform_units::tx_size_log2;
 use super::{LumaPalette, RectLumaPlan, ResidualPlanePlan, ResidualReconstructionPlan};
 use crate::tile::block_context::FrameTileCtx;
 
-const PALETTE_MAX_SIZE: usize = 8;
+#[cfg(test)]
 const PALETTE_COLOR_CONTEXTS: usize = 5;
 const PALETTE_ROW_COPY_PREVIOUS: u8 = 2;
 const PALETTE_ROW_COPY_LAST: u8 = 1;
@@ -198,7 +199,12 @@ impl ResidualPlanePlan {
                         read_palette_uniform(symbols, palette.size())? as u8
                     } else {
                         let (color_ctx, color_order) =
-                            palette_color_index_context(&color_map, plane_width, y, x);
+                            palette_color_index_context(&color_map, plane_width, y, x).map_err(
+                                |color| GeneralIntraResidualError::PaletteColorIndex {
+                                    color_index: usize::from(color),
+                                    palette_size: palette.size(),
+                                },
+                            )?;
                         let color_idx = work_unit
                             .cdf_mut()
                             .tile_cdfs_mut()
@@ -290,149 +296,82 @@ const fn unsigned_bits(num_values: usize) -> usize {
     }
 }
 
+type ColorOrder = [u8; PALETTE_MAX_SIZE];
+
+/// The § 5.20.8.5 context and color order indexed by left, top and diagonal color.
+static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];
+    PALETTE_MAX_SIZE] = {
+    let mut contexts =
+        [[[(0, [0; PALETTE_MAX_SIZE]); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];
+    let mut index = 0;
+    while index < PALETTE_MAX_SIZE.pow(3) {
+        let left = index / PALETTE_MAX_SIZE.pow(2);
+        let top = index / PALETTE_MAX_SIZE % PALETTE_MAX_SIZE;
+        let diagonal = index % PALETTE_MAX_SIZE;
+        let (context, first, second, count) = if left == top {
+            if left == diagonal {
+                (4, left, left, 1)
+            } else {
+                (3, left, diagonal, 2)
+            }
+        } else if top == diagonal {
+            (2, top, left, 2)
+        } else if left == diagonal {
+            (2, left, top, 2)
+        } else {
+            (1, left, top, 3)
+        };
+        let mut order = [0; PALETTE_MAX_SIZE];
+        order[0] = first as u8;
+        order[1] = second as u8;
+        order[2] = diagonal as u8;
+        let mut dest = count;
+        let mut color = 0;
+        while color < PALETTE_MAX_SIZE {
+            if color != left && color != top && color != diagonal {
+                order[dest] = color as u8;
+                dest += 1;
+            }
+            color += 1;
+        }
+        contexts[left][top][diagonal] = (context, order);
+        index += 1;
+    }
+    contexts
+};
+
 pub(crate) fn palette_color_index_context(
     color_map: &[u8],
     stride: usize,
     row: usize,
     col: usize,
-) -> (usize, [u8; PALETTE_MAX_SIZE]) {
-    let mut color_order = [0u8; PALETTE_MAX_SIZE];
-    let mut color_status = [false; PALETTE_MAX_SIZE];
-    for (index, value) in color_order.iter_mut().enumerate() {
-        *value = index as u8;
-    }
-    let mut color_count = 0usize;
-    let color_index_ctx = if row > 0 && col > 0 {
-        let left = usize::from(color_map[row * stride + col - 1]);
-        let top_left = usize::from(color_map[(row - 1) * stride + col - 1]);
-        let top = usize::from(color_map[(row - 1) * stride + col]);
-        if left == top_left && left == top {
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                0,
-                left,
-                &mut color_count,
-            );
-            4
-        } else if left == top {
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                0,
-                left,
-                &mut color_count,
-            );
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                1,
-                top_left,
-                &mut color_count,
-            );
-            3
-        } else if left == top_left {
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                0,
-                left,
-                &mut color_count,
-            );
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                1,
-                top,
-                &mut color_count,
-            );
-            2
-        } else if top_left == top {
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                0,
-                top,
-                &mut color_count,
-            );
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                1,
-                left,
-                &mut color_count,
-            );
-            2
-        } else {
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                0,
-                left,
-                &mut color_count,
-            );
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                1,
-                top,
-                &mut color_count,
-            );
-            swap_color_order(
-                &mut color_order,
-                &mut color_status,
-                2,
-                top_left,
-                &mut color_count,
-            );
-            1
-        }
-    } else if col == 0 && row > 0 {
-        let top = usize::from(color_map[(row - 1) * stride + col]);
-        swap_color_order(
-            &mut color_order,
-            &mut color_status,
-            0,
-            top,
-            &mut color_count,
-        );
-        0
-    } else if col > 0 && row == 0 {
-        let left = usize::from(color_map[row * stride + col - 1]);
-        swap_color_order(
-            &mut color_order,
-            &mut color_status,
-            0,
-            left,
-            &mut color_count,
-        );
-        0
-    } else {
-        0
+) -> Result<(usize, &'static ColorOrder), u8> {
+    let at = row * stride + col;
+    let [left, top, diagonal] = match (row, col) {
+        (0, 0) => [0; 3],
+        (0, _) => [color_map[at - 1]; 3],
+        (_, 0) => [color_map[at - stride]; 3],
+        _ => [
+            color_map[at - 1],
+            color_map[at - stride],
+            color_map[at - stride - 1],
+        ],
     };
-    let mut write_idx = color_count;
-    for (read_idx, status) in color_status.iter().enumerate() {
-        if !status && write_idx < color_order.len() {
-            color_order[write_idx] = read_idx as u8;
-            write_idx += 1;
-        }
-    }
-    debug_assert!(color_index_ctx < PALETTE_COLOR_CONTEXTS);
-    (color_index_ctx, color_order)
-}
-
-fn swap_color_order(
-    color_order: &mut [u8; PALETTE_MAX_SIZE],
-    color_status: &mut [bool; PALETTE_MAX_SIZE],
-    switch_idx: usize,
-    max_idx: usize,
-    color_count: &mut usize,
-) {
-    if switch_idx < color_order.len() && max_idx < color_status.len() {
-        color_order[switch_idx] = max_idx as u8;
-        color_status[max_idx] = true;
-        *color_count += 1;
-    }
+    let (context, order) = COLOR_CONTEXTS
+        .get(usize::from(left))
+        .ok_or(left)?
+        .get(usize::from(top))
+        .ok_or(top)?
+        .get(usize::from(diagonal))
+        .ok_or(diagonal)?;
+    Ok((
+        if row == 0 || col == 0 {
+            0
+        } else {
+            usize::from(*context)
+        },
+        order,
+    ))
 }
 
 #[cfg(test)]
@@ -499,22 +438,18 @@ mod tests {
                 assert_eq!(row.len() - 1, palette_size);
             }
 
-            let (_, origin_order) = palette_color_index_context(&[0], 1, 0, 0);
-            assert!(
-                origin_order[..palette_size]
-                    .iter()
-                    .all(|&index| usize::from(index) < palette_size)
-            );
-
-            for neighbour in 0..palette_size {
-                let (_, top_order) = palette_color_index_context(&[neighbour as u8, 0], 1, 1, 0);
-                let (_, left_order) = palette_color_index_context(&[neighbour as u8, 0], 2, 0, 1);
-                for order in [top_order, left_order] {
-                    assert!(
-                        order[..palette_size]
-                            .iter()
-                            .all(|&index| usize::from(index) < palette_size)
-                    );
+            let natural: Vec<_> = (0..palette_size as u8).collect();
+            let (ctx, origin) = palette_color_index_context(&[0], 1, 0, 0).unwrap();
+            assert_eq!(ctx, 0);
+            assert_eq!(&origin[..palette_size], natural);
+            for &neighbour in &natural {
+                let mut expected = natural.clone();
+                expected[..=usize::from(neighbour)].rotate_right(1);
+                for (stride, row, col) in [(1, 1, 0), (2, 0, 1)] {
+                    let (ctx, order) =
+                        palette_color_index_context(&[neighbour, 0], stride, row, col).unwrap();
+                    assert_eq!(ctx, 0);
+                    assert_eq!(&order[..palette_size], expected);
                 }
             }
 
@@ -522,22 +457,26 @@ mod tests {
                 for top in 0..palette_size {
                     for left in 0..palette_size {
                         let map = [top_left as u8, top as u8, left as u8, 0];
-                        let (_, order) = palette_color_index_context(&map, 2, 1, 1);
-                        let prefix = &order[..palette_size];
-                        assert!(
-                            prefix
-                                .iter()
-                                .all(|&index| usize::from(index) < palette_size)
+                        let (ctx, order) = palette_color_index_context(&map, 2, 1, 1).unwrap();
+                        let score = |color: usize| {
+                            2 * usize::from(color == left)
+                                + 2 * usize::from(color == top)
+                                + usize::from(color == top_left)
+                        };
+                        let mut expected: Vec<_> = (0..palette_size as u8).collect();
+                        expected.sort_by_key(|&c| {
+                            core::cmp::Reverse((score(usize::from(c)), usize::from(c) == left))
+                        });
+                        assert_eq!(&order[..palette_size], expected);
+                        let hash: usize = expected
+                            .iter()
+                            .zip(splot_core::tables::conversion::PALETTE_COLOR_HASH_MULTIPLIERS)
+                            .map(|(&c, weight)| score(usize::from(c)) * weight as usize)
+                            .sum();
+                        assert_eq!(
+                            ctx as i32,
+                            splot_core::tables::conversion::PALETTE_COLOR_CONTEXT[hash]
                         );
-                        for index in 0..palette_size {
-                            assert_eq!(
-                                prefix
-                                    .iter()
-                                    .filter(|&&value| usize::from(value) == index)
-                                    .count(),
-                                1
-                            );
-                        }
                     }
                 }
             }
