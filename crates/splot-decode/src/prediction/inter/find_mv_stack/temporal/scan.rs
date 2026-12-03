@@ -1015,7 +1015,7 @@ mod tests {
         };
         project(&mut published, &mut history);
         assert!(published.cells.iter().any(|cell| cell.valid));
-        assert!(history.cells.iter().any(|cell| *cell != Default::default()));
+        assert!((0..WIDTH).any(|x| history.trajectory_cell(0, 0, x).is_some()));
         measure("temporal/project-tracked-with-reset/128x16", || {
             project(&mut published, &mut history);
         });
