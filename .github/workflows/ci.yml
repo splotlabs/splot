@@ -66,6 +66,9 @@ jobs:
             cargo install dupehound@0.1.2 --locked --force
           fi
 
+      - name: Test release delivery
+        run: python3 -m unittest discover -s scripts/release
+
       - name: Check Conventional Commits
         env:
           EVENT_NAME: ${{ github.event_name }}
