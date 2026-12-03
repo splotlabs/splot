@@ -184,6 +184,40 @@ pub(super) fn sad_simd(
     dispatch!(Level::baseline(), simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
 }
 
+/// Loads a complete strided 4×4 block into contiguous lanes.
+#[inline]
+fn block_4x4(samples: &[u16], stride: usize) -> Option<[[u16; 4]; 4]> {
+    if stride < 4 {
+        return None;
+    }
+    let row = |offset: usize| samples.get(offset..)?.first_chunk::<4>().copied();
+    Some([
+        row(0)?,
+        row(stride)?,
+        row(stride.checked_mul(2)?)?,
+        row(stride.checked_mul(3)?)?,
+    ])
+}
+
+#[inline]
+fn diff_4x4<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+) -> Option<(u32x8<S>, u32x8<S>)> {
+    if dims.width() != 4 || dims.height() != 4 {
+        return None;
+    }
+    let a = block_4x4(src, src_stride)?;
+    let b = block_4x4(pred, pred_stride)?;
+    let a = u16x16::from_slice(simd, a.as_flattened());
+    let b = u16x16::from_slice(simd, b.as_flattened());
+    Some((a.max(b) - a.min(b)).widen())
+}
+
 /// The sum of `|d|` in 8 `u32` lanes.
 #[inline]
 fn sad_kernel<S: Simd>(
@@ -194,6 +228,9 @@ fn sad_kernel<S: Simd>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
+    if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
+        return (lo + hi).reduce_sum();
+    }
     let mut acc = u32x8::splat(simd, 0);
     for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
         row_abs_diff(simd, a, b, |d| acc += d);
