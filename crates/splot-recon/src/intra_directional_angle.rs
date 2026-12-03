@@ -1029,6 +1029,10 @@ fn write_prediction<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
+    if angle == IntraDirectionalAngle::D45 {
+        copy_diagonal(size, &edge[1..], output, stride_samples);
+        return Ok(());
+    }
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
         return write_bilinear_lines(
             backend,
@@ -1052,6 +1056,18 @@ fn write_prediction<T: ReconSample>(
         );
     }
     Err(unsupported_storage::<T>(bit_depth))
+}
+
+/// At 45 degrees the shift is zero in every lane. Each row copies the next
+/// window of the validated above edge, beginning at its first projected sample.
+fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: &mut [T], stride: usize) {
+    for (row, window) in output
+        .chunks_mut(stride)
+        .take(size.height())
+        .zip(edge.windows(size.width()))
+    {
+        row[..size.width()].copy_from_slice(window); // splot-copy-ok: publish the projected D45 edge
+    }
 }
 
 /// [`write_prediction`] as one bilinear line per zone-1 row or zone-3 column.
@@ -1278,6 +1294,10 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
     mrl_index: usize,
     (output, stride_samples): (&mut [T], usize),
 ) -> Result<()> {
+    if angle == IntraDirectionalAngle::D45 {
+        copy_diagonal(size, &edge[3 + mrl_index..], output, stride_samples);
+        return Ok(());
+    }
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
         return write_one_sided_idif_lines(
             backend,
