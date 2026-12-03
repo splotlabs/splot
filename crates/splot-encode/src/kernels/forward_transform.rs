@@ -36,7 +36,7 @@
 
 use std::sync::LazyLock;
 
-use fearless_simd::{Level, Simd, SimdBase, SimdFrom as _, SimdInt, dispatch, i32x4, i32x8};
+use fearless_simd::{Level, Simd, SimdBase, SimdInt, dispatch, i32x4, i32x8};
 
 use splot_recon::{
     BitDepth, InverseTransform1dType, InverseTransform2dDim, inverse_transform_1d, transform_shift,
