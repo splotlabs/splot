@@ -935,7 +935,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     /// Starts `threads` workers named `splot-row-{i}`.
     ///
     /// # Errors
-    /// Returns [`ParallelError::PoolBuild`] when a thread cannot start.
+    /// Returns [`ParallelError::ThreadSpawn`] when a thread cannot start.
     pub fn new(threads: NonZeroUsize) -> Result<Self, ParallelError> {
         Self::new_with(threads, |worker_loop| worker_loop.run(FrameWork::run))
     }
@@ -948,16 +948,19 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     where
         F: FnOnce(WorkerLoop<W>) + Clone + Send + 'static,
     {
-        let core = Arc::new(Core::new(threads.get()));
-        let mut workers = Vec::with_capacity(threads.get());
+        let mut scheduler = Self {
+            core: Arc::new(Core::new(threads.get())),
+            workers: Vec::with_capacity(threads.get()),
+        };
         for index in 0..threads.get() {
-            let core = Arc::clone(&core);
+            let core = Arc::clone(&scheduler.core);
             let start = start.clone();
-            workers.push(spawn_thread(&format!("splot-row-{index}"), move || {
+            let worker = spawn_thread(&format!("splot-row-{index}"), move || {
                 start(WorkerLoop { core, index });
-            })?);
+            })?;
+            scheduler.workers.push(worker);
         }
-        Ok(Self { core, workers })
+        Ok(scheduler)
     }
 
     /// The handle frames use to wake this scheduler.
@@ -1242,6 +1245,31 @@ mod tests {
         fn done(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn interrupted_startup_joins_the_workers_already_started() {
+        #[derive(Default)]
+        struct StartOnce(AtomicBool);
+
+        impl Clone for StartOnce {
+            fn clone(&self) -> Self {
+                assert!(!self.0.swap(true, Ordering::Relaxed), "interrupted startup");
+                Self::default()
+            }
+        }
+
+        let first = StartOnce::default();
+        let (finished, result) = std::sync::mpsc::channel();
+        let startup = std::panic::catch_unwind(move || {
+            RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |worker| {
+                let _first = first;
+                worker.run(FrameWork::run);
+                finished.send(()).unwrap();
+            })
+        });
+        assert!(startup.is_err());
+        assert_eq!(result.try_recv(), Ok(()));
     }
 
     /// A frame with nothing to run.
