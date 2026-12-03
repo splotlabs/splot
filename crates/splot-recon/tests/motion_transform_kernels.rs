@@ -441,6 +441,20 @@ fn flow<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) {
                 optflow_unit_8x8_u16_with(backend, black_box(rows), depth, [-1, 1], None).unwrap(),
             );
         });
+        let mut close = rows[0];
+        for row in &mut close[..5] {
+            row[0] ^= 4;
+        }
+        let pair = [rows[0], close];
+        let probe = |threshold| {
+            optflow_unit_8x8_u16_with(backend, black_box(pair), depth, [-1, 1], Some(threshold))
+                .unwrap()
+        };
+        assert!(probe(5).is_some());
+        assert!(probe(6).is_none());
+        measure("optflow/10/packed8-sad-only", || {
+            black_box(probe(6));
+        });
     } else if let Some(bytes) = T::u8_slice(&pixels) {
         let rows = std::array::from_fn(|r| {
             std::array::from_fn(|y| {
@@ -449,6 +463,19 @@ fn flow<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) {
         });
         measure("optflow/8/packed8", || {
             black_box(optflow_unit_8x8_u8_with(backend, black_box(rows), [-1, 1], None).unwrap());
+        });
+        let mut close = rows[0];
+        for row in &mut close[..5] {
+            *row ^= 1;
+        }
+        let pair = [rows[0], close];
+        let probe = |threshold| {
+            optflow_unit_8x8_u8_with(backend, black_box(pair), [-1, 1], Some(threshold)).unwrap()
+        };
+        assert!(probe(5).is_some());
+        assert!(probe(6).is_none());
+        measure("optflow/8/packed8-sad-only", || {
+            black_box(probe(6));
         });
     }
 }
@@ -463,6 +490,63 @@ fn motion() {
     warp::<u16>(backend, BitDepth::Ten);
     flow::<u8>(backend, BitDepth::Eight);
     flow::<u16>(backend, BitDepth::Ten);
+}
+
+/// Exercises both IST coefficient representations and the transposed output map
+/// on each of the small and large kernel tables.
+fn ist_layouts(backend: SimdBackend, kernels: KernelSelection, params: SecondaryInverseTransform) {
+    let w = params.w;
+    let area = w * w;
+    for wide in [false, true] {
+        if wide && params.bit_depth == BitDepth::Eight {
+            continue;
+        }
+        let quant: [i32; 32] = std::array::from_fn(|i| {
+            let value = if wide { 7000 } else { 100 } + 11 * i as i32;
+            if i % 2 == 0 { value } else { -value }
+        });
+        let dc = dequant_coefficient(quant[0], 192, 4, params.bit_depth);
+        assert_eq!(i16::try_from(dc).is_err(), wide);
+        let prefix = format!("ist/{}/{w}x{w}", params.bit_depth.bits());
+        let mut plain = [0; 64];
+        let mut out = [0; 64];
+        for transpose in [false, true] {
+            let params = SecondaryInverseTransform {
+                transpose,
+                ..params
+            };
+            let run = |out: &mut [i32]| {
+                secondary_inverse_transform_scan_with(
+                    backend,
+                    kernels,
+                    black_box(&quant[..params.n]),
+                    (192, 224, 4),
+                    black_box(&params),
+                    out,
+                )
+                .unwrap()
+            };
+            run(&mut out[..area]);
+            if transpose {
+                for (i, &v) in plain[..area].iter().enumerate() {
+                    assert_eq!(v, out[(i % w) * w + i / w]);
+                }
+                assert_ne!(out[..area], plain[..area]);
+            } else {
+                plain = out;
+            }
+            let name = match (wide, transpose) {
+                (false, false) => continue,
+                (false, true) => "scan-transposed",
+                (true, false) => "scan-wide",
+                (true, true) => "scan-wide-transposed",
+            };
+            measure(&format!("{prefix}/{name}"), || {
+                black_box(run(&mut out[..area]));
+                black_box(&out[..area]);
+            });
+        }
+    }
 }
 
 fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, depth: BitDepth) {
@@ -616,6 +700,9 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
             transpose: false,
             bit_depth: depth,
         };
+        if w <= 8 {
+            ist_layouts(backend, kernels, params);
+        }
         measure(&format!("ist/{}/{w}x{w}/scan", depth.bits()), || {
             black_box(
                 secondary_inverse_transform_scan_with(
