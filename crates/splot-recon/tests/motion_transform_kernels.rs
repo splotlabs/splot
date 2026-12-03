@@ -91,21 +91,40 @@ fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) 
             start_x: p.start_x + 256,
             ..p
         };
-        measure(&format!("{prefix}/compound-pair"), || {
-            assert!(
-                subpel_predict_block_compound_average_unscaled_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    black_box(&view),
-                    black_box(&params1),
-                    8,
-                    black_box(&mut out),
-                    size
-                )
-                .unwrap()
-            );
-        });
+        let integer = SubpelPredictParams {
+            start_x: 12 << 10,
+            start_y: 12 << 10,
+            ..p
+        };
+        let other_integer = SubpelPredictParams {
+            start_x: 15 << 10,
+            ..integer
+        };
+        for (case, first, second, weight) in [
+            ("compound-pair", &p, &params1, 8),
+            ("compound-fullpel-average", &integer, &other_integer, 8),
+            ("compound-fullpel-weighted", &integer, &other_integer, 6),
+        ] {
+            if case != "compound-pair" && size > 8 {
+                continue;
+            }
+            measure(&format!("{prefix}/{case}"), || {
+                assert!(
+                    subpel_predict_block_compound_average_unscaled_strided_into_with(
+                        backend,
+                        black_box(&view),
+                        black_box(first),
+                        black_box(&view),
+                        black_box(second),
+                        weight,
+                        black_box(&mut out),
+                        size
+                    )
+                    .unwrap()
+                );
+                black_box(&out[..size * size]);
+            });
+        }
         measure(&format!("{prefix}/compound-prep"), || {
             subpel_predict_block_compound_intermediate_into_with(
                 backend,
