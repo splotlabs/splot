@@ -718,6 +718,7 @@ mod tests {
     /// table reports the oracle's first error.
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
+        let backend = crate::kernel_backend::selected_backend().backend();
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             state ^= state << 13;
@@ -786,7 +787,7 @@ mod tests {
                                     expected
                                 });
                             let mut actual = vec![i32::MIN; rows];
-                            let got = baseline_simd!(simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
+                            let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
                             let label = format!(
                                 "{tx_width}x{tx_height} {bit_depth:?} shift {dq_shift} matrix {matrix} len {len}"
                             );

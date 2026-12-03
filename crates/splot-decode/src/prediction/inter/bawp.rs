@@ -550,3 +550,24 @@ fn bawp_template_counts(
 #[cfg(test)]
 #[path = "bawp_tests.rs"]
 mod tests;
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_bawp() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    for max in [255, 1023] {
+        let samples = |bias: usize| core::array::from_fn(|i| ((bias + 73 * i) % (max + 1)) as u16);
+        let pairs = TemplatePairs {
+            above: [samples(0), samples(37)],
+            left: [samples(75), samples(112)],
+            up: (16, 1),
+            count: 32,
+        };
+        let backend = crate::kernel_backend::selected_backend().backend();
+        measure(&format!("bawp/stats/{max}"), || {
+            black_box(black_box(&pairs).stats(backend));
+        });
+    }
+}

@@ -31,6 +31,8 @@ cargo xtask ci
 `cargo xtask fuzz` requires nightly and `cargo-fuzz`; it is run-if-present
 locally. CI runs registered fuzz-target smoke jobs separately.
 
+For kernel-level performance changes, the [SIMD kernel inventory](../tests/perf/simd-kernels.md) maps production code to isolated benchmarks and correctness tests.
+
 ## Proof
 
 When a feature stage becomes `done`, record proof in

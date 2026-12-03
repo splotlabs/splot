@@ -904,3 +904,69 @@ fn segment_path_matches_per_block_path_on(spread: usize) {
         }
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_flat() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn window<T: ReconSample>(frame: &CurrentFrameWorkspace<T>, depth: &str, pattern: &str) {
+        let plane = FramePlane::new(frame, PlaneId::Y).unwrap();
+        let backend = crate::kernel_backend::selected_backend().backend();
+        measure(&format!("cdef/flat-window/{depth}/{pattern}"), || {
+            black_box(flat_window::<T, 64, 8>(
+                backend,
+                black_box(plane),
+                (64, 8),
+                (0, 0),
+                (144, 24),
+            ));
+        });
+    }
+    for (pattern, spike) in [("flat", None), ("late-spike", Some((129, 17)))] {
+        let mut frame = yuv420_workspace(144, 24, 90);
+        if let Some((x, y)) = spike {
+            frame
+                .set_reconstructed_sample(PlaneId::Y, x, y, 91)
+                .unwrap();
+        }
+        window(&frame, "8", pattern);
+        window(
+            &flat_workspace(144, 60..132, spike.map(|(x, y)| (PlaneId::Y, x, y))),
+            "10",
+            pattern,
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_chroma_gather() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn gather<T: ReconSample>(max: u16) {
+        let samples = |bias: usize| -> Vec<T> {
+            (0..256)
+                .map(|i| T::try_from_u16(((i * 97 + bias) as u16) & max).unwrap())
+                .collect()
+        };
+        let (u, v) = (samples(0), samples(131));
+        let mut pad = [0; CDEF_PADDED_AREA];
+        let backend = crate::kernel_backend::selected_backend().backend();
+        measure(&format!("cdef/chroma-gather/{max}"), || {
+            gather_chroma_pair(
+                backend,
+                black_box(&u),
+                black_box(&v),
+                3,
+                16,
+                black_box(&mut pad),
+            )
+            .unwrap();
+        });
+    }
+    gather::<u8>(255);
+    gather::<u16>(1023);
+}

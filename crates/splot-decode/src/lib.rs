@@ -180,3 +180,11 @@ pub struct DecodeDiagnostic {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_timing.rs"]
+mod kernel_timing;
+
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_backend.rs"]
+mod kernel_backend;

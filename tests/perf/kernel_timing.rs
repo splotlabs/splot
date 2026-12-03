@@ -43,12 +43,17 @@ pub fn measure(label: &str, mut run: impl FnMut()) {
         }
         start.elapsed()
     };
+    let (batch_time, warmup_time) = if std::env::var_os("SPLOT_KERNEL_SCREEN").is_some() {
+        (Duration::from_micros(100), Duration::from_millis(1))
+    } else {
+        (Duration::from_millis(5), Duration::from_millis(30))
+    };
     let mut count = 1u32;
-    while batch(count) < Duration::from_millis(5) && count < 1 << 28 {
+    while batch(count) < batch_time && count < 1 << 28 {
         count *= 2;
     }
     let warmup = Instant::now();
-    while warmup.elapsed() < Duration::from_millis(30) {
+    while warmup.elapsed() < warmup_time {
         batch(count);
     }
     let mut samples = [0.0; 9];

@@ -600,3 +600,53 @@ fn unclamped_8x8_matches_the_general_bilinear_prediction() {
         ));
     });
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_bilinear() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn run<T: ReconSample>(bit_depth: BitDepth) {
+        let samples: Vec<_> = (0..40 * 36)
+            .map(|i| T::try_from_u16(((i * 7919) as u16) & bit_depth.max_sample()).unwrap())
+            .collect();
+        let view = ReferencePlaneView::new(&samples, 40, 36).unwrap();
+        for size in [8, 16, 24] {
+            let params = SubpelPredictParams {
+                interp: InterpolationFilter::Bilinear,
+                w: size,
+                h: size,
+                start_x: (4 << 10) + (7 << 6),
+                start_y: (4 << 10) + (3 << 6),
+                step_x: 1 << 10,
+                step_y: 1 << 10,
+                first_x: if size == 8 { 0 } else { 5 },
+                first_y: if size == 8 { 0 } else { 5 },
+                last_x: 4 + size as i32 - i32::from(size != 8),
+                last_y: 4 + size as i32 - i32::from(size != 8),
+                bit_depth,
+            };
+            let mut out = vec![0; size * size];
+            let backend = crate::kernel_backend::selected_backend().backend();
+
+            let mut predict = || {
+                bilinear_search_window(
+                    backend,
+                    black_box(&view),
+                    black_box(&params),
+                    black_box(&mut out),
+                )
+            };
+            assert!(predict());
+            measure(
+                &format!("refinemv/bilinear/{bit_depth:?}/{size}x{size}"),
+                || {
+                    black_box(predict());
+                },
+            );
+        }
+    }
+    run::<u8>(BitDepth::Eight);
+    run::<u16>(BitDepth::Ten);
+}

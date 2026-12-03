@@ -679,3 +679,48 @@ fn compacted_trusted_rate_matches_spec_for_all_u16_states() {
         assert_eq!(trusted_rate::<4>(state), expected_2, "state={state:#x}");
     }
 }
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_cdf() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn row<const N: usize>(token: LaneToken) {
+        let cdf: [u16; 9] = core::array::from_fn(|i| {
+            if i < N - 1 {
+                (32768 * (i + 1) / N) as u16
+            } else {
+                0
+            }
+        });
+        let mut adapted = cdf;
+        let mut symbol = 0;
+        measure(&format!("cdf/adapt/{N}"), || {
+            u16::adapt_probabilities(black_box(&mut adapted[..=N]), N, 4, black_box(symbol));
+            black_box(&adapted);
+            symbol = N - 1 - symbol;
+        });
+        for update in [false, true] {
+            let mut out = cdf;
+            measure(&format!("cdf/search/{N}/update={update}"), || {
+                let (symbol, cur, prev, value, below) =
+                    row_search_lanes::<N>(token, black_box(&cdf[..=N]), black_box(12000), 50000);
+                if update {
+                    adapt_lanes::<N>(token, black_box(&mut out[..=N]), value, below, 4);
+                    black_box(&out);
+                }
+                black_box((symbol, cur, prev));
+            });
+        }
+    }
+    if let Some(token) = lane_token() {
+        row::<3>(token);
+        row::<4>(token);
+        row::<5>(token);
+        row::<6>(token);
+        row::<7>(token);
+        row::<8>(token);
+    }
+}

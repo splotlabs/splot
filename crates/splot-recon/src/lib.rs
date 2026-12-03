@@ -32,6 +32,10 @@ macro_rules! baseline_simd {
     };
 }
 
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_backend.rs"]
+mod kernel_backend;
+
 mod atlas_blend;
 mod blend_mask;
 mod cdef_filter;

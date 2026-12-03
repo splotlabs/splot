@@ -945,6 +945,76 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "isolated kernel timing in release mode"]
+    fn kernel_timing_temporal_chunk() {
+        use super::super::{TemporalMotionCell, TemporalMotionField};
+        use crate::kernel_timing::measure;
+        use std::hint::black_box;
+
+        const WIDTH: usize = 128;
+        const HEIGHT: usize = 16;
+        let mut source = TemporalMotionField::new(HEIGHT * 2, WIDTH * 2).unwrap();
+        source.set_reference_metadata(
+            true,
+            (WIDTH * 8, HEIGHT * 8),
+            &[Some(3), Some(6), Some(12), Some(9)],
+        );
+        let prepared = TemporalProjectionSource::new(
+            &source.metadata(),
+            source.layout(),
+            9,
+            7,
+            0,
+            0,
+            Some(1),
+            &[Some(9), Some(3), Some(12), Some(6)],
+        )
+        .unwrap();
+        let stored: Vec<_> = (0..CHUNK * 2)
+            .map(|i| {
+                TemporalMotionCell {
+                    ref_indices: [[0, 1, 2, 255][(i / 2) % 4]; 2],
+                    mvs: [CompressedTemporalMv {
+                        row: (i % 5) as i8 - 2,
+                        col: (i % 7) as i8 - 3,
+                    }; 2],
+                }
+                .store()
+            })
+            .collect();
+        let output = ProjectedFieldBand {
+            cells: &mut [],
+            width8: WIDTH,
+            height8: HEIGHT,
+            row_base: 0,
+        };
+        let mut lanes = ChunkLanes::default();
+        let backend = crate::kernel_backend::selected_backend().backend();
+        splot_core::with_simd!(backend, simd => {
+            for step in [1, 2] {
+                for tracked in [false, true] {
+                    let band = tracked.then_some(BandGeometry { row_base: 0, width8: WIDTH, height8: HEIGHT,
+                        cells: WIDTH * HEIGHT, unit_size8: 8, col_offset8: if step == 1 {4} else {8}, reference_count: 4 });
+                    let geometry = LaneGeometry::new(step, 8, &output, band, tracked).unwrap();
+                    let tables = TargetTables::new(simd, &prepared, if tracked {4} else {0});
+                    let chunk = &stored[..CHUNK * step];
+                    macro_rules! time {
+                        ($tracked:literal) => {
+                            measure(&format!("temporal/chunk/step{step}/tracked={tracked}"), || {
+                                let walk = simd.vectorize(#[inline(always)] || {
+                                    chunk_lanes::<_, $tracked>(&mut lanes, black_box(chunk), 0, &tables, 8, 32, geometry).unwrap()
+                                });
+                                black_box((walk, &lanes));
+                            })
+                        };
+                    }
+                    if tracked { time!(true); } else { time!(false); }
+                }
+            }
+        });
+    }
+
     fn lane_projection_matches_scalar<S: Simd>(simd: S) {
         let saved: Vec<i32> = (-128..128).collect();
         for numerator in -MAX_FRAME_DISTANCE..=MAX_FRAME_DISTANCE {
@@ -1195,4 +1265,29 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_temporal() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let window = Window(core::array::from_fn(|i| (i * 197 + 31) as u8));
+    let backend = crate::kernel_backend::selected_backend().backend();
+    splot_core::with_simd!(backend, simd => {
+        for step in [1, 2] {
+            measure(&format!("temporal/deinterleave/step{step}"), || {
+                black_box(deinterleave(simd, black_box(&window), 0, step).unwrap());
+            });
+        }
+        let bytes = u8x16::from_slice(simd, &window.0[..16]);
+        let factor = Lanes::splat(simd, 239);
+        measure("temporal/project-component/16", || {
+            black_box(project(
+                decompress(widen_i8(simd, black_box(bytes))),
+                black_box(factor),
+            ));
+        });
+    });
 }

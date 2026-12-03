@@ -19,6 +19,7 @@ def run(binary, test, selector, counter, calls, cpu_time=False, backend=None):
     env.pop("SPLOT_KERNEL_CALLS", None)
     env.pop("SPLOT_KERNEL_LIST", None)
     env.pop("SPLOT_KERNEL_SMOKE", None)
+    env.pop("SPLOT_KERNEL_SCREEN", None)
     env.setdefault("RUST_MIN_STACK", "16777216")
     command = [binary, test, "--ignored", "--nocapture", "--test-threads=1"]
     if counter or cpu_time:

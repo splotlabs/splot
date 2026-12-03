@@ -1657,3 +1657,15 @@ fn compound_references_same_side(
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_wedge() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let backend = crate::kernel_backend::selected_backend().backend();
+    measure("compound/wedge-dominant/8x8", || {
+        black_box(wedge_dominant_lists(backend, 16, 16, black_box((2, false)), 0, 0).unwrap());
+    });
+}
