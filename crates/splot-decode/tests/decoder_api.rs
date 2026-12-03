@@ -200,6 +200,16 @@ fn batch_raw_with(bytes: &[u8], options: &DecodeOptions) -> Vec<u8> {
 }
 
 #[test]
+fn unrepresentable_frame_queue_returns_a_reservation_error() {
+    let settings =
+        DecoderSettings::default().with_frame_delay(FrameDelay::from_count_or_auto(usize::MAX));
+    assert!(matches!(
+        Decoder::new(settings),
+        Err(DecodeError::QueueReservation { .. })
+    ));
+}
+
+#[test]
 fn borrowed_frames_match_batch_raw_y4m_and_hash_output() {
     fn write_frame<T: ReconSample>(
         frame: &DecodedFrame<T>,

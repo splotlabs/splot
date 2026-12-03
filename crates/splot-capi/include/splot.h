@@ -648,8 +648,8 @@ void splot_default_settings(struct SplotSettings *settings);
 // Returns `SPLOT_OK`, `SPLOT_EINVAL` for invalid pointers, an occupied
 // `*out`, a `skip_film_grain` above 1, `temporal_output_mask` above `15`,
 // invalid operating-point settings, or nonzero reserved bytes, or
-// `SPLOT_EDECODE` when the worker pool cannot start. On failure with a valid
-// null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
+// `SPLOT_EDECODE` if a worker cannot start or a frame queue cannot reserve storage.
+// On failure with a valid null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
 // produced and only `splot_strerror` status text is available.
 //
 // # Safety
