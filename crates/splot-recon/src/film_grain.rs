@@ -822,44 +822,61 @@ fn blend_noise_row<S: Simd>(
     weights: [i16; 2],
     (grain_min, grain_max): (i32, i32),
 ) {
-    let range = [grain_min as i16, grain_max as i16];
-    let done = blend_noise_lanes(simd, output, old, new, weights, range);
-    for ((slot, &old), &new) in output.iter_mut().zip(old).zip(new).skip(done) {
-        let sample = round2(
-            i32::from(old) * i32::from(weights[0]) + i32::from(new) * i32::from(weights[1]),
-            5,
-        );
-        *slot = sample.clamp(grain_min, grain_max) as i16;
+    let len = output.len().min(old.len()).min(new.len());
+    let low = i16x16::splat(simd, grain_min as i16);
+    let high = i16x16::splat(simd, grain_max as i16);
+    let blend = |old: &[i16; 16], new: &[i16; 16]| {
+        let sum = i16x16::load_array_ref(simd, old) * weights[0]
+            + i16x16::load_array_ref(simd, new) * weights[1];
+        ((sum + 16) >> 5).clamp(low, high)
+    };
+    if len < 16 {
+        fn short<const N: usize>(row: &[i16]) -> [i16; 16] {
+            let mut pair = [0; 16];
+            pair[..N].copy_from_slice(&row[..N]); // splot-copy-ok: assemble the front of a short grain window
+            pair[N..2 * N].copy_from_slice(&row[row.len() - N..]); // splot-copy-ok: assemble the end of a short grain window
+            pair
+        }
+        fn publish<const N: usize>(out: &mut [i16], filtered: &[i16; 16]) {
+            let end = out.len() - N;
+            out[..N].copy_from_slice(&filtered[..N]); // splot-copy-ok: publish the front of a short grain window
+            out[end..].copy_from_slice(&filtered[N..2 * N]); // splot-copy-ok: publish the end of a short grain window
+        }
+        macro_rules! apply_short {
+            ($n:literal) => {
+                publish::<$n>(
+                    &mut output[..len],
+                    blend(&short::<$n>(&old[..len]), &short::<$n>(&new[..len])).as_array(),
+                )
+            };
+        }
+        match len {
+            0 => (),
+            1 => apply_short!(1),
+            2..=3 => apply_short!(2),
+            4..=7 => apply_short!(4),
+            _ => apply_short!(8),
+        }
+        return;
     }
-}
-
-#[inline]
-fn blend_noise_lanes<S: Simd>(
-    simd: S,
-    output: &mut [i16],
-    old: &[i16],
-    new: &[i16],
-    [old_weight, new_weight]: [i16; 2],
-    [grain_min, grain_max]: [i16; 2],
-) -> usize {
-    let (low, high) = (
-        i16x16::splat(simd, grain_min),
-        i16x16::splat(simd, grain_max),
-    );
-    let mut col = 0;
-    while let (Some(slot), Some(old), Some(new)) = (
-        output
-            .get_mut(col..)
-            .and_then(<[i16]>::first_chunk_mut::<16>),
-        old.get(col..).and_then(<[i16]>::first_chunk::<16>),
-        new.get(col..).and_then(<[i16]>::first_chunk::<16>),
-    ) {
-        let sum = i16x16::load_array_ref(simd, old) * old_weight
-            + i16x16::load_array_ref(simd, new) * new_weight;
-        ((sum + 16) >> 5).clamp(low, high).store_array(slot);
-        col += 16;
+    for ((slot, a), b) in output[..len]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(old[..len].as_chunks::<16>().0)
+        .zip(new[..len].as_chunks::<16>().0)
+    {
+        blend(a, b).store_array(slot);
     }
-    col
+    if !len.is_multiple_of(16)
+        && let (Some(a), Some(b), Some(out)) = (
+            old[..len].last_chunk::<16>(),
+            new[..len].last_chunk::<16>(),
+            output[..len].last_chunk_mut::<16>(),
+        )
+    {
+        blend(a, b).store_array(out);
+    }
 }
 
 const SCALING_LUT_LEN: usize = 257;
