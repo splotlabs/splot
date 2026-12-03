@@ -974,7 +974,7 @@ pub(crate) fn holds_value<S: ReconSample>(
         (Some(samples), _) => splot_core::with_simd!(backend, simd => {
             let value = u16x16::splat(simd, value);
             chunks_repeat(samples, |lanes| u16x16::load_array_ref(simd, lanes) ^ value)
-                .map(|diff| diff.reduce_max() == 0)
+                .map(|diff| !simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))))
         }),
         (_, Some(samples)) => {
             let Ok(value) = u8::try_from(value) else {
@@ -983,7 +983,7 @@ pub(crate) fn holds_value<S: ReconSample>(
             splot_core::with_simd!(backend, simd => {
                 let value = u8x16::splat(simd, value);
                 chunks_repeat(samples, |lanes| u8x16::load_array_ref(simd, lanes) ^ value)
-                    .map(|diff| diff.reduce_max() == 0)
+                    .map(|diff| !simd.any_true_mask8x16(diff.simd_ne(u8x16::splat(simd, 0))))
             })
         }
         _ => None,
@@ -1001,7 +1001,7 @@ fn chunks_repeat<T, V: core::ops::BitOr<Output = V>>(
 ) -> Option<V> {
     let last = samples.last_chunk::<16>()?;
     Some(
-        samples
+        samples[..samples.len() - 1]
             .as_chunks::<16>()
             .0
             .iter()
