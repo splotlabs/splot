@@ -17,6 +17,7 @@ impl<T: Send + 'static> PooledVec for Vec<T> {
     }
 }
 
+/// Slots fill from the front. Taking a vector leaves its empty box in place.
 pub(crate) type ErasedVecSlot = Option<Box<dyn PooledVec>>;
 
 /// Retained per-thread frame- and tile-sized cell buffers, keyed by cell type.
@@ -48,7 +49,8 @@ pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
             slots
                 .borrow_mut()
                 .iter_mut()
-                .filter_map(|slot| (slot.as_deref_mut()? as &mut dyn Any).downcast_mut::<Vec<T>>())
+                .map_while(Option::as_deref_mut)
+                .filter_map(|slot| (slot as &mut dyn Any).downcast_mut::<Vec<T>>())
                 .filter(|spare| spare.capacity() > 0)
                 .min_by_key(|spare| match spare.capacity() {
                     capacity if capacity >= cells && capacity / 2 <= cells => (0, capacity),
@@ -92,11 +94,15 @@ pub(crate) fn recycle_reusable_vec<T: Send + 'static, const N: usize>(
         return;
     }
     let mut slots = cell.borrow_mut();
-    if let Some(cached) = slots.iter_mut().flatten().find_map(|slot| {
-        (slot.as_mut() as &mut dyn Any)
-            .downcast_mut::<Vec<T>>()
-            .filter(|samples| samples.capacity() == 0)
-    }) {
+    if let Some(cached) = slots
+        .iter_mut()
+        .map_while(Option::as_deref_mut)
+        .find_map(|slot| {
+            (slot as &mut dyn Any)
+                .downcast_mut::<Vec<T>>()
+                .filter(|samples| samples.capacity() == 0)
+        })
+    {
         std::mem::swap(samples, cached);
     } else if let Some(slot) = slots
         .iter_mut()
@@ -141,6 +147,18 @@ mod tests {
         assert_eq!(pick(&[1000, 50], 100), 50);
         assert_eq!(pick(&[1000], 100), 1000);
         assert_eq!(pick(&[1000, 100], 600), 1000);
+    }
+
+    #[test]
+    fn taking_one_type_keeps_later_spares_reachable() {
+        std::thread::spawn(|| {
+            recycle_pooled_vec(Vec::<u8>::with_capacity(64));
+            recycle_pooled_vec(Vec::<u16>::with_capacity(128));
+            assert!(take_pooled_vec::<u8>(64).capacity() >= 64);
+            assert!(take_pooled_vec::<u16>(128).capacity() >= 128);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
