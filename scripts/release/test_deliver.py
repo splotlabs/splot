@@ -22,7 +22,7 @@ class PublicationTest(unittest.TestCase):
         self.release = {
             "id": 1,
             "tag_name": TAG,
-            "target_commitish": SHA,
+            "target_commitish": "main",
             "body": f"{NOTES}\n\n<!-- splot-release source={SHA} pr=2 -->",
             "name": TAG,
             "author": {"login": "github-actions[bot]"},

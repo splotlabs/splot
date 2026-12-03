@@ -380,9 +380,9 @@ def publish(tag, sha, pr_number, directory):
     require(len(matches) <= 1, f"Multiple GitHub Releases exist for {tag}.")
     release = matches[0] if matches else None
     if release is not None:
+        # GitHub ignores target_commitish when the tag already exists.
         require(
-            release["target_commitish"] == sha and release["body"] == body
-            and release["name"] == tag and not release["prerelease"]
+            release["body"] == body and release["name"] == tag and not release["prerelease"]
             and release["author"]["login"] == "github-actions[bot]",
             f"The existing release for {tag} has different provenance or notes.",
         )
