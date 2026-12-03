@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       repeat:
-        description: Build again on the same runner and compare the assets.
+        description: Build again from a local annotated tag and compare the assets.
         type: boolean
         default: false
 
@@ -43,6 +43,13 @@ jobs:
           python3 scripts/release/linux-bundle.py "$version" "$SOURCE_SHA" "$RUNNER_TEMP/splot-release"
           (cd "$RUNNER_TEMP/splot-release" && sha256sum --check ./*.sha256)
           if [[ "$REPEAT" == true ]]; then
-            python3 scripts/release/linux-bundle.py "$version" "$SOURCE_SHA" "$RUNNER_TEMP/splot-repeat"
+            tag="v$version"
+            git -c user.name='Splot bundle qualification' -c user.email='actions@users.noreply.github.com' \
+              tag --annotate --message 'Qualify the bundle at this commit.' "$tag" "$SOURCE_SHA"
+            tag_sha=$(git rev-parse "refs/tags/$tag^{commit}")
+            [[ "$tag_sha" == "$SOURCE_SHA" ]]
+            printf 'Local tag %s resolves to %s.\n' "$tag" "$tag_sha"
+            git switch --detach "$tag_sha"
+            python3 scripts/release/linux-bundle.py "$version" "$tag_sha" "$RUNNER_TEMP/splot-repeat"
             diff --recursive "$RUNNER_TEMP/splot-release" "$RUNNER_TEMP/splot-repeat"
           fi
