@@ -881,11 +881,11 @@ impl<W: FrameWork + Clone + 'static> WorkerLoop<W> {
 /// # Errors
 /// Returns [`ParallelError::ThreadSpawn`] when the thread cannot start.
 pub fn spawn_thread(
-    name: &str,
+    name: impl Into<String>,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<JoinHandle<()>, ParallelError> {
     std::thread::Builder::new()
-        .name(name.to_owned())
+        .name(name.into())
         .stack_size(WORKER_STACK_SIZE_BYTES)
         .spawn(body)
         .map_err(|error| ParallelError::ThreadSpawn {
@@ -941,6 +941,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     }
 
     /// Starts `threads` workers named `splot-row-{i}` and enters `start` on each worker thread.
+    /// A partial start signals shutdown and lets callbacks finish after the caller resumes.
     ///
     /// # Errors
     /// Returns [`ParallelError::ThreadSpawn`] when a thread cannot start.
@@ -955,7 +956,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
         for index in 0..threads.get() {
             let core = Arc::clone(&scheduler.core);
             let start = start.clone();
-            let worker = spawn_thread(&format!("splot-row-{index}"), move || {
+            let worker = spawn_thread(format!("splot-row-{index}"), move || {
                 start(WorkerLoop { core, index });
             })?;
             scheduler.workers.push(worker);
@@ -1008,11 +1009,16 @@ impl<W: FrameWork + Clone + 'static> Drop for RowScheduler<W> {
         for worker in &self.workers {
             worker.thread().unpark();
         }
+        if self.workers.len() < self.core.slots.len() {
+            return;
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
-        self.core.change(Vec::clear);
-        self.core.ready.0.lock().clear();
+        if Arc::get_mut(&mut self.core).is_none() {
+            self.core.change(Vec::clear);
+            self.core.ready.0.lock().clear();
+        }
     }
 }
 
@@ -1248,10 +1254,10 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_startup_joins_the_workers_already_started() {
+    fn interrupted_startup_releases_a_worker_waiting_for_its_caller() {
         use std::cell::Cell;
 
-        struct StartOnce(Cell<Option<Arc<()>>>);
+        struct StartOnce(Cell<Option<Arc<Mutex<()>>>>);
 
         impl Clone for StartOnce {
             fn clone(&self) -> Self {
@@ -1259,17 +1265,31 @@ mod tests {
             }
         }
 
-        let alive = Arc::new(());
-        let worker = Arc::downgrade(&alive);
-        let first = StartOnce(Cell::new(Some(alive)));
-        let startup = std::panic::catch_unwind(move || {
-            RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |worker| {
-                worker.run(FrameWork::run);
-                drop(first);
-            })
-        });
+        impl StartOnce {
+            fn run(self, worker: WorkerLoop<Arc<dyn FrameWork>>, finished: &AtomicBool) {
+                let gate = self.0.into_inner().unwrap();
+                if let Some(_released) = gate.try_lock_for(Duration::from_secs(5)) {
+                    worker.run(FrameWork::run);
+                    finished.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let gate = Arc::new(Mutex::new(()));
+        let hold = gate.lock();
+        let first = StartOnce(Cell::new(Some(Arc::clone(&gate))));
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            RowScheduler::new_with(threads(2), move |worker| first.run(worker, &done))
+        }));
         assert!(startup.is_err());
-        assert!(worker.upgrade().is_none());
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(finished.load(Ordering::Acquire));
     }
 
     /// A frame with nothing to run.
