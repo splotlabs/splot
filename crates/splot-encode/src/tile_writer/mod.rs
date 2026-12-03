@@ -503,6 +503,7 @@ std::thread_local! {
     /// The prediction buffers of the leaf writers, kept across leaves and
     /// trials (a [`Walk`] lives for one trial); a nested walk finds them empty.
     static PREDICTIONS: core::cell::Cell<[Vec<u16>; 2]> = core::cell::Cell::default();
+    static RESIDUAL_EOBS: core::cell::Cell<Vec<usize>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
 /// One syntax pass over a tile: the facade, a symbol sink, and the filter
@@ -786,6 +787,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 filters.record_leaf(self.syntax, leaf, &blocks, &eobs)?;
             }
         }
+        RESIDUAL_EOBS.set(eobs);
         Ok(blocks)
     }
 
@@ -828,7 +830,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            self.write_residual(&blocks, &levels, &(0..3))?;
+            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
         }
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -883,7 +885,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            self.write_residual(&blocks, &levels, &(0..3))?;
+            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
         }
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -936,9 +938,11 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         planes: &Range<usize>,
     ) -> Result<Vec<usize>> {
         let mut eob_u = 0;
-        let mut eobs = vec![0; blocks.len()];
+        let mut eobs = RESIDUAL_EOBS.take();
+        eobs.resize(blocks.len(), 0);
         for ((tx, levels), eob) in blocks.iter().zip(levels).zip(&mut eobs) {
             if !planes.contains(&tx.plane) {
+                *eob = 0;
                 continue;
             }
             *eob = coeffs::write_coeffs(
