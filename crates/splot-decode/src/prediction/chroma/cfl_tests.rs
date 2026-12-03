@@ -1758,3 +1758,158 @@ fn cfl_predict_pairs_match_per_sample_formula() {
         check_cfl_predict_pair::<u16>(1023, &mut state);
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_cfl() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn predict<T: ReconSample>(max: i32) {
+        for width in [4, 8, 16, 32, 64] {
+            let model = [max / 2, 61, max * 4, max];
+            let luma: Vec<_> = (0..width * width)
+                .map(|i| ((i * 197) as i32 % (8 * max)) as i16)
+                .collect();
+            let stride = width + 3;
+            let mut out = vec![T::try_from_u16(0).unwrap(); (width - 1) * stride + width];
+            let mut v = out.clone();
+            let backend = crate::kernel_backend::selected_backend().backend();
+
+            measure(&format!("cfl/single/{max}/{width}x{width}"), || {
+                cfl_predict_block(
+                    backend,
+                    black_box(model),
+                    black_box(&luma),
+                    width,
+                    black_box(&mut out),
+                    stride,
+                )
+                .unwrap();
+            });
+            measure(&format!("cfl/pair/{max}/{width}x{width}"), || {
+                cfl_predict_pair(
+                    backend,
+                    black_box([model, [max / 3, -73, max * 4, max]]),
+                    black_box(&luma),
+                    width,
+                    [(black_box(&mut out), stride), (black_box(&mut v), stride)],
+                )
+                .unwrap();
+            });
+        }
+    }
+    predict::<u8>(255);
+    predict::<u16>(1023);
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_luma() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn gather<T: ReconSample + CflLaneSample, const F: usize>(
+        frame: &CurrentFrameWorkspace<T>,
+        planes: &[CflPlane<'_>],
+        block: CflBlock,
+        filter: usize,
+    ) {
+        let samples = frame.plane(PlaneId::Y).unwrap();
+        let luma = CflLuma::<T, F>::new(frame, samples.samples(), filter).unwrap();
+        let mut edges = CflLumaEdges::default();
+        let mut ac = Vec::with_capacity(block.width * (block.height + 1));
+        let backend = crate::kernel_backend::selected_backend().backend();
+        let label = format!(
+            "cfl/luma/{:?}/{:?}/filter{filter}",
+            block.bit_depth,
+            frame.info().pixel_format()
+        );
+        splot_core::with_simd!(backend, simd => {
+            measure(&label, || {
+                black_box(edges.gather(backend, simd, black_box(&luma), planes, block, &mut ac).unwrap());
+                black_box(&edges);
+                black_box(ac.as_slice());
+            });
+        });
+    }
+
+    fn run<T: ReconSample + CflLaneSample>(depth: BitDepth) {
+        for format in [
+            PixelFormat::Yuv420,
+            PixelFormat::Yuv422,
+            PixelFormat::Yuv444,
+        ] {
+            let mut frame = workspace_of::<T>(format, depth, 96, 96);
+            randomise(&mut frame, &mut 1_234_567, usize::from(depth.max_sample()));
+            let neighbours = interior();
+            let coeffs = zero_block();
+            let planes = [(PlaneId::U, coeffs.view(&[]), neighbours)];
+            let block = cfl_block(8, 8, 16, 16, 16, depth);
+            for filter in 0..3 {
+                match (format, filter) {
+                    (PixelFormat::Yuv420, 0) => gather::<T, 0>(&frame, &planes, block, filter),
+                    (PixelFormat::Yuv420, 1) => gather::<T, 1>(&frame, &planes, block, filter),
+                    (PixelFormat::Yuv420, 2) => gather::<T, 2>(&frame, &planes, block, filter),
+                    _ => gather::<T, RUNTIME_WEIGHTS>(&frame, &planes, block, filter),
+                }
+            }
+        }
+    }
+    run::<u8>(BitDepth::Eight);
+    run::<u16>(BitDepth::Ten);
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_implicit_alpha() {
+    fn run<T: ReconSample>(depth: BitDepth) {
+        use std::hint::black_box;
+
+        let backend = crate::kernel_backend::selected_backend().backend();
+        let mask = depth.max_sample();
+        let line = |seed: u16| -> [T; 16] {
+            core::array::from_fn(|i| T::try_from_u16((seed + 37 * i as u16) & mask).unwrap())
+        };
+        let (u, v) = (line(7), line(173));
+        let mut edges = CflLumaEdges::default();
+        for (i, dst) in edges.above.iter_mut().chain(&mut edges.left).enumerate() {
+            *dst = (8 * ((53 * i as u16 + 17) & mask)) as i16;
+        }
+        let block = cfl_block(8, 8, 16, 16, 16, depth);
+        let neighbours = interior();
+        let planes = [u.as_slice(), v.as_slice()];
+        let model = || {
+            edges
+                .chroma_models(
+                    backend,
+                    Some(black_box(planes)),
+                    Some(black_box(planes)),
+                    block,
+                    neighbours,
+                    true,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            model(),
+            planes.map(|plane| scalar_models(
+                &edges,
+                Some(plane),
+                Some(plane),
+                block,
+                neighbours,
+                true
+            )
+            .1)
+        );
+        crate::kernel_timing::measure(
+            &format!("cfl/implicit-alpha/{}/16x16", depth.bits()),
+            || {
+                black_box(model());
+            },
+        );
+    }
+    run::<u8>(BitDepth::Eight);
+    run::<u16>(BitDepth::Ten);
+}

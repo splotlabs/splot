@@ -702,3 +702,51 @@ fn ten_bit_vector_rows_match_the_scalar_path_for_every_quant_step() {
         }
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_ccso() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn rows<T: ReconSample>(depth: BitDepth) {
+        let grid = full_grid(256, 8);
+        let samples = |bias: usize| -> Vec<T> {
+            (0..256)
+                .map(|i| T::try_from_u16(((73 * i + bias) as u16) & depth.max_sample()).unwrap())
+                .collect()
+        };
+        let (center, left, right) = (samples(37), samples(113), samples(251));
+        for (name, plane, edge) in [
+            ("bo", bo_plane(1), false),
+            ("edge", edge_plane(2, false, 2, 36), true),
+        ] {
+            for sub in [0, 1] {
+                let config = prepare_ccso_plane(sub, &plane, &grid, depth, (sub, sub)).unwrap();
+                let mut out = samples(61);
+                let width = 128 >> sub;
+                let offsets = edge.then_some((left.as_slice(), right.as_slice()));
+                let backend = crate::kernel_backend::selected_backend().backend();
+
+                let run = |out: &mut [T]| {
+                    ccso_simd_row(
+                        backend,
+                        black_box(out),
+                        black_box(&center),
+                        offsets,
+                        8,
+                        8 + width,
+                        (0, 255),
+                        &config,
+                    )
+                };
+                assert_eq!(run(&mut out), (8, 8 + width));
+                measure(&format!("ccso/{name}/{depth:?}/sub{sub}/{width}"), || {
+                    black_box(run(&mut out));
+                });
+            }
+        }
+    }
+    rows::<u8>(BitDepth::Eight);
+    rows::<u16>(BitDepth::Ten);
+}

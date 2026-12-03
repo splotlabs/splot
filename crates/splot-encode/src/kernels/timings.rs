@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Run with `cargo test --release -p splot-encode --lib encoder_kernel_timings -- --ignored --nocapture --test-threads=1`.
+//! Set `SPLOT_KERNEL` to a case name substring to measure just matching cases.
+
+use std::hint::black_box;
+
+#[path = "../../../../tests/perf/kernel_timing.rs"]
+pub(super) mod kernel_timing;
+
+use splot_recon::{
+    BitDepth, InverseTransform1dType, InverseTransform2dDim, SecondaryInverseTransform,
+    TransformClass, secondary_transform_layout,
+};
+
+use super::*;
+
+const MASK_LENGTHS: [usize; 8] = [7, 8, 15, 16, 17, 64, 256, 1024];
+
+fn measure<T>(label: &str, mut run: impl FnMut() -> T) {
+    kernel_timing::measure(label, || {
+        black_box(run());
+    });
+}
+
+fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> (32 - depth.bits())) as u16
+        })
+        .collect()
+}
+
+fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &str) {
+    let kernels = black_box(kernels);
+    let src = samples(2048, depth, 1);
+    let pred = samples(2048, depth, 7);
+    let source_row = &src[..256];
+    let prediction_row = &pred[..256];
+    let coefficients: Vec<_> = source_row
+        .iter()
+        .zip(prediction_row)
+        .map(|(&a, &b)| i32::from(a) - i32::from(b))
+        .collect();
+    let other_coefficients: Vec<_> = coefficients.iter().copied().rev().collect();
+    let mut ints = [0; 256];
+    let mut levels = ints;
+    let mut words = [0u32; 256];
+    let mut bytes = [0u8; 256];
+    let mut half = [0u16; 256];
+    macro_rules! time {
+        ($name:expr, $body:expr) => {
+            measure(
+                &format!("encode/{}/{}/{}", depth.bits(), $name, implementation),
+                || $body,
+            );
+        };
+    }
+    for side in [4, 8, 32] {
+        let dims = BlockDims::new(side, side).unwrap();
+        let stride = side + 5;
+        let mut out = vec![0; side * side];
+        time!(
+            &format!("sad/{side}"),
+            kernels.sad(&src, stride, &pred, stride, dims)
+        );
+        time!(
+            &format!("sse/{side}"),
+            kernels.sse(&src, stride, &pred, stride, dims)
+        );
+        time!(
+            &format!("satd/{side}"),
+            kernels.satd(&src, stride, &pred, stride, dims)
+        );
+        time!(
+            &format!("residual/{side}"),
+            kernels.residual(&src, stride, &pred, stride, dims, &mut out)
+        );
+        time!(
+            &format!("sad_row/{side}"),
+            kernels.sad_row(&src, stride, &pred, stride + 16, dims, &mut words[..16])
+        );
+    }
+    for (name, width) in [("sse_row", 256), ("sse_row/136", 136)] {
+        time!(
+            name,
+            kernels.sse_row(&source_row[..width], &prediction_row[..width])
+        );
+    }
+    let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
+    let tx = ForwardTransform2d::new(4, 4, dct, dct, depth).unwrap();
+    time!(
+        "forward_transform_2d",
+        kernels
+            .forward_transform_2d(&tx, &coefficients, &mut ints)
+            .unwrap()
+    );
+    let quantizer = Quantizer::new(160, 240, 2, depth, 96).unwrap();
+    time!(
+        "quantize",
+        kernels
+            .quantize(&quantizer, &coefficients, &mut levels, &mut ints)
+            .unwrap()
+    );
+    time!(
+        "quantize_error",
+        kernels
+            .quantize_error(&quantizer, &coefficients, &mut levels, &mut ints)
+            .unwrap()
+    );
+    let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
+    let quantizer = quantizer.with_weights(Some(&weights)).unwrap();
+    time!(
+        "quantize_weighted",
+        kernels
+            .quantize(&quantizer, &coefficients, &mut levels, &mut ints)
+            .unwrap()
+    );
+    time!(
+        "quantize_error_weighted",
+        kernels
+            .quantize_error(&quantizer, &coefficients, &mut levels, &mut ints)
+            .unwrap()
+    );
+    let layout = secondary_transform_layout(&SecondaryInverseTransform {
+        w: 8,
+        h: 8,
+        n: 20,
+        kernel: 1,
+        sec_tx_type: 2,
+        primary_scan_class: TransformClass::TwoD,
+        transpose: false,
+        bit_depth: depth,
+    })
+    .unwrap();
+    time!("forward_ist", {
+        ints.copy_from_slice(&coefficients);
+        kernels.forward_ist(&layout, &mut ints).unwrap();
+    });
+    time!(
+        "compound_terms",
+        kernels.compound_terms(
+            source_row,
+            (prediction_row, &src[1..257]),
+            &mut ints,
+            &mut levels
+        )
+    );
+    let mask: Vec<_> = source_row.iter().map(|x| (x % 65) as u8).collect();
+    time!(
+        "mask_moments",
+        kernels.mask_moments(&mask, &coefficients, &other_coefficients)
+    );
+    for len in MASK_LENGTHS {
+        let mut mask = vec![0; len];
+        time!(
+            &format!("diff_mask/{len}"),
+            kernels.diff_mask(
+                &src[..len],
+                &pred[..len],
+                u32::from(depth.bits()) - 8,
+                &mut mask
+            )
+        );
+    }
+    time!(
+        "cctx_stats",
+        kernels.cctx_stats(&coefficients, &other_coefficients)
+    );
+    time!("cctx_rotate", {
+        ints.copy_from_slice(&coefficients);
+        levels.copy_from_slice(&other_coefficients);
+        kernels.cctx_rotate(&mut ints, &mut levels, [181, 181]);
+    });
+    time!(
+        "block_colours/many",
+        kernels.block_colours(&source_row[..64], 8)
+    );
+    let four_colours = source_row[..64]
+        .iter()
+        .map(|x| (x % 4) * 63)
+        .collect::<Vec<_>>();
+    time!(
+        "block_colours/four",
+        kernels.block_colours(&four_colours, 8)
+    );
+    time!(
+        "nearest_colours",
+        kernels.nearest_colours(source_row, &prediction_row[..8], &mut bytes)
+    );
+    for count in [2, 4, 8] {
+        let palette: Vec<_> = (0..count)
+            .map(|i| (i as u32 * u32::from(depth.max_sample()) / (count - 1) as u32) as u16)
+            .collect();
+        for len in [15, 16, 17, 64, 256] {
+            time!(
+                &format!("nearest_colours/sorted{count}/{len}"),
+                kernels.nearest_colours(&source_row[..len], &palette, &mut bytes[..len])
+            );
+        }
+    }
+    let rows: Vec<_> = src.iter().map(|&x| u32::from(x)).collect();
+    for (columns, row_case, column_case) in [
+        (256, "row_hashes", "column_hashes"),
+        (57, "row_hashes/57", "column_hashes/57"),
+    ] {
+        let hash_rows = std::array::from_fn(|i| &rows[i * columns..][..columns]);
+        time!(
+            row_case,
+            kernels.row_hashes(&src[..columns + 7], &mut words[..columns])
+        );
+        time!(
+            column_case,
+            kernels.column_hashes(hash_rows, &mut words[..columns])
+        );
+    }
+    for (name, chroma_width, weights) in [
+        ("cfl_downsample", 128, &[[1, 2, 1]; 3]),
+        (
+            "cfl_downsample/31",
+            31,
+            &splot_decode::encoder_syntax::CFL_FILTERS_420[1],
+        ),
+    ] {
+        let luma_width = 2 * chroma_width;
+        let luma_rows = [
+            &src[..luma_width],
+            &pred[..luma_width],
+            &src[1..=luma_width],
+        ];
+        time!(
+            name,
+            kernels.cfl_downsample(weights, luma_rows, &mut ints[..chroma_width])
+        );
+    }
+    let branches = tcq::Branches {
+        dist: std::array::from_fn(|i| std::array::from_fn(|j| u64::from(source_row[8 * i + j]))),
+        rate: std::array::from_fn(|i| {
+            std::array::from_fn(|j| u32::from(prediction_row[8 * i + j]))
+        }),
+    };
+    time!(
+        "tcq_step",
+        kernels.tcq_step(&[80; tcq::STATES], &branches, 300)
+    );
+    let received: Vec<_> = prediction_row.iter().map(|&x| u64::from(x) * 2).collect();
+    let mut output = [0; 256];
+    for (name, blocks) in [("tpl_propagate", 256), ("tpl_propagate/45", 45)] {
+        time!(
+            name,
+            kernels.tpl_propagate(
+                &rows[..blocks],
+                &rows[256..][..blocks],
+                &received[..blocks],
+                16,
+                &mut output[..blocks]
+            )
+        );
+    }
+    if depth == BitDepth::Eight {
+        let plane: Vec<_> = src.iter().map(|&x| x as u8).collect();
+        let reference: Vec<_> = pred.iter().map(|&x| x as u8).collect();
+        let mut sads = [[0; 4]; 16];
+        time!(
+            "sad8x8_x4",
+            kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads)
+        );
+        kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads);
+        let mut sums = [[0; 4]; 4];
+        time!("sad_quads", kernels.sad_quads(&sads, 4, &mut sums));
+        let mut best = [motion::Motion::NONE; 16];
+        time!("keep_best", {
+            best.fill(motion::Motion::NONE);
+            kernels.keep_best(&sads, [7, -2], &mut best);
+        });
+        time!(
+            "downscale_row",
+            kernels.downscale_row(&plane[..512], &reference[..512], &mut bytes)
+        );
+    }
+    let errors = std::array::from_fn(|i| u32::from(source_row[i]));
+    let distances = std::array::from_fn(|i| u32::from(prediction_row[i]));
+    let mut weights = [0; 16];
+    time!(
+        "tf_weights",
+        kernels.tf_weights(&errors, &distances, 240, &mut weights)
+    );
+    time!(
+        "tf_accumulate",
+        kernels.tf_accumulate(source_row, 231, &mut words)
+    );
+    let accum: Vec<_> = source_row.iter().map(|&x| u32::from(x) * 2281).collect();
+    for (name, width) in [("tf_normalize", 16), ("tf_normalize/4", 4)] {
+        time!(
+            name,
+            kernels.tf_normalize(&accum[..width], 2281, &mut half[..width])
+        );
+    }
+    time!(
+        "tf_accumulate/row",
+        kernels.tf_accumulate(&source_row[..16], 231, &mut words[..16])
+    );
+}
+
+fn standalone(depth: BitDepth) {
+    let source = samples(256, depth, 1);
+    let reference = samples(256, depth, 17);
+    let center = samples(256, depth, 72);
+    let bits = u32::from(depth.bits());
+    let max = (1u16 << bits) - 1;
+    let err: Vec<_> = source
+        .iter()
+        .zip(&reference)
+        .map(|(&source, &reference)| source as i16 - reference as i16)
+        .collect();
+    let target: Vec<_> = err.iter().map(|&x| i32::from(x)).collect();
+    let mut stats = ccso::CcsoStats::<{ ccso::CLASSES }>::default();
+    let mut bo = ccso::CcsoStats::<{ ccso::BO_CLASSES }>::default();
+    macro_rules! time {
+        ($name:expr, $body:expr) => {
+            measure(&format!("encode/{}/{}", depth.bits(), $name), || $body);
+        };
+    }
+    for (width, edge_case, band_case) in [
+        (256, "ccso", "ccso_bo"),
+        (72, "ccso/72", "ccso_bo/72"),
+        (36, "ccso/36", "ccso_bo/36"),
+        (8, "ccso/8", "ccso_bo/8"),
+        (4, "ccso/4", "ccso_bo/4"),
+    ] {
+        let row = ccso::CcsoRow {
+            center: &source[..width],
+            tap0: &reference[..width],
+            tap1: &center[..width],
+            source: &reference[..width],
+            filtered: &source[..width],
+        };
+        time!(
+            edge_case,
+            ccso::accumulate_simd(black_box(row), 8, bits - 3, black_box(&mut stats))
+        );
+        time!(
+            band_case,
+            ccso::accumulate_simd(black_box(row), 8, bits - 6, black_box(&mut bo))
+        );
+    }
+    let mut sums = [0; 5];
+    for (name, width) in [("gdf", 256), ("gdf/13", 13)] {
+        let pixel_rows = (&source[..width], &err[..width], &reference[..width]);
+        time!(
+            name,
+            gdf::scale_sse_simd(
+                black_box(pixel_rows),
+                (12 - bits, max),
+                black_box(&mut sums)
+            )
+        );
+    }
+    let residual = std::array::from_fn(|i| target[i]);
+    for direction in [
+        None,
+        Some(splot_recon::DpcmDirection::Horizontal),
+        Some(splot_recon::DpcmDirection::Vertical),
+    ] {
+        time!(
+            &format!("forward_lossless_4x4/{direction:?}"),
+            forward_lossless_4x4(black_box(&residual), black_box(direction))
+        );
+    }
+    let mut half = [0; 128];
+    time!(
+        "rounded_half_row",
+        motion::rounded_half_row(black_box(&source), &reference, black_box(&mut half))
+    );
+    let mut features_out = Vec::with_capacity(256);
+    for (width, pair_case, difference_case) in [
+        (256, "wiener_pair_features", "wiener_differences"),
+        (36, "wiener_pair_features/36", "wiener_differences/36"),
+    ] {
+        let (plus, minus, middle) = (&source[..width], &reference[..width], &center[..width]);
+        time!(
+            pair_case,
+            wiener::pair_features(black_box(plus), minus, middle, black_box(&mut features_out))
+        );
+        time!(
+            difference_case,
+            wiener::differences(black_box(plus), minus, black_box(&mut features_out))
+        );
+    }
+    let unit_source = samples(64 * 64, depth, 19);
+    let unit_reference = samples(64 * 64, depth, 27);
+    let rows: Vec<_> = (0..18)
+        .map(|offset| {
+            (0..unit_source.len())
+                .map(|i| {
+                    i32::from(unit_source[(i + offset) % unit_source.len()])
+                        - i32::from(unit_reference[i])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let features: [&[i32]; 16] = std::array::from_fn(|i| &rows[i][..256]);
+    let bound = 4 * u64::from(max).pow(2);
+    let mut accumulator = wiener::WienerAccumulator::<16>::new(bound);
+    let mut wiener_stats = wiener::WienerStats::new(16);
+    time!(
+        "wiener_luma",
+        accumulator.add(black_box(&features), &target, black_box(&mut wiener_stats))
+    );
+    let clustered = std::array::from_fn::<_, 16, _>(|y| {
+        std::array::from_fn::<_, 16, _>(|x| ((y / 4) * 64 + (x / 4) * 16) as u8)
+    });
+    let dispersed = std::array::from_fn::<_, 16, _>(|y| {
+        std::array::from_fn::<_, 16, _>(|x| ((16 * y + x) * 149 + 13) as u8)
+    });
+    let feature_rows: Vec<[&[i32]; 16]> = (0..64)
+        .map(|y| std::array::from_fn(|i| &rows[i][y * 64..][..64]))
+        .collect();
+    let unit_target: Vec<_> = samples(64 * 64, depth, 31)
+        .iter()
+        .zip(&unit_reference)
+        .map(|(&sample, &reference)| i32::from(sample) - i32::from(reference))
+        .collect();
+    let target_rows = unit_target.as_chunks::<64>().0;
+    for (name, map) in [("clustered", clustered), ("dispersed", dispersed)] {
+        let mut classes =
+            wiener::WienerClassAccumulator::<16>::new(splot_recon::PC_WIENER_LUT_CLASSES, bound);
+        let mut class_stats =
+            vec![wiener::WienerStats::new(16); splot_recon::PC_WIENER_LUT_CLASSES];
+        time!(&format!("wiener_class/{name}"), {
+            for y in 0..64 {
+                classes.add(
+                    black_box(&feature_rows[y]),
+                    &target_rows[y],
+                    &map[y / 4],
+                    black_box(&mut class_stats),
+                );
+            }
+            classes.flush(&mut class_stats)
+        });
+    }
+    let mut accumulator = wiener::WienerAccumulator::<18>::new(bound);
+    let mut wiener_stats = wiener::WienerStats::new(18);
+    for (name, width) in [("wiener_chroma", 256), ("wiener_chroma/36", 36)] {
+        let features = std::array::from_fn(|i| &rows[i][..width]);
+        time!(
+            name,
+            accumulator.add(
+                black_box(&features),
+                &target[..width],
+                black_box(&mut wiener_stats)
+            )
+        );
+    }
+    black_box(accumulator);
+}
+
+#[test]
+#[ignore = "isolated kernel timings"]
+fn encoder_kernel_timings() {
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        dispatched(depth, kernels(), "simd");
+        dispatched(depth, &ScalarKernels, "reference");
+        standalone(depth);
+    }
+}
+
+#[test]
+fn diff_mask_matches_reference_at_timing_sizes() {
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let mut source = samples(1024, depth, 1);
+        let mut prediction = samples(1024, depth, 7);
+        let max = (1u16 << depth.bits()) - 1;
+        source[..4].copy_from_slice(&[0, max, max, 0]);
+        prediction[..4].copy_from_slice(&[max, 0, max, 0]);
+        let shift = u32::from(depth.bits()) - 8;
+        for len in MASK_LENGTHS {
+            let mut reference = vec![255; len + 1];
+            let mut actual = vec![255; len + 1];
+            ScalarKernels.diff_mask(&source[..len], &prediction[..len], shift, &mut reference);
+            kernels().diff_mask(&source[..len], &prediction[..len], shift, &mut actual);
+            assert_eq!(actual, reference, "{depth:?}, {len} samples");
+        }
+    }
+}

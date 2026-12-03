@@ -774,3 +774,41 @@ pub(super) fn blend_implicit_mask_region<T: ReconSample>(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_blend() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn rows<T: ReconSample>(depth: splot_recon::BitDepth) {
+        for width in [4, 8, 16, 32, 64, 128] {
+            let max = i32::from(depth.max_sample());
+            let left: Vec<_> = (0..width)
+                .map(|i| (i as i32 * 997 % (max * 20)) - max)
+                .collect();
+            let right: Vec<_> = left.iter().rev().copied().collect();
+            let mut out = vec![T::try_from_u16(0).unwrap(); width];
+            let backend = crate::kernel_backend::selected_backend().backend();
+
+            measure(&format!("compound/weighted/{depth:?}/{width}"), || {
+                weighted_row(
+                    backend,
+                    black_box(&left),
+                    black_box(&right),
+                    depth,
+                    black_box(7),
+                    black_box(&mut out),
+                )
+                .unwrap();
+            });
+            if width >= 8 {
+                measure(&format!("compound/clip/{depth:?}/{width}"), || {
+                    clip_samples_into(backend, black_box(&left), max, black_box(&mut out));
+                });
+            }
+        }
+    }
+    rows::<u8>(splot_recon::BitDepth::Eight);
+    rows::<u16>(splot_recon::BitDepth::Ten);
+}

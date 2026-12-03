@@ -172,6 +172,52 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_sample_peak() {
+        use crate::{BitDepth, ReconError, reconstruct_add_residual_with};
+        use std::hint::black_box;
+
+        let backend = crate::kernel_backend::selected_backend().backend();
+        let depth = BitDepth::Ten;
+        let max = depth.max_sample();
+        for len in [7, 16, 65] {
+            let mut input: Vec<u16> = (0..len).map(|i| (i as u16 * 13) & max).collect();
+            let residual = vec![0; len];
+            let mut output = vec![0; len];
+            for (name, last) in [("at-limit", max), ("over-limit", max + 1)] {
+                input[len - 1] = last;
+                let invalid = input.iter().position(|&sample| sample > max);
+                assert_eq!(
+                    u16_samples_exceed_with(backend, &input, max),
+                    invalid.is_some()
+                );
+                let reconstructed =
+                    reconstruct_add_residual_with(backend, &input, &residual, depth, &mut output);
+                if let Some(index) = invalid {
+                    assert!(
+                        matches!(reconstructed, Err(ReconError::ReconstructPredictionOutOfRange {
+                        sample_index, value, max: limit,
+                    }) if sample_index == index && value == last && limit == max)
+                    );
+                } else {
+                    reconstructed.unwrap();
+                    assert_eq!(output, input);
+                }
+                crate::kernel_timing::measure(
+                    &format!("recon/sample_peak/10bit/{len}/{name}"),
+                    || {
+                        black_box(u16_samples_exceed_with(
+                            backend,
+                            black_box(&input),
+                            black_box(max),
+                        ));
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sums_and_peaks_match_the_scalar_walk_at_every_length() {
         for len in 0..=80usize {
             let wide: Vec<u16> = (0..len).map(|i| ((i * 7919 + 13) % 1024) as u16).collect();

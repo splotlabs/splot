@@ -445,3 +445,70 @@ mod tests {
         }
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_tip_holes() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let mut seed: TipPlanes = [[0; TIP_GRID * TIP_GRID]; 3];
+    for y in 1..=MAX_TIP_UNIT8 {
+        for x in 1..=MAX_TIP_UNIT8 {
+            let at = y * TIP_GRID + x;
+            if at.is_multiple_of(5) {
+                seed[0][at] = 1;
+                seed[1][at] = 23;
+                seed[2][at] = -77;
+            }
+        }
+    }
+    let backend = crate::kernel_backend::selected_backend().backend();
+    splot_core::with_simd!(backend, simd => {
+        measure("tip/hole-fill-with-reset", || {
+            let mut field = *black_box(&seed);
+            fill_tip_holes(simd, &mut field, MAX_TIP_UNIT8, MAX_TIP_UNIT8);
+            black_box(&field);
+        });
+    });
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_tip_prepare() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let backend = crate::kernel_backend::selected_backend().backend();
+    let references = TipReferencePair {
+        past_ref: 0,
+        future_ref: 1,
+        past_offset: -2,
+        future_offset: 2,
+        ref_offset: 4,
+    };
+    let seed: Vec<_> = (0..256i16)
+        .map(|i| ProjectedTemporalMotionCell {
+            valid: i % 5 != 0,
+            ref_offset: 1 + i % 12,
+            mv: [(i * 13) % 512 - 256, (i * 19) % 512 - 256],
+        })
+        .collect();
+    let mut field = ProjectedTemporalMotionField {
+        width8: 16,
+        height8: 16,
+        cells: seed.clone(),
+    };
+    for (step, unit) in [(1, 8), (1, 16), (2, 16)] {
+        for holes in [false, true] {
+            measure(
+                &format!("tip/prepare-with-reset/step{step}/unit{unit}/holes={holes}"),
+                || {
+                    field.cells.copy_from_slice(black_box(&seed));
+                    prepare_tip_field(backend, &mut field, references, step, unit, holes).unwrap();
+                    black_box(field.cells.as_slice());
+                },
+            );
+        }
+    }
+}

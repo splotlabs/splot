@@ -1083,3 +1083,42 @@ impl LoneRun<'_> {
 #[cfg(test)]
 #[path = "strength_tests.rs"]
 mod strength_tests;
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_edge_decisions() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let backend = crate::kernel_backend::selected_backend().backend();
+    splot_core::with_simd!(backend, simd => {
+        let lanes = |bias: u16| u16x16::from_fn(simd, |i| (i as u16 * 97 + bias) & 255);
+        let side = |bias: u16| Side {
+            keys: lanes(bias),
+            info: lanes(bias + 4) | COVERED,
+            qindex: lanes(bias + 12),
+        };
+        let pair = (side(13), side(21));
+        let strengths = [21, 7, 17, 5].map(|v| u16x16::splat(simd, v));
+        let control = u16x16::splat(simd, 4);
+        let valid = control.simd_eq(control);
+        measure("deblock/decide-luma-vertical/16", || {
+            black_box(decide_lanes::<_, 0, 0>(
+                simd,
+                black_box(pair),
+                black_box(strengths),
+                black_box(control),
+                valid,
+            ));
+        });
+        measure("deblock/decide-chroma-horizontal/16", || {
+            black_box(decide_lanes::<_, 1, 1>(
+                simd,
+                black_box(pair),
+                black_box(strengths),
+                black_box(control),
+                valid,
+            ));
+        });
+    });
+}

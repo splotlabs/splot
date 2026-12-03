@@ -600,3 +600,124 @@ fn unclamped_8x8_matches_the_general_bilinear_prediction() {
         ));
     });
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_bilinear() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn run<T: ReconSample>(bit_depth: BitDepth) {
+        let samples: Vec<_> = (0..40 * 36)
+            .map(|i| T::try_from_u16(((i * 7919) as u16) & bit_depth.max_sample()).unwrap())
+            .collect();
+        let view = ReferencePlaneView::new(&samples, 40, 36).unwrap();
+        for size in [8, 16, 24] {
+            let params = SubpelPredictParams {
+                interp: InterpolationFilter::Bilinear,
+                w: size,
+                h: size,
+                start_x: (4 << 10) + (7 << 6),
+                start_y: (4 << 10) + (3 << 6),
+                step_x: 1 << 10,
+                step_y: 1 << 10,
+                first_x: if size == 8 { 0 } else { 5 },
+                first_y: if size == 8 { 0 } else { 5 },
+                last_x: 4 + size as i32 - i32::from(size != 8),
+                last_y: 4 + size as i32 - i32::from(size != 8),
+                bit_depth,
+            };
+            let mut out = vec![0; size * size];
+            let backend = crate::kernel_backend::selected_backend().backend();
+
+            let mut predict = || {
+                bilinear_search_window(
+                    backend,
+                    black_box(&view),
+                    black_box(&params),
+                    black_box(&mut out),
+                )
+            };
+            assert!(predict());
+            measure(
+                &format!("refinemv/bilinear/{bit_depth:?}/{size}x{size}"),
+                || {
+                    black_box(predict());
+                },
+            );
+        }
+    }
+    run::<u8>(BitDepth::Eight);
+    run::<u16>(BitDepth::Ten);
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_tip_search() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    const N: usize = TIP_PREDICTION_SIZE * TIP_PREDICTION_SIZE;
+    for depth in [splot_recon::BitDepth::Eight, splot_recon::BitDepth::Ten] {
+        let samples = |bias: usize| -> [u16; N] {
+            core::array::from_fn(|i| ((i * 73 + bias) & usize::from(depth.max_sample())) as u16)
+        };
+        let (left, right) = (samples(0), samples(137));
+        let backend = crate::kernel_backend::selected_backend().backend();
+        splot_core::with_simd!(backend, simd => {
+            measure(&format!("tip/neighbour-search/{depth:?}"), || {
+                black_box(search_tip_refinemv_offset(
+                    simd,
+                    black_box(&left),
+                    black_box(&right),
+                    u32::MAX,
+                    depth,
+                ));
+            });
+            measure(&format!("tip/sad/{depth:?}"), || {
+                black_box(tip_refinemv_sad(
+                    simd,
+                    black_box(&left),
+                    black_box(&right),
+                    0,
+                    0,
+                ));
+            });
+        });
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_sad_rows() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn rows<const W: usize>(backend: splot_core::simd::SimdBackend, max: u16) {
+        let left: Vec<_> = (0..W * 8).map(|i| (i * 191) as u16 & max).collect();
+        let right: Vec<_> = left.iter().rev().copied().collect();
+        measure(&format!("refinemv/sad/{max}/{W}x8"), || {
+            black_box(sad_rows::<W>(
+                backend,
+                black_box(&left)
+                    .chunks_exact(W)
+                    .zip(black_box(&right).chunks_exact(W)),
+                max,
+            ));
+        });
+    }
+    let backend = crate::kernel_backend::selected_backend().backend();
+
+    for max in [255, 1023] {
+        rows::<8>(backend, max);
+        rows::<12>(backend, max);
+    }
+    let left: [u8; 16] = core::array::from_fn(|i| (i * 191) as u8);
+    let right: [u8; 16] = core::array::from_fn(|i| (i * 79) as u8);
+    measure("refinemv/byte-sad/8", || {
+        black_box(byte_sad::<8>(backend, black_box(&left), black_box(&right)).unwrap());
+    });
+    measure("refinemv/byte-sad/12", || {
+        black_box(byte_sad::<12>(backend, black_box(&left), black_box(&right)).unwrap());
+    });
+}

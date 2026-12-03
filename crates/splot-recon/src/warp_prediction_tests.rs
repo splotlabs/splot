@@ -577,6 +577,44 @@ fn border_extension_clips_reference_reads() {
 }
 
 #[test]
+fn wide_reference_border_matches_the_scalar_trace() {
+    use splot_core::simd::{SimdPolicy, resolve_backend};
+
+    fn check<T: ReconSample>(samples: &[T], depth: BitDepth) {
+        let (width, height) = (38_400, 16);
+        let view = ReferencePlaneView::new(samples, width, height).unwrap();
+        let words: Vec<_> = samples.iter().map(|sample| sample.to_u16()).collect();
+        let unit = 1 << WARPEDMODEL_PREC_BITS;
+        let params = WarpPredictBlockParams {
+            bit_depth: depth,
+            warp_params: [20_480, 12_288, unit + 700, -900, 1100, unit - 600],
+            ..default_params(0, 0, width as i32, height as i32)
+        };
+        let expected = reference_warp_8x8(&words, width, height, &params);
+        let prepared = PreparedWarpPrediction::new(&params).unwrap();
+        for policy in [SimdPolicy::Auto, SimdPolicy::Sse2] {
+            let Ok(resolved) = resolve_backend(policy) else {
+                continue;
+            };
+            let mut output = [T::default(); 64];
+            prepared
+                .predict_clipped_into_with(resolved.backend(), &view, [0, 0, 8, 8], &mut output, 8)
+                .unwrap();
+            assert_eq!(
+                output.map(ReconSample::to_u16).as_slice(),
+                expected,
+                "{depth:?} {policy:?}"
+            );
+        }
+    }
+
+    let words = noise_samples(38_400 * 16, 1023, 0x794b_ca35);
+    let bytes: Vec<_> = words.iter().map(|sample| (sample >> 2) as u8).collect();
+    check(&bytes, BitDepth::Eight);
+    check(&words, BitDepth::Ten);
+}
+
+#[test]
 fn rejects_invalid_reference_bounds() {
     let samples = vec![0u16; 64];
     let view = ReferencePlaneView::new(&samples, 8, 8).unwrap();

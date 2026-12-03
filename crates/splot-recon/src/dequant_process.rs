@@ -387,13 +387,16 @@ fn qm_weights<S: Simd>(
 /// `u32`. A negative weight counts as zero, as the clamp does.
 #[inline]
 fn qm_weighted_lanes<S: Simd>(simd: S, q: u32x8<S>, m: i32x8<S>) -> u32x8<S> {
-    let m: u32x8<S> = m.max(i32x8::splat(simd, 0)).bitcast();
-    let high = (q >> 16) * m;
-    let low = ((q & 0xFFFF) * m + (1 << (QM_WEIGHT_SHIFT - 1))) >> QM_WEIGHT_SHIFT;
-    let wide = high << (16 - QM_WEIGHT_SHIFT);
-    let sum = wide + low;
-    let over = (high >> (16 + QM_WEIGHT_SHIFT)).simd_ne(u32x8::splat(simd, 0)) | sum.simd_lt(wide);
-    over.select(u32x8::splat(simd, u32::MAX), sum)
+    splot_core::in_scope!(simd, {
+        let m: u32x8<S> = m.max(i32x8::splat(simd, 0)).bitcast();
+        let high = (q >> 16) * m;
+        let low = ((q & 0xFFFF) * m + (1 << (QM_WEIGHT_SHIFT - 1))) >> QM_WEIGHT_SHIFT;
+        let wide = high << (16 - QM_WEIGHT_SHIFT);
+        let sum = wide + low;
+        let over =
+            (high >> (16 + QM_WEIGHT_SHIFT)).simd_ne(u32x8::splat(simd, 0)) | sum.simd_lt(wide);
+        over.select(u32x8::splat(simd, u32::MAX), sum)
+    })
 }
 
 /// [`dequant_coefficient`] of eight lanes with per-lane quantizers `q2`, a
@@ -715,6 +718,16 @@ mod tests {
     /// table reports the oracle's first error.
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
+        let selected = crate::kernel_backend::selected_backend().backend();
+        check_lane_groups(selected);
+        if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+            && sse2.backend() != selected
+        {
+            check_lane_groups(sse2.backend());
+        }
+    }
+
+    fn check_lane_groups(backend: SimdBackend) {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             state ^= state << 13;
@@ -783,7 +796,7 @@ mod tests {
                                     expected
                                 });
                             let mut actual = vec![i32::MIN; rows];
-                            let got = baseline_simd!(simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
+                            let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
                             let label = format!(
                                 "{tx_width}x{tx_height} {bit_depth:?} shift {dq_shift} matrix {matrix} len {len}"
                             );

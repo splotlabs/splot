@@ -1322,7 +1322,7 @@ fn checked_shift_left(value: i32, shift: u8, context: &'static str) -> Result<i3
 /// and the byte swizzle of the span that gathers columns `k` in `0..16`.
 ///
 /// Every clipped column lies in `start..start + 16`, so the index clamps
-/// saturate to `-16..=16` without changing a lane.
+/// may be bounded to one span before narrowing to i16.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn clamped_columns<S: Simd>(
@@ -1339,7 +1339,7 @@ fn clamped_columns<S: Simd>(
         + first_col.saturating_sub(start).clamp(-16, 16) as i16;
     let lanes = lanes
         .max((low - start).max(0) as i16)
-        .min((high - start) as i16);
+        .min((high - start).min(15) as i16);
     (
         start as usize,
         (lanes * 0x0202 + 0x0100).bitcast::<u8x32<S>>(),
