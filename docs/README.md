@@ -81,6 +81,64 @@ registry drift, the duplicate-code budget and the documentation budget.
 `cargo xtask ci --fast` keeps formatting, clippy and the repo checks and skips
 tests, rustdoc, external tools and the C ABI example, which GitHub CI runs.
 
+## Release Splot
+
+Install a dedicated GitHub App on this repository. Grant **Contents** and
+**Pull requests** read and write access. Set the repository variables
+`RELEASE_PLZ_APP_CLIENT_ID` and `RELEASE_PLZ_APP_SLUG` to the app client ID and slug.
+Set `RELEASE_PLZ_APP_PRIVATE_KEY` as a repository Actions secret.
+
+The installation token starts the usual checks when the app creates or
+updates a release PR. Delivery creates the tag and publishes the release in
+one workflow with `GITHUB_TOKEN`.
+[GitHub token events](https://docs.github.com/en/actions/concepts/security/github_token)
+
+1. Review the app's release PR. Check the shared version and root changelog.
+2. Check that the release notes include all product changes, including C API changes.
+3. Check that CI, Portable x86, zizmor, PR title, and `license/cla` pass for the current PR head.
+4. If this PR will produce the first public release, get the owner's approval.
+5. Squash-merge the PR when you approve the release.
+6. Check the published archive and its SHA-256 file on the release page.
+
+In 0.x, fixes increase the patch version. Features and breaking changes increase
+the minor version. The changelog identifies breaking changes. Treat 1.0 as a
+separate API decision. The pre-1.0 API policy applies to the C SDK.
+
+To prepare the first release, run `gh workflow run release-pr.yml -r main -f bootstrap=true`.
+Keep the draft for `0.1.0` open for owner review.
+Mark the PR ready for review before you merge it.
+After publication, update the C API release status in the [user README](../README.md).
+
+To change a version, run the pinned `release-plz set-version <version>` on the
+release PR branch. Run `cargo update --workspace --manifest-path fuzz/Cargo.toml`.
+Edit the matching section in `CHANGELOG.md` to change the notes. Commit the
+edits to the PR branch. Review the checks for the new head. If release-plz
+replaces an edited PR after `main` changes, copy the edits to its replacement.
+[release-plz set-version](https://release-plz.dev/docs/usage/set-version)
+
+### Recover delivery
+
+1. Open the failed **Release delivery** run. Check which job failed.
+2. If the tag does not exist, re-run delivery for the original push of the merge commit.
+3. If the tag exists, check that it resolves to the release PR's squash commit.
+4. Set the shell variables `tag` and `pr` to the verified tag and merged PR number.
+5. Run `gh workflow run release-delivery.yml -r main -f "tag=$tag" -f "pull_request=$pr"`.
+6. Check the run result and both assets on the release page.
+
+Keep the matching draft and staged assets. Delivery accepts stable versions.
+Recovery can use the verified archive in the draft or a retained Actions
+artifact. A rebuild must match the recorded checksums if the draft contains an uploaded asset.
+Manual recovery can record new checksums for a draft with no completed assets.
+Recovery for a public tag checks the recorded assets and makes no changes.
+If source changes accumulated during recovery, run `gh workflow run release-pr.yml -r main`.
+
+If delivery reports a conflict, compare the draft, source SHA and checksums.
+Finish an earlier tagged candidate before you prepare a later release.
+For an unpublished candidate that cannot deliver, record the exact `vX.Y.Z=SHA`
+in the repository variable `RELEASE_SUPERSEDED_TAGS`. Separate entries with spaces.
+Merge a source fix and review the next release PR.
+Keep all tags and public assets in place.
+
 ## Documents
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) - crate boundaries and runtime policies
