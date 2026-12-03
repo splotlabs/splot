@@ -35,6 +35,9 @@ macro_rules! baseline_simd {
 #[cfg(test)]
 #[path = "../../../tests/perf/kernel_backend.rs"]
 mod kernel_backend;
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_timing.rs"]
+mod kernel_timing;
 
 mod atlas_blend;
 mod blend_mask;

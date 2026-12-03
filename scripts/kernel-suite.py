@@ -16,7 +16,7 @@ SUITES = {
     "splot_core": "kernel_timing_",
     "splot_decode": "kernel_timing_",
     "splot_encode": "encoder_kernel_timings",
-    "splot_recon": "measure_grain_kernels",
+    "splot_recon": "kernel_timing_",
     "recon_filter_kernels": "reconstruction_filters",
     "motion_transform_kernels": "",
 }

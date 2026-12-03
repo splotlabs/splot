@@ -835,12 +835,11 @@ fn streamed_synthesis_matches_the_whole_noise_image_reference() {
     }
 }
 
-#[path = "../../../../tests/perf/kernel_timing.rs"]
-mod kernel_timing;
+use crate::kernel_timing;
 
 #[test]
 #[ignore = "isolated kernel timing"]
-fn measure_grain_kernels() {
+fn kernel_timing_grain() {
     use super::{
         ChromaMix, NoiseParams, add_noise_row, blend_noise_row, chroma_index_row, generate_grain,
         luma_scale_row,
