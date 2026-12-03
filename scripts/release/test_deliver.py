@@ -34,16 +34,23 @@ class ReleaseWorkflowTest(unittest.TestCase):
         workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows"
         proposal = (workflows / "release-pr.yml").read_text()
         delivery = (workflows / "release-delivery.yml").read_text()
-        self.assertIn("  workflow_call:\n  workflow_dispatch:", proposal)
+        self.assertIn(
+            "  workflow_call:\n    secrets:\n"
+            "      RELEASE_PLZ_APP_PRIVATE_KEY:\n        required: true\n",
+            proposal,
+        )
+        self.assertIn("  workflow_dispatch:", proposal)
         self.assertIn(
             "if: github.repository == 'splotlabs/splot' && github.ref == 'refs/heads/main'",
             proposal,
         )
         self.assertIn("\n    environment: studio-release-automation\n", proposal)
-        self.assertEqual(proposal.count("RELEASE_PLZ_APP_PRIVATE_KEY"), 1)
         self.assertIn("private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}", proposal)
-        self.assertIn("uses: $/.github/workflows/release-pr.yml", delivery)
-        self.assertNotIn("RELEASE_PLZ_APP_PRIVATE_KEY", delivery)
+        self.assertIn(
+            "    uses: $/.github/workflows/release-pr.yml\n    secrets:\n"
+            "      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}",
+            delivery,
+        )
 
 
 class ReleaseCiTest(unittest.TestCase):

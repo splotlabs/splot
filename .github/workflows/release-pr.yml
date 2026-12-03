@@ -5,6 +5,9 @@ name: Release PR
 
 on:
   workflow_call:
+    secrets:
+      RELEASE_PLZ_APP_PRIVATE_KEY:
+        required: true
   workflow_dispatch:
     inputs:
       bootstrap:

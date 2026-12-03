@@ -90,8 +90,9 @@ Grant **Contents** and **Pull requests** read and write access. Set the reposito
 Create the `studio-release-automation` environment in this repository. Permit deployments from
 the `main` branch only. Store `RELEASE_PLZ_APP_PRIVATE_KEY` as a secret in that environment.
 The Release PR job uses this environment for manual runs and calls from Release delivery.
-When you migrate from a repository secret, remove it after both entry points obtain an App token
-from the environment.
+Release delivery passes the key by name. GitHub supplies the value from the called job's
+environment. After both entry points obtain an App token, remove the old repository secret.
+[GitHub reusable workflow secrets](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)
 
 The installation token starts the usual checks when the app creates or
 updates a release PR. Delivery creates the tag and publishes the release in

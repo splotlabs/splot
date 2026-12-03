@@ -59,6 +59,8 @@ jobs:
     permissions:
       contents: read
     uses: $/.github/workflows/release-pr.yml
+    secrets:
+      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
   tag:
     needs: candidate
