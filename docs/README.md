@@ -118,15 +118,21 @@ replaces an edited PR after `main` changes, copy the edits to its replacement.
 ### Recover delivery
 
 1. Open the failed **Release delivery** run. Check which job failed.
-2. If the tag does not exist, re-run the workflow for the original merge.
+2. If the tag does not exist, re-run delivery for the original push of the merge commit.
 3. If the tag exists, check that it resolves to the release PR's squash commit.
 4. Set the shell variables `tag` and `pr` to the verified tag and merged PR number.
 5. Run `gh workflow run release-delivery.yml -r main -f "tag=$tag" -f "pull_request=$pr"`.
 6. Check the run result and both assets on the release page.
 
 Keep the matching draft and staged assets. Delivery accepts stable versions.
+Recovery can use the verified archive in the draft or a retained Actions
+artifact. A rebuild must match the recorded checksums if the draft contains an uploaded asset.
+Manual recovery can record new checksums for a draft with no completed assets.
+Recovery for a public tag checks the recorded assets and makes no changes.
+If source changes accumulated during recovery, run `gh workflow run release-pr.yml -r main`.
+
 If delivery reports a conflict, compare the draft, source SHA and checksums.
-Finish an earlier tagged candidate before you approve a later release.
+Finish an earlier tagged candidate before you prepare a later release.
 For an unpublished candidate that cannot deliver, record the exact `vX.Y.Z=SHA`
 in the repository variable `RELEASE_SUPERSEDED_TAGS`. Separate entries with spaces.
 Merge a source fix and review the next release PR.
