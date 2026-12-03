@@ -853,8 +853,13 @@ fn encode_rejects_conflicting_rate_control_flags() {
 
 #[test]
 fn encode_rejects_malformed_and_unsupported_y4m_without_writing_output() {
-    let cases: [(&[u8], &str); 2] = [
+    let cases: [(&[u8], &str); 4] = [
         (b"YUV4MPEG2 W16 F30:1\n", "no H tag"),
+        (b"YUV4MPEG2 W16 H16 Ip C420\n", "no F tag"),
+        (
+            b"YUV4MPEG2 W16 H16 Ip C420 F0:0\n",
+            "tag F has invalid value",
+        ),
         (b"YUV4MPEG2 W16 H16 F30:1 C420p12\n", "12-bit input"),
     ];
     for (input, expected) in cases {
