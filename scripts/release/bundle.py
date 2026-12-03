@@ -83,7 +83,7 @@ def extract_source(root, source, commit):
 
 def dependency_notices(source, cargo, toolchain, target, env):
     graph = json.loads(output(*cargo, "metadata", "--format-version", "1", "--locked",
-                              "--filter-platform", target, cwd=source, env=env))
+                              "--filter-platform", target, cwd=source, env=env, encoding="utf-8"))
     packages = {package["id"]: package for package in graph["packages"]}
     nodes = {node["id"]: node for node in graph["resolve"]["nodes"]}
     pending = [package["id"] for package in packages.values()
@@ -109,16 +109,17 @@ def dependency_notices(source, cargo, toolchain, target, env):
         require(files, f"Find the upstream license files for {crate}.")
         for path in files:
             require(path.resolve().is_relative_to(root), f"Use a license file inside {crate}.")
-            name = f"licenses/cargo/{crate}/{path.relative_to(root)}"
+            name = f"licenses/cargo/{crate}/{path.relative_to(root).as_posix()}"
             require(name not in notices, f"Use a unique archive path for {crate} licenses.")
             notices[name] = path
 
-    sysroot = Path(output("rustup", "run", toolchain, "rustc", "--print=sysroot", cwd=source, env=env))
+    sysroot = Path(output("rustup", "run", toolchain, "rustc", "--print=sysroot",
+                          cwd=source, env=env, encoding="utf-8"))
     rust_docs = sysroot / "share/doc/rust"
     license_texts = sorted((rust_docs / "licenses").glob("*.txt"))
     require(license_texts, "Find the pinned Rust toolchain license texts.")
     for path in [rust_docs / "COPYRIGHT-library.html", *license_texts]:
-        notices[f"licenses/rust/{path.relative_to(rust_docs)}"] = path
+        notices[f"licenses/rust/{path.relative_to(rust_docs).as_posix()}"] = path
     return notices
 
 
@@ -166,23 +167,23 @@ def host_metadata(target, rust, env):
 
 
 def build(source, version, target):
-    manifest = tomllib.loads((source / "Cargo.toml").read_text())
+    manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
     require(manifest["workspace"]["package"]["version"] == version,
             "Use the version in the workspace manifest.")
     lock = source / "Cargo.lock"
-    packages = tomllib.loads(lock.read_text())["package"]
+    packages = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
     for name in ("splot-cli", "splot-capi"):
         require(any(p["name"] == name and p["version"] == version and "source" not in p
                     for p in packages), f"Use the candidate version of {name} in Cargo.lock.")
 
-    toolchain = tomllib.loads((source / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    toolchain = tomllib.loads((source / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     env = build_environment()
     rust = ["rustup", "run", toolchain, "rustc"]
     rustc = output(*rust, "-vV", cwd=source, env=env)
     require(f"host: {target}" in rustc.splitlines(), f"Use the native {target} Rust toolchain.")
     host = host_metadata(target, rust, env)
 
-    config = tomllib.loads((source / ".cargo/config.toml").read_text())["target"]
+    config = tomllib.loads((source / ".cargo/config.toml").read_text(encoding="utf-8"))["target"]
     x86_config = 'cfg(target_arch = "x86_64")'
     gnu_config = 'cfg(all(target_os = "linux", target_env = "gnu"))'
     require(config == {
@@ -216,7 +217,7 @@ def build(source, version, target):
     else:
         command = [*cargo, "build", *flags, "-p", "splot-cli", "-p", "splot-capi"]
     native_libs = []
-    with subprocess.Popen(command, cwd=source, env=env, text=True, stderr=subprocess.PIPE) as build:
+    with subprocess.Popen(command, cwd=source, env=env, encoding="utf-8", stderr=subprocess.PIPE) as build:
         prefix = "note: native-static-libs: "
         for line in build.stderr:
             print(line, end="", file=sys.stderr, flush=True)
@@ -557,7 +558,7 @@ def package_bundle(root, version, commit, dest):
         archive_path = assets / f"splot-{target}{suffix}"
         write_archive(package, archive_path, files)
         bundle = check_archive(archive_path, scratch / "unpacked", package.name, files, metadata)
-        print(f"Smoke host: {metadata['tested_os']}.", flush=True)
+        print(f"Run smoke tests on {metadata['tested_os']}.", flush=True)
         smoke(bundle, source, metadata, env)
         checksum = checksum_lines(assets, [archive_path.name])
         (assets / f"{archive_path.name}.sha256").write_bytes(checksum.encode())
