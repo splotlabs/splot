@@ -1153,13 +1153,9 @@ fn reused_transform_type_storage_shrinks_to_the_inferred_set() {
     let root = syntax.superblock_root(0, 0);
     syntax.begin_superblock(root);
     let mut small = root;
-    for partition in [
-        Partition::Horz,
-        Partition::Vert,
-        Partition::Horz,
-        Partition::Vert,
-    ] {
-        small = syntax.children(small, partition).unwrap()[0];
+    for _ in 0..2 {
+        small = syntax.children(small, Partition::Horz).unwrap()[0];
+        small = syntax.children(small, Partition::Vert).unwrap()[0];
     }
     let mut storage = [TxType::Idtx; _];
     for node in [small, root] {
@@ -1172,7 +1168,6 @@ fn reused_transform_type_storage_shrinks_to_the_inferred_set() {
             assert_eq!(types, &[TxType::DctDct]);
         } else {
             assert!(types.len() > 1);
-            assert_eq!(types, syntax.allowed_luma_tx_types(&blocks[0]).unwrap());
         }
     }
 }

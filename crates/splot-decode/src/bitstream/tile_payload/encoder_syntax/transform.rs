@@ -241,8 +241,10 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError`] for a chroma block or without a planned leaf.
     pub fn allowed_luma_tx_types(&mut self, tx: &TransformBlock) -> Result<Vec<TxType>> {
         Ok(self
-            .allowed_luma_tx_types_into(tx, &mut [TxType::DctDct; _])?
-            .to_vec())
+            .luma_type_options(tx, 2)?
+            .iter()
+            .map(|&(tx_type, _)| tx_type)
+            .collect())
     }
 
     /// The offered luma types in symbol order, written into caller-owned storage.
