@@ -387,13 +387,16 @@ fn qm_weights<S: Simd>(
 /// `u32`. A negative weight counts as zero, as the clamp does.
 #[inline]
 fn qm_weighted_lanes<S: Simd>(simd: S, q: u32x8<S>, m: i32x8<S>) -> u32x8<S> {
-    let m: u32x8<S> = m.max(i32x8::splat(simd, 0)).bitcast();
-    let high = (q >> 16) * m;
-    let low = ((q & 0xFFFF) * m + (1 << (QM_WEIGHT_SHIFT - 1))) >> QM_WEIGHT_SHIFT;
-    let wide = high << (16 - QM_WEIGHT_SHIFT);
-    let sum = wide + low;
-    let over = (high >> (16 + QM_WEIGHT_SHIFT)).simd_ne(u32x8::splat(simd, 0)) | sum.simd_lt(wide);
-    over.select(u32x8::splat(simd, u32::MAX), sum)
+    splot_core::in_scope!(simd, {
+        let m: u32x8<S> = m.max(i32x8::splat(simd, 0)).bitcast();
+        let high = (q >> 16) * m;
+        let low = ((q & 0xFFFF) * m + (1 << (QM_WEIGHT_SHIFT - 1))) >> QM_WEIGHT_SHIFT;
+        let wide = high << (16 - QM_WEIGHT_SHIFT);
+        let sum = wide + low;
+        let over =
+            (high >> (16 + QM_WEIGHT_SHIFT)).simd_ne(u32x8::splat(simd, 0)) | sum.simd_lt(wide);
+        over.select(u32x8::splat(simd, u32::MAX), sum)
+    })
 }
 
 /// [`dequant_coefficient`] of eight lanes with per-lane quantizers `q2`, a
