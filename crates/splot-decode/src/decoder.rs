@@ -837,7 +837,8 @@ impl Decoder {
     /// [`DecodeError::InvalidOperatingPointSelection`] if
     /// `settings.operating_point_selection` is invalid or conflicts with layer selections,
     /// [`DecodeError::UnsupportedBackend`] if the requested SIMD policy cannot
-    /// run on this host, or [`DecodeError::Pool`] if a thread cannot start.
+    /// run on this host, [`DecodeError::QueueReservation`] if a frame queue
+    /// cannot reserve storage, or [`DecodeError::Pool`] if a thread cannot start.
     pub fn new(settings: DecoderSettings) -> Result<Self> {
         Self::new_with_external_atlases(settings, crate::ExternalAtlases::default())
     }
@@ -958,12 +959,16 @@ impl Decoder {
         let threads = settings.threads.resolve();
         let frame_delay = settings.frame_delay.resolve(threads);
         let capacity = frame_delay.get().max(2);
+        let mut input = VecDeque::new();
+        let mut output = VecDeque::new();
+        input.try_reserve_exact(capacity)?;
+        output.try_reserve_exact(capacity.saturating_add(MAX_OUTPUTS_PER_UNIT))?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                input: VecDeque::with_capacity(capacity),
+                input,
                 input_capacity: capacity,
                 buffers: Vec::new(),
-                output: VecDeque::with_capacity(capacity + MAX_OUTPUTS_PER_UNIT),
+                output,
                 output_capacity: capacity,
                 sent_bytes: 0,
                 draining: false,

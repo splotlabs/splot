@@ -15,6 +15,13 @@ use crate::limits::DecodeLimitError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DecodeError {
+    /// The decoder could not reserve input or output queue storage at startup.
+    #[error("cannot reserve frame queue storage: {source}")]
+    QueueReservation {
+        /// The allocator's reservation error.
+        #[from]
+        source: std::collections::TryReserveError,
+    },
     /// A decode thread could not start.
     #[error("failed to start the decode threads: {source}")]
     Pool {
