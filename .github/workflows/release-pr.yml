@@ -52,6 +52,10 @@ jobs:
             echo 'Splot has a release version. Dispatch Release PR with bootstrap disabled.' >&2
             exit 1
           fi
+          if [[ $version != 0.0.0 ]] && ! git merge-base --is-ancestor "refs/tags/v$version" HEAD 2>/dev/null; then
+            echo 'Resume delivery of the current Splot version before preparing another release.'
+            exit 0
+          fi
           echo 'run=true' >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Rust toolchain

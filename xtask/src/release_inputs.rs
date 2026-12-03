@@ -59,6 +59,21 @@ fn render(root: &Path) -> Result<String> {
     )?;
 
     let workspace = read_toml(root, "Cargo.toml")?;
+    let workspace_config = workspace
+        .get("workspace")
+        .context("Read workspace settings.")?;
+    let package = workspace_config
+        .get("package")
+        .context("Read workspace package settings.")?;
+    let compiler = [
+        workspace_config.get("resolver"),
+        package.get("edition"),
+        package.get("rust-version"),
+    ];
+    record(
+        "Cargo.toml (workspace compiler settings)",
+        &serde_json::to_vec(&compiler)?,
+    )?;
     let profile = workspace
         .get("profile")
         .and_then(|profiles| profiles.get("release"))
@@ -91,6 +106,10 @@ fn render(root: &Path) -> Result<String> {
         "Cargo.lock (product dependencies)",
         &serde_json::to_vec(&metadata.product_dependencies()?)?,
     )?;
+    record(
+        "Cargo (product dependency features)",
+        &product_features(root)?,
+    )?;
 
     for path in ["LICENSE.md", "docs/references/THIRD-PARTY-NOTICES.md"] {
         record(
@@ -119,6 +138,49 @@ fn cargo_stdout(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(output.stdout)
+}
+
+fn product_features(root: &Path) -> Result<Vec<u8>> {
+    let tree = cargo_stdout(
+        root,
+        &[
+            "tree",
+            "--locked",
+            "--target",
+            TARGET,
+            "-p",
+            CLI_PACKAGE,
+            "-p",
+            "splot-capi",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--no-dedupe",
+            "--format",
+            "{p}|{f}",
+            "--color",
+            "never",
+        ],
+    )?;
+    let workspace_path = format!(" ({}", root.display());
+    let features = str::from_utf8(&tree)?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (package, features) = line.split_once('|').context("Read Cargo feature output.")?;
+            let identity = if package.contains(&workspace_path) {
+                package
+                    .split_once(' ')
+                    .context("Read workspace package name.")?
+                    .0
+            } else {
+                package
+            };
+            Ok((identity, features))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    Ok(serde_json::to_vec(&features)?)
 }
 
 #[derive(Deserialize)]

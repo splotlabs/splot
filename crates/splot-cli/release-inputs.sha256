@@ -1,6 +1,8 @@
 c5fac1aeff680789f27cbfd15ac4d81f516cfa872e100a23d58da3ee115f6212  .cargo/config.toml (build settings)
+a9a3e09a88515f120ed24972ce7daba0612ebbe225ec235aadb015bbe4fc2dc8  Cargo.toml (workspace compiler settings)
 97dbf15b0cecb67c296c28ba7e3a7cc27c026dede36004fcbbf066cba7a377e5  Cargo.toml (release profile)
 bc05758b9fee2c93959c59677dcce24e6d791b656a79843c59d365a5cf7805f0  rust-toolchain.toml
 4bc9692811d8fbe2ff87331ce40120a2493cbc0944fb47858f0a82a6948a45a4  Cargo.lock (product dependencies)
+d7849226abeac0b228b997ac8ab1a52576d5be841503c51e9eb5adc37d0c08cd  Cargo (product dependency features)
 d75c65992690f9682818131f4c0713d0af2c8033a130a7d06a9b293ce490b158  LICENSE.md
 38e8dfeb39f2342fbcd6248c0f8c6e56cb05400852f136527a7ae474d82d0f96  docs/references/THIRD-PARTY-NOTICES.md
