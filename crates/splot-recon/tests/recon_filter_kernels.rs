@@ -7,6 +7,9 @@
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 
+#[path = "recon_filter_kernels/workspace.rs"]
+mod workspace;
+
 use std::hint::black_box;
 
 use kernel_timing::measure;
@@ -40,6 +43,17 @@ fn check_output<T: ReconSample>(out: &[T], expected: &[u16]) {
     }
 }
 
+fn restore_samples<T: Copy>(out: &mut [T], original: &[T]) {
+    black_box(out).copy_from_slice(black_box(original));
+}
+
+fn measure_warm_scratch(label: &str, mut run: impl FnMut()) {
+    run();
+    measure(label, run);
+}
+
+/// The in-place IBP, average and edge filter cases include a copy of the original
+/// samples. The `restore_samples` selector measures that copy at the same length.
 fn intra<T: ReconSample + SummedSample + AtlasSample>(
     host: ResolvedBackend,
     depth: BitDepth,
@@ -107,10 +121,11 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         )
         .unwrap()
     );
-    time!(
-        "ibp_dr",
-        apply_ibp_dr_blend_rect_with(backend, size, 45, black_box(&mut out), &input[..n]).unwrap()
-    );
+    let primary = &input[7..7 + n];
+    measure(&label("ibp_dr"), || {
+        restore_samples(&mut out, primary);
+        apply_ibp_dr_blend_rect_with(backend, size, 45, black_box(&mut out), &input[..n]).unwrap();
+    });
     time!(
         "dip",
         predict_intra_dip_rect_into_with(
@@ -220,14 +235,15 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         )
         .unwrap()
     );
-    time!(
-        "average",
-        average_intra_predictions_with(backend, black_box(&mut out), &input[..n]).unwrap()
-    );
-    time!(
-        "edge_filter",
-        apply_intra_edge_filter_with(backend, black_box(&mut out), w, 2).unwrap()
-    );
+    measure(&label("average"), || {
+        restore_samples(&mut out, primary);
+        average_intra_predictions_with(backend, black_box(&mut out), &input[..n]).unwrap();
+    });
+    let edge = &mut out[..w];
+    measure(&label("edge_filter"), || {
+        restore_samples(edge, above);
+        apply_intra_edge_filter_with(backend, black_box(&mut *edge), w, 2).unwrap();
+    });
     for (name, decimate) in [("sum", false), ("sum_every_second", true)] {
         time!(name, sum_samples_with(backend, black_box(left), decimate));
     }
@@ -366,20 +382,29 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
     }
 }
 
-/// Each alpha case starts from the same canvas and repeatedly blends in place.
+/// Atlas alpha includes restoring the original canvas each call. The `restore_samples`
+/// case measures the matching copy for every row, edge and predictor length.
 fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
     for width in [7, 8, 15, 16, 17, 64, 255, 256, 1920] {
         let texture = samples::<T>(width, depth);
+        let canvas: Vec<_> = texture.iter().rev().copied().collect();
+        let mut out = canvas.clone();
+        measure(
+            &format!("recon/restore_samples/{}bit/{width}", depth.bits()),
+            || {
+                restore_samples(&mut out, &canvas);
+            },
+        );
         let alpha8 = samples::<u8>(width, BitDepth::Eight);
         let alpha10 = samples::<u16>(width, BitDepth::Ten);
         for (bits, alpha) in [
             (8, AtlasAlphaRow::Eight(&alpha8)),
             (10, AtlasAlphaRow::Ten(&alpha10)),
         ] {
-            let mut out = texture.iter().rev().copied().collect::<Vec<_>>();
             measure(
                 &format!("recon/atlas_alpha/{}bit/alpha{bits}/{width}", depth.bits()),
                 || {
+                    restore_samples(&mut out, &canvas);
                     T::blend_atlas_row(
                         host.backend(),
                         black_box(&mut out),
@@ -461,14 +486,15 @@ fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         );
     }
     let mut uv = [0; CDEF_PAIR_OUTPUT];
-    measure(&label("cdef_chroma_pair/4x4"), || {
+    let filter_pair = |uv: &mut [u16; CDEF_PAIR_OUTPUT]| {
         assert!(cdef_filter_block_chroma_pair_with(
-            backend,
-            &pad,
-            4,
-            &filter,
-            black_box(&mut uv)
+            backend, &pad, 4, &filter, uv
         ));
+    };
+    filter_pair(&mut uv);
+    let mut filter_output = uv;
+    measure(&label("cdef_chroma_pair/4x4"), || {
+        filter_pair(black_box(&mut filter_output));
     });
     let (u, v) = out.split_at_mut(128);
     measure(&label("cdef_publish_pair/4x4"), || {
@@ -722,7 +748,7 @@ fn wiener_classify<T: ReconSample>(
     let mut subclass_output = Vec::new();
     let table = pc_wiener_subclass_table(PC_WIENER_FULL_CLASSES, 0).unwrap();
     let skips: [u8; 32] = std::array::from_fn(|i| (i % 2) as u8);
-    measure(
+    measure_warm_scratch(
         &format!("recon/pc_wiener_classify/{}bit/{w}x{w}", depth.bits()),
         || {
             black_box(
@@ -779,7 +805,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
     };
     let source = WienerNsLumaPaddedSource::from_rows(&rows, 0, w, w).unwrap();
     let mut scratch = WienerNsLumaScratch::default();
-    measure(&label("wiener_ns_luma"), || {
+    measure_warm_scratch(&label("wiener_ns_luma"), || {
         wiener_ns_filter_luma_block_padded_into_with(
             backend,
             black_box(&mut out),
@@ -790,7 +816,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
         .unwrap();
     });
     let cells: Vec<_> = (0..cell_count).map(|i| (i % 2) as u8).collect();
-    measure(&label("wiener_ns_luma_cells"), || {
+    measure_warm_scratch(&label("wiener_ns_luma_cells"), || {
         wiener_ns_filter_luma_block_padded_cells_into_with(
             backend,
             black_box(&mut out),
@@ -820,7 +846,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
     let source =
         WienerNsChromaPaddedSource::from_rows((&rows, 0), (&rows, 0), w, w, (1, 1)).unwrap();
     let mut scratch = WienerNsChromaScratch::default();
-    measure(&label("wiener_ns_chroma"), || {
+    measure_warm_scratch(&label("wiener_ns_chroma"), || {
         wiener_ns_filter_chroma_block_padded_into_with(
             backend,
             black_box(&mut out),
@@ -887,130 +913,6 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
     }
 }
 
-/// The BAWP case includes a fresh block write per call. The write_u16 case times that write alone.
-fn workspace<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
-    let backend = host.backend();
-    let w = 16;
-    let size = IntraRectBlockSize::new(4, 4).unwrap();
-    let rect = PlaneRect::new(0, 0, w, w).unwrap();
-    let frame = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        depth,
-        PixelFormat::Monochrome,
-        PlaneSize::new(w, w).unwrap(),
-        rect,
-    )
-    .unwrap();
-    let input = samples::<T>(w * w, depth);
-    let mut surface = CurrentFrameWorkspace::new(frame, input[0]).unwrap();
-    let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
-    let plane = PlaneId::Y;
-    let mut mask = vec![0; w * w];
-    measure(&label("wedge_subsample"), || {
-        wedge_mask_into_with(
-            backend,
-            black_box(&mut mask),
-            (w, w),
-            (w * 2, w * 2),
-            (1, false),
-            (1, 1),
-        )
-        .unwrap();
-    });
-    measure(&label("interintra_smooth"), || {
-        black_box(&mut surface)
-            .blend_smooth_interintra_rect_with(
-                backend,
-                plane,
-                0,
-                0,
-                size,
-                InterIntraMode::Smooth,
-                &input,
-            )
-            .unwrap();
-    });
-    measure(&label("interintra_wedge"), || {
-        black_box(&mut surface)
-            .blend_wedge_interintra_rect_with(backend, plane, 0, 0, size, w, w, 1, 0, 0, &input)
-            .unwrap();
-    });
-    let words: Vec<_> = input.iter().map(|x| x.to_u16()).collect();
-    measure(&label("bawp"), || {
-        CurrentFrameSurface::Frame(black_box(&mut surface))
-            .write_u16_rect_with(backend, plane, rect, black_box(&words), w)
-            .unwrap();
-        black_box(&mut surface)
-            .apply_bawp_rect_with(backend, plane, rect, 200, 12_800)
-            .unwrap();
-    });
-    let mut target = CurrentFrameSurface::Frame(&mut surface);
-    measure(&label("write_u16"), || {
-        black_box(&mut target)
-            .write_u16_rect_with(backend, plane, rect, &words, w)
-            .unwrap();
-    });
-    let initial: Vec<_> = words
-        .iter()
-        .map(|&v| v.min(depth.max_sample() - 3))
-        .collect();
-    target
-        .write_u16_rect_with(backend, plane, rect, &initial, w)
-        .unwrap();
-    let mut residual = 3;
-    measure(&label("constant_residual"), || {
-        black_box(&mut target)
-            .add_constant_residual_rect_block_with(backend, plane, 0, 0, size, residual)
-            .unwrap();
-        residual = -residual;
-    });
-    surface
-        .write_rect_with(backend, plane, rect, &input, w)
-        .unwrap();
-    let block = IntraRectBlockSize::new(3, 3).unwrap();
-    let (x, y) = (4, 4);
-    let above = &input[(y - 1) * w + x..][..block.width()];
-    let left: Vec<_> = (0..block.height())
-        .map(|r| input[(r + y) * w + x - 1])
-        .collect();
-    let edges = IntraDcEdges::both(&left, above);
-    let mut expected = vec![T::default(); block.sample_count()];
-    for ibp in [false, true] {
-        let run = |surface: &mut CurrentFrameWorkspace<T>| {
-            surface
-                .with_intra_block_frame(plane, x, y, block, |frame| {
-                    frame.predict_dc_with(backend, block, depth, [true, true], ibp)
-                })
-                .unwrap()
-                .unwrap();
-        };
-        if ibp {
-            predict_intra_ibp_dc_rect_into_with(
-                backend,
-                depth,
-                block,
-                edges,
-                &mut expected,
-                block.width(),
-            )
-            .unwrap();
-        } else {
-            predict_intra_dc_rect_into(depth, block, edges, &mut expected, block.width()).unwrap();
-        }
-        run(&mut surface);
-        for (i, &sample) in expected.iter().enumerate() {
-            let got = surface
-                .reconstructed_sample(plane, x + i % block.width(), y + i / block.width())
-                .unwrap();
-            assert_eq!(got.to_u16(), sample.to_u16());
-        }
-        let name = if ibp { "frame_ibp_dc" } else { "frame_dc" };
-        measure(&format!("recon/{name}/{}bit/8x8", depth.bits()), || {
-            run(black_box(&mut surface));
-        });
-    }
-}
-
 #[test]
 #[ignore = "isolated kernel timing"]
 fn reconstruction_filters() {
@@ -1027,6 +929,6 @@ fn reconstruction_filters() {
         wiener::<u8>(host, BitDepth::Eight, width);
         wiener::<u16>(host, BitDepth::Ten, width);
     }
-    workspace::<u8>(host, BitDepth::Eight);
-    workspace::<u16>(host, BitDepth::Ten);
+    workspace::run::<u8>(host, BitDepth::Eight);
+    workspace::run::<u16>(host, BitDepth::Ten);
 }

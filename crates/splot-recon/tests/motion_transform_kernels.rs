@@ -549,12 +549,14 @@ fn ist_layouts(backend: SimdBackend, kernels: KernelSelection, params: Secondary
     }
 }
 
+/// Timed additions restore the active input block. The copy-only case measures that cost.
 fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, depth: BitDepth) {
     let coefs: Vec<_> = samples::<u16>(depth)
         .iter()
         .map(|&v| i32::from(v) - i32::from(depth.max_sample() / 2))
         .collect();
-    let mut dst = samples::<T>(depth);
+    let prediction = samples::<T>(depth);
+    let mut dst = vec![T::default(); prediction.len()];
     let quant: Vec<_> = (0..1024).map(|i| i % 255 - 123).collect();
     let mut dequant = [0; 1024];
     let mut chroma = [0; 1024];
@@ -594,13 +596,21 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
         let Some(add) = InverseTransformAdd::new(0, log, log, false) else {
             continue;
         };
+        let prediction = &prediction[..w * w];
+        let dst = &mut dst[..prediction.len()];
+        let restore = |out: &mut [T]| out.copy_from_slice(black_box(prediction));
+        measure(&format!("{prefix}/restore-prediction"), || {
+            restore(black_box(dst));
+            black_box(&*dst);
+        });
         for (case, len) in [("dc", 1), ("prefix", w + 1), ("dense", area)] {
             measure(&format!("{prefix}/add-{case}"), || {
+                restore(dst);
                 assert!(add.add_with(
                     backend,
                     black_box(&coefs[..len]),
                     (Some(flat), depth),
-                    black_box(&mut dst),
+                    black_box(&mut *dst),
                     w,
                     &mut scratch
                 ));
@@ -618,11 +628,12 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
             }
             let add = InverseTransformAdd::new(ty, log, log, ddt).unwrap();
             measure(&format!("{prefix}/add-{name}"), || {
+                restore(dst);
                 assert!(add.add_with(
                     backend,
                     black_box(&coefs[..area]),
                     (Some(flat), depth),
-                    black_box(&mut dst),
+                    black_box(&mut *dst),
                     w,
                     &mut scratch
                 ));
@@ -721,6 +732,7 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
             );
         });
         measure(&format!("ist/{}/{w}x{w}/add", depth.bits()), || {
+            restore(dst);
             assert!(
                 add.add_secondary_quant_with(
                     backend,
@@ -728,7 +740,7 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
                     ((192, 224, 4), black_box(&params)),
                     SecondaryQuant::Scan(black_box(&coefs[..params.n])),
                     &mut dequant[..area],
-                    (black_box(&mut dst), w),
+                    (black_box(&mut *dst), w),
                     &mut scratch
                 )
                 .unwrap()
