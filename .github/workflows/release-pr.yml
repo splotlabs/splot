@@ -51,6 +51,10 @@ jobs:
             echo 'Splot has a release version. Dispatch Release PR with bootstrap disabled.' >&2
             exit 1
           fi
+          if [[ $version != 0.0.0 ]] && ! git merge-base --is-ancestor "refs/tags/v$version" HEAD 2>/dev/null; then
+            echo 'Resume delivery of the current Splot version before preparing another release.'
+            exit 0
+          fi
           echo 'run=true' >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Rust toolchain
@@ -64,14 +68,8 @@ jobs:
       - name: Install release-plz
         if: steps.state.outputs.run == 'true'
         run: |
-          bash scripts/release/install-release-plz.sh "$RUNNER_TEMP/release-plz"
+          bash scripts/release/install-release-plz.sh "$RUNNER_TEMP/release-plz" --with-semver-checks
           echo "$RUNNER_TEMP/release-plz" >> "$GITHUB_PATH"
-
-      - name: Install cargo-semver-checks
-        if: steps.state.outputs.run == 'true'
-        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
-        with:
-          tool: cargo-semver-checks@0.52.0
 
       # Use an App token so open and synchronize events start the existing checks.
       - name: Create the release App token
