@@ -7,7 +7,6 @@
 import argparse
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -48,9 +47,10 @@ def extract_source(root, source, commit):
     require(sha == commit, "Check out the specified full source SHA.")
     status = output("git", "status", "--porcelain=v1", "--untracked-files=all", cwd=root)
     require(not status, "Use a clean source checkout.")
-    snapshot = subprocess.check_output(["git", "archive", commit], cwd=root)
-    with tarfile.open(fileobj=io.BytesIO(snapshot)) as archive:
-        archive.extractall(source, filter="data")
+    with subprocess.Popen(["git", "archive", commit], cwd=root, stdout=subprocess.PIPE) as git:
+        with git.stdout, tarfile.open(fileobj=git.stdout, mode="r|") as archive:
+            archive.extractall(source, filter="data")
+        require(git.wait() == 0, "Read the exact source tree from Git.")
 
 
 def build(source, version):
@@ -82,7 +82,14 @@ def build(source, version):
                  + config['cfg(all(target_os = "linux", target_env = "gnu"))']["rustflags"])
     require(rustflags == ["-C", f"target-cpu={CPU}", "-C", "link-arg=-Wl,-z,pack-relative-relocs"],
             "Review the bundle flags and CPU requirements for the new build policy.")
-    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(rustflags)
+    homes = {"cargo": "CARGO_HOME", "rustup": "RUSTUP_HOME"}
+    path_remaps = {"source": "/splot", "cargo": "/cargo", "rustup": "/rustup"}
+    build_paths = {name: Path(env.get(key, Path.home() / f".{name}")).resolve()
+                   for name, key in homes.items()}
+    build_paths["source"] = source
+    remap_flags = [f"--remap-path-prefix={path}={path_remaps[name]}"
+                   for name, path in build_paths.items()]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*rustflags, *remap_flags])
     rustc = output("rustup", "run", toolchain, "rustc", "-vV", cwd=source, env=env)
     require(f"host: {TARGET}" in rustc.splitlines(), "Use the native GNU Rust toolchain.")
     cargo = ["rustup", "run", toolchain, "cargo"]
@@ -106,6 +113,7 @@ def build(source, version):
         "profile": "release",
         "features": "Cargo defaults for splot-cli and splot-capi",
         "rustflags": rustflags,
+        "rust_path_remaps": path_remaps,
         "c_compiler": output("cc", "--version", env=env).splitlines()[0],
         "static_link_flags": shlex.split(native_libs[0]),
         "tested_os": os_release["PRETTY_NAME"],
@@ -207,6 +215,7 @@ def smoke(bundle, source, metadata, env):
     subprocess.run([cli, "decode", "--quiet", "--threads=1", "--output-format=raw",
                     "--output", decoded, input_path], cwd=scratch, env=env, check=True)
     require(decoded.read_bytes() == expected, "Check the CLI output against the committed AVM output.")
+    print(f"CLI {version} decoded the committed vector.", flush=True)
 
     example = scratch / "decode.c"
     shutil.copyfile(source / EXAMPLE, example)
@@ -219,10 +228,16 @@ def smoke(bundle, source, metadata, env):
         decoded = scratch / f"{variant}.raw"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", bundle / "include",
                         example, *link_flags, "-o", consumer], cwd=scratch, env=env, check=True)
+        if variant == "shared":
+            interpreter = metadata["elf"]["bin/splot"]["interpreter"]
+            loaded = output(interpreter, "--list", consumer, cwd=scratch, env=env)
+            require(f"libsplot.so => {bundle / 'lib/libsplot.so'} (" in loaded,
+                    "Load the shared library from the extracted archive.")
         result = subprocess.run([consumer, input_path, decoded], cwd=scratch, env=env, text=True,
                                 stderr=subprocess.PIPE, check=True)
         require(result.stderr.startswith(f"splot {version}: "), f"Check the {variant} C library version.")
         require(decoded.read_bytes() == expected, f"Check the {variant} C output against the AVM output.")
+        print(f"The {variant} C consumer decoded the committed vector with Splot {version}.", flush=True)
 
 
 def package_bundle(root, version, commit, dest):
@@ -286,7 +301,7 @@ def main():
     root = Path(__file__).resolve().parents[2]
     try:
         package_bundle(root, args.version, args.source_sha, args.output_directory.resolve())
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
         raise SystemExit(f"Linux release bundle failed. {error}") from error
 
 
