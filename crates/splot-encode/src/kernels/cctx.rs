@@ -5,9 +5,7 @@
 //! rotation of the U and V coefficients, and the U/V energy sums that choose
 //! the rotation.
 
-use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4,
-};
+use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4};
 
 use splot_recon::math::round2_signed_i32;
 
@@ -94,8 +92,8 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     let (u, v) = (&mut u[..len], &mut v[..len]);
     let [cos, sin] = rotation;
     let round = |sum: i32x8<S>| {
-        let magnitude = (sum.abs() + (1 << (PREC_BITS - 1))) >> PREC_BITS;
-        sum.simd_lt(0).select(-magnitude, magnitude)
+        // A negative input needs one less bias to round half away from zero.
+        (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS
     };
     let mut u_chunks = u.chunks_exact_mut(LANES);
     let mut v_chunks = v.chunks_exact_mut(LANES);
@@ -129,6 +127,15 @@ mod tests {
             v[lane] = i32::MAX;
             assert_eq!(stats_simd(&u, &v), stats_scalar(&u, &v));
         }
+    }
+
+    #[test]
+    fn rotation_rounds_halfway_values_away_from_zero() {
+        let u = [127, 128, 129, -127, -128, -129, 384, -384];
+        let (mut actual, mut expected) = ((u, [0; 8]), (u, [0; 8]));
+        rotate_scalar(&mut expected.0, &mut expected.1, [181, 181]);
+        rotate_simd(&mut actual.0, &mut actual.1, [181, 181]);
+        assert_eq!(actual, expected);
     }
 
     proptest! {
