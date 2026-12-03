@@ -239,11 +239,10 @@ proptest! {
 
     /// The pair sums wrap identically over the whole `i32` range.
     #[test]
-    fn pair_sum_simd_matches_scalar(shape in 0..SHAPES.len(), seed: u64) {
-        let (log2w, log2h) = SHAPES[shape];
+    fn pair_sum_simd_matches_scalar(side in 2u32..=6, vertical: bool, seed: u64) {
+        let (log2w, log2h) = if vertical { (side, 6) } else { (6, side) };
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         let tx = ForwardTransform2d::new(log2w, log2h, dct, dct, BitDepth::Eight).unwrap();
-        prop_assume!(log2w > 5 || log2h > 5);
         let mut rng = Residuals(seed | 1);
         let residual: Vec<i32> = (0..tx.residual_len())
             .map(|_| {
@@ -343,7 +342,7 @@ fn encoder_kernel_timings_pair_sum() {
 
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
-        for (lw, lh) in [(6, 4), (4, 6), (6, 6)] {
+        for (lw, lh) in [(6, 4), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)] {
             let tx = ForwardTransform2d::new(lw, lh, dct, dct, depth).unwrap();
             let input = Residuals(7).block(1 << (lw + lh), u32::from(depth.bits()));
             let mut out = vec![0; tx.coeff_width() * tx.coeff_height()];
