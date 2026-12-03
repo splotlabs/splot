@@ -96,15 +96,16 @@ one workflow with `GITHUB_TOKEN`.
 1. Review the app's release PR. Check the shared version and root changelog.
 2. Check that the release notes include all product changes, including C API changes.
 3. Check that CI, Portable x86, zizmor, PR title, and `license/cla` pass for the current PR head.
-4. Squash-merge the PR when you approve the release.
-5. Check the published archive and its SHA-256 file on the release page.
+4. If this PR will produce the first public release, get the owner's approval.
+5. Squash-merge the PR when you approve the release.
+6. Check the published archive and its SHA-256 file on the release page.
 
 In 0.x, fixes increase the patch version. Features and breaking changes increase
 the minor version. The changelog identifies breaking changes. Treat 1.0 as a
 separate API decision. The pre-1.0 API policy applies to the C SDK.
 
 To prepare the first release, run `gh workflow run release-pr.yml -r main -f bootstrap=true`.
-Review the draft for `0.1.0`. Keep it open until the owner approves publication.
+Keep the draft for `0.1.0` open for owner review.
 Mark the PR ready for review before you merge it.
 After publication, update the C API release status in the [user README](../README.md).
 
