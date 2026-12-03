@@ -733,7 +733,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "splot-capi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cbindgen",
  "splot-core",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "splot-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "splot-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fearless_simd",
  "proptest",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "splot-decode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fearless_simd",
  "parking_lot",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "splot-encode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fearless_simd",
  "md-5",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "splot-parallel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "parking_lot",
  "rayon",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "splot-recon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fearless_simd",
  "sha2",
@@ -819,11 +819,11 @@ dependencies = [
 
 [[package]]
 name = "splot-tables"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "splot-validate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
