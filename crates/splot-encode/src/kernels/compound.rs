@@ -10,7 +10,7 @@
 
 use fearless_simd::{
     Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdIntWiden as _, SimdNarrow as _,
-    SimdWiden as _, dispatch, i32x8, i64x4, u8x16, u16x8,
+    SimdSplit as _, SimdWiden as _, dispatch, i32x8, i64x4, u8x16, u16x16,
 };
 
 use super::load_u16_as_i32;
@@ -171,28 +171,69 @@ pub(crate) fn diff_mask_scalar(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8
     }
 }
 
-/// [`diff_mask_scalar`] in eight lanes.
+/// [`diff_mask_scalar`] over sixteen samples at a time.
 pub(crate) fn diff_mask_simd(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
     dispatch!(Level::baseline(), simd => diff_mask_kernel(simd, p0, p1, shift, out));
 }
 
 #[inline]
 fn diff_mask_kernel<S: Simd>(simd: S, p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
+    const WIDE: usize = 16;
     let len = p0.len().min(p1.len()).min(out.len());
+    let (a, b, out) = (&p0[..len], &p1[..len], &mut out[..len]);
     let shift = shift + 4;
-    let mut i = 0;
-    while i + LANES <= len {
-        let a = u16x8::from_slice(simd, &p0[i..i + LANES]);
-        let b = u16x8::from_slice(simd, &p1[i..i + LANES]);
+    let weights = |a: &[u16; WIDE], b: &[u16; WIDE]| {
+        let a = u16x16::load_array_ref(simd, a);
+        let b = u16x16::load_array_ref(simd, b);
         let diff = a.max(b) - a.min(b);
-        let weight = ((diff >> shift) + DIFF_BASE).min(MASK_ONE);
-        out[i..i + LANES].copy_from_slice(&weight.narrow(weight).as_slice()[..LANES]);
-        i += LANES;
+        let (lo, hi) = ((diff >> shift) + DIFF_BASE).min(MASK_ONE).split();
+        *lo.narrow(hi)
+    };
+    if len < WIDE {
+        // Two overlapping fixed-size loads cover a short span without a variable-length copy.
+        match len {
+            8..=15 => short_diff_mask::<8>(a, b, out, weights),
+            4..=7 => short_diff_mask::<4>(a, b, out, weights),
+            2..=3 => short_diff_mask::<2>(a, b, out, weights),
+            1 => short_diff_mask::<1>(a, b, out, weights),
+            _ => {}
+        }
+        return;
     }
-    for j in i..len {
-        let diff = p0[j].abs_diff(p1[j]);
-        out[j] = (DIFF_BASE + (diff >> shift)).min(MASK_ONE) as u8;
+    for ((a, b), dst) in a
+        .as_chunks::<WIDE>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<WIDE>().0)
+        .zip(out.as_chunks_mut::<WIDE>().0)
+    {
+        *dst = weights(a, b);
     }
+    if !len.is_multiple_of(WIDE)
+        && let (Some(a), Some(b), Some(dst)) =
+            (a.last_chunk(), b.last_chunk(), out.last_chunk_mut())
+    {
+        *dst = weights(a, b);
+    }
+}
+
+#[inline]
+fn short_diff_mask<const N: usize>(
+    a: &[u16],
+    b: &[u16],
+    out: &mut [u8],
+    weights: impl FnOnce(&[u16; 16], &[u16; 16]) -> [u8; 16],
+) {
+    let last = out.len() - N;
+    let load = |src: &[u16]| {
+        let mut lanes = [0; 16];
+        lanes[..N].copy_from_slice(&src[..N]);
+        lanes[N..2 * N].copy_from_slice(&src[last..]);
+        lanes
+    };
+    let result = weights(&load(a), &load(b));
+    out[..N].copy_from_slice(&result[..N]);
+    out[last..].copy_from_slice(&result[N..2 * N]);
 }
 
 #[cfg(test)]
@@ -200,6 +241,27 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn diff_mask_writes_only_the_common_prefix() {
+        let a: [u16; 96] = core::array::from_fn(|i| (i * 73 % 1024) as u16);
+        let b: [u16; 96] = core::array::from_fn(|i| (1023 - i * 31 % 1024) as u16);
+        for n in 0..=96 {
+            for (p0, p1, out_len) in [
+                (&a[..n], &b[..], 96),
+                (&a[..], &b[..n], 96),
+                (&a[..], &b[..], n),
+            ] {
+                for shift in [0, 2] {
+                    let mut expected = [0xff; 96];
+                    let mut actual = expected;
+                    diff_mask_scalar(p0, p1, shift, &mut expected[..out_len]);
+                    diff_mask_simd(p0, p1, shift, &mut actual[..out_len]);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 
     proptest! {
         /// Source and predictions of different 10-bit ranges, masks of every
