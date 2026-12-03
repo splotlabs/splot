@@ -718,7 +718,16 @@ mod tests {
     /// table reports the oracle's first error.
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
-        let backend = crate::kernel_backend::selected_backend().backend();
+        let selected = crate::kernel_backend::selected_backend().backend();
+        check_lane_groups(selected);
+        if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+            && sse2.backend() != selected
+        {
+            check_lane_groups(sse2.backend());
+        }
+    }
+
+    fn check_lane_groups(backend: SimdBackend) {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             state ^= state << 13;

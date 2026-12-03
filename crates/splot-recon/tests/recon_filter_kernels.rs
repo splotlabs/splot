@@ -26,6 +26,20 @@ fn samples<T: ReconSample>(len: usize, depth: BitDepth) -> Vec<T> {
         .collect()
 }
 
+fn prime_output<T: ReconSample>(out: &mut [T], expected: &[u16]) {
+    assert_eq!(out.len(), expected.len());
+    for (sample, &value) in out.iter_mut().zip(expected) {
+        *sample = T::try_from_u16(value ^ 1).unwrap();
+    }
+}
+
+fn check_output<T: ReconSample>(out: &[T], expected: &[u16]) {
+    assert_eq!(out.len(), expected.len());
+    for (&sample, &value) in out.iter().zip(expected) {
+        assert_eq!(sample.to_u16(), value);
+    }
+}
+
 fn intra<T: ReconSample + SummedSample + AtlasSample>(
     host: ResolvedBackend,
     depth: BitDepth,
@@ -141,6 +155,9 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
     let mut padded_diagonal = vec![diagonal[0]; 2];
     padded_diagonal.extend_from_slice(diagonal);
     padded_diagonal.extend_from_slice(&[diagonal[2 * w - 1]; 2]);
+    let expected: Vec<_> = (0..n)
+        .map(|i| diagonal[1 + i / w + i % w].to_u16())
+        .collect();
     for idif in [false, true] {
         let run = |out: &mut [T]| {
             if idif {
@@ -167,10 +184,9 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
                 .unwrap();
             }
         };
+        prime_output(&mut out, &expected);
         run(&mut out);
-        for (i, &got) in out.iter().enumerate() {
-            assert_eq!(got.to_u16(), diagonal[1 + i / w + i % w].to_u16());
-        }
+        check_output(&out, &expected);
         let name = if idif {
             "directional_d45_idif"
         } else {
@@ -299,21 +315,23 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
     let second = [-(1 << 15), 1 << 16, 1 << 16];
     let second_predictor = MhccpPredictor::new(second, depth);
     let mut v_out = vec![T::default(); n];
-    let check = |params: [i32; 3], out: &[T]| {
+    let expected = |params: [i32; 3]| {
         let mid = 1 << (depth.bits() - 1);
-        for ((&linear, &centre), &sample) in linear.iter().zip(centre).zip(out) {
-            let centre = i32::from(centre >> 3);
-            let square = (centre * centre + mid) >> depth.bits();
-            let terms = [i32::from(linear >> 3), square, mid];
-            let expected = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
-                sum.saturating_add(mul_fixed32_adapt(p, term, MHCCP_BITS))
-            });
-            assert_eq!(
-                i32::from(sample.to_u16()),
-                expected.clamp(0, i32::from(depth.max_sample()))
-            );
-        }
+        linear
+            .iter()
+            .zip(centre)
+            .map(|(&linear, &centre)| {
+                let centre = i32::from(centre >> 3);
+                let square = (centre * centre + mid) >> depth.bits();
+                let terms = [i32::from(linear >> 3), square, mid];
+                let expected = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
+                    sum.saturating_add(mul_fixed32_adapt(p, term, MHCCP_BITS))
+                });
+                expected.clamp(0, i32::from(depth.max_sample())) as u16
+            })
+            .collect::<Vec<_>>()
     };
+    let expected_v = expected(second);
     for (params, single_label, pair_label) in [
         (narrow, "mhccp_predict", "mhccp_predict_pair"),
         (wide, "mhccp_predict_wide", "mhccp_predict_pair_wide"),
@@ -322,8 +340,10 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         let single = |out: &mut [T]| {
             assert!(predictor.predict_block_with(backend, linear, centre, w, out, w));
         };
+        let expected_u = expected(params);
+        prime_output(&mut out, &expected_u);
         single(&mut out);
-        check(params, &out);
+        check_output(&out, &expected_u);
         measure(&label(single_label), || single(black_box(&mut out)));
         let pair = |u: &mut [T], v: &mut [T]| {
             assert!(MhccpPredictor::predict_planes_with(
@@ -335,25 +355,28 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
                 [(u, w), (v, w)],
             ));
         };
+        prime_output(&mut out, &expected_u);
+        prime_output(&mut v_out, &expected_v);
         pair(&mut out, &mut v_out);
-        check(params, &out);
-        check(second, &v_out);
+        check_output(&out, &expected_u);
+        check_output(&v_out, &expected_v);
         measure(&label(pair_label), || {
             pair(black_box(&mut out), black_box(&mut v_out));
         });
     }
 }
 
+/// Each alpha case starts from the same canvas and repeatedly blends in place.
 fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
     for width in [7, 8, 15, 16, 17, 64, 255, 256, 1920] {
         let texture = samples::<T>(width, depth);
-        let mut out = texture.iter().rev().copied().collect::<Vec<_>>();
         let alpha8 = samples::<u8>(width, BitDepth::Eight);
         let alpha10 = samples::<u16>(width, BitDepth::Ten);
         for (bits, alpha) in [
             (8, AtlasAlphaRow::Eight(&alpha8)),
             (10, AtlasAlphaRow::Ten(&alpha10)),
         ] {
+            let mut out = texture.iter().rev().copied().collect::<Vec<_>>();
             measure(
                 &format!("recon/atlas_alpha/{}bit/alpha{bits}/{width}", depth.bits()),
                 || {
@@ -832,7 +855,8 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
                 output_stride: width + 3,
                 ..chroma
             };
-            let mut output = vec![T::default(); height * narrow.output_stride];
+            let guard = depth.max_sample();
+            let mut output = vec![T::try_from_u16(guard).unwrap(); height * narrow.output_stride];
             let mut run = |output: &mut [T]| {
                 wiener_ns_filter_chroma_block_padded_into_with(
                     backend,
@@ -848,7 +872,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
                 for (col, &got) in group[..width].iter().enumerate() {
                     assert_eq!(got.to_u16(), out[row * w + col].to_u16());
                 }
-                assert!(group[width..].iter().all(|sample| sample.to_u16() == 0));
+                assert!(group[width..].iter().all(|sample| sample.to_u16() == guard));
             }
             measure(
                 &format!(
@@ -863,6 +887,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
     }
 }
 
+/// The BAWP case includes a fresh block write per call. The write_u16 case times that write alone.
 fn workspace<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let backend = host.backend();
     let w = 16;
@@ -910,13 +935,16 @@ fn workspace<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             .blend_wedge_interintra_rect_with(backend, plane, 0, 0, size, w, w, 1, 0, 0, &input)
             .unwrap();
     });
+    let words: Vec<_> = input.iter().map(|x| x.to_u16()).collect();
     measure(&label("bawp"), || {
+        CurrentFrameSurface::Frame(black_box(&mut surface))
+            .write_u16_rect_with(backend, plane, rect, black_box(&words), w)
+            .unwrap();
         black_box(&mut surface)
             .apply_bawp_rect_with(backend, plane, rect, 200, 12_800)
             .unwrap();
     });
     let mut target = CurrentFrameSurface::Frame(&mut surface);
-    let words: Vec<_> = input.iter().map(|x| x.to_u16()).collect();
     measure(&label("write_u16"), || {
         black_box(&mut target)
             .write_u16_rect_with(backend, plane, rect, &words, w)

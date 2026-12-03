@@ -40,7 +40,7 @@ python3 scripts/kernel-suite.py list --suite splot_encode --case diff_mask --bin
 python3 scripts/kernel-suite.py smoke --suite splot_encode --case diff_mask
 ```
 
-For A/B, build the same fixture in release mode at both revisions. Save the two executable paths printed by `--binaries`. On Linux, select an available core and interleave a second baseline to measure noise:
+For A/B, build the same fixture in release mode at both revisions. Copy the baseline executable printed by `--binaries` to `$BEFORE` before rebuilding. Copy the candidate to a different file, `$AFTER`. On Linux, select an available core and interleave a second baseline to measure noise:
 
 ```sh
 taskset -c "$CPU" python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \

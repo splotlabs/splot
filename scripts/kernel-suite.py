@@ -45,25 +45,21 @@ def main():
     parser.add_argument("--suite", choices=SUITES, help="build and run only this suite")
     parser.add_argument("--case", default="", help="select case labels containing this text")
     parser.add_argument("--profile", default="release", help="Cargo profile when building the suites")
-    parser.add_argument("--artifacts", type=Path, help="reuse JSON output from cargo test --no-run")
     parser.add_argument("--binaries", action="store_true", help="also print the executable paths")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     suites = {args.suite: SUITES[args.suite]} if args.suite else SUITES
-    if args.artifacts:
-        records = args.artifacts.read_text()
-    else:
-        command = ["cargo", "test", "--no-run", "--locked", "--profile", args.profile,
-                   "--message-format=json-render-diagnostics"]
-        libraries = [name.replace("_", "-") for name in suites if name.startswith("splot_")]
-        integrations = [name for name in suites if not name.startswith("splot_")]
-        for crate in sorted(set(libraries + (["splot-recon"] if integrations else []))):
-            command.extend(["-p", crate])
-        if libraries:
-            command.append("--lib")
-        for target in integrations:
-            command.extend(["--test", target])
-        records = subprocess.check_output(command, cwd=root, text=True)
+    command = ["cargo", "test", "--no-run", "--locked", "--profile", args.profile,
+               "--message-format=json-render-diagnostics"]
+    libraries = [name.replace("_", "-") for name in suites if name.startswith("splot_")]
+    integrations = [name for name in suites if not name.startswith("splot_")]
+    for crate in sorted(set(libraries + (["splot-recon"] if integrations else []))):
+        command.extend(["-p", crate])
+    if libraries:
+        command.append("--lib")
+    for target in integrations:
+        command.extend(["--test", target])
+    records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
     env = {**os.environ, "SPLOT_KERNEL": args.case}
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS"):

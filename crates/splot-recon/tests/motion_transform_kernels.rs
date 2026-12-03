@@ -644,7 +644,8 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
                 Some(QmDequant {
                     seg_level: 0,
                     plane_is_chroma: false,
-                    qm_offset: 0,
+                    qm_offset: usize::try_from(QM_OFFSET[tx_size_index(log, log).unwrap()])
+                        .unwrap(),
                     user: None,
                 }),
             ),
@@ -662,7 +663,7 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
                 }),
             ),
         ] {
-            let params = DequantBlockParams {
+            let mut params = DequantBlockParams {
                 qm,
                 ..params.clone()
             };
@@ -677,6 +678,9 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
                     .unwrap(),
                 );
             });
+            if let Some(qm) = &mut params.qm {
+                qm.plane_is_chroma = true;
+            }
             measure(&format!("cctx/{}/{w}x{w}/{name}", depth.bits()), || {
                 black_box(
                     dequantize_cctx_pair_with(

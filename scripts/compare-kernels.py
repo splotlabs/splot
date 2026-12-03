@@ -4,6 +4,7 @@
 """Compare two release test binaries with identical isolated kernel fixtures."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import subprocess
 import sys
 
 
-def run(binary, test, selector, counter, calls, cpu_time=False, backend=None):
+def run(binary, test, selector, counter, calls, cpu_time=False, backend=None, observed=None):
     env = {**os.environ, "SPLOT_KERNEL": selector}
     if backend:
         env["SPLOT_SIMD"] = backend
@@ -38,14 +39,16 @@ def run(binary, test, selector, counter, calls, cpu_time=False, backend=None):
         command, env=env,
         check=True, stdout=subprocess.PIPE, text=True,
     )
-    if backend:
+    if backend or observed is not None:
         # One libtest filter can select many tests. Only announcements from the
         # test that emitted a measurement can establish its selected backend.
         for test_output in re.split(r"^test [^\n]+? \.\.\. ", result.stdout, flags=re.MULTILINE):
             if not re.search(r"\t(?:fixed calls|[0-9.]+ ns/call)", test_output):
                 continue
             active = set(re.findall(r"^backend (\w+)$", test_output, re.MULTILINE))
-            if len(active) != 1 or (backend != "auto" and active != {backend}):
+            if observed is not None:
+                observed.update(active)
+            if backend and (len(active) != 1 or (backend != "auto" and active != {backend})):
                 raise SystemExit(f"Case did not confirm runtime backend {backend!r} (reported {active!r})")
     if counter or cpu_time:
         elapsed = children_cpu_ns() - started if cpu_time else 0
@@ -113,6 +116,7 @@ def main():
     for side in ("before", "after"):
         parser.add_argument(f"--{side}-backend", choices=("auto", "sse2", "avx2", "avx512", "neon"),
                             help=f"select the {side} backend for runtime-dispatched fixtures")
+    parser.add_argument("--raw", action="store_true", help="emit per-run JSON measurements and execution order to stderr")
     parser.add_argument("--control", action="store_true",
                         help="include a second baseline in each round and report the A/A range")
     mode = parser.add_mutually_exclusive_group()
@@ -152,10 +156,12 @@ def main():
             orders = ((0, 1, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0), (0, 2, 1), (1, 0, 2))
         else:
             orders = ((0, 1), (1, 0))
-        for side in orders[pair % len(orders)]:
-            first = run(binaries[side], args.test, args.case, counter, args.calls, args.cpu_time, backends[side])
+        for position, side in enumerate(orders[pair % len(orders)], 1):
+            observed = set() if args.raw else None
+            second = None
+            first = run(binaries[side], args.test, args.case, counter, args.calls, args.cpu_time, backends[side], observed)
             if counter or args.cpu_time:
-                second = run(binaries[side], args.test, args.case, counter, args.calls * 2, args.cpu_time, backends[side])
+                second = run(binaries[side], args.test, args.case, counter, args.calls * 2, args.cpu_time, backends[side], observed)
                 delta = (second[args.case] - first[args.case]) / args.calls
                 if args.cpu_time and second[args.case] - first[args.case] < 100_000_000:
                     raise SystemExit("CPU time delta below 100 ms. Increase --calls and repeat.")
@@ -164,6 +170,12 @@ def main():
                 times[side] = {args.case: delta}
             else:
                 times[side] = first
+            if args.raw:
+                print(json.dumps(dict(round=pair + 1, position=position, side=("before", "after", "control")[side],
+                                      binary=str(binaries[side]), requested_backend=backends[side],
+                                      reported_backends=sorted(observed), unit=unit,
+                                      per_call=times[side], calls=args.calls if second is not None else None,
+                                      total_N=first if second is not None else None, total_2N=second)), file=sys.stderr)
         if any(t.keys() != times[0].keys() for t in times[1:]) or (pair and times[0].keys() != paired.keys()):
             raise SystemExit("Case names differ between runs. Check fixtures and backend selection.")
         for name in times[0]:
