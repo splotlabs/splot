@@ -192,6 +192,17 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "nearest_colours",
         kernels.nearest_colours(source_row, &prediction_row[..8], &mut bytes)
     );
+    for count in [2, 4, 8] {
+        let palette: Vec<_> = (0..count)
+            .map(|i| (i as u32 * u32::from(depth.max_sample()) / (count - 1) as u32) as u16)
+            .collect();
+        for len in [15, 16, 17, 64, 256] {
+            time!(
+                &format!("nearest_colours/sorted{count}/{len}"),
+                kernels.nearest_colours(&source_row[..len], &palette, &mut bytes[..len])
+            );
+        }
+    }
     let rows: Vec<_> = src.iter().map(|&x| u32::from(x)).collect();
     for (columns, row_case, column_case) in [
         (256, "row_hashes", "column_hashes"),

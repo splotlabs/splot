@@ -6,8 +6,8 @@
 //! each sample.
 
 use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    dispatch, u16x8, u16x16,
+    Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _,
+    SimdSplit as _, dispatch, u16x8, u16x16,
 };
 
 /// The most distinct values [`colours_simd`] tracks.
@@ -70,8 +70,8 @@ fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16)
     (count, high - low)
 }
 
-/// Writes to `out[i]` the index of the color of `colors` nearest
-/// `samples[i]`, the lower index on a tie; `0` without colors.
+/// Writes the nearest color index over the common length of samples and output.
+/// Ties take the lower index, and an empty palette yields index zero.
 #[cfg(test)]
 pub(crate) fn nearest_scalar(samples: &[u16], colors: &[u16], out: &mut [u8]) {
     for (&sample, out) in samples.iter().zip(out) {
@@ -93,16 +93,33 @@ pub(crate) fn nearest_simd(samples: &[u16], colors: &[u16], out: &mut [u8]) {
 
 #[inline]
 fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [u8]) {
-    const WIDE: usize = 16;
-    let Some((&first, rest)) = colors.split_first() else {
-        out.iter_mut()
-            .take(samples.len())
-            .for_each(|index| *index = 0);
+    let len = samples.len().min(out.len());
+    let samples = &samples[..len];
+    let out = &mut out[..len];
+    if len == 0 {
         return;
-    };
-    let chunks = samples.chunks_exact(WIDE);
+    }
+    if colors.len() < 2 {
+        out.fill(0);
+        return;
+    }
+    let first = colors[0];
+    let rest = &colors[1..];
+    // Encoder palettes contain at most eight distinct colors, in ascending order.
+    let mut mids = [0; 7];
+    if len > 2
+        && let Some(mids) = mids.get_mut(..rest.len())
+        && colors.windows(2).zip(mids.iter_mut()).all(|(pair, mid)| {
+            *mid = pair[0].midpoint(pair[1]);
+            pair[0] < pair[1]
+        })
+    {
+        map_sorted_palette(simd, samples, out, mids);
+        return;
+    }
+    let chunks = samples.chunks_exact(16);
     let tail = chunks.remainder();
-    let mut outs = out.chunks_exact_mut(WIDE);
+    let mut outs = out.chunks_exact_mut(16);
     for (chunk, out) in chunks.zip(&mut outs) {
         let v = u16x16::from_slice(simd, chunk);
         let distance = |color: u16| v.max(color) - v.min(color);
@@ -112,7 +129,7 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
             let d = distance(color);
             let closer = d.simd_lt(best);
             best = closer.select(d, best);
-            index = closer.select(u16x16::splat(simd, u16::from(i as u8 + 1)), index);
+            index = closer.select(u16x16::splat(simd, u16::from((i + 1) as u8)), index);
         }
         let (lo, hi) = index.split();
         lo.narrow(hi).store_slice(out);
@@ -123,10 +140,44 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         for (i, &color) in rest.iter().enumerate() {
             let d = sample.abs_diff(color);
             if d < best.0 {
-                best = (d, i as u8 + 1);
+                best = (d, (i + 1) as u8);
             }
         }
         *out = best.1;
+    }
+}
+
+#[inline]
+fn map_sorted_palette<S: Simd>(simd: S, samples: &[u16], out: &mut [u8], midpoints: &[u16]) {
+    // Every crossed midpoint selects the next palette index. Strict comparison preserves ties.
+    let indices = |chunk: &[u16; 16]| {
+        let v = u16x16::load_array_ref(simd, chunk);
+        let mut index = u16x16::splat(simd, 0);
+        for &mid in midpoints {
+            index -= v.simd_gt(mid).to_vector().bitcast::<u16x16<S>>();
+        }
+        let (lo, hi) = index.split();
+        *lo.narrow(hi)
+    };
+    let len = samples.len();
+    if len < 16 {
+        let mut padded = [0; 16];
+        padded[..len].copy_from_slice(samples); // splot-copy-ok: load a short palette row without reading past it
+        out.copy_from_slice(&indices(&padded)[..len]); // splot-copy-ok: publish the valid lanes
+        return;
+    }
+    for (input, output) in samples
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<16>().0)
+    {
+        *output = indices(input);
+    }
+    if !len.is_multiple_of(16)
+        && let (Some(input), Some(output)) = (samples.last_chunk(), out.last_chunk_mut())
+    {
+        *output = indices(input);
     }
 }
 
@@ -147,16 +198,19 @@ mod tests {
             prop_assert_eq!(colours_scalar(&block, limit), colours_simd(&block, limit));
         }
 
-        /// Samples near and between up to eight ascending colors, with ties,
-        /// of odd lengths.
+        /// Sorted and arbitrary palettes with ties and independently sized buffers.
         #[test]
         fn nearest_simd_matches_scalar(
-            samples in prop::collection::vec(prop_oneof![3 => 90u16..140, 1 => 0u16..1024], 0..80),
-            mut colors in prop::collection::vec(prop_oneof![90u16..140, 0u16..1024], 0..9),
+            samples in prop::collection::vec(prop_oneof![3 => 90u16..140, 1 => any::<u16>()], 0..80),
+            mut colors in prop::collection::vec(prop_oneof![90u16..140, any::<u16>()], 0..11),
+            out_len in 0usize..96,
+            sorted in any::<bool>(),
         ) {
-            colors.sort_unstable();
-            colors.dedup();
-            let (mut scalar, mut simd) = (vec![9; samples.len()], vec![9; samples.len()]);
+            if sorted {
+                colors.sort_unstable();
+                colors.dedup();
+            }
+            let (mut scalar, mut simd) = (vec![9; out_len], vec![9; out_len]);
             nearest_scalar(&samples, &colors, &mut scalar);
             nearest_simd(&samples, &colors, &mut simd);
             prop_assert_eq!(scalar, simd);
