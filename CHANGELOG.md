@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [0.3.0](https://github.com/splotlabs/splot/compare/v0.2.0...v0.3.0) - 2026-12-03
+
+### Added
+
+- *(encode)* read Y4M samples with unknown timing (ENC-Y4M-INPUT)
+
+### Fixed
+
+- *(decode)* report frame queue reservation failures ([#2215](https://github.com/splotlabs/splot/pull/2215))
+- *(parallel)* wake workers on incomplete scheduler startup ([#2216](https://github.com/splotlabs/splot/pull/2216))
+- *(recon)* retire a full pool of undersized frame planes ([#2218](https://github.com/splotlabs/splot/pull/2218))
+
+### Other
+
+- *(decode)* simplify stripe claims and filter preparation ([#2165](https://github.com/splotlabs/splot/pull/2165))
+- *(encode)* reuse coefficient records across residual passes ([#2217](https://github.com/splotlabs/splot/pull/2217))
+
 ## [0.2.0](https://github.com/splotlabs/splot/compare/v0.1.0...v0.2.0) - 2026-12-03
 
 ### Added
