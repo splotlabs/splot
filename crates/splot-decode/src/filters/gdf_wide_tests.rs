@@ -322,10 +322,9 @@ fn band_classes_match_reference_over_chunks_and_tail() {
             .collect();
         (width, height, samples, stride)
     });
-    // Alternating zero and 1023 gives the maximum horizontal direction strength.
-    let (alternating, stride) = test_source(16, 1023, 2);
-    for (width, height, samples, stride) in inputs.into_iter().chain([(16, 2, alternating, stride)])
-    {
+    let (max_horizontal_gradient, stride) = test_source(16, 1023, 2);
+    let extreme = (16, 2, max_horizontal_gradient, stride);
+    for (width, height, samples, stride) in inputs.into_iter().chain([extreme]) {
         let radius = GDF_READ_RADIUS as isize;
         let source = GdfSource {
             samples: &samples,
