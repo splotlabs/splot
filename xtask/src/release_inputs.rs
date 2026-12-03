@@ -188,15 +188,19 @@ fn product_dependency<'a>(
     line: &'a str,
 ) -> Result<(&'a str, Option<&'a LockedPackage>, &'a str)> {
     let (package, features) = line.rsplit_once('|').context("Read Cargo tree output.")?;
-    let package = package.trim_end_matches(" (proc-macro)");
-    let (identity, location) = package
-        .split_once(" (")
-        .map_or((package, None), |(identity, location)| {
-            (identity, location.strip_suffix(')'))
-        });
-    let (name, version) = identity
+    let (name, version_and_source) = package
         .split_once(" v")
         .context("Read the Cargo package name and version.")?;
+    let (version, source) = version_and_source
+        .split_once(' ')
+        .unwrap_or((version_and_source, ""));
+    let source = source
+        .strip_prefix("(proc-macro)")
+        .unwrap_or(source)
+        .trim_start();
+    let location = source
+        .strip_prefix('(')
+        .and_then(|location| location.strip_suffix(')'));
     if location.is_some_and(|location| Path::new(location).starts_with(root)) {
         return Ok((name, None, features));
     }
@@ -257,7 +261,7 @@ mod tests {
         let (_, git, features) = product_dependency(
             root,
             &lockfile,
-            "codec v0.1.0 (https://example.com/codec#12345678)|simd",
+            "codec v0.1.0 (proc-macro) (https://example.com/codec#12345678)|simd",
         )
         .unwrap();
         assert_eq!(features, "simd");
@@ -292,7 +296,7 @@ mod tests {
             local("/repo", "splot-cli v0.0.0 (/repo/crates/splot-cli)|default"),
             local(
                 "/repo | clone",
-                "splot-cli v0.1.0 (/repo | clone/crates/splot-cli)|default"
+                "splot-cli v0.1.0 (proc-macro) (/repo | clone/crates/splot-cli)|default"
             ),
         );
     }
