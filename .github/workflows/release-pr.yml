@@ -36,6 +36,8 @@ jobs:
         id: state
         env:
           BOOTSTRAP: ${{ inputs.bootstrap }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SUPERSEDED_TAGS: ${{ vars.RELEASE_SUPERSEDED_TAGS }}
         run: |
           git fetch origin main
           if [[ $(git rev-parse HEAD) != $(git rev-parse FETCH_HEAD) ]]; then
@@ -55,7 +57,11 @@ jobs:
             echo 'Resume delivery of the current Splot version before preparing another release.'
             exit 0
           fi
-          echo 'run=true' >> "$GITHUB_OUTPUT"
+          if [[ $version == 0.0.0 ]]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/release/deliver.py upkeep "v$version"
+          fi
 
       - name: Install pinned Rust toolchain
         if: steps.state.outputs.run == 'true'

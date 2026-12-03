@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +16,12 @@ import deliver
 TAG = "v0.1.0"
 SHA = "a" * 40
 NAME, CHECKSUM = deliver.bundle_names(TAG)
-EXPECTED = {NAME: ("sha256:" + "b" * 64, 10), CHECKSUM: ("sha256:" + "c" * 64, 20)}
+ARCHIVE_DIGEST = "b" * 64
+SIDECAR = f"{ARCHIVE_DIGEST}  {NAME}\n".encode()
+EXPECTED = {
+    NAME: ("sha256:" + ARCHIVE_DIGEST, 10),
+    CHECKSUM: ("sha256:" + hashlib.sha256(SIDECAR).hexdigest(), len(SIDECAR)),
+}
 NOTES = "## [0.1.0](https://example.test/releases/v0.1.0) - 2026-12-03\n\n- Release notes."
 
 
@@ -23,7 +31,10 @@ class PublicationTest(unittest.TestCase):
             "id": 1,
             "tag_name": TAG,
             "target_commitish": "main",
-            "body": f"{NOTES}\n\n<!-- splot-release source={SHA} pr=2 -->",
+            "body": (
+                f"{NOTES}\n\n<!-- splot-release source={SHA} pr=2 -->"
+                f"\n<!-- splot-assets {json.dumps(EXPECTED)} -->"
+            ),
             "name": TAG,
             "author": {"login": "github-actions[bot]"},
             "draft": True,
@@ -64,38 +75,52 @@ class PublicationTest(unittest.TestCase):
         if name == CHECKSUM and self.fail_upload:
             self.assets[name] = {"id": 2, "name": name, "state": "starter", "size": 0}
             raise subprocess.CalledProcessError(1, command)
+        if name == CHECKSUM:
+            self.assertEqual(Path(command[-1]).read_bytes(), SIDECAR)
         digest, size = EXPECTED[name]
         self.assets[name] = {"name": name, "state": "uploaded", "digest": digest, "size": size}
 
     def test_interrupted_upload_reuses_matching_asset_and_public_release(self):
         with (
+            tempfile.TemporaryDirectory(dir=Path.cwd()) as temp,
             patch.dict(os.environ, {"GITHUB_REPOSITORY": "fixture/splot", "RELEASE_SUPERSEDED_TAGS": ""}),
             patch.object(deliver, "api", side_effect=self.api),
-            patch.object(deliver, "asset_checksums", return_value=EXPECTED),
+            patch.object(deliver, "asset_checksums", return_value=EXPECTED) as bundle,
             patch.object(deliver, "git", return_value=NOTES),
             patch.object(deliver, "check_ci"),
+            patch.object(deliver, "output") as output,
             patch.object(deliver.subprocess, "run", side_effect=self.upload),
         ):
+            original = Path(temp) / "original"
             with self.assertRaises(subprocess.CalledProcessError):
-                deliver.publish(TAG, SHA, "2", Path("bundle"))
+                deliver.publish(TAG, SHA, "2", original)
             self.assertTrue(self.release["draft"])
             self.assertEqual(self.writes, [NAME, CHECKSUM])
+            bundle.assert_called_once_with(TAG, SHA, original)
 
             self.fail_upload = False
-            deliver.publish(TAG, SHA, "2", Path("bundle"))
+            bundle.reset_mock()
+            deliver.find_draft_archive(TAG, SHA, "2")
+            output.assert_called_once_with("available", "true")
+            recovered = Path(temp) / "recovered"
+            deliver.publish(TAG, SHA, "2", recovered)
             self.assertFalse(self.release["draft"])
             self.assertEqual(self.writes, [NAME, CHECKSUM, "remove starter", CHECKSUM, "publish"])
             writes = self.writes.copy()
 
-            deliver.publish(TAG, SHA, "2", Path("bundle"))
-            self.assets[NAME]["digest"] = "sha256:" + "d" * 64
-            with self.assertRaisesRegex(SystemExit, "different checksum or size"):
-                deliver.publish(TAG, SHA, "2", Path("bundle"))
+            with patch.object(deliver, "check_ci") as ci:
+                self.assertTrue(deliver.verify_public_release(TAG, SHA, "2"))
+                self.assets[NAME]["digest"] = "sha256:" + "d" * 64
+                with self.assertRaisesRegex(SystemExit, "different checksum or size"):
+                    deliver.verify_public_release(TAG, SHA, "2")
+                ci.assert_not_called()
             self.assertEqual(self.writes, writes)
+            bundle.assert_not_called()
 
     def test_supersession_requires_exact_unpublished_tag(self):
         with patch.object(deliver, "tags", return_value={TAG: SHA}):
             with patch.dict(os.environ, {"RELEASE_SUPERSEDED_TAGS": ""}):
+                self.assertFalse(deliver.check_order(TAG, [], preparing=True))
                 with self.assertRaisesRegex(SystemExit, "Complete the delivery"):
                     deliver.check_order("v0.1.1", [])
             with patch.dict(os.environ, {"RELEASE_SUPERSEDED_TAGS": f"{TAG}={'d' * 40}"}):
@@ -103,6 +128,7 @@ class PublicationTest(unittest.TestCase):
                     deliver.check_order("v0.1.1", [])
             with patch.dict(os.environ, {"RELEASE_SUPERSEDED_TAGS": f"{TAG}={SHA}"}):
                 deliver.check_order("v0.1.1", [])
+                self.assertTrue(deliver.check_order(TAG, [], preparing=True))
                 with self.assertRaisesRegex(SystemExit, "is superseded"):
                     deliver.check_order(TAG, [])
                 self.release["draft"] = False

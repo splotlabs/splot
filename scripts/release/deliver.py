@@ -172,10 +172,9 @@ def find_candidate():
         release_notes(git("show", f"{sha}:CHANGELOG.md"), version) == reviewed_notes,
         "The merged release notes differ from the notes in the release PR.",
     )
-    if not requested_tag or not any(
-        release["tag_name"] == tag and not release["draft"] for release in releases()
-    ):
-        check_ci(sha, pr, wait=True)
+    if requested_tag and verify_public_release(tag, sha, pr["number"]):
+        return
+    check_ci(sha, pr, wait=True)
     for key, value in {"sha": sha, "tag": tag, "version": version, "pr": pr["number"]}.items():
         output(key, value)
 
@@ -235,7 +234,7 @@ def releases():
     return [release for page in api("releases?per_page=100", paginate=True) for release in page]
 
 
-def check_order(tag, existing_releases):
+def check_order(tag, existing_releases, *, preparing=False):
     public = {release["tag_name"] for release in existing_releases if not release["draft"]}
     stable = {release["tag_name"] for release in existing_releases if not release["prerelease"]} & public
     tag_targets = tags()
@@ -247,7 +246,11 @@ def check_order(tag, existing_releases):
             "Specify each superseded unpublished tag as vX.Y.Z=SHA with its full Git SHA.",
         )
         superseded.add(name)
-    require(tag not in superseded, f"Tag {tag} is superseded. Its delivery cannot continue.")
+    if preparing and tag not in stable and tag not in superseded:
+        print(f"Complete the delivery of {tag} before preparing another release PR.")
+        return False
+    if not preparing:
+        require(tag not in superseded, f"Tag {tag} is superseded. Its delivery cannot continue.")
     version = version_key(tag[1:])
     for other in tag_targets:
         if other == tag:
@@ -256,6 +259,7 @@ def check_order(tag, existing_releases):
             require(other in stable or other in superseded, f"Complete the delivery of {other} before {tag}.")
         else:
             require(other not in stable, f"A newer stable release already exists at {other}.")
+    return True
 
 
 def create_tag(tag, sha):
@@ -316,6 +320,7 @@ def find_artifact(sha):
 
 
 def asset_checksums(tag, sha, directory):
+    require(directory.is_dir(), "Restore the verified bundle before continuing.")
     archive, sidecar = bundle_names(tag)
     require(
         sorted(file.name for file in directory.iterdir()) == sorted((archive, sidecar)),
@@ -368,41 +373,107 @@ def release_assets(release_id, expected, *, draft):
     return uploaded, starters
 
 
-def publish(tag, sha, pr_number, directory):
-    expected = asset_checksums(tag, sha, directory)
-    body = (
-        release_notes(git("show", f"{sha}:CHANGELOG.md"), tag[1:])
-        + f"\n\n<!-- splot-release source={sha} pr={pr_number} -->"
-    )
-    check_tag(tag, sha)
-    existing = releases()
+def find_release(tag, existing):
     matches = [release for release in existing if release["tag_name"] == tag]
     require(len(matches) <= 1, f"Multiple GitHub Releases exist for {tag}.")
-    release = matches[0] if matches else None
-    if release is not None:
-        # GitHub ignores target_commitish when the tag already exists.
-        require(
-            release["body"] == body and release["name"] == tag and not release["prerelease"]
-            and release["author"]["login"] == "github-actions[bot]",
-            f"The existing release for {tag} has different provenance or notes.",
-        )
-        if not release["draft"]:
-            uploaded, _ = release_assets(release["id"], expected, draft=False)
-            require(uploaded == expected.keys(), f"The public release for {tag} is incomplete.")
-            print(f"Verified the public release for {tag}.")
-            return
+    return matches[0] if matches else None
 
+
+def notes_and_identity(tag, sha, pr_number):
+    notes = release_notes(git("show", f"{sha}:CHANGELOG.md"), tag[1:])
+    return notes + f"\n\n<!-- splot-release source={sha} pr={pr_number} -->"
+
+
+def recorded_assets(tag, identity, release):
+    prefix = identity + "\n<!-- splot-assets "
+    body = release["body"] or ""
+    # The tag and the body identify the source. GitHub ignores target_commitish for an existing tag.
+    require(
+        body.startswith(prefix) and body.endswith(" -->")
+        and release["name"] == tag and not release["prerelease"]
+        and release["author"]["login"] == "github-actions[bot]",
+        f"The existing release for {tag} has different provenance or notes.",
+    )
+    try:
+        assets = json.loads(body[len(prefix):-4])
+    except ValueError:
+        raise SystemExit(f"The existing release for {tag} has invalid asset records.") from None
+    require(
+        isinstance(assets, dict) and assets.keys() == set(bundle_names(tag))
+        and all(
+            isinstance(record, list) and len(record) == 2
+            and isinstance(record[0], str) and re.fullmatch(r"sha256:[a-f0-9]{64}", record[0])
+            and type(record[1]) is int and record[1] > 0
+            for record in assets.values()
+        ),
+        f"The existing release for {tag} has invalid asset records.",
+    )
+    return {name: tuple(record) for name, record in assets.items()}
+
+
+def verify_public_release(tag, sha, pr_number):
+    release = find_release(tag, releases())
+    if release is None or release["draft"]:
+        return False
+    check_tag(tag, sha)
+    expected = recorded_assets(tag, notes_and_identity(tag, sha, pr_number), release)
+    uploaded, _ = release_assets(release["id"], expected, draft=False)
+    require(uploaded == expected.keys(), f"The public release for {tag} is incomplete.")
+    print(f"Verified the public release for {tag}.")
+    return True
+
+
+def find_draft_archive(tag, sha, pr_number):
+    check_tag(tag, sha)
+    release = find_release(tag, releases())
+    if release is None:
+        return
+    require(release["draft"], f"Verify the public release for {tag} with manual recovery.")
+    expected = recorded_assets(tag, notes_and_identity(tag, sha, pr_number), release)
+    uploaded, _ = release_assets(release["id"], expected, draft=True)
+    if bundle_names(tag)[0] in uploaded:
+        output("available", "true")
+
+
+def publish(tag, sha, pr_number, directory):
+    check_tag(tag, sha)
+    if verify_public_release(tag, sha, pr_number):
+        return
+    existing = releases()
+    release = find_release(tag, existing)
+    identity = notes_and_identity(tag, sha, pr_number)
     check_order(tag, existing)
     check_ci(sha, api(f"pulls/{pr_number}"), wait=False)
     if release is None:
+        expected = asset_checksums(tag, sha, directory)
+        body = identity + "\n<!-- splot-assets " + json.dumps(expected, sort_keys=True) + " -->"
         release = api(
             "releases", "--method", "POST", "-f", f"tag_name={tag}",
             "-f", f"target_commitish={sha}", "-f", f"name={tag}", "-f", f"body={body}",
             "-F", "draft=true", "-F", "prerelease=false", "-f", "make_latest=false",
         )
+    else:
+        require(release["draft"], f"Verify the public release for {tag} with manual recovery.")
+        expected = recorded_assets(tag, identity, release)
+
     release_id = release["id"]
     uploaded, starters = release_assets(release_id, expected, draft=True)
-    for name in expected:
+    archive, sidecar = bundle_names(tag)
+    if archive not in uploaded:
+        require(
+            asset_checksums(tag, sha, directory) == expected,
+            "The bundle differs from the records in the draft.",
+        )
+    elif sidecar not in uploaded:
+        # The verified archive already exists on GitHub. Its digest defines the sidecar bytes.
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / sidecar
+        path.write_text(f"{expected[archive][0][7:]}  {archive}\n")
+        require(
+            ("sha256:" + digest(path), path.stat().st_size) == expected[sidecar],
+            "The checksum file differs from the record in the draft.",
+        )
+    for name in (archive, sidecar):
         if name in uploaded:
             continue
         if name in starters:
@@ -432,28 +503,37 @@ def main():
     parser = argparse.ArgumentParser(description="Deliver a verified Splot release.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("candidate")
-    for command in ("tag", "artifact", "publish"):
+    for command in ("upkeep", "tag", "artifact", "draft", "publish"):
         subparser = commands.add_parser(command)
         if command != "artifact":
             subparser.add_argument("tag")
-        subparser.add_argument("sha")
-        if command == "publish":
+        if command != "upkeep":
+            subparser.add_argument("sha")
+        if command in ("draft", "publish"):
             subparser.add_argument("pr")
+        if command == "publish":
             subparser.add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.command == "candidate":
         find_candidate()
         return
+    if args.command != "artifact":
+        require(re.fullmatch(f"v{VERSION}", args.tag), "Enter a stable release tag.")
+    if args.command == "upkeep":
+        if check_order(args.tag, releases(), preparing=True):
+            output("run", "true")
+        return
     require(re.fullmatch(r"[a-f0-9]{40}", args.sha), "Enter the full merge SHA.")
     if args.command == "artifact":
         find_artifact(args.sha)
-        return
-    require(re.fullmatch(f"v{VERSION}", args.tag), "Enter a stable release tag.")
-    if args.command == "tag":
+    elif args.command == "tag":
         create_tag(args.tag, args.sha)
     else:
         require(re.fullmatch(r"[1-9][0-9]*", args.pr), "Enter the release PR number.")
-        publish(args.tag, args.sha, args.pr, args.directory)
+        if args.command == "draft":
+            find_draft_archive(args.tag, args.sha, args.pr)
+        else:
+            publish(args.tag, args.sha, args.pr, args.directory)
 
 
 if __name__ == "__main__":
