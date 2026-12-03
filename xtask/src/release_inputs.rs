@@ -16,7 +16,11 @@ use crate::{cargo, sha256_hex};
 
 const CLI_PACKAGE: &str = "splot-cli";
 const MANIFEST: &str = "release-inputs.sha256";
-const TARGET: &str = "x86_64-unknown-linux-gnu";
+const TARGETS: [&str; 3] = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+];
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 pub(crate) fn run(root: &Path, check: bool) -> Result<()> {
@@ -50,7 +54,7 @@ pub(crate) fn run(root: &Path, check: bool) -> Result<()> {
 
 fn render(root: &Path) -> Result<String> {
     let mut manifest = String::new();
-    let mut record = |name, bytes: &[u8]| writeln!(manifest, "{}  {name}", sha256_hex(bytes));
+    let mut record = |name: &str, bytes: &[u8]| writeln!(manifest, "{}  {name}", sha256_hex(bytes));
 
     let mut config = read_toml(root, ".cargo/config.toml")?;
     config.remove("alias");
@@ -99,15 +103,18 @@ fn render(root: &Path) -> Result<String> {
         .context("Read the Rust toolchain channel.")?;
     record("rust-toolchain.toml (channel)", channel.as_bytes())?;
 
-    record(
-        "Cargo (locked product dependencies and features)",
-        &product_dependencies(root)?,
-    )?;
+    let lockfile: Lockfile = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
+    for target in TARGETS {
+        record(
+            &format!("Cargo (locked product dependencies and features for {target})"),
+            &product_dependencies(root, &lockfile, target)?,
+        )?;
+    }
 
     for path in [
         "LICENSE.md",
         "docs/references/THIRD-PARTY-NOTICES.md",
-        "scripts/release/linux-bundle.py",
+        "scripts/release/bundle.py",
     ] {
         record(
             path,
@@ -137,14 +144,14 @@ fn cargo_stdout(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn product_dependencies(root: &Path) -> Result<Vec<u8>> {
+fn product_dependencies(root: &Path, lockfile: &Lockfile, target: &str) -> Result<Vec<u8>> {
     let tree = cargo_stdout(
         root,
         &[
             "tree",
             "--locked",
             "--target",
-            TARGET,
+            target,
             "-p",
             CLI_PACKAGE,
             "-p",
@@ -160,11 +167,10 @@ fn product_dependencies(root: &Path) -> Result<Vec<u8>> {
             "never",
         ],
     )?;
-    let lockfile: Lockfile = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
     let packages = str::from_utf8(&tree)?
         .lines()
         .filter(|line| !line.is_empty())
-        .map(|line| product_dependency(root, &lockfile, line))
+        .map(|line| product_dependency(root, lockfile, line))
         .collect::<Result<BTreeSet<_>>>()?;
     Ok(serde_json::to_vec(&packages)?)
 }
