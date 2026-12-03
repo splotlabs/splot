@@ -31,7 +31,24 @@ cargo xtask ci
 `cargo xtask fuzz` requires nightly and `cargo-fuzz`; it is run-if-present
 locally. CI runs registered fuzz-target smoke jobs separately.
 
-For kernel-level performance changes, the [SIMD kernel inventory](../tests/perf/simd-kernels.md) maps production code to isolated benchmarks and correctness tests.
+## Isolated SIMD kernels
+
+List the executable cases, then run one family on the host. The encoder example builds only its test executable.
+
+```sh
+python3 scripts/kernel-suite.py list --suite splot_encode --case diff_mask --binaries
+python3 scripts/kernel-suite.py smoke --suite splot_encode --case diff_mask
+```
+
+For A/B, build the same fixture in release mode at both revisions. Save the two executable paths printed by `--binaries`. On Linux, select an available core and interleave a second baseline to measure noise:
+
+```sh
+taskset -c "$CPU" python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \
+  --test encoder_kernel_timings --case encode/8/diff_mask/256/simd \
+  --cpu-time --calls 2000000 --pairs 6 --control
+```
+
+The runner subtracts scheduled CPU time for N calls from 2N calls. Increase N if the difference is below 100 ms. Report the paired change alongside the A/A range. Use `screen` for fast candidate selection and run the family's scalar parity tests before claiming a gain.
 
 ## Proof
 
