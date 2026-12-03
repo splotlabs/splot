@@ -51,11 +51,19 @@ impl PlanePool {
         let Ok(mut spares) = T::spares(self).lock() else {
             return plane_buf();
         };
-        spares
+        if let Some(index) = spares
             .iter()
             .position(|spare| spare.len() == samples)
             .or_else(|| spares.iter().position(|spare| spare.capacity() >= samples))
-            .map_or_else(plane_buf, |index| spares.swap_remove(index))
+        {
+            return spares.swap_remove(index);
+        }
+        if spares.len() == MAX_SPARE_BUFFERS {
+            let retired = core::mem::take(&mut *spares);
+            drop(spares);
+            drop(retired);
+        }
+        plane_buf()
     }
 
     /// Offers `buffer` back, keeping it only while there is room.
@@ -131,6 +139,20 @@ mod tests {
             MIN_POOLED_SAMPLES,
             "and the first decode still has its own"
         );
+    }
+
+    #[test]
+    fn a_full_pool_keeps_a_larger_plane_after_a_miss() {
+        let pool = PlanePool::default();
+        for _ in 0..super::MAX_SPARE_BUFFERS {
+            pool.recycle(frame_sized());
+        }
+        let samples = 2 * MIN_POOLED_SAMPLES;
+        let mut larger = pool.take::<u16>(samples);
+        larger.resize(samples, 0);
+        let address = larger.as_ptr();
+        pool.recycle(larger);
+        assert_eq!(pool.take::<u16>(samples).as_ptr(), address);
     }
 
     #[test]
