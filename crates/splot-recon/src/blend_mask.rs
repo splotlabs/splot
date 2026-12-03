@@ -192,11 +192,15 @@ fn rest<V>(buffer: &[V], start: usize) -> &[V] {
 )]
 #[inline(always)]
 fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
-    let (low, high) = mask.widening_mul(diff);
-    let (base_low, base_high) = p1.widen();
-    let round = |product: i32x4<S>, base: i32x4<S>| ((base << 6) + product + 512) >> 10;
-    let value: i16x8<S> = round(low, base_low).narrow(round(high, base_high));
-    to_bytes(value.max(0).min(255).bitcast())
+    let simd = p1.simd;
+    splot_core::in_scope!(simd, {
+        // Each adjacent pair contributes mask * diff + 64 * p1 to one pixel.
+        let scale = i16x8::splat(simd, 64);
+        let low = diff.zip_low(p1).pairwise_dot_product(mask.zip_low(scale));
+        let high = diff.zip_high(p1).pairwise_dot_product(mask.zip_high(scale));
+        let value: i16x8<S> = ((low + 512) >> 10).narrow((high + 512) >> 10);
+        to_bytes(value.max(0).min(255).bitcast())
+    })
 }
 
 /// [`blend`] of `i32` predictors, clipped to `0..=max`.
