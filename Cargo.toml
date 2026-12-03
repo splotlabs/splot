@@ -18,7 +18,7 @@ exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.0"
 authors = ["Bartosz Tomczyk <bartekplus@gmail.com>"]
@@ -27,13 +27,13 @@ license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 
 [workspace.dependencies]
-splot-core = { path = "crates/splot-core", version = "0.1.0" }
-splot-parallel = { path = "crates/splot-parallel", version = "0.1.0" }
-splot-tables = { path = "crates/splot-tables", version = "0.1.0" }
-splot-recon = { path = "crates/splot-recon", version = "0.1.0" }
-splot-decode = { path = "crates/splot-decode", version = "0.1.0" }
-splot-validate = { path = "crates/splot-validate", version = "0.1.0" }
-splot-encode = { path = "crates/splot-encode", version = "0.1.0" }
+splot-core = { path = "crates/splot-core", version = "0.2.0" }
+splot-parallel = { path = "crates/splot-parallel", version = "0.2.0" }
+splot-tables = { path = "crates/splot-tables", version = "0.2.0" }
+splot-recon = { path = "crates/splot-recon", version = "0.2.0" }
+splot-decode = { path = "crates/splot-decode", version = "0.2.0" }
+splot-validate = { path = "crates/splot-validate", version = "0.2.0" }
+splot-encode = { path = "crates/splot-encode", version = "0.2.0" }
 
 thiserror = "2"
 # Avoid macOS std mutex allocations on first use.

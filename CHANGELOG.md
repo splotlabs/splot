@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.2.0](https://github.com/splotlabs/splot/compare/v0.1.0...v0.2.0) - 2026-12-03
+
+### Added
+
+- *(release)* publish Windows, Linux and macOS binaries ([#2214](https://github.com/splotlabs/splot/pull/2214))
+
+### Other
+
+- document the first Splot release ([#2212](https://github.com/splotlabs/splot/pull/2212))
+
 ## [0.1.0](https://github.com/splotlabs/splot/releases/tag/v0.1.0) - 2026-12-03
 
 Splot 0.1.0 is the first pre-alpha release of the AV2 toolkit.
