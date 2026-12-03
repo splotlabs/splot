@@ -27,8 +27,7 @@ const PALETTE_UNIFORM_REASON: &str = "palette_color_idx_uniform";
 fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> {
     u32::try_from(start)
         .ok()
-        .and_then(|start| start.checked_add(1))
-        .and_then(NonZeroU32::new)
+        .and_then(|start| NonZeroU32::MIN.checked_add(start))
         .ok_or(GeneralIntraResidualError::InvalidReconstructionState {
             context: "palette color map offset",
         })
