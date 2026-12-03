@@ -53,6 +53,45 @@ def extract_source(root, source, commit):
         require(git.wait() == 0, "Read the exact source tree from Git.")
 
 
+def dependency_notices(source, cargo, toolchain, env):
+    graph = json.loads(output(*cargo, "metadata", "--format-version", "1", "--locked",
+                              "--filter-platform", TARGET, cwd=source, env=env))
+    packages = {package["id"]: package for package in graph["packages"]}
+    nodes = {node["id"]: node for node in graph["resolve"]["nodes"]}
+    pending = [package["id"] for package in packages.values()
+               if package["name"] in {"splot-cli", "splot-capi"} and package["source"] is None]
+    seen = set()
+    notices = {}
+    pattern = re.compile(r"^(licen[cs]e|unlicense|copyright|notice|copying)([._-]|$)", re.IGNORECASE)
+    while pending:
+        package_id = pending.pop()
+        if package_id in seen:
+            continue
+        seen.add(package_id)
+        pending.extend(dep["pkg"] for dep in nodes[package_id]["deps"]
+                       if any(edge["kind"] != "dev" for edge in dep["dep_kinds"]))
+        package = packages[package_id]
+        if package["source"] is None:
+            continue
+        crate = f"{package['name']}-{package['version']}"
+        root = Path(package["manifest_path"]).parent.resolve()
+        files = {path for path in root.iterdir() if path.is_file() and pattern.match(path.name)}
+        if package["license_file"]:
+            files.add(root / package["license_file"])
+        require(files, f"Find the upstream license files for {crate}.")
+        for path in files:
+            require(path.resolve().is_relative_to(root), f"Use a license file inside {crate}.")
+            name = f"licenses/cargo/{crate}/{path.relative_to(root)}"
+            require(name not in notices, f"Use a unique archive path for {crate} licenses.")
+            notices[name] = path
+
+    sysroot = Path(output("rustup", "run", toolchain, "rustc", "--print=sysroot", cwd=source, env=env))
+    rust_docs = sysroot / "share/doc/rust"
+    for name in ("COPYRIGHT-library.html", "licenses/Apache-2.0.txt", "licenses/MIT.txt"):
+        notices[f"licenses/rust/{name}"] = rust_docs / name
+    return notices
+
+
 def build(source, version):
     manifest = tomllib.loads((source / "Cargo.toml").read_text())
     require(manifest["workspace"]["package"]["version"] == version,
@@ -93,6 +132,7 @@ def build(source, version):
     rustc = output("rustup", "run", toolchain, "rustc", "-vV", cwd=source, env=env)
     require(f"host: {TARGET}" in rustc.splitlines(), "Use the native GNU Rust toolchain.")
     cargo = ["rustup", "run", toolchain, "cargo"]
+    notices = dependency_notices(source, cargo, toolchain, env)
     flags = ["--release", "--locked", "--target", TARGET, "--target-dir", str(source / "target")]
     subprocess.run([*cargo, "build", *flags, "-p", "splot-cli"], cwd=source, env=env, check=True)
     capi = subprocess.run([*cargo, "rustc", *flags, "-p", "splot-capi", "--lib", "--",
@@ -118,7 +158,7 @@ def build(source, version):
         "static_link_flags": shlex.split(native_libs[0]),
         "tested_os": os_release["PRETTY_NAME"],
         "tested_libc": output("getconf", "GNU_LIBC_VERSION", env=env),
-    }, env
+    }, env, notices
 
 
 def elf_requirements(path, env):
@@ -163,7 +203,8 @@ For static linking of Splot, select the archive and its native dependencies.
 cc -I include consumer.c lib/libsplot.a {static_flags} -o consumer
 ```
 
-See `LICENSE.md` and `THIRD-PARTY-NOTICES.md` for license terms and notices.
+See `LICENSE.md` and `docs/references/THIRD-PARTY-NOTICES.md` for Splot terms and notices.
+See `licenses/` for the Cargo dependency and Rust standard-library notices.
 """)
 
 
@@ -251,7 +292,7 @@ def package_bundle(root, version, commit, dest):
         scratch = Path(temporary)
         source = scratch / "source"
         extract_source(root, source, commit)
-        metadata, env = build(source, version)
+        metadata, env, notices = build(source, version)
         metadata["source_sha"] = commit
         artifacts = source / "target" / TARGET / "release"
         package = scratch / f"splot-{version}-{TARGET}"
@@ -261,7 +302,8 @@ def package_bundle(root, version, commit, dest):
             "lib/libsplot.a": artifacts / "libsplot_capi.a",
             "include/splot.h": source / HEADER,
             "LICENSE.md": source / "LICENSE.md",
-            "THIRD-PARTY-NOTICES.md": source / NOTICE,
+            NOTICE: source / NOTICE,
+            **notices,
         }
         for name, src in payload.items():
             require(src.is_file() and src.stat().st_size > 0, f"Build or restore {src.name} before packaging.")
