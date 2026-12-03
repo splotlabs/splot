@@ -804,3 +804,6 @@ impl EncoderKernels for SimdKernels {
         temporal_filter::normalize_simd(accum, count, out);
     }
 }
+
+#[cfg(test)]
+mod timings;

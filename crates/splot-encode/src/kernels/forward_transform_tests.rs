@@ -333,3 +333,37 @@ proptest! {
         prop_assert_eq!(out, residual.to_vec());
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timings"]
+fn encoder_kernel_timings_pair_sum() {
+    use std::hint::black_box;
+
+    use super::super::timings::kernel_timing;
+
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
+        for (lw, lh) in [(6, 4), (4, 6), (6, 6)] {
+            let tx = ForwardTransform2d::new(lw, lh, dct, dct, depth).unwrap();
+            let input = Residuals(7).block(1 << (lw + lh), u32::from(depth.bits()));
+            let mut out = vec![0; tx.coeff_width() * tx.coeff_height()];
+            for (name, fun) in [
+                (
+                    "simd",
+                    pair_sum_simd as fn(&ForwardTransform2d, &[i32], &mut [i32]),
+                ),
+                ("reference", pair_sum_scalar),
+            ] {
+                let label = format!(
+                    "encode/{}/pair_sum/{}x{}/{name}",
+                    depth.bits(),
+                    1 << lw,
+                    1 << lh
+                );
+                kernel_timing::measure(&label, || {
+                    fun(black_box(&tx), black_box(&input), black_box(&mut out));
+                });
+            }
+        }
+    }
+}
