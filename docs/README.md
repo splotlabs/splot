@@ -98,7 +98,18 @@ one workflow with `GITHUB_TOKEN`.
 3. Check that CI, Portable x86, zizmor, PR title, and `license/cla` pass for the current PR head.
 4. If this PR will produce the first public release, get the owner's approval.
 5. Squash-merge the PR when you approve the release.
-6. Check the published archive and its SHA-256 file on the release page.
+6. Check the three archives and their SHA-256 files on the release page.
+
+Public download links use `https://github.com/splotlabs/splot/releases/latest/download/`
+with the filenames below, starting with the first three-platform release.
+The original 0.1.0 release uses a versioned Linux filename.
+
+- `splot-x86_64-pc-windows-msvc.zip` for Windows x86-64-v3.
+- `splot-x86_64-unknown-linux-gnu.tar.gz` for Linux GNU x86-64-v3.
+- `splot-aarch64-apple-darwin.tar.gz` for macOS on Apple silicon.
+
+Each native job extracts its archive and tests the CLI and both C link modes
+against the committed AVM output. Delivery publishes the complete set together.
 
 In 0.x, fixes increase the patch version. Features and breaking changes increase
 the minor version. The changelog identifies breaking changes. Treat 1.0 as a
@@ -122,13 +133,16 @@ replaces an edited PR after `main` changes, copy the edits to its replacement.
 3. If the tag exists, check that it resolves to the release PR's squash commit.
 4. Set the shell variables `tag` and `pr` to the verified tag and merged PR number.
 5. Run `gh workflow run release-delivery.yml -r main -f "tag=$tag" -f "pull_request=$pr"`.
-6. Check the run result and both assets on the release page.
+6. Check the run result and published assets on the release page.
 
 Keep the matching draft and staged assets. Delivery accepts stable versions.
-Recovery can use the verified archive in the draft or a retained Actions
+Recovery can use the verified archives in the draft or a retained Actions
 artifact. A rebuild must match the recorded checksums if the draft contains an uploaded asset.
 Manual recovery can record new checksums for a draft with no completed assets.
 Recovery for a public tag checks the recorded assets and makes no changes.
+If the latest-release check fails after publication, check the tag on the public
+release page. Verify the newest stable release and its assets before correcting
+the latest selection in GitHub. Then repeat the verification for the same tag.
 If source changes accumulated during recovery, run `gh workflow run release-pr.yml -r main`.
 
 If delivery reports a conflict, compare the draft, source SHA and checksums.
