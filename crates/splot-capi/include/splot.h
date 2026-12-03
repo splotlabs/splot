@@ -118,8 +118,8 @@ typedef enum SplotOperatingPointScope {
   SPLOT_OPERATING_POINT_SCOPE_LOCAL = 2,
 } SplotOperatingPointScope;
 
-// An open streaming AV2 decoder (pre-release C API; declarations and struct
-// layouts may change before the first release).
+// An open streaming AV2 decoder. Before Splot 1.0, C declarations and struct
+// layouts may change in a minor release.
 //
 // Serialize all calls on a single `SplotDecoder` handle (one thread at a time).
 // Pictures already returned from the decoder stay valid after `splot_flush`

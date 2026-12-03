@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `splot-capi` - the pre-release C API of the splot streaming AV2 decoder.
+//! `splot-capi` provides the C API of the Splot streaming AV2 decoder.
 //!
-//! Pre-release compatibility policy: no Splot release has shipped yet, so C
-//! declarations and struct layouts may change before the first release. The
-//! generated header is `include/splot.h` (produced by cbindgen; do not edit by
-//! hand).
+//! Before Splot 1.0, C declarations and struct layouts may change in a minor
+//! release. The generated header is `include/splot.h`.
 //!
 //! Streaming model: open a decoder, send one complete temporal unit per
 //! `splot_send_data` call, take display-order pictures with `splot_get_picture`
@@ -138,8 +136,8 @@ pub const SPLOT_EDECODE: c_int = -4;
 /// pictures have been taken).
 pub const SPLOT_ESTATE: c_int = -5;
 
-/// An open streaming AV2 decoder (pre-release C API; declarations and struct
-/// layouts may change before the first release).
+/// An open streaming AV2 decoder. Before Splot 1.0, C declarations and struct
+/// layouts may change in a minor release.
 ///
 /// Serialize all calls on a single `SplotDecoder` handle (one thread at a time).
 /// Pictures already returned from the decoder stay valid after `splot_flush`
