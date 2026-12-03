@@ -137,6 +137,47 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         )
         .unwrap()
     );
+    let diagonal = &input[..2 * w];
+    let mut padded_diagonal = vec![diagonal[0]; 2];
+    padded_diagonal.extend_from_slice(diagonal);
+    padded_diagonal.extend_from_slice(&[diagonal[2 * w - 1]; 2]);
+    for idif in [false, true] {
+        let run = |out: &mut [T]| {
+            if idif {
+                predict_intra_directional_angle_rect_one_sided_idif_into_with(
+                    backend,
+                    depth,
+                    size,
+                    IntraDirectionalAngle::D45,
+                    IntraDirectionalAngleIdifEdges::above(&padded_diagonal),
+                    out,
+                    w,
+                )
+                .unwrap();
+            } else {
+                predict_intra_directional_angle_rect_into_with(
+                    backend,
+                    depth,
+                    size,
+                    IntraDirectionalAngle::D45,
+                    IntraDirectionalAngleEdges::above(diagonal),
+                    out,
+                    w,
+                )
+                .unwrap();
+            }
+        };
+        run(&mut out);
+        for (i, &got) in out.iter().enumerate() {
+            assert_eq!(got.to_u16(), diagonal[1 + i / w + i % w].to_u16());
+        }
+        let name = if idif {
+            "directional_d45_idif"
+        } else {
+            "directional_d45"
+        };
+        measure(&label(name), || run(black_box(&mut out)));
+    }
     time!(
         "middle",
         predict_intra_middle_directional_angle_rect_into_with(
@@ -362,7 +403,7 @@ fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let backend = host.backend();
     let input = samples::<T>(64 * 64, depth);
     let mut out = vec![T::default(); 64 * 64];
-    let label = |name| format!("recon/{name}/{}bit", depth.bits());
+    let label = |name: &str| format!("recon/{name}/{}bit", depth.bits());
     let shift = u32::from(depth.bits() - 8);
     let pad = std::array::from_fn(|i| input[i].to_u16());
     measure(&label("cdef_direction/8x8"), || {
@@ -511,6 +552,19 @@ fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         }
     }
     let edges = [DeblockEdge::new(192, 24, 8, 8, false, false).unwrap(); 8];
+    let varied = [
+        (1, 1),
+        (2, 3),
+        (3, 3),
+        (1, 3),
+        (3, 4),
+        (4, 6),
+        (6, 8),
+        (8, 8),
+    ]
+    .map(|(neg, pos)| DeblockEdge::new(192, 24, neg, pos, false, false).unwrap());
+    let lossless: [DeblockEdge; 8] =
+        std::array::from_fn(|i| DeblockEdge::new(192, 24, 8, 8, i % 2 == 0, i % 2 == 1).unwrap());
     let block: Vec<_> = (0..32 * 32)
         .map(|i| {
             let x = i % 32;
@@ -538,6 +592,85 @@ fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
                 call(backend, black_box(&mut buffer), 32, first, &edges, depth).unwrap();
             },
         );
+        let orientation = if vertical { "vertical" } else { "horizontal" };
+        let empty = [DeblockEdge::NONE; 8];
+        buffer.copy_from_slice(&block);
+        call(backend, &mut buffer, 32, first, &empty, depth).unwrap();
+        assert!(
+            buffer
+                .iter()
+                .zip(&block)
+                .all(|(&x, &y)| x.to_u16() == y.to_u16())
+        );
+        measure(
+            &label(&format!("deblock_{orientation}_disabled/32")),
+            || {
+                call(
+                    backend,
+                    black_box(&mut buffer),
+                    32,
+                    first,
+                    black_box(&empty),
+                    depth,
+                )
+                .unwrap();
+            },
+        );
+        for (kind, run) in [("mixed", &varied), ("lossless", &lossless)] {
+            let mut reference = block.clone();
+            for (i, edge) in run.iter().enumerate() {
+                let position = first + i * 4 * if vertical { 32 } else { 1 };
+                call(
+                    backend,
+                    &mut reference,
+                    32,
+                    position,
+                    core::slice::from_ref(edge),
+                    depth,
+                )
+                .unwrap();
+            }
+            buffer.copy_from_slice(&block);
+            call(backend, &mut buffer, 32, first, run, depth).unwrap();
+            assert!(
+                buffer
+                    .iter()
+                    .zip(&reference)
+                    .all(|(&x, &y)| x.to_u16() == y.to_u16())
+            );
+            assert!(
+                buffer
+                    .iter()
+                    .zip(&block)
+                    .any(|(&x, &y)| x.to_u16() != y.to_u16())
+            );
+            for (i, (&x, &y)) in buffer.iter().zip(&block).enumerate() {
+                let (across, along) = if vertical {
+                    (i % 32, i / 32)
+                } else {
+                    (i / 32, i % 32)
+                };
+                let edge = run[along / 4];
+                if (across < 8 && edge.prev_lossless()) || (across >= 8 && edge.curr_lossless()) {
+                    assert_eq!(x.to_u16(), y.to_u16());
+                }
+            }
+            measure(
+                &label(&format!("deblock_{orientation}_{kind}_restore/32")),
+                || {
+                    buffer.copy_from_slice(black_box(&block));
+                    call(
+                        backend,
+                        black_box(&mut buffer),
+                        32,
+                        first,
+                        black_box(run),
+                        depth,
+                    )
+                    .unwrap();
+                },
+            );
+        }
     }
 }
 
@@ -684,7 +817,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
             &mut scratch,
         )
         .unwrap();
-        for width in [8, 13] {
+        for width in [4, 7, 8, 13] {
             let height = 7;
             let source = WienerNsChromaPaddedSource::from_rows(
                 (&rows, 0),

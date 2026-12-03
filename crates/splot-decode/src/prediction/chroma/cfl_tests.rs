@@ -1859,3 +1859,57 @@ fn kernel_timing_luma() {
     run::<u8>(BitDepth::Eight);
     run::<u16>(BitDepth::Ten);
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_implicit_alpha() {
+    fn run<T: ReconSample>(depth: BitDepth) {
+        use std::hint::black_box;
+
+        let backend = crate::kernel_backend::selected_backend().backend();
+        let mask = depth.max_sample();
+        let line = |seed: u16| -> [T; 16] {
+            core::array::from_fn(|i| T::try_from_u16((seed + 37 * i as u16) & mask).unwrap())
+        };
+        let (u, v) = (line(7), line(173));
+        let mut edges = CflLumaEdges::default();
+        for (i, dst) in edges.above.iter_mut().chain(&mut edges.left).enumerate() {
+            *dst = (8 * ((53 * i as u16 + 17) & mask)) as i16;
+        }
+        let block = cfl_block(8, 8, 16, 16, 16, depth);
+        let neighbours = interior();
+        let planes = [u.as_slice(), v.as_slice()];
+        let model = || {
+            edges
+                .chroma_models(
+                    backend,
+                    Some(black_box(planes)),
+                    Some(black_box(planes)),
+                    block,
+                    neighbours,
+                    true,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            model(),
+            planes.map(|plane| scalar_models(
+                &edges,
+                Some(plane),
+                Some(plane),
+                block,
+                neighbours,
+                true
+            )
+            .1)
+        );
+        crate::kernel_timing::measure(
+            &format!("cfl/implicit-alpha/{}/16x16", depth.bits()),
+            || {
+                black_box(model());
+            },
+        );
+    }
+    run::<u8>(BitDepth::Eight);
+    run::<u16>(BitDepth::Ten);
+}

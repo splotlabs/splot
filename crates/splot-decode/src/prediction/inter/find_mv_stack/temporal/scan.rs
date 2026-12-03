@@ -948,7 +948,9 @@ mod tests {
     #[test]
     #[ignore = "isolated kernel timing in release mode"]
     fn kernel_timing_temporal_chunk() {
-        use super::super::{TemporalMotionCell, TemporalMotionField};
+        use super::super::{
+            ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField, TrajectoryState,
+        };
         use crate::kernel_timing::measure;
         use std::hint::black_box;
 
@@ -971,18 +973,19 @@ mod tests {
             &[Some(9), Some(3), Some(12), Some(6)],
         )
         .unwrap();
-        let stored: Vec<_> = (0..CHUNK * 2)
-            .map(|i| {
-                TemporalMotionCell {
-                    ref_indices: [[0, 1, 2, 255][(i / 2) % 4]; 2],
-                    mvs: [CompressedTemporalMv {
-                        row: (i % 5) as i8 - 2,
-                        col: (i % 7) as i8 - 3,
-                    }; 2],
-                }
-                .store()
-            })
-            .collect();
+        let cell = |i: usize| TemporalMotionCell {
+            ref_indices: [[0, 1, 2, 255][(i / 2) % 4]; 2],
+            mvs: [CompressedTemporalMv {
+                row: (i % 5) as i8 - 2,
+                col: (i % 7) as i8 - 3,
+            }; 2],
+        };
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                source.set_cell(y, x, cell(x + y * WIDTH));
+            }
+        }
+        let stored: Vec<_> = (0..CHUNK * 2).map(|i| cell(i).store()).collect();
         let output = ProjectedFieldBand {
             cells: &mut [],
             width8: WIDTH,
@@ -991,6 +994,31 @@ mod tests {
         };
         let mut lanes = ChunkLanes::default();
         let backend = crate::kernel_backend::selected_backend().backend();
+        let dimensions = (HEIGHT * 2, WIDTH * 2);
+        let mut published = ProjectedTemporalMotionField::new(dimensions.0, dimensions.1).unwrap();
+        let mut history = TrajectoryState::new(dimensions, 4, 1, 8).unwrap();
+        let mut project = |published: &mut ProjectedTemporalMotionField,
+                           history: &mut TrajectoryState| {
+            published.reset(dimensions.0, dimensions.1).unwrap();
+            history.reset(dimensions, 4, 1, 8).unwrap();
+            project_temporal_motion_field(
+                backend,
+                &mut lanes,
+                &prepared,
+                black_box(&source),
+                0..HEIGHT,
+                (1, 8),
+                Some((&mut history.whole_band().unwrap(), true)),
+                &mut published.bands(HEIGHT).next().unwrap(),
+            );
+            black_box((&*published, &*history));
+        };
+        project(&mut published, &mut history);
+        assert!(published.cells.iter().any(|cell| cell.valid));
+        assert!(history.cells.iter().any(|cell| *cell != Default::default()));
+        measure("temporal/project-tracked-with-reset/128x16", || {
+            project(&mut published, &mut history);
+        });
         splot_core::with_simd!(backend, simd => {
             for step in [1, 2] {
                 for tracked in [false, true] {
