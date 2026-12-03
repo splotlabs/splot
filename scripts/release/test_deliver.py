@@ -41,6 +41,7 @@ class PublicationTest(unittest.TestCase):
             "prerelease": False,
         }
         self.assets = {}
+        self.expected = EXPECTED
         self.writes = []
         self.fail_upload = True
 
@@ -52,7 +53,15 @@ class PublicationTest(unittest.TestCase):
         if endpoint == "pulls/2":
             return {"number": 2}
         if endpoint == "releases/1":
-            if args:
+            if args[:3] == ("--method", "PATCH", "-f"):
+                self.assertTrue(self.release["draft"])
+                self.assertTrue(all(asset["state"] == "starter" for asset in self.assets.values()))
+                self.release["body"] = args[3].removeprefix("body=")
+                self.expected = deliver.recorded_assets(
+                    TAG, deliver.notes_and_identity(TAG, SHA, "2"), self.release
+                )
+                self.writes.append("record rebuilt bundle")
+            elif args:
                 self.assertEqual(args, ("--method", "PATCH", "-F", "draft=false",
                                         "-F", "prerelease=false", "-f", "make_latest=true"))
                 self.writes.append("publish")
@@ -63,8 +72,9 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(endpoint, "releases/assets/2")
         self.assertEqual(args, ("--method", "DELETE"))
         self.assertTrue(self.release["draft"])
-        self.assertEqual(self.assets[CHECKSUM]["state"], "starter")
-        del self.assets[CHECKSUM]
+        name = next(name for name, asset in self.assets.items() if asset.get("id") == 2)
+        self.assertEqual(self.assets[name]["state"], "starter")
+        del self.assets[name]
         self.writes.append("remove starter")
 
     def upload(self, command, *, check):
@@ -75,9 +85,9 @@ class PublicationTest(unittest.TestCase):
         if name == CHECKSUM and self.fail_upload:
             self.assets[name] = {"id": 2, "name": name, "state": "starter", "size": 0}
             raise subprocess.CalledProcessError(1, command)
+        digest, size = self.expected[name]
         if name == CHECKSUM:
-            self.assertEqual(Path(command[-1]).read_bytes(), SIDECAR)
-        digest, size = EXPECTED[name]
+            self.assertEqual("sha256:" + deliver.digest(Path(command[-1])), digest)
         self.assets[name] = {"name": name, "state": "uploaded", "digest": digest, "size": size}
 
     def test_interrupted_upload_reuses_matching_asset_and_public_release(self):
@@ -116,6 +126,66 @@ class PublicationTest(unittest.TestCase):
                 ci.assert_not_called()
             self.assertEqual(self.writes, writes)
             bundle.assert_not_called()
+
+    def test_manual_recovery_can_record_a_rebuilt_bundle_before_upload(self):
+        new_digest = "e" * 64
+        sidecar = f"{new_digest}  {NAME}\n".encode()
+        rebuilt = {
+            NAME: ("sha256:" + new_digest, 12),
+            CHECKSUM: ("sha256:" + hashlib.sha256(sidecar).hexdigest(), len(sidecar)),
+        }
+        self.fail_upload = False
+        with (
+            tempfile.TemporaryDirectory(dir=Path.cwd()) as temp,
+            patch.dict(os.environ, {"GITHUB_REPOSITORY": "fixture/splot", "RELEASE_SUPERSEDED_TAGS": ""}),
+            patch.object(deliver, "api", side_effect=self.api),
+            patch.object(deliver, "asset_checksums", return_value=rebuilt),
+            patch.object(deliver, "git", return_value=NOTES),
+            patch.object(deliver, "check_ci"),
+            patch.object(deliver.subprocess, "run", side_effect=self.upload),
+        ):
+            directory = Path(temp)
+            (directory / CHECKSUM).write_bytes(sidecar)
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                with self.assertRaisesRegex(SystemExit, "differs from the records"):
+                    deliver.publish(TAG, SHA, "2", directory)
+            self.assertEqual(self.writes, [])
+
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+                digest, size = EXPECTED[CHECKSUM]
+                self.assets[CHECKSUM] = {
+                    "name": CHECKSUM, "state": "uploaded", "digest": digest, "size": size,
+                }
+                with self.assertRaisesRegex(SystemExit, "differs from the records"):
+                    deliver.publish(TAG, SHA, "2", directory)
+                self.assertEqual(self.writes, [])
+                self.assets.clear()
+                self.assets[NAME] = {"id": 2, "name": NAME, "state": "starter", "size": 0}
+                deliver.publish(TAG, SHA, "2", directory)
+
+            self.assertEqual(self.expected, rebuilt)
+            self.assertEqual(
+                self.writes, ["record rebuilt bundle", "remove starter", NAME, CHECKSUM, "publish"]
+            )
+            self.assertFalse(self.release["draft"])
+
+    def test_incomplete_public_predecessor_blocks_upkeep_and_delivery(self):
+        self.release["draft"] = False
+        self.release["assets"] = []
+        with (
+            patch.object(deliver, "tags", return_value={TAG: SHA}),
+            patch.dict(os.environ, {"RELEASE_SUPERSEDED_TAGS": ""}),
+        ):
+            with self.assertRaisesRegex(SystemExit, "is incomplete"):
+                deliver.check_order(TAG, [self.release], preparing=True)
+            with self.assertRaisesRegex(SystemExit, "is incomplete"):
+                deliver.check_order("v0.1.1", [self.release])
+            self.release["assets"] = [
+                {"name": name, "state": "uploaded", "digest": digest, "size": size}
+                for name, (digest, size) in EXPECTED.items()
+            ]
+            self.assertTrue(deliver.check_order(TAG, [self.release], preparing=True))
+            self.assertTrue(deliver.check_order("v0.1.1", [self.release]))
 
     def test_supersession_requires_exact_unpublished_tag(self):
         with patch.object(deliver, "tags", return_value={TAG: SHA}):

@@ -236,7 +236,10 @@ def releases():
 
 def check_order(tag, existing_releases, *, preparing=False):
     public = {release["tag_name"] for release in existing_releases if not release["draft"]}
-    stable = {release["tag_name"] for release in existing_releases if not release["prerelease"]} & public
+    stable = {
+        release["tag_name"]: release for release in existing_releases
+        if not release["draft"] and not release["prerelease"]
+    }
     tag_targets = tags()
     superseded = set()
     for entry in os.environ.get("RELEASE_SUPERSEDED_TAGS", "").split():
@@ -252,12 +255,13 @@ def check_order(tag, existing_releases, *, preparing=False):
     if not preparing:
         require(tag not in superseded, f"Tag {tag} is superseded. Its delivery cannot continue.")
     version = version_key(tag[1:])
-    for other in tag_targets:
-        if other == tag:
-            continue
-        if version_key(other[1:]) < version:
+    for other, sha in tag_targets.items():
+        predecessor = version_key(other[1:]) < version or (preparing and other == tag)
+        if predecessor:
             require(other in stable or other in superseded, f"Complete the delivery of {other} before {tag}.")
-        else:
+            if other in stable:
+                check_predecessor(other, sha, stable[other])
+        elif other != tag:
             require(other not in stable, f"A newer stable release already exists at {other}.")
     return True
 
@@ -351,26 +355,29 @@ def asset_checksums(tag, sha, directory):
     }
 
 
-def release_assets(release_id, expected, *, draft):
-    path = f"releases/{release_id}/assets?per_page=100"
+def check_assets(assets, expected, *, draft):
     uploaded = set()
     starters = {}
     seen = set()
-    for page in api(path, paginate=True):
-        for asset in page:
-            name = asset["name"]
-            require(name in expected and name not in seen, f"Unexpected release asset {name}.")
-            seen.add(name)
-            if draft and asset["state"] == "starter" and asset["size"] == 0:
-                starters[name] = asset["id"]
-                continue
-            require(
-                asset["state"] == "uploaded"
-                and (asset["digest"], asset["size"]) == expected[name],
-                f"Release asset {name} has a different checksum or size.",
-            )
-            uploaded.add(name)
+    for asset in assets:
+        name = asset["name"]
+        require(name in expected and name not in seen, f"Unexpected release asset {name}.")
+        seen.add(name)
+        if draft and asset["state"] == "starter" and asset["size"] == 0:
+            starters[name] = asset["id"]
+            continue
+        require(
+            asset["state"] == "uploaded"
+            and (asset["digest"], asset["size"]) == expected[name],
+            f"Release asset {name} has a different checksum or size.",
+        )
+        uploaded.add(name)
     return uploaded, starters
+
+
+def release_assets(release_id, expected, *, draft):
+    pages = api(f"releases/{release_id}/assets?per_page=100", paginate=True)
+    return check_assets((asset for page in pages for asset in page), expected, draft=draft)
 
 
 def find_release(tag, existing):
@@ -411,6 +418,21 @@ def recorded_assets(tag, identity, release):
     return {name: tuple(record) for name, record in assets.items()}
 
 
+def check_predecessor(tag, sha, release):
+    identity, _, _ = (release["body"] or "").rpartition("\n<!-- splot-assets ")
+    require(
+        re.search(rf"\n\n<!-- splot-release source={sha} pr=[1-9][0-9]* -->$", identity),
+        f"The public release for {tag} has different provenance.",
+    )
+    expected = recorded_assets(tag, identity, release)
+    uploaded, _ = check_assets(release["assets"], expected, draft=False)
+    require(uploaded == expected.keys(), f"The public release for {tag} is incomplete.")
+
+
+def asset_record(identity, expected):
+    return identity + "\n<!-- splot-assets " + json.dumps(expected, sort_keys=True) + " -->"
+
+
 def verify_public_release(tag, sha, pr_number):
     release = find_release(tag, releases())
     if release is None or release["draft"]:
@@ -446,7 +468,7 @@ def publish(tag, sha, pr_number, directory):
     check_ci(sha, api(f"pulls/{pr_number}"), wait=False)
     if release is None:
         expected = asset_checksums(tag, sha, directory)
-        body = identity + "\n<!-- splot-assets " + json.dumps(expected, sort_keys=True) + " -->"
+        body = asset_record(identity, expected)
         release = api(
             "releases", "--method", "POST", "-f", f"tag_name={tag}",
             "-f", f"target_commitish={sha}", "-f", f"name={tag}", "-f", f"body={body}",
@@ -460,10 +482,18 @@ def publish(tag, sha, pr_number, directory):
     uploaded, starters = release_assets(release_id, expected, draft=True)
     archive, sidecar = bundle_names(tag)
     if archive not in uploaded:
-        require(
-            asset_checksums(tag, sha, directory) == expected,
-            "The bundle differs from the records in the draft.",
-        )
+        qualified = asset_checksums(tag, sha, directory)
+        if qualified != expected:
+            require(
+                not uploaded and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+                "The bundle differs from the records in the draft.",
+            )
+            print("Record the rebuilt bundle. The matching draft has no completed assets.")
+            expected = qualified
+            api(
+                f"releases/{release_id}", "--method", "PATCH",
+                "-f", f"body={asset_record(identity, expected)}",
+            )
     elif sidecar not in uploaded:
         # The verified archive already exists on GitHub. Its digest defines the sidecar bytes.
         directory.mkdir(parents=True, exist_ok=True)
