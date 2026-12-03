@@ -996,8 +996,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         tx: &TransformBlock,
         prediction: &[u16],
     ) -> Result<TransformDecision> {
-        let tx_types = self.syntax.allowed_luma_tx_types(tx)?;
-        let mut decision = coder.code_luma(self.syntax, tx, prediction, &tx_types)?;
+        let mut storage = [TxType::DctDct; _];
+        let tx_types = self.syntax.allowed_luma_tx_types_into(tx, &mut storage)?;
+        let mut decision = coder.code_luma(self.syntax, tx, prediction, tx_types)?;
         if !tx_types.contains(&decision.tx_type) {
             return Err(TileWriterError::Unsupported(
                 "luma transform type outside the offered types",
