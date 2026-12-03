@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+name: Release PR
+
+on:
+  workflow_call:
+    secrets:
+      RELEASE_PLZ_APP_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Prepare the first Splot release (0.1.0).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-pr:
+    if: github.repository == 'splotlabs/splot' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      # The caller already holds splot-release on a push.
+      group: ${{ github.event_name == 'workflow_dispatch' && 'splot-release' || 'splot-release-pr' }}
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the release state
+        id: state
+        env:
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SUPERSEDED_TAGS: ${{ vars.RELEASE_SUPERSEDED_TAGS }}
+        run: |
+          git fetch origin main
+          if [[ $(git rev-parse HEAD) != $(git rev-parse FETCH_HEAD) ]]; then
+            echo 'A newer revision of main is available.'
+            exit 0
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ $version == 0.0.0 && $BOOTSTRAP != true ]]; then
+            echo 'Dispatch Release PR with bootstrap enabled to prepare Splot 0.1.0.'
+            exit 0
+          fi
+          if [[ $version != 0.0.0 && $BOOTSTRAP == true ]]; then
+            echo 'Splot has a release version. Dispatch Release PR with bootstrap disabled.' >&2
+            exit 1
+          fi
+          if [[ $version != 0.0.0 ]] && ! git merge-base --is-ancestor "refs/tags/v$version" HEAD 2>/dev/null; then
+            echo 'Resume delivery of the current Splot version before preparing another release.'
+            exit 0
+          fi
+          if [[ $version == 0.0.0 ]]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/release/deliver.py upkeep "v$version"
+          fi
+
+      - name: Install pinned Rust toolchain
+        if: steps.state.outputs.run == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Check the release input manifest
+        if: steps.state.outputs.run == 'true'
+        run: cargo run --locked -p xtask -- release-inputs --check
+
+      - name: Install release-plz
+        if: steps.state.outputs.run == 'true'
+        run: |
+          bash scripts/release/install-release-plz.sh "$RUNNER_TEMP/release-plz" --with-semver-checks
+          echo "$RUNNER_TEMP/release-plz" >> "$GITHUB_PATH"
+
+      # Use an App token so open and synchronize events start the existing checks.
+      - name: Create the release App token
+        id: app
+        if: steps.state.outputs.run == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Maintain the release PR
+        if: steps.state.outputs.run == 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-pr-target
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          EXPECTED_APP_SLUG: ${{ vars.RELEASE_PLZ_APP_SLUG }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+        run: python3 scripts/release/release-pr.py

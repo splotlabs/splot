@@ -14,17 +14,12 @@ use super::block::{Block, Sink, Taps};
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
 
 /// Samples the kernels widen to `i16` lanes.
-pub(super) trait Lanes: Copy {
+pub(super) trait Lanes: crate::ReconSample {
     /// Eight samples from `at`, zero past the slice.
     fn lanes<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x8<S>;
 
     /// Sixteen samples from `at` as two eight-lane vectors, zero past the slice.
     fn lanes16<S: Simd>(simd: S, samples: &[Self], at: usize) -> (i16x8<S>, i16x8<S>);
-
-    /// The samples as `u16` storage, `None` for eight-bit storage.
-    fn words(_: &[Self]) -> Option<&[u16]> {
-        None
-    }
 }
 
 impl Lanes for u8 {
@@ -51,10 +46,6 @@ impl Lanes for u8 {
 }
 
 impl Lanes for u16 {
-    fn words(samples: &[Self]) -> Option<&[u16]> {
-        Some(samples)
-    }
-
     #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
     #[inline(always)]
     fn lanes<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x8<S> {
@@ -515,7 +506,7 @@ fn copy<S: Simd, T: Lanes>(simd: S, block: &Block<'_, T>, sink: &mut Sink<'_>) {
                     return;
                 }
                 if w.is_multiple_of(8)
-                    && let Some(source) = T::words(block.source)
+                    && let Some(source) = T::u16_slice(block.source)
                 {
                     for row in 0..h {
                         let (row_start, out_row) = (block.start(row), row * stride);
@@ -533,7 +524,7 @@ fn copy<S: Simd, T: Lanes>(simd: S, block: &Block<'_, T>, sink: &mut Sink<'_>) {
                     return;
                 }
                 if w > 8
-                    && let Some(source) = T::words(block.source)
+                    && let Some(source) = T::u16_slice(block.source)
                 {
                     copy_wide(simd, &block.with_source(source), output, stride, max_v);
                     return;

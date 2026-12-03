@@ -263,7 +263,8 @@ impl IntraTileSyntax {
                         write_uniform(symbols, index.into(), size)?;
                         continue;
                     }
-                    let (ctx, order) = palette_color_index_context(&map, w, r, c);
+                    let (ctx, order) = palette_color_index_context(&map, w, r, c)
+                        .map_err(|_| EncoderSyntaxError::Unsupported("palette color index"))?;
                     let symbol = order[..size]
                         .iter()
                         .position(|&color| color == index)

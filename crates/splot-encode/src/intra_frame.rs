@@ -284,15 +284,10 @@ pub(crate) fn frame_tiles(
 }
 
 impl IntraFrameCoder {
-    /// A coder of `config`. Preset overrides apply to the preset row and to
-    /// its screen-content row.
+    #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Result<Self> {
-        let preset = config.override_preset(config.preset.params())?;
-        let mut coder = Self::with_preset(config, &preset)?;
-        coder.screen = (preset.screen_detect)
-            .then(|| config.override_preset(config.preset.screen_params()))
-            .transpose()?;
-        Ok(coder)
+        let [normal, screen] = config.validated_presets(|_, _| {})?;
+        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen))
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
@@ -422,7 +417,18 @@ impl IntraFrameCoder {
 
     /// A coder of `config` with the search limits of `preset`; only the
     /// preset's own row switches to its screen-content row.
+    #[cfg(test)]
     fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
+        let screen = (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
+            .then(|| config.preset.screen_params());
+        Self::from_presets(config, preset, screen)
+    }
+
+    pub(crate) fn from_presets(
+        config: &Config,
+        preset: &PresetParams,
+        screen: Option<&PresetParams>,
+    ) -> Result<Self> {
         let params = Self::stream_params(config, preset)?;
         let (sequence, view, references) = sequence_state(&params)?;
         let tiles = frame_tiles(config, preset, (&params, &view))?;
@@ -438,8 +444,7 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
-            screen: (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
-                .then(|| *config.preset.screen_params()),
+            screen: screen.copied(),
             tile_groups: config.tile_groups.get(),
             tiles,
             pool: (config.threads.resolve().get() > 1)
@@ -1726,17 +1731,20 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let count = if self.candidate {
-            1
-        } else {
-            tx_choice::tx_type_candidates(self.preset).min(tx_types.len())
-        };
+        let count = tx_choice::tx_type_candidates(self.preset).min(tx_types.len());
         let inter = syntax.leaf_is_inter();
-        let ist_sets = match (self.candidate, inter) {
-            (true, _) => 0,
-            (false, true) => u8::from(self.preset.inter_ist && !self.trial),
-            (false, false) => self.preset.ist_sets,
+        let ist_sets = if inter {
+            u8::from(self.preset.inter_ist && !self.trial)
+        } else {
+            self.preset.ist_sets
         };
+        if self.candidate || (count == 1 && ist_sets == 0) {
+            let tx = TransformBlock {
+                tx_type: tx_types[0],
+                ..*tx
+            };
+            return self.code(syntax, &tx, prediction);
+        }
         let (ist_probe, ist_rd) = if inter {
             (4, self.preset.inter_ist_rd)
         } else {
@@ -1747,10 +1755,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             0 => count,
             keep => usize::from(keep).min(count),
         };
+        let offered = &tx_types[..count];
+        let ranked;
         let order = if keep < count {
-            self.model_order(syntax, tx, prediction, &tx_types[..count], keep)?
+            ranked = self.model_order(syntax, tx, prediction, offered, keep)?;
+            ranked.as_slice()
         } else {
-            tx_types[..count].to_vec()
+            offered
         };
         let scalar_types = (keep > 1 || ist_sets > 0) && !self.preset.tcq_type_trellis;
         let scalar = self.scalar;

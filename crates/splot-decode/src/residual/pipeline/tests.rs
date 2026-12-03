@@ -79,18 +79,28 @@ fn plans_square_and_rectangular_residual_planes() {
 }
 
 #[test]
-fn omits_chroma_plans_for_luma_only_blocks() {
+fn luma_only_plan_drops_chroma_from_the_previous_trial() {
     let block = BlockRect::new(0, 0, 16, 8);
     let ctx = ctx(block, BitDepth::Eight);
-    let plan = GeneralIntraResidualPlan::rect(
+    let previous = GeneralIntraResidualPlan::chroma(
         ctx,
-        RectLumaPlan::Dc { use_tcq: true },
-        None,
-        false,
-        None,
+        RectChromaPlan::Mode(SupportedChromaMode::Dc, None),
         false,
     )
-    .expect("rect luma plan");
+    .unwrap();
+    let plan = GeneralIntraResidualPlan::collect(
+        Some(previous),
+        ctx,
+        ResidualPlanInput::Rect {
+            luma_plan: RectLumaPlan::Dc { use_tcq: true },
+            chroma_plan: None,
+            luma_fsc_mode: false,
+            luma_lossless_tx_size: None,
+            lossless: false,
+        },
+    )
+    .unwrap();
+    assert!(plan.plane_plan(PlaneId::Y).is_some());
     assert!(plan.plane_plan(PlaneId::U).is_none());
     assert!(plan.plane_plan(PlaneId::V).is_none());
 }
@@ -632,6 +642,7 @@ fn max_residual_plan_fills_its_bound_and_rejects_a_wider_block() {
 #[test]
 fn residual_plan_storage_allocation_is_fallible() {
     GeneralIntraResidualPlan::take(
+        None,
         usize::MAX,
         ctx(BlockRect::new(0, 0, 1, 1), BitDepth::Eight).frame(),
     )
@@ -818,6 +829,10 @@ fn palette_map_is_sliced_for_each_partitioned_transform_size() {
         .map(|idx| (idx % 251) as u8)
         .collect();
 
+    let mut maps = vec![255; 16];
+    maps.extend_from_slice(&parent_map);
+    let parent = core::num::NonZeroU32::new(17);
+
     for tx_size in 0..TX_WIDTH_LOG2.len() {
         let (log2_width, log2_height) = tx_size_log2(tx_size).expect("test tx size");
         let width = 1usize << log2_width;
@@ -839,16 +854,16 @@ fn palette_map_is_sliced_for_each_partitioned_transform_size() {
             "tx_size {tx_size}"
         );
 
-        let unit_map = plane
-            .palette_color_map_for_unit(Some(&parent_map), &coeff)
-            .unwrap_or_else(|error| panic!("tx_size {tx_size}: {error}"))
-            .expect("palette unit map");
+        let unit_offset = plane
+            .palette_color_map_for_unit(&mut maps, parent, &coeff)
+            .unwrap_or_else(|error| panic!("tx_size {tx_size}: {error}"));
         let expected: Vec<u8> = (0..height)
             .flat_map(|row| {
                 let start = (local_y + row) * parent_width + local_x;
                 parent_map[start..start + width].iter().copied()
             })
             .collect();
+        let unit_map = unit.palette_color_map(&maps, unit_offset).unwrap().unwrap();
         assert_eq!(unit_map, expected, "tx_size {tx_size}");
     }
 }
@@ -872,7 +887,7 @@ fn invalid_palette_unit_geometry_is_reconstruction_state() {
     let plane = plan.plane_plan(PlaneId::Y).expect("luma plane");
     let parent_width = 1usize << plane.tx.width_log2();
     let parent_height = 1usize << plane.tx.height_log2();
-    let parent_map = vec![3; parent_width * parent_height];
+    let mut parent_map = vec![3; parent_width * parent_height];
 
     let (px, py) = (plane.x as usize, plane.y as usize);
     for (x, y, expected_context) in [
@@ -888,7 +903,7 @@ fn invalid_palette_unit_geometry_is_reconstruction_state() {
             coeffs: empty_luma_coeffs(),
         };
         assert!(matches!(
-            plane.palette_color_map_for_unit(Some(&parent_map), &block),
+            plane.palette_color_map_for_unit(&mut parent_map, core::num::NonZeroU32::new(1), &block),
             Err(GeneralIntraResidualError::InvalidReconstructionState { context })
                 if context == expected_context
         ));
@@ -1063,7 +1078,7 @@ fn four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_
             },
             LumaTransformTypeContext::new(crate::bitstream::tile_payload::IntraYMode::Dc, 0),
             &units,
-            &mut [],
+            &[],
         )
     })
     .expect("visible transform unit reconstructs");

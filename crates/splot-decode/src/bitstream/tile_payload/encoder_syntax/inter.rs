@@ -913,7 +913,7 @@ impl IntraTileSyntax {
         (partition, split): (TxPartition, Option<usize>),
     ) -> Result<Vec<TransformBlock>> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
-        self.recon.leaf = None;
+        self.recon.set_leaf(None);
         self.plan_cctx(leaf);
         self.fsc_leaf = false;
         self.dpcm_leaf = [None; 2];

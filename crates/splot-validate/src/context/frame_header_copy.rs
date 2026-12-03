@@ -12,30 +12,10 @@ pub(super) struct FrameHeaderCopyRecord {
     /// The first tile group's recorded `frame_header()` bits (`NumFrameHeaderBits`), for the
     /// bit-for-bit `frame_header_copy()` comparison (§6.17.1).
     pub(super) header_bits: RecordedFrameHeaderBits,
-    /// `TileCols` from the first header's `tile_info()` (§5.18.7.2), for `NumTiles`.
-    pub(super) tile_cols: u32,
-    /// `TileRows` from the first header's `tile_info()`, for `NumTiles`.
-    pub(super) tile_rows: u32,
-    /// `TileColsLog2` from the first header's `tile_info()`, for `tileBits`.
-    pub(super) tile_cols_log2: u8,
-    /// `TileRowsLog2` from the first header's `tile_info()`, for `tileBits`.
-    pub(super) tile_rows_log2: u8,
+    layout: TileGroupLayout,
     /// `TileSizeBytes` from the first header's `tile_info()` (`None` when the single-tile
     /// layout read no size field), for the §5.20.1 per-tile framing.
     pub(super) tile_size_bytes: Option<u32>,
-}
-
-impl FrameHeaderCopyRecord {
-    /// The first header's tile layout, as the [`TileGroupLayout`] the §5.19 structure parse
-    /// consumes for a continuation tile group.
-    pub(super) fn layout(&self) -> TileGroupLayout {
-        TileGroupLayout::new(
-            self.tile_cols,
-            self.tile_rows,
-            self.tile_cols_log2,
-            self.tile_rows_log2,
-        )
-    }
 }
 
 /// Checks a continuation header copy and its tile structure (§ 5.18.1 / § 6.17.1).
@@ -56,14 +36,12 @@ pub(super) fn check_frame_header_copy(
     let Ok(frame_header_present) = reader.read_bit() else {
         return;
     };
-    let sz = obu.payload.len() as u64;
     if frame_header_present == 0 {
         tile_group_structure_checks(
             obu,
             &mut reader,
-            recorded.layout(),
+            recorded.layout,
             recorded.tile_size_bytes,
-            sz,
             false,
             report,
         );
@@ -125,9 +103,8 @@ pub(super) fn check_frame_header_copy(
             tile_group_structure_checks(
                 obu,
                 &mut structure_reader,
-                recorded.layout(),
+                recorded.layout,
                 recorded.tile_size_bytes,
-                sz,
                 false,
                 report,
             );
@@ -221,10 +198,7 @@ impl ValidatorContext {
         let header_bits = RecordedFrameHeaderBits::record(&mut reader, core.consumed_bits).ok()?;
         Some(FrameHeaderCopyRecord {
             header_bits,
-            tile_cols: tile_info.tile_cols,
-            tile_rows: tile_info.tile_rows,
-            tile_cols_log2: tile_info.tile_cols_log2,
-            tile_rows_log2: tile_info.tile_rows_log2,
+            layout: TileGroupLayout::from(tile_info),
             tile_size_bytes: tile_info.tile_size_bytes,
         })
     }

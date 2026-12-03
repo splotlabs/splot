@@ -118,8 +118,8 @@ typedef enum SplotOperatingPointScope {
   SPLOT_OPERATING_POINT_SCOPE_LOCAL = 2,
 } SplotOperatingPointScope;
 
-// An open streaming AV2 decoder (pre-release C API; declarations and struct
-// layouts may change before the first release).
+// An open streaming AV2 decoder. Before Splot 1.0, C declarations and struct
+// layouts may change in a minor release.
 //
 // Serialize all calls on a single `SplotDecoder` handle (one thread at a time).
 // Pictures already returned from the decoder stay valid after `splot_flush`
@@ -648,8 +648,8 @@ void splot_default_settings(struct SplotSettings *settings);
 // Returns `SPLOT_OK`, `SPLOT_EINVAL` for invalid pointers, an occupied
 // `*out`, a `skip_film_grain` above 1, `temporal_output_mask` above `15`,
 // invalid operating-point settings, or nonzero reserved bytes, or
-// `SPLOT_EDECODE` when the worker pool cannot start. On failure with a valid
-// null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
+// `SPLOT_EDECODE` if a worker cannot start or a frame queue cannot reserve storage.
+// On failure with a valid null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
 // produced and only `splot_strerror` status text is available.
 //
 // # Safety

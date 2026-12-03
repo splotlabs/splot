@@ -33,11 +33,13 @@ impl<W: Write> IvfWriter<W> {
             })
         };
         let (rate, scale) = config.frame_rate;
-        let config = config.coded();
+        let (width, height) = config
+            .resized_dimensions()
+            .unwrap_or((config.width, config.height));
         let header = IvfHeader::new(
             *b"AV02",
-            dimension(config.width)?,
-            dimension(config.height)?,
+            dimension(width)?,
+            dimension(height)?,
             rate,
             scale,
             0,

@@ -46,16 +46,29 @@ impl PlanePool {
     ///
     /// A spare that is already `samples` long is worth much more than one that
     /// is merely large enough: the caller's `resize` then writes nothing. See
-    /// [`Self::recycle`].
+    /// [`Self::recycle`]. If a full pool misses, release its smallest buffers.
+    /// The larger spares can still serve other planes of the new frame.
     pub(crate) fn take<T: PooledPlaneSamples>(&self, samples: usize) -> PlaneBuf<T> {
         let Ok(mut spares) = T::spares(self).lock() else {
             return plane_buf();
         };
-        spares
+        if let Some(index) = spares
             .iter()
             .position(|spare| spare.len() == samples)
             .or_else(|| spares.iter().position(|spare| spare.capacity() >= samples))
-            .map_or_else(plane_buf, |index| spares.swap_remove(index))
+        {
+            return spares.swap_remove(index);
+        }
+        if spares.len() == MAX_SPARE_BUFFERS
+            && let Some(smallest) = spares.iter().map(PlaneBuf::capacity).min()
+        {
+            let retired: Vec<_> = spares
+                .extract_if(.., |spare| spare.capacity() == smallest)
+                .collect();
+            drop(spares);
+            drop(retired);
+        }
+        plane_buf()
     }
 
     /// Offers `buffer` back, keeping it only while there is room.
@@ -131,6 +144,26 @@ mod tests {
             MIN_POOLED_SAMPLES,
             "and the first decode still has its own"
         );
+    }
+
+    #[test]
+    fn a_full_pool_keeps_a_larger_plane_after_a_miss() {
+        let pool = PlanePool::default();
+        let medium_samples = 2 * MIN_POOLED_SAMPLES;
+        let mut medium = frame_sized();
+        medium.resize(medium_samples, 0);
+        let medium_address = medium.as_ptr();
+        pool.recycle(medium);
+        for _ in 1..super::MAX_SPARE_BUFFERS {
+            pool.recycle(frame_sized());
+        }
+        let samples = 3 * MIN_POOLED_SAMPLES;
+        let mut larger = pool.take::<u16>(samples);
+        larger.resize(samples, 0);
+        let address = larger.as_ptr();
+        pool.recycle(larger);
+        assert_eq!(pool.take::<u16>(samples).as_ptr(), address);
+        assert_eq!(pool.take::<u16>(medium_samples).as_ptr(), medium_address);
     }
 
     #[test]

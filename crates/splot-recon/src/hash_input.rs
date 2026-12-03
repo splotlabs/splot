@@ -270,8 +270,15 @@ pub fn for_each_sample_byte_chunk<T: ReconSample>(
     samples: &[T],
     mut update: impl FnMut(&[u8]),
 ) {
+    const CHUNK_BYTES: usize = 4096;
+    if bit_depth == BitDepth::Eight
+        && let Some(bytes) = T::u8_slice(samples)
+    {
+        bytes.chunks(CHUNK_BYTES).for_each(update);
+        return;
+    }
     let bytes_per_sample = bytes_per_sample(bit_depth);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = [0u8; CHUNK_BYTES];
     for samples in samples.chunks(chunk.len() / bytes_per_sample) {
         let filled = &mut chunk[..samples.len() * bytes_per_sample];
         fill_sample_bytes(bit_depth, samples, filled);
@@ -417,6 +424,14 @@ mod tests {
             DecodedFrameHashInput::<u8>::VARIANT_ID,
             "raw_intermediate_output"
         );
+    }
+
+    #[test]
+    fn eight_bit_sample_bytes_include_the_tail_of_a_wide_row() {
+        let row: Vec<_> = (0..4097).map(|i| (i % 251) as u8).collect();
+        let mut hasher = Sha256::new();
+        for_each_sample_byte_chunk(BitDepth::Eight, &row, |chunk| hasher.update(chunk));
+        assert_eq!(hasher.finalize(), Sha256::digest(&row));
     }
 
     #[test]

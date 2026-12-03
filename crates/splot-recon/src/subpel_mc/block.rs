@@ -350,7 +350,7 @@ pub(super) fn stage_needed<T>(block: &Block<'_, T>) -> usize {
 }
 
 /// The samples the vector kernels load: eight-bit and 16-bit storage.
-pub(super) trait Sample: ReconSample + super::portable::Lanes {
+pub(super) trait Sample: super::portable::Lanes {
     /// Runs `f` on retained storage `slot`, 0 or 1, of at least `len`
     /// samples.
     fn with_storage<R>(slot: usize, len: usize, f: impl FnOnce(&mut [Self]) -> R) -> R;

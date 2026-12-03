@@ -183,12 +183,12 @@ offset of the OBU header within its submitted temporal unit.
 Use the existing `splot_recon` raw, Y4M, and hash routines on this frame.
 For the codec hash contract, open the decoder with `skip_film_grain`.
 
-**C.** The decoder exposes a pre-release C API with zero-copy visible plane
-views (`splot_open`, `splot_send_data`, `splot_get_picture`,
+**C.** The decoder exposes a C API with zero-copy visible plane views
+(`splot_open`, `splot_send_data`, `splot_get_picture`,
 `splot_wait_picture`, `splot_flush`, `splot_drain`, `splot_close`, plus
 `splot_picture_ref`, `splot_picture_plane_storage`, `splot_strerror`, and
-`splot_decoder_error`). No release has shipped
-yet, so C declarations and struct layouts may change before the first release.
+`splot_decoder_error`). Before Splot 1.0, C declarations and struct layouts
+may change in a minor release.
 The generated header is [`crates/splot-capi/include/splot.h`](./crates/splot-capi/include/splot.h)
 and documents streaming progress, blocking, ownership, and recovery rules;
 [`examples/decode.c`](./crates/splot-capi/examples/decode.c) is a complete IVF
@@ -217,6 +217,12 @@ splot --help
 > Generic x86-64 is supported too: build with `RUSTFLAGS="-C target-cpu=x86-64"`
 > for older CPUs, and the decoder selects SSE2, AVX2 or AVX-512 kernels at
 > startup.
+
+Download the CLI and C SDK from the [latest stable release](https://github.com/splotlabs/splot/releases/latest).
+The release page lists the archives available for each version. Windows (MSVC) and Linux (GNU) builds require
+an x86-64-v3 CPU. The macOS build runs on Apple silicon. Each archive includes
+the C header, shared and static libraries, runtime requirements, and link examples.
+Use the matching `.sha256` file to verify the download.
 
 ## Where it stands.
 

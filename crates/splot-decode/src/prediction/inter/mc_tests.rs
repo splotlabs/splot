@@ -175,10 +175,28 @@ fn mc_worker_scratch_reuses_all_installed_buffers() {
 }
 
 #[test]
+fn primary_only_prediction_reuses_one_buffer_and_leaves_the_other_empty() {
+    let mut scratch = McScratch::default();
+    let predict = |len| {
+        with_compound_primary_prediction(len, |buffer| {
+            assert_eq!(buffer.len(), len);
+            Ok(buffer.as_ptr())
+        })
+        .unwrap()
+    };
+    let first = scratch.with_installed(|| predict(64));
+    let second = scratch.with_installed(|| predict(16));
+    assert_eq!(first, second);
+    assert_eq!(scratch.compound_predictions[0].as_ptr(), first);
+    assert_eq!(scratch.compound_predictions[1].capacity(), 0);
+}
+
+#[test]
 fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut outer = McScratch::default();
+    outer.compound_predictions[0].push(7);
     let mut nested = McScratch::default();
 
     let pointers = outer.with_installed(|| {
@@ -206,6 +224,7 @@ fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     });
 
     assert_eq!(pointers.0, pointers.1);
+    assert_eq!(outer.compound_predictions[0], [7]);
     MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
@@ -217,6 +236,7 @@ fn panicking_mc_install_restores_worker_buffers_and_depth() {
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut scratch = McScratch::default();
 
+    scratch.compound_predictions[0].push(37);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scratch.with_installed(|| panic!("installed MC panic"));
     }));
@@ -226,7 +246,7 @@ fn panicking_mc_install_restores_worker_buffers_and_depth() {
     let buffers_restored = scratch.with_installed(|| {
         COMPOUND_PREDICTION_BUFFERS.with(|slot| {
             let buffers = slot.take().expect("restored compound buffers");
-            let restored = buffers[0].capacity() == MAX_MC_BLOCK_SAMPLES;
+            let restored = buffers[0].as_slice() == [37];
             slot.set(Some(buffers));
             restored
         })

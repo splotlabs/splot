@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+name: Native release bundles
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.cargo/config.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'release-plz.toml'
+      - 'crates/splot-cli/release-inputs.sha256'
+      - 'crates/splot-capi/include/splot.h'
+      - 'crates/splot-capi/examples/decode.c'
+      - 'LICENSE.md'
+      - 'docs/references/THIRD-PARTY-NOTICES.md'
+      - 'scripts/release/**'
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Build the Linux bundle again from a local annotated tag and compare the assets.
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Bundle and test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Configure the x64 MSVC environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $installation) {
+            throw 'Find the installed Visual Studio x64 tools.'
+          }
+          $devCmd = Join-Path $installation 'Common7\Tools\VsDevCmd.bat'
+          $settings = & $env:ComSpec /d /s /c """$devCmd"" -arch=x64 -host_arch=x64 -no_logo && set"
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Initialize the Visual Studio x64 tools.'
+          }
+          $settings | Where-Object { $_ -match '^(Path|INCLUDE|LIB|LIBPATH|VSCMD_ARG_TGT_ARCH|VCINSTALLDIR|VCToolsInstallDir|WindowsSdkDir)=' } |
+            Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Verify the native CLI and C SDK archive
+        id: bundle
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+          $version = $env:RELEASE_VERSION
+          if (-not $version) {
+            $version = & $python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'splot-release'
+          & $python scripts/release/bundle.py $version $env:SOURCE_SHA $directory
+          $extension = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+          $archive = "splot-${env:RUST_TARGET}.$extension"
+          $path = Join-Path $directory $archive
+          $hash = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+          if ((Get-Content -Raw -LiteralPath "$path.sha256") -cne "$hash  $archive`n") {
+            throw 'The archive and checksum differ.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Check that the Linux bundle builds with the same bytes from a tag
+        if: runner.os == 'Linux' && inputs.repeat == true
+        env:
+          RELEASE_VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          tag="v$RELEASE_VERSION"
+          git -c user.name='Splot bundle qualification' -c user.email='actions@users.noreply.github.com' \
+            tag --annotate --message 'Qualify the bundle at this commit.' "$tag" "$SOURCE_SHA"
+          tag_sha=$(git rev-parse "refs/tags/$tag^{commit}")
+          [[ "$tag_sha" == "$SOURCE_SHA" ]]
+          printf 'Local tag %s resolves to %s.\n' "$tag" "$tag_sha"
+          git switch --detach "$tag_sha"
+          python3 scripts/release/bundle.py "$RELEASE_VERSION" "$tag_sha" "$RUNNER_TEMP/splot-repeat"
+          diff --recursive "$RUNNER_TEMP/splot-release" "$RUNNER_TEMP/splot-repeat"
+
+      - name: Transfer the verified archive and checksum
+        if: inputs.source_sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splot-native-${{ matrix.target }}
+          path: ${{ runner.temp }}/splot-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true

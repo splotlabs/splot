@@ -24,6 +24,7 @@ use splot_recon::{
 
 use crate::global_motion::{
     ALPHA_MAX, ALPHA_STEP, MIN_PAIRS, MIN_TEXTURE, PREC, Pair, TRANS_MAX, TRANS_STEP, sampler,
+    select_inliers,
 };
 use crate::lookahead::BlockMotion;
 
@@ -83,7 +84,7 @@ pub(crate) fn estimate(
             }
         }
     }
-    let inliers = ransac(&pairs, seed)?;
+    let inliers = ransac(pairs, seed)?;
     let bits = |params: &[i32; 6]| param_bits(params).map(|b| b * sad_per_bit / 256);
     let zero = warp_sad(frames, &IDENTITY)?;
     let n = inliers.len() as f64;
@@ -242,10 +243,7 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
 
 /// The inliers of the `ROTZOOM` or `AFFINE` hypothesis that most pairs fit;
 /// `None` with too few pairs.
-fn ransac(pairs: &[Pair], seed: u64) -> Option<Vec<Pair>> {
-    if pairs.len() < MIN_PAIRS {
-        return None;
-    }
+fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
     let mut next = sampler(seed);
     let fits = |model: &Model, &[x, y, u, v]: &Pair| {
         let (eu, ev) = (
@@ -254,25 +252,20 @@ fn ransac(pairs: &[Pair], seed: u64) -> Option<Vec<Pair>> {
         );
         eu * eu + ev * ev <= INLIER_SAMPLES * INLIER_SAMPLES
     };
-    let mut best: Option<(usize, Model)> = None;
-    for _ in 0..ITERATIONS {
-        let picked = [next(pairs.len()), next(pairs.len()), next(pairs.len())].map(|i| pairs[i]);
-        for model in [
-            least_squares(&picked[..2], true),
-            least_squares(&picked, false),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let count = pairs.iter().filter(|pair| fits(&model, pair)).count();
-            if best.is_none_or(|(most, _)| count > most) {
-                best = Some((count, model));
-            }
-        }
-    }
-    let (_, model) = best?;
-    let inliers: Vec<Pair> = pairs.iter().copied().filter(|p| fits(&model, p)).collect();
-    (inliers.len() >= MIN_PAIRS).then_some(inliers)
+    select_inliers(
+        pairs,
+        ITERATIONS,
+        |pairs| {
+            let picked =
+                [next(pairs.len()), next(pairs.len()), next(pairs.len())].map(|i| pairs[i]);
+            [
+                least_squares(&picked[..2], true),
+                least_squares(&picked, false),
+            ]
+        },
+        fits,
+    )
+    .filter(|inliers| inliers.len() >= MIN_PAIRS)
 }
 
 /// The least-squares `ROTZOOM` (with `rotzoom`) or `AFFINE` model of

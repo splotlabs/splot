@@ -8,9 +8,6 @@
 use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
 
-use super::quant_state::CoeffQuantReadInput;
-use super::scan_walk::CoeffScanEntry;
-
 const MIN_M: u32 = 1;
 const MAX_M: u32 = 6;
 const MAX_COEFF_REM_BITS: u32 = 32;
@@ -21,13 +18,6 @@ pub(crate) struct CoeffReadQuantConfig {
     pub(crate) is_hidden: bool,
     pub(crate) allow_tcq: bool,
     pub(crate) hr_level_avg: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffReadQuantInput {
-    pub(crate) entry: CoeffScanEntry,
-    pub(crate) level: u32,
-    pub(crate) max_level: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,53 +60,30 @@ impl CoeffReadQuantState {
         }
     }
 
-    /// Inlined for the common level below the remainder threshold, which
-    /// reads nothing; the Golomb remainder stays out of line and takes the
-    /// decoder by value so hot loops keep theirs in registers.
     #[inline]
     pub(crate) fn read_one(
         &mut self,
         symbols: &mut SymbolDecoder<'_>,
         index: usize,
-        input: CoeffReadQuantInput,
-    ) -> Result<CoeffQuantReadInput, CoeffReadQuantError> {
-        let threshold = quant_threshold(index, input.max_level, self.allow_tcq)?;
-        if input.level < threshold {
-            return Ok(CoeffQuantReadInput { quant: input.level });
+        pos: usize,
+        level: u32,
+        max_level: u32,
+    ) -> Result<u32, CoeffReadQuantError> {
+        if level < quant_threshold(index, max_level, self.allow_tcq)? {
+            return Ok(level);
         }
-        let owned = symbols.clone();
-        let (owned, read) = self.read_remainder(owned, index, input);
-        *symbols = owned;
-        read
+        self.read_remainder(symbols, index, pos, level)
     }
 
     #[inline(never)]
-    fn read_remainder<'a>(
+    pub(crate) fn read_remainder(
         &mut self,
-        symbols: SymbolDecoder<'a>,
-        index: usize,
-        input: CoeffReadQuantInput,
-    ) -> (
-        SymbolDecoder<'a>,
-        Result<CoeffQuantReadInput, CoeffReadQuantError>,
-    ) {
-        let mut owned = symbols;
-        let read = self.read_remainder_on_snapshot(index, input, &mut owned);
-        (owned, read)
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: merges the owned decoder into the cold remainder read"
-    )]
-    #[inline(always)]
-    fn read_remainder_on_snapshot(
-        &mut self,
-        index: usize,
-        input: CoeffReadQuantInput,
         symbols: &mut SymbolDecoder<'_>,
-    ) -> Result<CoeffQuantReadInput, CoeffReadQuantError> {
-        let lvl_shift = u32::from(input.entry.pos() == 0 && self.is_hidden);
+        index: usize,
+        pos: usize,
+        level: u32,
+    ) -> Result<u32, CoeffReadQuantError> {
+        let lvl_shift = u32::from(pos == 0 && self.is_hidden);
         let pred_level = self.hr_level_avg >> lvl_shift;
         let m = get_msb(pred_level).clamp(MIN_M, MAX_M);
         let k = m + 1;
@@ -169,13 +136,12 @@ impl CoeffReadQuantState {
             "x << lvlShift + hrLevelAvg",
         )? >> 1;
         let quant_add = checked_shl(index, x, u32::from(self.allow_tcq), "x << allowTcq")?;
-        let quant = input
-            .level
+        let quant = level
             .checked_add(quant_add)
             .ok_or_else(|| quant_overflow(index, "quant + x << allowTcq"))?;
         self.hr_level_avg = next_hr;
 
-        Ok(CoeffQuantReadInput { quant })
+        Ok(quant)
     }
 }
 

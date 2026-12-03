@@ -835,16 +835,8 @@ const WIENER_NS_CONFIG_UV_PAIRS: [(isize, isize, usize); WIENER_NS_CHROMA_COEFF_
     (0, 2, 5),
 ];
 
-trait ChromaOutputSample: Copy {
+trait ChromaOutputSample: ReconSample {
     fn from_clamped_u16(value: u16) -> Self;
-
-    /// The output as `u16` samples when it is `u16`.
-    #[cfg(target_arch = "aarch64")]
-    fn u16_samples_mut(output: &mut [Self]) -> Option<&mut [u16]>;
-
-    /// The output as `u8` samples when it is `u8`.
-    #[cfg(target_arch = "aarch64")]
-    fn u8_samples_mut(output: &mut [Self]) -> Option<&mut [u8]>;
 
     fn write_lanes<const LANES: usize>(output: &mut [Self], values: [u16; LANES]) {
         for (output, value) in output.iter_mut().zip(values) {
@@ -858,16 +850,6 @@ impl ChromaOutputSample for u16 {
         value
     }
 
-    #[cfg(target_arch = "aarch64")]
-    fn u16_samples_mut(output: &mut [Self]) -> Option<&mut [u16]> {
-        Some(output)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn u8_samples_mut(_output: &mut [Self]) -> Option<&mut [u8]> {
-        None
-    }
-
     fn write_lanes<const LANES: usize>(output: &mut [Self], values: [u16; LANES]) {
         output.copy_from_slice(&values); // splot-copy-ok: publish SIMD chroma Wiener NS samples
     }
@@ -876,16 +858,6 @@ impl ChromaOutputSample for u16 {
 impl ChromaOutputSample for u8 {
     fn from_clamped_u16(value: u16) -> Self {
         value as u8
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn u16_samples_mut(_output: &mut [Self]) -> Option<&mut [u16]> {
-        None
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn u8_samples_mut(output: &mut [Self]) -> Option<&mut [u8]> {
-        Some(output)
     }
 }
 
@@ -1079,11 +1051,11 @@ fn filter_chroma_block<L: LrBackend, O: ChromaOutputSample, T: ReconSample + Lum
     if let Some(t) = backend.neon_token() {
         let size = (params.width, params.height);
         let weights = (params.coeffs, params.reads_luma());
-        if let (Some(chroma), Some(output)) = (T::u16_table(chroma), O::u16_samples_mut(output)) {
+        if let (Some(chroma), Some(output)) = (T::u16_table(chroma), O::u16_slice_mut(output)) {
             let output = (output, params.output_stride);
             return neon::filter_block(t, output, size, chroma, luma, weights, max_sample);
         }
-        if let (Some(chroma), Some(output)) = (T::u8_table(chroma), O::u8_samples_mut(output)) {
+        if let (Some(chroma), Some(output)) = (T::u8_table(chroma), O::u8_slice_mut(output)) {
             let output = (output, params.output_stride);
             return neon::filter_block_bytes(t, output, size, chroma, luma, weights, max_sample);
         }
