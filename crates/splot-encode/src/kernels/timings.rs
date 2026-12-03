@@ -97,6 +97,13 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             .forward_transform_2d(&tx, &coefficients, &mut ints)
             .unwrap()
     );
+    let small_tx = ForwardTransform2d::new(2, 2, dct, dct, depth).unwrap();
+    time!(
+        "forward_transform_2d/4x4",
+        kernels
+            .forward_transform_2d(&small_tx, &coefficients[..16], &mut ints[..16])
+            .unwrap()
+    );
     let quantizer = Quantizer::new(160, 240, 2, depth, 96).unwrap();
     time!(
         "quantize",
@@ -108,6 +115,19 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "quantize_error",
         kernels
             .quantize_error(&quantizer, &coefficients, &mut levels, &mut ints)
+            .unwrap()
+    );
+    let zeros = [0; 256];
+    time!(
+        "quantize/zero",
+        kernels
+            .quantize(&quantizer, &zeros, &mut levels, &mut ints)
+            .unwrap()
+    );
+    time!(
+        "quantize_error/zero",
+        kernels
+            .quantize_error(&quantizer, &zeros, &mut levels, &mut ints)
             .unwrap()
     );
     let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
@@ -168,6 +188,10 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
     time!(
         "cctx_stats",
         kernels.cctx_stats(&coefficients, &other_coefficients)
+    );
+    time!(
+        "cctx_stats/64",
+        kernels.cctx_stats(&coefficients[..64], &other_coefficients[..64])
     );
     time!("cctx_rotate", {
         ints.copy_from_slice(&coefficients);
@@ -266,6 +290,10 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         time!(
             "sad8x8_x4",
             kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads)
+        );
+        time!(
+            "sad8x8_x4/one_column",
+            kernels.sad8x8_x4((&plane, 8), (&reference, 11), 1, &mut sads[..1])
         );
         kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads);
         let mut sums = [[0; 4]; 4];

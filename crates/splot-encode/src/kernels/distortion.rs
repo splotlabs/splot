@@ -651,8 +651,14 @@ mod tests {
         }
         for a in [&src[..], &src[..30]] {
             for b in [&pred[..], &pred[..36]] {
-                assert_eq!(sad_simd(a, 9, b, 11, dims), sad_scalar(a, 9, b, 11, dims));
-                assert_eq!(sse_simd(a, 9, b, 11, dims), sse_scalar(a, 9, b, 11, dims));
+                assert_eq!(
+                    SimdKernels.sad(a, 9, b, 11, dims),
+                    ScalarKernels.sad(a, 9, b, 11, dims)
+                );
+                assert_eq!(
+                    SimdKernels.sse(a, 9, b, 11, dims),
+                    ScalarKernels.sse(a, 9, b, 11, dims)
+                );
             }
         }
     }
