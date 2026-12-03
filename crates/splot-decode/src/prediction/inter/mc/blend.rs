@@ -806,7 +806,7 @@ fn kernel_timing_blend() {
                 measure(&format!("compound/clip/{depth:?}/{width}"), || {
                     clip_samples_into(backend, black_box(&left), max, black_box(&mut out));
                 });
-            };
+            }
         }
     }
     rows::<u8>(splot_recon::BitDepth::Eight);

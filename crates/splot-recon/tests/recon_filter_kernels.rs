@@ -298,7 +298,7 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         check(params, &out);
         check(second, &v_out);
         measure(&label(pair_label), || {
-            pair(black_box(&mut out), black_box(&mut v_out))
+            pair(black_box(&mut out), black_box(&mut v_out));
         });
     }
 }
@@ -846,7 +846,7 @@ fn workspace<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         }
         let name = if ibp { "frame_ibp_dc" } else { "frame_dc" };
         measure(&format!("recon/{name}/{}bit/8x8", depth.bits()), || {
-            run(black_box(&mut surface))
+            run(black_box(&mut surface));
         });
     }
 }
