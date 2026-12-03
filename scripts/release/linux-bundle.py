@@ -87,8 +87,10 @@ def dependency_notices(source, cargo, toolchain, env):
 
     sysroot = Path(output("rustup", "run", toolchain, "rustc", "--print=sysroot", cwd=source, env=env))
     rust_docs = sysroot / "share/doc/rust"
-    for name in ("COPYRIGHT-library.html", "licenses/Apache-2.0.txt", "licenses/MIT.txt"):
-        notices[f"licenses/rust/{name}"] = rust_docs / name
+    license_texts = sorted((rust_docs / "licenses").glob("*.txt"))
+    require(license_texts, "Find the pinned Rust toolchain license texts.")
+    for path in [rust_docs / "COPYRIGHT-library.html", *license_texts]:
+        notices[f"licenses/rust/{path.relative_to(rust_docs)}"] = path
     return notices
 
 
@@ -204,7 +206,9 @@ cc -I include consumer.c lib/libsplot.a {static_flags} -o consumer
 ```
 
 See `LICENSE.md` and `docs/references/THIRD-PARTY-NOTICES.md` for Splot terms and notices.
-See `licenses/` for the Cargo dependency and Rust standard-library notices.
+See `licenses/cargo/` for the Cargo dependency notices.
+See `licenses/rust/COPYRIGHT-library.html` for the Rust standard-library notices.
+The Rust inventory identifies the applicable terms in `licenses/rust/licenses/`.
 """)
 
 
@@ -327,11 +331,13 @@ def package_bundle(root, version, commit, dest):
         archive_path = assets / f"{package.name}.tar.gz"
         write_archive(package, archive_path, files)
         bundle = check_archive(archive_path, scratch / "unpacked", package.name, files, metadata)
+        print(f"Smoke host: {metadata['tested_os']} ({metadata['tested_libc']}).", flush=True)
         smoke(bundle, source, metadata, env)
-        sidecar = assets / f"{archive_path.name}.sha256"
-        sidecar.write_text(checksum_lines(assets, [archive_path.name]))
+        checksum = checksum_lines(assets, [archive_path.name])
+        (assets / f"{archive_path.name}.sha256").write_text(checksum)
         assets.rename(dest)
     print(f"Verified {dest / archive_path.name}")
+    print(checksum, end="")
 
 
 def main():
