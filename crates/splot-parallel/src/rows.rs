@@ -1249,27 +1249,27 @@ mod tests {
 
     #[test]
     fn interrupted_startup_joins_the_workers_already_started() {
-        #[derive(Default)]
-        struct StartOnce(AtomicBool);
+        use std::cell::Cell;
+        use std::sync::mpsc::{Sender, TryRecvError, channel};
+
+        struct StartOnce(Cell<Option<Sender<()>>>);
 
         impl Clone for StartOnce {
             fn clone(&self) -> Self {
-                assert!(!self.0.swap(true, Ordering::Relaxed), "interrupted startup");
-                Self::default()
+                Self(Cell::new(Some(self.0.take().expect("second worker start"))))
             }
         }
 
-        let first = StartOnce::default();
-        let (finished, result) = std::sync::mpsc::channel();
+        let (alive, exited) = channel();
+        let first = StartOnce(Cell::new(Some(alive)));
         let startup = std::panic::catch_unwind(move || {
             RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |worker| {
-                let _first = first;
                 worker.run(FrameWork::run);
-                finished.send(()).unwrap();
+                drop(first);
             })
         });
         assert!(startup.is_err());
-        assert_eq!(result.try_recv(), Ok(()));
+        assert_eq!(exited.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     /// A frame with nothing to run.
