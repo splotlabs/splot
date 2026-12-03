@@ -92,7 +92,6 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     let (u, v) = (&mut u[..len], &mut v[..len]);
     let [cos, sin] = rotation;
     let round = |sum: i32x8<S>| {
-        // A negative input needs one less bias to round half away from zero.
         (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS
     };
     let mut u_chunks = u.chunks_exact_mut(LANES);

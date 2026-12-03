@@ -75,6 +75,8 @@ impl<T: IntraLaneSample> AtlasSample for T {
         Ok(())
     }
 
+    /// During enlargement each lane advances by its integer offset, plus one
+    /// when the group's initial phase reaches the lane's remainder threshold.
     fn nearest_atlas_row(
         backend: SimdBackend,
         out: &mut [T],
@@ -131,8 +133,6 @@ impl<T: IntraLaneSample> AtlasSample for T {
             } else if u64::from(step) * u64::from(source_width) <= u64::from(width) {
                 let width = u64::from(width);
                 let delta = u64::from(step) * u64::from(source_width);
-                // Within an eight-output window, lane j advances floor(j * delta / width)
-                // plus one if the window's initial phase crosses its remainder threshold.
                 let mut offsets = [0u32; 8];
                 let mut thresholds = [0u32; 8];
                 let (mut advance, mut fraction) = (0u64, 0u64);
