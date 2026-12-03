@@ -863,10 +863,7 @@ fn palette_map_is_sliced_for_each_partitioned_transform_size() {
                 parent_map[start..start + width].iter().copied()
             })
             .collect();
-        let unit_map = unit
-            .palette_color_map(&maps, unit_offset)
-            .unwrap()
-            .unwrap();
+        let unit_map = unit.palette_color_map(&maps, unit_offset).unwrap().unwrap();
         assert_eq!(unit_map, expected, "tx_size {tx_size}");
     }
 }

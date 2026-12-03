@@ -102,7 +102,8 @@ pub(crate) use input::{
 #[cfg(test)]
 pub(crate) use intra_joint_modes::IntraNeighbours;
 pub(crate) use intra_joint_modes::{
-    FrameSegmentIdMap, LumaPalette, TileSegmentIdState, TileSegmentIdStateError, neg_deinterleave,
+    FrameSegmentIdMap, LumaPalette, PALETTE_MAX_SIZE, TileSegmentIdState, TileSegmentIdStateError,
+    neg_deinterleave,
 };
 #[cfg(test)]
 pub(crate) use mi_size_state::{PartitionNeighbours, UvEdges};
