@@ -218,8 +218,11 @@ splot --help
 > for older CPUs, and the decoder selects SSE2, AVX2 or AVX-512 kernels at
 > startup.
 
-The prebuilt CLI and C SDK target Linux x86_64 GNU and require an x86-64-v3
-CPU. See the [Splot 0.1.0 release](https://github.com/splotlabs/splot/releases/tag/v0.1.0).
+Download the CLI and C SDK from the [latest stable release](https://github.com/splotlabs/splot/releases/latest).
+Choose the archive for your system. Windows (MSVC) and Linux (GNU) builds require
+an x86-64-v3 CPU. The macOS build runs on Apple silicon. Each archive includes
+the C header, shared and static libraries, runtime requirements, and link examples.
+Use the matching `.sha256` file to verify the download.
 
 ## Where it stands.
 
