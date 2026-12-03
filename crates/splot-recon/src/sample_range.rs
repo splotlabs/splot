@@ -61,7 +61,7 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max_sample: u16) -> bool 
         .fold(u16x16::from_slice(simd, &tail), |peak, chunk| {
             peak.max(u16x16::from_slice(simd, chunk))
         });
-    peak.reduce_max() > max_sample
+    simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max_sample)))
 }
 
 /// A slice of fewer than 16 samples as one group of two overlapping copies of
