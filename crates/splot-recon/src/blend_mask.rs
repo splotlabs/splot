@@ -194,7 +194,6 @@ fn rest<V>(buffer: &[V], start: usize) -> &[V] {
 fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
     let simd = p1.simd;
     splot_core::in_scope!(simd, {
-        // Each adjacent pair contributes mask * diff + 64 * p1 to one pixel.
         let scale = i16x8::splat(simd, 64);
         let low = diff.zip_low(p1).pairwise_dot_product(mask.zip_low(scale));
         let high = diff.zip_high(p1).pairwise_dot_product(mask.zip_high(scale));

@@ -70,7 +70,6 @@ fn row_hashes_kernel<S: Simd>(simd: S, row: &[u16], out: &mut [u32]) {
     let mut x = 0;
     while x + LANES <= count {
         let mut hash = u32x8::splat(simd, 0);
-        // Bound all overlapping runs once for this group of output hashes.
         let samples = &row[x..x + LANES + HASH_SIDE - 1];
         for (i, power) in ROW_POWERS.into_iter().enumerate() {
             hash += load_u16_as_u32(simd, &samples[i..]) * power;

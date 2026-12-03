@@ -350,8 +350,6 @@ fn qm_weights<S: Simd>(
     len: usize,
 ) -> Result<i32x8<S>> {
     let bytes = if let Some(user) = &qm.user {
-        // Square transforms scale coordinates into the fundamental 8 × 8 matrix.
-        // Each eight-coefficient group touches at most two of its rows.
         if user.width == 8 && user.height == 8 && params.tx_width == params.tx_height {
             user.values.first_chunk::<64>().and_then(|matrix| {
                 let w = params.tx_width;
