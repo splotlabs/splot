@@ -147,6 +147,9 @@ jobs:
 
   publish:
     needs: [candidate, bundle]
+    # Recovery skips tag creation. Require the candidate and the bundle.
+    if: >-
+      !cancelled() && needs.candidate.result == 'success' && needs.bundle.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
