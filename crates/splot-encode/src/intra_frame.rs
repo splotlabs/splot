@@ -1731,13 +1731,6 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        if self.candidate {
-            let tx = TransformBlock {
-                tx_type: tx_types[0],
-                ..*tx
-            };
-            return self.code(syntax, &tx, prediction);
-        }
         let count = tx_choice::tx_type_candidates(self.preset).min(tx_types.len());
         let inter = syntax.leaf_is_inter();
         let ist_sets = if inter {
@@ -1745,6 +1738,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         } else {
             self.preset.ist_sets
         };
+        if self.candidate || (count == 1 && ist_sets == 0) {
+            let tx = TransformBlock {
+                tx_type: tx_types[0],
+                ..*tx
+            };
+            return self.code(syntax, &tx, prediction);
+        }
         let (ist_probe, ist_rd) = if inter {
             (4, self.preset.inter_ist_rd)
         } else {
