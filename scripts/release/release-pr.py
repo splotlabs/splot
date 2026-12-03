@@ -15,18 +15,20 @@ import tomllib
 REPO = os.environ["GITHUB_REPOSITORY"]
 REPO_URL = f"{os.environ['GITHUB_SERVER_URL']}/{REPO}"
 RELEASE_FILES = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md", "fuzz/Cargo.lock"}
-LOCKFILES = ("Cargo.lock", "fuzz/Cargo.lock")
+FUZZ_LOCK = "fuzz/Cargo.lock"
+LOCKFILES = ("Cargo.lock", FUZZ_LOCK)
 BOOTSTRAP_TITLE = "chore: release v0.1.0"
 
 
-def command(*args, stdin=None):
-    return subprocess.check_output(args, input=stdin, text=True).strip()
+def command(*args, stdin=None, env=None):
+    return subprocess.check_output(args, input=stdin, env=env, text=True).strip()
 
 
-def gh_api(endpoint, fields=None):
+def gh_api(endpoint, fields=None, *, method="POST"):
     if fields is None:
         return json.loads(command("gh", "api", endpoint))
-    return json.loads(command("gh", "api", endpoint, "--input", "-", stdin=json.dumps(fields)))
+    return json.loads(command("gh", "api", endpoint, "--method", method, "--input", "-",
+                              stdin=json.dumps(fields)))
 
 
 def require(condition, message):
@@ -52,14 +54,16 @@ def update_fuzz_lock(base):
         require(external_packages(old) == external_packages(new), f"Restore the external packages in `{path}`.")
 
 
-def commit_release_files(branch, title, head):
-    changed = set(command("git", "diff", "--name-only", head).splitlines())
+def changed_release_files(base):
+    changed = set(command("git", "diff", "--name-only", base).splitlines())
     require(changed <= RELEASE_FILES, "Limit release PR changes to the version, lockfiles and changelog.")
-    if not changed:
-        return
+    return changed
+
+
+def commit_release_files(branch, title, head):
     additions = [
         {"path": path, "contents": base64.b64encode(Path(path).read_bytes()).decode()}
-        for path in sorted(changed)
+        for path in sorted(changed_release_files(head))
     ]
     fields = {
         "query": """mutation($input: CreateCommitOnBranchInput!) {
@@ -110,16 +114,47 @@ def prepare_bootstrap(base):
     print(pr["html_url"])
 
 
-def fetch_head(pr):
+def refresh_release_pr(base, app_login):
+    os.environ["GIT_TOKEN"] = os.environ["GH_TOKEN"]
+    subprocess.run(["release-plz", "update", "--repo-url", REPO_URL], check=True)
+    if not changed_release_files(base):
+        return
+    update_fuzz_lock(base)
+
+    expected = {path: Path(path).read_bytes() for path in changed_release_files(base)}
+    command("git", "restore", "--source", base, "--", *sorted(RELEASE_FILES - {FUZZ_LOCK}))
+    env = dict(os.environ, GIT_AUTHOR_NAME=app_login, GIT_COMMITTER_NAME=app_login,
+               GIT_AUTHOR_EMAIL="release-plz@users.noreply.github.com",
+               GIT_COMMITTER_EMAIL="release-plz@users.noreply.github.com")
+    try:
+        # Carry the validated standalone lockfile into the release-plz commit.
+        result = json.loads(command("release-plz", "release-pr", "--allow-dirty", "--repo-url", REPO_URL,
+                                    "-o", "json", env=env))
+    finally:
+        command("git", "restore", "--source", base, "--", FUZZ_LOCK)
+    require(len(result["prs"]) == 1, "Find one release PR for the prepared version.")
+    candidates = release_prs(app_login)
+    require(len(candidates) == 1, "Find the new release PR on `main`.")
+    pr = candidates[0]
     command("git", "fetch", "--no-tags", "origin", f"refs/heads/{pr['head']['ref']}")
     head = command("git", "rev-parse", "FETCH_HEAD")
     require(head == pr["head"]["sha"], "The release PR changed. Run the workflow again.")
-    return head
+    for path in sorted(expected.keys() - {"CHANGELOG.md"}):
+        actual = subprocess.check_output(["git", "show", f"{head}:{path}"])
+        require(actual == expected[path], f"Check `{path}` in the release PR against the prepared version.")
+    body = (pr["body"] or "").rstrip() + "\n\n" + base_marker(base)
+    gh_api(f"repos/{REPO}/pulls/{pr['number']}", {"body": body}, method="PATCH")
+    print(pr["html_url"])
+
+
+def base_marker(base):
+    return f"<!-- splot-release-base: {base} -->"
 
 
 def main():
     slug = os.environ["APP_SLUG"]
     require(slug and slug == os.environ["EXPECTED_APP_SLUG"], "Set `RELEASE_PLZ_APP_SLUG` to the release App slug.")
+    require(not command("git", "status", "--porcelain"), "Use a clean checkout of `main`.")
     app_login = f"{slug}[bot]"
     candidates = release_prs(app_login)
     base = command("git", "rev-parse", "HEAD")
@@ -130,28 +165,10 @@ def main():
             prepare_bootstrap(base)
         return
 
-    if candidates:
-        head = fetch_head(candidates[0])
-        current = command("git", "merge-base", base, head) == base
-    else:
-        current = False
-    if not current:
-        # release-plz reads this token through its --git-token environment variable.
-        os.environ["GIT_TOKEN"] = os.environ["GH_TOKEN"]
-        result = json.loads(command("release-plz", "release-pr", "--repo-url", REPO_URL, "-o", "json"))
-        del os.environ["GIT_TOKEN"]
-        if not result["prs"]:
-            return
-        candidates = release_prs(app_login)
-        require(len(candidates) == 1, "Find the new release PR on `main`.")
-        head = fetch_head(candidates[0])
-
-    changed = set(command("git", "diff", "--name-only", base, head).splitlines())
-    require(changed <= RELEASE_FILES, "Limit release PR changes to the version, lockfiles and changelog.")
-    command("git", "switch", "--detach", head)
-    update_fuzz_lock(base)
-    commit_release_files(candidates[0]["head"]["ref"], "chore: update the fuzz lockfile", head)
-    print(candidates[0]["html_url"])
+    if candidates and base_marker(base) in (candidates[0]["body"] or "").splitlines():
+        print(candidates[0]["html_url"])
+        return
+    refresh_release_pr(base, app_login)
 
 
 if __name__ == "__main__":
