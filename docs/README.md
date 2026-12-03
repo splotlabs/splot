@@ -95,7 +95,7 @@ one workflow with `GITHUB_TOKEN`.
 
 1. Review the app's release PR. Check the shared version and root changelog.
 2. Check that the release notes include all product changes, including C API changes.
-3. Check that all required checks pass for the current PR head, including `license/cla`.
+3. Check that CI, Portable x86, zizmor, PR title, and `license/cla` pass for the current PR head.
 4. Squash-merge the PR when you approve the release.
 5. Check the published archive and its SHA-256 file on the release page.
 
@@ -106,6 +106,8 @@ separate API decision. The pre-1.0 API policy applies to the C SDK.
 To prepare the first release, run `gh workflow run release-pr.yml -r main -f bootstrap=true`.
 Review the draft for `0.1.0`. Keep it open until the owner approves publication.
 Mark the PR ready for review before you merge it.
+After publication, update the C API release status in the [user README](../README.md).
+
 To change a version, run the pinned `release-plz set-version <version>` on the
 release PR branch. Run `cargo update --workspace --manifest-path fuzz/Cargo.toml`.
 Edit the matching section in `CHANGELOG.md` to change the notes. Commit the
@@ -118,8 +120,9 @@ replaces an edited PR after `main` changes, copy the edits to its replacement.
 1. Open the failed **Release delivery** run. Check which job failed.
 2. If the tag does not exist, re-run the workflow for the original merge.
 3. If the tag exists, check that it resolves to the release PR's squash commit.
-4. Run `gh workflow run release-delivery.yml -r main -f tag=<tag> -f pull_request=<number>`.
-5. Check the run result and both assets on the release page.
+4. Set the shell variables `tag` and `pr` to the verified tag and merged PR number.
+5. Run `gh workflow run release-delivery.yml -r main -f "tag=$tag" -f "pull_request=$pr"`.
+6. Check the run result and both assets on the release page.
 
 Keep the matching draft and staged assets. Delivery accepts stable versions.
 If delivery reports a conflict, compare the draft, source SHA and checksums.
