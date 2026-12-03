@@ -1250,9 +1250,8 @@ mod tests {
     #[test]
     fn interrupted_startup_joins_the_workers_already_started() {
         use std::cell::Cell;
-        use std::sync::mpsc::{Sender, TryRecvError, channel};
 
-        struct StartOnce(Cell<Option<Sender<()>>>);
+        struct StartOnce(Cell<Option<Arc<()>>>);
 
         impl Clone for StartOnce {
             fn clone(&self) -> Self {
@@ -1260,7 +1259,8 @@ mod tests {
             }
         }
 
-        let (alive, exited) = channel();
+        let alive = Arc::new(());
+        let worker = Arc::downgrade(&alive);
         let first = StartOnce(Cell::new(Some(alive)));
         let startup = std::panic::catch_unwind(move || {
             RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |worker| {
@@ -1269,7 +1269,7 @@ mod tests {
             })
         });
         assert!(startup.is_err());
-        assert_eq!(exited.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(worker.upgrade().is_none());
     }
 
     /// A frame with nothing to run.
