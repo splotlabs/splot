@@ -130,19 +130,22 @@ def build(source, version):
     build_paths["source"] = source
     remap_flags = [f"--remap-path-prefix={path}={path_remaps[name]}"
                    for name, path in build_paths.items()]
+    rustflags.append("--print=native-static-libs")
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*rustflags, *remap_flags])
     rustc = output("rustup", "run", toolchain, "rustc", "-vV", cwd=source, env=env)
     require(f"host: {TARGET}" in rustc.splitlines(), "Use the native GNU Rust toolchain.")
     cargo = ["rustup", "run", toolchain, "cargo"]
     notices = dependency_notices(source, cargo, toolchain, env)
     flags = ["--release", "--locked", "--target", TARGET, "--target-dir", str(source / "target")]
-    subprocess.run([*cargo, "build", *flags, "-p", "splot-cli"], cwd=source, env=env, check=True)
-    capi = subprocess.run([*cargo, "rustc", *flags, "-p", "splot-capi", "--lib", "--",
-                           "--print=native-static-libs"],
-                          cwd=source, env=env, text=True, stderr=subprocess.PIPE)
-    print(capi.stderr, end="", file=sys.stderr, flush=True)
-    capi.check_returncode()
-    native_libs = re.findall(r"^note: native-static-libs: (.+)$", capi.stderr, re.MULTILINE)
+    native_libs = []
+    command = [*cargo, "build", *flags, "-p", "splot-cli", "-p", "splot-capi"]
+    with subprocess.Popen(command, cwd=source, env=env, text=True, stderr=subprocess.PIPE) as build:
+        prefix = "note: native-static-libs: "
+        for line in build.stderr:
+            print(line, end="", file=sys.stderr, flush=True)
+            if line.startswith(prefix):
+                native_libs.append(line.removeprefix(prefix))
+        require(build.wait() == 0, "Build the CLI and C SDK with Cargo.")
     require(len(native_libs) == 1, "Read the native static link flags from rustc.")
     return {
         "version": version,
@@ -257,8 +260,8 @@ def smoke(bundle, source, metadata, env):
     input_path = vector.with_suffix(".ivf")
     expected = vector.with_suffix(".raw").read_bytes()
     decoded = scratch / "cli.raw"
-    subprocess.run([cli, "decode", "--quiet", "--threads=1", "--output-format=raw",
-                    "--output", decoded, input_path], cwd=scratch, env=env, check=True)
+    subprocess.run([cli, "decode", "--threads=1", "--output-format=raw",
+                    f"--output={decoded}", input_path], cwd=scratch, env=env, check=True)
     require(decoded.read_bytes() == expected, "Check the CLI output against the committed AVM output.")
     print(f"CLI {version} decoded the committed vector.", flush=True)
 
