@@ -1078,7 +1078,7 @@ fn four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_
             },
             LumaTransformTypeContext::new(crate::bitstream::tile_payload::IntraYMode::Dc, 0),
             &units,
-            &mut [],
+            &[],
         )
     })
     .expect("visible transform unit reconstructs");

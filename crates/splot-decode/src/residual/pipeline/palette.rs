@@ -109,7 +109,12 @@ impl ResidualPlanePlan {
         else {
             return Ok(None);
         };
-        self.read_palette_colors(frame, palette, work_unit, symbols, maps)
+        let start = maps.len();
+        let offset = palette_offset(start)?;
+        let end = start + (1 << (self.tx.width_log2() + self.tx.height_log2()));
+        maps.resize(end, 0);
+        self.read_palette_colors(frame, palette, work_unit, symbols, &mut maps[start..end])?;
+        Ok(Some(offset))
     }
 
     #[inline(never)]
@@ -119,18 +124,14 @@ impl ResidualPlanePlan {
         palette: LumaPalette,
         work_unit: &mut DecodeTileWorkUnit,
         symbols: &mut SymbolDecoder<'_>,
-        maps: &mut Vec<u8>,
-    ) -> core::result::Result<Option<NonZeroU32>, GeneralIntraResidualError> {
+        color_map: &mut [u8],
+    ) -> Result<(), GeneralIntraResidualError> {
         let plane_width = 1usize << self.tx.width_log2();
         let plane_height = 1usize << self.tx.height_log2();
         let frame_width = frame.frame_mi_cols().saturating_mul(4);
         let frame_height = frame.frame_mi_rows().saturating_mul(4);
         let cols = plane_width.min(frame_width.saturating_sub(self.x as usize));
         let rows = plane_height.min(frame_height.saturating_sub(self.y as usize));
-        let start = maps.len();
-        let offset = palette_offset(start)?;
-        maps.resize(start + plane_width * plane_height, 0);
-        let color_map = &mut maps[start..];
         let direction = if plane_width < 64 && plane_height < 64 {
             read_palette_literal(symbols, 1, PALETTE_DIRECTION_REASON)? != 0
         } else {
@@ -209,7 +210,7 @@ impl ResidualPlanePlan {
             prev_identity_row_flag = usize::from(identity_row_flag);
         }
         extend_palette_map(color_map, plane_width, cols, rows);
-        Ok(Some(offset))
+        Ok(())
     }
 }
 
