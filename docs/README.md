@@ -107,7 +107,6 @@ separate API decision. The pre-1.0 API policy applies to the C SDK.
 To prepare the first release, run `gh workflow run release-pr.yml -r main -f bootstrap=true`.
 Keep the draft for `0.1.0` open for owner review.
 Mark the PR ready for review before you merge it.
-After publication, update the C API release status in the [user README](../README.md).
 
 To change a version, run the pinned `release-plz set-version <version>` on the
 release PR branch. Run `cargo update --workspace --manifest-path fuzz/Cargo.toml`.
