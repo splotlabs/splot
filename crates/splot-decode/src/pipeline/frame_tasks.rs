@@ -201,6 +201,30 @@ pub(crate) struct SplitFrameInputs<T: SplitSample> {
     pub(crate) finish: PendingFinish<T>,
 }
 
+/// The deblock frontier publishes consecutive stripes. Workers claim them
+/// in order and can finish them in any order.
+#[derive(Default)]
+struct FilterStripes {
+    published: AtomicUsize,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+}
+
+impl FilterStripes {
+    fn publish(&self, stripe: usize) {
+        self.published.store(stripe + 1, Ordering::Release);
+    }
+
+    fn claim(&self) -> Option<usize> {
+        let end = self.published.load(Ordering::Acquire);
+        self.next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |row| {
+                (row < end).then_some(row + 1)
+            })
+            .ok()
+    }
+}
+
 /// One inter frame's row-scheduled state, reused across frames by its slot.
 pub(crate) struct SplitFrame<T: SplitSample> {
     wake: RowWake,
@@ -212,7 +236,7 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     parse_budget: usize,
     stages: [Stage; 7],
     precompute: ParallelStage,
-    filter: ParallelStage,
+    filter: FilterStripes,
     tiles: ParallelStage,
     project: Stage,
     tile_jobs: OnceLock<inter::TileParseJobs>,
@@ -271,7 +295,7 @@ impl<T: SplitSample> SplitFrame<T> {
             parse_budget: parse_unit_budget(threads, units_per_row),
             stages: core::array::from_fn(|_| Stage::new(0)),
             precompute: ParallelStage::new(),
-            filter: ParallelStage::new(),
+            filter: FilterStripes::default(),
             tiles: ParallelStage::new(),
             project: Stage::new(0),
             tile_jobs: OnceLock::new(),
@@ -334,7 +358,7 @@ impl<T: SplitSample> SplitFrame<T> {
             stage.reset(0);
         }
         self.precompute.reset();
-        self.filter.reset();
+        self.filter = FilterStripes::default();
         self.tiles.reset();
         self.project.reset(0);
         self.filter_jobs.get_mut().clear();
@@ -379,16 +403,9 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 
     fn parse_budget_allows(&self) -> bool {
-        if self
-            .buffers
+        self.buffers
             .is_oldest_commit(self.frame_seq.load(Ordering::Acquire))
             || self.buffers.live_units() < self.parse_budget
-        {
-            true
-        } else {
-            self.buffers.note_parse_throttled();
-            false
-        }
     }
 
     fn notify(&self) {
@@ -565,7 +582,9 @@ impl<T: SplitSample> SplitFrame<T> {
         self.precompute.set_rows(scheduled.len());
         self.stages[COMMIT].set_rows(scheduled.len());
         self.stages[FRONTIER].set_rows(scheduled.frontier_len());
-        self.filter.set_rows(scheduled.filter_count());
+        self.filter
+            .remaining
+            .store(scheduled.filter_count(), Ordering::Release);
         self.filter_jobs
             .lock()
             .resize_with(scheduled.filter_count(), || None);
@@ -657,7 +676,7 @@ impl<T: SplitSample> SplitFrame<T> {
         };
         self.closed_rows
             .fetch_max(progress.frontier_rows.end, Ordering::AcqRel);
-        if oldest_advanced || self.buffers.take_parse_throttled_below(self.parse_budget) {
+        if oldest_advanced {
             self.notify();
         }
         Ok(())
@@ -682,7 +701,7 @@ impl<T: SplitSample> SplitFrame<T> {
                     break;
                 };
                 *slot = Some(filter);
-                self.filter.ready(stripe);
+                self.filter.publish(stripe);
             }
         }
         recon.recycle_filter_jobs(core::mem::take(&mut progress.filters));
@@ -809,7 +828,7 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(row) = self.stages[FRONTIER].claim(|row| self.frontier_ready(row)) {
             return Some(claim(FRONTIER, row));
         }
-        if let Some(stripe) = self.filter.claim_ready() {
+        if let Some(stripe) = self.filter.claim() {
             return Some(claim(FILTER, stripe));
         }
         if let Some(row) = self.claim_precompute(recon) {
@@ -818,7 +837,7 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(row) = self.stages[OUTPUT].claim(|_| {
             self.output_ready.load(Ordering::Acquire)
                 && self.stages[FRONTIER].is_finished()
-                && self.filter.is_finished()
+                && self.filter.remaining.load(Ordering::Acquire) == 0
         }) {
             return Some(claim(OUTPUT, row));
         }
@@ -861,7 +880,9 @@ impl<T: SplitSample> SplitFrame<T> {
                     Ok(true) | Err(_) => self.tiles.finish(claim.row),
                 },
                 PROJECT => self.project.finish(claim.row),
-                FILTER => self.filter.finish(claim.row),
+                FILTER => {
+                    self.filter.remaining.fetch_sub(1, Ordering::AcqRel);
+                }
                 stage => match outcome {
                     Ok(false) => self.stages[stage].retry(claim.row),
                     Ok(true) | Err(_) => self.stages[stage].finish(claim.row),
@@ -1442,7 +1463,7 @@ const FINISH_FILTER: usize = 3;
 pub(crate) struct FinishFrame<T: SplitSample> {
     wake: RowWake,
     stages: [Stage; 3],
-    filter: ParallelStage,
+    filter: FilterStripes,
     started: AtomicBool,
     failed: AtomicBool,
     job: Mutex<
@@ -1464,7 +1485,7 @@ impl<T: SplitSample> FinishFrame<T> {
         Self {
             wake,
             stages: core::array::from_fn(|_| Stage::new(0)),
-            filter: ParallelStage::new(),
+            filter: FilterStripes::default(),
             started: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             job: Mutex::new(None),
@@ -1480,7 +1501,7 @@ impl<T: SplitSample> FinishFrame<T> {
         for stage in &mut self.stages {
             stage.reset(0);
         }
-        self.filter.reset();
+        self.filter = FilterStripes::default();
         *self.started.get_mut() = false;
         *self.failed.get_mut() = false;
         self.job.get_mut().take();
@@ -1512,7 +1533,7 @@ impl<T: SplitSample> FinishFrame<T> {
         let frontier = walked.into_frontier(progress, self.filter_shell.lock().take())?;
         let stripes = frontier.stripes();
         self.filter_jobs.lock().resize_with(stripes, || None);
-        self.filter.set_rows(stripes);
+        self.filter.remaining.store(stripes, Ordering::Release);
         self.stages[FINISH_ADVANCE].set_rows(stripes);
         *self.frontier.lock() = Some(frontier);
         self.started.store(true, Ordering::Release);
@@ -1532,7 +1553,7 @@ impl<T: SplitSample> FinishFrame<T> {
             .lock()
             .get_mut(stripe)
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)? = Some(job);
-        self.filter.ready(stripe);
+        self.filter.publish(stripe);
         Ok(())
     }
 
@@ -1576,7 +1597,7 @@ impl<T: SplitSample> FinishFrame<T> {
             _ => self.output(),
         };
         if claim.stage == FINISH_FILTER {
-            self.filter.finish(claim.row);
+            self.filter.remaining.fetch_sub(1, Ordering::AcqRel);
         } else {
             self.stages[claim.stage].finish(claim.row);
         }
@@ -1598,13 +1619,13 @@ impl<T: SplitSample> FinishFrame<T> {
         {
             return Some(claim(FINISH_ADVANCE, row));
         }
-        if let Some(stripe) = self.filter.claim_ready() {
+        if let Some(stripe) = self.filter.claim() {
             return Some(claim(FINISH_FILTER, stripe));
         }
         if let Some(row) = self.stages[FINISH_OUTPUT].claim(|_| {
             self.started.load(Ordering::Acquire)
                 && self.stages[FINISH_ADVANCE].is_finished()
-                && self.filter.is_finished()
+                && self.filter.remaining.load(Ordering::Acquire) == 0
         }) {
             return Some(claim(FINISH_OUTPUT, row));
         }
@@ -1863,6 +1884,35 @@ mod tests {
     };
     use splot_core::types::ObuType;
     use splot_recon::{ReferenceSlot, SharedFrame};
+
+    #[test]
+    fn workers_claim_each_published_stripe_once() {
+        let stripes = FilterStripes::default();
+        assert_eq!(stripes.claim(), None);
+        stripes.publish(0);
+        assert_eq!(stripes.claim(), Some(0));
+        assert_eq!(stripes.claim(), None);
+
+        for stripe in 1..64 {
+            stripes.publish(stripe);
+        }
+        let start = std::sync::Barrier::new(2);
+        let mut claimed = std::thread::scope(|scope| {
+            let claim = || {
+                let first = stripes.claim().expect("each worker has a stripe");
+                start.wait();
+                std::iter::once(first)
+                    .chain(std::iter::from_fn(|| stripes.claim()))
+                    .collect::<Vec<_>>()
+            };
+            let other = scope.spawn(claim);
+            let mut rows = claim();
+            rows.extend(other.join().unwrap());
+            rows
+        });
+        claimed.sort_unstable();
+        assert_eq!(claimed, (1..64).collect::<Vec<_>>());
+    }
 
     #[test]
     fn release_idle_frees_the_references_a_finished_split_frame_pins() {

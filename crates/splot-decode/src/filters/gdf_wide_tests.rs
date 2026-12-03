@@ -315,11 +315,16 @@ fn segment_columns_with_two_wide_tail_match_scalar_samples() {
 #[test]
 fn band_classes_match_reference_over_chunks_and_tail() {
     let mut scratch = simd::ClassScratch::default();
-    for (width, height) in [(2, 2), (6, 4), (14, 2), (20, 4), (34, 6), (64, 2)] {
+    let inputs = [(2, 2), (6, 4), (14, 2), (20, 4), (34, 6), (64, 2)].map(|(width, height)| {
         let stride = width + GDF_READ_RADIUS * 2;
         let samples: Vec<u16> = (0..stride * (height + GDF_READ_RADIUS * 2))
             .map(|index| ((index * 73 + index / stride * 29) % 1024) as u16)
             .collect();
+        (width, height, samples, stride)
+    });
+    let (max_horizontal_gradient, stride) = test_source(16, 1023, 2);
+    let extreme = (16, 2, max_horizontal_gradient, stride);
+    for (width, height, samples, stride) in inputs.into_iter().chain([extreme]) {
         let radius = GDF_READ_RADIUS as isize;
         let source = GdfSource {
             samples: &samples,
