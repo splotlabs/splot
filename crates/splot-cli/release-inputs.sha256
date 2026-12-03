@@ -7,4 +7,4 @@ fbdf862a3d3c2cbe689dc3bf14684ec85480b81a382444bebe6cc1b379f0d3a7  Cargo (locked 
 4a98a25fb6d4d74bf3f587e7a30bde1b0d48175cd0cba4e2ee1622e145a46f59  Cargo (locked product dependencies and features for x86_64-pc-windows-msvc)
 d75c65992690f9682818131f4c0713d0af2c8033a130a7d06a9b293ce490b158  LICENSE.md
 38e8dfeb39f2342fbcd6248c0f8c6e56cb05400852f136527a7ae474d82d0f96  docs/references/THIRD-PARTY-NOTICES.md
-692839219babc353fc2e14b9f140694989eea3e0320685098f1bf99eb971c10f  scripts/release/bundle.py
+33b9fd59603fdb00cc394c0a2b6cf93a6614230275e9f0dca16722b77abaeb5d  scripts/release/bundle.py

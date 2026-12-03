@@ -360,14 +360,14 @@ In the x64 MSVC developer command prompt, include `splot.h` in your C program.
 Link with the import library. Put the executable next to `splot_capi.dll`.
 
 ```cmd
-cl /std:c11 /MD /Iinclude consumer.c lib\splot_capi.dll.lib /Febin\consumer.exe
+cl /std:c11 /MD /I include consumer.c lib\splot_capi.dll.lib /Febin\consumer.exe
 bin\consumer.exe
 ```
 
 For static linking of Splot, select the archive and its native dependencies.
 
 ```cmd
-cl /std:c11 /MD /Iinclude consumer.c lib\splot_capi.lib {static_flags} /Feconsumer.exe
+cl /std:c11 /MD /I include consumer.c lib\splot_capi.lib {static_flags} /Feconsumer.exe
 ```
 """
     (package / "README.md").write_text(f"""# Splot {metadata['version']} for {target}
