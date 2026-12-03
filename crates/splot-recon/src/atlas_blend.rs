@@ -3,7 +3,7 @@
 
 //! AV2 Annex D.5 alpha blending within the intersection of texture and alpha rows.
 
-use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4};
+use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u32x8};
 use splot_core::simd::SimdBackend;
 
 use crate::{ReconError, ReconSample, Result, intra_dc_math::IntraLaneSample};
@@ -127,6 +127,42 @@ impl<T: IntraLaneSample> AtlasSample for T {
                     let hi = load(simd, source.get(start + 8..).unwrap_or(&[])).bitcast::<u8x16<_>>();
                     let value = lo.swizzle_dyn_precise(even_lo) | hi.swizzle_dyn_precise(even_hi);
                     store(simd, value.bitcast(), out);
+                }
+            } else if u64::from(step) * u64::from(source_width) <= u64::from(width) {
+                let width = u64::from(width);
+                let delta = u64::from(step) * u64::from(source_width);
+                // Within an eight-output window, lane j advances floor(j * delta / width)
+                // plus one if the window's initial phase crosses its remainder threshold.
+                let mut offsets = [0u32; 8];
+                let mut thresholds = [0u32; 8];
+                let (mut advance, mut fraction) = (0u64, 0u64);
+                for (offset, threshold) in offsets.iter_mut().zip(&mut thresholds) {
+                    *offset = advance as u32;
+                    *threshold = (width - fraction) as u32;
+                    fraction += delta;
+                    if fraction >= width {
+                        fraction -= width;
+                        advance += 1;
+                    }
+                }
+                let offsets = u32x8::load_array(simd, offsets);
+                let thresholds = u32x8::load_array(simd, thresholds);
+                let first = u64::from(first) * u64::from(source_width);
+                let mut index = first / width;
+                let mut phase = first % width;
+                for out in out.chunks_mut(8) {
+                    let crosses = u32x8::splat(simd, phase as u32).simd_ge(thresholds);
+                    let indices = offsets + crosses.select(u32x8::splat(simd, 1), u32x8::splat(simd, 0));
+                    let (lo, hi) = simd.split_u32x8(indices);
+                    let mask = simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1]);
+                    let samples = load(simd, &source[index as usize..]).bitcast::<u8x16<_>>();
+                    store(simd, samples.swizzle_dyn_precise(mask.bitcast::<u8x16<_>>()).bitcast(), out);
+                    index += advance;
+                    phase += fraction;
+                    if phase >= width {
+                        phase -= width;
+                        index += 1;
+                    }
                 }
             } else {
                 for (group, out) in out.chunks_mut(8).enumerate() {
@@ -295,9 +331,9 @@ mod tests {
                 .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
                 .collect();
             let guard = T::try_from_u16(251).unwrap();
-            for width in [17u32, 80, 129] {
+            for width in [17u32, 80, 129, 160, 177, u32::MAX] {
                 for step in [1u32, 2] {
-                    for first in [0u32, 1, 2, 7, 15] {
+                    for first in [0u32, 1, 2, 7, 15, width - 9, width - 1] {
                         for len in 0..=(width - first).div_ceil(step).min(33) as usize {
                             let mut out = vec![guard; len + 2];
                             T::nearest_atlas_row(
@@ -312,10 +348,11 @@ mod tests {
                             assert_eq!(out[0].to_u16(), guard.to_u16());
                             assert_eq!(out[len + 1].to_u16(), guard.to_u16());
                             for (i, &got) in out[1..=len].iter().enumerate() {
-                                let x = first as usize + i * step as usize;
+                                let x = u64::from(first) + i as u64 * u64::from(step);
                                 assert_eq!(
                                     got.to_u16(),
-                                    source[x * source.len() / width as usize].to_u16()
+                                    source[(x * source.len() as u64 / u64::from(width)) as usize]
+                                        .to_u16()
                                 );
                             }
                         }
