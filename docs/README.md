@@ -83,7 +83,7 @@ tests, rustdoc, external tools and the C ABI example, which GitHub CI runs.
 
 ## Release Splot
 
-Install a dedicated GitHub App on this repository. Select only repositories that the App releases.
+Include this repository in the dedicated GitHub App installation.
 Grant **Contents** and **Pull requests** read and write access. Set the repository variables
 `RELEASE_PLZ_APP_CLIENT_ID` and `RELEASE_PLZ_APP_SLUG` to the App client ID and slug.
 
