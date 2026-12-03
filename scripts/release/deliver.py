@@ -188,28 +188,35 @@ def check_ci(sha, pr, *, wait):
         for workflow in (*MAIN_CHECKS, "pr-title.yml")
     ]
     deadline = time.monotonic() + 70 * 60
-    while commit_checks:
+    while True:
         pending = []
+        passed = []
         for workflow, event, commit, branch in commit_checks:
-            result = api(f"actions/workflows/{workflow}/runs?event={event}&head_sha={commit}")
-            run = next(
+            pages = api(
+                f"actions/workflows/{workflow}/runs?event={event}&head_sha={commit}",
+                paginate=True,
+            )
+            # GitHub assigns increasing run numbers within a workflow. A rerun keeps its number.
+            run = max(
                 (
-                    run for run in result["workflow_runs"]
+                    run for page in pages for run in page["workflow_runs"]
                     if run["head_sha"] == commit and run["head_branch"] == branch
                     and (run["head_repository"] or {}).get("full_name") == repo()
                 ),
-                None,
+                key=lambda run: run["run_number"],
+                default=None,
             )
             if run is None or run["status"] != "completed":
                 pending.append((workflow, event, commit, branch))
                 continue
             require(run["conclusion"] == "success", f"CI failed. Check {run['html_url']}.")
-            print(f"CI passed for {commit}. {run['html_url']}", flush=True)
+            passed.append((commit, run["html_url"]))
         if not pending:
+            for commit, url in passed:
+                print(f"CI passed for {commit}. {url}", flush=True)
             return
         require(wait and time.monotonic() < deadline, f"CI did not finish for {pending}.")
         print(f"Wait for CI. Checks remaining: {len(pending)}.", flush=True)
-        commit_checks = pending
         time.sleep(30)
 
 

@@ -25,6 +25,77 @@ EXPECTED = {
 NOTES = "## [0.1.0](https://example.test/releases/v0.1.0) - 2026-12-03\n\n- Release notes."
 
 
+class ReleaseCiTest(unittest.TestCase):
+    HEAD = "c" * 40
+    BRANCH = "release-plz-bootstrap"
+    REPO = "fixture/splot"
+
+    def run_record(self, number, *, conclusion="success", status="completed", branch=None, sha=None):
+        return {
+            "run_number": number,
+            "created_at": "2026-12-03T07:25:06Z",
+            "status": status,
+            "conclusion": conclusion,
+            "head_branch": branch or self.BRANCH,
+            "head_sha": sha or self.HEAD,
+            "head_repository": {"full_name": self.REPO},
+            "html_url": f"https://example.test/runs/{number}",
+        }
+
+    def check(self, pr_runs, *, wait=False):
+        def api(endpoint, *, paginate=False):
+            if "event=push" in endpoint:
+                pages = [{"workflow_runs": [self.run_record(1, branch="main", sha=SHA)]}]
+            else:
+                pages = pr_runs(endpoint)
+            return pages if paginate else pages[0]
+
+        pr = {"head": {"sha": self.HEAD, "ref": self.BRANCH}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": self.REPO}), patch.object(deliver, "api", api):
+            deliver.check_ci(SHA, pr, wait=wait)
+
+    def test_newest_relevant_run_number_resolves_timestamp_ties(self):
+        older = self.run_record(6797, conclusion="cancelled") | {"run_attempt": 2}
+        newest = self.run_record(6798) | {"run_attempt": 1}
+        other_branch = self.run_record(6799, conclusion="failure", branch="another-branch")
+        other_repo = self.run_record(6800, conclusion="failure") | {
+            "head_repository": {"full_name": "fork/splot"}
+        }
+        self.check(lambda _: [
+            {"workflow_runs": [older, other_branch, other_repo]},
+            {"workflow_runs": [newest]},
+        ])
+
+    def test_newest_pr_title_run_must_pass(self):
+        for conclusion, status, message in (
+            ("failure", "completed", "CI failed.*runs/2"),
+            ("cancelled", "completed", "CI failed.*runs/2"),
+            (None, "queued", "CI did not finish.*pr-title.yml"),
+        ):
+            with self.subTest(conclusion=conclusion, status=status):
+                def pr_runs(endpoint):
+                    runs = [self.run_record(1)]
+                    if "pr-title.yml" in endpoint:
+                        runs.append(self.run_record(2, conclusion=conclusion, status=status))
+                    return [{"workflow_runs": runs}]
+
+                with self.assertRaisesRegex(SystemExit, message):
+                    self.check(pr_runs)
+
+    def test_wait_rechecks_new_runs_after_an_earlier_success(self):
+        def pr_runs(endpoint):
+            if "pr-title.yml" in endpoint and not sleep.called:
+                return [{"workflow_runs": [self.run_record(1, conclusion=None, status="queued")]}]
+            if "ci.yml" in endpoint and sleep.called:
+                return [{"workflow_runs": [self.run_record(2, conclusion="failure")]}]
+            return [{"workflow_runs": [self.run_record(1)]}]
+
+        with patch.object(deliver.time, "sleep") as sleep:
+            with self.assertRaisesRegex(SystemExit, "CI failed.*runs/2"):
+                self.check(pr_runs, wait=True)
+        sleep.assert_called_once_with(30)
+
+
 class PublicationTest(unittest.TestCase):
     def setUp(self):
         self.release = {
