@@ -1294,7 +1294,7 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
     mrl_index: usize,
     (output, stride_samples): (&mut [T], usize),
 ) -> Result<()> {
-    if angle == IntraDirectionalAngle::D45 {
+    if angle == IntraDirectionalAngle::D45 && lines::diagonal_idif_edge_fits(size, edge.len()) {
         copy_diagonal(size, &edge[3 + mrl_index..], output, stride_samples);
         return Ok(());
     }

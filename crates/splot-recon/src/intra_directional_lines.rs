@@ -682,6 +682,16 @@ pub(super) fn is_small_one_sided(size: IntraRectBlockSize, branch: DirectionalAn
     size.width() * size.height() <= 64 && matches!(along, 4 | 8)
 }
 
+/// Keep the same supported IDIF edge lengths for the direct D45 row copy as
+/// for the small-block and padded line writers.
+pub(super) fn diagonal_idif_edge_fits(size: IntraRectBlockSize, len: usize) -> bool {
+    if is_small_one_sided(size, DirectionalAngleBranch::Above { derivative: 64 }) {
+        len <= SMALL_PADDED_LEN - size.width() - 3
+    } else {
+        len <= PADDED_LEN - OVER_READ
+    }
+}
+
 /// [`write_one_sided`] for a block that [`is_small_one_sided`]: four 4-sample
 /// or two 8-sample lines per sixteen lanes, read from a small padded copy of
 /// `edge` after `front` zero samples, with no per-line kernel call.
