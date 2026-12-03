@@ -91,9 +91,7 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     let len = u.len().min(v.len());
     let (u, v) = (&mut u[..len], &mut v[..len]);
     let [cos, sin] = rotation;
-    let round = |sum: i32x8<S>| {
-        (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS
-    };
+    let round = |sum: i32x8<S>| (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS;
     let mut u_chunks = u.chunks_exact_mut(LANES);
     let mut v_chunks = v.chunks_exact_mut(LANES);
     for (cu, cv) in (&mut u_chunks).zip(&mut v_chunks) {

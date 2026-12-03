@@ -95,7 +95,8 @@ fn gather_mhccp_sums<S: Simd, const N: usize>(
         for at in (0..len).step_by(8) {
             let n = (len - at).min(8);
             let targets = targets.map(|samples| WideLanes::widen(simd, lanes8(samples, at)));
-            let [linear, centre] = luma.map(|samples| WideLanes::widen(simd, lanes8(samples, at)) >> 3);
+            let [linear, centre] =
+                luma.map(|samples| WideLanes::widen(simd, lanes8(samples, at)) >> 3);
             lanes.add(linear, centre, targets, n, bits);
         }
     }
