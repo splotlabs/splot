@@ -917,6 +917,26 @@ pub fn run_on_thread<R: Send>(
     })
 }
 
+struct StartingWorkers<'a> {
+    shutdown: &'a AtomicBool,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for StartingWorkers<'_> {
+    fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            stop_workers(self.shutdown, &self.workers);
+        }
+    }
+}
+
+fn stop_workers(shutdown: &AtomicBool, workers: &[JoinHandle<()>]) {
+    shutdown.store(true, Ordering::SeqCst);
+    for worker in workers {
+        worker.thread().unpark();
+    }
+}
+
 /// Dedicated worker threads that run [`FrameWork`] rows oldest frame first.
 pub struct RowScheduler<W: FrameWork + Clone + 'static> {
     core: Arc<Core<W>>,
@@ -935,7 +955,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     /// Starts `threads` workers named `splot-row-{i}`.
     ///
     /// # Errors
-    /// Returns [`ParallelError::PoolBuild`] when a thread cannot start.
+    /// Returns [`ParallelError::ThreadSpawn`] when a thread cannot start.
     pub fn new(threads: NonZeroUsize) -> Result<Self, ParallelError> {
         Self::new_with(threads, |worker_loop| worker_loop.run(FrameWork::run))
     }
@@ -949,14 +969,21 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
         F: FnOnce(WorkerLoop<W>) + Clone + Send + 'static,
     {
         let core = Arc::new(Core::new(threads.get()));
-        let mut workers = Vec::with_capacity(threads.get());
+        let mut starting = StartingWorkers {
+            shutdown: &core.wait.shutdown.0,
+            workers: Vec::with_capacity(threads.get()),
+        };
         for index in 0..threads.get() {
             let core = Arc::clone(&core);
             let start = start.clone();
-            workers.push(spawn_thread(&format!("splot-row-{index}"), move || {
-                start(WorkerLoop { core, index });
-            })?);
+            starting
+                .workers
+                .push(spawn_thread(&format!("splot-row-{index}"), move || {
+                    start(WorkerLoop { core, index });
+                })?);
         }
+        let workers = core::mem::take(&mut starting.workers);
+        drop(starting);
         Ok(Self { core, workers })
     }
 
@@ -1001,10 +1028,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
 
 impl<W: FrameWork + Clone + 'static> Drop for RowScheduler<W> {
     fn drop(&mut self) {
-        self.core.wait.shutdown.0.store(true, Ordering::SeqCst);
-        for worker in &self.workers {
-            worker.thread().unpark();
-        }
+        stop_workers(&self.core.wait.shutdown.0, &self.workers);
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -1242,6 +1266,45 @@ mod tests {
         fn done(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn interrupted_startup_releases_a_worker_waiting_for_its_caller() {
+        use std::cell::Cell;
+
+        struct StartOnce(Cell<Option<Arc<Mutex<()>>>>);
+
+        impl Clone for StartOnce {
+            fn clone(&self) -> Self {
+                Self(Cell::new(Some(self.0.take().expect("second worker start"))))
+            }
+        }
+
+        impl StartOnce {
+            fn run(self, worker: WorkerLoop<Arc<dyn FrameWork>>, finished: &AtomicBool) {
+                let gate = self.0.into_inner().unwrap();
+                if let Some(_released) = gate.try_lock_for(Duration::from_secs(5)) {
+                    worker.run(FrameWork::run);
+                    finished.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let gate = Arc::new(Mutex::new(()));
+        let hold = gate.lock();
+        let first = StartOnce(Cell::new(Some(Arc::clone(&gate))));
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            RowScheduler::new_with(threads(2), move |worker| first.run(worker, &done))
+        }));
+        assert!(startup.is_err());
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(finished.load(Ordering::Acquire));
     }
 
     /// A frame with nothing to run.
