@@ -104,7 +104,11 @@ fn render(root: &Path) -> Result<String> {
         &product_dependencies(root)?,
     )?;
 
-    for path in ["LICENSE.md", "docs/references/THIRD-PARTY-NOTICES.md"] {
+    for path in [
+        "LICENSE.md",
+        "docs/references/THIRD-PARTY-NOTICES.md",
+        "scripts/release/linux-bundle.py",
+    ] {
         record(
             path,
             &fs::read(root.join(path)).with_context(|| format!("Read {path}"))?,
