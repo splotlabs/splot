@@ -86,6 +86,7 @@ jobs:
       - name: Maintain the release PR
         if: steps.state.outputs.run == 'true'
         env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-pr-target
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           EXPECTED_APP_SLUG: ${{ vars.RELEASE_PLZ_APP_SLUG }}
