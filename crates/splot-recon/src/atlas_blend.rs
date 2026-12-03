@@ -125,7 +125,7 @@ impl<T: IntraLaneSample> AtlasSample for T {
                     let start = first as usize + group * 16;
                     let lo = load(simd, &source[start..]).bitcast::<u8x16<_>>();
                     let hi = load(simd, source.get(start + 8..).unwrap_or(&[])).bitcast::<u8x16<_>>();
-                    let value = lo.swizzle_dyn(even_lo) | hi.swizzle_dyn(even_hi);
+                    let value = lo.swizzle_dyn_precise(even_lo) | hi.swizzle_dyn_precise(even_hi);
                     store(simd, value.bitcast(), out);
                 }
             } else {
@@ -147,7 +147,7 @@ impl<T: IntraLaneSample> AtlasSample for T {
                             lane += 1;
                         }
                         let samples = load(simd, &source[start..]).bitcast::<u8x16<_>>();
-                        value |= samples.swizzle_dyn(u8x16::load_array(simd, select));
+                        value |= samples.swizzle_dyn_precise(u8x16::load_array(simd, select));
                     }
                     store(simd, value.bitcast(), out);
                 }
@@ -287,25 +287,47 @@ mod tests {
     }
 
     #[test]
-    fn nearest_atlas_row_deinterleaves_subsampled_same_width_across_tails_and_offsets() {
-        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .unwrap()
-            .backend();
-        let src8: Vec<u8> = (0..80).map(|i| (i * 3 + 7) as u8).collect();
-        let src16: Vec<u16> = (0..80).map(|i| (i * 13 + 5) as u16).collect();
-        for first in [0u32, 1, 2, 7, 15] {
-            let max_len = (80u32 - first).div_ceil(2) as usize;
-            for len in 0..=max_len.min(33) {
-                let mut out8 = vec![0u8; len];
-                u8::nearest_atlas_row(backend, &mut out8, &src8, 80, first, true).unwrap();
-                for (i, &got) in out8.iter().enumerate() {
-                    assert_eq!(got, src8[first as usize + i * 2]);
+    fn nearest_atlas_rows_match_scalar_coordinates_across_backends() {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+
+        fn check<T: AtlasSample>(backend: SimdBackend, mask: u16) {
+            let source: Vec<_> = (0..80u16)
+                .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
+                .collect();
+            let guard = T::try_from_u16(251).unwrap();
+            for width in [17u32, 80, 129] {
+                for step in [1u32, 2] {
+                    for first in [0u32, 1, 2, 7, 15] {
+                        for len in 0..=(width - first).div_ceil(step).min(33) as usize {
+                            let mut out = vec![guard; len + 2];
+                            T::nearest_atlas_row(
+                                backend,
+                                &mut out[1..=len],
+                                &source,
+                                width,
+                                first,
+                                step == 2,
+                            )
+                            .unwrap();
+                            assert_eq!(out[0].to_u16(), guard.to_u16());
+                            assert_eq!(out[len + 1].to_u16(), guard.to_u16());
+                            for (i, &got) in out[1..=len].iter().enumerate() {
+                                let x = first as usize + i * step as usize;
+                                assert_eq!(
+                                    got.to_u16(),
+                                    source[x * source.len() / width as usize].to_u16()
+                                );
+                            }
+                        }
+                    }
                 }
-                let mut out16 = vec![0u16; len];
-                u16::nearest_atlas_row(backend, &mut out16, &src16, 80, first, true).unwrap();
-                for (i, &got) in out16.iter().enumerate() {
-                    assert_eq!(got, src16[first as usize + i * 2]);
-                }
+            }
+        }
+
+        for policy in [SimdPolicy::Auto, SimdPolicy::Sse2, SimdPolicy::Avx2] {
+            if let Ok(backend) = resolve_backend(policy) {
+                check::<u8>(backend.backend(), 255);
+                check::<u16>(backend.backend(), 1023);
             }
         }
     }
