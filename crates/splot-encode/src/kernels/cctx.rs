@@ -6,7 +6,7 @@
 //! the rotation.
 
 use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdWiden as _, dispatch, i32x8, i64x4,
+    Level, Select as _, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4,
 };
 
 use splot_recon::math::round2_signed_i32;
@@ -39,15 +39,14 @@ fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
     let (u_chunks, v_chunks) = (u[..len].chunks_exact(8), v[..len].chunks_exact(8));
     let (u_tail, v_tail) = (u_chunks.remainder(), v_chunks.remainder());
     for (a, b) in u_chunks.zip(v_chunks) {
-        let (a, b) = (
-            i32x8::from_slice(simd, a).widen(),
-            i32x8::from_slice(simd, b).widen(),
-        );
-        for (a, b) in [(a.0, b.0), (a.1, b.1)] {
-            uu += a * a;
-            vv += b * b;
-            uv += a * b;
-        }
+        let a = i32x8::from_slice(simd, a);
+        let b = i32x8::from_slice(simd, b);
+        let (al, ah) = a.widening_mul(a);
+        let (bl, bh) = b.widening_mul(b);
+        let (cl, ch) = a.widening_mul(b);
+        uu += al + ah;
+        vv += bl + bh;
+        uv += cl + ch;
     }
     let [tu, tv, tuv] = u_tail
         .iter()
@@ -121,6 +120,16 @@ mod tests {
     use splot_recon::CCTX_MTX;
 
     use super::*;
+
+    #[test]
+    fn stats_widens_signed_products_in_every_lane() {
+        for lane in 0..16 {
+            let (mut u, mut v) = ([1; 16], [-1; 16]);
+            u[lane] = i32::MIN;
+            v[lane] = i32::MAX;
+            assert_eq!(stats_simd(&u, &v), stats_scalar(&u, &v));
+        }
+    }
 
     proptest! {
         /// U and V of asymmetric ranges, past the input bound too, and odd lengths.
