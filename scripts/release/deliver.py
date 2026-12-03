@@ -12,9 +12,14 @@ import subprocess
 import tarfile
 import time
 import tomllib
+import zipfile
 
 
-TARGET = "x86_64-unknown-linux-gnu"
+ARCHIVES = {
+    "x86_64-unknown-linux-gnu": (".tar.gz", "x86-64-v3"),
+    "aarch64-apple-darwin": (".tar.gz", "arm64"),
+    "x86_64-pc-windows-msvc": (".zip", "x86-64-v3"),
+}
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 WORKFLOW = ".github/workflows/release-delivery.yml"
 MAIN_CHECKS = ("ci.yml", "portable-x86.yml", "zizmor.yml")
@@ -300,8 +305,16 @@ def create_tag(tag, sha):
     check_tag(tag, sha)
 
 
-def bundle_names(tag):
-    return f"splot-{tag[1:]}-{TARGET}.tar.gz", f"splot-{tag[1:]}-{TARGET}.tar.gz.sha256"
+def archive_names():
+    return tuple(f"splot-{target}{extension}" for target, (extension, _) in ARCHIVES.items())
+
+
+def bundle_names():
+    return tuple(name for archive in archive_names() for name in (archive, f"{archive}.sha256"))
+
+
+def checksum_bytes(name, archive_digest):
+    return f"{archive_digest.removeprefix('sha256:')}  {name}\n".encode("ascii")
 
 
 def digest(path):
@@ -310,10 +323,10 @@ def digest(path):
 
 
 def find_artifact(sha):
-    name = f"splot-release-{sha}"
+    name = f"splot-release-platforms-{sha}"
     items = [
         item for page in api(f"actions/artifacts?name={name}&per_page=100", paginate=True)
-        for item in page["artifacts"] if not item["expired"]
+        for item in page["artifacts"] if item["name"] == name and not item["expired"]
     ]
     for item in sorted(items, key=lambda item: item["id"]):
         run = api(f"actions/runs/{item['workflow_run']['id']}")
@@ -332,34 +345,43 @@ def find_artifact(sha):
 
 def asset_checksums(tag, sha, directory):
     require(directory.is_dir(), "Restore the verified bundle before continuing.")
-    archive, sidecar = bundle_names(tag)
+    files = list(directory.iterdir())
     require(
-        sorted(file.name for file in directory.iterdir()) == sorted((archive, sidecar)),
-        "The bundle must contain exactly the archive and its checksum.",
+        {file.name for file in files} == set(bundle_names()) and all(file.is_file() for file in files),
+        "Provide exactly the three platform archives and their checksum files.",
     )
-    hashes = {
-        name: "sha256:" + digest(directory / name) for name in (archive, sidecar)
-    }
-    checksum = f"{hashes[archive][7:]}  {archive}"
-    require(
-        (directory / sidecar).read_text().strip() == checksum,
-        "The archive checksum differs from the sidecar.",
-    )
-    root = archive.removesuffix(".tar.gz")
-    with tarfile.open(directory / archive, "r:gz") as bundle:
-        member = bundle.extractfile(f"{root}/BUILD-METADATA.json")
-        require(member is not None, "The archive must contain build metadata.")
-        with member:
-            metadata = json.load(member)
-    require(
-        metadata["version"] == tag[1:] and metadata["source_sha"] == sha
-        and metadata["target"] == TARGET and metadata["cpu_baseline"] == "x86-64-v3",
-        "The archive metadata does not match the release candidate.",
-    )
-    return {
-        name: (hashes[name], (directory / name).stat().st_size)
-        for name in (archive, sidecar)
-    }
+    expected = {}
+    for target, (extension, cpu) in ARCHIVES.items():
+        archive = f"splot-{target}{extension}"
+        archive_path = directory / archive
+        sidecar_path = directory / f"{archive}.sha256"
+        checksum = "sha256:" + digest(archive_path)
+        require(
+            sidecar_path.read_bytes() == checksum_bytes(archive, checksum),
+            f"The checksum file for {archive} differs from the archive checksum.",
+        )
+        member = f"splot-{tag[1:]}-{target}/BUILD-METADATA.json"
+        try:
+            if extension == ".zip":
+                with zipfile.ZipFile(archive_path) as bundle, bundle.open(member) as file:
+                    metadata = json.load(file)
+            else:
+                with tarfile.open(archive_path, "r:gz") as bundle:
+                    entry = bundle.getmember(member)
+                    require(entry.isfile(), f"Use a regular build metadata file in {archive}.")
+                    with bundle.extractfile(entry) as file:
+                        metadata = json.load(file)
+        except (KeyError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
+            raise SystemExit(f"Cannot read build metadata from {archive}.") from error
+        require(
+            isinstance(metadata, dict) and metadata.get("version") == tag[1:]
+            and metadata.get("source_sha") == sha and metadata.get("target") == target
+            and metadata.get("cpu_baseline") == cpu,
+            f"The build metadata in {archive} differs from the release candidate.",
+        )
+        expected[archive] = (checksum, archive_path.stat().st_size)
+        expected[sidecar_path.name] = ("sha256:" + digest(sidecar_path), sidecar_path.stat().st_size)
+    return expected
 
 
 def check_assets(assets, expected, *, draft):
@@ -412,8 +434,12 @@ def recorded_assets(tag, identity, release):
         assets = json.loads(body[len(prefix):-4])
     except ValueError:
         raise SystemExit(f"The existing release for {tag} has invalid asset records.") from None
+    names = bundle_names()
+    legacy = "splot-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+    if tag == "v0.1.0" and not release["draft"] and isinstance(assets, dict) and legacy in assets:
+        names = (legacy, f"{legacy}.sha256")
     require(
-        isinstance(assets, dict) and assets.keys() == set(bundle_names(tag))
+        isinstance(assets, dict) and assets.keys() == set(names)
         and all(
             isinstance(record, list) and len(record) == 2
             and isinstance(record[0], str) and re.fullmatch(r"sha256:[a-f0-9]{64}", record[0])
@@ -441,13 +467,22 @@ def asset_record(identity, expected):
 
 
 def verify_public_release(tag, sha, pr_number):
-    release = find_release(tag, releases())
+    existing = releases()
+    release = find_release(tag, existing)
     if release is None or release["draft"]:
         return False
     check_tag(tag, sha)
     expected = recorded_assets(tag, notes_and_identity(tag, sha, pr_number), release)
     uploaded, _ = release_assets(release["id"], expected, draft=False)
     require(uploaded == expected.keys(), f"The public release for {tag} is incomplete.")
+    newer = any(
+        not other["draft"] and not other["prerelease"]
+        and re.fullmatch(f"v{VERSION}", other["tag_name"])
+        and version_key(other["tag_name"][1:]) > version_key(tag[1:])
+        for other in existing
+    )
+    if not newer:
+        require(api("releases/latest")["id"] == release["id"], f"GitHub must list {tag} as the latest release.")
     print(f"Verified the public release for {tag}.")
     return True
 
@@ -460,7 +495,7 @@ def find_draft_archive(tag, sha, pr_number):
     require(release["draft"], f"Verify the public release for {tag} with manual recovery.")
     expected = recorded_assets(tag, notes_and_identity(tag, sha, pr_number), release)
     uploaded, _ = release_assets(release["id"], expected, draft=True)
-    if bundle_names(tag)[0] in uploaded:
+    if set(archive_names()) <= uploaded:
         output("available", "true")
 
 
@@ -473,8 +508,10 @@ def publish(tag, sha, pr_number, directory):
     identity = notes_and_identity(tag, sha, pr_number)
     check_order(tag, existing)
     check_ci(sha, api(f"pulls/{pr_number}"), wait=False)
+    qualified = None
     if release is None:
-        expected = asset_checksums(tag, sha, directory)
+        qualified = asset_checksums(tag, sha, directory)
+        expected = qualified
         body = asset_record(identity, expected)
         release = api(
             "releases", "--method", "POST", "-f", f"tag_name={tag}",
@@ -487,9 +524,10 @@ def publish(tag, sha, pr_number, directory):
 
     release_id = release["id"]
     uploaded, starters = release_assets(release_id, expected, draft=True)
-    archive, sidecar = bundle_names(tag)
-    if archive not in uploaded:
-        qualified = asset_checksums(tag, sha, directory)
+    missing = expected.keys() - uploaded
+    if missing.intersection(archive_names()):
+        if qualified is None:
+            qualified = asset_checksums(tag, sha, directory)
         if qualified != expected:
             require(
                 not uploaded and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch",
@@ -501,17 +539,19 @@ def publish(tag, sha, pr_number, directory):
                 f"releases/{release_id}", "--method", "PATCH",
                 "-f", f"body={asset_record(identity, expected)}",
             )
-    elif sidecar not in uploaded:
-        # The verified archive already exists on GitHub. Its digest defines the sidecar bytes.
+    elif missing:
+        # The verified archives already exist on GitHub. Their digests define the checksum files.
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / sidecar
-        path.write_text(f"{expected[archive][0][7:]}  {archive}\n")
-        require(
-            ("sha256:" + digest(path), path.stat().st_size) == expected[sidecar],
-            "The checksum file differs from the record in the draft.",
-        )
-    for name in (archive, sidecar):
-        if name in uploaded:
+        for name in missing:
+            archive = name.removesuffix(".sha256")
+            checksum = checksum_bytes(archive, expected[archive][0])
+            require(
+                ("sha256:" + hashlib.sha256(checksum).hexdigest(), len(checksum)) == expected[name],
+                f"The checksum file {name} differs from the record in the draft.",
+            )
+            (directory / name).write_bytes(checksum)
+    for name in bundle_names():
+        if name not in missing:
             continue
         if name in starters:
             # GitHub can leave a zero-byte starter asset after an upload error.
@@ -523,7 +563,7 @@ def publish(tag, sha, pr_number, directory):
             check=True,
         )
     uploaded, _ = release_assets(release_id, expected, draft=False)
-    require(uploaded == expected.keys(), "Upload both release assets before publication.")
+    require(uploaded == expected.keys(), "Upload all six release assets before publication.")
     check_tag(tag, sha)
     public = api(
         f"releases/{release_id}", "--method", "PATCH", "-F", "draft=false",
@@ -533,6 +573,7 @@ def publish(tag, sha, pr_number, directory):
         public["tag_name"] == tag and not public["draft"] and not public["prerelease"],
         f"Check the publication status of {tag}.",
     )
+    require(verify_public_release(tag, sha, pr_number), f"Check the public release for {tag}.")
     print(f"Published {tag}.")
 
 
@@ -540,7 +581,7 @@ def main():
     parser = argparse.ArgumentParser(description="Deliver a verified Splot release.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("candidate")
-    for command in ("upkeep", "tag", "artifact", "draft", "publish"):
+    for command in ("upkeep", "tag", "artifact", "verify-artifact", "draft", "publish"):
         subparser = commands.add_parser(command)
         if command != "artifact":
             subparser.add_argument("tag")
@@ -548,7 +589,7 @@ def main():
             subparser.add_argument("sha")
         if command in ("draft", "publish"):
             subparser.add_argument("pr")
-        if command == "publish":
+        if command in ("verify-artifact", "publish"):
             subparser.add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.command == "candidate":
@@ -563,6 +604,9 @@ def main():
     require(re.fullmatch(r"[a-f0-9]{40}", args.sha), "Enter the full merge SHA.")
     if args.command == "artifact":
         find_artifact(args.sha)
+    elif args.command == "verify-artifact":
+        asset_checksums(args.tag, args.sha, args.directory)
+        print(f"Verified all three platform bundles for {args.tag}.")
     elif args.command == "tag":
         create_tag(args.tag, args.sha)
     else:
