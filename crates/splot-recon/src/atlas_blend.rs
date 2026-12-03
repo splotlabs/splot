@@ -182,12 +182,20 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
             .zip(alpha.chunks(8))
         {
             let weights = load(simd, mask);
-            let inverse = u16x8::splat(simd, alpha_max as u16) - weights;
-            let (back_lo, back_hi) = load(simd, out).widening_mul(inverse);
-            let (front_lo, front_hi) = load(simd, foreground).widening_mul(weights);
-            let low = (back_lo + front_lo + bias) >> depth;
-            let high = (back_hi + front_hi + bias) >> depth;
-            let result = low.narrow(high);
+            let background = load(simd, out);
+            let front = load(simd, foreground);
+            let result = if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {
+                // Both weights sum to 256, so the rounded numerator is at most 65_408.
+                // Its difference form needs a single wrapping word multiply.
+                ((background << 8) + (front - background) * weights + u16x8::splat(simd, 128)) >> 8
+            } else {
+                let inverse = u16x8::splat(simd, alpha_max as u16) - weights;
+                let (back_lo, back_hi) = background.widening_mul(inverse);
+                let (front_lo, front_hi) = front.widening_mul(weights);
+                let low = (back_lo + front_lo + bias) >> depth;
+                let high = (back_hi + front_hi + bias) >> depth;
+                low.narrow(high)
+            };
             store(simd, result, out);
         }
     });
@@ -221,19 +229,62 @@ mod tests {
 
     #[test]
     fn blend_matches_integer_oracle_for_all_tail_lengths() {
-        let alpha: Vec<u16> = (0..65).map(|x| (x * 157) % 1024).collect();
-        let texture: Vec<u16> = (0..33).map(|x| (x * 259 + 97) % 1024).collect();
-        baseline_simd!(simd => {
-                for width in 0..=texture.len() {
-                    let mut out = vec![1023; width];
-                    blend(simd, &mut out, &texture[..width], &alpha, 10);
-                    for (i, &sample) in out.iter().enumerate() {
-                        let a = u32::from(alpha[i]);
-                        let expected = ((1024 - a) * 1023 + a * u32::from(texture[i]) + 512) >> 10;
-                        assert_eq!(u32::from(sample), expected);
-                    }
+        fn check<T: AtlasSample>(depth: u8, alpha_depth: u8) {
+            let backend = crate::test_backend();
+            let mask = (1_u16 << depth) - 1;
+            let alpha_max = 1_u32 << alpha_depth;
+            let mut random = 0x75ed_c04au32;
+            let mut next = || {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (random >> 16) as u16
+            };
+            let mut pixels = || {
+                (0..65)
+                    .map(|i| {
+                        let sample = match i % 8 {
+                            0 => 0,
+                            1 => mask,
+                            _ => next() & mask,
+                        };
+                        T::try_from_u16(sample).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initial = pixels();
+            let texture = pixels();
+            let alpha: Vec<_> = (0..65)
+                .map(|i| match i % 8 {
+                    2 => 0,
+                    3 => alpha_max as u16 - 1,
+                    _ => next() & (alpha_max as u16 - 1),
+                })
+                .collect();
+            let bytes: Vec<_> = alpha.iter().map(|&v| v as u8).collect();
+            for len in 0..=initial.len() {
+                let mut out = initial.clone();
+                let row = if alpha_depth == 8 {
+                    AtlasAlphaRow::Eight(&bytes[..len])
+                } else {
+                    AtlasAlphaRow::Ten(&alpha[..len])
+                };
+                T::blend_atlas_row(backend, &mut out[..len], &texture[..len], row).unwrap();
+                for (i, &sample) in out.iter().enumerate() {
+                    let bg = u32::from(initial[i].to_u16());
+                    let fg = u32::from(texture[i].to_u16());
+                    let a = u32::from(alpha[i]);
+                    let want = if i < len {
+                        ((alpha_max - a) * bg + a * fg + alpha_max / 2) >> alpha_depth
+                    } else {
+                        bg
+                    };
+                    assert_eq!(u32::from(sample.to_u16()), want);
                 }
-        });
+            }
+        }
+        for alpha_depth in [8, 10] {
+            check::<u8>(8, alpha_depth);
+            check::<u16>(10, alpha_depth);
+        }
     }
 
     #[test]
