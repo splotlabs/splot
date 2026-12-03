@@ -1145,6 +1145,46 @@ fn quantizer_and_golomb_extremes_round_trip() {
 }
 
 #[test]
+fn residual_symbols_match_with_and_without_filter_records() {
+    let case = Case::new(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    let (seq, core) = headers(case.tools);
+    let encode = |record_eobs| {
+        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        let leaf = syntax.leaf(root).unwrap();
+        let blocks = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+        let levels: Vec<_> = blocks
+            .iter()
+            .map(|tx| {
+                let mut levels = vec![0; coefficient_scan(tx).unwrap().len()];
+                levels[0] = i32::from(tx.plane != 0);
+                levels
+            })
+            .collect();
+        let mut symbols = SymbolEncoder::new();
+        let mut walk = Walk::trial(&mut syntax, &mut symbols);
+        let eobs = walk
+            .write_residual(&blocks, &levels, &(0..3), record_eobs)
+            .unwrap();
+        assert!(walk.coded);
+        if record_eobs {
+            assert_eq!(
+                eobs,
+                blocks
+                    .iter()
+                    .map(|tx| usize::from(tx.plane != 0))
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert!(eobs.is_empty());
+        }
+        symbols.finish().unwrap().into_bytes()
+    };
+    assert_eq!(encode(false), encode(true));
+}
+
+#[test]
 fn extended_partitions_and_frame_filter_tools_round_trip() {
     let mut case = Case::new(130, 66, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     case.tools.ext_partitions = true;

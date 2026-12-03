@@ -779,12 +779,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                 coeffs::write_symbol(sink, cdf, value)
             })?;
-        let mut eobs = if self.filters.is_some() && planes == (0..3) {
-            vec![0; blocks.len()]
-        } else {
-            Vec::new()
-        };
-        self.write_residual(&blocks, &levels, &planes, &mut eobs)?;
+        let record_eobs = self.filters.is_some() && planes == (0..3);
+        let eobs = self.write_residual(&blocks, &levels, &planes, record_eobs)?;
         if planes == (0..3) {
             self.syntax.publish_intra_leaf(leaf, modes)?;
             if let Some(filters) = self.filters.as_deref_mut() {
@@ -833,7 +829,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            self.write_residual(&blocks, &levels, &(0..3), &mut [])?;
+            self.write_residual(&blocks, &levels, &(0..3), false)?;
         }
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -888,7 +884,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            self.write_residual(&blocks, &levels, &(0..3), &mut [])?;
+            self.write_residual(&blocks, &levels, &(0..3), false)?;
         }
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -933,18 +929,18 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         Ok((levels, skip))
     }
 
-    /// Writes the coefficients of the selected planes and fills the optional filter records.
+    /// Writes the coefficients of the selected planes and collects their ends for the intra filter pass when requested.
     fn write_residual(
         &mut self,
         blocks: &[TransformBlock],
         levels: &[Vec<i32>],
         planes: &Range<usize>,
-        filter_eobs: &mut [usize],
-    ) -> Result<()> {
+        record_eobs: bool,
+    ) -> Result<Vec<usize>> {
         let mut eob_u = 0;
-        for (index, (tx, levels)) in blocks.iter().zip(levels).enumerate() {
+        let mut eobs = blocks.iter().zip(levels).map(|(tx, levels)| {
             if !planes.contains(&tx.plane) {
-                continue;
+                return Ok(0);
             }
             let eob = coeffs::write_coeffs(
                 self.syntax,
@@ -957,11 +953,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 eob_u = eob;
             }
             self.coded |= eob > 0;
-            if let Some(record) = filter_eobs.get_mut(index) {
-                *record = eob;
-            }
+            Ok(eob)
+        });
+        if record_eobs {
+            eobs.collect()
+        } else {
+            eobs.try_for_each(|eob| eob.map(drop))?;
+            Ok(Vec::new())
         }
-        Ok(())
     }
 
     /// The decisions of U block `u` and V block `v` of one position; a CCTX
