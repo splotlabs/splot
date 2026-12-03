@@ -244,6 +244,20 @@ fn simd_matches_scalar_at_the_zero_bound() {
     }
 }
 
+#[test]
+fn weight_table_can_end_inside_a_vector() {
+    let weights = [24, 48, 31, 33, 72, 81, 127, 39, 68, 34, 96, 63, 23];
+    let quantizer = Quantizer::new(160, 240, 2, BitDepth::Ten, 96)
+        .unwrap()
+        .with_weights(Some(&weights))
+        .unwrap();
+    let coefficients: [i32; 23] = core::array::from_fn(|i| (i as i32 - 11) * 317);
+    assert_eq!(
+        run(&SimdKernels, &quantizer, &coefficients),
+        run(&ScalarKernels, &quantizer, &coefficients)
+    );
+}
+
 /// Every tail length after zero, one and two full vectors, with asymmetric
 /// values that reach the `Clip3` bound and the `i32` range.
 #[test]
