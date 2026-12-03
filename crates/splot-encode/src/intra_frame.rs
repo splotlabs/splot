@@ -1752,10 +1752,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             0 => count,
             keep => usize::from(keep).min(count),
         };
+        let offered = &tx_types[..count];
+        let ranked;
         let order = if keep < count {
-            self.model_order(syntax, tx, prediction, &tx_types[..count], keep)?
+            ranked = self.model_order(syntax, tx, prediction, offered, keep)?;
+            ranked.as_slice()
         } else {
-            tx_types[..count].to_vec()
+            offered
         };
         let scalar_types = (keep > 1 || ist_sets > 0) && !self.preset.tcq_type_trellis;
         let scalar = self.scalar;
