@@ -8,12 +8,13 @@ use splot_encode::y4m::Y4mReader;
 const MAX_FRAMES: usize = 4;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(mut reader) = Y4mReader::new(data) else {
+    let Ok(mut reader) = Y4mReader::new_for_samples(data) else {
         return;
     };
     let header = *reader.header();
     assert!(header.width >= 1 && header.height >= 1);
     assert!((8..=16).contains(&header.bit_depth));
+    assert_eq!(header.frame_rate.0 == 0, header.frame_rate.1 == 0);
     let sizes = header.plane_sizes();
     for _ in 0..MAX_FRAMES {
         let Ok(Some(planes)) = reader.read_frame() else {

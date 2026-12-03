@@ -78,7 +78,7 @@ You choose the trade-off:
 | Per-frame quality data  | `--stats` (CSV with bits and PSNR) |
 
 8-bit and 10-bit input, 4:2:0, 4:2:2, 4:4:4 and monochrome all just work. The
-encoder reads the format from the Y4M header.
+encoder reads the format from the Y4M header. The header must specify a positive frame rate.
 
 ```bash
 ffmpeg -i camera.mov -f yuv4mpegpipe - | splot encode - --crf 28 -o camera.ivf
