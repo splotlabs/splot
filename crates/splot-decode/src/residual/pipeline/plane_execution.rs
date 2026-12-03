@@ -44,9 +44,8 @@ pub(crate) struct ParsedGeneralIntraResidual {
 pub(crate) struct ResidualPlaneArena {
     planes: Vec<ParsedResidualPlane>,
     units: Vec<ParsedTransformUnit>,
-    /// The palette color maps that `planes` and `units` index, kept apart so
-    /// the two large lists clear without a walk over their elements.
-    palette_maps: Vec<Vec<u8>>,
+    /// Palette map offsets in planes and units address this row's samples.
+    palette_maps: Vec<u8>,
     pub(crate) frame: FrameTileCtx,
 }
 
@@ -81,11 +80,7 @@ impl ResidualPlaneArena {
                     .capacity()
                     .saturating_mul(size_of::<ParsedTransformUnit>()),
             )
-            .saturating_add(
-                self.palette_maps
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<u8>>()),
-            )
+            .saturating_add(self.palette_maps.capacity())
     }
 }
 
@@ -238,7 +233,7 @@ impl ResidualPlanePlan {
         deblock: &mut DeblockRecorder<'_>,
         coeffs_arena: &mut Vec<i32>,
         units: &mut Vec<ParsedTransformUnit>,
-        palette_maps: &mut Vec<Vec<u8>>,
+        palette_maps: &mut Vec<u8>,
     ) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> {
         let tx_partition_context = (self.plane_id == PlaneId::Y)
             .then_some(luma_tx_partition_context)
@@ -250,7 +245,8 @@ impl ResidualPlanePlan {
         );
         let angle_delta_uv =
             chroma_angle_delta_uv(self.plane_id, uv_mode, luma_transform_type_context);
-        let palette_color_map = self.read_palette_color_map(frame, work_unit, symbols)?;
+        let palette_color_map =
+            self.read_palette_color_map(frame, work_unit, symbols, palette_maps)?;
         let coeff_block = PlaneCoeffBlock {
             plane: self.plane_id.index(),
             tx_size: usize::from(self.tx_size),
@@ -269,28 +265,26 @@ impl ResidualPlanePlan {
             segment_lossless,
         };
         if let Some(unit_tx_size) = self.lossless_transform_unit_tx_size(segment_lossless) {
-            let parsed = self.parse_lossless_transform_units(
+            return self.parse_lossless_transform_units(
                 frame,
                 unit_tx_size,
                 work_unit,
                 symbols,
                 coeff_ctx,
                 &coeff_block,
-                palette_color_map.as_deref(),
+                palette_color_map,
                 deblock,
                 coeffs_arena,
                 units,
                 palette_maps,
             );
-            super::palette::recycle_palette_map(palette_color_map);
-            return parsed;
         }
         if let Some(context) = tx_partition_context {
             let partition =
                 read_intra_luma_tx_partition(work_unit, symbols, context, self.fsc_mode)?;
             let max_tx_size = context.max_tx_size();
             if partition != LumaTxPartition::None || max_tx_size != coeff_block.tx_size {
-                let parsed = self.parse_partitioned_luma(
+                return self.parse_partitioned_luma(
                     frame,
                     work_unit,
                     symbols,
@@ -298,14 +292,12 @@ impl ResidualPlanePlan {
                     max_tx_size,
                     partition,
                     &coeff_block,
-                    palette_color_map.as_deref(),
+                    palette_color_map,
                     deblock,
                     coeffs_arena,
                     units,
                     palette_maps,
                 );
-                super::palette::recycle_palette_map(palette_color_map);
-                return parsed;
             }
         }
         let mut coeffs = decode_general_intra_plane_coeffs(
@@ -335,7 +327,7 @@ impl ResidualPlanePlan {
         }
         Ok(ParsedResidualPlaneKind::Single {
             coeffs,
-            palette_color_map: super::palette::store_palette_map(palette_maps, palette_color_map),
+            palette_color_map,
         })
     }
 
@@ -349,11 +341,11 @@ impl ResidualPlanePlan {
         symbols: &mut SymbolDecoder<'_>,
         coeff_ctx: &mut TileCoeffContextState,
         coeff_block: &PlaneCoeffBlock,
-        palette_color_map: Option<&[u8]>,
+        palette_color_map: Option<NonZeroU32>,
         deblock: &mut DeblockRecorder<'_>,
         coeffs_arena: &mut Vec<i32>,
         units: &mut Vec<ParsedTransformUnit>,
-        palette_maps: &mut Vec<Vec<u8>>,
+        palette_maps: &mut Vec<u8>,
     ) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> {
         let (log2_width, log2_height) = tx_size_log2(unit_tx_size)?;
         let unit_width4 = (1usize << log2_width) >> 2;
@@ -383,7 +375,7 @@ impl ResidualPlanePlan {
                 let block = PositionedLumaCoeffBlock::new(x, y, unit_tx_size, false, coeffs)?;
                 let unit = self.transform_unit_plan(frame, &block)?;
                 let unit_palette_color_map =
-                    self.palette_color_map_for_unit(palette_color_map, &block)?;
+                    self.palette_color_map_for_unit(palette_maps, palette_color_map, &block)?;
                 if unit.plane_id == PlaneId::Y {
                     let row4 = block.y as usize / 4;
                     let col4 = block.x as usize / 4;
@@ -400,10 +392,7 @@ impl ResidualPlanePlan {
                 }
                 units.push(ParsedTransformUnit {
                     block,
-                    palette_color_map: super::palette::store_palette_map(
-                        palette_maps,
-                        unit_palette_color_map,
-                    ),
+                    palette_color_map: unit_palette_color_map,
                 });
             }
         }
@@ -424,11 +413,11 @@ impl ResidualPlanePlan {
         max_tx_size: usize,
         partition: LumaTxPartition,
         coeff_block: &PlaneCoeffBlock,
-        palette_color_map: Option<&[u8]>,
+        palette_color_map: Option<NonZeroU32>,
         deblock: &mut DeblockRecorder<'_>,
         coeffs_arena: &mut Vec<i32>,
         units: &mut Vec<ParsedTransformUnit>,
-        palette_maps: &mut Vec<Vec<u8>>,
+        palette_maps: &mut Vec<u8>,
     ) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> {
         let records = luma_transform_records_for_partition(
             coeff_block.x,
@@ -484,12 +473,13 @@ impl ResidualPlanePlan {
     pub(super) fn retain_luma_unit(
         &self,
         block: PositionedLumaCoeffBlock,
-        palette_color_map: Option<&[u8]>,
+        palette_color_map: Option<NonZeroU32>,
         deblock: &mut DeblockRecorder<'_>,
         units: &mut Vec<ParsedTransformUnit>,
-        palette_maps: &mut Vec<Vec<u8>>,
+        palette_maps: &mut Vec<u8>,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let unit_palette_color_map = self.palette_color_map_for_unit(palette_color_map, &block)?;
+        let unit_palette_color_map =
+            self.palette_color_map_for_unit(palette_maps, palette_color_map, &block)?;
         let (log2_width, log2_height) = tx_size_log2(usize::from(block.tx_size))?;
         let width4 = ((1usize << log2_width) >> 2).max(1);
         let height4 = ((1usize << log2_height) >> 2).max(1);
@@ -503,10 +493,7 @@ impl ResidualPlanePlan {
         );
         units.push(ParsedTransformUnit {
             block,
-            palette_color_map: super::palette::store_palette_map(
-                palette_maps,
-                unit_palette_color_map,
-            ),
+            palette_color_map: unit_palette_color_map,
         });
         Ok(())
     }
@@ -701,7 +688,7 @@ impl ParsedResidualPlane {
         intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
         luma_context: LumaTransformTypeContext,
         arena: &[ParsedTransformUnit],
-        palette_maps: &mut [Vec<u8>],
+        palette_maps: &[u8],
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let Self { plane, kind, .. } = self;
         match kind {
@@ -710,7 +697,7 @@ impl ParsedResidualPlane {
                 palette_color_map,
             } => {
                 let palette_color_map =
-                    super::palette::take_stored_palette_map(palette_maps, *palette_color_map)?;
+                    plane.palette_color_map(palette_maps, *palette_color_map)?;
                 plane.reconstruct(
                     backend,
                     frame,
@@ -718,12 +705,12 @@ impl ParsedResidualPlane {
                     workspace,
                     CoeffBlock::new(coeffs, coeffs_arena)?,
                     block_decoded,
-                    palette_color_map.as_deref(),
+                    palette_color_map,
                     qindex,
                     intra_edge,
                     luma_context,
                 )?;
-                super::palette::recycle_palette_map(palette_color_map);
+
                 plane.publish_luma_transform(block_decoded);
                 Ok(())
             }
@@ -737,10 +724,8 @@ impl ParsedResidualPlane {
                 let sb_mask = block_decoded.sb_size4().saturating_sub(1);
                 for unit in units {
                     let plan = plane.transform_unit_plan(frame, &unit.block)?;
-                    let palette_color_map = super::palette::take_stored_palette_map(
-                        palette_maps,
-                        unit.palette_color_map,
-                    )?;
+                    let palette_color_map =
+                        plan.palette_color_map(palette_maps, unit.palette_color_map)?;
                     plan.reconstruct(
                         backend,
                         frame,
@@ -748,12 +733,12 @@ impl ParsedResidualPlane {
                         workspace,
                         CoeffBlock::new(&unit.block.coeffs, coeffs_arena)?,
                         block_decoded,
-                        palette_color_map.as_deref(),
+                        palette_color_map,
                         qindex,
                         intra_edge,
                         luma_context,
                     )?;
-                    super::palette::recycle_palette_map(palette_color_map);
+
                     block_decoded.set_block(
                         plan.plane_id.index(),
                         plan.rect.row4() & sb_mask,
@@ -832,7 +817,7 @@ fn reconstruct_deferred_planes<T: ReconSample>(
     luma_context: LumaTransformTypeContext,
     coeffs_arena: &[i32],
     units: &[ParsedTransformUnit],
-    palette_maps: &mut [Vec<u8>],
+    palette_maps: &[u8],
 ) -> core::result::Result<(), GeneralIntraResidualError> {
     let mut pending_u = None;
     for plane in planes

@@ -22,80 +22,48 @@ const PALETTE_ROW_COPY_LAST: u8 = 1;
 const PALETTE_DIRECTION_REASON: &str = "palette_direction";
 const PALETTE_UNIFORM_REASON: &str = "palette_color_idx_uniform";
 
-/// Spare palette color maps. The worker that parses a block is often not the
-/// one that reconstructs it, so the spares are shared rather than per thread.
-static SPARE_PALETTE_MAPS: parking_lot::Mutex<Vec<Vec<u8>>> = parking_lot::Mutex::new(Vec::new());
-
-/// Spares kept; a map beyond this many in flight is freed.
-const MAX_SPARE_PALETTE_MAPS: usize = 64;
-
-/// A color map covers one palette plane, which is at most a 64x64 transform.
-const MAX_PALETTE_MAP_SAMPLES: usize = 64 * 64;
-
-/// Takes a spare color map, or a new one sized so it never has to grow.
-fn take_palette_map() -> Vec<u8> {
-    SPARE_PALETTE_MAPS
-        .lock()
-        .pop()
-        .unwrap_or_else(|| Vec::with_capacity(MAX_PALETTE_MAP_SAMPLES))
-}
-
-/// Gives a reconstructed block's color map back for the next palette block.
-pub(super) fn recycle_palette_map(map: Option<Vec<u8>>) {
-    let Some(mut map) = map else {
-        return;
-    };
-    map.clear();
-    let mut spares = SPARE_PALETTE_MAPS.lock();
-    if spares.len() < MAX_SPARE_PALETTE_MAPS {
-        spares.push(map);
-    }
-}
-
-/// Moves `map` into the row's `maps` and returns its one-based index.
-pub(super) fn store_palette_map(
-    maps: &mut Vec<Vec<u8>>,
-    map: Option<Vec<u8>>,
-) -> Option<NonZeroU32> {
-    let map = map?;
-    let index = NonZeroU32::new(u32::try_from(maps.len()).ok()?.checked_add(1)?)?;
-    maps.push(map);
-    Some(index)
-}
-
-/// Takes the map that [`store_palette_map`] stored at `index` out of `maps`.
-pub(super) fn take_stored_palette_map(
-    maps: &mut [Vec<u8>],
-    index: Option<NonZeroU32>,
-) -> core::result::Result<Option<Vec<u8>>, GeneralIntraResidualError> {
-    let Some(index) = index else {
-        return Ok(None);
-    };
-    maps.get_mut(index.get() as usize - 1)
-        .map(|map| Some(core::mem::take(map)))
+/// One-based byte offset into the row's packed palette samples.
+fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> {
+    u32::try_from(start)
+        .ok()
+        .and_then(|start| start.checked_add(1))
+        .and_then(NonZeroU32::new)
         .ok_or(GeneralIntraResidualError::InvalidReconstructionState {
-            context: "palette color map index",
+            context: "palette color map offset",
         })
 }
 
 impl ResidualPlanePlan {
-    pub(super) fn palette_color_map_for_unit(
+    pub(super) fn palette_color_map<'a>(
         &self,
-        parent_map: Option<&[u8]>,
-        block: &PositionedLumaCoeffBlock,
-    ) -> core::result::Result<Option<Vec<u8>>, GeneralIntraResidualError> {
-        let Some(parent_map) = parent_map else {
+        maps: &'a [u8],
+        offset: Option<NonZeroU32>,
+    ) -> Result<Option<&'a [u8]>, GeneralIntraResidualError> {
+        let Some(offset) = offset else {
             return Ok(None);
         };
+        let start = offset.get() as usize - 1;
+        let samples = 1 << (self.tx.width_log2() + self.tx.height_log2());
+        maps.get(start..start.saturating_add(samples))
+            .map(Some)
+            .ok_or(GeneralIntraResidualError::InvalidReconstructionState {
+                context: "palette color map extent",
+            })
+    }
+
+    pub(super) fn palette_color_map_for_unit(
+        &self,
+        maps: &mut Vec<u8>,
+        parent: Option<NonZeroU32>,
+        block: &PositionedLumaCoeffBlock,
+    ) -> Result<Option<NonZeroU32>, GeneralIntraResidualError> {
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let start = parent.get() as usize - 1;
         let parent_width = 1usize << self.tx.width_log2();
         let parent_height = 1usize << self.tx.height_log2();
-        let expected_parent = parent_width.saturating_mul(parent_height);
-        if parent_map.len() != expected_parent {
-            return Err(GeneralIntraResidualError::PredictionLength {
-                expected: expected_parent,
-                actual: parent_map.len(),
-            });
-        }
+        self.palette_color_map(maps, Some(parent))?;
         let (log2_width, log2_height) = tx_size_log2(usize::from(block.tx_size))?;
         let unit_width = 1usize << log2_width;
         let unit_height = 1usize << log2_height;
@@ -116,13 +84,16 @@ impl ResidualPlanePlan {
                 context: "palette transform extent",
             });
         }
-        let mut unit_map = take_palette_map();
-        for row in 0..unit_height {
-            let start = (local_y + row) * parent_width + local_x;
-            let end = start + unit_width;
-            unit_map.extend_from_slice(&parent_map[start..end]);
+        let first = start + local_y * parent_width + local_x;
+        if parent_width == unit_width {
+            return palette_offset(first).map(Some);
         }
-        Ok(Some(unit_map))
+        let offset = palette_offset(maps.len())?;
+        for row in 0..unit_height {
+            let from = first + row * parent_width;
+            maps.extend_from_within(from..from + unit_width);
+        }
+        Ok(Some(offset))
     }
 
     #[inline]
@@ -131,13 +102,14 @@ impl ResidualPlanePlan {
         frame: FrameTileCtx,
         work_unit: &mut DecodeTileWorkUnit,
         symbols: &mut SymbolDecoder<'_>,
-    ) -> core::result::Result<Option<Vec<u8>>, GeneralIntraResidualError> {
+        maps: &mut Vec<u8>,
+    ) -> core::result::Result<Option<NonZeroU32>, GeneralIntraResidualError> {
         let ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, .. }) =
             self.reconstruction
         else {
             return Ok(None);
         };
-        self.read_palette_colors(frame, palette, work_unit, symbols)
+        self.read_palette_colors(frame, palette, work_unit, symbols, maps)
     }
 
     #[inline(never)]
@@ -147,15 +119,18 @@ impl ResidualPlanePlan {
         palette: LumaPalette,
         work_unit: &mut DecodeTileWorkUnit,
         symbols: &mut SymbolDecoder<'_>,
-    ) -> core::result::Result<Option<Vec<u8>>, GeneralIntraResidualError> {
+        maps: &mut Vec<u8>,
+    ) -> core::result::Result<Option<NonZeroU32>, GeneralIntraResidualError> {
         let plane_width = 1usize << self.tx.width_log2();
         let plane_height = 1usize << self.tx.height_log2();
         let frame_width = frame.frame_mi_cols().saturating_mul(4);
         let frame_height = frame.frame_mi_rows().saturating_mul(4);
         let cols = plane_width.min(frame_width.saturating_sub(self.x as usize));
         let rows = plane_height.min(frame_height.saturating_sub(self.y as usize));
-        let mut color_map = take_palette_map();
-        color_map.resize(plane_width.saturating_mul(plane_height), 0);
+        let start = maps.len();
+        let offset = palette_offset(start)?;
+        maps.resize(start + plane_width * plane_height, 0);
+        let color_map = &mut maps[start..];
         let direction = if plane_width < 64 && plane_height < 64 {
             read_palette_literal(symbols, 1, PALETTE_DIRECTION_REASON)? != 0
         } else {
@@ -198,7 +173,7 @@ impl ResidualPlanePlan {
                         read_palette_uniform(symbols, palette.size())? as u8
                     } else {
                         let (color_ctx, color_order) =
-                            palette_color_index_context(&color_map, plane_width, y, x);
+                            palette_color_index_context(color_map, plane_width, y, x);
                         let color_idx = work_unit
                             .cdf_mut()
                             .tile_cdfs_mut()
@@ -228,8 +203,8 @@ impl ResidualPlanePlan {
             }
             prev_identity_row_flag = usize::from(identity_row_flag);
         }
-        extend_palette_map(&mut color_map, plane_width, cols, rows);
-        Ok(Some(color_map))
+        extend_palette_map(color_map, plane_width, cols, rows);
+        Ok(Some(offset))
     }
 }
 
