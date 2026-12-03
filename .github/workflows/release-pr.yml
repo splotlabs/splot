@@ -5,9 +5,6 @@ name: Release PR
 
 on:
   workflow_call:
-    secrets:
-      RELEASE_PLZ_APP_PRIVATE_KEY:
-        required: true
   workflow_dispatch:
     inputs:
       bootstrap:
@@ -22,6 +19,7 @@ jobs:
   release-pr:
     if: github.repository == 'splotlabs/splot' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: studio-release-automation
     concurrency:
       # The caller already holds splot-release on a push.
       group: ${{ github.event_name == 'workflow_dispatch' && 'splot-release' || 'splot-release-pr' }}
