@@ -101,7 +101,8 @@ one workflow with `GITHUB_TOKEN`.
 6. Check the three archives and their SHA-256 files on the release page.
 
 Public download links use `https://github.com/splotlabs/splot/releases/latest/download/`
-with these filenames. Each stable release publishes the same names.
+with the filenames below, starting with the first three-platform release.
+The original 0.1.0 release uses a versioned Linux filename.
 
 - `splot-x86_64-pc-windows-msvc.zip` for Windows x86-64-v3.
 - `splot-x86_64-unknown-linux-gnu.tar.gz` for Linux GNU x86-64-v3.
@@ -139,6 +140,9 @@ Recovery can use the verified archives in the draft or a retained Actions
 artifact. A rebuild must match the recorded checksums if the draft contains an uploaded asset.
 Manual recovery can record new checksums for a draft with no completed assets.
 Recovery for a public tag checks the recorded assets and makes no changes.
+If the latest-release check fails after publication, check the tag on the public
+release page. Verify the newest stable release and its assets before correcting
+the latest selection in GitHub. Then repeat the verification for the same tag.
 If source changes accumulated during recovery, run `gh workflow run release-pr.yml -r main`.
 
 If delivery reports a conflict, compare the draft, source SHA and checksums.

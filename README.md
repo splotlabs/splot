@@ -219,7 +219,7 @@ splot --help
 > startup.
 
 Download the CLI and C SDK from the [latest stable release](https://github.com/splotlabs/splot/releases/latest).
-Choose the archive for your system. Windows (MSVC) and Linux (GNU) builds require
+The release page lists the archives available for each version. Windows (MSVC) and Linux (GNU) builds require
 an x86-64-v3 CPU. The macOS build runs on Apple silicon. Each archive includes
 the C header, shared and static libraries, runtime requirements, and link examples.
 Use the matching `.sha256` file to verify the download.
