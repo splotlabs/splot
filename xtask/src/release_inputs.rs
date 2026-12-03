@@ -54,6 +54,12 @@ fn render(root: &Path) -> Result<String> {
 
     let mut config = read_toml(root, ".cargo/config.toml")?;
     config.remove("alias");
+    if let Some(env) = config.get_mut("env").and_then(toml::Value::as_table_mut) {
+        env.remove("RUST_MIN_STACK");
+        if env.is_empty() {
+            config.remove("env");
+        }
+    }
     record(
         ".cargo/config.toml (build settings)",
         toml::to_string(&config)?.as_bytes(),
@@ -86,10 +92,12 @@ fn render(root: &Path) -> Result<String> {
     )?;
 
     let toolchain = read_toml(root, "rust-toolchain.toml")?;
-    record(
-        "rust-toolchain.toml",
-        toml::to_string(&toolchain)?.as_bytes(),
-    )?;
+    let channel = toolchain
+        .get("toolchain")
+        .and_then(|toolchain| toolchain.get("channel"))
+        .and_then(toml::Value::as_str)
+        .context("Read the Rust toolchain channel.")?;
+    record("rust-toolchain.toml (channel)", channel.as_bytes())?;
 
     record(
         "Cargo (locked product dependencies and features)",
