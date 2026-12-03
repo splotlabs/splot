@@ -681,7 +681,6 @@ fn wiener_classify<T: ReconSample>(
     w: usize,
 ) {
     let backend = host.backend();
-    // The full restoration block starts at (0, 0) and needs padding at negative coordinates.
     let (first, origin) = if w == 64 { (0, -8) } else { (8, 0) };
     let classify = PcWienerClassifyParams {
         x: first,

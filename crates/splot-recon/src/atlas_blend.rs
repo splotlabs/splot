@@ -166,6 +166,7 @@ fn load<S: Simd, T: IntraLaneSample>(simd: S, source: &[T]) -> u16x8<S> {
     T::load8(simd, &padded)
 }
 
+/// For byte inputs the biased numerator is at most 65,408, so wrapping word arithmetic is exact.
 fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     simd: S,
     canvas: &mut [T],
@@ -185,8 +186,6 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
             let background = load(simd, out);
             let front = load(simd, foreground);
             let result = if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {
-                // Both weights sum to 256, so the rounded numerator is at most 65_408.
-                // Its difference form needs a single wrapping word multiply.
                 ((background << 8) + (front - background) * weights + u16x8::splat(simd, 128)) >> 8
             } else {
                 let inverse = u16x8::splat(simd, alpha_max as u16) - weights;

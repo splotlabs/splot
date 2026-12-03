@@ -839,6 +839,7 @@ use crate::kernel_timing;
 
 #[test]
 #[ignore = "isolated kernel timing"]
+/// Alternating noise deltas exclude half-way products so the two signs round symmetrically.
 fn kernel_timing_grain() {
     use super::{
         ChromaMix, NoiseParams, add_noise_row, blend_noise_row, chroma_index_row, generate_grain,
@@ -875,8 +876,6 @@ fn kernel_timing_grain() {
             narrow: depth == 8,
         };
         let range = (-(1 << (depth - 1)), (1 << (depth - 1)) - 1);
-        // Alternate opposite deltas so repeated calls remain representative without a timed reset.
-        // Excluding half-way products makes rounding of the two signs exactly symmetric.
         let forward: Vec<_> = noise
             .iter()
             .zip(&scale)
@@ -892,16 +891,6 @@ fn kernel_timing_grain() {
             .collect();
         let backward: Vec<_> = forward.iter().map(|&v| -v).collect();
         let noise_rows = [&forward, &backward];
-        let noise_input: Vec<_> = row
-            .iter()
-            .zip(&scale)
-            .zip(&forward)
-            .map(|((&sample, &scale), &noise)| {
-                let delta = super::round2(i32::from(scale) * i32::from(noise), params.shift);
-                let value = i32::from(sample.to_u16()).clamp((-delta).max(0), max - delta.max(0));
-                T::try_from_u16(value as u16).unwrap()
-            })
-            .collect();
         for width in [1919, 1920] {
             let label = |name| format!("recon/grain_{name}/{depth}bit/{width}");
             kernel_timing::measure(&label("luma_scale"), || {
@@ -932,7 +921,17 @@ fn kernel_timing_grain() {
                     range,
                 );
             });
-            let mut noise_out = noise_input[..width].to_vec();
+            let mut noise_out: Vec<_> = row[..width]
+                .iter()
+                .zip(&scale)
+                .zip(&forward)
+                .map(|((&sample, &scale), &noise)| {
+                    let delta = super::round2(i32::from(scale) * i32::from(noise), params.shift);
+                    let value =
+                        i32::from(sample.to_u16()).clamp((-delta).max(0), max - delta.max(0));
+                    T::try_from_u16(value as u16).unwrap()
+                })
+                .collect();
             let mut phase = 0;
             kernel_timing::measure(&label("noise"), || {
                 add_noise_row::<_, _, false>(

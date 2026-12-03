@@ -105,7 +105,6 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
     }
     let first = colors[0];
     let rest = &colors[1..];
-    // Encoder palettes contain at most eight distinct colors, in ascending order.
     let mut mids = [0; 7];
     if len > 2
         && let Some(mids) = mids.get_mut(..rest.len())
@@ -148,8 +147,8 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
 }
 
 #[inline]
+/// Counts crossed palette midpoints, retaining the lower index on ties.
 fn map_sorted_palette<S: Simd>(simd: S, samples: &[u16], out: &mut [u8], midpoints: &[u16]) {
-    // Every crossed midpoint selects the next palette index. Strict comparison preserves ties.
     let indices = |chunk: &[u16; 16]| {
         let v = u16x16::load_array_ref(simd, chunk);
         let mut index = u16x16::splat(simd, 0);

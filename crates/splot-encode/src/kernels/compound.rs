@@ -190,7 +190,6 @@ fn diff_mask_kernel<S: Simd>(simd: S, p0: &[u16], p1: &[u16], shift: u32, out: &
         *lo.narrow(hi)
     };
     if len < WIDE {
-        // Two overlapping fixed-size loads cover a short span without a variable-length copy.
         match len {
             8..=15 => short_diff_mask::<8>(a, b, out, weights),
             4..=7 => short_diff_mask::<4>(a, b, out, weights),

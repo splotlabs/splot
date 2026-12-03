@@ -34,7 +34,6 @@ fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
 }
 
 fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &str) {
-    // All supported sample depths use u16 storage at the encoder boundary.
     let kernels = black_box(kernels);
     let src = samples(2048, depth, 1);
     let pred = samples(2048, depth, 7);
@@ -136,7 +135,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         bit_depth: depth,
     })
     .unwrap();
-    // In-place kernels reload a fixed input to keep the workload identical across iterations.
     time!("forward_ist", {
         ints.copy_from_slice(&coefficients);
         kernels.forward_ist(&layout, &mut ints).unwrap();
@@ -411,7 +409,6 @@ fn standalone(depth: BitDepth) {
         "wiener_luma",
         accumulator.add(black_box(&features), &target, black_box(&mut wiener_stats))
     );
-    // A restoration unit has one class per 4×4 cell, shared across its four rows.
     let clustered = std::array::from_fn::<_, 16, _>(|y| {
         std::array::from_fn::<_, 16, _>(|x| ((y / 4) * 64 + (x / 4) * 16) as u8)
     });
@@ -481,7 +478,7 @@ fn diff_mask_matches_reference_at_timing_sizes() {
         let shift = u32::from(depth.bits()) - 8;
         for len in MASK_LENGTHS {
             let mut reference = vec![255; len + 1];
-            let mut actual = reference.clone();
+            let mut actual = vec![255; len + 1];
             ScalarKernels.diff_mask(&source[..len], &prediction[..len], shift, &mut reference);
             kernels().diff_mask(&source[..len], &prediction[..len], shift, &mut actual);
             assert_eq!(actual, reference, "{depth:?}, {len} samples");
