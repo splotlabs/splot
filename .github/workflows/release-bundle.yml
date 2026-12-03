@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+name: Linux release bundle
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.cargo/config.toml'
+      - 'rust-toolchain.toml'
+      - 'release-plz.toml'
+      - 'scripts/release/**'
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Build again on the same runner and compare the assets.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Verify the Linux CLI and C SDK archive
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 scripts/release/linux-bundle.py "$version" "$SOURCE_SHA" "$RUNNER_TEMP/splot-release"
+          (cd "$RUNNER_TEMP/splot-release" && sha256sum --check ./*.sha256)
+          if [[ "$REPEAT" == true ]]; then
+            python3 scripts/release/linux-bundle.py "$version" "$SOURCE_SHA" "$RUNNER_TEMP/splot-repeat"
+            diff --recursive "$RUNNER_TEMP/splot-release" "$RUNNER_TEMP/splot-repeat"
+          fi
