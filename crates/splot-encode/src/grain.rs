@@ -5,18 +5,20 @@
 //! source, which § 7.21.7 synthesizes at the decoder.
 //!
 //! The noise of a block is the residual of its least-squares plane. A block
-//! is flat when its residual deviation is at most [`FLAT_DEVIATIONS`]
-//! sampling deviations above the lower quartile of its intensity cell, which
-//! a pure-noise block meets with a probability of about 98%. The flat blocks
-//! give the noise deviation of each intensity, the autoregressive filter
-//! ([`ar`]) and the chroma scaling index; a § 7.21.7 synthesis on a flat
-//! frame converts each deviation into a scaling.
+//! is flat when its residual-to-Laplacian ratio and directional balance match
+//! the quietest blocks of the plane, its Laplacian stays within
+//! [`MAX_LAP_SPAN`] of that floor, and its residual stays within the lower
+//! tail of its intensity cell. The flat blocks give the noise deviation of
+//! each intensity, the autoregressive filter ([`ar`]) and the chroma scaling
+//! index; a § 7.21.7 synthesis on a flat frame converts each deviation into a
+//! scaling.
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
-use splot_core::headers::frame::MAX_FILM_GRAIN_POINTS;
+use splot_core::headers::frame::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
+use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_recon::PixelFormat;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 
 #[path = "grain_ar.rs"]
@@ -26,11 +28,24 @@ mod ar;
 const BLOCK: usize = 16;
 /// Intensity bins of each scaling function, over the 8-bit sample range.
 const BINS: usize = 16;
-/// Blocks a cell needs for a flatness limit of its own.
+/// Blocks a cell needs for a flatness limit of its own, and minimum anchor size.
 const MIN_BLOCKS: usize = 8;
+/// Inverse fraction of a plane's blocks used as the quietest-block anchor.
+const ANCHOR_DIVISOR: usize = 32;
+/// Minimum flat blocks in an intensity bin when any bin meets it.
+const MIN_BIN_BLOCKS: usize = 3;
 /// The noise standard deviation, in 8-bit samples, below which a plane gets
 /// no grain.
 const MIN_SIGMA: f64 = 1.0;
+/// Sampling-spread multiplier on `1 / sqrt(lap_samples)` for the upper bound
+/// of a block's plane-to-Laplacian ratio above the anchor median.
+const RATIO_SPREAD: f64 = 2.5;
+/// Sampling-spread multiplier on `1 / sqrt(lap_samples)` for the log-ratio of
+/// horizontal to vertical second differences around the anchor median.
+const ANISO_SPREAD: f64 = 3.75;
+/// Largest multiple of the anchor Laplacian floor accepted as flat noise,
+/// allowing intensity-dependent grain while rejecting dense 2D texture.
+const MAX_LAP_SPAN: f64 = 4.0;
 /// Sampling deviations of a block's noise estimate above the lower quartile
 /// of its cell up to which a block is flat; the quartile itself lies 0.674
 /// deviations under the median.
@@ -65,6 +80,10 @@ struct Block {
     mean: f64,
     /// Residual standard deviation, in samples of the frame's bit depth.
     sigma: f64,
+    /// Separable 3x3 Laplacian noise estimate, in frame samples.
+    lap: f64,
+    /// Log ratio of horizontal to vertical 3-tap second-difference RMS.
+    aniso: f64,
     flat: bool,
 }
 
@@ -97,6 +116,25 @@ impl PlaneNoise {
             .filter(|block| block.flat)
             .map(|block| (block.mean, block.sigma))
     }
+}
+
+/// Estimates and serializes the `OBU_FILM_GRAIN` of `frame`, or returns
+/// `(false, empty)` when the frame has no noise above [`MIN_SIGMA`].
+#[cold]
+#[inline(never)]
+pub(crate) fn estimate_obu(
+    frame: &SourceFrame,
+    chroma: PixelFormat,
+    chroma_idc: ChromaFormatIdc,
+) -> Result<(bool, Vec<u8>)> {
+    let Some(model) = estimate(frame, chroma)? else {
+        return Ok((false, Vec::new()));
+    };
+    let obu = encode_film_grain_obu(chroma_idc, &model).map_err(|source| Error::Coding {
+        stage: "film grain",
+        source: Box::new(source),
+    })?;
+    Ok((true, obu))
 }
 
 /// The film grain model of the noise in `frame` of `chroma`, or `None` when
@@ -324,14 +362,51 @@ fn plane_noise(
                     energy += value * value;
                 }
             }
+            let (mut lap_e, mut dh_e, mut dv_e) = (0.0, 0.0, 0.0);
+            for y in 1..block_h - 1 {
+                for x in 1..block_w - 1 {
+                    let v = at(x - 1, y - 1) - 2.0 * at(x, y - 1) + at(x + 1, y - 1)
+                        - 2.0 * at(x - 1, y)
+                        + 4.0 * at(x, y)
+                        - 2.0 * at(x + 1, y)
+                        + at(x - 1, y + 1)
+                        - 2.0 * at(x, y + 1)
+                        + at(x + 1, y + 1);
+                    lap_e += v * v;
+                }
+            }
+            for y in 0..block_h {
+                for x in 1..block_w - 1 {
+                    let v = at(x - 1, y) - 2.0 * at(x, y) + at(x + 1, y);
+                    dh_e += v * v;
+                }
+            }
+            for y in 1..block_h - 1 {
+                for x in 0..block_w {
+                    let v = at(x, y - 1) - 2.0 * at(x, y) + at(x, y + 1);
+                    dv_e += v * v;
+                }
+            }
+            let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
+            let lap = (lap_e / lap_n).sqrt() / 6.0;
+            let dh = (dh_e / ((block_h * (block_w - 2)) as f64 * 6.0)).sqrt();
+            let dv = (dv_e / (((block_h - 2) * block_w) as f64 * 6.0)).sqrt();
+            let aniso = if dh > 0.0 && dv > 0.0 {
+                (dh / dv).ln()
+            } else {
+                0.0
+            };
             blocks.push(Block {
                 mean: mean / unit,
                 sigma: (energy / (count - 3.0)).sqrt(),
+                lap,
+                aniso,
                 flat: false,
             });
         }
     }
-    mark_flat(&mut blocks, count - 3.0, luma);
+    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
+    mark_flat(&mut blocks, count - 3.0, lap_n, luma);
     for (index, block) in blocks.iter().enumerate() {
         if block.flat && block.sigma > 0.0 {
             let (left, top) = (index % cols * block_w, index / cols * block_h);
@@ -351,16 +426,66 @@ fn plane_noise(
     }
 }
 
-/// Marks the flat blocks of each cell: a cell is an intensity bin, or for
-/// chroma a pair of half-resolution chroma and `luma` bins, as chroma noise
-/// often follows luma. A cell of fewer than [`MIN_BLOCKS`] blocks takes the
-/// limit of the whole plane, which excludes a noisier cell rather than
-/// accepting texture. The sampling deviation is
-/// the larger of the decile-to-quartile estimate and that of white noise: a
-/// residual of `freedom` degrees of freedom has a deviation estimate of
-/// relative sampling deviation `1 / sqrt(2 * freedom)`, and correlated noise
-/// spreads more.
-fn mark_flat(blocks: &mut [Block], freedom: f64, luma: Option<&[Block]>) {
+/// Marks the flat blocks of a plane.
+///
+/// The quietest blocks by the degrees-of-freedom weighted product of plane
+/// residual and Laplacian give an unbiased baseline for the noise's
+/// `sigma / lap` ratio, directional balance and Laplacian floor. Blocks that
+/// stay within the sampling bounds of that baseline and within
+/// [`MAX_LAP_SPAN`] of the floor are trimmed per intensity cell against the
+/// cell's lower-tail limit when the cell has at least [`MIN_BLOCKS`]
+/// candidates.
+fn mark_flat(blocks: &mut [Block], freedom: f64, lap_n: f64, luma: Option<&[Block]>) {
+    let mut nonzero: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block.lap > 0.0 && block.sigma > 0.0)
+        .map(|(index, _)| index)
+        .collect();
+    if nonzero.is_empty() {
+        for block in blocks {
+            block.flat = block.sigma == 0.0;
+        }
+        return;
+    }
+    let score = |index: usize| {
+        let block = blocks[index];
+        freedom * block.sigma.ln() + lap_n * block.lap.ln()
+    };
+    nonzero.sort_by(|&a, &b| score(a).total_cmp(&score(b)));
+    let anchor_len = (nonzero.len() / ANCHOR_DIVISOR)
+        .max(MIN_BLOCKS)
+        .min(nonzero.len());
+    let anchor = &nonzero[..anchor_len];
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let ratio_base = median(
+        anchor
+            .iter()
+            .map(|&i| blocks[i].sigma / blocks[i].lap)
+            .collect(),
+    )
+    .max(1.0);
+    let lap_floor = median(anchor.iter().map(|&i| blocks[i].lap).collect());
+    let aniso_base = median(anchor.iter().map(|&i| blocks[i].aniso).collect());
+    let inv_root = 1.0 / lap_n.sqrt();
+    let ratio_limit = ratio_base * (1.0 + RATIO_SPREAD * inv_root);
+    let aniso_limit = ANISO_SPREAD * inv_root;
+    let lap_limit = MAX_LAP_SPAN * lap_floor;
+
+    let candidates: Vec<bool> = blocks
+        .iter()
+        .map(|block| {
+            block.sigma == 0.0
+                || (block.lap > 0.0
+                    && block.sigma / block.lap <= ratio_limit
+                    && block.lap <= lap_limit
+                    && (block.aniso - aniso_base).abs() <= aniso_limit)
+        })
+        .collect();
+
     let white = 1.0 / (2.0 * freedom).sqrt();
     let cell = |index: usize, block: &Block| match luma.and_then(|luma| luma.get(index)) {
         Some(luma) => bin(block.mean) / 2 * (BINS / 2) + bin(luma.mean) / 2,
@@ -368,31 +493,29 @@ fn mark_flat(blocks: &mut [Block], freedom: f64, luma: Option<&[Block]>) {
     };
     let mut cells = vec![Vec::new(); BINS * BINS / 4];
     for (index, block) in blocks.iter().enumerate() {
-        cells[cell(index, block)].push(block.sigma);
-    }
-    let limit = |mut sigmas: Vec<f64>| {
-        if sigmas.len() < MIN_BLOCKS {
-            return None;
+        if candidates[index] {
+            cells[cell(index, block)].push(block.sigma);
         }
-        sigmas.sort_by(f64::total_cmp);
-        let (decile, quartile) = (sigmas[sigmas.len() / 10], sigmas[sigmas.len() / 4]);
-        let deviation = ((quartile - decile) / DECILE_TO_QUARTILE).max(quartile * white);
-        Some(quartile + FLAT_DEVIATIONS * deviation)
-    };
-    let plane = limit(blocks.iter().map(|block| block.sigma).collect());
+    }
     let limits: Vec<Option<f64>> = cells
         .into_iter()
-        .map(|sigmas| {
+        .map(|mut sigmas| {
             if sigmas.len() < MIN_BLOCKS {
-                plane
-            } else {
-                limit(sigmas)
+                return None;
             }
+            sigmas.sort_by(f64::total_cmp);
+            let (decile, quartile) = (sigmas[sigmas.len() / 10], sigmas[sigmas.len() / 4]);
+            let deviation = ((quartile - decile) / DECILE_TO_QUARTILE).max(quartile * white);
+            Some(quartile + FLAT_DEVIATIONS * deviation)
         })
         .collect();
     for index in 0..blocks.len() {
+        if !candidates[index] {
+            blocks[index].flat = false;
+            continue;
+        }
         let limit = limits[cell(index, &blocks[index])];
-        blocks[index].flat = limit.is_some_and(|limit| blocks[index].sigma <= limit);
+        blocks[index].flat = limit.is_none_or(|limit| blocks[index].sigma <= limit);
     }
 }
 
@@ -403,14 +526,20 @@ fn bin(index: f64) -> usize {
 
 /// The `(point value, RMS deviation)` of each intensity bin of the
 /// `(index, deviation)` blocks; the value is the mean index of the bin.
+/// Sparse bins below [`MIN_BIN_BLOCKS`] are dropped when another bin meets it.
 fn bin_noise(blocks: impl Iterator<Item = (f64, f64)>) -> Vec<(u8, f64)> {
     let mut sums = [(0.0, 0.0, 0usize); BINS];
     for (index, sigma) in blocks {
         let sum = &mut sums[bin(index)];
         *sum = (sum.0 + index, sum.1 + sigma * sigma, sum.2 + 1);
     }
+    let min_count = if sums.iter().any(|&(_, _, count)| count >= MIN_BIN_BLOCKS) {
+        MIN_BIN_BLOCKS
+    } else {
+        1
+    };
     sums.iter()
-        .filter(|&&(_, _, count)| count > 0)
+        .filter(|&&(_, _, count)| count >= min_count)
         .map(|&(index, energy, count)| {
             let count = count as f64;
             (

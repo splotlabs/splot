@@ -346,3 +346,41 @@ fn reduce_keeps_at_most_14_points() {
     let values: Vec<u32> = reduce(line).iter().map(|point| point.value).collect();
     assert_eq!(values, [0, 240]);
 }
+
+/// Strong edges and 2D texture across 85% of a frame do not inflate the
+/// estimated noise: the flatness filter isolates the few flat blocks and
+/// synthesizes their deviation within 15%.
+#[test]
+fn textured_frame_isolates_flat_noise() {
+    let chroma = PixelFormat::Yuv420;
+    let (mut frame, mut clean) = noisy_frame(BitDepth::Eight, chroma, (0.5, 0.3), |_, _| 3.0);
+    let mut planes = frame.planes().clone();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let (bx, by) = (x / 16, y / 16);
+            if bx < 2 && by < 4 {
+                continue;
+            }
+            let texture = if (bx + by) % 2 == 0 {
+                if (x % 4) < 2 { 50i32 } else { -50 }
+            } else if ((x / 2) + (y / 2)) % 2 == 0 {
+                40
+            } else {
+                -40
+            };
+            let idx = y * WIDTH + x;
+            planes[0][idx] = (i32::from(planes[0][idx]) + texture).clamp(0, 255) as u16;
+            clean[0][idx] = (i32::from(clean[0][idx]) + texture).clamp(0, 255) as u16;
+        }
+    }
+    let mut config = Config::new(WIDTH as u32, HEIGHT as u32);
+    config.chroma = chroma;
+    frame = SourceFrame::new(&config, 0, planes).unwrap();
+    let model = estimate(&frame, chroma).unwrap().unwrap();
+    let out = grained(BitDepth::Eight, chroma, &clean, &model);
+    let (measured, _) = measure(&out[0], &clean[0], (WIDTH, 16), 0..32, 1.0);
+    assert!(
+        (measured / 3.0 - 1.0).abs() < 0.15,
+        "textured frame luma sigma {measured} vs 3.0: {model:?}"
+    );
+}

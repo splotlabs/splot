@@ -10,7 +10,7 @@ use std::sync::Arc;
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameHeaderCore,
     FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
-    build_encoder_sequence_header, encode_film_grain_obu, encode_multi_frame_header_obu,
+    build_encoder_sequence_header, encode_multi_frame_header_obu,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, SequenceHeader, SuperblockSize,
@@ -103,6 +103,8 @@ pub(crate) struct IntraFrameCoder {
     /// The last committed key frame coded a film grain model, which the
     /// output frames after it apply.
     grain_active: bool,
+    /// Prepared `(grain_on, obu)` for the next key frame from its unfiltered source.
+    prepared_key_grain: Option<(bool, Vec<u8>)>,
     /// Key frames committed so far; their long-term ids cycle over it.
     key_frames: u32,
     /// Which temporal layers code warped motion, from the committed frames.
@@ -457,6 +459,7 @@ impl IntraFrameCoder {
             open_loop: crate::lookahead::OpenLoopMotion::new(),
             shown_existing: 0,
             grain_active: false,
+            prepared_key_grain: None,
             key_frames: 0,
             warp_gate: crate::warp::WarpGate::default(),
             slot_intra: Default::default(),
@@ -532,6 +535,7 @@ impl FrameCoder for IntraFrameCoder {
             self.key_frames = self.key_frames.wrapping_add(1);
             self.presentation.key(frame.display_index);
             self.grain_active = frame.film_grain_model;
+            self.prepared_key_grain = None;
         }
         self.references
             .update(&core, recon, &initial, &cdfs, &ccso_blocks, tlayer)
@@ -598,6 +602,17 @@ impl FrameCoder for IntraFrameCoder {
             tools.film_grain = grain::estimate(first, self.chroma)?.is_some();
         }
         self.set_tools(tools)
+    }
+
+    fn prepare_key_grain(&mut self, source: &SourceFrame) -> Result<()> {
+        if self.params.tools.film_grain {
+            self.prepared_key_grain = Some(grain::estimate_obu(
+                source,
+                self.chroma,
+                self.params.chroma,
+            )?);
+        }
+        Ok(())
     }
 }
 
@@ -845,19 +860,15 @@ impl IntraFrameCoder {
             return Ok((None, Vec::new()));
         }
         let (grain_on, obu) = if plan.frame_type == FrameType::Key {
-            match grain::estimate(source, self.chroma)? {
-                Some(model) => {
-                    let obu = encode_film_grain_obu(self.params.chroma, &model)
-                        .map_err(coding("film grain"))?;
-                    (true, obu)
-                }
-                None => (false, Vec::new()),
+            match &self.prepared_key_grain {
+                Some(prepared) => prepared.clone(),
+                None => grain::estimate_obu(source, self.chroma, self.params.chroma)?,
             }
         } else {
             (self.grain_active, Vec::new())
         };
-        let output = plan.show_frame || plan.implicit_output;
-        let seed = (grain_on && output).then(|| gop::coded_grain_seed(plan.frame_index));
+        let seed = (grain_on && (plan.show_frame || plan.implicit_output))
+            .then(|| gop::coded_grain_seed(plan.frame_index));
         Ok((seed, obu))
     }
 
