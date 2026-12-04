@@ -14,11 +14,12 @@ use fearless_simd::{
 };
 
 use super::distortion::add_squares;
-use super::load_u16_as_i32;
+use super::{fresh_lanes, last_group, load_u16_as_i32};
 
 const LANES: usize = 8;
 
 /// `Round2Signed(err * scale, shift)` (§ 4.7).
+#[cfg(test)]
 fn residual(err: i32, scale: i32, shift: u32) -> i32 {
     let value = err * scale;
     if shift == 0 {
@@ -32,6 +33,7 @@ fn residual(err: i32, scale: i32, shift: u32) -> i32 {
 
 /// Adds `(sample - src)^2` of `lr` (index 0) and of GDF at scales 1 to 4
 /// (indices 1 to 4) over `range`.
+#[cfg(test)]
 fn accumulate_samples(
     (lr, err, src): (&[u16], &[i16], &[u16]),
     range: core::ops::Range<usize>,
@@ -71,11 +73,15 @@ pub(crate) fn scale_sse_simd(
     (shift, max): (u32, u16),
     sums: &mut [u64; 5],
 ) {
-    dispatch!(Level::baseline(), simd => {
-        scale_sse_kernel(simd, (lr, err, src), (shift, max), sums);
-    });
+    let len = lr.len().min(err.len()).min(src.len());
+    let rows = (&lr[..len], &err[..len], &src[..len]);
+    dispatch!(Level::baseline(), simd => scale_sse_kernel(simd, rows, (shift, max), sums));
+    if !len.is_multiple_of(LANES) {
+        dispatch!(Level::baseline(), simd => scale_sse_last(simd, rows, (shift, max), sums));
+    }
 }
 
+/// The whole groups of [`scale_sse_simd`].
 #[inline]
 fn scale_sse_kernel<S: Simd>(
     simd: S,
@@ -83,42 +89,81 @@ fn scale_sse_kernel<S: Simd>(
     (shift, max): (u32, u16),
     sums: &mut [u64; 5],
 ) {
-    let len = lr.len().min(err.len()).min(src.len());
-    let half = if shift == 0 { 0 } else { 1 << (shift - 1) };
     let mut acc = [u64x4::splat(simd, 0); 5];
     let mut x = 0;
-    while x + LANES <= len {
+    while x + LANES <= lr.len() {
         let base = load_u16_as_i32(simd, &lr[x..]);
         let target = load_u16_as_i32(simd, &src[x..]);
-        let (lo, hi) = i16x8::from_slice(simd, &err[x..x + LANES]).widen();
-        let e = lo.combine(hi);
-        let bias = (e >> 31) + half;
-        let square = |acc: &mut u64x4<S>, sample: i32x8<S>| {
-            add_squares(acc, (sample - target).unsigned_abs());
-        };
-        square(&mut acc[0], base);
-        for scale in 1..=4 {
-            let value = e * scale;
-            let rounded = if shift == 0 {
-                value
-            } else {
-                (value + bias) >> shift
-            };
-            square(
-                &mut acc[scale as usize],
-                (base + rounded).clamp(0, i32::from(max)),
-            );
-        }
+        let e = widen(i16x8::from_slice(simd, &err[x..x + LANES]));
+        add_scales(&mut acc, (base, e, target), (shift, max));
         x += LANES;
     }
     for (sum, acc) in sums.iter_mut().zip(acc) {
         *sum += acc.reduce_sum();
     }
-    accumulate_samples((lr, err, src), x..len, (shift, max), sums);
+}
+
+/// The final group of [`scale_sse_simd`], with the lanes an earlier group
+/// took cleared: zero samples, targets and errors add nothing.
+#[inline]
+fn scale_sse_last<S: Simd>(
+    simd: S,
+    (lr, err, src): (&[u16], &[i16], &[u16]),
+    (shift, max): (u32, u16),
+    sums: &mut [u64; 5],
+) {
+    let mut acc = [u64x4::splat(simd, 0); 5];
+    let keep = i32x8::load_array(simd, fresh_lanes(lr.len() % LANES));
+    let group = |row: &[u16]| load_u16_as_i32(simd, last_group(row, &mut [0; LANES]));
+    let e = i16x8::load_array_ref(simd, last_group(err, &mut [0; LANES]));
+    let lanes = (group(lr) & keep, widen(e) & keep, group(src) & keep);
+    add_scales(&mut acc, lanes, (shift, max));
+    for (sum, acc) in sums.iter_mut().zip(acc) {
+        *sum += acc.reduce_sum();
+    }
+}
+
+/// The `i16` lanes of `e` in `i32` lanes.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn widen<S: Simd>(e: i16x8<S>) -> i32x8<S> {
+    let (lo, hi) = e.widen();
+    lo.combine(hi)
+}
+
+/// Adds the squared errors of eight lanes of `lr` (`base`) and of GDF at the
+/// four scales to `acc`.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn add_scales<S: Simd>(
+    acc: &mut [u64x4<S>; 5],
+    (base, e, target): (i32x8<S>, i32x8<S>, i32x8<S>),
+    (shift, max): (u32, u16),
+) {
+    let half = if shift == 0 { 0 } else { 1 << (shift - 1) };
+    let bias = (e >> 31) + half;
+    add_squares(&mut acc[0], (base - target).unsigned_abs());
+    for scale in 1..=4 {
+        let value = e * scale;
+        let rounded = if shift == 0 {
+            value
+        } else {
+            (value + bias) >> shift
+        };
+        let sample = (base + rounded).clamp(0, i32::from(max));
+        add_squares(&mut acc[scale as usize], (sample - target).unsigned_abs());
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::{tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -171,5 +216,24 @@ mod tests {
         let mut sums = [0; 5];
         scale_sse_simd((&[250; 9], &[40; 9], &[255; 9]), (4, 255), &mut sums);
         assert_eq!(sums, [9 * 25, 9 * 4, 0, 0, 0]);
+    }
+
+    #[test]
+    fn simd_matches_scalar_at_every_tail_length() {
+        for bits in [8u32, 10] {
+            let max = ((1u32 << bits) - 1) as u16;
+            for len in tail_lengths(LANES) {
+                let lr = test_samples(len, bits, 1);
+                let err: Vec<i16> = test_samples(len + 1, 7, 2)
+                    .iter()
+                    .map(|&e| e as i16 - 60)
+                    .collect();
+                let src = test_samples(len + 2, bits, 3);
+                let (mut simd, mut scalar) = ([3u64; 5], [3u64; 5]);
+                scale_sse_simd((&lr, &err, &src), (12 - bits, max), &mut simd);
+                scale_sse_scalar((&lr, &err, &src), (12 - bits, max), &mut scalar);
+                assert_eq!(simd, scalar, "{bits}-bit, {len}");
+            }
+        }
     }
 }
