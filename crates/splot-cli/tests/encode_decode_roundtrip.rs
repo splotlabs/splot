@@ -929,3 +929,151 @@ fn frame_metadata_flags_write_metadata_obus() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// `--preset-set layer_records=1` and `layer_records=2` pass `validate --strict`
+/// (including with temporal layers, `--multi-frame-header`, and `--decoder-model`),
+/// `decode --operating-point local:0:0:N` selects layers `0..=N`, and `--still`
+/// refuses `layer_records > 0`.
+#[test]
+fn layer_records_streams_validate_strict_and_select_operating_points() {
+    let frames = 18;
+    let (y4m, _) = synthetic_y4m(8, YUV420, frames);
+    let input = temp_input("y4m", &y4m);
+    let ivf = temp_output("ivf");
+    let raw = temp_output("yuv");
+    let (input_s, ivf_s, raw_s) = (
+        input.to_str().unwrap(),
+        ivf.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    );
+    let frame_bytes = 72 * 24 + 2 * 36 * 12;
+
+    for extra in [
+        &["--preset-set", "layer_records=1", "--keyint", "8"][..],
+        &[
+            "--preset-set",
+            "layer_records=2",
+            "--multi-frame-header",
+            "--keyint",
+            "8",
+        ][..],
+        &[
+            "--preset-set",
+            "layer_records=2",
+            "--decoder-model",
+            "--timing-info",
+            "--rc",
+            "cbr",
+            "--bitrate",
+            "500",
+            "--level",
+            "4.0",
+            "--tier",
+            "high",
+            "--keyint",
+            "8",
+        ][..],
+    ] {
+        let mut args = vec!["encode", input_s, "-o", ivf_s];
+        args.extend_from_slice(extra);
+        let enc = splot(&args);
+        assert!(enc.status.success(), "{extra:?}: {enc:?}");
+        let val = splot(&["validate", "--strict", ivf_s]);
+        assert!(val.status.success(), "{extra:?}: {val:?}");
+    }
+
+    let enc = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--keyint",
+        "12",
+        "--preset-set",
+        "layer_records=2",
+        "--preset-set",
+        "max_tlayer_id=2",
+        "--preset-set",
+        "implicit_output=true",
+    ]);
+    assert!(enc.status.success(), "{enc:?}");
+    let val = splot(&["validate", "--strict", ivf_s]);
+    assert!(val.status.success(), "{val:?}");
+
+    let raw_ref = temp_output("yuv");
+    let raw_ref_s = raw_ref.to_str().unwrap();
+    let full = splot(&[
+        "decode",
+        ivf_s,
+        "--output",
+        raw_ref_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(full.status.success(), "default decode: {full:?}");
+    let full_bytes = std::fs::read(&raw_ref).unwrap();
+    assert_eq!(full_bytes.len(), frames * frame_bytes);
+
+    let mut sizes = Vec::new();
+    for n in 0..=2u8 {
+        let op = format!("local:0:0:{n}");
+        let dec = splot(&[
+            "decode",
+            ivf_s,
+            "--operating-point",
+            &op,
+            "--output",
+            raw_s,
+            "--output-format",
+            "raw",
+        ]);
+        assert!(dec.status.success(), "{op}: {dec:?}");
+        let op_bytes = std::fs::read(&raw).unwrap();
+        assert_eq!(op_bytes.len() % frame_bytes, 0, "{op}: partial frame");
+
+        let layer = n.to_string();
+        let ref_dec = splot(&[
+            "decode",
+            ivf_s,
+            "--temporal-layer",
+            &layer,
+            "--output",
+            raw_ref_s,
+            "--output-format",
+            "raw",
+        ]);
+        assert!(
+            ref_dec.status.success(),
+            "--temporal-layer {n}: {ref_dec:?}"
+        );
+        let ref_bytes = std::fs::read(&raw_ref).unwrap();
+        assert_eq!(
+            op_bytes, ref_bytes,
+            "{op} decoded bytes differ from --temporal-layer {n}"
+        );
+        if n == 2 {
+            assert_eq!(op_bytes, full_bytes, "{op} differs from full decode");
+        }
+        sizes.push(op_bytes.len() / frame_bytes);
+    }
+    assert!(
+        sizes[0] > 0 && sizes[0] < sizes[1] && sizes[1] < sizes[2],
+        "{sizes:?}"
+    );
+    assert_eq!(sizes[2], frames);
+
+    let still = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--still",
+        "--preset-set",
+        "layer_records=1",
+    ]);
+    assert_eq!(still.status.code(), Some(2), "{still:?}");
+
+    for path in [input, ivf, raw, raw_ref] {
+        let _ = std::fs::remove_file(path);
+    }
+}

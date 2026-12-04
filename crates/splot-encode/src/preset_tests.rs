@@ -145,6 +145,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         );
         assert!(fast.opfl <= slow.opfl);
         assert!(fast.tip_refinemv <= slow.tip_refinemv);
+        assert!(fast.layer_records <= slow.layer_records);
         assert!(
             fast.inter_tx_split == 0
                 || (slow.inter_tx_split != 0 && fast.inter_tx_split >= slow.inter_tx_split)
@@ -344,6 +345,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("compound_types", "4")], "compound_types"),
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
         (&[("intrabc_inter", "1")], "intrabc_inter"),
+        (&[("layer_records", "3")], "layer_records"),
     ] {
         let mut params = PRESETS[6];
         for (name, value) in overrides {

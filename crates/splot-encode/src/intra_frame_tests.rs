@@ -1729,12 +1729,12 @@ fn inter_stream_of(
     let (tile, recon) = writer.finish().unwrap();
     let unit = plan
         .temporal_unit(
-            &coder.sequence,
-            &coder.view,
+            (&coder.sequence, &coder.view),
             &coder.references,
             (qindex, &filters, tools),
             &core,
-            (&[&tile], &[], 1),
+            (&[&tile], 1),
+            (&[], &[]),
         )
         .unwrap();
     let planes = visible_planes(&recon).unwrap();
@@ -2261,6 +2261,8 @@ mod intra_tools;
 mod intrabc_inter;
 #[path = "intra_frame_large_inter_tests.rs"]
 mod large_inter;
+#[path = "intra_frame_layer_records_tests.rs"]
+mod layer_records;
 #[path = "intra_frame_level_tests.rs"]
 mod level;
 #[path = "intra_frame_lossless_tests.rs"]

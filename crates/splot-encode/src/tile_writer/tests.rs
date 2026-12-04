@@ -117,6 +117,7 @@ impl Case {
                 num_units_in_decoding_tick: None,
                 decoder_model_info: None,
                 max_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+                seq_lcr_id: splot_core::headers::sequence::LcrId::from_bits(0),
             },
             max_level: 12,
             chroma: ChromaFormatIdc::Yuv420,
@@ -768,7 +769,8 @@ fn encode_case(
         assert!(writer.syntax().coded_segment_ids() > 0);
     }
     let (tile, recon) = writer.finish().unwrap();
-    let unit = encode_key_frame_temporal_unit(&seq, &core, true, (&[&tile], 1), &[]).unwrap();
+    let unit =
+        encode_key_frame_temporal_unit(&seq, &core, true, (&[&tile], 1), (&[], &[])).unwrap();
     (unit, recon, modes, coder.coverage)
 }
 
@@ -1756,7 +1758,8 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
         )
         .unwrap();
     let (tile, recon) = writer.finish().unwrap();
-    let unit = encode_key_frame_temporal_unit(&seq, &core, true, (&[&tile], 1), &[]).unwrap();
+    let unit =
+        encode_key_frame_temporal_unit(&seq, &core, true, (&[&tile], 1), (&[], &[])).unwrap();
     let view = recon.as_frame_ref();
     let expected = raw_bytes(
         [PlaneId::Y, PlaneId::U, PlaneId::V]

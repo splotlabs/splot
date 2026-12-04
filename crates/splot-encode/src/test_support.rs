@@ -75,9 +75,22 @@ pub(crate) fn avm_decoder() -> Option<PathBuf> {
 pub(crate) fn avm_decode(
     avmdec: &Path,
     units: &[Vec<u8>],
+    size: (u32, u32),
+    bit_depth: BitDepth,
+    name: &str,
+) -> Vec<u8> {
+    avm_decode_with_args(avmdec, units, size, bit_depth, name, &[])
+}
+
+/// Like [`avm_decode`], passing `extra_args` to `avmdec` (for example
+/// `--select-local-ops=0,0,N`).
+pub(crate) fn avm_decode_with_args(
+    avmdec: &Path,
+    units: &[Vec<u8>],
     (width, height): (u32, u32),
     bit_depth: BitDepth,
     name: &str,
+    extra_args: &[&str],
 ) -> Vec<u8> {
     let delimiter = splot_core::headers::frame::encode_temporal_delimiter_obu().unwrap();
     let mut records: Vec<Vec<u8>> = Vec::new();
@@ -113,6 +126,7 @@ pub(crate) fn avm_decode(
         .arg(&input)
         .arg("--rawvideo")
         .arg(format!("--output-bit-depth={}", bit_depth.bits()))
+        .args(extra_args)
         .arg("-o")
         .arg(&output)
         .stdout(Stdio::null())

@@ -177,18 +177,19 @@ impl GopFrame {
     /// The OBUs of the frame `core` built by [`Self::header`] with
     /// `(qindex, filters, tools)`, whose `tile_groups` tile groups carry
     /// `tiles`, after a temporal delimiter when the frame opens its temporal
-    /// unit; a key frame repeats the sequence header, followed by `key_obus`,
-    /// its content interpretation, metadata and film grain OBUs; an inter
-    /// frame codes `key_obus`, its frame metadata, before its frame OBUs. The
-    /// header codes the smallest `TileSizeBytes` that fits the tiles.
+    /// unit; a key frame writes `pre_seq_obus` (LCR and OPS, § 7.3.6), repeats
+    /// the sequence header, and writes `key_obus`, its content interpretation,
+    /// metadata and film grain OBUs; an inter frame codes `key_obus`, its
+    /// frame metadata, before its frame OBUs. The header codes the smallest
+    /// `TileSizeBytes` that fits the tiles.
     pub(crate) fn temporal_unit(
         &self,
-        seq: &SequenceHeader,
-        view: &CoreSeqView,
+        (seq, view): (&SequenceHeader, &CoreSeqView),
         refs: &EncoderReferences,
         (qindex, filters, (tx, compound, mv_tools, layout)): (u32, &FrameFilterParams, FrameTools),
         core: &FrameHeaderCore,
-        (tiles, key_obus, tile_groups): (&[&[u8]], &[u8], u32),
+        (tiles, tile_groups): (&[&[u8]], u32),
+        (pre_seq_obus, key_obus): (&[u8], &[u8]),
     ) -> Result<Vec<u8>> {
         let longest = tiles.split_last().map_or(0, |(_, rest)| {
             rest.iter()
@@ -218,7 +219,7 @@ impl GopFrame {
                 &core,
                 true,
                 (tiles, tile_groups),
-                key_obus,
+                (pre_seq_obus, key_obus),
             )
             .map_err(header_error);
         }
