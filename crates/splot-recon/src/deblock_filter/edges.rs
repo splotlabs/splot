@@ -1502,15 +1502,11 @@ mod avx2 {
                     ),
                     q_clamp,
                 );
-                let ramp = |weight| {
-                    _mm256_srai_epi16::<1>(_mm256_add_epi16(
-                        _mm256_mulhi_epi16(delta, weight),
-                        one_v,
-                    ))
-                };
+                let ramp = |weight| _mm256_mulhrs_epi16(delta, weight);
                 for j in 0..super::chunk_writes(reach) {
-                    let pos = _mm256_andnot_si256(lossless_curr, table(token, RAMP[j], pos_bytes));
-                    let neg = _mm256_andnot_si256(lossless_prev, table(token, RAMP[j], neg_bytes));
+                    let quarter = RAMP[j].map(|weight| weight / 4);
+                    let pos = _mm256_andnot_si256(lossless_curr, table(token, quarter, pos_bytes));
+                    let neg = _mm256_andnot_si256(lossless_prev, table(token, quarter, neg_bytes));
                     $rows[REACH + j] = _mm256_sub_epi16($rows[REACH + j], ramp(pos));
                     $rows[REACH - 1 - j] = _mm256_add_epi16($rows[REACH - 1 - j], ramp(neg));
                 }
