@@ -14,7 +14,7 @@
 //! the scaled noise fits `i16` lanes: a table value is at most 255 and the
 //! grain lies in `GrainMin..=GrainMax`, so `|scale * noise| <= 32640`.
 
-use fearless_simd::{Simd, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32, u16x16};
+use fearless_simd::{Simd, i16x8, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32, u16x16};
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 
@@ -334,6 +334,7 @@ fn synthesize<S: Simd, T: ReconSample>(
     for luma_num in 0..stripe_count(geometry.heights[0], luma_size) {
         let current = luma_num & 1;
         fill_stripe(
+            simd,
             &mut stripes[current],
             luma_num,
             geometry,
@@ -946,7 +947,8 @@ fn stripe_row_slice(stripe: &[i16], stripe_width: usize, row: usize, width: usiz
 }
 
 #[expect(clippy::too_many_arguments)]
-fn fill_stripe(
+fn fill_stripe<S: Simd>(
+    simd: S,
     stripe: &mut Stripe,
     luma_num: usize,
     geometry: &GrainGeometry,
@@ -975,6 +977,7 @@ fn fill_stripe(
         let _ = rng.get(1);
         for plane in (0..stripe.planes.len()).filter(|&plane| active[plane]) {
             fill_stripe_plane(
+                simd,
                 stripe,
                 plane,
                 block_x,
@@ -991,7 +994,8 @@ fn fill_stripe(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn fill_stripe_plane(
+fn fill_stripe_plane<S: Simd>(
+    simd: S,
     stripe: &mut Stripe,
     plane: usize,
     block_x: usize,
@@ -1041,14 +1045,14 @@ fn fill_stripe_plane(
             _ if plane_sub_x == 0 => &[[27, 17], [17, 27]],
             _ => &[[23, 22]],
         },
-        range: (grain_min, grain_max),
+        range: (grain_min as i16, grain_max as i16),
     };
     let target = &mut stripe.planes[plane];
     match block_width {
-        34 => block.copy::<34>(target),
-        18 => block.copy::<18>(target),
-        17 => block.copy::<17>(target),
-        _ => block.copy::<9>(target),
+        34 => block.copy::<S, 34>(simd, target),
+        18 => block.copy::<S, 18>(simd, target),
+        17 => block.copy::<S, 17>(simd, target),
+        _ => block.copy::<S, 9>(simd, target),
     }
 }
 
@@ -1062,43 +1066,55 @@ struct GrainBlock<'a> {
     stripe_width: usize,
     target: usize,
     rows: usize,
-    /// `[old, new]` weights of the leading overlap columns.
-    blend: &'static [[i32; 2]],
-    range: (i32, i32),
+    /// `[old, new]` weights of the leading overlap columns, at most two.
+    blend: &'static [[i16; 2]],
+    range: (i16, i16),
 }
 
 impl GrainBlock<'_> {
     /// Copies the block with its § 7.21.7.5 width as a constant, so each row
-    /// copy inlines.
+    /// copy inlines. The overlap columns of a row are the leading lanes of
+    /// one multiply-add over interleaved old and new samples: a lane past
+    /// them takes weights `[0, 32]`, which return the new sample.
     #[inline]
-    fn copy<const WIDTH: usize>(&self, stripe: &mut [i16]) {
-        let (Some(template), Some(stripe)) = (
-            self.template.get(self.source..),
-            stripe.get_mut(self.target..),
-        ) else {
-            return;
-        };
-        let rows = template
-            .chunks(self.template_width)
-            .zip(stripe.chunks_mut(self.stripe_width))
-            .take(self.rows);
-        for (source, target) in rows {
-            let (Some(source), Some(target)) = (
-                source.first_chunk::<WIDTH>(),
-                target.first_chunk_mut::<WIDTH>(),
-            ) else {
-                return;
-            };
-            let old = [target[0], target[1]];
-            *target = *source;
-            for (col, [old_weight, new_weight]) in self.blend.iter().enumerate() {
-                let sample = round2(
-                    i32::from(old[col]) * old_weight + i32::from(source[col]) * new_weight,
-                    5,
-                );
-                target[col] = sample.clamp(self.range.0, self.range.1) as i16;
+    fn copy<S: Simd, const WIDTH: usize>(&self, simd: S, stripe: &mut [i16]) {
+        splot_core::in_scope!(simd, {
+            let mut weights = [0, 32, 0, 32, 0, 32, 0, 32];
+            let (mut low, mut high) = ([i16::MIN; 8], [i16::MAX; 8]);
+            for (col, pair) in self.blend.iter().enumerate().take(2) {
+                [weights[2 * col], weights[2 * col + 1]] = *pair;
+                (low[col], high[col]) = self.range;
             }
-        }
+            let weights = i16x8::load_array(simd, weights);
+            let (low, high) = (i16x8::load_array(simd, low), i16x8::load_array(simd, high));
+            for row in 0..self.rows {
+                let source = self.template.get(self.source + row * self.template_width..);
+                let target = stripe.get_mut(self.target + row * self.stripe_width..);
+                let (Some(source), Some(target)) = (
+                    source.and_then(<[i16]>::first_chunk::<WIDTH>),
+                    target.and_then(<[i16]>::first_chunk_mut::<WIDTH>),
+                ) else {
+                    return;
+                };
+                let blended = match (target.first_chunk::<8>(), source.first_chunk::<8>()) {
+                    (Some(old), Some(new)) if !self.blend.is_empty() => {
+                        let (old, new) =
+                            (i16x8::load_array(simd, *old), i16x8::load_array(simd, *new));
+                        let sums =
+                            simd.pairwise_dot_product_i16x8(simd.zip_low_i16x8(old, new), weights);
+                        let sums = (sums + 16) >> 5;
+                        Some(simd.narrow_i32x4(sums, sums).max(low).min(high).to_array())
+                    }
+                    _ => None,
+                };
+                *target = *source;
+                if let (Some([a, b, c, d, ..]), Some(head)) =
+                    (blended, target.first_chunk_mut::<4>())
+                {
+                    *head = [a, b, c, d];
+                }
+            }
+        });
     }
 }
 

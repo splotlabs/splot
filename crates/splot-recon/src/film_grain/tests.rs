@@ -8,10 +8,10 @@ use splot_core::types::ObuType;
 
 use super::template::tests::scalar_templates;
 use super::{
-    ActiveFilmGrain, GrainDestination, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain,
-    apply_film_grain_into_with, fill_stripe, init_scaling_lut, output_ranges, plane_axis_lengths,
-    plane_from_visible, round2, scale_lut, scaling_points_for_plane, stripe_count,
-    stripe_row_slice,
+    ActiveFilmGrain, GrainBlock, GrainDestination, GrainGeometry, SCALING_LUT_LEN, Stripe,
+    apply_film_grain, apply_film_grain_into_with, fill_stripe, init_scaling_lut, output_ranges,
+    plane_axis_lengths, plane_from_visible, round2, scale_lut, scaling_points_for_plane,
+    stripe_count, stripe_row_slice,
 };
 use crate::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
@@ -634,16 +634,19 @@ fn reference_output<T: ReconSample>(
     let mut noise: Vec<Vec<Vec<i32>>> = (0..num_planes).map(|_| Vec::new()).collect();
     for luma_num in 0..stripe_count(height, luma_size) {
         let current = luma_num & 1;
-        fill_stripe(
-            &mut stripes[current],
-            luma_num,
-            &geometry,
-            [true; 3],
-            luma_size,
-            &grain,
-            &templates,
-            range,
-        );
+        splot_core::with_simd!(crate::test_backend(), simd => {
+            fill_stripe(
+                simd,
+                &mut stripes[current],
+                luma_num,
+                &geometry,
+                [true; 3],
+                luma_size,
+                &grain,
+                &templates,
+                range,
+            );
+        });
         for (plane, noise) in noise.iter_mut().enumerate() {
             let plane_sub_y = if plane > 0 { sub_y } else { 0 };
             let shift = 4 + usize::from(model.film_grain_block_size) - plane_sub_y;
@@ -772,6 +775,71 @@ fn reference_output<T: ReconSample>(
         .flatten()
         .map(|sample| sample as u16)
         .collect()
+}
+
+/// [`GrainBlock::copy`] of `block` over `stripe`, one sample at a time.
+fn scalar_block_copy(block: &GrainBlock<'_>, width: usize, stripe: &mut [i16]) {
+    for row in 0..block.rows {
+        let source = &block.template[block.source + row * block.template_width..][..width];
+        let target = &mut stripe[block.target + row * block.stripe_width..][..width];
+        for (col, (slot, &new)) in target.iter_mut().zip(source).enumerate() {
+            *slot = match block.blend.get(col) {
+                Some(&[old_weight, new_weight]) => {
+                    let sum = i32::from(*slot) * i32::from(old_weight)
+                        + i32::from(new) * i32::from(new_weight);
+                    round2(sum, 5).clamp(block.range.0.into(), block.range.1.into()) as i16
+                }
+                None => new,
+            };
+        }
+    }
+}
+
+#[test]
+fn grain_block_copy_matches_the_scalar_overlap() {
+    fn check<const WIDTH: usize>(rng: &mut TestRng, extreme: bool) {
+        const BLENDS: [&[[i16; 2]]; 3] = [&[], &[[23, 22]], &[[27, 17], [17, 27]]];
+        let (template_width, stripe_width, rows) = (WIDTH + 13, WIDTH + 7, 5);
+        for (bits, blend) in [8u8, 10, 12]
+            .into_iter()
+            .flat_map(|bits| BLENDS.map(|blend| (bits, blend)))
+        {
+            let range = (-(1i16 << (bits - 1)), (1i16 << (bits - 1)) - 1);
+            let mut sample = || match (extreme, rng.next() % 3) {
+                (true, 0) => range.0,
+                (true, 1) => range.1,
+                _ => (rng.next() % (1 << bits)) as i16 + range.0,
+            };
+            let template: Vec<i16> = (0..template_width * rows + 3).map(|_| sample()).collect();
+            let stripe: Vec<i16> = (0..stripe_width * rows + 2).map(|_| sample()).collect();
+            let block = GrainBlock {
+                template: &template,
+                template_width,
+                source: 3,
+                stripe_width,
+                target: 2,
+                rows,
+                blend,
+                range,
+            };
+            let (mut actual, mut expected) = (stripe.clone(), stripe);
+            splot_core::with_simd!(crate::test_backend(), simd => {
+                block.copy::<_, WIDTH>(simd, &mut actual);
+            });
+            scalar_block_copy(&block, WIDTH, &mut expected);
+            assert_eq!(
+                actual, expected,
+                "width {WIDTH}, {bits} bits, blend {blend:?}"
+            );
+        }
+    }
+    let mut rng = TestRng(0x7c15_9e37_79b9_4a2d);
+    for extreme in [false, true] {
+        check::<9>(&mut rng, extreme);
+        check::<17>(&mut rng, extreme);
+        check::<18>(&mut rng, extreme);
+        check::<34>(&mut rng, extreme);
+    }
 }
 
 #[test]
