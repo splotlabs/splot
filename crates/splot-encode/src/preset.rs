@@ -1322,6 +1322,13 @@ impl PresetParams {
             " (1, a RAS frame, needs long_term_id_bits > 0 for the key frame's id, so \
              open_loop_key > 0 refuses it)",
         ))?;
+        let switch_kind = crate::gop::SwitchKind::from_preset(self.switch_type).map_err(|_| {
+            PresetError::OutOfRange {
+                field: "switch_type",
+                value: self.switch_type.into(),
+                allowed: "0..=2".to_owned(),
+            }
+        })?;
         for mini_gop in [self.mini_gop_size, self.bitrate_mini_gop_size] {
             let slots = match self.num_ref_frames {
                 0 => 8,
@@ -1331,7 +1338,7 @@ impl PresetParams {
                 let mut probe = crate::gop::GopPlanner::new(core::num::NonZeroU32::MAX, mini_gop)
                     .with_ref_slots(slots)
                     .with_max_tlayer_id(max_tlayer_id)
-                    .with_switch_frames(self.switch_frames, self.switch_type);
+                    .with_switch_frames(self.switch_frames, switch_kind);
                 (0..plans).all(|_| {
                     let len = probe.next_len(usize::MAX, true).unwrap_or(1);
                     probe.plan(len).is_ok()

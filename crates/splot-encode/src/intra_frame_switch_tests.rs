@@ -198,8 +198,9 @@ fn planned_stream(
         _ => 150,
     };
     let mut coder = IntraFrameCoder::with_preset(config, &preset).unwrap();
+    let switch_kind = SwitchKind::from_preset(preset.switch_type).unwrap();
     let mut planner = GopPlanner::new(config.keyint, preset.mini_gop_size)
-        .with_switch_frames(preset.switch_frames, preset.switch_type);
+        .with_switch_frames(preset.switch_frames, switch_kind);
     let (mut units, mut recons, mut frames) = (Vec::new(), BTreeMap::new(), Vec::new());
     let mut queued = count;
     while let Some(len) = planner.next_len(queued, true) {

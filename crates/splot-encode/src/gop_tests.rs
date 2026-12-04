@@ -580,7 +580,7 @@ fn coded_frames(mut planner: GopPlanner, frames: u64) -> Vec<GopFrame> {
 fn every_second_mini_gop_opens_with_a_switch_frame() {
     let planner = GopPlanner::new(NonZeroU32::new(24).unwrap(), 4)
         .with_intra_only(1)
-        .with_switch_frames(2, 0);
+        .with_switch_frames(2, SwitchKind::Switch);
     let frames = coded_frames(planner, 24);
     let shown = |pick: fn(&GopFrame) -> bool| -> Vec<u64> {
         frames
@@ -604,7 +604,8 @@ fn every_second_mini_gop_opens_with_a_switch_frame() {
 /// slot.
 #[test]
 fn ras_frames_keep_only_the_key_frame() {
-    let planner = GopPlanner::new(NonZeroU32::new(24).unwrap(), 4).with_switch_frames(2, 1);
+    let planner =
+        GopPlanner::new(NonZeroU32::new(24).unwrap(), 4).with_switch_frames(2, SwitchKind::Ras);
     let frames = coded_frames(planner, 30);
     let ras: Vec<usize> = (0..frames.len())
         .filter(|&at| frames[at].switch == Some(SwitchKind::Ras))
@@ -726,7 +727,7 @@ fn restricted_switch_frames_restart_the_order_hint() {
         .flat_map(|size| [(size, false), (size, true)])
     {
         let mut planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop_size)
-            .with_switch_frames(2, 2)
+            .with_switch_frames(2, SwitchKind::Restricted)
             .with_implicit_output(implicit)
             .with_max_tlayer_id(if implicit { 2 } else { 0 });
         let (mut queued, mut base, mut switches) = (400, 0, 0);
@@ -772,4 +773,5 @@ fn restricted_switch_frames_restart_the_order_hint() {
             "mini-GOP {mini_gop_size}: {switches} switches"
         );
     }
+    assert!(SwitchKind::from_preset(3).is_err());
 }

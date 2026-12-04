@@ -125,6 +125,20 @@ pub(crate) enum SwitchKind {
     Restricted,
 }
 
+impl SwitchKind {
+    /// Parses a `PresetParams::switch_type` value (`0..=2`).
+    pub(crate) fn from_preset(switch_type: u8) -> Result<Self> {
+        match switch_type {
+            0 => Ok(Self::Switch),
+            1 => Ok(Self::Ras),
+            2 => Ok(Self::Restricted),
+            _ => Err(Error::Unsupported {
+                what: "switch_type",
+            }),
+        }
+    }
+}
+
 /// One step of the coding order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GopStep {
@@ -257,18 +271,13 @@ impl GopPlanner {
     }
 
     /// The planner that codes the layer-0 frame of every `every`th mini-GOP,
-    /// other than one of an open-loop key frame, as a switch frame: with
-    /// `switch_type = 0` an `OBU_SWITCH`, `1` an `OBU_RAS_FRAME`, else a
-    /// restricted `OBU_SWITCH`; `0` never codes one. Such a mini-GOP codes
-    /// no intra-only frame.
-    pub(crate) fn with_switch_frames(self, every: u8, switch_type: u8) -> Self {
+    /// other than one of an open-loop key frame, as a switch frame of
+    /// `switch_kind`; `0` never codes one. Such a mini-GOP codes no
+    /// intra-only frame.
+    pub(crate) fn with_switch_frames(self, every: u8, switch_kind: SwitchKind) -> Self {
         Self {
             switch_frames: u64::from(every),
-            switch_kind: match switch_type {
-                0 => SwitchKind::Switch,
-                1 => SwitchKind::Ras,
-                _ => SwitchKind::Restricted,
-            },
+            switch_kind,
             ..self
         }
     }
