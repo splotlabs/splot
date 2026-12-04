@@ -1754,7 +1754,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                     if lead == 0 {
                         return P::load_halves(simd, taps).0 * weights[1] as u16;
                     }
-                    let acc = if F >= RUNTIME_WEIGHTS {
+                    if F >= RUNTIME_WEIGHTS {
                         let (low, high) = P::load_halves(simd, &taps[1..]);
                         let centre = simd.unzip_low_u16x8(low, high);
                         let mut acc = centre * weights[1] as u16;
@@ -1807,10 +1807,8 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                             acc += simd.pairwise_dot_product_i16x16(pairs(0), left.bitcast());
                         }
                         let (low, high) = simd.split_i32x8(acc);
-                        let acc = low.saturating_narrow(high).bitcast::<u16x8<S>>();
-                        acc
-                    };
-                    acc
+                        low.saturating_narrow(high).bitcast::<u16x8<S>>()
+                    }
                 }
             };
             let [top, middle, bottom] = self.weights();
