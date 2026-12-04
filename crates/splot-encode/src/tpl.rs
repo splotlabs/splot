@@ -232,7 +232,7 @@ fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> BTreeM
             .get(&node.frame.display_index)
             .cloned()
             .unwrap_or_else(|| vec![0; blocks]);
-        kernels().tpl_propagate(&node.intra, &node.best, &own, noise, &mut amounts);
+        crate::kernels::tpl::propagate(&node.intra, &node.best, &own, noise, &mut amounts);
         for (index, sources) in node.source.iter().enumerate() {
             let count = sources.iter().flatten().count() as u64;
             for &(reference, mv) in sources.iter().flatten() {

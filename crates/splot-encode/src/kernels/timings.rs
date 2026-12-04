@@ -269,20 +269,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "tcq_step",
         kernels.tcq_step(&[80; tcq::STATES], &branches, 300)
     );
-    let received: Vec<_> = prediction_row.iter().map(|&x| u64::from(x) * 2).collect();
-    let mut output = [0; 256];
-    for (name, blocks) in [("tpl_propagate", 256), ("tpl_propagate/45", 45)] {
-        time!(
-            name,
-            kernels.tpl_propagate(
-                &rows[..blocks],
-                &rows[256..][..blocks],
-                &received[..blocks],
-                16,
-                &mut output[..blocks]
-            )
-        );
-    }
     if depth == BitDepth::Eight {
         let plane: Vec<_> = src.iter().map(|&x| x as u8).collect();
         let reference: Vec<_> = pred.iter().map(|&x| x as u8).collect();
@@ -350,6 +336,27 @@ fn standalone(depth: BitDepth) {
         ($name:expr, $body:expr) => {
             measure(&format!("encode/{}/{}", depth.bits(), $name), || $body);
         };
+    }
+    let costs: Vec<_> = samples(512, depth, 1)
+        .iter()
+        .map(|&x| u32::from(x))
+        .collect();
+    let received: Vec<_> = samples(256, depth, 7)
+        .iter()
+        .map(|&x| u64::from(x) * 2)
+        .collect();
+    let mut amounts = [0; 256];
+    for (name, blocks) in [("tpl_propagate", 256), ("tpl_propagate/45", 45)] {
+        time!(
+            name,
+            tpl::propagate(
+                &costs[..blocks],
+                &costs[256..][..blocks],
+                &received[..blocks],
+                16,
+                &mut amounts[..blocks]
+            )
+        );
     }
     for (width, edge_case, band_case) in [
         (256, "ccso", "ccso_bo"),

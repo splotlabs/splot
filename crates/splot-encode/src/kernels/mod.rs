@@ -28,7 +28,7 @@ mod quantize;
 pub(crate) mod rdoq;
 pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
-mod tpl;
+pub(crate) mod tpl;
 pub(crate) mod wiener;
 
 use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdWiden as _};
@@ -337,16 +337,6 @@ pub(crate) trait EncoderKernels: Sync {
         lambda: u64,
     ) -> tcq::Survivors;
 
-    /// The amount each block of a temporal-model frame passes to its
-    /// references ([`tpl::propagate`]).
-    fn tpl_propagate(
-        &self,
-        intra: &[u32],
-        best: &[u32],
-        received: &[u64],
-        noise: u32,
-        out: &mut [u64],
-    );
     /// The 8x8 SADs of a block grid at four horizontal positions
     /// ([`motion::sad8x8_x4_simd`]).
     fn sad8x8_x4(
@@ -557,17 +547,6 @@ impl EncoderKernels for ScalarKernels {
         tcq::step_scalar(prev, branches, lambda)
     }
 
-    fn tpl_propagate(
-        &self,
-        intra: &[u32],
-        best: &[u32],
-        received: &[u64],
-        noise: u32,
-        out: &mut [u64],
-    ) {
-        tpl::propagate(intra, best, received, noise, out);
-    }
-
     fn sad8x8_x4(
         &self,
         src: (&[u8], usize),
@@ -766,17 +745,6 @@ impl EncoderKernels for SimdKernels {
         lambda: u64,
     ) -> tcq::Survivors {
         tcq::step_simd(prev, branches, lambda)
-    }
-
-    fn tpl_propagate(
-        &self,
-        intra: &[u32],
-        best: &[u32],
-        received: &[u64],
-        noise: u32,
-        out: &mut [u64],
-    ) {
-        tpl::propagate(intra, best, received, noise, out);
     }
 
     fn sad8x8_x4(
