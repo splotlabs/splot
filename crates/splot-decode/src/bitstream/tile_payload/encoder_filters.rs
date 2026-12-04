@@ -605,7 +605,7 @@ impl LrLayout {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a unit outside the tile.
     pub fn unit_rects(&self, unit: LrUnit) -> Result<Vec<PlaneRect>> {
-        self.source_blocks(unit, LrUnitType::PcWiener)?
+        self.unit_blocks(unit)?
             .into_iter()
             .map(|block| {
                 PlaneRect::new(block.x, block.y, block.width, block.height)
@@ -632,7 +632,7 @@ impl LrLayout {
             0 => (0, 0),
             _ => (format.subsampling_x(), format.subsampling_y()),
         };
-        self.source_blocks(unit, LrUnitType::PcWiener)?
+        self.unit_blocks(unit)?
             .into_iter()
             .map(|block| {
                 let block = crate::filters::wienerns_lr::recon::clipped_lr_source_block(
@@ -654,19 +654,27 @@ impl LrLayout {
             .collect()
     }
 
-    fn source_blocks(
+    /// The blocks of `unit` with their § 7.20.1 geometry, which does not
+    /// depend on the unit's type; each is marked PC-Wiener.
+    fn unit_blocks(
         &self,
         unit: LrUnit,
-        kind: LrUnitType,
     ) -> Result<Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>> {
         if unit.tile != self.tile {
             return Err(EncoderSyntaxError::Unsupported(
                 "a restoration unit of another tile",
             ));
         }
-        let mut blocks =
-            pc_wiener_unit_source_blocks(self.frame, self.bounds, unit.plane, unit.row, unit.col)
-                .map_err(rule("restoration unit"))?;
+        pc_wiener_unit_source_blocks(self.frame, self.bounds, unit.plane, unit.row, unit.col)
+            .map_err(rule("restoration unit"))
+    }
+
+    fn source_blocks(
+        &self,
+        unit: LrUnit,
+        kind: LrUnitType,
+    ) -> Result<Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>> {
+        let mut blocks = self.unit_blocks(unit)?;
         if kind == LrUnitType::WienerNs {
             for block in &mut blocks {
                 block.restoration_type = LrUnitRestorationType::WienerNonsep;

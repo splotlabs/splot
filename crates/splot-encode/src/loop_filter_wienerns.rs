@@ -19,15 +19,15 @@ use std::ops::Range;
 
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
 use splot_core::headers::frame::{
-    CdefStrengthSets, FrameFilterParams, FrameHeaderCore, FrameRestorationType, FrameWienerNs,
+    FrameFilterParams, FrameHeaderCore, FrameRestorationType, FrameWienerNs,
     WienerNsFrameFilterBank,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_decode::encoder_syntax::{
-    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, WIENER_NS_CONFIG_UV,
-    WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, pc_wiener_cell_classes,
+    FilterRecorder, LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, PcWienerClassMap,
+    WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, pc_wiener_cell_classes,
 };
 use splot_recon::{
     DecodedFrame, LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
@@ -122,11 +122,13 @@ type Options = Vec<Vec<(Option<LrUnitType>, i64)>>;
 
 /// The two frames § 7.20.2 reads: `curr` (`CurrFrame`, the deblocked frame)
 /// past the stripe of a block and `cdef` (`CdefFrame`, the CDEF and CCSO
-/// output) inside it.
+/// output) inside it, which the CDEF and CCSO choices of `syntax` make from
+/// `curr`.
 #[derive(Clone, Copy)]
 struct Sources<'a> {
     curr: &'a DecodedFrame<u16>,
     cdef: &'a DecodedFrame<u16>,
+    syntax: &'a FilterSyntax,
 }
 
 /// The § 7.20.2 source samples of one block of a unit at `(x0, y0)` of its
@@ -206,10 +208,10 @@ impl Search<'_> {
     /// The loop restoration of `pc` (luma PC-Wiener at its unit size) or of a
     /// Wiener-NS plane, whichever costs least, then the Wiener-NS filter of
     /// each chroma plane, with the CDEF and CCSO choices of `syntax`;
-    /// restoration off returns no units. The deblocking, CDEF and CCSO
-    /// output is filtered once; each candidate then runs the decoder's
-    /// restoration alone on it, which reads that output also for the two rows
-    /// past a stripe that the frame chain takes before CDEF.
+    /// restoration off returns no units. Each candidate runs the decoder's
+    /// CDEF, CCSO and restoration on the deblocked frame `pre_cdef` (the
+    /// recon when no filter changes it), so it reads the CDEF output inside
+    /// each stripe and the deblocked rows past it, as the decoder does.
     pub(super) fn restoration_rd(
         &self,
         pc: &FrameFilterParams,
@@ -243,6 +245,7 @@ impl Search<'_> {
         let sources = Sources {
             curr: pre_cdef.unwrap_or(&off),
             cdef: &off,
+            syntax,
         };
         let off_bits = self
             .header(&FrameFilterParams {
@@ -251,7 +254,7 @@ impl Search<'_> {
             })?
             .consumed_bits;
         let deltas = |params: &FrameFilterParams, units: &Units, plane, kind| -> Result<Vec<i64>> {
-            let frame = self.restored(params, &off, &units.all(plane, kind))?;
+            let frame = self.restored(params, sources, &units.all(plane, kind))?;
             let sse = self.unit_sse(&frame, units)?;
             let off = self.unit_sse(&off, units)?;
             Ok(sse
@@ -491,7 +494,8 @@ impl Search<'_> {
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
                 let core = self.header(&params)?;
                 let units = Units::new(self.seq, &core)?;
-                let frame = self.restored(&params, off, &units.all(plane, LrUnitType::WienerNs))?;
+                let frame =
+                    self.restored(&params, sources, &units.all(plane, LrUnitType::WienerNs))?;
                 let on = self.unit_sse(&frame, &units)?;
                 let before = self.unit_sse(off, &units)?;
                 let mut options = forced(&units, &current.lr_on, plane);
@@ -539,23 +543,20 @@ impl Search<'_> {
         Ok(current)
     }
 
-    /// `off` restored alone by the decoder with the restoration of `params`
-    /// on the units of `lr_on`.
+    /// The decoder's output of `params` with the units of `lr_on` restoring,
+    /// from the deblocked frame of `sources`.
     fn restored(
         &self,
         params: &FrameFilterParams,
-        off: &DecodedFrame<u16>,
+        sources: Sources<'_>,
         lr_on: &[(LrUnit, LrUnitType)],
     ) -> Result<DecodedFrame<u16>> {
         let core = self.header(&FrameFilterParams {
             deblocking: [false; 4],
             deblocking_delta_q: [0; 4],
-            cdef_strengths: CdefStrengthSets::empty(),
-            ccso: Default::default(),
             ..*params
         })?;
-        apply_loop_filters(self.seq, &core, self.recorder, off, (&[], &[], None), lr_on)
-            .map_err(coding("loop filters"))
+        restore(self.seq, self.recorder, &core, sources, lr_on)
     }
 
     /// `rst_ref_pic_idx` of the primary reference when it holds frame
@@ -838,6 +839,33 @@ impl Search<'_> {
             .map(Vec::as_mut_slice)
             .ok_or(Error::Unsupported { what: "an lr CDF" })
     }
+}
+
+/// The decoder's output of the frame `core`, which deblocks nothing, from the
+/// deblocked frame of `sources` with its CDEF and CCSO choices and the units
+/// of `lr_on` restoring: the chain makes the CDEF and CCSO output again, so
+/// each restoration reads it inside its stripe and the deblocked rows past
+/// it (§ 7.20.2), as the frame's decoder does.
+fn restore(
+    seq: &SequenceHeader,
+    recorder: &FilterRecorder,
+    core: &FrameHeaderCore,
+    sources: Sources<'_>,
+    lr_on: &[(LrUnit, LrUnitType)],
+) -> Result<DecodedFrame<u16>> {
+    apply_loop_filters(
+        seq,
+        core,
+        recorder,
+        sources.curr,
+        (
+            &sources.syntax.cdef_indices,
+            &sources.syntax.ccso_blocks,
+            None,
+        ),
+        lr_on,
+    )
+    .map_err(coding("loop filters"))
 }
 
 /// Whether units of `size` luma samples end on every internal tile edge of

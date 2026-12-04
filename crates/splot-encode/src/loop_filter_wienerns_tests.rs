@@ -4,11 +4,13 @@
 //! The Wiener-NS normal equations read the § 7.20.2 source samples of the
 //! decoder's restoration.
 
+use splot_core::headers::frame::{CdefStrengthSet, CdefStrengthSets};
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
 };
-use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+use splot_core::headers::sequence::{BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, SuperblockSize};
+use splot_decode::encoder_syntax::cdef_unit_grid;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
     PlaneSize,
@@ -181,10 +183,13 @@ fn equations_read_the_restoration_source_samples() {
     }
 }
 
-fn check_equations(case: &Case) {
-    let (width, height) = (136usize, 270usize);
-    let (sub_x, sub_y) = (case.format.subsampling_x(), case.format.subsampling_y());
-    let chroma_size = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+/// The sequence and key frame headers of `case` for a `width x height`
+/// frame with the filters of `filters`.
+fn headers(
+    case: &Case,
+    (width, height): (usize, usize),
+    filters: &FrameFilterParams,
+) -> (SequenceHeader, FrameHeaderCore) {
     let seq = build_encoder_sequence_header(&EncoderStreamParams {
         width: width as u32,
         height: height as u32,
@@ -201,6 +206,7 @@ fn check_equations(case: &Case) {
         tools: EncoderToolFlags {
             loop_restoration: true,
             cdef: true,
+            cdef_on_skip_txfm: CdefOnSkipTxfm::AlwaysOn,
             cfl: true,
             cfl_ds_filter: case.cfl,
             disable_loopfilters_across_tiles: case.across,
@@ -208,22 +214,11 @@ fn check_equations(case: &Case) {
         },
     })
     .unwrap();
-    let chroma_bank = choice(
-        None,
-        &one_class_bank(0, false, &[0; CHROMA_COEFFS]).unwrap(),
-    );
-    let filters = FrameFilterParams {
-        lr_luma_unit_size: Some(64),
-        lr_luma_wiener_ns: Some(luma_probe().unwrap()),
-        lr_chroma_unit_size: Some(64 >> sub_y),
-        lr_chroma_wiener_ns: [Some(chroma_bank); 2],
-        ..FrameFilterParams::default()
-    };
     let core = build_key_frame_header(
         &CoreSeqView::from_sequence(&seq).unwrap(),
         120,
         0,
-        &filters,
+        filters,
         KeyFrameTxParams::default(),
         FrameTiles {
             cols_log2: case.tiles.0,
@@ -233,6 +228,30 @@ fn check_equations(case: &Case) {
         },
     )
     .unwrap();
+    (seq, core)
+}
+
+/// Luma and chroma Wiener-NS banks of `coeffs`, on units of 64 luma rows.
+fn restoration(
+    case: &Case,
+    coeffs: (&[i16; LUMA_COEFFS], &[i16; CHROMA_COEFFS]),
+) -> FrameFilterParams {
+    let chroma_bank = choice(None, &one_class_bank(0, false, coeffs.1).unwrap());
+    FrameFilterParams {
+        lr_luma_unit_size: Some(64),
+        lr_luma_wiener_ns: Some(choice(None, &one_class_bank(0, false, coeffs.0).unwrap())),
+        lr_chroma_unit_size: Some(64 >> case.format.subsampling_y()),
+        lr_chroma_wiener_ns: [Some(chroma_bank); 2],
+        ..FrameFilterParams::default()
+    }
+}
+
+fn check_equations(case: &Case) {
+    let (width, height) = (136usize, 270usize);
+    let (sub_x, sub_y) = (case.format.subsampling_x(), case.format.subsampling_y());
+    let chroma_size = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+    let filters = restoration(case, (&[0; LUMA_COEFFS], &[0; CHROMA_COEFFS]));
+    let (seq, core) = headers(case, (width, height), &filters);
     let info = core.tile_info.as_ref().unwrap();
     assert_eq!(info.mi_row_starts.len(), usize::from(case.tiles.1) + 2);
     let max = case.bit_depth.max_sample();
@@ -247,6 +266,7 @@ fn check_equations(case: &Case) {
     let sources = Sources {
         curr: &frame((width, height), (case.bit_depth, case.format), &curr),
         cdef: &frame((width, height), (case.bit_depth, case.format), &cdef),
+        syntax: &FilterSyntax::default(),
     };
     let chroma = ChromaLuma {
         backend: crate::test_simd_backend(),
@@ -346,4 +366,116 @@ fn check_equations(case: &Case) {
     let luma_samples = width * height;
     let chroma_samples = chroma_size.0 * chroma_size.1;
     assert_eq!(checked, [luma_samples, chroma_samples, chroma_samples]);
+}
+
+/// A restoration candidate gives the frame the decoder makes of the full
+/// chain: with CDEF on, the deblocked rows past each stripe differ from the
+/// CDEF output, and the candidate reads them as the decoder does, so every
+/// unit's error equals the error of the real recon. 4:2:0 8-bit with two
+/// tile rows and 4:4:4 10-bit with the filters kept inside the tiles.
+#[test]
+fn candidates_restore_like_the_full_chain() {
+    for case in [
+        Case {
+            format: PixelFormat::Yuv420,
+            bit_depth: BitDepth::Eight,
+            tiles: (0, 1),
+            across: false,
+            cfl: 0,
+        },
+        Case {
+            format: PixelFormat::Yuv444,
+            bit_depth: BitDepth::Ten,
+            tiles: (1, 1),
+            across: true,
+            cfl: 0,
+        },
+    ] {
+        check_candidate(&case);
+    }
+}
+
+fn check_candidate(case: &Case) {
+    let (width, height) = (136usize, 200usize);
+    let (sub_x, sub_y) = (case.format.subsampling_x(), case.format.subsampling_y());
+    let chroma_size = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+    let mut luma = [0i16; LUMA_COEFFS];
+    luma[..6].copy_from_slice(&[12, 9, 6, 4, -3, 2]);
+    let mut chroma = [0i16; CHROMA_COEFFS];
+    chroma[..6].copy_from_slice(&[10, 8, 3, -2, 4, 2]);
+    let filters = FrameFilterParams {
+        cdef_damping: 4,
+        cdef_on_skip: true,
+        cdef_strengths: CdefStrengthSets::from_slice(&[CdefStrengthSet {
+            y_pri_strength: 12,
+            y_sec_strength: 4,
+            uv_pri_strength: 8,
+            uv_sec_strength: 2,
+        }])
+        .unwrap(),
+        ..restoration(case, (&luma, &chroma))
+    };
+    let (seq, core) = headers(case, (width, height), &filters);
+    let max = case.bit_depth.max_sample();
+    let mut planes = vec![texture((width, height), 3, max)];
+    for k in 1..3 {
+        planes.push(texture(chroma_size, 3 + k, max));
+    }
+    let recon = frame((width, height), (case.bit_depth, case.format), &planes);
+    let recorder = FilterRecorder::new(&seq, &core).unwrap();
+    let (rows, cols) = cdef_unit_grid((height.div_ceil(4), width.div_ceil(4)));
+    let syntax = FilterSyntax {
+        cdef_indices: vec![Some(0); rows * cols],
+        ..FilterSyntax::default()
+    };
+    let decisions = (&syntax.cdef_indices[..], &syntax.ccso_blocks[..], None);
+    let units = Units::new(&seq, &core).unwrap();
+    let lr_on: Vec<_> = (0..3)
+        .flat_map(|plane| units.all(plane, LrUnitType::WienerNs))
+        .collect();
+    let off = apply_loop_filters(&seq, &core, &recorder, &recon, decisions, &[]).unwrap();
+    let full = apply_loop_filters(&seq, &core, &recorder, &recon, decisions, &lr_on).unwrap();
+    let sources = Sources {
+        curr: &recon,
+        cdef: &off,
+        syntax: &syntax,
+    };
+    let candidate = restore(&seq, &recorder, &core, sources, &lr_on).unwrap();
+    let cdef_off = FrameFilterParams {
+        cdef_strengths: CdefStrengthSets::empty(),
+        ..filters
+    };
+    let (_, cdef_off) = headers(case, (width, height), &cdef_off);
+    let approximation =
+        apply_loop_filters(&seq, &cdef_off, &recorder, &off, (&[], &[], None), &lr_on).unwrap();
+    for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+        let samples = |frame: &DecodedFrame<u16>| {
+            let plane = frame.plane(id).unwrap();
+            let size = if id == PlaneId::Y {
+                (width, height)
+            } else {
+                chroma_size
+            };
+            (0..size.1)
+                .flat_map(|y| {
+                    let row = y * plane.stride_samples();
+                    plane.samples()[row..row + size.0].to_vec()
+                })
+                .collect::<Vec<u16>>()
+        };
+        assert_ne!(
+            samples(&off),
+            samples(&recon),
+            "{id:?}: CDEF changes the plane"
+        );
+        assert_ne!(
+            samples(&approximation),
+            samples(&full),
+            "{id:?}: the deblocked rows past a stripe matter"
+        );
+        assert!(
+            samples(&candidate) == samples(&full),
+            "{id:?}: candidate differs from the recon"
+        );
+    }
 }
