@@ -450,6 +450,45 @@ fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
     }
 }
 
+fn atlas_enlargement<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
+    let source = samples::<T>(960, depth);
+    let guard = depth.max_sample();
+    for (width, first, count) in [
+        (1920u32, 0u32, 7usize),
+        (1920, 0, 8),
+        (1920, 0, 9),
+        (1920, 1, 7),
+        (1920, 1, 8),
+        (1920, 1, 9),
+        (1920, 0, 1920),
+        (1920, 1, 1919),
+        (1921, 1, 1919),
+    ] {
+        let expected: Vec<_> = (0..count)
+            .map(|i| {
+                let x = u64::from(first) + i as u64;
+                source[(x * source.len() as u64 / u64::from(width)) as usize].to_u16()
+            })
+            .collect();
+        let mut out = vec![T::try_from_u16(guard).unwrap(); count + 2];
+        let run = |out: &mut [T]| {
+            T::nearest_atlas_row(host.backend(), out, &source, width, first, false).unwrap();
+        };
+        prime_output(&mut out[1..=count], &expected);
+        run(&mut out[1..=count]);
+        check_output(&out[1..=count], &expected);
+        assert_eq!(out[0].to_u16(), guard);
+        assert_eq!(out[count + 1].to_u16(), guard);
+        measure(
+            &format!(
+                "recon/atlas_enlarge/{}bit/960to{width}/first{first}/{count}",
+                depth.bits()
+            ),
+            || run(black_box(&mut out[1..=count])),
+        );
+    }
+}
+
 fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let backend = host.backend();
     let input = samples::<T>(64 * 64, depth);
@@ -922,6 +961,8 @@ fn reconstruction_filters() {
     let host = common::selected_backend();
     atlas::<u8>(host, BitDepth::Eight);
     atlas::<u16>(host, BitDepth::Ten);
+    atlas_enlargement::<u8>(host, BitDepth::Eight);
+    atlas_enlargement::<u16>(host, BitDepth::Ten);
     for log in [3, 4] {
         intra::<u8>(host, BitDepth::Eight, log);
         intra::<u16>(host, BitDepth::Ten, log);
