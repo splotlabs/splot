@@ -212,7 +212,7 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
     let bytes = match field('C') {
         None => 1,
         Some("420p10") => 2,
-        Some(c) if c.starts_with("420") && !c.starts_with("420p") => 1,
+        Some(c) if c.starts_with("420") && !c.starts_with("420p1") => 1,
         Some(c) => bail!("bd-rate measures 8-bit and 10-bit 4:2:0 clips only, not C{c}"),
     };
     let chroma = width.div_ceil(2) * height.div_ceil(2);
@@ -336,7 +336,52 @@ fn cubic_fit(points: &[(f64, f64)]) -> Option<[f64; 4]> {
 
 #[cfg(test)]
 mod tests {
-    use super::bd_rate;
+    use super::{Luma, bd_rate, luma_psnr, y4m_luma};
+
+    /// A Y4M clip of `colour`, `width x height`, with `frames` of
+    /// `bytes_per_sample`-byte samples: luma `k` of frame `f` is `f * 100 + k`
+    /// and chroma is `7`.
+    fn y4m(colour: &str, (width, height): (usize, usize), frames: usize, bytes: usize) -> Vec<u8> {
+        let mut data = format!("YUV4MPEG2 W{width} H{height} F25:1 C{colour}\n").into_bytes();
+        let chroma = 2 * width.div_ceil(2) * height.div_ceil(2);
+        for frame in 0..frames {
+            data.extend_from_slice(b"FRAME\n");
+            let samples = (0..width * height)
+                .map(|k| (frame * 100 + k) as u16)
+                .chain(core::iter::repeat_n(7, chroma));
+            for sample in samples {
+                data.extend_from_slice(&sample.to_le_bytes()[..bytes]);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn ten_bit_clips_read_and_measure_at_their_peak() {
+        let clip = y4m("420p10", (3, 3), 2, 2);
+        let luma = y4m_luma(&clip, 8).unwrap();
+        assert_eq!((luma.width, luma.height, luma.max), (3, 3, 1023));
+        let expected: Vec<Vec<u16>> = (0..2)
+            .map(|f| (0..9).map(|k| f * 100 + k).collect())
+            .collect();
+        assert_eq!(luma.planes, expected);
+        let mut decoded = Luma {
+            planes: luma.planes.clone(),
+            ..luma
+        };
+        let source = y4m_luma(&clip, 8).unwrap();
+        for plane in &mut decoded.planes {
+            plane[4] += 10;
+        }
+        let psnr = luma_psnr(&source, &decoded).unwrap();
+        let expected = 10.0 * (1023.0f64 * 1023.0 * 9.0 / 100.0).log10();
+        assert!((psnr - expected).abs() < 1e-9, "{psnr} {expected}");
+        assert!(y4m_luma(&y4m("420p12", (3, 3), 1, 2), 8).is_err());
+        assert!(y4m_luma(&y4m("422", (3, 3), 1, 1), 8).is_err());
+        let paldv = y4m_luma(&y4m("420paldv", (3, 3), 2, 1), 8).unwrap();
+        assert_eq!((paldv.max, paldv.planes.len()), (255, 2));
+        assert_eq!(paldv.planes[1], (100..109).collect::<Vec<u16>>());
+    }
 
     #[test]
     fn bd_rate_of_a_scaled_curve_is_the_scale() {
