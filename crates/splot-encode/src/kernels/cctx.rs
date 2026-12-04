@@ -5,9 +5,9 @@
 //! rotation of the U and V coefficients, and the U/V energy sums that choose
 //! the rotation.
 
-use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdWiden as _, dispatch, i32x8, i64x4,
-};
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::{Avx2, SimdInto as _};
+use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4};
 
 use splot_recon::math::round2_signed_i32;
 
@@ -34,34 +34,63 @@ pub(crate) fn stats_simd(u: &[i32], v: &[i32]) -> [i64; 3] {
 #[inline]
 fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
     let len = u.len().min(v.len());
+    let ((u_chunks, u_tail), (v_chunks, v_tail)) =
+        (u[..len].as_chunks::<8>(), v[..len].as_chunks::<8>());
+    #[cfg(target_arch = "x86_64")]
+    let sums = match simd.level().as_avx2() {
+        Some(avx2) => chunk_stats_avx2(avx2, u_chunks, v_chunks),
+        None => chunk_stats(simd, u_chunks, v_chunks),
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let sums = chunk_stats(simd, u_chunks, v_chunks);
+    u_tail.iter().zip(v_tail).fold(sums, |[x, y, z], (&a, &b)| {
+        let (a, b) = (i64::from(a), i64::from(b));
+        [x + a * a, y + b * b, z + a * b]
+    })
+}
+
+/// [`stats_scalar`] of whole eight-lane chunks.
+#[inline]
+fn chunk_stats<S: Simd>(simd: S, u: &[[i32; 8]], v: &[[i32; 8]]) -> [i64; 3] {
     let zero = i64x4::splat(simd, 0);
     let (mut uu, mut vv, mut uv) = (zero, zero, zero);
-    let (u_chunks, v_chunks) = (u[..len].chunks_exact(8), v[..len].chunks_exact(8));
-    let (u_tail, v_tail) = (u_chunks.remainder(), v_chunks.remainder());
-    for (a, b) in u_chunks.zip(v_chunks) {
-        let (a, b) = (
-            i32x8::from_slice(simd, a).widen(),
-            i32x8::from_slice(simd, b).widen(),
-        );
-        for (a, b) in [(a.0, b.0), (a.1, b.1)] {
-            uu += a * a;
-            vv += b * b;
-            uv += a * b;
-        }
+    for (a, b) in u.iter().zip(v) {
+        let a = i32x8::load_array_ref(simd, a);
+        let b = i32x8::load_array_ref(simd, b);
+        let (al, ah) = a.widening_mul(a);
+        let (bl, bh) = b.widening_mul(b);
+        let (cl, ch) = a.widening_mul(b);
+        uu += al + ah;
+        vv += bl + bh;
+        uv += cl + ch;
     }
-    let [tu, tv, tuv] = u_tail
-        .iter()
-        .zip(v_tail)
-        .fold([0; 3], |[x, y, z], (&a, &b)| {
-            let (a, b) = (i64::from(a), i64::from(b));
-            [x + a * a, y + b * b, z + a * b]
-        });
-    [
-        uu.reduce_sum() + tu,
-        vv.reduce_sum() + tv,
-        uv.reduce_sum() + tuv,
-    ]
+    [uu.reduce_sum(), vv.reduce_sum(), uv.reduce_sum()]
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// [`chunk_stats`] from the signed products of the even and of the odd
+    /// `i32` lanes: a sum takes its eight products in any order, so no lane
+    /// moves back into place.
+    #[inline]
+    fn chunk_stats_avx2(t: Avx2, u: &[[i32; 8]], v: &[[i32; 8]]) -> [i64; 3] {
+        use core::arch::x86_64::{_mm256_add_epi64, _mm256_setzero_si256};
+        let mut sums = [_mm256_setzero_si256(); 3];
+        for (a, b) in u.iter().zip(v) {
+            let (a, b) = (
+                i32x8::load_array_ref(t, a).into(),
+                i32x8::load_array_ref(t, b).into(),
+            );
+            for (sum, (x, y)) in sums.iter_mut().zip([(a, a), (b, b), (a, b)]) {
+                *sum = _mm256_add_epi64(*sum, super::lane_products(t, x, y));
+            }
+        }
+        sums.map(|sum| {
+            let lanes: i64x4<Avx2> = sum.simd_into(t);
+            lanes.reduce_sum()
+        })
+    }
+);
 
 /// One rotated pair: `(cos·u + sin·v, cos·v − sin·u) >> CCTX_PREC_BITS`.
 fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2]) -> (i32, i32) {
@@ -94,10 +123,7 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     let len = u.len().min(v.len());
     let (u, v) = (&mut u[..len], &mut v[..len]);
     let [cos, sin] = rotation;
-    let round = |sum: i32x8<S>| {
-        let magnitude = (sum.abs() + (1 << (PREC_BITS - 1))) >> PREC_BITS;
-        sum.simd_lt(0).select(-magnitude, magnitude)
-    };
+    let round = |sum: i32x8<S>| (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS;
     let mut u_chunks = u.chunks_exact_mut(LANES);
     let mut v_chunks = v.chunks_exact_mut(LANES);
     for (cu, cv) in (&mut u_chunks).zip(&mut v_chunks) {
@@ -121,6 +147,25 @@ mod tests {
     use splot_recon::CCTX_MTX;
 
     use super::*;
+
+    #[test]
+    fn stats_widens_signed_products_in_every_lane() {
+        for lane in 0..16 {
+            let (mut u, mut v) = ([1; 16], [-1; 16]);
+            u[lane] = i32::MIN;
+            v[lane] = i32::MAX;
+            assert_eq!(stats_simd(&u, &v), stats_scalar(&u, &v));
+        }
+    }
+
+    #[test]
+    fn rotation_rounds_halfway_values_away_from_zero() {
+        let u = [127, 128, 129, -127, -128, -129, 384, -384];
+        let (mut actual, mut expected) = ((u, [0; 8]), (u, [0; 8]));
+        rotate_scalar(&mut expected.0, &mut expected.1, [181, 181]);
+        rotate_simd(&mut actual.0, &mut actual.1, [181, 181]);
+        assert_eq!(actual, expected);
+    }
 
     proptest! {
         /// U and V of asymmetric ranges, past the input bound too, and odd lengths.

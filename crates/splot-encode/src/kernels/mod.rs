@@ -28,7 +28,7 @@ mod quantize;
 pub(crate) mod rdoq;
 pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
-mod tpl;
+pub(crate) mod tpl;
 pub(crate) mod wiener;
 
 use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdWiden as _};
@@ -49,6 +49,26 @@ fn load_u16_as_u32<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
 fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
     load_u16_as_u32(simd, samples).bitcast()
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// The sums of the signed 64-bit products of the even and of the odd
+    /// `i32` lanes of `a` and `b`: four `i64` lanes whose total is the sum of
+    /// all eight products.
+    #[inline(always)]
+    fn lane_products(
+        t: Avx2,
+        a: core::arch::x86_64::__m256i,
+        b: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::{_mm256_add_epi64, _mm256_mul_epi32, _mm256_srli_epi64};
+        let _ = t;
+        _mm256_add_epi64(
+            _mm256_mul_epi32(a, b),
+            _mm256_mul_epi32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b)),
+        )
+    }
+);
 
 /// An invalid kernel argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -317,16 +337,6 @@ pub(crate) trait EncoderKernels: Sync {
         lambda: u64,
     ) -> tcq::Survivors;
 
-    /// The amount each block of a temporal-model frame passes to its
-    /// references ([`tpl::propagate_simd`]).
-    fn tpl_propagate(
-        &self,
-        intra: &[u32],
-        best: &[u32],
-        received: &[u64],
-        noise: u32,
-        out: &mut [u64],
-    );
     /// The 8x8 SADs of a block grid at four horizontal positions
     /// ([`motion::sad8x8_x4_simd`]).
     fn sad8x8_x4(
@@ -537,17 +547,6 @@ impl EncoderKernels for ScalarKernels {
         tcq::step_scalar(prev, branches, lambda)
     }
 
-    fn tpl_propagate(
-        &self,
-        intra: &[u32],
-        best: &[u32],
-        received: &[u64],
-        noise: u32,
-        out: &mut [u64],
-    ) {
-        tpl::propagate_scalar(intra, best, received, noise, out);
-    }
-
     fn sad8x8_x4(
         &self,
         src: (&[u8], usize),
@@ -746,17 +745,6 @@ impl EncoderKernels for SimdKernels {
         lambda: u64,
     ) -> tcq::Survivors {
         tcq::step_simd(prev, branches, lambda)
-    }
-
-    fn tpl_propagate(
-        &self,
-        intra: &[u32],
-        best: &[u32],
-        received: &[u64],
-        noise: u32,
-        out: &mut [u64],
-    ) {
-        tpl::propagate_simd(intra, best, received, noise, out);
     }
 
     fn sad8x8_x4(

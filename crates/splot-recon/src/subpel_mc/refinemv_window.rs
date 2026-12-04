@@ -612,9 +612,7 @@ pub(super) mod generic {
             })
         };
         let blend = |top: u16x8<S>, bottom: u16x8<S>| {
-            let (top_low, top_high) = top.widening_mul(u16x8::splat(simd, 16 - v_phase));
-            let (bottom_low, bottom_high) = bottom.widening_mul(u16x8::splat(simd, v_phase));
-            ((top_low + bottom_low + 128) >> 8).narrow((top_high + bottom_high + 128) >> 8)
+            super::tip_overlap::bilinear_blend_rows::<S, u16>(top, bottom, v_phase)
         };
         rows(plan, [groups, h], horizontal, blend, output);
     }
@@ -846,16 +844,11 @@ mod avx2 {
             let taps = [0, 1].map(|tap| _mm256_broadcastsi128_si256(load(at(2, tap))));
             [first, filter(taps, &high)]
         };
-        let weights = _mm256_set1_epi32((i32::from(v_phase) << 16) | i32::from(16 - v_phase));
-        let bias = _mm256_set1_epi32(128);
+        let (scaled, bias) = (_mm256_set1_epi16(v_phase << 11), _mm256_set1_epi16(8));
         let blend = |top: __m256i, bottom: __m256i| {
-            let half = |pairs: __m256i| {
-                _mm256_srli_epi32::<8>(_mm256_add_epi32(_mm256_madd_epi16(pairs, weights), bias))
-            };
-            _mm256_packus_epi32(
-                half(_mm256_unpacklo_epi16(top, bottom)),
-                half(_mm256_unpackhi_epi16(top, bottom)),
-            )
+            let delta = _mm256_sub_epi16(bottom, top);
+            let part = _mm256_mulhi_epi16(_mm256_add_epi16(delta, delta), scaled);
+            _mm256_srli_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(top, part), bias))
         };
         let lines = output.as_chunks_mut::<W>().0;
         let mut source_row = plan.first_row();

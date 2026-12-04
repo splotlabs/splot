@@ -268,7 +268,15 @@ fn check_portable(
         let mut dispatched = original.to_vec(); // splot-copy-ok: per-path test copies
         let mut narrow: Vec<u8> = original.iter().map(|&v| v as u8).collect();
         if vertical {
-            portable_chunk::<_, u16, true>(simd, &mut portable, stride, start, chunk, max_sample);
+            portable_chunk::<_, u16, true>(
+                simd,
+                &mut portable,
+                stride,
+                start,
+                chunk,
+                max_sample,
+                portable::ramp_step,
+            );
             u16::chunk::<true>(
                 crate::test_backend(),
                 &mut dispatched,
@@ -278,7 +286,15 @@ fn check_portable(
                 max_sample,
             );
         } else {
-            portable_chunk::<_, u16, false>(simd, &mut portable, stride, start, chunk, max_sample);
+            portable_chunk::<_, u16, false>(
+                simd,
+                &mut portable,
+                stride,
+                start,
+                chunk,
+                max_sample,
+                portable::ramp_step,
+            );
             u16::chunk::<false>(
                 crate::test_backend(),
                 &mut dispatched,
@@ -291,9 +307,25 @@ fn check_portable(
         assert_eq!(portable, dispatched);
         if bit_depth == BitDepth::Eight {
             if vertical {
-                portable_chunk::<_, u8, true>(simd, &mut narrow, stride, start, chunk, max_sample);
+                portable_chunk::<_, u8, true>(
+                    simd,
+                    &mut narrow,
+                    stride,
+                    start,
+                    chunk,
+                    max_sample,
+                    portable::ramp_step,
+                );
             } else {
-                portable_chunk::<_, u8, false>(simd, &mut narrow, stride, start, chunk, max_sample);
+                portable_chunk::<_, u8, false>(
+                    simd,
+                    &mut narrow,
+                    stride,
+                    start,
+                    chunk,
+                    max_sample,
+                    portable::ramp_step,
+                );
             }
             assert!(
                 narrow

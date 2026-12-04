@@ -677,7 +677,7 @@ impl Chunk for u8 {
         max_sample: i16,
     ) {
         splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample,
+            simd, samples, stride, first, edges, max_sample, ramp_step,
         ));
     }
 }
@@ -706,7 +706,7 @@ impl Chunk for u16 {
             return;
         }
         splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample,
+            simd, samples, stride, first, edges, max_sample, ramp_step,
         ));
     }
 }
@@ -722,6 +722,7 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
     first: usize,
     edges: &[DeblockEdge; SEGMENTS],
     max_sample: i16,
+    step: impl portable::Step<S>,
 ) {
     splot_core::in_scope!(simd, {
         let origin = if VERTICAL {
@@ -738,7 +739,7 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
         if samples.len() < (ROWS - 1) * stride + ROWS {
             return;
         }
-        let chunk = (samples, stride, edges, max_sample);
+        let chunk = (samples, stride, edges, max_sample, step);
         match edges
             .iter()
             .fold(0, |widest, edge| widest.max(edge.max_width_pos()))
@@ -759,7 +760,13 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
 #[inline(always)]
 fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: usize>(
     simd: S,
-    (samples, stride, edges, max_sample): (&mut [E], usize, &[DeblockEdge; SEGMENTS], i16),
+    (samples, stride, edges, max_sample, step): (
+        &mut [E],
+        usize,
+        &[DeblockEdge; SEGMENTS],
+        i16,
+        impl portable::Step<S>,
+    ),
 ) {
     use portable::{
         DECISION_LINES, HALF_SEGMENTS, OTHER_LINES, OTHER_SEGMENTS, decide, filter, load_lines,
@@ -783,7 +790,7 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
         };
         let narrow = width <= REACH / 2;
         let mut rows = [rows];
-        if filter::<S, WIDEST, 1>(simd, &mut rows, [ramp.0], width, max_sample) {
+        if filter::<S, WIDEST, 1>(simd, &mut rows, [ramp.0], width, max_sample, step) {
             store_lines(
                 simd,
                 samples,
@@ -800,6 +807,7 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
             [ramp.spread(simd, &OTHER_SEGMENTS)],
             width,
             max_sample,
+            step,
         ) {
             store_lines(simd, samples, stride, &OTHER_LINES, &rows[0], !narrow);
         }
@@ -819,15 +827,21 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
         return;
     };
     let ramp = HALF_SEGMENTS.map(|segments| ramp.spread(simd, &segments));
-    if filter::<S, WIDEST, 2>(simd, &mut halves, ramp, width, max_sample) {
+    let step = portable::ramp_step;
+    if filter::<S, WIDEST, 2>(simd, &mut halves, ramp, width, max_sample, step) {
         let [low, high] = halves;
-        for j in REACH - width..REACH + width {
-            E::store16(
-                simd,
-                samples,
-                j * stride,
-                simd.combine_i16x8(low[j], high[j]),
-            );
+        for j in 0..WIDEST {
+            if j == width {
+                break;
+            }
+            for j in [REACH + j, REACH - 1 - j] {
+                E::store16(
+                    simd,
+                    samples,
+                    j * stride,
+                    simd.combine_i16x8(low[j], high[j]),
+                );
+            }
         }
     }
 }
@@ -907,6 +921,22 @@ mod portable {
             index += 1;
         }
         table
+    }
+
+    /// A ramp step of each lane: `(delta * weight + (1 << 16)) >> 17`.
+    pub(super) trait Step<S: Simd>: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy {}
+
+    impl<S: Simd, F: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy> Step<S> for F {}
+
+    /// The [`Step`] of any level, from the high half of the product.
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps the portable lanes in registers"
+    )]
+    #[inline(always)]
+    pub(super) fn ramp_step<S: Simd>(simd: S, delta: i16x8<S>, weight: i16x8<S>) -> i16x8<S> {
+        let (low, high) = simd.widening_mul_i16x8(delta, weight);
+        (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
     }
 
     /// The § 7.17.7.1 ramp inputs of the four segments, one word each in a
@@ -1246,6 +1276,7 @@ mod portable {
         mut ramps: [[i16x8<S>; 5]; N],
         width: usize,
         max_sample: i16,
+        step: impl Step<S>,
     ) -> bool {
         let zero = i16x8::splat(simd, 0);
         let high_sample = i16x8::splat(simd, max_sample);
@@ -1262,20 +1293,18 @@ mod portable {
                     .min(clamp)
             },
         );
-        let diff = {
-            #[inline(always)]
-            |delta: i16x8<S>, weight: i16x8<S>| {
-                let (low, high) = simd.widening_mul_i16x8(delta, weight);
-                (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
-            }
-        };
         for j in 0..WIDEST {
             if j == width {
                 break;
             }
             let diffs: [[i16x8<S>; 2]; N] = splot_core::simd::lanes_from_fn(
                 #[inline(always)]
-                |h| [diff(deltas[h], ramps[h][1]), diff(deltas[h], ramps[h][3])],
+                |h| {
+                    [
+                        step(simd, deltas[h], ramps[h][1]),
+                        step(simd, deltas[h], ramps[h][3]),
+                    ]
+                },
             );
             if j == 0 {
                 let mut moved = zero;
@@ -1300,6 +1329,32 @@ mod portable {
         }
         true
     }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+use portable::ramp_step;
+
+#[cfg(target_arch = "aarch64")]
+use neon::ramp_step;
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use fearless_simd::{Neon, SimdInto, i16x8};
+
+    fearless_simd::kernel!(
+        /// The [`super::portable::Step`] as `sqdmulh` and a rounding shift by
+        /// 2: `2 * delta * weight` fits in `i32`, so `sqdmulh` is exactly
+        /// `delta * weight >> 15`, and `(x + 2) >> 2` of it is the step.
+        #[inline(always)]
+        pub(super) fn ramp_step(
+            token: Neon,
+            delta: i16x8<Neon>,
+            weight: i16x8<Neon>,
+        ) -> i16x8<Neon> {
+            use core::arch::aarch64::{vqdmulhq_s16, vrshrq_n_s16};
+            vrshrq_n_s16::<2>(vqdmulhq_s16(delta.into(), weight.into())).simd_into(token)
+        }
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1502,15 +1557,11 @@ mod avx2 {
                     ),
                     q_clamp,
                 );
-                let ramp = |weight| {
-                    _mm256_srai_epi16::<1>(_mm256_add_epi16(
-                        _mm256_mulhi_epi16(delta, weight),
-                        one_v,
-                    ))
-                };
+                let ramp = |weight| _mm256_mulhrs_epi16(delta, weight);
                 for j in 0..super::chunk_writes(reach) {
-                    let pos = _mm256_andnot_si256(lossless_curr, table(token, RAMP[j], pos_bytes));
-                    let neg = _mm256_andnot_si256(lossless_prev, table(token, RAMP[j], neg_bytes));
+                    let quarter = RAMP[j].map(|weight| weight / 4);
+                    let pos = _mm256_andnot_si256(lossless_curr, table(token, quarter, pos_bytes));
+                    let neg = _mm256_andnot_si256(lossless_prev, table(token, quarter, neg_bytes));
                     $rows[REACH + j] = _mm256_sub_epi16($rows[REACH + j], ramp(pos));
                     $rows[REACH - 1 - j] = _mm256_add_epi16($rows[REACH - 1 - j], ramp(neg));
                 }

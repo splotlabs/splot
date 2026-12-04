@@ -61,13 +61,13 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max_sample: u16) -> bool 
         .fold(u16x16::from_slice(simd, &tail), |peak, chunk| {
             peak.max(u16x16::from_slice(simd, chunk))
         });
-    peak.reduce_max() > max_sample
+    simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max_sample)))
 }
 
 /// A slice of fewer than 16 samples as one group of two overlapping copies of
 /// the largest power of two that fits, the rest zero; a peak over it is the
 /// slice's peak.
-fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
+pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     fn pair<T: Copy + Default, const W: usize>(samples: &[T]) -> [T; 16] {
         let mut group = [T::default(); 16];
         if let (Some(head), Some(tail)) = (samples.first_chunk::<W>(), samples.last_chunk::<W>()) {

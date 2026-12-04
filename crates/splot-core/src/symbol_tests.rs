@@ -724,3 +724,50 @@ fn kernel_timing_cdf() {
         row::<8>(token);
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_trusted_cdf() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn row<const L: usize>(data: &[u8]) {
+        let n = L - 1;
+        let initial: [u16; L] = core::array::from_fn(|i| {
+            if i + 1 < n {
+                (32768 * (i + 1) / n) as u16
+            } else {
+                0
+            }
+        });
+        for mode in [CdfUpdateMode::Enabled, CdfUpdateMode::Disabled] {
+            let config = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
+            let decoder = SymbolDecoder::with_config(data, config).unwrap();
+            let decode = |mut decoder: SymbolDecoder<'_>, mut cdf: [u16; L]| {
+                let symbols: [u32; 32] = core::array::from_fn(|_| decoder.read_trusted(&mut cdf));
+                (symbols, cdf, decoder.consumed_bits())
+            };
+            let mut reference = decoder.clone();
+            let mut expected = initial.map(i32::from);
+            let symbols = core::array::from_fn(|_| {
+                u32::from(reference.read_symbol(&mut expected).unwrap().get())
+            });
+            let (actual, cdf, bits) = decode(decoder.clone(), initial);
+            assert_eq!(actual, symbols);
+            assert_eq!(cdf.map(i32::from), expected);
+            assert_eq!(bits, reference.consumed_bits());
+            let update = mode == CdfUpdateMode::Enabled;
+            measure(&format!("cdf/trusted-32/{n}/update={update}"), || {
+                black_box(decode(black_box(decoder.clone()), black_box(initial)));
+            });
+        }
+    }
+    let data: [u8; 64] = core::array::from_fn(|i| (i * 197 + 51) as u8);
+    row::<3>(&data);
+    row::<4>(&data);
+    row::<5>(&data);
+    row::<6>(&data);
+    row::<7>(&data);
+    row::<8>(&data);
+    row::<9>(&data);
+}

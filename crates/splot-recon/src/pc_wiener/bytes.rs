@@ -28,7 +28,7 @@ use super::{PC_WIENER_CONFIG, PC_WIENER_FILTERS, PC_WIENER_FULL_CLASSES};
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 
 /// Output columns per vector.
-const LANES: usize = 32;
+pub(super) const LANES: usize = 32;
 /// Source bytes one vector row reads.
 const REACH: usize = LANES + 2 * super::PC_WIENER_FILTER_TAP_RADIUS;
 /// Weight pairs of the kernel.

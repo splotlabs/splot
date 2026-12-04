@@ -5,7 +5,9 @@
 //! motion-compensated neighbour in one 64x64 block, the weighted sum of its
 //! samples, and the normalized result.
 
-use fearless_simd::{Level, SimdBase as _, SimdWiden as _, dispatch, u32x8, u32x16};
+use fearless_simd::{
+    Level, SimdBase as _, SimdIntWiden as _, SimdWiden as _, dispatch, u32x8, u32x16,
+};
 
 use super::load_u16_as_u32;
 
@@ -56,13 +58,19 @@ pub(crate) fn weights_simd(
     out: &mut [u32; QUADRANTS],
 ) {
     let decay = u64::from(decay.max(1));
+    let last = STEPS * decay;
     dispatch!(Level::baseline(), simd => {
-        let e = u32x16::load_array_ref(simd, errors).widen();
-        let d = u32x16::load_array_ref(simd, distances).widen();
-        let ((e_lo, e_hi), (d_lo, d_hi)) = (e, d);
-        let products = [*(e_lo * d_lo), *(e_hi * d_hi)];
+        let e = u32x16::load_array_ref(simd, errors);
+        let d = u32x16::load_array_ref(simd, distances);
+        let (lo, hi) = e.widening_mul(d);
+        let products = [*lo, *hi];
         for (out, &product) in out.iter_mut().zip(products.as_flattened()) {
-            *out = WEIGHTS[(product / decay).min(STEPS) as usize];
+            let at = if product >= last {
+                STEPS
+            } else {
+                product / decay
+            };
+            *out = WEIGHTS[at as usize];
         }
     });
 }
@@ -139,6 +147,23 @@ mod tests {
         assert_eq!(WEIGHTS[8], 377, "exp(-1) * 1024");
         assert!(WEIGHTS.windows(2).all(|pair| pair[1] <= pair[0]));
         assert_eq!(WEIGHTS[STEPS as usize], 0);
+    }
+
+    #[test]
+    fn weights_match_at_the_last_table_index() {
+        let decay = 13;
+        let errors = core::array::from_fn(|i| match i % 4 {
+            0 => STEPS as u32 * decay - 1,
+            1 => STEPS as u32 * decay,
+            2 => STEPS as u32 * decay + 1,
+            _ => i as u32 * decay,
+        });
+        let distances = [1; QUADRANTS];
+        let mut actual = [0; QUADRANTS];
+        let mut expected = [0; QUADRANTS];
+        weights_scalar(&errors, &distances, decay, &mut expected);
+        weights_simd(&errors, &distances, decay, &mut actual);
+        assert_eq!(actual, expected);
     }
 
     proptest! {

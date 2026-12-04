@@ -144,8 +144,8 @@ fn clamp_bound(params: &DequantBlockParams) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::QmDequant;
     use super::super::tests::reference_dequantize;
+    use super::super::{QmDequant, QmUserPlane};
     use super::*;
     use crate::BitDepth;
     use crate::math::round2_signed_i32;
@@ -206,7 +206,13 @@ mod tests {
                                 seg_level: case % 15,
                                 plane_is_chroma: chroma_matrix,
                                 qm_offset: 0,
-                                user: None,
+                                user: (tx_width == tx_height && case % 4 == 3).then(|| {
+                                    QmUserPlane {
+                                        width: 8,
+                                        height: 8,
+                                        values: (1..=64).collect(),
+                                    }
+                                }),
                             }),
                         };
                         let quant: Vec<i32> = (0..samples)
