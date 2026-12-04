@@ -416,32 +416,35 @@ fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
             );
         }
     }
-    let source = samples::<T>(65, depth);
-    for (first, count) in [(0, 32), (3, 31)] {
-        let mut out = vec![T::default(); count + 1];
+    for (width, offset, first, count) in [
+        (65, 0, 0, 32),
+        (65, 0, 3, 31),
+        (6, 1, 1, 3),
+        (16, 1, 1, 8),
+        (1920, 0, 0, 960),
+    ] {
+        let input = samples::<T>(offset + width, depth);
+        let source = &input[offset..];
+        let expected: Vec<_> = (0..count)
+            .map(|i| source[first as usize + 2 * i].to_u16())
+            .collect();
+        let guard = depth.max_sample();
+        let mut out = vec![T::try_from_u16(guard).unwrap(); count + 2];
         let run = |out: &mut [T]| {
-            T::nearest_atlas_row(
-                host.backend(),
-                out,
-                &source,
-                source.len() as u32,
-                first,
-                true,
-            )
-            .unwrap();
+            T::nearest_atlas_row(host.backend(), out, source, width as u32, first, true).unwrap();
         };
-        run(&mut out[..count]);
-        for (i, &got) in out[..count].iter().enumerate() {
-            assert_eq!(got.to_u16(), source[first as usize + 2 * i].to_u16());
-        }
-        assert_eq!(out[count].to_u16(), 0);
+        prime_output(&mut out[1..=count], &expected);
+        run(&mut out[1..=count]);
+        check_output(&out[1..=count], &expected);
+        assert_eq!(out[0].to_u16(), guard);
+        assert_eq!(out[count + 1].to_u16(), guard);
         measure(
             &format!(
                 "recon/atlas_deinterleave/{}bit/first{first}/{count}",
                 depth.bits()
             ),
             || {
-                run(black_box(&mut out[..count]));
+                run(black_box(&mut out[1..=count]));
             },
         );
     }
