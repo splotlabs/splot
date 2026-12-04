@@ -414,7 +414,7 @@ mod tests {
                 let mask: Vec<u8> = test_samples(len, 8, 8).iter().map(|&m| m as u8).collect();
                 let wide: Vec<i32> = test_samples(len, 16, 9)
                     .iter()
-                    .map(|&x| (i32::from(x) - 32_768) * 65_537)
+                    .map(|&x| (i32::from(x) - 32_768).wrapping_mul(65_537))
                     .collect();
                 let moments = |de: &[i32], ee: &[i32]| {
                     assert_eq!(

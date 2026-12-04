@@ -270,7 +270,8 @@ mod tests {
     #[test]
     fn weights_match_scalar_at_extreme_products() {
         for decay in [0, 1, 13, 240, u32::MAX] {
-            let errors = core::array::from_fn(|i| [u32::MAX, 0, 1 << 26, 64 * decay][i % 4]);
+            let errors =
+                core::array::from_fn(|i| [u32::MAX, 0, 1 << 26, decay.wrapping_mul(64)][i % 4]);
             let distances = core::array::from_fn(|i| [u32::MAX, 1, 1 << 27, 1][i / 4]);
             let (mut scalar, mut simd) = ([0; QUADRANTS], [7; QUADRANTS]);
             weights_scalar(&errors, &distances, decay, &mut scalar);
