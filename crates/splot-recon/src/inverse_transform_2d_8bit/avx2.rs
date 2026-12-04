@@ -20,7 +20,7 @@
 //!
 //! A deeper block takes the same passes while its row inputs and outputs stay
 //! inside `i16`, where its wider row `Clip3` does not bind either:
-//! [`add_words`] reports a block that leaves that range before it writes any
+//! [`transform_words`] reports a block that leaves that range before it writes any
 //! sample.
 
 use core::arch::x86_64::*;
@@ -983,19 +983,12 @@ const RESIDUAL: u8 = 1;
 /// most 8 wide, whose columns are one chunk.
 const DIRECT: u8 = 2;
 
-/// The block a [`DIRECT`] column pass adds to, from its first sample:
-/// 8-bit samples, or wider ones up to a largest value.
-enum Block<'a> {
-    Bytes(&'a mut [u8]),
-    Words(&'a mut [u16], i16),
-}
-
 /// The outputs of a column pass, of which `OUT` takes one: the tile, the
-/// residual, or the block `dst` with its row stride.
+/// residual, or the 8-bit block at the start of `dst` with its row stride.
 struct Sinks<'a> {
     tile: &'a mut [i32; 512],
     residual: &'a mut [i32],
-    dst: (Block<'a>, usize),
+    dst: (&'a mut [u8], usize),
 }
 
 /// Where the column pass puts the shifted output rows of chunk `c` of a
@@ -1168,11 +1161,10 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
     if OUT == DIRECT {
         let rows = &put.rows;
         let pair = |m: usize| _mm256_packs_epi32(rows[(2 * m) % 32], rows[(2 * m + 1) % 32]);
-        match (dst, w) {
-            (Block::Bytes(dst), 4) => add_pairs::<4>(dst, (stride, M), pair),
-            (Block::Bytes(dst), _) => add_pairs::<8>(dst, (stride, M), pair),
-            (Block::Words(dst, max), 4) => add_word_pairs::<4>(t, dst, (stride, M), max, pair),
-            (Block::Words(dst, max), _) => add_word_pairs::<8>(t, dst, (stride, M), max, pair),
+        if w == 4 {
+            add_pairs::<4>(dst, (stride, M), pair);
+        } else {
+            add_pairs::<8>(dst, (stride, M), pair);
         }
     }
 }
@@ -1289,92 +1281,49 @@ fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mask: u32, w: usize) -> boo
     !is_zero(limits)
 }
 
-/// `Clip1(pred + residual)` of `i16` lanes for samples up to `max`.
+/// Adds the residuals `res` to the first 8 samples of `out`, or to the 4 of
+/// a shorter one, with the § 7.14.3 `Clip1` for samples up to `max`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn clip_words(pred: __m256i, residual: __m256i, max: __m256i) -> __m256i {
-    let sum = _mm256_max_epi16(_mm256_adds_epi16(pred, residual), _mm256_setzero_si256());
-    _mm256_min_epi16(sum, max)
-}
-
-/// [`add_tile`] onto a block of samples up to `max`, `w` 16 or 32.
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn add_tile_words(
-    t: Avx2,
-    tile: &[i32; 512],
-    (w, h): (usize, usize),
-    (dst, stride): (&mut [u16], usize),
-    max: i16,
-) {
-    let max = _mm256_set1_epi16(max);
-    for (r, row) in dst.chunks_mut(stride.max(1)).take(h.min(32)).enumerate() {
-        let Some(row) = row.get_mut(..w) else {
-            return;
-        };
-        for (half, out) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let pred = fearless_simd::u16x16::load_array_ref(t, out).into();
-            let res = load8(t, tile, r * TILE_ROW + 8 * half);
-            let sum: fearless_simd::u16x16<Avx2> = clip_words(pred, res, max).simd_into(t);
-            sum.store_array(out);
-        }
+fn add_words(t: Avx2, out: &mut [u16], res: __m128i, max: __m128i) {
+    let clip = |pred: __m128i| {
+        _mm_min_epi16(
+            _mm_max_epi16(_mm_adds_epi16(pred, res), _mm_setzero_si128()),
+            max,
+        )
+    };
+    if let Some(out) = out.first_chunk_mut::<8>() {
+        let sum: fearless_simd::u16x8<Avx2> =
+            clip(fearless_simd::u16x8::load_array_ref(t, out).into()).simd_into(t);
+        sum.store_array(out);
+    } else if let Some(out) = out.first_chunk_mut::<4>() {
+        let pred = out
+            .iter()
+            .rev()
+            .fold(0, |bits, &p| bits << 16 | i64::from(p));
+        let sum = _mm_cvtsi128_si64(clip(_mm_cvtsi64_si128(pred)));
+        *out = core::array::from_fn(|lane| (sum >> (16 * lane)) as u16);
     }
 }
 
-/// [`add_pairs`] onto a block of samples up to `max`: the `packs` of each
-/// row pair holds columns `0..4` of both rows, then columns `4..8`.
+/// [`add_words`] over the `w x h` block at the start of `dst`: `res(r, c)`
+/// holds the residuals of columns `8 * c..` of row `r`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn add_word_pairs<const W: usize>(
+fn add_block_words(
     t: Avx2,
-    dst: &mut [u16],
-    (stride, h): (usize, usize),
+    (w, h): (usize, usize),
+    (dst, stride): (&mut [u16], usize),
     max: i16,
-    mut pair: impl FnMut(usize) -> __m256i,
+    res: impl Fn(usize, usize) -> __m128i,
 ) {
-    let max = _mm256_set1_epi16(max);
-    for (m, rows) in dst.chunks_mut(2 * stride.max(1)).take(h / 2).enumerate() {
-        let Some((a, b)) = rows.split_at_mut_checked(stride) else {
-            return;
-        };
-        let packed = pair(m);
-        if let (4, Some(a), Some(b)) = (W, a.first_chunk_mut::<4>(), b.first_chunk_mut::<4>()) {
-            let bits = |row: &[u16; 4]| {
-                row.iter()
-                    .rev()
-                    .fold(0, |bits, &p| bits << 16 | i64::from(p))
-            };
-            let pred = _mm_unpacklo_epi64(_mm_cvtsi64_si128(bits(a)), _mm_cvtsi64_si128(bits(b)));
-            let sum = _mm256_castsi256_si128(clip_words(_mm256_castsi128_si256(pred), packed, max));
-            let (low, high) = (_mm_cvtsi128_si64(sum), _mm_extract_epi64::<1>(sum));
-            *a = core::array::from_fn(|lane| (low >> (16 * lane)) as u16);
-            *b = core::array::from_fn(|lane| (high >> (16 * lane)) as u16);
-            continue;
-        }
-        for c in 0..W / 8 {
-            let (Some(a), Some(b)) = (
-                a.get_mut(8 * c..).and_then(<[u16]>::first_chunk_mut::<8>),
-                b.get_mut(8 * c..).and_then(<[u16]>::first_chunk_mut::<8>),
-            ) else {
+    let max = _mm_set1_epi16(max);
+    for (r, row) in dst.chunks_mut(stride.max(1)).take(h).enumerate() {
+        for c in 0..(w / 8).max(1) {
+            let Some(out) = row.get_mut(8 * c..w) else {
                 return;
             };
-            let (above, below): (__m128i, __m128i) = (
-                fearless_simd::u16x8::load_array_ref(t, a).into(),
-                fearless_simd::u16x8::load_array_ref(t, b).into(),
-            );
-            let pred = _mm256_set_m128i(
-                _mm_unpackhi_epi64(above, below),
-                _mm_unpacklo_epi64(above, below),
-            );
-            let sum = clip_words(pred, packed, max);
-            let (low, high) = (
-                _mm256_castsi256_si128(sum),
-                _mm256_extracti128_si256::<1>(sum),
-            );
-            let above: fearless_simd::u16x8<Avx2> = _mm_unpacklo_epi64(low, high).simd_into(t);
-            let below: fearless_simd::u16x8<Avx2> = _mm_unpackhi_epi64(low, high).simd_into(t);
-            above.store_array(a);
-            below.store_array(b);
+            add_words(t, out, res(r, c), max);
         }
     }
 }
@@ -1748,10 +1697,10 @@ fearless_simd::kernel!(
             let mut sinks = Sinks {
                 tile,
                 residual: &mut [],
-                dst: (Block::Bytes(&mut []), 0),
+                dst: (&mut [], 0),
             };
             if w <= 8 {
-                sinks.dst = (Block::Bytes(dst), stride);
+                sinks.dst = (dst, stride);
                 cols::<DIRECT>(t, shape, pairs, mask, sinks);
             } else if w == 16 {
                 cols::<TILE>(t, shape, pairs, mask, sinks);
@@ -1765,7 +1714,7 @@ fearless_simd::kernel!(
         let sinks = Sinks {
             tile,
             residual,
-            dst: (Block::Bytes(&mut []), 0),
+            dst: (&mut [], 0),
         };
         cols::<RESIDUAL>(t, shape, pairs, mask, sinks);
     }
@@ -1775,7 +1724,7 @@ fearless_simd::kernel!(
     /// [`transform`] added in place to the block of `bit_depth` samples at the
     /// start of `dst`, whose rows are `stride` apart. `false`, with `dst`
     /// unwritten, when a row input or output may leave `i16`.
-    pub(super) fn add_words(
+    pub(super) fn transform_words(
         t: Avx2,
         shape: &InverseTransformAdd,
         dequant: Option<FlatDequant>,
@@ -1788,14 +1737,8 @@ fearless_simd::kernel!(
         let (w, h) = (shape.w(), shape.h());
         let max = bit_depth.max_sample() as i16;
         if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
-            let v = _mm256_set1_epi32(value);
-            let flat = |_| _mm256_packs_epi32(v, v);
-            match shape.w_log2 {
-                2 => add_word_pairs::<4>(t, dst, (stride, h), max, flat),
-                3 => add_word_pairs::<8>(t, dst, (stride, h), max, flat),
-                4 => add_word_pairs::<16>(t, dst, (stride, h), max, flat),
-                _ => add_word_pairs::<32>(t, dst, (stride, h), max, flat),
-            }
+            let flat = _mm_set1_epi16(value as i16);
+            add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
             return true;
         }
         if !inputs_fit(t, coeffs, dequant.as_ref()) {
@@ -1814,18 +1757,15 @@ fearless_simd::kernel!(
         if rows_saturated(t, pairs, mask, w) {
             return false;
         }
-        let mut sinks = Sinks {
+        let sinks = Sinks {
             tile,
             residual: &mut [],
-            dst: (Block::Bytes(&mut []), 0),
+            dst: (&mut [], 0),
         };
-        if w <= 8 {
-            sinks.dst = (Block::Words(dst, max), stride);
-            cols::<DIRECT>(t, shape, pairs, mask, sinks);
-        } else {
-            cols::<TILE>(t, shape, pairs, mask, sinks);
-            add_tile_words(t, tile, (w, h), (dst, stride), max);
-        }
+        cols::<TILE>(t, shape, pairs, mask, sinks);
+        add_block_words(t, (w, h.min(32)), (dst, stride), max, |r, c| {
+            load4(t, tile, r * TILE_ROW + 4 * c)
+        });
         true
     }
 );

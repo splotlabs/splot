@@ -486,7 +486,7 @@ impl InverseTransformAdd {
         #[cfg(target_arch = "x86_64")]
         if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
             let block = (dst, stride, bit_depth);
-            if avx2::add_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
+            if avx2::transform_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
                 return true;
             }
         }
@@ -686,7 +686,7 @@ impl InverseTransformAdd {
                 && self.row != InverseTransform2dDim::Identity
             {
                 let block = (dst, stride, bit_depth);
-                if avx2::add_words(
+                if avx2::transform_words(
                     token,
                     &self,
                     None,
