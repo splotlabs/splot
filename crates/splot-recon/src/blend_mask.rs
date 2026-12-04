@@ -11,7 +11,7 @@
 //! inside their output buffers for any input; for inputs outside their
 //! contract the written values are unspecified.
 
-use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u8x32, u16x8};
+use fearless_simd::{Simd, i16x8, i32x4, i32x8, prelude::*, u8x16, u8x32, u16x8};
 use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
@@ -212,15 +212,11 @@ fn wide_blend<S: Simd>(
 ) -> [i32x4<S>; 2] {
     splot_core::in_scope!(simd, {
         let (low, high) = mask.widen();
-        let half = {
-            #[inline(always)]
-            |half: usize, mask: i32x4<S>| {
-                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-                (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max)
-            }
-        };
-        [half(0, low), half(1, high)]
+        let mask = simd.combine_i32x4(low, high);
+        let (p0, p1) = (i32x8::from_slice(simd, p0), i32x8::from_slice(simd, p1));
+        let value = (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max);
+        let (low, high) = simd.split_i32x8(value);
+        [low, high]
     })
 }
 
@@ -234,15 +230,10 @@ fn wide_weight<S: Simd>(
     (round, shift): (i32, u32),
 ) -> i16x8<S> {
     splot_core::in_scope!(simd, {
-        let half = {
-            #[inline(always)]
-            |half: usize| {
-                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-                ((((p0 - p1).abs() + round) >> shift) + 38).min(64)
-            }
-        };
-        (flip - half(0).narrow(half(1))).abs()
+        let (p0, p1) = (i32x8::from_slice(simd, p0), i32x8::from_slice(simd, p1));
+        let weight = ((((p0 - p1).abs() + round) >> shift) + 38).min(64);
+        let (low, high) = simd.split_i32x8(weight);
+        (flip - low.narrow(high)).abs()
     })
 }
 
