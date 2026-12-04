@@ -120,6 +120,11 @@ pub(crate) trait FrameCoder {
     fn start_sequence(&mut self, _first: &SourceFrame) -> Result<()> {
         Ok(())
     }
+    /// Fits the film grain model of an unfiltered key frame before its wave
+    /// codes, so temporal filtering does not smooth the modelled noise.
+    fn prepare_key_grain(&mut self, _source: &SourceFrame) -> Result<()> {
+        Ok(())
+    }
     /// Receives the block importances of the next frames to code, which
     /// replace the previous ones.
     fn set_block_importance(&mut self, _importance: tpl::BlockImportance) {}
@@ -642,10 +647,11 @@ impl Encoder {
         self.cancel.check()?;
         let mut jobs = Vec::new();
         for (&(plan, qp), filtered) in planned.iter().zip(&filtered) {
-            let frame = match filtered {
-                Some(filtered) => filtered,
-                None => source(plan.display_index)?,
-            };
+            let raw = source(plan.display_index)?;
+            if self.config.film_grain && plan.frame_type == FrameType::Key {
+                self.coder.prepare_key_grain(raw)?;
+            }
+            let frame = filtered.as_ref().unwrap_or(raw);
             jobs.push((frame, plan, qp));
         }
         if let Some((_, first, _)) = jobs.first() {
