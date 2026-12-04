@@ -13,7 +13,9 @@ use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
 
 #[cfg(test)]
 use crate::intra_edge_filter::INTRA_EDGE_KERNEL;
-pub use crate::intra_edge_filter::{apply_intra_edge_filter, filter_intra_edge_corner};
+#[cfg(test)]
+pub(crate) use crate::intra_edge_filter::apply_intra_edge_filter;
+pub use crate::intra_edge_filter::filter_intra_edge_corner;
 
 const ANGLE_D45: u16 = 45;
 const ANGLE_D67: u16 = 67;
@@ -452,7 +454,8 @@ impl<'a, T: ReconSample> IntraDirectionalAngleIdifEdges<'a, T> {
 /// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
 /// missing or wrong-length prepared edges, out-of-range edge samples, a
 /// too-small stride, a too-small output buffer, or checked arithmetic overflow.
-pub fn predict_intra_directional_angle_rect_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn predict_intra_directional_angle_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -460,24 +463,26 @@ pub fn predict_intra_directional_angle_rect_into<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let edge = validate_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
-    write_prediction(
-        lines::BaselineLines,
+    predict_intra_directional_angle_rect_into_with(
+        crate::test_backend(),
         bit_depth,
         size,
         angle,
-        edge,
+        edges,
         output,
         stride_samples,
     )
 }
 
-/// Typed [`predict_intra_directional_angle_rect_into`] using caller-selected `backend`.
+/// Writes a supported one-sided AV2 §7.13.2.8 directional prediction into caller storage
+/// using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same validation errors as [`predict_intra_directional_angle_rect_into`].
-pub fn predict_intra_directional_angle_rect_into_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
+/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
+/// missing or wrong-length prepared edges, out-of-range edge samples, a
+/// too-small stride, a too-small output buffer, or checked arithmetic overflow.
+pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -487,7 +492,7 @@ pub fn predict_intra_directional_angle_rect_into_with<B: SimdBackend, T: ReconSa
 ) -> Result<()> {
     let edge = validate_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
     write_prediction(
-        lines::TypedLines(backend.narrow()),
+        backend,
         bit_depth,
         size,
         angle,
@@ -497,20 +502,36 @@ pub fn predict_intra_directional_angle_rect_into_with<B: SimdBackend, T: ReconSa
     )
 }
 
-/// Writes a supported middle AV2 §7.13.2.8 directional prediction into caller storage.
-///
-/// Uses bilinear interpolation without MRL for zone-2 angles.
-/// Callers provide `AboveRow[-1..w)` and `LeftCol[-1..h)`, where slice index
-/// zero stores the logical `-1` sample. `output` points at the top-left
-/// destination sample and `stride_samples` is the distance between adjacent
-/// output rows.
+#[cfg(test)]
+pub(crate) fn predict_intra_middle_directional_angle_rect_into<T: ReconSample>(
+    bit_depth: BitDepth,
+    size: IntraRectBlockSize,
+    angle: IntraMiddleDirectionalAngle,
+    edges: IntraMiddleDirectionalAngleEdges<'_, T>,
+    output: &mut [T],
+    stride_samples: usize,
+) -> Result<()> {
+    predict_intra_middle_directional_angle_rect_into_with(
+        crate::test_backend(),
+        bit_depth,
+        size,
+        angle,
+        edges,
+        output,
+        stride_samples,
+    )
+}
+
+/// Writes a supported middle AV2 §7.13.2.8 directional prediction into caller storage
+/// using caller-selected `backend`.
 ///
 /// # Errors
 /// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
 /// unsupported pAngles, missing or wrong-length prepared edges, out-of-range
 /// edge samples, a too-small stride, a too-small output buffer, or checked
 /// arithmetic overflow.
-pub fn predict_intra_middle_directional_angle_rect_into<T: ReconSample>(
+pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -521,33 +542,7 @@ pub fn predict_intra_middle_directional_angle_rect_into<T: ReconSample>(
     let context =
         validate_middle_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
     write_middle_prediction(
-        lines::BaselineLines,
-        bit_depth,
-        size,
-        angle,
-        [context.left, context.above],
-        output,
-        stride_samples,
-    )
-}
-
-/// Typed [`predict_intra_middle_directional_angle_rect_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`predict_intra_middle_directional_angle_rect_into`].
-pub fn predict_intra_middle_directional_angle_rect_into_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    let context =
-        validate_middle_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
-    write_middle_prediction(
-        lines::TypedLines(backend.narrow()),
+        backend,
         bit_depth,
         size,
         angle,
@@ -558,57 +553,15 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<B: SimdBackend, T: 
 }
 
 /// Writes a supported luma IDIF middle AV2 §7.13.2.8 directional prediction
-/// (`enableIdif == 1`) into caller storage.
-///
-/// This is the luma counterpart of
-/// [`predict_intra_middle_directional_angle_rect_into`]: it applies the
-/// §7.13.2.8 4-tap interpolation filter `Dr_Interp_Filter` instead of the
-/// chroma `enableIdif == 0` bilinear branch. For each predicted sample the
-/// projected `base`/`shift` are derived exactly as in the bilinear path, then
-/// `s = Σ(t=0..3) Dr_Interp_Filter[shift][t] * Edge[base + t - 1]` and
-/// `pred[i][j] = Clip1(Round2(s, 7))`. At `shift == 0` the filter row is
-/// `{0, 128, 0, 0}`, so the result reduces to `Edge[base]` — bit-identical to
-/// the bilinear branch (e.g. every pAngle 135 projection has `shift == 0`).
-///
-/// Callers provide the wider IDIF edges `AboveRow[-2..=w+1]` and
-/// `LeftCol[-2..=h+1]` (length `side + 4`); slice index zero is the logical
-/// `-2` sample (the §7.13.2.8 `LeftCol[minBase - 1]` / spec edge extension).
-/// `output` points at the top-left destination sample and `stride_samples` is
-/// the distance between adjacent output rows. The prepared edges use no MRL.
+/// (`enableIdif == 1`) into caller storage using caller-selected `backend`.
 ///
 /// # Errors
 /// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
 /// unsupported pAngles, missing or wrong-length prepared edges, out-of-range
 /// edge samples, a too-small stride, a too-small output buffer, or checked
 /// arithmetic overflow.
-pub fn predict_intra_middle_directional_angle_rect_idif_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_idif_mrl_into(
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
-    )
-}
-
-/// Typed [`predict_intra_middle_directional_angle_rect_idif_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`predict_intra_middle_directional_angle_rect_idif_into`].
-pub fn predict_intra_middle_directional_angle_rect_idif_into_with<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -629,62 +582,15 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<
 }
 
 /// Writes a luma IDIF middle directional prediction with AV2 §5.20.5.5
-/// `MrlIndex`.
-///
-/// For `mrl_index > 0`, AV2 §7.13.2.8 zone-2 changes both the branch threshold
-/// (`minBase == -1 - mrlIndex`) and the prepared-edge origin
-/// (`Edge[-2 - mrlIndex]` at slice index 0). Use
-/// [`IntraMiddleDirectionalAngleIdifEdges`] and
-/// [`predict_intra_middle_directional_angle_rect_idif_into`] for the ordinary
-/// `mrl_index == 0` edge layout.
+/// `MrlIndex` using caller-selected `backend`.
 ///
 /// # Errors
 /// Returns an error if sample storage does not match `bit_depth`, output shape is
 /// too small, an edge is absent, edge lengths do not match the MRL logical range,
 /// an edge sample exceeds `bit_depth`, or an intermediate index overflows.
-pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
-    mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    let context = validate_middle_idif_mrl_inputs(
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
-        output.len(),
-        stride_samples,
-    )?;
-    write_middle_idif_mrl_prediction(
-        lines::BaselineLines,
-        MiddleIdifMrlPrediction {
-            bit_depth,
-            size,
-            angle,
-            left: context.left,
-            above: context.above,
-            mrl_index,
-            stride_samples,
-        },
-        output,
-    )
-}
-
-/// Typed [`predict_intra_middle_directional_angle_rect_idif_mrl_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same error cases as [`predict_intra_middle_directional_angle_rect_idif_mrl_into`].
 #[expect(clippy::too_many_arguments)]
-pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -703,7 +609,7 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<
         stride_samples,
     )?;
     write_middle_idif_mrl_prediction(
-        lines::TypedLines(backend.narrow()),
+        backend,
         MiddleIdifMrlPrediction {
             bit_depth,
             size,
@@ -717,48 +623,8 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<
     )
 }
 
-/// Writes a supported luma IDIF one-sided AV2 §7.13.2.8 directional prediction
-/// into caller storage: the zone-1 above-reading angle (`pAngle < 90`, step 1)
-/// or the symmetric zone-3 left-reading angle (`pAngle > 180`, step 3), both
-/// with `enableIdif == 1`.
-///
-/// This is the luma counterpart of the bilinear one-sided
-/// [`predict_intra_directional_angle_rect_into`]. For the ABOVE-reading zone-1
-/// angle (D45/D67) it implements AV2 §7.13.2.8 step 1: for each predicted sample
-/// `dx = Dr_Intra_Derivative[pAngle]`, `idx = (i + 1 + mrlIndex) * dx`,
-/// `base = (idx >> 6) + j`, `shift = (idx >> 1) & 0x1F`. For the LEFT-reading
-/// zone-3 angle (D203) it implements step 3 (the symmetric mirror):
-/// `dy = Dr_Intra_Derivative[270 - pAngle]`, `idx = (j + 1 + mrlIndex) * dy`,
-/// `base = (idx >> 6) + i`, `shift = (idx >> 1) & 0x1F`. In both cases
-/// `maxBase = w + h - 1 + (mrlIndex << 1)`; when `base < maxBase + 1` the 4-tap
-/// IDIF interpolates `s = Σ(t=0..3) Dr_Interp_Filter[shift][t] * Edge[base + t -
-/// 1]`, `pred = Clip1(Round2(s, 7))`; otherwise `pred = Edge[maxBase]`. The
-/// zone-1 projection reads the above row AND the above-right; the zone-3
-/// projection reads the left column AND the below-left (`base` up to `maxBase`),
-/// so callers supply the wider IDIF edge `Edge[-2 ..= w + h + 1]` (length
-/// `w + h + 4` for `mrlIndex == 0`); slice index zero is the logical `-2`
-/// sample. Use [`IntraDirectionalAngleIdifEdges::above`] for the zone-1 above
-/// edge (D45/D67) and [`IntraDirectionalAngleIdifEdges::left`] for the zone-3
-/// left edge (D203); the edge must match the angle's required edge.
-///
-/// For pAngle 45 (`dx = Dr_Intra_Derivative[45] = 64`) every projection has
-/// `shift == 0`, so the IDIF 4-tap reduces to the copy `Edge[base]`
-/// (bit-identical to the bilinear branch); D203 (`dy = Dr_Intra_Derivative[67] =
-/// 24`) has nonzero shifts, exercising the 4-tap filter — but both
-/// read far into the real reconstructed one-sided extension (above-right /
-/// below-left) that the middle-angle path never touches. This primitive covers
-/// only the no-MRL one-sided angles over already-prepared edges; `mrlIndex == 0`
-/// is assumed.
-///
-/// `output` points at the top-left destination sample and `stride_samples` is
-/// the distance between adjacent output rows.
-///
-/// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// an unsupported pAngle, a prepared edge that does not match the angle's
-/// required edge, a wrong-length prepared edge, out-of-range edge samples, a
-/// too-small stride, a too-small output buffer, or checked arithmetic overflow.
-pub fn predict_intra_directional_angle_rect_one_sided_idif_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn predict_intra_directional_angle_rect_one_sided_idif_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -766,26 +632,27 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_into<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into(
+    predict_intra_directional_angle_rect_one_sided_idif_into_with(
+        crate::test_backend(),
         bit_depth,
         size,
         angle,
         edges,
-        0,
         output,
         stride_samples,
     )
 }
 
-/// Typed [`predict_intra_directional_angle_rect_one_sided_idif_into`] using caller-selected `backend`.
+/// Writes a supported luma IDIF one-sided AV2 §7.13.2.8 directional prediction
+/// into caller storage using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same validation errors as [`predict_intra_directional_angle_rect_one_sided_idif_into`].
-pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
+/// an unsupported pAngle, a prepared edge that does not match the angle's
+/// required edge, a wrong-length prepared edge, out-of-range edge samples, a
+/// too-small stride, a too-small output buffer, or checked arithmetic overflow.
+pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -805,19 +672,8 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<
     )
 }
 
-/// Writes a supported luma IDIF one-sided directional prediction at a §5.20.5.5
-/// `mrl_index` (the multi-reference-line distance; `0` is the immediate edge).
-///
-/// The §7.13.2.8 projection shifts out by `mrl_index` reference lines: `idx =
-/// (scaled + 1 + mrl_index) * derivative`, `maxBase = w + h - 1 + (mrlIndex <<
-/// 1)`. The prepared `edges` slice must be the wider MRL edge (length `w + h + 4 +
-/// (mrlIndex << 1)`); index zero is still the logical `-2` sample. Otherwise
-/// identical to [`predict_intra_directional_angle_rect_one_sided_idif_into`].
-///
-/// # Errors
-/// Returns the same [`ReconError`] cases as
-/// [`predict_intra_directional_angle_rect_one_sided_idif_into`].
-pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -826,37 +682,27 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into<T: ReconSamp
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let edge = validate_one_sided_idif_inputs(
+    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
+        crate::test_backend(),
         bit_depth,
         size,
         angle,
         edges,
         mrl_index,
-        output.len(),
+        output,
         stride_samples,
-    )?;
-    write_one_sided_idif_prediction(
-        lines::BaselineLines,
-        bit_depth,
-        size,
-        angle,
-        edge,
-        mrl_index,
-        (output, stride_samples),
     )
 }
 
-/// Typed [`predict_intra_directional_angle_rect_one_sided_idif_mrl_into`] using caller-selected `backend`.
+/// Writes a supported luma IDIF one-sided directional prediction at a §5.20.5.5
+/// `mrl_index` using caller-selected `backend`.
 ///
 /// # Errors
 /// Returns the same [`ReconError`] cases as
-/// [`predict_intra_directional_angle_rect_one_sided_idif_mrl_into`].
+/// [`predict_intra_directional_angle_rect_one_sided_idif_into_with`].
 #[expect(clippy::too_many_arguments)]
-pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -875,7 +721,7 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<
         stride_samples,
     )?;
     write_one_sided_idif_prediction(
-        lines::TypedLines(backend.narrow()),
+        backend,
         bit_depth,
         size,
         angle,
@@ -1174,8 +1020,8 @@ where
     Ok(())
 }
 
-fn write_prediction<R: lines::LineRunner, T: ReconSample>(
-    runner: R,
+fn write_prediction<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -1184,17 +1030,33 @@ fn write_prediction<R: lines::LineRunner, T: ReconSample>(
     stride_samples: usize,
 ) -> Result<()> {
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
-        return write_bilinear_lines(runner, bit_depth, size, angle, edge, output, stride_samples);
+        return write_bilinear_lines(
+            backend,
+            bit_depth,
+            size,
+            angle,
+            edge,
+            output,
+            stride_samples,
+        );
     }
     if let (Some(edge), Some(output)) = (T::u16_slice(edge), T::u16_slice_mut(output)) {
-        return write_bilinear_lines(runner, bit_depth, size, angle, edge, output, stride_samples);
+        return write_bilinear_lines(
+            backend,
+            bit_depth,
+            size,
+            angle,
+            edge,
+            output,
+            stride_samples,
+        );
     }
     Err(unsupported_storage::<T>(bit_depth))
 }
 
 /// [`write_prediction`] as one bilinear line per zone-1 row or zone-3 column.
-fn write_bilinear_lines<R: lines::LineRunner, P: lines::LineSample>(
-    runner: R,
+fn write_bilinear_lines<P: lines::LineSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -1220,7 +1082,7 @@ fn write_bilinear_lines<R: lines::LineRunner, P: lines::LineSample>(
     };
     if lines::is_small_one_sided(size, branch) {
         return lines::write_one_sided_small(
-            runner,
+            backend,
             size,
             branch,
             lines::LineFilter::Bilinear,
@@ -1234,7 +1096,7 @@ fn write_bilinear_lines<R: lines::LineRunner, P: lines::LineSample>(
     }
     let padded = lines::PaddedEdge::new(edge, 1, bit_depth.max_sample())?;
     lines::write_one_sided(
-        runner,
+        backend,
         size,
         branch,
         lines::LineFilter::Bilinear,
@@ -1407,8 +1269,8 @@ fn one_sided_idif_reference(
     })
 }
 
-fn write_one_sided_idif_prediction<R: lines::LineRunner, T: ReconSample>(
-    runner: R,
+fn write_one_sided_idif_prediction<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -1418,7 +1280,7 @@ fn write_one_sided_idif_prediction<R: lines::LineRunner, T: ReconSample>(
 ) -> Result<()> {
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
         return write_one_sided_idif_lines(
-            runner,
+            backend,
             bit_depth,
             size,
             angle,
@@ -1429,7 +1291,7 @@ fn write_one_sided_idif_prediction<R: lines::LineRunner, T: ReconSample>(
     }
     if let (Some(edge), Some(output)) = (T::u16_slice(edge), T::u16_slice_mut(output)) {
         return write_one_sided_idif_lines(
-            runner,
+            backend,
             bit_depth,
             size,
             angle,
@@ -1443,8 +1305,8 @@ fn write_one_sided_idif_prediction<R: lines::LineRunner, T: ReconSample>(
 
 /// [`write_one_sided_idif_prediction`] as one IDIF line per zone-1 row or
 /// zone-3 column.
-fn write_one_sided_idif_lines<R: lines::LineRunner, P: lines::LineSample>(
-    runner: R,
+fn write_one_sided_idif_lines<P: lines::LineSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -1466,7 +1328,7 @@ fn write_one_sided_idif_lines<R: lines::LineRunner, P: lines::LineSample>(
     };
     if lines::is_small_one_sided(size, branch) {
         return lines::write_one_sided_small(
-            runner,
+            backend,
             size,
             branch,
             lines::LineFilter::Idif,
@@ -1480,7 +1342,7 @@ fn write_one_sided_idif_lines<R: lines::LineRunner, P: lines::LineSample>(
     }
     let padded = lines::PaddedEdge::new(edge, 0, bit_depth.max_sample())?;
     lines::write_one_sided(
-        runner,
+        backend,
         size,
         branch,
         lines::LineFilter::Idif,
@@ -1492,8 +1354,8 @@ fn write_one_sided_idif_lines<R: lines::LineRunner, P: lines::LineSample>(
     )
 }
 
-fn write_middle_prediction<R: lines::LineRunner, T: ReconSample>(
-    runner: R,
+fn write_middle_prediction<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -1507,7 +1369,7 @@ fn write_middle_prediction<R: lines::LineRunner, T: ReconSample>(
         T::u8_slice_mut(output),
     ) {
         return write_middle_bilinear_lines(
-            runner,
+            backend,
             bit_depth,
             size,
             angle,
@@ -1522,7 +1384,7 @@ fn write_middle_prediction<R: lines::LineRunner, T: ReconSample>(
         T::u16_slice_mut(output),
     ) {
         return write_middle_bilinear_lines(
-            runner,
+            backend,
             bit_depth,
             size,
             angle,
@@ -1535,8 +1397,8 @@ fn write_middle_prediction<R: lines::LineRunner, T: ReconSample>(
 }
 
 /// [`write_middle_prediction`] as bilinear above row runs and left column runs.
-fn write_middle_bilinear_lines<R: lines::LineRunner, P: lines::LineSample>(
-    runner: R,
+fn write_middle_bilinear_lines<P: lines::LineSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -1547,7 +1409,7 @@ fn write_middle_bilinear_lines<R: lines::LineRunner, P: lines::LineSample>(
     let max = bit_depth.max_sample();
     if lines::is_small_middle(size) {
         return lines::write_middle_small(
-            runner,
+            backend,
             size,
             angle,
             lines::LineFilter::Bilinear,
@@ -1573,7 +1435,7 @@ fn write_middle_bilinear_lines<R: lines::LineRunner, P: lines::LineSample>(
         Some((above.len() - 1, above_last)),
     ];
     lines::write_middle(
-        runner,
+        backend,
         size,
         angle,
         lines::LineFilter::Bilinear,
@@ -1622,8 +1484,8 @@ fn for_each_middle_left_run(
     Ok(())
 }
 
-fn write_middle_idif_mrl_prediction<R: lines::LineRunner, T: ReconSample>(
-    runner: R,
+fn write_middle_idif_mrl_prediction<T: ReconSample>(
+    backend: SimdBackend,
     params: MiddleIdifMrlPrediction<'_, T>,
     output: &mut [T],
 ) -> Result<()> {
@@ -1632,21 +1494,21 @@ fn write_middle_idif_mrl_prediction<R: lines::LineRunner, T: ReconSample>(
         T::u8_slice(params.above),
         T::u8_slice_mut(output),
     ) {
-        return write_middle_idif_lines(runner, &params, [left, above], out);
+        return write_middle_idif_lines(backend, &params, [left, above], out);
     }
     if let (Some(left), Some(above), Some(out)) = (
         T::u16_slice(params.left),
         T::u16_slice(params.above),
         T::u16_slice_mut(output),
     ) {
-        return write_middle_idif_lines(runner, &params, [left, above], out);
+        return write_middle_idif_lines(backend, &params, [left, above], out);
     }
     Err(unsupported_storage::<T>(params.bit_depth))
 }
 
 /// [`write_middle_idif_mrl_prediction`] over the edges' line kernel.
-fn write_middle_idif_lines<R: lines::LineRunner, T: ReconSample, P: lines::LineSample>(
-    runner: R,
+fn write_middle_idif_lines<T: ReconSample, P: lines::LineSample>(
+    backend: SimdBackend,
     params: &MiddleIdifMrlPrediction<'_, T>,
     [left, above]: [&[P]; 2],
     output: &mut [P],
@@ -1655,7 +1517,7 @@ fn write_middle_idif_lines<R: lines::LineRunner, T: ReconSample, P: lines::LineS
     let mrl = params.mrl_index;
     if lines::is_small_middle(params.size) {
         return lines::write_middle_small(
-            runner,
+            backend,
             params.size,
             params.angle,
             lines::LineFilter::Idif,
@@ -1672,7 +1534,7 @@ fn write_middle_idif_lines<R: lines::LineRunner, T: ReconSample, P: lines::LineS
         lines::PaddedEdge::new(above, 0, max)?,
     );
     lines::write_middle(
-        runner,
+        backend,
         params.size,
         params.angle,
         lines::LineFilter::Idif,

@@ -105,7 +105,7 @@ fn scalar<T: ReconSample>(
     let result = if matches!(blend, CompoundBlend::Average { .. }) {
         let ([s0, s1], (fw, fh)) = (at.scalings, at.frame);
         crate::test_support::with_auto_backend!(backend => {
-            blend_compound_average::<_, T>(
+            blend_compound_average::<T>(
                 backend,
                 pred0,
                 pred1,
@@ -480,8 +480,6 @@ fn implicit_mask_rows_match_the_sample_oracle_at_every_edge_and_corner() {
                     step_y: 1 << 10,
                     scale_x: 0,
                     scale_y: 0,
-                    first_x: 0,
-                    first_y: 0,
                     last_x: 0,
                     last_y: 0,
                 };

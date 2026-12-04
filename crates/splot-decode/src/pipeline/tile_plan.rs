@@ -16,18 +16,11 @@ use splot_core::headers::tile_group::{
 use super::runtime_support::{decode_tile_boundary_error, unsupported_at};
 use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
-    FrameCandidateCdfFacts, FrameCandidateCoeffFacts, FrameCandidateTileBoundaryError,
-    FrameCandidateTileBoundaryInput, FrameCandidateTileFacts, FrameCdfSubset,
-    TileGroupPositionFacts,
+    FrameCandidateCdfFacts, FrameCandidateTileBoundaryError, FrameCandidateTileBoundaryInput,
+    FrameCandidateTileFacts, FrameCdfSubset, TileFactsKind, TileGroupPositionFacts,
 };
 use crate::error::Result;
 use crate::{DecodeOptions, DecodePlannedObu};
-
-#[derive(Clone, Copy)]
-pub(crate) enum TileFactsKind {
-    Intra,
-    Inter,
-}
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn derive_tile_plan_with<'payload>(
@@ -48,73 +41,63 @@ pub(crate) fn derive_tile_plan_with<'payload>(
             "decode runtime requires sequence transform/quant/entropy config",
         )
     })?;
-    let coeff = FrameCandidateCoeffFacts::from_tq(tq);
-    let facts = match kind {
-        TileFactsKind::Intra => FrameCandidateTileFacts::from_frame_core(core, coeff),
-        TileFactsKind::Inter => FrameCandidateTileFacts::from_inter_frame_core(core, coeff),
-    }
-    .map_err(|error| decode_tile_boundary_error(error, envelope.offset))?;
+    let facts = FrameCandidateTileFacts::from_frame_core(core, tq, kind)
+        .map_err(|error| decode_tile_boundary_error(error, envelope.offset))?;
     let cdf = FrameCandidateCdfFacts::new(tq.enable_avg_cdf, tq.avg_cdf_type != 0);
-    let candidates = core::iter::once(candidate.clone()).chain(
-        crate::bitstream::stream_plan::tile_group_continuations(bytes, candidate),
-    );
-    let group_count = candidates.clone().count();
-    let recorded_header = record_frame_header(envelope, core, group_count > 1)?;
-    let mut merged: Option<crate::bitstream::tile_payload::DecodeTilePayloadPlan<'payload>> = None;
-    for (group_index, group_candidate) in candidates.enumerate() {
-        if group_index != 0 {
-            core::mem::swap(
-                &mut scratch.work_units,
-                &mut scratch.continuation_work_units,
-            );
-        }
-        let group_envelope = planned_envelope(bytes, &group_candidate)?;
-        let group_facts = if group_index == 0 {
-            facts
-        } else {
-            facts.with_tile_group_structure_start_bits(continuation_structure_start_bits(
-                group_envelope,
-                recorded_header.as_ref().ok_or_else(|| {
-                    unsupported_at(
-                        "frame_header_copy_source_truncated",
-                        envelope.offset,
-                        "first tile-group frame header was not recorded for continuation validation",
-                    )
-                })?,
-            )?)
-        };
+    let mut groups =
+        crate::bitstream::stream_plan::tile_group_continuations(bytes, candidate).peekable();
+    let has_continuations = groups.peek().is_some();
+    let recorded_header = record_frame_header(envelope, core, has_continuations)?;
+    let plan_group = |candidate: &DecodePlannedObu,
+                      envelope: ObuEnvelope<'payload>,
+                      facts,
+                      position,
+                      scratch: &mut _| {
         let mut input = FrameCandidateTileBoundaryInput::new(
-            &group_candidate,
+            candidate,
             bytes,
-            group_envelope,
-            TileGroupPositionFacts::new(group_index == 0, group_index + 1 == group_count),
-            group_facts,
+            envelope,
+            position,
+            facts,
             cdf,
             options.limits(),
         );
         if let Some(cdfs) = initial_cdfs {
             input = input.with_initial_cdfs(Arc::clone(cdfs));
         }
-        let group_plan =
-            crate::bitstream::tile_payload::plan_derived_tile_payload_boundary_with_scratch(
-                &input, scratch,
-            )
-            .map_err(|error| decode_tile_boundary_error(error, group_envelope.offset))?;
-        if let Some(plan) = merged.as_mut() {
-            plan.append_continuation(group_plan, &mut scratch.continuation_work_units)
+        crate::bitstream::tile_payload::plan_derived_tile_payload_boundary_with_scratch(
+            &input, scratch,
+        )
+        .map_err(|error| decode_tile_boundary_error(error, envelope.offset))
+    };
+    let mut plan = plan_group(
+        candidate,
+        envelope,
+        facts,
+        TileGroupPositionFacts::new(true, !has_continuations),
+        scratch,
+    )?;
+    if let Some(header) = recorded_header {
+        while let Some(group) = groups.next() {
+            let envelope = planned_envelope(bytes, &group)?;
+            let bits = continuation_structure_start_bits(envelope, &header)?;
+            core::mem::swap(
+                &mut scratch.work_units,
+                &mut scratch.continuation_work_units,
+            );
+            let continuation = plan_group(
+                &group,
+                envelope,
+                facts.with_tile_group_structure_start_bits(bits),
+                TileGroupPositionFacts::new(false, groups.peek().is_none()),
+                scratch,
+            )?;
+            plan.append_continuation(continuation, &mut scratch.continuation_work_units)
                 .map_err(FrameCandidateTileBoundaryError::from)
-                .map_err(|error| decode_tile_boundary_error(error, group_envelope.offset))?;
-        } else {
-            merged = Some(group_plan);
+                .map_err(|error| decode_tile_boundary_error(error, envelope.offset))?;
         }
     }
-    merged.ok_or_else(|| {
-        unsupported_at(
-            "missing_tile_group",
-            envelope.offset,
-            "decode runtime requires at least one tile group for a coded frame",
-        )
-    })
+    Ok(plan)
 }
 
 fn planned_envelope<'a>(
@@ -221,24 +204,4 @@ pub(super) fn continuation_structure_start_bits(
         }
     }
     Ok(reader.consumed_bits())
-}
-
-pub(crate) fn derive_tile_plan<'payload>(
-    candidate: &DecodePlannedObu,
-    bytes: SourceBytes<'payload>,
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-    options: &DecodeOptions,
-) -> Result<crate::bitstream::tile_payload::DecodeTilePayloadPlan<'payload>> {
-    let mut scratch = crate::bitstream::tile_payload::TilePayloadScratch::default();
-    derive_tile_plan_with(
-        candidate,
-        bytes,
-        sequence,
-        core,
-        options,
-        TileFactsKind::Intra,
-        None,
-        &mut scratch,
-    )
 }

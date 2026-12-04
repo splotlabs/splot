@@ -433,7 +433,7 @@ pub(crate) fn finish_frame(
         recorder: &recorder,
         recon: &recon,
         lambda: Lambda::from_qindex(qindex, recon.bit_depth()).map_err(coding("lambda"))?,
-        frame_is_intra: pass.core.frame_is_intra == Some(true),
+        first_pass: &pass.core,
         start: &pass.start,
         refs,
         pool,
@@ -520,7 +520,7 @@ struct Search<'a> {
     recorder: &'a FilterRecorder,
     recon: &'a DecodedFrame<u16>,
     lambda: Lambda,
-    frame_is_intra: bool,
+    first_pass: &'a FrameHeaderCore,
     start: &'a FrameStart,
     refs: &'a EncoderReferences,
     pool: Option<&'a WorkerPool>,
@@ -571,7 +571,7 @@ impl Search<'_> {
         }
         if filter.enable_restoration {
             let sb = self.seq.partition.map(|partition| partition.seq_sb_size());
-            let unit = match (sb, self.frame_is_intra) {
+            let unit = match (sb, self.first_pass.frame_is_intra == Some(true)) {
                 (Some(SuperblockSize::Block256x256), false) => 256,
                 (Some(SuperblockSize::Block64x64) | None, _) => 64,
                 _ => 128,
@@ -596,7 +596,7 @@ impl Search<'_> {
                     .map(|k| unit << k)
                     .filter(|&s| s <= 512)
                 {
-                    if wienerns::units_fit_tiles(&self.header(&candidate(size))?, size) {
+                    if wienerns::units_fit_tiles(self.first_pass, size) {
                         let trial =
                             self.restoration_rd(&candidate(size), &syntax, (preset, pre_cdef))?;
                         if trial.2 < best.2 {
@@ -675,7 +675,8 @@ impl Search<'_> {
             deblocking: [true, true, chroma, chroma],
             ..FrameFilterParams::default()
         };
-        let sub_pu = self.seq.inter.is_some_and(|i| i.enable_df_sub_pu) && !self.frame_is_intra;
+        let sub_pu = self.seq.inter.is_some_and(|i| i.enable_df_sub_pu)
+            && self.first_pass.frame_is_intra != Some(true);
         if preset.loop_filter_search == 0 {
             return Ok(FrameFilterParams {
                 deblocking_sub_pu: sub_pu,

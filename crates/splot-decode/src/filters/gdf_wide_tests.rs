@@ -11,9 +11,9 @@ enum Kernel {
 }
 
 impl Kernel {
-    fn run<B: splot_core::simd::SimdBackend>(
+    fn run(
         self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         window: &[&[u16; 28]; WINDOW_ROWS],
         output: [&mut [u16; 16]; 2],
         classes: &[GdfClass; 8],
@@ -315,11 +315,16 @@ fn segment_columns_with_two_wide_tail_match_scalar_samples() {
 #[test]
 fn band_classes_match_reference_over_chunks_and_tail() {
     let mut scratch = simd::ClassScratch::default();
-    for (width, height) in [(2, 2), (6, 4), (14, 2), (20, 4), (34, 6), (64, 2)] {
+    let inputs = [(2, 2), (6, 4), (14, 2), (20, 4), (34, 6), (64, 2)].map(|(width, height)| {
         let stride = width + GDF_READ_RADIUS * 2;
         let samples: Vec<u16> = (0..stride * (height + GDF_READ_RADIUS * 2))
             .map(|index| ((index * 73 + index / stride * 29) % 1024) as u16)
             .collect();
+        (width, height, samples, stride)
+    });
+    let (max_horizontal_gradient, stride) = test_source(16, 1023, 2);
+    let extreme = (16, 2, max_horizontal_gradient, stride);
+    for (width, height, samples, stride) in inputs.into_iter().chain([extreme]) {
         let radius = GDF_READ_RADIUS as isize;
         let source = GdfSource {
             samples: &samples,
@@ -444,4 +449,90 @@ fn filter_run_matches_scalar_samples_with_band_classes() {
             assert_eq!(bytes, expected, "{label}, width {width}, height {height}");
         }
     }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_gdf() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let (samples, stride) = test_source(16, depth.max_sample(), 3);
+        let source = GdfSource {
+            samples: &samples,
+            stride,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let rows = source_rows(&source, ORIGIN, 28).unwrap();
+        let window = window_at::<28>(&rows, 0).unwrap();
+        let block = test_block(16, depth, 1, 2);
+        let params = GdfSymParams::new(&block);
+        for (class, pattern) in [("uniform", [0; 8]), ("mixed", [0, 1, 2, 3, 3, 2, 1, 0])] {
+            let classes = pattern.map(|c| GdfClass::new(c, 381));
+            for (name, kernel) in [("target", Kernel::Target), ("portable", Kernel::Portable)] {
+                let backend = crate::kernel_backend::selected_backend().backend();
+
+                let mut out = [[0; 16]; 2];
+                measure(&format!("gdf/{name}/{class}/{depth:?}/16x2"), || {
+                    let [a, b] = black_box(&mut out);
+                    kernel.run(
+                        backend,
+                        black_box(&window),
+                        [a, b],
+                        black_box(&classes),
+                        &block,
+                        &params,
+                    );
+                });
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_gdf_tile() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn tile<T: simd::GdfSample>(depth: BitDepth) {
+        let (width, height) = (64, 8);
+        let block = GdfBlock {
+            height,
+            frame_height: height,
+            ..test_block(width, depth, 1, 2)
+        };
+        let params = simd::RunParams::new(&block);
+        let tile: Vec<_> = (0..simd::TILE_STRIDE * (height + 2 * TAP_REACH))
+            .map(|i| (i * 73 + 37) as u16 & depth.max_sample())
+            .collect();
+        let mut scratch = simd::ClassScratch::default();
+        scratch.grads.resize(
+            2 * simd::ClassScratch::chunks(width / 2),
+            Default::default(),
+        );
+        scratch
+            .errors
+            .resize(2 * simd::ClassScratch::error_row(width), 0);
+        let mut output = vec![T::default(); width * height];
+        let backend = crate::kernel_backend::selected_backend().backend();
+
+        let mut run = || {
+            simd::filter_run(
+                backend,
+                black_box(&tile),
+                (&block, &params),
+                black_box(&mut output),
+                &mut scratch,
+            )
+        };
+        assert!(run().is_some());
+        measure(&format!("gdf/filter-run/{depth:?}/64x8"), || {
+            black_box(run());
+        });
+    }
+    tile::<u8>(BitDepth::Eight);
+    tile::<u16>(BitDepth::Ten);
 }

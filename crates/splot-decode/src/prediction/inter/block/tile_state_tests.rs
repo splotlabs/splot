@@ -269,7 +269,9 @@ fn surface_scratch(
     let surfaces = rects
         .iter()
         .copied()
-        .map(|rect| splot_recon::OwnedFrameRect::new(info, rect, 0))
+        .map(|rect| {
+            splot_recon::OwnedFrameRect::new(info, splot_recon::KernelSelection::default(), rect, 0)
+        })
         .collect::<splot_recon::Result<Vec<_>>>()?;
     let spares = super::admission::SpareSurfaces::default();
     *spares.shared.lock() = surfaces;
@@ -281,7 +283,12 @@ fn drain_surface_layout(
     info: splot_recon::DecodedFrameInfo,
     rects: &[splot_recon::PlaneRect],
 ) -> splot_recon::Result<Vec<splot_recon::PlaneRect>> {
-    let source = super::admission::SurfaceSource::new(info, rects.to_vec(), scratch);
+    let source = super::admission::SurfaceSource::new(
+        info,
+        splot_recon::KernelSelection::default(),
+        rects.to_vec(),
+        scratch,
+    );
     let mut handed = Vec::new();
     for unit in 0..rects.len() {
         let Some(surface) = source.take(unit, 0) else {
@@ -317,8 +324,12 @@ fn a_returned_surface_is_retargeted_rather_than_reallocated()
         .collect();
     assert!(equal_sized.len() >= 2, "need two same-shaped superblocks");
 
-    let source =
-        super::admission::SurfaceSource::<u8>::new(info, equal_sized.clone(), Arc::default());
+    let source = super::admission::SurfaceSource::<u8>::new(
+        info,
+        splot_recon::KernelSelection::default(),
+        equal_sized.clone(),
+        Arc::default(),
+    );
     let first = source.take(0, 0).ok_or("a first surface")??;
     assert_eq!(first.luma_rect(), equal_sized[0]);
     source.give(first, 0);
@@ -343,7 +354,12 @@ fn a_stale_recycled_surface_layout_is_laid_out_over()
     let rects = superblock_luma_rects(&(0..4), &(0..64), &workspace, 32)?;
     let stale_rects = superblock_luma_rects(&(4..8), &(0..64), &workspace, 32)?;
     let scratch = surface_scratch(info, &stale_rects)?;
-    let source = super::admission::SurfaceSource::new(info, rects.clone(), scratch);
+    let source = super::admission::SurfaceSource::new(
+        info,
+        splot_recon::KernelSelection::default(),
+        rects.clone(),
+        scratch,
+    );
 
     for unit in 0..rects.len() {
         source.take(unit, 0).ok_or("a surface")??;
@@ -355,4 +371,131 @@ fn a_stale_recycled_surface_layout_is_laid_out_over()
         "every stale surface must be reshaped into the new layout, not replaced"
     );
     Ok(())
+}
+
+#[test]
+fn tile_resolve_state_reset_clears_banks_and_tracks_refmvbank_toggling() {
+    use crate::prediction::inter::find_mv_stack::{self, MvBlockContext};
+    use crate::prediction::inter::mc::CWP_EQUAL;
+
+    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
+    let (core, _) = splot_core::headers::frame::build_minimal_intra_clk_core().unwrap();
+    sequence.inter.as_mut().unwrap().enable_refmvbank = true;
+
+    let mut resolve = TileResolveState::default();
+    resolve.reset_for_tile(&sequence, &core, 0..16, 0..16, 16);
+    let bank = resolve.ref_mv_bank.as_mut().unwrap();
+    bank.update_for_block(
+        0,
+        None,
+        MotionVector { row: 16, col: -8 },
+        None,
+        CWP_EQUAL,
+        0,
+        0,
+        8,
+        8,
+        16,
+    );
+    assert_eq!(
+        bank.intrabc_candidates().len(),
+        0,
+        "ref frame 0 entry lives in ref bank"
+    );
+    bank.update_for_block(
+        find_mv_stack::INTRABC_REF_FRAME,
+        None,
+        MotionVector { row: 24, col: 32 },
+        None,
+        CWP_EQUAL,
+        0,
+        8,
+        8,
+        8,
+        16,
+    );
+    assert_eq!(bank.intrabc_candidates().len(), 1);
+
+    let grid = NeighbourMvGrid::new_for_tile(0..16, 0..16).unwrap();
+    let probe_block = MvBlockContext {
+        mi_row: 0,
+        mi_col: 0,
+        bw4: 8,
+        bh4: 8,
+        sb_h4: 16,
+        ref_frame0: 0,
+        ref_frame1: None,
+        mi_rows: 16,
+        mi_cols: 16,
+    };
+    let warp_model = [65_536, 1024, -1024, 65_536, 4, -8];
+    resolve.warp_param_bank.update(0, warp_model);
+    let lookup_ref0 = |resolve: &TileResolveState| {
+        find_mv_stack::find_mv_stack(
+            &grid,
+            &probe_block,
+            MotionVector::ZERO,
+            resolve.ref_mv_bank.as_ref().map(|bank| (bank, 8)),
+            &resolve.warp_param_bank,
+            false,
+            splot_core::headers::sequence::DrlReorder::Disabled,
+            false,
+        )
+    };
+    let expected_ref0_mv = MotionVector { row: 16, col: -8 };
+    assert!(
+        lookup_ref0(&resolve)
+            .candidates()
+            .any(|mv| mv == expected_ref0_mv),
+        "ref frame 0 entry should be visible in normal lookup before reset"
+    );
+    assert_eq!(
+        resolve.warp_param_bank.find_candidate(
+            &grid,
+            &probe_block,
+            splot_recon::IDENTITY_WARP_PARAMS,
+            0,
+        ),
+        warp_model
+    );
+
+    resolve.reset_for_tile(&sequence, &core, 16..32, 0..16, 16);
+    assert!(
+        !lookup_ref0(&resolve)
+            .candidates()
+            .any(|mv| mv == expected_ref0_mv),
+        "ref frame 0 entry should be cleared after reset"
+    );
+    assert!(
+        resolve
+            .ref_mv_bank
+            .as_ref()
+            .unwrap()
+            .intrabc_candidates()
+            .is_empty()
+    );
+    assert_eq!(
+        resolve.warp_param_bank.find_candidate(
+            &grid,
+            &probe_block,
+            splot_recon::IDENTITY_WARP_PARAMS,
+            0,
+        ),
+        splot_recon::IDENTITY_WARP_PARAMS
+    );
+
+    sequence.inter.as_mut().unwrap().enable_refmvbank = false;
+    resolve.reset_for_tile(&sequence, &core, 0..16, 0..16, 16);
+    assert!(resolve.ref_mv_bank.is_none());
+
+    sequence.inter.as_mut().unwrap().enable_refmvbank = true;
+    resolve.reset_for_tile(&sequence, &core, 0..16, 0..16, 16);
+    assert!(
+        resolve
+            .ref_mv_bank
+            .as_ref()
+            .unwrap()
+            .intrabc_candidates()
+            .is_empty()
+    );
 }

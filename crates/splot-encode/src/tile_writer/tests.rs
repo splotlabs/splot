@@ -1148,6 +1148,34 @@ fn quantizer_and_golomb_extremes_round_trip() {
 }
 
 #[test]
+fn reused_transform_type_storage_shrinks_to_the_inferred_set() {
+    let case = Case::new(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    let (seq, mut core) = headers(case.tools);
+    core.intra_tail.as_mut().unwrap().reduced_tx_set = 0;
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let mut small = root;
+    for _ in 0..2 {
+        small = syntax.children(small, Partition::Horz).unwrap()[0];
+        small = syntax.children(small, Partition::Vert).unwrap()[0];
+    }
+    let mut storage = [TxType::Idtx; _];
+    for node in [small, root] {
+        let leaf = syntax.leaf(node).unwrap();
+        let blocks = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+        let types = syntax
+            .allowed_luma_tx_types_into(&blocks[0], &mut storage)
+            .unwrap();
+        if node == root {
+            assert_eq!(types, &[TxType::DctDct]);
+        } else {
+            assert!(types.len() > 1);
+        }
+    }
+}
+
+#[test]
 fn extended_partitions_and_frame_filter_tools_round_trip() {
     let mut case = Case::new(130, 66, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     case.tools.ext_partitions = true;

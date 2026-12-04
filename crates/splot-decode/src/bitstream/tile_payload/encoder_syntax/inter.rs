@@ -83,7 +83,7 @@ pub struct EncoderReferences {
     state: InterReferenceState<u16>,
     /// An open-loop key frame was stored and no regular frame after it yet.
     leading: bool,
-    backend: splot_core::simd::ResolvedBackend,
+    backend: splot_core::simd::SimdBackend,
 }
 
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
@@ -114,7 +114,8 @@ impl EncoderReferences {
             RuntimeReferenceBuffer::new(usize::from(slots)).map_err(rule("reference buffer"))?;
         let state = settled_state(&buffer, &[])?;
         let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?;
+            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+            .backend();
         Ok(Self {
             sequence: seq.clone(),
             buffer,
@@ -283,15 +284,14 @@ impl EncoderReferences {
                 ByteOffset::new(0),
             )
             .map_err(rule("initial CDFs"))?,
-            temporal: self
-                .backend
-                .enter(EncoderTemporalScope {
-                    sequence: &self.sequence,
-                    core,
-                    reference: &self.state,
-                    bit_depth: super::intra::sequence_bit_depth(&self.sequence),
-                })
-                .map_err(rule("temporal motion field"))?,
+            temporal: encoder_temporal_context(
+                self.backend,
+                &self.sequence,
+                core,
+                &self.state,
+                super::intra::sequence_bit_depth(&self.sequence),
+            )
+            .map_err(rule("temporal motion field"))?,
         })
     }
 
@@ -657,13 +657,10 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid block size.
     pub fn tip_allowed(&self, leaf: &LeafBlock) -> Result<bool> {
-        match &self.inter {
-            Some(inter) if self.inter_allowed(leaf) => inter
-                .tile
-                .tip_allowed(&leaf.frontier)
-                .map_err(rule("TIP block size")),
-            _ => Ok(false),
-        }
+        Ok(match &self.inter {
+            Some(inter) if self.inter_allowed(leaf) => inter.tile.tip_allowed(&leaf.frontier),
+            _ => false,
+        })
     }
 
     /// The luma transform blocks of the TIP `NEARMV` prediction of `leaf` with
@@ -726,10 +723,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] in an intra frame.
     pub fn interintra_reads(&self, leaf: &LeafBlock) -> Result<(bool, bool)> {
-        self.inter_ref()?
-            .tile
-            .interintra_reads(&leaf.frontier)
-            .map_err(rule("inter_intra"))
+        Ok(self.inter_ref()?.tile.interintra_reads(&leaf.frontier))
     }
 
     /// Whether the single-reference leaf `leaf` coding `modes` reads
@@ -818,10 +812,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] in an intra frame.
     pub fn newmv_precisions(&self, leaf: &LeafBlock) -> Result<Vec<u8>> {
-        self.inter_ref()?
-            .tile
-            .newmv_precisions(&leaf.frontier)
-            .map_err(rule("block MV precision"))
+        Ok(self.inter_ref()?.tile.newmv_precisions(&leaf.frontier))
     }
 
     /// Whether a `NEWMV` may code adaptive MVD (`enable_adaptive_mvd`).
@@ -873,8 +864,7 @@ impl IntraTileSyntax {
         };
         let drls = self.drl_count();
         let tile = &mut self.inter_state()?.tile;
-        tile.single_mvs(&leaf.frontier, ref_frame, drls)
-            .map_err(rule("motion vector stack"))
+        Ok(tile.single_mvs(&leaf.frontier, ref_frame, drls))
     }
 
     /// Plans the inter leaf `leaf` under `prediction`: predicts it into the
@@ -923,7 +913,7 @@ impl IntraTileSyntax {
         (partition, split): (TxPartition, Option<usize>),
     ) -> Result<Vec<TransformBlock>> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
-        self.recon.leaf = None;
+        self.recon.set_leaf(None);
         self.plan_cctx(leaf);
         self.fsc_leaf = false;
         self.dpcm_leaf = [None; 2];
@@ -931,18 +921,21 @@ impl IntraTileSyntax {
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         state.planned = None;
         let workspace = &mut self.recon.workspace;
-        let mvs = self
-            .backend
-            .enter(InterPredictScope {
-                tile: &mut state.tile,
-                frontier: &leaf.frontier,
+        let backend = self.backend;
+        let mvs = match intrabc {
+            None => state.tile.predict(
+                backend,
+                &leaf.frontier,
                 motion,
-                intrabc,
                 workspace,
-                block_decoded: &self.recon.block_decoded,
-                enable_ibp: self.tools.enable_ibp,
-            })
-            .map_err(rule("inter prediction"))?;
+                (&self.recon.block_decoded, self.tools.enable_ibp),
+            ),
+            Some((mv, morph)) => state
+                .tile
+                .predict_intrabc(backend, &leaf.frontier, mv, morph, workspace)
+                .map(|()| [mv, MotionVector::default()]),
+        }
+        .map_err(rule("inter prediction"))?;
         let units = inter_residual_units(&leaf.frontier, chroma, self.tools.lossless)
             .map_err(rule("inter residual"))?;
         let (sub_x, sub_y) = chroma.subsampling();
@@ -1103,13 +1096,14 @@ impl IntraTileSyntax {
                 .map_err(rule("inter residual"))?;
         }
         let _quant = self.tools.quant_scopes();
-        self.backend
-            .enter(InterResidualScope {
-                tile: &mut state.tile,
-                residual: &planned.residual,
-                use_intrabc: planned.use_intrabc,
-                workspace: &mut self.recon.workspace,
-            })
+        state
+            .tile
+            .add_residual(
+                self.backend,
+                &planned.residual,
+                planned.use_intrabc,
+                &mut self.recon.workspace,
+            )
             .map_err(rule("inter residual"))
     }
 
@@ -1149,14 +1143,8 @@ impl IntraTileSyntax {
                 .planned
                 .as_ref()
                 .is_some_and(|planned| planned.motion.skip_mode());
-        let contexts = inter
-            .tile
-            .contexts(frontier, false)
-            .map_err(rule("is_inter context"))?;
-        let (_, reads_skip_mode) = inter
-            .tile
-            .reads_compound_syntax(frontier)
-            .map_err(rule("skip_mode context"))?;
+        let contexts = inter.tile.contexts(frontier, false);
+        let (_, reads_skip_mode) = inter.tile.reads_compound_syntax(frontier);
         if reads_skip_mode {
             let ctx = contexts.skip_mode;
             self.put(
@@ -1196,11 +1184,7 @@ impl IntraTileSyntax {
             .ok_or(NO_INTER_LEAF)?
             .motion
             .skip_mode();
-        let ctx = state
-            .tile
-            .contexts(&leaf.frontier, skip_mode)
-            .map_err(rule("skip_txfm context"))?
-            .skip;
+        let ctx = state.tile.contexts(&leaf.frontier, skip_mode).skip;
         self.put(symbols, TileCdfSelector::Skip { ctx }, usize::from(skip))
     }
 
@@ -1359,11 +1343,11 @@ impl IntraTileSyntax {
         };
         let ref_frame0 =
             i8::try_from(refs.0).map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
-        let selector = self
-            .inter_ref()?
-            .tile
-            .interp_filter_selector(&leaf.frontier, (ref_frame0, refs.1), global)
-            .map_err(rule("interp_filter context"))?;
+        let selector = self.inter_ref()?.tile.interp_filter_selector(
+            &leaf.frontier,
+            (ref_frame0, refs.1),
+            global,
+        );
         let Some(selector) = selector else {
             return Ok(false);
         };
@@ -1488,15 +1472,15 @@ impl IntraTileSyntax {
                 .reset_skip_contexts(&leaf.frontier, &mut self.coeff)
                 .map_err(rule("coefficient contexts"))?;
         }
-        let resolved = self
-            .backend
-            .enter(InterPublishScope {
-                tile: &mut state.tile,
-                frontier: &leaf.frontier,
-                motion: planned.motion,
+        let resolved = state
+            .tile
+            .publish(
+                self.backend,
+                &leaf.frontier,
+                planned.motion,
                 skip,
-                workspace: &mut self.recon.workspace,
-            })
+                &mut self.recon.workspace,
+            )
             .map_err(rule("motion resolution"))?;
         if resolved != planned.mvs {
             return Err(EncoderSyntaxError::Unsupported(
@@ -1634,8 +1618,8 @@ impl IntraTileSyntax {
         )
         .map_err(rule("leaf publication"))?;
         DecodedLeafPublication::new(leaf.call, leaf.call.b_size, self.sb_size4 - 1)
-            .publish_block_decoded(&mut self.recon.block_decoded)
-            .map_err(rule("BlockDecoded update"))
+            .publish_block_decoded(&mut self.recon.block_decoded);
+        Ok(())
     }
 
     /// The decoder's single-reference syntax of `modes` at `leaf`.
@@ -1826,94 +1810,3 @@ fn lossless_units(
 }
 
 const NO_INTER_LEAF: EncoderSyntaxError = EncoderSyntaxError::Unsupported("no planned inter leaf");
-
-struct InterPredictScope<'a> {
-    tile: &'a mut EncoderInterTile,
-    frontier: &'a crate::bitstream::tile_payload::DecodeBlockFrontier,
-    motion: EncoderMotion,
-    intrabc: Option<(MotionVector, bool)>,
-    workspace: &'a mut splot_recon::CurrentFrameWorkspace<u16>,
-    block_decoded: &'a crate::bitstream::tile_payload::TileBlockDecodedState,
-    enable_ibp: bool,
-}
-
-impl splot_core::simd::SimdScope<crate::Result<[MotionVector; 2]>> for InterPredictScope<'_> {
-    fn run<B: splot_core::simd::SimdBackend>(self, backend: B) -> crate::Result<[MotionVector; 2]> {
-        let narrow = backend.narrow();
-        match self.intrabc {
-            None => self.tile.predict(
-                narrow,
-                self.frontier,
-                self.motion,
-                self.workspace,
-                (self.block_decoded, self.enable_ibp),
-            ),
-            Some((mv, morph)) => self
-                .tile
-                .predict_intrabc(narrow, self.frontier, mv, morph, self.workspace)
-                .map(|()| [mv, MotionVector::default()]),
-        }
-    }
-}
-
-struct InterResidualScope<'a> {
-    tile: &'a mut EncoderInterTile,
-    residual: &'a EncoderInterResidual,
-    use_intrabc: bool,
-    workspace: &'a mut splot_recon::CurrentFrameWorkspace<u16>,
-}
-
-impl splot_core::simd::SimdScope<crate::Result<()>> for InterResidualScope<'_> {
-    fn run<B: splot_core::simd::SimdBackend>(self, backend: B) -> crate::Result<()> {
-        self.tile.add_residual(
-            backend.narrow(),
-            self.residual,
-            self.use_intrabc,
-            self.workspace,
-        )
-    }
-}
-
-struct EncoderTemporalScope<'a> {
-    sequence: &'a SequenceHeader,
-    core: &'a FrameHeaderCore,
-    reference: &'a crate::prediction::inter::ReferenceMetadata,
-    bit_depth: BitDepth,
-}
-
-impl splot_core::simd::SimdScope<crate::Result<Option<Arc<TemporalMvContext>>>>
-    for EncoderTemporalScope<'_>
-{
-    fn run<B: splot_core::simd::SimdBackend>(
-        self,
-        backend: B,
-    ) -> crate::Result<Option<Arc<TemporalMvContext>>> {
-        encoder_temporal_context(
-            backend.narrow(),
-            self.sequence,
-            self.core,
-            self.reference,
-            self.bit_depth,
-        )
-    }
-}
-
-struct InterPublishScope<'a> {
-    tile: &'a mut EncoderInterTile,
-    frontier: &'a crate::bitstream::tile_payload::DecodeBlockFrontier,
-    motion: EncoderMotion,
-    skip: bool,
-    workspace: &'a mut splot_recon::CurrentFrameWorkspace<u16>,
-}
-
-impl splot_core::simd::SimdScope<crate::Result<[MotionVector; 2]>> for InterPublishScope<'_> {
-    fn run<B: splot_core::simd::SimdBackend>(self, backend: B) -> crate::Result<[MotionVector; 2]> {
-        self.tile.publish(
-            backend.narrow(),
-            self.frontier,
-            self.motion,
-            self.skip,
-            self.workspace,
-        )
-    }
-}

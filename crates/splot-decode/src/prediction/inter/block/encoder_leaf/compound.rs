@@ -213,11 +213,9 @@ impl EncoderInterTile {
 
     /// The explicit block precisions a `NEWMV` at `frontier` can code,
     /// finest first.
-    pub(crate) fn newmv_precisions(&self, frontier: &DecodeBlockFrontier) -> Result<Vec<u8>> {
-        let neighbour = block_neighbour_ctx(
-            &self.grid,
-            &self.block(frontier, (SINGLE_REF_FRAME0, None))?,
-        );
+    pub(crate) fn newmv_precisions(&self, frontier: &DecodeBlockFrontier) -> Vec<u8> {
+        let neighbour =
+            block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
         let mut out = Vec::new();
         for pb in 0..PB_MV_PRECISION_SYMBOLS {
             let read = block_mv_precision_with(
@@ -238,7 +236,7 @@ impl EncoderInterTile {
         }
         out.sort_unstable_by(|a, b| b.cmp(a));
         out.dedup();
-        Ok(out)
+        out
     }
 
     /// The `use_most_probable_precision` and `pb_mv_precision` symbols that
@@ -322,7 +320,7 @@ impl EncoderInterTile {
                 ..CompoundRefinement::default()
             });
         }
-        let (n4w, n4h) = block_size4(frontier)?;
+        let (n4w, n4h) = block_size4(frontier);
         let opfl = self
             .core
             .inter
@@ -439,7 +437,7 @@ impl EncoderInterTile {
             EncoderMotion::Warp(_) => return Ok((ReconInterpolationFilter::EightTap, None)),
         };
         let (ref_frame0, ref_frame1) = motion.refs();
-        match self.interp_filter_selector(frontier, (ref_frame0, ref_frame1.is_some()), global)? {
+        match self.interp_filter_selector(frontier, (ref_frame0, ref_frame1.is_some()), global) {
             None => Ok((ReconInterpolationFilter::EightTap, None)),
             Some(_) if interp == ReconInterpolationFilter::Bilinear => {
                 Err(DecodeHeaderStateError::InvalidInterpolationFilter.into())
@@ -456,8 +454,8 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         (ref_frame0, compound): (i8, bool),
         global: bool,
-    ) -> Result<Option<TileCdfSelector>> {
-        let (n4w, n4h) = block_size4(frontier)?;
+    ) -> Option<TileCdfSelector> {
+        let (n4w, n4h) = block_size4(frontier);
         let needs = if compound {
             let y_mode = if global {
                 CompoundMode::GlobalGlobal
@@ -474,31 +472,26 @@ impl EncoderInterTile {
             single_inter_needs_interp_filter(n4w, n4h, mode)
         };
         if !self.interp_switchable || !needs {
-            return Ok(None);
+            return None;
         }
-        let neighbour = block_neighbour_ctx(
-            &self.grid,
-            &self.block(frontier, (SINGLE_REF_FRAME0, None))?,
-        );
-        Ok(Some(TileCdfSelector::InterpFilter {
+        let neighbour =
+            block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
+        Some(TileCdfSelector::InterpFilter {
             ctx: neighbour.interp_filter_ctx(ref_frame0, compound),
-        }))
+        })
     }
 
     /// Whether the decoder reads `comp_mode` (§ 5.20.7.6) and `skip_mode`
     /// (§ 5.20.5.9) of a block at `frontier`.
-    pub(crate) fn reads_compound_syntax(
-        &self,
-        frontier: &DecodeBlockFrontier,
-    ) -> Result<(bool, bool)> {
-        let (n4w, n4h) = block_size4(frontier)?;
+    pub(crate) fn reads_compound_syntax(&self, frontier: &DecodeBlockFrontier) -> (bool, bool) {
+        let (n4w, n4h) = block_size4(frontier);
         let allowed = is_comp_ref_allowed(n4w, n4h);
         let (reference_select, skip_mode_present) = self.compound_tools;
         let part = frontier.is_luma_part() || frontier.is_chroma_part();
-        Ok((
+        (
             reference_select && allowed,
             skip_mode_present && allowed && !part,
-        ))
+        )
     }
 
     /// The reference pairs `read_compound_ref` can code.
@@ -523,7 +516,7 @@ impl EncoderInterTile {
 
     /// The `skip_mode_frames` pair of a skip-mode block at `frontier`.
     pub(crate) fn skip_mode_pair(&self, frontier: &DecodeBlockFrontier) -> Result<(i8, i8)> {
-        let block = self.block(frontier, (SINGLE_REF_FRAME0, None))?;
+        let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         skip_mode_reference_pair(
             &self.ref_facts,
             self.num_total_refs(),
@@ -590,11 +583,9 @@ impl EncoderInterTile {
         out.clear();
         let refs = self.num_total_refs();
         let max_drl = self.max_drl_bits_minus_1 as usize + 1;
-        let block = self.block(frontier, motion.refs())?;
-        let neighbour = block_neighbour_ctx(
-            &self.grid,
-            &self.block(frontier, (SINGLE_REF_FRAME0, None))?,
-        );
+        let block = self.block(frontier, motion.refs());
+        let neighbour =
+            block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
         let tip_pair = match motion {
             EncoderMotion::Compound(_) => self.tip_ref_pair(),
             EncoderMotion::Single(_) | EncoderMotion::Warp(_) => None,
@@ -614,7 +605,7 @@ impl EncoderInterTile {
             return Ok(());
         }
         let tip = matches!(motion, EncoderMotion::Single(single) if single.tip);
-        if self.tip_allowed(frontier)? {
+        if self.tip_allowed(frontier) {
             let ctx = neighbour.tip_mode_ctx();
             out.push((TileCdfSelector::TipMode { ctx }, u8::from(tip)));
         } else if tip {
@@ -644,7 +635,7 @@ impl EncoderInterTile {
             )?;
             return Ok(());
         }
-        if self.reads_compound_syntax(frontier)?.0 {
+        if self.reads_compound_syntax(frontier).0 {
             let ctx = neighbour.comp_mode_ctx(self.ref_facts.backward());
             let compound = matches!(motion, EncoderMotion::Compound(_));
             out.push((TileCdfSelector::CompMode { ctx }, u8::from(compound)));
@@ -667,7 +658,7 @@ impl EncoderInterTile {
                 self.warp_symbols(out, frontier, (&neighbour, &mode_ctx, max_drl), warp)?;
             }
             EncoderMotion::Single(single) => {
-                if self.reads_is_warp(frontier)? {
+                if self.reads_is_warp(frontier) {
                     let ctx = mode_ctx.warp_mv_count;
                     out.push((TileCdfSelector::IsWarp { ctx }, 0));
                 }
@@ -707,7 +698,7 @@ impl EncoderInterTile {
                         &mode_ctx,
                         max_drl,
                         refinement.reads_optflow,
-                        self.compound_signals_local_warp(frontier, &mode_ctx, compound)?,
+                        self.compound_signals_local_warp(frontier, &mode_ctx, compound),
                     ),
                     compound,
                 )?;
@@ -813,34 +804,32 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         mode_ctx: &ModeContext,
         compound: EncoderCompoundMotion,
-    ) -> Result<bool> {
+    ) -> bool {
         let Some(inter) = self.core.inter.as_ref() else {
-            return Ok(false);
+            return false;
         };
         let local = inter
             .frame_enabled_motion_modes
             .is_some_and(|modes| modes[splot_core::headers::frame::LOCALWARP]);
         if !local {
-            return Ok(false);
+            return false;
         }
-        let (n4w, n4h) = block_size4(frontier)?;
-        Ok(
-            super::super::compound_path::compound_local_warp_signal_allowed(
-                CompoundBlockSyntax {
-                    y_mode: compound.y_mode,
-                    use_optflow: compound.use_optflow,
-                    ref_frame0: compound.ref_frames.0,
-                    ref_frame1: compound.ref_frames.1,
-                    mv0: MotionVector::ZERO,
-                    mv1: MotionVector::ZERO,
-                },
-                n4w,
-                n4h,
-                effective_force_integer_mv(&self.core),
-                inter.opfl_refine_type.unwrap_or(0),
-                local,
-                || [mode_ctx.warp_sample_found, mode_ctx.warp_sample_found1],
-            ),
+        let (n4w, n4h) = block_size4(frontier);
+        super::super::compound_path::compound_local_warp_signal_allowed(
+            CompoundBlockSyntax {
+                y_mode: compound.y_mode,
+                use_optflow: compound.use_optflow,
+                ref_frame0: compound.ref_frames.0,
+                ref_frame1: compound.ref_frames.1,
+                mv0: MotionVector::ZERO,
+                mv1: MotionVector::ZERO,
+            },
+            n4w,
+            n4h,
+            effective_force_integer_mv(&self.core),
+            inter.opfl_refine_type.unwrap_or(0),
+            local,
+            || [mode_ctx.warp_sample_found, mode_ctx.warp_sample_found1],
         )
     }
 

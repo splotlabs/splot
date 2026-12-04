@@ -5,91 +5,6 @@
 
 use super::*;
 
-/// Emits the locally decidable § 6.18 tile-group-range diagnostics for the first tile
-/// group of an intra-complete coded frame (AV2 v1.0.0 § 5.19 / § 6.18).
-///
-/// The § 5.19 structure after `frame_header()` is decidable only when the first tile
-/// group's frame header parsed to completion on the intra path
-/// ([`FrameHeaderParseStatus::IntraHeaderComplete`] with `frame_is_intra == Some(true)`
-/// and a parsed `tile_info()`): then `use_bru == 0` and `bru_inactive == 0` are the
-/// § 5.18.2 intra-derived constants (mirror :4127-4129 / :4653), so the `bru_inactive`
-/// early-return and the `use_bru` `bru_tile_active` loop are both dead, and
-/// [`parse_tile_group_structure`] consumes the structure exactly. `NumTiles` /
-/// `TileColsLog2` / `TileRowsLog2` come from the parsed `tile_info()`.
-///
-/// The locally-decidable § 6.18 clauses for the first tile group are:
-///
-/// - **tg_start of the first tile group is 0** (mirror :6215-6216: `tg_start` equals
-///   `TileNum` at `tile_group_payload`, and `TileNum = 0` for the first tile group of a
-///   regular intra frame, mirror :3956);
-/// - **tg_end >= tg_start** (mirror :6220);
-/// - **tg_end <= NumTiles - 1** (mirror :6218-6223 — `tg_end` is a zero-based tile index,
-///   and the last tile group's `tg_end` is `NumTiles - 1`, so no `tg_end` may exceed it).
-///
-/// Under-reported (needs prior-tile-group state the segmenter would thread): the
-/// cross-tile-group continuity (`tg_start == previous tg_end + 1`) and the requirement
-/// that the LAST tile group's `tg_end == NumTiles - 1` when the range is split across
-/// multiple groups (residual: tile-group-continuity-across-groups). Only the first tile
-/// group is checked here, so only the `TileNum == 0` instance of the continuity clause is
-/// decided.
-pub(super) fn tile_group_range_checks(
-    obu: &ObuEnvelope<'_>,
-    first_picture_in_tu: bool,
-    active_sequence: &SequenceHeader,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-    report: &mut ValidationReport,
-) {
-    if !obu.header.obu_type.is_tile_group() {
-        return;
-    }
-
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    let Ok(is_first) = reader.read_bit() else {
-        return;
-    };
-    if is_first == 0 {
-        return;
-    }
-    let input = FrameHeaderParseInput {
-        obu_type: obu.header.obu_type,
-        obu_mlayer_id: obu.header.embedded_layer_id,
-        obu_tlayer_id: obu.header.temporal_layer_id,
-        first_picture_in_tu,
-        active_sequence: Some(active_sequence),
-        mfh_record,
-        reference_state: FrameReferenceStateView::unknown(),
-    };
-    let Ok(core) = parse_frame_header_core(&mut reader, &input) else {
-        return;
-    };
-
-    if core.status != FrameHeaderParseStatus::IntraHeaderComplete
-        || core.frame_is_intra != Some(true)
-    {
-        return;
-    }
-    let Some(tile_info) = core.tile_info.as_ref() else {
-        return;
-    };
-
-    let layout = TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    );
-    let sz = obu.payload.len() as u64;
-    tile_group_structure_checks(
-        obu,
-        &mut reader,
-        layout,
-        tile_info.tile_size_bytes,
-        sz,
-        true,
-        report,
-    );
-}
-
 /// Parses the §5.19 `tile_group_obu()` structure that follows `frame_header()` /
 /// `frame_header_copy()` and emits the locally decidable §6.18 tile-group-range and
 /// §5.20.1 tile-payload framing diagnostics (AV2 v1.0.0 §5.19 / §6.18 / §5.20.1).
@@ -98,9 +13,7 @@ pub(super) fn tile_group_range_checks(
 /// (first tile group) or `frame_header_copy()` / `frame_header_present_flag == 0` flag
 /// (non-first tile group), and constructed at the OBU payload start so
 /// [`parse_tile_group_structure`] derives `headerBytes` from `reader.consumed_bits()`.
-/// `layout` is the coded frame's tile layout (always the first tile group's `tile_info()`,
-/// §5.18.1), `tile_size_bytes_field` is that header's `TileSizeBytes`, and `sz` is the OBU
-/// payload size in bytes.
+/// The first tile group's header supplies the coded frame's layout and `TileSizeBytes` (§5.18.1).
 ///
 /// `is_first` gates the first-tile-group `tg_start == 0` clause (§6.18 mirror :6215-6216):
 /// it is `true` for the first tile group (`TileNum == 0`) and `false` for a continuation,
@@ -113,12 +26,11 @@ pub(super) fn tile_group_structure_checks(
     reader: &mut BitReader<'_>,
     layout: TileGroupLayout,
     tile_size_bytes_field: Option<u32>,
-    sz: u64,
     is_first: bool,
     report: &mut ValidationReport,
 ) {
     let num_tiles = layout.num_tiles;
-    let Ok(structure) = parse_tile_group_structure(reader, layout, sz) else {
+    let Ok(structure) = parse_tile_group_structure(reader, layout, obu.payload.len() as u64) else {
         report.push(frame_header_error(
             "tile-group/byte-alignment-zero-bit",
             "6.2.4",

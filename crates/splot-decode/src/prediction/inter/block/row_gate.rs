@@ -48,7 +48,7 @@ use splot_recon::{DecodedFrameInfo, PlaneId, ReconSample, ReferenceSlot};
 use super::super::bawp::bawp_reference_luma_rows;
 use super::super::find_mv_stack::{TemporalMvContext, TipReferencePair};
 use super::super::mc::{McBlockRect, mc_planes};
-use super::super::mv_scaling::derive_plane_scaling;
+use super::super::mv_scaling::PlaneScaling;
 use super::super::reference::{compound_last_row, subpel_last_row, warp_last_row};
 use super::super::{
     InterReferenceState, MotionVector, PixelReferenceGate, PlacedInterBlock,
@@ -100,9 +100,11 @@ impl RowReferenceBounds {
     }
 }
 
+type ListSlot<'a, T> = (&'a RefFrameSlot<T>, Option<[PlaneScaling; 2]>);
+
 /// One frame's reference lists, resolved to the slots its rows read.
 pub(super) struct RowReferenceGate<'a, T: ReconSample> {
-    lists: [Option<&'a RefFrameSlot<T>>; MAX_LISTS],
+    lists: [Option<ListSlot<'a, T>>; MAX_LISTS],
     settle: PixelReferenceGate<'a, T>,
     frame: DecodedFrameInfo,
     temporal: &'a TemporalMvContext,
@@ -120,10 +122,16 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         temporal: &'a TemporalMvContext,
     ) -> Self {
         let mut lists = [None; MAX_LISTS];
+        let frame_size = frame.coded_luma_size();
         for (entry, slot) in lists.iter_mut().zip(ref_frame_idx) {
             *entry = ReferenceSlot::new(*slot as usize)
                 .ok()
-                .and_then(|slot| reference.frame(slot));
+                .and_then(|slot| reference.frame(slot))
+                .map(|slot| {
+                    let scalings = (!slot.is_settled())
+                        .then(|| PlaneScaling::of_reference_planes(slot.info(), frame_size));
+                    (slot, scalings)
+                });
         }
         Self {
             lists,
@@ -132,26 +140,6 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
             temporal,
             tip: temporal.tip_references(),
         }
-    }
-
-    /// Whether `bounds` hold now: the rows each list needs are published, or
-    /// the frames the unbounded readers need have settled.
-    pub(super) fn is_satisfied(&self, bounds: &RowReferenceBounds) -> bool {
-        if bounds.settle {
-            return self.settle.is_ready();
-        }
-        self.lists
-            .iter()
-            .zip(bounds.needs)
-            .all(|(slot, need)| match slot {
-                Some(slot) if need != 0 => {
-                    slot.is_settled()
-                        || slot
-                            .progress()
-                            .is_some_and(|progress| progress.published_luma_rows() >= need as usize)
-                }
-                _ => true,
-            })
     }
 
     /// Whether every named reference frame has settled, which admits every row.
@@ -311,18 +299,32 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         predict_chroma: bool,
         reach: ListReach,
     ) {
-        let list = usize::try_from(ref_frame).ok();
-        let slot = list.and_then(|list| self.lists.get(list).copied().flatten());
-        let Some((list, slot)) = list.zip(slot) else {
+        let Some((list, &(slot, ref scalings))) =
+            usize::try_from(ref_frame).ok().and_then(|list| {
+                self.lists
+                    .get(list)
+                    .and_then(Option::as_ref)
+                    .map(|s| (list, s))
+            })
+        else {
             bounds.settle = true;
+            return;
+        };
+        let Some(scalings) = scalings else {
             return;
         };
         if slot.is_settled() {
             return;
         }
-        let Some(rows) =
-            block_published_rows(self.frame, slot.info(), rect, predict_chroma, mv, reach)
-        else {
+        let Some(rows) = block_published_rows(
+            self.frame,
+            slot.info(),
+            scalings,
+            rect,
+            predict_chroma,
+            mv,
+            reach,
+        ) else {
             bounds.settle = true;
             return;
         };
@@ -367,13 +369,12 @@ pub(crate) fn bounds_satisfied<T: ReconSample>(
 fn block_published_rows(
     frame: DecodedFrameInfo,
     reference: DecodedFrameInfo,
+    scalings: &[PlaneScaling; 2],
     rect: McBlockRect,
     predict_chroma: bool,
     mv: MotionVector,
     reach: ListReach,
 ) -> Option<u32> {
-    let reference_size = reference.coded_luma_size();
-    let frame_size = frame.coded_luma_size();
     let storage_height = reference.storage_luma_size().height() as u32;
     let mut rows = reach.bawp.min(storage_height);
     for (plane, sub_x, sub_y) in mc_planes(frame.pixel_format()) {
@@ -381,19 +382,14 @@ fn block_published_rows(
             continue;
         }
         let (plane_x, plane_y, width, height) = rect.plane_rect(plane, sub_x, sub_y);
-        let scaling = derive_plane_scaling(
+        let scaling = scalings[usize::from(plane != PlaneId::Y)].with_mv(
             plane_x as i32,
             plane_y as i32,
             mv.row,
             mv.col,
             sub_x,
             sub_y,
-            reference_size.width() as i32,
-            reference_size.height() as i32,
-            frame_size.width() as i32,
-            frame_size.height() as i32,
-        )
-        .with_reference_storage(reference.storage_luma_size(), sub_x, sub_y);
+        );
         let mut last = if reach.compound {
             compound_last_row(scaling.start_y, scaling.step_y, height, scaling.last_y)
         } else {

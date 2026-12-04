@@ -8,7 +8,7 @@
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result};
-use crate::headers::frame::{FrameHeaderPrefix, parse_frame_header_prefix_with_reader};
+use crate::headers::frame::{FrameHeaderPrefix, TileInfo, parse_frame_header_prefix_with_reader};
 use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 use crate::types::ObuType;
 
@@ -118,6 +118,17 @@ pub struct TileGroupLayout {
     pub tile_cols_log2: u8,
     /// `TileRowsLog2` (AV2 § 5.18.7.2), used to size `tg_start`/`tg_end`.
     pub tile_rows_log2: u8,
+}
+
+impl From<&TileInfo> for TileGroupLayout {
+    fn from(info: &TileInfo) -> Self {
+        Self::new(
+            info.tile_cols,
+            info.tile_rows,
+            info.tile_cols_log2,
+            info.tile_rows_log2,
+        )
+    }
 }
 
 impl TileGroupLayout {
@@ -755,6 +766,21 @@ pub struct RecordedFrameHeaderBits {
 }
 
 impl RecordedFrameHeaderBits {
+    /// Keeps the header prefix that the encoder parsed from the start of `bits`.
+    pub(super) fn from_parsed_prefix(mut bits: Vec<u8>, num_frame_header_bits: u64) -> Self {
+        bits.truncate(num_frame_header_bits.div_ceil(8) as usize);
+        let tail = num_frame_header_bits % 8;
+        if tail != 0
+            && let Some(byte) = bits.last_mut()
+        {
+            *byte &= u8::MAX << (8 - tail);
+        }
+        Self {
+            num_frame_header_bits,
+            bits,
+        }
+    }
+
     /// Records `num_frame_header_bits` bits starting at `reader`'s current position.
     ///
     /// `reader` is positioned at the **first bit of `frame_header()`** (after the
@@ -972,6 +998,18 @@ mod tests {
         let recorded =
             RecordedFrameHeaderBits::record(&mut reader, bit_pattern.len() as u64).unwrap();
         (recorded, data)
+    }
+
+    #[test]
+    fn parsed_header_prefix_discards_trailing_bits() {
+        let bytes = [0x93, 0x7d, 0xff];
+        for count in 0..=24 {
+            let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
+            assert_eq!(
+                RecordedFrameHeaderBits::from_parsed_prefix(bytes.to_vec(), count),
+                RecordedFrameHeaderBits::record(&mut reader, count).unwrap()
+            );
+        }
     }
 
     #[test]

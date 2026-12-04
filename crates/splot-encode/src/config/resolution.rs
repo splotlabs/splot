@@ -87,8 +87,9 @@ impl Config {
         let [normal, screen] = self.validated_presets(|key, origin| {
             overrides.insert(key.to_owned(), origin);
         })?;
-        let coded = self.coded();
-        check_frame_setup(&coded, &normal)?;
+        let resized = self.resized();
+        let coded = resized.as_ref().unwrap_or(self);
+        check_frame_setup(coded, &normal)?;
         let base = self.preset.params();
         Ok(ResolvedConfig {
             coded_width: coded.width,

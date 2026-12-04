@@ -850,13 +850,15 @@ fn padded_center_scale_outside_i16_is_rejected() {
     let mut actual = vec![0u16; width * height];
     let source_lines: Vec<_> = padded.chunks(stride).collect();
     let source = WienerNsLumaPaddedSource::from_rows(&source_lines, 0, width, height).unwrap();
-    let error = wiener_ns_filter_luma_block_padded_into(
-        &mut actual,
-        &params,
-        &source,
-        &mut WienerNsLumaScratch::default(),
-    )
-    .unwrap_err();
+    let mut scratch = WienerNsLumaScratch::default();
+    let valid = WienerNsLumaFilter {
+        coeffs_by_class: &[ZERO],
+        ..params
+    };
+    wiener_ns_filter_luma_block_padded_into(&mut actual, &valid, &source, &mut scratch).unwrap();
+    let error =
+        wiener_ns_filter_luma_block_padded_into(&mut actual, &params, &source, &mut scratch)
+            .unwrap_err();
     assert_eq!(
         error,
         ReconError::WienerNsFilterCenterScaleOutOfRange {
@@ -1390,7 +1392,7 @@ fn luma_runs_match_the_scalar_filter() {
                 LUMA_WINDOW_ROWS,
                 CELL_REACH,
             >(
-                lr_madd::BaselineLr,
+                crate::test_backend(),
                 &byte_window,
                 rows,
                 span,
@@ -1409,7 +1411,7 @@ fn luma_runs_match_the_scalar_filter() {
                 LUMA_WINDOW_ROWS,
                 CELL_REACH,
             >(
-                lr_madd::BaselineLr,
+                crate::test_backend(),
                 &window,
                 rows,
                 span,
@@ -1428,7 +1430,7 @@ fn luma_runs_match_the_scalar_filter() {
                 LUMA_WINDOW_ROWS,
                 CELL_REACH,
             >(
-                lr_madd::BaselineLr,
+                crate::test_backend(),
                 &window,
                 rows,
                 span,
@@ -1470,7 +1472,7 @@ fn luma_runs_match_the_scalar_filter() {
 #[test]
 fn typed_luma_padded_matches_oracle_across_backend_scratch_reuse() {
     use crate::lr_madd::{LrBackend, ScalarLr};
-    use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
+    use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
 
     struct AutoRun<'a> {
         params: &'a WienerNsLumaFilter<'a>,
@@ -1481,8 +1483,8 @@ fn typed_luma_padded_matches_oracle_across_backend_scratch_reuse() {
         expected: &'a [u16],
         uniform: bool,
     }
-    impl SimdScope<()> for AutoRun<'_> {
-        fn run<B: SimdBackend>(self, backend: B) {
+    impl AutoRun<'_> {
+        fn run(self, backend: SimdBackend) {
             let mut out = vec![0u16; self.params.width * self.params.height];
             if self.uniform {
                 wiener_ns_filter_luma_block_padded_into_with(
@@ -1604,7 +1606,7 @@ fn typed_luma_padded_matches_oracle_across_backend_scratch_reuse() {
                     let _: bool = LrBackend::in_lane(backend);
                 };
 
-                resolved.enter(AutoRun {
+                AutoRun {
                     params: &params,
                     src_u16: &src_u16,
                     src_u8: &src_u8,
@@ -1612,9 +1614,10 @@ fn typed_luma_padded_matches_oracle_across_backend_scratch_reuse() {
                     scratch: &mut scratch,
                     expected: &expected,
                     uniform,
-                });
+                }
+                .run(resolved.backend());
                 run_lr(ScalarLr, &mut scratch);
-                resolved.enter(AutoRun {
+                AutoRun {
                     params: &params,
                     src_u16: &src_u16,
                     src_u8: &src_u8,
@@ -1622,7 +1625,8 @@ fn typed_luma_padded_matches_oracle_across_backend_scratch_reuse() {
                     scratch: &mut scratch,
                     expected: &expected,
                     uniform,
-                });
+                }
+                .run(resolved.backend());
             }
         }
     }

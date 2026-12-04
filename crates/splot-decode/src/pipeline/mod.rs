@@ -121,8 +121,7 @@ pub(crate) fn collect_frames_from_plan<R: Send>(
     let mut collected = Vec::new();
     splot_parallel::run_on_thread("splot-driver", || {
         let mut source = crate::bitstream::byte_stream::ReaderUnits::new(bytes, options.limits());
-        crate::test_support::with_auto_backend!(backend => emit_frames(
-            backend,
+        emit_frames(
             &mut source,
             options,
             &session,
@@ -131,7 +130,7 @@ pub(crate) fn collect_frames_from_plan<R: Send>(
                 collected.push(collect(frame)?);
                 Ok(())
             },
-        ))
+        )
     })??;
     Ok(collected)
 }
@@ -162,8 +161,7 @@ pub(crate) fn collect_bru_lr_audit(
             let mut source =
                 crate::bitstream::byte_stream::ReaderUnits::new(bytes, options.limits());
             let mut frames = Vec::new();
-            crate::test_support::with_auto_backend!(backend => emit_frames(
-                backend,
+            emit_frames(
                 &mut source,
                 options,
                 &session,
@@ -178,7 +176,7 @@ pub(crate) fn collect_bru_lr_audit(
                     let _ = frame.ready_frame()?;
                     Ok(())
                 },
-            ))?;
+            )?;
             Result::Ok(frames)
         })
     })?;
@@ -188,7 +186,6 @@ pub(crate) fn collect_bru_lr_audit(
 /// Decodes every temporal unit of `source` and passes each displayed frame
 /// to `emit` in display order.
 pub(crate) fn emit_frames(
-    backend: impl splot_core::simd::SimdBackend,
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     session: &DecodeSession,
@@ -210,7 +207,6 @@ pub(crate) fn emit_frames(
         options,
         &mut retained,
         session,
-        backend,
         &mut preflight,
         &mut emit,
     );
@@ -321,7 +317,15 @@ fn admit_within_reference_store(
     loop {
         match check(xlayers, *retained_frame_bytes) {
             Err(crate::DecodeError::Limit { .. }) if !drained => {}
-            outcome => return outcome,
+            Ok(()) => {
+                if ring.reserve(pools) {
+                    emission.drain_settled(frames, emit)?;
+                    pools.retire_idle();
+                    reclaim_unowned_frames(frames, xlayers, emission, ring, retained_frame_bytes)?;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
         if !ring.harvest_oldest(pools) {
             if let Some(rows) = rows {
@@ -491,7 +495,7 @@ fn empty_key_reference<T: splot_recon::ReconSample>(
 #[expect(clippy::too_many_arguments)]
 fn decode_key_frame_with_effects(
     rows: Option<&DecoderRowScheduler>,
-    backend: impl splot_core::simd::SimdBackend,
+    backend: splot_core::simd::SimdBackend,
     pools: &mut frame_tasks::RowPools,
     ring: &mut inflight::InflightRing,
     frames: &mut FrameStore,
@@ -516,7 +520,6 @@ fn decode_key_frame_with_effects(
         Arc<crate::block_evidence::BlockEvidenceState>,
     >,
 ) -> Result<PipelineFrame> {
-    ring.reserve(pools);
     let _user_qm_scope = crate::bitstream::tile_payload::FrameUserQmScope::install(user_qm);
     let core = frames.share_core(core)?;
     #[cfg(feature = "block-evidence")]
@@ -574,7 +577,7 @@ fn decode_key_frame_with_effects(
     }
     let (frame, frame_cdfs, ccso_header, ccso_grid, segment_ids, motion_field) =
         with_sample!(sequence, T, {
-            let walk = frame_engine::walk_frame::<_, T>(
+            let walk = frame_engine::walk_frame::<T>(
                 backend,
                 &mut T::pools(pools).scratch,
                 candidate,
@@ -629,36 +632,7 @@ fn decode_key_frame_with_effects(
     })
 }
 
-struct RowSchedulerLaunch {
-    threads: NonZeroUsize,
-}
-
-impl splot_core::simd::SimdScope<Result<Arc<DecoderRowScheduler>>> for RowSchedulerLaunch {
-    fn run<B: splot_core::simd::SimdBackend>(self, backend: B) -> Result<Arc<DecoderRowScheduler>> {
-        spawn_row_scheduler(self.threads, backend.narrow())
-    }
-}
-
-fn spawn_row_scheduler<B: splot_core::simd::SimdBackend>(
-    threads: NonZeroUsize,
-    backend: B,
-) -> Result<Arc<DecoderRowScheduler>> {
-    Ok(Arc::new(DecoderRowScheduler::new_with(
-        threads,
-        move |worker_loop| run_typed_worker(backend, worker_loop),
-    )?))
-}
-
-fn run_typed_worker<B: splot_core::simd::SimdBackend>(
-    backend: B,
-    worker_loop: splot_parallel::WorkerLoop<frame_tasks::DecoderWork>,
-) {
-    worker_loop.run(|work, claim, worker| {
-        backend.vectorize(|| work.run_with_backend(backend, claim, worker));
-    });
-}
-
-/// Starts the typed row scheduler of a context with more than one worker thread.
+/// Starts the row scheduler of a context with more than one worker thread.
 ///
 /// # Errors
 /// Returns [`crate::DecodeError::Pool`] when a worker thread cannot start.
@@ -669,7 +643,15 @@ pub(crate) fn row_scheduler(
     if threads.get() <= 1 {
         return Ok(None);
     }
-    Ok(Some(backend.enter(RowSchedulerLaunch { threads })?))
+    let backend = backend.backend();
+    Ok(Some(Arc::new(DecoderRowScheduler::new_with(
+        threads,
+        move |worker_loop| {
+            worker_loop.run(|work, claim, worker| {
+                splot_core::in_scope!(backend, work.run_with_backend(backend, claim, worker));
+            });
+        },
+    )?)))
 }
 
 /// Runs one decode over its retained storage, and resolves the run's outcome
@@ -683,7 +665,6 @@ fn drive_frames(
     options: &DecodeOptions,
     retained: &mut frame_store::RetainedDecode,
     session: &DecodeSession,
-    backend: impl splot_core::simd::SimdBackend,
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
     emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
 ) -> Result<()> {
@@ -700,7 +681,6 @@ fn drive_frames(
         preflight,
         emit,
         session,
-        backend,
         ring,
         pools,
         frames,
@@ -710,6 +690,7 @@ fn drive_frames(
     if let Some(rows) = session.rows() {
         pools.drain(rows);
     }
+    pools.retire_idle();
     match ring.take_failure() {
         Some(failure) => Err(failure),
         None => decoded,
@@ -774,7 +755,10 @@ fn push_split_inter<T: SplitSample>(
         .map_or_else(reference_buffer::RefSlots::default, |inter| {
             reference.motion_dependencies(&inter.ref_frame_idx)
         });
-    let writers = frames.reserve_products()?;
+    let mut writers = frames.reserve_products()?;
+    if let Some(buffers) = scratch.buffers() {
+        writers.set_segment_id_pool(Arc::clone(buffers.segment_id_cells()));
+    }
     #[cfg(feature = "block-evidence")]
     let writers = {
         let mut writers = writers;
@@ -885,12 +869,12 @@ fn decode_frames_in_order(
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
     emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
     session: &DecodeSession,
-    backend: impl splot_core::simd::SimdBackend,
     ring: &mut inflight::InflightRing,
     pools: &mut frame_tasks::RowPools,
     frames: &mut FrameStore,
     input_scratch: &mut InputScratch,
 ) -> Result<()> {
+    let backend = session.backend().backend();
     let rows = session.rows();
     options.validate_selections()?;
     let InputScratch {
@@ -1620,7 +1604,6 @@ fn decode_frames_in_order(
                         frame_engine::intra::build_frame_qm_levels(&inter_core),
                     );
                     if let Some(rows) = split {
-                        ring.reserve(pools);
                         push_split_inter::<T>(
                             pools,
                             rows,
@@ -1638,7 +1621,6 @@ fn decode_frames_in_order(
                             block_evidence,
                         )?
                     } else if inter_envelope.header.obu_type.is_tip_frame() {
-                        ring.reserve(pools);
                         let (slot, finish, geometry, products, motion) =
                             frame_tasks::reserve_tip_output(
                                 &inter_core,
@@ -1682,7 +1664,6 @@ fn decode_frames_in_order(
                         )?;
                         (slot, core, publications, motion)
                     } else {
-                        ring.reserve(pools);
                         let setup = if inter_core.status
                             == splot_core::headers::frame::FrameHeaderParseStatus::IntraHeaderComplete
                         {
@@ -1904,6 +1885,9 @@ fn decode_frames_in_order(
                     && let Some(frame) = frames.get(frame_index)
                 {
                     evidence.finish_frame(frame);
+                }
+                if rows.is_none() {
+                    ring.harvest_all(pools);
                 }
                 reclaim_unowned_frames(
                     frames,
@@ -2415,6 +2399,9 @@ fn decode_frames_in_order(
                 {
                     evidence.finish_frame(frame);
                 }
+                if rows.is_none() {
+                    ring.harvest_all(pools);
+                }
                 reclaim_unowned_frames(
                     frames,
                     &mut xlayers,
@@ -2453,18 +2440,18 @@ fn decode_frames_in_order(
                 emit,
             )?;
         }
-        emission_queue.flush(frames, emit)?;
-        ring.harvest_all(pools);
-        reclaim_unowned_frames(
-            frames,
-            &mut xlayers,
-            &emission_queue,
-            ring,
-            &mut retained_frame_bytes,
-        )?;
-    } else {
-        emission_queue.flush(frames, emit)?;
     }
+    emission_queue.flush(frames, emit)?;
+    ring.harvest_all(pools);
+    reclaim_unowned_frames(
+        frames,
+        &mut xlayers,
+        &emission_queue,
+        ring,
+        &mut retained_frame_bytes,
+    )?;
+    drop(stream);
+    input_scratch.trim_idle();
     Ok(())
 }
 
@@ -2491,9 +2478,10 @@ mod general_intra_lossless_smooth_tests;
 #[cfg(test)]
 mod general_intra_tests;
 
+pub(crate) use crate::bitstream::tile_payload::TileFactsKind;
 #[cfg(test)]
 use tile_plan::continuation_structure_start_bits;
-pub(crate) use tile_plan::{TileFactsKind, derive_tile_plan, derive_tile_plan_with};
+pub(crate) use tile_plan::derive_tile_plan_with;
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

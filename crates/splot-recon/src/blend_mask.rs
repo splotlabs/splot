@@ -16,162 +16,6 @@ use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
 
-#[derive(Clone, Copy)]
-struct BaselineBlend;
-
-#[derive(Clone, Copy)]
-struct TypedBlend<B: SimdBackend>(B);
-
-trait BlendRunner: Copy {
-    fn blend_u8(
-        self,
-        output: (&mut [u8], usize),
-        preds: [&[i16]; 2],
-        mask: &[u8],
-        size: (usize, usize),
-    );
-    fn diff_u8(
-        self,
-        output: (&mut [u8], usize),
-        preds: [&[i16]; 2],
-        size: (usize, usize),
-        inverse: bool,
-        chroma_mask: ChromaMask<'_>,
-    );
-    fn blend_wide<O: WideSample>(
-        self,
-        output: (&mut [O], usize),
-        preds: [&[i32]; 2],
-        mask: &[u8],
-        size: (usize, usize),
-        max: i32,
-    );
-    fn diff_wide<O: WideSample>(
-        self,
-        output: (&mut [O], usize),
-        preds: [&[i32]; 2],
-        size: (usize, usize),
-        mode: (bool, i32, (i32, u32)),
-        chroma_mask: ChromaMask<'_>,
-    );
-    fn subsample(self, luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32);
-}
-
-impl BlendRunner for BaselineBlend {
-    #[inline]
-    fn blend_u8(
-        self,
-        output: (&mut [u8], usize),
-        preds: [&[i16]; 2],
-        mask: &[u8],
-        size: (usize, usize),
-    ) {
-        baseline_simd!(simd => blend_u8_simd(simd, output, preds, mask, size));
-    }
-
-    #[inline]
-    fn diff_u8(
-        self,
-        output: (&mut [u8], usize),
-        preds: [&[i16]; 2],
-        size: (usize, usize),
-        inverse: bool,
-        chroma_mask: ChromaMask<'_>,
-    ) {
-        baseline_simd!(simd => diff_u8_simd(simd, output, preds, size, inverse, chroma_mask));
-    }
-
-    #[inline]
-    fn blend_wide<O: WideSample>(
-        self,
-        output: (&mut [O], usize),
-        preds: [&[i32]; 2],
-        mask: &[u8],
-        size: (usize, usize),
-        max: i32,
-    ) {
-        baseline_simd!(simd => blend_wide_simd(simd, output, preds, mask, size, max));
-    }
-
-    #[inline]
-    fn diff_wide<O: WideSample>(
-        self,
-        output: (&mut [O], usize),
-        preds: [&[i32]; 2],
-        size: (usize, usize),
-        mode: (bool, i32, (i32, u32)),
-        chroma_mask: ChromaMask<'_>,
-    ) {
-        baseline_simd!(simd => diff_wide_simd(simd, output, preds, size, mode, chroma_mask));
-    }
-
-    #[inline]
-    fn subsample(self, luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32) {
-        baseline_simd!(simd => subsample_mask_simd(simd, luma, stride, mask, w, sub_y));
-    }
-}
-
-impl<B: SimdBackend> BlendRunner for TypedBlend<B> {
-    #[inline]
-    fn blend_u8(
-        self,
-        output: (&mut [u8], usize),
-        preds: [&[i16]; 2],
-        mask: &[u8],
-        size: (usize, usize),
-    ) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| blend_u8_simd(narrow.token(), output, preds, mask, size));
-    }
-
-    #[inline]
-    fn diff_u8(
-        self,
-        output: (&mut [u8], usize),
-        preds: [&[i16]; 2],
-        size: (usize, usize),
-        inverse: bool,
-        chroma_mask: ChromaMask<'_>,
-    ) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| {
-            diff_u8_simd(narrow.token(), output, preds, size, inverse, chroma_mask);
-        });
-    }
-
-    #[inline]
-    fn blend_wide<O: WideSample>(
-        self,
-        output: (&mut [O], usize),
-        preds: [&[i32]; 2],
-        mask: &[u8],
-        size: (usize, usize),
-        max: i32,
-    ) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| blend_wide_simd(narrow.token(), output, preds, mask, size, max));
-    }
-
-    #[inline]
-    fn diff_wide<O: WideSample>(
-        self,
-        output: (&mut [O], usize),
-        preds: [&[i32]; 2],
-        size: (usize, usize),
-        mode: (bool, i32, (i32, u32)),
-        chroma_mask: ChromaMask<'_>,
-    ) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| diff_wide_simd(narrow.token(), output, preds, size, mode, chroma_mask));
-    }
-
-    #[inline]
-    fn subsample(self, luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| subsample_mask_simd(narrow.token(), luma, stride, mask, w, sub_y));
-    }
-}
-
 #[inline]
 fn blend_u8_simd<S: Simd>(
     simd: S,
@@ -199,9 +43,15 @@ fn diff_u8_simd<S: Simd>(
     chroma_mask: ChromaMask<'_>,
 ) {
     let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
-    diff_block(output, preds, size, chroma_mask, |p0, p1, out| {
-        narrow_weighted(simd, (p0, p1), out, flip)
-    });
+    diff_block(
+        simd,
+        output,
+        preds,
+        size,
+        chroma_mask,
+        #[inline(always)]
+        |p0, p1, out| narrow_weighted(simd, (p0, p1), out, flip),
+    );
 }
 
 #[inline]
@@ -228,11 +78,19 @@ fn diff_wide_simd<S: Simd, O: WideSample>(
     chroma_mask: ChromaMask<'_>,
 ) {
     let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
-    diff_block(output, preds, size, chroma_mask, |p0, p1, out| {
-        let m = wide_weight(simd, (p0, p1), flip, weights);
-        O::put(wide_blend(simd, (p0, p1), m, max), out);
-        m
-    });
+    diff_block(
+        simd,
+        output,
+        preds,
+        size,
+        chroma_mask,
+        #[inline(always)]
+        |p0, p1, out| {
+            let m = wide_weight(simd, (p0, p1), flip, weights);
+            O::put(wide_blend(simd, (p0, p1), m, max), out);
+            m
+        },
+    );
 }
 
 const LANES: usize = 8;
@@ -243,79 +101,26 @@ type ChromaMask<'a> = Option<(&'a mut [u8], usize, (u32, u32))>;
 /// Eight lanes of each predictor and of the output.
 type Chunk<'a, P, O> = ((&'a [P; LANES], &'a [P; LANES]), &'a mut [O; LANES]);
 
-/// Blends two eight-bit compound predictors with a caller mask (§ 7.13.3.30):
-/// `output[y][x] = Clip1(Round2(m * p0 + (64 - m) * p1, 6 + InterPostRound))`
-/// with `m = mask[y][x]`, `p0 = preds[0][y][x]`, `p1 = preds[1][y][x]` and
-/// `InterPostRound = 4` (§ 7.13.3.16), so the shift is 10 and `Clip1` clips
-/// to `0..=255`.
-///
-/// It serves every non-uniform mask: the § 7.13.3.27 wedge mask, the chroma
-/// mask of [`blend_diff_weighted_u8`], and the § 7.13.3.14 implicit mask as
-/// the map `32 * get_mask` (`0`, `32` or `64`), because
-/// `Round2(m * p0 + (2 - m) * p1, 5) == Round2(32m * p0 + (64 - 32m) * p1, 10)`.
-///
-/// Contract (the caller validates it; an arch-specific body keeps this
-/// signature and gives the same bytes):
-/// - `preds` are § 7.13.3.18 compound predictors of an eight-bit reference
-///   (`InterRound0 = 3`, compound `InterRound1 = 7`), stored as `i16` with no
-///   offset: each value lies in `-5132..=9212`, the range that
-///   `subpel_predict_block_compound_intermediate_into::<_, i16>` writes.
-///   `mask` values lie in `0..=64`.
-/// - The products are exact in `i32`; the rounding is `(v + 512) >> 10`,
-///   then the result is clipped to `0..=255`.
-/// - `w` and `h` are in samples; `w` is 1, 2, 4 or at least 8 (AV2 plane
-///   blocks are powers of two).
-/// - `preds[0]`, `preds[1]` and `mask` are packed: row `y` starts at
-///   `y * w`, and each holds at least `w * h` elements;
-/// - `output_stride >= w`, row `y` of `output` starts at
-///   `y * output_stride`, `output` holds at least
-///   `(h - 1) * output_stride + w` elements, and only the `w` leading
-///   samples of each row are written;
-/// - no alignment; `output` does not alias the inputs (`&mut`).
-pub fn blend_mask_u8(
+/// Blends two eight-bit compound predictors with a caller mask (§ 7.13.3.30).
+#[inline]
+pub fn blend_mask_u8_with(
+    backend: SimdBackend,
     output: &mut [u8],
     output_stride: usize,
     preds: [&[i16]; 2],
     mask: &[u8],
     (w, h): (usize, usize),
 ) {
-    BaselineBlend.blend_u8((output, output_stride), preds, mask, (w, h));
-}
-
-/// Typed [`blend_mask_u8`] using caller-selected `backend`.
-pub fn blend_mask_u8_with<B: SimdBackend>(
-    backend: B,
-    output: &mut [u8],
-    output_stride: usize,
-    preds: [&[i16]; 2],
-    mask: &[u8],
-    (w, h): (usize, usize),
-) {
-    TypedBlend(backend).blend_u8((output, output_stride), preds, mask, (w, h));
+    splot_core::with_simd!(backend, simd => {
+        blend_u8_simd(simd, (output, output_stride), preds, mask, (w, h));
+    });
 }
 
 /// Derives the § 7.13.3.28 difference-weight mask of two eight-bit compound
-/// predictors and blends the luma block with it (§ 7.13.3.30), in one pass:
-/// `m = Clip3(0, 64, 38 + Round2(Abs(p0 - p1), 4) / 16)`, `64 - m` when
-/// `inverse` (`mask_type`), then the [`blend_mask_u8`] blend with `m`.
-///
-/// With `chroma_mask = Some((mask, mask_stride, (sub_x, sub_y)))` it also
-/// writes the mask that § 7.13.3.30 gives the chroma planes, a
-/// `(w >> sub_x) x (h >> sub_y)` block for [`blend_mask_u8`]: `m` itself for
-/// `(0, 0)`, `Round2(m[y][2x] + m[y][2x + 1], 1)` for `(1, 0)` and the
-/// `Round2` of the 2x2 sum by 2 for `(1, 1)`.
-///
-/// Contract (the caller validates it; an arch-specific body keeps this
-/// signature and gives the same bytes): as [`blend_mask_u8`] for the value
-/// ranges, the packed `preds` and `output`, and:
-/// - `w` is a multiple of 8 (a masked compound block has `Min(w, h) >= 8`,
-///   `is_comp_ref_allowed` and `is_thin_4xn_nx4_block` in § 5.20.5),
-///   `h >= 1`, and `h` is even when `sub_y == 1`;
-/// - `(sub_x, sub_y)` is `(0, 0)`, `(1, 0)` or `(1, 1)`;
-/// - row `y` of the chroma mask starts at `y * mask_stride`, it holds at
-///   least `((h >> sub_y) - 1) * mask_stride + (w >> sub_x)` bytes,
-///   `mask_stride >= w >> sub_x`, and it does not alias the other buffers.
-pub fn blend_diff_weighted_u8(
+/// predictors and blends the luma block with it (§ 7.13.3.30), in one pass.
+#[inline]
+pub fn blend_diff_weighted_u8_with(
+    backend: SimdBackend,
     output: &mut [u8],
     output_stride: usize,
     preds: [&[i16]; 2],
@@ -323,24 +128,15 @@ pub fn blend_diff_weighted_u8(
     inverse: bool,
     chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
-    BaselineBlend.diff_u8((output, output_stride), preds, (w, h), inverse, chroma_mask);
+    splot_core::with_simd!(backend, simd => {
+        diff_u8_simd(simd, (output, output_stride), preds, (w, h), inverse, chroma_mask);
+    });
 }
 
-/// Typed [`blend_diff_weighted_u8`] using caller-selected `backend`.
-pub fn blend_diff_weighted_u8_with<B: SimdBackend>(
-    backend: B,
-    output: &mut [u8],
-    output_stride: usize,
-    preds: [&[i16]; 2],
-    (w, h): (usize, usize),
-    inverse: bool,
-    chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
-) {
-    TypedBlend(backend).diff_u8((output, output_stride), preds, (w, h), inverse, chroma_mask);
-}
-
-fn blend_mask_wide_with_runner<R: BlendRunner, O: ReconSample>(
-    runner: R,
+/// [`blend_mask_u8_with`] of `i32` compound predictors at either bit depth, into
+/// `u8` or `u16` samples: `Clip1` clips to `0..=bit_depth.max_sample()`.
+pub fn blend_mask_wide_with<O: ReconSample>(
+    backend: SimdBackend,
     output: &mut [O],
     output_stride: usize,
     preds: [&[i32]; 2],
@@ -350,138 +146,39 @@ fn blend_mask_wide_with_runner<R: BlendRunner, O: ReconSample>(
 ) {
     let max = i32::from(bit_depth.max_sample());
     if let Some(output) = O::u8_slice_mut(&mut *output) {
-        runner.blend_wide((output, output_stride), preds, mask, size, max);
+        splot_core::with_simd!(backend, simd => {
+            blend_wide_simd(simd, (output, output_stride), preds, mask, size, max);
+        });
     } else if let Some(output) = O::u16_slice_mut(output) {
-        runner.blend_wide((output, output_stride), preds, mask, size, max);
+        splot_core::with_simd!(backend, simd => {
+            blend_wide_simd(simd, (output, output_stride), preds, mask, size, max);
+        });
     }
 }
 
-/// [`blend_mask_u8`] of `i32` compound predictors at either bit depth, into
-/// `u8` or `u16` samples: `Clip1` clips to `0..=bit_depth.max_sample()`.
-///
-/// Contract: as [`blend_mask_u8`], except that `preds` are § 7.13.3.18
-/// compound predictors of a `bit_depth` reference stored as `i32` with no
-/// offset (the storage of the `i32` compound kernels and of the warp
-/// kernels): `-5132..=9212` at eight bits and `-20588..=36956` at ten bits
-/// (horizontal pass `Round2(-56 * 1023, 3)..=Round2(184 * 1023, 3)`, then the
-/// vertical pass of the same taps with `Round2(.., 7)`), which `i16` cannot
-/// hold. `O` is `u8` only at eight bits (another `O` writes nothing).
-pub fn blend_mask_wide<O: ReconSample>(
-    output: &mut [O],
-    output_stride: usize,
-    preds: [&[i32]; 2],
-    mask: &[u8],
-    size: (usize, usize),
-    bit_depth: BitDepth,
-) {
-    blend_mask_wide_with_runner(
-        BaselineBlend,
-        output,
-        output_stride,
-        preds,
-        mask,
-        size,
-        bit_depth,
-    );
-}
-
-/// Typed [`blend_mask_wide`] using caller-selected `backend`.
-pub fn blend_mask_wide_with<B: SimdBackend, O: ReconSample>(
-    backend: B,
-    output: &mut [O],
-    output_stride: usize,
-    preds: [&[i32]; 2],
-    mask: &[u8],
-    size: (usize, usize),
-    bit_depth: BitDepth,
-) {
-    blend_mask_wide_with_runner(
-        TypedBlend(backend),
-        output,
-        output_stride,
-        preds,
-        mask,
-        size,
-        bit_depth,
-    );
-}
-
-fn blend_diff_weighted_wide_with_runner<R: BlendRunner, O: ReconSample>(
-    runner: R,
+/// [`blend_diff_weighted_u8_with`] of `i32` compound predictors at either bit
+/// depth, into `u8` or `u16` samples.
+pub fn blend_diff_weighted_wide_with<O: ReconSample>(
+    backend: SimdBackend,
     output: &mut [O],
     output_stride: usize,
     preds: [&[i32]; 2],
     size: (usize, usize),
     (inverse, bit_depth): (bool, BitDepth),
-    chroma_mask: ChromaMask<'_>,
+    chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
     let max = i32::from(bit_depth.max_sample());
     let diff_round = u32::from(bit_depth.bits() - 8) + 4;
     let weights = (1 << (diff_round - 1), diff_round + 4);
     if let Some(output) = O::u8_slice_mut(&mut *output) {
-        runner.diff_wide(
-            (output, output_stride),
-            preds,
-            size,
-            (inverse, max, weights),
-            chroma_mask,
-        );
+        splot_core::with_simd!(backend, simd => {
+            diff_wide_simd(simd, (output, output_stride), preds, size, (inverse, max, weights), chroma_mask);
+        });
     } else if let Some(output) = O::u16_slice_mut(output) {
-        runner.diff_wide(
-            (output, output_stride),
-            preds,
-            size,
-            (inverse, max, weights),
-            chroma_mask,
-        );
+        splot_core::with_simd!(backend, simd => {
+            diff_wide_simd(simd, (output, output_stride), preds, size, (inverse, max, weights), chroma_mask);
+        });
     }
-}
-
-/// [`blend_diff_weighted_u8`] of `i32` compound predictors at either bit
-/// depth, into `u8` or `u16` samples: `diff = Round2(Abs(p0 - p1),
-/// (BitDepth - 8) + InterPostRound)` (§ 7.13.3.28) and the `Clip1` of
-/// `bit_depth`.
-///
-/// Contract: as [`blend_diff_weighted_u8`] for the shapes and the chroma mask,
-/// and as [`blend_mask_wide`] for `preds` and `O`.
-pub fn blend_diff_weighted_wide<O: ReconSample>(
-    output: &mut [O],
-    output_stride: usize,
-    preds: [&[i32]; 2],
-    size: (usize, usize),
-    mode: (bool, BitDepth),
-    chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
-) {
-    blend_diff_weighted_wide_with_runner(
-        BaselineBlend,
-        output,
-        output_stride,
-        preds,
-        size,
-        mode,
-        chroma_mask,
-    );
-}
-
-/// Typed [`blend_diff_weighted_wide`] using caller-selected `backend`.
-pub fn blend_diff_weighted_wide_with<B: SimdBackend, O: ReconSample>(
-    backend: B,
-    output: &mut [O],
-    output_stride: usize,
-    preds: [&[i32]; 2],
-    size: (usize, usize),
-    mode: (bool, BitDepth),
-    chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
-) {
-    blend_diff_weighted_wide_with_runner(
-        TypedBlend(backend),
-        output,
-        output_stride,
-        preds,
-        size,
-        mode,
-        chroma_mask,
-    );
 }
 
 fn rest<V>(buffer: &[V], start: usize) -> &[V] {
@@ -489,7 +186,11 @@ fn rest<V>(buffer: &[V], start: usize) -> &[V] {
 }
 
 /// `Clip1(Round2(64 * p1 + m * (p0 - p1), 10))` of eight lanes, `diff = p0 - p1`.
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "a lane step of its caller's SIMD loop"
+)]
+#[inline(always)]
 fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
     let (low, high) = mask.widening_mul(diff);
     let (base_low, base_high) = p1.widen();
@@ -506,13 +207,18 @@ fn wide_blend<S: Simd>(
     mask: i16x8<S>,
     max: i32,
 ) -> [i32x4<S>; 2] {
-    let (low, high) = mask.widen();
-    let half = |half: usize, mask: i32x4<S>| {
-        let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-        let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-        (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max)
-    };
-    [half(0, low), half(1, high)]
+    splot_core::in_scope!(simd, {
+        let (low, high) = mask.widen();
+        let half = {
+            #[inline(always)]
+            |half: usize, mask: i32x4<S>| {
+                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
+                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
+                (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max)
+            }
+        };
+        [half(0, low), half(1, high)]
+    })
 }
 
 /// The § 7.13.3.28 weight `|flip - Min(38 + ((|p0 - p1| + round) >> shift), 64)|`
@@ -524,12 +230,17 @@ fn wide_weight<S: Simd>(
     flip: i16x8<S>,
     (round, shift): (i32, u32),
 ) -> i16x8<S> {
-    let half = |half: usize| {
-        let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-        let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-        ((((p0 - p1).abs() + round) >> shift) + 38).min(64)
-    };
-    (flip - half(0).narrow(half(1))).abs()
+    splot_core::in_scope!(simd, {
+        let half = {
+            #[inline(always)]
+            |half: usize| {
+                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
+                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
+                ((((p0 - p1).abs() + round) >> shift) + 38).min(64)
+            }
+        };
+        (flip - half(0).narrow(half(1))).abs()
+    })
 }
 
 /// A sample type that [`blend_mask_wide`] stores.
@@ -701,8 +412,13 @@ fn small_tail<P: Copy + Default, O: Copy + Default, const W: usize>(
 
 /// Runs `weighted` on every eight-lane chunk of a packed `w x h` block (`w %
 /// 8 == 0`) and stores the weights it returns as the chroma mask.
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "inlines with `weighted` into its caller's target-feature scope"
+)]
+#[inline(always)]
 fn diff_block<S: Simd, P: Copy, O: Copy>(
+    simd: S,
     (output, stride): (&mut [O], usize),
     preds: [&[P]; 2],
     (w, h): (usize, usize),
@@ -718,86 +434,93 @@ fn diff_block<S: Simd, P: Copy, O: Copy>(
     }
     let (output, preds) = ((output, stride), [p0, p1]);
     match w {
-        8 => diff_rows::<S, P, O, 1>(output, preds, w, chroma, weighted),
-        16 => diff_rows::<S, P, O, 2>(output, preds, w, chroma, weighted),
-        32 => diff_rows::<S, P, O, 4>(output, preds, w, chroma, weighted),
-        _ => diff_rows::<S, P, O, 0>(output, preds, w, chroma, weighted),
+        8 => diff_rows::<S, P, O, 1>(simd, output, preds, w, chroma, weighted),
+        16 => diff_rows::<S, P, O, 2>(simd, output, preds, w, chroma, weighted),
+        32 => diff_rows::<S, P, O, 4>(simd, output, preds, w, chroma, weighted),
+        _ => diff_rows::<S, P, O, 0>(simd, output, preds, w, chroma, weighted),
     }
 }
 
 /// [`diff_block`] of a block `8 * N` wide, or `w` wide when `N == 0`.
 #[inline]
 fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
+    simd: S,
     (output, stride): (&mut [O], usize),
     [p0, p1]: [&[P]; 2],
     w: usize,
     chroma: ChromaMask<'_>,
     weighted: impl Fn(&[P; LANES], &[P; LANES], &mut [O; LANES]) -> i16x8<S>,
 ) {
-    let w = if N == 0 { w } else { LANES * N };
-    let weights = |((p0, p1), out): Chunk<'_, P, O>| weighted(p0, p1, out);
-    let rows = p0
-        .chunks_exact(w)
-        .zip(p1.chunks_exact(w))
-        .zip(output.chunks_mut(stride));
-    let Some((mask, mask_stride, sub)) = chroma else {
-        for ((row0, row1), out) in rows {
-            let Some(chunks) = row(row0, row1, out) else {
-                return;
-            };
-            chunks.for_each(|chunk| {
-                weights(chunk);
-            });
-        }
-        return;
-    };
-    let masks = mask
-        .chunks_mut(mask_stride)
-        .map(|mask| mask.get_mut(..w >> sub.0));
-    match sub {
-        (0, 0) => {
-            for (((row0, row1), out), mask) in rows.zip(masks) {
-                let (Some(chunks), Some(mask)) = (row(row0, row1, out), mask) else {
+    splot_core::in_scope!(simd, {
+        let w = if N == 0 { w } else { LANES * N };
+        let weights = {
+            #[inline(always)]
+            |((p0, p1), out): Chunk<'_, P, O>| weighted(p0, p1, out)
+        };
+        let rows = p0
+            .chunks_exact(w)
+            .zip(p1.chunks_exact(w))
+            .zip(output.chunks_mut(stride));
+        let Some((mask, mask_stride, sub)) = chroma else {
+            for ((row0, row1), out) in rows {
+                let Some(chunks) = row(row0, row1, out) else {
                     return;
                 };
-                for (chunk, mask) in chunks.zip(mask.as_chunks_mut().0) {
-                    *mask = to_bytes(weights(chunk).bitcast());
+                for chunk in chunks {
+                    weights(chunk);
                 }
             }
-        }
-        (1, 0) => {
-            for (((row0, row1), out), mask) in rows.zip(masks) {
-                let (Some(chunks), Some(mask)) = (row(row0, row1, out), mask) else {
-                    return;
-                };
-                for (chunk, mask) in chunks.zip(mask.as_chunks_mut().0) {
-                    let sums = weights(chunk).pairwise_widening_add();
-                    store_quarter((sums + 1) >> 1, mask);
+            return;
+        };
+        let masks = mask
+            .chunks_mut(mask_stride)
+            .map(|mask| mask.get_mut(..w >> sub.0));
+        match sub {
+            (0, 0) => {
+                for (((row0, row1), out), mask) in rows.zip(masks) {
+                    let (Some(chunks), Some(mask)) = (row(row0, row1, out), mask) else {
+                        return;
+                    };
+                    for (chunk, mask) in chunks.zip(mask.as_chunks_mut().0) {
+                        *mask = to_bytes(weights(chunk).bitcast());
+                    }
                 }
             }
-        }
-        (1, 1) => {
-            let pairs = p0.chunks_exact(2 * w).zip(p1.chunks_exact(2 * w));
-            let outputs = output.chunks_mut(2 * stride);
-            for ((rows0, rows1), (out, mask)) in pairs.zip(outputs.zip(masks)) {
-                let ((upper0, lower0), (upper1, lower1)) = (rows0.split_at(w), rows1.split_at(w));
-                let (upper_out, lower_out) = out.split_at_mut(stride.min(out.len()));
-                let (Some(upper), Some(lower), Some(mask)) = (
-                    row(upper0, upper1, upper_out),
-                    row(lower0, lower1, lower_out),
-                    mask,
-                ) else {
-                    return;
-                };
-                for ((upper, lower), mask) in upper.zip(lower).zip(mask.as_chunks_mut().0) {
-                    let sums = weights(upper).pairwise_widening_add()
-                        + weights(lower).pairwise_widening_add();
-                    store_quarter((sums + 2) >> 2, mask);
+            (1, 0) => {
+                for (((row0, row1), out), mask) in rows.zip(masks) {
+                    let (Some(chunks), Some(mask)) = (row(row0, row1, out), mask) else {
+                        return;
+                    };
+                    for (chunk, mask) in chunks.zip(mask.as_chunks_mut().0) {
+                        let sums = weights(chunk).pairwise_widening_add();
+                        store_quarter((sums + 1) >> 1, mask);
+                    }
                 }
             }
+            (1, 1) => {
+                let pairs = p0.chunks_exact(2 * w).zip(p1.chunks_exact(2 * w));
+                let outputs = output.chunks_mut(2 * stride);
+                for ((rows0, rows1), (out, mask)) in pairs.zip(outputs.zip(masks)) {
+                    let ((upper0, lower0), (upper1, lower1)) =
+                        (rows0.split_at(w), rows1.split_at(w));
+                    let (upper_out, lower_out) = out.split_at_mut(stride.min(out.len()));
+                    let (Some(upper), Some(lower), Some(mask)) = (
+                        row(upper0, upper1, upper_out),
+                        row(lower0, lower1, lower_out),
+                        mask,
+                    ) else {
+                        return;
+                    };
+                    for ((upper, lower), mask) in upper.zip(lower).zip(mask.as_chunks_mut().0) {
+                        let sums = weights(upper).pairwise_widening_add()
+                            + weights(lower).pairwise_widening_add();
+                        store_quarter((sums + 2) >> 2, mask);
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    }
+    });
 }
 
 /// The eight-lane chunks of one row of two packed predictors and the first
@@ -835,20 +558,16 @@ fn narrow_weighted<S: Simd>(
 /// The § 7.13.3.30 chroma mask of a luma mask whose rows start `stride`
 /// apart, into the packed `w`-wide `mask` (`w % 4 == 0`): the `Round2` of
 /// each 2x1 sum by 1 when `sub_y == 0`, else of each 2x2 sum by 2.
-pub(crate) fn subsample_mask(luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32) {
-    BaselineBlend.subsample(luma, stride, mask, w, sub_y);
-}
-
-/// Typed [`subsample_mask`] using caller-selected `backend`.
-pub(crate) fn subsample_mask_with<B: SimdBackend>(
-    backend: B,
+#[inline]
+pub(crate) fn subsample_mask_with(
+    backend: SimdBackend,
     luma: &[u8],
     stride: usize,
     mask: &mut [u8],
     w: usize,
     sub_y: u32,
 ) {
-    TypedBlend(backend).subsample(luma, stride, mask, w, sub_y);
+    splot_core::with_simd!(backend, simd => subsample_mask_simd(simd, luma, stride, mask, w, sub_y));
 }
 
 #[inline]
@@ -914,7 +633,15 @@ mod tests {
                     let mut chroma = vec![0; (w >> sub_x) * (h >> sub_y)];
                     let preds_ref = [preds[0].as_slice(), preds[1].as_slice()];
                     let mask = Some((chroma.as_mut_slice(), w >> sub_x, sub));
-                    blend_diff_weighted_u8(&mut output, w, preds_ref, (w, h), inverse, mask);
+                    blend_diff_weighted_u8_with(
+                        crate::test_backend(),
+                        &mut output,
+                        w,
+                        preds_ref,
+                        (w, h),
+                        inverse,
+                        mask,
+                    );
                     for (i, &got) in output.iter().enumerate() {
                         assert_eq!(got, spec_blend(preds[0][i], preds[1][i], m(i)));
                     }
@@ -962,7 +689,15 @@ mod tests {
             let refs = [preds[0].as_slice(), preds[1].as_slice()];
             let mask: Vec<u8> = (0..w * h).map(|i| ((i * 13 + w) % 65) as u8).collect();
             let mut output = vec![O::default(); w * h];
-            blend_mask_wide(&mut output, w, refs, &mask, (w, h), bit_depth);
+            blend_mask_wide_with(
+                crate::test_backend(),
+                &mut output,
+                w,
+                refs,
+                &mask,
+                (w, h),
+                bit_depth,
+            );
             for (i, got) in output.iter().enumerate() {
                 let want = spec_wide(preds[0][i], preds[1][i], i32::from(mask[i]), bit_depth);
                 assert_eq!(got.to_u16(), want, "mask {bit_depth:?} {w}x{h} {i}");
@@ -983,7 +718,15 @@ mod tests {
                     let mut chroma = vec![0; cw * (h >> sub_y)];
                     let mask = Some((chroma.as_mut_slice(), cw, sub));
                     let shape = (inverse, bit_depth);
-                    blend_diff_weighted_wide(&mut output, w, refs, (w, h), shape, mask);
+                    blend_diff_weighted_wide_with(
+                        crate::test_backend(),
+                        &mut output,
+                        w,
+                        refs,
+                        (w, h),
+                        shape,
+                        mask,
+                    );
                     for (i, got) in output.iter().enumerate() {
                         let want = spec_wide(preds[0][i], preds[1][i], m(i), bit_depth);
                         assert_eq!(got.to_u16(), want, "diff {bit_depth:?} {w}x{h} {i}");
@@ -1021,7 +764,14 @@ mod tests {
             let preds = [samples(w * h, w), samples(w * h, h + 1)];
             let mask: Vec<u8> = (0..w * h).map(|i| ((i * 29 + h) % 65) as u8).collect();
             let mut output = vec![0x5a; h * stride + 3];
-            blend_mask_u8(&mut output, stride, [&preds[0], &preds[1]], &mask, (w, h));
+            blend_mask_u8_with(
+                crate::test_backend(),
+                &mut output,
+                stride,
+                [&preds[0], &preds[1]],
+                &mask,
+                (w, h),
+            );
             for (i, &got) in output.iter().enumerate() {
                 let (y, x) = (i / stride, i % stride);
                 let at = y * w + x;
@@ -1043,8 +793,16 @@ mod tests {
                 .into_iter()
                 .chain([(4, 64, 64, (8, 8)), (8, 9, 64, (8, 8)), (8, 64, 64, (8, 9))])
         {
-            blend_mask_u8(&mut output[..len], stride, preds, &[0; 64][..mask], size);
-            blend_mask_wide(
+            blend_mask_u8_with(
+                crate::test_backend(),
+                &mut output[..len],
+                stride,
+                preds,
+                &[0; 64][..mask],
+                size,
+            );
+            blend_mask_wide_with(
+                crate::test_backend(),
                 &mut output[..len],
                 stride,
                 wide,
@@ -1055,130 +813,28 @@ mod tests {
             for sub in [(0, 0), (1, 0), (1, 1), (0, 1), (2, 2)] {
                 for mask_stride in [0, 2, 4, 8] {
                     let chroma = Some((&mut [0; 16][..], mask_stride, sub));
-                    blend_diff_weighted_u8(&mut output[..len], stride, preds, size, false, chroma);
+                    blend_diff_weighted_u8_with(
+                        crate::test_backend(),
+                        &mut output[..len],
+                        stride,
+                        preds,
+                        size,
+                        false,
+                        chroma,
+                    );
                     let chroma = Some((&mut [0; 16][..], mask_stride, sub));
                     let shape = (true, BitDepth::Eight);
-                    blend_diff_weighted_wide(&mut output[..len], stride, wide, size, shape, chroma);
+                    blend_diff_weighted_wide_with(
+                        crate::test_backend(),
+                        &mut output[..len],
+                        stride,
+                        wide,
+                        size,
+                        shape,
+                        chroma,
+                    );
                 }
             }
         }
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
-
-        struct Check;
-        impl SimdScope<()> for Check {
-            fn run<B: SimdBackend>(self, backend: B) {
-                let (w, h, stride) = (16, 8, 20);
-                let preds16: [Vec<i16>; 2] = [
-                    (0..w * h)
-                        .map(|i| ((i * 53) % 8000) as i16 - 2000)
-                        .collect(),
-                    (0..w * h)
-                        .map(|i| ((i * 79) % 8000) as i16 - 1500)
-                        .collect(),
-                ];
-                let mask: Vec<u8> = (0..w * h).map(|i| ((i * 11) % 65) as u8).collect();
-                let mut compat_u8 = vec![0x33u8; stride * h];
-                let mut typed_u8 = Vec::from(compat_u8.as_slice());
-                blend_mask_u8(
-                    &mut compat_u8,
-                    stride,
-                    [&preds16[0], &preds16[1]],
-                    &mask,
-                    (w, h),
-                );
-                blend_mask_u8_with(
-                    backend,
-                    &mut typed_u8,
-                    stride,
-                    [&preds16[0], &preds16[1]],
-                    &mask,
-                    (w, h),
-                );
-                assert_eq!(typed_u8, compat_u8);
-
-                let mut mask_compat = vec![0u8; (w / 2) * (h / 2)];
-                let mut mask_typed = vec![0u8; (w / 2) * (h / 2)];
-                blend_diff_weighted_u8(
-                    &mut compat_u8,
-                    stride,
-                    [&preds16[0], &preds16[1]],
-                    (w, h),
-                    true,
-                    Some((&mut mask_compat, w / 2, (1, 1))),
-                );
-                blend_diff_weighted_u8_with(
-                    backend,
-                    &mut typed_u8,
-                    stride,
-                    [&preds16[0], &preds16[1]],
-                    (w, h),
-                    true,
-                    Some((&mut mask_typed, w / 2, (1, 1))),
-                );
-                assert_eq!(typed_u8, compat_u8);
-                assert_eq!(mask_typed, mask_compat);
-
-                let preds32: [Vec<i32>; 2] = [
-                    (0..w * h)
-                        .map(|i| (i as i32 * 131) % 16000 - 4000)
-                        .collect(),
-                    (0..w * h).map(|i| (i as i32 * 97) % 16000 - 3000).collect(),
-                ];
-                let mut compat_u16 = vec![17u16; stride * h];
-                let mut typed_u16 = Vec::from(compat_u16.as_slice());
-                blend_mask_wide(
-                    &mut compat_u16,
-                    stride,
-                    [&preds32[0], &preds32[1]],
-                    &mask,
-                    (w, h),
-                    BitDepth::Ten,
-                );
-                blend_mask_wide_with(
-                    backend,
-                    &mut typed_u16,
-                    stride,
-                    [&preds32[0], &preds32[1]],
-                    &mask,
-                    (w, h),
-                    BitDepth::Ten,
-                );
-                assert_eq!(typed_u16, compat_u16);
-
-                blend_diff_weighted_wide(
-                    &mut compat_u16,
-                    stride,
-                    [&preds32[0], &preds32[1]],
-                    (w, h),
-                    (false, BitDepth::Ten),
-                    Some((&mut mask_compat, w / 2, (1, 0))),
-                );
-                blend_diff_weighted_wide_with(
-                    backend,
-                    &mut typed_u16,
-                    stride,
-                    [&preds32[0], &preds32[1]],
-                    (w, h),
-                    (false, BitDepth::Ten),
-                    Some((&mut mask_typed, w / 2, (1, 0))),
-                );
-                assert_eq!(typed_u16, compat_u16);
-                assert_eq!(mask_typed, mask_compat);
-
-                let mut sub_compat = vec![0u8; (w / 2) * (h / 2)];
-                let mut sub_typed = vec![0u8; (w / 2) * (h / 2)];
-                subsample_mask(&mask, w, &mut sub_compat, w / 2, 1);
-                subsample_mask_with(backend, &mask, w, &mut sub_typed, w / 2, 1);
-                assert_eq!(sub_typed, sub_compat);
-            }
-        }
-
-        resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .enter(Check);
     }
 }

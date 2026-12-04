@@ -9,7 +9,7 @@
 //! it into the plane.
 //!
 //! Fail-atomicity survives the loss of the staging buffer. Every failure mode of
-//! the copy-based [`CurrentFrameWorkspace::write_rect_block`] is either checked
+//! the copy-based [`CurrentFrameWorkspace::write_rect_block_with`] is either checked
 //! before the view exists — plane presence, rectangle geometry, storage span,
 //! source length — or impossible once it does: the view is handed out only for a
 //! rectangle lying wholly inside plane storage, and its write helpers produce
@@ -27,7 +27,7 @@ use super::{
     IntraPredictionScratch, block_rect, chroma_plane_geometry, ensure_rect_in_storage,
     subsampled_rect,
 };
-use crate::reconstruct::{add_block_residual_into_rows, add_block_residual_into_rows_with};
+use crate::reconstruct::add_block_residual_into_rows_with;
 use crate::{
     BitDepth, DecodedFrameInfo, IntraRectBlockSize, PlaneId, PlaneRect, PlaneRefRows, PlaneSize,
     ReconError, ReconSample, Result,
@@ -36,7 +36,7 @@ use splot_core::simd::SimdBackend;
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Creates a workspace over recycled plane storage, without initializing
-    /// its samples.
+    /// its samples. `kernels` is the selection of the decode that opens it.
     ///
     /// The pooled buffers keep whatever the previous frame left in them, so
     /// this is only for a stage that seals every row before it reads it.
@@ -44,8 +44,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// # Errors
     /// Returns [`ReconError`] if the sample type cannot represent the frame bit
     /// depth, geometry arithmetic overflows, or plane allocation fails.
-    pub fn new_recycled(info: DecodedFrameInfo) -> Result<Self> {
-        Self::with_fill(info, None)
+    pub fn new_recycled(info: DecodedFrameInfo, kernels: crate::KernelSelection) -> Result<Self> {
+        Self::with_planes(
+            info,
+            kernels,
+            None,
+            &mut crate::FramePlaneSamples::default(),
+        )
     }
 
     /// Creates a workspace over the sample buffers a retired frame handed back,
@@ -59,9 +64,10 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// depth, geometry arithmetic overflows, or plane allocation fails.
     pub fn new_recycled_from(
         info: DecodedFrameInfo,
+        kernels: crate::KernelSelection,
         recycled: &mut crate::FramePlaneSamples<T>,
     ) -> Result<Self> {
-        Self::with_planes(info, None, recycled)
+        Self::with_planes(info, kernels, None, recycled)
     }
 
     /// Creates a band: each plane stores the rows of one `luma_rows` tall
@@ -74,7 +80,12 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// # Errors
     /// Returns [`ReconError`] if the sample type cannot represent the frame bit
     /// depth, geometry arithmetic overflows, or plane allocation fails.
-    pub fn new_band(info: DecodedFrameInfo, luma_rows: usize, spare: Option<Self>) -> Result<Self> {
+    pub fn new_band(
+        info: DecodedFrameInfo,
+        kernels: crate::KernelSelection,
+        luma_rows: usize,
+        spare: Option<Self>,
+    ) -> Result<Self> {
         crate::intra_dc_math::validate_sample_type::<T>(info.bit_depth())?;
         let (mut spare, intra_prediction_scratch) = match spare {
             Some(mut spare) => {
@@ -121,6 +132,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             u,
             v,
             intra_prediction_scratch,
+            kernels,
         })
     }
 
@@ -132,6 +144,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// plane's rows are not whole rows inside its storage.
     pub fn lend_band(
         info: DecodedFrameInfo,
+        kernels: crate::KernelSelection,
         [y, u, v]: [Option<(crate::LentRows<T>, usize)>; 3],
         scratch: IntraPredictionScratch<T>,
     ) -> Result<Self> {
@@ -187,6 +200,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             u,
             v,
             intra_prediction_scratch: scratch,
+            kernels,
         })
     }
 
@@ -199,14 +213,16 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 
 impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
     /// The rectangle over full-width plane bands `(samples, stride)` the
-    /// caller holds exclusively: each band holds exactly the plane rows of
-    /// `luma_rect` or of its chroma rectangle.
+    /// caller holds exclusively, for a decode that selected `kernels`: each
+    /// band holds exactly the plane rows of `luma_rect` or of its chroma
+    /// rectangle.
     ///
     /// # Errors
     /// Returns [`ReconError`] when a band does not span exactly the rows of
     /// `luma_rect` or its chroma rectangle, or `luma_rect` is not full width.
     pub fn from_bands(
         info: DecodedFrameInfo,
+        kernels: crate::KernelSelection,
         luma_rect: PlaneRect,
         [y, u, v]: [Option<(&'storage mut [T], usize)>; 3],
     ) -> Result<Self> {
@@ -265,7 +281,13 @@ impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
             ),
             _ => return Err(missing(PlaneId::U)),
         };
-        Ok(Self { info, y, u, v })
+        Ok(Self {
+            info,
+            kernels,
+            y,
+            u,
+            v,
+        })
     }
 }
 
@@ -379,7 +401,7 @@ impl<T: ReconSample> ExactSizeIterator for WorkspaceRectRows<'_, T> {}
 /// The rows are the reconstruction target itself rather than a staging buffer,
 /// so every sample written through this view is immediately part of the current
 /// frame and must already be clamped to the active bit depth.
-/// [`Self::add_block_residual`] guarantees that by construction.
+/// [`Self::add_block_residual_with`] guarantees that by construction.
 #[derive(Debug)]
 pub struct CurrentFrameRectRowsMut<'a, T: ReconSample> {
     samples: &'a mut [T],
@@ -401,38 +423,15 @@ impl<T: ReconSample> CurrentFrameRectRowsMut<'_, T> {
         (&mut *self.samples, self.stride_samples)
     }
 
-    /// Reconstructs the rectangle from a contiguous block prediction and its
-    /// AV2 § 7.14.3 residual, writing `Clip1(prediction + residual)` straight
-    /// into the frame.
-    ///
-    /// `prediction` and `residual` hold `rect().width() * rect().height()`
-    /// samples in block raster order. Both are validated before the first
-    /// destination sample changes, so a rejected block leaves the frame
-    /// unchanged.
+    /// Adds `residual` to `prediction` and writes clamped samples into these
+    /// rows using caller-selected `backend`.
     ///
     /// # Errors
-    /// Returns [`ReconError`] when `T` cannot represent the active bit depth,
-    /// `prediction` or `residual` does not match the rectangle's sample count,
-    /// or a prediction sample exceeds the active bit depth.
-    pub fn add_block_residual(&mut self, prediction: &[T], residual: &[i32]) -> Result<()> {
-        add_block_residual_into_rows(
-            prediction,
-            residual,
-            self.bit_depth,
-            self.samples,
-            self.stride_samples,
-            self.rect.width(),
-            self.rect.height(),
-        )
-    }
-
-    /// Typed [`Self::add_block_residual`] using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns the same validation errors as [`Self::add_block_residual`].
-    pub fn add_block_residual_with<B: SimdBackend>(
+    /// Returns [`ReconError`] on sample-type/bit-depth mismatch, out-of-range
+    /// prediction samples, or short buffers.
+    pub fn add_block_residual_with(
         &mut self,
-        backend: B,
+        backend: SimdBackend,
         prediction: &[T],
         residual: &[i32],
     ) -> Result<()> {
@@ -454,7 +453,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     ///
     /// Returns `Ok(None)` without running `write` when the block overhangs the
     /// frame edge, because a write-through view cannot reproduce the in-frame
-    /// clamp [`CurrentFrameWorkspace::write_rect_block`] applies to a block
+    /// clamp [`CurrentFrameWorkspace::write_rect_block_with`] applies to a block
     /// buffer; the caller keeps its buffered path for those blocks. The whole
     /// target geometry is resolved and bounds-checked before `write` runs, so
     /// the view it receives addresses only in-storage samples.
@@ -621,32 +620,15 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         }
     }
 
-    /// Writes the § 7.13.2.10 DC prediction of the block in place, blended by
-    /// § 7.13.2.12 IBP when `ibp`, from the stored left column and above row
-    /// that `[left, above]` make available.
+    /// Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using
+    /// caller-selected `backend`.
     ///
     /// # Errors
     /// Returns [`ReconError`] for a sample type that cannot hold `bit_depth`.
     #[inline]
-    pub fn predict_dc(
+    pub fn predict_dc_with(
         &mut self,
-        size: IntraRectBlockSize,
-        bit_depth: BitDepth,
-        edges: [bool; 2],
-        ibp: bool,
-    ) -> Result<()> {
-        let block = self.dc_block(size, bit_depth, edges, ibp);
-        crate::intra_ibp_dc::predict_dc_in_frame(self.samples, block)
-    }
-
-    /// Typed [`Self::predict_dc`] using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] for a sample type that cannot hold `bit_depth`.
-    #[inline]
-    pub fn predict_dc_with<B: SimdBackend>(
-        &mut self,
-        backend: B,
+        backend: SimdBackend,
         size: IntraRectBlockSize,
         bit_depth: BitDepth,
         edges: [bool; 2],
@@ -830,7 +812,7 @@ mod tests {
                 let mut actual = workspace::<u16>(BitDepth::Ten, frame_width, frame_height, 0);
                 let written: Option<()> = actual
                     .with_rect_block_rows_mut(PlaneId::Y, x, y, size, |rows| {
-                        rows.add_block_residual(&wide, &residual)
+                        rows.add_block_residual_with(crate::test_backend(), &wide, &residual)
                     })
                     .unwrap();
                 assert!(written.is_some(), "{size:?} 10-bit must write through");
@@ -847,7 +829,7 @@ mod tests {
                 let mut actual = workspace::<u8>(BitDepth::Eight, frame_width, frame_height, 0);
                 let written: Option<()> = actual
                     .with_rect_block_rows_mut(PlaneId::Y, x, y, size, |rows| {
-                        rows.add_block_residual(&narrow, &residual)
+                        rows.add_block_residual_with(crate::test_backend(), &narrow, &residual)
                     })
                     .unwrap();
                 assert!(written.is_some(), "{size:?} 8-bit must write through");
@@ -864,7 +846,7 @@ mod tests {
         let untouched = workspace::<u16>(BitDepth::Ten, 12, 12, 7);
         let written: Option<()> = ws
             .with_rect_block_rows_mut(PlaneId::Y, 8, 8, block(3, 3), |rows| {
-                rows.add_block_residual(&[0u16; 64], &[100; 64])
+                rows.add_block_residual_with(crate::test_backend(), &[0u16; 64], &[100; 64])
             })
             .unwrap();
         assert!(written.is_none(), "an overhanging block must decline");
@@ -880,7 +862,7 @@ mod tests {
         let untouched = workspace::<u16>(BitDepth::Ten, 16, 16, 5);
 
         let outside = ws.with_rect_block_rows_mut(PlaneId::Y, 20, 20, size, |rows| {
-            rows.add_block_residual(&[0u16; 16], &[1; 16])
+            rows.add_block_residual_with(crate::test_backend(), &[0u16; 16], &[1; 16])
         });
         assert!(matches!(
             outside,
@@ -889,7 +871,7 @@ mod tests {
         assert_same_plane(&ws, &untouched, "out-of-frame origin");
 
         let short = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual(&[0u16; 8], &[1; 8])
+            rows.add_block_residual_with(crate::test_backend(), &[0u16; 8], &[1; 8])
         });
         assert!(matches!(
             short,
@@ -898,7 +880,7 @@ mod tests {
         assert_same_plane(&ws, &untouched, "short prediction");
 
         let out_of_range = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual(&[2000u16; 16], &[1; 16])
+            rows.add_block_residual_with(crate::test_backend(), &[2000u16; 16], &[1; 16])
         });
         assert!(matches!(
             out_of_range,
@@ -991,7 +973,7 @@ mod tests {
                             );
                             let mut pred = vec![T::default(); size.sample_count()];
                             if ibp {
-                                crate::predict_intra_ibp_dc_rect_into(
+                                crate::intra_ibp_dc::predict_intra_ibp_dc_rect_into(
                                     bit_depth,
                                     size,
                                     dc_edges,
@@ -1006,7 +988,13 @@ mod tests {
                                 );
                             }
                             ws.with_intra_block_frame(PlaneId::Y, x, y, size, |frame| {
-                                frame.predict_dc(size, bit_depth, edges, ibp)
+                                frame.predict_dc_with(
+                                    crate::test_backend(),
+                                    size,
+                                    bit_depth,
+                                    edges,
+                                    ibp,
+                                )
                             })
                             .unwrap()
                             .unwrap();
@@ -1029,78 +1017,5 @@ mod tests {
     fn dc_in_frame_matches_the_edge_kernels_at_both_depths() {
         dc_in_frame_matches_the_edge_kernels::<u8>(BitDepth::Eight);
         dc_in_frame_matches_the_edge_kernels::<u16>(BitDepth::Ten);
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
-
-        struct Check;
-        impl SimdScope<()> for Check {
-            fn run<B: SimdBackend>(self, backend: B) {
-                let info8 = DecodedFrameInfo::new(
-                    crate::OutputIndex::new(0),
-                    BitDepth::Eight,
-                    crate::PixelFormat::Monochrome,
-                    PlaneSize::new(32, 32).unwrap(),
-                    PlaneRect::new(0, 0, 32, 32).unwrap(),
-                )
-                .unwrap();
-                let mut ws_a = CurrentFrameWorkspace::<u8>::new(info8, 17).unwrap();
-                let mut ws_b = CurrentFrameWorkspace::<u8>::new(info8, 17).unwrap();
-                let init8: Vec<u8> = (0..32 * 32).map(|i| ((i * 19 + 5) % 256) as u8).collect();
-                ws_a.write_rect(
-                    PlaneId::Y,
-                    PlaneRect::new(0, 0, 32, 32).unwrap(),
-                    &init8,
-                    32,
-                )
-                .unwrap();
-                ws_b.write_rect(
-                    PlaneId::Y,
-                    PlaneRect::new(0, 0, 32, 32).unwrap(),
-                    &init8,
-                    32,
-                )
-                .unwrap();
-
-                let size = IntraRectBlockSize::new(3, 3).unwrap();
-                let pred8 = vec![120u8; 64];
-                let res = vec![-15i32; 64];
-                ws_a.with_rect_block_rows_mut(PlaneId::Y, 8, 8, size, |row| {
-                    row.add_block_residual(&pred8, &res)
-                })
-                .unwrap()
-                .unwrap();
-                ws_b.with_rect_block_rows_mut(PlaneId::Y, 8, 8, size, |row| {
-                    row.add_block_residual_with(backend, &pred8, &res)
-                })
-                .unwrap()
-                .unwrap();
-                assert_eq!(
-                    ws_b.samples(PlaneId::Y).unwrap(),
-                    ws_a.samples(PlaneId::Y).unwrap()
-                );
-
-                ws_a.with_intra_block_frame(PlaneId::Y, 8, 8, size, |f| {
-                    f.predict_dc(size, BitDepth::Eight, [true, true], true)
-                })
-                .unwrap()
-                .unwrap();
-                ws_b.with_intra_block_frame(PlaneId::Y, 8, 8, size, |f| {
-                    f.predict_dc_with(backend, size, BitDepth::Eight, [true, true], true)
-                })
-                .unwrap()
-                .unwrap();
-                assert_eq!(
-                    ws_b.samples(PlaneId::Y).unwrap(),
-                    ws_a.samples(PlaneId::Y).unwrap()
-                );
-            }
-        }
-
-        resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .enter(Check);
     }
 }

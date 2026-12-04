@@ -361,33 +361,47 @@ fn lossless_intrabc_chroma_follows_the_leaf_start() {
     }
 }
 
-/// AVM decodes the lossless streams, with and without DPCM,
-/// `lossless_inter_tx` and `lossless_fsc`, and the palette and IntraBC
-/// streams of drawn text, to the source samples.
-#[test]
-#[ignore = "needs SPLOT_AVM_DECODER"]
-fn avm_decodes_lossless_streams_to_the_source() {
+fn check_lossless_with_avm(
+    content: fn(&Config, u32) -> SourceFrame,
+    overrides: &[&[(&str, &str)]],
+    name: &str,
+) {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
     for case in CASES {
-        for overrides in [
-            &[][..],
-            DPCM,
-            INTER_TX[0],
-            INTER_TX[1],
-            FSC[0],
-            FSC[1],
-            FSC[2],
-        ] {
-            let (units, source) = lossless_stream(case, 1, 8, overrides);
-            let avm = avm_decode(&avmdec, &units, (96, 72), case.1, "lossless");
-            assert_same_samples(&avm, &source, &format!("{case:?} {overrides:?}"));
-        }
-        for overrides in PALETTE.into_iter().chain(INTRABC) {
-            let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
-            let avm = avm_decode(&avmdec, &units, (96, 72), case.1, "lossless");
-            assert_same_samples(&avm, &source, &format!("{case:?} {overrides:?}"));
+        for &settings in overrides {
+            let (units, source) = lossless_stream_of(content, case, 1, 8, settings);
+            let avm = avm_decode(&avmdec, &units, (96, 72), case.1, name);
+            assert_same_samples(&avm, &source, &format!("{case:?} {settings:?}"));
         }
     }
+}
+
+#[test]
+#[ignore = "needs SPLOT_AVM_DECODER"]
+fn avm_decodes_lossless_streams_to_the_source() {
+    check_lossless_with_avm(
+        panning_frame,
+        &[&[], DPCM, INTER_TX[0], INTER_TX[1]],
+        "lossless",
+    );
+}
+
+#[test]
+#[ignore = "needs SPLOT_AVM_DECODER"]
+fn avm_decodes_lossless_fsc_to_the_source() {
+    check_lossless_with_avm(panning_frame, &FSC, "lossless-fsc");
+}
+
+#[test]
+#[ignore = "needs SPLOT_AVM_DECODER"]
+fn avm_decodes_lossless_palette_to_the_source() {
+    check_lossless_with_avm(TEXT, &PALETTE, "lossless-palette");
+}
+
+#[test]
+#[ignore = "needs SPLOT_AVM_DECODER"]
+fn avm_decodes_lossless_intrabc_to_the_source() {
+    check_lossless_with_avm(TEXT, &INTRABC, "lossless-intrabc");
 }

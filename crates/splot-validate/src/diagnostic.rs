@@ -160,23 +160,6 @@ impl ValidationReport {
     }
 }
 
-impl fmt::Display for ValidationReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for diagnostic in &self.diagnostics {
-            writeln!(f, "{diagnostic}")?;
-        }
-        let errors = self.errors().count();
-        let warnings = self.warnings().count();
-        let infos = self.diagnostics.len().saturating_sub(errors + warnings);
-        writeln!(f, "{errors} error(s), {warnings} warning(s), {infos} info")?;
-        if self.is_conformant() {
-            writeln!(f, "conformant: no errors found")
-        } else {
-            writeln!(f, "NOT conformant")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

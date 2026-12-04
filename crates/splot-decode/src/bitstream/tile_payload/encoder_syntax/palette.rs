@@ -66,15 +66,12 @@ impl IntraTileSyntax {
     pub fn palette_allowed(&self, leaf: &LeafBlock) -> bool {
         let size = leaf.frontier.b_size;
         !leaf.is_chroma_part()
-            && matches!(
-                (size.num_4x4_wide(), size.num_4x4_high()),
-                (Ok(n4w), Ok(n4h)) if palette_y_mode_allowed(
-                    self.tools.chroma,
-                    IntraMode::Dc,
-                    size.index(),
-                    n4w,
-                    n4h,
-                )
+            && palette_y_mode_allowed(
+                self.tools.chroma,
+                IntraMode::Dc,
+                size.index(),
+                size.num_4x4_wide(),
+                size.num_4x4_high(),
             )
     }
 
@@ -266,7 +263,8 @@ impl IntraTileSyntax {
                         write_uniform(symbols, index.into(), size)?;
                         continue;
                     }
-                    let (ctx, order) = palette_color_index_context(&map, w, r, c);
+                    let (ctx, order) = palette_color_index_context(&map, w, r, c)
+                        .map_err(|_| EncoderSyntaxError::Unsupported("palette color index"))?;
                     let symbol = order[..size]
                         .iter()
                         .position(|&color| color == index)

@@ -407,7 +407,7 @@ impl ValidatorContext {
             && inter
                 .tip_frame_mode
                 .is_some_and(|mode| mode != TipFrameMode::Disabled)
-            && let Some(((past_slot, past), (future_slot, future))) = tip_reference_pair(
+            && let Some([(past_slot, past), (future_slot, future)]) = tip_reference_pair(
                 &core,
                 inter,
                 obu.header.extended_layer_id,
@@ -439,51 +439,34 @@ impl ValidatorContext {
 /// Returns `None` when `OrderHint` is absent, when any referenced slot is not proven
 /// valid (`SlotState::Valid`, preserving the Unknown invariant), or when the reference
 /// set has neither a past+future pair nor at least two past references.
-fn tip_reference_pair(
+fn tip_reference_pair<'a>(
     core: &FrameHeaderCore,
     inter: &InterControl,
     xlayer: ExtendedLayerId,
-    reference_state: &ReferenceStateTracker,
-) -> Option<((u32, SlotFacts), (u32, SlotFacts))> {
+    reference_state: &'a ReferenceStateTracker,
+) -> Option<[(u32, &'a SlotFacts); 2]> {
+    use splot_core::headers::frame::{REFS_PER_FRAME, ReferenceOrder, ReferenceOrderEntry};
+    use splot_core::tile::InlineVec;
+
     let current = i32::try_from(core.order_hint?).ok()?;
-    let mut sorted: Vec<(u32, SlotFacts, i32)> = Vec::with_capacity(inter.ref_frame_idx.len());
-    for &slot in &inter.ref_frame_idx {
-        let SlotState::Valid(facts) = reference_state.slot(xlayer, slot as usize) else {
-            return None;
-        };
-        if facts.order_hint == RESTRICTED_ORDER_HINT {
-            continue;
-        }
-        let hint = i32::try_from(facts.order_hint).ok()?;
-        sorted.push((slot, facts, hint));
-    }
-    for i in 0..sorted.len() {
-        for j in (i + 1)..sorted.len() {
-            if get_relative_dist(sorted[j].2, sorted[i].2) < 0 {
-                sorted.swap(i, j);
-            }
-        }
-    }
-    let mut cur_idx: Option<usize> = None;
-    for (i, &(_, _, hint)) in sorted.iter().enumerate() {
-        if get_relative_dist(hint, current) < 0 {
-            cur_idx = Some(i);
-        } else {
-            break;
-        }
-    }
-    let past_idx = cur_idx?;
-    let has_future = sorted
-        .iter()
-        .any(|&(_, _, hint)| get_relative_dist(hint, current) > 0);
-    let future_idx = if has_future {
-        past_idx.checked_add(1)?
-    } else {
-        past_idx.checked_sub(1)?
+    let slots = reference_state.layer_slots(xlayer);
+    let facts = |index: usize| match slots.get(index)? {
+        SlotState::Valid(facts) => Some(facts),
+        SlotState::Unknown | SlotState::ProvenInvalid => None,
     };
-    let &(past_slot, past_facts, _) = sorted.get(past_idx)?;
-    let &(future_slot, future_facts, _) = sorted.get(future_idx)?;
-    Some(((past_slot, past_facts), (future_slot, future_facts)))
+    let mut refs = InlineVec::<ReferenceOrderEntry, REFS_PER_FRAME>::default();
+    for &slot in &inter.ref_frame_idx {
+        let index = slot as usize;
+        let hint = facts(index)?.order_hint;
+        if hint != RESTRICTED_ORDER_HINT {
+            refs.push(ReferenceOrderEntry::new(index, hint)?)?;
+        }
+    }
+    let [past, future] = ReferenceOrder::new(&mut refs, current).tip_pair()?;
+    Some([
+        (past.index as u32, facts(past.index)?),
+        (future.index as u32, facts(future.index)?),
+    ])
 }
 
 /// Infers `base_q_idx`, `DeltaQUAc`, and `DeltaQVAc` for a TIP-as-output frame when
@@ -501,7 +484,7 @@ fn infer_tip_output_quantizer(
         return None;
     }
 
-    let ((_, past), (_, future)) = tip_reference_pair(core, inter, xlayer, reference_state)?;
+    let [(_, past), (_, future)] = tip_reference_pair(core, inter, xlayer, reference_state)?;
     Some((
         u32::try_from((u64::from(past.base_q_idx) + u64::from(future.base_q_idx) + 1) >> 1).ok()?,
         ((i64::from(past.delta_q_u_ac) + i64::from(future.delta_q_u_ac) + 1) >> 1)

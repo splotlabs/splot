@@ -168,6 +168,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
         Self::pending_recycled(
             CurrentFrameWorkspace::new_recycled_from(
                 info,
+                splot_recon::KernelSelection::default(),
                 &mut splot_recon::FramePlaneSamples::default(),
             )?,
             None,
@@ -595,6 +596,11 @@ impl InflightRing {
         slot
     }
 
+    #[cfg(test)]
+    pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
+        self.buffers.kernels()
+    }
+
     /// The pool retired frame buffers return to.
     pub(crate) fn planes(&self) -> &Arc<splot_recon::PlanePool> {
         self.buffers.planes()
@@ -615,8 +621,13 @@ impl InflightRing {
 
     /// Admits one more frame, harvesting the oldest entries until the frame
     /// about to be walked plus the uncollected filter phases fit the depth.
-    pub(crate) fn reserve(&mut self, pools: &mut RowPools) {
-        while self.entries.len() >= self.capacity && self.harvest_oldest(pools) {}
+    /// Returns whether at least one entry was harvested.
+    pub(crate) fn reserve(&mut self, pools: &mut RowPools) -> bool {
+        let mut harvested = false;
+        while self.entries.len() >= self.capacity && self.harvest_oldest(pools) {
+            harvested = true;
+        }
+        harvested
     }
 
     /// Collects every outstanding filter phase.
@@ -675,7 +686,7 @@ impl InflightRing {
 /// never reaches drops the writer instead, settling the slot as failed.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn settle_walk_stage<T: super::frame_tasks::SplitSample>(
-    backend: impl splot_core::simd::SimdBackend,
+    backend: splot_core::simd::SimdBackend,
     stage: WalkStage<T>,
     erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
     rows: Option<&super::frame_tasks::DecoderRowScheduler>,
@@ -758,6 +769,7 @@ fn reserve_slot<T: SpareFramePlanes>(
         Some(workspace) => workspace,
         None => CurrentFrameWorkspace::new_recycled_from(
             info,
+            buffers.kernels(),
             &mut splot_recon::FramePlaneSamples::default().with_pool(Some(buffers.planes())),
         )?,
     };

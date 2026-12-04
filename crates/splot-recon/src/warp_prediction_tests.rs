@@ -125,7 +125,14 @@ fn clipped_block_matches_clipped_sections_at_the_target_stride() {
     for (x, y) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
         let mut section = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
         prepared
-            .predict_block_into(&view, 16 + x as i32, 24 + y as i32, false, &mut section)
+            .predict_block_into_with(
+                crate::test_backend(),
+                &view,
+                16 + x as i32,
+                24 + y as i32,
+                false,
+                &mut section,
+            )
             .unwrap();
         for (row, values) in section.chunks_exact(WARPED_BLOCK_SIZE).enumerate() {
             let start = (y + row) * stride + x;
@@ -250,7 +257,15 @@ fn compound_intermediate_affine_matches_round7_spec_trace() {
     let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
     let bounds = params.bounds();
     baseline_simd!(simd => {
-        build_intermediate(simd, &view, bounds, &shear, &projected, &mut intermediate);
+        build_intermediate(
+            simd,
+            &view,
+            bounds,
+            &shear,
+            &projected,
+            0..WARP_INTERMEDIATE_ROWS,
+            &mut intermediate,
+        );
     });
     let mut want = vec![0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
     for i1 in -4i32..4 {
@@ -290,7 +305,14 @@ fn fixed_block_output_matches_vec_wrapper() {
     for is_compound in [false, true] {
         let expected = warp_predict_block(&view, &params, is_compound).unwrap();
         let mut output = [i32::MIN; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-        warp_predict_block_into(&view, &params, is_compound, &mut output).unwrap();
+        warp_predict_block_into_with(
+            crate::test_backend(),
+            &view,
+            &params,
+            is_compound,
+            &mut output,
+        )
+        .unwrap();
         assert_eq!(output.as_slice(), expected);
     }
 }
@@ -428,16 +450,48 @@ fn interior_intermediate_matches_the_clamped_pass_over_the_ten_bit_range() {
             let mut want = fast;
             let bounds = params.bounds();
             baseline_simd!(simd => {
-                build_interior_intermediate(simd, &view, &shear, &projected, origin, &mut fast);
-                build_intermediate(simd, &view, bounds, &shear, &projected, &mut want);
+                build_interior_intermediate(
+                    simd,
+                    &view,
+                    &shear,
+                    &projected,
+                    origin,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut fast,
+                );
+                build_intermediate(
+                    simd,
+                    &view,
+                    bounds,
+                    &shear,
+                    &projected,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut want,
+                );
             });
             assert_eq!(
                 fast, want,
                 "model {warp_params:?} at ({block_x}, {block_y})"
             );
             baseline_simd!(simd => {
-                build_interior_intermediate(simd, &view8, &shear, &projected, origin, &mut fast);
-                build_intermediate(simd, &view8, bounds, &shear, &projected, &mut want);
+                build_interior_intermediate(
+                    simd,
+                    &view8,
+                    &shear,
+                    &projected,
+                    origin,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut fast,
+                );
+                build_intermediate(
+                    simd,
+                    &view8,
+                    bounds,
+                    &shear,
+                    &projected,
+                    0..WARP_INTERMEDIATE_ROWS,
+                    &mut want,
+                );
             });
             assert_eq!(fast, want, "8-bit model {warp_params:?}");
         }
@@ -520,6 +574,44 @@ fn border_extension_clips_reference_reads() {
             "u8 translation ({translate_x}, {translate_y})"
         );
     }
+}
+
+#[test]
+fn wide_reference_border_matches_the_scalar_trace() {
+    use splot_core::simd::{SimdPolicy, resolve_backend};
+
+    fn check<T: ReconSample>(samples: &[T], depth: BitDepth) {
+        let (width, height) = (38_400, 16);
+        let view = ReferencePlaneView::new(samples, width, height).unwrap();
+        let words: Vec<_> = samples.iter().map(|sample| sample.to_u16()).collect();
+        let unit = 1 << WARPEDMODEL_PREC_BITS;
+        let params = WarpPredictBlockParams {
+            bit_depth: depth,
+            warp_params: [20_480, 12_288, unit + 700, -900, 1100, unit - 600],
+            ..default_params(0, 0, width as i32, height as i32)
+        };
+        let expected = reference_warp_8x8(&words, width, height, &params);
+        let prepared = PreparedWarpPrediction::new(&params).unwrap();
+        for policy in [SimdPolicy::Auto, SimdPolicy::Sse2] {
+            let Ok(resolved) = resolve_backend(policy) else {
+                continue;
+            };
+            let mut output = [T::default(); 64];
+            prepared
+                .predict_clipped_into_with(resolved.backend(), &view, [0, 0, 8, 8], &mut output, 8)
+                .unwrap();
+            assert_eq!(
+                output.map(ReconSample::to_u16).as_slice(),
+                expected,
+                "{depth:?} {policy:?}"
+            );
+        }
+    }
+
+    let words = noise_samples(38_400 * 16, 1023, 0x794b_ca35);
+    let bytes: Vec<_> = words.iter().map(|sample| (sample >> 2) as u8).collect();
+    check(&bytes, BitDepth::Eight);
+    check(&words, BitDepth::Ten);
 }
 
 #[test]
@@ -1174,7 +1266,14 @@ fn eight_bit_kernels_match_the_spec_trace_for_random_models() {
                     let compound = round1 == INTER_ROUND1_COMPOUND;
                     let mut got = [0i32; 64];
                     prepared
-                        .predict_block_into(&view, at.0, at.1, compound, &mut got)
+                        .predict_block_into_with(
+                            crate::test_backend(),
+                            &view,
+                            at.0,
+                            at.1,
+                            compound,
+                            &mut got,
+                        )
                         .unwrap();
                     assert!(
                         got.iter().map(|&v| i64::from(v)).eq(want),
@@ -1231,7 +1330,14 @@ fn ten_bit_kernels_match_the_spec_trace(seed: u32, params: &WarpPredictBlockPara
                 reference_warp_rounded(&samples, ref_w, ref_h, &section, INTER_ROUND1_COMPOUND);
             let mut got = [0i32; 64];
             prepared
-                .predict_block_into(&view, section.block_x, section.block_y, true, &mut got)
+                .predict_block_into_with(
+                    crate::test_backend(),
+                    &view,
+                    section.block_x,
+                    section.block_y,
+                    true,
+                    &mut got,
+                )
                 .unwrap();
             assert!(got.iter().map(|&v| i64::from(v)).eq(want), "{params:?}");
         }
@@ -1396,88 +1502,4 @@ fn ten_bit_sheared_sections_match_the_spec_trace() {
         }
     }
     assert!(checked >= 24, "only {checked} valid models");
-}
-
-#[test]
-fn typed_backend_matches_compatibility_routes() {
-    use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
-
-    struct Check;
-    impl SimdScope<()> for Check {
-        fn run<B: SimdBackend>(self, backend: B) {
-            let (ref_w, ref_h) = (64usize, 64usize);
-            let samples8: Vec<u8> = build_ref(ref_w, ref_h)
-                .into_iter()
-                .map(|v| v as u8)
-                .collect();
-            let samples10: Vec<u16> = (0..ref_w * ref_h)
-                .map(|i| ((i * 71 + (i / ref_w) * 19 + 5) % 1024) as u16)
-                .collect();
-            let view8 = ReferencePlaneView::new(&samples8, ref_w, ref_h).unwrap();
-            let view10 = ReferencePlaneView::new(&samples10, ref_w, ref_h).unwrap();
-
-            let unit = 1 << WARPEDMODEL_PREC_BITS;
-            let mut params8 = default_params(16, 16, ref_w as i32, ref_h as i32);
-            params8.warp_params = [4 << 16, -2 << 16, unit + 1200, -700, 650, unit - 900];
-            assert_eq!(
-                warp_predict_block_with(backend, &view8, &params8, false).unwrap(),
-                warp_predict_block(&view8, &params8, false).unwrap(),
-            );
-
-            let prepared8 = PreparedWarpPrediction::new(&params8).unwrap();
-            let mut blk_compat = [0i32; 64];
-            let mut blk_typed = [0i32; 64];
-            prepared8
-                .predict_block_into(&view8, 16, 16, true, &mut blk_compat)
-                .unwrap();
-            prepared8
-                .predict_block_into_with(backend, &view8, 16, 16, true, &mut blk_typed)
-                .unwrap();
-            assert_eq!(blk_typed, blk_compat);
-
-            let mut out8_compat = vec![17u8; 32 * 24];
-            let mut out8_typed = Vec::from(out8_compat.as_slice());
-            prepared8
-                .predict_clipped_into(&view8, [16, 16, 16, 16], &mut out8_compat, 32)
-                .unwrap();
-            prepared8
-                .predict_clipped_into_with(backend, &view8, [16, 16, 16, 16], &mut out8_typed, 32)
-                .unwrap();
-            assert_eq!(out8_typed, out8_compat);
-
-            let mut params10 = default_params(8, 8, ref_w as i32, ref_h as i32);
-            params10.bit_depth = BitDepth::Ten;
-            params10.warp_params = [2 << 16, 3 << 16, unit, 0, 0, unit];
-            let prepared10 = PreparedWarpPrediction::new(&params10).unwrap();
-            let mut out10_compat = vec![9u16; 24 * 16];
-            let mut out10_typed = Vec::from(out10_compat.as_slice());
-            prepared10
-                .predict_clipped_into(&view10, [8, 8, 16, 16], &mut out10_compat, 24)
-                .unwrap();
-            prepared10
-                .predict_clipped_into_with(backend, &view10, [8, 8, 16, 16], &mut out10_typed, 24)
-                .unwrap();
-            assert_eq!(out10_typed, out10_compat);
-
-            let mut p10_compat = [0i32; 64];
-            let mut p10_typed = [0i32; 64];
-            warp_predict_block_into(&view10, &params10, true, &mut p10_compat).unwrap();
-            warp_predict_block_into_with(backend, &view10, &params10, true, &mut p10_typed)
-                .unwrap();
-            assert_eq!(p10_typed, p10_compat);
-
-            assert_eq!(
-                ext_warp_predict_unit_with(backend, &view8, &params8, 0, 0, false).unwrap(),
-                ext_warp_predict_unit(&view8, &params8, 0, 0, false).unwrap(),
-            );
-            assert_eq!(
-                ext_warp_predict_unit_with(backend, &view10, &params10, 4, 4, true).unwrap(),
-                ext_warp_predict_unit(&view10, &params10, 4, 4, true).unwrap(),
-            );
-        }
-    }
-
-    resolve_backend(SimdPolicy::Auto)
-        .expect("auto backend")
-        .enter(Check);
 }

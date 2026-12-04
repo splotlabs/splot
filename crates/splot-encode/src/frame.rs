@@ -4,7 +4,7 @@
 //! Owned source frames: three tightly packed `u16` planes for every bit depth;
 //! the chroma planes of a monochrome frame are empty.
 
-use splot_recon::{BitDepth, PlaneSize};
+use splot_recon::{BitDepth, PlaneSize, ReconSample};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -42,9 +42,7 @@ impl SourceFrame {
                     actual: samples.len(),
                 });
             }
-            if let Some(&sample) = samples.iter().find(|&&sample| sample > max) {
-                return Err(Error::SampleOutOfRange { plane, sample, max });
-            }
+            check_samples(samples, plane, max)?;
         }
         Ok(Self {
             pts,
@@ -60,7 +58,7 @@ impl SourceFrame {
     /// # Errors
     /// Returns [`Error::BitDepthMismatch`] for a non-8-bit `config`,
     /// [`Error::InvalidStride`] or [`Error::PlaneSizeMismatch`] for a bad
-    /// stride or a short plane, or any error of [`Self::new`].
+    /// stride or a short plane, or a configuration error from [`Config::plane_sizes`].
     pub fn from_u8(config: &Config, pts: u64, planes: [(&[u8], usize); 3]) -> Result<Self> {
         if config.bit_depth != BitDepth::Eight {
             return Err(Error::BitDepthMismatch {
@@ -76,12 +74,13 @@ impl SourceFrame {
     ///
     /// # Errors
     /// Returns [`Error::InvalidStride`] or [`Error::PlaneSizeMismatch`] for a
-    /// bad stride or a short plane, or any error of [`Self::new`].
+    /// bad stride or a short plane, [`Error::SampleOutOfRange`] for a visible
+    /// sample above the bit depth, or a configuration error from [`Config::plane_sizes`].
     pub fn from_u16(config: &Config, pts: u64, planes: [(&[u16], usize); 3]) -> Result<Self> {
         Self::from_strided(config, pts, planes)
     }
 
-    fn from_strided<T: Copy + Into<u16>>(
+    fn from_strided<T: ReconSample>(
         config: &Config,
         pts: u64,
         planes: [(&[T], usize); 3],
@@ -105,13 +104,24 @@ impl SourceFrame {
                     actual: samples.len(),
                 });
             }
-            owned[plane] = samples
-                .chunks(stride)
-                .take(height)
-                .flat_map(|row| row[..width].iter().map(|&sample| sample.into()))
-                .collect();
+            let mut packed = Vec::with_capacity(width * height);
+            for row in samples.chunks(stride).take(height) {
+                packed.extend(row[..width].iter().copied().map(T::to_u16));
+            }
+            owned[plane] = packed;
         }
-        Self::new(config, pts, owned)
+        let max = config.bit_depth.max_sample();
+        if T::MAX_VALUE > max {
+            for (plane, samples) in owned.iter().enumerate() {
+                check_samples(samples, plane, max)?;
+            }
+        }
+        Ok(Self {
+            pts,
+            bit_depth: config.bit_depth,
+            sizes,
+            planes: owned,
+        })
     }
 
     /// Presentation timestamp.
@@ -150,6 +160,13 @@ impl SourceFrame {
     }
 }
 
+fn check_samples(samples: &[u16], plane: usize, max: u16) -> Result<()> {
+    if let Some(&sample) = samples.iter().find(|&&sample| sample > max) {
+        return Err(Error::SampleOutOfRange { plane, sample, max });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +183,16 @@ mod tests {
     }
 
     #[test]
+    fn strided_u16_input_ignores_padding_above_the_bit_depth() -> Result<()> {
+        let mut config = Config::new(3, 2);
+        config.bit_depth = BitDepth::Ten;
+        let y = [1000, 900, 800, u16::MAX, 700, 600, 500];
+        let frame = SourceFrame::from_u16(&config, 0, [(&y, 4), (&[0; 2], 2), (&[0; 2], 2)])?;
+        assert_eq!(frame.planes()[0], [1000, 900, 800, 700, 600, 500]);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_short_planes_and_bad_strides() {
         let config = Config::new(3, 2);
         let short = SourceFrame::from_u8(&config, 0, [(&[0; 6], 4), (&[0; 2], 2), (&[0; 2], 2)]);
@@ -175,6 +202,26 @@ mod tests {
         ));
         let narrow = SourceFrame::from_u8(&config, 0, [(&[0; 6], 2), (&[0; 2], 2), (&[0; 2], 2)]);
         assert!(matches!(narrow, Err(Error::InvalidStride { plane: 0, .. })));
+    }
+
+    #[test]
+    fn strided_u16_checks_layout_before_sample_values() {
+        let config = Config::new(2, 2);
+        let y = [u16::MAX; 4];
+        let chroma = [0];
+        let input = |stride| [(&y[..], 2), (&chroma[..], stride), (&chroma[..], 1)];
+        assert!(matches!(
+            SourceFrame::from_u16(&config, 0, input(0)),
+            Err(Error::InvalidStride { plane: 1, .. })
+        ));
+        assert!(matches!(
+            SourceFrame::from_u16(&config, 0, input(1)),
+            Err(Error::SampleOutOfRange {
+                plane: 0,
+                sample: u16::MAX,
+                ..
+            })
+        ));
     }
 
     #[test]

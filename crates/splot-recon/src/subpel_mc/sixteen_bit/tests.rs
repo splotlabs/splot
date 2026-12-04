@@ -45,9 +45,9 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
     let run = |neon: bool, sink: &mut Sink<'_>| {
         let mut stage = vec![0x5a5a_u16 as i16; len];
         let filtered = block.horizontal.is_some() || block.vertical.is_some();
-        if !neon || !super::predict(crate::subpel_mc::BaselineSubpel, block, sink) {
+        if !neon || !super::predict(crate::test_backend(), block, sink) {
             assert!(!neon || !filtered, "declined {label}");
-            portable::predict(crate::subpel_mc::BaselineSubpel, block, sink, &mut stage);
+            portable::predict(crate::test_backend(), block, sink, &mut stage);
         }
     };
     let words = |neon: bool| {
@@ -63,18 +63,18 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
         output
     };
     assert_eq!(words(true), words(false), "put wide {label}");
-    let bytes = |neon: bool| {
-        let mut output = vec![0xa5_u8; stride * h];
-        run(
-            neon,
+    let mut byte_out = vec![0xa5_u8; stride * h];
+    assert!(
+        !super::predict(
+            crate::test_backend(),
+            block,
             &mut Sink::Put {
-                output: &mut output,
+                output: &mut byte_out,
                 stride,
             },
-        );
-        output
-    };
-    assert_eq!(bytes(true), bytes(false), "put {label}");
+        ),
+        "expected u8 put sink to decline to portable {label}"
+    );
     let prep = |neon: bool| {
         let mut output = vec![i32::MIN; stride * h];
         run(
@@ -104,19 +104,23 @@ fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
                     max,
                 },
             );
-            let mut bytes = vec![0xa5_u8; stride * h];
-            run(
-                neon,
+            wide
+        };
+        assert_eq!(average(true), average(false), "average {forward} {label}");
+        let mut bytes = vec![0xa5_u8; stride * h];
+        assert!(
+            !super::predict(
+                crate::test_backend(),
+                block,
                 &mut Sink::Average {
                     pred0: &pred0,
                     forward,
                     output: &mut bytes,
                     stride,
                 },
-            );
-            (wide, bytes)
-        };
-        assert_eq!(average(true), average(false), "average {forward} {label}");
+            ),
+            "expected u8 average sink to decline to portable {forward} {label}"
+        );
     }
 }
 
@@ -226,7 +230,7 @@ fn neon_compound_matches_portable() {
                         let blocks = [&first, &second];
                         let taken = neon
                             && super::compound(
-                                crate::subpel_mc::BaselineSubpel,
+                                crate::test_backend(),
                                 blocks,
                                 (forward, max),
                                 &mut output,
@@ -238,7 +242,7 @@ fn neon_compound_matches_portable() {
                         assert_eq!(taken, neon && cell);
                         if !taken {
                             portable::compound_u16(
-                                crate::subpel_mc::BaselineSubpel,
+                                crate::test_backend(),
                                 blocks,
                                 forward,
                                 max,

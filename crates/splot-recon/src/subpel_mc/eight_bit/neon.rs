@@ -370,7 +370,14 @@ fn place_reads<const W: usize>(
     bounds: [i32; 4],
 ) -> Option<Placed> {
     let (horizontal, vertical) = (window.horizontal, window.vertical);
-    if window.w != W || !is_cell(window.w, window.h, horizontal, vertical) {
+    if usize::from(window.w) != W
+        || !is_cell(
+            usize::from(window.w),
+            usize::from(window.h),
+            horizontal,
+            vertical,
+        )
+    {
         return None;
     }
     let (reads, clamped) = reads(window, geometry, bounds)?;

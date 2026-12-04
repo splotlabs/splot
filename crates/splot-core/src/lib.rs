@@ -55,3 +55,7 @@ pub mod write;
 mod test_bits;
 
 pub use error::{Error, Result};
+
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_timing.rs"]
+mod kernel_timing;

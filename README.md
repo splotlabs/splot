@@ -78,7 +78,7 @@ You choose the trade-off:
 | Per-frame quality data  | `--stats` (CSV with bits and PSNR) |
 
 8-bit and 10-bit input, 4:2:0, 4:2:2, 4:4:4 and monochrome all just work. The
-encoder reads the format from the Y4M header.
+encoder reads the format from the Y4M header. The header must specify a positive frame rate.
 
 ```bash
 ffmpeg -i camera.mov -f yuv4mpegpipe - | splot encode - --crf 28 -o camera.ivf
@@ -102,18 +102,21 @@ rate, so give one for Y4M output: `--frame-rate 30:1`.
 
 ```bash
 splot compose atlas.obu -o canvas.yuv
+splot compose atlas.obu --filter lanczos3 -o canvas.yuv
+splot compose atlas.obu --filter spline36 -o canvas.yuv
 ```
 
 For atlas modes 3 and 4, this command writes raw Y, U and V planes in display order.
 Ten-bit samples use little-endian 16-bit words. Use `-o -` for standard output.
-Splot uses nearest-neighbor scaling and limited-range BT.709 color for this presentation operation.
+Splot uses limited-range BT.709 color and defaults to nearest-neighbor scaling.
+Use `--filter <FILTER>` to select nearest-neighbor (`nearest`) or any `pic-scale` resampling algorithm (e.g. `bilinear`, `lanczos3` / `lanczos`, `spline36`, `mitchell-netravalli`, `catmull-rom`).
 AV2 § 7.3.1 gives all extended layers in one temporal unit the same output time.
 The command groups pictures by their input temporal unit and checks its active global atlas.
 Use `--atlas-id ID` to select a layout when several global atlases apply.
 At a random access point, use `--external-atlas FILE` to supply a missing atlas OBU with its Annex B length prefix. Repeat the option for each atlas.
 
 `--max-bytes` sets three separate limits, each 256 MiB by default.
-They apply to one decoded frame, the sample storage of all pending pictures, and the compositor's canvas with row scratch.
+They apply to one decoded frame, the sample storage of all pending pictures, and the compositor's workspace (canvas, temporary planes, resampling scratch, and cached filter plans).
 The command accepts pictures within a window of 32 input temporal units. It reports late, missing, or duplicate contributions.
 
 ## Validate. With proof.
@@ -180,15 +183,17 @@ offset of the OBU header within its submitted temporal unit.
 Use the existing `splot_recon` raw, Y4M, and hash routines on this frame.
 For the codec hash contract, open the decoder with `skip_film_grain`.
 
-**C.** The decoder has a stable C ABI with zero-copy pictures:
-`splot_open`, `splot_send_data`, `splot_get_picture`, `splot_wait_picture`,
-`splot_flush`, `splot_drain`, `splot_close`. The header is
-[`crates/splot-capi/include/splot.h`](./crates/splot-capi/include/splot.h), and
+**C.** The decoder exposes a C API with zero-copy visible plane views
+(`splot_open`, `splot_send_data`, `splot_get_picture`,
+`splot_wait_picture`, `splot_flush`, `splot_drain`, `splot_close`, plus
+`splot_picture_ref`, `splot_picture_plane_storage`, `splot_strerror`, and
+`splot_decoder_error`). Before Splot 1.0, C declarations and struct layouts
+may change in a minor release.
+The generated header is [`crates/splot-capi/include/splot.h`](./crates/splot-capi/include/splot.h)
+and documents streaming progress, blocking, ownership, and recovery rules;
 [`examples/decode.c`](./crates/splot-capi/examples/decode.c) is a complete IVF
-decoder in about 100 lines. `SplotPicture.provenance` gives the same input
-locations as the Rust picture API. The C interface gives hosts the planes,
-strides, and visible geometry. The borrowed Rust frame serves Rust writers
-and inspection.
+decoder using it. `SplotPicture.provenance` gives the same input locations
+inline as the Rust picture API.
 
 ```bash
 cargo build --release -p splot-capi
@@ -207,12 +212,17 @@ cargo install --path crates/splot-cli --locked
 splot --help
 ```
 
-> **CPU requirements.** Release builds from this checkout target x86-64-v3.
-> The decoder detects AVX-512 at startup and can use it for selected operations.
-> AArch64 uses NEON. For older x86-64 CPUs, build with
-> `RUSTFLAGS="-C target-cpu=x86-64"`. That build can select SSE2, AVX2 or
-> AVX-512 at runtime. Its surrounding decoder code also targets baseline
-> x86-64, which can reduce throughput even when it selects an AVX2 kernel.
+> **CPU requirements.** Release builds from this checkout target x86-64-v3 by
+> default, and use AVX-512 kernels where the CPU has them. AArch64 uses NEON.
+> Generic x86-64 is supported too: build with `RUSTFLAGS="-C target-cpu=x86-64"`
+> for older CPUs, and the decoder selects SSE2, AVX2 or AVX-512 kernels at
+> startup.
+
+Download the CLI and C SDK from the [latest stable release](https://github.com/splotlabs/splot/releases/latest).
+The release page lists the archives available for each version. Windows (MSVC) and Linux (GNU) builds require
+an x86-64-v3 CPU. The macOS build runs on Apple silicon. Each archive includes
+the C header, shared and static libraries, runtime requirements, and link examples.
+Use the matching `.sha256` file to verify the download.
 
 ## Where it stands.
 

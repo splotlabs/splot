@@ -13,7 +13,7 @@ mod tests {
     #[test]
     fn parser_continuations_are_send_at_both_sample_depths() {
         fn requires_send<T: Send>() {}
-        requires_send::<crate::prediction::inter::frame_walk::PendingInterWalk<'static>>();
+        requires_send::<crate::prediction::inter::frame_walk::PendingInterWalk>();
     }
 
     const MULTIROW_FIXTURE: &[u8] = include_bytes!(
@@ -127,6 +127,298 @@ mod tests {
                 assert_eq!(serial.hashes, parallel.hashes);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn single_tile_chunked_suspend_resume_matches_continuous_parse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+
+        use crate::bitstream::byte_stream::{UnitBytes, plan_byte_stream};
+        use crate::bitstream::tile_payload::FrameQuantizerSnapshot;
+        use crate::filters::wienerns_lr::FrameFilterRecords;
+        use crate::prediction::inter::{
+            FrameDecodeGeometry, FrameProductWriters, InterFrameStart, InterReferenceState,
+            MotionFieldHandle, ParseProgress, ScheduledTileWorkspace, test_support,
+        };
+        use crate::support::decode_buffers::DecodeBuffers;
+        use splot_core::types::ObuType;
+        use splot_recon::BitDepth;
+
+        let options = DecodeOptions::default();
+        let (sequence, core) = test_support::fixture_sequence_and_key_core(MULTIROW_FIXTURE);
+        let plan = plan_byte_stream(MULTIROW_FIXTURE, &options)?;
+        let candidate = plan
+            .frame_candidates_all()
+            .find(|obu| obu.obu_type() == ObuType::ClosedLoopKey)
+            .cloned()
+            .ok_or("missing key candidate")?;
+        let sequence = Arc::new(sequence);
+        let core = Arc::new(core);
+        let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Ten, true)?;
+        let unit = UnitBytes::new(Arc::new(MULTIROW_FIXTURE.to_vec()), 0);
+
+        let start_walk = |buffers: &Arc<DecodeBuffers>| {
+            let mut progress = ParseProgress::default();
+            assert!(progress.reset(buffers));
+            let parse_progress = Arc::new(progress);
+            let mut workspace = ScheduledTileWorkspace::<u16>::default();
+            let start = InterFrameStart {
+                records: FrameFilterRecords::default(),
+                candidate: candidate.clone(),
+                core: Arc::clone(&core),
+                sequence: Arc::clone(&sequence),
+                options: &options,
+                reference: Box::new(InterReferenceState::<u16>::empty()?),
+                bit_depth: BitDepth::Ten,
+                geometry,
+                motion: MotionFieldHandle::pending_with_layout(geometry.motion_layout()),
+                parse_progress: Arc::clone(&parse_progress),
+                quantizer: FrameQuantizerSnapshot::capture(),
+                products: FrameProductWriters::fresh().expect("fresh product writers"),
+            };
+            let (_early, pending) = start.run(unit.clone(), &mut workspace)?;
+            Ok::<_, crate::DecodeError>((parse_progress, pending))
+        };
+
+        let buffers_cont = DecodeBuffers::new();
+        let (progress_cont, mut pending_cont) = start_walk(&buffers_cont)?;
+        assert!(pending_cont.parse_units_while(NonZeroUsize::MAX, || true)?);
+        let mut deferred_cont = pending_cont.finish()?;
+        deferred_cont.publish_products()?;
+
+        let buffers_step = DecodeBuffers::new();
+        let (progress_step, mut pending_step) = start_walk(&buffers_step)?;
+        let mut pauses = 0usize;
+        while !pending_step.parse_units_while(NonZeroUsize::MIN, || false)? {
+            pauses += 1;
+        }
+        assert!(
+            pauses >= 3,
+            "expected multi-row fixture to suspend and resume across superblock rows, got {pauses}"
+        );
+        let mut deferred_step = pending_step.finish()?;
+        deferred_step.publish_products()?;
+
+        let unit_count = progress_cont.cell().current();
+        assert_eq!(progress_step.cell().current(), unit_count);
+        assert!(unit_count >= 5);
+        for index in 0..unit_count {
+            let (cont, _cont_lease) = progress_cont.take_row(index).ok_or("continuous row")?;
+            let (step, _step_lease) = progress_step.take_row(index).ok_or("resumed row")?;
+            assert_rows_match(&cont, &step);
+        }
+        assert_eq!(buffers_cont.live_units(), 0);
+        assert_eq!(buffers_step.live_units(), 0);
+        Ok(())
+    }
+
+    fn assert_rows_match(cont: &super::super::tile::ReconRow, step: &super::super::tile::ReconRow) {
+        use super::super::tile::EntryState;
+
+        assert_eq!(cont.ordinal, step.ordinal);
+        assert_eq!(cont.tile, step.tile);
+        assert_eq!(cont.full_sb_row, step.full_sb_row);
+        assert_eq!(cont.last_intrabc_sb, step.last_intrabc_sb);
+        assert_eq!(cont.superblocks.len(), step.superblocks.len());
+        for (c_sb, s_sb) in cont.superblocks.iter().zip(&step.superblocks) {
+            assert_eq!(c_sb.origin, s_sb.origin);
+            assert_eq!(c_sb.entries, s_sb.entries);
+            assert_eq!(c_sb.allow_extra_ibc_range, s_sb.allow_extra_ibc_range);
+            assert_eq!(c_sb.bru_inactive, s_sb.bru_inactive);
+        }
+        assert_eq!(cont.entries.len(), step.entries.len());
+        for (c_entry, s_entry) in cont.entries.iter().zip(&step.entries) {
+            assert_eq!(c_entry.publication, s_entry.publication);
+            assert_eq!(
+                core::mem::discriminant(&c_entry.state),
+                core::mem::discriminant(&s_entry.state)
+            );
+            if let (EntryState::Slot(c_slot), EntryState::Slot(s_slot)) =
+                (&c_entry.state, &s_entry.state)
+            {
+                assert_eq!(c_slot, s_slot);
+            }
+        }
+        assert_eq!(cont.slots.len(), step.slots.len());
+        for (c_slot, s_slot) in cont.slots.iter().zip(&step.slots) {
+            assert_eq!(
+                core::mem::discriminant(c_slot),
+                core::mem::discriminant(s_slot)
+            );
+        }
+        assert_eq!(cont.residual_coeffs, step.residual_coeffs);
+        assert_eq!(cont.residual_blocks.len(), step.residual_blocks.len());
+        for (c_blk, s_blk) in cont.residual_blocks.iter().zip(&step.residual_blocks) {
+            assert_eq!(
+                (
+                    c_blk.plane,
+                    c_blk.x,
+                    c_blk.y,
+                    c_blk.tx_size,
+                    c_blk.cctx_pair_delta
+                ),
+                (
+                    s_blk.plane,
+                    s_blk.x,
+                    s_blk.y,
+                    s_blk.tx_size,
+                    s_blk.cctx_pair_delta
+                )
+            );
+        }
+        assert_eq!(
+            cont.filter_records.deblock_blocks,
+            step.filter_records.deblock_blocks
+        );
+        assert_eq!(
+            cont.filter_records.chroma_deblock_blocks,
+            step.filter_records.chroma_deblock_blocks
+        );
+    }
+
+    #[test]
+    fn multi_tile_jobs_suspend_and_resume_with_identical_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use crate::bitstream::byte_stream::{UnitBytes, plan_byte_stream};
+        use crate::bitstream::tile_payload::FrameQuantizerSnapshot;
+        use crate::filters::wienerns_lr::FrameFilterRecords;
+        use crate::prediction::inter::{
+            FrameDecodeGeometry, FrameProductWriters, InterFrameStart, InterReferenceState,
+            MotionFieldHandle, ParseProgress, ScheduledTileWorkspace, TileParseOutcome,
+            test_support,
+        };
+        use crate::support::decode_buffers::DecodeBuffers;
+        use splot_core::types::ObuType;
+        use splot_recon::BitDepth;
+
+        const MULTITILE_FIXTURE: &[u8] = include_bytes!(
+            "../../../../../../../tests/conformance/vectors/valid/syn-gdf-xtile-lr-512x256-q190.ivf"
+        );
+        let options = DecodeOptions::default();
+        let (sequence, core) = test_support::fixture_sequence_and_key_core(MULTITILE_FIXTURE);
+        let plan = plan_byte_stream(MULTITILE_FIXTURE, &options)?;
+        let candidate = plan
+            .frame_candidates_all()
+            .find(|obu| obu.obu_type() == ObuType::ClosedLoopKey)
+            .cloned()
+            .ok_or("missing key candidate")?;
+        let sequence = Arc::new(sequence);
+        let core = Arc::new(core);
+        let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, true)?;
+        let unit = UnitBytes::new(Arc::new(MULTITILE_FIXTURE.to_vec()), 0);
+
+        let start_jobs = |buffers: &Arc<DecodeBuffers>, unit: UnitBytes| {
+            let mut progress = ParseProgress::default();
+            assert!(progress.reset(buffers));
+            let parse_progress = Arc::new(progress);
+            let mut workspace = ScheduledTileWorkspace::<u8>::default();
+            let start = InterFrameStart {
+                records: FrameFilterRecords::default(),
+                candidate: candidate.clone(),
+                core: Arc::clone(&core),
+                sequence: Arc::clone(&sequence),
+                options: &options,
+                reference: Box::new(InterReferenceState::<u8>::empty()?),
+                bit_depth: BitDepth::Eight,
+                geometry,
+                motion: MotionFieldHandle::pending_with_layout(geometry.motion_layout()),
+                parse_progress: Arc::clone(&parse_progress),
+                quantizer: FrameQuantizerSnapshot::capture(),
+                products: FrameProductWriters::fresh().expect("fresh product writers"),
+            };
+            let (_early, pending) = start.run(unit, &mut workspace)?;
+            assert!(pending.tiles() > 1);
+            Ok::<_, crate::DecodeError>((parse_progress, pending.into_tile_jobs()?))
+        };
+
+        let mut damaged = MULTITILE_FIXTURE.to_vec();
+        let end = usize::try_from(candidate.offset().get())? + usize::try_from(candidate.size())?;
+        damaged[end - 1] ^= u8::MAX;
+        let (progress, jobs) =
+            start_jobs(&DecodeBuffers::new(), UnitBytes::new(Arc::new(damaged), 0))?;
+        let last = jobs.len() - 1;
+        let before = progress.cell().current();
+        assert!(matches!(
+            jobs.parse_tile(last, || true),
+            Err(crate::DecodeError::MalformedSource { issue })
+                if issue.kind() == crate::DecodeSourceIssueKind::TilePayloadParseError
+        ));
+        assert_eq!(progress.cell().current(), before);
+        assert!(matches!(
+            jobs.parse_tile(0, || true)?,
+            TileParseOutcome::TileDone
+        ));
+
+        let buffers_cont = DecodeBuffers::new();
+        let (progress_cont, jobs_cont) = start_jobs(&buffers_cont, unit.clone())?;
+        assert_eq!(jobs_cont.initial_chunk_units(0), Some(4));
+        let mut sb128_seq = (*sequence).clone();
+        if let Some(partition) = &mut sb128_seq.partition {
+            partition.use_128x128_superblock = true;
+        }
+        let sb128_geom = FrameDecodeGeometry::new(&core, &sb128_seq, BitDepth::Eight, true)?;
+        assert_eq!(sb128_geom.sb_h4(), 32);
+        assert_eq!(
+            crate::prediction::inter::frame_walk::tile_chunk_units(
+                0..64,
+                sb128_geom.mi_dimensions().1,
+                sb128_geom.sb_h4(),
+            )
+            .get(),
+            2
+        );
+        assert_eq!(
+            crate::prediction::inter::frame_walk::tile_chunk_units(32..64, 48, 32).get(),
+            1
+        );
+        let mut deferred_cont = None;
+        for tile in 0..jobs_cont.len() {
+            if let TileParseOutcome::FrameDone(done) = jobs_cont.parse_tile(tile, || true)? {
+                deferred_cont = Some(done);
+            }
+        }
+        deferred_cont
+            .ok_or("missing cont frame")?
+            .publish_products()?;
+
+        let buffers_step = DecodeBuffers::new();
+        let (progress_step, jobs_step) = start_jobs(&buffers_step, unit)?;
+        let mut paused = 0usize;
+        let mut deferred_step = None;
+        for tile in 0..jobs_step.len() {
+            loop {
+                match jobs_step.parse_tile(tile, || false)? {
+                    TileParseOutcome::Paused => paused += 1,
+                    TileParseOutcome::TileDone => break,
+                    TileParseOutcome::FrameDone(done) => {
+                        deferred_step = Some(done);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            paused > 0,
+            "expected multi-tile fixture to suspend under backpressure"
+        );
+        deferred_step
+            .ok_or("missing stepped frame")?
+            .publish_products()?;
+
+        let unit_count = progress_cont.cell().current();
+        assert_eq!(progress_step.cell().current(), unit_count);
+        for index in 0..unit_count {
+            let (cont, _c) = progress_cont.take_row(index).ok_or("cont row")?;
+            let (step, _s) = progress_step.take_row(index).ok_or("step row")?;
+            assert_rows_match(&cont, &step);
+        }
+        assert_eq!(buffers_cont.live_units(), 0);
+        assert_eq!(buffers_step.live_units(), 0);
         Ok(())
     }
 }

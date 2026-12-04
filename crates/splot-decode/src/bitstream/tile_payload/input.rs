@@ -48,49 +48,6 @@ impl FrameCandidateCdfFacts {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FrameCandidateCoeffFacts {
-    enable_fsc: bool,
-    enable_intra_ist: bool,
-    enable_inter_ist: bool,
-    enable_chroma_dctonly: bool,
-    enable_cctx: bool,
-    reduced_tx_part_set: bool,
-}
-
-impl FrameCandidateCoeffFacts {
-    #[must_use]
-    pub(crate) const fn new(
-        enable_fsc: bool,
-        enable_intra_ist: bool,
-        enable_inter_ist: bool,
-        enable_chroma_dctonly: bool,
-        enable_cctx: bool,
-        reduced_tx_part_set: bool,
-    ) -> Self {
-        Self {
-            enable_fsc,
-            enable_intra_ist,
-            enable_inter_ist,
-            enable_chroma_dctonly,
-            enable_cctx,
-            reduced_tx_part_set,
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn from_tq(tq: &SequenceTqEntropyConfig) -> Self {
-        Self::new(
-            tq.enable_fsc,
-            tq.enable_intra_ist,
-            tq.enable_inter_ist,
-            tq.enable_chroma_dctonly,
-            tq.enable_cctx,
-            tq.reduced_tx_part_set,
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FrameCandidateTileFacts<'a> {
     obu_type: ObuType,
     frame_is_intra: bool,
@@ -112,22 +69,8 @@ pub(crate) struct FrameCandidateTileFacts<'a> {
 impl<'a> FrameCandidateTileFacts<'a> {
     pub(crate) fn from_frame_core(
         core: &'a FrameHeaderCore,
-        coeff: FrameCandidateCoeffFacts,
-    ) -> Result<Self, FrameCandidateTileBoundaryError> {
-        Self::from_core(core, coeff, FrameCandidateTilePath::Intra)
-    }
-
-    pub(crate) fn from_inter_frame_core(
-        core: &'a FrameHeaderCore,
-        coeff: FrameCandidateCoeffFacts,
-    ) -> Result<Self, FrameCandidateTileBoundaryError> {
-        Self::from_core(core, coeff, FrameCandidateTilePath::Inter)
-    }
-
-    fn from_core(
-        core: &'a FrameHeaderCore,
-        coeff: FrameCandidateCoeffFacts,
-        path: FrameCandidateTilePath,
+        tq: &SequenceTqEntropyConfig,
+        path: TileFactsKind,
     ) -> Result<Self, FrameCandidateTileBoundaryError> {
         if core.status != path.expected_status() {
             return Err(FrameCandidateTileBoundaryError::Unsupported {
@@ -171,12 +114,12 @@ impl<'a> FrameCandidateTileFacts<'a> {
             })?;
         let reduced_tx_set = path.reduced_tx_set(core)?;
         let coeff_frame_facts = TileCoeffFrameFacts {
-            enable_fsc: coeff.enable_fsc,
-            enable_intra_ist: coeff.enable_intra_ist,
-            enable_inter_ist: coeff.enable_inter_ist,
-            enable_chroma_dctonly: coeff.enable_chroma_dctonly,
-            enable_cctx: coeff.enable_cctx,
-            reduced_tx_part_set: coeff.reduced_tx_part_set,
+            enable_fsc: tq.enable_fsc,
+            enable_intra_ist: tq.enable_intra_ist,
+            enable_inter_ist: tq.enable_inter_ist,
+            enable_chroma_dctonly: tq.enable_chroma_dctonly,
+            enable_cctx: tq.enable_cctx,
+            reduced_tx_part_set: tq.reduced_tx_part_set,
             reduced_tx_set,
             lossless_array: lossless.lossless_array,
             allow_tcq: lossless.allow_tcq,
@@ -251,12 +194,12 @@ impl<'a> FrameCandidateTileFacts<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FrameCandidateTilePath {
+pub(crate) enum TileFactsKind {
     Intra,
     Inter,
 }
 
-impl FrameCandidateTilePath {
+impl TileFactsKind {
     const fn expected_status(self) -> FrameHeaderParseStatus {
         match self {
             Self::Intra => FrameHeaderParseStatus::IntraHeaderComplete,

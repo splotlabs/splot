@@ -123,6 +123,8 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) cancel: crate::cancel::CancelToken,
     /// Counts the searched superblocks of the encoder's frames.
     pub(crate) progress: crate::progress::Progress,
+    /// What the next frames collect for the encoder's decision trace.
+    trace: Option<crate::trace::FrameSpec>,
 }
 
 /// One flag per 8x8 luma cell of a frame, in raster order: whether an
@@ -288,15 +290,10 @@ pub(crate) fn frame_tiles(
 }
 
 impl IntraFrameCoder {
-    /// A coder of `config`. Preset overrides apply to the preset row and to
-    /// its screen-content row.
+    #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Result<Self> {
-        let preset = config.override_preset(config.preset.params())?;
-        let mut coder = Self::with_preset(config, &preset)?;
-        coder.screen = (preset.screen_detect)
-            .then(|| config.override_preset(config.preset.screen_params()))
-            .transpose()?;
-        Ok(coder)
+        let [normal, screen] = config.validated_presets(|_, _| {})?;
+        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen))
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
@@ -426,7 +423,18 @@ impl IntraFrameCoder {
 
     /// A coder of `config` with the search limits of `preset`; only the
     /// preset's own row switches to its screen-content row.
+    #[cfg(test)]
     fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
+        let screen = (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
+            .then(|| config.preset.screen_params());
+        Self::from_presets(config, preset, screen)
+    }
+
+    pub(crate) fn from_presets(
+        config: &Config,
+        preset: &PresetParams,
+        screen: Option<&PresetParams>,
+    ) -> Result<Self> {
         let params = Self::stream_params(config, preset)?;
         let (sequence, view, references) = sequence_state(&params)?;
         let tiles = frame_tiles(config, preset, (&params, &view))?;
@@ -442,8 +450,7 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
-            screen: (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
-                .then(|| *config.preset.screen_params()),
+            screen: screen.copied(),
             tile_groups: config.tile_groups.get(),
             tiles,
             pool: (config.threads.resolve().get() > 1)
@@ -465,6 +472,7 @@ impl IntraFrameCoder {
             slot_hash: Default::default(),
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::progress::Progress::default(),
+            trace: None,
         })
     }
 }
@@ -500,6 +508,10 @@ impl FrameCoder for IntraFrameCoder {
 
     fn pool(&self) -> Option<WorkerPool> {
         self.pool.clone()
+    }
+
+    fn set_decision_trace(&mut self, trace: Option<crate::trace::FrameSpec>) {
+        self.trace = trace;
     }
 
     fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
@@ -1048,6 +1060,7 @@ impl IntraFrameCoder {
                 .set(crate::mode_decision::CHAINED_REFERENCES.get() + 1);
         }
         let intra = std::sync::Mutex::new(Vec::new());
+        let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
         let wavefront = self.preset.wavefront && bv_search.is_none() && !self.preset.palette;
         let search = |writer: &mut KeyFrameTileWriter, coder: &mut SourceResidualCoder| {
             self.cancel.check()?;
@@ -1056,8 +1069,8 @@ impl IntraFrameCoder {
             })?;
             let index = root.row4() / (sb / 4) * sb_cols + root.col4() / (sb / 4);
             let segment = segments.get(index).copied();
-            let (lambda, target) = match (sb_quant.get(index), segment) {
-                (None, None) => (lambda, None),
+            let (lambda, target, block_qindex) = match (sb_quant.get(index), segment) {
+                (None, None) => (lambda, None, qindex),
                 (sb, segment) => {
                     let (offset, mut lambda_log2) = sb.map_or((0, 0), |&(o, l)| (o, i32::from(l)));
                     let mut block_qindex = qindex;
@@ -1093,9 +1106,12 @@ impl IntraFrameCoder {
                     );
                     let lambda = lambda.scaled(lambda_log2);
                     coder.set_quantizer(block_qindex, lambda);
-                    (lambda, target)
+                    (lambda, target, block_qindex)
                 }
             };
+            coder.trace = trace.as_ref().and_then(|trace| {
+                trace.superblock(writer.tile(), root, (block_qindex, lambda, segment))
+            });
             let tree = writer
                 .search_superblock(|syntax, root| {
                     two_pass_partition(
@@ -1107,6 +1123,10 @@ impl IntraFrameCoder {
                     )
                 })
                 .map_err(coding("superblock search"))?;
+            if let (Some(trace), Some(mut searched)) = (&trace, coder.trace.take()) {
+                searched.committed(writer.syntax(), root, &tree);
+                trace.collect(index, searched);
+            }
             if publishes {
                 let mut leaves = Vec::new();
                 intra_leaves(writer.syntax(), root, &tree, &mut leaves)
@@ -1214,6 +1234,7 @@ impl IntraFrameCoder {
             reference: Some((core, recon, initial, cdfs, ccso_blocks, plan.tlayer)),
             tip_output: None,
             intra_cells,
+            trace: trace.map(crate::trace::FrameCollector::finish),
             warp: (plan.frame_type == crate::rate_control::FrameType::Inter).then_some(
                 crate::warp::WarpUse {
                     layer: plan.layer,
@@ -1313,6 +1334,7 @@ impl IntraFrameCoder {
                     tip_output: Some(core),
                     warp: None,
                     intra_cells: None,
+                    trace: None,
                     global_leaves: 0,
                 }),
             );
@@ -1370,6 +1392,7 @@ impl IntraFrameCoder {
                 tip_output: Some(core),
                 warp: None,
                 intra_cells: None,
+                trace: None,
                 #[cfg(test)]
                 global_leaves: 0,
             }),
@@ -1653,6 +1676,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) context: PresetContext,
     /// Stops the block search of a cancelled encoder.
     pub(crate) cancel: Option<&'a crate::cancel::CancelToken>,
+    /// The decision trace of the superblock in search.
+    pub(crate) trace: Option<crate::trace::SearchTrace>,
 }
 
 impl<'a> SourceResidualCoder<'a> {
@@ -1687,6 +1712,7 @@ impl<'a> SourceResidualCoder<'a> {
             intrabc: None,
             context: PresetContext::default(),
             cancel: None,
+            trace: None,
         }
     }
 }
@@ -1727,17 +1753,20 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let count = if self.candidate {
-            1
-        } else {
-            tx_choice::tx_type_candidates(self.preset).min(tx_types.len())
-        };
+        let count = tx_choice::tx_type_candidates(self.preset).min(tx_types.len());
         let inter = syntax.leaf_is_inter();
-        let ist_sets = match (self.candidate, inter) {
-            (true, _) => 0,
-            (false, true) => u8::from(self.preset.inter_ist && !self.trial),
-            (false, false) => self.preset.ist_sets,
+        let ist_sets = if inter {
+            u8::from(self.preset.inter_ist && !self.trial)
+        } else {
+            self.preset.ist_sets
         };
+        if self.candidate || (count == 1 && ist_sets == 0) {
+            let tx = TransformBlock {
+                tx_type: tx_types[0],
+                ..*tx
+            };
+            return self.code(syntax, &tx, prediction);
+        }
         let (ist_probe, ist_rd) = if inter {
             (4, self.preset.inter_ist_rd)
         } else {
@@ -1748,10 +1777,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             0 => count,
             keep => usize::from(keep).min(count),
         };
+        let offered = &tx_types[..count];
+        let ranked;
         let order = if keep < count {
-            self.model_order(syntax, tx, prediction, &tx_types[..count], keep)?
+            ranked = self.model_order(syntax, tx, prediction, offered, keep)?;
+            ranked.as_slice()
         } else {
-            tx_types[..count].to_vec()
+            offered
         };
         let scalar_types = (keep > 1 || ist_sets > 0) && !self.preset.tcq_type_trellis;
         let scalar = self.scalar;

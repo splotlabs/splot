@@ -13,11 +13,12 @@ exclude = [
   "patents*",
   "tests/**",
   "docs/references/THIRD-PARTY-NOTICES.md",
+  # release-plz appends versioned release history to this file.
+  "CHANGELOG.md",
 ]
 
 allowed_manual_docs = [
   "readme.md",
-  "changelog.md",
   "agents.md",
   "claude.md",
   ".github/PULL_REQUEST_TEMPLATE.md",

@@ -47,7 +47,7 @@ jobs:
             ${{ runner.os }}-cargo-v3-
 
       - name: Install typos and cargo-machete
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
         with:
           tool: typos,cargo-machete
 
@@ -65,6 +65,9 @@ jobs:
           else
             cargo install dupehound@0.1.2 --locked --force
           fi
+
+      - name: Test release delivery
+        run: python3 -m unittest discover -s scripts/release
 
       - name: Check Conventional Commits
         env:
@@ -103,17 +106,72 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # The splot-encode tests that `ci` leaves out, in two shards that together select every test once.
-  # The wavefront_search test alone runs for about 4.6 minutes, so it has its own shard.
+  # The generic x86-64 build: no `target-cpu` floor, so the SSE2 lanes and the
+  # below-floor scope branches that `ci`'s x86-64-v3 build never compiles get
+  # linted, and the crates that hold them tested, with the backend parity
+  # test's forced SSE2 and AVX2 policies. Each kernel builds for both levels.
+  generic-x86:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - id: cargo-cache
+        name: Restore cargo registry, git, and third-party target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-generic-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-generic-
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Test
+        # Compiling these crates at the dev profile's opt-level 2, with each
+        # kernel built for both levels, is most of the job; the tests run in seconds.
+        run: >-
+          cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
+          --config 'profile.dev.package.splot-core.opt-level=0'
+          --config 'profile.dev.package.splot-parallel.opt-level=0'
+          --config 'profile.dev.package.splot-recon.opt-level=0'
+          --config 'profile.dev.package.splot-decode.opt-level=0'
+
+      # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
+      - name: Remove workspace artifacts before the cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          find target \( -name '*splot*' -o -name '*xtask*' \) -prune -exec rm -rf {} +
+          find target -path '*/deps/*' -type f ! -name 'lib*' ! -name '*.d' -delete
+
+      - name: Save cargo cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # Distribute adjacent encoder tests across runners. The CLI job also runs both crates' doctests.
   test-encode:
     name: ${{ matrix.shard == 'cli' && 'test-cli' || format('test-encode ({0})', matrix.shard) }}
     runs-on: ubuntu-latest
-    env:
-      FILTER: "intra_frame::tests::wavefront_search::"
     strategy:
       fail-fast: false
       matrix:
-        shard: [wavefront-search, rest, cli]
+        shard: [1, 2, 3, 4, cli]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,12 +195,17 @@ jobs:
         if: matrix.shard != 'cli'
         env:
           SHARD: ${{ matrix.shard }}
+          JOBS: ${{ strategy.job-total }}
+        shell: bash
         run: |
-          if [ "$SHARD" = wavefront-search ]; then
-            cargo test -p splot-encode --all-targets --locked -- "$FILTER"
-          else
-            cargo test -p splot-encode --all-targets --locked -- --skip "$FILTER"
-          fi
+          cargo_args=(test -p splot-encode --all-targets --locked)
+          cargo "${cargo_args[@]}" -- --list --format terse |
+            awk -F ': ' '$2 != "test" && $2 != "benchmark" { exit 1 } { print $1 }' |
+            LC_ALL=C sort -u |
+            awk -v shard="$SHARD" -v count="$((JOBS - 1))" '(NR - 1) % count == shard - 1' > "$RUNNER_TEMP/encoder-shard"
+          mapfile -t tests < "$RUNNER_TEMP/encoder-shard"
+          (( ${#tests[@]} > 0 ))
+          cargo "${cargo_args[@]}" -- --exact "${tests[@]}"
 
       - name: Test splot-cli and encoder doctests
         if: matrix.shard == 'cli'
@@ -240,14 +303,14 @@ jobs:
           persist-credentials: false
 
       - name: cargo-deny (bans, licenses, sources)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           rust-version: "1.96.0"
           command: check bans licenses sources
           arguments: --all-features
 
       - name: cargo-deny (advisories)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         continue-on-error: true
         with:
           rust-version: "1.96.0"
@@ -303,7 +366,7 @@ jobs:
         run: rustup toolchain install nightly --profile minimal
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
         with:
           tool: cargo-fuzz
 
@@ -384,7 +447,7 @@ jobs:
         run: rustup component add llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
         with:
           tool: cargo-llvm-cov
 

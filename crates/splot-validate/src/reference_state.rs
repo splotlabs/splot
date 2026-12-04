@@ -388,12 +388,17 @@ impl ReferenceStateTracker {
     /// [`SlotState::Unknown`] (an unestablished / out-of-range slot is never *proven*
     /// invalid, so a reference against it drops to silence rather than firing).
     pub(crate) fn slot(&self, xlayer: ExtendedLayerId, idx: usize) -> SlotState {
-        if idx >= NUM_REF_FRAMES {
-            return SlotState::Unknown;
-        }
+        self.layer_slots(xlayer)
+            .get(idx)
+            .copied()
+            .unwrap_or(SlotState::Unknown)
+    }
+
+    /// The modeled slots for the layer, empty until a frame establishes its buffer.
+    pub(crate) fn layer_slots(&self, xlayer: ExtendedLayerId) -> &[SlotState] {
         self.layers
             .get(&xlayer)
-            .map_or(SlotState::Unknown, |layer| layer.slots[idx])
+            .map_or(&[], |layer| layer.slots.as_slice())
     }
 
     /// The modeled `RefLongTermId[ idx ]` of slot `idx` in `xlayer`'s buffer, when the slot

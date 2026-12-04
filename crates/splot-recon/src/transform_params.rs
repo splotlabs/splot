@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn selected_direction_drives_the_outer_cumulative_sum() {
-        use crate::{BitDepth, InverseTransform2dOuter, inverse_transform_2d_outer};
+        use crate::{BitDepth, InverseTransform2dOuter};
 
         let dequant = [8i32; 16];
         let resolve = |dpcm| {
@@ -454,7 +454,7 @@ mod tests {
         };
 
         let mut vertical = [0i32; 16];
-        inverse_transform_2d_outer(
+        crate::inverse_transform_2d_outer::inverse_transform_2d_outer(
             &resolve(dpcm_direction(true, true)),
             &dequant,
             &mut vertical,
@@ -467,8 +467,12 @@ mod tests {
         );
 
         let mut none = [0i32; 16];
-        inverse_transform_2d_outer(&resolve(dpcm_direction(false, true)), &dequant, &mut none)
-            .unwrap();
+        crate::inverse_transform_2d_outer::inverse_transform_2d_outer(
+            &resolve(dpcm_direction(false, true)),
+            &dequant,
+            &mut none,
+        )
+        .unwrap();
         assert_eq!(none, [1i32; 16], "no DPCM leaves the residual unchanged");
     }
 }

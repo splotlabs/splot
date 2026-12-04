@@ -102,186 +102,6 @@ impl WarpPredictBlockParams {
     }
 }
 
-pub(super) trait WarpRunner: Copy {
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<Avx2>;
-
-    #[cfg(target_arch = "aarch64")]
-    fn neon_token(self) -> Option<fearless_simd::Neon>;
-
-    fn predict_clipped<T: ReconSample>(
-        self,
-        prepared: &PreparedWarpPrediction,
-        reference: &ReferencePlaneView<'_, T>,
-        block: [usize; 4],
-        out: (&mut [T], usize),
-        max_sample: i16,
-    ) -> Result<()>;
-
-    fn ext_unit<T: ReconSample>(
-        self,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &WarpPredictBlockParams,
-        coords: [i32; 2],
-        phases: [usize; 2],
-        round1: u32,
-    ) -> [i32; 16];
-
-    fn predict_block<T: ReconSample>(
-        self,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &WarpPredictBlockParams,
-        shear: &Shear,
-        round1: u32,
-        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-    ) -> Result<()>;
-}
-
-#[derive(Clone, Copy)]
-struct BaselineWarp;
-
-#[derive(Clone, Copy)]
-struct TypedWarp<B>(B);
-
-impl WarpRunner for BaselineWarp {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<Avx2> {
-        fearless_simd::Level::baseline().as_avx2()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        fearless_simd::Level::baseline().as_neon()
-    }
-
-    #[inline]
-    fn predict_clipped<T: ReconSample>(
-        self,
-        prepared: &PreparedWarpPrediction,
-        reference: &ReferencePlaneView<'_, T>,
-        block: [usize; 4],
-        out: (&mut [T], usize),
-        max_sample: i16,
-    ) -> Result<()> {
-        baseline_simd!(simd => prepared.clipped_sections(self, simd, reference, block, out, max_sample))
-    }
-
-    #[inline]
-    fn ext_unit<T: ReconSample>(
-        self,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &WarpPredictBlockParams,
-        [ix4, iy4]: [i32; 2],
-        [phase_x, phase_y]: [usize; 2],
-        round1: u32,
-    ) -> [i32; 16] {
-        baseline_simd!(simd => {
-            let intermediate = ext_warp_intermediate(simd, reference, params, [ix4, iy4], phase_x);
-            ext_unit::vertical(simd, &intermediate, phase_y, round1)
-        })
-    }
-
-    #[inline]
-    fn predict_block<T: ReconSample>(
-        self,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &WarpPredictBlockParams,
-        shear: &Shear,
-        round1: u32,
-        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-    ) -> Result<()> {
-        let rows = output.as_chunks_mut::<WARPED_BLOCK_SIZE>().0;
-        baseline_simd!(simd => {
-            warp_predict_section(self, simd, reference, params, shear, round1, |row, rounded| {
-                rounded.store_array(&mut rows[row]);
-                Ok(())
-            })
-        })
-    }
-}
-
-impl<B: SimdBackend> WarpRunner for TypedWarp<B> {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<Avx2> {
-        self.0.narrow().avx2_token()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        self.0.narrow().neon_token()
-    }
-
-    #[inline]
-    fn predict_clipped<T: ReconSample>(
-        self,
-        prepared: &PreparedWarpPrediction,
-        reference: &ReferencePlaneView<'_, T>,
-        block: [usize; 4],
-        out: (&mut [T], usize),
-        max_sample: i16,
-    ) -> Result<()> {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| {
-            prepared.clipped_sections(
-                TypedWarp(narrow),
-                narrow.token(),
-                reference,
-                block,
-                out,
-                max_sample,
-            )
-        })
-    }
-
-    #[inline]
-    fn ext_unit<T: ReconSample>(
-        self,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &WarpPredictBlockParams,
-        [ix4, iy4]: [i32; 2],
-        [phase_x, phase_y]: [usize; 2],
-        round1: u32,
-    ) -> [i32; 16] {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| {
-            let simd = narrow.token();
-            let intermediate = ext_warp_intermediate(simd, reference, params, [ix4, iy4], phase_x);
-            ext_unit::vertical(simd, &intermediate, phase_y, round1)
-        })
-    }
-
-    #[inline]
-    fn predict_block<T: ReconSample>(
-        self,
-        reference: &ReferencePlaneView<'_, T>,
-        params: &WarpPredictBlockParams,
-        shear: &Shear,
-        round1: u32,
-        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-    ) -> Result<()> {
-        let narrow = self.0.narrow();
-        let rows = output.as_chunks_mut::<WARPED_BLOCK_SIZE>().0;
-        narrow.vectorize(|| {
-            warp_predict_section(
-                TypedWarp(narrow),
-                narrow.token(),
-                reference,
-                params,
-                shear,
-                round1,
-                |row, rounded| {
-                    rounded.store_array(&mut rows[row]);
-                    Ok(())
-                },
-            )
-        })
-    }
-}
-
 /// Validated affine-warp setup reusable across the 8x8 sections of one block.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedWarpPrediction {
@@ -293,7 +113,7 @@ impl PreparedWarpPrediction {
     /// Validates the invariant warp parameters and derives the § 7.13.3.21 shear.
     ///
     /// `block_x` and `block_y` in `params` are the initial section coordinates;
-    /// [`Self::predict_block_into`] accepts each reused section's coordinates.
+    /// [`Self::predict_block_into_with`] accepts each reused section's coordinates.
     ///
     /// # Errors
     /// Returns [`ReconError`] for invalid bounds, scaling, subsampling, or shear.
@@ -323,9 +143,14 @@ impl PreparedWarpPrediction {
         }))
     }
 
-    fn predict_block_into_with_runner<R: WarpRunner, T: ReconSample>(
+    /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
+    ///
+    /// # Errors
+    /// Returns [`ReconError`] when projection arithmetic or a derived filter
+    /// phase is outside the checked AV2 envelope.
+    pub fn predict_block_into_with<T: ReconSample>(
         &self,
-        runner: R,
+        backend: SimdBackend,
         reference: &ReferencePlaneView<'_, T>,
         block_x: i32,
         block_y: i32,
@@ -337,65 +162,58 @@ impl PreparedWarpPrediction {
             block_y,
             ..self.params
         };
-        warp_predict_block_prepared_into_with_runner(
-            runner,
-            reference,
-            &params,
-            &self.shear,
-            is_compound,
-            output,
-        )
+        let round1 = if is_compound {
+            INTER_ROUND1_COMPOUND
+        } else {
+            INTER_ROUND1_NON_COMPOUND
+        };
+        let rows = output.as_chunks_mut::<WARPED_BLOCK_SIZE>().0;
+        splot_core::with_simd!(backend, simd => {
+            warp_predict_section(
+                backend,
+                simd,
+                reference,
+                &params,
+                &self.shear,
+                round1,
+                |row, rounded| {
+                    rounded.store_array(&mut rows[row]);
+                    Ok(())
+                },
+            )
+        })
     }
 
-    /// Writes one 8x8 section using the prepared affine-warp setup.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] when projection arithmetic or a derived filter
-    /// phase is outside the checked AV2 envelope.
-    pub fn predict_block_into<T: ReconSample>(
+    #[cfg(test)]
+    pub(crate) fn predict_clipped_into<T: ReconSample>(
         &self,
         reference: &ReferencePlaneView<'_, T>,
-        block_x: i32,
-        block_y: i32,
-        is_compound: bool,
-        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
+        [x, y, width, height]: [usize; 4],
+        output: &mut [T],
+        stride: usize,
     ) -> Result<()> {
-        self.predict_block_into_with_runner(
-            BaselineWarp,
+        self.predict_clipped_into_with(
+            crate::test_backend(),
             reference,
-            block_x,
-            block_y,
-            is_compound,
+            [x, y, width, height],
             output,
+            stride,
         )
     }
 
-    /// Typed [`Self::predict_block_into`] using caller-selected `backend`.
+    /// Predicts every 8x8 section of a non-compound `width` x `height` block at
+    /// `(x, y)` straight into `output` rows `stride` apart using `backend`.
     ///
     /// # Errors
-    /// Returns the same errors as [`Self::predict_block_into`].
-    pub fn predict_block_into_with<B: SimdBackend, T: ReconSample>(
+    /// Returns the errors of [`Self::predict_block_into_with`],
+    /// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold the
+    /// bit depth, [`ReconError::ArithmeticOverflow`] when the block's end
+    /// does not fit `i32`, [`ReconError::StrideTooSmall`] when `stride` is below
+    /// `width`, or [`ReconError::BufferLengthMismatch`] when `output` cannot
+    /// hold the block.
+    pub fn predict_clipped_into_with<T: ReconSample>(
         &self,
-        backend: B,
-        reference: &ReferencePlaneView<'_, T>,
-        block_x: i32,
-        block_y: i32,
-        is_compound: bool,
-        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-    ) -> Result<()> {
-        self.predict_block_into_with_runner(
-            TypedWarp(backend.narrow()),
-            reference,
-            block_x,
-            block_y,
-            is_compound,
-            output,
-        )
-    }
-
-    fn predict_clipped_into_with_runner<R: WarpRunner, T: ReconSample>(
-        &self,
-        runner: R,
+        backend: SimdBackend,
         reference: &ReferencePlaneView<'_, T>,
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
@@ -430,130 +248,94 @@ impl PreparedWarpPrediction {
         let output = &mut output[..span];
         let max_sample = self.params.bit_depth.max_sample() as i16;
         let block = [x, y, width, height];
-        runner.predict_clipped(self, reference, block, (output, stride), max_sample)
-    }
-
-    /// Predicts every 8x8 section of a non-compound `width` x `height` block at
-    /// `(x, y)` straight into `output` rows `stride` apart, applying the final
-    /// § 7.13.3.19 `Clip1` as each sample is stored.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::predict_block_into`],
-    /// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold the
-    /// bit depth, [`ReconError::ArithmeticOverflow`] when the block's end
-    /// does not fit `i32`, [`ReconError::StrideTooSmall`] when `stride` is below
-    /// `width`, or [`ReconError::BufferLengthMismatch`] when `output` cannot
-    /// hold the block.
-    pub fn predict_clipped_into<T: ReconSample>(
-        &self,
-        reference: &ReferencePlaneView<'_, T>,
-        [x, y, width, height]: [usize; 4],
-        output: &mut [T],
-        stride: usize,
-    ) -> Result<()> {
-        self.predict_clipped_into_with_runner(
-            BaselineWarp,
-            reference,
-            [x, y, width, height],
-            output,
-            stride,
-        )
-    }
-
-    /// Typed [`Self::predict_clipped_into`] using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns the same errors as [`Self::predict_clipped_into`].
-    pub fn predict_clipped_into_with<B: SimdBackend, T: ReconSample>(
-        &self,
-        backend: B,
-        reference: &ReferencePlaneView<'_, T>,
-        [x, y, width, height]: [usize; 4],
-        output: &mut [T],
-        stride: usize,
-    ) -> Result<()> {
-        self.predict_clipped_into_with_runner(
-            TypedWarp(backend.narrow()),
-            reference,
-            [x, y, width, height],
-            output,
-            stride,
-        )
+        splot_core::with_simd!(backend, simd => {
+            self.clipped_sections(backend, simd, reference, block, (output, stride), max_sample)
+        })
     }
 
     #[inline(never)]
-    fn clipped_sections<R: WarpRunner, S: Simd, T: ReconSample>(
+    fn clipped_sections<S: Simd, T: ReconSample>(
         &self,
-        runner: R,
+        backend: SimdBackend,
         simd: S,
         reference: &ReferencePlaneView<'_, T>,
         [x, y, width, height]: [usize; 4],
         (output, stride): (&mut [T], usize),
         max_sample: i16,
     ) -> Result<()> {
-        if self.translation_two_tap_into(
-            simd,
-            reference,
-            [x, y, width, height],
-            output,
-            stride,
-            max_sample,
-        )? {
-            return Ok(());
-        }
-        for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
-            let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
-            let row = WarpPredictBlockParams {
-                block_x: x as i32,
-                block_y: (y + local_y) as i32,
-                ..self.params
-            };
-            let written = match output.get_mut(local_y * stride..) {
-                Some(target) if section_h == WARPED_BLOCK_SIZE => {
-                    let sections = width / WARPED_BLOCK_SIZE;
-                    eight_bit::put_row(
-                        runner,
-                        reference,
-                        &row,
-                        &self.shear,
-                        sections,
-                        target,
-                        stride,
-                    )
-                }
-                _ => 0,
-            };
-            for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
-                if section < 64 && written >> section & 1 != 0 {
-                    continue;
-                }
-                let params = WarpPredictBlockParams {
-                    block_x: (x + local_x) as i32,
-                    ..row
-                };
-                let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
-                let store = |row: usize, rounded: i32x8<S>| {
-                    if row >= section_h {
-                        return Ok(());
-                    }
-                    let start = (local_y + row) * stride + local_x;
-                    let (low, high) = rounded.split();
-                    let target = &mut output[start..start + section_w];
-                    store_clipped_row(simd, target, low.saturating_narrow(high), max_sample);
-                    Ok(())
-                };
-                warp_predict_section(
-                    runner,
-                    simd,
-                    reference,
-                    &params,
-                    &self.shear,
-                    INTER_ROUND1_NON_COMPOUND,
-                    store,
-                )?;
+        splot_core::in_scope!(simd, {
+            if self.translation_two_tap_into(
+                simd,
+                reference,
+                [x, y, width, height],
+                output,
+                stride,
+                max_sample,
+            )? {
+                return Ok(());
             }
-        }
-        Ok(())
+            for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
+                let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
+                let row = WarpPredictBlockParams {
+                    block_x: x as i32,
+                    block_y: (y + local_y) as i32,
+                    ..self.params
+                };
+                let written = match output.get_mut(local_y * stride..) {
+                    Some(target) if section_h == WARPED_BLOCK_SIZE => {
+                        let sections = width / WARPED_BLOCK_SIZE;
+                        eight_bit::put_row(
+                            backend,
+                            reference,
+                            &row,
+                            &self.shear,
+                            sections,
+                            target,
+                            stride,
+                        )
+                    }
+                    _ => 0,
+                };
+                for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
+                    if section < 64 && written >> section & 1 != 0 {
+                        continue;
+                    }
+                    let params = WarpPredictBlockParams {
+                        block_x: (x + local_x) as i32,
+                        ..row
+                    };
+                    let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
+                    let store = {
+                        #[inline(always)]
+                        |row: usize, rounded: i32x8<S>| {
+                            if row >= section_h {
+                                return Ok(());
+                            }
+                            let start = (local_y + row) * stride + local_x;
+                            let (low, high) = rounded.split();
+                            let target = &mut output[start..start + section_w];
+                            store_clipped_row(
+                                simd,
+                                target,
+                                low.saturating_narrow(high),
+                                max_sample,
+                            );
+                            Ok(())
+                        }
+                    };
+                    warp_predict_section(
+                        backend,
+                        simd,
+                        reference,
+                        &params,
+                        &self.shear,
+                        INTER_ROUND1_NON_COMPOUND,
+                        store,
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Predicts a whole translation-only block whose two phases both select a
@@ -738,10 +520,6 @@ const EXT_WARP_TAPS: usize = 6;
 /// AV2 § 3 `EXT_WARP_ROUND_BITS` = `WARPEDMODEL_PREC_BITS - EXT_WARP_PHASES_LOG2`.
 const EXT_WARP_ROUND_BITS: u32 = 10;
 /// Horizontal-pass rows the scaled extended warp can need.
-///
-/// § 7.11.3 admits at most a 2x reference-to-current scale, which spans
-/// `3 * 2 + 1 + EXT_WARP_TAPS = 13` rows; the bound leaves room well past that
-/// and turns anything beyond it into a typed error instead of an allocation.
 const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
 
 /// Reports whether the § 7.13.3.21 setup-shear process accepts a warp model,
@@ -751,8 +529,31 @@ pub fn warp_shear_is_valid(warp_params: [i32; 6]) -> bool {
     setup_shear(warp_params).is_ok()
 }
 
-fn ext_warp_predict_unit_with_runner<R: WarpRunner, T: ReconSample>(
-    runner: R,
+#[cfg(test)]
+pub(crate) fn ext_warp_predict_unit<T: ReconSample>(
+    reference: &ReferencePlaneView<'_, T>,
+    params: &WarpPredictBlockParams,
+    i4: usize,
+    j4: usize,
+    is_compound: bool,
+) -> Result<[i32; 16]> {
+    ext_warp_predict_unit_with(
+        crate::test_backend(),
+        reference,
+        params,
+        i4,
+        j4,
+        is_compound,
+    )
+}
+
+/// AV2 § 7.13.3.20 extended block warp using caller-selected `backend`.
+///
+/// # Errors
+/// Returns [`ReconError`] for invalid reference bounds, a filter phase outside
+/// the generated table, or arithmetic overflow.
+pub fn ext_warp_predict_unit_with<T: ReconSample>(
+    backend: SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
     i4: usize,
@@ -837,52 +638,10 @@ fn ext_warp_predict_unit_with_runner<R: WarpRunner, T: ReconSample>(
     };
     let phase_x = phase(sx4)?;
     let phase_y = phase(sy4)?;
-    Ok(runner.ext_unit(reference, params, [ix4, iy4], [phase_x, phase_y], round1))
-}
-
-/// AV2 § 7.13.3.20 extended block warp: predicts one 4x4 unit
-/// at `(j4, i4)` (in 4-sample units relative to the block's plane top-left) by
-/// projecting the unit centre through the warp model and running the fixed-
-/// phase `Ext_Warped_Filters` two-pass interpolation over the clipped
-/// reference window. `is_compound` selects the § 7.13.3.16 `InterRound1`
-/// shift; the returned values are the unclipped `Round2(s, InterRound1)`
-/// predictors — single-reference writers finish with the § 4.8
-/// `Clip1` clamp, compound callers blend
-/// the `Preds[refList]` intermediates first.
-///
-/// # Errors
-/// Returns [`ReconError`] for invalid reference bounds, a filter phase outside
-/// the generated table, or arithmetic overflow.
-pub fn ext_warp_predict_unit<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &WarpPredictBlockParams,
-    i4: usize,
-    j4: usize,
-    is_compound: bool,
-) -> Result<[i32; 16]> {
-    ext_warp_predict_unit_with_runner(BaselineWarp, reference, params, i4, j4, is_compound)
-}
-
-/// Typed [`ext_warp_predict_unit`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`ext_warp_predict_unit`].
-pub fn ext_warp_predict_unit_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &WarpPredictBlockParams,
-    i4: usize,
-    j4: usize,
-    is_compound: bool,
-) -> Result<[i32; 16]> {
-    ext_warp_predict_unit_with_runner(
-        TypedWarp(backend.narrow()),
-        reference,
-        params,
-        i4,
-        j4,
-        is_compound,
-    )
+    Ok(splot_core::with_simd!(backend, simd => {
+        let intermediate = ext_warp_intermediate(simd, reference, params, [ix4, iy4], phase_x);
+        ext_unit::vertical(simd, &intermediate, phase_y, round1)
+    }))
 }
 
 #[inline]
@@ -959,42 +718,51 @@ fn ext_warp_predict_scaled<T: ReconSample>(
         .ok_or(ReconError::ArithmeticOverflow {
             context: "scaled extended-warp intermediate height",
         })?;
-    let mut storage = [0i32; MAX_EXT_WARP_INTERMEDIATE_ROWS * 4];
-    let intermediate = &mut storage[..intermediate_height * 4];
-    for k in 0..intermediate_height {
+    let mut storage = [[0i32; 4]; MAX_EXT_WARP_INTERMEDIATE_ROWS];
+    let intermediate = &mut storage[..intermediate_height];
+    let mut horiz_cols = [0i64; 4];
+    let mut horiz_taps = [&EXT_WARPED_FILTERS[0]; 4];
+    for l in 0..4 {
+        let sample_x = x4 + step_x * l as i64;
+        horiz_cols[l] = sample_x >> WARPEDMODEL_PREC_BITS;
+        horiz_taps[l] = phase(sample_x & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
+    }
+    for (k, row_out) in intermediate.iter_mut().enumerate() {
+        let int_y = iy4 + k as i64 - 2;
         for l in 0..4 {
-            let sample_x = x4 + step_x * l as i64;
-            let int_x = sample_x >> WARPEDMODEL_PREC_BITS;
-            let taps_x = phase(sample_x & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
-            let int_y = iy4 + k as i64 - 2;
+            let int_x = horiz_cols[l];
             let mut sum = 0i32;
-            for (m, &tap) in taps_x.iter().enumerate() {
+            for (m, &tap) in horiz_taps[l].iter().enumerate() {
                 sum += tap * fetch(int_y, int_x - 2 + m as i64);
             }
-            intermediate[k * 4 + l] = round2_i32(sum, INTER_ROUND0);
+            row_out[l] = round2_i32(sum, INTER_ROUND0);
         }
     }
     let mut out = [0i32; 16];
-    for l in 0..4 {
-        for k in 0..4 {
-            let sample_y = y4 + step_y * k as i64;
-            let row = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4).map_err(|_| {
-                ReconError::ArithmeticOverflow {
-                    context: "scaled extended-warp intermediate row",
-                }
-            })?;
-            let taps_y = phase(sample_y & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
-            let mut sum = 0i32;
-            for (m, &tap) in taps_y.iter().enumerate() {
-                let value =
-                    intermediate
-                        .get((row + m) * 4 + l)
-                        .ok_or(ReconError::ArithmeticOverflow {
-                            context: "scaled extended-warp intermediate access",
-                        })?;
-                sum += tap * value;
+    let round_add = 1i32 << (round1 - 1);
+    for k in 0..4 {
+        let sample_y = y4 + step_y * k as i64;
+        let row = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4).map_err(|_| {
+            ReconError::ArithmeticOverflow {
+                context: "scaled extended-warp intermediate row",
             }
-            out[k * 4 + l] = round2_i32(sum, round1);
+        })?;
+        let taps_y = phase(sample_y & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
+        let window =
+            intermediate
+                .get(row..row + EXT_WARP_TAPS)
+                .ok_or(ReconError::ArithmeticOverflow {
+                    context: "scaled extended-warp intermediate access",
+                })?;
+        let mut sums = [0i32; 4];
+        for (src_row, &tap) in window.iter().zip(taps_y) {
+            for l in 0..4 {
+                sums[l] += tap * src_row[l];
+            }
+        }
+        let dst = &mut out[k * 4..k * 4 + 4];
+        for l in 0..4 {
+            dst[l] = (sums[l] + round_add) >> round1;
         }
     }
     Ok(out)
@@ -1021,22 +789,30 @@ fn ext_warp_predict_scaled<T: ReconSample>(
 /// the model, [`ReconError::WarpFilterOffsetOutOfRange`] for a derived filter row
 /// outside the generated table, and [`ReconError::ArithmeticOverflow`] if public
 /// caller inputs exceed the checked arithmetic envelope.
-pub fn warp_predict_block<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn warp_predict_block<T: ReconSample>(
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
     is_compound: bool,
 ) -> Result<Vec<i32>> {
     let mut output = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-    warp_predict_block_into(reference, params, is_compound, &mut output)?;
+    warp_predict_block_into_with(
+        crate::test_backend(),
+        reference,
+        params,
+        is_compound,
+        &mut output,
+    )?;
     Ok(output.into())
 }
 
-/// Typed [`warp_predict_block`] using caller-selected `backend`.
+/// Computes one AV2 § 7.13.3.19 block-warp prediction using caller-selected
+/// `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`warp_predict_block`].
-pub fn warp_predict_block_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
+/// Returns the same errors as [`PreparedWarpPrediction::predict_block_into_with`].
+pub fn warp_predict_block_with<T: ReconSample>(
+    backend: SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
     is_compound: bool,
@@ -1046,36 +822,12 @@ pub fn warp_predict_block_with<B: SimdBackend, T: ReconSample>(
     Ok(output.into())
 }
 
-/// Writes one AV2 § 7.13.3.19 block-warp prediction into a caller-owned 8x8
-/// array.
-///
-/// The prediction semantics match [`warp_predict_block`], including the
-/// compound `InterRound1` selection and unclipped `i32` output. The output may
-/// be partially modified when a derived vertical filter phase is invalid.
+/// [`warp_predict_block_into_with`] using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`warp_predict_block`].
-pub fn warp_predict_block_into<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &WarpPredictBlockParams,
-    is_compound: bool,
-    output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-) -> Result<()> {
-    PreparedWarpPrediction::new(params)?.predict_block_into(
-        reference,
-        params.block_x,
-        params.block_y,
-        is_compound,
-        output,
-    )
-}
-
-/// Typed [`warp_predict_block_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`warp_predict_block_into`].
-pub fn warp_predict_block_into_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
+/// Returns the same errors as [`PreparedWarpPrediction::predict_block_into_with`].
+pub fn warp_predict_block_into_with<T: ReconSample>(
+    backend: SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
     is_compound: bool,
@@ -1091,27 +843,11 @@ pub fn warp_predict_block_into_with<B: SimdBackend, T: ReconSample>(
     )
 }
 
-fn warp_predict_block_prepared_into_with_runner<R: WarpRunner, T: ReconSample>(
-    runner: R,
-    reference: &ReferencePlaneView<'_, T>,
-    params: &WarpPredictBlockParams,
-    shear: &Shear,
-    is_compound: bool,
-    output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
-) -> Result<()> {
-    let round1 = if is_compound {
-        INTER_ROUND1_COMPOUND
-    } else {
-        INTER_ROUND1_NON_COMPOUND
-    };
-    runner.predict_block(reference, params, shear, round1, output)
-}
-
 /// Runs both § 7.13.3.19 passes for one 8x8 section and hands each rounded
 /// output row to `store`.
 #[inline]
-fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
-    runner: R,
+fn warp_predict_section<S: Simd, T: ReconSample>(
+    backend: SimdBackend,
     simd: S,
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
@@ -1120,11 +856,11 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
     store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
     let projected = project_section_center(params)?;
-    let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
     let origin = interior_warp_source_origin(reference, params, &projected);
     if !(shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some())
-        && let Some(rows) =
-            eight_bit::section(runner, reference, shear, &projected, origin, params, round1)
+        && let Some(rows) = eight_bit::section(
+            backend, reference, shear, &projected, origin, params, round1,
+        )
     {
         let mut store = store;
         for (row, values) in rows.into_iter().enumerate() {
@@ -1132,12 +868,30 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
         }
         return Ok(());
     }
+    let vertical_two_tap = if shear.gamma == 0 && shear.delta == 0 {
+        two_tap_phase(projected.sy4)
+    } else {
+        None
+    };
+    let row_range = if vertical_two_tap.is_some() {
+        TWO_TAP_FIRST..TWO_TAP_FIRST + WARPED_BLOCK_SIZE + 1
+    } else {
+        0..WARP_INTERMEDIATE_ROWS
+    };
+    let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
     if let Some(source_origin) = origin {
         if shear.alpha == 0
             && shear.beta == 0
             && let Some(high) = two_tap_phase(projected.sx4)
         {
-            two_tap_intermediate(simd, reference, source_origin, high, &mut intermediate);
+            two_tap_intermediate(
+                simd,
+                reference,
+                source_origin,
+                high,
+                row_range,
+                &mut intermediate,
+            );
         } else if shear.alpha != 0 && shear.beta == 0 {
             row_invariant_intermediate(
                 simd,
@@ -1145,6 +899,7 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
                 shear,
                 &projected,
                 source_origin,
+                row_range,
                 &mut intermediate,
             );
         } else {
@@ -1154,6 +909,7 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
                 shear,
                 &projected,
                 source_origin,
+                row_range,
                 &mut intermediate,
             );
         }
@@ -1164,13 +920,11 @@ fn warp_predict_section<R: WarpRunner, S: Simd, T: ReconSample>(
             params.bounds(),
             shear,
             &projected,
+            row_range,
             &mut intermediate,
         );
     }
-    if shear.gamma == 0
-        && shear.delta == 0
-        && let Some(high) = two_tap_phase(projected.sy4)
-    {
+    if let Some(high) = vertical_two_tap {
         return two_tap_output(simd, high, &intermediate, round1, store);
     }
     if shear.gamma != 0 && shear.delta == 0 {
@@ -1189,17 +943,23 @@ fn row_invariant_intermediate<S: Simd, T: ReconSample>(
     shear: &Shear,
     projected: &ProjectedCenter,
     (first_col, first_row): (usize, usize),
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
-    let weights = column_weights(
-        simd,
-        core::array::from_fn(|col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4))),
-    );
-    for (row, intermediate) in intermediate.iter_mut().enumerate() {
-        let [lo, hi] = warp_span(simd, reference.row(first_row + row), first_col);
-        let sum = tap_sum(sliding_windows(lo, hi), &weights);
-        *intermediate = round_intermediate(sum).to_array();
-    }
+    splot_core::in_scope!(simd, {
+        let weights = column_weights(
+            simd,
+            splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4)),
+            ),
+        );
+        for row in row_range {
+            let [lo, hi] = warp_span(simd, reference.row(first_row + row), first_col);
+            let sum = tap_sum(sliding_windows(lo, hi), &weights);
+            intermediate[row] = round_intermediate(sum).to_array();
+        }
+    });
 }
 
 /// Runs the § 7.13.3.19 vertical pass of a section with `delta == 0`, whose
@@ -1266,14 +1026,20 @@ fn two_tap_intermediate<S: Simd, T: ReconSample>(
     reference: &ReferencePlaneView<'_, T>,
     (first_col, first_row): (usize, usize),
     high: usize,
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
-    for (row, intermediate) in intermediate.iter_mut().enumerate() {
-        let source = reference.row(first_row + row);
-        let start = first_col + TWO_TAP_FIRST;
-        let load = |col| warp_source_lanes(simd, source, col);
-        *intermediate = two_tap_horizontal(load, start, high).into();
-    }
+    splot_core::in_scope!(simd, {
+        for row in row_range {
+            let source = reference.row(first_row + row);
+            let start = first_col + TWO_TAP_FIRST;
+            let load = {
+                #[inline(always)]
+                |col| warp_source_lanes(simd, source, col)
+            };
+            intermediate[row] = two_tap_horizontal(load, start, high).into();
+        }
+    });
 }
 
 /// Runs the § 7.13.3.19 vertical pass of a two-tap phase, which reads only
@@ -1556,7 +1322,7 @@ fn checked_shift_left(value: i32, shift: u8, context: &'static str) -> Result<i3
 /// and the byte swizzle of the span that gathers columns `k` in `0..16`.
 ///
 /// Every clipped column lies in `start..start + 16`, so the index clamps
-/// saturate to `-16..=16` without changing a lane.
+/// may be bounded to one span before narrowing to i16.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn clamped_columns<S: Simd>(
@@ -1573,7 +1339,7 @@ fn clamped_columns<S: Simd>(
         + first_col.saturating_sub(start).clamp(-16, 16) as i16;
     let lanes = lanes
         .max((low - start).max(0) as i16)
-        .min((high - start) as i16);
+        .min((high - start).min(15) as i16);
     (
         start as usize,
         (lanes * 0x0202 + 0x0100).bitcast::<u8x32<S>>(),
@@ -1588,10 +1354,10 @@ fn clamped_span<S: Simd, T: ReconSample>(
     source: &[T],
     (start, bytes): (usize, u8x32<S>),
 ) -> (i16x8<S>, i16x8<S>) {
-    let mut padded = [T::default(); 16];
     let [lo, hi] = if source.len() >= 16 {
         warp_span(simd, source, start)
     } else {
+        let mut padded = [T::default(); 16];
         padded[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-pad a plane row narrower than one warp span
         warp_span(simd, &padded, 0)
     };
@@ -1608,17 +1374,20 @@ fn build_intermediate<S: Simd, T: ReconSample>(
     [first_x, first_y, last_x, last_y]: [i32; 4],
     shear: &Shear,
     projected: &ProjectedCenter,
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
-    let first_col = projected.x4_int.saturating_sub(7);
-    let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
-    for i1 in -7i32..8 {
-        let row = (projected.y4_int + i1).clamp(first_y, last_y);
-        let span = clamped_span(simd, reference.row(row as usize), columns);
-        let sx = projected.sx4 + shear.beta * i1;
-        intermediate[(i1 + 7) as usize] =
-            horizontal_row(simd, [span.0, span.1], sx, shear.alpha).into();
-    }
+    splot_core::in_scope!(simd, {
+        let first_col = projected.x4_int.saturating_sub(7);
+        let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
+        for idx in row_range {
+            let i1 = idx as i32 - 7;
+            let row = (projected.y4_int + i1).clamp(first_y, last_y);
+            let span = clamped_span(simd, reference.row(row as usize), columns);
+            let sx = projected.sx4 + shear.beta * i1;
+            intermediate[idx] = horizontal_row(simd, [span.0, span.1], sx, shear.alpha).into();
+        }
+    });
 }
 
 #[inline]
@@ -1628,13 +1397,16 @@ fn build_interior_intermediate<S: Simd, T: ReconSample>(
     shear: &Shear,
     projected: &ProjectedCenter,
     (first_col, first_row): (usize, usize),
+    row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
 ) {
-    for (row, intermediate) in intermediate.iter_mut().enumerate() {
-        let sx = projected.sx4 + shear.beta * (row as i32 - 7);
-        let span = warp_span(simd, reference.row(first_row + row), first_col);
-        *intermediate = horizontal_row(simd, span, sx, shear.alpha).into();
-    }
+    splot_core::in_scope!(simd, {
+        for row in row_range {
+            let sx = projected.sx4 + shear.beta * (row as i32 - 7);
+            let span = warp_span(simd, reference.row(first_row + row), first_col);
+            intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
+        }
+    });
 }
 
 /// Runs the § 7.13.3.19 horizontal pass for one intermediate row from its tap
@@ -1872,16 +1644,20 @@ fn rows_sum<S: Simd>(
 ) -> i32x8<S> {
     #[cfg(target_arch = "x86_64")]
     {
-        let pair = |pair: usize| {
-            let rows = intermediate[row + 2 * pair..]
-                .as_flattened()
-                .first_chunk::<16>();
-            rows.map_or(i16x16::splat(simd, 0), |rows| {
-                i16x16::load_array_ref(simd, rows)
-            })
-            .split()
+        let pair = {
+            #[inline(always)]
+            |pair: usize| {
+                let rows = intermediate[row + 2 * pair..]
+                    .as_flattened()
+                    .first_chunk::<16>();
+                match rows {
+                    Some(rows) => i16x16::load_array_ref(simd, rows),
+                    None => i16x16::splat(simd, 0),
+                }
+                .split()
+            }
         };
-        let [(r0, r1), (r2, r3), (r4, r5), (r6, r7)] = core::array::from_fn(pair);
+        let [(r0, r1), (r2, r3), (r4, r5), (r6, r7)] = [pair(0), pair(1), pair(2), pair(3)];
         tap_sum([r0, r1, r2, r3, r4, r5, r6, r7], weights)
     }
     #[cfg(not(target_arch = "x86_64"))]

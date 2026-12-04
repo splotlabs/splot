@@ -96,59 +96,6 @@ impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BaselineDip;
-
-#[derive(Clone, Copy)]
-struct TypedDip<B: SimdBackend>(B);
-
-trait DipRunner: Copy {
-    fn predict<P: IntraLaneSample>(
-        self,
-        block: DipBlock,
-        features: &[u32; DIP_FEATURE_PAIRS],
-        rows: &[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE],
-        left: &[P],
-        above: &[P],
-        output: &mut [P],
-    ) -> Option<()>;
-}
-
-impl DipRunner for BaselineDip {
-    #[inline]
-    fn predict<P: IntraLaneSample>(
-        self,
-        block: DipBlock,
-        features: &[u32; DIP_FEATURE_PAIRS],
-        rows: &[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE],
-        left: &[P],
-        above: &[P],
-        output: &mut [P],
-    ) -> Option<()> {
-        baseline_simd!(simd => {
-            predict_dip_samples(simd, block, features, rows, left, above, output)
-        })
-    }
-}
-
-impl<B: SimdBackend> DipRunner for TypedDip<B> {
-    #[inline]
-    fn predict<P: IntraLaneSample>(
-        self,
-        block: DipBlock,
-        features: &[u32; DIP_FEATURE_PAIRS],
-        rows: &[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE],
-        left: &[P],
-        above: &[P],
-        output: &mut [P],
-    ) -> Option<()> {
-        let narrow = self.0.narrow();
-        splot_core::with_simd!(narrow, simd => {
-            predict_dip_samples(simd, block, features, rows, left, above, output)
-        })
-    }
-}
-
 type DipRowWeights = [[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE];
 
 struct PreparedDipInputs {
@@ -193,14 +140,44 @@ fn prepare_dip_inputs<T: ReconSample>(
     })
 }
 
-fn predict_intra_dip_rect_into_with_runner<R: DipRunner, T: ReconSample>(
-    runner: R,
+#[cfg(test)]
+pub(crate) fn predict_intra_dip_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     dip_mode: usize,
     dip_transpose: bool,
     edges: IntraDipEdges<'_, T>,
-    (output, stride_samples): (&mut [T], usize),
+    output: &mut [T],
+    stride_samples: usize,
+) -> Result<()> {
+    predict_intra_dip_rect_into_with(
+        crate::test_backend(),
+        bit_depth,
+        size,
+        dip_mode,
+        dip_transpose,
+        edges,
+        output,
+        stride_samples,
+    )
+}
+
+/// Writes rectangular DIP intra prediction into caller storage using `backend`.
+///
+/// # Errors
+/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
+/// wrong DIP mode, wrong edge lengths, out-of-range edge samples, a too-small
+/// stride, or a too-small output buffer.
+#[expect(clippy::too_many_arguments)]
+pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
+    backend: SimdBackend,
+    bit_depth: BitDepth,
+    size: IntraRectBlockSize,
+    dip_mode: usize,
+    dip_transpose: bool,
+    edges: IntraDipEdges<'_, T>,
+    output: &mut [T],
+    stride_samples: usize,
 ) -> Result<()> {
     let PreparedDipInputs {
         block,
@@ -225,67 +202,16 @@ fn predict_intra_dip_rect_into_with_runner<R: DipRunner, T: ReconSample>(
                 T::$view(edges.above),
                 T::$view_mut(output),
             ) {
-                return runner
-                    .predict(block, &features, rows, left, above, output)
-                    .ok_or_else(shape_error);
+                return splot_core::with_simd!(backend, simd => {
+                    predict_dip_samples(simd, block, &features, rows, left, above, output)
+                })
+                .ok_or_else(shape_error);
             }
         };
     }
     predict!(u8_slice, u8_slice_mut);
     predict!(u16_slice, u16_slice_mut);
     Err(shape_error())
-}
-
-/// Writes rectangular DIP intra prediction into caller storage.
-///
-/// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong DIP mode, wrong edge lengths, out-of-range edge samples, a too-small
-/// stride, or a too-small output buffer.
-pub fn predict_intra_dip_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    dip_mode: usize,
-    dip_transpose: bool,
-    edges: IntraDipEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_dip_rect_into_with_runner(
-        BaselineDip,
-        bit_depth,
-        size,
-        dip_mode,
-        dip_transpose,
-        edges,
-        (output, stride_samples),
-    )
-}
-
-/// Typed [`predict_intra_dip_rect_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`predict_intra_dip_rect_into`].
-#[expect(clippy::too_many_arguments)]
-pub fn predict_intra_dip_rect_into_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    dip_mode: usize,
-    dip_transpose: bool,
-    edges: IntraDipEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_dip_rect_into_with_runner(
-        TypedDip(backend),
-        bit_depth,
-        size,
-        dip_mode,
-        dip_transpose,
-        edges,
-        (output, stride_samples),
-    )
 }
 
 /// The geometry of one DIP block.
@@ -306,14 +232,16 @@ fn predict_dip_samples<S: Simd, P: IntraLaneSample>(
     above: &[P],
     output: &mut [P],
 ) -> Option<()> {
-    let inputs = (features, rows, left, above);
-    match block.size.log2_width() {
-        2 => dip_bands::<S, P, 4, 1>(simd, block, inputs, output),
-        3 => dip_bands::<S, P, 8, 1>(simd, block, inputs, output),
-        4 => dip_bands::<S, P, 16, 1>(simd, block, inputs, output),
-        5 => dip_bands::<S, P, 32, 2>(simd, block, inputs, output),
-        _ => dip_bands::<S, P, 64, 4>(simd, block, inputs, output),
-    }
+    splot_core::in_scope!(simd, {
+        let inputs = (features, rows, left, above);
+        match block.size.log2_width() {
+            2 => dip_bands::<S, P, 4, 1>(simd, block, inputs, output),
+            3 => dip_bands::<S, P, 8, 1>(simd, block, inputs, output),
+            4 => dip_bands::<S, P, 16, 1>(simd, block, inputs, output),
+            5 => dip_bands::<S, P, 32, 2>(simd, block, inputs, output),
+            _ => dip_bands::<S, P, 64, 4>(simd, block, inputs, output),
+        }
+    })
 }
 
 fn validate_dip_edges<T: ReconSample>(
@@ -874,83 +802,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_route() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
-
-        struct Check;
-        impl SimdScope<()> for Check {
-            fn run<B: SimdBackend>(self, backend: B) {
-                for (log2_w, log2_h) in [(2, 2), (3, 4), (4, 3)] {
-                    let size = rect_size(log2_w, log2_h);
-                    let stride = size.width() + 4;
-                    let left8: Vec<u8> = (0..=size.height()).map(|i| (i * 31) as u8).collect();
-                    let above8: Vec<u8> = (0..=size.width()).map(|i| (i * 43) as u8).collect();
-                    let edges8 = IntraDipEdges::new(&left8[..], &above8[..], 80);
-                    let mut compat8 = vec![5u8; stride * size.height()];
-                    let mut typed8 = Vec::from(compat8.as_slice());
-                    predict_intra_dip_rect_into(
-                        BitDepth::Eight,
-                        size,
-                        2,
-                        false,
-                        edges8,
-                        &mut compat8,
-                        stride,
-                    )
-                    .unwrap();
-                    predict_intra_dip_rect_into_with(
-                        backend,
-                        BitDepth::Eight,
-                        size,
-                        2,
-                        false,
-                        edges8,
-                        &mut typed8,
-                        stride,
-                    )
-                    .unwrap();
-                    assert_eq!(typed8, compat8);
-
-                    let left10: Vec<u16> = (0..=size.height())
-                        .map(|i| ((i * 67) % 1024) as u16)
-                        .collect();
-                    let above10: Vec<u16> = (0..=size.width())
-                        .map(|i| ((i * 89) % 1024) as u16)
-                        .collect();
-                    let edges10 = IntraDipEdges::new(&left10[..], &above10[..], 512);
-                    let mut compat10 = vec![9u16; stride * size.height()];
-                    let mut typed10 = Vec::from(compat10.as_slice());
-                    predict_intra_dip_rect_into(
-                        BitDepth::Ten,
-                        size,
-                        4,
-                        true,
-                        edges10,
-                        &mut compat10,
-                        stride,
-                    )
-                    .unwrap();
-                    predict_intra_dip_rect_into_with(
-                        backend,
-                        BitDepth::Ten,
-                        size,
-                        4,
-                        true,
-                        edges10,
-                        &mut typed10,
-                        stride,
-                    )
-                    .unwrap();
-                    assert_eq!(typed10, compat10);
-                }
-            }
-        }
-
-        resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .enter(Check);
     }
 }

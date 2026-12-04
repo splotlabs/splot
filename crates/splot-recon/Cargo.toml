@@ -49,6 +49,10 @@ fn_params_excessive_bools = "allow"
 wildcard_imports = "allow"
 if_not_else = "allow"
 
+[features]
+default = []
+test-oracle = []
+
 [dependencies]
 fearless_simd.workspace = true
 sha2.workspace = true

@@ -18,8 +18,7 @@ use splot_core::types::{
 };
 
 use super::stream_plan::{
-    DecodeSourceIssue, EmbeddedLayerSelection, ExtendedLayerSelection, LayerDependencyFilter,
-    TemporalLayerSelection,
+    DecodeSourceIssue, EmbeddedLayerSelection, ExtendedLayerSelection, TemporalLayerSelection,
 };
 use crate::error::{DecodeError, Result};
 
@@ -280,7 +279,7 @@ impl OperatingPointTracker {
             .map_or(&[][..], |resolved| &resolved.per_xlayer)
     }
 
-    pub(crate) fn apply_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<bool> {
+    pub(crate) fn apply_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let ops = parse_operating_point_set(&mut reader, envelope.header.extended_layer_id)
             .map_err(|error| DecodeError::MalformedSource {
@@ -318,17 +317,7 @@ impl OperatingPointTracker {
             self.sets.insert((key_xlayer, ops.ops_id), ops);
         }
         self.recompute_resolved();
-        Ok(true)
-    }
-
-    pub(crate) fn apply_masks_to_filter(
-        &self,
-        xlayer: ExtendedLayerId,
-        filter: &mut LayerDependencyFilter,
-    ) {
-        if let Some((_, masks)) = self.resolved_entries().iter().find(|(id, _)| *id == xlayer) {
-            filter.set_output_tlayer_masks(*masks);
-        }
+        Ok(())
     }
 
     fn recompute_resolved(&mut self) {

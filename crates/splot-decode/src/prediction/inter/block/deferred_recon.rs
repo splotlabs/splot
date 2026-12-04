@@ -108,7 +108,41 @@ pub(super) struct ReconShared<'a, T: ReconSample> {
     pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
 }
 
-impl<T: ReconSample> ReconShared<'_, T> {
+impl<'a, T: ReconSample> ReconShared<'a, T> {
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new(
+        tile_offset: ByteOffset,
+        temporal_context: &'a TemporalMvContext,
+        reference: &'a InterReferenceState<T>,
+        (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
+        sequence: &'a SequenceHeader,
+        core: &'a FrameHeaderCore,
+        mi_rows: usize,
+        mi_cols: usize,
+        current_order_hint: u32,
+        luma_use_tcq: bool,
+        residual_use_ddt: bool,
+        bit_depth: BitDepth,
+    ) -> Self {
+        Self {
+            tile_offset,
+            reference,
+            ref_frame_idx,
+            ref_facts,
+            held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts)),
+            temporal_context,
+            sequence,
+            core,
+            luma_use_tcq,
+            residual_use_ddt,
+            bit_depth,
+            mi_rows,
+            mi_cols,
+            current_order_hint,
+            tip: core::cell::OnceCell::new(),
+        }
+    }
+
     fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> {
         if let Some(plan) = self.tip.get() {
             return Ok(plan);
@@ -487,9 +521,9 @@ impl InterReconCommand {
 
     /// Appends the § 7.22 temporal records of a compound block, from the
     /// refined `motion` of its units when it refines.
-    fn compound_records<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn compound_records<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         temporal_records: &mut Vec<TemporalMotionBlock>,
         shared: &ReconShared<'_, T>,
         motion: Option<&mc::RefinedUnits>,
@@ -512,9 +546,9 @@ impl InterReconCommand {
     ///
     /// This reads reference samples and writes none, so it is the half a motion
     /// resolution pass runs ahead of reconstruction.
-    fn derive_motion<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn derive_motion<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         temporal_records: &mut Vec<TemporalMotionBlock>,
         shared: &ReconShared<'_, T>,
@@ -561,9 +595,9 @@ impl InterReconCommand {
 
     /// Reconstructs the samples of a block that does not refine its motion.
     #[expect(clippy::too_many_arguments)]
-    fn reconstruct_from_motion<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn reconstruct_from_motion<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         block_decoded: &TileBlockDecodedState,
         residual_blocks: &[InterResidualBlock],
@@ -614,9 +648,9 @@ impl InterReconCommand {
 
     /// Reconstructs a § 7.13.3.2 TIP block or a refined compound block in
     /// one pass, deriving its § 7.22 records unless a motion pass already did.
-    fn reconstruct_unit_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn reconstruct_unit_block<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         temporal_records: &mut Vec<TemporalMotionBlock>,
         residual: (&[InterResidualBlock], &[i32]),
@@ -680,9 +714,9 @@ impl InterReconCommand {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn reconstruct_ordered<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn reconstruct_ordered<T: ReconSample>(
         &mut self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         block_decoded: &TileBlockDecodedState,
         temporal_records: &mut Vec<TemporalMotionBlock>,
@@ -728,7 +762,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         &mut self,
         f: impl FnOnce(&mut InterReconScratch<T>) -> R,
     ) -> R {
-        let mut mc = core::mem::replace(&mut self.mc, mc::McScratch::empty());
+        let mut mc = core::mem::take(&mut self.mc);
         let result = mc.with_installed(|| f(self));
         self.mc = mc;
         result
@@ -740,9 +774,9 @@ impl<T: ReconSample> InterReconScratch<T> {
         &mut self.general_intra
     }
 
-    pub(super) fn derive_motion_logged<B: splot_core::simd::SimdBackend>(
+    pub(super) fn derive_motion_logged(
         &mut self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         command: &mut InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         temporal_records: &mut Vec<TemporalMotionBlock>,
@@ -760,9 +794,9 @@ impl<T: ReconSample> InterReconScratch<T> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn reconstruct<B: splot_core::simd::SimdBackend>(
+    pub(super) fn reconstruct(
         &mut self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         command: &mut InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         block_decoded: &TileBlockDecodedState,

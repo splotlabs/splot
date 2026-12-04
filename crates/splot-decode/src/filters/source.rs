@@ -50,6 +50,30 @@ std::thread_local! {
             [const { Vec::new() }; STRIPE_STAGING_SLOTS],
         ))
     };
+    static WORKER_DEBLOCKED_WINDOW: core::cell::RefCell<splot_recon::RetiredFramePlanes> =
+        const { core::cell::RefCell::new(splot_recon::RetiredFramePlanes::None) };
+}
+
+/// Runs `f` with this worker thread's reusable [`DeblockedWindow`] scratch.
+pub(crate) fn with_worker_deblocked_window<T: ReconSample, R>(
+    f: impl FnOnce(&mut DeblockedWindow<T>) -> R,
+) -> R {
+    let mut window = WORKER_DEBLOCKED_WINDOW
+        .try_with(|slot| {
+            slot.try_borrow_mut()
+                .ok()
+                .map(|mut retired| DeblockedWindow::from_samples(T::reclaim_planes(&mut retired)))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let result = f(&mut window);
+    let _ = WORKER_DEBLOCKED_WINDOW.try_with(|slot| {
+        if let Ok(mut retired) = slot.try_borrow_mut() {
+            *retired = T::retire_planes(window.into_samples());
+        }
+    });
+    result
 }
 
 /// This worker's staging slots of sample type `T`, when they are free.
@@ -67,15 +91,26 @@ fn with_staging_slots<T: ReconSample, R>(
     })
 }
 
-/// Takes this worker's largest free staging buffer, or a fresh one, holding
-/// `sample_count` samples of whatever it last held, for a caller that
-/// overwrites every one before reading it.
+/// Takes this worker's tightest free staging buffer that fits `sample_count`
+/// (or its largest smaller free buffer), holding `sample_count` samples of
+/// whatever it last held, for a caller that overwrites every one before reading it.
 fn take_stripe_sample_buffer<T: ReconSample>(
     sample_count: usize,
 ) -> Result<Vec<T>, StripeCopyError> {
     let mut buffer = with_staging_slots(|slots| {
         slots
-            .max_by_key(|slot| slot.capacity())
+            .filter(|slot| slot.capacity() > 0)
+            .min_by_key(|slot| {
+                let cap = slot.capacity();
+                (
+                    cap < sample_count,
+                    if cap >= sample_count {
+                        cap
+                    } else {
+                        usize::MAX - cap
+                    },
+                )
+            })
             .map(core::mem::take)
     })
     .flatten()
@@ -323,6 +358,235 @@ impl<'a, T: ReconSample> DeblockedPlanes<'a, T> {
     }
 }
 
+fn take_plane_bufs<T: ReconSample>(
+    mut samples: splot_recon::FramePlaneSamples<T>,
+) -> [splot_recon::PlaneBuf<T>; 3] {
+    [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| samples.take(plane))
+}
+
+fn into_frame_samples<T: ReconSample>(
+    [y, u, v]: [splot_recon::PlaneBuf<T>; 3],
+) -> splot_recon::FramePlaneSamples<T> {
+    splot_recon::FramePlaneSamples::new(y, Some(u), Some(v))
+}
+
+fn carry_overlap<T>(
+    carry: &DeblockedWindow<T>,
+    index: usize,
+    size: (usize, usize),
+    start: usize,
+    limit: usize,
+) -> Option<(usize, core::ops::Range<usize>)> {
+    let (c_start, c_end) = carry.rows[index].filter(|_| carry.sizes[index] == size)?;
+    let kept = c_end.min(limit);
+    (c_start <= start && start < kept).then(|| {
+        let width = size.0;
+        (kept, (start - c_start) * width..(kept - c_start) * width)
+    })
+}
+
+/// Only the inter-stripe overlap border rows (`margin` rows above and below
+/// one filter stripe) saved during `FRONTIER` so out-of-order `FILTER` workers
+/// can lazily materialize their full input window from the untouched interior
+/// frame rows without holding full-stripe copies across all in-flight frames.
+#[derive(Default)]
+pub(crate) struct DeblockedFringes<T> {
+    planes: [splot_recon::PlaneBuf<T>; 3],
+    /// `(top_rows, bottom_rows)` stored back-to-back in `planes[index]`,
+    /// or `None` when the plane is absent.
+    counts: [Option<(usize, usize)>; 3],
+    sizes: [(usize, usize); 3],
+}
+
+impl<T: ReconSample> DeblockedFringes<T> {
+    pub(crate) fn from_samples(samples: splot_recon::FramePlaneSamples<T>) -> Self {
+        Self {
+            planes: take_plane_bufs(samples),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn into_samples(self) -> splot_recon::FramePlaneSamples<T> {
+        into_frame_samples(self.planes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plane_row_counts(&self, plane: PlaneId) -> Option<(usize, usize)> {
+        self.counts[plane.index()]
+    }
+
+    /// Captures the `margin` rows above and below stripe `luma` (from `carry`
+    /// above and `frame` below), updates `carry` with the trailing `margin`
+    /// rows of this stripe for the next stripe, and releases rows up to
+    /// `luma.1` for direct stripe filtering.
+    pub(crate) fn capture_fringes(
+        &mut self,
+        frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
+        carry: &mut DeblockedWindow<T>,
+        luma: (usize, usize),
+        margin: usize,
+        read: [bool; 3],
+        skip: [bool; 3],
+    ) -> crate::Result<()> {
+        let state = || crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+        let sub_y = usize::from(frame.info().pixel_format().subsampling_y());
+        let storage_height = frame.info().storage_luma_size().height();
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let index = plane.index();
+            self.counts[index] = None;
+            let Some((width, height)) = frame.plane_size(plane) else {
+                carry.rows[index] = None;
+                continue;
+            };
+            let (p_start, p_end, win_start, win_end) =
+                plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
+            let alloc = |_| stripe_alloc_error(plane, "filter stripe fringe");
+            let samples = &mut self.planes[index];
+            samples.clear();
+            self.sizes[index] = (width, height);
+            if !read[index] {
+                carry.rows[index] = None;
+                self.counts[index] = Some((0, 0));
+                continue;
+            }
+            if !skip[index] {
+                let top_rows = p_start - win_start;
+                let bottom_rows = win_end - p_end;
+                samples
+                    .try_reserve_exact((top_rows + bottom_rows) * width)
+                    .map_err(alloc)?;
+                if top_rows > 0 {
+                    let mut next = win_start;
+                    if let Some((kept, rows)) =
+                        carry_overlap(carry, index, (width, height), win_start, p_start)
+                    {
+                        samples.append_samples(carry.planes[index].get(rows).ok_or_else(state)?);
+                        next = kept;
+                    }
+                    if next < p_start {
+                        frame
+                            .append_rows(plane, next, p_start, samples)
+                            .ok_or_else(state)?;
+                    }
+                }
+                if bottom_rows > 0 {
+                    frame
+                        .append_rows(plane, p_end, win_end, samples)
+                        .ok_or_else(state)?;
+                }
+                self.counts[index] = Some((top_rows, bottom_rows));
+            } else {
+                self.counts[index] = Some((0, 0));
+            }
+            if luma.1 < storage_height {
+                let next_carry_start = p_end.saturating_sub(margin);
+                let overlap =
+                    carry_overlap(carry, index, (width, height), next_carry_start, p_start);
+                let carried = &mut carry.planes[index];
+                let mut from = next_carry_start;
+                if let Some((kept, rows)) = overlap {
+                    let count = carried.get(rows.clone()).ok_or_else(state)?.len();
+                    carried.copy_within(rows, 0);
+                    carried.truncate(count);
+                    from = kept;
+                } else {
+                    carried.clear();
+                }
+                carried
+                    .try_reserve_exact((p_end - from) * width)
+                    .map_err(alloc)?;
+                if from < p_end {
+                    frame
+                        .append_rows(plane, from, p_end, carried)
+                        .ok_or_else(state)?;
+                }
+                carry.rows[index] = Some((next_carry_start, p_end));
+                carry.sizes[index] = (width, height);
+            } else {
+                carry.rows[index] = None;
+            }
+        }
+        frame
+            .release_rows(luma.1)
+            .then_some(())
+            .ok_or_else(|| state().into())
+    }
+}
+
+fn plane_stripe_bounds(
+    luma: (usize, usize),
+    plane: PlaneId,
+    sub_y: usize,
+    margin: usize,
+    height: usize,
+) -> crate::Result<(usize, usize, usize, usize)> {
+    let state = || crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+    let shift = usize::from(plane != PlaneId::Y) * sub_y;
+    let (win_start, win_end) = window_bounds(luma, shift, margin, height).map_err(|_| state())?;
+    let p_start = luma.0 >> shift;
+    let p_end = luma.1.div_ceil(1 << shift);
+    if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
+        return Err(state().into());
+    }
+    Ok((p_start, p_end, win_start, win_end))
+}
+
+fn stripe_alloc_error(plane: PlaneId, context: &'static str) -> splot_recon::ReconError {
+    splot_recon::ReconError::WorkspaceAllocationFailed { plane, context }
+}
+
+fn stripe_edge_gap(
+    luma: (usize, usize),
+    p_start: usize,
+    win_start: usize,
+    shift: usize,
+    margin: usize,
+    edges: bool,
+) -> Option<(usize, usize)> {
+    let block = 8 >> shift;
+    let last = (luma.0 + (luma.1 - luma.0 - 1) / 8 * 8) >> shift;
+    p_start
+        .checked_add(block + margin)
+        .zip(last.checked_sub(margin))
+        .filter(|&(top_end, bottom_start)| edges && top_end <= bottom_start && win_start < top_end)
+}
+
+fn append_plane_rows<T: ReconSample>(
+    plane: FramePlane<'_, T>,
+    start: usize,
+    end: usize,
+    out: &mut splot_recon::PlaneBuf<T>,
+) -> Option<()> {
+    if start >= end {
+        return Some(());
+    }
+    if let Some(contiguous) = plane.contiguous_rows(start, end) {
+        out.append_samples(contiguous);
+        return Some(());
+    }
+    if start >= plane.origin_y() && end <= plane.end_y() {
+        let stride = plane.stride();
+        let width = plane.width();
+        let rows = end - start;
+        let base = (start - plane.origin_y()).checked_mul(stride)?;
+        let span = rows
+            .checked_sub(1)?
+            .checked_mul(stride)?
+            .checked_add(width)?;
+        let slice = plane.samples().get(base..base.checked_add(span)?)?;
+        let full = rows - 1;
+        for row in slice.get(..full * stride)?.chunks_exact(stride) {
+            out.append_samples(row.get(..width)?);
+        }
+        out.append_samples(slice.get(full * stride..full * stride + width)?);
+        return Some(());
+    }
+    for y in start..end {
+        out.append_samples(plane.row(y)?);
+    }
+    Some(())
+}
+
 /// One filter stripe's private copy of its deblocked input rows.
 ///
 /// A stripe writes its output into the frame the deblock ran on, so it reads
@@ -338,16 +602,15 @@ pub(crate) struct DeblockedWindow<T> {
 }
 
 impl<T: ReconSample> DeblockedWindow<T> {
-    pub(crate) fn from_samples(mut samples: splot_recon::FramePlaneSamples<T>) -> Self {
+    pub(crate) fn from_samples(samples: splot_recon::FramePlaneSamples<T>) -> Self {
         Self {
-            planes: [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| samples.take(plane)),
+            planes: take_plane_bufs(samples),
             ..Self::default()
         }
     }
 
     pub(crate) fn into_samples(self) -> splot_recon::FramePlaneSamples<T> {
-        let [y, u, v] = self.planes;
-        splot_recon::FramePlaneSamples::new(y, Some(u), Some(v))
+        into_frame_samples(self.planes)
     }
 
     /// Forgets the rows a previous frame left in this carry.
@@ -356,42 +619,96 @@ impl<T: ReconSample> DeblockedWindow<T> {
         self.gaps = [None; 3];
     }
 
-    #[cfg(test)]
-    pub(crate) fn fill(
+    /// Lazily assembles this stripe's deblocked input window from the saved
+    /// inter-stripe `fringes` and the untouched interior rows in `target`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the stripe geometry, plane flags, and subsampling directly"
+    )]
+    pub(crate) fn materialize_from_fringes(
         &mut self,
-        frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
-        carry: &mut Self,
+        fringes: &DeblockedFringes<T>,
+        target: &crate::pipeline::frame_progress::DirectStripeTarget<T>,
         luma: (usize, usize),
         margin: usize,
+        read: [bool; 3],
+        skip: [bool; 3],
+        edges: [bool; 3],
+        sub_y: usize,
     ) -> crate::Result<()> {
-        self.copy_window(
-            frame,
-            Some(carry),
-            luma,
-            margin,
-            [true; 3],
-            [false; 3],
-            [false; 3],
-        )
+        let state = || crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let index = plane.index();
+            self.rows[index] = None;
+            self.gaps[index] = None;
+            let Some((top_rows, bottom_rows)) = fringes.counts[index] else {
+                continue;
+            };
+            let (width, height) = fringes.sizes[index];
+            let shift = usize::from(plane != PlaneId::Y) * sub_y;
+            let (p_start, p_end, win_start, win_end) =
+                plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
+            let samples = &mut self.planes[index];
+            samples.clear();
+            self.sizes[index] = (width, height);
+            if !read[index] || skip[index] {
+                self.rows[index] = Some((win_start, win_start));
+                continue;
+            }
+            if top_rows != p_start - win_start || bottom_rows != win_end - p_end {
+                return Err(state().into());
+            }
+            let plane_target = target.get(plane).ok_or_else(state)?;
+            if !plane_target.holds_deblocked()
+                || plane_target.width() != width
+                || plane_target.frame_height() != height
+                || plane_target.origin_y() != p_start
+                || plane_target.end_y() != Some(p_end)
+            {
+                return Err(state().into());
+            }
+            let gap = stripe_edge_gap(luma, p_start, win_start, shift, margin, edges[index]);
+            let total_rows = match gap {
+                Some((top_end, bottom_start)) => (top_end - win_start) + (win_end - bottom_start),
+                None => win_end - win_start,
+            };
+            let alloc = |_| stripe_alloc_error(plane, "filter stripe window");
+            samples
+                .try_reserve_exact(total_rows * width)
+                .map_err(alloc)?;
+            let fringe_buf = &fringes.planes[index];
+            let top_len = top_rows * width;
+            let bottom_len = bottom_rows * width;
+            let top_samples = fringe_buf.get(..top_len).ok_or_else(state)?;
+            let bottom_samples = fringe_buf
+                .get(top_len..top_len + bottom_len)
+                .ok_or_else(state)?;
+            let target_plane = plane_target.rows().ok_or_else(state)?;
+            samples.append_samples(top_samples);
+            match gap {
+                Some((top_end, bottom_start)) => {
+                    append_plane_rows(target_plane, p_start, top_end, samples).ok_or_else(state)?;
+                    append_plane_rows(target_plane, bottom_start, p_end, samples)
+                        .ok_or_else(state)?;
+                }
+                None => {
+                    append_plane_rows(target_plane, p_start, p_end, samples).ok_or_else(state)?;
+                }
+            }
+            samples.append_samples(bottom_samples);
+            self.rows[index] = Some((win_start, win_end));
+            self.gaps[index] = gap;
+        }
+        Ok(())
     }
 
-    /// Copies stripe `luma` and `margin` rows around it: rows the carry holds
-    /// from it, the rest from the frame. The carry then keeps this window's
-    /// rows the next stripe's window shares. Without a carry the window must
-    /// hold the stripe before this one, which has run: the rows both share
-    /// move down in place, so the window is its own carry.
-    ///
-    /// A plane that `read` clears gets no rows, so each read of it is refused.
-    /// Every stripe of a frame must pass the same `read`. A plane that `skip`
-    /// sets gets only the rows the next stripe's window shares. A plane that
-    /// `edges` sets, of a stripe with a carry and three CDEF block rows, gets
-    /// only the rows the first and the last block row read: [`Self::lower`]
-    /// views the last ones.
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn copy_window(
+    /// Fills one sequential inline stripe directly from `frame`, carrying any
+    /// overlapping border rows in place via `copy_within` without an
+    /// intermediate fringe copy or separate carry buffer, then releases rows up
+    /// to `luma.1`.
+    pub(crate) fn fill_inline(
         &mut self,
         frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
-        mut carry: Option<&mut Self>,
         luma: (usize, usize),
         margin: usize,
         read: [bool; 3],
@@ -400,78 +717,61 @@ impl<T: ReconSample> DeblockedWindow<T> {
     ) -> crate::Result<()> {
         let state = || crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState;
         let sub_y = usize::from(frame.info().pixel_format().subsampling_y());
+        let storage_height = frame.info().storage_luma_size().height();
         for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
             let index = plane.index();
             let held = self.rows[index].take();
-            self.gaps[index] = None;
+            let held_gap = self.gaps[index].take();
             let Some((width, height)) = frame.plane_size(plane) else {
-                if let Some(carry) = carry.as_deref_mut() {
-                    carry.rows[index] = None;
-                }
                 continue;
             };
             let shift = usize::from(plane != PlaneId::Y) * sub_y;
-            let (start, end) = window_bounds(luma, shift, margin, height).map_err(|_| state())?;
-            let alloc = |_| splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "filter stripe window",
-            };
+            let (p_start, p_end, win_start, win_end) =
+                plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
             let held = held.filter(|_| self.sizes[index] == (width, height));
             let samples = &mut self.planes[index];
-            if !read[index] {
+            self.sizes[index] = (width, height);
+            let alloc = |_| stripe_alloc_error(plane, "filter stripe window");
+            if !read[index] || (skip[index] && luma.1 >= storage_height) {
                 samples.clear();
-                if let Some(carry) = carry.as_deref_mut() {
-                    carry.rows[index] = None;
-                }
-                self.rows[index] = Some((start, start));
-                self.sizes[index] = (width, height);
+                self.rows[index] = Some((win_start, win_start));
                 continue;
             }
-            let tail = (luma.1 >> shift).saturating_sub(margin).clamp(start, end);
-            let start = if skip[index] { tail } else { start };
-            let block = 8 >> shift;
-            let last = (luma.0 + (luma.1 - luma.0 - 1) / 8 * 8) >> shift;
-            let gap = (luma.0 >> shift)
-                .checked_add(block + margin)
-                .zip(last.checked_sub(margin))
-                .filter(|&(top_end, bottom_start)| {
-                    edges[index] && carry.is_some() && top_end <= bottom_start && start < top_end
-                });
-            let shared = |(held_start, held_end): (usize, usize)| {
-                (held_start <= start && start < held_end).then(|| {
-                    let next = held_end.min(end);
-                    (
-                        next,
-                        (start - held_start) * width..(next - held_start) * width,
-                    )
-                })
+            let (start, end, gap) = if skip[index] {
+                (p_end.saturating_sub(margin).max(win_start), p_end, None)
+            } else {
+                (
+                    win_start,
+                    win_end,
+                    stripe_edge_gap(luma, p_start, win_start, shift, margin, edges[index]),
+                )
             };
+            let (top_end, bottom_start) = gap.unwrap_or((end, end));
+            let total_rows = (top_end - start) + (end - bottom_start);
             let mut next = start;
-            match carry.as_deref() {
-                Some(carry) => {
+            if let Some((h_start, h_end)) = held
+                && h_start <= start
+                && start < h_end
+                && held_gap.is_none_or(|(_, bs)| bs <= start)
+            {
+                let skipped_prev = held_gap.map_or(0, |(te, bs)| bs - te);
+                let kept = h_end.min(top_end);
+                if start < kept {
+                    let rows = (start - h_start - skipped_prev) * width
+                        ..(kept - h_start - skipped_prev) * width;
+                    let count = samples.get(rows.clone()).ok_or_else(state)?.len();
+                    samples.copy_within(rows, 0);
+                    samples.truncate(count);
+                    next = kept;
+                } else {
                     samples.clear();
-                    samples
-                        .try_reserve_exact((end - start) * width)
-                        .map_err(alloc)?;
-                    if let Some((kept, rows)) = carry.rows[index].and_then(shared) {
-                        next = kept;
-                        samples.append_samples(carry.planes[index].get(rows).ok_or_else(state)?);
-                    }
                 }
-                None => match held.and_then(shared) {
-                    Some((kept, rows)) => {
-                        let count = samples.get(rows.clone()).ok_or_else(state)?.len();
-                        samples.copy_within(rows, 0);
-                        samples.truncate(count);
-                        next = kept;
-                    }
-                    None => samples.clear(),
-                },
+            } else {
+                samples.clear();
             }
             samples
-                .try_reserve_exact((end - next) * width)
+                .try_reserve_exact((total_rows * width).saturating_sub(samples.len()))
                 .map_err(alloc)?;
-            let (top_end, bottom_start) = gap.unwrap_or((end, end));
             if next < top_end {
                 frame
                     .append_rows(plane, next, top_end, samples)
@@ -482,27 +782,64 @@ impl<T: ReconSample> DeblockedWindow<T> {
                     .append_rows(plane, bottom_start, end, samples)
                     .ok_or_else(state)?;
             }
-            if luma.1 < frame.info().storage_luma_size().height()
-                && let Some(carry) = carry.as_deref_mut()
-            {
-                let skipped = bottom_start - top_end;
-                let kept = samples
-                    .get((tail - start - skipped) * width..)
-                    .ok_or_else(state)?;
-                let carried = &mut carry.planes[index];
-                carried.clear();
-                carried.try_reserve_exact(kept.len()).map_err(alloc)?;
-                carried.append_samples(kept);
-                carry.rows[index] = Some((tail, end));
-            }
             self.rows[index] = Some((start, end));
-            self.sizes[index] = (width, height);
             self.gaps[index] = gap;
         }
         frame
             .release_rows(luma.1)
             .then_some(())
             .ok_or_else(|| state().into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill(
+        &mut self,
+        frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
+        carry: &mut Self,
+        luma: (usize, usize),
+        margin: usize,
+    ) -> crate::Result<()> {
+        let state = || crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+        let sub_y = usize::from(frame.info().pixel_format().subsampling_y());
+        let mut interior: [splot_recon::PlaneBuf<T>; 3] = Default::default();
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let Some((_, height)) = frame.plane_size(plane) else {
+                continue;
+            };
+            let shift = usize::from(plane != PlaneId::Y) * sub_y;
+            let (p_start, p_end) = (luma.0 >> shift, luma.1.div_ceil(1 << shift));
+            if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
+                return Err(state().into());
+            }
+            frame
+                .append_rows(plane, p_start, p_end, &mut interior[plane.index()])
+                .ok_or_else(state)?;
+        }
+        let mut fringes = DeblockedFringes::default();
+        fringes.capture_fringes(frame, carry, luma, margin, [true; 3], [false; 3])?;
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let index = plane.index();
+            self.rows[index] = None;
+            self.gaps[index] = None;
+            let Some((top_rows, bottom_rows)) = fringes.counts[index] else {
+                continue;
+            };
+            let (width, height) = fringes.sizes[index];
+            let shift = usize::from(plane != PlaneId::Y) * sub_y;
+            let (win_start, win_end) =
+                window_bounds(luma, shift, margin, height).map_err(|_| state())?;
+            let samples = &mut self.planes[index];
+            samples.clear();
+            let top_len = top_rows * width;
+            let bottom_len = bottom_rows * width;
+            let buf = &fringes.planes[index];
+            samples.append_samples(buf.get(..top_len).ok_or_else(state)?);
+            samples.append_samples(&interior[index]);
+            samples.append_samples(buf.get(top_len..top_len + bottom_len).ok_or_else(state)?);
+            self.rows[index] = Some((win_start, win_end));
+            self.sizes[index] = (width, height);
+        }
+        Ok(())
     }
 
     pub(crate) fn planes(&self) -> Option<DeblockedPlanes<'_, T>> {

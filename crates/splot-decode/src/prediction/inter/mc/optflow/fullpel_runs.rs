@@ -18,12 +18,8 @@ use super::*;
 /// identically.
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
-pub(super) fn predict_fullpel_runs<
-    B: splot_core::simd::SimdBackend,
-    T: ReconSample,
-    O: CompoundAverageOutput,
->(
-    backend: B,
+pub(super) fn predict_fullpel_runs<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     prediction: &CompoundSubpelPlane<'_, T>,
     cells: &[MotionCell],
     refine: (&[[MotionVector; 2]], usize, usize),
@@ -36,9 +32,9 @@ pub(super) fn predict_fullpel_runs<
         Option<(usize, usize)>,
     ),
     (implicit_mask, cwp_weight, frame): (bool, i16, (usize, usize)),
-    output: &mut [O],
+    output: &mut [T],
     output_stride: usize,
-    mut second: Option<GridPlane<'_, '_, T, O>>,
+    mut second: Option<GridPlane<'_, '_, T>>,
 ) -> Result<[u64; 2]> {
     let columns = (prediction.block_w / subblock_w).min(64);
     let row_cells = cells
@@ -78,7 +74,7 @@ pub(super) fn predict_fullpel_runs<
             )
         {
             let run_cells = ((1 << run) - 1) << start;
-            if O::predict_fast(
+            if subpel_predict_block_compound_average_fast_validated_strided_into_with(
                 backend,
                 &prediction.views[0],
                 &params[0],
@@ -91,7 +87,7 @@ pub(super) fn predict_fullpel_runs<
                 merged[0] |= run_cells;
             }
             if let Some((views, output, output_stride)) = &mut second
-                && O::predict_fast(
+                && subpel_predict_block_compound_average_fast_validated_strided_into_with(
                     backend,
                     &views[0],
                     &params[0],

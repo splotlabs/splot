@@ -37,8 +37,8 @@ impl TipUnits {
 /// `columns` per row, each from its § 7.11.3 `candidates`: optical flow
 /// (8x8 units only), else the § 7.13.3.3 refine-MV search when the block
 /// searches, else the candidates.
-pub(crate) fn refine_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn refine_tip_units<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
     candidates: &[[MotionVector; 2]],
@@ -71,6 +71,7 @@ pub(crate) fn refine_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>
             block,
             candidates,
             cells,
+            search,
             (columns, unit_size),
             offset,
         )?;
@@ -120,13 +121,15 @@ pub(crate) fn refine_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>
 
 /// The cells of units without optical flow: each unit's § 7.13.3.6 search
 /// result when the block searches, else its candidates.
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
-fn search_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+fn search_tip_units<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
     candidates: &[[MotionVector; 2]],
     cells: &mut Vec<MotionCell>,
+    search: &mut super::super::refinemv::TipSearchScratch,
     (columns, unit_size): (usize, usize),
     offset: ByteOffset,
 ) -> Result<()> {
@@ -139,7 +142,14 @@ fn search_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>(
             unit_size,
         );
         cells.push(MotionCell::from_refinemv(if block.search_refinemv {
-            super::super::refinemv::search_refinemv(backend, &mut luma, block, (rect, mvs))?
+            super::super::refinemv::search_unit(
+                backend,
+                &mut luma,
+                (rect, mvs, !block.refinemv_switchable),
+                &mut search.windows,
+                &mut search.predictions,
+            )?
+            .0
         } else {
             mvs
         }));
@@ -149,8 +159,8 @@ fn search_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>(
 
 /// Predicts every plane of the TIP block `block` from the units
 /// [`refine_tip_units`] refined from `candidates`.
-pub(crate) fn predict_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn predict_tip_units<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
     candidates: &mut Vec<[MotionVector; 2]>,
@@ -176,8 +186,8 @@ pub(crate) fn predict_tip_units<B: splot_core::simd::SimdBackend, T: ReconSample
 /// which the frame storage (§ 5.18.3) keeps the visible part. A TIP block
 /// averages (§ 7.13.3.2) unscaled references (§ 7.10.1), so any other block
 /// is a state error.
-fn predict_grid<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+fn predict_grid<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
     motion: &CompoundMotionGrid,
@@ -243,8 +253,8 @@ fn predict_grid<B: splot_core::simd::SimdBackend, T: ReconSample>(
 }
 
 /// The block-wide inputs of a [`predict_grid`] plane pass.
-struct GridPass<'a, 'b, B, T: ReconSample> {
-    backend: B,
+struct GridPass<'a, 'b, T: ReconSample> {
+    backend: splot_core::simd::SimdBackend,
     info: DecodedFrameInfo,
     block: &'a CompoundMcBlock<'b, T>,
     motion: &'a CompoundMotionGrid,
@@ -253,7 +263,7 @@ struct GridPass<'a, 'b, B, T: ReconSample> {
     offset: ByteOffset,
 }
 
-impl<B: splot_core::simd::SimdBackend, T: ReconSample> GridPass<'_, '_, B, T> {
+impl<T: ReconSample> GridPass<'_, '_, T> {
     /// Predicts one plane of `W` x `H` cells into the visible rectangle `outputs[0]`, and for U
     /// the V plane into `outputs[1]` from the same placements. A cell past the storage edge is
     /// predicted whole and stored clipped; only `WIDE` (16x16) units merge full-pel runs per row.
@@ -265,43 +275,17 @@ impl<B: splot_core::simd::SimdBackend, T: ReconSample> GridPass<'_, '_, B, T> {
         edge: bool,
     ) -> Result<()> {
         if edge {
-            self.typed_plane::<W, H, WIDE, true>(plane, outputs, program)
+            self.plane_into::<W, H, WIDE, true>(plane, outputs, program)
         } else {
-            self.typed_plane::<W, H, WIDE, false>(plane, outputs, program)
+            self.plane_into::<W, H, WIDE, false>(plane, outputs, program)
         }
     }
 
     #[inline(never)]
-    fn typed_plane<const W: usize, const H: usize, const WIDE: bool, const EDGE: bool>(
+    fn plane_into<const W: usize, const H: usize, const WIDE: bool, const EDGE: bool>(
         &self,
         plane: PlaneId,
-        outputs: [(&mut [T], usize); 2],
-        program: &mut GridProgram,
-    ) -> Result<()> {
-        let [(first, first_stride), (second, second_stride)] = outputs;
-        if let (Some(first), Some(second)) = (T::u8_slice_mut(first), T::u8_slice_mut(second)) {
-            let outputs = [(first, first_stride), (second, second_stride)];
-            return self.plane_into::<_, W, H, WIDE, EDGE>(plane, outputs, program);
-        }
-        match (T::u16_slice_mut(first), T::u16_slice_mut(second)) {
-            (Some(first), Some(second)) => {
-                let outputs = [(first, first_stride), (second, second_stride)];
-                self.plane_into::<_, W, H, WIDE, EDGE>(plane, outputs, program)
-            }
-            _ => Err(DecodeHeaderStateError::InvalidInterTipPredictionState.into()),
-        }
-    }
-
-    fn plane_into<
-        O: CompoundAverageOutput,
-        const W: usize,
-        const H: usize,
-        const WIDE: bool,
-        const EDGE: bool,
-    >(
-        &self,
-        plane: PlaneId,
-        mut outputs: [(&mut [O], usize); 2],
+        mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
     ) -> Result<()> {
         let unit = if WIDE { 16 } else { 8 };
@@ -369,7 +353,7 @@ impl<B: splot_core::simd::SimdBackend, T: ReconSample> GridPass<'_, '_, B, T> {
             )
         {
             let whole = |views: Option<&[ReferencePlaneView<'_, T>; 2]>,
-                         (output, stride): &mut (&mut [O], usize)| {
+                         (output, stride): &mut (&mut [T], usize)| {
                 views.map_or(Ok(true), |views| {
                     splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         self.backend,
@@ -395,7 +379,7 @@ impl<B: splot_core::simd::SimdBackend, T: ReconSample> GridPass<'_, '_, B, T> {
         } = program;
         program.clear();
         let run = |program: &mut CompoundCells,
-                   outputs: &mut [(&mut [O], usize); 2],
+                   outputs: &mut [(&mut [T], usize); 2],
                    pred: &mut Pred,
                    intermediate: &mut Intermediate|
          -> Result<()> {
@@ -495,7 +479,7 @@ impl<B: splot_core::simd::SimdBackend, T: ReconSample> GridPass<'_, '_, B, T> {
                         )?;
                         continue;
                     }
-                    let mut staged = [O::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
+                    let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
                     predict_grid_cell(
                         self.backend,
                         views,

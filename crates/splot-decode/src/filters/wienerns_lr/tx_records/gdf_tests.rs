@@ -42,8 +42,8 @@ fn unvisited_gdf_unit_fails_closed() {
     let state = GdfState {
         active: true,
         block_size: 64,
-        sb_size4: 16,
-        sb_per_gdf: 1,
+        gdf_size4_mask: 15,
+        gdf_size4_shift: 4,
         window: UnitWindow::frame(1, 1),
         values: vec![2],
     };
@@ -56,8 +56,8 @@ fn gdf_tile_merge_copies_only_the_owned_region() {
     let mut frame = GdfState {
         active: true,
         block_size: 64,
-        sb_size4: 16,
-        sb_per_gdf: 1,
+        gdf_size4_mask: 15,
+        gdf_size4_shift: 4,
         window: UnitWindow::frame(1, 2),
         values: vec![2; 2],
     };
@@ -94,14 +94,14 @@ fn multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized() {
         type Command = ();
         type Error = crate::DecodeError;
 
-        fn decode_leaf<const ACTIVE: bool>(
+        fn decode_leaf(
             &mut self,
             work_unit: &mut DecodeTileWorkUnit,
             symbols: &mut SymbolDecoder<'payload>,
             frontier: &DecodeBlockFrontier,
             _neighbours: LeafNeighbours<'_>,
         ) -> crate::Result<(GeneralIntraLeafMode, ())> {
-            self.visited.push(ACTIVE);
+            self.visited.push(frontier.bru_active());
             self.gdf_state
                 .read_for_block(work_unit, symbols, frontier, ByteOffset::new(0))?;
             self.ccso_state

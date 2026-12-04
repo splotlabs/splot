@@ -22,7 +22,7 @@ pub(crate) fn cfl_ds_filter(frame: &SourceFrame) -> u8 {
         return 0;
     };
     let (width, height) = (chroma.width(), chroma.height());
-    if width == 0 || luma.width() == width {
+    if width < BLOCK || height < BLOCK || luma.width() == width {
         return 0;
     }
     let vertical = luma.height() != height;
@@ -33,7 +33,7 @@ pub(crate) fn cfl_ds_filter(frame: &SourceFrame) -> u8 {
             .get(y * luma.width()..(y + 1) * luma.width())
             .unwrap_or(&[])
     };
-    let mut down = vec![0; width * height];
+    let mut down = vec![0; width * BLOCK];
     let mut best = (u128::MAX, 0);
     for index in 0..3 {
         let weights = if vertical {
@@ -41,13 +41,18 @@ pub(crate) fn cfl_ds_filter(frame: &SourceFrame) -> u8 {
         } else {
             [[0; 3], CFL_FILTERS_422[index], [0; 3]]
         };
-        for (y, out) in down.chunks_exact_mut(width).enumerate() {
-            let at = if vertical { 2 * y } else { y };
-            let rows = [row(at.saturating_sub(1)), row(at), row(at + 1)];
-            kernels().cfl_downsample(&weights, rows, out);
+        let mut cost = 0u128;
+        for top in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
+            for (dy, out) in down.chunks_exact_mut(width).enumerate() {
+                let y = top + dy;
+                let at = if vertical { 2 * y } else { y };
+                let rows = [row(at.saturating_sub(1)), row(at), row(at + 1)];
+                kernels().cfl_downsample(&weights, rows, out);
+            }
+            for chroma in &planes[1..] {
+                cost = cost.saturating_add(fit_residual(&down, &chroma[top * width..], width));
+            }
         }
-        let cost = fit_residual(&down, &planes[1], width, height)
-            .saturating_add(fit_residual(&down, &planes[2], width, height));
         if cost < best.0 {
             best = (cost, index as u8);
         }
@@ -56,34 +61,28 @@ pub(crate) fn cfl_ds_filter(frame: &SourceFrame) -> u8 {
 }
 
 /// `n` times the least-squares residual energy of `chroma` on `luma`,
-/// summed over the whole `BLOCK x BLOCK` blocks of two `width x height`
-/// planes, where `n = BLOCK²`.
-fn fit_residual(luma: &[i32], chroma: &[u16], width: usize, height: usize) -> u128 {
+/// summed over the complete blocks in one strip of eight rows.
+fn fit_residual(luma: &[i32], chroma: &[u16], width: usize) -> u128 {
     let n = (BLOCK * BLOCK) as i128;
-    let (mut l, mut c) = (Vec::with_capacity(BLOCK * BLOCK), Vec::new());
     let mut total = 0u128;
-    for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
-        for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
-            l.clear();
-            c.clear();
-            for row in y..y + BLOCK {
-                let at = row * width + x;
-                let (Some(ls), Some(cs)) = (luma.get(at..at + BLOCK), chroma.get(at..at + BLOCK))
-                else {
-                    return total;
-                };
-                l.extend_from_slice(ls);
-                c.extend(cs.iter().map(|&s| i32::from(s)));
+    let (mut l, mut c) = ([0; BLOCK * BLOCK], [0; BLOCK * BLOCK]);
+    for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
+        for row in 0..BLOCK {
+            let at = row * width + x;
+            let block = row * BLOCK..(row + 1) * BLOCK;
+            l[block.clone()].copy_from_slice(&luma[at..at + BLOCK]);
+            for (dst, src) in c[block].iter_mut().zip(&chroma[at..at + BLOCK]) {
+                *dst = i32::from(*src);
             }
-            let [ll, cc, lc] = kernels().cctx_stats(&l, &c).map(i128::from);
-            let sum = |v: &[i32]| v.iter().map(|&s| i128::from(s)).sum::<i128>();
-            let (sl, sc) = (sum(&l), sum(&c));
-            let var_l = n * ll - sl * sl;
-            let var_c = n * cc - sc * sc;
-            let cov = n * lc - sl * sc;
-            let explained = if var_l > 0 { cov * cov / var_l } else { 0 };
-            total = total.saturating_add(u128::try_from(var_c - explained).unwrap_or(0));
         }
+        let [ll, cc, lc] = kernels().cctx_stats(&l, &c).map(i128::from);
+        let sum = |v: &[i32]| i128::from(v.iter().map(|&s| i64::from(s)).sum::<i64>());
+        let (sl, sc) = (sum(&l), sum(&c));
+        let var_l = n * ll - sl * sl;
+        let var_c = n * cc - sc * sc;
+        let cov = n * lc - sl * sc;
+        let explained = if var_l > 0 { cov * cov / var_l } else { 0 };
+        total = total.saturating_add(u128::try_from(var_c - explained).unwrap_or(0));
     }
     total
 }
@@ -141,6 +140,17 @@ mod tests {
             for index in 0..3 {
                 let frame = sited_frame(chroma, index);
                 assert_eq!(usize::from(cfl_ds_filter(&frame)), index, "{chroma:?}");
+
+                let mut cropped = Config::new(62, 46);
+                cropped.bit_depth = BitDepth::Ten;
+                cropped.chroma = chroma;
+                let [y, mut u, mut v] = frame.planes().clone();
+                // Flat chroma ties all filters in the first strip.
+                u[..BLOCK * 32].fill(512);
+                v[..BLOCK * 32].fill(512);
+                let partial =
+                    SourceFrame::from_u16(&cropped, 0, [(&y, 64), (&u, 32), (&v, 32)]).unwrap();
+                assert_eq!(usize::from(cfl_ds_filter(&partial)), index, "{chroma:?}");
             }
         }
     }

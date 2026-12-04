@@ -15,7 +15,9 @@ use splot_core::span::ByteOffset;
 use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
 
 use crate::bitstream::byte_stream::{SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus};
-use crate::bitstream::stream_plan::{ActiveLayerFilter, CandidateScan, DecodeSourceIssue};
+use crate::bitstream::stream_plan::{
+    ActiveLayerFilter, CandidateScan, DecodeSourceIssue, is_tile_group_continuation,
+};
 use crate::error::{DecodeError, Result};
 use crate::support::capability::missing_capability_message;
 use crate::{DecodeLimits, DecodeOptions, DecodePlannedObu};
@@ -47,12 +49,7 @@ impl<'a> RuntimeStream<'a> {
             current: None,
             checked_rap_flags: None,
             record: 0,
-            scan: CandidateScan::new_with_selections(
-                options.temporal_layer_selection(),
-                options.embedded_layer_selection(),
-                options.extended_layer_selection(),
-                options.operating_point_selection(),
-            ),
+            scan: CandidateScan::new(options),
         }
     }
 
@@ -669,16 +666,6 @@ fn is_frame_suffix_obu(envelope: &ObuEnvelope<'_>) -> bool {
             .payload
             .first()
             .is_some_and(|first| first & 0x80 != 0)
-}
-
-/// A § 5.19 tile-group OBU that continues the frame unit already opened by an
-/// earlier tile group, i.e. one whose leading `is_first_tile_group` bit is 0.
-fn is_tile_group_continuation(envelope: &ObuEnvelope<'_>) -> bool {
-    envelope.header.obu_type.is_tile_group()
-        && envelope
-            .payload
-            .first()
-            .is_some_and(|first| first & 0x80 == 0)
 }
 
 pub(super) fn require_inter_obu_order(obus: &[ObuEnvelope<'_>]) -> Result<()> {

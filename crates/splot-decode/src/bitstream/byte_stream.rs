@@ -9,16 +9,17 @@
 use std::io::{Read, Take};
 use std::sync::Arc;
 
-use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope, PartialParse};
-use splot_core::ivf::{IVF_FRAME_HEADER_SIZE, IvfError, IvfFrame, IvfHeader, is_ivf};
+use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
+use splot_core::ivf::{
+    IvfError, IvfFrameCursor, IvfFrameRead, IvfHeader, is_ivf, parse_ivf_header,
+};
 use splot_core::span::ByteOffset;
 use splot_core::stream::BitstreamFormat;
-use splot_core::stream_reader::{ReaderError, StreamUnit, TemporalUnitReader};
+use splot_core::stream_reader::{ReaderError, TemporalUnitReader};
 
 use crate::bitstream::stream_plan::{
-    ActiveLayerFilter, DecodeIvfFrameContext, DecodeLayerSelection, DecodeStreamPlan,
-    DecodeUnsupportedStructure, IvfPlanner, PlanBuilder, classify_obu, issue_from_ivf_error,
-    issue_from_unsupported_ivf_codec, plan_annex_b,
+    DecodeIvfFrameContext, DecodeStreamPlan, PlanBuilder, check_ivf_codec, issue_from_ivf_error,
+    ivf_frame_context, payload_error,
 };
 use crate::error::{DecodeError, Result};
 use crate::{DecodeLimitName, DecodeLimits, DecodeOptions};
@@ -80,19 +81,52 @@ impl UnitBytes {
 }
 
 pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<DecodeStreamPlan> {
-    options.validate_selections()?;
-    let limits = options.limits();
     let input_len = bytes.len() as u64;
-    limits.ensure(DecodeLimitName::MaxInputBytes, input_len)?;
     if is_ivf(bytes) {
-        return plan_ivf(bytes, options);
+        let mut builder = PlanBuilder::new(BitstreamFormat::Ivf, input_len, options)?;
+        let malformed = |error: IvfError| DecodeError::MalformedSource {
+            issue: issue_from_ivf_error(&error),
+        };
+        let header = parse_ivf_header(bytes).map_err(malformed)?;
+        let mut cursor = IvfFrameCursor::new(bytes, header);
+        let mut warning = None;
+        let mut roles = Vec::new();
+        loop {
+            let frame = match cursor.next_frame_record() {
+                Ok(IvfFrameRead::Frame(frame)) => frame,
+                Ok(IvfFrameRead::Warning(found)) => {
+                    warning = Some(found);
+                    break;
+                }
+                Ok(IvfFrameRead::End) => break,
+                Err(error) => {
+                    if let IvfError::TruncatedFramePayload { frame_index, .. } = error {
+                        options
+                            .limits()
+                            .ensure(DecodeLimitName::MaxIvfFrameRecords, frame_index as u64 + 1)?;
+                    }
+                    return Err(malformed(error));
+                }
+            };
+            options
+                .limits()
+                .ensure(DecodeLimitName::MaxIvfFrameRecords, frame.index as u64 + 1)?;
+            if let Some(error) =
+                builder.read_obus(frame.payload, Some(ivf_frame_context(frame)), &mut roles)?
+            {
+                check_ivf_codec(header)?;
+                return Err(payload_error(Some(frame.index), &error));
+            }
+        }
+        check_ivf_codec(header)?;
+        builder.finish(warning.as_slice())
+    } else {
+        let mut builder = PlanBuilder::new(BitstreamFormat::AnnexB, input_len, options)?;
+        if let Some(error) = builder.read_obus(bytes, None, &mut Vec::new())? {
+            return Err(payload_error(None, &error));
+        }
+        builder.finish(&[])
     }
-    plan_annex_b(
-        &parse_bounded_annex_b(bytes, options)?,
-        input_len,
-        options,
-        true,
-    )
 }
 
 /// One byte past the input limit: reading it proves the input is too long.
@@ -101,75 +135,6 @@ fn input_cap(limits: DecodeLimits) -> u64 {
         .max_input_bytes()
         .max_value()
         .map_or(u64::MAX, |max| max.saturating_add(1))
-}
-
-fn plan_ivf(bytes: &[u8], options: &DecodeOptions) -> Result<DecodeStreamPlan> {
-    let limits = options.limits();
-    let mut units = TemporalUnitReader::with_max_unit_bytes(bytes, usize::MAX);
-    let mut builder = PlanBuilder::new(BitstreamFormat::Ivf, bytes.len() as u64, options, true);
-    let mut planner = IvfPlanner::default();
-    let mut counts = (0u64, 0u64);
-    let mut first_unsupported = None;
-    let mut selected_layer = None;
-    let mut layer_filter = ActiveLayerFilter::from_options(options);
-    let mut spare = Vec::new();
-    let mut warning = None;
-    let error = loop {
-        let unit = match units.next_unit() {
-            Ok(unit) => unit,
-            Err(ReaderError::Ivf(error)) => {
-                if let IvfError::TruncatedFramePayload { frame_index, .. } = error {
-                    limits.ensure(DecodeLimitName::MaxIvfFrameRecords, frame_index as u64 + 1)?;
-                }
-                break Some(error);
-            }
-            Err(error) => return Err(DecodeError::reader(error)),
-        };
-        let Some(StreamUnit::IvfFrame {
-            index,
-            pts,
-            payload_offset,
-            payload,
-        }) = unit
-        else {
-            if let Some(StreamUnit::IvfWarning(found)) = unit {
-                warning = Some(found);
-            }
-            break None;
-        };
-        limits.ensure(DecodeLimitName::MaxIvfFrameRecords, index as u64 + 1)?;
-        let mut obus = recycle(core::mem::take(&mut spare));
-        let frame_error = parse_bounded_annex_b_at(
-            payload,
-            payload_offset,
-            limits,
-            &mut selected_layer,
-            &mut layer_filter,
-            &mut counts.0,
-            &mut counts.1,
-            &mut first_unsupported,
-            &mut obus,
-        )?;
-        let frame = IvfFrame {
-            index,
-            header_offset: ByteOffset::new(
-                payload_offset
-                    .get()
-                    .saturating_sub(IVF_FRAME_HEADER_SIZE as u64),
-            ),
-            payload_offset,
-            size: payload.len() as u32,
-            pts,
-            payload,
-        };
-        planner.push_frame(&mut builder, frame, &obus, frame_error.as_ref());
-        spare = recycle(obus);
-        if frame_error.is_some() {
-            break None;
-        }
-    };
-    let header = units.ivf_header();
-    planner.finish(builder, header, warning.as_slice(), error.as_ref())
 }
 
 /// Empties `obus` and keeps its storage for envelopes of another lifetime.
@@ -185,25 +150,96 @@ pub(crate) struct InputScratch {
     pub(crate) obus: Vec<ObuEnvelope<'static>>,
 }
 
+impl InputScratch {
+    /// Trims excess oversized input buffers once all in-flight units have drained.
+    pub(crate) fn trim_idle(&mut self) {
+        trim_excess_oversized_buffers(&mut self.records, 0);
+    }
+}
+
+const MIN_OVERSIZED_BASE_BYTES: usize = 16 * 1024;
+const OVERSIZED_CAPACITY_FACTOR: usize = 4;
+
+fn oversize_threshold(len: usize) -> usize {
+    len.max(MIN_OVERSIZED_BASE_BYTES)
+        .saturating_mul(OVERSIZED_CAPACITY_FACTOR)
+}
+
 /// Copies `bytes` into a buffer of `buffers` that no task still reads.
 pub(crate) fn fill_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, bytes: &[u8]) -> Arc<Vec<u8>> {
-    let buffer = free_buffer(buffers);
-    if let Some(stored) = Arc::get_mut(buffer) {
+    let index = free_buffer(buffers, bytes.len());
+    if let Some(stored) = Arc::get_mut(&mut buffers[index]) {
         stored.clear();
         stored.extend_from_slice(bytes);
     }
-    Arc::clone(buffer)
+    let filled = Arc::clone(&buffers[index]);
+    trim_excess_oversized_buffers(buffers, bytes.len());
+    filled
 }
 
-fn free_buffer(buffers: &mut Vec<Arc<Vec<u8>>>) -> &mut Arc<Vec<u8>> {
-    let index = buffers
-        .iter_mut()
-        .position(|buffer| Arc::get_mut(buffer).is_some())
-        .unwrap_or_else(|| {
-            buffers.push(Arc::default());
-            buffers.len() - 1
-        });
-    &mut buffers[index]
+/// Picks the tightest warm free buffer that fits `len` without tying up an
+/// oversized keyframe buffer when a smaller free buffer is available.
+fn free_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, len: usize) -> usize {
+    let limit = oversize_threshold(len);
+    let mut best_fit: Option<(usize, usize)> = None;
+    let mut largest_smaller: Option<(usize, usize)> = None;
+    let mut smallest_oversized: Option<(usize, usize)> = None;
+    for (index, buffer) in buffers.iter_mut().enumerate() {
+        let Some(stored) = Arc::get_mut(buffer) else {
+            continue;
+        };
+        let capacity = stored.capacity();
+        if capacity > 0 && capacity >= len && capacity <= limit {
+            if best_fit.is_none_or(|(_, best)| capacity < best) {
+                best_fit = Some((index, capacity));
+            }
+        } else if capacity == 0 || capacity < len {
+            if largest_smaller.is_none_or(|(_, largest)| capacity > largest) {
+                largest_smaller = Some((index, capacity));
+            }
+        } else if smallest_oversized.is_none_or(|(_, smallest)| capacity < smallest) {
+            smallest_oversized = Some((index, capacity));
+        }
+    }
+    if let Some((index, _)) = best_fit.or(largest_smaller).or(smallest_oversized) {
+        return index;
+    }
+    buffers.push(Arc::default());
+    buffers.len() - 1
+}
+
+/// Drops excess free oversized buffers so occasional keyframes do not leave
+/// multiple spare slots inflated; at most one oversized buffer (counting any
+/// live oversized buffer) is kept warm for reuse.
+fn trim_excess_oversized_buffers(buffers: &mut [Arc<Vec<u8>>], active_len: usize) {
+    let limit = oversize_threshold(active_len);
+    let mut kept_free: Option<(usize, usize)> = None;
+    let mut has_live_oversized = false;
+    for index in 0..buffers.len() {
+        let capacity = buffers[index].capacity();
+        if capacity <= limit {
+            continue;
+        }
+        let Some(stored) = Arc::get_mut(&mut buffers[index]) else {
+            has_live_oversized = true;
+            continue;
+        };
+        if !has_live_oversized && kept_free.is_none_or(|(_, prev_cap)| capacity > prev_cap) {
+            if let Some((prev, _)) = kept_free.replace((index, capacity))
+                && let Some(prev_stored) = Arc::get_mut(&mut buffers[prev])
+            {
+                *prev_stored = Vec::new();
+            }
+        } else {
+            *stored = Vec::new();
+        }
+    }
+    if has_live_oversized
+        && let Some((prev, _)) = kept_free
+        && let Some(prev_stored) = Arc::get_mut(&mut buffers[prev])
+    {
+        *prev_stored = Vec::new();
+    }
 }
 
 /// One non-empty temporal unit: an IVF frame record, or the Annex B OBUs from
@@ -237,6 +273,7 @@ pub(crate) struct ReaderUnits<R: Read> {
     units: TemporalUnitReader<Take<R>>,
     limits: DecodeLimits,
     cap: u64,
+    last_unit_len: usize,
     fourcc_checked: bool,
     yielded: bool,
 }
@@ -248,6 +285,7 @@ impl<R: Read> ReaderUnits<R> {
             units: TemporalUnitReader::with_max_unit_bytes(reader.take(cap), usize::MAX),
             limits,
             cap,
+            last_unit_len: 0,
             fourcc_checked: false,
             yielded: false,
         }
@@ -285,11 +323,8 @@ impl<R: Read> ReaderUnits<R> {
     fn ensure_fourcc(&mut self) -> Result<()> {
         if let Some(header) = self.units.ivf_header()
             && !core::mem::replace(&mut self.fourcc_checked, true)
-            && header.fourcc != *b"AV02"
         {
-            return Err(DecodeError::MalformedSource {
-                issue: issue_from_unsupported_ivf_codec(header.fourcc),
-            });
+            check_ivf_codec(header)?;
         }
         Ok(())
     }
@@ -298,7 +333,8 @@ impl<R: Read> ReaderUnits<R> {
 impl<R: Read + Send> UnitSource for ReaderUnits<R> {
     fn next_unit(&mut self, buffers: &mut Vec<Arc<Vec<u8>>>) -> Result<Option<SourceUnit>> {
         loop {
-            let buffer = free_buffer(buffers);
+            let index = free_buffer(buffers, self.last_unit_len);
+            let buffer = &mut buffers[index];
             let storage = Arc::get_mut(buffer).ok_or_else(|| {
                 crate::pipeline::unsupported(
                     "shared_input_buffer",
@@ -324,6 +360,7 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
             };
             let mut props = crate::DataProps::default();
             let mut ivf_frame = None;
+            let unit_len = unit.bytes.len();
             if let Some(pts) = unit.pts {
                 self.limits
                     .ensure(DecodeLimitName::MaxIvfFrameRecords, unit.index as u64 + 1)?;
@@ -334,7 +371,7 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
                 ivf_frame = Some(DecodeIvfFrameContext::new(
                     unit.index,
                     unit.offset,
-                    unit.bytes.len() as u32,
+                    unit_len as u32,
                     pts,
                 ));
             }
@@ -344,6 +381,8 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
                 ivf_frame,
                 props,
             };
+            self.last_unit_len = unit_len;
+            trim_excess_oversized_buffers(buffers, unit_len);
             self.ensure_fourcc()?;
             self.ensure_input()?;
             self.yielded = true;
@@ -377,118 +416,6 @@ pub(crate) fn runtime_obus<'a>(
         }
     }
     Ok(())
-}
-
-fn parse_bounded_annex_b<'a>(bytes: &'a [u8], options: &DecodeOptions) -> Result<PartialParse<'a>> {
-    let mut obu_count = 0u64;
-    let mut frame_candidate_count = 0u64;
-    let mut first_unsupported = None;
-    let mut selected_layer = None;
-    let mut layer_filter = ActiveLayerFilter::from_options(options);
-    let mut obus = Vec::new();
-    let error = parse_bounded_annex_b_at(
-        bytes,
-        ByteOffset::new(0),
-        options.limits(),
-        &mut selected_layer,
-        &mut layer_filter,
-        &mut obu_count,
-        &mut frame_candidate_count,
-        &mut first_unsupported,
-        &mut obus,
-    )?;
-    Ok(PartialParse { obus, error })
-}
-
-#[expect(clippy::too_many_arguments)]
-fn parse_bounded_annex_b_at<'a>(
-    input: &'a [u8],
-    base_offset: ByteOffset,
-    limits: DecodeLimits,
-    selected_layer: &mut Option<DecodeLayerSelection>,
-    layer_filter: &mut ActiveLayerFilter,
-    obu_count: &mut u64,
-    frame_candidate_count: &mut u64,
-    first_unsupported: &mut Option<DecodeUnsupportedStructure>,
-    obus: &mut Vec<ObuEnvelope<'a>>,
-) -> Result<Option<splot_core::Error>> {
-    let mut cursor = AnnexBObuCursor::new(input, base_offset);
-
-    while cursor.has_remaining() {
-        let next_obu_count = obu_count.saturating_add(1);
-        ensure_or_first_unsupported(
-            limits,
-            DecodeLimitName::MaxObus,
-            next_obu_count,
-            first_unsupported.as_ref(),
-        )?;
-
-        match cursor.next_obu() {
-            Ok(Some(envelope)) => {
-                let current_layer = selected_layer.unwrap_or_default();
-                let classification = classify_obu(envelope, current_layer, layer_filter);
-                DecodeLayerSelection::adopt_with_filter(
-                    selected_layer,
-                    envelope.header.extended_layer_id,
-                    layer_filter,
-                );
-                if matches!(classification, Ok(role) if role.is_frame_candidate()) {
-                    let next_frame_candidate_count = frame_candidate_count.saturating_add(1);
-                    ensure_or_first_unsupported(
-                        limits,
-                        DecodeLimitName::MaxFramesToDecode,
-                        next_frame_candidate_count,
-                        first_unsupported.as_ref(),
-                    )?;
-                    *frame_candidate_count = next_frame_candidate_count;
-                }
-                obus.push(envelope);
-                *obu_count = next_obu_count;
-                record_first_unsupported(first_unsupported, classification.map(|_| ()))?;
-            }
-            Ok(None) => {
-                break;
-            }
-            Err(error) => {
-                return Ok(Some(error));
-            }
-        }
-    }
-
-    Ok(None)
-}
-
-fn ensure_or_first_unsupported(
-    limits: DecodeLimits,
-    name: DecodeLimitName,
-    value: u64,
-    first_unsupported: Option<&DecodeUnsupportedStructure>,
-) -> Result<()> {
-    match limits.ensure(name, value) {
-        Ok(_) => Ok(()),
-        Err(source) => match first_unsupported {
-            Some(unsupported) => Err(DecodeError::UnsupportedStructure {
-                unsupported: unsupported.clone(),
-            }),
-            None => Err(DecodeError::Limit { source }),
-        },
-    }
-}
-
-fn record_first_unsupported(
-    first_unsupported: &mut Option<DecodeUnsupportedStructure>,
-    result: Result<()>,
-) -> Result<()> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(DecodeError::UnsupportedStructure { unsupported }) => {
-            if first_unsupported.is_none() {
-                *first_unsupported = Some(unsupported);
-            }
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]

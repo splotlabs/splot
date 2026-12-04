@@ -8,17 +8,15 @@
 use std::io::Write;
 
 use splot_core::ivf::IvfHeader;
-use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, DecodedFrame, ReconSample, Y4mError, Y4mFrameRate, Y4mWriter};
 
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
-use crate::output::film_grain::{GrainPlanes, write_display};
+use crate::output::film_grain::GrainPlanes;
 use crate::pipeline::PipelineDecodedFrame;
 
 pub(crate) fn write_y4m_stream_to_writer(
-    backend: impl SimdBackend,
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     session: &crate::pipeline::DecodeSession,
@@ -31,7 +29,6 @@ pub(crate) fn write_y4m_stream_to_writer(
     let frame_rate_override = options.y4m_frame_rate_override();
     let mut spare = GrainPlanes::default();
     crate::pipeline::emit_frames(
-        backend.narrow(),
         source,
         options,
         session,
@@ -43,21 +40,22 @@ pub(crate) fn write_y4m_stream_to_writer(
                 frame_rate_override
                     .map_or_else(|| Y4mFrameRate::new(rate.numerator, rate.denominator), Ok)
             };
+            let frame = output.ready_frame()?;
+            let bit_depth = match &frame {
+                PipelineDecodedFrame::Eight(_) => BitDepth::Eight,
+                PipelineDecodedFrame::Ten(_) => BitDepth::Ten,
+            };
+            ensure_y4m_sample_bit_depth(&mut sample_bit_depth, bit_depth)?;
             let grain = output.output_grain(options);
-            match &output.ready_frame()? {
-                PipelineDecodedFrame::Eight(frame) => {
-                    ensure_y4m_sample_bit_depth(&mut sample_bit_depth, BitDepth::Eight)?;
-                    write_display(backend, frame.get(), grain, &mut spare.eight, |display| {
-                        write_y4m_frame(&mut writer, &mut target, display, frame_rate)
-                    })
-                }
-                PipelineDecodedFrame::Ten(frame) => {
-                    ensure_y4m_sample_bit_depth(&mut sample_bit_depth, BitDepth::Ten)?;
-                    write_display(backend, frame.get(), grain, &mut spare.ten, |display| {
-                        write_y4m_frame(&mut writer, &mut target, display, frame_rate)
-                    })
-                }
-            }
+            let mut y4m = (&mut writer, &mut target);
+            spare.write_display(
+                session,
+                &frame,
+                grain,
+                &mut y4m,
+                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
+                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
+            )
         },
     )?;
     let mut writer = writer.ok_or_else(|| {

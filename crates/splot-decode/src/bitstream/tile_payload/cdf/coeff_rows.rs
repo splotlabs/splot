@@ -13,7 +13,9 @@ use splot_core::tables::cdf::{
     DEFAULT_COEFF_BASE_LF_EOB_CDF, DEFAULT_COEFF_BASE_LF_EOB_UV_CDF, DEFAULT_COEFF_BASE_LF_UV_CDF,
     DEFAULT_COEFF_BASE_PH_CDF, DEFAULT_COEFF_BASE_UV_CDF, DEFAULT_COEFF_BR_CDF,
     DEFAULT_COEFF_BR_IDTX_CDF, DEFAULT_COEFF_BR_LF_CDF, DEFAULT_COEFF_BR_UV_CDF,
-    DEFAULT_IDTX_SIGN_CDF,
+    DEFAULT_DC_SIGN_CDF, DEFAULT_EOB_EXTRA_CDF, DEFAULT_EOB_PT_16_CDF, DEFAULT_EOB_PT_32_CDF,
+    DEFAULT_EOB_PT_64_CDF, DEFAULT_EOB_PT_128_CDF, DEFAULT_EOB_PT_256_CDF, DEFAULT_EOB_PT_512_CDF,
+    DEFAULT_EOB_PT_1024_CDF, DEFAULT_IDTX_SIGN_CDF, DEFAULT_TXB_SKIP_CDF, DEFAULT_V_TXB_SKIP_CDF,
 };
 
 use super::block_read::row_at;
@@ -22,10 +24,17 @@ use super::cdf_store_valid;
 use super::coeff_context::CoeffBaseSelection;
 use super::util::checked_context;
 use super::{
-    CoeffCdfQContext, TileCdfArray, TileCdfError, avg_cdf_store, blend_cdf_store, scale_cdf_store,
+    CDF_ROW_LEN, CoeffCdfQContext, TileCdfArray, TileCdfError, avg_cdf_store, blend_cdf_store,
+    scale_cdf_store,
 };
 
-const TX_SIZE_CONTEXTS: usize = 5;
+pub(super) const EOB_PLANE_CTXS: usize = 3;
+pub(super) const PLANE_TYPES: usize = 2;
+pub(super) const TX_SIZE_CONTEXTS: usize = 5;
+const TXB_SKIP_CONTEXTS: usize = 10;
+const V_TXB_SKIP_CONTEXTS: usize = 12;
+pub(super) const DC_SIGN_GROUPS: usize = 2;
+const DC_SIGN_CONTEXTS: usize = 3;
 const FSC_TX_SIZE_CONTEXTS: usize = 3;
 const COEFF_BASE_CONTEXTS: usize = 20;
 const COEFF_BASE_PH_CONTEXTS: usize = 5;
@@ -127,6 +136,17 @@ cdf_rows! {
     /// context `q`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct CoeffCdfRows[CoeffCdfElement](q: CoeffCdfQContext) {
+        txb_skip[PLANE_TYPES][TX_SIZE_CONTEXTS][TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_TXB_SKIP_CDF[q.index()],
+        v_txb_skip[V_TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_V_TXB_SKIP_CDF[q.index()],
+        eob_extra: CDF_ROW_LEN = DEFAULT_EOB_EXTRA_CDF[q.index()],
+        eob_pt_16[EOB_PLANE_CTXS]: 6 = DEFAULT_EOB_PT_16_CDF[q.index()],
+        eob_pt_32[EOB_PLANE_CTXS]: 7 = DEFAULT_EOB_PT_32_CDF[q.index()],
+        eob_pt_64[EOB_PLANE_CTXS]: 8 = DEFAULT_EOB_PT_64_CDF[q.index()],
+        eob_pt_128[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_128_CDF[q.index()],
+        eob_pt_256[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_256_CDF[q.index()],
+        eob_pt_512[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_512_CDF[q.index()],
+        eob_pt_1024[EOB_PLANE_CTXS]: 9 = DEFAULT_EOB_PT_1024_CDF[q.index()],
+        dc_sign[PLANE_TYPES][DC_SIGN_GROUPS][DC_SIGN_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DC_SIGN_CDF[q.index()],
         coeff_base[TX_SIZE_CONTEXTS][COEFF_BASE_CONTEXTS][COEFF_BASE_TCQ_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_CDF[q.index()],
         coeff_base_ph[COEFF_BASE_PH_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_PH_CDF[q.index()],
         coeff_base_uv[COEFF_BASE_UV_CONTEXTS]: COEFF_BASE_ROW_LEN = DEFAULT_COEFF_BASE_UV_CDF[q.index()],

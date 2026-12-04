@@ -6,6 +6,8 @@
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
 
 use crate::intra::{IntraDcEdge, IntraRectBlockSize};
+#[cfg(target_arch = "x86_64")]
+use crate::wide_kernels::{PaethFn, WideKernels};
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
 pub(crate) const DIV_LUT_BITS: u8 = 7;
@@ -78,6 +80,10 @@ pub(crate) trait IntraLaneSample: ReconSample + crate::SummedSample {
 
     /// Stores eight in-range `u16` lanes.
     fn store8<S: Simd>(simd: S, values: u16x8<S>, output: &mut [Self; 8]);
+
+    /// The PAETH entry of `kernels` for this sample type.
+    #[cfg(target_arch = "x86_64")]
+    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self>;
 }
 
 impl IntraLaneSample for u16 {
@@ -111,6 +117,12 @@ impl IntraLaneSample for u16 {
     #[inline]
     fn store8<S: Simd>(_simd: S, values: u16x8<S>, output: &mut [Self; 8]) {
         values.store_slice(output);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self> {
+        kernels.paeth_u16
     }
 }
 
@@ -147,6 +159,12 @@ impl IntraLaneSample for u8 {
     fn store8<S: Simd>(simd: S, values: u16x8<S>, output: &mut [Self; 8]) {
         let bytes: [u8; 16] = simd.relaxed_narrow_u16x8(values, values).into();
         output.copy_from_slice(&bytes[..8]); // splot-copy-ok: publish eight intra lanes
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self> {
+        kernels.paeth_u8
     }
 }
 
@@ -315,13 +333,14 @@ fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16) -> Option<u32> {
     if samples.len() > 1 << 16 {
         return None;
     }
+    let backend = crate::auto_backend()?;
     if let Some(wide) = T::u16_slice(samples) {
-        return (!crate::sample_range::u16_samples_exceed(wide, max))
-            .then(|| crate::sum_samples(wide, false));
+        return (!crate::sample_range::u16_samples_exceed_with(backend, wide, max))
+            .then(|| crate::sample_range::sum_samples_with(backend, wide, false));
     }
     T::u8_slice(samples)
         .filter(|_| max >= u16::from(u8::MAX))
-        .map(|narrow| crate::sum_samples(narrow, false))
+        .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, false))
 }
 
 /// Validates intra prediction output buffer geometry, returning the required

@@ -22,7 +22,7 @@ use super::super::block_decoded_state::TileBlockDecodedState;
 use super::super::cdf::TileCdfSelector;
 use super::super::cdf::block_context::{
     IntraJointMode, MODE_INDEX_COUNT, ModeIndex, MrlSelection, get_intra_uv_mode_set,
-    reconstruct_y_mode_top_left, reconstruct_y_mode_with_neighbours, supported_chroma_mode,
+    reconstruct_y_mode_top_left, reconstruct_y_mode_with_neighbours, resolve_chroma_mode,
     uv_mode_ctx,
 };
 use super::super::general_intra_block::{
@@ -55,7 +55,7 @@ use crate::pipeline::general_intra::{
     sequence_cfl_ds_filter_index,
 };
 use crate::prediction::intra_edge::IntraEdgeCtx;
-use crate::residual::pipeline::GeneralIntraResidualPlan;
+use crate::residual::pipeline::{GeneralIntraResidualPlan, ResidualPlanInput};
 use crate::tile::block_context::{BlockCtx, ChromaSampling, FrameTileCtx};
 
 /// `CFL_ALPHABET_SIZE` (§ 3): the largest `|CflAlphaU|` and `|CflAlphaV|`.
@@ -387,9 +387,18 @@ pub(super) struct Recon {
     pub(super) leaf: Option<PlannedLeaf>,
     /// The `plan_index` and `units` buffers of the leaf planned before, reused.
     spare_units: (Vec<usize>, Vec<TransformBlock>),
+    spare_plan: Option<GeneralIntraResidualPlan>,
 }
 
 impl Recon {
+    /// Retains the displaced leaf's buffers for the next trial, including after rollback.
+    pub(super) fn set_leaf(&mut self, leaf: Option<PlannedLeaf>) {
+        if let Some(old) = core::mem::replace(&mut self.leaf, leaf) {
+            self.spare_plan = Some(old.plan);
+            self.spare_units = (old.plan_index, old.units);
+        }
+    }
+
     /// A frame of the decoder's geometry: `FrameWidth x FrameHeight`
     /// samples over `MiCols * 4 x MiRows * 4` storage, with the prediction
     /// state of the tile over luma 4x4 `rows` and `cols`.
@@ -437,6 +446,7 @@ impl Recon {
             block_decoded,
             leaf: None,
             spare_units: (Vec::new(), Vec::new()),
+            spare_plan: None,
         })
     }
 }
@@ -455,9 +465,10 @@ impl IntraTileSyntax {
     /// Whether `leaf` may code `fsc_mode` (§ 5.20.5.5 `allow_fsc_intra`).
     #[must_use]
     pub fn fsc_allowed(&self, leaf: &LeafBlock) -> bool {
+        let (n4w, n4h) = leaf_size4(leaf);
         self.tools.fsc_mode
             && !leaf.is_chroma_part()
-            && leaf_size4(leaf).is_ok_and(|(n4w, n4h)| allow_fsc_intra(self.tools.chroma, n4w, n4h))
+            && allow_fsc_intra(self.tools.chroma, n4w, n4h)
     }
 
     /// Whether the planned intra leaf codes `fsc_mode`.
@@ -498,10 +509,9 @@ impl IntraTileSyntax {
         let palette = modes
             .palette
             .and_then(|palette| self.luma_palette(palette).ok());
+        let (n4w, n4h) = leaf_size4(leaf);
         !leaf.is_chroma_part()
-            && leaf_size4(leaf).is_ok_and(|(n4w, n4h)| {
-                dip_mode_info_allowed(self.tools.chroma, modes.y_mode, palette, n4w, n4h)
-            })
+            && dip_mode_info_allowed(self.tools.chroma, modes.y_mode, palette, n4w, n4h)
     }
 
     /// The number of `dip_mode` values.
@@ -528,7 +538,7 @@ impl IntraTileSyntax {
                 None => Ok(()),
             };
         }
-        let ctx = self.intra_neighbours(leaf)?.use_dip_ctx();
+        let ctx = self.intra_neighbours(leaf).use_dip_ctx();
         self.put(
             symbols,
             TileCdfSelector::UseDip { ctx },
@@ -566,7 +576,7 @@ impl IntraTileSyntax {
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
         let (mode_idx, _) = self.y_mode_index(leaf, modes)?;
-        let ctx = self.y_mode_ctx(leaf)?;
+        let ctx = self.y_mode_ctx(leaf);
         let dpcm = self.tools.lossless && self.write_use_dpcm_y(symbols)?;
         if dpcm {
             self.write_dpcm_mode_y(symbols)?;
@@ -596,7 +606,7 @@ impl IntraTileSyntax {
         }
         if self.fsc_allowed(leaf) {
             let ctx = if !self.inter_frame() || !leaf.frontier.is_mixed_region() {
-                self.intra_neighbours(leaf)?.fsc_mode_ctx()
+                self.intra_neighbours(leaf).fsc_mode_ctx()
             } else {
                 INTER_FSC_MODE_CONTEXT
             };
@@ -611,7 +621,7 @@ impl IntraTileSyntax {
         }
         self.mrl_selection(modes)?;
         if self.tools.enable_mrls && modes.y_mode.is_directional() {
-            let neighbours = self.intra_neighbours(leaf)?;
+            let neighbours = self.intra_neighbours(leaf);
             let ctx = neighbours.mrl_index_ctx();
             self.put(
                 symbols,
@@ -715,9 +725,12 @@ impl IntraTileSyntax {
             } else {
                 modes.fsc
             };
-        let mut plan = if leaf.is_chroma_part() {
+        let input = if leaf.is_chroma_part() {
             let chroma = chroma.ok_or(EncoderSyntaxError::Unsupported("chroma-part plan"))?;
-            GeneralIntraResidualPlan::chroma(block_ctx, chroma, lossless_chroma_fsc)
+            ResidualPlanInput::Chroma {
+                chroma_plan: chroma,
+                lossless_luma_fsc: lossless_chroma_fsc,
+            }
         } else {
             let luma = rect_luma_plan(&block_modes, &block_ctx, self.tools.tcq, self.sb_size4)
                 .map_err(rule("luma plan"))?;
@@ -730,16 +743,17 @@ impl IntraTileSyntax {
             } else {
                 None
             };
-            GeneralIntraResidualPlan::rect(
-                block_ctx,
-                luma,
-                chroma,
-                modes.fsc,
-                lossless_tx_size,
-                self.tools.lossless,
-            )
-        }
-        .map_err(rule("residual plan"))?;
+            ResidualPlanInput::Rect {
+                luma_plan: luma,
+                chroma_plan: chroma,
+                luma_fsc_mode: modes.fsc,
+                luma_lossless_tx_size: lossless_tx_size,
+                lossless: self.tools.lossless,
+            }
+        };
+        let mut plan =
+            GeneralIntraResidualPlan::collect(self.recon.spare_plan.take(), block_ctx, input)
+                .map_err(rule("residual plan"))?;
         if let Some(tx_size) = self.partitioned_tx_size(leaf, partition)? {
             plan.partition_luma(tx_size, partition)
                 .map_err(rule("transform partition"))?;
@@ -802,14 +816,14 @@ impl IntraTileSyntax {
             plan_index.push(index);
             units.push(unit);
         }
-        let (above_smooth, left_smooth) = self.intra_neighbours(leaf)?.smoothness();
+        let (above_smooth, left_smooth) = self.intra_neighbours(leaf).smoothness();
         let chroma_ref = leaf.frontier.chroma_ref_geometry();
         let (chroma_above_smooth, chroma_left_smooth) = self
             .mi_sizes
             .uv_edges(chroma_ref.row(), chroma_ref.col())
             .smoothness();
         let planned = units.clone();
-        let replaced = self.recon.leaf.replace(PlannedLeaf {
+        self.recon.set_leaf(Some(PlannedLeaf {
             plan,
             palette,
             units,
@@ -823,10 +837,7 @@ impl IntraTileSyntax {
                 chroma_left_smooth,
             },
             luma_context: luma_transform_type_context(&block_modes),
-        });
-        if let Some(old) = replaced {
-            self.recon.spare_units = (old.plan_index, old.units);
-        }
+        }));
         Ok(planned)
     }
 
@@ -1000,18 +1011,18 @@ impl IntraTileSyntax {
         let leaf = leaf.as_ref().ok_or(NO_LEAF)?;
         let [u_index, v_index] = [leaf.plan_index(u_index)?, leaf.plan_index(v_index)?];
         let _quant = self.tools.quant_scopes();
-        self.backend
-            .enter(PairScope {
-                plan: &leaf.plan,
-                units: [(u_index, u_levels, u_eob), (v_index, v_levels, v_eob)],
-                tx_cctx: (u.tx_type as usize, usize::from(u.cctx)),
+        leaf.plan
+            .reconstruct_cctx_pair(
+                self.backend,
+                [(u_index, u_levels, u_eob), (v_index, v_levels, v_eob)],
+                (u.tx_type as usize, usize::from(u.cctx)),
                 scratch,
                 workspace,
                 block_decoded,
-                qindex: self.tools.qindex,
-                intra_edge: leaf.intra_edge,
-                luma_context: leaf.luma_context,
-            })
+                self.tools.qindex,
+                leaf.intra_edge,
+                leaf.luma_context,
+            )
             .map_err(rule("CCTX reconstruction"))
     }
 
@@ -1048,9 +1059,8 @@ impl IntraTileSyntax {
         )
         .map_err(rule("leaf publication"))?;
         DecodedLeafPublication::new(leaf.call, leaf.call.b_size, self.sb_size4 - 1)
-            .publish_block_decoded(&mut self.recon.block_decoded)
-            .map_err(rule("BlockDecoded update"))?;
-        self.recon.leaf = None;
+            .publish_block_decoded(&mut self.recon.block_decoded);
+        self.recon.set_leaf(None);
         self.publish_inter_neighbours(leaf)
     }
 
@@ -1102,21 +1112,21 @@ impl IntraTileSyntax {
         };
         let _quant = self.tools.quant_scopes();
         let unit_index = leaf.plan_index(index)?;
-        self.backend
-            .enter(UnitScope {
-                plan: &leaf.plan,
+        leaf.plan
+            .reconstruct_unit(
+                self.backend,
                 unit_index,
                 quant,
                 eob,
-                block_meta: (tx_type as usize, use_tcq, ist),
+                (tx_type as usize, use_tcq, ist),
                 palette_map,
                 scratch,
                 workspace,
                 block_decoded,
-                quant_lossless: (self.tools.qindex, self.tools.lossless),
-                intra_edge: leaf.intra_edge,
-                luma_context: leaf.luma_context,
-            })
+                (self.tools.qindex, self.tools.lossless),
+                leaf.intra_edge,
+                leaf.luma_context,
+            )
             .map_err(rule("reconstruction"))
     }
 
@@ -1248,9 +1258,9 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         modes: IntraModes,
     ) -> Result<(usize, IntraJointMode)> {
-        let (n4w, n4h) = leaf_size4(leaf)?;
-        let top_left = self.y_mode_ctx(leaf)? == 0;
-        let neighbours = self.intra_neighbours(leaf)?.joint_modes();
+        let (n4w, n4h) = leaf_size4(leaf);
+        let top_left = self.y_mode_ctx(leaf) == 0;
+        let neighbours = self.intra_neighbours(leaf).joint_modes();
         let key = (top_left, neighbours, n4w, n4h);
         let table = &mut self.y_mode_table;
         if table.key != Some(key) {
@@ -1379,11 +1389,11 @@ fn block_modes(
     let chroma = match modes.uv_mode {
         ChromaMode::Intra(uv_mode) => {
             let symbol = uv_mode_symbol(modes.y_mode, uv_mode)?;
+            let (coeff_uv_mode, mode) = resolve_chroma_mode(modes.y_mode, symbol)
+                .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?;
             GeneralIntraChromaBlockMode::Prediction {
-                mode: supported_chroma_mode(modes.y_mode, symbol)
-                    .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?,
-                coeff_uv_mode: get_intra_uv_mode_set(modes.y_mode, symbol)
-                    .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?,
+                mode,
+                coeff_uv_mode,
                 dpcm: None,
             }
         }
@@ -1411,20 +1421,16 @@ fn uv_mode_symbol(y_mode: IntraMode, uv_mode: IntraMode) -> Result<u8> {
 
 impl IntraTileSyntax {
     /// The intra neighbour facts the mode syntax of `leaf` reads.
-    pub(super) fn intra_neighbours(&self, leaf: &LeafBlock) -> Result<IntraNeighbours> {
-        let (n4w, n4h) = leaf_size4(leaf)?;
-        Ok(self
-            .mi_sizes
-            .intra_neighbours(leaf.frontier.r, leaf.frontier.c, n4w, n4h))
+    pub(super) fn intra_neighbours(&self, leaf: &LeafBlock) -> IntraNeighbours {
+        let (n4w, n4h) = leaf_size4(leaf);
+        self.mi_sizes
+            .intra_neighbours(leaf.frontier.r, leaf.frontier.c, n4w, n4h)
     }
 }
 
-fn leaf_size4(leaf: &LeafBlock) -> Result<(usize, usize)> {
+const fn leaf_size4(leaf: &LeafBlock) -> (usize, usize) {
     let size = leaf.frontier.b_size;
-    Ok((
-        size.num_4x4_wide().map_err(rule("block size"))?,
-        size.num_4x4_high().map_err(rule("block size"))?,
-    ))
+    (size.num_4x4_wide(), size.num_4x4_high())
 }
 
 fn literal(symbols: &mut impl SymbolSink, value: usize, bits: u32) -> Result<()> {
@@ -1438,84 +1444,4 @@ fn plane_id(plane: usize) -> Result<PlaneId> {
         .get(plane)
         .copied()
         .ok_or(EncoderSyntaxError::Unsupported("plane index"))
-}
-
-struct PairScope<'a> {
-    plan: &'a crate::residual::pipeline::GeneralIntraResidualPlan,
-    units: [(usize, &'a [i32], usize); 2],
-    tx_cctx: (usize, usize),
-    scratch: &'a mut crate::pipeline::general_intra::GeneralIntraReconScratch<u16>,
-    workspace: &'a mut CurrentFrameWorkspace<u16>,
-    block_decoded: &'a crate::bitstream::tile_payload::TileBlockDecodedState,
-    qindex: u32,
-    intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
-    luma_context: LumaTransformTypeContext,
-}
-
-impl
-    splot_core::simd::SimdScope<
-        core::result::Result<(), crate::bitstream::tile_payload::GeneralIntraResidualError>,
-    > for PairScope<'_>
-{
-    fn run<B: splot_core::simd::SimdBackend>(
-        self,
-        backend: B,
-    ) -> core::result::Result<(), crate::bitstream::tile_payload::GeneralIntraResidualError> {
-        self.plan.reconstruct_cctx_pair(
-            backend.narrow(),
-            self.units,
-            self.tx_cctx,
-            self.scratch,
-            self.workspace,
-            self.block_decoded,
-            self.qindex,
-            self.intra_edge,
-            self.luma_context,
-        )
-    }
-}
-
-struct UnitScope<'a> {
-    plan: &'a crate::residual::pipeline::GeneralIntraResidualPlan,
-    unit_index: usize,
-    quant: &'a [i32],
-    eob: usize,
-    block_meta: (
-        usize,
-        bool,
-        Option<crate::bitstream::tile_payload::IntraIstSyntax>,
-    ),
-    palette_map: Option<&'a [u8]>,
-    scratch: &'a mut crate::pipeline::general_intra::GeneralIntraReconScratch<u16>,
-    workspace: &'a mut CurrentFrameWorkspace<u16>,
-    block_decoded: &'a crate::bitstream::tile_payload::TileBlockDecodedState,
-    quant_lossless: (u32, bool),
-    intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
-    luma_context: LumaTransformTypeContext,
-}
-
-impl
-    splot_core::simd::SimdScope<
-        core::result::Result<(), crate::bitstream::tile_payload::GeneralIntraResidualError>,
-    > for UnitScope<'_>
-{
-    fn run<B: splot_core::simd::SimdBackend>(
-        self,
-        backend: B,
-    ) -> core::result::Result<(), crate::bitstream::tile_payload::GeneralIntraResidualError> {
-        self.plan.reconstruct_unit(
-            backend.narrow(),
-            self.unit_index,
-            self.quant,
-            self.eob,
-            self.block_meta,
-            self.palette_map,
-            self.scratch,
-            self.workspace,
-            self.block_decoded,
-            self.quant_lossless,
-            self.intra_edge,
-            self.luma_context,
-        )
-    }
 }

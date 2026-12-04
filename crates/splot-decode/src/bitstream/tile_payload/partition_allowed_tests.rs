@@ -39,29 +39,38 @@ fn valid_index(result: Option<BlockSize>) -> Option<usize> {
 #[test]
 fn get_plane_residual_size_matches_spec_sentinel_cases() {
     assert_eq!(
-        valid_index(
-            get_plane_residual_size(BlockSize::new(BLOCK_4X4).unwrap(), 1, true, false).unwrap()
-        ),
+        valid_index(get_plane_residual_size(
+            BlockSize::new(BLOCK_4X4).unwrap(),
+            1,
+            true,
+            false
+        )),
         Some(BLOCK_4X4)
     );
     assert_eq!(
-        get_plane_residual_size(BlockSize::new(BLOCK_4X8).unwrap(), 1, true, false).unwrap(),
+        get_plane_residual_size(BlockSize::new(BLOCK_4X8).unwrap(), 1, true, false),
         None
     );
     assert_eq!(
-        valid_index(
-            get_plane_residual_size(BlockSize::new(BLOCK_4X16).unwrap(), 1, true, true).unwrap()
-        ),
+        valid_index(get_plane_residual_size(
+            BlockSize::new(BLOCK_4X16).unwrap(),
+            1,
+            true,
+            true
+        )),
         Some(BLOCK_4X8)
     );
     assert_eq!(
-        get_plane_residual_size(BlockSize::new(BLOCK_64X128).unwrap(), 1, true, false).unwrap(),
+        get_plane_residual_size(BlockSize::new(BLOCK_64X128).unwrap(), 1, true, false),
         None
     );
     assert_eq!(
-        valid_index(
-            get_plane_residual_size(BlockSize::new(BLOCK_64X128).unwrap(), 1, true, true,).unwrap()
-        ),
+        valid_index(get_plane_residual_size(
+            BlockSize::new(BLOCK_64X128).unwrap(),
+            1,
+            true,
+            true,
+        )),
         Some(10)
     );
 }

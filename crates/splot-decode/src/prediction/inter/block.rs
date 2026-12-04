@@ -28,8 +28,8 @@ use splot_recon::{
 use super::find_mv_stack::{
     BlockNeighbourContext, BlockPrecisionRecord, INTRABC_REF_FRAME, MotionMode, MvBlockContext,
     NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax, NeighbourGridMode, NeighbourMvGrid, TIP_REF_FRAME,
-    TemporalMotionBlock, TemporalMotionField, TemporalMvContext, TemporalProjectionConfig,
-    TipReferencePair, ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx,
+    TemporalMotionBlock, TemporalMotionField, TemporalMvContext, TemporalMvView,
+    TemporalProjectionConfig, TipReferencePair, ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx,
     find_compound_mv_stack_upto, find_mode_ctx, find_mode_ctx_with_tip, find_mv_stack_upto,
     new_mv_ctx_from_neighbours, ref_count_ctx, warp_ctx_from_neighbours, warp_predicted_mv,
 };
@@ -193,7 +193,7 @@ pub(crate) struct InterDecodeScratch<T: ReconSample> {
     /// One record set per frame in flight, so none is dropped and rebuilt.
     frame_filter_records: Vec<crate::filters::wienerns_lr::FrameFilterRecords>,
     /// The payload plan's framing, work units and tile CDFs, kept across frames.
-    pub(in crate::prediction::inter) payload: crate::bitstream::tile_payload::TilePayloadScratch,
+    pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
     /// The fused walk's initial CDF cell, reset in place for each frame.
     pub(in crate::prediction::inter) initial_cdfs: Option<Arc<FrameCdfSubset>>,
     /// The TIP output walk's scratch, kept across frames.
@@ -221,9 +221,18 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         records
     }
 
+    pub(crate) fn buffers(&self) -> Option<&Arc<crate::support::decode_buffers::DecodeBuffers>> {
+        self.buffers.as_ref()
+    }
+
     pub(crate) fn pooled_planes(&self) -> splot_recon::FramePlaneSamples<T> {
         splot_recon::FramePlaneSamples::default()
             .with_pool(self.buffers.as_ref().map(|buffers| buffers.planes()))
+    }
+
+    /// The kernels this decode selected, for the workspaces it opens.
+    pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
+        crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
     /// Names the pool this decode's workspaces retire into.
@@ -334,8 +343,9 @@ pub(crate) fn derive_inter_block_setup(
     ref_frame_idx: &[u32],
     reference: &ReferenceMetadata,
     deferred_motion: bool,
+    cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
     products: &mut super::FrameProductWriters,
-    cdef_grid_values: Vec<Option<usize>>,
+    cdef_grid_values: Vec<u8>,
 ) -> Result<InterBlockSetup> {
     let InterBlockFacts {
         geometry,
@@ -377,7 +387,7 @@ pub(crate) fn derive_inter_block_setup(
         geometry.motion_field_header(&derived_order_hints)
     } else {
         geometry
-            .new_motion_field(&derived_order_hints)
+            .new_motion_field(&derived_order_hints, cell_pool)
             .ok_or(inter_allocation!("inter temporal motion field"))?
     };
     let motion_layout = motion_field.layout();
@@ -537,8 +547,8 @@ fn finish_frame_cdfs(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn decode_inter_blocks<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn decode_inter_blocks<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     scratch: &mut InterDecodeScratch<T>,
     mut tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
     sequence: &SequenceHeader,
@@ -561,6 +571,10 @@ pub(crate) fn decode_inter_blocks<B: splot_core::simd::SimdBackend, T: ReconSamp
         ref_frame_idx,
         reference,
         false,
+        scratch
+            .buffers
+            .as_ref()
+            .map(|buffers| Arc::clone(buffers.temporal_cells())),
         products,
         core::mem::take(&mut records.cdef_grid_values),
     )?;
@@ -592,6 +606,9 @@ pub(crate) fn decode_inter_blocks<B: splot_core::simd::SimdBackend, T: ReconSamp
         .as_ref()
         .and_then(crate::block_evidence::BlockEvidenceState::stage_capture)
         .map(crate::block_evidence::stages::ReconStageScope::install);
+    if let Some(buffers) = scratch.buffers.as_ref() {
+        products.set_segment_id_pool(Arc::clone(buffers.segment_id_cells()));
+    }
     let segment_ids = if previous.is_some() {
         None
     } else {
@@ -696,6 +713,7 @@ fn final_segment_ids<'a>(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn frame_segment_id_map(mi_rows: usize, mi_cols: usize) -> Result<FrameSegmentIdMap> {
     FrameSegmentIdMap::new(mi_rows, mi_cols).map_err(|error| segment_map_error(&error))
 }
@@ -761,9 +779,9 @@ pub(crate) struct TemporalPrelude {
 }
 
 impl TemporalPrelude {
-    fn run<'a, B: splot_core::simd::SimdBackend>(
+    fn run<'a>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         temporal_context: &'a mut TemporalMvContext,
         core: &FrameHeaderCore,
         ref_frame_idx: &[u32],
@@ -867,8 +885,8 @@ fn scheduled_motion_field_inputs(
 /// The driver derives the TIP reference pair once and passes that exact pair to
 /// both the entropy pass and this prelude.
 #[expect(clippy::too_many_arguments)]
-fn frame_temporal_context<'a, B: splot_core::simd::SimdBackend>(
-    backend: B,
+fn frame_temporal_context<'a>(
+    backend: splot_core::simd::SimdBackend,
     temporal_context: &'a mut TemporalMvContext,
     core: &FrameHeaderCore,
     sb_h4: usize,
@@ -1333,14 +1351,8 @@ fn decode_block(
         work_unit.mi_row_range().start as usize,
         work_unit.mi_col_range().start as usize,
     );
-    let n4w = frontier
-        .b_size
-        .num_4x4_wide()
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
-    let n4h = frontier
-        .b_size
-        .num_4x4_high()
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+    let n4w = frontier.b_size.num_4x4_wide();
+    let n4h = frontier.b_size.num_4x4_high();
     let mi_row = frontier.r;
     let mi_col = frontier.c;
     let mut block_ctx = MvBlockContext {
@@ -2172,7 +2184,7 @@ fn finish_inter_leaf(
         (n4w, n4h),
         sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
         block,
-    )?;
+    );
     let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, flags);
     let index = slots.len() as u32;
     slots.extend(core::iter::once_with(|| {
@@ -2236,8 +2248,10 @@ mod deferred_recon;
 pub(super) mod encoder_leaf;
 mod filter_records;
 mod frame_parse;
-pub(in crate::prediction::inter) use frame_parse::prepare_scheduled_recon;
 pub(crate) use frame_parse::{InterFrameParse, InterFrameParser, PendingFilterAttach};
+pub(in crate::prediction::inter) use frame_parse::{
+    PausedTile, TileParseStep, prepare_scheduled_recon,
+};
 pub(crate) use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
 mod bawp_syntax;
 mod interintra;

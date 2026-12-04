@@ -19,11 +19,12 @@ use splot_core::write::BitWriter;
 use splot_core::write::global_motion::write_global_param;
 use splot_recon::{
     BitDepth, InterpolationFilter, ReferencePlaneView, SubpelPredictParams, WarpPredictBlockParams,
-    subpel_predict_block_into, warp_predict_block_into, warp_shear_is_valid,
+    subpel_predict_block_into_with, warp_predict_block_into_with, warp_shear_is_valid,
 };
 
 use crate::global_motion::{
     ALPHA_MAX, ALPHA_STEP, MIN_PAIRS, MIN_TEXTURE, PREC, Pair, TRANS_MAX, TRANS_STEP, sampler,
+    select_inliers,
 };
 use crate::lookahead::BlockMotion;
 
@@ -83,7 +84,7 @@ pub(crate) fn estimate(
             }
         }
     }
-    let inliers = ransac(&pairs, seed)?;
+    let inliers = ransac(pairs, seed)?;
     let bits = |params: &[i32; 6]| param_bits(params).map(|b| b * sad_per_bit / 256);
     let zero = warp_sad(frames, &IDENTITY)?;
     let n = inliers.len() as f64;
@@ -180,7 +181,7 @@ fn block_sad(
         last_y: frames.height as i32 - 1,
         bit_depth: frames.bit_depth,
     };
-    subpel_predict_block_into(&view, &params, predicted).ok()?;
+    subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
     let rows = frames.current[y * frames.width..].chunks(frames.width);
     let sad = rows
         .zip(predicted.chunks_exact(side))
@@ -221,7 +222,14 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
                 last_y: frames.height as i32 - 1,
                 bit_depth: frames.bit_depth,
             };
-            warp_predict_block_into(&view, &block, false, &mut predicted).ok()?;
+            warp_predict_block_into_with(
+                crate::simd_backend()?,
+                &view,
+                &block,
+                false,
+                &mut predicted,
+            )
+            .ok()?;
             for (r, pred) in predicted.chunks_exact(8).enumerate() {
                 let row = &frames.current[(y + r) * frames.width + x..][..8];
                 for (&a, &b) in row.iter().zip(pred) {
@@ -235,10 +243,7 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
 
 /// The inliers of the `ROTZOOM` or `AFFINE` hypothesis that most pairs fit;
 /// `None` with too few pairs.
-fn ransac(pairs: &[Pair], seed: u64) -> Option<Vec<Pair>> {
-    if pairs.len() < MIN_PAIRS {
-        return None;
-    }
+fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
     let mut next = sampler(seed);
     let fits = |model: &Model, &[x, y, u, v]: &Pair| {
         let (eu, ev) = (
@@ -247,25 +252,20 @@ fn ransac(pairs: &[Pair], seed: u64) -> Option<Vec<Pair>> {
         );
         eu * eu + ev * ev <= INLIER_SAMPLES * INLIER_SAMPLES
     };
-    let mut best: Option<(usize, Model)> = None;
-    for _ in 0..ITERATIONS {
-        let picked = [next(pairs.len()), next(pairs.len()), next(pairs.len())].map(|i| pairs[i]);
-        for model in [
-            least_squares(&picked[..2], true),
-            least_squares(&picked, false),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let count = pairs.iter().filter(|pair| fits(&model, pair)).count();
-            if best.is_none_or(|(most, _)| count > most) {
-                best = Some((count, model));
-            }
-        }
-    }
-    let (_, model) = best?;
-    let inliers: Vec<Pair> = pairs.iter().copied().filter(|p| fits(&model, p)).collect();
-    (inliers.len() >= MIN_PAIRS).then_some(inliers)
+    select_inliers(
+        pairs,
+        ITERATIONS,
+        |pairs| {
+            let picked =
+                [next(pairs.len()), next(pairs.len()), next(pairs.len())].map(|i| pairs[i]);
+            [
+                least_squares(&picked[..2], true),
+                least_squares(&picked, false),
+            ]
+        },
+        fits,
+    )
+    .filter(|inliers| inliers.len() >= MIN_PAIRS)
 }
 
 /// The least-squares `ROTZOOM` (with `rotzoom`) or `AFFINE` model of

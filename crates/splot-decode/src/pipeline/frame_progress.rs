@@ -284,6 +284,7 @@ pub(crate) struct PublishedPlane<'a, T> {
     pub(crate) samples: &'a [T],
     pub(crate) stride: usize,
     pub(crate) size: PlaneSize,
+    pub(crate) rows: usize,
 }
 
 /// One pending frame's filtered workspace and its published-row watermark.
@@ -325,6 +326,21 @@ impl<T: ReconSample> FrameProgress<T> {
         &self,
     ) -> Option<&std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>> {
         self.buffers.as_ref()
+    }
+
+    /// The kernels of the decode this frame belongs to.
+    pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
+        crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
+    }
+
+    /// The decoded frame geometry of this progress owner's workspace.
+    pub(crate) const fn info(&self) -> DecodedFrameInfo {
+        self.info
+    }
+
+    /// The storage sizes of this progress owner's Y, U and V planes.
+    pub(crate) fn plane_storage_sizes(&self) -> [Option<PlaneSize>; 3] {
+        self.planes.map(|plane| plane.map(|storage| storage.size))
     }
 
     /// Opens the workspace one pending frame's filter phase filters in place
@@ -374,6 +390,7 @@ impl<T: ReconSample> FrameProgress<T> {
         Self::from_workspace(
             CurrentFrameWorkspace::new_recycled_from(
                 info,
+                splot_recon::KernelSelection::default(),
                 &mut splot_recon::FramePlaneSamples::default(),
             )?,
             None,
@@ -559,6 +576,7 @@ impl<T: ReconSample> FrameProgress<T> {
             samples,
             stride: storage.stride,
             size: storage.size,
+            rows,
         })
     }
 
@@ -953,7 +971,12 @@ impl<T: ReconSample> FrontierRows<T> {
             })
         });
         self.commit_start = starts;
-        let band = CurrentFrameWorkspace::lend_band(self.progress.info, planes, scratch)?;
+        let band = CurrentFrameWorkspace::lend_band(
+            self.progress.info,
+            self.progress.kernels(),
+            planes,
+            scratch,
+        )?;
         self.commit_lease = band.lent_luma_addr();
         Ok(band)
     }

@@ -104,7 +104,7 @@ pub(super) struct TrajectoryMotionField {
 impl TrajectoryMotionField {
     pub(super) fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, PackedTrajectoryMv::INVALID)?;
+            allocate_temporal_grid(mi_rows, mi_cols, PackedTrajectoryMv::INVALID, None)?;
         Some(Self {
             width8,
             height8,
@@ -190,6 +190,7 @@ impl TrajectoryState {
     }
 
     /// Reads one reference's trajectory vector at a whole-field cell.
+    #[inline]
     pub(super) fn trajectory_cell(
         &self,
         reference: usize,
@@ -320,7 +321,7 @@ impl TrajectoryState {
             scratch.reset(cells, reference_count)?;
         }
         let fields = grids.fields.next().unwrap_or_default();
-        Some(grids.band(fields, scratch, 0, cells))
+        grids.band(fields, scratch, 0, cells)
     }
 }
 
@@ -372,7 +373,7 @@ impl<'a> TrajectoryGrids<'a> {
         let cells = rows.checked_mul(self.width8)?;
         scratch.reset(cells, self.reference_count)?;
         let fields = self.fields.next().unwrap_or_default();
-        Some(self.band(fields, scratch, row_base, cells))
+        self.band(fields, scratch, row_base, cells)
     }
 
     fn band<'s>(
@@ -381,11 +382,13 @@ impl<'a> TrajectoryGrids<'a> {
         scratch: &'s mut OwnedTrajectoryScratch,
         row_base: usize,
         cells: usize,
-    ) -> TrajectoryBand<'s> {
-        TrajectoryBand {
+    ) -> Option<TrajectoryBand<'s>> {
+        let total = cells.checked_mul(self.reference_count)?;
+        let positions = scratch.positions.get_mut(..total)?;
+        Some(TrajectoryBand {
             fields,
             reference_count: self.reference_count,
-            positions: &mut scratch.positions,
+            positions,
             cells,
             epoch: scratch.epoch,
             row_base,
@@ -396,14 +399,13 @@ impl<'a> TrajectoryGrids<'a> {
             unit_shift: self.unit_size8.trailing_zeros(),
             width8: self.width8,
             height8: self.height8,
-        }
+        })
     }
 }
 
-pub(super) struct OwnedTrajectoryBand {
+pub(super) struct OwnedTrajectoryBand<'s> {
     fields: Vec<PackedTrajectoryMv>,
-    positions: Vec<TrajectoryPositions>,
-    epoch: u8,
+    scratch: &'s mut OwnedTrajectoryScratch,
     cells_per_reference: usize,
     reference_count: usize,
     row_base: usize,
@@ -415,7 +417,7 @@ pub(super) struct OwnedTrajectoryBand {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct OwnedTrajectoryScratch {
+pub(crate) struct OwnedTrajectoryScratch {
     pub(super) positions: Vec<TrajectoryPositions>,
     /// Stamps this band's position records, so a new band clears them by
     /// moving to the next epoch instead of rewriting every record.
@@ -423,34 +425,55 @@ pub(super) struct OwnedTrajectoryScratch {
 }
 
 impl OwnedTrajectoryScratch {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.positions
+            .capacity()
+            .saturating_mul(core::mem::size_of::<TrajectoryPositions>())
+    }
+
     /// Clears the scratch for a band of `cells` cells per reference.
-    fn reset(&mut self, cells: usize, reference_count: usize) -> Option<()> {
+    pub(super) fn reset(&mut self, cells: usize, reference_count: usize) -> Option<()> {
         let total = cells.checked_mul(reference_count)?;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.positions.fill(TrajectoryPositions::EMPTY);
             self.epoch = 1;
         }
-        self.positions
-            .try_reserve_exact(total.saturating_sub(self.positions.len()))
-            .ok()?;
-        self.positions.resize(total, TrajectoryPositions::EMPTY);
+        if total > self.positions.len() {
+            self.positions
+                .try_reserve_exact(total - self.positions.len())
+                .ok()?;
+            self.positions.resize(total, TrajectoryPositions::EMPTY);
+        }
         Some(())
     }
 }
 
 #[derive(Debug)]
-pub(super) struct OwnedTrajectoryFields {
+pub(crate) struct OwnedTrajectoryFields {
     cells: Vec<PackedTrajectoryMv>,
     rows: GridRows,
 }
 
 impl OwnedTrajectoryFields {
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.cells
+            .capacity()
+            .saturating_mul(core::mem::size_of::<PackedTrajectoryMv>())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.cells.clear();
         self.rows.reference_count = 0;
     }
 
+    #[cfg(test)]
+    pub(super) fn cells_ptr(&self) -> *const PackedTrajectoryMv {
+        self.cells.as_ptr()
+    }
+
     /// One reference's trajectory vector at a whole-field cell of this band.
+    #[inline]
     pub(super) fn cell(&self, reference: usize, y8: usize, x8: usize) -> Option<MotionVector> {
         self.rows.cell(&self.cells, reference, y8, x8)
     }
@@ -538,7 +561,7 @@ impl GridRows {
     }
 }
 
-impl OwnedTrajectoryBand {
+impl<'s> OwnedTrajectoryBand<'s> {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         width8: usize,
@@ -549,7 +572,7 @@ impl OwnedTrajectoryBand {
         step: usize,
         unit_size8: usize,
         fields: Option<OwnedTrajectoryFields>,
-        scratch: &mut OwnedTrajectoryScratch,
+        scratch: &'s mut OwnedTrajectoryScratch,
     ) -> crate::Result<Self> {
         if reference_count > MAX_TRAJECTORY_REFERENCES {
             return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
@@ -579,8 +602,7 @@ impl OwnedTrajectoryBand {
             .ok_or_else(allocation)?;
         Ok(Self {
             fields,
-            positions: core::mem::take(&mut scratch.positions),
-            epoch: scratch.epoch,
+            scratch,
             cells_per_reference: cell_count,
             reference_count,
             row_base,
@@ -594,12 +616,16 @@ impl OwnedTrajectoryBand {
 
     pub(super) fn as_band(&mut self) -> TrajectoryBand<'_> {
         let unit_mask = self.unit_size8 - 1;
+        let total = self
+            .cells_per_reference
+            .saturating_mul(self.reference_count)
+            .min(self.scratch.positions.len());
         TrajectoryBand {
             fields: &mut self.fields,
             reference_count: self.reference_count,
-            positions: &mut self.positions,
+            positions: &mut self.scratch.positions[..total],
             cells: self.cells_per_reference,
-            epoch: self.epoch,
+            epoch: self.scratch.epoch,
             row_base: self.row_base,
             step: self.step,
             step_mask: self.step - 1,
@@ -611,8 +637,7 @@ impl OwnedTrajectoryBand {
         }
     }
 
-    pub(super) fn finish(mut self, scratch: &mut OwnedTrajectoryScratch) -> OwnedTrajectoryFields {
-        scratch.positions = core::mem::take(&mut self.positions);
+    pub(super) fn finish(mut self) -> OwnedTrajectoryFields {
         OwnedTrajectoryFields {
             cells: core::mem::take(&mut self.fields),
             rows: GridRows {
@@ -687,6 +712,11 @@ impl TrajectoryBand<'_> {
     fn positions_at_slot(&self, slot: usize) -> Option<TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
         (slots.epoch == self.epoch && slots.mask != 0).then_some(*slots)
+    }
+
+    #[cfg(test)]
+    pub(super) fn position_slots_len(&self) -> usize {
+        self.positions.len()
     }
 
     #[cfg(test)]

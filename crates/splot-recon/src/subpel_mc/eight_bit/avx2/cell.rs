@@ -101,7 +101,7 @@ fn reads<const W: usize>(
     bounds: [i32; 4],
 ) -> Option<(Reads, bool)> {
     let [stride, .., len] = geometry;
-    if window.w != W || !is_cell(W, W, window.horizontal, window.vertical) {
+    if usize::from(window.w) != W || !is_cell(W, W, window.horizontal, window.vertical) {
         return None;
     }
     u32::try_from(len).ok()?;
@@ -345,9 +345,11 @@ fearless_simd::kernel!(
         output: &mut [u8],
         stride: usize,
     ) -> bool {
-        let size = windows[0].w;
+        let size = usize::from(windows[0].w);
         let fits = (size - 1) * stride + size <= output.len() && stride >= size;
-        let Some(stride) = output_stride(stride).filter(|_| fits && windows[1].w == size) else {
+        let Some(stride) =
+            output_stride(stride).filter(|_| fits && usize::from(windows[1].w) == size)
+        else {
             return false;
         };
         if size == 4 {

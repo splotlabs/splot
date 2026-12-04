@@ -6,7 +6,7 @@ use super::*;
 fn cdef_state(rows: usize, cols: usize, sb_size4: usize) -> CdefState {
     CdefState {
         window: UnitWindow::frame(rows, cols),
-        values: vec![None; rows * cols],
+        values: vec![CDEF_UNIT_UNSET; rows * cols],
         sb_size4,
     }
 }
@@ -18,21 +18,21 @@ fn cdef_index0_context_uses_zero_strength_neighbours_in_same_superblock() {
     assert_eq!(state.cdef_index0_ctx_at(0, 0, 0, 0).unwrap(), 0);
 
     let left = state.index(0, 0).unwrap();
-    state.values[left] = Some(0);
+    state.values[left] = 0;
     assert_eq!(state.cdef_index0_ctx_at(0, 16, 0, 0).unwrap(), 2);
 
     let above = state.index(0, 1).unwrap();
-    state.values[above] = Some(0);
+    state.values[above] = 0;
     let left = state.index(1, 0).unwrap();
-    state.values[left] = Some(0);
+    state.values[left] = 0;
     assert_eq!(state.cdef_index0_ctx_at(16, 16, 0, 0).unwrap(), 3);
 
-    state.values[left] = Some(2);
+    state.values[left] = 2;
     assert_eq!(state.cdef_index0_ctx_at(16, 16, 0, 0).unwrap(), 1);
 
     let mut state = cdef_state(4, 4, 32);
     let above = state.index(1, 1).unwrap();
-    state.values[above] = Some(0);
+    state.values[above] = 0;
     assert_eq!(state.cdef_index0_ctx_at(32, 16, 0, 0).unwrap(), 0);
 }
 
@@ -46,7 +46,7 @@ fn cdef_index0_context_uses_the_frame_superblock_size() {
         let mut state =
             CdefState::new_reusing(64, 64, &sequence, frame_is_intra, Vec::new()).unwrap();
         let above = state.index(1, 2).unwrap();
-        state.values[above] = Some(0);
+        state.values[above] = 0;
         assert_eq!(state.cdef_index0_ctx_at(32, 32, 0, 0).unwrap(), expected);
     }
 }
@@ -55,13 +55,13 @@ fn cdef_index0_context_uses_the_frame_superblock_size() {
 fn cdef_index0_context_stops_at_tile_start() {
     let mut state = cdef_state(4, 4, 32);
     let left = state.index(0, 0).unwrap();
-    state.values[left] = Some(0);
+    state.values[left] = 0;
     let above = state.index(0, 1).unwrap();
-    state.values[above] = Some(0);
+    state.values[above] = 0;
 
     assert_eq!(state.cdef_index0_ctx_at(0, 16, 0, 16).unwrap(), 0);
     let left = state.index(1, 0).unwrap();
-    state.values[left] = Some(0);
+    state.values[left] = 0;
     assert_eq!(state.cdef_index0_ctx_at(16, 16, 16, 0).unwrap(), 2);
 }
 
@@ -84,11 +84,11 @@ fn cdef_tile_merge_copies_only_the_owned_region() {
     let mut frame = cdef_state(1, 2, 16);
     let mut left = frame.try_for_tile(0..16, 0..16, None).unwrap();
     let mut right = frame.try_for_tile(0..16, 16..32, None).unwrap();
-    left.values = vec![Some(1)];
-    right.values = vec![Some(2)];
+    left.values = vec![1];
+    right.values = vec![2];
 
     frame.merge_tile(&left, 0..16, 0..16).unwrap();
     frame.merge_tile(&right, 0..16, 16..32).unwrap();
 
-    assert_eq!(frame.values, [Some(1), Some(2)]);
+    assert_eq!(frame.values, [1, 2]);
 }
