@@ -14,7 +14,9 @@
 //! `DECODE-GENERAL-INTRA-CFL-NON-420`,
 //! `DECODE-MHCCP-FRAME-EDGE-REFERENCE-EXTENT`.
 
-use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x8, i32x8, u16x8};
+use fearless_simd::{
+    Bytes as _, Select as _, Simd, SimdBase, SimdNarrow as _, i16x8, i16x16, i32x8, u16x8,
+};
 use splot_core::simd::SimdBackend;
 
 use splot_recon::math::{approx_divide, resolve_division};
@@ -1712,7 +1714,8 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
 
     /// Eight Q3 downsampled luma samples of chroma columns `x..x + 8`, the first one
     /// clamped when `clamp_first` and every 64th luma column when `periodic`;
-    /// taps past the end of a row read its last sample.
+    /// taps past the end of a row read its last sample. A 4:2:0 filter `F` takes
+    /// each row as pairwise products of adjacent samples and their two weights.
     #[expect(
         clippy::inline_always,
         reason = "measured: out of line it returns through memory"
@@ -1751,33 +1754,62 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                     if lead == 0 {
                         return P::load_halves(simd, taps).0 * weights[1] as u16;
                     }
-                    let (low, high) = P::load_halves(simd, &taps[1..]);
-                    let centre = simd.unzip_low_u16x8(low, high);
-                    let mut acc = centre * weights[1] as u16;
-                    if weights[2] != 0 {
-                        acc += simd.unzip_high_u16x8(low, high) * weights[2] as u16;
-                    }
-                    if weights[0] != 0 {
-                        let (low, high) = P::load_halves(simd, taps);
-                        let left = simd.unzip_low_u16x8(low, high);
-                        let left = if clamp_first || periodic || x == 0 {
-                            let index =
-                                u16x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as u16;
-                            let first = if clamp_first || x == 0 {
-                                x as u16
+                    let acc = if F >= RUNTIME_WEIGHTS {
+                        let (low, high) = P::load_halves(simd, &taps[1..]);
+                        let centre = simd.unzip_low_u16x8(low, high);
+                        let mut acc = centre * weights[1] as u16;
+                        if weights[2] != 0 {
+                            acc += simd.unzip_high_u16x8(low, high) * weights[2] as u16;
+                        }
+                        if weights[0] != 0 {
+                            let (low, high) = P::load_halves(simd, taps);
+                            let left = simd.unzip_low_u16x8(low, high);
+                            let left = if clamp_first || periodic || x == 0 {
+                                let index =
+                                    u16x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as u16;
+                                let first = if clamp_first || x == 0 {
+                                    x as u16
+                                } else {
+                                    u16::MAX
+                                };
+                                let mut clamped = index.simd_eq(u16x8::splat(simd, first));
+                                if periodic {
+                                    clamped |= (index & 31).simd_eq(zero);
+                                }
+                                clamped.select(centre, left)
                             } else {
-                                u16::MAX
+                                left
                             };
-                            let mut clamped = index.simd_eq(u16x8::splat(simd, first));
-                            if periodic {
-                                clamped |= (index & 31).simd_eq(zero);
-                            }
-                            clamped.select(centre, left)
-                        } else {
-                            left
+                            acc += left * weights[0] as u16;
+                        }
+                        acc
+                    } else {
+                        let pairs = |from: usize| {
+                            let (low, high) = P::load_halves(simd, &taps[from..]);
+                            simd.combine_u16x8(low, high).bitcast::<i16x16<S>>()
                         };
-                        acc += left * weights[0] as u16;
-                    }
+                        let pair_taps = |even: i32, odd: i32| i32x8::splat(simd, even | odd << 16);
+                        let centre_right = pair_taps(weights[1], weights[2]).bitcast();
+                        let mut acc = simd.pairwise_dot_product_i16x16(pairs(1), centre_right);
+                        if weights[0] != 0 {
+                            let left = if clamp_first || periodic || x == 0 {
+                                let index =
+                                    i32x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as i32;
+                                let first = if clamp_first || x == 0 { x as i32 } else { -1 };
+                                let mut clamped = index.simd_eq(i32x8::splat(simd, first));
+                                if periodic {
+                                    clamped |= (index & 31).simd_eq(i32x8::splat(simd, 0));
+                                }
+                                clamped.select(pair_taps(0, weights[0]), pair_taps(weights[0], 0))
+                            } else {
+                                pair_taps(weights[0], 0)
+                            };
+                            acc += simd.pairwise_dot_product_i16x16(pairs(0), left.bitcast());
+                        }
+                        let (low, high) = simd.split_i32x8(acc);
+                        let acc = low.saturating_narrow(high).bitcast::<u16x8<S>>();
+                        acc
+                    };
                     acc
                 }
             };
