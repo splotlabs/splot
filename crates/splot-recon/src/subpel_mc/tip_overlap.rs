@@ -3,6 +3,8 @@
 
 use super::*;
 use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
+#[cfg(target_arch = "aarch64")]
+use fearless_simd::{Neon, SimdFrom};
 
 /// Output columns 4..12 of the last block that
 /// [`subpel_predict_12x12_bilinear_overlap_into_with`] predicted, with the reference
@@ -159,7 +161,7 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
 /// `16 * 255`, so the sum and its rounding bias stay below `2^16`. A row of
 /// 10-bit samples is at most `16 * 1023`: the sum is `16 * top + v * d` for
 /// `d = bottom - top`, and `Floor(v * d / 16)` from the two parts of `d`
-/// keeps every term inside `i16`.
+/// keeps every term inside `i16`; NEON takes that floor in one `sqdmulh`.
 #[doc(hidden)]
 #[expect(clippy::inline_always, reason = "a lane step of bilinear row loops")]
 #[inline(always)]
@@ -172,6 +174,11 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
         return (top * (16 - v) + bottom * v + 128) >> 8;
     }
     const { assert!(16 * BitDepth::Ten.max_sample() as i32 <= i16::MAX as i32 / 2) };
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = top.simd.level().as_neon() {
+        let blended = neon_blend_rows(neon, top.to_array(), bottom.to_array(), v);
+        return u16x8::load_array(top.simd, blended);
+    }
     let (top, bottom, v) = (
         top.bitcast::<i16x8<S>>(),
         bottom.bitcast::<i16x8<S>>(),
@@ -181,6 +188,23 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     let scaled = (delta >> 4) * v + (((delta & 15) * v) >> 4);
     ((top + scaled + 8) >> 4).bitcast()
 }
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    /// [`bilinear_blend_rows`] of 10-bit rows: `sqdmulh` of `d` and `v << 11`
+    /// is `Floor(v * d / 16)`, exact and unsaturated for `|d| < 2^14`.
+    #[inline(always)]
+    fn neon_blend_rows(neon: Neon, top: [u16; 8], bottom: [u16; 8], v: u16) -> [u16; 8] {
+        use core::arch::aarch64::{
+            vaddq_u16, vqdmulhq_n_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrshrq_n_u16,
+            vsubq_u16,
+        };
+        let top = u16x8::load_array(neon, top).into();
+        let delta = vreinterpretq_s16_u16(vsubq_u16(u16x8::load_array(neon, bottom).into(), top));
+        let scaled = vreinterpretq_u16_s16(vqdmulhq_n_s16(delta, (v << 11) as i16));
+        u16x8::<Neon>::simd_from(neon, vrshrq_n_u16::<4>(vaddq_u16(top, scaled))).to_array()
+    }
+);
 
 /// Eight samples from `col` as `u16` lanes.
 #[expect(clippy::inline_always, reason = "measured TIP predictor hot path")]
@@ -235,7 +259,7 @@ mod tests {
 
     #[test]
     fn blended_rows_match_the_widened_sum_at_both_depths() {
-        fn check<T: ReconSample>(max_row: u16) {
+        fn check<S: Simd, T: ReconSample>(simd: S, max_row: u16) {
             let rows = [
                 0,
                 1,
@@ -247,30 +271,43 @@ mod tests {
                 max_row - 1,
                 max_row,
             ];
-            splot_core::with_simd!(crate::test_backend(), simd => {
-                for v in 1..16u16 {
-                    for top in rows {
-                        let bottom: [u16; 8] = core::array::from_fn(|lane| {
+            let mut state = 0x9e37_79b9_u32;
+            let mut random = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state % (u32::from(max_row) + 1)) as u16
+            };
+            let mut tops: Vec<u16> = rows.to_vec();
+            tops.extend((0..64).map(|_| random()));
+            for v in 0..16u16 {
+                for (index, &top) in tops.iter().enumerate() {
+                    let bottom: [u16; 8] = if index < rows.len() {
+                        core::array::from_fn(|lane| {
                             let mixed = rows[(lane + usize::from(v)) % rows.len()] & 15;
                             (rows[lane] ^ mixed).min(max_row)
-                        });
-                        let blended = bilinear_blend_rows::<_, T>(
-                            u16x8::splat(simd, top),
-                            u16x8::load_array(simd, bottom),
-                            v,
-                        );
-                        let expected = bottom.map(|bottom| {
-                            let sum = u32::from(top) * u32::from(16 - v)
-                                + u32::from(bottom) * u32::from(v);
-                            ((sum + 128) >> 8) as u16
-                        });
-                        assert_eq!(blended.to_array(), expected, "v {v} top {top}");
-                    }
+                        })
+                    } else {
+                        core::array::from_fn(|_| random())
+                    };
+                    let blended = bilinear_blend_rows::<_, T>(
+                        u16x8::splat(simd, top),
+                        u16x8::load_array(simd, bottom),
+                        v,
+                    );
+                    let expected = bottom.map(|bottom| {
+                        let sum =
+                            u32::from(top) * u32::from(16 - v) + u32::from(bottom) * u32::from(v);
+                        ((sum + 128) >> 8) as u16
+                    });
+                    assert_eq!(blended.to_array(), expected, "v {v} top {top}");
                 }
-            });
+            }
         }
-        check::<u8>(16 * 255);
-        check::<u16>(16 * 1023);
+        splot_core::with_simd!(crate::test_backend(), simd => {
+            check::<_, u8>(simd, 16 * 255);
+            check::<_, u16>(simd, 16 * 1023);
+        });
     }
 
     #[test]
