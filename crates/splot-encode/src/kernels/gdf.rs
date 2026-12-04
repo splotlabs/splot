@@ -145,6 +145,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signed_ties_and_i16_extremes_match_scalar() {
+        for (shift, max) in [(4, 255), (2, 1023), (0, 4095)] {
+            for error in [i16::MIN, i16::MAX, -8, -4, -2, -1, 1, 2, 4, 8] {
+                let rows = (&[max / 2; LANES][..], &[error; LANES][..], &[0; LANES][..]);
+                let (mut simd, mut scalar) = ([0; 5], [0; 5]);
+                scale_sse_simd(rows, (shift, max), &mut simd);
+                scale_sse_scalar(rows, (shift, max), &mut scalar);
+                assert_eq!(simd, scalar, "shift={shift}, error={error}");
+            }
+        }
+    }
+
     /// `Round2Signed` rounds half away from zero; the GDF samples clip.
     #[test]
     fn scales_round_and_clip_like_the_decoder() {
