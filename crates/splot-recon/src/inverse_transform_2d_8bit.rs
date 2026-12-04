@@ -483,6 +483,13 @@ impl InverseTransformAdd {
         if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
             return false;
         }
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
+            let block = (dst, stride, bit_depth);
+            if avx2::add_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
+                return true;
+            }
+        }
         let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
             return self.run_add(
                 backend,
@@ -673,6 +680,23 @@ impl InverseTransformAdd {
                     &mut scratch[0],
                 );
                 return Ok(true);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst))
+                && self.row != InverseTransform2dDim::Identity
+            {
+                let block = (dst, stride, bit_depth);
+                if avx2::add_words(
+                    token,
+                    &self,
+                    None,
+                    &rows[..len],
+                    true,
+                    block,
+                    &mut scratch[0],
+                ) {
+                    return Ok(true);
+                }
             }
             #[cfg(target_arch = "aarch64")]
             if let (Some(token), Some(dst), BitDepth::Eight) =

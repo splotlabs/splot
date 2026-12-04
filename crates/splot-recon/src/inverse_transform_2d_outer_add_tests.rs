@@ -202,6 +202,51 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
     }
 }
 
+/// A 10-bit block reconstructs exactly whether its rows stay inside `i16`,
+/// its row outputs leave it, or its inputs do: dense rows of one magnitude
+/// around the `i16` limit, for every shape and transform type.
+#[test]
+fn deep_add_matches_residual_path_around_the_i16_range() {
+    let bit_depth = BitDepth::Ten;
+    for i in 0..4 * 4 * 16 {
+        let (log2_w, log2_h, tx_type) = (2 + i / 64, 2 + i / 16 % 4, (i % 16) as usize);
+        let Ok(params) = InverseTransform2dOuter::resolve(
+            tx_type, log2_w, log2_h, false, false, bit_depth, None,
+        ) else {
+            continue;
+        };
+        let (w, h) = (1usize << log2_w, 1usize << log2_h);
+        let table = InverseTransformAdd::new(tx_type, log2_w, log2_h, false).unwrap();
+        for magnitude in [3, 900, 8191, 32_767, 32_768, 131_071] {
+            let dequant: Vec<i32> = (0..w * h.min(3))
+                .map(|at| if at % 3 == 2 { -magnitude } else { magnitude })
+                .collect();
+            let mut residual = vec![0; w * h];
+            inverse_transform_2d_outer(&params, &dequant, &mut residual).unwrap();
+            let stride = w + 1;
+            let pred: Vec<u16> = (0..stride * h).map(|at| (at * 37 % 1024) as u16).collect();
+            let mut expected = pred.clone();
+            for (row, res) in residual.chunks_exact(w).enumerate() {
+                for (out, &r) in expected[row * stride..].iter_mut().zip(res) {
+                    *out = (i32::from(*out) + r).clamp(0, 1023) as u16;
+                }
+            }
+            let block: Vec<u16> = (0..w * h)
+                .map(|at| pred[at / w * stride + at % w])
+                .collect();
+            let label = format!("{w}x{h} type {tx_type} magnitude {magnitude}");
+            let inputs = [(&dequant[..], None); 2];
+            check_fused(
+                table,
+                inputs,
+                (bit_depth, stride),
+                (&pred, &block, &expected),
+                &label,
+            );
+        }
+    }
+}
+
 /// The secondary-transform add, which for a block at least 16 wide stages
 /// only the 8 columns the secondary transform writes, must match the
 /// dequantized-prefix add for every kernel, type, transpose and input count,
