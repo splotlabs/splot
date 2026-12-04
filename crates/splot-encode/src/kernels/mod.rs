@@ -338,7 +338,7 @@ pub(crate) trait EncoderKernels: Sync {
     ) -> tcq::Survivors;
 
     /// The amount each block of a temporal-model frame passes to its
-    /// references ([`tpl::propagate_simd`]).
+    /// references ([`tpl::propagate`]).
     fn tpl_propagate(
         &self,
         intra: &[u32],
@@ -565,7 +565,7 @@ impl EncoderKernels for ScalarKernels {
         noise: u32,
         out: &mut [u64],
     ) {
-        tpl::propagate_scalar(intra, best, received, noise, out);
+        tpl::propagate(intra, best, received, noise, out);
     }
 
     fn sad8x8_x4(
@@ -776,7 +776,7 @@ impl EncoderKernels for SimdKernels {
         noise: u32,
         out: &mut [u64],
     ) {
-        tpl::propagate_simd(intra, best, received, noise, out);
+        tpl::propagate(intra, best, received, noise, out);
     }
 
     fn sad8x8_x4(
