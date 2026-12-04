@@ -406,7 +406,9 @@ fn ibp_dc_lanes<S: Simd>(
 }
 
 /// `Round2(pred * weight + edge * (128 - weight), 7)` over 16 lanes, in `u16`
-/// lanes unless `wide` samples need the `i32` sums of sample and weight pairs.
+/// lanes unless `wide` samples need the `i32` sums of sample and weight pairs:
+/// samples less `2^15` are `i16`, and the two weights of a pair sum to 128, so
+/// each pair sum is the blend less `2^22`.
 #[inline]
 pub(crate) fn blend_ibp_lanes<S: Simd>(
     simd: S,
@@ -422,16 +424,18 @@ pub(crate) fn blend_ibp_lanes<S: Simd>(
             return (pred * weight + edge * inverse + round) >> u32::from(IBP_WEIGHT_SHIFT);
         }
         let ints = |lanes: u16x16<S>| lanes.bitcast::<i16x16<S>>();
+        let signed = |lanes: u16x16<S>| ints(lanes ^ 0x8000);
+        let bias = (1 << 15 << IBP_WEIGHT_SHIFT) + i32::from(round);
         let blend = |samples: i16x16<S>, weights: i16x16<S>| {
-            let sum = simd.pairwise_dot_product_i16x16(samples, weights) + i32::from(round);
+            let sum = simd.pairwise_dot_product_i16x16(samples, weights) + bias;
             (sum >> u32::from(IBP_WEIGHT_SHIFT)).bitcast::<u32x8<S>>()
         };
         let low = blend(
-            ints(pred).zip_low(ints(edge)),
+            signed(pred).zip_low(signed(edge)),
             ints(weight).zip_low(ints(inverse)),
         );
         let high = blend(
-            ints(pred).zip_high(ints(edge)),
+            signed(pred).zip_high(signed(edge)),
             ints(weight).zip_high(ints(inverse)),
         );
         simd.relaxed_narrow_u32x8(low, high)
