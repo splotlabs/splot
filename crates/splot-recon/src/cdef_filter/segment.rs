@@ -742,7 +742,8 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
         )
         .is_some();
     }
-    cdef_filter_block_rows::<S, _, 8, false, STRIDE, 4, 4, SPAN, AREA>(simd, args).is_some()
+    cdef_filter_block_rows::<S, _, 8, false, STRIDE, 4, 4, SPAN, AREA>(simd, args, plan.i8_diffs)
+        .is_some()
 }
 
 /// Whether [`cdef_filter_rows_wide8`] computes `filter` exactly: besides
@@ -1012,8 +1013,12 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     let filter = &plan.filter;
     let args = (pad, 8, filter, starts, &mut *out, out_stride);
     let Some([base, max]) = range else {
-        return cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args)
-            .is_some();
+        return cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(
+            simd,
+            args,
+            plan.i8_diffs,
+        )
+        .is_some();
     };
     let range = i32::from(max) - i32::from(base);
     macro_rules! copy {
@@ -1082,7 +1087,8 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     if Q::QUAD && plan.quad_diffs {
         return quad!(QUAD_DIFFS, 0);
     }
-    cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args).is_some()
+    cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args, plan.i8_diffs)
+        .is_some()
 }
 
 /// The 32-lane kernel of [`luma_segment_with`] alone, for a block of a
@@ -1191,6 +1197,7 @@ struct CdefFilterPlan {
     clamped_max: i32,
     wide8: bool,
     u8_lanes: bool,
+    i8_diffs: bool,
     /// [`QUAD_DIFFS`] computes the filter exactly.
     quad_diffs: bool,
 }
@@ -1223,6 +1230,7 @@ impl CdefFilterPlan {
             clamped_max,
             wide8: cdef_wide8_fits(&filter),
             u8_lanes: cdef_u8_lanes_fit(&filter),
+            i8_diffs: cdef_i8_diffs_fit(&filter),
             quad_diffs: cdef_quad_diffs_fit(&filter),
         }
     }
