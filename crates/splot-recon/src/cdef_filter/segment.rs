@@ -16,7 +16,10 @@ mod pair_bytes;
 use super::*;
 #[cfg(target_arch = "x86_64")]
 use byte_filter::round_single_avx2;
-use byte_filter::{cdef_filter_rows_u8_quad, cdef_filter_rows_wide8};
+use byte_filter::{
+    QUAD_DIFFS, QUAD_REBASED, QUAD_SIGNED, cdef_filter_rows_u8_quad, cdef_filter_rows_wide8,
+    cdef_quad_diffs_fit,
+};
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
 use fearless_simd::{i8x16, i8x32, u8x32, u64x2, u64x4};
@@ -726,6 +729,19 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
         )
         .is_some();
     }
+    if Q::QUAD && plan.quad_diffs {
+        return cdef_by_families!(
+            filter,
+            cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 4, 4, SPAN, AREA, QUAD_DIFFS>(
+                simd,
+                quads,
+                (pad, plan, 0, starts),
+                (out, 8)
+            ),
+            copy!()
+        )
+        .is_some();
+    }
     cdef_filter_block_rows::<S, _, 8, false, STRIDE, 4, 4, SPAN, AREA>(simd, args).is_some()
 }
 
@@ -1033,6 +1049,21 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         )
         .is_some();
     }
+    macro_rules! quad {
+        ($mode:ident, $base:expr) => {
+            cdef_by_families!(
+                filter,
+                cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 2, 8, SPAN, AREA, $mode>(
+                    simd,
+                    quads,
+                    (pad, plan, $base, starts),
+                    (out, out_stride)
+                ),
+                copy!()
+            )
+            .is_some()
+        };
+    }
     if range <= 255 && plan.u8_lanes {
         if !Q::QUAD || filter.sec_str >= 32 {
             return cdef_by_families!(
@@ -1042,26 +1073,14 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
             )
             .is_some();
         }
-        macro_rules! quad {
-            ($signed:literal) => {
-                cdef_by_families!(
-                    filter,
-                    cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 8, SPAN, AREA, $signed>(
-                        simd,
-                        quads,
-                        (pad, plan, base),
-                        (out, out_stride)
-                    ),
-                    copy!()
-                )
-                .is_some()
-            };
-        }
         return if range <= 127 {
-            quad!(true)
+            quad!(QUAD_SIGNED, base)
         } else {
-            quad!(false)
+            quad!(QUAD_REBASED, base)
         };
+    }
+    if Q::QUAD && plan.quad_diffs {
+        return quad!(QUAD_DIFFS, 0);
     }
     cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args).is_some()
 }
@@ -1172,6 +1191,8 @@ struct CdefFilterPlan {
     clamped_max: i32,
     wide8: bool,
     u8_lanes: bool,
+    /// [`QUAD_DIFFS`] computes the filter exactly.
+    quad_diffs: bool,
 }
 
 impl CdefFilterPlan {
@@ -1202,6 +1223,7 @@ impl CdefFilterPlan {
             clamped_max,
             wide8: cdef_wide8_fits(&filter),
             u8_lanes: cdef_u8_lanes_fit(&filter),
+            quad_diffs: cdef_quad_diffs_fit(&filter),
         }
     }
 
@@ -1868,13 +1890,13 @@ mod tests {
             unreachable!("blocks below CDEF_SEGMENT_BLOCKS exist");
         };
         let (mut wide, mut narrow) = ([0u16; 64], [0u8; 64]);
-        let inputs = (pad, plan, base);
+        let inputs = (pad, plan, base, &CDEF_SEGMENT_TAP_STARTS);
         macro_rules! quad {
-            ($out:expr, $signed:literal) => {
+            ($out:expr, $signed:ident) => {
                 assert!(
                     cdef_by_families!(
                         plan.filter,
-                        cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 8, SPAN, AREA, $signed>(
+                        cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 2, 8, SPAN, AREA, $signed>(
                             simd,
                             quads,
                             inputs,
@@ -1887,15 +1909,15 @@ mod tests {
             };
         }
         if max - base <= 127 {
-            quad!(&mut wide, true);
+            quad!(&mut wide, QUAD_SIGNED);
         } else {
-            quad!(&mut wide, false);
+            quad!(&mut wide, QUAD_REBASED);
         }
         if wide.iter().all(|&sample| sample <= 255) {
             if max - base <= 127 {
-                quad!(&mut narrow, true);
+                quad!(&mut narrow, QUAD_SIGNED);
             } else {
-                quad!(&mut narrow, false);
+                quad!(&mut narrow, QUAD_REBASED);
             }
         }
         (wide, narrow)
