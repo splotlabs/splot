@@ -240,13 +240,13 @@ pub(crate) fn estimate(frame: &SourceFrame, chroma: PixelFormat) -> Result<Optio
                 (
                     model.point_cb,
                     (model.cb_mult, model.cb_luma_mult, model.cb_offset),
-                ) = (points, index)
+                ) = (points, index);
             }
             _ => {
                 (
                     model.point_cr,
                     (model.cr_mult, model.cr_luma_mult, model.cr_offset),
-                ) = (points, index)
+                ) = (points, index);
             }
         }
     }
