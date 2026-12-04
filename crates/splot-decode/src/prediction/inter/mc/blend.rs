@@ -3,7 +3,7 @@
 
 use super::*;
 use fearless_simd::{
-    Bytes as _, Select as _, Simd, SimdBase as _, SimdNarrow as _, i32x4, u16x8, u32x4,
+    Bytes as _, Select as _, Simd, SimdBase as _, SimdNarrow as _, i32x4, i32x8, u16x8, u32x4,
 };
 
 #[cfg(test)]
@@ -635,9 +635,9 @@ pub(super) fn weighted_row<T: ReconSample>(
 }
 
 /// `Round2(mask * left + (64 - mask) * right, 6 + InterPostRound)` of each
-/// sample of `output`, clipped to `0..=max_sample` (§ 7.13.3.30), four at a
-/// time with `masks(col)` the masks of columns `col..col + 4`, paired into
-/// eight-sample stores. A ragged end repeats the last four columns; a row
+/// sample of `output`, clipped to `0..=max_sample` (§ 7.13.3.30), as
+/// `mask * (left - right) + 64 * right` in eight lanes, with `masks(col)` the
+/// masks of columns `col..col + 4`. A ragged end repeats the last four columns; a row
 /// under four samples is padded.
 #[inline]
 fn masked_row<S: Simd, T: ReconSample>(
@@ -664,8 +664,7 @@ fn masked_row<S: Simd, T: ReconSample>(
                     i32x4::from_slice(simd, &left[col..col + 4]),
                     i32x4::from_slice(simd, &right[col..col + 4]),
                 );
-                let value =
-                    (mask * l + (i32x4::splat(simd, 64) - mask) * r + (1 << (shift - 1))) >> shift;
+                let value = (mask * (l - r) + (r << 6) + (1 << (shift - 1))) >> shift;
                 value.clamp(0, max_sample).bitcast::<u32x4<S>>()
             }
         };
@@ -692,7 +691,14 @@ fn masked_row<S: Simd, T: ReconSample>(
         }
         let mut start = 0;
         while start + 8 <= width {
-            let values = blend(start, left, right).narrow(blend(start + 4, left, right));
+            let (mask, l, r) = (
+                simd.combine_i32x4(masks(start), masks(start + 4)),
+                i32x8::from_slice(simd, &left[start..start + 8]),
+                i32x8::from_slice(simd, &right[start..start + 8]),
+            );
+            let value = (mask * (l - r) + (r << 6) + (1 << (shift - 1))) >> shift;
+            let (low, high) = simd.split_i32x8(value.clamp(0, max_sample));
+            let values = low.bitcast::<u32x4<S>>().narrow(high.bitcast());
             store(values, &mut output[start..start + 8]);
             start += 8;
         }
