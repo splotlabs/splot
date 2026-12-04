@@ -10,6 +10,9 @@ mod kernel_timing;
 #[path = "recon_filter_kernels/workspace.rs"]
 mod workspace;
 
+#[path = "recon_filter_kernels/atlas_shrink.rs"]
+mod atlas_shrink;
+
 use std::hint::black_box;
 
 use kernel_timing::measure;
@@ -963,6 +966,8 @@ fn reconstruction_filters() {
     atlas::<u16>(host, BitDepth::Ten);
     atlas_enlargement::<u8>(host, BitDepth::Eight);
     atlas_enlargement::<u16>(host, BitDepth::Ten);
+    atlas_shrink::run::<u8>(host, BitDepth::Eight);
+    atlas_shrink::run::<u16>(host, BitDepth::Ten);
     for log in [3, 4] {
         intra::<u8>(host, BitDepth::Eight, log);
         intra::<u16>(host, BitDepth::Ten, log);
