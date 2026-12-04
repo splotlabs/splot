@@ -835,6 +835,33 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
     measure(&label("pc_wiener_filter"), || {
         pc_wiener_filter_block_padded_with(backend, black_box(&mut out), &pc, &source).unwrap();
     });
+    if w == 32 {
+        let mut out = vec![T::default(); 64 * 64];
+        let source = PcWienerPaddedSource::from_rows(&rows, 0, 64, 64).unwrap();
+        for (name, first) in [("fitting", 1), ("one-wide-cell", 0)] {
+            let classes: Vec<_> = (0..16 * 16)
+                .map(|i| {
+                    if i % 16 == 0 {
+                        first
+                    } else {
+                        1 + (i % 7) as u8
+                    }
+                })
+                .collect();
+            let pc = PcWienerFilter {
+                width: 64,
+                height: 64,
+                output_stride: 64,
+                subclasses: &classes,
+                ..pc
+            };
+            let label = format!("recon/pc_wiener_filter/{}bit/64x64/{name}", depth.bits());
+            measure(&label, || {
+                pc_wiener_filter_block_padded_with(backend, black_box(&mut out), &pc, &source)
+                    .unwrap();
+            });
+        }
+    }
     wiener_classify(host, depth, &rows, w);
     if w == 32 {
         wiener_classify(host, depth, &rows, 64);
