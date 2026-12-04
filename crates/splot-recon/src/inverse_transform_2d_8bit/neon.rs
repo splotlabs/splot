@@ -28,7 +28,7 @@ use splot_tables::tables::transform_1d::{
     DCT_KERNEL32, DDTX_KERNEL8, DDTX_KERNEL16, FDST_KERNEL4, FDST_KERNEL8, FDST_KERNEL16,
 };
 
-use super::{FlatDequant, InverseTransformAdd, identity_scale};
+use super::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch, bounds, identity_scale};
 use crate::BitDepth;
 
 #[macro_use]
@@ -670,8 +670,9 @@ fearless_simd::kernel!(
 /// and columns each output depends on its own coefficient only, so all-zero
 /// chunks add nothing.
 /// With `WORDS` every sample is added, after the whole row pass, and the
-/// result is `false`, with nothing added, when a row output is at an `i16`
-/// limit: the row pass stops at that row.
+/// result is `Err(coded)`, with nothing added, when a row output is at an
+/// `i16` limit: the row pass stops at that row, and the first half of
+/// `scratch` holds the row inputs of the `coded` rows.
 #[inline(never)]
 #[target_feature(enable = "neon")]
 fn transform<const WORDS: bool, D, A: Add>(
@@ -681,7 +682,7 @@ fn transform<const WORDS: bool, D, A: Add>(
     (dst, stride): (D, usize),
     adder: impl FnOnce(D) -> A,
     scratch: &mut [i32; 32 * 32],
-) -> bool {
+) -> Result<(), usize> {
     let mut add = adder(dst);
     let (w, h) = (shape.w(), shape.h());
     let Some((inputs, rest)) = scratch
@@ -689,10 +690,10 @@ fn transform<const WORDS: bool, D, A: Add>(
         .0
         .split_first_chunk_mut::<128>()
     else {
-        return false;
+        return Err(0);
     };
     let Some(rows) = rest.first_chunk_mut::<128>() else {
-        return false;
+        return Err(0);
     };
     let row_shift = vdupq_n_s32(-i32::from(shape.row_shift));
     let col_shift = vdupq_n_s32(-i32::from(shape.col_shift));
@@ -714,7 +715,7 @@ fn transform<const WORDS: bool, D, A: Add>(
                 scale(scale(v, row_scale, row_shift), col_scale, col_shift),
             );
         });
-        return true;
+        return Ok(());
     }
     if (w, h, in_w) == (8, 8, 8) {
         let shifts = (row_shift, col_shift);
@@ -724,7 +725,9 @@ fn transform<const WORDS: bool, D, A: Add>(
             (coeffs, (dequant, shape.rescale)),
             shifts,
             (|at, v| add(at, None, v), stride),
-        );
+        )
+        .then_some(())
+        .ok_or(0);
     }
     let coded = coeffs.len().div_ceil(in_w).min(h);
     let coded = if w == 4 {
@@ -739,20 +742,22 @@ fn transform<const WORDS: bool, D, A: Add>(
         (coded, w),
         inputs
     );
-    let geometry = (coded, w, row_shift);
+    let geometry = (coded, w);
     if let (false, Pass::Identity(col_scale)) = (WORDS, col) {
-        row_pass(t, row, geometry, inputs, |r, k, y| {
+        row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
+            let y = narrow(lo, hi, row_shift);
             packed(r * w + 8 * k, scale(y, col_scale, col_shift));
             true
         });
-        return true;
+        return Ok(());
     }
-    let whole = row_pass(t, row, geometry, inputs, |r, k, y| {
+    let whole = row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
+        let y = narrow(lo, hi, row_shift);
         put16(t, rows, r * w + 8 * k, y);
         !WORDS || unsaturated(&[y])
     });
     if !whole {
-        return false;
+        return Err(coded);
     }
     for r in coded..coded.next_multiple_of(4).min(h) {
         for k in 0..w / 8 {
@@ -768,7 +773,7 @@ fn transform<const WORDS: bool, D, A: Add>(
         stride,
     };
     col_pass(t, col, cols);
-    true
+    Ok(())
 }
 
 /// [`add_small`] through `add`; with `WORDS`, `false` with nothing added
@@ -827,7 +832,7 @@ fearless_simd::kernel!(
         target: (&mut [u8], usize),
         scratch: &mut [i32; 32 * 32],
     ) {
-        transform::<false, _, _>(t, shape, input, target, |dst| bytes(dst), scratch);
+        let _ = transform::<false, _, _>(t, shape, input, target, |dst| bytes(dst), scratch);
     }
 );
 
@@ -879,8 +884,10 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     /// [`add`] onto the block of `bit_depth` samples at the start of `dst`.
-    /// `false`, with `dst` unwritten, when a row input may leave `i16` or a
-    /// row output reaches an `i16` limit.
+    /// `Err(coded)`, with `dst` unwritten, when a row input may leave `i16`
+    /// or a row output reaches an `i16` limit; with `coded > 0` the first
+    /// half of `scratch` holds the row inputs of the first `coded` rows, for
+    /// [`wide_rows`].
     #[inline(never)]
     pub(super) fn add_words(
         t: Neon,
@@ -888,17 +895,54 @@ fearless_simd::kernel!(
         input: (&[i32], usize, Option<FlatDequant>),
         target: (&mut [u16], usize, BitDepth),
         scratch: &mut [i32; 32 * 32],
-    ) -> bool {
+    ) -> Result<(), usize> {
         let ((coeffs, in_w, dequant), (dst, stride, bit_depth)) = (input, target);
         let (w, h) = (shape.w(), shape.h());
         let max = vdupq_n_u16(bit_depth.max_sample());
         if !inputs_fit(t, coeffs, dequant) {
-            return false;
+            return Err(0);
         }
         if in_w == w && w * h <= 32 {
-            return small::<true>(t, shape, (coeffs, dequant), words(t, dst, max), stride);
+            let add = words(t, dst, max);
+            return small::<true>(t, shape, (coeffs, dequant), add, stride)
+                .then_some(())
+                .ok_or(0);
         }
         let target = (dst, stride);
         transform::<true, _, _>(t, shape, input, target, |dst| words(t, dst, max), scratch)
+    }
+);
+
+fearless_simd::kernel!(
+    /// The row pass over the row inputs of the first `coded` rows that
+    /// [`add_words`] leaves in the first half of `scratch[1]`, into
+    /// `scratch[0]` as the generic kernel holds its row outputs: `i32` in the
+    /// § 7.15.2.1 row clamp of `bit_depth`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wide_rows(
+        t: Neon,
+        shape: InverseTransformAdd,
+        coded: usize,
+        scratch: &mut InverseTransformAddScratch,
+        bit_depth: BitDepth,
+    ) {
+        let [out, scratch] = scratch;
+        let Some(inputs) = scratch.as_chunks::<4>().0.first_chunk::<128>() else {
+            return;
+        };
+        let (w, shift) = (shape.w(), vdupq_n_s32(-i32::from(shape.row_shift)));
+        let bound = bounds(bit_depth).0;
+        let (low, high) = (vdupq_n_s32(-bound), vdupq_n_s32(bound - 1));
+        let out = out.as_chunks_mut::<4>().0;
+        row_pass(t, shape.passes.0, (coded, w), inputs, |r, k, sums| {
+            for (i, v) in sums.into_iter().enumerate() {
+                if let Some(out) = out.get_mut((r * w + 8 * k) / 4 + i) {
+                    let v = vmaxq_s32(vminq_s32(vrshlq_s32(v, shift), high), low);
+                    i32x4::<Neon>::simd_from(t, v).store_array(out);
+                }
+            }
+            true
+        });
     }
 );

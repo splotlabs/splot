@@ -203,8 +203,9 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
 }
 
 /// A 10-bit block reconstructs exactly whether its rows stay inside `i16`,
-/// its row outputs leave it, or its inputs do: dense rows of one magnitude
-/// around the `i16` limit, for every shape and transform type.
+/// its row outputs leave it from row 0 or from row 2, or its inputs do:
+/// dense rows of one magnitude around the `i16` limit, quantized and
+/// dequantized, for every shape and transform type.
 #[test]
 fn deep_add_matches_residual_path_around_the_i16_range() {
     let bit_depth = BitDepth::Ten;
@@ -217,12 +218,28 @@ fn deep_add_matches_residual_path_around_the_i16_range() {
         };
         let (w, h) = (1usize << log2_w, 1usize << log2_h);
         let table = InverseTransformAdd::new(tx_type, log2_w, log2_h, false).unwrap();
-        for magnitude in [3, 900, 8191, 32_767, 32_768, 131_071] {
-            let dequant: Vec<i32> = (0..w * h.min(3))
-                .map(|at| if at % 3 == 2 { -magnitude } else { magnitude })
+        let magnitudes = [3, 900, 8191, 32_767, 32_768, 131_071];
+        for (magnitude, quiet) in magnitudes.into_iter().flat_map(|m| [(m, 0), (m, 2 * w)]) {
+            let quant: Vec<i32> = (0..w * h.min(3))
+                .map(|at| {
+                    let m = if at < quiet { 3 } else { magnitude };
+                    if at % 3 == 2 { -m } else { m }
+                })
                 .collect();
+            let dq = DequantBlockParams {
+                dc_quant: 12,
+                ac_quant: 8,
+                tx_width: w,
+                tx_height: h,
+                dq_denom: 1,
+                bit_depth,
+                qm: None,
+            };
+            let mut dequant = vec![0; w * h];
+            let coded = dequantize_block(&dq, &quant, &mut dequant).unwrap();
+            let dequant = &dequant[..coded];
             let mut residual = vec![0; w * h];
-            inverse_transform_2d_outer(&params, &dequant, &mut residual).unwrap();
+            inverse_transform_2d_outer(&params, dequant, &mut residual).unwrap();
             let stride = w + 1;
             let pred: Vec<u16> = (0..stride * h).map(|at| (at * 37 % 1024) as u16).collect();
             let mut expected = pred.clone();
@@ -234,8 +251,9 @@ fn deep_add_matches_residual_path_around_the_i16_range() {
             let block: Vec<u16> = (0..w * h)
                 .map(|at| pred[at / w * stride + at % w])
                 .collect();
-            let label = format!("{w}x{h} type {tx_type} magnitude {magnitude}");
-            let inputs = [(&dequant[..], None); 2];
+            let label = format!("{w}x{h} type {tx_type} magnitude {magnitude} quiet {quiet}");
+            let flat = FlatDequant::new(dq.dc_quant, dq.ac_quant, dq.dq_denom);
+            let inputs = [(&quant[..], flat), (dequant, None)];
             check_fused(
                 table,
                 inputs,
