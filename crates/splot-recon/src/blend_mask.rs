@@ -11,7 +11,7 @@
 //! inside their output buffers for any input; for inputs outside their
 //! contract the written values are unspecified.
 
-use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
+use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u8x32, u16x8};
 use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
@@ -585,6 +585,15 @@ fn subsample_mask_simd<S: Simd>(
     let pairs = |y: usize| rest(luma, y * stride).get(..2 * w).unwrap_or_default();
     for (y, out) in mask.chunks_exact_mut(w.max(1)).enumerate() {
         let (upper, lower) = (pairs(y << sub_y), pairs((y << sub_y) + sub_y as usize));
+        let ((wide_upper, upper), (wide_lower, lower)) =
+            (upper.as_chunks::<32>(), lower.as_chunks::<32>());
+        let (wide_out, out) = out.as_chunks_mut::<16>();
+        for ((upper, lower), out) in wide_upper.iter().zip(wide_lower).zip(wide_out) {
+            let sums = u8x32::load_array_ref(simd, upper).pairwise_widening_add()
+                + u8x32::load_array_ref(simd, lower).pairwise_widening_add();
+            let (low, high) = simd.split_u16x16((sums + 2) >> 2);
+            low.narrow(high).store_array(out);
+        }
         let rows = upper.as_chunks().0.iter().zip(lower.as_chunks().0);
         for ((upper, lower), out) in rows.zip(out.as_chunks_mut().0) {
             let sums = load_bytes(simd, *upper).pairwise_widening_add()
