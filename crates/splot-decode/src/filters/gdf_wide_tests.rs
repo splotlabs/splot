@@ -467,25 +467,27 @@ fn kernel_timing_gdf() {
         };
         let rows = source_rows(&source, ORIGIN, 28).unwrap();
         let window = window_at::<28>(&rows, 0).unwrap();
-        let block = test_block(16, depth, 1, 2);
-        let params = GdfSymParams::new(&block);
-        for (class, pattern) in [("uniform", [0; 8]), ("mixed", [0, 1, 2, 3, 3, 2, 1, 0])] {
-            let classes = pattern.map(|c| GdfClass::new(c, 381));
-            for (name, kernel) in [("target", Kernel::Target), ("portable", Kernel::Portable)] {
-                let backend = crate::kernel_backend::selected_backend().backend();
+        for (table, (ref_dst_idx, qp_idx)) in [("", (1, 2)), ("/table-2-5", (2, 5))] {
+            let block = test_block(16, depth, ref_dst_idx, qp_idx);
+            let params = GdfSymParams::new(&block);
+            for (class, pattern) in [("uniform", [0; 8]), ("mixed", [0, 1, 2, 3, 3, 2, 1, 0])] {
+                let classes = pattern.map(|c| GdfClass::new(c, 381));
+                for (name, kernel) in [("target", Kernel::Target), ("portable", Kernel::Portable)] {
+                    let backend = crate::kernel_backend::selected_backend().backend();
 
-                let mut out = [[0; 16]; 2];
-                measure(&format!("gdf/{name}/{class}/{depth:?}/16x2"), || {
-                    let [a, b] = black_box(&mut out);
-                    kernel.run(
-                        backend,
-                        black_box(&window),
-                        [a, b],
-                        black_box(&classes),
-                        &block,
-                        &params,
-                    );
-                });
+                    let mut out = [[0; 16]; 2];
+                    measure(&format!("gdf/{name}/{class}/{depth:?}/16x2{table}"), || {
+                        let [a, b] = black_box(&mut out);
+                        kernel.run(
+                            backend,
+                            black_box(&window),
+                            [a, b],
+                            black_box(&classes),
+                            &block,
+                            &params,
+                        );
+                    });
+                }
             }
         }
     }
