@@ -303,7 +303,7 @@ fn wide_noise_matches_scalar_at_both_depths() {
                         shift,
                         min: 16 << (depth - 8),
                         max: 235 << (depth - 8),
-                        narrow: depth == 8,
+                        extra_bits: depth - 8,
                     };
                     let scale: Vec<i16> = (0..width)
                         .map(|lane| {
@@ -398,7 +398,7 @@ fn measure_wide_grain_noise_rows() {
             shift: 8,
             min: 0,
             max,
-            narrow: depth == 8,
+            extra_bits: depth - 8,
         };
         let mut rng = TestRng(0x78db_cde2_44bf_12f5);
         let row: Vec<T> = (0..1920)
@@ -470,7 +470,7 @@ fn wide_luma_lookup_matches_the_exact_table() {
                     shift,
                     min,
                     max,
-                    narrow: true,
+                    extra_bits: 0,
                 };
                 let mut expected = initial.clone();
                 noisy_row_scalar(
@@ -510,7 +510,7 @@ fn measure_luma_grain_with_lookup() {
         shift: 8,
         min: 0,
         max: 255,
-        narrow: true,
+        extra_bits: 0,
     };
     let mut rng = TestRng(0x69c7_1941_9f31_5afa);
     let initial: [u8; WIDTH] = core::array::from_fn(|_| rng.next() as u8);
@@ -873,7 +873,7 @@ fn kernel_timing_grain() {
             shift: 8,
             min: 0,
             max,
-            narrow: depth == 8,
+            extra_bits: depth - 8,
         };
         let range = (-(1 << (depth - 1)), (1 << (depth - 1)) - 1);
         let forward: Vec<_> = noise

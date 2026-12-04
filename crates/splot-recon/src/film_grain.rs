@@ -356,7 +356,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                 shift: model.grain_scaling_minus_8 + 8,
                 min: min_value,
                 max: plane_noise.max,
-                narrow: bit_depth == 8,
+                extra_bits: bit_depth - 8,
             };
             for stripe_row in 0..(1 << stripe_shift) {
                 let row = (luma_num << stripe_shift) + stripe_row;
@@ -706,8 +706,8 @@ pub(crate) struct NoiseParams {
     shift: u8,
     min: i32,
     max: i32,
-    /// The bit depth is 8, so scaled noise is exact in `i16` lanes.
-    narrow: bool,
+    /// The bit depth less 8: the low noise bits [`add_noise_vector`] scales apart.
+    extra_bits: u8,
 }
 
 /// Adds the scaled noise to one output row in place.
@@ -741,33 +741,29 @@ pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
 }
 
 /// Adds grain using the same rounding and saturation for a half or full group.
-/// The 8-bit path shifts the product before rounding so the sum stays in i16.
+/// The product stays in `i16` lanes: a scale is at most 255, and the noise of
+/// a depth past 8 bits splits into its top 8 bits and its `extra_bits` low
+/// bits, whose scaled parts sum to `Floor(scale * noise / 2^extra_bits)`. The
+/// shift before the rounding keeps the last sum in `i16` too.
 #[expect(clippy::inline_always, reason = "shared vector noise arithmetic")]
 #[inline(always)]
 fn add_noise_vector<S, V>(simd: S, orig: V, scale: V, noise: V, params: NoiseParams) -> V
 where
     S: Simd,
-    V: SimdIntWiden<S, Element = i16, Widened: SimdInt<S, Element = i32>>,
+    V: SimdInt<S, Element = i16>,
 {
-    let shift = u32::from(params.shift);
-    if params.narrow {
-        let delta = (((scale * noise) >> (shift - 1)) + V::splat(simd, 1)) >> 1;
-        return (orig + delta).clamp(
-            V::splat(simd, params.min as i16),
-            V::splat(simd, params.max as i16),
-        );
-    }
-    let (low, high) = scale.widening_mul(noise);
-    let (orig_low, orig_high) = orig.widen();
-    let half = V::Widened::splat(simd, (1 << shift) >> 1);
-    let (min, max) = (
-        V::Widened::splat(simd, params.min),
-        V::Widened::splat(simd, params.max),
-    );
-    let add = |product: V::Widened, orig: V::Widened| {
-        (orig + ((product + half) >> shift)).clamp(min, max)
+    let extra = u32::from(params.extra_bits);
+    let product = if extra == 0 {
+        scale * noise
+    } else {
+        let low = noise & V::splat(simd, (1 << extra) - 1);
+        scale * (noise >> extra) + ((scale * low) >> extra)
     };
-    add(low, orig_low).narrow(add(high, orig_high))
+    let delta = ((product >> (u32::from(params.shift) - extra - 1)) + V::splat(simd, 1)) >> 1;
+    (orig + delta).clamp(
+        V::splat(simd, params.min as i16),
+        V::splat(simd, params.max as i16),
+    )
 }
 
 /// Lane-group [`add_noise_row`]; returns the columns done. The wide backend
