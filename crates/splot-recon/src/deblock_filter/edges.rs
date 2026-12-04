@@ -821,13 +821,18 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
     let ramp = HALF_SEGMENTS.map(|segments| ramp.spread(simd, &segments));
     if filter::<S, WIDEST, 2>(simd, &mut halves, ramp, width, max_sample) {
         let [low, high] = halves;
-        for j in REACH - width..REACH + width {
-            E::store16(
-                simd,
-                samples,
-                j * stride,
-                simd.combine_i16x8(low[j], high[j]),
-            );
+        for j in 0..WIDEST {
+            if j == width {
+                break;
+            }
+            for j in [REACH + j, REACH - 1 - j] {
+                E::store16(
+                    simd,
+                    samples,
+                    j * stride,
+                    simd.combine_i16x8(low[j], high[j]),
+                );
+            }
         }
     }
 }
