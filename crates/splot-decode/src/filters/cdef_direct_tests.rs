@@ -962,7 +962,6 @@ fn measure_padded_flat<
     }
     for pattern in ["flat", "late-spike"] {
         if pattern == "late-spike" {
-            // Leave the first and last plane tuple of the last row unchanged.
             pad[(ROWS - 1) * STRIDE + WIDTH - PLANES - 1] += 1;
         }
         let expected = pad.chunks_exact(STRIDE).take(ROWS).all(|row| {

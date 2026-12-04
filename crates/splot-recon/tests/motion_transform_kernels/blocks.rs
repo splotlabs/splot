@@ -7,9 +7,6 @@
 
 use super::*;
 
-// The flat quantizer multiplies DC by 12 and AC by 28. AV2 § 7.15.4.1
-// rescales by 2896/4096, then applies the § 9.6 DCT matrices to rows and
-// columns with Round2 shifts 7 and 10.
 const RESIDUAL_8X4: [i32; 32] = [
     18, -65, -21, 36, -52, 43, -31, 4, 9, 21, 2, 8, 7, 1, 15, -28, 11, -13, 11, 2, 5, 9, -4, 39,
     -11, 27, -50, 53, -51, 25, 15, -163,
