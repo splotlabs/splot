@@ -721,7 +721,10 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
 /// restricted slot as its primary reference.
 #[test]
 fn restricted_switch_frames_restart_the_order_hint() {
-    for (mini_gop_size, implicit) in [1u8, 4, 16].into_iter().flat_map(|size| [(size, false), (size, true)]) {
+    for (mini_gop_size, implicit) in [1u8, 4, 16]
+        .into_iter()
+        .flat_map(|size| [(size, false), (size, true)])
+    {
         let mut planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop_size)
             .with_switch_frames(2, 2)
             .with_implicit_output(implicit)
