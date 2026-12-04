@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `RECON-INTRA-BASIC-PAETH-PREDICTION`.
 
-use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16};
+use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16, u64x4};
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{i16x32, u16x32};
 use splot_core::simd::SimdBackend;
@@ -241,10 +241,17 @@ fn paeth_rows<S: Simd, O: IntraLaneSample>(
     let lane = |value: O| value.to_u16() as i16;
     if width < 16 {
         let log2_width = u32::from(size.log2_width());
-        let above = i16x16::from_fn(simd, |j| lane(above[j & (width - 1)]));
+        let quads = |words: [u64; 4]| u64x4::load_array(simd, words).bitcast::<i16x16<S>>();
+        let above = quads(core::array::from_fn(|quad| {
+            (0..4).rev().fold(0, |bits, j| {
+                bits << 16 | u64::from(above[(4 * quad + j) & (width - 1)].to_u16())
+            })
+        }));
         let rows = 16 >> log2_width;
         for row in (0..height).step_by(rows) {
-            let left = i16x16::from_fn(simd, |j| lane(left[row + (j >> log2_width)]));
+            let left = quads(core::array::from_fn(|quad| {
+                u64::from(left[row + ((4 * quad) >> log2_width)].to_u16()) * 0x0001_0001_0001_0001
+            }));
             let mut values = [O::default(); 16];
             O::store16(
                 simd,
