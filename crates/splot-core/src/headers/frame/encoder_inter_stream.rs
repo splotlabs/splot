@@ -150,27 +150,31 @@ pub struct InterFrameParams {
     pub switch: Option<SwitchFrameParams>,
 }
 
-/// The switch-frame fields of an [`InterFrameParams`] (§ 5.18.2).
+/// The switch-frame mode of an [`InterFrameParams`] (§ 5.18.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SwitchFrameParams {
-    /// `restricted_prediction_switch`; the builder refuses `true`.
-    pub restricted_prediction_switch: bool,
-    /// `Some(id)` codes `OBU_RAS_FRAME` with the one `ref_long_term_id` `id`:
-    /// its map references the valid slots that hold `id`, and every other
-    /// slot is refreshed (§ 7.4.5). `None` codes `OBU_SWITCH` over the
-    /// default map (§ 7.7) with `refresh_frame_flags` coded in full.
-    pub ras_long_term_id: Option<u32>,
+pub enum SwitchFrameParams {
+    /// `OBU_SWITCH` with `restricted_prediction_switch = 0` over the default
+    /// map (§ 7.7) with `refresh_frame_flags` coded in full.
+    #[default]
+    Switch,
+    /// `OBU_SWITCH` with `restricted_prediction_switch = 1`: `refs` already
+    /// holds the restricted references (§ 5.18.2).
+    Restricted,
+    /// `OBU_RAS_FRAME` with the one `ref_long_term_id` (§ 7.4.5): its map
+    /// references the valid slots that hold the id, and every other slot is
+    /// refreshed.
+    Ras {
+        /// The one `ref_long_term_id` carried by `OBU_RAS_FRAME`.
+        long_term_id: u32,
+    },
 }
 
 impl InterFrameParams {
     /// The tile-group OBU type of the frame (§ 5.2.1).
     const fn tile_group_type(&self) -> ObuType {
         match self.switch {
-            Some(SwitchFrameParams {
-                ras_long_term_id: Some(_),
-                ..
-            }) => ObuType::RasFrame,
-            Some(_) => ObuType::Switch,
+            Some(SwitchFrameParams::Ras { .. }) => ObuType::RasFrame,
+            Some(SwitchFrameParams::Switch | SwitchFrameParams::Restricted) => ObuType::Switch,
             None if self.leading => ObuType::LeadingTileGroup,
             None => ObuType::RegularTileGroup,
         }
@@ -215,8 +219,8 @@ pub struct EncodedFrameHeader {
 /// Returns [`EncoderHeaderError`] for a zero or too-wide `base_q_idx`, a
 /// single-picture view, `filters` the sequence cannot carry, bits that do not
 /// parse to a complete inter header with `refs`, `refs` without a valid slot,
-/// or a switch frame it cannot code (`restricted_prediction_switch = 1`, a leading
-/// frame, or a RAS frame without its long-term reference).
+/// or a switch frame it cannot code (a leading frame, or a RAS frame without
+/// its long-term reference).
 pub fn build_inter_frame_header(
     seq: &CoreSeqView,
     refs: &FrameReferenceStateView<'_>,
@@ -293,10 +297,9 @@ pub fn build_inter_frame_header(
 /// `use_ref_frame_mvs`, no TIP, and the explicit map of § 5.18.2.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for `restricted_prediction_switch = 1`, a
-/// leading switch frame, a RAS frame in a sequence without long-term ids, an
-/// id that is not in a valid slot, or `refresh_frame_flags` other than the
-/// ones a RAS frame derives.
+/// Returns [`EncoderHeaderError`] for a leading switch frame, a RAS frame in a
+/// sequence without long-term ids, an id that is not in a valid slot, or
+/// `refresh_frame_flags` other than the ones a RAS frame derives.
 #[cold]
 #[inline(never)]
 fn build_switch_frame_header(
@@ -305,15 +308,12 @@ fn build_switch_frame_header(
     params: &InterFrameParams,
     switch: SwitchFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if switch.restricted_prediction_switch {
-        return Err(unsupported("restricted_prediction_switch = 1"));
-    }
     if params.leading {
         return Err(unsupported("a leading switch frame"));
     }
     let ras_map: Vec<u32>;
     let implicit_map;
-    let map = if let Some(id) = switch.ras_long_term_id {
+    let map = if let SwitchFrameParams::Ras { long_term_id: id } = switch {
         let bits = seq.long_term_frame_id_bits;
         if bits == 0 || id >= (1 << bits) - 1 {
             return Err(unsupported("ref_long_term_id"));
@@ -466,8 +466,10 @@ fn inter_frame_header_bits(
         return Err(unsupported("forced screen content tools"));
     }
     match params.switch {
-        Some(switch) if switch.ras_long_term_id.is_some() => {}
-        Some(_) => w.write_bits(params.refresh_frame_flags, seq.num_ref_frames)?,
+        Some(SwitchFrameParams::Ras { .. }) => {}
+        Some(SwitchFrameParams::Switch | SwitchFrameParams::Restricted) => {
+            w.write_bits(params.refresh_frame_flags, seq.num_ref_frames)?;
+        }
         None => write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?,
     }
     write_explicit_ref_map(&mut w, seq, explicit, params.switch.is_none())?;
@@ -1463,10 +1465,14 @@ fn write_switch_head(
     seq: &CoreSeqView,
     switch: SwitchFrameParams,
 ) -> Result<(), EncoderHeaderError> {
-    w.write_flag(switch.restricted_prediction_switch)?;
-    if let Some(id) = switch.ras_long_term_id {
-        w.write_bits(1, 3)?; // num_key_ref_frames
-        w.write_bits(id, seq.long_term_frame_id_bits)?; // ref_long_term_id
+    match switch {
+        SwitchFrameParams::Switch => w.write_flag(false)?,
+        SwitchFrameParams::Restricted => w.write_flag(true)?,
+        SwitchFrameParams::Ras { long_term_id } => {
+            w.write_flag(false)?;
+            w.write_bits(1, 3)?; // num_key_ref_frames
+            w.write_bits(long_term_id, seq.long_term_frame_id_bits)?; // ref_long_term_id
+        }
     }
     Ok(())
 }

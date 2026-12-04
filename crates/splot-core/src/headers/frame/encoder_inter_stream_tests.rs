@@ -7,8 +7,8 @@ use crate::headers::frame::GmType;
 use crate::headers::frame::global_motion::DEFAULT_WARP_PARAMS;
 use crate::headers::frame::{
     CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, EncoderStreamParams, EncoderToolFlags,
-    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, SeqTiles, TxMode,
-    build_encoder_sequence_header, parse_frame_header_core,
+    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, RESTRICTED_ORDER_HINT,
+    SeqTiles, TxMode, build_encoder_sequence_header, parse_frame_header_core,
 };
 use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 
@@ -2183,9 +2183,11 @@ fn temporal_layer_headers_read_only_the_slots_of_their_layer() {
 /// full `refresh_frame_flags` and the default map as an explicit map. A RAS
 /// frame (§ 7.4.5) codes `OBU_RAS_FRAME` with one `ref_long_term_id`,
 /// references only the valid slot that holds it and refreshes every other
-/// slot. Both parse back from their OBU; a cut header, the restricted form, a
-/// leading switch frame, and a RAS frame with another refresh, an id no valid
-/// slot holds, the reserved id or no long-term ids are refused.
+/// slot. A restricted switch frame over restricted slots codes
+/// `restricted_prediction_switch = 1` and an `OrderHint` equal to its low
+/// bits. All parse back from their OBU; a cut header, a leading switch frame,
+/// and a RAS frame with another refresh, an id no valid slot holds, the
+/// reserved id or no long-term ids are refused.
 #[test]
 fn switch_and_ras_headers_parse_back() {
     let stream = |long_term_frame_id_bits| EncoderStreamParams {
@@ -2236,10 +2238,7 @@ fn switch_and_ras_headers_parse_back() {
     let ras = InterFrameParams {
         refresh_frame_flags: 0b1111_1110,
         show_frame: false,
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: false,
-            ras_long_term_id: Some(2),
-        }),
+        switch: Some(SwitchFrameParams::Ras { long_term_id: 2 }),
         ..switch
     };
     let regular = InterFrameParams {
@@ -2248,15 +2247,32 @@ fn switch_and_ras_headers_parse_back() {
     };
     let default = build_inter_frame_header(&view, &refs, &regular).unwrap();
     let default_map = default.core.inter.unwrap().ref_frame_idx;
-    for (params, obu_type, map, refresh) in [
-        (switch, ObuType::Switch, &default_map[..], 0b1000),
-        (ras, ObuType::RasFrame, &[0][..], 0b1111_1110),
+    let mut restricted_slots = Slots::after_key(200, 136, RESTRICTED_ORDER_HINT);
+    restricted_slots.valid = slots.valid;
+    let restricted_refs = FrameReferenceStateView {
+        ref_long_term_id: Some(&ids),
+        ..restricted_slots.view()
+    };
+    let restricted = InterFrameParams {
+        switch: Some(SwitchFrameParams::Restricted),
+        ..switch
+    };
+    for (params, obu_type, map, refs) in [
+        (switch, ObuType::Switch, &default_map[..], refs),
+        (ras, ObuType::RasFrame, &[0][..], refs),
+        (restricted, ObuType::Switch, &[0, 1, 2][..], restricted_refs),
     ] {
         let header = build_inter_frame_header(&view, &refs, &params).unwrap();
         let core = &header.core;
+        let refresh = params.refresh_frame_flags;
+        let restricts = matches!(params.switch, Some(SwitchFrameParams::Restricted));
         assert_eq!(core.obu_type, obu_type);
         assert_eq!(core.frame_type, Some(FrameType::Switch));
-        assert_eq!(core.restricted_prediction_switch, Some(false));
+        assert_eq!(core.restricted_prediction_switch, Some(restricts));
+        assert_eq!(
+            core.reached_qm_reset,
+            obu_type == ObuType::RasFrame || restricts
+        );
         assert_eq!(core.refresh_frame_flags, Some(refresh));
         assert_eq!(core.display_order_hint(), Some(6));
         let inter = core.inter.as_ref().unwrap();
@@ -2306,19 +2322,9 @@ fn switch_and_ras_headers_parse_back() {
     let bad = |params: InterFrameParams| build_inter_frame_header(&view, &refs, &params).is_err();
     let ras_of = |id, refresh_frame_flags| InterFrameParams {
         refresh_frame_flags,
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: false,
-            ras_long_term_id: Some(id),
-        }),
+        switch: Some(SwitchFrameParams::Ras { long_term_id: id }),
         ..ras
     };
-    assert!(bad(InterFrameParams {
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: true,
-            ras_long_term_id: None,
-        }),
-        ..switch
-    }));
     assert!(bad(InterFrameParams {
         leading: true,
         ..switch

@@ -72,7 +72,8 @@ pub(crate) struct GopFrame {
     pub(crate) display_index: u64,
     /// Frame type.
     pub(crate) frame_type: FrameType,
-    /// `OrderHint`: the distance from the last key frame.
+    /// `OrderHint`: the distance from the last key frame, or from the anchor
+    /// of the last restricted switch frame after it.
     pub(crate) order_hint: u32,
     /// `immediate_output_frame`; a hidden frame waits for a show-existing frame.
     pub(crate) show_frame: bool,
@@ -117,6 +118,25 @@ pub(crate) enum SwitchKind {
     /// long-term id; after it only its own slot and the key frame's stay
     /// valid.
     Ras,
+    /// `OBU_SWITCH` with `restricted_prediction_switch = 1`: every held slot
+    /// becomes a restricted reference (`RESTRICTED_OH`) whose samples alone
+    /// later frames may read, and `OrderHint` restarts at the frame before
+    /// its mini-GOP.
+    Restricted,
+}
+
+impl SwitchKind {
+    /// Parses a `PresetParams::switch_type` value (`0..=2`).
+    pub(crate) fn from_preset(switch_type: u8) -> Result<Self> {
+        match switch_type {
+            0 => Ok(Self::Switch),
+            1 => Ok(Self::Ras),
+            2 => Ok(Self::Restricted),
+            _ => Err(Error::Unsupported {
+                what: "switch_type",
+            }),
+        }
+    }
 }
 
 /// One step of the coding order.
@@ -156,6 +176,9 @@ struct Slot {
     layer: u8,
     awaiting_show: bool,
     shown: bool,
+    /// `RefOrderHint` is `RESTRICTED_OH`: no primary reference, and no
+    /// input of the § 5.18.2 `OrderHint` derivation.
+    restricted: bool,
 }
 
 /// Plans key frames and mini-GOPs over the input frames.
@@ -169,6 +192,8 @@ pub(crate) struct GopPlanner {
     next_display: u64,
     next_frame: u64,
     key_display: u64,
+    /// The display index of `OrderHint` 0.
+    hint_base: u64,
     /// Display index of the next key frame `keyint` frames after the last one.
     scheduled_key: u64,
     /// Scene cuts not planned yet, ascending.
@@ -202,9 +227,9 @@ pub(crate) struct GopPlanner {
     /// Every this many mini-GOPs code their layer-0 frame as a switch frame;
     /// `0` never.
     switch_frames: u64,
-    /// The switch frames are RAS frames, and no frame refreshes the key
-    /// frame's slot.
-    switch_ras: bool,
+    /// The OBU type of the switch frames; with RAS frames no frame
+    /// refreshes the key frame's slot.
+    switch_kind: SwitchKind,
     /// The next layer-0 inter frame is a switch frame.
     switch_next: bool,
     /// `max_tlayer_id`: the highest temporal layer a frame takes.
@@ -223,6 +248,7 @@ impl GopPlanner {
             next_display: 0,
             next_frame: 0,
             key_display: 0,
+            hint_base: 0,
             scheduled_key: 0,
             cuts: Vec::new(),
             after_output: true,
@@ -239,19 +265,19 @@ impl GopPlanner {
             open_loop_display: None,
             max_tlayer_id: 0,
             switch_frames: 0,
-            switch_ras: false,
+            switch_kind: SwitchKind::Switch,
             switch_next: false,
         }
     }
 
     /// The planner that codes the layer-0 frame of every `every`th mini-GOP,
-    /// other than one of an open-loop key frame, as a switch frame: with
-    /// `switch_type = 0` an `OBU_SWITCH`, else an `OBU_RAS_FRAME`; `0` never
-    /// codes one. Such a mini-GOP codes no intra-only frame.
-    pub(crate) fn with_switch_frames(self, every: u8, switch_type: u8) -> Self {
+    /// other than one of an open-loop key frame, as a switch frame of
+    /// `switch_kind`; `0` never codes one. Such a mini-GOP codes no
+    /// intra-only frame.
+    pub(crate) fn with_switch_frames(self, every: u8, switch_kind: SwitchKind) -> Self {
         Self {
             switch_frames: u64::from(every),
-            switch_ras: switch_type > 0,
+            switch_kind,
             ..self
         }
     }
@@ -437,7 +463,7 @@ impl GopPlanner {
             steps.push(GopStep::ShowExisting {
                 slot,
                 display_index: first,
-                order_hint: Some((first - self.key_display) as u32),
+                order_hint: Some((first - self.hint_base) as u32),
                 leading: false,
             });
             self.after_output = true;
@@ -467,6 +493,9 @@ impl GopPlanner {
                 && !self.switch_next
                 && self.intra_only > 0
                 && self.mini_gops.is_multiple_of(self.intra_only);
+            if self.switch_next && self.switch_kind == SwitchKind::Restricted {
+                self.restrict(anchor);
+            }
             self.last_display = last;
             self.place(anchor, last, 0, &mut steps)?;
         }
@@ -540,13 +569,7 @@ impl GopPlanner {
         let switch = (frame_type == FrameType::Inter && layer == 0)
             .then(|| core::mem::take(&mut self.switch_next))
             .filter(|&next| next)
-            .map(|_| {
-                if self.switch_ras {
-                    SwitchKind::Ras
-                } else {
-                    SwitchKind::Switch
-                }
-            });
+            .map(|_| self.switch_kind);
         if switch == Some(SwitchKind::Ras) {
             return self.code_ras(display_index, show_frame);
         }
@@ -557,6 +580,7 @@ impl GopPlanner {
         } else if frame_type == FrameType::Key {
             self.slots = [None; MAX_REF_SLOTS];
             self.key_display = display_index;
+            self.hint_base = display_index;
             (Some(0), (1 << self.ref_slots) - 1)
         } else if show_frame && layer > 0 && display_index + 1 != self.last_display {
             (None, 0)
@@ -570,7 +594,7 @@ impl GopPlanner {
         let primary_slot = (0..self.ref_slots)
             .filter_map(|slot| {
                 self.slots[slot]
-                    .filter(|held| held.layer <= layer)
+                    .filter(|held| held.layer <= layer && !held.restricted)
                     .map(|held| {
                         let distance = held.display_index.abs_diff(display_index);
                         let key = held.display_index == self.key_display;
@@ -589,13 +613,14 @@ impl GopPlanner {
                 layer,
                 awaiting_show: !show_frame,
                 shown: show_frame,
+                restricted: false,
             });
         }
         let frame = GopFrame {
             frame_index: self.next_frame,
             display_index,
             frame_type,
-            order_hint: (display_index - self.key_display) as u32,
+            order_hint: (display_index - self.hint_base) as u32,
             show_frame,
             layer,
             tlayer: TemporalLayerId::from_bits(tlayer),
@@ -639,12 +664,13 @@ impl GopPlanner {
             layer: 0,
             awaiting_show: !show_frame,
             shown: show_frame,
+            restricted: false,
         });
         let frame = GopFrame {
             frame_index: self.next_frame,
             display_index,
             frame_type: FrameType::Inter,
-            order_hint: (display_index - self.key_display) as u32,
+            order_hint: (display_index - self.hint_base) as u32,
             show_frame,
             layer: 0,
             refresh_frame_flags: all & !(1 << key_slot),
@@ -661,6 +687,20 @@ impl GopPlanner {
         self.next_frame += 1;
         self.after_output = show_frame || self.implicit_output;
         Ok(GopStep::Code(frame))
+    }
+
+    /// Makes every held slot a restricted reference before the restricted
+    /// switch frame of the mini-GOP after the coded frame `anchor`, whose
+    /// `OrderHint` restarts at `anchor` (§ 5.18.2 `get_disp_order_hint`).
+    /// The previous mini-GOPs are shown, so the switch frame outputs no
+    /// waiting frame early (`is_frame_eligible_for_output`).
+    #[cold]
+    #[inline(never)]
+    fn restrict(&mut self, anchor: u64) {
+        for held in self.slots.iter_mut().flatten() {
+            held.restricted = true;
+        }
+        self.hint_base = anchor;
     }
 
     /// The slot of the last key frame, while it holds it.
@@ -691,10 +731,10 @@ impl GopPlanner {
             .slots
             .iter()
             .flatten()
-            .filter(|held| held.shown)
+            .filter(|held| held.shown && !held.restricted)
             .map(|held| held.display_index)
             .max();
-        let pinned = (self.switch_ras && self.switch_frames > 0)
+        let pinned = (self.switch_kind == SwitchKind::Ras && self.switch_frames > 0)
             .then(|| self.key_slot())
             .flatten();
         (0..self.ref_slots)

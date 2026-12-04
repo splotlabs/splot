@@ -231,6 +231,46 @@ fn temporal_layers_combine_with_open_loop_keys() {
     assert_same_samples(&decode(&sub), &frames, "open-loop keys: sub-bitstream 0");
 }
 
+/// Temporal layers up to 2 with a switch frame of each `switch_type` on
+/// every second mini-GOP: the switch frames code `obu_tlayer_id = 0`, the
+/// stream decodes to the encoder recon, and each lower sub-bitstream outputs
+/// the frames of its layers.
+#[test]
+fn temporal_layers_combine_with_switch_frames() {
+    for switch_type in ["0", "1", "2"] {
+        let case = (PixelFormat::Yuv420, BitDepth::Eight, 2);
+        let overrides = [
+            ("switch_frames", "2"),
+            ("switch_type", switch_type),
+            ("long_term_id_bits", "3"),
+        ];
+        let (_, packets, expected) = tlayer_stream(case, &overrides, 1);
+        let units: Vec<u8> = packets
+            .iter()
+            .flat_map(|packet| packet.data.clone())
+            .collect();
+        let parsed = parse_annex_b_obus_partial(&units);
+        let switches = parsed
+            .obus
+            .iter()
+            .filter(|obu| matches!(obu.header.obu_type, ObuType::Switch | ObuType::RasFrame));
+        assert_eq!(switches.clone().count(), 2, "switch_type {switch_type}");
+        assert!(
+            switches
+                .clone()
+                .all(|obu| obu.header.temporal_layer_id.get() == 0)
+        );
+        assert_same_samples(&decode(&units), &expected, switch_type);
+        let tlayers = output_tlayers(&packets);
+        for n in 0..2 {
+            let sub: Vec<u8> = sub_bitstream(&packets, n).concat();
+            let frames = frames_up_to(&expected, &tlayers, n);
+            let name = format!("switch_type {switch_type}: sub-bitstream {n}");
+            assert_same_samples(&decode(&sub), &frames, &name);
+        }
+    }
+}
+
 /// Temporal layers need `implicit_output`, and `Config::validate` refuses a
 /// key frame interval above 255 with temporal layers and accepts 255.
 #[test]
