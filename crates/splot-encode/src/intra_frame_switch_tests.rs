@@ -257,31 +257,31 @@ fn planned_switch_stream(
 fn natural_frame(config: &Config, index: u32) -> SourceFrame {
     let max = i64::from(config.bit_depth.max_sample());
     let sizes = config.plane_sizes().unwrap();
-    let t = i64::from(index);
-    let scale = 64 + t;
-    let gain = 56 + (t % 5) * 4;
-    let offset = (t % 4) * (max / 48);
+    let frame_idx = i64::from(index);
+    let scale = 64 + frame_idx;
+    let gain = 56 + (frame_idx % 5) * 4;
+    let offset = (frame_idx % 4) * (max / 48);
     let planes = core::array::from_fn(|plane| {
         let Some(&size) = sizes.get(plane) else {
             return Vec::new();
         };
-        let (w, h) = (size.width() as i64, size.height() as i64);
-        let (cx, cy) = (w / 2, h / 2);
+        let (width, height) = (size.width() as i64, size.height() as i64);
+        let (cx, cy) = (width / 2, height / 2);
         let (sx, sy) = match plane {
             0 => (0, 0),
             _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
         };
-        let (dx, dy) = ((3 * t) >> sx, (2 * t) >> sy);
-        let mut samples = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let u = (x - cx) * scale / 64 + cx + dx;
-                let v = (y - cy) * scale / 64 + cy + dy;
-                let base = i64::from(texture(u, v, plane, max as u32));
-                let band = ((u * 3 - v * 2 + plane as i64 * 19).rem_euclid(47)) * max / 140;
-                let grain = ((u.wrapping_mul(0x27D4_EB2D)
-                    ^ v.wrapping_mul(0x1656_67B1)
-                    ^ t.wrapping_mul(0x9E37_79B9)) as u32
+        let (dx, dy) = ((3 * frame_idx) >> sx, (2 * frame_idx) >> sy);
+        let mut samples = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let src_x = (x - cx) * scale / 64 + cx + dx;
+                let src_y = (y - cy) * scale / 64 + cy + dy;
+                let base = i64::from(texture(src_x, src_y, plane, max as u32));
+                let band = ((src_x * 3 - src_y * 2 + plane as i64 * 19).rem_euclid(47)) * max / 140;
+                let grain = ((src_x.wrapping_mul(0x27D4_EB2D)
+                    ^ src_y.wrapping_mul(0x1656_67B1)
+                    ^ frame_idx.wrapping_mul(0x9E37_79B9)) as u32
                     >> 20) as i64
                     % (max / 18 + 1);
                 let val = ((base * gain / 64 + band / 2 + offset + grain).clamp(0, max)) as u16;
