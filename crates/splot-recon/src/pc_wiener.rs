@@ -1892,6 +1892,7 @@ fn filter_pc_wiener_padded<
                 (end, run) = flat.split(c0, params.width);
                 continue;
             }
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut stop = end;
             #[cfg(target_arch = "x86_64")]
             if let Some((t, classes)) = bytes {
