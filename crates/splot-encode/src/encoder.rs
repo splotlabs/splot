@@ -490,13 +490,17 @@ impl Encoder {
         Ok(self.ready.pop_front())
     }
 
-    /// Plans the first `lookahead_frames` queued frames, runs the temporal
-    /// model over the plan, and hands the window to the rate controller. Coding
-    /// starts only with a full window or after the flush, so the window does not
-    /// depend on how the caller interleaves sends and receives.
-    fn plan_window(&mut self) -> Result<()> {
+    /// Plans at least `min_frames` (and at least `lookahead_frames`) queued
+    /// frames, runs the temporal model over the plan, and hands the window to
+    /// the rate controller. Coding starts only with a full window or after the
+    /// flush, so the window does not depend on how the caller interleaves sends
+    /// and receives.
+    fn plan_window(&mut self, min_frames: usize) -> Result<()> {
         let mut planner = self.planner.clone();
-        let mut remaining = self.pending.len().min(self.lookahead_frames);
+        let mut remaining = self
+            .pending
+            .len()
+            .min(self.lookahead_frames.max(min_frames));
         let mut plan = Vec::new();
         let mut first_step = None;
         while let Some(len) = planner.next_len(remaining, true) {
@@ -589,7 +593,7 @@ impl Encoder {
     /// Plans the next `len` queued frames, the next frames of the plan, as
     /// the mini-GOP that [`Self::code_wave`] codes.
     fn start_mini_gop(&mut self, len: usize) -> Result<MiniGop> {
-        self.plan_window()?;
+        self.plan_window(len)?;
         let frames: Vec<SourceFrame> = self.pending.drain(..len).collect();
         let first = self.planner.next_display();
         if first == 0
@@ -806,7 +810,8 @@ impl Encoder {
         first: u64,
     ) -> Vec<Option<SourceFrame>> {
         let (pending, last_coded) = (&self.pending, &self.last_coded);
-        let end = (first + self.lookahead_frames as u64).min(self.planner.next_key());
+        let end =
+            (first + self.lookahead_frames.max(frames.len()) as u64).min(self.planner.next_key());
         let sources = |display: u64| match display.checked_sub(first) {
             Some(index) if display < end => {
                 let index = usize::try_from(index).ok()?;
