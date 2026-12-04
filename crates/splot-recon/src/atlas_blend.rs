@@ -150,18 +150,32 @@ impl<T: IntraLaneSample> AtlasSample for T {
                 let first = u64::from(first) * u64::from(source_width);
                 let mut index = first / width;
                 let mut phase = first % width;
-                for out in out.chunks_mut(8) {
+                let shuffle_mask = |phase: u64| {
                     let crosses = u32x8::splat(simd, phase as u32).simd_ge(thresholds);
                     let indices = offsets + crosses.select(u32x8::splat(simd, 1), u32x8::splat(simd, 0));
                     let (lo, hi) = simd.split_u32x8(indices);
                     let mask = simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1]);
+                    mask.bitcast::<u8x16<_>>()
+                };
+                let write_group = |out: &mut [T], index: u64, mask| {
                     let samples = load(simd, &source[index as usize..]).bitcast::<u8x16<_>>();
-                    store(simd, samples.swizzle_dyn_precise(mask.bitcast::<u8x16<_>>()).bitcast(), out);
-                    index += advance;
-                    phase += fraction;
-                    if phase >= width {
-                        phase -= width;
-                        index += 1;
+                    store(simd, samples.swizzle_dyn_precise(mask).bitcast(), out);
+                };
+                if fraction == 0 {
+                    let mask = shuffle_mask(phase);
+                    for out in out.chunks_mut(8) {
+                        write_group(out, index, mask);
+                        index += advance;
+                    }
+                } else {
+                    for out in out.chunks_mut(8) {
+                        write_group(out, index, shuffle_mask(phase));
+                        index += advance;
+                        phase += fraction;
+                        if phase >= width {
+                            phase -= width;
+                            index += 1;
+                        }
                     }
                 }
             } else {
