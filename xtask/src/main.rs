@@ -292,6 +292,10 @@ enum Task {
         /// Anchor `splot` binary instead of `avmenc`.
         #[arg(long)]
         baseline: Option<PathBuf>,
+        /// Extra `splot encode` argument of both `splot` curves; repeat for
+        /// more (needs `--baseline`).
+        #[arg(long = "encoder-arg", allow_hyphen_values = true)]
+        encoder_args: Vec<String>,
     },
     /// Run a short local fuzz smoke session against every fuzz target.
     ///
@@ -451,6 +455,7 @@ fn main() -> Result<()> {
             qp,
             intra,
             baseline,
+            encoder_args,
         } => bd_rate::run_bd_rate(
             &workspace_root()?,
             &bd_rate::BdRateOptions {
@@ -461,6 +466,7 @@ fn main() -> Result<()> {
                 qps: qp,
                 intra,
                 baseline,
+                encoder_args,
             },
         ),
         Task::Fuzz { time } => run_fuzz(time),

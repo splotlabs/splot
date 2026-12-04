@@ -3,12 +3,13 @@
 
 //! Local luma BD-rate (`cargo xtask bd-rate`).
 //!
-//! Encodes one 8-bit 4:2:0 Y4M clip (default: the synthetic `encode-perf`
-//! clip) at four or more QPs with the release `splot`, and the same QPs with
-//! the anchor: `avmenc` (path in `AVMENC`) or, with `--baseline`, another
-//! `splot` binary. Every stream is decoded by `splot decode`, its luma PSNR is
-//! measured against the source, and the BD-rate of `splot` against the anchor
-//! is printed (negative = fewer bits at equal PSNR). Local only; never in CI.
+//! Encodes one 8-bit or 10-bit 4:2:0 Y4M clip (default: the synthetic
+//! `encode-perf` clip) at four or more QPs with the release `splot`, and the
+//! same QPs with the anchor: `avmenc` (path in `AVMENC`) or, with
+//! `--baseline`, another `splot` binary that takes the same `--encoder-arg`s.
+//! Every stream is decoded by `splot decode`, its luma PSNR is measured
+//! against the source, and the BD-rate of `splot` against the anchor is
+//! printed (negative = fewer bits at equal PSNR). Local only; never in CI.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ pub(crate) struct BdRateOptions {
     pub(crate) intra: bool,
     /// Anchor `splot` binary instead of `avmenc`.
     pub(crate) baseline: Option<PathBuf>,
+    /// Extra `splot encode` arguments of both `splot` curves.
+    pub(crate) encoder_args: Vec<String>,
 }
 
 /// The encoder that produces one curve.
@@ -43,13 +46,26 @@ enum Encoder<'a> {
 /// Runs the BD-rate comparison.
 ///
 /// # Errors
-/// Returns an error for fewer than four QPs, a clip that is not 8-bit 4:2:0,
-/// a missing anchor, or a failed encode or decode.
+/// Returns an error for fewer than four QPs, a clip that is not 8-bit or
+/// 10-bit 4:2:0, a missing anchor, encoder arguments with the `avmenc` anchor,
+/// or a failed encode or decode.
 pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     if options.qps.len() < 4 {
         bail!("bd-rate needs at least four --qp values");
     }
-    let work = root.join("target").join("bd-rate");
+    let stem = options
+        .clip
+        .as_deref()
+        .and_then(Path::file_stem)
+        .map_or_else(|| "synthetic".into(), |stem| stem.to_string_lossy());
+    let label: String = core::iter::once(stem.as_ref())
+        .chain(options.encoder_args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("_")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let work = root.join("target").join("bd-rate").join(label);
     std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
     let clip = if let Some(clip) = &options.clip {
         clip.clone()
@@ -60,7 +76,7 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         path
     };
     let source = std::fs::read(&clip).with_context(|| format!("read {}", clip.display()))?;
-    let (width, height, luma) = y4m_luma(&source, options.frames)?;
+    let source = y4m_luma(&source, options.frames)?;
     let splot = crate::conformance::build_splot_binary(root, true)?;
     let avmenc = std::env::var_os("AVMENC").map(PathBuf::from);
     let anchor = match (&options.baseline, &avmenc) {
@@ -68,6 +84,9 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         (None, Some(avmenc)) => Encoder::Avm(avmenc),
         (None, None) => bail!("set AVMENC to an avmenc binary, or pass --baseline <splot>"),
     };
+    if matches!(anchor, Encoder::Avm(_)) && !options.encoder_args.is_empty() {
+        bail!("--encoder-arg needs a --baseline splot anchor");
+    }
     let mut curves = Vec::new();
     for (name, encoder) in [("splot", Encoder::Splot(&splot)), ("anchor", anchor)] {
         let mut points = Vec::new();
@@ -86,16 +105,20 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
                 );
             }
             let bytes = std::fs::metadata(&ivf)?.len();
+            let y4m = ivf.with_extension("y4m");
             let decoded = Command::new(&splot)
-                .args(["decode", "--output-format", "raw", "-o", "-"])
+                .args(["decode", "-o"])
+                .arg(&y4m)
                 .arg(&ivf)
                 .output()
                 .context("spawn splot decode")?;
             if !decoded.status.success() {
                 bail!("decode of {} failed", ivf.display());
             }
-            let psnr = luma_psnr(&luma, &decoded.stdout, width, height)?;
-            let kbits = bytes as f64 * 8.0 / 1000.0 / luma.len() as f64;
+            let decoded = std::fs::read(&y4m).with_context(|| format!("read {}", y4m.display()))?;
+            let psnr = luma_psnr(&source, &y4m_luma(&decoded, options.frames)?)?;
+            let frames = source.planes.len();
+            let kbits = bytes as f64 * 8.0 / 1000.0 / frames as f64;
             println!("{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}");
             points.push((kbits, psnr));
         }
@@ -120,9 +143,10 @@ fn encode_args(
     match encoder {
         Encoder::Splot(_) => {
             let keyint = if options.intra { "1" } else { "30" };
+            args.push("encode".into());
+            args.extend(options.encoder_args.iter().map(OsString::from));
             args.extend(
                 [
-                    "encode",
                     "--threads",
                     "1",
                     "--limit",
@@ -162,8 +186,17 @@ fn encode_args(
     args
 }
 
-/// The size and the first `limit` luma planes of an 8-bit 4:2:0 Y4M clip.
-fn y4m_luma(data: &[u8], limit: usize) -> Result<(usize, usize, Vec<&[u8]>)> {
+/// The luma of a Y4M clip.
+struct Luma {
+    width: usize,
+    height: usize,
+    /// The largest sample value.
+    max: u16,
+    planes: Vec<Vec<u16>>,
+}
+
+/// The first `limit` luma planes of an 8-bit or 10-bit 4:2:0 Y4M clip.
+fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
     let header_end = data
         .iter()
         .position(|&b| b == b'\n')
@@ -176,10 +209,14 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<(usize, usize, Vec<&[u8]>)> {
     };
     let width: usize = field('W').context("Y4M W")?.parse()?;
     let height: usize = field('H').context("Y4M H")?.parse()?;
-    if !field('C').is_none_or(|c| c.starts_with("420") && !c.starts_with("420p1")) {
-        bail!("bd-rate measures 8-bit 4:2:0 clips only");
-    }
-    let frame = width * height * 3 / 2;
+    let bytes = match field('C') {
+        None => 1,
+        Some("420p10") => 2,
+        Some(c) if c.starts_with("420") && !c.starts_with("420p") => 1,
+        Some(c) => bail!("bd-rate measures 8-bit and 10-bit 4:2:0 clips only, not C{c}"),
+    };
+    let chroma = width.div_ceil(2) * height.div_ceil(2);
+    let frame = (width * height + 2 * chroma) * bytes;
     let mut pos = header_end + 1;
     let mut planes = Vec::new();
     while planes.len() < limit && pos < data.len() {
@@ -189,38 +226,52 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<(usize, usize, Vec<&[u8]>)> {
             .context("Y4M frame header has no newline")?;
         pos += line + 1;
         let luma = data
-            .get(pos..pos + width * height)
+            .get(pos..pos + width * height * bytes)
             .context("Y4M frame is truncated")?;
-        planes.push(luma);
+        planes.push(match bytes {
+            1 => luma.iter().map(|&b| u16::from(b)).collect(),
+            _ => luma
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect(),
+        });
         pos += frame;
     }
     if planes.is_empty() {
         bail!("Y4M clip has no frames");
     }
-    Ok((width, height, planes))
+    Ok(Luma {
+        width,
+        height,
+        max: if bytes == 1 { 255 } else { 1023 },
+        planes,
+    })
 }
 
-/// The mean per-frame luma PSNR of raw 8-bit 4:2:0 `decoded` against `source`.
-fn luma_psnr(source: &[&[u8]], decoded: &[u8], width: usize, height: usize) -> Result<f64> {
-    let frame = width * height * 3 / 2;
+/// The mean per-frame luma PSNR of `decoded` against `source`.
+fn luma_psnr(source: &Luma, decoded: &Luma) -> Result<f64> {
+    if (decoded.width, decoded.height, decoded.max) != (source.width, source.height, source.max) {
+        bail!("decoded stream has another size or bit depth than the source");
+    }
+    if decoded.planes.len() < source.planes.len() {
+        bail!("decoded stream has fewer frames than the source");
+    }
+    let peak = f64::from(source.max).powi(2);
     let mut sum = 0.0;
-    for (index, src) in source.iter().enumerate() {
-        let out = decoded
-            .get(index * frame..index * frame + width * height)
-            .context("decoded stream has fewer frames than the source")?;
+    for (src, out) in source.planes.iter().zip(&decoded.planes) {
         let sse: u64 = src
             .iter()
             .zip(out)
             .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
             .sum();
-        let mse = sse as f64 / (width * height) as f64;
+        let mse = sse as f64 / (source.width * source.height) as f64;
         sum += if mse == 0.0 {
             100.0
         } else {
-            10.0 * (255.0 * 255.0 / mse).log10()
+            10.0 * (peak / mse).log10()
         };
     }
-    Ok(sum / source.len() as f64)
+    Ok(sum / source.planes.len() as f64)
 }
 
 /// The Bjontegaard rate difference of `test` against `anchor` in percent:
