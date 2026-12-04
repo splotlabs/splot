@@ -329,12 +329,9 @@ impl GopFrame {
     ) -> Result<InterFrameParams> {
         let switch = match self.switch {
             None => None,
-            Some(SwitchKind::Switch) => Some(SwitchFrameParams::default()),
+            Some(SwitchKind::Switch) => Some(SwitchFrameParams::Switch),
             Some(SwitchKind::Ras) => Some(ras_params(refs, self.ref_slots)?),
-            Some(SwitchKind::Restricted) => Some(SwitchFrameParams {
-                restricted_prediction_switch: true,
-                ras_long_term_id: None,
-            }),
+            Some(SwitchKind::Restricted) => Some(SwitchFrameParams::Restricted),
         };
         Ok(InterFrameParams {
             base_q_idx: qindex,
@@ -434,10 +431,7 @@ fn ras_params(refs: &EncoderReferences, ref_slots: u32) -> Result<SwitchFramePar
         .ok_or(Error::Unsupported {
             what: "a RAS frame whose key frame has no long-term id",
         })?;
-    Ok(SwitchFrameParams {
-        restricted_prediction_switch: false,
-        ras_long_term_id: Some(id),
-    })
+    Ok(SwitchFrameParams::Ras { long_term_id: id })
 }
 
 fn header_error<E: std::error::Error + Send + Sync + 'static>(source: E) -> Error {
