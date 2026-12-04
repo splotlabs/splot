@@ -7,9 +7,15 @@
 
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
-use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4};
+use fearless_simd::{
+    Level, Select as _, Simd, SimdBase as _, SimdIntWiden as _, SimdMask as _, dispatch, i32x8,
+    i64x4, mask32x8,
+};
 
+#[cfg(test)]
 use splot_recon::math::round2_signed_i32;
+
+use super::{fresh_lanes, last_group, store_last};
 
 const LANES: usize = 8;
 /// `CCTX_PREC_BITS` (§ 3).
@@ -34,8 +40,8 @@ pub(crate) fn stats_simd(u: &[i32], v: &[i32]) -> [i64; 3] {
 #[inline]
 fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
     let len = u.len().min(v.len());
-    let ((u_chunks, u_tail), (v_chunks, v_tail)) =
-        (u[..len].as_chunks::<8>(), v[..len].as_chunks::<8>());
+    let (u, v) = (&u[..len], &v[..len]);
+    let (u_chunks, v_chunks) = (u.as_chunks::<LANES>().0, v.as_chunks::<LANES>().0);
     #[cfg(target_arch = "x86_64")]
     let sums = match simd.level().as_avx2() {
         Some(avx2) => chunk_stats_avx2(avx2, u_chunks, v_chunks),
@@ -43,10 +49,19 @@ fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
     };
     #[cfg(not(target_arch = "x86_64"))]
     let sums = chunk_stats(simd, u_chunks, v_chunks);
-    u_tail.iter().zip(v_tail).fold(sums, |[x, y, z], (&a, &b)| {
-        let (a, b) = (i64::from(a), i64::from(b));
-        [x + a * a, y + b * b, z + a * b]
-    })
+    let fresh = len % LANES;
+    if fresh == 0 {
+        return sums;
+    }
+    let keep = i32x8::load_array(simd, fresh_lanes(fresh));
+    let group = |row: &[i32]| i32x8::load_array_ref(simd, last_group(row, &mut [0; LANES])) & keep;
+    let (a, b) = (group(u), group(v));
+    let products = [a.widening_mul(a), b.widening_mul(b), a.widening_mul(b)];
+    let mut sums = sums;
+    for (sum, (lo, hi)) in sums.iter_mut().zip(products) {
+        *sum += (lo + hi).reduce_sum();
+    }
+    sums
 }
 
 /// [`stats_scalar`] of whole eight-lane chunks.
@@ -93,6 +108,7 @@ fearless_simd::kernel!(
 );
 
 /// One rotated pair: `(cos·u + sin·v, cos·v − sin·u) >> CCTX_PREC_BITS`.
+#[cfg(test)]
 fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2]) -> (i32, i32) {
     let (u, v) = (
         u.clamp(-INPUT_BOUND, INPUT_BOUND),
@@ -115,34 +131,62 @@ pub(crate) fn rotate_scalar(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
 
 /// [`rotate_scalar`] in eight lanes.
 pub(crate) fn rotate_simd(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
+    let len = u.len().min(v.len());
+    let (u, v) = (&mut u[..len], &mut v[..len]);
     dispatch!(Level::baseline(), simd => rotate_kernel(simd, u, v, rotation));
+    if !len.is_multiple_of(LANES) {
+        dispatch!(Level::baseline(), simd => rotate_last(simd, u, v, rotation));
+    }
 }
 
 #[inline]
 fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     let len = u.len().min(v.len());
     let (u, v) = (&mut u[..len], &mut v[..len]);
-    let [cos, sin] = rotation;
-    let round = |sum: i32x8<S>| (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS;
-    let mut u_chunks = u.chunks_exact_mut(LANES);
-    let mut v_chunks = v.chunks_exact_mut(LANES);
+    let (mut u_chunks, mut v_chunks) = (u.chunks_exact_mut(LANES), v.chunks_exact_mut(LANES));
     for (cu, cv) in (&mut u_chunks).zip(&mut v_chunks) {
-        let su = i32x8::from_slice(simd, cu).clamp(-INPUT_BOUND, INPUT_BOUND);
-        let sv = i32x8::from_slice(simd, cv).clamp(-INPUT_BOUND, INPUT_BOUND);
-        round(su * cos + sv * sin).store_slice(cu);
-        round(sv * cos - su * sin).store_slice(cv);
+        let (ru, rv) = rotate(
+            i32x8::from_slice(simd, cu),
+            i32x8::from_slice(simd, cv),
+            rotation,
+        );
+        ru.store_slice(cu);
+        rv.store_slice(cv);
     }
-    for (cu, cv) in u_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(v_chunks.into_remainder())
-    {
-        (*cu, *cv) = rotate_pair(*cu, *cv, rotation);
-    }
+}
+
+/// The final group of [`rotate_kernel`], whose lanes an earlier group took
+/// keep their rotated values.
+#[inline]
+fn rotate_last<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
+    let fresh = u.len() % LANES;
+    let group = |row: &[i32]| i32x8::load_array_ref(simd, last_group(row, &mut [0; LANES]));
+    let (gu, gv) = (group(u), group(v));
+    let (ru, rv) = rotate(gu, gv, rotation);
+    let keep = mask32x8::from_slice(simd, &fresh_lanes::<i32, LANES>(fresh));
+    store_last(u, &keep.select(ru, gu).into());
+    store_last(v, &keep.select(rv, gv).into());
+}
+
+/// The forward rotation of eight lanes, `(cos·u + sin·v, cos·v − sin·u) >>
+/// CCTX_PREC_BITS` of inputs clamped to `INPUT_BOUND`.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn rotate<S: Simd>(u: i32x8<S>, v: i32x8<S>, [cos, sin]: [i32; 2]) -> (i32x8<S>, i32x8<S>) {
+    let round = |sum: i32x8<S>| (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS;
+    let (u, v) = (
+        u.clamp(-INPUT_BOUND, INPUT_BOUND),
+        v.clamp(-INPUT_BOUND, INPUT_BOUND),
+    );
+    (round(u * cos + v * sin), round(v * cos - u * sin))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::{GUARDS, tail_lengths, test_samples};
     use proptest::prelude::*;
     use splot_recon::CCTX_MTX;
 
@@ -199,6 +243,32 @@ mod tests {
             let back_v = round2_signed_i32(p[0] * s + q[0] * c, PREC_BITS);
             let slack = 2 + (u.abs() + v.abs()) / 256;
             prop_assert!((back_u - u).abs() <= slack && (back_v - v).abs() <= slack);
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_at_every_tail_length() {
+        for len in tail_lengths(LANES) {
+            let values = |seed| -> Vec<i32> {
+                test_samples(len + GUARDS, 16, seed)
+                    .iter()
+                    .map(|&x| (i32::from(x) - 32_768) * 191)
+                    .collect()
+            };
+            let (u, v) = (values(1), values(2));
+            assert_eq!(
+                stats_simd(&u[..len], &v),
+                stats_scalar(&u[..len], &v),
+                "{len}"
+            );
+            for rotation in [[181, 181], [256, 0], [-128, 222]] {
+                let (mut su, mut sv) = (u[..len].to_vec(), v.clone());
+                let (mut vu, mut vv) = (su.clone(), sv.clone());
+                rotate_scalar(&mut su, &mut sv, rotation);
+                rotate_simd(&mut vu, &mut vv, rotation);
+                assert_eq!((&vu, &vv), (&su, &sv), "{len}");
+                assert_eq!(vv[len..], v[len..]);
+            }
         }
     }
 }
