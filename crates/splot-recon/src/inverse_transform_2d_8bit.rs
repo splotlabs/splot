@@ -490,6 +490,17 @@ impl InverseTransformAdd {
                 return true;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if let (Some(token), Some(dst)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
+            if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
+                neon::add_flat_words(token, self, residual, (dst, stride, bit_depth));
+                return true;
+            }
+            let (input, block) = ((coeffs, w, dequant), (dst, stride, bit_depth));
+            if neon::add_words(token, self, input, block, &mut scratch[0]) {
+                return true;
+            }
+        }
         let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
             return self.run_add(
                 backend,
@@ -707,6 +718,13 @@ impl InverseTransformAdd {
                     neon::add(token, self, (&rows[..len], 8, None), (dst, stride), scratch);
                 }
                 return Ok(true);
+            }
+            #[cfg(target_arch = "aarch64")]
+            if let (Some(token), Some(dst)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
+                let (input, block) = ((&rows[..len], 8, None), (dst, stride, bit_depth));
+                if neon::add_words(token, self, input, block, &mut scratch[0]) {
+                    return Ok(true);
+                }
             }
             let t = self.transform8(None, bit_depth);
             return Ok(self.run_add(backend, t, (&rows[..len], 8), dst, stride, scratch));

@@ -9,12 +9,12 @@ use core::arch::aarch64::*;
 use fearless_simd::Neon;
 
 use super::{
-    COL8, COL16, COL32, EVEN16, EVEN32, Half, Lanes, ODD16C, ODD32C, Pass, add4x2, add8, get16,
-    lanes, narrow,
+    Add, COL8, COL16, COL32, EVEN16, EVEN32, Half, Lanes, ODD16C, ODD32C, Pass, get16, lanes,
+    narrow,
 };
 
 /// The row outputs of a block and its destination.
-pub(super) struct Columns<'a> {
+pub(super) struct Columns<'a, A> {
     /// The `i16` row outputs, rows `w` apart.
     pub(super) rows: &'a Half,
     pub(super) w: usize,
@@ -22,11 +22,12 @@ pub(super) struct Columns<'a> {
     pub(super) coded: usize,
     /// `-colShift`.
     pub(super) shift: int32x4_t,
-    pub(super) dst: &'a mut [u8],
+    /// Adds the outputs to the block.
+    pub(super) add: A,
     pub(super) stride: usize,
 }
 
-impl Columns<'_> {
+impl<A: Add> Columns<'_, A> {
     /// Row `r`, columns `8 * c..8 * c + 8` (rows `r` and `r + 1` of a
     /// 4-wide block).
     #[inline]
@@ -39,23 +40,14 @@ impl Columns<'_> {
     #[inline]
     #[target_feature(enable = "neon")]
     fn put(&mut self, o: usize, c: usize, [lo, hi]: [int32x4_t; 2]) {
-        add8(
-            self.dst,
-            o * self.stride + 8 * c,
-            narrow(lo, hi, self.shift),
-        );
+        (self.add)(o * self.stride + 8 * c, None, narrow(lo, hi, self.shift));
     }
 
     /// Adds output rows `o` and `o + 1` of a 4-wide block from their sums.
     #[inline]
     #[target_feature(enable = "neon")]
     fn put4(&mut self, o: usize, a: int32x4_t, b: int32x4_t) {
-        add4x2(
-            self.dst,
-            o * self.stride,
-            self.stride,
-            narrow(a, b, self.shift),
-        );
+        (self.add)(o * self.stride, Some(self.stride), narrow(a, b, self.shift));
     }
 }
 
@@ -82,7 +74,7 @@ macro_rules! col_mac4 {
 /// The § 7.15.2.3 identity column pass of `scale`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn col_identity(t: Neon, scale: i16, cols: &mut Columns<'_>) {
+fn col_identity(t: Neon, scale: i16, cols: &mut Columns<'_, impl Add>) {
     if cols.w == 4 {
         for r in (0..cols.coded).step_by(2) {
             let y = cols.row(t, r, 0);
@@ -115,7 +107,7 @@ fn col_identity(t: Neon, scale: i16, cols: &mut Columns<'_>) {
 fn col_matrix<const M: usize, const G: usize>(
     t: Neon,
     k: &[[Lanes; G]; M],
-    cols: &mut Columns<'_>,
+    cols: &mut Columns<'_, impl Add>,
 ) {
     let zero = vdupq_n_s32(0);
     let kernel = |r: usize, g: usize| lanes(t, &k[r % M][g % G]);
@@ -163,7 +155,7 @@ fn col_matrix<const M: usize, const G: usize>(
 fn col_dct<const M: usize, const H: usize, const G: usize>(
     t: Neon,
     k: &[[Lanes; G]; H],
-    cols: &mut Columns<'_>,
+    cols: &mut Columns<'_, impl Add>,
 ) {
     let zero = vdupq_n_s32(0);
     let kernel = |r: usize, g: usize| lanes(t, &k[(r / 2) % H][g % G]);
@@ -214,7 +206,7 @@ fn col_dct<const M: usize, const H: usize, const G: usize>(
 fn col_dct2<const M: usize, const Q: usize, const GE: usize, const GO: usize>(
     t: Neon,
     (even, odd): (&[[Lanes; GE]; Q], &[[Lanes; GO]; Q]),
-    cols: &mut Columns<'_>,
+    cols: &mut Columns<'_, impl Add>,
 ) {
     let zero = vdupq_n_s32(0);
     let quads = cols.coded.div_ceil(4);
@@ -259,7 +251,7 @@ fn col_dct2<const M: usize, const Q: usize, const GE: usize, const GO: usize>(
 /// The column pass of `pass`.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn col_pass(t: Neon, pass: Pass, cols: &mut Columns<'_>) {
+pub(super) fn col_pass(t: Neon, pass: Pass, cols: &mut Columns<'_, impl Add>) {
     match pass {
         Pass::Identity(scale) => col_identity(t, scale, cols),
         Pass::Four(k) => col_matrix(t, k, cols),
