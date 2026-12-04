@@ -828,31 +828,22 @@ fn blend_noise_row<S: Simd>(
         ((sum + 16) >> 5).clamp(low, high)
     };
     if len < 16 {
-        fn short<const N: usize>(row: &[i16]) -> [i16; 16] {
-            let mut pair = [0; 16];
-            pair[..N].copy_from_slice(&row[..N]); // splot-copy-ok: assemble the front of a short grain window
-            pair[N..2 * N].copy_from_slice(&row[row.len() - N..]); // splot-copy-ok: assemble the end of a short grain window
-            pair
-        }
         fn publish<const N: usize>(out: &mut [i16], filtered: &[i16; 16]) {
             let end = out.len() - N;
             out[..N].copy_from_slice(&filtered[..N]); // splot-copy-ok: publish the front of a short grain window
             out[end..].copy_from_slice(&filtered[N..2 * N]); // splot-copy-ok: publish the end of a short grain window
         }
-        macro_rules! apply_short {
-            ($n:literal) => {
-                publish::<$n>(
-                    &mut output[..len],
-                    blend(&short::<$n>(&old[..len]), &short::<$n>(&new[..len])).as_array(),
-                )
-            };
-        }
+        let filtered = blend(
+            &crate::sample_range::overlapped(&old[..len]),
+            &crate::sample_range::overlapped(&new[..len]),
+        );
+        let filtered = filtered.as_array();
         match len {
             0 => (),
-            1 => apply_short!(1),
-            2..=3 => apply_short!(2),
-            4..=7 => apply_short!(4),
-            _ => apply_short!(8),
+            1 => publish::<1>(&mut output[..len], filtered),
+            2..=3 => publish::<2>(&mut output[..len], filtered),
+            4..=7 => publish::<4>(&mut output[..len], filtered),
+            _ => publish::<8>(&mut output[..len], filtered),
         }
         return;
     }

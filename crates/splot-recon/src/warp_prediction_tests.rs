@@ -1588,6 +1588,22 @@ fn scalar_ext_warp_scaled<T: ReconSample>(
     Ok(out)
 }
 
+/// The scaled extended warp of one unit by the kernel and by the scalar unit.
+fn scaled_both_ways<T: ReconSample>(
+    samples: &[T],
+    (width, height): (usize, usize),
+    params: &WarpPredictBlockParams,
+    ([x4, y4], [step_x, step_y], round1): ([i64; 2], [i64; 2], u32),
+) -> (Result<[i32; 16]>, Result<[i32; 16]>) {
+    let view = ReferencePlaneView::new(samples, width, height).unwrap();
+    (
+        splot_core::with_simd!(crate::test_backend(), simd => {
+            ext_warp_predict_scaled(simd, &view, params, [x4, y4], [step_x, step_y], round1)
+        }),
+        scalar_ext_warp_scaled(&view, params, x4, y4, step_x, step_y, round1),
+    )
+}
+
 #[test]
 fn scaled_extended_warp_matches_the_scalar_unit() {
     let (width, height) = (40usize, 36usize);
@@ -1638,22 +1654,11 @@ fn scaled_extended_warp_matches_the_scalar_unit() {
         } else {
             INTER_ROUND1_NON_COMPOUND
         };
+        let job = ([x4, y4], [step_x, step_y], round1);
         let (actual, expected) = if depth == BitDepth::Eight {
-            let view = ReferencePlaneView::new(&bytes, width, height).unwrap();
-            (
-                splot_core::with_simd!(crate::test_backend(), simd => {
-                    ext_warp_predict_scaled(simd, &view, &params, [x4, y4], [step_x, step_y], round1)
-                }),
-                scalar_ext_warp_scaled(&view, &params, x4, y4, step_x, step_y, round1),
-            )
+            scaled_both_ways(&bytes, (width, height), &params, job)
         } else {
-            let view = ReferencePlaneView::new(&words, width, height).unwrap();
-            (
-                splot_core::with_simd!(crate::test_backend(), simd => {
-                    ext_warp_predict_scaled(simd, &view, &params, [x4, y4], [step_x, step_y], round1)
-                }),
-                scalar_ext_warp_scaled(&view, &params, x4, y4, step_x, step_y, round1),
-            )
+            scaled_both_ways(&words, (width, height), &params, job)
         };
         assert_eq!(
             actual.unwrap(),
