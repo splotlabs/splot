@@ -40,6 +40,15 @@ const MIN_SIGMA: f64 = 1.0;
 /// Sampling-spread multiplier on `1 / sqrt(lap_samples)` for the upper bound
 /// of a block's plane-to-Laplacian ratio above the anchor median.
 const RATIO_SPREAD: f64 = 2.5;
+/// Physical lower and upper bounds on the plane-to-Laplacian ratio of
+/// stationary film grain, rejecting uniform Nyquist checkerboard (`6/16`) and
+/// coherent stripe/edge texture when it covers the whole frame.
+const MIN_NOISE_RATIO: f64 = 0.5;
+/// See [`MIN_NOISE_RATIO`].
+const MAX_NOISE_RATIO: f64 = 4.0;
+/// Largest anchor directional log-ratio `|ln(dh / dv)|` accepted as
+/// stationary film grain (`e:1` horizontal/vertical balance).
+const MAX_NOISE_ANISO: f64 = 1.0;
 /// Sampling-spread multiplier on `1 / sqrt(lap_samples)` for the log-ratio of
 /// horizontal to vertical second differences around the anchor median.
 const ANISO_SPREAD: f64 = 3.75;
@@ -467,9 +476,10 @@ fn mark_flat(blocks: &mut [Block], freedom: f64, lap_n: f64, luma: Option<&[Bloc
             .map(|&i| blocks[i].sigma / blocks[i].lap)
             .collect(),
     )
-    .max(1.0);
+    .clamp(1.0, MAX_NOISE_RATIO);
     let lap_floor = median(anchor.iter().map(|&i| blocks[i].lap).collect());
-    let aniso_base = median(anchor.iter().map(|&i| blocks[i].aniso).collect());
+    let aniso_base = median(anchor.iter().map(|&i| blocks[i].aniso).collect())
+        .clamp(-MAX_NOISE_ANISO, MAX_NOISE_ANISO);
     let inv_root = 1.0 / lap_n.sqrt();
     let ratio_limit = ratio_base * (1.0 + RATIO_SPREAD * inv_root);
     let aniso_limit = ANISO_SPREAD * inv_root;
@@ -478,11 +488,16 @@ fn mark_flat(blocks: &mut [Block], freedom: f64, lap_n: f64, luma: Option<&[Bloc
     let candidates: Vec<bool> = blocks
         .iter()
         .map(|block| {
-            block.sigma == 0.0
-                || (block.lap > 0.0
-                    && block.sigma / block.lap <= ratio_limit
-                    && block.lap <= lap_limit
-                    && (block.aniso - aniso_base).abs() <= aniso_limit)
+            if block.sigma == 0.0 {
+                return true;
+            }
+            if block.lap <= 0.0 {
+                return false;
+            }
+            let ratio = block.sigma / block.lap;
+            (MIN_NOISE_RATIO..=ratio_limit).contains(&ratio)
+                && block.lap <= lap_limit
+                && (block.aniso - aniso_base).abs() <= aniso_limit
         })
         .collect();
 

@@ -461,3 +461,46 @@ fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
     );
     let _ = grained(BitDepth::Eight, PixelFormat::Yuv420, &clean, &model);
 }
+
+/// Clean 10-bit frames uniformly covered by coherent periodic texture (such as
+/// alternating vertical stripes of amplitude 40 plus a 1-sample checkerboard,
+/// or a pure 1-sample checkerboard) do not validate themselves as film grain.
+#[test]
+fn uniform_coherent_texture_gets_no_grain() {
+    let mut config = Config::new(WIDTH as u32, HEIGHT as u32);
+    config.bit_depth = BitDepth::Ten;
+    config.chroma = PixelFormat::Yuv420;
+    let sizes = config.plane_sizes().unwrap();
+    let mid = 512i32;
+    let make_frame = |pattern: fn(usize, usize) -> i32| {
+        let planes = core::array::from_fn(|plane| {
+            let size = sizes[plane];
+            let (w, h) = (size.width(), size.height());
+            let mut out = Vec::with_capacity(w * h);
+            for y in 0..h {
+                for x in 0..w {
+                    let delta = if plane == 0 { pattern(x, y) } else { 0 };
+                    out.push((mid + delta) as u16);
+                }
+            }
+            out
+        });
+        SourceFrame::new(&config, 0, planes).unwrap()
+    };
+    let stripes_and_checker = make_frame(|x, y| {
+        let stripe = if x % 2 == 0 { 40 } else { -40 };
+        let checker = if (x + y) % 2 == 0 { 1 } else { -1 };
+        stripe + checker
+    });
+    assert!(
+        estimate(&stripes_and_checker, config.chroma)
+            .unwrap()
+            .is_none(),
+        "uniform vertical stripes + 1-sample checkerboard must produce no grain"
+    );
+    let pure_checker = make_frame(|x, y| if (x + y) % 2 == 0 { 40 } else { -40 });
+    assert!(
+        estimate(&pure_checker, config.chroma).unwrap().is_none(),
+        "uniform 1-sample checkerboard must produce no grain"
+    );
+}
