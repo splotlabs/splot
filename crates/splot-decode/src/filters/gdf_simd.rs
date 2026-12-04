@@ -905,6 +905,13 @@ fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16],
         for (samples, out) in src.as_chunks::<16>().0.iter().zip(dst) {
             chunk(samples, out);
         }
+    } else if let (Some(first), Some(last)) = (src.first_chunk::<8>(), src.last_chunk::<8>()) {
+        let (mut pair, mut out) = ([T::default(); 16], [0; 16]);
+        pair[..8].copy_from_slice(first);
+        pair[8..].copy_from_slice(last);
+        chunk(&pair, &mut out);
+        dst[..8].copy_from_slice(&out[..8]);
+        dst[len - 8..].copy_from_slice(&out[8..]);
     } else {
         let (mut padded, mut out) = ([T::default(); 16], [0; 16]);
         padded[..len].copy_from_slice(&src[..len]);
