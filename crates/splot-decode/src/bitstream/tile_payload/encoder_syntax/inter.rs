@@ -229,6 +229,8 @@ impl EncoderReferences {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] when the reference state does not settle.
+    #[cold]
+    #[inline(never)]
     pub fn restrict_for_switch(&mut self) -> Result<()> {
         let presence = self.sequence.general.mlayer_dependency_map.presence_map();
         self.buffer
