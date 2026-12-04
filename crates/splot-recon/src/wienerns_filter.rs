@@ -1058,10 +1058,7 @@ impl LumaSimdSource for u16 {
     #[inline]
     fn lanes16(t: Neon, samples: &[Self; 16]) -> [int16x8_t; 2] {
         let (low, high) = t.split_u16x16(u16x16::load_array_ref(t, samples));
-        [
-            low.bitcast::<i16x8<Neon>>().into(),
-            high.bitcast::<i16x8<Neon>>().into(),
-        ]
+        [low, high].map(|half| half.bitcast::<i16x8<Neon>>().into())
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1130,20 +1127,13 @@ impl LumaSimdSource for u8 {
     fn lanes16(t: Neon, samples: &[Self; 16]) -> [int16x8_t; 2] {
         use fearless_simd::prelude::*;
         let (low, high) = u8x16::load_array_ref(t, samples).widen();
-        [
-            low.bitcast::<i16x8<Neon>>().into(),
-            high.bitcast::<i16x8<Neon>>().into(),
-        ]
+        [low, high].map(|half| half.bitcast::<i16x8<Neon>>().into())
     }
 
     #[cfg(target_arch = "aarch64")]
     #[inline]
     fn hide(t: Neon, lanes: [int16x8_t; 2], pad: i16x8<Neon>) -> [int16x8_t; 2] {
-        let [low, high] = lanes;
-        [
-            (i16x8::simd_from(t, low) | pad).into(),
-            (i16x8::simd_from(t, high) | pad).into(),
-        ]
+        lanes.map(|half| (i16x8::simd_from(t, half) | pad).into())
     }
 }
 

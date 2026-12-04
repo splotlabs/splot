@@ -817,10 +817,10 @@ pub(crate) use madd_row_kernel;
 /// The AArch64 kernels for runs of 16-column groups that share one class,
 /// and for runs of groups whose 4-column cells take classes of their own.
 ///
-/// A group's weights stay in registers for all its rows; each tap pair is
-/// its symmetric sum times a weight lane (one `smlal` per 4-output cell),
-/// and a uniform run whose last pairs weigh zero takes a variant that stops
-/// before them: the far taps that end both
+/// The weights stay in registers for the whole run, or for every row of a
+/// group of cells; each tap pair is its symmetric sum times a weight lane
+/// (one `smlal` per 4-output cell), and a uniform run whose last pairs weigh
+/// zero takes a variant that stops before them: the far taps that end both
 /// tap tables are the ones classes zero most. Tap sums of samples validated
 /// against a `BitDepth` of at most 10 (§ 6 Table 6.3) stay below `2^11`, so
 /// they are `i16` lanes; `sqrshrun` by 7 is `Round2` and the clip to `0`,
@@ -850,18 +850,22 @@ pub(crate) mod by_lane {
         output: (&mut [O], usize),
         max_sample: u16,
     ) -> bool {
-        let used = match classes {
-            Classes::Uniform(class) => class.0[..F::TAPS.len().min(16)]
-                .iter()
-                .rposition(|&weight| weight != 0)
-                .map_or(0, |last| last + 1),
-            Classes::Cells { .. } => 16,
+        let class = match classes {
+            Classes::Uniform(class) => class,
+            Classes::Cells { .. } => {
+                return cells::<F, T, O, ROWS, REACH>(
+                    t, window, rows, span, classes, output, max_sample,
+                );
+            }
         };
+        let pairs = F::TAPS.len().min(16);
+        let used = class.0[..pairs]
+            .iter()
+            .rposition(|&weight| weight != 0)
+            .map_or(0, |last| last + 1);
         macro_rules! variant {
             ($used:literal) => {
-                run::<F, T, O, $used, ROWS, REACH>(
-                    t, window, rows, span, classes, output, max_sample,
-                )
+                run::<F, T, O, $used, ROWS, REACH>(t, window, rows, span, class, output, max_sample)
             };
         }
         match used {
@@ -940,11 +944,10 @@ pub(crate) mod by_lane {
                 None => vdupq_n_s16(0),
             }
         };
-        let [c0, c1, c2, c3] = cells;
         (
-            [half(c0, 0), half(c1, 0), half(c2, 0), half(c3, 0)],
-            [half(c0, 8), half(c1, 8), half(c2, 8), half(c3, 8)],
-            i16x8::load_array(t, [c0.1, c1.1, c2.1, c3.1, c0.1, c1.1, c2.1, c3.1]).into(),
+            cells.map(|class| half(class, 0)),
+            cells.map(|class| half(class, 8)),
+            i16x8::load_array(t, core::array::from_fn(|k| cells[k % 4].1)).into(),
         )
     }
 
@@ -973,8 +976,7 @@ pub(crate) mod by_lane {
         i16x8::splat(t, core::hint::black_box(0))
     }
 
-    /// A run: groups outer, rows inner, each group's weights loaded once;
-    /// pairs from `USED` on are zero in every cell.
+    /// A uniform run: rows outer, groups inner.
     #[inline]
     #[target_feature(enable = "neon")]
     fn run<
@@ -985,6 +987,62 @@ pub(crate) mod by_lane {
         const ROWS: usize,
         const REACH: usize,
     >(
+        t: Neon,
+        window: &[&[T]],
+        rows: usize,
+        (x, end): (usize, usize),
+        class: &Class,
+        (output, stride): (&mut [O], usize),
+        max_sample: u16,
+    ) -> bool {
+        let Some(first) = window.first() else {
+            return false;
+        };
+        let (low, high, center) = weights(t, [class; 4]);
+        let (max, pad) = (vdupq_n_u16(max_sample), opaque_zero(t));
+        let reach = (end - x + REACH).saturating_sub(16);
+        for r in 0..rows {
+            let (Some(window_rows), Some(target)) = (
+                window.get(r..).and_then(<[_]>::first_chunk::<ROWS>),
+                output.get_mut(r * stride + x..r * stride + end),
+            ) else {
+                return false;
+            };
+            let mut source = [*first; ROWS];
+            for (slot, row) in source.iter_mut().zip(window_rows) {
+                match row.get(x..x + reach) {
+                    Some(row) => *slot = row,
+                    None => return false,
+                }
+            }
+            for target in target.chunks_exact_mut(16) {
+                let Some(row) = source.first().and_then(|row| row.first_chunk::<REACH>()) else {
+                    return false;
+                };
+                let mut group = [row; ROWS];
+                for (slot, row) in group.iter_mut().zip(&mut source) {
+                    match (row.first_chunk::<REACH>(), row.get(16..)) {
+                        (Some(window), Some(rest)) => (*slot, *row) = (window, rest),
+                        _ => return false,
+                    }
+                }
+                let Some(target) = target.first_chunk_mut::<16>() else {
+                    return false;
+                };
+                let load = |row: usize, col: usize| lanes(t, &group, (row, col));
+                let hide = |lanes| T::hide(t, lanes, pad);
+                let values = group16!(F, USED, (load, hide), &low, &high, center, max);
+                O::store16(t, values.map(|half| u16x8::simd_from(t, half)), target);
+            }
+        }
+        true
+    }
+
+    /// A run of groups whose cells take classes of their own: groups outer,
+    /// rows inner, each group's weights loaded once.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn cells<F: TapPairs, T: LumaSimdSource, O: Store, const ROWS: usize, const REACH: usize>(
         t: Neon,
         window: &[&[T]],
         rows: usize,
@@ -1028,10 +1086,8 @@ pub(crate) mod by_lane {
                 };
                 let load = |row: usize, at: usize| lanes(t, group, (row, at));
                 let hide = |lanes| T::hide(t, lanes, pad);
-                let values = group16!(F, USED, (load, hide), &low, &high, center, max);
-                let [first, second] = values;
-                let values = [u16x8::simd_from(t, first), u16x8::simd_from(t, second)];
-                O::store16(t, values, target);
+                let values = group16!(F, 16, (load, hide), &low, &high, center, max);
+                O::store16(t, values.map(|half| u16x8::simd_from(t, half)), target);
             }
             col += 16;
             index += 1;
