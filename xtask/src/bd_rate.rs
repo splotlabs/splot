@@ -9,8 +9,7 @@
 //! `--baseline`, another `splot` binary that takes the same `--encoder-arg`s.
 //! Every stream is decoded by `splot decode`, its luma PSNR is measured
 //! against the source, and the BD-rate of `splot` against the anchor is
-//! printed (negative = fewer bits at equal PSNR) with the encode time of each
-//! curve. Local only; never in CI.
+//! printed (negative = fewer bits at equal PSNR). Local only; never in CI.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -91,10 +90,8 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     let mut curves = Vec::new();
     for (name, encoder) in [("splot", Encoder::Splot(&splot)), ("anchor", anchor)] {
         let mut points = Vec::new();
-        let mut seconds = 0.0;
         for &qp in &options.qps {
             let ivf = work.join(format!("{name}-q{qp}.ivf"));
-            let started = std::time::Instant::now();
             let status = Command::new(match encoder {
                 Encoder::Splot(binary) | Encoder::Avm(binary) => binary,
             })
@@ -107,8 +104,6 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
                     String::from_utf8_lossy(&status.stderr)
                 );
             }
-            let elapsed = started.elapsed().as_secs_f64();
-            seconds += elapsed;
             let bytes = std::fs::metadata(&ivf)?.len();
             let y4m = ivf.with_extension("y4m");
             let decoded = Command::new(&splot)
@@ -124,12 +119,9 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
             let psnr = luma_psnr(&source, &y4m_luma(&decoded, options.frames)?)?;
             let frames = source.planes.len();
             let kbits = bytes as f64 * 8.0 / 1000.0 / frames as f64;
-            println!(
-                "{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}  encode {elapsed:>7.1} s"
-            );
+            println!("{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}");
             points.push((kbits, psnr));
         }
-        println!("{name:<6} encode time: {seconds:.1} s");
         curves.push(points);
     }
     let rate = bd_rate(&curves[1], &curves[0])
