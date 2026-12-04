@@ -938,6 +938,48 @@ fn kernel_timing_flat() {
             pattern,
         );
     }
+    measure_padded_flat::<CDEF_PADDED_SIDE, 12, 12, 1>("luma");
+    measure_padded_flat::<CDEF_PAIR_STRIDE, 8, 16, 2>("chroma-pair");
+}
+
+fn measure_padded_flat<
+    const STRIDE: usize,
+    const ROWS: usize,
+    const WIDTH: usize,
+    const PLANES: usize,
+>(
+    layout: &str,
+) {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let backend = crate::kernel_backend::selected_backend().backend();
+    let mut pad = [u16::MAX; CDEF_PADDED_AREA];
+    for row in pad.chunks_exact_mut(STRIDE).take(ROWS) {
+        for (x, sample) in row[..WIDTH].iter_mut().enumerate() {
+            *sample = [512, 901][x % PLANES];
+        }
+    }
+    for pattern in ["flat", "late-spike"] {
+        if pattern == "late-spike" {
+            // Leave the first and last plane tuple of the last row unchanged.
+            pad[(ROWS - 1) * STRIDE + WIDTH - PLANES - 1] += 1;
+        }
+        let expected = pad.chunks_exact(STRIDE).take(ROWS).all(|row| {
+            row[..WIDTH]
+                .iter()
+                .enumerate()
+                .all(|(x, &sample)| sample == pad[x % PLANES])
+        });
+        assert_eq!(expected, pattern == "flat");
+        let run = || {
+            window_flat::<STRIDE, ROWS, WIDTH, PLANES, CDEF_PADDED_AREA>(backend, black_box(&pad))
+        };
+        assert_eq!(run(), expected);
+        measure(&format!("cdef/padded-flat/10/{layout}/{pattern}"), || {
+            black_box(run());
+        });
+    }
 }
 
 #[test]

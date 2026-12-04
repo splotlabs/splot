@@ -535,4 +535,69 @@ fn kernel_timing_gdf_tile() {
     }
     tile::<u8>(BitDepth::Eight);
     tile::<u16>(BitDepth::Ten);
+    for width in [2, 4, 64] {
+        measure_source_tile::<u8>(BitDepth::Eight, width);
+        measure_source_tile::<u16>(BitDepth::Ten, width);
+    }
+}
+
+fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let frame_width = width + 16;
+    let frame_height = 24;
+    let block = GdfBlock {
+        x: 8,
+        y: 8,
+        frame_width,
+        frame_height,
+        base_stride: frame_width,
+        ..test_block(width, depth, 1, 2)
+    };
+    let bounds = LoopRestorationPlaneBounds::new(
+        PlaneId::Y,
+        &LoopRestorationSourceBounds {
+            luma_start_x: 0,
+            luma_start_y: 0,
+            luma_end_x: frame_width - 1,
+            luma_end_y: frame_height - 1,
+            luma_stripe_start_y: 0,
+            luma_stripe_end_y: frame_height - 1,
+            subsampling_x: 0,
+            subsampling_y: 0,
+        },
+    )
+    .unwrap();
+    let samples: Vec<T> = (0..frame_width * frame_height)
+        .map(|i| T::try_from_u16((i * 73 + i / frame_width) as u16 & depth.max_sample()).unwrap())
+        .collect();
+    let (cols, rows) = (width + 2 * TAP_REACH, block.height + 2 * TAP_REACH);
+    let (left, top) = (block.x - TAP_REACH, block.y - TAP_REACH);
+    let mut output = vec![u16::MAX; rows * simd::TILE_STRIDE];
+    let mut expected = output.clone();
+    for (y, row) in expected.chunks_exact_mut(simd::TILE_STRIDE).enumerate() {
+        for (x, value) in row[..cols].iter_mut().enumerate() {
+            *value = samples[(top + y) * frame_width + left + x].to_u16() << (10 - depth.bits());
+        }
+    }
+    let backend = crate::kernel_backend::selected_backend().backend();
+    let run = |output: &mut [u16]| {
+        let source = black_box(samples.as_slice());
+        fill_tile(
+            backend,
+            black_box(output),
+            (simd::TILE_STRIDE, simd::TILE_COLS, 0),
+            &bounds,
+            &block,
+            |_, y| source.get(y * frame_width..(y + 1) * frame_width),
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&mut output), (left as isize, top as isize));
+    assert_eq!(output, expected);
+    measure(&format!("gdf/fill-tile/{depth:?}/{width}x2"), || {
+        black_box(run(&mut output));
+    });
+    assert_eq!(output, expected);
 }
