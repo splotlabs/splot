@@ -278,8 +278,11 @@ mod tests {
                 state ^= state << 5;
                 (state % (u32::from(max_row) + 1)) as u16
             };
-            let mut tops: Vec<u16> = rows.to_vec(); // splot-copy-ok: test rows extended with random samples
-            tops.extend((0..64).map(|_| random()));
+            let tops: Vec<u16> = rows
+                .iter()
+                .copied()
+                .chain((0..64).map(|_| random()))
+                .collect();
             for v in 0..16u16 {
                 for (index, &top) in tops.iter().enumerate() {
                     let bottom: [u16; 8] = if index < rows.len() {

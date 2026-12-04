@@ -63,7 +63,9 @@ pub(crate) fn scale_sse_scalar(
 
 /// Adds to `sums` the squared error against `src` of the samples `lr` and of
 /// `lr` with GDF `err` at `GdfPixScale` 1 to 4, over the shortest row;
-/// `shift` is `12 - BitDepth` and `max` the largest sample.
+/// `shift` is `12 - BitDepth` and `max` the largest sample. Every scale is
+/// positive, so a negative error lane rounds ties away from zero with one
+/// less than half.
 pub(crate) fn scale_sse_simd(
     (lr, err, src): (&[u16], &[i16], &[u16]),
     (shift, max): (u32, u16),
@@ -90,7 +92,6 @@ fn scale_sse_kernel<S: Simd>(
         let target = load_u16_as_i32(simd, &src[x..]);
         let (lo, hi) = i16x8::from_slice(simd, &err[x..x + LANES]).widen();
         let e = lo.combine(hi);
-        // Every scale is positive. Negative lanes need one less than half for ties away from zero.
         let bias = (e >> 31) + half;
         let square = |acc: &mut u64x4<S>, sample: i32x8<S>| {
             add_squares(acc, (sample - target).unsigned_abs());

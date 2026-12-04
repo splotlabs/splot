@@ -86,7 +86,9 @@ pub(crate) fn nearest_scalar(samples: &[u16], colors: &[u16], out: &mut [u8]) {
     }
 }
 
-/// [`nearest_scalar`] over sixteen samples per step.
+/// [`nearest_scalar`] over sixteen samples per step. A sorted two-colour
+/// palette passes its one midpoint as a one-element array, which fixes the
+/// comparison count of each vector group.
 pub(crate) fn nearest_simd(samples: &[u16], colors: &[u16], out: &mut [u8]) {
     dispatch!(Level::baseline(), simd => nearest_kernel(simd, samples, colors, out));
 }
@@ -109,7 +111,6 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         && let [second] = rest
         && first < *second
     {
-        // The one-element array fixes the comparison count in each vector group.
         map_sorted_palette(simd, samples, out, [first.midpoint(*second)]);
         return;
     }

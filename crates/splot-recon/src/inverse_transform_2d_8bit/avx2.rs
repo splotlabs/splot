@@ -1243,8 +1243,8 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
 fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
     let (chunks, rest) = coeffs.as_chunks::<8>();
     let mut tail = [0i32; 8];
-    if let Some(tail) = tail.get_mut(..rest.len()) {
-        tail.copy_from_slice(rest); // splot-copy-ok: pad the last coefficients to one vector
+    for (slot, &coeff) in tail.iter_mut().zip(rest) {
+        *slot = coeff;
     }
     let mut largest = _mm256_abs_epi32(i32x8::load_array(t, tail).into());
     for chunk in chunks {
