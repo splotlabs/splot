@@ -285,7 +285,26 @@ fn mini_gop_units(on: bool, noisy: bool) -> Vec<Vec<u8>> {
 fn every_output_frame_gets_its_own_grain() {
     let frame_len = 72 * 40 * 3 / 2;
     let plain = decode(&mini_gop_units(false, true).concat());
-    let grained = decode(&mini_gop_units(true, true).concat());
+    let units = mini_gop_units(true, true);
+    let expected_cfg = config(72, 40, BitDepth::Eight, 6, 120);
+    let expected_obu = grain::estimate_obu(
+        &grainy_frame(&expected_cfg, 31),
+        expected_cfg.chroma,
+        splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
+    )
+    .unwrap()
+    .1;
+    let emitted_obu = units
+        .iter()
+        .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)
+        .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+        .map(|obu| obu.payload.to_vec())
+        .unwrap();
+    let expected_payload = splot_core::annexb::parse_annex_b_obus_partial(&expected_obu).obus[0]
+        .payload
+        .to_vec();
+    assert_eq!(emitted_obu, expected_payload);
+    let grained = decode(&units.concat());
     assert_eq!((plain.len(), grained.len()), (9 * frame_len, 9 * frame_len));
     let noise: Vec<Vec<i16>> = plain
         .chunks(frame_len)

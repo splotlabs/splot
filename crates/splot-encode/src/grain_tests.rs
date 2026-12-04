@@ -384,3 +384,80 @@ fn textured_frame_isolates_flat_noise() {
         "textured frame luma sigma {measured} vs 3.0: {model:?}"
     );
 }
+
+/// Constant chroma means fall back to a luma-only index fit, and high-mean
+/// combinations stay within the coded offset range without collapsing to 255.
+#[test]
+fn chroma_index_handles_constant_chroma_and_high_offset() {
+    let constant_chroma = [
+        (60.0, 128.0, 2.0),
+        (60.0, 128.0, 2.1),
+        (180.0, 128.0, 6.0),
+        (180.0, 128.0, 5.9),
+    ];
+    let idx = chroma_index(&constant_chroma);
+    assert_ne!(idx.1, 128, "expected luma weight: {idx:?}");
+    let lo = merged(idx, 60.0, 128.0);
+    let hi = merged(idx, 180.0, 128.0);
+    assert!(hi - lo > 100.0, "expected wide luma span: {lo}..{hi}");
+
+    let high_means = [
+        (150.0, 150.0, 3.0),
+        (150.0, 170.0, 4.0),
+        (170.0, 150.0, 4.0),
+        (170.0, 170.0, 5.0),
+    ];
+    let idx = chroma_index(&high_means);
+    let i_lo = merged(idx, 150.0, 150.0);
+    let i_mid = merged(idx, 150.0, 170.0);
+    let i_hi = merged(idx, 170.0, 170.0);
+    assert!(
+        i_lo >= 0.0 && i_lo < i_mid && i_mid < i_hi && i_hi <= 255.0,
+        "expected distinct unclipped indices: {idx:?} -> {i_lo}, {i_mid}, {i_hi}"
+    );
+}
+
+/// Zero-sigma blocks (such as clean borders) sharing an intensity cell with
+/// noisy blocks do not collapse the cell limit to zero.
+#[test]
+fn mixed_zero_and_noisy_blocks_keep_noise() {
+    let (frame, _) = noisy_frame(BitDepth::Eight, PixelFormat::Yuv420, (0.0, 0.0), |_, _| 4.0);
+    let mut planes = frame.planes().clone();
+    for y in 0..HEIGHT {
+        for x in 0..32 {
+            planes[0][y * WIDTH + x] = 60;
+        }
+    }
+    let config = Config::new(WIDTH as u32, HEIGHT as u32);
+    let mixed = SourceFrame::new(&config, 0, planes).unwrap();
+    let model = estimate(&mixed, PixelFormat::Yuv420).unwrap().unwrap();
+    assert!(!model.point_y.is_empty(), "{model:?}");
+}
+
+/// Correlated noise in one 4:2:0 chroma plane selects nonzero AR lag and gives
+/// the padded other chroma plane a full-length zero AR tap vector.
+#[test]
+fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
+    let (frame, clean) = noisy_frame(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        (0.5, 0.3),
+        |plane, _| {
+            if plane == 1 { 5.0 } else { 0.0 }
+        },
+    );
+    let model = estimate(&frame, PixelFormat::Yuv420).unwrap().unwrap();
+    assert!(model.ar_coeff_lag >= 1, "{model:?}");
+    let lag = usize::from(model.ar_coeff_lag);
+    let expected_taps = 2 * lag * (lag + 1);
+    assert_eq!(model.ar_coeffs_cb.len(), expected_taps);
+    assert_eq!(model.ar_coeffs_cr, vec![0; expected_taps]);
+    assert!(
+        splot_core::headers::frame::encode_film_grain_obu(
+            splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
+            &model,
+        )
+        .is_ok()
+    );
+    let _ = grained(BitDepth::Eight, PixelFormat::Yuv420, &clean, &model);
+}

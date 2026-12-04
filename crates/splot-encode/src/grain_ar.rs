@@ -258,24 +258,31 @@ pub(super) fn calibrate(
     format: PixelFormat,
     bit_depth: BitDepth,
 ) -> Result<[f64; 3]> {
-    let largest = fit
-        .taps
-        .iter()
-        .flatten()
-        .chain(&fit.luma)
-        .fold(0.0f64, |largest, tap| largest.max(tap.abs()));
-    let shift = (6..=9u8)
-        .rev()
-        .find(|&shift| largest * f64::from(1u32 << shift) <= 127.0)
-        .unwrap_or(6);
-    model.ar_coeff_shift_minus_6 = shift - 6;
+    let choose_shift = |taps: &[Vec<f64>; 3], luma: &[f64; 3], ratio: [f64; 3]| {
+        let largest = taps
+            .iter()
+            .flatten()
+            .copied()
+            .chain(
+                luma.iter()
+                    .zip(ratio)
+                    .map(|(&tap, r)| if r > 0.0 { tap * r } else { tap }),
+            )
+            .fold(0.0f64, |largest, tap| largest.max(tap.abs()));
+        (6..=9u8)
+            .rev()
+            .find(|&shift| largest * f64::from(1u32 << shift) <= 127.0)
+            .unwrap_or(6)
+    };
     let grain_max = f64::from((128u32 << (bit_depth.bits() - 8)) - 1);
     let (mut taps, mut luma) = (fit.taps.clone(), fit.luma);
     let mut ratio = [0.0; 3];
     for round in 0..=CORRECTIONS {
+        let shift = choose_shift(&taps, &luma, ratio);
+        model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
         let planes = synthesize(model, format, bit_depth)?;
-        let (template, _) = deviations(&planes, format, bit_depth);
+        let template = template_deviations(&planes, bit_depth);
         if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
             && model.grain_scale_shift < 3
         {
@@ -302,9 +309,11 @@ pub(super) fn calibrate(
             }
         }
     }
+    let shift = choose_shift(&taps, &luma, ratio);
+    model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
     let planes = synthesize(model, format, bit_depth)?;
-    Ok(deviations(&planes, format, bit_depth).1)
+    Ok(measured_deviations(&planes, format, bit_depth))
 }
 
 /// Codes `taps` into the AR coefficients of the planes of `model` with
@@ -471,15 +480,8 @@ fn grain_noise(
     noise
 }
 
-/// The deviation per scaling unit of each plane of a calibration synthesis:
-/// of the samples (the template deviation), and as the RMS block deviation
-/// of the estimator, whose plane fit removes a part of correlated noise in
-/// the same proportion as from the source.
-fn deviations(
-    planes: &[Vec<u16>; 3],
-    format: PixelFormat,
-    bit_depth: BitDepth,
-) -> ([f64; 3], [f64; 3]) {
+/// The sample deviation per scaling unit of each plane of a calibration synthesis.
+fn template_deviations(planes: &[Vec<u16>; 3], bit_depth: BitDepth) -> [f64; 3] {
     let scaling = f64::from(CALIBRATION_SCALING);
     let mid = f64::from(mid(bit_depth));
     let mut template = [0.0; 3];
@@ -494,6 +496,18 @@ fn deviations(
             .sum();
         *deviation = (energy / samples.len() as f64).sqrt() / scaling;
     }
+    template
+}
+
+/// The RMS block deviation per scaling unit of each plane of a calibration
+/// synthesis as the estimator measures it, whose plane fit removes a part of
+/// correlated noise in the same proportion as from the source.
+fn measured_deviations(
+    planes: &[Vec<u16>; 3],
+    format: PixelFormat,
+    bit_depth: BitDepth,
+) -> [f64; 3] {
+    let scaling = f64::from(CALIBRATION_SCALING);
     let mut measured = [0.0; 3];
     for (deviation, noise) in measured
         .iter_mut()
@@ -506,7 +520,7 @@ fn deviations(
             .sum();
         *deviation = (energy / noise.blocks.len().max(1) as f64).sqrt() / scaling;
     }
-    (template, measured)
+    measured
 }
 
 /// The solution of the `n x n` row-major system `matrix * x = rhs` by

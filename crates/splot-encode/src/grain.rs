@@ -493,7 +493,7 @@ fn mark_flat(blocks: &mut [Block], freedom: f64, lap_n: f64, luma: Option<&[Bloc
     };
     let mut cells = vec![Vec::new(); BINS * BINS / 4];
     for (index, block) in blocks.iter().enumerate() {
-        if candidates[index] {
+        if candidates[index] && block.sigma > 0.0 {
             cells[cell(index, block)].push(block.sigma);
         }
     }
@@ -567,7 +567,10 @@ fn chroma_index(blocks: &[(f64, f64, f64)]) -> (u8, u8, u16) {
             }
         }
     }
-    let Some(slopes) = ar::solve(normal, rhs) else {
+    let slopes = ar::solve(normal, rhs)
+        .map(|s| [s[0], s[1], s[2]])
+        .or_else(|| single_predictor_fit(blocks));
+    let Some(slopes) = slopes else {
         return CHROMA_INDEX;
     };
     let (u, v) = (slopes[0], slopes[1]);
@@ -591,20 +594,70 @@ fn chroma_index(blocks: &[(f64, f64, f64)]) -> (u8, u8, u16) {
     {
         return CHROMA_INDEX;
     }
-    let z_span = span(
-        &mut blocks
-            .iter()
-            .map(|&(luma, chroma, _)| u * luma + v * chroma),
-    );
-    let k = (127.0 / 64.0 / u.abs().max(v.abs())).min(255.0 / z_span.max(f64::EPSILON));
+    let (z_min, z_max) = blocks
+        .iter()
+        .map(|&(luma, chroma, _)| u * luma + v * chroma)
+        .fold((f64::MAX, f64::MIN), |(low, high), z| {
+            (low.min(z), high.max(z))
+        });
+    let z_span = z_max - z_min;
+    let mut k = (127.0 / 64.0 / u.abs().max(v.abs())).min(255.0 / z_span.max(f64::EPSILON));
+    if z_max > 0.0 {
+        k = k.min(510.0 / z_max);
+    }
+    if z_min < 0.0 {
+        k = k.min(254.0 / -z_min);
+    }
     let mult = |slope: f64| (128.0 + (64.0 * k * slope).round()).clamp(0.0, 255.0) as u8;
     let (luma_mult, chroma_mult) = (mult(u), mult(v));
     let start = blocks
         .iter()
-        .map(|&(luma, chroma, _)| merged((chroma_mult, luma_mult, 256), luma, chroma))
+        .map(|&(luma, chroma, _)| {
+            (luma * (f64::from(luma_mult) - 128.0) + chroma * (f64::from(chroma_mult) - 128.0))
+                / 64.0
+        })
         .fold(f64::MAX, f64::min);
     let offset = (256.0 - start.floor()).clamp(0.0, 511.0) as u16;
     (chroma_mult, luma_mult, offset)
+}
+
+/// Best single-predictor linear fit `[u, v, c]` when the full `(luma, chroma, 1)`
+/// normal system is singular (for example when chroma mean is constant).
+fn single_predictor_fit(blocks: &[(f64, f64, f64)]) -> Option<[f64; 3]> {
+    let n = blocks.len() as f64;
+    if n == 0.0 {
+        return None;
+    }
+    let my = blocks.iter().map(|b| b.2).sum::<f64>() / n;
+    let fit_one = |select: fn(&(f64, f64, f64)) -> f64| -> Option<(f64, f64, f64)> {
+        let mx = blocks.iter().map(select).sum::<f64>() / n;
+        let (mut xx, mut xy) = (0.0, 0.0);
+        for b in blocks {
+            let dx = select(b) - mx;
+            xx += dx * dx;
+            xy += dx * (b.2 - my);
+        }
+        (xx > 1e-12).then(|| {
+            let slope = xy / xx;
+            let intercept = my - slope * mx;
+            let sse = blocks
+                .iter()
+                .map(|b| {
+                    let e = b.2 - slope * select(b) - intercept;
+                    e * e
+                })
+                .sum();
+            (slope, intercept, sse)
+        })
+    };
+    let luma = fit_one(|b| b.0).map(|(u, c, sse)| ([u, 0.0, c], sse));
+    let chroma = fit_one(|b| b.1).map(|(v, c, sse)| ([0.0, v, c], sse));
+    match (luma, chroma) {
+        (Some(a), Some(b)) => Some(if a.1 <= b.1 { a.0 } else { b.0 }),
+        (Some(a), None) => Some(a.0),
+        (None, Some(b)) => Some(b.0),
+        (None, None) => None,
+    }
 }
 
 /// The § 7.21.7.5 chroma scaling index, on the 8-bit scale, of a block with

@@ -1199,6 +1199,10 @@ pub fn encode_film_grain_obu(
     if ![&model.point_y, &model.point_cb, &model.point_cr]
         .iter()
         .all(|points| conforms(points))
+        || (chroma.is_monochrome()
+            && (!model.point_cb.is_empty()
+                || !model.point_cr.is_empty()
+                || model.chroma_scaling_from_luma))
         || (chroma == ChromaFormatIdc::Yuv420
             && model.point_cb.is_empty() != model.point_cr.is_empty())
     {
