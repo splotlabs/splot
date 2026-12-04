@@ -519,6 +519,9 @@ fn store_lanes<E: Copy>(target: &mut [E], lanes: &[E]) {
 const EXT_WARP_TAPS: usize = 6;
 /// AV2 § 3 `EXT_WARP_ROUND_BITS` = `WARPEDMODEL_PREC_BITS - EXT_WARP_PHASES_LOG2`.
 const EXT_WARP_ROUND_BITS: u32 = 10;
+/// The largest reference scale, a halving: the sub-pel step limit in
+/// `REF_SCALE_SHIFT` precision.
+const MAX_REFERENCE_SCALE: i32 = 2 << REF_SCALE_SHIFT;
 /// Horizontal-pass rows the scaled extended warp can need.
 const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
 
@@ -686,6 +689,16 @@ fn ext_warp_intermediate<S: Simd, T: ReconSample>(
     }
     intermediate
 }
+
+/// Every extended-warp tap is an `i16` multiply-add operand.
+const _: () = {
+    let mut index = 0;
+    while index < EXT_WARPED_FILTERS.len() * EXT_WARP_TAPS {
+        let tap = EXT_WARPED_FILTERS[index / EXT_WARP_TAPS][index % EXT_WARP_TAPS];
+        assert!(tap == tap as i16 as i32);
+        index += 1;
+    }
+};
 
 /// The § 7.13.3.20 extended warp of a 4x4 unit against a scaled reference,
 /// from the projected source position `[x4, y4]` and its `[step_x, step_y]`
@@ -1149,7 +1162,11 @@ fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
             subsampling_y: params.subsampling_y,
         });
     }
-    if params.reference_scale_x <= 0 || params.reference_scale_y <= 0 {
+    let scales = [params.reference_scale_x, params.reference_scale_y];
+    if scales
+        .iter()
+        .any(|scale| !(1..=MAX_REFERENCE_SCALE).contains(scale))
+    {
         return Err(ReconError::ArithmeticOverflow {
             context: "block-warp reference scale",
         });

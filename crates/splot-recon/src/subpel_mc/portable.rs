@@ -421,9 +421,12 @@ fn scaled_with<S: Simd, T: Lanes>(
             let inner = usize::try_from(first_column + left as i32)
                 .ok()
                 .and_then(|column| source?.get(column..column + (right - left)));
+            let Some(inner) = inner else {
+                return;
+            };
             line[..left].fill(edge(first_x));
             line[right..span].fill(edge(last_x));
-            for (slot, sample) in line[left..right].iter_mut().zip(inner.unwrap_or(&[])) {
+            for (slot, sample) in line[left..right].iter_mut().zip(inner) {
                 *slot = sample.to_u16() as i16;
             }
             for c in (0..w).step_by(4) {

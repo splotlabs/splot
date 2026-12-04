@@ -1662,3 +1662,14 @@ fn scaled_extended_warp_matches_the_scalar_unit() {
         );
     }
 }
+
+#[test]
+fn reference_scale_beyond_a_halving_is_an_error() {
+    let samples = build_ref(32, 32);
+    let view = ReferencePlaneView::new(&samples, 32, 32).unwrap();
+    let mut params = default_params(0, 0, 32, 32);
+    params.reference_scale_x = MAX_REFERENCE_SCALE + 1;
+    assert!(ext_warp_predict_unit(&view, &params, 0, 0, false).is_err());
+    params.reference_scale_x = MAX_REFERENCE_SCALE;
+    assert!(ext_warp_predict_unit(&view, &params, 0, 0, false).is_ok());
+}
