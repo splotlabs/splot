@@ -9,8 +9,8 @@
 //! before it widens into `u64` lanes.
 
 use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdWiden as _,
-    dispatch, i16x8, i32x8, u64x4,
+    Level, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdWiden as _, dispatch, i16x8,
+    i32x8, u64x4,
 };
 
 use super::distortion::add_squares;
@@ -90,6 +90,8 @@ fn scale_sse_kernel<S: Simd>(
         let target = load_u16_as_i32(simd, &src[x..]);
         let (lo, hi) = i16x8::from_slice(simd, &err[x..x + LANES]).widen();
         let e = lo.combine(hi);
+        // Every scale is positive. Negative lanes need one less than half for ties away from zero.
+        let bias = (e >> 31) + half;
         let square = |acc: &mut u64x4<S>, sample: i32x8<S>| {
             add_squares(acc, (sample - target).unsigned_abs());
         };
@@ -99,8 +101,7 @@ fn scale_sse_kernel<S: Simd>(
             let rounded = if shift == 0 {
                 value
             } else {
-                let magnitude = (value.abs() + half) >> shift;
-                value.simd_lt(0).select(-magnitude, magnitude)
+                (value + bias) >> shift
             };
             square(
                 &mut acc[scale as usize],
