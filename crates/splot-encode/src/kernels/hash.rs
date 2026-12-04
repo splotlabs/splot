@@ -6,7 +6,7 @@
 
 use fearless_simd::{Level, Simd, SimdBase as _, dispatch, u32x8};
 
-use super::load_u16_as_u32;
+use super::{last_group, load_u16_as_u32, store_last};
 
 /// The block side the hashes cover.
 pub(crate) const HASH_SIDE: usize = 8;
@@ -29,6 +29,7 @@ const ROW_POWERS: [u32; HASH_SIDE] = powers(ROW_BASE);
 const COLUMN_POWERS: [u32; HASH_SIDE] = powers(COLUMN_BASE);
 
 /// The hash of `row[x..x + 8]`, wrapping: `Σ row[x + i] · ROW_BASE^i`.
+#[cfg(test)]
 fn row_hash(row: &[u16], x: usize) -> u32 {
     row[x..x + HASH_SIDE]
         .iter()
@@ -39,6 +40,7 @@ fn row_hash(row: &[u16], x: usize) -> u32 {
 }
 
 /// The block hash at `x` of the eight row-hash runs `rows`.
+#[cfg(test)]
 fn column_hash(rows: &[&[u32]; HASH_SIDE], x: usize) -> u32 {
     rows.iter()
         .zip(COLUMN_POWERS)
@@ -64,22 +66,37 @@ pub(crate) fn row_hashes_simd(row: &[u16], out: &mut [u32]) {
     dispatch!(Level::baseline(), simd => row_hashes_kernel(simd, row, out));
 }
 
+/// The samples the hashes of one group of positions read.
+const WINDOW: usize = LANES + HASH_SIDE - 1;
+
 #[inline]
 fn row_hashes_kernel<S: Simd>(simd: S, row: &[u16], out: &mut [u32]) {
     let count = (row.len() + 1).saturating_sub(HASH_SIDE).min(out.len());
+    let out = &mut out[..count];
     let mut x = 0;
     while x + LANES <= count {
-        let mut hash = u32x8::splat(simd, 0);
-        let samples = &row[x..x + LANES + HASH_SIDE - 1];
-        for (i, power) in ROW_POWERS.into_iter().enumerate() {
-            hash += load_u16_as_u32(simd, &samples[i..]) * power;
-        }
-        hash.store_slice(&mut out[x..x + LANES]);
+        row_group(simd, &row[x..x + WINDOW]).store_slice(&mut out[x..x + LANES]);
         x += LANES;
     }
-    for (x, out) in out.iter_mut().enumerate().take(count).skip(x) {
-        *out = row_hash(row, x);
+    if !count.is_multiple_of(LANES) {
+        let mut pad = [0; WINDOW];
+        let window = last_group(&row[..count + HASH_SIDE - 1], &mut pad);
+        store_last(out, &row_group(simd, window).into());
     }
+}
+
+/// The row hashes of the eight positions whose runs `samples` holds.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn row_group<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
+    let mut hash = u32x8::splat(simd, 0);
+    for (i, power) in ROW_POWERS.into_iter().enumerate() {
+        hash += load_u16_as_u32(simd, &samples[i..]) * power;
+    }
+    hash
 }
 
 /// Writes to `out[x]` the [`column_hash`] of the eight row-hash runs `rows`
@@ -105,22 +122,42 @@ fn column_hashes_kernel<S: Simd>(simd: S, rows: [&[u32]; HASH_SIDE], out: &mut [
         .min()
         .unwrap_or(0)
         .min(out.len());
+    let out = &mut out[..count];
     let mut x = 0;
     while x + LANES <= count {
-        let mut hash = u32x8::splat(simd, 0);
-        for (row, power) in rows.iter().zip(COLUMN_POWERS) {
-            hash += u32x8::from_slice(simd, &row[x..x + LANES]) * power;
-        }
-        hash.store_slice(&mut out[x..x + LANES]);
+        let group = |row: &[u32]| u32x8::from_slice(simd, &row[x..x + LANES]);
+        column_group(simd, &rows, group).store_slice(&mut out[x..x + LANES]);
         x += LANES;
     }
-    for (x, out) in out.iter_mut().enumerate().take(count).skip(x) {
-        *out = column_hash(&rows, x);
+    if !count.is_multiple_of(LANES) {
+        let group =
+            |row: &[u32]| u32x8::load_array_ref(simd, last_group(&row[..count], &mut [0; LANES]));
+        store_last(out, &column_group(simd, &rows, group).into());
     }
+}
+
+/// The block hashes of one group of positions, whose lanes of each row
+/// `group` loads.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn column_group<S: Simd>(
+    simd: S,
+    rows: &[&[u32]; HASH_SIDE],
+    group: impl Fn(&[u32]) -> u32x8<S>,
+) -> u32x8<S> {
+    let mut hash = u32x8::splat(simd, 0);
+    for (row, power) in rows.iter().zip(COLUMN_POWERS) {
+        hash += group(row) * power;
+    }
+    hash
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::{GUARDS, tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -187,5 +224,33 @@ mod tests {
         assert_eq!(hash_at(&plane, 1, 0), hash_at(&plane, 1, 5));
         let changed = rows(true);
         assert_ne!(hash_at(&plane, 1, 0), hash_at(&changed, 1, 0));
+    }
+
+    #[test]
+    fn hashes_match_scalar_at_every_tail_length() {
+        for bits in [8, 10] {
+            for count in tail_lengths(LANES) {
+                let row = test_samples(count + HASH_SIDE - 1, bits, count as u32);
+                let (mut scalar, mut simd) = (vec![42; count + GUARDS], vec![42; count + GUARDS]);
+                row_hashes_scalar(&row, &mut scalar);
+                row_hashes_simd(&row, &mut simd);
+                assert_eq!(simd, scalar, "{bits}-bit, {count}");
+                assert!(simd[count..].iter().all(|&guard| guard == 42));
+                let runs: Vec<Vec<u32>> = (0..HASH_SIDE as u32)
+                    .map(|j| {
+                        let run = test_samples(count, 16, j + bits);
+                        run.iter()
+                            .map(|&x| u32::from(x).wrapping_mul(ROW_BASE))
+                            .collect()
+                    })
+                    .collect();
+                let rows: [&[u32]; HASH_SIDE] = core::array::from_fn(|j| runs[j].as_slice());
+                let (mut scalar, mut simd) = (vec![9; count + GUARDS], vec![9; count + GUARDS]);
+                column_hashes_scalar(rows, &mut scalar);
+                column_hashes_simd(rows, &mut simd);
+                assert_eq!(simd, scalar, "{bits}-bit, {count}");
+                assert!(simd[count..].iter().all(|&guard| guard == 9));
+            }
+        }
     }
 }

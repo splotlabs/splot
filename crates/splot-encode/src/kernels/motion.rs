@@ -14,6 +14,8 @@ use fearless_simd::{
     SimdWiden as _, dispatch, u8x16, u16x8, u16x16, u32x4,
 };
 
+use super::{last_group, store_last};
+
 /// The positions one SAD call scores, one sample apart horizontally.
 pub(crate) const WAYS: usize = 4;
 
@@ -215,29 +217,33 @@ pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     }
 }
 
-/// [`downscale_row_scalar`] in 16 lanes plus a scalar tail.
+/// [`downscale_row_scalar`] in 16 lanes; a final group overlaps the one
+/// before it.
 pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
-    let mut i = 0;
+    let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
     dispatch!(Level::baseline(), simd => {
-        let pairs = |row: &[u8], i: usize| {
+        let pairs = |row: &[u8]| {
             let half = |at: usize| u8x16::from_slice(simd, &row[at..at + 16]);
-            let (even, odd) = half(2 * i).deinterleave(half(2 * i + 16));
+            let (even, odd) = half(0).deinterleave(half(16));
             let ((even_lo, even_hi), (odd_lo, odd_hi)) = (even.widen(), odd.widen());
             (even_lo + odd_lo, even_hi + odd_hi)
         };
+        let means = |top: &[u8], bottom: &[u8]| {
+            let ((top_lo, top_hi), (bottom_lo, bottom_hi)) = (pairs(top), pairs(bottom));
+            ((top_lo + bottom_lo) >> 2).narrow((top_hi + bottom_hi) >> 2)
+        };
+        let mut i = 0;
         while i + 16 <= len {
-            let ((top_lo, top_hi), (bottom_lo, bottom_hi)) = (pairs(top, i), pairs(bottom, i));
-            let (lo, hi) = ((top_lo + bottom_lo) >> 2, (top_hi + bottom_hi) >> 2);
-            lo.narrow(hi).store_slice(&mut out[i..i + 16]);
+            means(&top[2 * i..], &bottom[2 * i..]).store_slice(&mut out[i..i + 16]);
             i += 16;
         }
+        if !len.is_multiple_of(16) {
+            let (mut top_pad, mut bottom_pad) = ([0; 32], [0; 32]);
+            let lanes = means(last_group(top, &mut top_pad), last_group(bottom, &mut bottom_pad));
+            store_last(out, &lanes.into());
+        }
     });
-    for i in i..len {
-        let sum = u16::from(top[2 * i]) + u16::from(top[2 * i + 1]);
-        let sum = sum + u16::from(bottom[2 * i]) + u16::from(bottom[2 * i + 1]);
-        out[i] = (sum >> 2) as u8;
-    }
 }
 
 /// Rounded 2×2 means for closed-loop motion search. Each input sample is at
@@ -263,6 +269,7 @@ pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::{GUARDS, tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -373,5 +380,23 @@ mod tests {
         let mut half = [0; 2];
         downscale_row_simd(&[0, 1, 255, 255], &[1, 1, 255, 254], &mut half);
         assert_eq!(half, [0, 254]);
+    }
+
+    #[test]
+    fn downscale_matches_scalar_at_every_tail_length() {
+        for len in tail_lengths(16) {
+            let row = |seed| -> Vec<u8> {
+                test_samples(2 * len + 1, 8, seed)
+                    .iter()
+                    .map(|&x| x as u8)
+                    .collect()
+            };
+            let (top, bottom) = (row(1), row(2));
+            let (mut scalar, mut simd) = (vec![9; len + GUARDS], vec![9; len + GUARDS]);
+            downscale_row_scalar(&top, &bottom, &mut scalar);
+            downscale_row_simd(&top, &bottom, &mut simd);
+            assert_eq!(simd, scalar, "{len}");
+            assert!(simd[len..].iter().all(|&guard| guard == 9));
+        }
     }
 }

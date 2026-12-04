@@ -6,10 +6,12 @@
 //! samples, and the normalized result.
 
 use fearless_simd::{
-    Level, SimdBase as _, SimdIntWiden as _, SimdWiden as _, dispatch, u32x8, u32x16,
+    Level, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdIntWiden as _,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, f64x4, f64x8, u16x8, u32x8, u32x16,
+    u64x4, u64x8,
 };
 
-use super::load_u16_as_u32;
+use super::{fresh_lanes, last_group, load_u16_as_u32, store_last};
 
 /// The 16x16 quadrants of a 64x64 block.
 pub(crate) const QUADRANTS: usize = 16;
@@ -49,27 +51,31 @@ pub(crate) fn weights_scalar(
     }
 }
 
-/// [`weights_scalar`] with the products in sixteen `u64` lanes; the
-/// quotients and the table lookups go one lane at a time.
+/// [`weights_scalar`] with the products in sixteen `u64` lanes and their
+/// quotients in `f64` lanes; the table lookups go one lane at a time.
+///
+/// A product below `2^53` converts exactly, and a larger one is far above
+/// `STEPS * decay` and still converts above it. The correctly rounded
+/// quotient of an integer below `2^53` by `decay < 2^32` truncates to the
+/// integer quotient whenever that is below 64: the quotient is at least
+/// `2^-32` below the next integer, far more than the half unit of `f64`
+/// below 64.
 pub(crate) fn weights_simd(
     errors: &[u32; QUADRANTS],
     distances: &[u32; QUADRANTS],
     decay: u32,
     out: &mut [u32; QUADRANTS],
 ) {
-    let decay = u64::from(decay.max(1));
-    let last = STEPS * decay;
+    let decay = f64::from(decay.max(1));
     dispatch!(Level::baseline(), simd => {
         let e = u32x16::load_array_ref(simd, errors);
         let d = u32x16::load_array_ref(simd, distances);
         let (lo, hi) = e.widening_mul(d);
-        let products = [*lo, *hi];
-        for (out, &product) in out.iter_mut().zip(products.as_flattened()) {
-            let at = if product >= last {
-                STEPS
-            } else {
-                product / decay
-            };
+        let index = |products: u64x8<_>| {
+            u64x8::truncate_from((f64x8::float_from(products) / decay).min(STEPS as f64))
+        };
+        let indices = index(lo).narrow(index(hi));
+        for (out, &at) in out.iter_mut().zip(indices.as_slice()) {
             *out = WEIGHTS[at as usize];
         }
     });
@@ -83,7 +89,9 @@ pub(crate) fn accumulate_scalar(pred: &[u16], weight: u32, accum: &mut [u32]) {
     }
 }
 
-/// [`accumulate_scalar`] in eight `u32` lanes.
+/// [`accumulate_scalar`] in eight `u32` lanes. A final group, dispatched on
+/// its own so that it leaves the loop as it is, adds nothing to the lanes an
+/// earlier group took: their samples are cleared.
 pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
     let len = pred.len().min(accum.len());
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
@@ -94,9 +102,14 @@ pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
             sum.store_slice(acc);
         }
     });
-    let done = len - chunks.into_remainder().len();
-    for (accum, &sample) in accum[done..].iter_mut().zip(&pred[done..]) {
-        *accum = accum.wrapping_add(weight.wrapping_mul(u32::from(sample)));
+    let fresh = len % LANES;
+    if fresh != 0 {
+        dispatch!(Level::baseline(), simd => {
+            let mask = u32x8::load_array(simd, fresh_lanes(fresh));
+            let samples = load_u16_as_u32(simd, last_group(pred, &mut [0; LANES])) & mask;
+            let acc = u32x8::load_array_ref(simd, last_group(accum, &mut [0; LANES]));
+            store_last(accum, &(acc + samples * weight).into());
+        });
     }
 }
 
@@ -111,32 +124,49 @@ pub(crate) fn normalize_scalar(accum: &[u32], count: u32, out: &mut [u16]) {
     }
 }
 
-/// [`normalize_scalar`] with the rounded sums in eight `u64` lanes; the
-/// quotients go one lane at a time.
+/// [`normalize_scalar`] with the rounded sums in eight `u64` lanes and
+/// their quotients in `f64` lanes.
+///
+/// A rounded sum is below `2^33`, so it and `count` convert exactly. The
+/// correctly rounded quotient truncates to the integer quotient whenever that
+/// is below `2^16`: the quotient is at least `2^-32` below the next integer,
+/// more than the half unit of `f64` below `2^16`. A larger quotient stays at
+/// or above `2^16` and saturates.
 pub(crate) fn normalize_simd(accum: &[u32], count: u32, out: &mut [u16]) {
     let len = accum.len().min(out.len());
     let (accum, out) = (&accum[..len], &mut out[..len]);
     let count = count.max(1);
-    let (half, divisor) = (u64::from(count / 2), u64::from(count));
-    let quotient = |sum: u64| u16::try_from(sum / divisor).unwrap_or(u16::MAX);
-    let mut chunks = out.chunks_exact_mut(LANES);
+    let (half, divisor) = (u64::from(count / 2), f64::from(count));
     dispatch!(Level::baseline(), simd => {
-        for (out, sums) in (&mut chunks).zip(accum.chunks_exact(LANES)) {
-            let (lo, hi) = u32x8::from_slice(simd, sums).widen();
-            let sums = [*(lo + half), *(hi + half)];
-            for (out, &sum) in out.iter_mut().zip(sums.as_flattened()) {
-                *out = quotient(sum);
-            }
+        for (out, sums) in (&mut out.chunks_exact_mut(LANES)).zip(accum.chunks_exact(LANES)) {
+            quotients(u32x8::from_slice(simd, sums), half, divisor).store_slice(out);
+        }
+        if !len.is_multiple_of(LANES) {
+            let sums = u32x8::load_array_ref(simd, last_group(accum, &mut [0; LANES]));
+            store_last(out, &quotients(sums, half, divisor).into());
         }
     });
-    let done = len - chunks.into_remainder().len();
-    for (out, &sum) in out[done..].iter_mut().zip(&accum[done..]) {
-        *out = quotient(u64::from(sum) + half);
-    }
+}
+
+/// `(sums + half) / divisor` of eight lanes, saturated to `u16`.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64) -> u16x8<S> {
+    let quotient = |sums: u64x4<S>| {
+        let quotient = (f64x4::float_from(sums + half) / divisor).min(f64::from(u16::MAX));
+        u64x4::truncate_from(quotient)
+    };
+    let (lo, hi) = sums.widen();
+    let (lo, hi) = quotient(lo).narrow(quotient(hi)).split();
+    lo.narrow(hi)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::{GUARDS, tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -207,6 +237,45 @@ mod tests {
             normalize_simd(&accum, count, &mut simd);
             let shared = len.min(accum.len());
             prop_assert_eq!(&scalar[..shared], &simd[..shared]);
+        }
+    }
+
+    #[test]
+    fn rows_match_scalar_at_every_tail_length() {
+        for bits in [8, 10] {
+            for len in tail_lengths(LANES) {
+                let pred = test_samples(len, bits, 3);
+                let start: Vec<u32> = test_samples(len + GUARDS, 16, 4)
+                    .iter()
+                    .map(|&x| u32::from(x) * 65_537)
+                    .collect();
+                for weight in [0, 231, MAX_WEIGHT, u32::MAX] {
+                    let (mut scalar, mut simd) = (start.clone(), start.clone());
+                    accumulate_scalar(&pred, weight, &mut scalar);
+                    accumulate_simd(&pred, weight, &mut simd);
+                    assert_eq!(simd, scalar, "{bits}-bit, {len}, weight {weight}");
+                    assert_eq!(simd[len..], start[len..]);
+                }
+                for count in [0, 1, 2, 2281, u32::MAX] {
+                    let (mut scalar, mut simd) = (vec![7; len + GUARDS], vec![7; len + GUARDS]);
+                    normalize_scalar(&start[..len], count, &mut scalar);
+                    normalize_simd(&start[..len], count, &mut simd);
+                    assert_eq!(simd, scalar, "{bits}-bit, {len}, count {count}");
+                    assert!(simd[len..].iter().all(|&guard| guard == 7));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weights_match_scalar_at_extreme_products() {
+        for decay in [0, 1, 13, 240, u32::MAX] {
+            let errors = core::array::from_fn(|i| [u32::MAX, 0, 1 << 26, 64 * decay][i % 4]);
+            let distances = core::array::from_fn(|i| [u32::MAX, 1, 1 << 27, 1][i / 4]);
+            let (mut scalar, mut simd) = ([0; QUADRANTS], [7; QUADRANTS]);
+            weights_scalar(&errors, &distances, decay, &mut scalar);
+            weights_simd(&errors, &distances, decay, &mut simd);
+            assert_eq!(simd, scalar, "decay {decay}");
         }
     }
 }

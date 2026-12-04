@@ -38,16 +38,100 @@ pub(crate) use quantize::Quantizer;
 use splot_recon::SecondaryTransformLayout;
 
 /// The first eight `u16` samples of `samples` in `u32` lanes.
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "a kernel calls it in its loop and its final group; out of line it loses the target features"
+)]
+#[inline(always)]
 fn load_u16_as_u32<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
     let (lo, hi) = u16x8::from_slice(simd, &samples[..8]).widen();
     lo.combine(hi)
 }
 
 /// The first eight `u16` samples of `samples` in `i32` lanes.
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "a kernel calls it in its loop and its final group; out of line it loses the target features"
+)]
+#[inline(always)]
 fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
     load_u16_as_u32(simd, samples).bitcast()
+}
+
+/// The final group of `N` values of a row that the whole groups before it do
+/// not cover: the row's last `N` values, overlapping the group before, or for
+/// a row shorter than `N`, `pad` with the row copied into its top lanes.
+///
+/// Either way the `row.len() % N` values no earlier group took are the top
+/// lanes. The lanes below hold values an earlier group took, or what `pad`
+/// held, so a kernel clears them with [`fresh_lanes`] before it sums them,
+/// and stores a pure function of them with [`store_last`].
+#[inline]
+fn last_group<'a, T: Copy, const N: usize>(row: &'a [T], pad: &'a mut [T; N]) -> &'a [T; N] {
+    if let Some(group) = row.last_chunk::<N>() {
+        group
+    } else {
+        copy_short(&mut pad[N - row.len()..], row);
+        pad
+    }
+}
+
+/// Stores the top lanes of a final group ([`last_group`]) at the end of
+/// `out`: all `N` when `out` holds them, which stores again the values of
+/// the lanes below, or else the top `out.len()`.
+#[inline]
+fn store_last<T: Copy, const N: usize>(out: &mut [T], lanes: &[T; N]) {
+    if let Some(group) = out.last_chunk_mut::<N>() {
+        *group = *lanes;
+    } else {
+        let len = out.len();
+        copy_short(out, &lanes[N - len..]);
+    }
+}
+
+/// All bits set in the top `fresh` of `N` lanes and clear below: the lanes
+/// of a final group ([`last_group`]) that no earlier group took.
+#[inline]
+fn fresh_lanes<T: Copy + Default + core::ops::Not<Output = T>, const N: usize>(
+    fresh: usize,
+) -> [T; N] {
+    core::array::from_fn(|lane| {
+        if lane + fresh >= N {
+            !T::default()
+        } else {
+            T::default()
+        }
+    })
+}
+
+/// Copies `src` into `dst` of the same length, below 32, with two fixed-size
+/// moves that overlap, so no length reaches a library copy.
+#[inline(always)]
+fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
+    #[expect(
+        clippy::inline_always,
+        reason = "a few moves of a final group; a call costs more than they do"
+    )]
+    #[inline(always)]
+    fn moves<T: Copy, const W: usize>(dst: &mut [T], src: &[T]) {
+        if let (Some(head), Some(tail)) = (src.first_chunk::<W>(), src.last_chunk::<W>()) {
+            if let Some(slot) = dst.last_chunk_mut::<W>() {
+                *slot = *tail;
+            }
+            if let Some(slot) = dst.first_chunk_mut::<W>() {
+                *slot = *head;
+            }
+        }
+    }
+    debug_assert!(dst.len() == src.len() && src.len() < 32);
+    match src.len() {
+        16.. => moves::<T, 16>(dst, src),
+        8..16 => moves::<T, 8>(dst, src),
+        4..8 => moves::<T, 4>(dst, src),
+        2..4 => moves::<T, 2>(dst, src),
+        1 => moves::<T, 1>(dst, src),
+        _ => {}
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -791,6 +875,35 @@ impl EncoderKernels for SimdKernels {
     fn tf_normalize(&self, accum: &[u32], count: u32, out: &mut [u16]) {
         temporal_filter::normalize_simd(accum, count, out);
     }
+}
+
+/// Row lengths that end in every remainder of a group of `lanes`, with rows
+/// shorter than one group among them.
+#[cfg(test)]
+fn tail_lengths(lanes: usize) -> core::ops::RangeInclusive<usize> {
+    0..=3 * lanes
+}
+
+/// Output slots past the ones a kernel writes, which keep their value.
+#[cfg(test)]
+const GUARDS: usize = 5;
+
+/// `len` samples below `2^bits` from `seed`, with `0` and `2^bits - 1` in
+/// every fifth lane.
+#[cfg(test)]
+fn test_samples(len: usize, bits: u32, seed: u32) -> Vec<u16> {
+    let max = ((1u32 << bits) - 1) as u16;
+    let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
+    (0..len)
+        .map(|i| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match i % 5 {
+                1 => max,
+                3 => 0,
+                _ => (state >> (32 - bits)) as u16,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

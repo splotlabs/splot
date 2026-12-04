@@ -159,20 +159,24 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         ints.copy_from_slice(&coefficients);
         kernels.forward_ist(&layout, &mut ints).unwrap();
     });
-    time!(
-        "compound_terms",
-        kernels.compound_terms(
-            source_row,
-            (prediction_row, &src[1..257]),
-            &mut ints,
-            &mut levels
-        )
-    );
+    for (name, len) in [("compound_terms", 256), ("compound_terms/60", 60)] {
+        time!(
+            name,
+            kernels.compound_terms(
+                &source_row[..len],
+                (prediction_row, &src[1..257]),
+                &mut ints,
+                &mut levels
+            )
+        );
+    }
     let mask: Vec<_> = source_row.iter().map(|x| (x % 65) as u8).collect();
-    time!(
-        "mask_moments",
-        kernels.mask_moments(&mask, &coefficients, &other_coefficients)
-    );
+    for (name, len) in [("mask_moments", 256), ("mask_moments/60", 60)] {
+        time!(
+            name,
+            kernels.mask_moments(&mask[..len], &coefficients, &other_coefficients)
+        );
+    }
     for len in MASK_LENGTHS {
         let mut mask = vec![0; len];
         time!(
@@ -189,19 +193,22 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "cctx_stats",
         kernels.cctx_stats(&coefficients, &other_coefficients)
     );
-    time!(
-        "cctx_stats/64",
-        kernels.cctx_stats(&coefficients[..64], &other_coefficients[..64])
-    );
-    time!("cctx_rotate", {
-        ints.copy_from_slice(&coefficients);
-        levels.copy_from_slice(&other_coefficients);
-        kernels.cctx_rotate(&mut ints, &mut levels, [181, 181]);
-    });
-    time!(
-        "block_colours/many",
-        kernels.block_colours(&source_row[..64], 8)
-    );
+    for (name, len) in [("cctx_stats/64", 64), ("cctx_stats/60", 60)] {
+        time!(
+            name,
+            kernels.cctx_stats(&coefficients[..len], &other_coefficients[..len])
+        );
+    }
+    for (name, len) in [("cctx_rotate", 256), ("cctx_rotate/60", 60)] {
+        time!(name, {
+            ints.copy_from_slice(&coefficients);
+            levels.copy_from_slice(&other_coefficients);
+            kernels.cctx_rotate(&mut ints[..len], &mut levels[..len], [181, 181]);
+        });
+    }
+    for (name, len) in [("block_colours/many", 64), ("block_colours/many/60", 60)] {
+        time!(name, kernels.block_colours(&source_row[..len], 8));
+    }
     let four_colours = source_row[..64]
         .iter()
         .map(|x| (x % 4) * 63)
@@ -210,10 +217,12 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "block_colours/four",
         kernels.block_colours(&four_colours, 8)
     );
-    time!(
-        "nearest_colours",
-        kernels.nearest_colours(source_row, &prediction_row[..8], &mut bytes)
-    );
+    for (name, len) in [("nearest_colours", 256), ("nearest_colours/17", 17)] {
+        time!(
+            name,
+            kernels.nearest_colours(&source_row[..len], &prediction_row[..8], &mut bytes)
+        );
+    }
     for count in [2, 4, 8] {
         let palette: Vec<_> = (0..count)
             .map(|i| (i as u32 * u32::from(depth.max_sample()) / (count - 1) as u32) as u16)
@@ -289,10 +298,12 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             best.fill(motion::Motion::NONE);
             kernels.keep_best(&sads, [7, -2], &mut best);
         });
-        time!(
-            "downscale_row",
-            kernels.downscale_row(&plane[..512], &reference[..512], &mut bytes)
-        );
+        for (name, len) in [("downscale_row", 256), ("downscale_row/100", 100)] {
+            time!(
+                name,
+                kernels.downscale_row(&plane[..2 * len], &reference[..2 * len], &mut bytes)
+            );
+        }
     }
     let errors = std::array::from_fn(|i| u32::from(source_row[i]));
     let distances = std::array::from_fn(|i| u32::from(prediction_row[i]));
@@ -301,12 +312,19 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "tf_weights",
         kernels.tf_weights(&errors, &distances, 240, &mut weights)
     );
-    time!(
-        "tf_accumulate",
-        kernels.tf_accumulate(source_row, 231, &mut words)
-    );
+    for (name, len) in [("tf_accumulate", 256), ("tf_accumulate/68", 68)] {
+        time!(
+            name,
+            kernels.tf_accumulate(&source_row[..len], 231, &mut words[..len])
+        );
+    }
     let accum: Vec<_> = source_row.iter().map(|&x| u32::from(x) * 2281).collect();
-    for (name, width) in [("tf_normalize", 16), ("tf_normalize/4", 4)] {
+    for (name, width) in [
+        ("tf_normalize", 16),
+        ("tf_normalize/4", 4),
+        ("tf_normalize/64", 64),
+        ("tf_normalize/68", 68),
+    ] {
         time!(
             name,
             kernels.tf_normalize(&accum[..width], 2281, &mut half[..width])
