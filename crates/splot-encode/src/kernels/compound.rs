@@ -14,6 +14,8 @@ use fearless_simd::{
 };
 
 use super::load_u16_as_i32;
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::{Avx2, SimdInto as _};
 
 const LANES: usize = 8;
 /// `38` of the § 7.13.3.28 difference weight.
@@ -124,6 +126,12 @@ pub(crate) fn mask_moments_simd(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
 #[inline]
 fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
     let len = mask.len().min(de.len()).min(ee.len());
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = simd.level().as_avx2() {
+        let (sums, i) = mask_moments_avx2(avx2, &mask[..len], &de[..len], &ee[..len]);
+        let tail = mask_moments_tail(&mask[i..len], &de[i..len], &ee[i..len]);
+        return [sums[0] + tail[0], sums[1] + tail[1], sums[2] + tail[2]];
+    }
     let mut acc = [i64x4::splat(simd, 0); 3];
     let mut i = 0;
     while i + 2 * LANES <= len {
@@ -147,6 +155,44 @@ fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) ->
     let sums = acc.map(SimdBase::reduce_sum);
     [sums[0] + tail[0], sums[1] + tail[1], sums[2] + tail[2]]
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// The whole eight-sample groups of [`mask_moments_kernel`], each sum
+    /// from the products of the even and of the odd lanes, with the number of
+    /// samples taken.
+    #[inline]
+    fn mask_moments_avx2(t: Avx2, mask: &[u8], de: &[i32], ee: &[i32]) -> ([i64; 3], usize) {
+        use core::arch::x86_64::{
+            _mm_cvtsi64_si128, _mm256_add_epi64, _mm256_cvtepu8_epi32, _mm256_mullo_epi32,
+            _mm256_setzero_si256,
+        };
+        let mut sums = [_mm256_setzero_si256(); 3];
+        let groups = mask
+            .as_chunks::<LANES>()
+            .0
+            .iter()
+            .zip(de.as_chunks::<LANES>().0)
+            .zip(ee.as_chunks::<LANES>().0);
+        let taken = LANES * groups.len();
+        for ((m, d), e) in groups {
+            let m = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(*m)));
+            let (d, e) = (
+                i32x8::load_array_ref(t, d).into(),
+                i32x8::load_array_ref(t, e).into(),
+            );
+            let terms = [(m, d), (m, e), (_mm256_mullo_epi32(m, m), e)];
+            for (sum, (x, y)) in sums.iter_mut().zip(terms) {
+                *sum = _mm256_add_epi64(*sum, super::lane_products(t, x, y));
+            }
+        }
+        let sums = sums.map(|sum| {
+            let lanes: i64x4<Avx2> = sum.simd_into(t);
+            lanes.reduce_sum()
+        });
+        (sums, taken)
+    }
+);
 
 /// [`mask_moments_scalar`] one sample at a time; the tail of
 /// [`mask_moments_simd`].

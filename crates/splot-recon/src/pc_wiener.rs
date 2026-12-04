@@ -1892,6 +1892,8 @@ fn filter_pc_wiener_padded<
                 (end, run) = flat.split(c0, params.width);
                 continue;
             }
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+            let mut stop = end;
             #[cfg(target_arch = "x86_64")]
             if let Some((t, classes)) = bytes {
                 c0 = bytes::filter_groups(
@@ -1905,14 +1907,17 @@ fn filter_pc_wiener_padded<
                         params.output_stride,
                     ),
                 );
+                if c0 + bytes::LANES <= end {
+                    stop = c0 + bytes::LANES;
+                }
             }
-            let full = (end - c0) / 16;
+            let full = (stop - c0) / 16;
             let tail = full > 0
-                && !(end - c0).is_multiple_of(16)
-                && end.is_multiple_of(PC_WIENER_BLOCK_SIZE);
+                && !(stop - c0).is_multiple_of(16)
+                && stop.is_multiple_of(PC_WIENER_BLOCK_SIZE);
             let mut groups = (0..full)
                 .map(|group| c0 + 16 * group)
-                .chain(tail.then(|| end - 16))
+                .chain(tail.then(|| stop - 16))
                 .peekable();
             let cells_at = |col: usize| {
                 row_subclasses
@@ -1963,13 +1968,13 @@ fn filter_pc_wiener_padded<
                     return Err(rows_error());
                 }
             }
-            let col = if tail { end } else { c0 + 16 * full };
+            let col = if tail { stop } else { c0 + 16 * full };
             for row in group_rows.clone() {
                 let output = &mut destination[row * params.output_stride..][..params.width];
                 let rows = window[row % PC_WIENER_BLOCK_SIZE..]
                     .first_chunk::<PC_WIENER_WINDOW_ROWS>()
                     .ok_or_else(rows_error)?;
-                for (x, slot) in output.iter_mut().enumerate().take(end).skip(col) {
+                for (x, slot) in output.iter_mut().enumerate().take(stop).skip(col) {
                     let coeffs =
                         &setup.filters[usize::from(row_subclasses[x / PC_WIENER_BLOCK_SIZE])];
                     let tap = |dy: isize, dx: isize| {
@@ -1989,8 +1994,10 @@ fn filter_pc_wiener_padded<
                     );
                 }
             }
-            c0 = end;
-            (end, run) = flat.split(c0, params.width);
+            c0 = stop;
+            if stop == end {
+                (end, run) = flat.split(c0, params.width);
+            }
         }
         row = group_rows.end;
     }

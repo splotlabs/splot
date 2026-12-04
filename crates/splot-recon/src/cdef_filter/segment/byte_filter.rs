@@ -23,7 +23,20 @@ impl<S: SimdToken> CdefConstrainWide<S> {
     #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
     #[inline(always)]
     fn apply_diff<Q: QuadLanes<S>>(self, simd: S, quads: Q, diff: i8x32<S>) -> i8x32<S> {
-        let magnitude = diff.abs().bitcast::<u8x32<S>>();
+        self.apply_magnitude(simd, quads, diff, diff.abs().bitcast())
+    }
+
+    /// `constrain` of a difference with the sign of `diff` and the absolute
+    /// value `magnitude`, either saturated.
+    #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
+    #[inline(always)]
+    fn apply_magnitude<Q: QuadLanes<S>>(
+        self,
+        simd: S,
+        quads: Q,
+        diff: i8x32<S>,
+        magnitude: u8x32<S>,
+    ) -> i8x32<S> {
         let clip = self.threshold.saturating_sub(magnitude >> self.shift);
         quads.clamp(simd, diff, magnitude, clip)
     }
@@ -43,9 +56,34 @@ impl<S: SimdToken> CdefConstrainWide<S> {
     }
 }
 
-/// [`cdef_filter_rows_8bit`] for a segment's 8x8 luma block, four rows per
-/// 32-lane vector: the window samples minus `base`, which fit `u8`, pack
-/// into one vector per tap view. A primary pair, at most `2 * pri_str`, and a
+/// The window samples minus `base` fit `u8`: taps constrain as clipped bytes.
+pub(super) const QUAD_REBASED: u8 = 0;
+/// As [`QUAD_REBASED`] with a window range below 128: a wrapping byte
+/// difference is the tap difference.
+pub(super) const QUAD_SIGNED: u8 = 1;
+/// Any window of a filter [`cdef_quad_diffs_fit`] admits: each tap difference
+/// is its sign with its magnitude saturated to `u8`.
+pub(super) const QUAD_DIFFS: u8 = 2;
+
+/// Whether [`QUAD_DIFFS`] computes `filter` exactly: strengths below 64 whose
+/// `strength << dampingAdj` is at most 255, so that `constrain` is already
+/// zero for every magnitude that saturates `u8`, and a secondary family that
+/// sums in `i8`. The rounded sum moves the centre by less than 127, so the
+/// `min`/`max` clamp may read differences saturated to `i8`.
+pub(super) fn cdef_quad_diffs_fit(filter: &CdefBlockFilter) -> bool {
+    filter.sec_str < 32
+        && [filter.pri_str, filter.sec_str]
+            .into_iter()
+            .all(|strength| {
+                (0..64).contains(&strength)
+                    && strength << constrain_damping_adj(strength, filter.damping) <= 255
+            })
+}
+
+/// [`cdef_filter_rows_8bit`] for a segment block of `ROWS` rows of 8 lanes,
+/// four rows per 32-lane vector, in the `QUAD_*` tap form `MODE`: one vector
+/// per tap view holds the window samples minus `base`, or their differences
+/// from the centre. A primary pair, at most `2 * pri_str`, and a
 /// secondary family, at most `4 * sec_str`, sum in `i8`; the rounded offset,
 /// below 72 in magnitude, is clamped to the tap range in `i8` and added to
 /// the centre samples.
@@ -55,16 +93,17 @@ pub(super) fn cdef_filter_rows_u8_quad<
     Q: QuadLanes<S>,
     T: crate::ReconSample,
     const STRIDE: usize,
+    const CENTER: usize,
     const ROWS: usize,
     const SPAN: usize,
     const AREA: usize,
-    const SIGNED: bool,
+    const MODE: u8,
     const PRI: bool,
     const SEC: bool,
 >(
     simd: S,
     quads: Q,
-    (pad, plan, base): (&[u16; AREA], &CdefFilterPlan, u16),
+    (pad, plan, base, starts): (&[u16; AREA], &CdefFilterPlan, u16, &CdefTapStarts),
     (out, out_stride): (&mut [T], usize),
 ) -> Option<()> {
     simd.vectorize(
@@ -72,11 +111,7 @@ pub(super) fn cdef_filter_rows_u8_quad<
         || {
             let filter = &plan.filter;
             let (center_view, pri_views, sec_views) =
-                cdef_tap_views::<_, STRIDE, 2, SPAN, AREA, PRI, SEC>(
-                    pad,
-                    filter.dir,
-                    &CDEF_SEGMENT_TAP_STARTS,
-                )?;
+                cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
             let pri_taps =
                 cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
             let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
@@ -104,17 +139,37 @@ pub(super) fn cdef_filter_rows_u8_quad<
                 ];
                 let center = quads.pack(simd, [centers[0] - base, centers[1] - base]);
                 let (mut min, mut max) = (center, center);
+                let mut reach = [i8x32::splat(simd, 0); 2];
                 macro_rules! tap {
                     ($view:expr, $constrain:expr) => {{
-                        let tap = quad($view)?;
-                        if PRI && SEC {
-                            min = min.min(tap);
-                            max = max.max(tap);
-                        }
-                        if SIGNED {
-                            $constrain.apply_diff(simd, quads, (tap - center).bitcast())
+                        if MODE == QUAD_DIFFS {
+                            let diff = |half: usize| {
+                                let tap = cdef_row_pair::<S, STRIDE, SPAN>(
+                                    simd,
+                                    $view,
+                                    first + 2 * half,
+                                )?;
+                                Some((tap - centers[half]).bitcast::<i16x16<S>>())
+                            };
+                            let diffs = [diff(0)?, diff(1)?];
+                            let diff = quads.narrow(simd, diffs);
+                            let magnitude =
+                                quads.pack(simd, diffs.map(|diff| diff.abs().bitcast()));
+                            if PRI && SEC {
+                                reach = [reach[0].min(diff), reach[1].max(diff)];
+                            }
+                            $constrain.apply_magnitude(simd, quads, diff, magnitude)
                         } else {
-                            $constrain.apply(tap, center)
+                            let tap = quad($view)?;
+                            if PRI && SEC {
+                                min = min.min(tap);
+                                max = max.max(tap);
+                            }
+                            if MODE == QUAD_SIGNED {
+                                $constrain.apply_diff(simd, quads, (tap - center).bitcast())
+                            } else {
+                                $constrain.apply(tap, center)
+                            }
                         }
                     }};
                 }
@@ -149,13 +204,14 @@ pub(super) fn cdef_filter_rows_u8_quad<
                 }
                 let mut offset = [cdef_round(sum[0]), cdef_round(sum[1])];
                 if PRI && SEC {
-                    let below = (center - min)
-                        .min(u8x32::splat(simd, 127))
-                        .bitcast::<i8x32<S>>();
-                    let above = (max - center)
-                        .min(u8x32::splat(simd, 127))
-                        .bitcast::<i8x32<S>>();
-                    offset = quads.widen(simd, quads.narrow(simd, offset).max(-below).min(above));
+                    let [below, above] = if MODE == QUAD_DIFFS {
+                        reach
+                    } else {
+                        let limit = u8x32::splat(simd, 127);
+                        let below = (center - min).min(limit).bitcast::<i8x32<S>>();
+                        [-below, (max - center).min(limit).bitcast()]
+                    };
+                    offset = quads.widen(simd, quads.narrow(simd, offset).max(below).min(above));
                 }
                 for half in 0..2 {
                     let filtered = (centers[half].bitcast::<i16x16<S>>() + offset[half]).bitcast();

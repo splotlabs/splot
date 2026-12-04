@@ -1503,3 +1503,178 @@ fn ten_bit_sheared_sections_match_the_spec_trace() {
     }
     assert!(checked >= 24, "only {checked} valid models");
 }
+
+/// The scaled § 7.13.3.20 extended warp of a 4x4 unit, one sample at a time.
+fn scalar_ext_warp_scaled<T: ReconSample>(
+    reference: &ReferencePlaneView<'_, T>,
+    params: &WarpPredictBlockParams,
+    x4: i64,
+    y4: i64,
+    step_x: i64,
+    step_y: i64,
+    round1: u32,
+) -> Result<[i32; 16]> {
+    let phase = |s: i64| -> Result<&'static [i32; EXT_WARP_TAPS]> {
+        let offs = round2(s, EXT_WARP_ROUND_BITS);
+        let offset = i32::try_from(offs).map_err(|_| ReconError::ArithmeticOverflow {
+            context: "scaled extended-warp filter offset",
+        })?;
+        usize::try_from(offset)
+            .ok()
+            .and_then(|offs| EXT_WARPED_FILTERS.get(offs))
+            .ok_or(ReconError::WarpFilterOffsetOutOfRange { offset })
+    };
+    let fetch = |row: i64, col: i64| -> i32 {
+        let rr = row.clamp(i64::from(params.first_y), i64::from(params.last_y));
+        let cc = col.clamp(i64::from(params.first_x), i64::from(params.last_x));
+        reference.sample(rr as usize, cc as usize)
+    };
+    let iy4 = y4 >> WARPEDMODEL_PREC_BITS;
+    let intermediate_height =
+        ((y4 + step_y * 3) >> WARPEDMODEL_PREC_BITS) - iy4 + EXT_WARP_TAPS as i64;
+    let intermediate_height = usize::try_from(intermediate_height)
+        .ok()
+        .filter(|&rows| rows <= MAX_EXT_WARP_INTERMEDIATE_ROWS)
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "scaled extended-warp intermediate height",
+        })?;
+    let mut storage = [[0i32; 4]; MAX_EXT_WARP_INTERMEDIATE_ROWS];
+    let intermediate = &mut storage[..intermediate_height];
+    let mut horiz_cols = [0i64; 4];
+    let mut horiz_taps = [&EXT_WARPED_FILTERS[0]; 4];
+    for l in 0..4 {
+        let sample_x = x4 + step_x * l as i64;
+        horiz_cols[l] = sample_x >> WARPEDMODEL_PREC_BITS;
+        horiz_taps[l] = phase(sample_x & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
+    }
+    for (k, row_out) in intermediate.iter_mut().enumerate() {
+        let int_y = iy4 + k as i64 - 2;
+        for l in 0..4 {
+            let int_x = horiz_cols[l];
+            let mut sum = 0i32;
+            for (m, &tap) in horiz_taps[l].iter().enumerate() {
+                sum += tap * fetch(int_y, int_x - 2 + m as i64);
+            }
+            row_out[l] = round2_i32(sum, INTER_ROUND0);
+        }
+    }
+    let mut out = [0i32; 16];
+    let round_add = 1i32 << (round1 - 1);
+    for k in 0..4 {
+        let sample_y = y4 + step_y * k as i64;
+        let row = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4).map_err(|_| {
+            ReconError::ArithmeticOverflow {
+                context: "scaled extended-warp intermediate row",
+            }
+        })?;
+        let taps_y = phase(sample_y & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
+        let window =
+            intermediate
+                .get(row..row + EXT_WARP_TAPS)
+                .ok_or(ReconError::ArithmeticOverflow {
+                    context: "scaled extended-warp intermediate access",
+                })?;
+        let mut sums = [0i32; 4];
+        for (src_row, &tap) in window.iter().zip(taps_y) {
+            for l in 0..4 {
+                sums[l] += tap * src_row[l];
+            }
+        }
+        let dst = &mut out[k * 4..k * 4 + 4];
+        for l in 0..4 {
+            dst[l] = (sums[l] + round_add) >> round1;
+        }
+    }
+    Ok(out)
+}
+
+/// The scaled extended warp of one unit by the kernel and by the scalar unit.
+fn scaled_both_ways<T: ReconSample>(
+    samples: &[T],
+    (width, height): (usize, usize),
+    params: &WarpPredictBlockParams,
+    ([x4, y4], [step_x, step_y], round1): ([i64; 2], [i64; 2], u32),
+) -> (Result<[i32; 16]>, Result<[i32; 16]>) {
+    let view = ReferencePlaneView::new(samples, width, height).unwrap();
+    (
+        splot_core::with_simd!(crate::test_backend(), simd => {
+            ext_warp_predict_scaled(simd, &view, params, [x4, y4], [step_x, step_y], round1)
+        }),
+        scalar_ext_warp_scaled(&view, params, x4, y4, step_x, step_y, round1),
+    )
+}
+
+#[test]
+fn scaled_extended_warp_matches_the_scalar_unit() {
+    let (width, height) = (40usize, 36usize);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as i64
+    };
+    for case in 0..4000 {
+        let depth = if case % 2 == 0 {
+            BitDepth::Eight
+        } else {
+            BitDepth::Ten
+        };
+        let words: Vec<u16> = (0..width * height)
+            .map(|index| match case % 5 {
+                0 => depth.max_sample(),
+                _ => (next() as u16 ^ index as u16) & depth.max_sample(),
+            })
+            .collect();
+        let bytes: Vec<u8> = words.iter().map(|&sample| sample as u8).collect();
+        let mut params = default_params(0, 0, width as i32, height as i32);
+        params.bit_depth = depth;
+        if case % 7 == 0 {
+            (params.first_x, params.last_x) = (5, 17);
+            (params.first_y, params.last_y) = (3, 9);
+        }
+        let mut position = |size: usize| {
+            let whole = (next() % (size as i64 + 24) - 12) << WARPEDMODEL_PREC_BITS;
+            whole + (next() & ((1 << WARPEDMODEL_PREC_BITS) - 1))
+        };
+        let (x4, y4) = (position(width), position(height));
+        let steps = [
+            1i64 << 12,
+            1 << 15,
+            57_344,
+            1 << 16,
+            81_920,
+            98_304,
+            1 << 17,
+        ];
+        let step_x = steps[(next() % steps.len() as i64) as usize];
+        let step_y = steps[(next() % steps.len() as i64) as usize];
+        let round1 = if case % 3 == 0 {
+            INTER_ROUND1_COMPOUND
+        } else {
+            INTER_ROUND1_NON_COMPOUND
+        };
+        let job = ([x4, y4], [step_x, step_y], round1);
+        let (actual, expected) = if depth == BitDepth::Eight {
+            scaled_both_ways(&bytes, (width, height), &params, job)
+        } else {
+            scaled_both_ways(&words, (width, height), &params, job)
+        };
+        assert_eq!(
+            actual.unwrap(),
+            expected.unwrap(),
+            "case {case} x4={x4} y4={y4} steps=({step_x}, {step_y})"
+        );
+    }
+}
+
+#[test]
+fn reference_scale_beyond_a_halving_is_an_error() {
+    let samples = build_ref(32, 32);
+    let view = ReferencePlaneView::new(&samples, 32, 32).unwrap();
+    let mut params = default_params(0, 0, 32, 32);
+    params.reference_scale_x = MAX_REFERENCE_SCALE + 1;
+    assert!(ext_warp_predict_unit(&view, &params, 0, 0, false).is_err());
+    params.reference_scale_x = MAX_REFERENCE_SCALE;
+    assert!(ext_warp_predict_unit(&view, &params, 0, 0, false).is_ok());
+}

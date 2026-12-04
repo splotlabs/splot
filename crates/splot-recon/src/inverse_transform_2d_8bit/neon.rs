@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! NEON form of the 8-bit [`InverseTransformAdd`].
+//! NEON form of the [`InverseTransformAdd`] passes.
 //!
 //! At 8 bits the § 7.14.4 dequantization clamp and the § 7.15.2.1 row
 //! clamps are all `±2^15`, the `i16` range, so the row inputs and outputs
@@ -14,16 +14,22 @@
 //! § 7.15.2.1 matrix sums. The add is `Clip1(p + Sat16(r))` as in the parent.
 //! The row kernels are macros: as functions, LLVM keeps the larger ones out
 //! of line and passes their sums through memory.
+//!
+//! A deeper block takes the same passes while its row inputs and outputs stay
+//! inside `i16`, where its wider clamps do not bind: [`add_words`] reports a
+//! block whose inputs may leave that range or whose row output reaches an
+//! `i16` limit before it writes any sample.
 
 use core::arch::aarch64::*;
 
-use fearless_simd::{Neon, SimdBase as _, SimdFrom as _, i16x8, i32x4, u8x16};
+use fearless_simd::{Neon, SimdBase as _, SimdFrom as _, i16x8, i32x4, u8x16, u16x8};
 use splot_tables::tables::transform_1d::{
     ADST_KERNEL4, ADST_KERNEL8, ADST_KERNEL16, DCT_KERNEL4, DCT_KERNEL8, DCT_KERNEL16,
     DCT_KERNEL32, DDTX_KERNEL8, DDTX_KERNEL16, FDST_KERNEL4, FDST_KERNEL8, FDST_KERNEL16,
 };
 
-use super::{FlatDequant, InverseTransformAdd, identity_scale};
+use super::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch, bounds, identity_scale};
+use crate::BitDepth;
 
 #[macro_use]
 mod rows;
@@ -37,8 +43,11 @@ use blocks::{block4x4, block4x8, block8, block8x4};
 use columns::{Columns, col_pass};
 use rows::{row_pass, scaled};
 
-/// Eight `i16` table entries, one vector.
-type Lanes = [i16; 8];
+/// Eight `i16` table entries, one vector, aligned so that no load of it
+/// crosses a cache line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(align(16))]
+pub(super) struct Lanes([i16; 8]);
 
 /// `kernel[j][i]` (input `j`, output `i`) as `i16` in groups of eight
 /// outputs, zero padded, the output index reversed for `FDDT`.
@@ -47,14 +56,14 @@ const fn table<const N: usize, const G: usize>(
     reversed: bool,
 ) -> [[Lanes; G]; N] {
     assert!(8 * G >= N);
-    let mut out = [[[0; 8]; G]; N];
+    let mut out = [[Lanes([0; 8]); G]; N];
     let mut j = 0;
     while j < N {
         let mut i = 0;
         while i < N {
             let v = kernel[j][if reversed { N - 1 - i } else { i }];
             assert!(v == v as i16 as i32);
-            out[j][i / 8][i % 8] = v as i16;
+            out[j][i / 8].0[i % 8] = v as i16;
             i += 1;
         }
         j += 1;
@@ -67,12 +76,12 @@ const fn odd<const N: usize, const H: usize, const G: usize>(
     kernel: &[[i32; N]; N],
 ) -> [[Lanes; G]; H] {
     assert!(2 * H == N && 8 * G >= H);
-    let mut out = [[[0; 8]; G]; H];
+    let mut out = [[Lanes([0; 8]); G]; H];
     let mut m = 0;
     while m < H {
         let mut i = 0;
         while i < H {
-            out[m][i / 8][i % 8] = kernel[2 * m + 1][i] as i16;
+            out[m][i / 8].0[i % 8] = kernel[2 * m + 1][i] as i16;
             i += 1;
         }
         m += 1;
@@ -86,13 +95,13 @@ const fn pairs<const N: usize, const H: usize, const G: usize>(
     kernel: &[[i32; N]; N],
 ) -> [[Lanes; G]; H] {
     assert!(2 * H == N && 8 * G == N);
-    let mut out = [[[0; 8]; G]; H];
+    let mut out = [[Lanes([0; 8]); G]; H];
     let mut p = 0;
     while p < H {
         let mut i = 0;
         while i < H {
-            out[p][i / 4][i % 4] = kernel[2 * p][i] as i16;
-            out[p][i / 4][4 + i % 4] = kernel[2 * p + 1][i] as i16;
+            out[p][i / 4].0[i % 4] = kernel[2 * p][i] as i16;
+            out[p][i / 4].0[4 + i % 4] = kernel[2 * p + 1][i] as i16;
             i += 1;
         }
         p += 1;
@@ -109,13 +118,13 @@ const fn quads<const N: usize, const Q: usize, const G: usize>(
     odd: usize,
 ) -> [[Lanes; G]; Q] {
     assert!(4 * Q == N && 4 * G == if odd == 0 { N / 4 } else { N / 2 });
-    let mut out = [[[0; 8]; G]; Q];
+    let mut out = [[Lanes([0; 8]); G]; Q];
     let mut q = 0;
     while q < Q {
         let mut i = 0;
         while i < 4 * G {
-            out[q][i / 4][i % 4] = kernel[4 * q + odd][i] as i16;
-            out[q][i / 4][4 + i % 4] = kernel[4 * q + 2 + odd][i] as i16;
+            out[q][i / 4].0[i % 4] = kernel[4 * q + odd][i] as i16;
+            out[q][i / 4].0[4 + i % 4] = kernel[4 * q + 2 + odd][i] as i16;
             i += 1;
         }
         q += 1;
@@ -232,7 +241,7 @@ impl Pass {
 #[inline]
 #[target_feature(enable = "neon")]
 fn lanes(t: Neon, lanes: &Lanes) -> int16x8_t {
-    i16x8::load_array_ref(t, lanes).into()
+    i16x8::load_array_ref(t, &lanes.0).into()
 }
 
 /// The four lanes of `v` reversed.
@@ -249,6 +258,23 @@ fn reverse(v: int32x4_t) -> int32x4_t {
 fn narrow(lo: int32x4_t, hi: int32x4_t, shift: int32x4_t) -> int16x8_t {
     vqmovn_high_s32(vqmovn_s32(vrshlq_s32(lo, shift)), vrshlq_s32(hi, shift))
 }
+
+/// Whether no lane of `rows` is at an `i16` limit (or at `-i16::MAX`), as a
+/// saturated row output is.
+#[inline]
+#[target_feature(enable = "neon")]
+fn unsaturated(rows: &[int16x8_t]) -> bool {
+    let largest = rows
+        .iter()
+        .fold(vdupq_n_s16(0), |m, &y| vmaxq_s16(m, vqabsq_s16(y)));
+    vmaxvq_s16(largest) < i16::MAX
+}
+
+/// Adds eight residuals to a block at sample index `at`: contiguous, or with
+/// `Some(stride)` four there and four `stride` later.
+pub(super) trait Add: FnMut(usize, Option<usize>, int16x8_t) {}
+
+impl<F: FnMut(usize, Option<usize>, int16x8_t)> Add for F {}
 
 /// Half of the scratch: 1024 `i16` in groups of eight.
 type Half = [[i32; 4]; 128];
@@ -413,32 +439,35 @@ fn load_prefix<const SKIP: bool>(
 }
 
 /// The row inputs of `coeffs` (rows `in_w` apart) as `i16` rows of `w` in
-/// `out` for the first `coded` rows, as [`load_prefix`] gives them.
-#[inline]
-#[target_feature(enable = "neon")]
-fn load_rows(
-    t: Neon,
-    (coeffs, in_w): (&[i32], usize),
-    load: (Option<FlatDequant>, bool),
-    (coded, w): (usize, usize),
-    out: &mut Half,
-) {
-    if in_w == w {
-        let chunks = load_prefix::<false>(t, coeffs, load, true, |i, v| put16(t, out, 8 * i, v));
-        for i in chunks..(coded * w).div_ceil(8) {
-            put16(t, out, 8 * i, vdupq_n_s16(0));
+/// `out` for the first `coded` rows, as [`load_prefix`] gives them; a macro,
+/// so that each instance of [`transform`] keeps it inline.
+macro_rules! load_rows {
+    ($t:ident, $input:expr, $load:expr, $geometry:expr, $out:expr) => {{
+        let ((coeffs, in_w), load, (coded, w), out): (
+            (&[i32], usize),
+            _,
+            (usize, usize),
+            &mut Half,
+        ) = ($input, $load, $geometry, $out);
+        if in_w == w {
+            let chunks =
+                load_prefix::<false>($t, coeffs, load, true, |i, v| put16($t, out, 8 * i, v));
+            for i in chunks..(coded * w).div_ceil(8) {
+                put16($t, out, 8 * i, vdupq_n_s16(0));
+            }
+        } else {
+            for r in 0..coded {
+                let row = coeffs.get(r * in_w..).unwrap_or_default();
+                let row = row.get(..in_w).unwrap_or(row);
+                let chunks = load_prefix::<false>($t, row, load, r == 0, |i, v| {
+                    put16($t, out, r * w + 8 * i, v);
+                });
+                for i in chunks..w / 8 {
+                    put16($t, out, r * w + 8 * i, vdupq_n_s16(0));
+                }
+            }
         }
-        return;
-    }
-    for r in 0..coded {
-        let row = coeffs.get(r * in_w..).unwrap_or_default();
-        let row = row.get(..in_w).unwrap_or(row);
-        let chunks =
-            load_prefix::<false>(t, row, load, r == 0, |i, v| put16(t, out, r * w + 8 * i, v));
-        for i in chunks..w / 8 {
-            put16(t, out, r * w + 8 * i, vdupq_n_s16(0));
-        }
-    }
+    }};
 }
 
 /// `Sat16(Round2(v * scale, shift))`.
@@ -486,6 +515,90 @@ fn add4x2(dst: &mut [u8], at: usize, stride: usize, v: int16x8_t) {
 fn add_bytes(pred: u64, v: int16x8_t) -> u64 {
     let pred = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(pred)));
     vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(vqaddq_s16(v, pred))))
+}
+
+/// The [`Add`] of the 8-bit block `dst`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn bytes(dst: &mut [u8]) -> impl Add + '_ {
+    |at, pair, v| match pair {
+        None => add8(dst, at, v),
+        Some(stride) => add4x2(dst, at, stride, v),
+    }
+}
+
+/// `p = Min(Sat_u16(p + v), max)` of the samples `p` of `out`, which is
+/// `Clip1(p + v)` for `p <= max`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn clip_words(t: Neon, out: &mut [u16; 8], v: int16x8_t, max: uint16x8_t) {
+    let sum = vminq_u16(vsqaddq_u16(u16x8::load_array_ref(t, out).into(), v), max);
+    u16x8::<Neon>::simd_from(t, sum).store_array(out);
+}
+
+/// The [`Add`] of the block `dst` of samples up to `max`, by [`clip_words`].
+#[inline]
+#[target_feature(enable = "neon")]
+fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
+    move |at, pair, v| {
+        let Some(stride) = pair else {
+            if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
+                clip_words(t, out, v, max);
+            }
+            return;
+        };
+        let word = |dst: &[u16], at: usize| {
+            dst.get(at..)
+                .and_then(<[u16]>::first_chunk::<4>)
+                .map_or(0, |p| {
+                    p.iter().rev().fold(0, |w, &s| w << 16 | u64::from(s))
+                })
+        };
+        let pred = vcombine_u16(
+            vcreate_u16(word(dst, at)),
+            vcreate_u16(word(dst, at + stride)),
+        );
+        let sum = vreinterpretq_u64_u16(vminq_u16(vsqaddq_u16(pred, v), max));
+        let halves = [vgetq_lane_u64::<0>(sum), vgetq_lane_u64::<1>(sum)];
+        for (at, half) in [at, at + stride].into_iter().zip(halves) {
+            if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<4>) {
+                *out = core::array::from_fn(|lane| (half >> (16 * lane)) as u16);
+            }
+        }
+    }
+}
+
+/// Whether every row input [`load_prefix`] gives for `coeffs` fits `i16`
+/// before its narrowing: the largest magnitude, dequantized without the
+/// § 7.14.4 mask, which only lowers it.
+#[inline]
+#[target_feature(enable = "neon")]
+fn inputs_fit(t: Neon, coeffs: &[i32], dequant: Option<FlatDequant>) -> bool {
+    let (chunks, rest) = coeffs.as_chunks::<8>();
+    let magnitude = |(a, b): (int32x4_t, int32x4_t)| {
+        vmaxq_u32(
+            vreinterpretq_u32_s32(vabsq_s32(a)),
+            vreinterpretq_u32_s32(vabsq_s32(b)),
+        )
+    };
+    let mut largest = if rest.is_empty() {
+        vdupq_n_u32(0)
+    } else {
+        magnitude(load_tail(t, coeffs, 8 * chunks.len()))
+    };
+    for chunk in chunks {
+        largest = vmaxq_u32(largest, magnitude(split8(t, chunk)));
+    }
+    let largest = u64::from(vmaxvq_u32(largest));
+    let level = match dequant {
+        Some(dq) => {
+            let dc = coeffs.first().map_or(0, |c| u64::from(c.unsigned_abs()));
+            let product = (largest * u64::from(dq.ac)).max(dc * u64::from(dq.dc));
+            (product + 4) >> (3 + dq.denom_shift)
+        }
+        None => largest,
+    };
+    i16::try_from(level).is_ok()
 }
 
 /// Adds the constant `residual` to the `w x h` block at the start of `dst`.
@@ -553,59 +666,68 @@ fearless_simd::kernel!(
 );
 
 /// [`add`] of a block with more than a DC coefficient or another type than
-/// `DCT_DCT`. With identity rows and columns each output depends on its own
-/// coefficient only, so all-zero chunks add nothing.
+/// `DCT_DCT` to `dst`, through its [`Add`] `adder(dst)`. With identity rows
+/// and columns each output depends on its own coefficient only, so all-zero
+/// chunks add nothing.
+/// With `WORDS` every sample is added, after the whole row pass, and the
+/// result is `Err(coded)`, with nothing added, when a row output is at an
+/// `i16` limit: the row pass stops at that row, and the first half of
+/// `scratch` holds the row inputs of the `coded` rows.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-fn transform(
+fn transform<const WORDS: bool, D, A: Add>(
     t: Neon,
     shape: InverseTransformAdd,
     (coeffs, in_w, dequant): (&[i32], usize, Option<FlatDequant>),
-    (dst, stride): (&mut [u8], usize),
+    (dst, stride): (D, usize),
+    adder: impl FnOnce(D) -> A,
     scratch: &mut [i32; 32 * 32],
-) {
+) -> Result<(), usize> {
+    let mut add = adder(dst);
     let (w, h) = (shape.w(), shape.h());
     let Some((inputs, rest)) = scratch
         .as_chunks_mut::<4>()
         .0
         .split_first_chunk_mut::<128>()
     else {
-        return;
+        return Err(0);
     };
     let Some(rows) = rest.first_chunk_mut::<128>() else {
-        return;
+        return Err(0);
     };
     let row_shift = vdupq_n_s32(-i32::from(shape.row_shift));
     let col_shift = vdupq_n_s32(-i32::from(shape.col_shift));
     let (row, col) = shape.passes;
-    let add = |dst: &mut [u8], at: usize, v: int16x8_t| {
+    let mut packed = |at: usize, v: int16x8_t| {
         if w == 4 {
-            add4x2(dst, at / 4 * stride, stride, v);
+            add(at / 4 * stride, Some(stride), v);
         } else {
-            add8(dst, at / w * stride + at % w, v);
+            add(at / w * stride + at % w, None, v);
         }
     };
-    if let (Pass::Identity(row_scale), Pass::Identity(col_scale), true) = (row, col, in_w == w) {
+    if let (false, Pass::Identity(row_scale), Pass::Identity(col_scale), true) =
+        (WORDS, row, col, in_w == w)
+    {
         let load = (dequant, shape.rescale);
         load_prefix::<true>(t, coeffs, load, true, |i, v| {
-            add(
-                dst,
+            packed(
                 8 * i,
                 scale(scale(v, row_scale, row_shift), col_scale, col_shift),
             );
         });
-        return;
+        return Ok(());
     }
     if (w, h, in_w) == (8, 8, 8) {
         let shifts = (row_shift, col_shift);
-        block8(
+        return block8::<WORDS>(
             t,
             (row, col),
             (coeffs, (dequant, shape.rescale)),
             shifts,
-            (dst, stride),
-        );
-        return;
+            (|at, v| add(at, None, v), stride),
+        )
+        .then_some(())
+        .ok_or(0);
     }
     let coded = coeffs.len().div_ceil(in_w).min(h);
     let coded = if w == 4 {
@@ -613,23 +735,30 @@ fn transform(
     } else {
         coded
     };
-    load_rows(
+    load_rows!(
         t,
         (coeffs, in_w),
         (dequant, shape.rescale),
         (coded, w),
-        inputs,
+        inputs
     );
-    let geometry = (coded, w, row_shift);
-    if let Pass::Identity(col_scale) = col {
-        row_pass(t, row, geometry, inputs, |r, k, y| {
-            add(dst, r * w + 8 * k, scale(y, col_scale, col_shift));
+    let geometry = (coded, w);
+    if let (false, Pass::Identity(col_scale)) = (WORDS, col) {
+        row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
+            let y = narrow(lo, hi, row_shift);
+            packed(r * w + 8 * k, scale(y, col_scale, col_shift));
+            true
         });
-        return;
+        return Ok(());
     }
-    row_pass(t, row, geometry, inputs, |r, k, y| {
+    let whole = row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
+        let y = narrow(lo, hi, row_shift);
         put16(t, rows, r * w + 8 * k, y);
+        !WORDS || unsaturated(&[y])
     });
+    if !whole {
+        return Err(coded);
+    }
     for r in coded..coded.next_multiple_of(4).min(h) {
         for k in 0..w / 8 {
             put16(t, rows, r * w + 8 * k, vdupq_n_s16(0));
@@ -640,10 +769,54 @@ fn transform(
         w,
         coded: coded.next_multiple_of(2).min(h),
         shift: col_shift,
-        dst,
+        add,
         stride,
     };
     col_pass(t, col, cols);
+    Ok(())
+}
+
+/// [`add_small`] through `add`; with `WORDS`, `false` with nothing added
+/// when a row output is at an `i16` limit.
+#[inline]
+#[target_feature(enable = "neon")]
+fn small<const WORDS: bool>(
+    t: Neon,
+    shape: InverseTransformAdd,
+    (coeffs, dequant): (&[i32], Option<FlatDequant>),
+    mut add: impl Add,
+    stride: usize,
+) -> bool {
+    let w = shape.w();
+    let passes = shape.passes;
+    let shift = |s: u8| vdupq_n_s32(-i32::from(s));
+    let shifts = (shift(shape.row_shift), shift(shape.col_shift));
+    let mut x = [vdupq_n_s16(0); 4];
+    load_prefix::<false>(t, coeffs, (dequant, shape.rescale), true, |i, v| {
+        x[i % 4] = v;
+    });
+    if shape.h() == 4 && w == 4 {
+        let Some([top, bottom]) = block4x4::<WORDS>(t, passes, [x[0], x[1]], shifts) else {
+            return false;
+        };
+        add(0, Some(stride), top);
+        add(2 * stride, Some(stride), bottom);
+    } else if w == 8 {
+        let Some(y) = block8x4::<WORDS>(t, passes, x, shifts) else {
+            return false;
+        };
+        for (r, y) in y.into_iter().enumerate() {
+            add(r * stride, None, y);
+        }
+    } else {
+        let Some(y) = block4x8::<WORDS>(t, passes, x, shifts) else {
+            return false;
+        };
+        for (p, y) in y.into_iter().enumerate() {
+            add(2 * p * stride, Some(stride), y);
+        }
+    }
+    true
 }
 
 fearless_simd::kernel!(
@@ -659,7 +832,7 @@ fearless_simd::kernel!(
         target: (&mut [u8], usize),
         scratch: &mut [i32; 32 * 32],
     ) {
-        transform(t, shape, input, target, scratch);
+        let _ = transform::<false, _, _>(t, shape, input, target, |dst| bytes(dst), scratch);
     }
 );
 
@@ -673,28 +846,103 @@ fearless_simd::kernel!(
         input: (&[i32], Option<FlatDequant>),
         target: (&mut [u8], usize),
     ) {
-        let (coeffs, dequant) = input;
         let (dst, stride) = target;
-        let w = shape.w();
-        let passes = shape.passes;
-        let shift = |s: u8| vdupq_n_s32(-i32::from(s));
-        let shifts = (shift(shape.row_shift), shift(shape.col_shift));
-        let mut x = [vdupq_n_s16(0); 4];
-        load_prefix::<false>(t, coeffs, (dequant, shape.rescale), true, |i, v| {
-            x[i % 4] = v;
-        });
-        if shape.h() == 4 && w == 4 {
-            let [a, b] = block4x4(t, passes, [x[0], x[1]], shifts);
-            add4x2(dst, 0, stride, a);
-            add4x2(dst, 2 * stride, stride, b);
-        } else if w == 8 {
-            for (r, y) in block8x4(t, passes, x, shifts).into_iter().enumerate() {
-                add8(dst, r * stride, y);
+        small::<false>(t, shape, input, bytes(dst), stride);
+    }
+);
+
+fearless_simd::kernel!(
+    /// Adds the column-clamped constant `residual` to the block of
+    /// `bit_depth` samples at the start of `dst`, as [`add_flat`] does.
+    #[inline(never)]
+    pub(super) fn add_flat_words(
+        t: Neon,
+        shape: InverseTransformAdd,
+        residual: i32,
+        target: (&mut [u16], usize, BitDepth),
+    ) {
+        let (dst, stride, bit_depth) = target;
+        let (w, h) = (shape.w(), shape.h());
+        let (v, max) = (
+            vdupq_n_s16(residual as i16),
+            vdupq_n_u16(bit_depth.max_sample()),
+        );
+        if w == 4 {
+            let mut add = words(t, dst, max);
+            for r in (0..h).step_by(2) {
+                add(r * stride, Some(stride), v);
             }
-        } else {
-            for (p, y) in block4x8(t, passes, x, shifts).into_iter().enumerate() {
-                add4x2(dst, 2 * p * stride, stride, y);
+            return;
+        }
+        for row in dst.chunks_mut(stride.max(1)).take(h) {
+            for out in row.get_mut(..w).unwrap_or_default().as_chunks_mut::<8>().0 {
+                clip_words(t, out, v, max);
             }
         }
+    }
+);
+
+fearless_simd::kernel!(
+    /// [`add`] onto the block of `bit_depth` samples at the start of `dst`.
+    /// `Err(coded)`, with `dst` unwritten, when a row input may leave `i16`
+    /// or a row output reaches an `i16` limit; with `coded > 0` the first
+    /// half of `scratch` holds the row inputs of the first `coded` rows, for
+    /// [`wide_rows`].
+    #[inline(never)]
+    pub(super) fn add_words(
+        t: Neon,
+        shape: InverseTransformAdd,
+        input: (&[i32], usize, Option<FlatDequant>),
+        target: (&mut [u16], usize, BitDepth),
+        scratch: &mut [i32; 32 * 32],
+    ) -> Result<(), usize> {
+        let ((coeffs, in_w, dequant), (dst, stride, bit_depth)) = (input, target);
+        let (w, h) = (shape.w(), shape.h());
+        let max = vdupq_n_u16(bit_depth.max_sample());
+        if !inputs_fit(t, coeffs, dequant) {
+            return Err(0);
+        }
+        if in_w == w && w * h <= 32 {
+            let add = words(t, dst, max);
+            return small::<true>(t, shape, (coeffs, dequant), add, stride)
+                .then_some(())
+                .ok_or(0);
+        }
+        let target = (dst, stride);
+        transform::<true, _, _>(t, shape, input, target, |dst| words(t, dst, max), scratch)
+    }
+);
+
+fearless_simd::kernel!(
+    /// The row pass over the row inputs of the first `coded` rows that
+    /// [`add_words`] leaves in the first half of `scratch[1]`, into
+    /// `scratch[0]` as the generic kernel holds its row outputs: `i32` in the
+    /// § 7.15.2.1 row clamp of `bit_depth`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wide_rows(
+        t: Neon,
+        shape: InverseTransformAdd,
+        coded: usize,
+        scratch: &mut InverseTransformAddScratch,
+        bit_depth: BitDepth,
+    ) {
+        let [out, scratch] = scratch;
+        let Some(inputs) = scratch.as_chunks::<4>().0.first_chunk::<128>() else {
+            return;
+        };
+        let (w, shift) = (shape.w(), vdupq_n_s32(-i32::from(shape.row_shift)));
+        let bound = bounds(bit_depth).0;
+        let (low, high) = (vdupq_n_s32(-bound), vdupq_n_s32(bound - 1));
+        let out = out.as_chunks_mut::<4>().0;
+        row_pass(t, shape.passes.0, (coded, w), inputs, |r, k, sums| {
+            for (i, v) in sums.into_iter().enumerate() {
+                if let Some(out) = out.get_mut((r * w + 8 * k) / 4 + i) {
+                    let v = vmaxq_s32(vminq_s32(vrshlq_s32(v, shift), high), low);
+                    i32x4::<Neon>::simd_from(t, v).store_array(out);
+                }
+            }
+            true
+        });
     }
 );

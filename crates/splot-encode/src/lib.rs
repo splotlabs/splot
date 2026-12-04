@@ -50,6 +50,7 @@ mod lookahead;
 mod loop_filter;
 mod mode_decision;
 mod motion_search;
+mod padded_source;
 mod palette;
 pub mod preset;
 pub mod progress;

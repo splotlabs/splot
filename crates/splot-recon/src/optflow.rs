@@ -567,24 +567,26 @@ fn strided_8x8_delta<S: Simd>(
     downshift: u32,
     max_sample: u16,
 ) -> Result<[[i32; 2]; 2]> {
-    let mut peak = u16x8::splat(simd, 0);
-    let mut weighted = [i16x8::splat(simd, 0); 8];
+    let mut peak = u16x16::splat(simd, 0);
+    let mut weighted = [i16x16::splat(simd, 0); 4];
     let mut difference = weighted;
-    for row in 0..8 {
-        let source = row * stride;
-        let (Some(left), Some(right)) = (
-            pred0.get(source..).and_then(<[u16]>::first_chunk),
-            pred1.get(source..).and_then(<[u16]>::first_chunk),
-        ) else {
+    for pair in 0..4 {
+        let rows = |pred: &[u16]| {
+            let row = |row: usize| pred.get(row * stride..).and_then(<[u16]>::first_chunk::<8>);
+            let (upper, lower) = (row(2 * pair)?, row(2 * pair + 1)?);
+            Some(simd.combine_u16x8(
+                u16x8::load_array_ref(simd, upper),
+                u16x8::load_array_ref(simd, lower),
+            ))
+        };
+        let (Some(left), Some(right)) = (rows(pred0), rows(pred1)) else {
             return Err(ReconError::BufferLengthMismatch {
-                expected: source + 8,
+                expected: (2 * pair + 1) * stride + 8,
                 actual: pred0.len().min(pred1.len()),
             });
         };
-        let left = u16x8::load_array_ref(simd, left);
-        let right = u16x8::load_array_ref(simd, right);
         peak = peak.max(left).max(right);
-        (weighted[row], difference[row]) =
+        (weighted[pair], difference[pair]) =
             weighted_difference_row(left.bitcast(), right.bitcast(), distances, downshift);
     }
     if peak.reduce_max() > max_sample {
@@ -592,16 +594,10 @@ fn strided_8x8_delta<S: Simd>(
             pred0, pred1, stride, max_sample,
         ));
     }
-    let changed = difference
-        .iter()
-        .fold(u16x8::splat(simd, 0), |changed, row| {
-            changed | row.bitcast::<u16x8<S>>()
-        });
-    if changed.reduce_max() == 0 {
+    if unchanged(simd, &difference) {
         return Ok([[0; 2]; 2]);
     }
-    let sums = whole_8x8(rows_8x8_sums(simd, &weighted, &difference));
-    solve_sums(sums, distances)
+    solve_sums(whole_8x8(pair_sums(simd, weighted, difference)), distances)
 }
 
 /// The error for the first strided 8x8 predictor sample above `max_sample`,
@@ -739,14 +735,19 @@ fn unit_8x8_u16_simd<S: Simd>(
     distances: [i32; 2],
     threshold: u32,
 ) -> Result<Option<[[i32; 2]; 2]>> {
-    let load = |rows: &[[u16; 8]; 8]| {
-        rows.map(|row| u16x8::load_array(simd, row).min(u16x8::splat(simd, max)))
+    let load = |rows: &[[u16; 8]; 8]| -> [u16x16<S>; 4] {
+        let pairs = rows.as_flattened().as_chunks::<16>().0;
+        core::array::from_fn(|pair| {
+            pairs.get(pair).map_or(u16x16::splat(simd, 0), |pair| {
+                u16x16::load_array_ref(simd, pair).min(u16x16::splat(simd, max))
+            })
+        })
     };
     let (first, second) = (load(&rows[0]), load(&rows[1]));
     let sad = first
         .iter()
         .zip(&second)
-        .fold(u16x8::splat(simd, 0), |sum, (&a, &b)| {
+        .fold(u16x16::splat(simd, 0), |sum, (&a, &b)| {
             sum + (a.cast_signed() - b.cast_signed()).unsigned_abs()
         })
         .reduce_sum();
@@ -757,28 +758,57 @@ fn unit_8x8_u16_simd<S: Simd>(
         return Ok(Some([[0; 2]; 2]));
     }
     let distances = reduce_distances(distances);
-    let rows: [(i16x8<_>, i16x8<_>); 8] = core::array::from_fn(|row| {
+    let pairs: [(i16x16<_>, i16x16<_>); 4] = core::array::from_fn(|pair| {
         weighted_difference_row(
-            first[row].bitcast(),
-            second[row].bitcast(),
+            first[pair].bitcast(),
+            second[pair].bitcast(),
             distances,
             downshift,
         )
     });
-    let (weighted, difference) = (rows.map(|row| row.0), rows.map(|row| row.1));
-    let changed = difference
-        .iter()
-        .fold(u16x8::splat(simd, 0), |changed, row| {
-            changed | row.bitcast::<u16x8<_>>()
-        });
-    if changed.reduce_max() == 0 {
+    let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
+    if unchanged(simd, &difference) {
         return Ok(Some([[0; 2]; 2]));
     }
-    solve_sums(
-        whole_8x8(rows_8x8_sums(simd, &weighted, &difference)),
-        distances,
-    )
-    .map(Some)
+    solve_sums(whole_8x8(pair_sums(simd, weighted, difference)), distances).map(Some)
+}
+
+/// Whether every lane of the row pairs `difference` is zero.
+#[inline]
+fn unchanged<S: Simd>(simd: S, difference: &[i16x16<S>; 4]) -> bool {
+    difference
+        .iter()
+        .fold(u16x16::splat(simd, 0), |changed, pair| {
+            changed | pair.bitcast::<u16x16<S>>()
+        })
+        .reduce_max()
+        == 0
+}
+
+/// [`rows_8x8_sums`] of rows held two per vector.
+#[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[inline(always)]
+fn pair_sums<S: Simd>(
+    simd: S,
+    weighted: [i16x16<S>; 4],
+    difference: [i16x16<S>; 4],
+) -> [[i32x8<S>; 5]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    return x86_sums::sums(simd, weighted, difference);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let rows = |pairs: [i16x16<S>; 4]| -> [i16x8<S>; 8] {
+            let halves = pairs.map(|pair| simd.split_i16x16(pair));
+            core::array::from_fn(|row| {
+                if row % 2 == 0 {
+                    halves[row / 2].0
+                } else {
+                    halves[row / 2].1
+                }
+            })
+        };
+        rows_8x8_sums(simd, &rows(weighted), &rows(difference))
+    }
 }
 
 /// The § 7.13.3.9 `weighted` and `difference` rows of predictor sample pairs

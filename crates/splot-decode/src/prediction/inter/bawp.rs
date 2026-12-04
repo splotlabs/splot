@@ -149,8 +149,9 @@ impl TemplatePairs {
             let left = self.left.map(|lanes| u16x16::load_array(simd, lanes));
             let (x, y) = ([above[0], left[0]], [above[1], left[1]]);
             let products = |a: [u16x16<_>; 2], b: [u16x16<_>; 2]| {
-                let ((low0, high0), (low1, high1)) = (a[0].widening_mul(b[0]), a[1].widening_mul(b[1]));
-                (low0 + high0 + low1 + high1).reduce_sum() as i32
+                let upper = simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast());
+                let left = simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast());
+                (upper + left).reduce_sum()
             };
             TemplateStats {
                 sum_x: i32::from((x[0] + x[1]).reduce_sum()),

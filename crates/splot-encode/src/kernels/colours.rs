@@ -86,7 +86,9 @@ pub(crate) fn nearest_scalar(samples: &[u16], colors: &[u16], out: &mut [u8]) {
     }
 }
 
-/// [`nearest_scalar`] over sixteen samples per step.
+/// [`nearest_scalar`] over sixteen samples per step. A sorted two-colour
+/// palette passes its one midpoint as a one-element array, which fixes the
+/// comparison count of each vector group.
 pub(crate) fn nearest_simd(samples: &[u16], colors: &[u16], out: &mut [u8]) {
     dispatch!(Level::baseline(), simd => nearest_kernel(simd, samples, colors, out));
 }
@@ -105,6 +107,13 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
     }
     let first = colors[0];
     let rest = &colors[1..];
+    if len > 2
+        && let [second] = rest
+        && first < *second
+    {
+        map_sorted_palette(simd, samples, out, [first.midpoint(*second)]);
+        return;
+    }
     let mut mids = [0; 7];
     if len > 2
         && let Some(mids) = mids.get_mut(..rest.len())
@@ -148,11 +157,16 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
 
 #[inline]
 /// Counts crossed palette midpoints, retaining the lower index on ties.
-fn map_sorted_palette<S: Simd>(simd: S, samples: &[u16], out: &mut [u8], midpoints: &[u16]) {
+fn map_sorted_palette<S: Simd>(
+    simd: S,
+    samples: &[u16],
+    out: &mut [u8],
+    midpoints: impl AsRef<[u16]>,
+) {
     let indices = |chunk: &[u16; 16]| {
         let v = u16x16::load_array_ref(simd, chunk);
         let mut index = u16x16::splat(simd, 0);
-        for &mid in midpoints {
+        for &mid in midpoints.as_ref() {
             index -= v.simd_gt(mid).to_vector().bitcast::<u16x16<S>>();
         }
         let (lo, hi) = index.split();
@@ -213,6 +227,21 @@ mod tests {
             nearest_scalar(&samples, &colors, &mut scalar);
             nearest_simd(&samples, &colors, &mut simd);
             prop_assert_eq!(scalar, simd);
+        }
+    }
+
+    #[test]
+    fn two_colour_midpoints_match_scalar_across_vector_boundaries() {
+        for colors in [[0, u16::MAX], [65_530, 65_534]] {
+            let mid = colors[0].midpoint(colors[1]);
+            let samples = core::array::from_fn::<_, 33, _>(|i| [mid - 1, mid, mid + 1][i % 3]);
+            for len in [2, 3, 15, 16, 17, 32, 33] {
+                let mut expected = [99; 35];
+                let mut actual = expected;
+                nearest_scalar(&samples[..len], &colors, &mut expected);
+                nearest_simd(&samples[..len], &colors, &mut actual);
+                assert_eq!(actual, expected);
+            }
         }
     }
 

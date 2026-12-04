@@ -257,16 +257,17 @@ const LANES: usize = 8;
 impl<S: Simd> StepLanes<S> {
     /// Lane `i` takes `step(i)`.
     fn new(simd: S, step: impl Fn(usize) -> Step, rounding_q8: u32) -> Self {
-        let pick = |f: fn(Step) -> u32| u32x8::from_fn(simd, |i| f(step(i)));
+        let steps: [Step; LANES] = core::array::from_fn(step);
+        let pick = |f: fn(Step) -> u32| u32x8::from_fn(simd, |i| f(steps[i]));
         Self {
             q2: pick(|s| s.q2),
             denom_shift: pick(|s| s.denom_shift),
             max_level: pick(|s| s.max_level),
             limit: pick(|s| s.limit),
             zero_below: u32x8::from_fn(simd, |i| {
-                ((256 - rounding_q8) * step(i).recon(1)).div_ceil(256)
+                ((256 - rounding_q8) * steps[i].recon(1)).div_ceil(256)
             }),
-            reciprocal: f32x8::from_fn(simd, |i| step(i).reciprocal),
+            reciprocal: f32x8::from_fn(simd, |i| steps[i].reciprocal),
         }
     }
 

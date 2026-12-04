@@ -483,11 +483,34 @@ impl InverseTransformAdd {
         if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
             return false;
         }
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
+            let block = (dst, stride, bit_depth);
+            if avx2::transform_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
+                return true;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
+            if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
+                neon::add_flat_words(token, self, residual, (words, stride, bit_depth));
+                return true;
+            }
+            let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
+            let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+                return true;
+            };
+            if coded > 0 {
+                neon::wide_rows(token, self, coded, scratch, bit_depth);
+            }
+            let t = self.transform8(dequant, bit_depth);
+            return self.run_add(backend, t, (coeffs, w, coded > 0), dst, stride, scratch);
+        }
         let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
             return self.run_add(
                 backend,
                 self.transform8(dequant, bit_depth),
-                (coeffs, w),
+                (coeffs, w, false),
                 dst,
                 stride,
                 scratch,
@@ -518,7 +541,7 @@ impl InverseTransformAdd {
         self.run_add(
             backend,
             self.transform8(dequant, bit_depth),
-            (coeffs, w),
+            (coeffs, w, false),
             dst,
             stride,
             scratch,
@@ -674,6 +697,23 @@ impl InverseTransformAdd {
                 );
                 return Ok(true);
             }
+            #[cfg(target_arch = "x86_64")]
+            if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst))
+                && self.row != InverseTransform2dDim::Identity
+            {
+                let block = (dst, stride, bit_depth);
+                if avx2::transform_words(
+                    token,
+                    &self,
+                    None,
+                    &rows[..len],
+                    true,
+                    block,
+                    &mut scratch[0],
+                ) {
+                    return Ok(true);
+                }
+            }
             #[cfg(target_arch = "aarch64")]
             if let (Some(token), Some(dst), BitDepth::Eight) =
                 (backend.neon_token(), T::u8_slice_mut(&mut *dst), bit_depth)
@@ -685,7 +725,20 @@ impl InverseTransformAdd {
                 return Ok(true);
             }
             let t = self.transform8(None, bit_depth);
-            return Ok(self.run_add(backend, t, (&rows[..len], 8), dst, stride, scratch));
+            #[cfg(target_arch = "aarch64")]
+            if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst))
+            {
+                let (input, block) = ((&rows[..len], 8, None), (words, stride, bit_depth));
+                let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+                    return Ok(true);
+                };
+                if coded > 0 {
+                    neon::wide_rows(token, self, coded, scratch, bit_depth);
+                }
+                let input = (&rows[..len], 8, coded > 0);
+                return Ok(self.run_add(backend, t, input, dst, stride, scratch));
+            }
+            return Ok(self.run_add(backend, t, (&rows[..len], 8, false), dst, stride, scratch));
         }
         let coded = secondary_inverse_transform_quant_with(
             backend,
@@ -705,13 +758,13 @@ impl InverseTransformAdd {
         ))
     }
 
-    /// Runs `t` over `input` into the tile, then adds it to the `u8` or
-    /// `u16` block at the start of `dst`.
+    /// Runs `t` over `input` into the tile, as [`run`] takes it, then adds it
+    /// to the `u8` or `u16` block at the start of `dst`.
     fn run_add<T: ReconSample>(
         self,
         backend: SimdBackend,
         t: Transform8,
-        input: (&[i32], usize),
+        input: (&[i32], usize, bool),
         dst: &mut [T],
         stride: usize,
         [rows, tile]: &mut InverseTransformAddScratch,
@@ -829,7 +882,7 @@ pub(crate) fn inverse_transform_2d_8bit_with(
         avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
         return true;
     }
-    run::<true>(backend, t, (dequant, t.w), residual, scratch)
+    run::<true>(backend, t, (dequant, t.w, false), residual, scratch)
 }
 
 /// Whether `t` and `dequant` have a lane form.
@@ -883,12 +936,13 @@ const _: () = assert!(
 /// Runs `t` over the whole-row prefix `dequant`, whose input rows are `in_w`
 /// apart (`t.w`, or 8 for a 16- or 32-wide block whose inputs are zero past
 /// column 8), into `out`: the `w * h` residual with `RESIDUAL`, else the
-/// `w * h / 2` words of the tile. Returns `false` with nothing written when
-/// the shape or a shift has no lane form.
+/// `w * h / 2` words of the tile; with `rows_done`, `scratch` holds the row
+/// outputs already. Returns `false` with nothing written when the shape or
+/// a shift has no lane form.
 fn run<const RESIDUAL: bool>(
     backend: SimdBackend,
     t: Transform8,
-    (dequant, in_w): (&[i32], usize),
+    (dequant, in_w, rows_done): (&[i32], usize, bool),
     out: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
@@ -930,13 +984,14 @@ fn run<const RESIDUAL: bool>(
         bound: bounds(t.bit_depth).1,
     };
     splot_core::with_simd!(backend, simd => {
-        transform::<_, RESIDUAL>(simd, (row, col), rows, pass, out, scratch);
+        transform::<_, RESIDUAL>(simd, (row, col), (rows, rows_done), pass, out, scratch);
     });
     true
 }
 
-/// The row pass into `scratch`, then the column pass over it into `out`.
-/// A § 7.15.2.3 identity column output depends on its own sample only.
+/// The row pass into `scratch` unless `rows_done`, then the column pass over
+/// it into `out`. A § 7.15.2.3 identity column output depends on its own
+/// sample only.
 #[allow(
     clippy::inline_always,
     reason = "measured § 7.15.4.1 transform hot path"
@@ -945,12 +1000,14 @@ fn run<const RESIDUAL: bool>(
 fn transform<S: Simd, const RESIDUAL: bool>(
     simd: S,
     (row, col): (Pass1d, Pass1d),
-    rows: Rows<'_>,
+    (rows, rows_done): (Rows<'_>, bool),
     pass: ColPass,
     out: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) {
-    row_dispatch(simd, row, pass.w, rows, &mut scratch[..]);
+    if RESIDUAL || !rows_done {
+        row_dispatch(simd, row, pass.w, rows, &mut scratch[..]);
+    }
     if col.is_none() {
         let scale = identity_scale(pass.h);
         let coded = (rows.coded * pass.w).div_ceil(8);

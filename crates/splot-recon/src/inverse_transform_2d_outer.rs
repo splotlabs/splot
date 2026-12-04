@@ -21,7 +21,7 @@
 //! `Adjusted_Tx_Size` cap) and the original size as `1 << log2` (the
 //! `Tx_Width` / `Tx_Height` of `txSz`), so no conversion tables are needed.
 
-use fearless_simd::{Simd, SimdBase as _, i32x4};
+use fearless_simd::{Simd, SimdBase as _, SimdInt, i32x4, i32x8};
 use splot_core::simd::SimdBackend;
 
 #[cfg(test)]
@@ -365,28 +365,29 @@ fn inverse_transform_2d_outer_adjusted_inner(
     if params.lossless && params.plane_tx_type_is_idtx {
         let shift = u32::from(adj_pels > 256) + u32::from(adj_pels > 1024);
         let down = 3 - shift;
-        let (coded, zero) = residual.split_at_mut(dequant.len());
-        splot_core::with_simd!(backend, simd => idtx_shift_lanes(simd, dequant, coded, down));
-        zero.fill(0);
-    } else {
-        let inner = InverseTransform2d {
-            log2_width: log2_w,
-            log2_height: log2_h,
-            lossless: params.lossless,
-            row_type: params.row_type,
-            col_type: params.col_type,
-            row_shift: params.row_shift,
-            col_shift: params.col_shift,
-            bit_depth: params.bit_depth,
-        };
-        inverse_transform_2d_with_scratch_and_backend(
-            backend,
-            &inner,
-            dequant,
-            residual,
-            transform_scratch,
-        )?;
+        splot_core::with_simd!(backend, simd => {
+            idtx_lanes(simd, dequant, residual, adj_w, down, params.dpcm);
+        });
+        return Ok(());
     }
+
+    let inner = InverseTransform2d {
+        log2_width: log2_w,
+        log2_height: log2_h,
+        lossless: params.lossless,
+        row_type: params.row_type,
+        col_type: params.col_type,
+        row_shift: params.row_shift,
+        col_shift: params.col_shift,
+        bit_depth: params.bit_depth,
+    };
+    inverse_transform_2d_with_scratch_and_backend(
+        backend,
+        &inner,
+        dequant,
+        residual,
+        transform_scratch,
+    )?;
 
     if let Some(direction) = params.dpcm {
         splot_core::with_simd!(backend, simd => {
@@ -430,6 +431,90 @@ fn idtx_shift_lanes<S: Simd>(simd: S, dequant: &[i32], coded: &mut [i32], down: 
     }
 }
 
+/// Shift each coded coefficient before accumulating the optional DPCM prefix.
+#[inline]
+fn idtx_lanes<S: Simd>(
+    simd: S,
+    dequant: &[i32],
+    residual: &mut [i32],
+    width: usize,
+    down: u32,
+    direction: Option<DpcmDirection>,
+) {
+    if let Some(direction) = direction {
+        match width {
+            4 => idtx_dpcm::<_, i32x4<_>, 4>(simd, dequant, residual, down, direction),
+            8 => idtx_dpcm::<_, i32x8<_>, 8>(simd, dequant, residual, down, direction),
+            16 => idtx_dpcm::<_, i32x8<_>, 16>(simd, dequant, residual, down, direction),
+            _ => idtx_dpcm::<_, i32x8<_>, 32>(simd, dequant, residual, down, direction),
+        }
+    } else {
+        let (coded, zero) = residual.split_at_mut(dequant.len());
+        idtx_shift_lanes(simd, dequant, coded, down);
+        zero.fill(0);
+    }
+}
+
+#[inline]
+fn idtx_dpcm<S: Simd, V: SimdInt<S, Element = i32>, const W: usize>(
+    simd: S,
+    coded: &[i32],
+    dst: &mut [i32],
+    down: u32,
+    direction: DpcmDirection,
+) {
+    if direction == DpcmDirection::Vertical {
+        idtx_vertical::<_, V, W>(simd, coded, dst, down);
+        return;
+    }
+    let (active, rest) = dst.split_at_mut(coded.len());
+    for (src, dst) in coded
+        .as_chunks::<W>()
+        .0
+        .iter()
+        .zip(active.as_chunks_mut::<W>().0)
+    {
+        let mut carry = i32x4::splat(simd, 0);
+        for (&coeff, out) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            let group = i32x4::load_array(simd, coeff) >> down;
+            *out = horizontal_sum(simd, group, &mut carry).into();
+        }
+    }
+    rest.fill(0);
+}
+
+/// Keep independent column sums in registers while shifting each coded row.
+/// Uncoded rows repeat the last prefix sum.
+#[inline]
+fn idtx_vertical<S: Simd, V: SimdInt<S, Element = i32>, const W: usize>(
+    simd: S,
+    coded: &[i32],
+    dst: &mut [i32],
+    down: u32,
+) {
+    let (active, rest) = dst.split_at_mut(coded.len());
+    for x in (0..W).step_by(V::LEN) {
+        let mut sum = V::splat(simd, 0);
+        for (src, dst) in coded
+            .as_chunks::<W>()
+            .0
+            .iter()
+            .zip(active.as_chunks_mut::<W>().0)
+        {
+            sum += V::from_slice(simd, &src[x..x + V::LEN]) >> down;
+            sum.store_slice(&mut dst[x..x + V::LEN]);
+        }
+        for dst in rest.as_chunks_mut::<W>().0 {
+            sum.store_slice(&mut dst[x..x + V::LEN]);
+        }
+    }
+}
+
 /// AV2 § 7.15.4 DPCM cumulative sum over the `w * h` row-major `res` block,
 /// `w` a multiple of 4, in wrapping lane adds (so the primitive is total;
 /// conformant `Clip3`-bounded residuals never overflow): a vertical sum adds
@@ -461,15 +546,21 @@ fn apply_dpcm_lanes<S: Simd>(
                 let mut carry = zero;
                 for group in groups {
                     let v = i32x4::load_array(simd, *group);
-                    let v = v + simd.slide_i32x4::<3>(zero, v);
-                    let v = v + simd.slide_i32x4::<2>(zero, v) + carry;
-                    carry = i32x4::splat(simd, v.as_array()[3]);
-                    *group = v.into();
+                    *group = horizontal_sum(simd, v, &mut carry).into();
                 }
             }
         }
         above = Some(row);
     }
+}
+
+#[inline]
+fn horizontal_sum<S: Simd>(simd: S, v: i32x4<S>, carry: &mut i32x4<S>) -> i32x4<S> {
+    let zero = i32x4::splat(simd, 0);
+    let v = v + simd.slide_i32x4::<3>(zero, v);
+    let v = v + simd.slide_i32x4::<2>(zero, v) + *carry;
+    *carry = i32x4::splat(simd, v.as_array()[3]);
+    v
 }
 
 #[inline]
@@ -635,6 +726,52 @@ mod tests {
             duplicate_columns_with(crate::test_backend(), &block[..w], &mut wide);
             let expected: Vec<i32> = block[..w].iter().flat_map(|&v| [v, v]).collect();
             assert_eq!(wide, expected, "width {w}");
+        }
+    }
+
+    #[test]
+    fn lossless_dpcm_handles_missing_rows_and_wrapping_sums() {
+        for w in [4usize, 8, 16, 32] {
+            for h in [4usize, 8, 16, 32] {
+                for direction in [DpcmDirection::Vertical, DpcmDirection::Horizontal] {
+                    let p = params(
+                        w.ilog2(),
+                        h.ilog2(),
+                        true,
+                        true,
+                        dct(),
+                        dct(),
+                        0,
+                        0,
+                        Some(direction),
+                    );
+                    let shift = 3 - u32::from(w * h > 256);
+                    for rows in [0, 1, h - 1, h] {
+                        let coded: Vec<_> = (0..rows * w)
+                            .map(|i| {
+                                if i % 3 == 0 {
+                                    i32::MIN
+                                } else {
+                                    i32::MAX - i as i32
+                                }
+                            })
+                            .collect();
+                        let mut expected = vec![0i32; w * h];
+                        for i in 0..expected.len() {
+                            let previous = match direction {
+                                DpcmDirection::Vertical if i >= w => expected[i - w],
+                                DpcmDirection::Horizontal if i % w != 0 => expected[i - 1],
+                                _ => 0,
+                            };
+                            expected[i] =
+                                previous.wrapping_add(coded.get(i).copied().unwrap_or(0) >> shift);
+                        }
+                        let mut out = vec![i32::MIN; w * h];
+                        inverse_transform_2d_outer(&p, &coded, &mut out).unwrap();
+                        assert_eq!(out, expected, "{direction:?}, {w}x{h}, {rows} coded rows");
+                    }
+                }
+            }
         }
     }
 

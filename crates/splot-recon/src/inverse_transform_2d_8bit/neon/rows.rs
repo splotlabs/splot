@@ -8,7 +8,7 @@ use core::arch::aarch64::*;
 
 use fearless_simd::Neon;
 
-use super::{DCT_TABLES, DctTables, Half, Pass, get16, lanes, narrow, reverse, tables};
+use super::{DCT_TABLES, DctTables, Half, Pass, get16, lanes, reverse, tables};
 
 /// `acc += k[j][0][0..4] * x[l]` for each `(j, l)`.
 macro_rules! mac4 {
@@ -131,15 +131,17 @@ fn nonzero_from<const N: usize>(x: &[int16x8_t; N], from: usize) -> bool {
 }
 
 /// The row pass of `$kernel` over the `$n` input vectors `$x` of each of
-/// the first `coded` rows of `$rows`, each output vector `k` of row `r`
-/// handed to `$put(r, k, v)`. Inputs past a row's last nonzero vector are
-/// zero: each expansion of `$kernel` sees them as literal zero vectors, so
-/// their products fold away.
+/// the first `coded` rows of `$rows`, the sums of each output vector `k` of
+/// row `r` handed to `$put(r, k, sums)`, up to the first row for which
+/// `$put` returns `false`; `false` when there is one. Inputs past a row's last nonzero
+/// vector are zero: each expansion of `$kernel` sees them as literal zero
+/// vectors, so their products fold away.
 macro_rules! row_loop {
     ($t:ident, $geometry:expr, $rows:expr, $put:expr, |$x:ident: $n:literal| $kernel:expr) => {{
-        let (coded, w, shift): (usize, usize, int32x4_t) = $geometry;
+        let (coded, w): (usize, usize) = $geometry;
         let rows: &Half = $rows;
         let step = if w == 4 { 2 } else { 1 };
+        let mut whole = true;
         for r in (0..coded).step_by(step) {
             let x: [int16x8_t; $n] = core::array::from_fn(|k| get16($t, rows, r * w + 8 * k));
             let zero = vdupq_n_s16(0);
@@ -154,23 +156,28 @@ macro_rules! row_loop {
                 $kernel
             };
             for k in 0..$n {
-                $put(r, k, narrow(sums[2 * k], sums[2 * k + 1], shift));
+                whole &= $put(r, k, [sums[2 * k], sums[2 * k + 1]]);
+            }
+            if !whole {
+                break;
             }
         }
+        whole
     }};
 }
 
-/// The row pass of `pass` over the first `coded` rows of `rows`, each output
-/// vector `k` of row `r` handed to `put(r, k, v)`.
+/// The row pass of `pass` over the first `coded` rows of `rows`, the sums of
+/// each output vector `k` of row `r` handed to `put(r, k, sums)`, as
+/// `row_loop!` runs it.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn row_pass(
     t: Neon,
     pass: Pass,
-    geometry: (usize, usize, int32x4_t),
+    geometry: (usize, usize),
     rows: &Half,
-    mut put: impl FnMut(usize, usize, int16x8_t),
-) {
+    mut put: impl FnMut(usize, usize, [int32x4_t; 2]) -> bool,
+) -> bool {
     match (pass, geometry.1) {
         (Pass::Identity(s), 4 | 8) => row_loop!(t, geometry, rows, put, |x: 1| scaled(x, s)),
         (Pass::Identity(s), 16) => row_loop!(t, geometry, rows, put, |x: 2| scaled(x, s)),
@@ -180,7 +187,7 @@ pub(super) fn row_pass(
         (Pass::Sixteen(k), _) => row_loop!(t, geometry, rows, put, |x: 2| sixteen!(t, k, x)),
         (Pass::Dct(8), _) => row_loop!(t, geometry, rows, put, |x: 1| dct8!(t, &DCT_TABLES, x)),
         (Pass::Dct(16), _) => {
-            row_loop!(t, geometry, rows, put, |x: 2| dct16!(t, &DCT_TABLES, x));
+            row_loop!(t, geometry, rows, put, |x: 2| dct16!(t, &DCT_TABLES, x))
         }
         (Pass::Dct(_), _) => row_loop!(t, geometry, rows, put, |x: 4| dct32!(t, tables(), x)),
     }
