@@ -26,7 +26,29 @@ pub(crate) fn propagate(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    proptest! {
+        /// Zero intra costs, inter costs above and below intra, and received
+        /// amounts large enough to wrap the sum and the product.
+        #[test]
+        fn matches_the_formula_in_wide_arithmetic(
+            intra in prop_oneof![1 => Just(0u32), 4 => any::<u32>()],
+            best in any::<u32>(),
+            received in prop_oneof![1 => 0u64..1 << 20, 1 => any::<u64>()],
+            noise in prop_oneof![Just(0u32), any::<u32>()],
+        ) {
+            let wrap = |value: u128| value & u128::from(u64::MAX);
+            let kept = u128::from(intra).saturating_sub(u128::from(best) + u128::from(noise));
+            let sum = wrap(u128::from(intra) + u128::from(received));
+            let expected = wrap(sum * kept) / u128::from(intra.max(1));
+            let mut out = [0];
+            propagate(&[intra], &[best], &[received], noise, &mut out);
+            prop_assert_eq!(u128::from(out[0]), expected);
+        }
+    }
 
     #[test]
     fn kept_share_scales_cost_and_received() {
