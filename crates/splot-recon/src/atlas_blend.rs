@@ -111,24 +111,11 @@ impl<T: IntraLaneSample> AtlasSample for T {
         }
         splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
             if width == source_width && step == 2 {
-                let even_lo = u8x16::load_array(
-                    simd,
-                    [
-                        0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-                    ],
-                );
-                let even_hi = u8x16::load_array(
-                    simd,
-                    [
-                        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 4, 5, 8, 9, 12, 13,
-                    ],
-                );
                 for (group, out) in out.chunks_mut(8).enumerate() {
                     let start = first as usize + group * 16;
-                    let lo = load(simd, &source[start..]).bitcast::<u8x16<_>>();
-                    let hi = load(simd, source.get(start + 8..).unwrap_or(&[])).bitcast::<u8x16<_>>();
-                    let value = lo.swizzle_dyn_precise(even_lo) | hi.swizzle_dyn_precise(even_hi);
-                    store(simd, value.bitcast(), out);
+                    let lo = load(simd, &source[start..]);
+                    let hi = load(simd, source.get(start + 8..).unwrap_or(&[]));
+                    store(simd, simd.unzip_low_u16x8(lo, hi), out);
                 }
             } else if u64::from(step) * u64::from(source_width) <= u64::from(width) {
                 let width = u64::from(width);
