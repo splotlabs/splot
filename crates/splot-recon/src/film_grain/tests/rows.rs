@@ -171,7 +171,7 @@ fn noise_rows_match<S: Simd>(simd: S) {
                         _ => (rng.next() % (2 * limit) as u32) as i16 - limit,
                     })
                     .collect();
-                let mut expected = samples.clone();
+                let mut expected = samples.clone(); // splot-copy-ok: the oracle's own row
                 for ((sample, &scale), &noise) in expected.iter_mut().zip(&scale).zip(&noise) {
                     let delta = round2(i32::from(scale) * i32::from(noise), shift);
                     *sample = (i32::from(*sample) + delta).clamp(params.min, params.max) as u16;
@@ -195,7 +195,7 @@ fn noise_rows_match<S: Simd>(simd: S) {
                             "{context}, wide {wide}"
                         );
                     } else {
-                        let mut row = samples.clone();
+                        let mut row = samples.clone(); // splot-copy-ok: the kernel's own row
                         let result = if wide {
                             add_noise_row::<_, _, true>(simd, &mut row, &scale, &noise, params)
                         } else {
