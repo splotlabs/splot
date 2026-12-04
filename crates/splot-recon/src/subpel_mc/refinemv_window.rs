@@ -91,16 +91,17 @@ impl WindowSample for u16 {
 /// inverted or negative bounds, byte bounds wider than the window's inner
 /// columns, `P = u8` with a `u16` view or a bit depth above 8, or a read
 /// outside the view's published rows, width or storage.
+#[cfg(test)]
 #[must_use]
-pub fn refinemv_search_windows<T: ReconSample, P: WindowSample>(
+pub(crate) fn refinemv_search_windows<T: ReconSample, P: WindowSample>(
     views: [&ReferencePlaneView<'_, T>; 2],
     params: [&SubpelPredictParams; 2],
     allow_center: bool,
     bit_depth: BitDepth,
     windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Option<(i32, i32)> {
-    refinemv_search_windows_with_runner(
-        BaselineSubpel,
+    refinemv_search_windows_with(
+        crate::test_backend(),
         views,
         params,
         allow_center,
@@ -109,28 +110,11 @@ pub fn refinemv_search_windows<T: ReconSample, P: WindowSample>(
     )
 }
 
-/// Typed [`refinemv_search_windows`] using caller-selected `backend`.
+/// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of
+/// both references and runs the SAD search on them using caller-selected `backend`.
 #[must_use]
-pub fn refinemv_search_windows_with<B: SimdBackend, T: ReconSample, P: WindowSample>(
-    backend: B,
-    views: [&ReferencePlaneView<'_, T>; 2],
-    params: [&SubpelPredictParams; 2],
-    allow_center: bool,
-    bit_depth: BitDepth,
-    windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
-) -> Option<(i32, i32)> {
-    refinemv_search_windows_with_runner(
-        TypedSubpel(backend),
-        views,
-        params,
-        allow_center,
-        bit_depth,
-        windows,
-    )
-}
-
-fn refinemv_search_windows_with_runner<R: SubpelRunner, T: ReconSample, P: WindowSample>(
-    runner: R,
+pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
+    backend: SimdBackend,
     views: [&ReferencePlaneView<'_, T>; 2],
     params: [&SubpelPredictParams; 2],
     allow_center: bool,
@@ -155,10 +139,10 @@ fn refinemv_search_windows_with_runner<R: SubpelRunner, T: ReconSample, P: Windo
             .zip(params)
             .zip([&mut *first, &mut *second])
         {
-            predict_centre(runner, view, params, size, window)?;
+            predict_centre(backend, view, params, size, window)?;
         }
         let words = [&first[..], &second[..]].map(|window| P::words(window).unwrap_or_default());
-        if centre_ends_search(runner, words, geometry, shift)? {
+        if centre_ends_search(backend, words, geometry, shift)? {
             return Some((0, 0));
         }
     }
@@ -168,15 +152,17 @@ fn refinemv_search_windows_with_runner<R: SubpelRunner, T: ReconSample, P: Windo
         .zip([&mut *first, &mut *second])
     {
         if let Some(output) = P::bytes_mut(window)
-            && search_window::subpel_predict_bilinear_search_window_u8(runner, view, params, output)
+            && search_window::subpel_predict_bilinear_search_window_u8(
+                backend, view, params, output,
+            )
         {
             continue;
         }
-        predict_window(runner, view, &plan(view, params, lanes)?, size, window);
+        predict_window(backend, view, &plan(view, params, lanes)?, size, window);
     }
     if let (Some(first), Some(second)) = (P::bytes(&first[..]), P::bytes(&second[..])) {
         return Some(search_bytes(
-            runner,
+            backend,
             [first, second],
             geometry,
             allow_center,
@@ -184,7 +170,7 @@ fn refinemv_search_windows_with_runner<R: SubpelRunner, T: ReconSample, P: Windo
     }
     let (first, second) = (P::words(&first[..])?, P::words(&second[..])?);
     Some(search_words(
-        runner,
+        backend,
         [first, second],
         geometry,
         allow_center,
@@ -194,8 +180,8 @@ fn refinemv_search_windows_with_runner<R: SubpelRunner, T: ReconSample, P: Windo
 
 /// Predicts the `(w - 4) x (h - 4)` centre at `(2, 2)` of the `u16` window
 /// `params` into `window` at stride `w`, after the checks of [`plan`].
-fn predict_centre<R: SubpelRunner, T: ReconSample, P: WindowSample>(
-    runner: R,
+fn predict_centre<T: ReconSample, P: WindowSample>(
+    backend: SimdBackend,
     view: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     [w, h]: [usize; 2],
@@ -211,18 +197,19 @@ fn predict_centre<R: SubpelRunner, T: ReconSample, P: WindowSample>(
         ..*params
     };
     let output = P::words_mut(window)?.get_mut(2 * w + 2..)?;
-    subpel_predict_block_strided_into_with_runner(runner, view, &centre, output, w).ok()
+    subpel_predict_block_strided_into_with(backend, view, &centre, output, w).ok()
 }
 
 /// Whether the biased centre SAD of two `u16` windows of `[stride, sad_h]`
 /// keeps the centre, from their centre alone.
-fn centre_ends_search<R: SubpelRunner>(
-    runner: R,
+fn centre_ends_search(
+    backend: SimdBackend,
     windows: [&[u16]; 2],
     geometry: [usize; 2],
     shift: u32,
 ) -> Option<bool> {
-    let sad = runner.refinemv_centre_sad(windows, geometry)? >> shift;
+    let sad = splot_core::with_simd!(backend, simd => centre_sad_generic(simd, windows, geometry))?
+        >> shift;
     Some(sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32)
 }
 
@@ -246,14 +233,17 @@ pub(super) fn centre_sad_generic<S: fearless_simd::Simd>(
 
 /// The SAD search of two word windows of `[stride, sad_h]`, each SAD
 /// shifted down by `shift`.
-pub(super) fn search_words<R: SubpelRunner>(
-    runner: R,
+pub(super) fn search_words(
+    backend: SimdBackend,
     windows: [&[u16]; 2],
     geometry: [usize; 2],
     allow_center: bool,
     shift: u32,
 ) -> (i32, i32) {
-    runner.refinemv_search_words(windows, geometry, allow_center, shift)
+    splot_core::with_simd!(
+        backend,
+        simd => search_words_generic(simd, windows, geometry, allow_center, shift)
+    )
 }
 
 pub(super) fn search_words_generic<S: fearless_simd::Simd>(
@@ -300,21 +290,24 @@ fn search_bytes_neon(
 }
 
 /// The SAD search of two byte windows of `[stride, sad_h]`.
-pub(super) fn search_bytes<R: SubpelRunner>(
-    runner: R,
+pub(super) fn search_bytes(
+    backend: SimdBackend,
     windows: [&[u8]; 2],
     geometry: [usize; 2],
     allow_center: bool,
 ) -> (i32, i32) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         return search_bytes_avx2(t, windows, geometry, allow_center);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = runner.neon_token() {
+    if let Some(t) = backend.neon_token() {
         return search_bytes_neon(t, windows, geometry, allow_center);
     }
-    runner.refinemv_search_bytes_generic(windows, geometry, allow_center)
+    splot_core::with_simd!(
+        backend,
+        simd => search_window::generic::search(simd, windows, geometry, allow_center)
+    )
 }
 
 /// Where one window reads its reference: `[y0, first, last]` of its rows,
@@ -451,15 +444,15 @@ pub(super) fn plan<T: ReconSample>(
 }
 
 /// Predicts one planned window of `size` into `window`.
-pub(super) fn predict_window<R: SubpelRunner, T: ReconSample, P: WindowSample>(
-    runner: R,
+pub(super) fn predict_window<T: ReconSample, P: WindowSample>(
+    backend: SimdBackend,
     view: &ReferencePlaneView<'_, T>,
     plan: &Plan,
     size: [usize; 2],
     window: &mut [P],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         if let (Some(source), Some(output)) = (T::u8_slice(view.samples), P::bytes_mut(window)) {
             avx2::window_u8(t, source, plan, size, output);
             return;
@@ -469,7 +462,9 @@ pub(super) fn predict_window<R: SubpelRunner, T: ReconSample, P: WindowSample>(
             return;
         }
     }
-    runner.refinemv_predict_window_generic(view.samples, plan, size, window);
+    splot_core::with_simd!(backend, simd => {
+        generic::window(simd, view.samples, plan, size, window);
+    });
 }
 
 /// The windows in generic `u16` lanes, eight columns per group.

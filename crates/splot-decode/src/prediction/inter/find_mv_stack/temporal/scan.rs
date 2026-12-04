@@ -185,6 +185,11 @@ impl BandLanes {
     }
 
     /// The band cell of `(y8, x8)`, or -1 for a row above the band.
+    #[expect(
+        clippy::inline_always,
+        reason = "a lane step of its caller's SIMD loop"
+    )]
+    #[inline(always)]
     fn index<S: Simd>(self, [y8, x8]: [Lanes<S>; 2]) -> Lanes<S> {
         let row = y8 - self.row_base;
         (row * self.width8 + x8) | (row >> 31)
@@ -287,8 +292,8 @@ impl LaneGeometry {
 /// scan of a fresh band each source slot is visited before it is recorded,
 /// and every end record made by this scan already has a source vector.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn project_temporal_motion_field<B: splot_core::simd::SimdBackend>(
-    backend: B,
+pub(super) fn project_temporal_motion_field(
+    backend: splot_core::simd::SimdBackend,
     lanes: &mut ChunkLanes,
     prepared: &TemporalProjectionSource,
     source: &impl TemporalMotionRows,
@@ -315,8 +320,7 @@ pub(super) fn project_temporal_motion_field<B: splot_core::simd::SimdBackend>(
     };
     let refs = band.map_or(0, |band| band.reference_count);
     let rows = rows.start..rows.end.min(prepared.source_height8);
-    let narrow = backend.narrow();
-    splot_core::with_simd!(narrow, simd => {
+    splot_core::with_simd!(backend, simd => {
         let tables = TargetTables::new(simd, prepared, refs);
         project_rows((&tables, lanes), prepared, source, rows, geometry, trajectories, output);
     });
@@ -546,9 +550,12 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     let lane_x = Lanes::from_fn(simd, |lane| (lane * geometry.step) as i32);
     let row = i32::try_from(y8).ok()?;
     let y = Lanes::splat(simd, row);
-    let row_index = |band: BandLanes| {
-        let row = row.wrapping_sub(band.row_base);
-        (row.wrapping_mul(band.width8), row >> 31)
+    let row_index = {
+        #[inline(always)]
+        |band: BandLanes| {
+            let row = row.wrapping_sub(band.row_base);
+            (row.wrapping_mul(band.width8), row >> 31)
+        }
     };
     let (out_base, out_pad) = row_index(geometry.output);
     let (track_base, track_pad) = row_index(track.band);
@@ -575,8 +582,11 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         let allow = allow | (REVERSE | END_WRITE);
         lanes.refs[group] = refs.into();
         let factor = tables.folded(tables.divisor, refs) * tables.source_to_current;
-        let motion = [saved_rows, saved_cols].map(|saved| decompress(widen_i8(simd, saved)));
-        let projection = motion.map(|mv| project(mv, factor));
+        let motion = [
+            decompress(widen_i8(simd, saved_rows)),
+            decompress(widen_i8(simd, saved_cols)),
+        ];
+        let projection = [project(motion[0], factor), project(motion[1], factor)];
         for (axis, mv) in motion.into_iter().enumerate() {
             lanes.ints[MV + axis][group] = mv.into();
             if TRACKED {
@@ -603,8 +613,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             let in_band = within & end.bitcast::<u32x16<S>>().simd_lt(track.cells);
             let track_source = row_inside & source_x.simd_lt(track.width8);
             let zero = Lanes::splat(simd, 0);
-            let bit =
-                |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero);
+            let bit = {
+                #[inline(always)]
+                |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero)
+            };
             let bits = bit(within, PROJECT)
                 | bit(track_source, INTERSECT)
                 | bit(within & track_source, OBSERVE)
@@ -624,7 +636,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             } else {
                 (x, geometry.width8)
             };
-            let inside = |position: Lanes<S>| position.bitcast::<u32x16<S>>().simd_lt(limit);
+            let inside = {
+                #[inline(always)]
+                |position: Lanes<S>| position.bitcast::<u32x16<S>>().simd_lt(limit)
+            };
             let unrounded = origin + divide_by_64(projected);
             sampled &= inside(unrounded);
             position[component] = unrounded & !geometry.step_mask;
@@ -641,7 +656,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         let near =
             base[0].simd_eq(y_unit) & column.bitcast::<u32x16<S>>().simd_lt(geometry.window8);
         let zero = Lanes::splat(simd, 0);
-        let bit = |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero);
+        let bit = {
+            #[inline(always)]
+            |mask: mask32x16<S>, bit: u8| mask.select(Lanes::splat(simd, bit.into()), zero)
+        };
         let projecting = sampled & near;
         let mut bits = bit(projecting, PROJECT);
         if TRACKED {
@@ -651,7 +669,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             lanes.ints[END_CELL][group] = end_index.into();
             let in_band = ended & end_index.bitcast::<u32x16<S>>().simd_lt(track.cells);
             let reverse = (end[0] & !track.unit_mask).simd_eq(y_track_unit);
-            let unit = position.map(|value| value & !track.unit_mask);
+            let unit = [
+                position[0] & !track.unit_mask,
+                position[1] & !track.unit_mask,
+            ];
             let window = (end[0] - unit[0])
                 .bitcast::<u32x16<S>>()
                 .simd_lt(track.unit8)
@@ -695,31 +716,39 @@ fn deinterleave<S: Simd>(
     group: usize,
     step: usize,
 ) -> Option<[u8x16<S>; 3]> {
-    if step == 1 {
-        let span: &[u8; 112] = window.0.get(96 * group..)?.first_chunk()?;
-        let [even_low, even_high, odd_low, odd_high] = [
-            compact(simd, span, 0)?,
-            compact(simd, span, 48)?,
-            compact(simd, span, 6)?,
-            compact(simd, span, 54)?,
-        ];
-        Some(transpose(
-            [even_low.zip_low(odd_low), even_high.zip_low(odd_high)],
-            [even_low.zip_high(odd_low), even_high.zip_high(odd_high)],
-        ))
-    } else {
-        let span: &[u8; 192] = window.0.get(192 * group..)?.first_chunk()?;
-        let [first, second, third, fourth] = [
-            compact(simd, span, 0)?.bitcast::<u32x4<S>>(),
-            compact(simd, span, 48)?.bitcast(),
-            compact(simd, span, 96)?.bitcast(),
-            compact(simd, span, 144)?.bitcast(),
-        ];
-        Some(transpose(
-            [first.zip_low(second), third.zip_low(fourth)].map(Bytes::bitcast),
-            [first.zip_high(second), third.zip_high(fourth)].map(Bytes::bitcast),
-        ))
-    }
+    splot_core::in_scope!(simd, {
+        if step == 1 {
+            let span: &[u8; 112] = window.0.get(96 * group..)?.first_chunk()?;
+            let [even_low, even_high, odd_low, odd_high] = [
+                compact(simd, span, 0)?,
+                compact(simd, span, 48)?,
+                compact(simd, span, 6)?,
+                compact(simd, span, 54)?,
+            ];
+            Some(transpose(
+                [even_low.zip_low(odd_low), even_high.zip_low(odd_high)],
+                [even_low.zip_high(odd_low), even_high.zip_high(odd_high)],
+            ))
+        } else {
+            let span: &[u8; 192] = window.0.get(192 * group..)?.first_chunk()?;
+            let [first, second, third, fourth] = [
+                compact(simd, span, 0)?.bitcast::<u32x4<S>>(),
+                compact(simd, span, 48)?.bitcast(),
+                compact(simd, span, 96)?.bitcast(),
+                compact(simd, span, 144)?.bitcast(),
+            ];
+            Some(transpose(
+                [
+                    first.zip_low(second).bitcast(),
+                    third.zip_low(fourth).bitcast(),
+                ],
+                [
+                    first.zip_high(second).bitcast(),
+                    third.zip_high(fourth).bitcast(),
+                ],
+            ))
+        }
+    })
 }
 
 /// The run of four cells twelve bytes apart at `start`: each cell's three
@@ -754,6 +783,11 @@ fn transpose<S: Simd>(low: [u8x16<S>; 2], high: [u8x16<S>; 2]) -> [u8x16<S>; 3] 
 }
 
 /// `i8` lanes sign-extended to `i32`.
+#[expect(
+    clippy::inline_always,
+    reason = "a lane step of its caller's SIMD loop"
+)]
+#[inline(always)]
 fn widen_i8<S: Simd>(simd: S, bytes: u8x16<S>) -> Lanes<S> {
     let bytes = bytes.bitcast();
     let words = simd.widen_i8x32(simd.combine_i8x16(bytes, bytes)).0;
@@ -776,6 +810,11 @@ fn narrow_bytes<S: Simd>(simd: S, lanes: Lanes<S>) -> u8x16<S> {
 }
 
 /// AV2 § 7.9.2 decompression of a saved vector component, lane by lane.
+#[expect(
+    clippy::inline_always,
+    reason = "a lane step of its caller's SIMD loop"
+)]
+#[inline(always)]
 fn decompress<S: Simd>(value: Lanes<S>) -> Lanes<S> {
     let magnitude = value.abs();
     let step_log2 = ((magnitude >> 4) - 1).max(0);
@@ -787,6 +826,11 @@ fn decompress<S: Simd>(value: Lanes<S>) -> Lanes<S> {
 /// `Round2Signed(component * factor, 14)` of a decompressed component. A
 /// magnitude of at most 2048 keeps the product inside `i32` and the result
 /// under `MV_LIMIT` for every admitted factor, so the scalar clamp never binds.
+#[expect(
+    clippy::inline_always,
+    reason = "a lane step of its caller's SIMD loop"
+)]
+#[inline(always)]
 fn project<S: Simd>(component: Lanes<S>, factor: Lanes<S>) -> Lanes<S> {
     let scaled = component * factor;
     (scaled + (scaled >> 31) + (1 << 13)) >> 14
@@ -899,6 +943,104 @@ mod tests {
             };
             assert_eq!(project(false), project(true), "case {case}");
         }
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing in release mode"]
+    fn kernel_timing_temporal_chunk() {
+        use super::super::{
+            ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField, TrajectoryState,
+        };
+        use crate::kernel_timing::measure;
+        use std::hint::black_box;
+
+        const WIDTH: usize = 128;
+        const HEIGHT: usize = 16;
+        let mut source = TemporalMotionField::new(HEIGHT * 2, WIDTH * 2).unwrap();
+        source.set_reference_metadata(
+            true,
+            (WIDTH * 8, HEIGHT * 8),
+            &[Some(3), Some(6), Some(12), Some(9)],
+        );
+        let prepared = TemporalProjectionSource::new(
+            &source.metadata(),
+            source.layout(),
+            9,
+            7,
+            0,
+            0,
+            Some(1),
+            &[Some(9), Some(3), Some(12), Some(6)],
+        )
+        .unwrap();
+        let cell = |i: usize| TemporalMotionCell {
+            ref_indices: [[0, 1, 2, 255][(i / 2) % 4]; 2],
+            mvs: [CompressedTemporalMv {
+                row: (i % 5) as i8 - 2,
+                col: (i % 7) as i8 - 3,
+            }; 2],
+        };
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                source.set_cell(y, x, cell(x + y * WIDTH));
+            }
+        }
+        let stored: Vec<_> = (0..CHUNK * 2).map(|i| cell(i).store()).collect();
+        let output = ProjectedFieldBand {
+            cells: &mut [],
+            width8: WIDTH,
+            height8: HEIGHT,
+            row_base: 0,
+        };
+        let mut lanes = ChunkLanes::default();
+        let backend = crate::kernel_backend::selected_backend().backend();
+        let dimensions = (HEIGHT * 2, WIDTH * 2);
+        let mut published = ProjectedTemporalMotionField::new(dimensions.0, dimensions.1).unwrap();
+        let mut history = TrajectoryState::new(dimensions, 4, 1, 8).unwrap();
+        let mut project = |published: &mut ProjectedTemporalMotionField,
+                           history: &mut TrajectoryState| {
+            published.reset(dimensions.0, dimensions.1).unwrap();
+            history.reset(dimensions, 4, 1, 8).unwrap();
+            project_temporal_motion_field(
+                backend,
+                &mut lanes,
+                &prepared,
+                black_box(&source),
+                0..HEIGHT,
+                (1, 8),
+                Some((&mut history.whole_band().unwrap(), true)),
+                &mut published.bands(HEIGHT).next().unwrap(),
+            );
+            black_box((&*published, &*history));
+        };
+        project(&mut published, &mut history);
+        assert!(published.cells.iter().any(|cell| cell.valid));
+        assert!((0..WIDTH).any(|x| history.trajectory_cell(0, 0, x).is_some()));
+        measure("temporal/project-tracked-with-reset/128x16", || {
+            project(&mut published, &mut history);
+        });
+        splot_core::with_simd!(backend, simd => {
+            for step in [1, 2] {
+                for tracked in [false, true] {
+                    let band = tracked.then_some(BandGeometry { row_base: 0, width8: WIDTH, height8: HEIGHT,
+                        cells: WIDTH * HEIGHT, unit_size8: 8, col_offset8: if step == 1 {4} else {8}, reference_count: 4 });
+                    let geometry = LaneGeometry::new(step, 8, &output, band, tracked).unwrap();
+                    let tables = TargetTables::new(simd, &prepared, if tracked {4} else {0});
+                    let chunk = &stored[..CHUNK * step];
+                    macro_rules! time {
+                        ($tracked:literal) => {
+                            measure(&format!("temporal/chunk/step{step}/tracked={tracked}"), || {
+                                let walk = simd.vectorize(#[inline(always)] || {
+                                    chunk_lanes::<_, $tracked>(&mut lanes, black_box(chunk), 0, &tables, 8, 32, geometry).unwrap()
+                                });
+                                black_box((walk, &lanes));
+                            })
+                        };
+                    }
+                    if tracked { time!(true); } else { time!(false); }
+                }
+            }
+        });
     }
 
     fn lane_projection_matches_scalar<S: Simd>(simd: S) {
@@ -1151,4 +1293,29 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_temporal() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let window = Window(core::array::from_fn(|i| (i * 197 + 31) as u8));
+    let backend = crate::kernel_backend::selected_backend().backend();
+    splot_core::with_simd!(backend, simd => {
+        for step in [1, 2] {
+            measure(&format!("temporal/deinterleave/step{step}"), || {
+                black_box(deinterleave(simd, black_box(&window), 0, step).unwrap());
+            });
+        }
+        let bytes = u8x16::from_slice(simd, &window.0[..16]);
+        let factor = Lanes::splat(simd, 239);
+        measure("temporal/project-component/16", || {
+            black_box(project(
+                decompress(widen_i8(simd, black_box(bytes))),
+                black_box(factor),
+            ));
+        });
+    });
 }

@@ -22,8 +22,12 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid block size.
     pub fn codes_region_type(&self, node: PartitionNode, partition: Partition) -> Result<bool> {
-        should_read_extended_sdp_region_type(&self.frame, node.0, partition, true)
-            .map_err(rule("region_type"))
+        Ok(should_read_extended_sdp_region_type(
+            &self.frame,
+            node.0,
+            partition,
+            true,
+        ))
     }
 
     /// Writes the `region_type` of `node` after `partition`: `INTRA_REGION`

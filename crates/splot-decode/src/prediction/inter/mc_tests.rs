@@ -13,8 +13,8 @@ fn compound_recycler_box<T: 'static>() -> Option<*const ()> {
         cell.borrow()
             .iter()
             .flatten()
-            .find(|any| any.is::<Vec<T>>())
-            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(&**any).cast::<()>())
+            .find(|any| (any.as_ref() as &dyn std::any::Any).is::<Vec<T>>())
+            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(any.as_ref()).cast::<()>())
     })
 }
 
@@ -41,7 +41,13 @@ fn intrabc_integer_copy_clips_bottom_edge_to_coded_storage() {
     let target = PlaneRect::new(0, 4, 4, 4).expect("nominal target rect");
     let samples = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     workspace
-        .write_rect(PlaneId::Y, source, &samples, 4)
+        .write_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::Y,
+            source,
+            &samples,
+            4,
+        )
         .expect("source samples");
 
     intrabc_copy_plane_into(&mut workspace, PlaneId::Y, source, target)
@@ -143,7 +149,6 @@ fn compound_sample_recycler_keeps_two_same_type_buffers() {
 #[test]
 fn mc_worker_scratch_reuses_all_installed_buffers() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut scratch = McScratch::default();
     let use_buffers = || {
@@ -154,18 +159,11 @@ fn mc_worker_scratch_reuses_all_installed_buffers() {
             slot.set(Some(buffers));
             pointer
         });
-        let initial = INITIAL_LUMA_PREDICTIONS.with(|slot| {
-            let mut samples = slot.take().unwrap_or_default();
-            samples.resize(64, 0);
-            let pointer = samples.as_ptr() as usize;
-            slot.set(Some(samples));
-            pointer
-        });
         let mut output = take_mc_samples::<u16>();
         output.resize(64, 0);
         let output_pointer = output.as_ptr() as usize;
         recycle_mc_samples(&mut output);
-        [compound, initial, output_pointer]
+        [compound, output_pointer]
     };
 
     let first = scratch.with_installed(use_buffers);
@@ -173,16 +171,32 @@ fn mc_worker_scratch_reuses_all_installed_buffers() {
 
     assert_eq!(second, first);
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
+}
+
+#[test]
+fn primary_only_prediction_reuses_one_buffer_and_leaves_the_other_empty() {
+    let mut scratch = McScratch::default();
+    let predict = |len| {
+        with_compound_primary_prediction(len, |buffer| {
+            assert_eq!(buffer.len(), len);
+            Ok(buffer.as_ptr())
+        })
+        .unwrap()
+    };
+    let first = scratch.with_installed(|| predict(64));
+    let second = scratch.with_installed(|| predict(16));
+    assert_eq!(first, second);
+    assert_eq!(scratch.compound_predictions[0].as_ptr(), first);
+    assert_eq!(scratch.compound_predictions[1].capacity(), 0);
 }
 
 #[test]
 fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut outer = McScratch::default();
+    outer.compound_predictions[0].push(7);
     let mut nested = McScratch::default();
 
     let pointers = outer.with_installed(|| {
@@ -210,19 +224,19 @@ fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
     });
 
     assert_eq!(pointers.0, pointers.1);
+    assert_eq!(outer.compound_predictions[0], [7]);
     MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
 }
 
 #[test]
 fn panicking_mc_install_restores_worker_buffers_and_depth() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
     let mut scratch = McScratch::default();
 
+    scratch.compound_predictions[0].push(37);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scratch.with_installed(|| panic!("installed MC panic"));
     }));
@@ -232,7 +246,7 @@ fn panicking_mc_install_restores_worker_buffers_and_depth() {
     let buffers_restored = scratch.with_installed(|| {
         COMPOUND_PREDICTION_BUFFERS.with(|slot| {
             let buffers = slot.take().expect("restored compound buffers");
-            let restored = buffers[0].capacity() == MAX_MC_BLOCK_SAMPLES;
+            let restored = buffers[0].as_slice() == [37];
             slot.set(Some(buffers));
             restored
         })
@@ -240,7 +254,6 @@ fn panicking_mc_install_restores_worker_buffers_and_depth() {
     assert!(buffers_restored);
     MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    INITIAL_LUMA_PREDICTIONS.with(|slot| slot.set(None));
     MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
 }
 
@@ -425,7 +438,8 @@ fn converted_prediction_write_is_fail_atomic() {
     samples[63] = 256;
 
     let err = CurrentFrameSurface::Frame(&mut workspace)
-        .write_u16_rect(
+        .write_u16_rect_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             PlaneRect::new(0, 0, 8, 8).expect("full plane"),
             &samples,
@@ -460,7 +474,13 @@ fn converted_prediction_write_is_fail_atomic() {
     samples[63] = 1024;
 
     let err = CurrentFrameSurface::Frame(&mut workspace)
-        .write_u16_rect(PlaneId::Y, plane_rect, &samples, 8)
+        .write_u16_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::Y,
+            plane_rect,
+            &samples,
+            8,
+        )
         .expect_err("out-of-range late sample must reject the whole write");
     assert!(matches!(
         err,
@@ -1103,12 +1123,12 @@ fn direct_compound_blend_preserves_sample_storage_width() {
     let pred1 = [44 * 16, 120 * 16, 255 * 16];
     let mut eight = vec![0; pred0.len()];
     crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<_, u8>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut eight)
+        blend::weighted_row::<u8>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut eight)
     })
     .expect("eight-bit compound blend");
     let mut wide = vec![0; pred0.len()];
     crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<_, u16>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut wide)
+        blend::weighted_row::<u16>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut wide)
     })
     .expect("wide eight-bit compound blend");
     assert_eq!(
@@ -1118,7 +1138,7 @@ fn direct_compound_blend_preserves_sample_storage_width() {
 
     let mut ten_bit = vec![0; 1];
     crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<_, u16>(
+        blend::weighted_row::<u16>(
             backend,
             &[900 * 16],
             &[1000 * 16],
@@ -1173,7 +1193,7 @@ fn scaled_compound_references_disable_implicit_mask_blending() {
 
     let mut got = vec![0; pred0.len()];
     crate::test_support::with_auto_backend!(backend => {
-        blend_compound_average::<_, u16>(
+        blend_compound_average::<u16>(
             backend,
             &pred0,
             &pred1,
@@ -1192,7 +1212,7 @@ fn scaled_compound_references_disable_implicit_mask_blending() {
     .expect("scaled compound blend");
     let mut expected = vec![0; pred0.len()];
     crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<_, u16>(
+        blend::weighted_row::<u16>(
             backend,
             &pred0,
             &pred1,
@@ -1291,7 +1311,13 @@ fn edge_clipped_sheared_warp_writes_its_visible_sections() {
             last_y: height as i32 - 1,
             bit_depth: BitDepth::Eight,
         };
-        let section = splot_recon::warp_predict_block(&view, &params, false).expect("section");
+        let section = splot_recon::warp_predict_block_with(
+            crate::test_support::test_backend(),
+            &view,
+            &params,
+            false,
+        )
+        .expect("section");
         for (row, values) in section.chunks_exact(8).enumerate() {
             let start = (y0 + row) * width + x;
             let want = values.iter().map(|&value| value.clamp(0, 255) as u8);
@@ -1607,7 +1633,13 @@ fn band_surface(
         u.map(|u| band(u, rows, shift)),
         v.map(|v| band(v, rows, shift)),
     ];
-    splot_recon::CurrentFrameRect::from_bands(info, luma, planes).expect("band surface")
+    splot_recon::CurrentFrameRect::from_bands(
+        info,
+        splot_recon::KernelSelection::default(),
+        luma,
+        planes,
+    )
+    .expect("band surface")
 }
 
 fn visible_samples<T: ReconSample>(frame: &DecodedFrame<T>, plane: PlaneId) -> Vec<T> {
@@ -1633,7 +1665,8 @@ fn prediction_reads_padded_reference_samples_and_masks_at_storage_edges() {
     .expect("storage bounds");
     let mut reference = CurrentFrameWorkspace::new(info, 20u8).expect("reference workspace");
     reference
-        .write_rect(
+        .write_rect_with(
+            crate::test_support::test_backend(),
             PlaneId::Y,
             PlaneRect::new(12, 12, 4, 4).expect("padding rect"),
             &[100; 16],

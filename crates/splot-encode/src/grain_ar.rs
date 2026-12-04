@@ -12,10 +12,9 @@
 //! measures those deviations.
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
-use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
-    PixelFormat, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
+    PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain,
 };
 
 use super::{BLOCK, PlaneNoise, plane_noise};
@@ -377,16 +376,17 @@ fn synthesize(
     let rect = PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding)?;
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
         .map_err(coding)?;
-    let flat = if bit_depth == BitDepth::Eight {
-        Flat::Eight(flat_frame(info)?)
+    if bit_depth == BitDepth::Eight {
+        let flat = flat_frame::<u8>(info)?;
+        Ok(packed(
+            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED).map_err(coding)?,
+        ))
     } else {
-        Flat::Ten(flat_frame(info)?)
-    };
-    let backend = resolve_backend(SimdPolicy::Auto).map_err(coding)?;
-    backend.enter(Synthesis {
-        model: &flat_model,
-        flat: &flat,
-    })
+        let flat = flat_frame::<u16>(info)?;
+        Ok(packed(
+            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED).map_err(coding)?,
+        ))
+    }
 }
 
 /// The `stage: "film grain"` coding error of `source`.
@@ -395,12 +395,6 @@ fn coding(source: impl std::error::Error + Send + Sync + 'static) -> Error {
         stage: "film grain",
         source: Box::new(source),
     }
-}
-
-/// A flat mid-grey frame in the decoder's sample type of its bit depth.
-enum Flat {
-    Eight(DecodedFrame<u8>),
-    Ten(DecodedFrame<u16>),
 }
 
 /// The flat mid-grey frame of `info`.
@@ -436,41 +430,6 @@ fn packed<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<u16>; 3] {
                 .collect()
         })
     })
-}
-
-/// The § 7.21.7 synthesis of `model` on `flat`, run on the decoder's SIMD
-/// backends and sample types, whose synthesis code it shares.
-struct Synthesis<'a> {
-    model: &'a FilmGrainModel,
-    flat: &'a Flat,
-}
-
-impl SimdScope<Result<[Vec<u16>; 3]>> for Synthesis<'_> {
-    fn run<B: SimdBackend>(self, backend: B) -> Result<[Vec<u16>; 3]> {
-        let (model, seed) = (self.model, CALIBRATION_SEED);
-        Ok(match self.flat {
-            Flat::Eight(flat) => packed(
-                &apply_film_grain_into_with(
-                    backend,
-                    flat,
-                    model,
-                    seed,
-                    FramePlaneSamples::default(),
-                )
-                .map_err(coding)?,
-            ),
-            Flat::Ten(flat) => packed(
-                &apply_film_grain_into_with(
-                    backend,
-                    flat,
-                    model,
-                    seed,
-                    FramePlaneSamples::default(),
-                )
-                .map_err(coding)?,
-            ),
-        })
-    }
 }
 
 /// The mid-grey sample of `bit_depth`.

@@ -5,7 +5,7 @@ use super::*;
 use fearless_simd::{Simd, SimdBase, SimdIntWiden, SimdNarrow, SimdWiden, u8x16, u16x8, u32x4};
 
 /// Output columns 4..12 of the last block that
-/// [`subpel_predict_12x12_bilinear_overlap_into`] predicted, with the reference
+/// [`subpel_predict_12x12_bilinear_overlap_into_with`] predicted, with the reference
 /// and geometry it read them at. Only that function writes it; the held
 /// reference borrow keeps those samples unchanged while the carry lives.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
@@ -24,53 +24,15 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
 
 /// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both
 /// the clip bounds and the plane, so no sample is clamped, writing it at
-/// `stride`; returns `Ok(false)` without writing for any other block.
-///
-/// When `carry` holds the block eight samples left in the same reference, row
-/// and phases, its columns become columns 0..4 and only columns 4..12 are
-/// filtered. A predicted block replaces the carry; a declined block or an
-/// error leaves it unchanged.
+/// `stride` using caller-selected `backend`; returns `Ok(false)` without writing
+/// for any other block.
 ///
 /// # Errors
-///
 /// Returns [`ReconError::BufferLengthMismatch`] when `output` cannot hold the
 /// strided block, or [`ReconError::ArithmeticOverflow`] when its length
 /// overflows.
-pub fn subpel_predict_12x12_bilinear_overlap_into<'a, T: ReconSample>(
-    reference: &ReferencePlaneView<'a, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-    carry: &mut BilinearOverlapCarry<'a, T>,
-) -> Result<bool> {
-    predict_12x12_overlap(BaselineSubpel, reference, params, output, stride, carry)
-}
-
-/// Typed [`subpel_predict_12x12_bilinear_overlap_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`subpel_predict_12x12_bilinear_overlap_into`].
-pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, B: SimdBackend, T: ReconSample>(
-    backend: B,
-    reference: &ReferencePlaneView<'a, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-    carry: &mut BilinearOverlapCarry<'a, T>,
-) -> Result<bool> {
-    predict_12x12_overlap(
-        TypedSubpel(backend),
-        reference,
-        params,
-        output,
-        stride,
-        carry,
-    )
-}
-
-#[inline]
-fn predict_12x12_overlap<'a, R: SubpelRunner, T: ReconSample>(
-    runner: R,
+pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
+    backend: SimdBackend,
     reference: &ReferencePlaneView<'a, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
@@ -84,7 +46,13 @@ fn predict_12x12_overlap<'a, R: SubpelRunner, T: ReconSample>(
     };
     let [_, _, h_phase, v_phase] = geometry;
     let block = (window, ref_stride, output, stride, &mut carry.columns);
-    runner.bilinear_12x12(block, (h_phase, v_phase), reuse);
+    splot_core::with_simd!(backend, simd => {
+        if reuse {
+            bilinear_12x12_block::<_, T, true>(simd, block, (h_phase, v_phase));
+        } else {
+            bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
+        }
+    });
     carry.source = Some((reference.samples, ref_stride, geometry));
     Ok(true)
 }
@@ -277,11 +245,22 @@ mod tests {
         };
         let mut expected = vec![0; 12 * 12];
         subpel_predict_block_into(&view, &unit(16), &mut expected).unwrap();
-        let kernel = subpel_predict_12x12_bilinear_overlap_into;
+        let backend = crate::test_backend();
         for poison in [false, true] {
             let (mut output, mut carry) = (vec![0; 11 * 16 + 12], BilinearOverlapCarry::default());
-            assert!(kernel(&view, &unit(8), &mut output, 16, &mut carry).unwrap());
-            let overflow = kernel(
+            assert!(
+                subpel_predict_12x12_bilinear_overlap_into_with(
+                    backend,
+                    &view,
+                    &unit(8),
+                    &mut output,
+                    16,
+                    &mut carry,
+                )
+                .unwrap()
+            );
+            let overflow = subpel_predict_12x12_bilinear_overlap_into_with(
+                backend,
                 &view,
                 &unit(16),
                 &mut output,
@@ -292,7 +271,14 @@ mod tests {
                 overflow,
                 Err(ReconError::ArithmeticOverflow { .. })
             ));
-            let short = kernel(&view, &unit(16), &mut output[1..], 16, &mut carry);
+            let short = subpel_predict_12x12_bilinear_overlap_into_with(
+                backend,
+                &view,
+                &unit(16),
+                &mut output[1..],
+                16,
+                &mut carry,
+            );
             assert!(matches!(
                 short,
                 Err(ReconError::BufferLengthMismatch { .. })
@@ -301,7 +287,17 @@ mod tests {
                 carry.columns = [[u16::MAX; 8]; 12];
             }
             output.fill(0x5a5a);
-            assert!(kernel(&view, &unit(16), &mut output, 16, &mut carry).unwrap());
+            assert!(
+                subpel_predict_12x12_bilinear_overlap_into_with(
+                    backend,
+                    &view,
+                    &unit(16),
+                    &mut output,
+                    16,
+                    &mut carry,
+                )
+                .unwrap()
+            );
             let block = (0..12)
                 .flat_map(|row| output[row * 16..][..12].iter().copied())
                 .collect::<Vec<u16>>();
@@ -321,7 +317,8 @@ mod tests {
         let mut carry = BilinearOverlapCarry::default();
         let mut output = vec![0; 11 * stride + 12];
         for (view, params) in setup {
-            subpel_predict_12x12_bilinear_overlap_into(
+            subpel_predict_12x12_bilinear_overlap_into_with(
+                crate::test_backend(),
                 view,
                 params,
                 &mut output,
@@ -334,7 +331,8 @@ mod tests {
             carry.columns = [[u16::MAX; 8]; 12];
         }
         output.fill(0x5a5a);
-        let predicted = subpel_predict_12x12_bilinear_overlap_into(
+        let predicted = subpel_predict_12x12_bilinear_overlap_into_with(
+            crate::test_backend(),
             &view,
             &params,
             &mut output,
@@ -386,10 +384,16 @@ mod tests {
                 unit(width - 10, 8),
                 unit(7, rows - 10),
             ];
-            let kernel = subpel_predict_12x12_bilinear_overlap_into;
             for params in &declined {
                 let (mut output, mut carry) = ([0; 11 * 16 + 12], BilinearOverlapCarry::default());
-                let predicted = kernel(&view, params, &mut output, 16, &mut carry);
+                let predicted = subpel_predict_12x12_bilinear_overlap_into_with(
+                    crate::test_backend(),
+                    &view,
+                    params,
+                    &mut output,
+                    16,
+                    &mut carry,
+                );
                 assert!(!predicted.unwrap(), "{params:?}");
             }
             let left = vec![(view, unit(7, 8))];

@@ -20,13 +20,17 @@ use crate::frame::SourceFrame;
 use crate::gop::{self, GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
-use crate::preset::{FrameKind, PresetContext, ResolutionClass};
+use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
     Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, max_qindex,
 };
 use crate::stats::{FrameStats, psnr, ssim};
 use crate::tpl;
+use crate::trace::{
+    Capture, CommittedFrame, DecisionTrace, DecisionTraceRequest, DecisionTraceStop, FrameAttempt,
+    FrameOutcome, FrameSpec, FrameTrace,
+};
 
 /// One AV2 temporal unit.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +84,8 @@ pub(crate) struct CodedFrame {
     /// A key frame whose temporal unit carries a film grain model; the
     /// frames after it apply grain.
     pub(crate) film_grain_model: bool,
+    /// The block events of the coding, when the decision trace selects them.
+    pub(crate) trace: Option<FrameTrace>,
     /// The `GLOBALMV` and `GLOBAL_GLOBALMV` leaves of the coded trees.
     #[cfg(test)]
     pub(crate) global_leaves: usize,
@@ -128,6 +134,8 @@ pub(crate) trait FrameCoder {
     fn pool(&self) -> Option<splot_parallel::WorkerPool> {
         None
     }
+    /// Receives what the next frames collect for the decision trace.
+    fn set_decision_trace(&mut self, _trace: Option<FrameSpec>) {}
 }
 
 /// A mini-GOP in coding: [`Encoder::receive_packet`] codes it one wave at a time.
@@ -197,6 +205,10 @@ pub struct Encoder {
     progress: Progress,
     /// The frames committed so far.
     frames_coded: u64,
+    /// The packets made so far.
+    packets: u64,
+    /// The decision capture in progress.
+    trace: Option<Capture>,
 }
 
 impl fmt::Debug for Encoder {
@@ -218,9 +230,9 @@ impl Encoder {
     /// Returns a configuration error from [`Config::validate`], or a coding
     /// error when the frame coder cannot be set up for `config`.
     pub fn new(config: Config) -> Result<Self> {
-        config.validate()?;
+        let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
-        Self::with_rate_controller(config, rate_control)
+        Self::open(config, &presets, rate_control)
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead
@@ -235,27 +247,63 @@ impl Encoder {
         config: Config,
         rate_control: Box<dyn RateController + Send>,
     ) -> Result<Self> {
-        config.validate()?;
-        let (cancel, progress) = (CancelToken::default(), Progress::default());
-        let coder = frame_coder(&config.coded(), cancel.clone(), progress.clone())?;
-        Self::with_parts(config, coder, rate_control, (cancel, progress))
+        let presets = config.validated_presets(|_, _| {})?;
+        Self::open(config, &presets, rate_control)
+    }
+
+    fn open(
+        config: Config,
+        [normal, screen]: &[PresetParams; 2],
+        rate_control: Box<dyn RateController + Send>,
+    ) -> Result<Self> {
+        let resized = config.resized();
+        let coder = IntraFrameCoder::from_presets(
+            resized.as_ref().unwrap_or(&config),
+            normal,
+            normal.screen_detect.then_some(screen),
+        )?;
+        let handles = (coder.cancel.clone(), coder.progress.clone());
+        Ok(Self::with_parts(
+            config,
+            resized,
+            normal,
+            Box::new(coder),
+            rate_control,
+            handles,
+        ))
     }
 
     #[cfg(test)]
     pub(crate) fn with_coder(config: Config, coder: Box<dyn FrameCoder + Send>) -> Result<Self> {
         let rate_control = rate_controller(&config)?;
+        let params = config.override_preset(config.preset.params())?;
+        let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
-        Self::with_parts(config, coder, rate_control, handles)
+        Ok(Self::with_parts(
+            config,
+            resized,
+            &params,
+            coder,
+            rate_control,
+            handles,
+        ))
     }
 
     fn with_parts(
         config: Config,
+        resized: Option<Config>,
+        params: &PresetParams,
         coder: Box<dyn FrameCoder + Send>,
         rate_control: Box<dyn RateController + Send>,
         (cancel, progress): (CancelToken, Progress),
-    ) -> Result<Self> {
-        let params = config.override_preset(config.preset.params())?;
-        let mut lookahead = Lookahead::new(&config.coded(), &params, coder.pool());
+    ) -> Self {
+        let coded = resized.as_ref().unwrap_or(&config);
+        let key = PresetContext {
+            frame: FrameKind::Key,
+            resolution: ResolutionClass::of(coded.width, coded.height),
+            ..PresetContext::default()
+        };
+        let mut lookahead = Lookahead::new(coded, params, coder.pool());
         lookahead.cancel = cancel.clone();
         let mini_gop_size = match config.rate_control {
             RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => {
@@ -275,7 +323,7 @@ impl Encoder {
             .with_implicit_output(params.implicit_output)
             .with_sef_repeat(params.sef_repeat)
             .with_max_tlayer_id(params.max_tlayer_id);
-        Ok(Self {
+        Self {
             rate_control,
             stats_sink: None,
             pending: VecDeque::new(),
@@ -287,26 +335,13 @@ impl Encoder {
             tpl_delta_q: params.tpl_delta_q,
             global_motion: params.global_motion,
             temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
-                let coded = config.coded();
-                let context = PresetContext {
-                    resolution: ResolutionClass::of(coded.width, coded.height),
-                    frame,
-                    ..PresetContext::default()
-                };
+                let context = PresetContext { frame, ..key };
                 (params.tf_frames.at(context), params.tf_strength.at(context))
             }),
-            key_boost: {
-                let coded = config.coded();
-                let context = PresetContext {
-                    resolution: ResolutionClass::of(coded.width, coded.height),
-                    frame: FrameKind::Key,
-                    ..PresetContext::default()
-                };
-                i16::from(params.key_qindex_boost.at(context))
-            },
+            key_boost: i16::from(params.key_qindex_boost.at(key)),
             last_qindex: None,
             buffer: DecoderBuffer::new(&config),
-            resized: config.resize_denominator.map(|_| config.coded()),
+            resized,
             config,
             coder,
             coding: None,
@@ -315,7 +350,9 @@ impl Encoder {
             cancel,
             progress,
             frames_coded: 0,
-        })
+            packets: 0,
+            trace: None,
+        }
     }
 
     /// Returns the configuration.
@@ -343,6 +380,28 @@ impl Encoder {
         self.stats_sink = Some(sink);
     }
 
+    /// Starts a capture of the decisions of the frames coded from now on that
+    /// `request` selects; it replaces a capture in progress. A capture does
+    /// not change the packets. See [`crate::trace`].
+    pub fn start_decision_trace(&mut self, request: DecisionTraceRequest) {
+        self.trace = Some(Capture::new(request));
+    }
+
+    /// Ends the capture and returns its trace; `None` without a capture. The
+    /// encoder continues, and codes the next frames without a capture.
+    pub fn take_decision_trace(&mut self) -> Option<DecisionTrace> {
+        let capture = self.trace.take()?;
+        let coded = self.coding.is_none()
+            && (self.planner.next_display() >= capture.end()
+                || self.state == State::Flushed && self.pending.is_empty());
+        let failed = self.state == State::Failed || self.cancel.is_cancelled();
+        Some(capture.finish(match (failed, coded) {
+            (true, _) => Some(DecisionTraceStop::EncodeFailed),
+            (false, true) => None,
+            (false, false) => Some(DecisionTraceStop::Unfinished),
+        }))
+    }
+
     /// Queues a frame for coding and analyses it in the lookahead; a scene cut
     /// makes it a key frame. A frame of the input size is resized to the
     /// [`Config::coded`] size first. The encoder keeps every queued frame until
@@ -363,7 +422,9 @@ impl Encoder {
             State::Failed => return Err(Error::Failed),
         }
         if frame.bit_depth() != self.config.bit_depth
-            || frame.plane_sizes() != self.config.plane_sizes()?.as_slice()
+            || !self
+                .config
+                .with_plane_sizes(|sizes| sizes == frame.plane_sizes())?
         {
             return Err(Error::FrameConfigMismatch);
         }
@@ -611,6 +672,8 @@ impl Encoder {
         if jobs.first().is_some_and(|(_, plan, _)| !plan.leading) {
             self.coder.end_leading_frames()?;
         }
+        self.coder
+            .set_decision_trace(self.trace.as_ref().and_then(Capture::spec));
         let mut coded = jobs.iter().zip(self.coder.encode_wave(&jobs)?);
         for step in wave {
             *position += 1;
@@ -621,10 +684,31 @@ impl Encoder {
                             what: "a wave with fewer coded frames than planned",
                         })?;
                     let later = frames_later_in_unit(steps.get(*position - 1..).unwrap_or(&[]));
+                    let room = self.buffer.as_ref().map(|buffer| buffer.room(later));
                     let (qp, mut coded) =
                         self.fit_buffer((coded_source, plan, qp), coded, later)?;
                     let frame = source(plan.display_index)?;
-                    stats.push(self.commit(frame, &plan, qp, &mut coded)?);
+                    let committed = FrameOutcome::Committed(CommittedFrame {
+                        frame_type: coded.frame_type,
+                        packet: self.packets,
+                        offset: data.len(),
+                        tip_output: coded.tip_output.is_some(),
+                    });
+                    let coded_stats = self.commit(frame, &plan, qp, &mut coded)?;
+                    if let Some(capture) = &mut self.trace {
+                        let attempt = |plan| FrameAttempt {
+                            plan,
+                            pts: frame.pts(),
+                            attempt: 0,
+                            qindex: u32::from(qp),
+                            bits: coded_stats.bits,
+                            buffer_room_bits: room,
+                            outcome: committed,
+                        };
+                        let info = plan_info(&self.window, &plan);
+                        capture.frame(info.map(attempt), coded.trace.take());
+                    }
+                    stats.push(coded_stats);
                     frame_types[(plan.display_index - first) as usize] = coded.frame_type;
                     data.extend(coded.temporal_unit);
                 }
@@ -665,6 +749,7 @@ impl Encoder {
                     }
                     buffer.drain();
                 }
+                self.packets += 1;
                 self.ready.push_back(Packet {
                     data: core::mem::take(data),
                     pts: source(display_index)?.pts(),
@@ -700,6 +785,19 @@ impl Encoder {
         };
         let mut tries = vec![(qp, coded.temporal_unit.len() as u64 * 8)];
         while let Some(coarser) = buffer.coarser(&tries, later, self.config.bit_depth) {
+            if let Some(capture) = &mut self.trace {
+                let attempt = |plan| FrameAttempt {
+                    plan,
+                    pts: source.pts(),
+                    attempt: 0,
+                    qindex: u32::from(qp),
+                    bits: coded.temporal_unit.len() as u64 * 8,
+                    buffer_room_bits: Some(buffer.room(later)),
+                    outcome: FrameOutcome::Recoded,
+                };
+                capture.frame(plan_info(&self.window, &plan).map(attempt), None);
+                self.coder.set_decision_trace(capture.spec());
+            }
             qp = coarser;
             self.progress.rewind_frame(self.frames_coded);
             coded =
@@ -762,14 +860,9 @@ impl Encoder {
     }
 
     fn frame_qp(&mut self, gop_frame: &GopFrame) -> Result<u16> {
-        let plan = self
-            .window
-            .iter()
-            .find(|info| info.display_index == gop_frame.display_index)
-            .copied()
-            .ok_or(Error::Unsupported {
-                what: "a frame outside its lookahead window",
-            })?;
+        let plan = plan_info(&self.window, gop_frame).ok_or(Error::Unsupported {
+            what: "a frame outside its lookahead window",
+        })?;
         let qindex = self.rate_control.frame_qp(&plan).clamp(
             u16::from(!self.config.is_lossless()),
             max_qindex(self.config.bit_depth),
@@ -849,6 +942,14 @@ fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {
     })
 }
 
+/// What `window` has planned about `frame`.
+fn plan_info(window: &[FramePlanInfo], frame: &GopFrame) -> Option<FramePlanInfo> {
+    window
+        .iter()
+        .find(|info| info.display_index == frame.display_index)
+        .copied()
+}
+
 /// The hidden and the shown frames coded after `steps[0]` in its temporal
 /// unit.
 fn frames_later_in_unit(steps: &[GopStep]) -> (u64, u64) {
@@ -872,17 +973,6 @@ fn frames_later_in_unit(steps: &[GopStep]) -> (u64, u64) {
         }
     }
     later
-}
-
-fn frame_coder(
-    config: &Config,
-    cancel: CancelToken,
-    progress: Progress,
-) -> Result<Box<dyn FrameCoder + Send>> {
-    let mut coder = IntraFrameCoder::new(config)?;
-    coder.cancel = cancel;
-    coder.progress = progress;
-    Ok(Box::new(coder))
 }
 
 #[cfg(test)]

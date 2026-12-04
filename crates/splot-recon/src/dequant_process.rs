@@ -115,7 +115,7 @@ pub struct QmFrameLevels {
 
 /// § 7.14.4 built-in quantization-matrix selection for a transform block, resolved
 /// by the caller from `segLvl`, `plane`, and `txSz`. Applied per coefficient by
-/// [`dequantize_block`] via [`quantization_matrix_weight`].
+/// [`dequantize_block_with`] via [`quantization_matrix_weight`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QmDequant {
     /// `segLvl` quantization-matrix level (`< NUM_CUSTOM_QMS`).
@@ -169,29 +169,32 @@ pub struct QmUserPlane {
 /// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
 /// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
 /// long.
-pub fn dequantize_block(
+#[cfg(test)]
+pub(crate) fn dequantize_block(
     params: &DequantBlockParams,
     quant: &[i32],
     out: &mut [i32],
 ) -> Result<usize> {
-    let written = dequant_block_prefix(params, quant.len(), out.len())?;
-    baseline_simd!(simd => dequantize_groups(simd, params, quant, &mut out[..written]))?;
-    Ok(written)
+    dequantize_block_with(crate::test_backend(), params, quant, out)
 }
 
-/// Typed [`dequantize_block`] using caller-selected `backend` without baseline re-probing.
+/// AV2 § 7.14.4 dequantization over a `tx_width * tx_height` row-major transform
+/// block using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the same shape, buffer, and denominator errors as [`dequantize_block`].
-pub fn dequantize_block_with<B: SimdBackend>(
-    backend: B,
+/// Returns [`ReconError::InvalidDequantBlockShape`] if `tx_width` / `tx_height`
+/// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
+/// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
+/// long.
+#[inline]
+pub fn dequantize_block_with(
+    backend: SimdBackend,
     params: &DequantBlockParams,
     quant: &[i32],
     out: &mut [i32],
 ) -> Result<usize> {
     let written = dequant_block_prefix(params, quant.len(), out.len())?;
-    let narrow = backend.narrow();
-    splot_core::with_simd!(narrow, simd => dequantize_groups(simd, params, quant, &mut out[..written]))?;
+    splot_core::with_simd!(backend, simd => dequantize_groups(simd, params, quant, &mut out[..written]))?;
     Ok(written)
 }
 
@@ -384,13 +387,16 @@ fn qm_weights<S: Simd>(
 /// `u32`. A negative weight counts as zero, as the clamp does.
 #[inline]
 fn qm_weighted_lanes<S: Simd>(simd: S, q: u32x8<S>, m: i32x8<S>) -> u32x8<S> {
-    let m: u32x8<S> = m.max(i32x8::splat(simd, 0)).bitcast();
-    let high = (q >> 16) * m;
-    let low = ((q & 0xFFFF) * m + (1 << (QM_WEIGHT_SHIFT - 1))) >> QM_WEIGHT_SHIFT;
-    let wide = high << (16 - QM_WEIGHT_SHIFT);
-    let sum = wide + low;
-    let over = (high >> (16 + QM_WEIGHT_SHIFT)).simd_ne(u32x8::splat(simd, 0)) | sum.simd_lt(wide);
-    over.select(u32x8::splat(simd, u32::MAX), sum)
+    splot_core::in_scope!(simd, {
+        let m: u32x8<S> = m.max(i32x8::splat(simd, 0)).bitcast();
+        let high = (q >> 16) * m;
+        let low = ((q & 0xFFFF) * m + (1 << (QM_WEIGHT_SHIFT - 1))) >> QM_WEIGHT_SHIFT;
+        let wide = high << (16 - QM_WEIGHT_SHIFT);
+        let sum = wide + low;
+        let over =
+            (high >> (16 + QM_WEIGHT_SHIFT)).simd_ne(u32x8::splat(simd, 0)) | sum.simd_lt(wide);
+        over.select(u32x8::splat(simd, u32::MAX), sum)
+    })
 }
 
 /// [`dequant_coefficient`] of eight lanes with per-lane quantizers `q2`, a
@@ -712,6 +718,16 @@ mod tests {
     /// table reports the oracle's first error.
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
+        let selected = crate::kernel_backend::selected_backend().backend();
+        check_lane_groups(selected);
+        if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+            && sse2.backend() != selected
+        {
+            check_lane_groups(sse2.backend());
+        }
+    }
+
+    fn check_lane_groups(backend: SimdBackend) {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             state ^= state << 13;
@@ -780,7 +796,7 @@ mod tests {
                                     expected
                                 });
                             let mut actual = vec![i32::MIN; rows];
-                            let got = baseline_simd!(simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
+                            let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
                             let label = format!(
                                 "{tx_width}x{tx_height} {bit_depth:?} shift {dq_shift} matrix {matrix} len {len}"
                             );
@@ -930,68 +946,5 @@ mod tests {
             quantization_matrix_weight(&outside_col),
             Err(ReconError::InvalidQuantizerMatrixIndex { qm_offset: 0, .. })
         ));
-    }
-
-    #[test]
-    fn dequantize_block_with_matches_compatibility_route() {
-        use splot_core::simd::{SimdPolicy, SimdScope, resolve_backend};
-
-        struct Probe<'a> {
-            params: &'a DequantBlockParams,
-            quant: &'a [i32],
-        }
-        impl SimdScope<Result<Vec<i32>>> for Probe<'_> {
-            fn run<B: SimdBackend>(self, backend: B) -> Result<Vec<i32>> {
-                let len = self.params.tx_width * self.params.tx_height;
-                let mut out = vec![0i32; len];
-                let written = dequantize_block_with(backend, self.params, self.quant, &mut out)?;
-                out.truncate(written);
-                Ok(out)
-            }
-        }
-
-        let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            for (tx_width, tx_height, prefix) in [(4, 4, 5usize), (8, 8, 19), (16, 8, 41)] {
-                let quant: Vec<i32> = (0..prefix)
-                    .map(|i| {
-                        if i % 2 == 0 {
-                            i as i32 * 37
-                        } else {
-                            -(i as i32 * 29)
-                        }
-                    })
-                    .collect();
-                for qm in [
-                    None,
-                    Some(QmDequant {
-                        seg_level: 1,
-                        plane_is_chroma: bit_depth == BitDepth::Ten,
-                        qm_offset: 0,
-                        user: None,
-                    }),
-                ] {
-                    let params = DequantBlockParams {
-                        tx_width,
-                        tx_height,
-                        dc_quant: 120,
-                        ac_quant: 210,
-                        dq_denom: 2,
-                        bit_depth,
-                        qm: qm.clone(),
-                    };
-                    let mut compat = vec![0i32; tx_width * tx_height];
-                    let written = dequantize_block(&params, &quant, &mut compat).unwrap();
-                    compat.truncate(written);
-                    let typed = resolved
-                        .enter(Probe {
-                            params: &params,
-                            quant: &quant,
-                        })
-                        .unwrap();
-                    assert_eq!(typed, compat);
-                }
-            }
-        }
     }
 }

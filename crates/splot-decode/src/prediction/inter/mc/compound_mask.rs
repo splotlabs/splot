@@ -67,8 +67,8 @@ pub(super) struct PlaneLayout {
 
 /// Predicts a compound block without warp or motion grid and returns
 /// `true`; returns `false` without writing for a warp block.
-pub(super) fn predict<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(super) fn predict<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
     offset: ByteOffset,
@@ -79,8 +79,8 @@ pub(super) fn predict<B: splot_core::simd::SimdBackend, T: ReconSample>(
     with_scratch(|scratch| predict_planes(backend, sink, block, offset, scratch)).map(|()| true)
 }
 
-fn predict_planes<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+fn predict_planes<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
     offset: ByteOffset,
@@ -139,17 +139,7 @@ fn predict_planes<B: splot_core::simd::SimdBackend, T: ReconSample>(
                 layout.frame,
             )
         {
-            write_plane(sink, plane, target, |output, stride| {
-                if let Some(output) = T::u8_slice_mut(&mut *output) {
-                    return predict_unscaled_or_two_call(
-                        backend,
-                        &translation,
-                        cwp_weight,
-                        output,
-                        stride,
-                    );
-                }
-                let output = T::u16_slice_mut(output).ok_or(unsupported::<T>(bit_depth))?;
+            write_plane(backend, sink, plane, target, |output, stride| {
                 predict_unscaled_or_two_call(backend, &translation, cwp_weight, output, stride)
             })?;
             continue;
@@ -176,7 +166,7 @@ fn predict_planes<B: splot_core::simd::SimdBackend, T: ReconSample>(
             Preds::Wide([&scratch.wide[0][..len], &scratch.wide[1][..len]])
         };
         let mask = &mut scratch.mask;
-        write_plane(sink, plane, target, |output, stride| {
+        write_plane(backend, sink, plane, target, |output, stride| {
             blend_plane(
                 backend,
                 block,
@@ -193,8 +183,8 @@ fn predict_planes<B: splot_core::simd::SimdBackend, T: ReconSample>(
 
 /// Blends a non-average plane of a warp compound block, whose `i32`
 /// predictors the warp kernels made, into `output`.
-pub(super) fn blend_warp_plane<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(super) fn blend_warp_plane<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
     layout: &PlaneLayout,
     preds: [&[i32]; 2],
@@ -218,8 +208,8 @@ pub(super) fn blend_warp_plane<B: splot_core::simd::SimdBackend, T: ReconSample>
 /// Makes the mask of the plane and blends `preds` with it into `output`. The
 /// luma plane of a difference-weight block makes the chroma mask in `mask`
 /// instead, which its chroma planes then read.
-fn blend_plane<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+fn blend_plane<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
     layout: &PlaneLayout,
     preds: Preds<'_>,
@@ -234,8 +224,7 @@ fn blend_plane<B: splot_core::simd::SimdBackend, T: ReconSample>(
     }
     let luma_diff = match block.blend {
         CompoundBlend::DiffWeighted { inverse } if layout.plane == PlaneId::Y => Some(inverse),
-        CompoundBlend::DiffWeighted { .. } => None,
-        CompoundBlend::Wedge { index, sign } => {
+        CompoundBlend::Wedge { index, sign } if layout.plane != PlaneId::V => {
             let (luma, wedge) = ((block.rect.luma_w, block.rect.luma_h), (index.into(), sign));
             wedge_mask_into_with(
                 backend,
@@ -247,10 +236,13 @@ fn blend_plane<B: splot_core::simd::SimdBackend, T: ReconSample>(
             )?;
             None
         }
-        CompoundBlend::Average { .. } => {
+        CompoundBlend::Average { .. } if layout.plane != PlaneId::V => {
             implicit_mask_map(grown(mask, len), w, layout.scalings, layout.frame);
             None
         }
+        CompoundBlend::DiffWeighted { .. }
+        | CompoundBlend::Wedge { .. }
+        | CompoundBlend::Average { .. } => None,
     };
     if let Some(inverse) = luma_diff {
         let chroma = block.has_chroma && !block.sub8x8_chroma;
@@ -314,6 +306,7 @@ const fn unsupported<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
 /// Runs `predict` on the target of `rect`, or on a staged block that is
 /// then written, when the frame edge clips the target.
 fn write_plane<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     plane: PlaneId,
     rect: PlaneRect,
@@ -326,7 +319,7 @@ fn write_plane<T: ReconSample>(
     staged.clear();
     staged.resize(rect.width() * rect.height(), T::default());
     predict(&mut staged, rect.width())?;
-    Ok(sink.write_rect(plane, rect, &staged, rect.width())?)
+    Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
 }
 
 /// The § 7.13.3.14 `get_mask` of each sample times 32, row by row: 64 where

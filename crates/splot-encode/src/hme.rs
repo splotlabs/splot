@@ -49,26 +49,26 @@ const OFFSETS: [usize; 5] = [0, 64, 80, 84, 85];
 /// The best motion of every block of one superblock, laid out by [`OFFSETS`].
 type Tree = [Motion; 85];
 
-/// One padded 8-bit plane covering `width x height` samples.
-pub(crate) struct Plane {
-    samples: Vec<u8>,
-    stride: usize,
+/// One padded motion-search plane covering `width x height` samples.
+pub(crate) struct Plane<T = u8> {
+    samples: Vec<T>,
+    pub(crate) stride: usize,
     pad: usize,
-    width: usize,
-    height: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
-impl Plane {
+impl<T: Copy + Default> Plane<T> {
     /// The plane whose row `y` `fill` writes, padded by `pad` copies of its
     /// edge samples.
-    fn build(
+    pub(crate) fn build(
         width: usize,
         height: usize,
         pad: usize,
-        mut fill: impl FnMut(usize, &mut [u8]),
+        mut fill: impl FnMut(usize, &mut [T]),
     ) -> Self {
         let stride = width + 2 * pad;
-        let mut samples = vec![0; stride * (height + 2 * pad)];
+        let mut samples = vec![T::default(); stride * (height + 2 * pad)];
         for y in 0..height {
             let row = &mut samples[(y + pad) * stride..][..stride];
             fill(y, &mut row[pad..pad + width]);
@@ -90,21 +90,27 @@ impl Plane {
         }
     }
 
-    /// The plane of 2x2 means of `self`.
-    fn halved(&self) -> Self {
-        let row = |y: usize| &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width];
-        Self::build(self.width / 2, self.height / 2, self.pad / 2, |y, out| {
-            kernels().downscale_row(row(2 * y), row(2 * y + 1), out);
-        })
-    }
-
     /// The samples from `(x, y)` on, which may lie in the padding; `None`
     /// when a `w x h` block there leaves the padded plane.
-    fn block(&self, x: i32, y: i32, w: usize, h: usize) -> Option<&[u8]> {
+    pub(crate) fn block(&self, x: i32, y: i32, w: usize, h: usize) -> Option<&[T]> {
         let px = usize::try_from(x + self.pad as i32).ok()?;
         let py = usize::try_from(y + self.pad as i32).ok()?;
         (px + w <= self.stride && py + h <= self.height + 2 * self.pad)
             .then(|| &self.samples[py * self.stride + px..])
+    }
+
+    /// The visible samples of row `y`.
+    pub(crate) fn row(&self, y: usize) -> &[T] {
+        &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width]
+    }
+}
+
+impl Plane {
+    /// The plane of 2x2 means of `self`.
+    fn halved(&self) -> Self {
+        Self::build(self.width / 2, self.height / 2, self.pad / 2, |y, out| {
+            kernels().downscale_row(self.row(2 * y), self.row(2 * y + 1), out);
+        })
     }
 
     /// The sample at `(x, y)`, clamped to the padded plane.

@@ -14,7 +14,7 @@ use crate::error::Result;
 
 use super::MotionVector;
 use super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
-use super::mc::{InterBlockParams, McBlockRect, motion_compensate_inter_block_into};
+use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
 use super::reference::HeldFrameSamples;
 
@@ -24,8 +24,8 @@ use super::reference::HeldFrameSamples;
 /// block to reference 0, zero motion vector, skip, and `EIGHTTAP_SHARP`. With bridge
 /// frame filters disabled by § 5.18.2, the resulting coded frame is a sharp-filtered,
 /// zero-motion prediction from the selected reference, including reference scaling.
-pub(crate) fn reconstruct<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn reconstruct<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     held: &HeldFrameSamples<'_, T>,
     frame_size: FrameSize,
     visible: PlaneRect,
@@ -67,17 +67,16 @@ pub(crate) fn reconstruct<B: splot_core::simd::SimdBackend, T: ReconSample>(
         visible,
     )?
     .with_storage_luma_size(PlaneSize::new(storage_width, storage_height)?)?;
-    let mut workspace = CurrentFrameWorkspace::new_recycled(info)?; // the § 7.23 copy below covers the whole frame rect
-    motion_compensate_inter_block_into(
+    let mut workspace =
+        CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?; // the § 7.23 copy below covers the whole frame rect
+    motion_compensate_single_block_into(
         backend,
         &mut CurrentFrameSurface::Frame(&mut workspace),
-        InterBlockParams::single(
-            reference,
-            McBlockRect::from_luma_rect(0, 0, storage_width, storage_height),
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-        )
-        .with_chroma(!reference_info.pixel_format().is_monochrome()),
+        reference,
+        McBlockRect::from_luma_rect(0, 0, storage_width, storage_height),
+        MotionVector::ZERO,
+        InterpolationFilter::EightTapSharp,
+        !reference_info.pixel_format().is_monochrome(),
         offset,
     )?;
     Ok(workspace.freeze()?)
@@ -136,7 +135,13 @@ mod tests {
         let mut source = CurrentFrameWorkspace::new(info, 0u8)?;
         for (plane, side) in [(PlaneId::Y, 16), (PlaneId::U, 8), (PlaneId::V, 8)] {
             let samples: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
-            source.write_rect(plane, PlaneRect::new(0, 0, side, side)?, &samples, side)?;
+            source.write_rect_with(
+                crate::test_support::test_backend(),
+                plane,
+                PlaneRect::new(0, 0, side, side)?,
+                &samples,
+                side,
+            )?;
         }
         let source = source.freeze()?;
         let bridge = crate::test_support::with_auto_backend!(backend => reconstruct(

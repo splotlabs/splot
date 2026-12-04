@@ -10,7 +10,6 @@ use crate::error::ReconError;
 
 mod byte_lanes;
 mod refinemv_windows;
-mod typed_backend;
 
 /// Default single-reference 8-bit params for a `w x h` block sampled from
 /// reference origin `(rx, ry)` in whole samples (full-pel) with the given filter.
@@ -1262,21 +1261,11 @@ fn compound_average_into_matches_materialized_second_predictor() {
             let expected =
                 blend_compound_average_weighted(&pred0, &pred1, params.bit_depth, cwp_weight)
                     .unwrap();
-            let mut actual = vec![0; pred0.len()];
-            subpel_predict_block_compound_average_into(
-                &view,
-                &params,
-                &pred0,
-                cwp_weight,
-                &mut actual,
-            )
-            .unwrap();
-            assert_eq!(actual, expected, "{params:?}, cwp_weight={cwp_weight}");
-
             let stride = params.w + 3;
             let sentinel = u16::MAX;
             let mut strided = vec![sentinel; stride * params.h + 2];
-            subpel_predict_block_compound_average_strided_into(
+            subpel_predict_block_compound_average_strided_into_with(
+                crate::test_backend(),
                 &view,
                 &params,
                 &pred0,
@@ -1304,21 +1293,6 @@ fn compound_average_into_matches_materialized_second_predictor() {
             );
         }
     }
-
-    let mut oversized = vec![0; pred0.len() + 1];
-    assert!(matches!(
-        subpel_predict_block_compound_average_into(
-            &view,
-            &base,
-            &pred0,
-            8,
-            &mut oversized,
-        ),
-        Err(ReconError::BufferLengthMismatch {
-            expected,
-            actual
-        }) if expected == pred0.len() && actual == pred0.len() + 1
-    ));
 }
 
 #[test]
@@ -1357,8 +1331,17 @@ fn clipped_one_axis_compound_average_preserves_column_order() {
             blend_compound_average_weighted(&pred0, &pred1, params.bit_depth, 12).unwrap();
         let mut actual = vec![0; pred0.len()];
 
-        subpel_predict_block_compound_average_into(&view, &params, &pred0, 12, &mut actual)
-            .unwrap();
+        subpel_predict_block_compound_average_strided_into_with(
+            crate::test_backend(),
+            &view,
+            &params,
+            &pred0,
+            12,
+            None,
+            &mut actual,
+            params.w,
+        )
+        .unwrap();
 
         assert_eq!(actual, expected);
     }
@@ -1389,7 +1372,8 @@ fn compound_average_u8_output_matches_u16_output() {
     let pred0 = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
     let stride = params.w + 3;
     let mut expected = vec![u16::MAX; stride * params.h];
-    subpel_predict_block_compound_average_strided_into(
+    subpel_predict_block_compound_average_strided_into_with(
+        crate::test_backend(),
         &view,
         &params,
         &pred0,
@@ -1400,7 +1384,8 @@ fn compound_average_u8_output_matches_u16_output() {
     )
     .unwrap();
     let mut actual = vec![u8::MAX; stride * params.h];
-    subpel_predict_block_compound_average_strided_into_u8(
+    subpel_predict_block_compound_average_strided_into_u8_with(
+        crate::test_backend(),
         &view,
         &params,
         &pred0,
@@ -1493,7 +1478,8 @@ fn compound_average_sink_matches_scalar_oracle_across_shapes_and_clamps() {
                         .collect::<Vec<_>>();
 
                     let mut actual = vec![u16::MAX; stride * h + 2];
-                    subpel_predict_block_compound_average_strided_into(
+                    subpel_predict_block_compound_average_strided_into_with(
+                        crate::test_backend(),
                         &view,
                         &params,
                         &pred0,
@@ -1525,7 +1511,8 @@ fn compound_average_sink_matches_scalar_oracle_across_shapes_and_clamps() {
 
                     if depth == BitDepth::Eight {
                         let mut actual_u8 = vec![u8::MAX; stride * h];
-                        subpel_predict_block_compound_average_strided_into_u8(
+                        subpel_predict_block_compound_average_strided_into_u8_with(
+                            crate::test_backend(),
                             &view,
                             &params,
                             &pred0,
@@ -2409,8 +2396,15 @@ fn unscaled_compound_entry_matches_two_call_path_and_declines_scaled() {
     let samples: Vec<u16> = (0..768).map(|i| (i * 37 + 5) % 1024).collect();
     let view = ReferencePlaneView::new(&samples, 32, 24).unwrap();
     let entry = |p0: &SubpelPredictParams, p1: &SubpelPredictParams, weight, out: &mut [u16]| {
-        subpel_predict_block_compound_average_unscaled_strided_into(
-            &view, p0, &view, p1, weight, out, p0.w,
+        subpel_predict_block_compound_average_unscaled_strided_into_with(
+            crate::test_backend(),
+            &view,
+            p0,
+            &view,
+            p1,
+            weight,
+            out,
+            p0.w,
         )
     };
     let at = |w, h, start_x, start_y| SubpelPredictParams {

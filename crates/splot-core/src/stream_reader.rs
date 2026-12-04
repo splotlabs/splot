@@ -247,10 +247,11 @@ impl<R: Read> TemporalUnitReader<R> {
         self.ivf_header
     }
 
-    /// Borrows the most recent IVF payload from either read method.
+    /// Borrows the most recent IVF payload that the reader still owns.
     ///
     /// Returns `None` before a successful IVF read and after EOF, a warning,
-    /// an error, or a seek. A complete empty IVF payload returns `Some(&[])`.
+    /// an error, a seek, or a call to [`Self::next_temporal_unit_into`].
+    /// A complete empty payload that the reader owns returns `Some(&[])`.
     #[must_use]
     pub fn last_ivf_payload(&self) -> Option<&[u8]> {
         self.last_ivf_payload_valid.then_some(self.buf.as_slice())
@@ -300,7 +301,8 @@ impl<R: Read> TemporalUnitReader<R> {
     /// Reads a temporal unit and exchanges its storage with `destination`.
     /// The returned unit borrows `destination`, so reading the next unit
     /// does not invalidate its bytes. On end of stream or error, the
-    /// destination stays unchanged.
+    /// destination stays unchanged. After a successful IVF transfer,
+    /// [`Self::last_ivf_payload`] returns `None`.
     ///
     /// # Errors
     /// Returns the same errors as [`Self::next_temporal_unit`].
@@ -308,11 +310,13 @@ impl<R: Read> TemporalUnitReader<R> {
         &mut self,
         destination: &'a mut Vec<u8>,
     ) -> Result<Option<TemporalUnit<'a>>, ReaderError> {
-        self.read_temporal_unit(move |storage| {
+        let unit = self.read_temporal_unit(move |storage| {
             let output = destination;
             core::mem::swap(storage, output);
             output.as_slice()
-        })
+        });
+        self.last_ivf_payload_valid = false;
+        unit
     }
 
     fn read_temporal_unit<'reader, 'bytes>(
@@ -456,25 +460,25 @@ impl<R: Read> TemporalUnitReader<R> {
             self.pos += take as u64;
             got += take;
         }
+        let mut filled = self.buf.len();
         while got < want {
-            let need = (want - got).min(READ_CHUNK_BYTES);
-            let start = self.buf.len();
-            self.buf.resize(start + need, 0);
-            match self.inner.read(&mut self.buf[start..]) {
+            if filled == self.buf.len() {
+                self.buf
+                    .resize(filled + (want - got).min(READ_CHUNK_BYTES), 0);
+            }
+            match self.inner.read(&mut self.buf[filled..]) {
                 Ok(0) => {
-                    self.buf.truncate(start);
+                    self.buf.truncate(filled);
                     break;
                 }
                 Ok(n) => {
-                    self.buf.truncate(start + n);
+                    filled += n;
                     self.pos += n as u64;
                     got += n;
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
-                    self.buf.truncate(start);
-                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.buf.truncate(start);
+                    self.buf.truncate(filled);
                     return Err(ReaderError::Io(e));
                 }
             }
@@ -862,8 +866,9 @@ mod tests {
     }
 
     #[test]
-    fn ivf_one_byte_at_a_time_reassembles_frame() {
-        let data = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
+    fn ivf_short_reads_reassemble_a_frame_across_chunk_boundaries() {
+        let expected: Vec<u8> = (0..=u8::MAX).cycle().take(READ_CHUNK_BYTES + 3).collect();
+        let data = ivf_with_frame(&expected);
         let mut reader = TemporalUnitReader::new(OneByteAtATime {
             data: &data,
             pos: 0,
@@ -871,9 +876,25 @@ mod tests {
         assert!(matches!(
             reader.next_unit().unwrap(),
             Some(StreamUnit::IvfFrame { payload, .. })
-                if payload == [0x01u8, 0x08, 0x02, 0x04, 0xAB].as_slice()
+                if payload == expected
         ));
         assert!(reader.next_unit().unwrap().is_none());
+    }
+
+    #[test]
+    fn transferred_ivf_payload_belongs_to_the_destination() {
+        let mut data = ivf_with_frame(&[1, 2]);
+        crate::ivf::write_ivf_frame(&mut data, 7, &[3]).unwrap();
+        let mut reader = TemporalUnitReader::new(&data[..]);
+        let mut destination = vec![99];
+        let first = reader
+            .next_temporal_unit_into(&mut destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.last_ivf_payload(), None);
+        assert_eq!(reader.next_temporal_unit().unwrap().unwrap().bytes, &[3]);
+        assert_eq!(reader.last_ivf_payload(), Some([3].as_slice()));
+        assert_eq!(first.bytes, &[1, 2]);
     }
 
     #[test]

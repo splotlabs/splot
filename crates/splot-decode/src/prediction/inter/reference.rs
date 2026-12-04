@@ -206,7 +206,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
                 let backing = storage
                     .plane(plane, rows)
                     .ok_or_else(|| missing_plane(offset))?;
-                let readable_rows = backing.samples.len() / backing.stride;
+                let readable_rows = backing.rows;
                 ensure_published(rows, last_row, backing.size, offset)?;
                 return ReferencePlaneView::from_published_strided(
                     backing.samples,

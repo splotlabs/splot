@@ -16,26 +16,16 @@ use splot_recon::{
 
 use crate::pipeline::frame_progress::{FrameProgress, FrontierRows};
 
+pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
+    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .expect("auto backend")
+        .backend()
+}
+
 macro_rules! with_auto_backend {
     ($backend:ident => $body:expr) => {{
-        match splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .expect("auto backend")
-        {
-            #[cfg(target_arch = "x86_64")]
-            splot_core::simd::ResolvedBackend::Sse2($backend) => $body,
-            #[cfg(target_arch = "x86_64")]
-            splot_core::simd::ResolvedBackend::Avx2($backend) => $body,
-            #[cfg(target_arch = "x86_64")]
-            splot_core::simd::ResolvedBackend::Avx512(backend) => {
-                let $backend = splot_core::simd::SimdBackend::narrow(backend);
-                $body
-            }
-            #[cfg(target_arch = "aarch64")]
-            splot_core::simd::ResolvedBackend::Neon($backend) => $body,
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            splot_core::simd::ResolvedBackend::Fallback($backend) => $body,
-            _ => unreachable!("unsupported ResolvedBackend variant"),
-        }
+        let $backend = crate::test_support::test_backend();
+        $body
     }};
 }
 

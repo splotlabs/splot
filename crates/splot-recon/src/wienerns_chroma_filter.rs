@@ -15,7 +15,7 @@
 use crate::PlaneId;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::PaddedRows;
-use crate::lr_madd::{BaselineLr, LrBackend, LrSimdOp, TypedLr};
+use crate::lr_madd::{LrBackend, LrSimdOp};
 #[cfg(test)]
 use crate::math::round2_i32;
 use crate::wienerns_filter::{LumaSimdSource, validated_source_sample};
@@ -295,40 +295,36 @@ where
 /// # Errors
 /// Returns typed parameter, source-range, output-shape, and allocation
 /// errors, and rejects a bit depth that `O` cannot represent.
-#[inline(never)]
-pub fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: ReconSample>(
     output: &mut [O],
     params: &WienerNsChromaFilter<'_>,
     source: &WienerNsChromaPaddedSource<'_, T>,
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
-    wiener_ns_filter_chroma_padded_with_backend(BaselineLr, output, params, source, scratch)
-}
-
-/// Applies [`wiener_ns_filter_chroma_block_padded_into`] using startup-selected
-/// `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`wiener_ns_filter_chroma_block_padded_into`].
-#[inline]
-pub fn wiener_ns_filter_chroma_block_padded_into_with<
-    B: SimdBackend,
-    O: ReconSample,
-    T: ReconSample,
->(
-    backend: B,
-    output: &mut [O],
-    params: &WienerNsChromaFilter<'_>,
-    source: &WienerNsChromaPaddedSource<'_, T>,
-    scratch: &mut WienerNsChromaScratch,
-) -> Result<()> {
-    wiener_ns_filter_chroma_padded_with_backend(
-        TypedLr(backend.narrow()),
+    wiener_ns_filter_chroma_block_padded_into_with(
+        crate::test_backend(),
         output,
         params,
         source,
         scratch,
     )
+}
+
+/// Applies [`wiener_ns_filter_chroma_block_padded_into_with`] using startup-selected
+/// `backend`.
+///
+/// # Errors
+/// Returns the same errors as [`wiener_ns_filter_chroma_block_padded_into_with`].
+#[inline]
+pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    source: &WienerNsChromaPaddedSource<'_, T>,
+    scratch: &mut WienerNsChromaScratch,
+) -> Result<()> {
+    wiener_ns_filter_chroma_padded_with_backend(backend, output, params, source, scratch)
 }
 
 fn wiener_ns_filter_chroma_padded_with_backend<L: LrBackend, O: ReconSample, T: ReconSample>(
@@ -839,16 +835,8 @@ const WIENER_NS_CONFIG_UV_PAIRS: [(isize, isize, usize); WIENER_NS_CHROMA_COEFF_
     (0, 2, 5),
 ];
 
-trait ChromaOutputSample: Copy {
+trait ChromaOutputSample: ReconSample {
     fn from_clamped_u16(value: u16) -> Self;
-
-    /// The output as `u16` samples when it is `u16`.
-    #[cfg(target_arch = "aarch64")]
-    fn u16_samples_mut(output: &mut [Self]) -> Option<&mut [u16]>;
-
-    /// The output as `u8` samples when it is `u8`.
-    #[cfg(target_arch = "aarch64")]
-    fn u8_samples_mut(output: &mut [Self]) -> Option<&mut [u8]>;
 
     fn write_lanes<const LANES: usize>(output: &mut [Self], values: [u16; LANES]) {
         for (output, value) in output.iter_mut().zip(values) {
@@ -862,16 +850,6 @@ impl ChromaOutputSample for u16 {
         value
     }
 
-    #[cfg(target_arch = "aarch64")]
-    fn u16_samples_mut(output: &mut [Self]) -> Option<&mut [u16]> {
-        Some(output)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn u8_samples_mut(_output: &mut [Self]) -> Option<&mut [u8]> {
-        None
-    }
-
     fn write_lanes<const LANES: usize>(output: &mut [Self], values: [u16; LANES]) {
         output.copy_from_slice(&values); // splot-copy-ok: publish SIMD chroma Wiener NS samples
     }
@@ -880,16 +858,6 @@ impl ChromaOutputSample for u16 {
 impl ChromaOutputSample for u8 {
     fn from_clamped_u16(value: u16) -> Self {
         value as u8
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn u16_samples_mut(_output: &mut [Self]) -> Option<&mut [u16]> {
-        None
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn u8_samples_mut(output: &mut [Self]) -> Option<&mut [u8]> {
-        Some(output)
     }
 }
 
@@ -1083,11 +1051,11 @@ fn filter_chroma_block<L: LrBackend, O: ChromaOutputSample, T: ReconSample + Lum
     if let Some(t) = backend.neon_token() {
         let size = (params.width, params.height);
         let weights = (params.coeffs, params.reads_luma());
-        if let (Some(chroma), Some(output)) = (T::u16_table(chroma), O::u16_samples_mut(output)) {
+        if let (Some(chroma), Some(output)) = (T::u16_table(chroma), O::u16_slice_mut(output)) {
             let output = (output, params.output_stride);
             return neon::filter_block(t, output, size, chroma, luma, weights, max_sample);
         }
-        if let (Some(chroma), Some(output)) = (T::u8_table(chroma), O::u8_samples_mut(output)) {
+        if let (Some(chroma), Some(output)) = (T::u8_table(chroma), O::u8_slice_mut(output)) {
             let output = (output, params.output_stride);
             return neon::filter_block_bytes(t, output, size, chroma, luma, weights, max_sample);
         }
@@ -1124,49 +1092,54 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     vectors: &avx2::PairVectors,
     max_sample: u16,
 ) -> bool {
-    let reads_luma = params.reads_luma();
-    let window = |r: usize, c: usize| {
-        let chroma = avx2::half_window(chroma.get(r..)?, c)?;
-        let luma = if reads_luma {
-            avx2::half_window(luma_ds.get(r..)?, c)?
-        } else {
-            avx2::NO_HALF_LUMA
+    splot_core::in_scope!(token, {
+        let reads_luma = params.reads_luma();
+        let window = {
+            #[inline(always)]
+            |r: usize, c: usize| {
+                let chroma = avx2::half_window(chroma.get(r..)?, c)?;
+                let luma = if reads_luma {
+                    avx2::half_window(luma_ds.get(r..)?, c)?
+                } else {
+                    avx2::NO_HALF_LUMA
+                };
+                Some((chroma, luma))
+            }
         };
-        Some((chroma, luma))
-    };
-    let columns = [0, params.width - 8];
-    let rows = params.height;
-    let all_present = (0..rows).all(|r| columns.iter().all(|&c| window(r, c).is_some()));
-    let output_fits = output.len() >= (rows - 1) * params.output_stride + params.width;
-    if !all_present || !output_fits {
-        return false;
-    }
-    for first in (0..rows).step_by(2) {
-        let second = (first + 1).min(rows - 1);
-        for c in columns {
-            let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
-                return false;
-            };
-            let values = S::filter8x2(
-                token,
-                [&a.0, &b.0],
-                [&a.1, &b.1],
-                vectors,
-                reads_luma,
-                max_sample,
-            );
-            let (low, high) = values.split_at(8);
-            O::write_lanes::<8>(
-                &mut output[first * params.output_stride + c..][..8],
-                low.try_into().unwrap_or([0; 8]),
-            );
-            O::write_lanes::<8>(
-                &mut output[second * params.output_stride + c..][..8],
-                high.try_into().unwrap_or([0; 8]),
-            );
+        let columns = [0, params.width - 8];
+        let rows = params.height;
+        let all_present = (0..rows).all(|r| columns.iter().all(|&c| window(r, c).is_some()));
+        let output_fits = output.len() >= (rows - 1) * params.output_stride + params.width;
+        if !all_present || !output_fits {
+            return false;
         }
-    }
-    true
+        for first in (0..rows).step_by(2) {
+            let second = (first + 1).min(rows - 1);
+            for c in columns {
+                let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
+                    return false;
+                };
+                let values = S::filter8x2(
+                    token,
+                    [&a.0, &b.0],
+                    [&a.1, &b.1],
+                    vectors,
+                    reads_luma,
+                    max_sample,
+                );
+                let (low, high) = values.split_at(8);
+                O::write_lanes::<8>(
+                    &mut output[first * params.output_stride + c..][..8],
+                    low.try_into().unwrap_or([0; 8]),
+                );
+                O::write_lanes::<8>(
+                    &mut output[second * params.output_stride + c..][..8],
+                    high.try_into().unwrap_or([0; 8]),
+                );
+            }
+        }
+        true
+    })
 }
 
 /// [`filter_chroma_rows`] for a block narrower than 16 samples: 8-lane

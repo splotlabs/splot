@@ -40,11 +40,6 @@ pub(crate) enum CoeffSignReadSource {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffSignReadInput {
-    pub(crate) source: CoeffSignReadSource,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CoeffSignSourceDeriveConfig<'a> {
     pub(crate) plane: usize,
     pub(crate) plane_type: usize,
@@ -69,31 +64,6 @@ impl CoeffSignSourceDeriveConfig<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoeffSignReadSymbol {
-    None,
-    Cdf,
-    SignBit,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffSignRead {
-    symbol: CoeffSignReadSymbol,
-    sign: bool,
-}
-
-impl CoeffSignRead {
-    #[must_use]
-    pub(crate) const fn symbol(self) -> CoeffSignReadSymbol {
-        self.symbol
-    }
-
-    #[must_use]
-    pub(crate) const fn sign(self) -> bool {
-        self.sign
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CoeffSignReadError {
     #[error("coefficient sign literal read failed: {source}")]
@@ -108,19 +78,7 @@ pub(crate) enum CoeffSignReadError {
     reason = "per-coefficient decode helper; the encoder facade is a second caller"
 )]
 #[inline(always)]
-pub(crate) fn derive_nonzero_coeff_sign_input(
-    entry: CoeffScanEntry,
-    level: u32,
-    config: CoeffSignSourceDeriveConfig<'_>,
-) -> CoeffSignReadInput {
-    CoeffSignReadInput {
-        source: derive_coeff_sign_source(entry, level, config),
-    }
-}
-
-#[expect(clippy::inline_always, reason = "see derive_nonzero_coeff_sign_input")]
-#[inline(always)]
-fn derive_coeff_sign_source(
+pub(crate) fn derive_coeff_sign_source(
     entry: CoeffScanEntry,
     level: u32,
     config: CoeffSignSourceDeriveConfig<'_>,
@@ -162,10 +120,10 @@ fn derive_coeff_sign_source(
 pub(crate) fn read_preflighted_nonzero_coeff_sign(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    input: CoeffSignReadInput,
-) -> Result<CoeffSignRead, CoeffSignReadError> {
-    let (symbol, sign) = match input.source {
-        CoeffSignReadSource::None => (CoeffSignReadSymbol::None, false),
+    source: CoeffSignReadSource,
+) -> Result<bool, CoeffSignReadError> {
+    Ok(match source {
+        CoeffSignReadSource::None => false,
         CoeffSignReadSource::Cdf(selector) => {
             #[cfg(feature = "block-evidence")]
             if symbols.observes_entropy() {
@@ -179,9 +137,9 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
                     ],
                 ));
             }
-            let rows = row_at(cdfs.block_rows_mut().dc_sign(), selector.plane_type);
+            let rows = row_at(cdfs.coeff_rows_mut().dc_sign(), selector.plane_type);
             let row = row_at(row_at(rows, selector.group), selector.ctx);
-            (CoeffSignReadSymbol::Cdf, read_row(symbols, row) != 0)
+            read_row(symbols, row) != 0
         }
         CoeffSignReadSource::SignBit => {
             #[cfg(feature = "block-evidence")]
@@ -192,14 +150,12 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
                     [0; 3],
                 ));
             }
-            let bit = symbols
+            symbols
                 .read_literal(1)
                 .map_err(|source| CoeffSignReadError::LiteralRead { source })?
-                != 0;
-            (CoeffSignReadSymbol::SignBit, bit)
+                != 0
         }
-    };
-    Ok(CoeffSignRead { symbol, sign })
+    })
 }
 
 #[cfg(test)]

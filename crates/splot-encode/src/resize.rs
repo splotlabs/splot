@@ -6,7 +6,7 @@
 
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSize, ReferencePlaneView, SubpelPredictParams,
-    subpel_predict_block_strided_into,
+    subpel_predict_block_strided_into_with,
 };
 
 use crate::config::Config;
@@ -61,6 +61,9 @@ fn resample(
             source: Box::new(source),
         })
     };
+    let backend = crate::simd_backend().ok_or(Error::Unsupported {
+        what: "SIMD backend",
+    })?;
     let mut out = vec![0; to.width() * to.height()];
     for y in (0..to.height()).step_by(TILE) {
         for x in (0..to.width()).step_by(TILE) {
@@ -79,8 +82,14 @@ fn resample(
                 bit_depth,
             };
             let at = y * to.width() + x;
-            subpel_predict_block_strided_into(&reference, &params, &mut out[at..], to.width())
-                .map_err(failed)?;
+            subpel_predict_block_strided_into_with(
+                backend,
+                &reference,
+                &params,
+                &mut out[at..],
+                to.width(),
+            )
+            .map_err(failed)?;
         }
     }
     Ok(out)

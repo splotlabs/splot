@@ -83,6 +83,11 @@ pub(crate) struct PlaneFacts {
 }
 
 impl PlaneFacts {
+    pub(super) fn capacity_bytes(&self) -> usize {
+        (self.keys.capacity() + self.info.capacity() + self.qindex.capacity())
+            .saturating_mul(size_of::<u16>())
+    }
+
     /// Marks every cell of a `rows` by `cols` plane uncovered.
     pub(super) fn reset(
         &mut self,
@@ -100,6 +105,8 @@ impl PlaneFacts {
 
     /// The keys, info and `qindex` of the `len` cells from column `from` of
     /// cell row `row`.
+    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[inline(always)]
     pub(super) fn row(&self, row: usize, from: usize, len: usize) -> Option<[&[u16]; 3]> {
         let start = row.checked_mul(self.stride)?.checked_add(from)?;
         let cells = start..start.checked_add(len)?;
@@ -119,6 +126,9 @@ impl PlaneFacts {
         extent: (usize, usize),
         sub: (usize, usize),
     ) {
+        if records.is_empty() {
+            return;
+        }
         match sub {
             (0, 0) => self.paint_subsampled(records, extent, (0, 0)),
             (1, 1) => self.paint_subsampled(records, extent, (1, 1)),

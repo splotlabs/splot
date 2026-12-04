@@ -417,6 +417,27 @@ impl<'a> BitReader<'a> {
         Ok(BitReader::new(slice, base))
     }
 
+    /// Visits opaque bytes without changing the bit-read semantics of a short
+    /// or unaligned field.
+    pub(crate) fn read_raw_bytes(
+        &mut self,
+        n: usize,
+        mut consume: impl FnMut(usize, u8),
+    ) -> Result<()> {
+        if self.is_byte_aligned()
+            && let Ok(bytes) = self.take_bytes(n)
+        {
+            for (index, &byte) in bytes.data.iter().enumerate() {
+                consume(index, byte);
+            }
+        } else {
+            for index in 0..n {
+                consume(index, self.read_bits_u8(8)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Parses AV2 `byte_alignment()` and validates all alignment bits are zero
     /// (AV2 v1.0.0 § 5.2.4 / § 6.2.4).
     ///
@@ -493,6 +514,18 @@ mod tests {
             reader.read_bits(1),
             Err(Error::UnexpectedEof { .. })
         ));
+    }
+
+    #[test]
+    fn raw_bytes_from_an_unaligned_field_preserve_the_next_bit() {
+        let mut reader = BitReader::new(&[0xF1, 0x23, 0x45], ByteOffset::new(0));
+        assert_eq!(reader.read_bits_u8(4).unwrap(), 0xF);
+        let mut field = [0; 2];
+        reader
+            .read_raw_bytes(field.len(), |i, byte| field[i] = byte)
+            .unwrap();
+        assert_eq!(field, [0x12, 0x34]);
+        assert_eq!(reader.read_bits_u8(4).unwrap(), 5);
     }
 
     #[test]

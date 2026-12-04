@@ -77,9 +77,11 @@ fn published_rows(
     mv: MotionVector,
     reach: ListReach,
 ) -> Option<u32> {
+    let scalings = PlaneScaling::of_reference_planes(frame, frame.coded_luma_size());
     block_published_rows(
         frame,
         frame,
+        &scalings,
         block.motion_compensation_rect(),
         block.predict_chroma,
         mv,
@@ -122,8 +124,8 @@ fn prediction_luma_rows(
             start_y: scaling.start_y,
             step_x: scaling.step_x,
             step_y: scaling.step_y,
-            first_x: scaling.first_x,
-            first_y: scaling.first_y,
+            first_x: 0,
+            first_y: 0,
             last_x: scaling.last_x,
             last_y: scaling.last_y,
             bit_depth: frame.bit_depth(),
@@ -172,10 +174,12 @@ fn a_cropped_reference_gate_uses_the_full_storage_origin() {
     let reference = cropped_info(FRAME_WIDTH, FRAME_HEIGHT, 8);
     let block = placed(64, 64, 0);
 
+    let scalings = PlaneScaling::of_reference_planes(reference, frame.coded_luma_size());
     assert_eq!(
         block_published_rows(
             frame,
             reference,
+            &scalings,
             block.motion_compensation_rect(),
             block.predict_chroma,
             block.block.mv,
@@ -192,11 +196,13 @@ fn a_cropped_reference_gate_keeps_the_bawp_template_origin() {
     let reference = cropped_info(FRAME_WIDTH, FRAME_HEIGHT, 8);
     let block = placed(64, 8, 8 * 40);
     let bawp = 200;
+    let scalings = PlaneScaling::of_reference_planes(reference, frame.coded_luma_size());
 
     assert_eq!(
         block_published_rows(
             frame,
             reference,
+            &scalings,
             block.motion_compensation_rect(),
             block.predict_chroma,
             block.block.mv,
@@ -270,7 +276,18 @@ fn a_tip_batch_waits_for_its_first_candidate_over_the_whole_rectangle() {
         None,
         None,
         None,
-    ];
+    ]
+    .map(|slot| {
+        slot.map(|slot| {
+            (
+                slot,
+                Some(PlaneScaling::of_reference_planes(
+                    slot.info(),
+                    frame.coded_luma_size(),
+                )),
+            )
+        })
+    });
     let gate = RowReferenceGate {
         lists,
         settle: PixelReferenceGate {
@@ -345,10 +362,12 @@ fn a_scaled_warped_list_stays_unboundable() {
     let reference = info(FRAME_WIDTH / 2, FRAME_HEIGHT / 2);
     let block = placed(64, 64, 0);
 
+    let scalings = PlaneScaling::of_reference_planes(reference, frame.coded_luma_size());
     assert_eq!(
         block_published_rows(
             frame,
             reference,
+            &scalings,
             block.motion_compensation_rect(),
             block.predict_chroma,
             MotionVector::ZERO,

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The open-loop motion search kernels over 8-bit planes: the 8x8 SADs of a
-//! block grid at four horizontal positions, the 2x2 sums that build larger
-//! blocks from them, the per-block best of four positions, and the 2x2
-//! mean that halves a plane.
+//! Motion search kernels. The open-loop search uses 8-bit planes for block
+//! SADs and comparisons at four horizontal positions. The closed-loop search
+//! halves 8-bit and 10-bit luma planes with rounded 2×2 means.
 //!
 //! The SIMD forms keep one SAD lane per position. An 8x8 SAD of `u8` samples
 //! is at most `64 * 255`, so a `u16` row accumulator cannot overflow; sums
@@ -241,6 +240,27 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Rounded 2×2 means for closed-loop motion search. Each input sample is at
+/// most 1023. Repeat the last column when the width is odd.
+pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
+    dispatch!(Level::baseline(), simd => {
+        for ((a, b), dst) in top.chunks(16).zip(bottom.chunks(16)).zip(out.chunks_mut(8)) {
+            let pairs = |row: &[u16]| {
+                let lanes = if row.len() == 16 {
+                    u16x16::from_slice(simd, row)
+                } else {
+                    u16x16::from_fn(simd, |i| row[i.min(row.len() - 1)])
+                };
+                let (lo, hi) = lanes.split();
+                let (even, odd) = lo.deinterleave(hi);
+                even + odd
+            };
+            let means = (pairs(a) + pairs(b) + 2) >> 2;
+            dst.copy_from_slice(&means.as_slice()[..dst.len()]);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -299,6 +319,22 @@ mod tests {
             keep_best_scalar(&values, mv, &mut scalar);
             keep_best_simd(&values, mv, &mut simd);
             prop_assert_eq!(scalar, simd);
+        }
+
+        #[test]
+        fn rounded_half_matches_scalar(
+            rows in prop::collection::vec(
+                prop_oneof![Just((0, 0)), Just((1023, 1023)), (0u16..=1023, 0u16..=1023)], 1..66,
+            ),
+        ) {
+            let (top, bottom): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
+            let mut out = vec![0; rows.len().div_ceil(2)];
+            rounded_half_row(&top, &bottom, &mut out);
+            for (value, columns) in out.iter().zip(rows.chunks(2)) {
+                let (a, b) = columns[0];
+                let (c, d) = columns[columns.len() - 1];
+                prop_assert_eq!(*value, (a + b + c + d + 2) / 4);
+            }
         }
 
         /// Rows of any length, `top` and `bottom` of different lengths.

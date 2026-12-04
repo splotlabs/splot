@@ -16,8 +16,9 @@ use clap::Args;
 use splot_core::headers::atlas_segment::AtlasModeInfo;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::{
-    AtlasCompositor, AtlasLayout, DataProps, DecodeLimitThreshold, DecodeLimits, Decoder,
-    DecoderSettings, Picture, PictureSamples, PlaneId, SendStatus, ThreadCount,
+    AtlasCompositor, AtlasLayout, AtlasResamplingFilter, DataProps, DecodeLimitThreshold,
+    DecodeLimits, Decoder, DecoderSettings, Picture, PictureSamples, PlaneId, SendStatus,
+    ThreadCount,
 };
 
 const REORDER_WINDOW: usize = 32;
@@ -36,11 +37,17 @@ pub(crate) struct ComposeArgs {
     /// Select a global atlas by ID when several layouts apply to the same picture.
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=7))]
     atlas_id: Option<u8>,
+    /// Select the presentation resampling filter (any pic-scale ResamplingFunction name such as
+    /// nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or
+    /// catmull-rom).
+    #[arg(long, default_value_t = AtlasResamplingFilter::NEAREST)]
+    filter: AtlasResamplingFilter,
     /// Set the number of decoder threads.
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Set separate byte limits for one decoded frame, all pending pictures, and the canvas with scratch.
-    /// The compositor accepts pictures within a window of 32 input temporal units.
+    /// Set separate byte limits for one decoded frame, all pending pictures, and the compositor
+    /// workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures
+    /// within a window of 32 input temporal units.
     #[arg(long, default_value = "268435456")]
     max_bytes: NonZeroU64,
 }
@@ -58,7 +65,7 @@ pub(crate) fn run(args: &ComposeArgs) -> Result<ExitCode> {
         super::decode::read_external_atlases(&args.external_atlas)?,
     )?;
     let mut output = CompositeOutput {
-        compositor: AtlasCompositor::new(limits),
+        compositor: AtlasCompositor::new(limits).with_resampling_filter(args.filter),
         atlas_id: args.atlas_id,
         pending: VecDeque::new(),
         retained_bytes: 0,

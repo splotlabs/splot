@@ -480,14 +480,16 @@ impl TileCoeffContextState {
         let (cols, rows) = (self.plane_cols[plane], self.plane_rows[plane]);
         let x4 = local_context_coordinate("above", x4, self.plane_col_origins[plane], cols)?;
         let y4 = local_context_coordinate("left", y4, self.plane_row_origins[plane], rows)?;
+        let above = edge_clamped_range("above", x4, w4, cols)?;
+        let left = edge_clamped_range("left", y4, h4, rows)?;
         Ok(CoeffBlockLines {
-            plane,
-            above: edge_clamped_range("above", x4, w4, cols)?,
-            left: edge_clamped_range("left", y4, h4, rows)?,
             x4,
             y4,
+            above_end: above.end,
+            left_end: left.end,
             w4,
             h4,
+            plane,
         })
     }
 
@@ -500,9 +502,9 @@ impl TileCoeffContextState {
         let (above, left) = (&self.above[plane], &self.left[plane]);
         [
             above
-                .get(lines.above.clone())
+                .get(lines.x4..lines.above_end)
                 .map_or(0, crate::support::or_mi_run),
-            left.get(lines.left.clone())
+            left.get(lines.y4..lines.left_end)
                 .map_or(0, crate::support::or_mi_run),
         ]
     }
@@ -514,10 +516,10 @@ impl TileCoeffContextState {
         let plane = lines.plane.min(PLANE_COUNT - 1);
         let value = level | dc_category << DC_CATEGORY_SHIFT;
         for (line, range) in [
-            (&mut self.above[plane], &lines.above),
-            (&mut self.left[plane], &lines.left),
+            (&mut self.above[plane], lines.x4..lines.above_end),
+            (&mut self.left[plane], lines.y4..lines.left_end),
         ] {
-            if let Some(run) = line.get_mut(range.clone()) {
+            if let Some(run) = line.get_mut(range) {
                 crate::support::fill_mi_run(run, value);
             }
         }
@@ -553,49 +555,41 @@ impl TileCoeffContextState {
         let plane = validate_plane(input.plane)?;
         validate_subsampling("x", input.sub_x)?;
         validate_subsampling("y", input.sub_y)?;
+        let col_origin = self.plane_col_origins[plane];
+        let row_origin = self.plane_row_origins[plane];
+        let cols = self.plane_cols[plane];
+        let rows = self.plane_rows[plane];
         let above_start = local_context_coordinate(
             "above reset",
             shifted(input.c, input.sub_x)?,
-            self.plane_col_origins[plane],
-            self.plane_cols[plane],
+            col_origin,
+            cols,
         )?;
         let left_start = local_context_coordinate(
             "left reset",
             shifted(input.r, input.sub_y)?,
-            self.plane_row_origins[plane],
-            self.plane_rows[plane],
+            row_origin,
+            rows,
         )?;
         let above_unshifted_end = checked_coordinate_add("column", input.c, input.w4)?;
         let left_unshifted_end = checked_coordinate_add("row", input.r, input.h4)?;
-        let above_end = shifted(above_unshifted_end, input.sub_x)?
-            .saturating_sub(self.plane_col_origins[plane]);
-        let left_end =
-            shifted(left_unshifted_end, input.sub_y)?.saturating_sub(self.plane_row_origins[plane]);
-        let above = edge_clamped_existing_range(
-            "above reset",
-            above_start,
-            above_end,
-            self.plane_cols[plane],
-        )?;
-        let left = edge_clamped_existing_range(
-            "left reset",
-            left_start,
-            left_end,
-            self.plane_rows[plane],
-        )?;
+        let above_end = shifted(above_unshifted_end, input.sub_x)?.saturating_sub(col_origin);
+        let left_end = shifted(left_unshifted_end, input.sub_y)?.saturating_sub(row_origin);
+        let above = edge_clamped_existing_range("above reset", above_start, above_end, cols)?;
+        let left = edge_clamped_existing_range("left reset", left_start, left_end, rows)?;
         Ok((plane, above, left))
     }
 }
 
 /// A transform block's checked spans of its plane's context lines, with
 /// its tile-local 4x4 origin and its 4x4 extent.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CoeffBlockLines {
     pub(crate) plane: usize,
-    above: Range<usize>,
-    left: Range<usize>,
     pub(crate) x4: usize,
     pub(crate) y4: usize,
+    above_end: usize,
+    left_end: usize,
     pub(crate) w4: usize,
     pub(crate) h4: usize,
 }

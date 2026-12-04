@@ -117,6 +117,7 @@ pub(crate) struct FrameProductWriters {
     frame_cdfs: Option<Arc<FrameCdfSubset>>,
     ccso_grid: Option<Arc<CcsoUnitGrid>>,
     segment_ids: Option<Arc<FrameSegmentIdMap>>,
+    segment_id_pool: Option<Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
     settled: bool,
 }
 
@@ -152,6 +153,7 @@ impl FrameProducts {
             frame_cdfs,
             ccso_grid,
             segment_ids,
+            segment_id_pool: None,
             settled: false,
         })
     }
@@ -166,6 +168,16 @@ impl FrameProductWriters {
     pub(crate) fn fresh() -> Option<Self> {
         FrameProducts::default().claim()
     }
+    pub(crate) fn set_segment_id_pool(
+        &mut self,
+        pool: Arc<crate::support::decode_buffers::SegmentIdCellPool>,
+    ) {
+        if let Some(map) = self.segment_ids.as_mut().and_then(Arc::get_mut) {
+            map.set_cell_pool(pool.clone());
+        }
+        self.segment_id_pool = Some(pool);
+    }
+
     pub(crate) fn handles(&self) -> FrameProducts {
         self.handles.clone()
     }
@@ -188,21 +200,20 @@ impl FrameProductWriters {
     ) -> crate::Result<Option<&mut FrameSegmentIdMap>> {
         if !enabled {
             match self.segment_ids.as_mut().and_then(Arc::get_mut) {
-                Some(map) => *map = FrameSegmentIdMap::default(),
-                None => self.segment_ids = Some(Arc::default()),
+                Some(map) => map.clear_empty(),
+                None => {
+                    self.segment_ids = Some(Arc::new(FrameSegmentIdMap::empty_pooled(
+                        self.segment_id_pool.clone(),
+                    )));
+                }
             }
             return Ok(None);
         }
-        if self.segment_ids.is_none() {
-            self.segment_ids = Some(Arc::new(super::block::frame_segment_id_map(
-                mi_rows, mi_cols,
-            )?));
-        }
-        let output = Arc::get_mut(
-            self.segment_ids
-                .as_mut()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
-        )
+        let output = Arc::get_mut(self.segment_ids.get_or_insert_with(|| {
+            Arc::new(FrameSegmentIdMap::empty_pooled(
+                self.segment_id_pool.clone(),
+            ))
+        }))
         .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         output
             .reset(mi_rows, mi_cols)
@@ -214,17 +225,11 @@ impl FrameProductWriters {
         &mut self,
         previous: &FrameSegmentIdMap,
     ) -> crate::Result<()> {
-        if self.segment_ids.is_none() {
-            let (mi_rows, mi_cols) = previous.dimensions();
-            self.segment_ids = Some(Arc::new(super::block::frame_segment_id_map(
-                mi_rows, mi_cols,
-            )?));
-        }
-        let output = Arc::get_mut(
-            self.segment_ids
-                .as_mut()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
-        )
+        let output = Arc::get_mut(self.segment_ids.get_or_insert_with(|| {
+            Arc::new(FrameSegmentIdMap::empty_pooled(
+                self.segment_id_pool.clone(),
+            ))
+        }))
         .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         output
             .copy_from(previous)

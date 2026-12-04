@@ -36,3 +36,5 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Pinned pic-scale 0.7.14 + upstream PRs #175/#176 until 0.7.15 ships on crates.io (#2150).
+allow-git = ["https://github.com/bartekplus/pic-scale"]

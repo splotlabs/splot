@@ -9,29 +9,123 @@
 //! before § 8.3 syntax-element CDF selection, tile CDF bank ownership,
 //! `decode_tile()`, reconstruction, and encoder range writing.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Avx2;
-
 #[cfg(feature = "entropy-observation")]
 #[path = "symbol_observation.rs"]
 mod observation;
-#[cfg(target_arch = "aarch64")]
-use fearless_simd::Neon;
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "popcnt"),
+    target_arch = "aarch64"
+))]
+use fearless_simd::Simd;
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::SimdMask;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use fearless_simd::{
-    Bytes, Level, Select, Simd, SimdBase, SimdInt, SimdInto, i16x8, mask16x8, u16x8, u64x2,
-};
+use fearless_simd::{Bytes, Select, SimdBase, SimdInt, i16x8, mask16x8, u16x8, u64x2};
 #[cfg(feature = "entropy-observation")]
 pub use observation::*;
 
-/// The token of the lane reads: AVX2 on x86-64, NEON on AArch64.
-#[cfg(target_arch = "x86_64")]
-type LaneToken = Avx2;
-/// The token of the lane reads: AVX2 on x86-64, NEON on AArch64.
+/// The token of the lane reads, from the build floor: AVX2 where the floor
+/// has every feature of `fearless_simd`'s AVX2 level, SSE2 on any other
+/// x86-64 floor, NEON on AArch64. The lanes are 128 bits wide, so every
+/// x86-64 floor runs them without a runtime selection.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "bmi1",
+    target_feature = "bmi2",
+    target_feature = "cmpxchg16b",
+    target_feature = "f16c",
+    target_feature = "fma",
+    target_feature = "fxsr",
+    target_feature = "lzcnt",
+    target_feature = "movbe",
+    target_feature = "popcnt",
+    target_feature = "xsave"
+))]
+mod lanes {
+    use fearless_simd::{Avx2, Level, SimdBase, SimdInto, i16x8};
+
+    pub(super) type Token = Avx2;
+
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub(super) fn token() -> Option<Token> {
+        Level::baseline().as_avx2()
+    }
+
+    fearless_simd::kernel!(
+        /// `(range7 * b) >> 16` in each lane, the signed high half of the
+        /// product (`pmulhw`).
+        #[inline]
+        pub(super) fn mul_high(token: Avx2, range7: u16, b: i16x8<Avx2>) -> i16x8<Avx2> {
+            let a = i16x8::splat(token, range7 as i16);
+            core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
+        }
+    );
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "cmpxchg16b",
+        target_feature = "f16c",
+        target_feature = "fma",
+        target_feature = "fxsr",
+        target_feature = "lzcnt",
+        target_feature = "movbe",
+        target_feature = "popcnt",
+        target_feature = "xsave"
+    ))
+))]
+mod lanes {
+    use fearless_simd::{Level, SimdBase, SimdInto, Sse2, i16x8};
+
+    pub(super) type Token = Sse2;
+
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub(super) fn token() -> Option<Token> {
+        Level::baseline().as_sse2()
+    }
+
+    fearless_simd::kernel!(
+        /// `(range7 * b) >> 16` in each lane, the signed high half of the
+        /// product (`pmulhw`).
+        #[inline]
+        pub(super) fn mul_high(token: Sse2, range7: u16, b: i16x8<Sse2>) -> i16x8<Sse2> {
+            let a = i16x8::splat(token, range7 as i16);
+            core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
+        }
+    );
+}
 #[cfg(target_arch = "aarch64")]
-type LaneToken = Neon;
+mod lanes {
+    use fearless_simd::{Level, Neon, SimdInto, i16x8};
+
+    pub(super) type Token = Neon;
+
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub(super) fn token() -> Option<Token> {
+        Level::baseline().as_neon()
+    }
+
+    fearless_simd::kernel!(
+        /// `(range7 * b) >> 16` in each lane, as `sqdmulh` of `range7 / 2`:
+        /// `range7` is even and below `2^15`, so the doubled product is exact
+        /// and never saturates.
+        #[inline]
+        pub(super) fn mul_high(token: Neon, range7: u16, b: i16x8<Neon>) -> i16x8<Neon> {
+            use core::arch::aarch64::{vdupq_n_s16, vqdmulhq_s16};
+            debug_assert!(range7.is_multiple_of(2) && range7 < 1 << 15);
+            vqdmulhq_s16(vdupq_n_s16((range7 >> 1) as i16), b.into()).simd_into(token)
+        }
+    );
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use lanes::{Token as LaneToken, mul_high, token as lane_token};
 
 use crate::bitio::be_window;
 use crate::error::{Error, Result, SymbolCdfErrorKind, SymbolDecoderErrorKind};
@@ -220,52 +314,6 @@ fn adapt_row_lanes(
     }
 }
 
-/// The lane token of this target, bound directly so the hot reads inline.
-#[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn lane_token() -> Option<LaneToken> {
-    Level::baseline().as_avx2()
-}
-
-/// The lane token of this target, bound directly so the hot reads inline.
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn lane_token() -> Option<LaneToken> {
-    Level::baseline().as_neon()
-}
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    /// The signed high half of each lane product (`pmulhw`).
-    #[inline]
-    fn mul_high_avx2(token: Avx2, a: i16x8<Avx2>, b: i16x8<Avx2>) -> i16x8<Avx2> {
-        core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
-    }
-);
-
-/// `(range7 * b) >> 16` in each lane, the signed high half of the product.
-#[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-fn mul_high(token: LaneToken, range7: u16, b: i16x8<LaneToken>) -> i16x8<LaneToken> {
-    mul_high_avx2(token, i16x8::splat(token, range7 as i16), b)
-}
-
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
-    /// `(range7 * b) >> 16` in each lane, as `sqdmulh` of `range7 / 2`:
-    /// `range7` is even and below `2^15`, so the doubled product is exact
-    /// and never saturates.
-    #[inline]
-    fn mul_high(token: Neon, range7: u16, b: i16x8<Neon>) -> i16x8<Neon> {
-        use core::arch::aarch64::{vdupq_n_s16, vqdmulhq_s16};
-        debug_assert!(range7.is_multiple_of(2) && range7 < 1 << 15);
-        vqdmulhq_s16(vdupq_n_s16((range7 >> 1) as i16), b.into()).simd_into(token)
-    }
-);
-
 /// The shift of the § 8.2.6 use count in the adaptation state `cdf[N - 1]`,
 /// whose low bits hold the `Para_Adjustment_List` row: `index | count << 7`.
 pub const CDF_COUNT_SHIFT: u32 = 7;
@@ -404,15 +452,19 @@ fn search_lanes<const N: usize>(
     let below = scaled.simd_gt(i16x8::splat(token, threshold));
     if N <= 4 {
         let word = |lanes: i16x8<LaneToken>| lanes.bitcast::<u64x2<LaneToken>>().as_array()[0];
-        let mask = word(token.to_vector_mask16x8(below));
-        let shift = mask.count_ones();
+        #[cfg(any(not(target_arch = "x86_64"), target_feature = "popcnt"))]
+        let shift = word(token.to_vector_mask16x8(below)).count_ones();
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+        let shift = 16 * bits_set(below.to_bitmask() & 0xf);
         let low = word(boundaries.bitcast());
         let cur = low.wrapping_shr(shift) as u16;
         let prev = ((low << 16) | u64::from(range)).wrapping_shr(shift) as u16;
         return (shift >> 4, cur, prev, below);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "popcnt"))]
     let above = below.to_bitmask().count_ones();
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+    let above = bits_set(below.to_bitmask());
     // NEON has no `movemask`: one across-lane add of the `-1` lanes counts them.
     #[cfg(target_arch = "aarch64")]
     let above = u32::from(
@@ -424,6 +476,16 @@ fn search_lanes<const N: usize>(
     boundaries.store_slice(&mut lanes[1..]);
     let symbol = above as usize & 7;
     (above, lanes[symbol + 1], lanes[symbol], below)
+}
+
+/// `count_ones` of a lane bitmask of at most eight lanes on an x86-64 floor
+/// without `popcnt`: each nibble's count from one constant.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+#[inline(always)]
+fn bits_set(bits: u64) -> u32 {
+    const NIBBLE_COUNTS: u64 = 0x4332_3221_3221_2110;
+    let nibble = |shift: u64| ((NIBBLE_COUNTS >> (4 * ((bits >> shift) & 0xf))) & 0xf) as u32;
+    nibble(0) + nibble(4)
 }
 
 /// The lane count [`load_row_lanes`] reads for an `N`-ary row.
@@ -726,6 +788,56 @@ const SV_SHIFT: u32 = 48;
 /// Buffered future bits kept below the `SymbolValue` window after a refill.
 const DIF_BUFFER_BITS: i32 = 48;
 
+/// Owned arithmetic state of a paused [`SymbolDecoder`], detached from its
+/// tile payload slice so it can be stored across scheduler yields.
+#[derive(Clone, Debug)]
+pub struct SymbolDecoderState {
+    base: ByteOffset,
+    dif: u64,
+    buffered: i32,
+    fed_bits: u64,
+    range_hi: u32,
+    payload_bits: i64,
+    payload_addr: usize,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+    frame_symbol_count: u64,
+    config: SymbolDecoderConfig,
+}
+
+impl SymbolDecoderState {
+    /// Reattaches this paused state to the tile payload slice it started with.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidSymbolDecoderState`] if `tile_payload` does not
+    /// match the payload slice recorded when the decoder was detached.
+    pub fn into_decoder(self, tile_payload: &[u8]) -> Result<SymbolDecoder<'_>> {
+        let payload_bits = symbol_max_bits_for_len(tile_payload.len(), self.base)? + 15;
+        if payload_bits != self.payload_bits || tile_payload.as_ptr().addr() != self.payload_addr {
+            return Err(state_error_at(
+                self.base,
+                total_bits(tile_payload.len()),
+                SymbolDecoderErrorKind::InvalidArithmeticRange,
+            ));
+        }
+        Ok(SymbolDecoder {
+            data: tile_payload,
+            base: self.base,
+            dif: self.dif,
+            buffered: self.buffered,
+            fed_bits: self.fed_bits,
+            range_hi: self.range_hi,
+            payload_bits: self.payload_bits,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+            frame_symbol_count: self.frame_symbol_count,
+            config: self.config,
+            #[cfg(feature = "entropy-observation")]
+            observer: None,
+            #[cfg(feature = "entropy-observation")]
+            observe_entropy: false,
+        })
+    }
+}
+
 /// Bounded AV2 § 8.2 symbol decoder over one tile payload byte slice.
 ///
 /// The arithmetic state lives in `dif`: bits `[63:48]` hold the AV2
@@ -748,6 +860,7 @@ pub struct SymbolDecoder<'a> {
     /// `8 * sz`; `SymbolMaxBits` is derived from it (see
     /// [`Self::symbol_max_bits`]) instead of being updated on every read.
     payload_bits: i64,
+    #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
     config: SymbolDecoderConfig,
     #[cfg(feature = "entropy-observation")]
@@ -801,6 +914,7 @@ impl<'a> SymbolDecoder<'a> {
             fed_bits: 63,
             range_hi: SYMBOL_RANGE_INIT << 16,
             payload_bits,
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
             frame_symbol_count: 0,
             config,
             #[cfg(feature = "entropy-observation")]
@@ -830,7 +944,10 @@ impl<'a> SymbolDecoder<'a> {
         self.buffered = decoder.buffered;
         self.fed_bits = decoder.fed_bits;
         self.range_hi = decoder.range_hi;
-        self.frame_symbol_count = decoder.frame_symbol_count;
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
+            self.frame_symbol_count = decoder.frame_symbol_count;
+        }
         result
     }
 
@@ -953,19 +1070,30 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Returns the number of counted frame symbols so far. Only builds with
-    /// debug assertions or the `symbol-count` feature count; the hot decode
-    /// loops skip the counter, so other builds return 0.
+    /// debug assertions or the `symbol-count` feature count, and this crate's
+    /// own tests; the hot decode loops skip the counter, so other builds
+    /// return 0.
     #[must_use]
     pub const fn symbol_count(&self) -> u64 {
-        self.frame_symbol_count
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
+            self.frame_symbol_count
+        }
+        #[cfg(not(any(debug_assertions, test, feature = "symbol-count")))]
+        {
+            0
+        }
     }
 
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     const fn count_symbols(&mut self, n: u64) {
-        if cfg!(any(debug_assertions, feature = "symbol-count")) {
+        #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+        {
             self.frame_symbol_count = self.frame_symbol_count.wrapping_add(n);
         }
+        #[cfg(not(any(debug_assertions, test, feature = "symbol-count")))]
+        let _ = n;
     }
 
     /// Returns the current relative bit position in the tile payload.
@@ -992,12 +1120,30 @@ impl<'a> SymbolDecoder<'a> {
         self.range_hi >> 16
     }
 
+    /// Detaches this decoder from its payload slice so it can be parked and
+    /// later resumed with [`SymbolDecoderState::into_decoder`].
+    #[must_use]
+    pub fn into_state(self) -> SymbolDecoderState {
+        SymbolDecoderState {
+            base: self.base,
+            dif: self.dif,
+            buffered: self.buffered,
+            fed_bits: self.fed_bits,
+            range_hi: self.range_hi,
+            payload_bits: self.payload_bits,
+            payload_addr: self.data.as_ptr().addr(),
+            #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
+            frame_symbol_count: self.frame_symbol_count,
+            config: self.config,
+        }
+    }
+
     /// Returns a lossless checkpoint of the current arithmetic decoder state.
     #[must_use]
     pub fn checkpoint(&self) -> SymbolDecoderCheckpoint {
         SymbolDecoderCheckpoint {
             consumed_bits: self.consumed_bits(),
-            symbol_count: self.frame_symbol_count,
+            symbol_count: self.symbol_count(),
             symbol_max_bits: self.symbol_max_bits(),
             symbol_value: self.symbol_value(),
             symbol_range: self.range(),
@@ -1266,6 +1412,9 @@ impl<'a> SymbolDecoder<'a> {
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub const fn end_bypass_run(&mut self, run: BypassRun) {
+        if run.len == 0 {
+            return;
+        }
         let bits = run.len.saturating_sub(run.left);
         let bits = if bits < BYPASS_RUN_CHUNK_BITS {
             bits
@@ -1547,7 +1696,7 @@ impl<'a> SymbolDecoder<'a> {
 
         Ok(SymbolDecoderSummary {
             consumed_bits: SymbolBitPosition::new(padding_end_position),
-            symbol_count: self.frame_symbol_count,
+            symbol_count: self.symbol_count(),
             trailing_bit_position: SymbolBitPosition::new(trailing_bit_position),
             padding_end_position: SymbolBitPosition::new(padding_end_position),
         })

@@ -24,6 +24,12 @@ pub(crate) struct WarpParamBank {
     current_sb: Option<(usize, usize)>,
 }
 
+impl Default for WarpParamBank {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WarpParamBank {
     pub(crate) fn new() -> Self {
         Self {
@@ -33,6 +39,14 @@ impl WarpParamBank {
             sb_hits: 0,
             current_sb: None,
         }
+    }
+
+    /// Clears the active ring metadata for another tile while keeping the backing array.
+    pub(crate) fn reset(&mut self) {
+        self.sizes.fill(0);
+        self.starts.fill(0);
+        self.sb_hits = 0;
+        self.current_sb = None;
     }
 
     #[inline]

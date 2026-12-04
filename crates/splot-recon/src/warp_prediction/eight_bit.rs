@@ -117,8 +117,8 @@ impl<'a> Window<'a> {
 /// The `Round2(sum, round1)` rows of the section whose source window starts
 /// at `origin`. AVX2 also accepts clipped 8-bit windows of planes at least
 /// sixteen samples wide. Other shapes fall back to the general kernel.
-pub(super) fn section<R: super::WarpRunner, T: ReconSample>(
-    runner: R,
+pub(super) fn section<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
     shear: &Shear,
     projected: &ProjectedCenter,
@@ -129,7 +129,7 @@ pub(super) fn section<R: super::WarpRunner, T: ReconSample>(
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let phases = [projected.sx4, projected.sy4];
     #[cfg(target_arch = "x86_64")]
-    if let Some(token) = runner.avx2_token() {
+    if let Some(token) = backend.avx2_token() {
         let reference = reference.as_u8()?;
         if let Some(origin) = origin {
             let window = Window::new(&reference, origin)?;
@@ -138,12 +138,12 @@ pub(super) fn section<R: super::WarpRunner, T: ReconSample>(
         return avx2::clipped(token, &reference, params, projected, shear, phases, round1);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(token) = runner.neon_token() {
+    if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
         let window = Window::new(&reference, origin?)?;
         return Some(neon::section(token, &window, shear, phases, round1));
     }
-    let _ = (runner, reference, shear, phases, origin, params, round1);
+    let _ = (backend, reference, shear, phases, origin, params, round1);
     None
 }
 
@@ -237,8 +237,8 @@ fn sections(
 ///
 /// Sections start below `2^20`, where every projection is exact in `i64`
 /// and an interior source position fits `i32`.
-pub(super) fn put_row<R: super::WarpRunner, T: ReconSample>(
-    runner: R,
+pub(super) fn put_row<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &Shear,
@@ -273,14 +273,14 @@ pub(super) fn put_row<R: super::WarpRunner, T: ReconSample>(
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let placed = (&projection, shear, sections, stride);
     #[cfg(target_arch = "x86_64")]
-    if let Some(token) = runner.avx2_token() {
+    if let Some(token) = backend.avx2_token() {
         return avx2::put_row(token, &reference, placed, output);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(token) = runner.neon_token() {
+    if let Some(token) = backend.neon_token() {
         return neon::put_row(token, &reference, placed, output);
     }
-    let _ = (runner, placed, output);
+    let _ = (backend, placed, output);
     0
 }
 

@@ -169,3 +169,109 @@ fn raw_regular_tip_counts_toward_frame_candidate_limit() {
         } if source.name() == DecodeLimitName::MaxFramesToDecode
     ));
 }
+
+#[test]
+fn fill_buffer_reuses_keyframe_slot_without_inflating_inter_buffers() {
+    let keyframe_bytes = vec![0xAA; 512 * 1024];
+    let inter_small = vec![0x11; 8 * 1024];
+    let inter_medium = vec![0x22; 12 * 1024];
+    let mut buffers = Vec::new();
+
+    let keyframe = fill_buffer(&mut buffers, &keyframe_bytes);
+    let keyframe_ptr = keyframe.as_ptr();
+    let inter_a = fill_buffer(&mut buffers, &inter_small);
+    let inter_b = fill_buffer(&mut buffers, &inter_small);
+    let inter_c = fill_buffer(&mut buffers, &inter_small);
+    drop(keyframe);
+    drop(inter_a);
+
+    let reused_inter = fill_buffer(&mut buffers, &inter_medium);
+    assert_ne!(reused_inter.as_ptr(), keyframe_ptr);
+
+    let next_keyframe = fill_buffer(&mut buffers, &keyframe_bytes);
+    assert_eq!(next_keyframe.as_ptr(), keyframe_ptr);
+    drop((inter_b, inter_c, reused_inter, next_keyframe));
+
+    let large_slots = buffers
+        .iter()
+        .filter(|buf| buf.capacity() >= keyframe_bytes.len())
+        .count();
+    assert_eq!(large_slots, 1);
+
+    let overlap_a = fill_buffer(&mut buffers, &keyframe_bytes);
+    let overlap_b = fill_buffer(&mut buffers, &keyframe_bytes);
+    drop((overlap_a, overlap_b));
+    let _small = fill_buffer(&mut buffers, &inter_small);
+    let retained_large = buffers
+        .iter()
+        .filter(|buf| buf.capacity() >= keyframe_bytes.len())
+        .count();
+    assert_eq!(retained_large, 1);
+}
+
+#[test]
+fn two_slot_oversized_pool_trims_excess_on_small_fill() {
+    let keyframe = vec![0xAA; 512 * 1024];
+    let inter = vec![0x11; 8 * 1024];
+    let mut buffers = Vec::new();
+
+    let first = fill_buffer(&mut buffers, &keyframe);
+    let second = fill_buffer(&mut buffers, &keyframe);
+    assert_eq!(buffers.len(), 2);
+    drop((first, second));
+
+    let live_small = fill_buffer(&mut buffers, &inter);
+    assert_eq!(
+        buffers
+            .iter()
+            .filter(|buf| buf.capacity() >= keyframe.len())
+            .count(),
+        1
+    );
+    drop(live_small);
+}
+
+#[test]
+fn reader_units_bounds_oversized_keyframe_buffers_during_inter_frames() {
+    let keyframe = vec![0x01; 512 * 1024];
+    let inter = vec![0x01; 128];
+    let mut input = Vec::new();
+    write_ivf_header(&mut input, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 7)).unwrap();
+    write_ivf_frame(&mut input, 0, &keyframe).unwrap();
+    write_ivf_frame(&mut input, 1, &keyframe).unwrap();
+    write_ivf_frame(&mut input, 2, &inter).unwrap();
+    write_ivf_frame(&mut input, 3, &inter).unwrap();
+    write_ivf_frame(&mut input, 4, &keyframe).unwrap();
+    write_ivf_frame(&mut input, 5, &inter).unwrap();
+    write_ivf_frame(&mut input, 6, &inter).unwrap();
+
+    let mut source = ReaderUnits::new(input.as_slice(), DecodeLimits::unlimited());
+    let mut buffers = Vec::new();
+    let mut previous = None;
+    while let Some(unit) = source.next_unit(&mut buffers).unwrap() {
+        drop(previous.replace(unit));
+    }
+    drop(previous);
+    let retained_oversized = buffers
+        .iter()
+        .filter(|buf| buf.capacity() >= keyframe.len())
+        .count();
+    assert!(retained_oversized <= 1);
+}
+
+#[test]
+fn input_scratch_trim_idle_drops_extra_oversized_buffers_after_drain() {
+    let keyframe = vec![0xAA; 512 * 1024];
+    let mut scratch = InputScratch::default();
+    let live_a = fill_buffer(&mut scratch.records, &keyframe);
+    let live_b = fill_buffer(&mut scratch.records, &keyframe);
+    assert_eq!(scratch.records.len(), 2);
+    drop((live_a, live_b));
+    scratch.trim_idle();
+    let oversized = scratch
+        .records
+        .iter()
+        .filter(|buf| buf.capacity() >= keyframe.len())
+        .count();
+    assert_eq!(oversized, 1);
+}

@@ -4432,7 +4432,7 @@ module = "crates/splot-encode/src/y4m.rs"
 change_id = "encoder-y4m-input"
 owner = "encoder"
 risk = "medium"
-notes = "Input format plumbing; not normative AV2 syntax. Y4mReader streams YUV4MPEG2 over any Read: W/H/F/I/A/C tags, XYSCSS fallback, 420jpeg/420mpeg2/420paldv/420/422/444/mono and pN high-bit-depth layouts, 8-bit and 2-byte little-endian samples. The header gives XCOLORRANGE and the 4:2:0 siting as options and an absent I tag as unknown; Y4mReader::tags gives every stream tag as written. Malformed headers, oversized dimensions and truncated frames are typed errors, and frame buffers grow only with bytes read. SourceFrame owns u16 planes sized from Config and rejects short planes, bad strides and out-of-range samples."
+notes = "Input format plumbing; not normative AV2 syntax. Y4mReader streams YUV4MPEG2 over any Read: W/H/F/I/A/C tags, XYSCSS fallback, 420jpeg/420mpeg2/420paldv/420/422/444/mono and pN high-bit-depth layouts, 8-bit and 2-byte little-endian samples. The header gives XCOLORRANGE and the 4:2:0 siting as options and an absent I tag as unknown; Y4mReader::tags gives every stream tag as written. Y4mReader::new requires a positive frame rate. Y4mReader::new_for_samples reports an unknown rate for an omitted F tag or F0:0. Malformed headers, oversized dimensions and truncated frames are typed errors, and frame buffers grow only with bytes read. SourceFrame owns u16 planes sized from Config and rejects short planes, bad strides and out-of-range samples."
 
 [feature.status]
 mapped = "done"
@@ -5006,7 +5006,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-context-receive-packet"
 owner = "encoder"
 risk = "low"
-notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the output pts and frame type and the FrameStats (bits, PSNR, SSIM) of each coded frame. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS."
+notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the output pts and frame type and the FrameStats (bits, PSNR, SSIM) of each coded frame. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
 
 [feature.status]
 mapped = "done"
@@ -5021,8 +5021,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/encoder_tests.rs::encodes_flat_frames_through_the_public_api", "crates/splot-cli/tests/encode_decode_roundtrip.rs::eight_bit_clip_encodes_validates_and_decodes_to_the_encoder_stats"]
-commands = ["cargo test -p splot-encode encoder --locked", "cargo test -p splot-cli --test encode_decode_roundtrip --locked"]
+tests = ["crates/splot-encode/src/encoder_tests.rs::encodes_flat_frames_through_the_public_api", "crates/splot-cli/tests/encode_decode_roundtrip.rs::eight_bit_clip_encodes_validates_and_decodes_to_the_encoder_stats", "crates/splot-encode/tests/decision_trace.rs"]
+commands = ["cargo test -p splot-encode encoder --locked", "cargo test -p splot-cli --test encode_decode_roundtrip --locked", "cargo test -p splot-encode --test decision_trace --locked"]
 fixtures = []
 diagnostics = []
 
@@ -14675,7 +14675,7 @@ module = "crates/splot-decode/src/decoder/composition.rs"
 change_id = "multistream-atlas-composition"
 owner = "decoder"
 risk = "medium"
-notes = "The optional compositor uses a shared global layout and a common presentation timestamp. It renders modes 3 and 4 in segment order with clipping and Annex D.5 alpha rounding. The Splot rendering policy uses limited-range BT.709 and nearest-neighbor scaling. The native picture and its references keep their original samples. PR #1982 records active composition cost, retained memory, native decode comparisons and linked sizes."
+notes = "The optional compositor uses a shared global layout and a common presentation timestamp. It renders modes 3 and 4 in segment order with clipping and Annex D.5 alpha rounding. The Splot rendering policy uses limited-range BT.709 with nearest-neighbor (default) and pass-through selection of any pic-scale ResamplingFunction (including bilinear, Lanczos3, and Spline36) via bounded cached plans. The native picture and its references keep their original samples. PR #1982 and the follow-up selectable-filter PR record active composition cost, retained memory, native decode comparisons and linked sizes."
 
 [feature.status]
 mapped = "done"
@@ -14690,8 +14690,8 @@ avm_diff = "not-applicable"
 perf = "done"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/decoder/composition/tests.rs", "crates/splot-cli/tests/decoder_oracle/atlas.rs"]
-commands = ["cargo test -p splot-decode --lib decoder::composition", "cargo test -p splot-cli --test decoder_oracle atlas::", "cargo xtask check-binary-size"]
+tests = ["crates/splot-decode/src/decoder/composition/tests.rs", "crates/splot-decode/tests/atlas_composition_allocation.rs", "crates/splot-cli/tests/decoder_oracle/atlas.rs", "crates/splot-cli/tests/compose_cli.rs"]
+commands = ["cargo test -p splot-decode --lib decoder::composition", "cargo test -p splot-decode --test atlas_composition_allocation", "cargo test -p splot-cli --test decoder_oracle atlas::", "cargo test -p splot-cli --test compose_cli", "cargo xtask check-binary-size"]
 fixtures = ["tests/conformance/vectors/valid/syn-atlas-multistream-side-by-side-8bit.obu", "tests/conformance/vectors/valid/syn-atlas-multistream-side-by-side-10bit.obu", "tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu", "tests/conformance/vectors/valid/syn-atlas-alpha-paired-10bit.obu"]
 diagnostics = []
 
@@ -14785,7 +14785,7 @@ module = "crates/splot-capi/src/lib.rs"
 change_id = "capi-decoder-abi"
 owner = "decoder"
 risk = "medium"
-notes = "dav1d-shaped C API over Decoder (splot_open, splot_send_data, splot_get_picture, splot_wait_picture, splot_apply_grain, splot_drain, splot_flush, splot_picture_unref, splot_close) in a cdylib and staticlib (splot_capi; cargo-c installs it as libsplot with splot.pc). Picture plane pointers point into the decoder's shared storage. include/splot.h is generated by cbindgen and checked for drift; cargo-c metadata installs splot.pc and the header. xtask ci builds and runs examples/decode.c against the shared library."
+notes = "Pre-1.0 C API over Decoder (splot_open, splot_open_with_atlases, splot_send_data, splot_get_picture, splot_wait_picture, splot_picture_ref, splot_picture_plane_storage, splot_picture_atlas_info, splot_picture_atlas_segment, splot_apply_grain, splot_drain, splot_flush, splot_picture_unref, splot_strerror, splot_decoder_error, splot_close) in a cdylib and staticlib (splot_capi; cargo-c installs it as libsplot with splot.pc). Picture plane views borrow the decoder's shared storage. include/splot.h is generated by cbindgen and checked for drift; cargo-c metadata installs splot.pc and the header. xtask ci builds and runs examples/decode.c against the shared library."
 
 [feature.status]
 mapped = "done"
@@ -14803,6 +14803,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-capi/tests/abi.rs",
     "crates/splot-capi/tests/header.rs",
+    "crates/splot-capi/tests/streaming_and_errors.rs",
 ]
 commands = ["cargo test -p splot-capi --locked", "cargo xtask ci"]
 fixtures = [
@@ -21780,7 +21781,7 @@ module = "crates/splot-core/src/stream_reader.rs"
 change_id = "streaming-validator-input"
 owner = "core"
 risk = "low"
-notes = "TemporalUnitReader<R: Read> provides forward-only bounded container reads: Annex B returns one framed OBU and IVF one frame payload, each with its absolute offset. last_ivf_payload borrows the last complete IVF payload so callers can pause processing without copying it. next_temporal_unit groups Annex B OBUs from one temporal delimiter up to the next and yields an IVF frame as one unit; each unit carries a UnitPosition, and seek on a Read + Seek source resumes at one, so a list of positions is a seek index. is_random_access_point tells whether a temporal unit opens with a temporal delimiter and has a sequence header before a closed-loop key, open-loop key or RAS first frame. It reuses existing framing parsers and handles fragmented reads. The configurable per-unit cap defaults to 256 MiB; over-cap input returns ReaderError::UnitTooLarge. splot-core remains independent of splot-decode."
+notes = "TemporalUnitReader<R: Read> provides forward-only bounded container reads: Annex B returns one framed OBU and IVF one frame payload, each with its absolute offset. last_ivf_payload borrows the last complete IVF payload while the reader owns it. After next_temporal_unit_into transfers the payload to the caller, last_ivf_payload returns None. next_temporal_unit groups Annex B OBUs from one temporal delimiter up to the next and yields an IVF frame as one unit; each unit carries a UnitPosition, and seek on a Read + Seek source resumes at one, so a list of positions is a seek index. is_random_access_point tells whether a temporal unit opens with a temporal delimiter and has a sequence header before a closed-loop key, open-loop key or RAS first frame. It reuses existing framing parsers and handles fragmented reads. The configurable per-unit cap defaults to 256 MiB; over-cap input returns ReaderError::UnitTooLarge. splot-core remains independent of splot-decode."
 
 [feature.status]
 mapped = "done"

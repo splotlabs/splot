@@ -192,13 +192,21 @@ fn check_runs(bit_depth: BitDepth, seed: u64, widths: &mut [usize; REACH + 1]) {
                 }
                 let (runs, band_runs) = (&grid, (edges_len, edge_stride));
                 let mut band = original.clone();
-                deblock_vertical_edge_band(
-                    &mut band, stride, first, runs, band_runs, live, bit_depth,
+                deblock_vertical_edge_band_with(
+                    crate::test_backend(),
+                    &mut band,
+                    stride,
+                    first,
+                    runs,
+                    band_runs,
+                    live,
+                    bit_depth,
                 )
                 .unwrap();
                 if bit_depth == BitDepth::Eight {
                     let mut narrow: Vec<u8> = original.iter().map(|&v| v as u8).collect();
-                    deblock_vertical_edge_band(
+                    deblock_vertical_edge_band_with(
+                        crate::test_backend(),
                         &mut narrow,
                         stride,
                         first,
@@ -261,8 +269,8 @@ fn check_portable(
         let mut narrow: Vec<u8> = original.iter().map(|&v| v as u8).collect();
         if vertical {
             portable_chunk::<_, u16, true>(simd, &mut portable, stride, start, chunk, max_sample);
-            u16::chunk::<_, true>(
-                BaselineDeblock,
+            u16::chunk::<true>(
+                crate::test_backend(),
                 &mut dispatched,
                 stride,
                 start,
@@ -271,8 +279,8 @@ fn check_portable(
             );
         } else {
             portable_chunk::<_, u16, false>(simd, &mut portable, stride, start, chunk, max_sample);
-            u16::chunk::<_, false>(
-                BaselineDeblock,
+            u16::chunk::<false>(
+                crate::test_backend(),
                 &mut dispatched,
                 stride,
                 start,

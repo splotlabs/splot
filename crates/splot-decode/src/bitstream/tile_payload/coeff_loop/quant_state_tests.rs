@@ -7,10 +7,6 @@ fn entry(scan_index: usize, pos: usize) -> CoeffScanEntry {
     CoeffScanEntry::new(scan_index, pos, pos / 8, pos % 8)
 }
 
-const fn input(quant: u32) -> CoeffQuantReadInput {
-    CoeffQuantReadInput { quant }
-}
-
 #[test]
 fn accumulator_applies_sign_and_updates_context_summary() {
     let dc = entry(0, 0);
@@ -20,11 +16,10 @@ fn accumulator_applies_sign_and_updates_context_summary() {
         use_tcq: false,
         lossless: false,
     });
-    let write = state.apply_entry(0, dc, true, input(3)).unwrap();
+    let quant = state.apply_entry(0, dc, true, 3).unwrap();
     let summary = NonZeroCoeffQuantState::from_accumulator(state);
 
-    assert_eq!(write.entry(), dc);
-    assert_eq!(write.quant(), -3);
+    assert_eq!(quant, -3);
     assert_eq!(summary.cul_level(), 3);
     assert_eq!(summary.dc_category(), 1);
 }
@@ -38,10 +33,7 @@ fn hidden_parity_and_tcq_adjust_quant() {
         use_tcq: false,
         lossless: false,
     });
-    assert_eq!(
-        hidden.apply_entry(0, dc, false, input(2)).unwrap().quant(),
-        5
-    );
+    assert_eq!(hidden.apply_entry(0, dc, false, 2).unwrap(), 5);
 
     let mut tcq = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
         is_hidden: false,
@@ -49,7 +41,7 @@ fn hidden_parity_and_tcq_adjust_quant() {
         use_tcq: true,
         lossless: false,
     });
-    assert_eq!(tcq.apply_entry(0, dc, false, input(1)).unwrap().quant(), 2);
+    assert_eq!(tcq.apply_entry(0, dc, false, 1).unwrap(), 2);
 }
 
 #[test]
@@ -62,7 +54,7 @@ fn hidden_parity_overflow_is_reported() {
         lossless: false,
     });
     assert!(matches!(
-        state.apply_entry(0, dc, false, input(u32::MAX)),
+        state.apply_entry(0, dc, false, u32::MAX),
         Err(CoeffQuantStateWriteError::QuantOverflow {
             operation: "2 * quant + sumAbs1",
             ..
@@ -81,10 +73,7 @@ fn strict_quant_magnitude_bounds_include_both_signs() {
             lossless: false,
         });
         assert_eq!(
-            state
-                .apply_entry(0, dc, sign, input((1 << 20) - 1))
-                .unwrap()
-                .quant(),
+            state.apply_entry(0, dc, sign, (1 << 20) - 1).unwrap(),
             expected
         );
     }
@@ -97,7 +86,7 @@ fn strict_quant_magnitude_bounds_include_both_signs() {
             lossless: false,
         });
         assert!(matches!(
-            state.apply_entry(0, dc, sign, input(1 << 20)),
+            state.apply_entry(0, dc, sign, 1 << 20),
             Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
                 index: 0,
                 magnitude: 1_048_576,
@@ -116,7 +105,7 @@ fn strict_quant_bound_is_checked_after_hidden_parity_and_tcq() {
         lossless: false,
     });
     assert!(matches!(
-        hidden.apply_entry(0, dc, false, input(1 << 19)),
+        hidden.apply_entry(0, dc, false, 1 << 19),
         Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
             magnitude: 1_048_576,
             ..
@@ -130,7 +119,7 @@ fn strict_quant_bound_is_checked_after_hidden_parity_and_tcq() {
         lossless: false,
     });
     assert!(matches!(
-        tcq.apply_entry(0, dc, false, input(1 << 19)),
+        tcq.apply_entry(0, dc, false, 1 << 19),
         Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
             magnitude: 1_048_576,
             ..

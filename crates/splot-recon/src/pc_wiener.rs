@@ -22,7 +22,7 @@ use crate::PlaneId;
 use crate::dequant::quantizer_value;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::PaddedRows;
-use crate::lr_madd::{BaselineLr, LrBackend, LrSimdOp, TypedLr};
+use crate::lr_madd::{LrBackend, LrSimdOp};
 use crate::math::{round2_i32, round2_signed_i32};
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 use crate::wienerns_filter::{FlatChunks, LumaSimdOutput, LumaSimdSource};
@@ -204,7 +204,7 @@ impl Default for PcWienerClassifyScratch {
     }
 }
 
-/// § 7.20.2-pre-resolved source samples for [`pc_wiener_classify_grid_padded_classes_into`].
+/// § 7.20.2-pre-resolved source samples for [`pc_wiener_classify_grid_padded_classes_into_with`].
 ///
 /// Padded rows covering the classified block extended on every side, whose
 /// first sample is current-plane luma coordinate `(origin_x, origin_y)`.
@@ -378,8 +378,11 @@ where
     let mut classifications = Vec::new();
     let mut qval_offsets: QvalOffsetsCache = [[0; PC_WIENER_NUM_FEATURES]; QVAL_CACHE_LEN];
     prepare_qval_offsets_cache(params.base_q_idx, params.bit_depth, &mut qval_offsets)?;
+    let backend = crate::auto_backend().ok_or(ReconError::ArithmeticOverflow {
+        context: "PC-Wiener SIMD backend",
+    })?;
     classify_grid_from_cache(
-        BaselineLr,
+        backend,
         params,
         cell_cols,
         cell_rows,
@@ -411,7 +414,7 @@ where
     FT: FnMut(PcWienerTxSkipLookup) -> Result<i32>,
 {
     classify_grid_padded_mapped_into(
-        BaselineLr,
+        crate::test_backend(),
         params,
         cell_cols,
         cell_rows,
@@ -427,28 +430,10 @@ where
     )
 }
 
-/// Classifies a row-major grid of four-sample-spaced PC-Wiener cells from a
-/// padded pre-resolved source and writes only `subclasses[cls]` for each
-/// cell's class `cls` into `output`, which is cleared first and stays empty
-/// on error. `scratch` retains its allocations between calls.
-///
-/// `tx_skip(run)` answers a whole [`PcWienerTxSkipRun`] instead of one lookup
-/// at a time: it returns `LrTxSkip` row `run.row` from column `run.col`, at
-/// least `run.len` values long; values past `run.len` are ignored.
-///
-/// The cells may span several § 7.20.4 64-sample blocks: the cell at luma `x`
-/// uses `BlockStartX = (x >> 6) << 6` and `BlockEndX = Min(params.block_end_x,
-/// BlockStartX + 63)`. `params.x` must be a multiple of four and
-/// `params.block_start_x` the first cell's `BlockStartX`; then only the last
-/// block can reach its `get_features` clip, so one feature grid serves all.
-/// # Errors
-/// Returns the same errors as [`pc_wiener_classify_grid`], a typed
-/// [`ReconError`] when the padded source cannot cover the classification
-/// region, and [`ReconError::PcWienerInvalidBounds`] for a span that breaks
-/// these rules.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 #[inline]
-pub fn pc_wiener_classify_grid_padded_classes_into<'a, 'g, T, FT>(
+pub(crate) fn pc_wiener_classify_grid_padded_classes_into<'a, 'g, T, FT>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
@@ -462,36 +447,8 @@ where
     T: ReconSample,
     FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
 {
-    classify_grid_padded_classes_with_backend(
-        BaselineLr, params, cell_cols, cell_rows, source, tx_skip, subclasses, scratch, output,
-    )
-}
-
-/// Executes [`pc_wiener_classify_grid_padded_classes_into`] using startup-selected
-/// `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`pc_wiener_classify_grid_padded_classes_into`].
-#[expect(clippy::too_many_arguments)]
-#[inline]
-pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, B, T, FT>(
-    backend: B,
-    params: &PcWienerClassifyParams,
-    cell_cols: usize,
-    cell_rows: usize,
-    source: &PcWienerClassifyPaddedSource<'_, T>,
-    tx_skip: FT,
-    subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
-    scratch: &mut PcWienerClassifyScratch,
-    output: &'a mut Vec<u8>,
-) -> Result<&'a [u8]>
-where
-    B: SimdBackend,
-    T: ReconSample,
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
-    classify_grid_padded_classes_with_backend(
-        TypedLr(backend.narrow()),
+    pc_wiener_classify_grid_padded_classes_into_with(
+        crate::test_backend(),
         params,
         cell_cols,
         cell_rows,
@@ -500,6 +457,33 @@ where
         subclasses,
         scratch,
         output,
+    )
+}
+
+/// Executes [`pc_wiener_classify_grid_padded_classes_into_with`] using startup-selected
+/// `backend`.
+///
+/// # Errors
+/// Returns the same errors as [`pc_wiener_classify_grid_padded_classes_into_with`].
+#[expect(clippy::too_many_arguments)]
+#[inline]
+pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
+    backend: SimdBackend,
+    params: &PcWienerClassifyParams,
+    cell_cols: usize,
+    cell_rows: usize,
+    source: &PcWienerClassifyPaddedSource<'_, T>,
+    tx_skip: FT,
+    subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
+    scratch: &mut PcWienerClassifyScratch,
+    output: &'a mut Vec<u8>,
+) -> Result<&'a [u8]>
+where
+    T: ReconSample,
+    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
+{
+    classify_grid_padded_classes_with_backend(
+        backend, params, cell_cols, cell_rows, source, tx_skip, subclasses, scratch, output,
     )
 }
 
@@ -1668,7 +1652,7 @@ where
     Ok(())
 }
 
-/// § 7.20.2-pre-resolved source samples for [`pc_wiener_filter_block_padded`].
+/// § 7.20.2-pre-resolved source samples for [`pc_wiener_filter_block_padded_with`].
 ///
 /// Rows covering the output block extended by [`PC_WIENER_FILTER_TAP_RADIUS`]
 /// on every side: sample `0` of row `0` is at block-relative
@@ -1780,28 +1764,28 @@ fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
 /// # Errors
 /// Returns the same typed [`ReconError`] values as [`pc_wiener_filter_block`],
 /// including source samples outside the active bit-depth range.
-#[inline(never)]
-pub fn pc_wiener_filter_block_padded<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
     output: &mut [T],
     params: &PcWienerFilter<'_>,
     source: &PcWienerPaddedSource<'_, T>,
 ) -> Result<()> {
-    pc_wiener_filter_block_padded_with_backend(BaselineLr, output, params, source)
+    pc_wiener_filter_block_padded_with(crate::test_backend(), output, params, source)
 }
 
-/// Applies [`pc_wiener_filter_block_padded`] using startup-selected `backend`.
+/// Applies [`pc_wiener_filter_block_padded_with`] using startup-selected `backend`.
 ///
 /// # Errors
 /// Returns the same typed [`ReconError`] values as
-/// [`pc_wiener_filter_block_padded`].
+/// [`pc_wiener_filter_block_padded_with`].
 #[inline]
-pub fn pc_wiener_filter_block_padded_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
+pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
+    backend: SimdBackend,
     output: &mut [T],
     params: &PcWienerFilter<'_>,
     source: &PcWienerPaddedSource<'_, T>,
 ) -> Result<()> {
-    pc_wiener_filter_block_padded_with_backend(TypedLr(backend.narrow()), output, params, source)
+    pc_wiener_filter_block_padded_with_backend(backend, output, params, source)
 }
 
 fn pc_wiener_filter_block_padded_with_backend<L: LrBackend, T: ReconSample>(

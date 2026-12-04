@@ -1,9 +1,55 @@
 # Changelog
 
+## Unreleased
+
+## [0.3.0](https://github.com/splotlabs/splot/compare/v0.2.0...v0.3.0) - 2026-12-03
+
+### Added
+
+- *(encode)* read Y4M samples with unknown timing (ENC-Y4M-INPUT)
+
+### Fixed
+
+- *(decode)* report frame queue reservation failures ([#2215](https://github.com/splotlabs/splot/pull/2215))
+- *(parallel)* wake workers on incomplete scheduler startup ([#2216](https://github.com/splotlabs/splot/pull/2216))
+- *(recon)* retire a full pool of undersized frame planes ([#2218](https://github.com/splotlabs/splot/pull/2218))
+
+### Other
+
+- *(decode)* simplify stripe claims and filter preparation ([#2165](https://github.com/splotlabs/splot/pull/2165))
+- *(encode)* reuse coefficient records across residual passes ([#2217](https://github.com/splotlabs/splot/pull/2217))
+
+## [0.2.0](https://github.com/splotlabs/splot/compare/v0.1.0...v0.2.0) - 2026-12-03
+
+### Added
+
+- *(release)* publish Windows, Linux and macOS binaries ([#2214](https://github.com/splotlabs/splot/pull/2214))
+
+### Other
+
+- document the first Splot release ([#2212](https://github.com/splotlabs/splot/pull/2212))
+
+## [0.1.0](https://github.com/splotlabs/splot/releases/tag/v0.1.0) - 2026-12-03
+
+Splot 0.1.0 is the first pre-alpha release of the AV2 toolkit.
+
+- `splot encode` reads Y4M input and writes AV2 as IVF or Annex B.
+- `splot decode` reads AV2 from IVF or Annex B and can write Y4M, raw planes, or frame hashes. Decoder coverage is still in development.
+- `splot validate` reports bitstream findings in text or JSON. Use `splot inspect` to view OBUs and headers. Use `splot explain` to read descriptions of diagnostic rules.
+- `splot compose` writes raw planar samples from multistream atlases in modes 3 and 4.
+- Rust libraries provide encoding and streaming decoding. The C API exposes the streaming decoder and gives callers access to decoded planes without copying samples. Use `splot.h` and the C library from the same release.
+
+The Linux bundle targets `x86_64-unknown-linux-gnu` and requires an x86-64-v3 CPU. Its build metadata records the Ubuntu and glibc versions used for the native tests.
+
+The archive contains `bin/splot`, `include/splot.h`, `lib/libsplot.so`, and `lib/libsplot.a`. It includes usage instructions, build metadata, SHA-256 checksums, and license notices.
+A separate SHA-256 checksum covers the archive.
+
+Splot uses the PolyForm Noncommercial 1.0.0 license. Commercial use requires a separate written license.
+
+## Encoder milestone history
+
 Encoder milestones. Rate points are luma PSNR and kilobits per frame from
 `splot encode --stats`; BD-rate is against AVM on the same clip and settings.
-
-## Unreleased
 
 - `splot encode` without `--qp`, `--crf` or `--bitrate` codes `--crf 20`
   (8-bit base qindex 80); `--qp 80` keeps the old flat default.
@@ -29,6 +75,13 @@ Encoder milestones. Rate points are luma PSNR and kilobits per frame from
   metadata OBUs (§ 5.17.5, § 5.17.6) on every key frame. `splot encode` takes
   `--mastering-display "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)"` and
   `--content-light CLL,FALL`.
+- `Encoder::start_decision_trace` captures a bounded trace of the encoder's
+  decisions for selected frames, and `Encoder::take_decision_trace` returns
+  it with a complete, partial or dropped status. The trace has each coding of
+  a frame (quantizer, measured bits, buffer room, re-code or commit),
+  partition and mode trials with their rate, distortion and outcome, and the
+  committed partition nodes. Block events use the `BlockEvidenceId` of
+  decoder block evidence. The stream bytes do not change.
 
 ### Encoder 4:2:2 and 4:4:4
 

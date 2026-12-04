@@ -129,42 +129,78 @@ pub(crate) struct TileLocalIbcState {
     coded: Vec<u64>,
 }
 
+impl Default for TileLocalIbcState {
+    fn default() -> Self {
+        Self {
+            sb_h4: 1,
+            sb64: false,
+            sdp_intra: false,
+            tile_rows: 0..0,
+            tile_cols: 0..0,
+            row_words: 1,
+            cur_sb_row: UNINITIALIZED_SB_ROW,
+            cur_bru_inactive: false,
+            buffers: IbcBuffers::start_sb_row_at(0, 0, false),
+            coded: Vec::new(),
+        }
+    }
+}
+
 impl TileLocalIbcState {
     /// Allocates one superblock-row `IBCCoded` bitset covering `tile_cols`,
     /// aligned up to `sb_h4` for clipped rightmost superblocks, and retains the
     /// tile bounds for block-vector validation.
+    #[cfg(test)]
     pub(crate) fn new(
         tile_rows: Range<usize>,
         tile_cols: Range<usize>,
         sb_h4: usize,
         sdp_intra: bool,
     ) -> Result<Self> {
+        let mut state = Self::default();
+        state.reset_for_tile(tile_rows, tile_cols, sb_h4, sdp_intra)?;
+        Ok(state)
+    }
+
+    /// Re-lays this state out for another tile, reusing the `IBCCoded` bitset
+    /// allocation when its word count matches.
+    pub(crate) fn reset_for_tile(
+        &mut self,
+        tile_rows: Range<usize>,
+        tile_cols: Range<usize>,
+        sb_h4: usize,
+        sdp_intra: bool,
+    ) -> Result<()> {
         let sb_h4 = sb_h4.max(1);
         let tile_col_start = tile_cols.start;
         let cols_span = tile_cols.end.saturating_sub(tile_col_start);
         let cols_aligned = cols_span.div_ceil(sb_h4).saturating_mul(sb_h4).max(sb_h4);
         let row_words = cols_aligned.div_ceil(64).max(1);
         let len = sb_h4.saturating_mul(row_words);
-        let mut coded = Vec::new();
-        coded.try_reserve_exact(len).map_err(|_| {
-            crate::error::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: splot_recon::PlaneId::Y,
-                context: "local IBC coded grid",
-            })
-        })?;
-        coded.resize(len, 0);
-        Ok(Self {
-            sb_h4,
-            sb64: sb_h4 == 16,
-            sdp_intra,
-            tile_rows,
-            tile_cols,
-            row_words,
-            cur_sb_row: UNINITIALIZED_SB_ROW,
-            cur_bru_inactive: false,
-            buffers: IbcBuffers::start_sb_row_at(0, tile_col_start, sb_h4 == 16),
-            coded,
-        })
+        if self.coded.len() == len {
+            self.coded.fill(0);
+        } else {
+            self.coded.clear();
+            self.coded.try_reserve_exact(len).map_err(|_| {
+                crate::error::DecodeError::from(
+                    splot_recon::ReconError::WorkspaceAllocationFailed {
+                        plane: splot_recon::PlaneId::Y,
+                        context: "local IBC coded grid",
+                    },
+                )
+            })?;
+            self.coded.resize(len, 0);
+        }
+        self.sb_h4 = sb_h4;
+        self.sb64 = sb_h4 == 16;
+        self.sdp_intra = sdp_intra;
+        self.tile_rows = tile_rows;
+        self.tile_cols = tile_cols;
+        self.row_words = row_words;
+        self.cur_sb_row = UNINITIALIZED_SB_ROW;
+        self.cur_bru_inactive = false;
+        self.buffers = IbcBuffers::start_sb_row_at(0, tile_col_start, sb_h4 == 16);
+        Ok(())
     }
 
     /// Resets row-scoped `IBCCoded` flags and `IbcBuffers` when entering a new
@@ -224,6 +260,26 @@ impl TileLocalIbcState {
                 }
             }
         }
+    }
+
+    /// Marks an entire 64x64 superblock (`sb_h4 == 16`) coded and advances its
+    /// single 64x64 `IbcBuffers` chunk when the superblock contains no IntraBC
+    /// leaf.
+    ///
+    /// Every block inside a 64x64 superblock maps to the same 64x64 chunk
+    /// `(sb_row >> 4, sb_col >> 4)`, so updating the buffer once and marking
+    /// the whole 16x16 MI square coded is bit-identical to walking any
+    /// partition tree of non-IntraBC leaves.
+    #[inline]
+    pub(crate) fn record_non_intrabc_sb64(
+        &mut self,
+        sb_row: usize,
+        sb_col: usize,
+        bru_inactive: bool,
+    ) {
+        debug_assert_eq!(self.sb_h4, 16);
+        self.begin_superblock(sb_row, bru_inactive);
+        self.enter_leaf(sb_row, sb_col, 16, 16, bru_inactive);
     }
 
     /// Runs § 5.20.3.1 `if (r >= MiRows || c >= MiCols)` for an out-of-frame
@@ -330,6 +386,72 @@ impl TileLocalIbcState {
     #[cfg(test)]
     pub(crate) const fn buffers(&self) -> &IbcBuffers {
         &self.buffers
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LocalIbcConfig {
+    tile_rows: Range<usize>,
+    tile_cols: Range<usize>,
+    sb_h4: usize,
+    sdp_intra: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum LocalIbcPhase {
+    #[default]
+    Disabled,
+    Pending(LocalIbcConfig),
+    Active,
+}
+
+/// Lazily allocated per-tile local IntraBC validation state, parked across
+/// tiles and frames so the `IBCCoded` bitset allocation is reused.
+#[derive(Default)]
+pub(crate) struct TileLocalIbcSlot {
+    phase: LocalIbcPhase,
+    state: Option<Box<TileLocalIbcState>>,
+}
+
+impl TileLocalIbcSlot {
+    pub(crate) fn reset_for_tile(
+        &mut self,
+        sequence: &splot_core::headers::sequence::SequenceHeader,
+        core: &splot_core::headers::frame::FrameHeaderCore,
+        tile_rows: Range<usize>,
+        tile_cols: Range<usize>,
+        sb_h4: usize,
+    ) {
+        self.phase = if super::intrabc_records::frame_allows_local_intrabc(core) {
+            let sdp_intra = sequence.partition.is_some_and(|p| p.enable_sdp)
+                && core.frame_is_intra == Some(true);
+            LocalIbcPhase::Pending(LocalIbcConfig {
+                tile_rows,
+                tile_cols,
+                sb_h4,
+                sdp_intra,
+            })
+        } else {
+            LocalIbcPhase::Disabled
+        };
+    }
+
+    pub(crate) fn ensure_active(&mut self) -> Result<Option<&mut TileLocalIbcState>> {
+        match &self.phase {
+            LocalIbcPhase::Disabled => Ok(None),
+            LocalIbcPhase::Active => Ok(self.state.as_deref_mut()),
+            LocalIbcPhase::Pending(config) => {
+                let config = config.clone();
+                self.state.get_or_insert_with(Box::default).reset_for_tile(
+                    config.tile_rows,
+                    config.tile_cols,
+                    config.sb_h4,
+                    config.sdp_intra,
+                )?;
+                self.phase = LocalIbcPhase::Active;
+                Ok(self.state.as_deref_mut())
+            }
+        }
     }
 }
 
@@ -572,8 +694,7 @@ pub(crate) fn check_intrabc_block_vector(
     let chroma = if frontier.has_chroma {
         let geometry = frontier.chroma_ref_geometry();
         let size = geometry.size();
-        let n4 = |n: core::result::Result<usize, _>| n.map_err(|_| selectable_state_error());
-        let samples = (n4(size.num_4x4_wide())? * 4, n4(size.num_4x4_high())? * 4);
+        let samples = (size.width_samples(), size.height_samples());
         Some(((geometry.row(), geometry.col()), samples))
     } else {
         None

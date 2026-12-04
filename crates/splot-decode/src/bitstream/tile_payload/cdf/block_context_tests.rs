@@ -3,6 +3,10 @@
 
 use super::*;
 
+fn supported_chroma_mode(y_mode: IntraYMode, uv_mode: u8) -> Option<SupportedChromaMode> {
+    resolve_chroma_mode(y_mode, uv_mode).map(|(_, mode)| mode)
+}
+
 fn mode_index(value: usize) -> ModeIndex {
     ModeIndex::try_new(value).expect("test mode index")
 }

@@ -41,11 +41,8 @@ pub(crate) struct TwoSidedMiddleEdgeFilters {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_directional_neighbour_block_into<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub(crate) fn reconstruct_general_intra_directional_neighbour_block_into<T: ReconSample>(
+    backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     mode: SupportedDirectionalLumaMode,
@@ -141,11 +138,8 @@ pub(crate) fn reconstruct_general_intra_directional_neighbour_block_into<
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_middle_neighbour_rect_block_into<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub(crate) fn reconstruct_general_intra_middle_neighbour_rect_block_into<T: ReconSample>(
+    backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     p_angle: u16,
@@ -273,11 +267,8 @@ pub(crate) fn reconstruct_general_intra_middle_neighbour_rect_block_into<
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_two_sided_middle_luma_mrl_block_into<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub(crate) fn reconstruct_general_intra_two_sided_middle_luma_mrl_block_into<T: ReconSample>(
+    backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     p_angle: u16,
@@ -343,8 +334,8 @@ pub(crate) fn reconstruct_general_intra_two_sided_middle_luma_mrl_block_into<
 }
 
 #[expect(clippy::too_many_arguments)]
-fn predict_two_sided_middle_luma_mrl_into<B: SimdBackend, T: ReconSample>(
-    backend: B,
+fn predict_two_sided_middle_luma_mrl_into<T: ReconSample>(
+    backend: SimdBackend,
     workspace: &CurrentFrameWorkspace<T>,
     p_angle: u16,
     x: usize,
@@ -649,8 +640,8 @@ fn build_two_sided_middle_mrl_idif_edge<T: ReconSample>(
     Ok(edge)
 }
 
-fn build_two_sided_middle_idif_edge<B: SimdBackend, T: ReconSample>(
-    backend: B,
+fn build_two_sided_middle_idif_edge<T: ReconSample>(
+    backend: SimdBackend,
     side: usize,
     edge_filter: OneSidedEdgeFilter,
     corner: T,
@@ -670,11 +661,8 @@ fn build_two_sided_middle_idif_edge<B: SimdBackend, T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_cardinal_neighbour_block_into<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub(crate) fn reconstruct_general_intra_cardinal_neighbour_block_into<T: ReconSample>(
+    backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     direction: IntraCardinalDirection,
@@ -699,29 +687,27 @@ pub(crate) fn reconstruct_general_intra_cardinal_neighbour_block_into<
     workspace.intra_dc_edges_for_rect_into(plane_id, x, y, block_size, &mut edges)?;
     let above_samples = availability.above.then(|| edges.above_samples()).flatten();
     let left_samples = availability.left.then(|| edges.left_samples()).flatten();
-    let mut synthesized_edge = [T::default(); 128];
+    let synthesized_edge;
     let cardinal_edges = match direction {
         IntraCardinalDirection::Vertical => {
             if let Some(above) = above_samples {
                 IntraDirectionalAngleEdges::above(above)
-            } else if let Some(left) = left_samples {
-                let fill = *left.first().unwrap_or(&noneighbour_above::<T>(bit_depth));
-                synthesized_edge[..width].fill(fill);
-                IntraDirectionalAngleEdges::above(&synthesized_edge[..width])
             } else {
-                synthesized_edge[..width].fill(noneighbour_above::<T>(bit_depth));
+                let fill = left_samples
+                    .and_then(|left| left.first().copied())
+                    .unwrap_or_else(|| noneighbour_above::<T>(bit_depth));
+                synthesized_edge = [fill; 128];
                 IntraDirectionalAngleEdges::above(&synthesized_edge[..width])
             }
         }
         IntraCardinalDirection::Horizontal => {
             if let Some(left) = left_samples {
                 IntraDirectionalAngleEdges::left(left)
-            } else if let Some(above) = above_samples {
-                let fill = *above.first().unwrap_or(&noneighbour_left::<T>(bit_depth));
-                synthesized_edge[..height].fill(fill);
-                IntraDirectionalAngleEdges::left(&synthesized_edge[..height])
             } else {
-                synthesized_edge[..height].fill(noneighbour_left::<T>(bit_depth));
+                let fill = above_samples
+                    .and_then(|above| above.first().copied())
+                    .unwrap_or_else(|| noneighbour_left::<T>(bit_depth));
+                synthesized_edge = [fill; 128];
                 IntraDirectionalAngleEdges::left(&synthesized_edge[..height])
             }
         }

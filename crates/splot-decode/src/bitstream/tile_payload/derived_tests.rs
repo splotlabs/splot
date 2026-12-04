@@ -32,8 +32,7 @@ struct ParsedFrameHeaderFixture {
 impl ParsedFrameHeaderFixture {
     fn facts(&self) -> FrameCandidateTileFacts<'_> {
         let tq = self.sequence.transform_quant_entropy.as_ref().unwrap();
-        let coeff = FrameCandidateCoeffFacts::from_tq(tq);
-        FrameCandidateTileFacts::from_frame_core(&self.core, coeff).unwrap()
+        FrameCandidateTileFacts::from_frame_core(&self.core, tq, TileFactsKind::Intra).unwrap()
     }
 }
 
@@ -139,10 +138,6 @@ fn base_position() -> TileGroupPositionFacts {
 
 fn base_cdf_facts() -> FrameCandidateCdfFacts {
     FrameCandidateCdfFacts::new(false, false)
-}
-
-fn base_coeff_facts() -> FrameCandidateCoeffFacts {
-    FrameCandidateCoeffFacts::new(false, false, false, false, false, false)
 }
 
 fn derive_tile_payload_plan<'a>(
@@ -476,7 +471,12 @@ fn derived_boundary_rejects_envelope_payload_from_different_input_buffer() {
 #[test]
 fn derived_boundary_rejects_absent_frame_header_facts_without_guessing() {
     let core = activation_only_frame_header_core();
-    let error = FrameCandidateTileFacts::from_frame_core(&core, base_coeff_facts()).unwrap_err();
+    let tq = parsed_frame_header_fixture()
+        .sequence
+        .transform_quant_entropy
+        .unwrap();
+    let error =
+        FrameCandidateTileFacts::from_frame_core(&core, &tq, TileFactsKind::Intra).unwrap_err();
 
     assert_unsupported_error(
         &error,
@@ -486,7 +486,9 @@ fn derived_boundary_rejects_absent_frame_header_facts_without_guessing() {
 
 #[test]
 fn derived_boundary_rejects_backward_reference_update_frames() {
-    let mut core = parsed_frame_header_fixture().core;
+    let fixture = parsed_frame_header_fixture();
+    let tq = fixture.sequence.transform_quant_entropy.unwrap();
+    let mut core = fixture.core;
     core.status = splot_core::headers::frame::FrameHeaderParseStatus::InterHeaderComplete;
     core.frame_is_intra = Some(false);
     let mut inter = splot_core::headers::frame::InterControl::default();
@@ -494,7 +496,7 @@ fn derived_boundary_rejects_backward_reference_update_frames() {
     core.inter = Some(inter.clone());
 
     let error =
-        FrameCandidateTileFacts::from_inter_frame_core(&core, base_coeff_facts()).unwrap_err();
+        FrameCandidateTileFacts::from_frame_core(&core, &tq, TileFactsKind::Inter).unwrap_err();
     assert_unsupported_error(
         &error,
         FrameCandidateTileUnsupportedReason::BackwardReferenceUpdate,
@@ -503,7 +505,7 @@ fn derived_boundary_rejects_backward_reference_update_frames() {
     inter.bru_inactive = Some(true);
     core.inter = Some(inter.clone());
     let inactive_err =
-        FrameCandidateTileFacts::from_inter_frame_core(&core, base_coeff_facts()).unwrap_err();
+        FrameCandidateTileFacts::from_frame_core(&core, &tq, TileFactsKind::Inter).unwrap_err();
     assert_unsupported_error(
         &inactive_err,
         FrameCandidateTileUnsupportedReason::BackwardReferenceUpdate,
@@ -516,7 +518,7 @@ fn derived_boundary_rejects_backward_reference_update_frames() {
         gdf.gdf_frame_enable = true;
         gdf
     });
-    let with_gdf = FrameCandidateTileFacts::from_inter_frame_core(&core, base_coeff_facts()).err();
+    let with_gdf = FrameCandidateTileFacts::from_frame_core(&core, &tq, TileFactsKind::Inter).err();
     assert!(!matches!(
         with_gdf,
         Some(FrameCandidateTileBoundaryError::Unsupported {
@@ -530,7 +532,7 @@ fn derived_boundary_rejects_backward_reference_update_frames() {
     });
     core.allow_intrabc = Some(true);
     let with_intrabc =
-        FrameCandidateTileFacts::from_inter_frame_core(&core, base_coeff_facts()).err();
+        FrameCandidateTileFacts::from_frame_core(&core, &tq, TileFactsKind::Inter).err();
     assert!(!matches!(
         with_intrabc,
         Some(FrameCandidateTileBoundaryError::Unsupported {
@@ -544,7 +546,7 @@ fn derived_boundary_rejects_backward_reference_update_frames() {
         lr.uses_lr = true;
         lr
     });
-    let other = FrameCandidateTileFacts::from_inter_frame_core(&core, base_coeff_facts()).err();
+    let other = FrameCandidateTileFacts::from_frame_core(&core, &tq, TileFactsKind::Inter).err();
     assert!(!matches!(
         other,
         Some(FrameCandidateTileBoundaryError::Unsupported {

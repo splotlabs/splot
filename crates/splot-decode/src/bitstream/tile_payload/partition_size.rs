@@ -98,22 +98,14 @@ impl BlockSize {
         table[self.0 as usize & 31] as usize
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "callers share the table-error plumbing"
-    )]
     #[inline]
-    pub(crate) const fn num_4x4_wide(self) -> Result<usize, PartitionSizeError> {
-        Ok(self.num_4x4()[1])
+    pub(crate) const fn num_4x4_wide(self) -> usize {
+        self.num_4x4()[1]
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "callers share the table-error plumbing"
-    )]
     #[inline]
-    pub(crate) const fn num_4x4_high(self) -> Result<usize, PartitionSizeError> {
-        Ok(self.num_4x4()[0])
+    pub(crate) const fn num_4x4_high(self) -> usize {
+        self.num_4x4()[0]
     }
 
     /// `[Num_4x4_Blocks_High, Num_4x4_Blocks_Wide]`.
@@ -124,31 +116,23 @@ impl BlockSize {
     }
 
     #[inline]
-    pub(crate) fn width_samples(self) -> Result<usize, PartitionSizeError> {
-        Ok(self.num_4x4_wide()? * 4)
+    pub(crate) const fn width_samples(self) -> usize {
+        self.num_4x4_wide() * 4
     }
 
     #[inline]
-    pub(crate) fn height_samples(self) -> Result<usize, PartitionSizeError> {
-        Ok(self.num_4x4_high()? * 4)
+    pub(crate) const fn height_samples(self) -> usize {
+        self.num_4x4_high() * 4
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "callers share the table-error plumbing"
-    )]
     #[inline]
-    pub(crate) const fn mi_width_log2(self) -> Result<usize, PartitionSizeError> {
-        Ok(self.entry(&MI_WIDTH_LOG2_U8))
+    pub(crate) const fn mi_width_log2(self) -> usize {
+        self.entry(&MI_WIDTH_LOG2_U8)
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "callers share the table-error plumbing"
-    )]
     #[inline]
-    pub(crate) const fn mi_height_log2(self) -> Result<usize, PartitionSizeError> {
-        Ok(self.entry(&MI_HEIGHT_LOG2_U8))
+    pub(crate) const fn mi_height_log2(self) -> usize {
+        self.entry(&MI_HEIGHT_LOG2_U8)
     }
 
     /// The block size with these 4x4 dimensions, if any.
@@ -173,27 +157,15 @@ pub(crate) enum PartitionSizeError {
     },
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "callers share the table-error plumbing"
-)]
-pub(crate) fn partition_subsize(
+pub(crate) const fn partition_subsize(
     partition: PartitionType,
     b_size: BlockSize,
-) -> Result<Option<BlockSize>, PartitionSizeError> {
-    Ok(table_value(
-        b_size.entry(&PARTITION_SUBSIZE_U8[partition.index()]),
-    ))
+) -> Option<BlockSize> {
+    table_value(b_size.entry(&PARTITION_SUBSIZE_U8[partition.index()]))
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "callers share the table-error plumbing"
-)]
-pub(crate) fn h_partition_midsize(
-    b_size: BlockSize,
-) -> Result<Option<BlockSize>, PartitionSizeError> {
-    Ok(table_value(b_size.entry(&H_PARTITION_MIDSIZE_U8)))
+pub(crate) const fn h_partition_midsize(b_size: BlockSize) -> Option<BlockSize> {
+    table_value(b_size.entry(&H_PARTITION_MIDSIZE_U8))
 }
 
 const fn table_value(value: usize) -> Option<BlockSize> {

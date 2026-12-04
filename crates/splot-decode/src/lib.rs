@@ -88,12 +88,13 @@ mod test_support;
 mod tile;
 
 pub use bitstream::stream_plan;
-pub use context::{DecodeContext, DecodeScope, TypedDecodeContext};
+pub use context::DecodeContext;
 use core::fmt;
 pub use decoder::{
-    AtlasComposite, AtlasCompositionError, AtlasCompositor, BaseQuantizer, BaseQuantizerOrigin,
-    CodedFrameEvent, DataProps, Decoder, DecoderSettings, ObuLocation, Picture, PictureFrame,
-    PictureProvenance, PictureSamples, SendStatus,
+    AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter, BaseQuantizer,
+    BaseQuantizerOrigin, CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState,
+    ObuLocation, ParseAtlasResamplingFilterError, Picture, PictureFrame, PictureProvenance,
+    PictureSamples, ResamplingFunction, SendStatus,
 };
 pub use diagnostic::{
     DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeMalformedSourceDetails,
@@ -179,3 +180,11 @@ pub struct DecodeDiagnostic {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_timing.rs"]
+mod kernel_timing;
+
+#[cfg(test)]
+#[path = "../../../tests/perf/kernel_backend.rs"]
+mod kernel_backend;

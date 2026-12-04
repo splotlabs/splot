@@ -187,7 +187,7 @@ pub(crate) fn read_nonzero_coeff_eob(
     symbols: &mut SymbolDecoder<'_>,
     input: NonZeroCoeffEobSymbolInput,
 ) -> Result<usize, CoeffLoopContextError> {
-    let rows = cdfs.block_rows_mut();
+    let rows = cdfs.coeff_rows_mut();
     let ctx = input.eob_ctx;
     #[cfg(feature = "block-evidence")]
     if symbols.observes_entropy() {
@@ -222,7 +222,7 @@ pub(crate) fn read_nonzero_coeff_eob(
             [0; 3],
         ));
     }
-    let eob_extra = read_row(symbols, cdfs.block_rows_mut().eob_extra()) != 0;
+    let eob_extra = read_row(symbols, cdfs.coeff_rows_mut().eob_extra()) != 0;
     if eob_pt > MAX_NONZERO_EOB_PT {
         return Err(CoeffLoopContextError::InvalidEobPoint { eob_pt });
     }

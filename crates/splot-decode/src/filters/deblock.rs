@@ -24,7 +24,7 @@ pub(crate) use grid::DeblockGridStorage;
 use facts::PlaneFacts;
 #[cfg(test)]
 use grid::MiCell;
-use grid::{ChromaMiGridStorage, MiGrid, MiGridStorage};
+use grid::{MiGrid, MiGridStorage};
 
 use crate::pipeline::frame_progress::FrontierRows;
 
@@ -136,12 +136,24 @@ impl DeblockQuantDeltas {
 pub(crate) struct FrameDeblock {
     records: OwnedDeblockRecords,
     grid: MiGridStorage,
-    chroma: Option<ChromaMiGridStorage>,
+    chroma: Option<MiGridStorage>,
     /// The cell facts of luma, then of both chroma planes.
     facts: [PlaneFacts; 2],
-    /// Whether the grids are sized and empty yet.
-    grids_reset: bool,
-    /// How many luma, then chroma, records the grids hold.
+    /// Optional lossless block grid populated as records stream in when
+    /// `has_lossless_segment` is true.
+    lossless: Option<crate::filters::lossless::LosslessBlockGrid>,
+    /// Whether records stream in via `append_records` rather than arriving
+    /// whole in `prepare_owned`.
+    streamed: bool,
+    /// Whether any block with `sub_pu_size.is_some()` has been observed while
+    /// `filter.allow_df_sub_pu` is true.
+    has_sub_pu: bool,
+    /// Whether `PlaneFacts` have been sized and cleared for this frame.
+    facts_initialized: bool,
+    /// Whether the lazy `MiGridStorage` grids have been sized and cleared.
+    mi_grids_initialized: bool,
+    /// How many luma, then chroma, records have been laid out into the active
+    /// grid (`facts` or `MiGridStorage`).
     laid_out: [usize; 2],
     mi_rows: usize,
     filter: DeblockingFilterParams,
@@ -163,27 +175,64 @@ struct PlaneJob<'a, T> {
     passes: [Option<PlanePass>; 2],
 }
 
+#[derive(Default)]
 pub(crate) struct OwnedDeblockRecords {
     pub(crate) grids: DeblockGridStorage,
     pub(crate) blocks: Vec<DeblockBlock>,
     pub(crate) chroma: ChromaDeblockRecords,
+    /// Whether any luma / chroma block carries `sub_pu_size.is_some()`.
+    pub(crate) has_sub_pu: [bool; 2],
     /// The frame's `BruModes`, whose non-active superblocks § 7.17.2 skips.
     pub(crate) bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
+    /// Decode-wide grid pool so idle frames outside `FRONTIER` do not pin deblock grids.
+    pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
+}
+
+/// Capacity cap for recycled streamed deblock record buffers: large enough that
+/// steady-state 1080p/4K frames never churn allocator magazines, while still
+/// trimming pathological multi-megabyte bursts.
+const MAX_STREAMED_DEBLOCK_CAP: usize = 65_536;
+
+/// Clears streamed deblock record buffers and trims runaway capacity from an
+/// earlier whole-frame parse burst so recycled slots stay bounded.
+pub(crate) fn clear_streamed_deblock_records(
+    blocks: &mut Vec<DeblockBlock>,
+    chroma: &mut ChromaDeblockRecords,
+) {
+    for buf in [blocks, chroma] {
+        buf.clear();
+        if buf.capacity() > MAX_STREAMED_DEBLOCK_CAP * 2 {
+            buf.shrink_to(MAX_STREAMED_DEBLOCK_CAP);
+        }
+    }
 }
 
 impl OwnedDeblockRecords {
-    /// Takes a frame's deblock storage with its record lists emptied.
-    pub(crate) fn take_storage(
+    /// Takes a frame's deblock storage; `clear_records` empties the record
+    /// lists for streamed split-frame decoding.
+    pub(crate) fn take_from(
         records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+        clear_records: bool,
     ) -> Self {
+        let buffers = records.buffers.clone();
+        let mut grids = core::mem::take(&mut records.deblock_grids);
+        if grids.capacity_bytes() == 0
+            && let Some(pool) = &buffers
+        {
+            grids = pool.take_deblock_grids();
+        }
         let mut storage = Self {
-            grids: core::mem::take(&mut records.deblock_grids),
+            grids,
             blocks: core::mem::take(&mut records.deblock_blocks),
             chroma: core::mem::take(&mut records.chroma_deblock_blocks),
+            has_sub_pu: core::mem::take(&mut records.has_deblock_sub_pu),
             bru_modes: records.bru_modes.clone(),
+            buffers,
         };
-        storage.blocks.clear();
-        storage.chroma.clear();
+        if clear_records {
+            storage.has_sub_pu = [false; 2];
+            clear_streamed_deblock_records(&mut storage.blocks, &mut storage.chroma);
+        }
         storage
     }
 }
@@ -220,7 +269,10 @@ const PASS_0_LEAD_MI_ROWS: usize = 4;
 impl FrameDeblock {
     /// Takes ownership of detached deblock records; the first advance lays
     /// the frame's mode-info grids out from them.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the frame's deblock parameters directly from pipeline setup"
+    )]
     pub(crate) fn prepare_owned(
         mut records: OwnedDeblockRecords,
         mi_rows: usize,
@@ -234,18 +286,27 @@ impl FrameDeblock {
         if filter.apply_deblocking_filter == [false; 4] {
             return None;
         }
+        let luma_active = filter.apply_deblocking_filter[0] || filter.apply_deblocking_filter[1];
         let chroma = (filter.apply_deblocking_filter[2..] != [false; 2]).then(|| {
-            ChromaMiGridStorage::new(mi_cols, chroma_subsampling, &mut records.grids.chroma)
+            MiGridStorage::new_chroma(mi_cols, chroma_subsampling, &mut records.grids.chroma)
         });
         let grid = MiGridStorage::new(mi_cols, &mut records.grids);
         let facts = core::mem::take(&mut records.grids.facts);
         let edges = core::mem::take(&mut records.grids.edges).map(PassEdges::for_frame);
+        let streamed = records.blocks.is_empty() && records.chroma.is_empty();
+        let has_sub_pu = filter.allow_df_sub_pu
+            && ((luma_active && records.has_sub_pu[0])
+                || (chroma.is_some() && records.has_sub_pu[1]));
         Some(Self {
             records,
             grid,
             chroma,
             facts,
-            grids_reset: false,
+            lossless: None,
+            streamed,
+            has_sub_pu,
+            facts_initialized: false,
+            mi_grids_initialized: false,
             laid_out: [0; 2],
             mi_rows,
             filter,
@@ -258,16 +319,75 @@ impl FrameDeblock {
         })
     }
 
+    fn init_facts(&mut self) -> Result<(), DeblockError> {
+        if self.luma_active() {
+            self.facts[0].reset((self.mi_rows, self.grid.cell_cols), PlaneId::Y)?;
+        }
+        if let Some(grid) = &self.chroma {
+            let cell_rows = grid::shr_ceil(self.mi_rows, grid.sub_y);
+            self.facts[1].reset((cell_rows, grid.cell_cols), PlaneId::U)?;
+        }
+        self.facts_initialized = true;
+        Ok(())
+    }
+
+    /// Initializes `PlaneFacts` upfront for streamed split-frame decoding so
+    /// incoming blocks paint straight into `PlaneFacts` without buffering a
+    /// whole-frame `Vec<DeblockBlock>`.
+    pub(crate) fn arm_streamed_facts(&mut self) -> Result<(), DeblockError> {
+        if !self.streamed || self.has_sub_pu || self.facts_initialized {
+            return Ok(());
+        }
+        self.init_facts()
+    }
+
+    /// Enables incremental population of a [`LosslessBlockGrid`] as deblock
+    /// records stream in, reusing `cells`.
+    pub(crate) fn enable_lossless_grid(
+        &mut self,
+        cells: [Vec<bool>; 2],
+    ) -> Result<(), DeblockError> {
+        let mut grid = crate::filters::lossless::LosslessBlockGrid::new_reusing(
+            (self.mi_rows, self.grid.cell_cols),
+            cells,
+        )
+        .map_err(|error| match error {
+            crate::filters::lossless::LosslessGridError::Allocation(plane) => {
+                DeblockError::Allocation {
+                    plane,
+                    context: "lossless block grid",
+                }
+            }
+            crate::filters::lossless::LosslessGridError::Geometry => DeblockError::Workspace,
+        })?;
+        grid.paint_luma(&self.records.blocks);
+        grid.paint_chroma(&self.records.chroma);
+        self.lossless = Some(grid);
+        Ok(())
+    }
+
+    /// Takes the incrementally populated [`LosslessBlockGrid`], if enabled.
+    pub(crate) fn take_lossless_grid(
+        &mut self,
+    ) -> Option<crate::filters::lossless::LosslessBlockGrid> {
+        self.lossless.take()
+    }
+
+    const fn luma_active(&self) -> bool {
+        self.filter.apply_deblocking_filter[0] || self.filter.apply_deblocking_filter[1]
+    }
+
     /// Deblocks the frame rows past its final prefix in place, then publishes
     /// the newly final prefix for stripe windows.
-    pub(crate) fn advance_source<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    pub(crate) fn advance_source<T: ReconSample>(
         &mut self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         source: &mut FrontierRows<T>,
         mi_row_end: usize,
         bit_depth: BitDepth,
     ) -> Result<(), DeblockError> {
-        let (ranges, pass_0_end, pass_1_end) = self.next_ranges(mi_row_end);
+        let target = mi_row_end.min(self.mi_rows);
+        let (ranges, pass_0_end, pass_1_end) = self.next_ranges(target);
         if ranges.iter().any(|rows| !rows.is_empty()) {
             self.lay_out()?;
         }
@@ -297,9 +417,9 @@ impl FrameDeblock {
         )
     }
 
-    fn run_ranges_source<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn run_ranges_source<T: ReconSample>(
         &mut self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         source: &mut FrontierRows<T>,
         ranges: &[core::ops::Range<usize>; 2],
         bit_depth: BitDepth,
@@ -308,11 +428,13 @@ impl FrameDeblock {
             return Ok(());
         }
         let pixel_format = source.info().pixel_format();
+        let mut active_filter = self.filter;
+        active_filter.allow_df_sub_pu = self.has_sub_pu;
         let mut edges = core::mem::take(&mut self.edges);
         let mut u_passes = [None; 2];
         let result = (0..3).try_for_each(|plane| {
             let plane_id = plane_index_to_id(plane);
-            if plane != 0 && !self.filter.apply_deblocking_filter[plane + 1] {
+            if plane != 0 && !active_filter.apply_deblocking_filter[plane + 1] {
                 return Ok(());
             }
             let passes = [0usize, 1].map(|pass| {
@@ -321,7 +443,7 @@ impl FrameDeblock {
                         PlanePass::active(
                             plane,
                             pass,
-                            self.filter,
+                            active_filter,
                             self.quant_deltas,
                             bit_depth,
                             pixel_format,
@@ -383,9 +505,9 @@ impl FrameDeblock {
     /// Runs one plane's owed passes over their mode-info row ranges: decides
     /// each pass's edges, then filters them. Within a plane the passes stay
     /// ordered.
-    fn run_plane_job<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn run_plane_job<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         job: PlaneJob<'_, T>,
         edges: &mut [PassEdges; 2],
         reuse: bool,
@@ -398,7 +520,7 @@ impl FrameDeblock {
         for plane_pass in passes.into_iter().flatten() {
             let geometry = PassGeometry {
                 mi_rows: self.mi_rows,
-                mi_cols: self.grid.mi_cols,
+                mi_cols: self.grid.cell_cols,
                 tile_starts: pass_tile_starts(self.tile_info(), plane_pass.pass),
                 disable_loopfilters_across_tiles: self.disable_loopfilters_across_tiles,
                 width: band.width,
@@ -413,9 +535,9 @@ impl FrameDeblock {
             }
             let mut ctx = PlaneCtx::new(&mut band)?;
             if plane_pass.pass == 0 {
-                edges.apply::<_, T, 0>(backend, &mut ctx, plane_pass.bit_depth)?;
+                edges.apply::<T, 0>(backend, &mut ctx, plane_pass.bit_depth)?;
             } else {
-                edges.apply::<_, T, 1>(backend, &mut ctx, plane_pass.bit_depth)?;
+                edges.apply::<T, 1>(backend, &mut ctx, plane_pass.bit_depth)?;
             }
         }
         Ok(())
@@ -424,7 +546,7 @@ impl FrameDeblock {
     /// The mode-info grid one plane's edges read; U and V read the same.
     fn plane_grid(&self, plane: usize) -> MiGrid<'_> {
         MiGrid {
-            facts: self.facts.get(plane.min(1)),
+            facts: (!self.has_sub_pu).then(|| &self.facts[plane.min(1)]),
             ..MiGrid::new(
                 &self.grid,
                 self.chroma.as_ref().filter(|_| plane != 0),
@@ -468,72 +590,105 @@ impl FrameDeblock {
         self.mi_rows * MI_SIZE
     }
 
-    /// The luma and chroma records taken so far.
-    pub(crate) fn records(&self) -> (&[DeblockBlock], &ChromaDeblockRecords) {
-        (&self.records.blocks, &self.records.chroma)
-    }
-
-    /// Takes the records a frame still being parsed has published since the
-    /// last call, in decode order.
+    /// Streams newly published records directly into the lossless grid and
+    /// active `PlaneFacts`, dropping records immediately when `allow_df_sub_pu`
+    /// is disabled (and retaining them only while lazy `MiGridStorage` fallback
+    /// may still be needed).
     pub(crate) fn append_records(
         &mut self,
         blocks: &mut Vec<DeblockBlock>,
         chroma: &mut ChromaDeblockRecords,
     ) {
-        self.records.blocks.append(blocks);
-        self.records.chroma.append(chroma);
+        if let Some(lossless) = self.lossless.as_mut() {
+            lossless.paint_luma(blocks);
+            lossless.paint_chroma(chroma);
+        }
+        let luma_active = self.luma_active();
+        if self.filter.allow_df_sub_pu
+            && !self.has_sub_pu
+            && ((luma_active && blocks.iter().any(|b| b.sub_pu_size.is_some()))
+                || (self.chroma.is_some() && chroma.iter().any(|b| b.sub_pu_size.is_some())))
+        {
+            self.has_sub_pu = true;
+        }
+        let painted = !self.has_sub_pu && self.facts_initialized;
+        if painted {
+            let extent = (self.mi_rows, self.grid.cell_cols);
+            if luma_active {
+                self.facts[0].paint_records(blocks, extent, (0, 0));
+            }
+            if let Some(grid) = &self.chroma {
+                self.facts[1].paint_records(chroma, extent, (grid.sub_x, grid.sub_y));
+            }
+            if !self.filter.allow_df_sub_pu {
+                blocks.clear();
+                chroma.clear();
+                return;
+            }
+        }
+        if luma_active {
+            self.records.blocks.append(blocks);
+        } else {
+            blocks.clear();
+        }
+        if self.chroma.is_some() {
+            self.records.chroma.append(chroma);
+        } else {
+            chroma.clear();
+        }
+        if painted {
+            self.laid_out = [self.records.blocks.len(), self.records.chroma.len()];
+        }
     }
 
-    /// Lays the records that arrived since the last call out over every
-    /// active plane's grid: the record of each cell for a frame with sub-PU
-    /// edges, else the cell facts.
+    /// Lays out any un-painted records into the active flat `PlaneFacts` or
+    /// lazy `MiGridStorage` grids.
     fn lay_out(&mut self) -> Result<(), DeblockError> {
-        let extent = (self.mi_rows, self.grid.mi_cols);
-        let sub_pu = self.filter.allow_df_sub_pu;
-        let luma_facts = !sub_pu && self.filter.apply_deblocking_filter[..2] != [false; 2];
-        if !self.grids_reset {
-            if sub_pu {
-                self.grid.reset(self.mi_rows)?;
-            } else if luma_facts {
-                self.facts[0].reset(extent, splot_recon::PlaneId::Y)?;
+        let extent = (self.mi_rows, self.grid.cell_cols);
+        let luma_active = self.luma_active();
+        let target = [self.records.blocks.len(), self.records.chroma.len()];
+        if !self.has_sub_pu {
+            if self.facts_initialized && self.laid_out == target {
+                return Ok(());
             }
-            self.reset_chroma()?;
-            self.grids_reset = true;
-        }
-        let blocks = &self.records.blocks;
-        if sub_pu {
-            self.grid.fill(blocks, self.laid_out[0], self.mi_rows)?;
-        } else if luma_facts {
-            let fresh = blocks.get(self.laid_out[0]..).unwrap_or_default();
-            self.facts[0].paint_records(fresh, extent, (0, 0));
-        }
-        self.laid_out[0] = blocks.len();
-        if let Some(grid) = self.chroma.as_mut() {
-            let fresh = self
-                .records
-                .chroma
-                .get(self.laid_out[1]..)
-                .unwrap_or_default();
-            if sub_pu {
-                grid.fill(extent.1, fresh, self.laid_out[1], extent.0)?;
-            } else {
+            if !self.facts_initialized {
+                self.init_facts()?;
+                self.laid_out = [0; 2];
+            }
+            if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {
+                self.facts[0].paint_records(fresh, extent, (0, 0));
+            }
+            if let Some(grid) = &self.chroma
+                && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..)
+            {
                 self.facts[1].paint_records(fresh, extent, (grid.sub_x, grid.sub_y));
             }
-            self.laid_out[1] = self.records.chroma.len();
-        }
-        Ok(())
-    }
-
-    /// Marks every cell of the chroma grid empty.
-    fn reset_chroma(&mut self) -> Result<(), DeblockError> {
-        let Some(grid) = self.chroma.as_mut() else {
+            self.laid_out = target;
             return Ok(());
-        };
-        if self.filter.allow_df_sub_pu {
-            return grid.reset(self.mi_rows);
         }
-        let rows = self.mi_rows.div_ceil(1 << grid.sub_y);
-        self.facts[1].reset((rows, grid.cell_cols), splot_recon::PlaneId::U)
+        if self.mi_grids_initialized && self.laid_out == target {
+            return Ok(());
+        }
+        if !self.mi_grids_initialized {
+            if luma_active {
+                self.grid.reset(self.mi_rows)?;
+            }
+            if let Some(grid) = self.chroma.as_mut() {
+                grid.reset(self.mi_rows)?;
+            }
+            self.mi_grids_initialized = true;
+            self.laid_out = [0; 2];
+        }
+        if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {
+            self.grid.fill(extent, fresh, self.laid_out[0])?;
+        }
+        if let Some(grid) = self.chroma.as_mut()
+            && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..)
+        {
+            grid.fill(extent, fresh, self.laid_out[1])?;
+        }
+        self.laid_out = target;
+        Ok(())
     }
 
     /// Hands the grid vectors back for the next frame to lay out over.
@@ -549,8 +704,15 @@ impl FrameDeblock {
     pub(crate) fn finish(mut self) -> OwnedDeblockRecords {
         let mut grids = core::mem::take(&mut self.records.grids);
         self.release_grids(&mut grids);
-        let mut records = self.records;
-        records.grids = grids;
+        let mut records = core::mem::take(&mut self.records);
+        if self.streamed {
+            clear_streamed_deblock_records(&mut records.blocks, &mut records.chroma);
+        }
+        if let Some(buffers) = records.buffers.take() {
+            buffers.give_deblock_grids(grids);
+        } else {
+            records.grids = grids;
+        }
         records
     }
 
@@ -559,6 +721,16 @@ impl FrameDeblock {
         self.tile_info
             .as_ref()
             .filter(|info| info.mi_col_starts.len() > 2 || info.mi_row_starts.len() > 2)
+    }
+}
+
+impl Drop for FrameDeblock {
+    fn drop(&mut self) {
+        if let Some(buffers) = self.records.buffers.take() {
+            let mut grids = core::mem::take(&mut self.records.grids);
+            self.release_grids(&mut grids);
+            buffers.give_deblock_grids(grids);
+        }
     }
 }
 
@@ -582,9 +754,14 @@ impl FrameDeblock {
         Self::prepare_owned(
             OwnedDeblockRecords {
                 grids: core::mem::take(grids),
+                has_sub_pu: [
+                    blocks.iter().any(|b| b.sub_pu_size.is_some()),
+                    chroma_blocks.iter().any(|b| b.sub_pu_size.is_some()),
+                ],
                 blocks: blocks.to_vec(),
                 chroma: chroma_blocks.to_vec(),
                 bru_modes: None,
+                buffers: None,
             },
             mi_rows,
             mi_cols,
@@ -602,8 +779,8 @@ impl FrameDeblock {
 /// edge changes and reads only its own 4 lines, so the result is the same as
 /// in the per-edge order.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn deblock_tip_frame<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn deblock_tip_frame<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     luma_unit_size: usize,
     quant: QuantizationParams,
@@ -681,7 +858,7 @@ pub(crate) fn deblock_tip_frame<B: splot_core::simd::SimdBackend, T: ReconSample
                     deblock_filter_max_width(unit_width, plane != 0, tile_edge),
                 )
             })?;
-            edges.apply::<_, T, 0>(backend, &mut plane_ctx, bit_depth)?;
+            edges.apply::<T, 0>(backend, &mut plane_ctx, bit_depth)?;
             edges.tip::<1>((width, height), unit_height, |y| {
                 let tile_edge = tip_tile_edge(tile_starts.map(|(_, rows)| rows), y, sub_y);
                 let sb_edge = y.is_multiple_of(64 >> sub_y);
@@ -690,7 +867,7 @@ pub(crate) fn deblock_tip_frame<B: splot_core::simd::SimdBackend, T: ReconSample
                     deblock_filter_max_width(unit_height, plane != 0, sb_edge),
                 )
             })?;
-            edges.apply::<_, T, 1>(backend, &mut plane_ctx, bit_depth)
+            edges.apply::<T, 1>(backend, &mut plane_ctx, bit_depth)
         };
     slots.iter_mut().try_for_each(deblock_plane)
 }
