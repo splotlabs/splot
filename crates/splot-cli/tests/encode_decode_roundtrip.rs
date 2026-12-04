@@ -1000,6 +1000,20 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
     let val = splot(&["validate", "--strict", ivf_s]);
     assert!(val.status.success(), "{val:?}");
 
+    let raw_ref = temp_output("yuv");
+    let raw_ref_s = raw_ref.to_str().unwrap();
+    let full = splot(&[
+        "decode",
+        ivf_s,
+        "--output",
+        raw_ref_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(full.status.success(), "default decode: {full:?}");
+    let full_bytes = std::fs::read(&raw_ref).unwrap();
+    assert_eq!(full_bytes.len(), frames * frame_bytes);
+
     let mut sizes = Vec::new();
     for n in 0..=2u8 {
         let op = format!("local:0:0:{n}");
@@ -1014,9 +1028,33 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
             "raw",
         ]);
         assert!(dec.status.success(), "{op}: {dec:?}");
-        let len = std::fs::read(&raw).unwrap().len();
-        assert_eq!(len % frame_bytes, 0, "{op}: partial frame");
-        sizes.push(len / frame_bytes);
+        let op_bytes = std::fs::read(&raw).unwrap();
+        assert_eq!(op_bytes.len() % frame_bytes, 0, "{op}: partial frame");
+
+        let layer = n.to_string();
+        let ref_dec = splot(&[
+            "decode",
+            ivf_s,
+            "--temporal-layer",
+            &layer,
+            "--output",
+            raw_ref_s,
+            "--output-format",
+            "raw",
+        ]);
+        assert!(
+            ref_dec.status.success(),
+            "--temporal-layer {n}: {ref_dec:?}"
+        );
+        let ref_bytes = std::fs::read(&raw_ref).unwrap();
+        assert_eq!(
+            op_bytes, ref_bytes,
+            "{op} decoded bytes differ from --temporal-layer {n}"
+        );
+        if n == 2 {
+            assert_eq!(op_bytes, full_bytes, "{op} differs from full decode");
+        }
+        sizes.push(op_bytes.len() / frame_bytes);
     }
     assert!(
         sizes[0] > 0 && sizes[0] < sizes[1] && sizes[1] < sizes[2],
@@ -1035,7 +1073,7 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
     ]);
     assert_eq!(still.status.code(), Some(2), "{still:?}");
 
-    for path in [input, ivf, raw] {
+    for path in [input, ivf, raw, raw_ref] {
         let _ = std::fs::remove_file(path);
     }
 }
