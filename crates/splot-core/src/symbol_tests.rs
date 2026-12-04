@@ -579,3 +579,148 @@ fn trusted_mode_survives_reviewer_reproducer_rows() {
     let mut decoder = SymbolDecoder::with_config(&[0xAA, 0x55], trusted).unwrap();
     let _ = decoder.read_symbol(&mut extreme);
 }
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+#[test]
+fn lane_bits_count_like_count_ones() {
+    for bits in 0..=0xffu64 {
+        assert_eq!(bits_set(bits), bits.count_ones(), "{bits:#x}");
+    }
+}
+
+#[test]
+fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
+    use crate::symbol_encoder::SymbolEncoder;
+
+    let mut enc_cdf = default_binary_cdf();
+    let mut encoder = SymbolEncoder::new();
+    for step in 0..16u32 {
+        encoder
+            .write_symbol(&mut enc_cdf, Symbol::new((step & 1) as u8))
+            .unwrap();
+        if step % 3 == 0 {
+            encoder.write_literal(step & 0x1f, 5).unwrap();
+        }
+    }
+    let payload = encoder.finish().unwrap().into_bytes();
+
+    let mut continuous = SymbolDecoder::new(&payload).unwrap();
+    let mut paused = SymbolDecoder::new(&payload).unwrap();
+    let cloned_payload = payload.clone();
+    let mut cdf_a = default_binary_cdf();
+    let mut cdf_b = default_binary_cdf();
+
+    for step in 0..16 {
+        let sym_a = continuous.read_symbol(&mut cdf_a).unwrap();
+        let sym_b = paused.read_symbol(&mut cdf_b).unwrap();
+        assert_eq!(sym_a, sym_b);
+        if step % 3 == 0 {
+            let lit_a = continuous.read_literal(5).unwrap();
+            let lit_b = paused.read_literal(5).unwrap();
+            assert_eq!(lit_a, lit_b);
+        }
+        let state = paused.into_state();
+        assert!(matches!(
+            state.clone().into_decoder(&payload[..payload.len() - 1]),
+            Err(Error::InvalidSymbolDecoderState { .. })
+        ));
+        assert!(matches!(
+            state.clone().into_decoder(&cloned_payload),
+            Err(Error::InvalidSymbolDecoderState { .. })
+        ));
+        paused = state.into_decoder(&payload).unwrap();
+        assert_eq!(continuous.checkpoint(), paused.checkpoint());
+    }
+    let summary_a = continuous.exit_symbol().unwrap();
+    let summary_b = paused.exit_symbol().unwrap();
+    assert_eq!(summary_a, summary_b);
+
+    let mut bad_padding = payload.clone();
+    let last = bad_padding.len() - 1;
+    bad_padding[last] ^= 0x01;
+    let mut resumed_bad = SymbolDecoder::new(&bad_padding).unwrap();
+    let mut cdf_c = default_binary_cdf();
+    for step in 0..16 {
+        let _ = resumed_bad.read_symbol(&mut cdf_c).unwrap();
+        if step % 3 == 0 {
+            let _ = resumed_bad.read_literal(5).unwrap();
+        }
+        resumed_bad = resumed_bad.into_state().into_decoder(&bad_padding).unwrap();
+    }
+    assert!(matches!(
+        resumed_bad.exit_symbol(),
+        Err(Error::InvalidSymbolDecoderState { .. })
+    ));
+}
+
+#[test]
+fn compacted_trusted_rate_matches_spec_for_all_u16_states() {
+    for state in 0..=u16::MAX {
+        let masked = usize::from(state) & ((1 << (CDF_COUNT_SHIFT + 6)) - 1);
+        let index = masked & RATE_INDEX_MASK as usize;
+        let list = if index < PARA_ADJUSTMENT_LIST.len() {
+            index
+        } else {
+            0
+        };
+        let count = masked >> CDF_COUNT_SHIFT;
+        let time_interval = if count > 31 {
+            2
+        } else {
+            usize::from(count > 15)
+        };
+        let expected_1 = (3 + time_interval as i32 + 1 + PARA_ADJUSTMENT_LIST[list][time_interval])
+            as u32
+            | (u32::from(count < 32) << CDF_COUNT_SHIFT);
+        let expected_2 = (3 + time_interval as i32 + 2 + PARA_ADJUSTMENT_LIST[list][time_interval])
+            as u32
+            | (u32::from(count < 32) << CDF_COUNT_SHIFT);
+        assert_eq!(trusted_rate::<2>(state), expected_1, "state={state:#x}");
+        assert_eq!(trusted_rate::<4>(state), expected_2, "state={state:#x}");
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_cdf() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    fn row<const N: usize>(token: LaneToken) {
+        let cdf: [u16; 9] = core::array::from_fn(|i| {
+            if i < N - 1 {
+                (32768 * (i + 1) / N) as u16
+            } else {
+                0
+            }
+        });
+        let mut adapted = cdf;
+        let mut symbol = 0;
+        measure(&format!("cdf/adapt/{N}"), || {
+            u16::adapt_probabilities(black_box(&mut adapted[..=N]), N, 4, black_box(symbol));
+            black_box(&adapted);
+            symbol = N - 1 - symbol;
+        });
+        for update in [false, true] {
+            let mut out = cdf;
+            measure(&format!("cdf/search/{N}/update={update}"), || {
+                let (symbol, cur, prev, value, below) =
+                    row_search_lanes::<N>(token, black_box(&cdf[..=N]), black_box(12000), 50000);
+                if update {
+                    adapt_lanes::<N>(token, black_box(&mut out[..=N]), value, below, 4);
+                    black_box(&out);
+                }
+                black_box((symbol, cur, prev));
+            });
+        }
+    }
+    if let Some(token) = lane_token() {
+        row::<3>(token);
+        row::<4>(token);
+        row::<5>(token);
+        row::<6>(token);
+        row::<7>(token);
+        row::<8>(token);
+    }
+}

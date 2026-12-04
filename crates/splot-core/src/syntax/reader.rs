@@ -310,16 +310,17 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         }
     }
 
-    /// Reads `n` opaque bytes via `read_bits_u8(8)` and emits one
+    /// Reads `n` opaque bytes in order and emits one
     /// [`SyntaxDescriptor::Bytes`] field covering the full span.
-    pub(crate) fn read_raw_bytes(&mut self, name: &'static str, n: usize) -> Result<Vec<u8>> {
+    pub(crate) fn read_raw_bytes(
+        &mut self,
+        name: &'static str,
+        n: usize,
+        consume: impl FnMut(usize, u8),
+    ) -> Result<()> {
         let start = self.rel_bit();
-        let mut out = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            match self.reader.read_bits_u8(8) {
-                Ok(byte) => out.push(byte),
-                Err(error) => return self.fail(self.rel_bit(), Some(name), error),
-            }
+        if let Err(error) = self.reader.read_raw_bytes(n, consume) {
+            return self.fail(self.rel_bit(), Some(name), error);
         }
         self.observer.on_field_read(SyntaxFieldRead {
             name,
@@ -327,7 +328,7 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
             value: SyntaxValue::Bytes { len: n },
             span: BitSpan::new(start, (n as u64).saturating_mul(8)),
         });
-        Ok(out)
+        Ok(())
     }
 
     /// Parses AV2 `byte_alignment()` (§ 5.2.4) and observes each `zero_bit`.

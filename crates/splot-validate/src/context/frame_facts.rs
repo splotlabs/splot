@@ -60,26 +60,18 @@ pub(super) fn parse_frame_prefix(
     }
 }
 
-/// Parses the frame-header core of a frame-bearing OBU against its active sequence
-/// header (AV2 § 5.18.2), positioning the reader past the `tile_group_obu()` prefix
-/// for tile-group OBUs. Returns `Ok(None)` when there is no parseable first-tile-group
-/// frame header and propagates core parser errors to callers that own diagnostics.
-///
-/// `mfh_record` is the in-band multi-frame header resolving this frame's `cur_mfh_id`
-/// (`> 0`) reference, or `None` for a `cur_mfh_id == 0` direct reference (or when the
-/// MFH is unavailable). It is threaded into the core parser so the `cur_mfh_id > 0`
-/// paths can resolve their multi-frame-header-derived state as that coverage lands; the
-/// currently-reachable fields (the §5.18.2 control region through the output flags) are
-/// determined by the active sequence header alone.
+/// Parses the frame header from the start of the OBU payload (§ 5.18.2).
+/// After a complete first tile-group header, the reader points to its tile-group structure (§ 5.19).
+/// Returns `Ok(None)` for continuation groups and OBUs without a frame header.
 pub(super) fn parse_frame_core(
-    obu: &ObuEnvelope<'_>,
+    reader: &mut BitReader<'_>,
+    header: ObuHeader,
     first_picture_in_tu: bool,
     active_sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
     reference_state: &FrameReferenceStateView<'_>,
 ) -> splot_core::Result<Option<FrameHeaderCore>> {
-    let obu_type = obu.header.obu_type;
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
+    let obu_type = header.obu_type;
     if obu_type.is_tile_group() {
         if reader.read_bit()? == 0 {
             return Ok(None);
@@ -89,14 +81,14 @@ pub(super) fn parse_frame_core(
     }
     let input = FrameHeaderParseInput {
         obu_type,
-        obu_mlayer_id: obu.header.embedded_layer_id,
-        obu_tlayer_id: obu.header.temporal_layer_id,
+        obu_mlayer_id: header.embedded_layer_id,
+        obu_tlayer_id: header.temporal_layer_id,
         first_picture_in_tu,
         active_sequence: Some(active_sequence),
         mfh_record,
         reference_state: *reference_state,
     };
-    parse_frame_header_core(&mut reader, &input).map(Some)
+    parse_frame_header_core(reader, &input).map(Some)
 }
 
 impl ValidatorContext {
@@ -122,7 +114,8 @@ impl ValidatorContext {
             .unwrap_or_else(FrameReferenceStateView::unknown);
 
         let core = parse_frame_core(
-            obu,
+            &mut BitReader::new(obu.payload, obu.payload_offset()),
+            obu.header,
             first_picture_in_tu,
             active_sequence,
             mfh_record,

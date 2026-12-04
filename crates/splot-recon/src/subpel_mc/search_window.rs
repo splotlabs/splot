@@ -14,8 +14,8 @@ use super::*;
 /// inner `w - 1` columns and `h - 1` rows, so the outer column and row read
 /// their inner neighbour twice.
 #[must_use]
-pub(super) fn subpel_predict_bilinear_search_window_u8<R: SubpelRunner, T: ReconSample>(
-    runner: R,
+pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
+    backend: SimdBackend,
     view: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u8],
@@ -58,16 +58,18 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<R: SubpelRunner, T: Recon
         return true;
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         avx2::window(t, view.samples, at, [w, h], phases, output);
         return true;
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = runner.neon_token() {
+    if let Some(t) = backend.neon_token() {
         neon::window(t, view.samples, at, [w, h], phases, output);
         return true;
     }
-    runner.search_window_generic(view.samples, at, [w, h], phases, output);
+    splot_core::with_simd!(backend, simd => {
+        generic::window(simd, view.samples, at, [w, h], phases, output);
+    });
     true
 }
 
@@ -92,33 +94,11 @@ pub(super) fn phases(params: &SubpelPredictParams) -> [u8; 2] {
 
 /// Predicts a bilinear block of eight-bit storage, `w` a multiple of 8 and
 /// `h` even, whose taps all lie inside its clip bounds and the plane into
-/// `output` at `stride`, or returns `false` without writing for any other
-/// block.
+/// `output` at `stride` using caller-selected `backend`, or returns `false`
+/// without writing for any other block.
 #[must_use]
-pub fn subpel_predict_bilinear_u8<T: ReconSample>(
-    view: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-) -> bool {
-    bilinear_u8(BaselineSubpel, view, params, output, stride)
-}
-
-/// Typed [`subpel_predict_bilinear_u8`] using caller-selected `backend`.
-#[must_use]
-pub fn subpel_predict_bilinear_u8_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    view: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-) -> bool {
-    bilinear_u8(TypedSubpel(backend), view, params, output, stride)
-}
-
-#[inline]
-fn bilinear_u8<R: SubpelRunner, T: ReconSample>(
-    runner: R,
+pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
+    backend: SimdBackend,
     view: &ReferencePlaneView<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
@@ -129,11 +109,13 @@ fn bilinear_u8<R: SubpelRunner, T: ReconSample>(
         return false;
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = runner.avx2_token() {
+    if let Some(t) = backend.avx2_token() {
         avx2::block(t, samples, geometry, phases, output, stride);
         return true;
     }
-    runner.bilinear_u8_generic(samples, geometry, phases, output, stride);
+    splot_core::with_simd!(backend, simd => {
+        generic::block(simd, samples, geometry, phases, output, stride);
+    });
     true
 }
 
@@ -195,38 +177,20 @@ pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
 };
 
 /// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at
-/// `[x, y]` `corners` of two eight-bit planes, over every other row: the
-/// centre SAD of full-sample search windows, read in place. `None` when an
-/// area row is not published or its 16-byte loads leave the plane storage.
+/// `[x, y]` `corners` of two eight-bit planes, over every other row, using
+/// caller-selected `backend`.
 #[must_use]
-pub fn refinemv_area_sad_u8<T: ReconSample>(
-    views: [&ReferencePlaneView<'_, T>; 2],
-    corners: [[usize; 2]; 2],
-    size: [usize; 2],
-) -> Option<u32> {
-    area_sad_u8(BaselineSubpel, views, corners, size)
-}
-
-/// Typed [`refinemv_area_sad_u8`] using caller-selected `backend`.
-#[must_use]
-pub fn refinemv_area_sad_u8_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    views: [&ReferencePlaneView<'_, T>; 2],
-    corners: [[usize; 2]; 2],
-    size: [usize; 2],
-) -> Option<u32> {
-    area_sad_u8(TypedSubpel(backend), views, corners, size)
-}
-
-#[inline]
-fn area_sad_u8<R: SubpelRunner, T: ReconSample>(
-    runner: R,
+pub fn refinemv_area_sad_u8_with<T: ReconSample>(
+    backend: SimdBackend,
     views: [&ReferencePlaneView<'_, T>; 2],
     corners: [[usize; 2]; 2],
     size: [usize; 2],
 ) -> Option<u32> {
     let (planes, strides) = prepare_area_sad_u8(views, corners, size)?;
-    Some(runner.refinemv_area_sad_u8(planes, strides, size))
+    Some(splot_core::with_simd!(
+        backend,
+        simd => generic::area_sad(simd, planes, [0; 2], strides, size)
+    ))
 }
 
 #[inline]
@@ -795,11 +759,13 @@ pub(super) mod generic {
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
     #[inline(always)]
     fn blend<S: Simd>(simd: S, phase: u8, top: u16x8<S>, bottom: u16x8<S>) -> u16x8<S> {
-        let weights = (
-            u16x8::splat(simd, 16 - u16::from(phase)),
-            u16x8::splat(simd, u16::from(phase)),
-        );
-        (top * weights.0 + bottom * weights.1 + 128) >> 8
+        splot_core::in_scope!(simd, {
+            let weights = (
+                u16x8::splat(simd, 16 - u16::from(phase)),
+                u16x8::splat(simd, u16::from(phase)),
+            );
+            (top * weights.0 + bottom * weights.1 + 128) >> 8
+        })
     }
 
     /// The `w x h` search window, `w` and `h` each 16 or 24, of the rows of
@@ -970,40 +936,48 @@ pub(super) mod generic {
             span
         };
         let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
-        let sad = |dy: i32, dx: i32| -> u32 {
-            let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
-            let (a, b) = (start(dy, dx), start(-dy, -dx));
-            let (a, b) = (&first[a..a + span], &second[b..b + span]);
-            let mut head = u16x16::splat(simd, 0);
-            let mut tail = u16x8::splat(simd, 0);
-            for row in (0..SAD_H).step_by(2) {
-                let at = row * STRIDE;
-                let x = u16x16::from_slice(simd, &a[at..at + 16]);
-                let y = u16x16::from_slice(simd, &b[at..at + 16]);
-                head += x.max(y) - x.min(y);
-                if STRIDE == 24 {
-                    let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
-                    let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
-                    tail += x.max(y) - x.min(y);
+        let sad = {
+            #[inline(always)]
+            |(dy, dx): (i32, i32)| -> u32 {
+                let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
+                let (a, b) = (start(dy, dx), start(-dy, -dx));
+                let (a, b) = (&first[a..a + span], &second[b..b + span]);
+                let mut head = u16x16::splat(simd, 0);
+                let mut tail = u16x8::splat(simd, 0);
+                for row in (0..SAD_H).step_by(2) {
+                    let at = row * STRIDE;
+                    let x = u16x16::from_slice(simd, &a[at..at + 16]);
+                    let y = u16x16::from_slice(simd, &b[at..at + 16]);
+                    head += x.max(y) - x.min(y);
+                    if STRIDE == 24 {
+                        let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
+                        let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
+                        tail += x.max(y) - x.min(y);
+                    }
                 }
-            }
 
-            let (lo, mut hi) = head.split();
-            if STRIDE == 16 {
-                hi &= !high;
-            }
-            let total = [lo, hi, tail & high].into_iter().fold(
-                fearless_simd::u32x4::splat(simd, 0),
-                |total, lanes| {
+                let (lo, mut hi) = head.split();
+                if STRIDE == 16 {
+                    hi &= !high;
+                }
+                let mut total = fearless_simd::u32x4::splat(simd, 0);
+                for lanes in [lo, hi, tail & high] {
                     let (lo, hi) = lanes.widen();
-                    total + lo + hi
-                },
-            );
-            total.reduce_sum() >> shift
+                    total = total + lo + hi;
+                }
+                total.reduce_sum() >> shift
+            }
         };
         super::best_offset(
-            || sad(0, 0),
-            || super::REFINEMV_NEIGHBORS.map(|(dy, dx)| sad(dy, dx)),
+            #[inline(always)]
+            || sad((0, 0)),
+            #[inline(always)]
+            || {
+                splot_core::simd::lanes_from_fn(
+                    #[inline(always)]
+                    |k| sad(super::REFINEMV_NEIGHBORS[k]),
+                )
+            },
             (2 * width * SAD_H) as u32,
             allow_center,
         )

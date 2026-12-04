@@ -90,6 +90,7 @@ pub(crate) type Result<T> = core::result::Result<T, TileWriterError>;
 pub(crate) struct KeyFrameTileWriter {
     syntax: IntraTileSyntax,
     symbols: SymbolEncoder,
+    tile: usize,
     origin: (usize, usize),
     sb_cols: usize,
     superblocks: usize,
@@ -133,6 +134,7 @@ impl KeyFrameTileWriter {
         Ok(Self {
             syntax,
             symbols: SymbolEncoder::with_config(config),
+            tile,
             origin: (rows.start, cols.start),
             sb_cols: cols.len().div_ceil(sb4),
             superblocks: cols.len().div_ceil(sb4) * rows.len().div_ceil(sb4),
@@ -144,6 +146,11 @@ impl KeyFrameTileWriter {
     /// The facade, for planning decisions.
     pub(crate) const fn syntax(&self) -> &IntraTileSyntax {
         &self.syntax
+    }
+
+    /// The index of the tile in raster order.
+    pub(crate) const fn tile(&self) -> usize {
+        self.tile
     }
 
     /// The root node of the next superblock of the tile in raster order.
@@ -496,6 +503,7 @@ std::thread_local! {
     /// The prediction buffers of the leaf writers, kept across leaves and
     /// trials (a [`Walk`] lives for one trial); a nested walk finds them empty.
     static PREDICTIONS: core::cell::Cell<[Vec<u16>; 2]> = core::cell::Cell::default();
+    static RESIDUAL_EOBS: core::cell::Cell<Vec<usize>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
 /// One syntax pass over a tile: the facade, a symbol sink, and the filter
@@ -779,6 +787,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 filters.record_leaf(self.syntax, leaf, &blocks, &eobs)?;
             }
         }
+        RESIDUAL_EOBS.set(eobs);
         Ok(blocks)
     }
 
@@ -821,7 +830,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            self.write_residual(&blocks, &levels, &(0..3))?;
+            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
         }
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -876,7 +885,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            self.write_residual(&blocks, &levels, &(0..3))?;
+            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
         }
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -929,9 +938,11 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         planes: &Range<usize>,
     ) -> Result<Vec<usize>> {
         let mut eob_u = 0;
-        let mut eobs = vec![0; blocks.len()];
+        let mut eobs = RESIDUAL_EOBS.take();
+        eobs.resize(blocks.len(), 0);
         for ((tx, levels), eob) in blocks.iter().zip(levels).zip(&mut eobs) {
             if !planes.contains(&tx.plane) {
+                *eob = 0;
                 continue;
             }
             *eob = coeffs::write_coeffs(
@@ -989,8 +1000,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         tx: &TransformBlock,
         prediction: &[u16],
     ) -> Result<TransformDecision> {
-        let tx_types = self.syntax.allowed_luma_tx_types(tx)?;
-        let mut decision = coder.code_luma(self.syntax, tx, prediction, &tx_types)?;
+        let mut storage = [TxType::DctDct; _];
+        let tx_types = self.syntax.allowed_luma_tx_types_into(tx, &mut storage)?;
+        let mut decision = coder.code_luma(self.syntax, tx, prediction, tx_types)?;
         if !tx_types.contains(&decision.tx_type) {
             return Err(TileWriterError::Unsupported(
                 "luma transform type outside the offered types",

@@ -124,7 +124,7 @@ fn uv(edges: UvEdges) -> impl Debug {
 }
 
 fn size4(size: BlockSize) -> (usize, usize) {
-    (size.num_4x4_wide().unwrap(), size.num_4x4_high().unwrap())
+    (size.num_4x4_wide(), size.num_4x4_high())
 }
 
 fn clip(start: usize, len: usize, bound: Range<usize>) -> Range<usize> {
@@ -317,7 +317,7 @@ fn digest_line(name: &str) -> String {
         let mut source =
             crate::bitstream::byte_stream::ReaderUnits::new(bytes.as_slice(), options.limits());
         let decoded =
-            crate::test_support::with_auto_backend!(backend => crate::pipeline::emit_frames(backend, &mut source, &options, &session, |_| Ok(()), |_| Ok(())))
+            crate::pipeline::emit_frames(&mut source, &options, &session, |_| Ok(()), |_| Ok(()))
                 .is_ok();
         (RECORDER.take().unwrap(), decoded)
     })

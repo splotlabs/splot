@@ -6,8 +6,8 @@
 use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, CCTX_MTX, CurrentFrameSurface, IntraRectBlockSize, PlaneId, ReconSample,
-    dequantize_cctx_pair_with, inverse_transform_2d_outer_with_scratch_and_backend,
-    reconstruct_add_residual_with,
+    dequantize_cctx_pair_with, inverse_transform_2d_outer_adjusted_with,
+    inverse_transform_2d_outer_with_scratch_and_backend, reconstruct_add_residual_with,
 };
 
 use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup};
@@ -50,11 +50,8 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: Rec
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<
-    B: SimdBackend,
-    T: ReconSample,
->(
-    backend: B,
+pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<T: ReconSample>(
+    backend: SimdBackend,
     u_block: CoeffBlock<'_>,
     u_prediction: &[T],
     v_block: CoeffBlock<'_>,
@@ -68,7 +65,6 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<
     u_out: &mut Vec<T>,
     v_out: &mut Vec<T>,
 ) -> Result<(), GeneralIntraResidualError> {
-    let backend = backend.narrow();
     let u_setup = reconstruct_block_setup(
         u_prediction.len(),
         qindex,
@@ -116,7 +112,7 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<
             (&v_setup, v_dequant, v_prediction, &mut *v_out),
         ];
         for (setup, dequant, prediction, out) in pairs {
-            if let Some(fused) = setup.fused()
+            if let Some(fused) = setup.fused_pre_dequant()
                 && fused.add_onto_with(
                     backend,
                     prediction,
@@ -145,8 +141,8 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn add_cctx_pair_residual_in_place_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
+    backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,
     scratch: &mut super::ResidualScratch,
     [u_block, v_block]: [CoeffBlock<'_>; 2],
@@ -156,7 +152,6 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<B: SimdBackend, T: ReconSampl
     use_ddt: bool,
     bit_depth: BitDepth,
 ) -> Result<(), GeneralIntraResidualError> {
-    let backend = backend.narrow();
     let (log2_width, log2_height) = (size.log2_width().into(), size.log2_height().into());
     let setup = |plane, block: CoeffBlock<'_>| {
         reconstruct_block_setup(
@@ -193,9 +188,10 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<B: SimdBackend, T: ReconSampl
     for (plane, setup, dequant) in pairs {
         #[cfg(feature = "block-evidence")]
         let capture = super::reconstruct::capture_residual(plane, x, y, size);
-        if let Some(fused) =
-            residual_capture_path!(setup.fused(), setup.fused().filter(|_| !capture))
-            && let Some((dst, stride)) = surface.residual_rect_mut(plane, x, y, size)?
+        if let Some(fused) = residual_capture_path!(
+            setup.fused_pre_dequant(),
+            setup.fused_pre_dequant().filter(|_| !capture)
+        ) && let Some((dst, stride)) = surface.residual_rect_mut(plane, x, y, size)?
             && fused.add_with(
                 backend,
                 dequant,
@@ -207,8 +203,8 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<B: SimdBackend, T: ReconSampl
         {
             continue;
         }
-        let residual = &mut scratch.residual[..setup.samples];
-        inverse_transform_2d_outer_with_scratch_and_backend(
+        let residual = &mut scratch.residual[..setup.adjusted];
+        inverse_transform_2d_outer_adjusted_with(
             backend,
             &setup.transform()?,
             dequant,
@@ -217,17 +213,17 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<B: SimdBackend, T: ReconSampl
         )?;
         #[cfg(feature = "block-evidence")]
         if capture {
-            super::reconstruct::record_residual(plane, x, y, size, residual, false);
+            super::reconstruct::record_residual(plane, x, y, size, residual, true);
         }
-        surface.add_residual_rect_block_with(backend, plane, x, y, size, residual)?;
+        surface.add_adjusted_residual_rect_block_with(backend, plane, x, y, size, residual)?;
     }
     Ok(())
 }
 
 /// The § 7.14.6 dequantized pair: the whole rows that the longer block
 /// reaches.
-fn dequantize_cctx_pair<'a, B: SimdBackend>(
-    backend: B,
+fn dequantize_cctx_pair<'a>(
+    backend: SimdBackend,
     [u, v]: [CoeffBlock<'_>; 2],
     [u_setup, v_setup]: [&ReconstructBlockSetup; 2],
     [u_out, v_out]: [&'a mut [i32]; 2],

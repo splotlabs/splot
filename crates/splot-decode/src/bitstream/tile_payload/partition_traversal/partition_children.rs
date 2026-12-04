@@ -209,7 +209,7 @@ fn middle_partition_size(
     partition: PartitionType,
     b_size: BlockSize,
 ) -> Result<BlockSize, TilePartitionTraversalError> {
-    let Some(midsize) = h_partition_midsize(b_size)? else {
+    let Some(midsize) = h_partition_midsize(b_size) else {
         return Err(TilePartitionTraversalError::InvalidPartitionSubsize {
             partition,
             b_size: b_size.index(),
@@ -328,14 +328,8 @@ pub(crate) fn child_calls_into<S: ChildCallSink>(
     frame: &TilePartitionFrameFacts,
     chroma_offset: bool,
 ) -> Result<(), S::Error> {
-    let num4x4wide = call
-        .b_size
-        .num_4x4_wide()
-        .map_err(TilePartitionTraversalError::from)?;
-    let num4x4high = call
-        .b_size
-        .num_4x4_high()
-        .map_err(TilePartitionTraversalError::from)?;
+    let num4x4wide = call.b_size.num_4x4_wide();
+    let num4x4high = call.b_size.num_4x4_high();
     let half_w = num4x4wide >> 1;
     let half_h = num4x4high >> 1;
     let has_chroma_before_offset = call.has_chroma() && !chroma_offset;

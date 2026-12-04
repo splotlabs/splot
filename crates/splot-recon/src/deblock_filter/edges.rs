@@ -8,8 +8,6 @@
 //! § 7.17.7.2 width choice of every segment becomes lane masks and the
 //! § 7.17.7.1 ramp applies to all sixteen lines at once: no per-edge branch.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Level;
 use fearless_simd::{Bytes, Simd, SimdBase, i16x8, i16x16, u8x16, u16x8, u16x16, u64x4};
 use splot_core::simd::SimdBackend;
 use splot_core::tables::conversion::{Q_FIRST, Q_THRESH_MULTS, W_MULT};
@@ -119,25 +117,30 @@ impl DeblockEdge {
     /// gives them.
     #[inline]
     pub fn from_words<S: Simd>(simd: S, words: [u16x16<S>; 4], out: &mut [Self; 16]) {
-        let [q_thr, side, widths, flags] = words;
-        let q_thr = q_thr.min(u16x16::splat(simd, MAX_Q_THR as u16));
-        let side = side.min(u16x16::splat(simd, MAX_SIDE as u16));
-        let (low, low_high) = simd.interleave_u16x16(q_thr, side);
-        let (high, high_high) = simd.interleave_u16x16(widths, flags & 3);
-        let edges = |low: u16x16<S>, high: u16x16<S>| {
-            let (first, second) = simd.interleave_u32x8(low.bitcast(), high.bitcast());
-            (
-                first.bitcast::<u64x4<S>>().to_array(),
-                second.bitcast::<u64x4<S>>().to_array(),
-            )
-        };
-        let (a, b) = edges(low, high);
-        let (c, d) = edges(low_high, high_high);
-        for (out, quad) in out.chunks_exact_mut(4).zip([a, b, c, d]) {
-            for (out, edge) in out.iter_mut().zip(quad) {
-                *out = Self(edge);
+        splot_core::in_scope!(simd, {
+            let [q_thr, side, widths, flags] = words;
+            let q_thr = q_thr.min(u16x16::splat(simd, MAX_Q_THR as u16));
+            let side = side.min(u16x16::splat(simd, MAX_SIDE as u16));
+            let (low, low_high) = simd.interleave_u16x16(q_thr, side);
+            let (high, high_high) = simd.interleave_u16x16(widths, flags & 3);
+            let edges = {
+                #[inline(always)]
+                |low: u16x16<S>, high: u16x16<S>| {
+                    let (first, second) = simd.interleave_u32x8(low.bitcast(), high.bitcast());
+                    (
+                        first.bitcast::<u64x4<S>>().to_array(),
+                        second.bitcast::<u64x4<S>>().to_array(),
+                    )
+                }
+            };
+            let (a, b) = edges(low, high);
+            let (c, d) = edges(low_high, high_high);
+            for (out, quad) in out.chunks_exact_mut(4).zip([a, b, c, d]) {
+                for (out, edge) in out.iter_mut().zip(quad) {
+                    *out = Self(edge);
+                }
             }
-        }
+        });
     }
 
     /// Whether the edge filters nothing.
@@ -203,106 +206,34 @@ const fn chunk_writes(reach: usize) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BaselineDeblock;
-
-#[derive(Clone, Copy)]
-struct TypedDeblock<B: SimdBackend>(B);
-
-trait DeblockRunner: Copy {
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2>;
-
-    fn portable_chunk<E: EdgeSample, const VERTICAL: bool>(
-        self,
-        samples: &mut [E],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    );
-}
-
-impl DeblockRunner for BaselineDeblock {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        Level::baseline().as_avx2()
-    }
-
-    #[inline]
-    fn portable_chunk<E: EdgeSample, const VERTICAL: bool>(
-        self,
-        samples: &mut [E],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    ) {
-        baseline_simd!(simd => portable_chunk::<_, E, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample,
-        ));
-    }
-}
-
-impl<B: SimdBackend> DeblockRunner for TypedDeblock<B> {
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        self.0.avx2_token()
-    }
-
-    #[inline]
-    fn portable_chunk<E: EdgeSample, const VERTICAL: bool>(
-        self,
-        samples: &mut [E],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    ) {
-        let narrow = self.0.narrow();
-        splot_core::with_simd!(narrow, simd => portable_chunk::<_, E, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample,
-        ));
-    }
-}
-
-/// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments
-/// stacked down one column: segment `k` is the four sample rows from
-/// `first + 4 * k * stride`, with `first` the index of its first row's `q0`.
-/// Each row is read and written within 8 samples either side of the edge.
-///
-/// # Errors
-/// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold
-/// `bit_depth`, [`ReconError::StrideTooSmall`] when a row is narrower than
-/// the 16 samples one edge spans, and [`ReconError::DeblockFilterLineTooShort`]
-/// when a row's 16 samples leave its row or `samples`.
-pub fn deblock_vertical_edges<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn deblock_vertical_edges<T: ReconSample>(
     samples: &mut [T],
     stride: usize,
     first: usize,
     edges: &[DeblockEdge],
     bit_depth: BitDepth,
 ) -> Result<()> {
-    deblock_vertical_edge_band(
+    deblock_vertical_edges_with(
+        crate::test_backend(),
         samples,
         stride,
         first,
         edges,
-        (edges.len(), 1),
-        &[true],
         bit_depth,
     )
 }
 
-/// Filters vertical edges like [`deblock_vertical_edges`] using the caller's
-/// startup-selected static SIMD backend `backend`.
+/// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments
+/// stacked down one column using caller-selected `backend`.
 ///
 /// # Errors
-/// As [`deblock_vertical_edges`].
-pub fn deblock_vertical_edges_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
+/// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold
+/// `bit_depth`, [`ReconError::StrideTooSmall`] when a row is narrower than
+/// the 16 samples one edge spans, and [`ReconError::DeblockFilterLineTooShort`]
+/// when a row's 16 samples leave its row or `samples`.
+pub fn deblock_vertical_edges_with<T: ReconSample>(
+    backend: SimdBackend,
     samples: &mut [T],
     stride: usize,
     first: usize,
@@ -321,70 +252,17 @@ pub fn deblock_vertical_edges_with<B: SimdBackend, T: ReconSample>(
     )
 }
 
-/// [`deblock_vertical_edges`] over `live.len()` columns 4 samples apart
-/// whose edges are interleaved row by row: with `(segments, edge_stride)` =
-/// `runs`, segment `k` of column `c` is `edges[c + k * edge_stride]`, its
-/// first row's `q0` is `first + 4 * c + 4 * k * stride`, and the column
-/// filters only when `live[c]`. Columns filter left to right within each
-/// row of segments, as § 7.17.1 orders them.
+/// Filters a vertical edge band over `live.len()` columns 4 samples apart
+/// using caller-selected `backend`.
 ///
 /// # Errors
-/// As [`deblock_vertical_edges`], for every column, and
+/// As [`deblock_vertical_edges_with`], for every column, and
 /// [`ReconError::DeblockFilterLineTooShort`] when `edges` holds fewer
 /// segments than the columns name or a row of `live` columns overlaps the
-/// next (`edge_stride < live.len()` with more than one segment).
-pub fn deblock_vertical_edge_band<T: ReconSample>(
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    runs: (usize, usize),
-    live: &[bool],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_vertical_edge_band_with_runner(
-        BaselineDeblock,
-        samples,
-        stride,
-        first,
-        edges,
-        runs,
-        live,
-        bit_depth,
-    )
-}
-
-/// Filters a vertical edge band like [`deblock_vertical_edge_band`] using
-/// the caller's startup-selected static SIMD backend `backend`.
-///
-/// # Errors
-/// As [`deblock_vertical_edge_band`].
+/// next.
 #[expect(clippy::too_many_arguments)]
-pub fn deblock_vertical_edge_band_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    runs: (usize, usize),
-    live: &[bool],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_vertical_edge_band_with_runner(
-        TypedDeblock(backend),
-        samples,
-        stride,
-        first,
-        edges,
-        runs,
-        live,
-        bit_depth,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn deblock_vertical_edge_band_with_runner<R: DeblockRunner, T: ReconSample>(
-    runner: R,
+pub fn deblock_vertical_edge_band_with<T: ReconSample>(
+    backend: SimdBackend,
     samples: &mut [T],
     stride: usize,
     first: usize,
@@ -425,23 +303,23 @@ fn deblock_vertical_edge_band_with_runner<R: DeblockRunner, T: ReconSample>(
     let runs = (edges, segments, edge_stride);
     if let Some(samples) = T::u8_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = runner.avx2_token() {
+        if let Some(token) = backend.avx2_token() {
             avx2_u8::band(token, samples, stride, first, runs, live);
             return Ok(());
         }
-        band::<R, u8>(runner, samples, stride, first, runs, live, max_sample);
+        band::<u8>(backend, samples, stride, first, runs, live, max_sample);
     } else if let Some(samples) = T::u16_slice_mut(samples) {
-        band::<R, u16>(runner, samples, stride, first, runs, live, max_sample);
+        band::<u16>(backend, samples, stride, first, runs, live, max_sample);
     } else {
         return Err(too_short(first, samples.len()));
     }
     Ok(())
 }
 
-/// [`deblock_vertical_edge_band`] through [`run`], one live column at a
+/// [`deblock_vertical_edge_band_with`] through [`run`], one live column at a
 /// time.
-fn band<R: DeblockRunner, E: Chunk>(
-    runner: R,
+fn band<E: Chunk>(
+    backend: SimdBackend,
     samples: &mut [E],
     stride: usize,
     first: usize,
@@ -453,43 +331,20 @@ fn band<R: DeblockRunner, E: Chunk>(
         let column_edges = edges.get(column..).unwrap_or_default();
         let first = first + LINES * column;
         let runs = (column_edges, segments, edge_stride);
-        run::<R, E, true>(runner, samples, stride, first, runs, max_sample);
+        run::<E, true>(backend, samples, stride, first, runs, max_sample);
     }
 }
 
-/// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments
-/// side by side along one row: segment `k` is the four sample columns from
-/// `first + 4 * k`, with `first` the index of its first column's `q0`. Each
-/// column is read and written within 8 rows either side of the edge.
-///
-/// # Errors
-/// As [`deblock_vertical_edges`], with [`ReconError::StrideTooSmall`] when a
-/// row is narrower than the run's columns.
-pub fn deblock_horizontal_edges<T: ReconSample>(
+#[cfg(test)]
+pub(crate) fn deblock_horizontal_edges<T: ReconSample>(
     samples: &mut [T],
     stride: usize,
     first: usize,
     edges: &[DeblockEdge],
     bit_depth: BitDepth,
 ) -> Result<()> {
-    deblock_horizontal_edges_with_runner(BaselineDeblock, samples, stride, first, edges, bit_depth)
-}
-
-/// Filters horizontal edges like [`deblock_horizontal_edges`] using the
-/// caller's startup-selected static SIMD backend `backend`.
-///
-/// # Errors
-/// As [`deblock_horizontal_edges`].
-pub fn deblock_horizontal_edges_with<B: SimdBackend, T: ReconSample>(
-    backend: B,
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_horizontal_edges_with_runner(
-        TypedDeblock(backend),
+    deblock_horizontal_edges_with(
+        crate::test_backend(),
         samples,
         stride,
         first,
@@ -498,8 +353,14 @@ pub fn deblock_horizontal_edges_with<B: SimdBackend, T: ReconSample>(
     )
 }
 
-fn deblock_horizontal_edges_with_runner<R: DeblockRunner, T: ReconSample>(
-    runner: R,
+/// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments
+/// side by side along one row using caller-selected `backend`.
+///
+/// # Errors
+/// As [`deblock_vertical_edges_with`], with [`ReconError::StrideTooSmall`] when a
+/// row is narrower than the run's columns.
+pub fn deblock_horizontal_edges_with<T: ReconSample>(
+    backend: SimdBackend,
     samples: &mut [T],
     stride: usize,
     first: usize,
@@ -524,13 +385,13 @@ fn deblock_horizontal_edges_with_runner<R: DeblockRunner, T: ReconSample>(
     let runs = (edges, edges.len(), 1);
     if let Some(samples) = T::u8_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = runner.avx2_token() {
+        if let Some(token) = backend.avx2_token() {
             avx2_u8::horizontal_run(token, samples, stride, first, edges);
             return Ok(());
         }
-        run::<R, u8, false>(runner, samples, stride, first, runs, max_sample);
+        run::<u8, false>(backend, samples, stride, first, runs, max_sample);
     } else if let Some(samples) = T::u16_slice_mut(samples) {
-        run::<R, u16, false>(runner, samples, stride, first, runs, max_sample);
+        run::<u16, false>(backend, samples, stride, first, runs, max_sample);
     } else {
         return Err(too_short(first, samples.len()));
     }
@@ -708,8 +569,8 @@ impl EdgeSample for u16 {
 /// Runs the `count` validated segments `edges[k * edge_stride]`, `k <
 /// count`, in chunks of [`SEGMENTS`]. A last partial chunk filters a copy of
 /// its window, so no load or store leaves the run.
-fn run<R: DeblockRunner, E: Chunk, const VERTICAL: bool>(
-    runner: R,
+fn run<E: Chunk, const VERTICAL: bool>(
+    backend: SimdBackend,
     samples: &mut [E],
     stride: usize,
     first: usize,
@@ -731,7 +592,7 @@ fn run<R: DeblockRunner, E: Chunk, const VERTICAL: bool>(
             [edge(k), edge(k + 1), edge(k + 2), edge(k + 3)]
         };
         if chunk.iter().fold(0, |any, edge| any | edge.0) != 0 {
-            E::chunk::<R, VERTICAL>(runner, samples, stride, at, &chunk, max_sample);
+            E::chunk::<VERTICAL>(backend, samples, stride, at, &chunk, max_sample);
         }
         at += step;
     }
@@ -758,8 +619,8 @@ fn run<R: DeblockRunner, E: Chunk, const VERTICAL: bool>(
     } else {
         (REACH * ROWS, ROWS)
     };
-    E::chunk::<R, VERTICAL>(
-        runner,
+    E::chunk::<VERTICAL>(
+        backend,
         &mut window,
         window_stride,
         window_first,
@@ -796,8 +657,8 @@ const fn window_line<const VERTICAL: bool>(
 trait Chunk: EdgeSample {
     /// Filters the [`SEGMENTS`] edges at `first`, which need not lie in a
     /// run: the window is `first ± 8` across the edge and 16 lines along it.
-    fn chunk<R: DeblockRunner, const VERTICAL: bool>(
-        runner: R,
+    fn chunk<const VERTICAL: bool>(
+        backend: SimdBackend,
         samples: &mut [Self],
         stride: usize,
         first: usize,
@@ -807,21 +668,23 @@ trait Chunk: EdgeSample {
 }
 
 impl Chunk for u8 {
-    fn chunk<R: DeblockRunner, const VERTICAL: bool>(
-        runner: R,
+    fn chunk<const VERTICAL: bool>(
+        backend: SimdBackend,
         samples: &mut [Self],
         stride: usize,
         first: usize,
         edges: &[DeblockEdge; SEGMENTS],
         max_sample: i16,
     ) {
-        runner.portable_chunk::<Self, VERTICAL>(samples, stride, first, edges, max_sample);
+        splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
+            simd, samples, stride, first, edges, max_sample,
+        ));
     }
 }
 
 impl Chunk for u16 {
-    fn chunk<R: DeblockRunner, const VERTICAL: bool>(
-        runner: R,
+    fn chunk<const VERTICAL: bool>(
+        backend: SimdBackend,
         samples: &mut [Self],
         stride: usize,
         first: usize,
@@ -829,7 +692,7 @@ impl Chunk for u16 {
         max_sample: i16,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if !VERTICAL && let Some(token) = runner.avx2_token() {
+        if !VERTICAL && let Some(token) = backend.avx2_token() {
             let packed = edges.map(|edge| edge.0 as i64);
             avx2::horizontal_u16(
                 token,
@@ -842,7 +705,9 @@ impl Chunk for u16 {
             );
             return;
         }
-        runner.portable_chunk::<Self, VERTICAL>(samples, stride, first, edges, max_sample);
+        splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
+            simd, samples, stride, first, edges, max_sample,
+        ));
     }
 }
 
@@ -858,32 +723,34 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
     edges: &[DeblockEdge; SEGMENTS],
     max_sample: i16,
 ) {
-    let origin = if VERTICAL {
-        first - REACH
-    } else {
-        first - REACH * stride
-    };
-    let Ok(stride) = u32::try_from(stride).map(|stride| stride as usize) else {
-        return;
-    };
-    let Some(samples) = samples.get_mut(origin..) else {
-        return;
-    };
-    if samples.len() < (ROWS - 1) * stride + ROWS {
-        return;
-    }
-    let chunk = (samples, stride, edges, max_sample);
-    match edges
-        .iter()
-        .fold(0, |widest, edge| widest.max(edge.max_width_pos()))
-    {
-        0 => {}
-        1 => portable_class::<S, E, VERTICAL, 1>(simd, chunk),
-        3 => portable_class::<S, E, VERTICAL, 3>(simd, chunk),
-        4 => portable_class::<S, E, VERTICAL, 4>(simd, chunk),
-        6 => portable_class::<S, E, VERTICAL, 6>(simd, chunk),
-        _ => portable_class::<S, E, VERTICAL, 8>(simd, chunk),
-    }
+    splot_core::in_scope!(simd, {
+        let origin = if VERTICAL {
+            first - REACH
+        } else {
+            first - REACH * stride
+        };
+        let Ok(stride) = u32::try_from(stride).map(|stride| stride as usize) else {
+            return;
+        };
+        let Some(samples) = samples.get_mut(origin..) else {
+            return;
+        };
+        if samples.len() < (ROWS - 1) * stride + ROWS {
+            return;
+        }
+        let chunk = (samples, stride, edges, max_sample);
+        match edges
+            .iter()
+            .fold(0, |widest, edge| widest.max(edge.max_width_pos()))
+        {
+            0 => {}
+            1 => portable_class::<S, E, VERTICAL, 1>(simd, chunk),
+            3 => portable_class::<S, E, VERTICAL, 3>(simd, chunk),
+            4 => portable_class::<S, E, VERTICAL, 4>(simd, chunk),
+            6 => portable_class::<S, E, VERTICAL, 6>(simd, chunk),
+            _ => portable_class::<S, E, VERTICAL, 8>(simd, chunk),
+        }
+    });
 }
 
 /// [`portable_chunk`] for the window from `s[-8]` of the chunk's first line
@@ -1056,10 +923,13 @@ mod portable {
         #[inline(always)]
         pub(super) fn spread(&self, simd: S, pattern: &[u8; 16]) -> [i16x8<S>; 5] {
             let pattern = u8x16::from_slice(simd, pattern);
-            self.0.map(|words| {
-                simd.swizzle_dyn_within_blocks_u8x16(words.bitcast(), pattern)
-                    .bitcast()
-            })
+            splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |k| {
+                    simd.swizzle_dyn_within_blocks_u8x16(self.0[k].bitcast(), pattern)
+                        .bitcast()
+                },
+            )
         }
     }
 
@@ -1247,84 +1117,118 @@ mod portable {
         edges: &[DeblockEdge; SEGMENTS],
         widest: usize,
     ) -> Option<(usize, Ramp<S>)> {
-        let packed = edges.map(|edge| edge.0);
-        let (low, high) = (
-            u64x2::from_slice(simd, &packed[..2]).bitcast::<u8x16<S>>(),
-            u64x2::from_slice(simd, &packed[2..]).bitcast::<u8x16<S>>(),
-        );
-        let pick = |pattern: &[u8; 16]| -> i16x8<S> {
-            let pattern = u8x16::from_slice(simd, pattern);
-            simd.concat_swizzle_dyn_u8x16(low, high, pattern).bitcast()
-        };
-        let (q, side) = (pick(&field(0, 1)), pick(&field(2, 3)));
-        let (max_pos, max_neg) = (pick(&field(4, 7)), pick(&field(5, 7)));
-        let flags = pick(&field(6, 7));
-        let e = |j: isize| sides[(REACH as isize + j) as usize];
-        let splat = |value: i16| i16x8::splat(simd, value);
-        let zero = splat(0);
-        let count = |mask| simd.select_i16x8(mask, splat(1), zero);
-        let mean = |x: i16x8<S>| {
-            let x = x.bitcast::<u16x8<S>>();
-            ((x + simd.slide_u16x8::<4>(x, x) + 1) >> 1).bitcast::<i16x8<S>>()
-        };
-        let second = |a: i16x8<S>, b: i16x8<S>, c: i16x8<S>| mean((a + c - b - b).abs());
-        let (em2, em1, e0, e1) = (e(-2), e(-1), e(0), e(1));
-        let high_deriv = second(e(-3), em2, em1).max(second(e0, e1, e(2)));
-        let one = q.min(side).simd_gt(zero) & high_deriv.simd_le(side);
-        let mut index = count(one);
-        if widest > 1 {
-            let transition = second(em2, em1, e0) + second(em1, e0, e1);
-            let passes = |side_limit: i16x8<S>, q_limit: i16x8<S>| {
-                high_deriv.simd_le(side_limit) & transition.simd_le(q_limit)
+        splot_core::in_scope!(simd, {
+            let packed = edges.map(|edge| edge.0);
+            let (low, high) = (
+                u64x2::from_slice(simd, &packed[..2]).bitcast::<u8x16<S>>(),
+                u64x2::from_slice(simd, &packed[2..]).bitcast::<u8x16<S>>(),
+            );
+            let pick = {
+                #[inline(always)]
+                |pattern: &[u8; 16]| -> i16x8<S> {
+                    let pattern = u8x16::from_slice(simd, pattern);
+                    simd.concat_swizzle_dyn_u8x16(low, high, pattern).bitcast()
+                }
             };
-            let two = one & max_pos.simd_gt(splat(1)) & passes(side >> 2, q << 2);
-            let three = two & passes(side >> 3, q * 3);
-            let toward = |edge: i16x8<S>, inner: i16x8<S>, outer: i16x8<S>, n: i16| {
-                mean((edge - outer - (edge - inner) * n).abs())
+            let (q, side) = (pick(&field(0, 1)), pick(&field(2, 3)));
+            let (max_pos, max_neg) = (pick(&field(4, 7)), pick(&field(5, 7)));
+            let flags = pick(&field(6, 7));
+            let e = {
+                #[inline(always)]
+                |j: isize| sides[(REACH as isize + j) as usize]
             };
-            let ends = |dist: i16, end: i16x8<S>| {
-                let reach = dist as isize;
-                let neg = max_neg.simd_lt(splat(dist))
-                    | toward(em1, em2, e(-reach - 1), dist).simd_le(end);
-                neg & toward(e0, e1, e(reach), dist).simd_le(end)
+            let splat = {
+                #[inline(always)]
+                |value: i16| i16x8::splat(simd, value)
             };
-            let three = three & ends(3, (side * 3) >> 4);
-            index += count(two) + count(three);
-            if widest > 3 {
-                let wide = |previous, dist: i16, q_first: i32, end| {
-                    let q_limit = (q * q_first as i16) >> 4;
-                    previous
-                        & max_pos.simd_ge(splat(dist))
-                        & transition.simd_le(q_limit)
-                        & ends(dist.min(7), end)
+            let zero = splat(0);
+            let count = {
+                #[inline(always)]
+                |mask| simd.select_i16x8(mask, splat(1), zero)
+            };
+            let mean = {
+                #[inline(always)]
+                |x: i16x8<S>| {
+                    let x = x.bitcast::<u16x8<S>>();
+                    ((x + simd.slide_u16x8::<4>(x, x) + 1) >> 1).bitcast::<i16x8<S>>()
+                }
+            };
+            let second = {
+                #[inline(always)]
+                |a: i16x8<S>, b: i16x8<S>, c: i16x8<S>| mean((a + c - b - b).abs())
+            };
+            let (em2, em1, e0, e1) = (e(-2), e(-1), e(0), e(1));
+            let high_deriv = second(e(-3), em2, em1).max(second(e0, e1, e(2)));
+            let one = q.min(side).simd_gt(zero) & high_deriv.simd_le(side);
+            let mut index = count(one);
+            if widest > 1 {
+                let transition = second(em2, em1, e0) + second(em1, e0, e1);
+                let passes = {
+                    #[inline(always)]
+                    |side_limit: i16x8<S>, q_limit: i16x8<S>| {
+                        high_deriv.simd_le(side_limit) & transition.simd_le(q_limit)
+                    }
                 };
-                let four = wide(three, 4, Q_FIRST[0], side >> 2);
-                index += count(four);
-                if widest > 4 {
-                    let six = wide(four, 6, Q_FIRST[2], (side * 6) >> 4);
-                    index += count(six);
-                    if widest > 6 {
-                        index += count(wide(six, 8, Q_FIRST[4], side >> 1));
+                let two = one & max_pos.simd_gt(splat(1)) & passes(side >> 2, q << 2);
+                let three = two & passes(side >> 3, q * 3);
+                let toward = {
+                    #[inline(always)]
+                    |edge: i16x8<S>, inner: i16x8<S>, outer: i16x8<S>, n: i16| {
+                        mean((edge - outer - (edge - inner) * n).abs())
+                    }
+                };
+                let ends = {
+                    #[inline(always)]
+                    |dist: i16, end: i16x8<S>| {
+                        let reach = dist as isize;
+                        let neg = max_neg.simd_lt(splat(dist))
+                            | toward(em1, em2, e(-reach - 1), dist).simd_le(end);
+                        neg & toward(e0, e1, e(reach), dist).simd_le(end)
+                    }
+                };
+                let three = three & ends(3, (side * 3) >> 4);
+                index += count(two) + count(three);
+                if widest > 3 {
+                    let wide = {
+                        #[inline(always)]
+                        |previous, dist: i16, q_first: i32, end| {
+                            let q_limit = (q * q_first as i16) >> 4;
+                            previous
+                                & max_pos.simd_ge(splat(dist))
+                                & transition.simd_le(q_limit)
+                                & ends(dist.min(7), end)
+                        }
+                    };
+                    let four = wide(three, 4, Q_FIRST[0], side >> 2);
+                    index += count(four);
+                    if widest > 4 {
+                        let six = wide(four, 6, Q_FIRST[2], (side * 6) >> 4);
+                        index += count(six);
+                        if widest > 6 {
+                            index += count(wide(six, 8, Q_FIRST[4], side >> 1));
+                        }
                     }
                 }
             }
-        }
-        let widest = simd.reduce_max_i16x8(index);
-        if widest <= 0 {
-            return None;
-        }
-        let neg_cap = max_neg - count(max_neg.simd_gt(splat(4))) - count(max_neg.simd_gt(splat(6)));
-        let keep =
-            |index: i16x8<S>, bit: i16| simd.select_i16x8((flags & bit).simd_eq(zero), index, zero);
-        let (pos, neg) = (keep(index, 2), keep(index.min(neg_cap), 1));
-        let ramp = Ramp([
-            q * lookup(simd, &CLAMP, index),
-            lookup(simd, &START, pos),
-            lookup(simd, &STEP, pos),
-            lookup(simd, &START, neg),
-            lookup(simd, &STEP, neg),
-        ]);
-        Some((WIDTHS[widest as usize], ramp))
+            let widest = simd.reduce_max_i16x8(index);
+            if widest <= 0 {
+                return None;
+            }
+            let neg_cap =
+                max_neg - count(max_neg.simd_gt(splat(4))) - count(max_neg.simd_gt(splat(6)));
+            let keep = |index: i16x8<S>, bit: i16| {
+                simd.select_i16x8((flags & bit).simd_eq(zero), index, zero)
+            };
+            let (pos, neg) = (keep(index, 2), keep(index.min(neg_cap), 1));
+            let ramp = Ramp([
+                q * lookup(simd, &CLAMP, index),
+                lookup(simd, &START, pos),
+                lookup(simd, &STEP, pos),
+                lookup(simd, &START, neg),
+                lookup(simd, &STEP, neg),
+            ]);
+            Some((WIDTHS[widest as usize], ramp))
+        })
     }
 
     /// Filters the lines of `N` halves whose sample rows across the edge are
@@ -1345,28 +1249,39 @@ mod portable {
     ) -> bool {
         let zero = i16x8::splat(simd, 0);
         let high_sample = i16x8::splat(simd, max_sample);
-        let deltas: [i16x8<S>; N] = core::array::from_fn(|h| {
-            let s = |j: isize| halves[h][(REACH as isize + j) as usize];
-            let clamp = ramps[h][0];
-            ((s(-2) - s(1) + (s(0) - s(-1)) * 3) << 2)
-                .max(zero - clamp)
-                .min(clamp)
-        });
-        let diff = |delta: i16x8<S>, weight: i16x8<S>| {
-            let (low, high) = simd.widening_mul_i16x8(delta, weight);
-            (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
+        let deltas: [i16x8<S>; N] = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |h| {
+                let s = {
+                    #[inline(always)]
+                    |j: isize| halves[h][(REACH as isize + j) as usize]
+                };
+                let clamp = ramps[h][0];
+                ((s(-2) - s(1) + (s(0) - s(-1)) * 3) << 2)
+                    .max(zero - clamp)
+                    .min(clamp)
+            },
+        );
+        let diff = {
+            #[inline(always)]
+            |delta: i16x8<S>, weight: i16x8<S>| {
+                let (low, high) = simd.widening_mul_i16x8(delta, weight);
+                (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
+            }
         };
         for j in 0..WIDEST {
             if j == width {
                 break;
             }
-            let diffs: [[i16x8<S>; 2]; N] = core::array::from_fn(|h| {
-                [diff(deltas[h], ramps[h][1]), diff(deltas[h], ramps[h][3])]
-            });
+            let diffs: [[i16x8<S>; 2]; N] = splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |h| [diff(deltas[h], ramps[h][1]), diff(deltas[h], ramps[h][3])],
+            );
             if j == 0 {
-                let moved = diffs
-                    .iter()
-                    .fold(zero, |moved, [curr, prev]| moved | *curr | *prev);
+                let mut moved = zero;
+                for [curr, prev] in diffs {
+                    moved = moved | curr | prev;
+                }
                 if !simd.any_true_mask16x8(moved.simd_ne(zero)) {
                     return false;
                 }

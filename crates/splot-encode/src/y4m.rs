@@ -86,7 +86,7 @@ pub struct Y4mHeader {
     pub width: u32,
     /// Luma height.
     pub height: u32,
-    /// Frame rate as `(numerator, denominator)`.
+    /// Frame rate as `(numerator, denominator)`. `(0, 0)` is unknown.
     pub frame_rate: (u32, u32),
     /// Pixel aspect ratio as `(numerator, denominator)`; `(0, 0)` is unknown.
     pub aspect: (u32, u32),
@@ -150,17 +150,32 @@ pub struct Y4mReader<R> {
 }
 
 impl<R: Read> Y4mReader<R> {
-    /// Reads and parses the stream header.
+    /// Reads the stream header and requires a positive frame rate.
     ///
     /// # Errors
     /// Returns a [`Y4mError`] for I/O failures and malformed or unsupported headers.
-    pub fn new(mut reader: R) -> Result<Self, Y4mError> {
+    pub fn new(reader: R) -> Result<Self, Y4mError> {
+        Self::open(reader, false)
+    }
+
+    /// Reads the stream header for sample access when timing is optional.
+    ///
+    /// If the `F` tag is absent or `F0:0`, the header reports an unknown rate `(0, 0)`.
+    ///
+    /// # Errors
+    /// Returns a [`Y4mError`] for I/O failures and malformed or unsupported headers.
+    /// A frame rate with only one zero component is malformed.
+    pub fn new_for_samples(reader: R) -> Result<Self, Y4mError> {
+        Self::open(reader, true)
+    }
+
+    fn open(mut reader: R, allow_unknown_rate: bool) -> Result<Self, Y4mError> {
         let line = read_line(&mut reader)?.ok_or(Y4mError::BadSignature)?;
         let line = String::from_utf8(line).map_err(|_| Y4mError::BadSignature)?;
         let tags = line
             .strip_prefix("YUV4MPEG2 ")
             .ok_or(Y4mError::BadSignature)?;
-        let header = parse_stream_header(tags)?;
+        let header = parse_stream_header(tags, allow_unknown_rate)?;
         Ok(Self {
             reader,
             header,
@@ -261,7 +276,7 @@ fn split_tags(tags: &str) -> impl Iterator<Item = (char, &str)> {
 }
 
 /// Parses the tags of a stream header line. A repeated tag replaces the earlier one.
-fn parse_stream_header(tags: &str) -> Result<Y4mHeader, Y4mError> {
+fn parse_stream_header(tags: &str, allow_unknown_rate: bool) -> Result<Y4mHeader, Y4mError> {
     let (mut width, mut height, mut frame_rate) = (None, None, None);
     let mut aspect = (0, 0);
     let mut interlace = '?';
@@ -275,8 +290,11 @@ fn parse_stream_header(tags: &str) -> Result<Y4mHeader, Y4mError> {
             'W' => width = Some(parse_dimension(value).ok_or_else(invalid)?),
             'H' => height = Some(parse_dimension(value).ok_or_else(invalid)?),
             'F' => {
-                let rate = parse_ratio(value).filter(|rate| rate.0 != 0 && rate.1 != 0);
-                frame_rate = Some(rate.ok_or_else(invalid)?);
+                frame_rate = match parse_ratio(value) {
+                    Some((0, 0)) if allow_unknown_rate => Some((0, 0)),
+                    Some((num, den)) if num != 0 && den != 0 => Some((num, den)),
+                    _ => return Err(invalid()),
+                };
             }
             'A' => aspect = parse_ratio(value).ok_or_else(invalid)?,
             'I' => {
@@ -299,7 +317,11 @@ fn parse_stream_header(tags: &str) -> Result<Y4mHeader, Y4mError> {
     }
     let width = width.ok_or(Y4mError::MissingTag('W'))?;
     let height = height.ok_or(Y4mError::MissingTag('H'))?;
-    let frame_rate = frame_rate.ok_or(Y4mError::MissingTag('F'))?;
+    let frame_rate = match frame_rate {
+        Some(rate) => rate,
+        None if allow_unknown_rate => (0, 0),
+        None => return Err(Y4mError::MissingTag('F')),
+    };
     let colorspace = colorspace.or(extended).unwrap_or(UNSTATED_COLORSPACE);
     let (format, bit_depth, chroma_siting) = parse_colorspace(colorspace)
         .ok_or_else(|| Y4mError::UnsupportedColorspace(colorspace.to_owned()))?;
@@ -517,6 +539,42 @@ mod tests {
         let reader = read(b"YUV4MPEG2 W2 H2 F1:1 XCOLORRANGE=FULL XCOLORRANGE=wide\n")?;
         assert_eq!(reader.header().color_range, None);
         Ok(())
+    }
+
+    #[test]
+    fn sample_reader_accepts_unknown_rates_and_preserves_exact_positive_rates()
+    -> Result<(), Y4mError> {
+        for (tag, rate) in [
+            ("", (0, 0)),
+            (" F0:0", (0, 0)),
+            (" F60000:2002", (60_000, 2002)),
+        ] {
+            let mut input = format!("YUV4MPEG2 W2 H2 Ip C420jpeg{tag}\nFRAME\n").into_bytes();
+            input.extend([16, 17, 18, 19, 127, 129]);
+            let mut reader = Y4mReader::new_for_samples(input.as_slice())?;
+            assert_eq!(reader.header().frame_rate, rate);
+            let declared = reader
+                .tags()
+                .find_map(|(name, value)| (name == 'F').then_some(value));
+            assert_eq!(declared, tag.strip_prefix(" F"));
+            assert_eq!(
+                reader.read_frame()?,
+                Some([vec![16, 17, 18, 19], vec![127], vec![129]])
+            );
+            assert_eq!(reader.read_frame()?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sample_reader_refuses_mixed_zero_and_malformed_rates() {
+        for rate in ["24:0", "0:24", "24", "a:1", "0:0:0", "4294967296:1"] {
+            let header = format!("YUV4MPEG2 W2 H2 F{rate} Ip C420jpeg\n");
+            assert!(matches!(
+                Y4mReader::new_for_samples(header.as_bytes()),
+                Err(Y4mError::InvalidTag { tag: 'F', value }) if value == rate
+            ));
+        }
     }
 
     #[test]

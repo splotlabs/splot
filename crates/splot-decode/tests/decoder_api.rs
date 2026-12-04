@@ -200,6 +200,16 @@ fn batch_raw_with(bytes: &[u8], options: &DecodeOptions) -> Vec<u8> {
 }
 
 #[test]
+fn unrepresentable_frame_queue_returns_a_reservation_error() {
+    let settings =
+        DecoderSettings::default().with_frame_delay(FrameDelay::from_count_or_auto(usize::MAX));
+    assert!(matches!(
+        Decoder::new(settings),
+        Err(DecodeError::QueueReservation { .. })
+    ));
+}
+
+#[test]
 fn borrowed_frames_match_batch_raw_y4m_and_hash_output() {
     fn write_frame<T: ReconSample>(
         frame: &DecodedFrame<T>,
@@ -605,6 +615,11 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
         let pictures = decode(&mut decoder, &units, |_| DataProps::default());
         drop(decoder);
         assert!(pictures.iter().all(Picture::has_film_grain));
+        assert!(
+            pictures
+                .iter()
+                .all(|p| p.film_grain_state() == splot_decode::FilmGrainState::Pending)
+        );
         assert!(raw_of(&pictures) == clean);
         let (pictures, applied) = std::thread::spawn(move || {
             let applied = with_film_grain(&pictures);
@@ -616,15 +631,29 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
         .join()
         .unwrap();
         assert!(applied.iter().all(Picture::has_film_grain));
+        assert!(
+            applied
+                .iter()
+                .all(|p| p.film_grain_state() == splot_decode::FilmGrainState::Applied)
+        );
         assert!(raw_of(&applied) == grained);
         assert!(raw_of(&pictures) == clean, "the grain changed its source");
-        assert!(raw_of(&with_film_grain(&applied)) == grained);
+        let reapplied = with_film_grain(&applied);
+        assert!(
+            reapplied
+                .iter()
+                .all(|p| p.film_grain_state() == splot_decode::FilmGrainState::Applied)
+        );
+        assert!(raw_of(&reapplied) == grained);
     }
 }
 
 #[test]
 fn a_picture_with_nothing_to_apply_shares_its_samples() {
-    for (fixture, has_film_grain) in [(FILM_GRAIN, true), (MULTIREF, false)] {
+    for (fixture, has_film_grain, expected_state) in [
+        (FILM_GRAIN, true, splot_decode::FilmGrainState::Applied),
+        (MULTIREF, false, splot_decode::FilmGrainState::None),
+    ] {
         let pictures = decode(&mut decoder(1, 1), &units(fixture), |_| {
             DataProps::default()
         });
@@ -632,6 +661,8 @@ fn a_picture_with_nothing_to_apply_shares_its_samples() {
         for (picture, applied) in pictures.iter().zip(with_film_grain(&pictures)) {
             assert_eq!(picture.has_film_grain(), has_film_grain);
             assert_eq!(applied.has_film_grain(), has_film_grain);
+            assert_eq!(picture.film_grain_state(), expected_state);
+            assert_eq!(applied.film_grain_state(), expected_state);
             assert_eq!(luma_storage(picture), luma_storage(&applied));
         }
     }

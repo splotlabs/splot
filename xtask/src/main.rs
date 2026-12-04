@@ -34,6 +34,7 @@ mod gen_tables;
 mod git_util;
 mod perf;
 mod reference_evidence;
+mod release_inputs;
 mod seed_fuzz_corpus;
 mod simd_policy;
 mod source_lines;
@@ -120,6 +121,12 @@ enum Task {
         /// Pull request title to inspect.
         #[arg(value_name = "TITLE")]
         title: String,
+    },
+    /// Generate the manifest of shipped build inputs.
+    ReleaseInputs {
+        /// Check the committed manifest instead of writing it.
+        #[arg(long)]
+        check: bool,
     },
     /// Verify every tracked `.rs` file starts with the SPDX license header.
     CheckLicenseHeaders,
@@ -343,6 +350,7 @@ fn main() -> Result<()> {
             check_conventional_commits(&workspace_root()?, rev_range.as_deref())
         }
         Task::CheckConventionalTitle { title } => check_conventional_title(&title),
+        Task::ReleaseInputs { check } => release_inputs::run(&workspace_root()?, check),
         Task::CheckLicenseHeaders => check_license_headers(&workspace_root()?),
         Task::CheckSourceLines => source_lines::check_source_lines(&workspace_root()?),
         Task::CheckCommentDensity => comment_density::check_comment_density(&workspace_root()?),
@@ -534,6 +542,7 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
     }
 
     let root = workspace_root()?;
+    release_inputs::run(&root, true)?;
     check_license_headers(&root)?;
     source_lines::check_source_lines(&root)?;
     comment_density::check_comment_density(&root)?;

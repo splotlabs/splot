@@ -5,8 +5,9 @@
 //! inter frame, a [`TipFrame`] per TIP output frame, and a [`FinishFrame`]
 //! for the filter phase of a frame the driver walked itself.
 //!
-//! A [`SplitFrame`] runs on the [`RowScheduler`] as eight stages: parse (the
-//! whole tile, publishing a unit count as it goes), prepare (the temporal
+//! A [`SplitFrame`] runs on the [`RowScheduler`] as eight stages: parse (one
+//! superblock row at a time while within the live-unit budget, publishing a
+//! unit count as it goes), prepare (the temporal
 //! prelude and the per-tile reconstruction state), attach (the filter state
 //! the parse settles last), project (one § 7.9.8 temporal band at a time, at
 //! most one band ahead of the resolve, each when its reference bands are
@@ -19,12 +20,13 @@
 //!
 //! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
+use splot_core::simd::SimdBackend;
 use splot_parallel::{Claim, FrameWork, ParallelStage, RowScheduler, RowWake, Stage};
 use splot_recon::BitDepth;
 
@@ -52,6 +54,27 @@ const PRECOMPUTE: usize = 7;
 const FILTER: usize = 8;
 const TILE: usize = 9;
 const PROJECT: usize = 10;
+const UNSET_SEQ: u64 = u64::MAX;
+
+/// Structural live-unit budget across in-flight frames before non-oldest frames
+/// pause entropy parsing until commit recycles row buffers.
+const fn parse_unit_budget(threads: usize, units_per_row: core::num::NonZeroUsize) -> usize {
+    let rows = if threads > 4 {
+        threads.saturating_mul(2)
+    } else {
+        threads.saturating_add(4)
+    };
+    rows.saturating_mul(units_per_row.get())
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ParseState lives inline inside a reusable Arc<SplitFrame> slot"
+)]
+enum ParseState<T: SplitSample> {
+    Armed(SplitFrameInputs<T>),
+    Pending(Box<inter::PendingInterWalk>),
+}
 
 /// A sample type the decode driver is typed for below its bit-depth boundary.
 pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
@@ -64,49 +87,37 @@ pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork;
 }
 
-impl SplitSample for u8 {
-    const BIT_DEPTH: BitDepth = BitDepth::Eight;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Eight(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_eight()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        &mut pools.eight
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split8(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip8(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish8(slot)
-    }
+macro_rules! impl_split_sample {
+    ($sample:ty, $depth:ident, $slot_fn:ident, $pool_field:ident, $split:ident, $tip:ident, $finish:ident) => {
+        impl SplitSample for $sample {
+            const BIT_DEPTH: BitDepth = BitDepth::$depth;
+            fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
+                PipelineFrameSlot::$depth(slot)
+            }
+            fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
+                frame.$slot_fn()
+            }
+            fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
+                let (depth, threads, buffers) = (pools.depth, pools.threads, &pools.buffers);
+                pools
+                    .$pool_field
+                    .get_or_insert_with(|| SamplePools::new(depth, threads, buffers))
+            }
+            fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
+                DecoderWork::$split(slot)
+            }
+            fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
+                DecoderWork::$tip(slot)
+            }
+            fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
+                DecoderWork::$finish(slot)
+            }
+        }
+    };
 }
 
-impl SplitSample for u16 {
-    const BIT_DEPTH: BitDepth = BitDepth::Ten;
-    fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot {
-        PipelineFrameSlot::Ten(slot)
-    }
-    fn slot(frame: &PipelineFrame) -> Result<RefFrameSlot<Self>> {
-        frame.slot_ten()
-    }
-    fn pools(pools: &mut RowPools) -> &mut SamplePools<Self> {
-        &mut pools.ten
-    }
-    fn split_work(slot: Arc<SplitFrame<Self>>) -> DecoderWork {
-        DecoderWork::Split16(slot)
-    }
-    fn tip_work(slot: Arc<TipFrame<Self>>) -> DecoderWork {
-        DecoderWork::Tip16(slot)
-    }
-    fn finish_work(slot: Arc<FinishFrame<Self>>) -> DecoderWork {
-        DecoderWork::Finish16(slot)
-    }
-}
+impl_split_sample!(u8, Eight, slot_eight, eight, Split8, Tip8, Finish8);
+impl_split_sample!(u16, Ten, slot_ten, ten, Split16, Tip16, Finish16);
 
 /// Concrete handle to an in-flight decode job scheduled onto [`DecoderRowScheduler`].
 #[derive(Clone)]
@@ -152,14 +163,9 @@ impl FrameWork for DecoderWork {
     }
 
     fn run(&self, claim: Claim, worker: usize) {
-        struct Scope<'a>(&'a DecoderWork, Claim, usize);
-        impl splot_core::simd::SimdScope<()> for Scope<'_> {
-            fn run<B: splot_core::simd::SimdBackend>(self, backend: B) {
-                self.0.run_with_backend(backend, self.1, self.2);
-            }
-        }
-        if let Ok(backend) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto) {
-            backend.enter(Scope(self, claim, worker));
+        if let Ok(resolved) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        {
+            self.run_with_backend(resolved.backend(), claim, worker);
         }
     }
 
@@ -169,16 +175,10 @@ impl FrameWork for DecoderWork {
 }
 
 impl DecoderWork {
-    /// Executes one claimed row inside the worker's startup-selected `B: SimdBackend`.
+    /// Executes one claimed row on the worker's startup-selected backend.
     #[inline]
-    pub(crate) fn run_with_backend<B: splot_core::simd::SimdBackend>(
-        &self,
-        backend: B,
-        claim: Claim,
-        worker: usize,
-    ) {
-        let narrow = backend.narrow();
-        delegate_work!(self, frame => frame.run_with_backend(narrow, claim, worker));
+    pub(crate) fn run_with_backend(&self, backend: SimdBackend, claim: Claim, worker: usize) {
+        delegate_work!(self, frame => frame.run_with_backend(backend, claim, worker));
     }
 }
 
@@ -201,13 +201,42 @@ pub(crate) struct SplitFrameInputs<T: SplitSample> {
     pub(crate) finish: PendingFinish<T>,
 }
 
+/// The deblock frontier publishes consecutive stripes. Workers claim them
+/// in order and can finish them in any order.
+#[derive(Default)]
+struct FilterStripes {
+    published: AtomicUsize,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+}
+
+impl FilterStripes {
+    fn publish(&self, stripe: usize) {
+        self.published.store(stripe + 1, Ordering::Release);
+    }
+
+    fn claim(&self) -> Option<usize> {
+        let end = self.published.load(Ordering::Acquire);
+        self.next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |row| {
+                (row < end).then_some(row + 1)
+            })
+            .ok()
+    }
+}
+
 /// One inter frame's row-scheduled state, reused across frames by its slot.
 pub(crate) struct SplitFrame<T: SplitSample> {
     wake: RowWake,
     options: DecodeOptions,
+    buffers: Arc<DecodeBuffers>,
+    threads: usize,
+    frame_seq: AtomicU64,
+    units_per_row: core::num::NonZeroUsize,
+    parse_budget: usize,
     stages: [Stage; 7],
     precompute: ParallelStage,
-    filter: ParallelStage,
+    filter: FilterStripes,
     tiles: ParallelStage,
     project: Stage,
     tile_jobs: OnceLock<inter::TileParseJobs>,
@@ -222,7 +251,7 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     closed_rows: AtomicUsize,
     output_ready: AtomicBool,
     failed: AtomicBool,
-    inputs: Mutex<Option<SplitFrameInputs<T>>>,
+    parse_state: Mutex<Option<ParseState<T>>>,
     motion: Mutex<Option<inter::MotionFieldHandle>>,
     entropy: OnceLock<inter::EntropyDependencies>,
     motion_deps: OnceLock<RefSlots<Option<inter::MotionFieldHandle>>>,
@@ -240,18 +269,33 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     filter_shell: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>>,
 }
 
+impl<T: SplitSample> Drop for SplitFrame<T> {
+    fn drop(&mut self) {
+        let _ = self.settle_commit();
+    }
+}
+
 impl<T: SplitSample> SplitFrame<T> {
     fn new(
         wake: RowWake,
         options: &DecodeOptions,
         workers: Arc<inter::InterReconScratchPool<T>>,
+        buffers: Arc<DecodeBuffers>,
+        threads: usize,
     ) -> Self {
+        let threads = threads.max(1);
+        let units_per_row = core::num::NonZeroUsize::MIN;
         Self {
             wake,
             options: *options,
+            buffers,
+            threads,
+            frame_seq: AtomicU64::new(UNSET_SEQ),
+            units_per_row,
+            parse_budget: parse_unit_budget(threads, units_per_row),
             stages: core::array::from_fn(|_| Stage::new(0)),
             precompute: ParallelStage::new(),
-            filter: ParallelStage::new(),
+            filter: FilterStripes::default(),
             tiles: ParallelStage::new(),
             project: Stage::new(0),
             tile_jobs: OnceLock::new(),
@@ -266,7 +310,7 @@ impl<T: SplitSample> SplitFrame<T> {
             closed_rows: AtomicUsize::new(0),
             output_ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
-            inputs: Mutex::new(None),
+            parse_state: Mutex::new(None),
             motion: Mutex::new(None),
             entropy: OnceLock::new(),
             motion_deps: OnceLock::new(),
@@ -288,8 +332,9 @@ impl<T: SplitSample> SplitFrame<T> {
     /// Returns the slot's storage to its idle state, or `false` while a
     /// reader of the last frame still holds part of it.
     fn reset(&mut self) -> bool {
+        let _ = self.settle_commit();
         self.tile_jobs.take();
-        self.inputs.get_mut().take();
+        self.parse_state.get_mut().take();
         self.motion.get_mut().take();
         self.entropy.take();
         self.motion_deps.take();
@@ -313,7 +358,7 @@ impl<T: SplitSample> SplitFrame<T> {
             stage.reset(0);
         }
         self.precompute.reset();
-        self.filter.reset();
+        self.filter = FilterStripes::default();
         self.tiles.reset();
         self.project.reset(0);
         self.filter_jobs.get_mut().clear();
@@ -332,6 +377,13 @@ impl<T: SplitSample> SplitFrame<T> {
 
     /// Loads one frame into an idle slot. The parse stage becomes claimable.
     fn arm(&mut self, mut inputs: SplitFrameInputs<T>) {
+        let (_, mi_cols) = inputs.geometry.mi_dimensions();
+        let units_per_row =
+            core::num::NonZeroUsize::new(mi_cols.div_ceil(inputs.geometry.sb_h4().max(1)))
+                .unwrap_or(core::num::NonZeroUsize::MIN);
+        self.units_per_row = units_per_row;
+        self.parse_budget = parse_unit_budget(self.threads, units_per_row);
+        *self.frame_seq.get_mut() = self.buffers.register_commit();
         *self.motion.get_mut() = Some(inputs.motion.clone());
         let _ = self.entropy.set(core::mem::take(&mut inputs.entropy));
         let _ = self
@@ -342,7 +394,18 @@ impl<T: SplitSample> SplitFrame<T> {
         self.stages[PREPARE].reset(1);
         self.stages[ATTACH].reset(1);
         self.stages[OUTPUT].reset(1);
-        *self.inputs.get_mut() = Some(inputs);
+        *self.parse_state.get_mut() = Some(ParseState::Armed(inputs));
+    }
+
+    fn settle_commit(&self) -> bool {
+        let seq = self.frame_seq.swap(UNSET_SEQ, Ordering::AcqRel);
+        seq != UNSET_SEQ && self.buffers.complete_commit(seq)
+    }
+
+    fn parse_budget_allows(&self) -> bool {
+        self.buffers
+            .is_oldest_commit(self.frame_seq.load(Ordering::Acquire))
+            || self.buffers.live_units() < self.parse_budget
     }
 
     fn notify(&self) {
@@ -355,78 +418,134 @@ impl<T: SplitSample> SplitFrame<T> {
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)
     }
 
-    fn parse(&self) -> Result<()> {
-        let inputs = self
-            .inputs
+    fn park_pending(&self, pending: Box<inter::PendingInterWalk>) -> bool {
+        let mut slot = self.parse_state.lock();
+        if self.failed.load(Ordering::Acquire) {
+            drop(slot);
+            drop(pending);
+            self.notify();
+            return true;
+        }
+        *slot = Some(ParseState::Pending(pending));
+        false
+    }
+
+    fn parse(&self) -> Result<bool> {
+        if self.failed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let state = self
+            .parse_state
             .lock()
             .take()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let SplitFrameInputs {
-            records,
-            candidate,
-            core,
-            sequence,
-            reference,
-            bit_depth,
-            geometry,
-            motion,
-            parse_progress,
-            quantizer,
-            products,
-            unit,
-            entropy: _,
-            motion_deps: _,
-            finish,
-        } = inputs;
-        *self.finish.lock() = Some(finish);
-        let start = inter::InterFrameStart {
-            records,
-            candidate,
-            core,
-            sequence,
-            options: &self.options,
-            reference,
-            bit_depth,
-            geometry,
-            motion,
-            parse_progress,
-            quantizer,
-            products,
-        };
-        let (early, mut pending) = {
-            let mut workspace = self.workspace.lock();
-            start.run(unit.view(), &mut workspace)?
-        };
-        *self.early.lock() = Some(early);
-        self.early_ready.store(true, Ordering::Release);
-        self.notify();
-        if pending.tiles() > 1 {
-            let jobs = pending.into_tile_jobs(&unit)?;
-            let tiles = jobs.len();
-            if self.tile_jobs.set(jobs).is_err() {
-                return Err(inter::invalid_inter_tile_scheduling_state());
+        match state {
+            ParseState::Pending(mut pending) => {
+                if !pending.parse_units_while(self.units_per_row, || {
+                    !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+                })? {
+                    return Ok(self.park_pending(pending));
+                }
+                self.parse_finished((*pending).finish()?)?;
+                Ok(true)
             }
-            self.tiles.set_rows(tiles);
-            return Ok(());
+            ParseState::Armed(inputs) => {
+                let SplitFrameInputs {
+                    records,
+                    candidate,
+                    core,
+                    sequence,
+                    reference,
+                    bit_depth,
+                    geometry,
+                    motion,
+                    parse_progress,
+                    quantizer,
+                    products,
+                    unit,
+                    entropy: _,
+                    motion_deps: _,
+                    finish,
+                } = inputs;
+                *self.finish.lock() = Some(finish);
+                let start = inter::InterFrameStart {
+                    records,
+                    candidate,
+                    core,
+                    sequence,
+                    options: &self.options,
+                    reference,
+                    bit_depth,
+                    geometry,
+                    motion,
+                    parse_progress,
+                    quantizer,
+                    products,
+                };
+                let (early, mut pending) = {
+                    let mut workspace = self.workspace.lock();
+                    start.run(unit, &mut workspace)?
+                };
+                *self.early.lock() = Some(early);
+                self.early_ready.store(true, Ordering::Release);
+                self.notify();
+                if pending.tiles() > 1 {
+                    let jobs = pending.into_tile_jobs()?;
+                    let tiles = jobs.len();
+                    {
+                        let _guard = self.deferred.lock();
+                        if self.failed.load(Ordering::Acquire) {
+                            jobs.fail();
+                            return Ok(true);
+                        }
+                        if self.tile_jobs.set(jobs).is_err() {
+                            return Err(inter::invalid_inter_tile_scheduling_state());
+                        }
+                    }
+                    self.tiles.set_rows(tiles);
+                    self.notify();
+                    return Ok(true);
+                }
+                if !pending.parse_units_while(self.units_per_row, || {
+                    !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+                })? {
+                    return Ok(self.park_pending(Box::new(pending)));
+                }
+                self.parse_finished(pending.finish()?)?;
+                Ok(true)
+            }
         }
-        while !pending.parse_units(core::num::NonZeroUsize::MAX)? {}
-        self.parse_finished(pending.finish()?)
     }
 
-    fn parse_tile(&self, tile: usize) -> Result<()> {
+    fn parse_tile(&self, tile: usize) -> Result<bool> {
+        if self.failed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let jobs = self
             .tile_jobs
             .get()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        match jobs.parse_tile(tile)? {
-            Some(deferred) => self.parse_finished(deferred),
-            None => Ok(()),
+        match jobs.parse_tile(tile, || {
+            !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+        })? {
+            inter::TileParseOutcome::Paused => Ok(false),
+            inter::TileParseOutcome::TileDone => Ok(true),
+            inter::TileParseOutcome::FrameDone(deferred) => {
+                self.parse_finished(deferred)?;
+                Ok(true)
+            }
         }
     }
 
     fn parse_finished(&self, mut deferred: inter::DeferredInterWalk) -> Result<()> {
+        let mut slot = self.deferred.lock();
+        if self.failed.load(Ordering::Acquire) {
+            drop(slot);
+            drop(deferred);
+            return Ok(());
+        }
         deferred.publish_products()?;
-        *self.deferred.lock() = Some(deferred);
+        *slot = Some(deferred);
         self.parse_done.store(true, Ordering::Release);
         Ok(())
     }
@@ -463,7 +582,9 @@ impl<T: SplitSample> SplitFrame<T> {
         self.precompute.set_rows(scheduled.len());
         self.stages[COMMIT].set_rows(scheduled.len());
         self.stages[FRONTIER].set_rows(scheduled.frontier_len());
-        self.filter.set_rows(scheduled.filter_count());
+        self.filter
+            .remaining
+            .store(scheduled.filter_count(), Ordering::Release);
         self.filter_jobs
             .lock()
             .resize_with(scheduled.filter_count(), || None);
@@ -540,32 +661,28 @@ impl<T: SplitSample> SplitFrame<T> {
         Ok(awaiting.is_none())
     }
 
-    fn precompute<B: splot_core::simd::SimdBackend>(
-        &self,
-        backend: B,
-        batch: usize,
-        worker: usize,
-    ) -> Result<()> {
+    fn precompute(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
         self.recon_state()?.precompute(backend, batch, worker)
     }
 
-    fn commit<B: splot_core::simd::SimdBackend>(
-        &self,
-        backend: B,
-        batch: usize,
-        worker: usize,
-    ) -> Result<()> {
+    fn commit(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
         let recon = self.recon_state()?;
         let progress = recon.commit(backend, batch, worker)?;
-        if progress.recon_complete {
+        let oldest_advanced = if progress.recon_complete {
             *self.scratch.lock() = Some(recon.take_scheduled_scratch()?);
-        }
+            self.settle_commit()
+        } else {
+            false
+        };
         self.closed_rows
             .fetch_max(progress.frontier_rows.end, Ordering::AcqRel);
+        if oldest_advanced {
+            self.notify();
+        }
         Ok(())
     }
 
-    fn frontier<B: splot_core::simd::SimdBackend>(&self, backend: B, row: usize) -> Result<()> {
+    fn frontier(&self, backend: SimdBackend, row: usize) -> Result<()> {
         let recon = self.recon_state()?;
         let mut progress = recon.frontier(backend, row)?;
         self.closed_rows
@@ -584,7 +701,7 @@ impl<T: SplitSample> SplitFrame<T> {
                     break;
                 };
                 *slot = Some(filter);
-                self.filter.ready(stripe);
+                self.filter.publish(stripe);
             }
         }
         recon.recycle_filter_jobs(core::mem::take(&mut progress.filters));
@@ -614,10 +731,30 @@ impl<T: SplitSample> SplitFrame<T> {
         Ok(())
     }
 
-    /// Settles every product of a failed frame so its dependents fail closed.
+    /// Claims the frame's error before clearing rows or waking dependent workers.
     fn fail(&self, error: DecodeError) {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        let parse_state = self.parse_state.lock().take();
+        let early = self.early.lock().take();
+        let deferred = self.deferred.lock().take();
+        let pending_filters = self.pending_filters.lock().take();
+        let output_filter = self.output_filter.lock().take();
+        let filter_jobs = core::mem::take(&mut *self.filter_jobs.lock());
+        drop((
+            parse_state,
+            early,
+            deferred,
+            pending_filters,
+            output_filter,
+            filter_jobs,
+        ));
+        if let Some(jobs) = self.tile_jobs.get() {
+            jobs.fail();
+        }
+        if let Some(parse) = self.parse_progress.get() {
+            parse.fail();
         }
         if let Some(recon) = self.recon.get() {
             recon.fail_temporal();
@@ -628,18 +765,21 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(finish) = self.finish.lock().take() {
             finish.fail(error);
         }
+        let _ = self.settle_commit();
         self.notify();
     }
 
     /// The parse and its tiles: the next frame's parse waits for its CDFs.
     fn claim_critical(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) {
+        if self.failed.load(Ordering::Acquire) || !self.parse_budget_allows() {
             return None;
         }
         if let Some(row) = self.stages[PARSE].claim(|_| {
-            self.entropy
-                .get()
-                .is_none_or(inter::EntropyDependencies::is_settled)
+            self.early_ready.load(Ordering::Acquire)
+                || self
+                    .entropy
+                    .get()
+                    .is_none_or(inter::EntropyDependencies::is_settled)
         }) {
             return Some(Claim { stage: PARSE, row });
         }
@@ -688,7 +828,7 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(row) = self.stages[FRONTIER].claim(|row| self.frontier_ready(row)) {
             return Some(claim(FRONTIER, row));
         }
-        if let Some(stripe) = self.filter.claim_ready() {
+        if let Some(stripe) = self.filter.claim() {
             return Some(claim(FILTER, stripe));
         }
         if let Some(row) = self.claim_precompute(recon) {
@@ -697,7 +837,7 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(row) = self.stages[OUTPUT].claim(|_| {
             self.output_ready.load(Ordering::Acquire)
                 && self.stages[FRONTIER].is_finished()
-                && self.filter.is_finished()
+                && self.filter.remaining.load(Ordering::Acquire) == 0
         }) {
             return Some(claim(OUTPUT, row));
         }
@@ -712,22 +852,17 @@ impl<T: SplitSample> SplitFrame<T> {
     /// (a projected band's resolve, a resolved band's first batch or the next
     /// band, a batch's commit, a commit's frontier row or the next commit),
     /// without a scan or a wake.
-    fn run_with_backend<B: splot_core::simd::SimdBackend>(
-        &self,
-        backend: B,
-        mut claim: Claim,
-        worker: usize,
-    ) {
+    fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
         loop {
             let outcome = match claim.stage {
-                PARSE => self.parse().map(|()| true),
+                PARSE => self.parse(),
                 PREPARE => self.prepare().map(|()| true),
                 ATTACH => self.attach().map(|()| true),
                 RESOLVE => self.resolve(claim.row),
                 COMMIT => self.commit(backend, claim.row, worker).map(|()| true),
                 FRONTIER => self.frontier(backend, claim.row).map(|()| true),
                 PRECOMPUTE => self.precompute(backend, claim.row, worker).map(|()| true),
-                TILE => self.parse_tile(claim.row).map(|()| true),
+                TILE => self.parse_tile(claim.row),
                 PROJECT => self
                     .recon_state()
                     .and_then(|recon| recon.project(backend, claim.row))
@@ -740,9 +875,14 @@ impl<T: SplitSample> SplitFrame<T> {
             };
             match claim.stage {
                 PRECOMPUTE => self.precompute.finish(claim.row),
-                TILE => self.tiles.finish(claim.row),
+                TILE => match outcome {
+                    Ok(false) => self.tiles.retry(claim.row),
+                    Ok(true) | Err(_) => self.tiles.finish(claim.row),
+                },
                 PROJECT => self.project.finish(claim.row),
-                FILTER => self.filter.finish(claim.row),
+                FILTER => {
+                    self.filter.remaining.fetch_sub(1, Ordering::AcqRel);
+                }
                 stage => match outcome {
                     Ok(false) => self.stages[stage].retry(claim.row),
                     Ok(true) | Err(_) => self.stages[stage].finish(claim.row),
@@ -808,18 +948,21 @@ pub(crate) struct SplitFrames<T: SplitSample> {
     parse: Vec<Arc<inter::ParseProgress>>,
     next: usize,
     depth: usize,
+    threads: usize,
     workers: Arc<inter::InterReconScratchPool<T>>,
     buffers: Arc<DecodeBuffers>,
 }
 
 impl<T: SplitSample> SplitFrames<T> {
     pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+        let threads = threads.max(1);
         let workers = Arc::new(inter::InterReconScratchPool::new(threads));
         Self {
             slots: Vec::new(),
             parse: Vec::new(),
             next: 0,
             depth: depth.max(1),
+            threads,
             workers,
             buffers: Arc::clone(buffers),
         }
@@ -839,6 +982,8 @@ impl<T: SplitSample> SplitFrames<T> {
                 rows.wake(),
                 options,
                 Arc::clone(&self.workers),
+                Arc::clone(&self.buffers),
+                self.threads,
             )));
             self.parse.push(Arc::default());
         }
@@ -1007,7 +1152,7 @@ impl<T: SplitSample> TipFrame<T> {
         *self.inputs.get_mut() = Some(inputs);
     }
 
-    fn init<B: splot_core::simd::SimdBackend>(&self, backend: B) -> Result<()> {
+    fn init(&self, backend: SimdBackend) -> Result<()> {
         self.entropy.lock().take();
         self.motion_deps.lock().take();
         let TipFrameInputs {
@@ -1066,7 +1211,7 @@ impl<T: SplitSample> TipFrame<T> {
         Ok(())
     }
 
-    fn band<B: splot_core::simd::SimdBackend>(&self, backend: B, index: usize) -> Result<()> {
+    fn band(&self, backend: SimdBackend, index: usize) -> Result<()> {
         let (Some(core), Some(sequence)) = (self.core.get(), self.sequence.get()) else {
             return Err(inter::invalid_inter_tile_scheduling_state());
         };
@@ -1088,7 +1233,7 @@ impl<T: SplitSample> TipFrame<T> {
 
     /// Projects motion-field band `index` and records the reference rows of
     /// the bands in it.
-    fn project<B: splot_core::simd::SimdBackend>(&self, backend: B, index: usize) -> Result<()> {
+    fn project(&self, backend: SimdBackend, index: usize) -> Result<()> {
         let (Some(core), Some(bounds)) = (self.core.get(), self.band_bounds.get()) else {
             return Err(inter::invalid_inter_tile_scheduling_state());
         };
@@ -1107,7 +1252,7 @@ impl<T: SplitSample> TipFrame<T> {
             })
     }
 
-    fn finish_frame<B: splot_core::simd::SimdBackend>(&self, backend: B) -> Result<()> {
+    fn finish_frame(&self, backend: SimdBackend) -> Result<()> {
         let (Some(core), Some(sequence)) = (self.core.get(), self.sequence.get()) else {
             return Err(inter::invalid_inter_tile_scheduling_state());
         };
@@ -1228,19 +1373,13 @@ impl<T: SplitSample> TipFrame<T> {
 
     /// Runs the claimed row, then a band the projection admitted or the
     /// finish the last band released, without a scan or a wake.
-    fn run_with_backend<B: splot_core::simd::SimdBackend>(
-        &self,
-        backend: B,
-        mut claim: Claim,
-        _worker: usize,
-    ) {
-        let narrow = backend.narrow();
+    fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, _worker: usize) {
         loop {
             let outcome = match claim.stage {
-                TIP_INIT => self.init(narrow),
-                TIP_PROJECT => self.project(narrow, claim.row),
-                TIP_BAND => self.band(narrow, claim.row),
-                _ => self.finish_frame(narrow),
+                TIP_INIT => self.init(backend),
+                TIP_PROJECT => self.project(backend, claim.row),
+                TIP_BAND => self.band(backend, claim.row),
+                _ => self.finish_frame(backend),
             };
             match claim.stage {
                 TIP_BAND => self.bands.finish(claim.row),
@@ -1324,7 +1463,7 @@ const FINISH_FILTER: usize = 3;
 pub(crate) struct FinishFrame<T: SplitSample> {
     wake: RowWake,
     stages: [Stage; 3],
-    filter: ParallelStage,
+    filter: FilterStripes,
     started: AtomicBool,
     failed: AtomicBool,
     job: Mutex<
@@ -1346,7 +1485,7 @@ impl<T: SplitSample> FinishFrame<T> {
         Self {
             wake,
             stages: core::array::from_fn(|_| Stage::new(0)),
-            filter: ParallelStage::new(),
+            filter: FilterStripes::default(),
             started: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             job: Mutex::new(None),
@@ -1362,7 +1501,7 @@ impl<T: SplitSample> FinishFrame<T> {
         for stage in &mut self.stages {
             stage.reset(0);
         }
-        self.filter.reset();
+        self.filter = FilterStripes::default();
         *self.started.get_mut() = false;
         *self.failed.get_mut() = false;
         self.job.get_mut().take();
@@ -1394,14 +1533,14 @@ impl<T: SplitSample> FinishFrame<T> {
         let frontier = walked.into_frontier(progress, self.filter_shell.lock().take())?;
         let stripes = frontier.stripes();
         self.filter_jobs.lock().resize_with(stripes, || None);
-        self.filter.set_rows(stripes);
+        self.filter.remaining.store(stripes, Ordering::Release);
         self.stages[FINISH_ADVANCE].set_rows(stripes);
         *self.frontier.lock() = Some(frontier);
         self.started.store(true, Ordering::Release);
         Ok(())
     }
 
-    fn advance<B: splot_core::simd::SimdBackend>(&self, backend: B, stripe: usize) -> Result<()> {
+    fn advance(&self, backend: SimdBackend, stripe: usize) -> Result<()> {
         let job = self
             .frontier
             .lock()
@@ -1414,7 +1553,7 @@ impl<T: SplitSample> FinishFrame<T> {
             .lock()
             .get_mut(stripe)
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)? = Some(job);
-        self.filter.ready(stripe);
+        self.filter.publish(stripe);
         Ok(())
     }
 
@@ -1448,23 +1587,17 @@ impl<T: SplitSample> FinishFrame<T> {
         }
         self.wake.notify();
     }
-    fn run_with_backend<B: splot_core::simd::SimdBackend>(
-        &self,
-        backend: B,
-        claim: Claim,
-        _worker: usize,
-    ) {
-        let narrow = backend.narrow();
+    fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _worker: usize) {
         let outcome = match claim.stage {
             FINISH_INIT => self.init(),
-            FINISH_ADVANCE => self.advance(narrow, claim.row),
+            FINISH_ADVANCE => self.advance(backend, claim.row),
             FINISH_FILTER => {
-                run_filter_stripe(narrow, &self.filter_jobs, &self.filter_error, claim.row)
+                run_filter_stripe(backend, &self.filter_jobs, &self.filter_error, claim.row)
             }
             _ => self.output(),
         };
         if claim.stage == FINISH_FILTER {
-            self.filter.finish(claim.row);
+            self.filter.remaining.fetch_sub(1, Ordering::AcqRel);
         } else {
             self.stages[claim.stage].finish(claim.row);
         }
@@ -1486,13 +1619,13 @@ impl<T: SplitSample> FinishFrame<T> {
         {
             return Some(claim(FINISH_ADVANCE, row));
         }
-        if let Some(stripe) = self.filter.claim_ready() {
+        if let Some(stripe) = self.filter.claim() {
             return Some(claim(FINISH_FILTER, stripe));
         }
         if let Some(row) = self.stages[FINISH_OUTPUT].claim(|_| {
             self.started.load(Ordering::Acquire)
                 && self.stages[FINISH_ADVANCE].is_finished()
-                && self.filter.is_finished()
+                && self.filter.remaining.load(Ordering::Acquire) == 0
         }) {
             return Some(claim(FINISH_OUTPUT, row));
         }
@@ -1588,17 +1721,23 @@ fn release_idle<W>(slots: &mut [Arc<W>], reset: impl Fn(&mut W) -> bool) {
     }
 }
 
-/// The per-sample-type decode state of one decode, for both sample types.
+/// The per-sample-type decode state of one decode, initialized on demand per bit depth.
 pub(crate) struct RowPools {
-    eight: SamplePools<u8>,
-    ten: SamplePools<u16>,
+    depth: usize,
+    threads: usize,
+    buffers: Arc<DecodeBuffers>,
+    eight: Option<SamplePools<u8>>,
+    ten: Option<SamplePools<u16>>,
 }
 
 impl RowPools {
     pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         Self {
-            eight: SamplePools::new(depth, threads, buffers),
-            ten: SamplePools::new(depth, threads, buffers),
+            depth,
+            threads,
+            buffers: Arc::clone(buffers),
+            eight: None,
+            ten: None,
         }
     }
 
@@ -1610,21 +1749,33 @@ impl RowPools {
         records: FrameFilterRecords,
     ) {
         match slot {
-            PipelineFrameSlot::Eight(_) => self.eight.scratch.recycle_frame_filter_records(records),
-            PipelineFrameSlot::Ten(_) => self.ten.scratch.recycle_frame_filter_records(records),
+            PipelineFrameSlot::Eight(_) => {
+                if let Some(eight) = &mut self.eight {
+                    eight.scratch.recycle_frame_filter_records(records);
+                }
+            }
+            PipelineFrameSlot::Ten(_) => {
+                if let Some(ten) = &mut self.ten {
+                    ten.scratch.recycle_frame_filter_records(records);
+                }
+            }
         }
     }
 
-    /// Releases what the finished split frames of both sample types still hold.
+    /// Releases what the finished split frames of initialized sample types still hold.
     pub(crate) fn retire_idle(&mut self) {
-        self.eight.release_idle();
-        self.ten.release_idle();
+        if let Some(eight) = &mut self.eight {
+            eight.release_idle();
+        }
+        if let Some(ten) = &mut self.ten {
+            ten.release_idle();
+        }
     }
 
     /// Hands one TIP output frame to the scheduler, or decodes it inline.
     pub(crate) fn push_tip<T: SplitSample>(
         &mut self,
-        backend: impl splot_core::simd::SimdBackend,
+        backend: SimdBackend,
         rows: Option<&DecoderRowScheduler>,
         options: &DecodeOptions,
         inputs: TipFrameInputs<T>,
@@ -1665,7 +1816,7 @@ impl RowPools {
     /// Hands one walked frame's filter phase to the scheduler, or runs it inline.
     pub(crate) fn push_finish<T: SplitSample>(
         &mut self,
-        backend: impl splot_core::simd::SimdBackend,
+        backend: SimdBackend,
         rows: Option<&DecoderRowScheduler>,
         finish: PendingFinish<T>,
         walked: super::frame_engine::finish::WalkedFrame<T>,
@@ -1688,17 +1839,26 @@ impl RowPools {
         Ok(())
     }
 
-    /// Waits for every work in every pool to finish.
+    /// Waits for every work in every initialized pool to finish.
     pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
-        self.eight.drain(rows);
-        self.ten.drain(rows);
+        if let Some(eight) = &mut self.eight {
+            eight.drain(rows);
+        }
+        if let Some(ten) = &mut self.ten {
+            ten.drain(rows);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffers(&self) -> Arc<DecodeBuffers> {
+        Arc::clone(&self.buffers)
     }
 }
 
 /// Runs filter stripe `stripe` of `jobs`; the first stripe error is kept in
 /// `error` to fail the frame's output.
-fn run_filter_stripe<B: splot_core::simd::SimdBackend, T: SplitSample>(
-    backend: B,
+fn run_filter_stripe<T: SplitSample>(
+    backend: SimdBackend,
     jobs: &Mutex<Vec<Option<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>>>,
     error: &Mutex<Option<DecodeError>>,
     stripe: usize,
@@ -1726,6 +1886,35 @@ mod tests {
     use splot_recon::{ReferenceSlot, SharedFrame};
 
     #[test]
+    fn workers_claim_each_published_stripe_once() {
+        let stripes = FilterStripes::default();
+        assert_eq!(stripes.claim(), None);
+        stripes.publish(0);
+        assert_eq!(stripes.claim(), Some(0));
+        assert_eq!(stripes.claim(), None);
+
+        for stripe in 1..64 {
+            stripes.publish(stripe);
+        }
+        let start = std::sync::Barrier::new(2);
+        let mut claimed = std::thread::scope(|scope| {
+            let claim = || {
+                let first = stripes.claim().expect("each worker has a stripe");
+                start.wait();
+                std::iter::once(first)
+                    .chain(std::iter::from_fn(|| stripes.claim()))
+                    .collect::<Vec<_>>()
+            };
+            let other = scope.spawn(claim);
+            let mut rows = claim();
+            rows.extend(other.join().unwrap());
+            rows
+        });
+        claimed.sort_unstable();
+        assert_eq!(claimed, (1..64).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn release_idle_frees_the_references_a_finished_split_frame_pins() {
         let data = [0xA0];
         let input = FrameHeaderParseInput {
@@ -1744,9 +1933,16 @@ mod tests {
         let slot = ReferenceSlot::new(0).expect("slot");
         state.put(slot, pinned.share()).expect("store reference");
         let mut pools = RowPools::new(1, 1, &DecodeBuffers::new());
-        let split = &mut pools.eight.split;
+        let split = &mut u8::pools(&mut pools).split;
         let workers = Arc::clone(&split.workers);
-        let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
+        let buffers = Arc::clone(&split.buffers);
+        let mut frame = SplitFrame::new(
+            RowWake::detached(),
+            &DecodeOptions::default(),
+            workers,
+            buffers,
+            1,
+        );
         let workspace = frame.workspace.get_mut();
         let _ = workspace
             .install_identities(Arc::new(core), state)
@@ -1764,11 +1960,11 @@ mod tests {
         let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
         let mut pools = RowPools::new(2, 1, &DecodeBuffers::new());
         let options = DecodeOptions::default();
-        let (index, first) = pools.eight.split.reserve(&rows, &options);
+        let (index, first) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!(index, 0);
         first.cell().publish(1);
-        let (_, second) = pools.eight.split.reserve(&rows, &options);
-        let (_, ten) = pools.ten.split.reserve(&rows, &options);
+        let (_, second) = u8::pools(&mut pools).split.reserve(&rows, &options);
+        let (_, ten) = u16::pools(&mut pools).split.reserve(&rows, &options);
         assert!(!Arc::ptr_eq(&ten, &first), "the sample types share no slot");
         drop(ten);
         let (pointer, wake) = (Arc::as_ptr(&first) as usize, rows.wake());
@@ -1781,15 +1977,15 @@ mod tests {
             wake.notify();
         })
         .expect("reader thread");
-        let (index, reused) = pools.eight.split.reserve(&rows, &options);
+        let (index, reused) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!((index, Arc::as_ptr(&reused) as usize), (0, pointer));
         assert_eq!(reused.cell().current(), 0);
         reader.join().expect("reader joins");
         drop((reused, second));
         for _ in 0..128 {
-            drop(pools.eight.split.reserve(&rows, &options));
+            drop(u8::pools(&mut pools).split.reserve(&rows, &options));
         }
-        assert_eq!(pools.eight.split.parse.len(), 2);
+        assert_eq!(u8::pools(&mut pools).split.parse.len(), 2);
     }
 
     #[test]
@@ -1828,5 +2024,200 @@ mod tests {
         rows.wait(|| Arc::strong_count(&frame) == 1);
         assert!(frame.done());
         assert!(frame.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn row_pools_initialize_each_bit_depth_lazily() {
+        let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
+        let mut pools = RowPools::new(2, 2, &DecodeBuffers::new());
+        assert!(pools.eight.is_none());
+        assert!(pools.ten.is_none());
+
+        pools.retire_idle();
+        pools.drain(&rows);
+        let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(
+            decoded_frame(8, 8),
+        )));
+        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(
+            crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0)
+                .freeze()
+                .expect("ten frame"),
+        )));
+        pools.recycle_frame_filter_records(&eight_slot, FrameFilterRecords::default());
+        pools.recycle_frame_filter_records(&ten_slot, FrameFilterRecords::default());
+        assert!(pools.eight.is_none());
+        assert!(pools.ten.is_none());
+
+        let _ = u8::pools(&mut pools);
+        assert!(pools.eight.is_some());
+        assert!(pools.ten.is_none());
+
+        let _ = u16::pools(&mut pools);
+        assert!(pools.ten.is_some());
+    }
+
+    #[test]
+    fn parse_backpressure_pauses_later_frame_exempts_oldest_and_resumes_on_return() {
+        let buffers = DecodeBuffers::new();
+        let workers = Arc::new(inter::InterReconScratchPool::<u8>::new(4));
+        let mut oldest = SplitFrame::new(
+            RowWake::detached(),
+            &DecodeOptions::default(),
+            Arc::clone(&workers),
+            Arc::clone(&buffers),
+            4,
+        );
+        let mut later = SplitFrame::new(
+            RowWake::detached(),
+            &DecodeOptions::default(),
+            workers,
+            Arc::clone(&buffers),
+            4,
+        );
+        *oldest.frame_seq.get_mut() = buffers.register_commit();
+        oldest.parse_budget = 2;
+        oldest.stages[PARSE].reset(1);
+
+        *later.frame_seq.get_mut() = buffers.register_commit();
+        later.parse_budget = 2;
+        later.stages[PARSE].reset(1);
+        later.tiles.set_rows(3);
+
+        let mut leased = Vec::new();
+        leased.push(buffers.checkout_unit_buffers());
+        leased.push(buffers.checkout_unit_buffers());
+        assert_eq!(buffers.live_units(), 2);
+
+        assert_eq!(
+            oldest.claim_critical(),
+            Some(Claim {
+                stage: PARSE,
+                row: 0
+            }),
+            "oldest uncommitted frame must stay exempt from parse backpressure"
+        );
+        assert!(
+            later.claim_critical().is_none(),
+            "later frame must pause PARSE and TILE when live_units >= parse_budget"
+        );
+
+        let (returned, lease) = leased.pop().expect("leased unit");
+        buffers.give_unit_buffers(returned);
+        drop(lease);
+        assert_eq!(buffers.live_units(), 1);
+        assert_eq!(
+            later.claim_critical(),
+            Some(Claim {
+                stage: PARSE,
+                row: 0
+            }),
+            "later frame must resume PARSE once returned buffers drop live_units below budget"
+        );
+
+        later.stages[PARSE].finish(0);
+        assert_eq!(
+            later.claim_critical(),
+            Some(Claim {
+                stage: TILE,
+                row: 0
+            })
+        );
+        leased.push(buffers.checkout_unit_buffers());
+        assert_eq!(buffers.live_units(), 2);
+        assert!(
+            later.claim_critical().is_none(),
+            "remaining tiles must pause once live_units reaches parse_budget"
+        );
+
+        let (returned, lease) = leased.pop().expect("leased unit");
+        buffers.give_unit_buffers(returned);
+        drop(lease);
+        assert_eq!(
+            later.claim_critical(),
+            Some(Claim {
+                stage: TILE,
+                row: 1
+            }),
+            "remaining tiles must resume once returned buffers free budget"
+        );
+
+        leased.push(buffers.checkout_unit_buffers());
+        assert!(later.claim_critical().is_none());
+        oldest.fail(inter::invalid_inter_tile_scheduling_state());
+        assert_eq!(
+            later.claim_critical(),
+            Some(Claim {
+                stage: TILE,
+                row: 2
+            }),
+            "later frame must become exempt immediately when the oldest frame fails"
+        );
+
+        drop(leased);
+        drop(later);
+        drop(oldest);
+        assert_eq!(buffers.live_units(), 0);
+    }
+
+    #[test]
+    fn scheduled_decode_returns_live_units_to_zero_on_normal_and_failed_streams()
+    -> core::result::Result<(), Box<dyn std::error::Error>> {
+        const EIGHT_BIT_FIXTURE: &[u8] = include_bytes!(
+            "../../../../tests/conformance/vectors/valid/\
+             syn-3frame-derived-smvp-96x64-q100.ivf"
+        );
+        const TEN_BIT_FIXTURE: &[u8] = include_bytes!(
+            "../../../../tests/conformance/vectors/valid/\
+             syn-2frame-multirow-inter-64x256-10bit-q100.ivf"
+        );
+        const TWO_TILE_FIXTURE: &[u8] = include_bytes!(
+            "../../../../tests/conformance/vectors/valid/\
+             syn-4frame-bawp-tile-column-256x128.ivf"
+        );
+
+        let serial = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(
+            splot_parallel::ThreadCount::from(1usize),
+        ))?;
+        let context = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(
+            splot_parallel::ThreadCount::from(8usize),
+        ))?;
+        let live_units = |ctx: &crate::DecodeContext| {
+            ctx.decode_buffers()
+                .map_or(0, |buffers| buffers.live_units())
+        };
+        for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
+            let expected = serial.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            let actual = context.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            assert_eq!(actual.frames.len(), expected.frames.len());
+            for (got, want) in actual.frames.iter().zip(&expected.frames) {
+                assert_eq!(got.hashes[0].digest_hex, want.hashes[0].digest_hex);
+            }
+            assert_eq!(live_units(&context), 0);
+        }
+
+        let buffers = context.decode_buffers().expect("retained decode buffers");
+        let held: Vec<_> = (0..64).map(|_| buffers.checkout_unit_buffers()).collect();
+        assert_eq!(buffers.live_units(), 64);
+        for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
+            let expected = serial.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            let actual = context.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            for (got, want) in actual.frames.iter().zip(&expected.frames) {
+                assert_eq!(got.hashes[0].digest_hex, want.hashes[0].digest_hex);
+            }
+            assert_eq!(live_units(&context), 64);
+        }
+        drop(held);
+        assert_eq!(live_units(&context), 0);
+
+        let mut corrupted = TWO_TILE_FIXTURE.to_vec();
+        let last = corrupted.len().saturating_sub(1);
+        corrupted[last] ^= 0xff;
+        assert!(
+            context
+                .decode_hash_report_bytes(&corrupted, DecodeOptions::default())
+                .is_err()
+        );
+        assert_eq!(live_units(&context), 0);
+        Ok(())
     }
 }

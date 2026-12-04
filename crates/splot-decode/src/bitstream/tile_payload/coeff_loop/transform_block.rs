@@ -33,11 +33,10 @@ use super::quant_pass::CoeffQuantPassError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState, next_tcq_state,
 };
-use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantInput, CoeffReadQuantState};
+use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantState};
 use super::scan_walk::CoeffScanEntry;
 use super::sign_symbol::{
-    CoeffSignReadSymbol, CoeffSignSourceDeriveConfig, derive_nonzero_coeff_sign_input,
-    read_preflighted_nonzero_coeff_sign,
+    CoeffSignSourceDeriveConfig, derive_coeff_sign_source, read_preflighted_nonzero_coeff_sign,
 };
 use super::{CoeffLoopContextError, TxGeometry};
 
@@ -918,7 +917,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         allow_tcq: TCQ,
         hr_level_avg: 0,
     });
-    let mut quant_state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
+    let quant_state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
         is_hidden: facts.is_hidden,
         sum_abs1: facts.sum_abs1,
         use_tcq: TCQ,
@@ -956,9 +955,9 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
                 _ => false,
             };
         let sign = if axis_cdf {
-            let input = derive_nonzero_coeff_sign_input(entry, level, sign_config);
+            let source = derive_coeff_sign_source(entry, level, sign_config);
             symbols.end_bypass_run(run);
-            let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, input)?.sign();
+            let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, source)?;
             run = symbols.bypass_run();
             sign
         } else {
@@ -983,21 +982,14 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             let index = eob - scan_index - 1;
             symbols.end_bypass_run(run);
             let read = read_quant
-                .read_one(
-                    symbols,
-                    index,
-                    CoeffReadQuantInput {
-                        entry,
-                        level,
-                        max_level,
-                    },
-                )
+                .read_remainder(symbols, index, pos, level)
                 .map_err(CoeffQuantPassError::from)?;
             run = symbols.bypass_run();
-            level_sum = level_sum.saturating_add(read.quant);
-            quant_state
-                .ac_magnitude(index, read.quant, tcq_q0)
-                .map_err(CoeffQuantPassError::from)?
+            let magnitude = quant_state
+                .quant_magnitude(index, read, tcq_q0)
+                .map_err(CoeffQuantPassError::from)?;
+            level_sum += read;
+            magnitude
         } as i32;
         let output = if scan_order { scan_index } else { pos };
         if let Some(slot) = quant.get_mut(output) {
@@ -1025,7 +1017,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             }
             read_row(
                 symbols,
-                row_at(&mut cdfs.block_rows_mut().dc_sign()[0][0], ctx),
+                row_at(&mut cdfs.coeff_rows_mut().dc_sign()[0][0], ctx),
             ) != 0
         } else {
             #[cfg(feature = "block-evidence")]
@@ -1042,18 +1034,14 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         let dc_quant = if level + u32::from(TCQ) < max_lf {
             level
         } else {
-            let entry = CoeffScanEntry::new(0, pos, pos >> wl, pos & col_mask);
-            let input = CoeffReadQuantInput {
-                entry,
-                level,
-                max_level: max_lf,
-            };
-            let read = read_quant.read_one(symbols, index, input);
-            read.map_err(CoeffQuantPassError::from)?.quant
+            read_quant
+                .read_remainder(symbols, index, pos, level)
+                .map_err(CoeffQuantPassError::from)?
         };
         quant_state.set_dc_sign(sign);
+        quant_state.add_level(dc_quant);
         let magnitude = quant_state
-            .ac_magnitude(index, dc_quant, facts.dc_q0)
+            .quant_magnitude(index, dc_quant, facts.dc_q0)
             .map_err(CoeffQuantPassError::from)? as i32;
         if let Some(slot) = quant.get_mut(dc_output) {
             *slot = if sign { -magnitude } else { magnitude };
@@ -1062,7 +1050,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
     } else if facts.is_hidden {
         let index = eob - 1;
         let entry = CoeffScanEntry::new(0, pos, pos >> wl, pos & col_mask);
-        let sign_input = derive_nonzero_coeff_sign_input(entry, level, sign_config);
+        let source = derive_coeff_sign_source(entry, level, sign_config);
         let max_level = derive_coeff_max_level(
             entry,
             CoeffMaxLevelConfig {
@@ -1071,28 +1059,17 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
                 is_hidden: true,
             },
         );
-        let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, sign_input)?;
-        if facts.sum_abs1 > 0 && sign.symbol() == CoeffSignReadSymbol::None {
-            return Err(CoeffQuantPassError::HiddenParityMissingSign { index, entry }.into());
-        }
+        let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, source)?;
         let read = read_quant
-            .read_one(
-                symbols,
-                index,
-                CoeffReadQuantInput {
-                    entry,
-                    level,
-                    max_level,
-                },
-            )
+            .read_one(symbols, index, pos, level, max_level)
             .map_err(CoeffQuantPassError::from)?;
         quant_state.set_tcq_q0(facts.dc_q0);
-        let write = quant_state
-            .apply_entry(index, entry, sign.sign(), read)
+        let signed_quant = quant_state
+            .apply_entry(index, entry, sign, read)
             .map_err(CoeffQuantPassError::from)?;
         if let Some(slot) = quant.get_mut(dc_output) {
-            *slot = write.quant();
-            if write.quant() != 0 {
+            *slot = signed_quant;
+            if signed_quant != 0 {
                 end = end.max(dc_output + 1);
             }
         }

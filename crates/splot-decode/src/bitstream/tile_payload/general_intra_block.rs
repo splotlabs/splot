@@ -11,8 +11,8 @@ use splot_recon::{DpcmDirection, dpcm_direction};
 
 use super::cdf::block_context::{
     IntraJointMode, IntraModeStateError, IntraYMode, MODE_INDEX_COUNT, ModeIndex, MrlSelection,
-    SupportedChromaMode, YModeEscapeResult, get_intra_uv_mode_set, reconstruct_y_mode_top_left,
-    reconstruct_y_mode_with_neighbours, supported_chroma_mode, uv_mode_ctx,
+    SupportedChromaMode, YModeEscapeResult, reconstruct_y_mode_top_left,
+    reconstruct_y_mode_with_neighbours, resolve_chroma_mode, uv_mode_ctx,
 };
 use super::cdf::block_read::BlockSymbolTraceReadError;
 use super::cdf::{TileCdfSelector, TileCdfSubset};
@@ -632,13 +632,14 @@ fn read_general_intra_palette_y_mode(
         PALETTE_Y_MODE_REASON,
     )?;
     if has_palette_y != 0 {
-        let palette_size_symbol = cdfs
-            .read_block_symbol_trace(TileCdfSelector::PaletteYSize, symbols)
-            .map_err(|source| GeneralIntraBlockModeError::SymbolRead {
-                reason: PALETTE_Y_SIZE_REASON,
-                source,
-            })?;
-        let palette_size = usize::from(palette_size_symbol.get()) + 2;
+        let palette_size_raw = read_symbol(
+            cdfs,
+            symbols,
+            TileCdfSelector::PaletteYSize,
+            PALETTE_Y_SIZE_REASON,
+        )?;
+        let palette_size_symbol = splot_core::symbol::Symbol::new(palette_size_raw);
+        let palette_size = usize::from(palette_size_raw) + 2;
         let colors = read_palette_colors_y(
             symbols,
             edges,
@@ -852,10 +853,7 @@ pub(crate) fn decode_general_intra_chroma_block_mode(
         return Err(GeneralIntraBlockModeError::InvalidUvMode { uv_mode });
     }
 
-    let (Some(coeff_uv_mode), Some(mode)) = (
-        get_intra_uv_mode_set(y_mode, uv_mode),
-        supported_chroma_mode(y_mode, uv_mode),
-    ) else {
+    let Some((coeff_uv_mode, mode)) = resolve_chroma_mode(y_mode, uv_mode) else {
         return Err(GeneralIntraBlockModeError::InvalidUvMode { uv_mode });
     };
 

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+[workspace]
+git_only = true
+release_always = false
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+dependencies_update = false
+changelog_update = false
+semver_check = true
+
+# In 0.x, fixes increase the patch version. Features and breaking changes increase the minor version.
+features_always_increment_minor = true
+
+[[package]]
+name = "splot-cli"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+    "splot-capi",
+    "splot-core",
+    "splot-decode",
+    "splot-encode",
+    "splot-parallel",
+    "splot-recon",
+    "splot-tables",
+    "splot-validate",
+]
+
+[[package]]
+name = "xtask"
+release = false

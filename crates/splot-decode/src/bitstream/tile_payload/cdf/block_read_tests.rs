@@ -175,6 +175,33 @@ fn update_mode_controls_only_selected_block_symbol_rows() {
 }
 
 #[test]
+fn read_block_symbol_rejects_out_of_range_context_without_consuming_entropy() {
+    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
+    let mut symbol = decoder(CdfUpdateMode::Enabled);
+    let consumed_before = symbol.consumed_bits();
+    let valid = TileCdfSelector::YModeIndex { ctx: 2 };
+    let before = tile.with_row_mut(valid, |row| row.to_vec()).unwrap();
+
+    let err = tile
+        .read_block_symbol(TileCdfSelector::YModeIndex { ctx: 99 }, &mut symbol)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BlockSymbolTraceReadError::Cdf(TileCdfError::SelectorOutOfRange {
+            array: super::super::TileCdfArray::YModeIndex,
+            index_name: "ctx",
+            actual: 99,
+            max_exclusive: 3,
+        })
+    ));
+    assert_eq!(symbol.consumed_bits(), consumed_before);
+    assert_eq!(
+        tile.with_row_mut(valid, |row| row.to_vec()).unwrap(),
+        before.as_slice()
+    );
+}
+
+#[test]
 fn row_at_clamps_an_out_of_range_context_to_the_last_row() {
     let mut rows = [0_u8, 1, 2];
     assert_eq!(*row_at(&mut rows, 1), 1);

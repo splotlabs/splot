@@ -70,6 +70,7 @@ if_not_else = "allow"
 [dependencies]
 fearless_simd.workspace = true
 parking_lot.workspace = true
+pic-scale.workspace = true
 splot-core.workspace = true
 splot-parallel.workspace = true
 splot-recon.workspace = true
@@ -77,4 +78,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 splot-core = { workspace = true, features = ["symbol-count"] }
+splot-recon = { workspace = true, features = ["test-oracle"] }
 stats_alloc = "0.1.10"

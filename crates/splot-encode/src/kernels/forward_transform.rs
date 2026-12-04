@@ -36,7 +36,7 @@
 
 use std::sync::LazyLock;
 
-use fearless_simd::{Level, Simd, SimdBase, SimdFrom as _, SimdInt, dispatch, i32x4, i32x8};
+use fearless_simd::{Level, Simd, SimdBase, SimdInt, dispatch, i32x4, i32x8};
 
 use splot_recon::{
     BitDepth, InverseTransform1dType, InverseTransform2dDim, inverse_transform_1d, transform_shift,
@@ -287,34 +287,78 @@ fn pair_sum_scalar(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     }
 }
 
-/// [`pair_sum_scalar`] in 4-lane vectors: add the source rows of one output
-/// row, then add the even and odd lanes when the width is paired.
+/// Sums row pairs directly when only the height is 64. A 64-sample width
+/// also requires adding the even and odd columns.
 fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     dispatch!(Level::baseline(), simd => pair_sum_kernel(simd, tx, residual, out));
 }
 
+/// Adds corresponding columns of each source row pair into one output row.
+#[inline]
+fn sum_row_pairs<S: Simd, V: SimdInt<S, Element = i32>, const W: usize, const L: usize>(
+    simd: S,
+    residual: &[i32],
+    out: &mut [i32],
+) {
+    let source_rows = residual.as_chunks::<W>().0;
+    for ([top, bottom], dst) in source_rows
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<W>().0)
+    {
+        for ((a, b), d) in top
+            .as_chunks::<L>()
+            .0
+            .iter()
+            .zip(bottom.as_chunks::<L>().0)
+            .zip(dst.as_chunks_mut::<L>().0)
+        {
+            (V::from_slice(simd, a) + V::from_slice(simd, b)).store_slice(d);
+        }
+    }
+}
+
 #[inline]
 fn pair_sum_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
-    let w = tx.coeff_width();
-    let span = w << usize::from(tx.pair_width);
-    let rows = residual.chunks_exact(span << usize::from(tx.pair_height));
-    for (dst, src) in out.chunks_exact_mut(w).zip(rows) {
-        let mut sum = [i32x4::splat(simd, 0); 2 * MAX_DIM / 4];
-        for row in src.chunks_exact(span) {
-            for (acc, v) in sum.iter_mut().zip(row.as_chunks::<4>().0) {
-                *acc += i32x4::simd_from(simd, *v);
-            }
-        }
-        let dst = dst.as_chunks_mut::<4>().0;
-        if tx.pair_width {
-            for (d, pair) in dst.iter_mut().zip(sum.as_chunks::<2>().0) {
-                let (even, odd) = pair[0].deinterleave(pair[1]);
-                (even + odd).store_slice(d);
-            }
-        } else {
-            for (d, s) in dst.iter_mut().zip(sum) {
-                s.store_slice(d);
-            }
+    if !tx.pair_width {
+        return match tx.log2_width {
+            2 => sum_row_pairs::<S, i32x4<S>, 4, 4>(simd, residual, out),
+            3 => sum_row_pairs::<S, i32x8<S>, 8, 8>(simd, residual, out),
+            4 => sum_row_pairs::<S, i32x8<S>, 16, 8>(simd, residual, out),
+            _ => sum_row_pairs::<S, i32x8<S>, 32, 8>(simd, residual, out),
+        };
+    }
+    if tx.pair_height {
+        sum_column_pairs::<S, 2>(simd, residual, out);
+    } else {
+        sum_column_pairs::<S, 1>(simd, residual, out);
+    }
+}
+
+/// Reduces the adjacent columns of a 64-wide row, also adding the second
+/// source row when the height is 64.
+#[inline]
+fn sum_column_pairs<S: Simd, const ROWS: usize>(simd: S, residual: &[i32], out: &mut [i32]) {
+    let source_rows = residual.as_chunks::<64>().0;
+    for (rows, dst) in source_rows
+        .as_chunks::<ROWS>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<32>().0)
+    {
+        for (i, dst) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let at = i * 16;
+            let load = |offset| {
+                let first = i32x8::from_slice(simd, &rows[0][offset..offset + 8]);
+                if ROWS == 2 {
+                    first + i32x8::from_slice(simd, &rows[1][offset..offset + 8])
+                } else {
+                    first
+                }
+            };
+            let (even, odd) = load(at).deinterleave(load(at + 8));
+            (even + odd).store_slice(dst);
         }
     }
 }

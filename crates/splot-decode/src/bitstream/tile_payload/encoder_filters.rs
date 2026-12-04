@@ -462,8 +462,8 @@ impl CdefIndexMap {
             return Err(EncoderSyntaxError::Unsupported("cdef_idx out of range"));
         }
         let size = leaf.frontier.b_size;
-        let n4w = size.num_4x4_wide().map_err(rule("block size"))?;
-        let n4h = size.num_4x4_high().map_err(rule("block size"))?;
+        let n4w = size.num_4x4_wide();
+        let n4h = size.num_4x4_high();
         self.state
             .fill_units(leaf.row4(), leaf.col4(), n4w, n4h, index)
             .map_err(rule("cdef_idx"))
@@ -484,7 +484,12 @@ impl CdefIndexMap {
             .state
             .into_grid()
             .map_err(rule("cdef_idx"))?
-            .into_values())
+            .into_values()
+            .into_iter()
+            .map(|value| {
+                (value != crate::filters::cdef::CDEF_UNIT_UNSET).then_some(usize::from(value))
+            })
+            .collect())
     }
 }
 
@@ -572,11 +577,7 @@ impl LrLayout {
     /// # Errors
     /// As [`Self::units`].
     pub fn all_units(&self) -> Result<Vec<LrUnit>> {
-        let sb4 = self
-            .frame
-            .sb_size()
-            .num_4x4_wide()
-            .map_err(rule("superblock size"))?;
+        let sb4 = self.frame.sb_size().num_4x4_wide();
         let mut units = Vec::new();
         for row4 in self.rows.clone().step_by(sb4) {
             for col4 in self.cols.clone().step_by(sb4) {
@@ -657,15 +658,32 @@ pub fn apply_loop_filters(
     }
     let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
     let (rows, cols) = cdef_unit_grid((frame_facts.mi_rows(), frame_facts.mi_cols()));
-    let cdef_indices = if cdef_indices.is_empty() {
-        vec![None; rows * cols]
+    let cdef_indices: Vec<u8> = if cdef_indices.is_empty() {
+        vec![crate::filters::cdef::CDEF_UNIT_UNSET; rows * cols]
     } else {
-        cdef_indices.to_vec()
+        cdef_indices
+            .iter()
+            .map(|&value| match value {
+                None => Ok(crate::filters::cdef::CDEF_UNIT_UNSET),
+                Some(index) => u8::try_from(index)
+                    .ok()
+                    .filter(|&index| index != crate::filters::cdef::CDEF_UNIT_UNSET)
+                    .ok_or(EncoderSyntaxError::Unsupported("cdef_idx out of range")),
+            })
+            .collect::<Result<Vec<u8>>>()?
     };
     let cdef_grid = crate::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
         .map_err(rule("cdef_idx grid"))?;
+    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+        .backend();
     let mut workspace = CurrentFrameWorkspace::new(frame.info(), 0).map_err(rule("workspace"))?;
-    copy_luma_rect(&mut workspace, frame, (0, 0, usize::MAX, usize::MAX))?;
+    copy_luma_rect(
+        backend,
+        &mut workspace,
+        frame,
+        (0, 0, usize::MAX, usize::MAX),
+    )?;
     let luma = frame.coded_luma_size();
     let mut sink = crate::filters::wienerns_lr::recon_final_filter_sink(
         workspace,
@@ -674,6 +692,16 @@ pub fn apply_loop_filters(
         frame.bit_depth(),
     );
     sink.set_filter_records(FrameFilterRecords {
+        has_deblock_sub_pu: [
+            recorder
+                .deblock_blocks
+                .iter()
+                .any(|block| block.sub_pu_size.is_some()),
+            recorder
+                .chroma_blocks
+                .iter()
+                .any(|block| block.sub_pu_size.is_some()),
+        ],
         deblock_blocks: recorder.deblock_blocks.clone(),
         chroma_deblock_blocks: recorder.chroma_blocks.clone(),
         tx_skip_records: recorder.tx_skip.clone(),
@@ -686,46 +714,18 @@ pub fn apply_loop_filters(
     let (grid, reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
     sink.set_gdf_grid(grid);
     sink.set_gdf_reference_context(reference);
-    {
-        struct Scope {
-            sink: crate::filters::wienerns_lr::recon::WienerNsLrReconSink<u16>,
-            core: Arc<FrameHeaderCore>,
-            disable_loopfilters_across_tiles: bool,
-            deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
-            rule_ctx: &'static str,
-        }
-        impl splot_core::simd::SimdScope<Result<DecodedFrame<u16>>> for Scope {
-            fn run<B: splot_core::simd::SimdBackend>(
-                self,
-                backend: B,
-            ) -> Result<DecodedFrame<u16>> {
-                self.sink
-                    .into_filtered_frame(
-                        backend.narrow(),
-                        self.core,
-                        self.disable_loopfilters_across_tiles,
-                        self.deblock_quant_deltas,
-                        None,
-                    )
-                    .and_then(|(filtered, _)| {
-                        filtered
-                            .ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)
-                    })
-                    .map_err(rule(self.rule_ctx))
-            }
-        }
-        splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-            .enter(Scope {
-                sink,
-                core: Arc::new(core.clone()),
-                disable_loopfilters_across_tiles: seq
-                    .filter
-                    .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
-                deblock_quant_deltas: crate::pipeline::deblock_quant_deltas(seq, core),
-                rule_ctx: "loop filters",
-            })
-    }
+    sink.into_filtered_frame(
+        backend,
+        Arc::new(core.clone()),
+        seq.filter
+            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
+        crate::pipeline::deblock_quant_deltas(seq, core),
+        None,
+    )
+    .and_then(|(filtered, _)| {
+        filtered.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)
+    })
+    .map_err(rule("loop filters"))
 }
 
 /// The decoder's CCSO grid of the frame `core` with `blocks`, or `None` when
@@ -910,10 +910,14 @@ pub fn merge_tiles(
         .first()
         .filter(|_| tiles.len() == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
+    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+        .backend();
     let mut workspace = CurrentFrameWorkspace::new(first.info(), 0).map_err(rule("workspace"))?;
     for (tile, frame) in tiles.iter().enumerate() {
         let (rows, cols) = tile_ranges(core, tile)?;
         copy_luma_rect(
+            backend,
             &mut workspace,
             frame,
             (
@@ -930,6 +934,7 @@ pub fn merge_tiles(
 /// Copies the samples of `frame` over the luma rectangle `(x, y, width,
 /// height)`, and the chroma rectangles under it, into `workspace`.
 fn copy_luma_rect(
+    backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<u16>,
     frame: &DecodedFrame<u16>,
     (x, y, width, height): (usize, usize, usize, usize),
@@ -963,7 +968,13 @@ fn copy_luma_rect(
         let rect = PlaneRect::new(left, top, right - left, bottom - top).map_err(rule("plane"))?;
         let stride = plane.stride_samples();
         workspace
-            .write_rect(id, rect, &plane.samples()[top * stride + left..], stride)
+            .write_rect_with(
+                backend,
+                id,
+                rect,
+                &plane.samples()[top * stride + left..],
+                stride,
+            )
             .map_err(rule("plane"))?;
     }
     Ok(())

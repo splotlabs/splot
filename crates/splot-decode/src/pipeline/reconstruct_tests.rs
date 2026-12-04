@@ -8,6 +8,7 @@ use crate::bitstream::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, IntraYMode, LumaTransformTypeContext,
     SupportedChromaMode,
 };
+use crate::test_support::test_backend;
 use splot_recon::CurrentFrameSurface;
 
 #[path = "reconstruct_tests/directional_edge.rs"]
@@ -73,7 +74,8 @@ fn inter_secondary_transform_applies_parsed_sec_tx_type() {
             new_general_intra_workspace::<u8>(64, 16, BitDepth::Eight, PixelFormat::Yuv420)
                 .unwrap();
         workspace
-            .write_rect_block(
+            .write_rect_block_with(
+                test_backend(),
                 PlaneId::Y,
                 0,
                 0,
@@ -194,13 +196,11 @@ fn inter_residual_reconstruction_clips_bottom_edge_overhang() {
         new_general_intra_workspace::<u8>(8, 6, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
     let prediction = [100; 16];
     let block_size = IntraRectBlockSize::new(2, 2).unwrap();
-    full.write_rect_block(PlaneId::Y, 0, 4, block_size, &prediction)
-        .unwrap();
-    cropped
-        .write_rect_block(PlaneId::Y, 0, 4, block_size, &prediction)
-        .unwrap();
-
+    let backend = test_backend();
     for workspace in [&mut full, &mut cropped] {
+        workspace
+            .write_rect_block_with(backend, PlaneId::Y, 0, 4, block_size, &prediction)
+            .unwrap();
         reconstruct_inter_block_residual_rect_into(
             &mut CurrentFrameSurface::Frame(workspace),
             block.view(&quant),
@@ -231,7 +231,8 @@ fn inter_residual_all_zero_is_noop() {
     let mut workspace =
         new_general_intra_workspace::<u16>(4, 4, BitDepth::Eight, PixelFormat::Monochrome).unwrap();
     workspace
-        .write_rect_block(
+        .write_rect_block_with(
+            test_backend(),
             PlaneId::Y,
             0,
             0,
@@ -262,7 +263,7 @@ fn intra_residual_error_does_not_publish_or_lose_scratch_storage() {
         new_general_intra_workspace::<u8>(8, 8, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
     let block_size = IntraRectBlockSize::new(2, 2).unwrap();
     workspace
-        .write_rect_block(PlaneId::Y, 0, 0, block_size, &[23; 16])
+        .write_rect_block_with(test_backend(), PlaneId::Y, 0, 0, block_size, &[23; 16])
         .unwrap();
     let prediction = workspace
         .take_intra_prediction_buffer(
@@ -343,7 +344,7 @@ fn lay_above_row(ws: &mut CurrentFrameWorkspace<u8>, edge_y: usize, log2_w: u8, 
     let width = 1usize << log2_w;
     let samples: Vec<u8> = (0..4).flat_map(|_| pattern.iter().copied()).collect();
     let size = IntraRectBlockSize::new(log2_w, 2).unwrap();
-    ws.write_rect_block(PlaneId::Y, 0, edge_y - 3, size, &samples)
+    ws.write_rect_block_with(test_backend(), PlaneId::Y, 0, edge_y - 3, size, &samples)
         .unwrap();
     debug_assert_eq!(width, pattern.len());
 }
@@ -361,7 +362,7 @@ fn lay_left_col(ws: &mut CurrentFrameWorkspace<u8>, edge_x: usize, log2_h: u8, p
         }
     }
     let size = IntraRectBlockSize::new(2, log2_h).unwrap();
-    ws.write_rect_block(PlaneId::Y, edge_x - 3, 0, size, &samples)
+    ws.write_rect_block_with(test_backend(), PlaneId::Y, edge_x - 3, 0, size, &samples)
         .unwrap();
 }
 
@@ -375,7 +376,8 @@ fn workspace_with_u_dc_edges() -> CurrentFrameWorkspace<u8> {
             above_block[row * 16 + 4 + col] = sample;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::U,
         4,
         4,
@@ -389,7 +391,8 @@ fn workspace_with_u_dc_edges() -> CurrentFrameWorkspace<u8> {
     for (row, &sample) in left.iter().enumerate() {
         left_block[row * 4 + 3] = sample;
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::U,
         4,
         8,
@@ -410,7 +413,6 @@ fn chroma_dc_dispatch_applies_ibp_when_sequence_enables_it() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut via_chroma,
             block.view(&[]),
             PlaneId::U,
@@ -450,7 +452,6 @@ fn chroma_dc_dispatch_applies_ibp_when_sequence_enables_it() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut without_ibp,
             block.view(&[]),
             PlaneId::U,
@@ -505,7 +506,8 @@ fn zone1_d45_mrl_index_2_reads_the_offset_above_reference_line() {
     for c in 0..32 {
         block[32 + c] = 10 + 4 * c as u8; // row index 1 within the block == row 5
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         0,
         4,
@@ -719,7 +721,8 @@ fn zone1_d45_mrl_secondary_averages_primary_and_immediate_above_lines() {
         rows[2 * 64 + col] = 200;
         rows[3 * 64 + col] = 100;
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         0,
         8,
@@ -891,7 +894,8 @@ fn zone2_mrl_synthesizes_both_missing_edges() {
 fn zone2_two_sided_p132_interior_leaf_matches_avm_z2_idif() {
     let mut ws =
         new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         4,
         4,
@@ -901,7 +905,8 @@ fn zone2_two_sided_p132_interior_leaf_matches_avm_z2_idif() {
     .unwrap();
     let above: [u8; 8] = [100, 104, 108, 112, 116, 120, 124, 128];
     let above_block: Vec<u8> = (0..4).flat_map(|_| above.iter().copied()).collect();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         8,
         4,
@@ -916,7 +921,8 @@ fn zone2_two_sided_p132_interior_leaf_matches_avm_z2_idif() {
             col[r * 4 + c] = v;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         4,
         8,
@@ -1044,7 +1050,8 @@ fn d135_neighbour_masks_unavailable_tile_above_edge() {
         let mut ws =
             new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420)
                 .unwrap();
-        ws.write_rect_block(
+        ws.write_rect_block_with(
+            test_backend(),
             PlaneId::Y,
             4,
             4,
@@ -1052,7 +1059,8 @@ fn d135_neighbour_masks_unavailable_tile_above_edge() {
             &[77u8; 16],
         )
         .unwrap();
-        ws.write_rect_block(
+        ws.write_rect_block_with(
+            test_backend(),
             PlaneId::Y,
             8,
             4,
@@ -1067,7 +1075,8 @@ fn d135_neighbour_masks_unavailable_tile_above_edge() {
                 col[row * 4 + x] = value;
             }
         }
-        ws.write_rect_block(
+        ws.write_rect_block_with(
+            test_backend(),
             PlaneId::Y,
             4,
             8,
@@ -1123,7 +1132,8 @@ fn d135_neighbour_masks_unavailable_tile_above_edge() {
 fn zone3_d203_interior_leaf_reads_diagonal_above_left_corner() {
     let mut ws =
         new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         4,
         4,
@@ -1138,7 +1148,8 @@ fn zone3_d203_interior_leaf_reads_diagonal_above_left_corner() {
             col[r * 4 + c] = v;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         4,
         8,
@@ -1258,7 +1269,8 @@ fn zone3_d203_mrl_index_1_matches_inline_avm_z3_idif_reference() {
 
     let mut ws =
         new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         12,
         12,
@@ -1272,7 +1284,8 @@ fn zone3_d203_mrl_index_1_matches_inline_avm_z3_idif_reference() {
             col_block[r * 4 + c] = v as u8;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         12,
         16,
@@ -1841,7 +1854,6 @@ fn cardinal_horizontal_follow_chroma_top_left_uses_no_neighbour_left_fallback() 
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -1883,7 +1895,6 @@ fn d45_follow_chroma_top_left_uses_no_neighbour_above_fallback() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -1921,7 +1932,6 @@ fn d113_chroma_top_left_uses_no_neighbour_middle_edges() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_chroma_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::U,
@@ -2017,7 +2027,8 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
 
     let above: Vec<u8> = (0..8).map(|j| 30 + 7 * j as u8).collect();
     let above_block: Vec<u8> = (0..4).flat_map(|_| above.iter().copied()).collect();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         16,
         12,
@@ -2035,7 +2046,8 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
             left_block[(16 + i) * 4 + col] = v;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         12,
         0,
@@ -2057,7 +2069,6 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::Y,
@@ -2100,7 +2111,6 @@ fn rect_paeth_8x16_top_edge_synthesizes_above_from_left() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             all_zero_luma_block().view(&[]),
             PlaneId::Y,
@@ -2138,7 +2148,8 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
 
     let above: Vec<u8> = (0..8).map(|j| 30 + 7 * j as u8).collect();
     let above_block: Vec<u8> = (0..4).flat_map(|_| above.iter().copied()).collect();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         16,
         12,
@@ -2156,7 +2167,8 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
             left_block[(16 + i) * 4 + col] = v;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         12,
         0,
@@ -2212,7 +2224,6 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
-            &mut crate::pipeline::general_intra::GeneralIntraReconScratch::default(),
             &mut ws,
             block.view(&quant),
             PlaneId::Y,
@@ -2268,7 +2279,8 @@ fn one_sided_ibp_8x8_p45_blends_primary_and_secondary_bit_exact() {
         new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
     let above_in: Vec<u8> = (0..8).map(|i| 100 + i as u8).collect();
     let above_block: Vec<u8> = (0..4).flat_map(|_| above_in.iter().copied()).collect();
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         8,
         4,
@@ -2285,7 +2297,8 @@ fn one_sided_ibp_8x8_p45_blends_primary_and_secondary_bit_exact() {
             left_block[(8 + i) * 4 + col] = v;
         }
     }
-    ws.write_rect_block(
+    ws.write_rect_block_with(
+        test_backend(),
         PlaneId::Y,
         4,
         0,

@@ -15,6 +15,13 @@ use crate::limits::DecodeLimitError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DecodeError {
+    /// The decoder could not reserve input or output queue storage at startup.
+    #[error("cannot reserve frame queue storage: {source}")]
+    QueueReservation {
+        /// The allocator's reservation error.
+        #[from]
+        source: std::collections::TryReserveError,
+    },
     /// A decode thread could not start.
     #[error("failed to start the decode threads: {source}")]
     Pool {
@@ -130,7 +137,11 @@ pub enum DecodeError {
 #[non_exhaustive]
 pub enum DecoderStateError {
     /// The session failed earlier and its error was already returned.
-    #[error("the decoder failed earlier; open a new decoder")]
+    ///
+    /// Call `Decoder::flush` to start a new session after a decode failure, or
+    /// drop and reopen the decoder (which is also required if a caller-supplied
+    /// observer panicked and stopped the driver permanently).
+    #[error("the decoder failed earlier; flush or close the decoder")]
     Failed,
     /// The session is draining and takes no more data.
     #[error("the decoder is draining and takes no more data")]

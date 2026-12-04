@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use splot_recon::{
-    BitDepth, PlaneId, PlaneRect, coefficient_scan_slice, dequantize_block, tx_class,
+    BitDepth, PlaneId, PlaneRect, coefficient_scan_slice, dequantize_block_with, tx_class,
 };
 
 use super::{BlockEvidenceId, BlockEvidenceStatus};
@@ -246,7 +246,10 @@ impl DecodedTransformUnit<'_> {
                 context.bit_depth,
             )
             .map_err(|_| BlockEvidenceStatus::Unavailable)?;
-            dequantize_block(&params, &quantized, &mut dequantized)
+            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+                .map_err(|_| BlockEvidenceStatus::Unavailable)?
+                .backend();
+            dequantize_block_with(backend, &params, &quantized, &mut dequantized)
                 .map_err(|_| BlockEvidenceStatus::Unavailable)?;
             quantization = Some(BlockCoefficientQuantization {
                 qindex: context.qindex,

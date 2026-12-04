@@ -29,7 +29,7 @@ pub(super) fn resize<T: Copy>(
 ) -> Result<(), DeblockError> {
     cells.truncate(len);
     cells
-        .try_reserve(len - cells.len())
+        .try_reserve_exact(len - cells.len())
         .map_err(|_| DeblockError::Allocation {
             plane,
             context: "deblock MI grid",
@@ -43,24 +43,19 @@ const fn record(cell: u32) -> usize {
     (cell as usize).wrapping_sub(1)
 }
 
-/// The luma grid: the record of every mode-info cell, which the sub-PU
-/// edge decisions read.
+/// One plane's mode-info record grid (luma or subsampled chroma), lazily
+/// allocated only when sub-PU edge decisions are active.
 pub(super) struct MiGridStorage {
-    pub(super) mi_cols: usize,
-    pub(super) cells: Vec<MiCell>,
-}
-
-pub(super) struct ChromaMiGridStorage {
-    /// One cell per chroma mode-info unit, not per luma one.
-    pub(super) cells: Vec<MiCell>,
     pub(super) cell_cols: usize,
     pub(super) sub_x: usize,
     pub(super) sub_y: usize,
+    plane: splot_recon::PlaneId,
+    pub(super) cells: Vec<MiCell>,
 }
 
 pub(super) struct MiGrid<'a> {
     pub(super) base: &'a MiGridStorage,
-    pub(super) chroma: Option<&'a ChromaMiGridStorage>,
+    pub(super) chroma: Option<&'a MiGridStorage>,
     pub(super) base_blocks: &'a [DeblockBlock],
     pub(super) overlay_blocks: &'a [DeblockBlock],
     /// The plane's cell facts, which the edge decisions of a frame without
@@ -71,7 +66,7 @@ pub(super) struct MiGrid<'a> {
 impl MiGrid<'_> {
     pub(super) const fn new<'a>(
         base: &'a MiGridStorage,
-        chroma: Option<&'a ChromaMiGridStorage>,
+        chroma: Option<&'a MiGridStorage>,
         base_blocks: &'a [DeblockBlock],
         overlay_blocks: &'a [DeblockBlock],
     ) -> MiGrid<'a> {
@@ -85,20 +80,21 @@ impl MiGrid<'_> {
     }
 
     /// The first `cols` cells of plane `PLANE` along mode-info row `row`.
+    #[inline]
     pub(super) fn row_cells<const PLANE: usize>(
         &self,
         row: usize,
         cols: usize,
     ) -> Result<&[MiCell], DeblockError> {
         let uncovered = || DeblockError::UncoveredMi { row, col: 0 };
-        let (cells, stride, cell_row) = if PLANE == 0 {
-            (&self.base.cells, self.base.mi_cols, row)
+        let (grid, cell_row) = if PLANE == 0 {
+            (self.base, row)
         } else {
             let grid = self.chroma.ok_or_else(uncovered)?;
-            (&grid.cells, grid.cell_cols, row >> grid.sub_y)
+            (grid, row >> grid.sub_y)
         };
-        let start = cell_row.saturating_mul(stride);
-        cells
+        let start = cell_row.saturating_mul(grid.cell_cols);
+        grid.cells
             .get(start..start.saturating_add(cols))
             .ok_or_else(uncovered)
     }
@@ -143,6 +139,22 @@ pub(crate) struct DeblockGridStorage {
     pub(super) edges: [super::edges::PassEdges; 2],
 }
 
+impl DeblockGridStorage {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        (self.cells.capacity() + self.chroma.capacity())
+            .saturating_mul(size_of::<MiCell>())
+            .saturating_add(self.facts[0].capacity_bytes())
+            .saturating_add(self.facts[1].capacity_bytes())
+            .saturating_add(self.edges[0].capacity_bytes())
+            .saturating_add(self.edges[1].capacity_bytes())
+    }
+}
+
+/// Ceiling right-shift by `shift` (`0` or `1`) without hardware integer division.
+pub(super) const fn shr_ceil(value: usize, shift: usize) -> usize {
+    (value + ((1usize << shift) - 1)) >> shift
+}
+
 /// The cell rows and columns `block` covers in a grid whose cells are
 /// `1 << sub` mode-info units wide and high.
 pub(super) fn block_cells(
@@ -154,113 +166,105 @@ pub(super) fn block_cells(
     let row_end = r.saturating_add(block.n4h as usize).min(mi_rows);
     let col_end = c.saturating_add(block.n4w as usize).min(mi_cols);
     [
-        (r >> sub_y)..row_end.div_ceil(1 << sub_y),
-        (c.min(col_end) >> sub_x)..col_end.div_ceil(1 << sub_x),
+        (r >> sub_y)..shr_ceil(row_end, sub_y),
+        (c.min(col_end) >> sub_x)..shr_ceil(col_end, sub_x),
     ]
-}
-
-/// The cell spans `block` covers, one per cell row, in a grid of `cols`
-/// cells per row whose cells are `1 << sub` mode-info units wide and high.
-pub(super) fn block_spans(
-    block: &DeblockBlock,
-    extent: (usize, usize),
-    sub: (usize, usize),
-    cols: usize,
-) -> impl Iterator<Item = (usize, core::ops::Range<usize>)> + use<> {
-    let [rows, columns] = block_cells(block, extent, sub);
-    rows.map(move |row| {
-        let base = row * cols;
-        (row, base + columns.start..base + columns.end)
-    })
 }
 
 impl MiGridStorage {
     pub(super) fn new(mi_cols: usize, storage: &mut DeblockGridStorage) -> Self {
-        Self {
-            mi_cols,
-            cells: core::mem::take(&mut storage.cells),
-        }
+        Self::with_subsampling(mi_cols, (0, 0), splot_recon::PlaneId::Y, &mut storage.cells)
     }
 
-    /// Marks every cell of a `mi_rows`-row frame empty.
-    pub(super) fn reset(&mut self, mi_rows: usize) -> Result<(), DeblockError> {
-        let plane = splot_recon::PlaneId::Y;
-        let len = mi_rows
-            .checked_mul(self.mi_cols)
-            .ok_or(DeblockError::Workspace)?;
-        reset(&mut self.cells, len, MiCell::default(), plane)
+    pub(super) fn new_chroma(
+        mi_cols: usize,
+        subsampling: (usize, usize),
+        storage: &mut Vec<MiCell>,
+    ) -> Self {
+        Self::with_subsampling(mi_cols, subsampling, splot_recon::PlaneId::U, storage)
     }
 
-    /// Lays the records from `blocks[start]` on out over the frame in record
-    /// order, so that a later record overwrites an earlier one.
-    pub(super) fn fill(
-        &mut self,
-        blocks: &[DeblockBlock],
-        start: usize,
-        mi_rows: usize,
-    ) -> Result<(), DeblockError> {
-        let cols = self.mi_cols;
-        for (index, block) in blocks.iter().enumerate().skip(start) {
-            let mark = MiCell {
-                base: mi_block_index(index)? + 1,
-            };
-            for (_, span) in block_spans(block, (mi_rows, cols), (0, 0), cols) {
-                if let Some(cells) = self.cells.get_mut(span) {
-                    cells.fill(mark);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl ChromaMiGridStorage {
-    pub(super) fn new(
+    fn with_subsampling(
         mi_cols: usize,
         (sub_x, sub_y): (usize, usize),
+        plane: splot_recon::PlaneId,
         storage: &mut Vec<MiCell>,
     ) -> Self {
         Self {
-            cells: core::mem::take(storage),
-            cell_cols: mi_cols.div_ceil(1 << sub_x),
+            cell_cols: shr_ceil(mi_cols, sub_x),
             sub_x,
             sub_y,
+            plane,
+            cells: core::mem::take(storage),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_cells(mi_cols: usize, cells: Vec<MiCell>) -> Self {
+        Self {
+            cell_cols: mi_cols,
+            sub_x: 0,
+            sub_y: 0,
+            plane: splot_recon::PlaneId::Y,
+            cells,
         }
     }
 
     /// Marks every cell of a `mi_rows`-row frame empty.
     pub(super) fn reset(&mut self, mi_rows: usize) -> Result<(), DeblockError> {
-        let len = mi_rows
-            .div_ceil(1 << self.sub_y)
+        let cell_rows = shr_ceil(mi_rows, self.sub_y);
+        let len = cell_rows
             .checked_mul(self.cell_cols)
             .ok_or(DeblockError::Workspace)?;
-        reset(
-            &mut self.cells,
-            len,
-            MiCell::default(),
-            splot_recon::PlaneId::U,
-        )
+        reset(&mut self.cells, len, MiCell::default(), self.plane)
     }
 
-    /// Lays the chroma records `records`, the first of which is
-    /// record `first`, out over the frame in record order.
+    /// Lays `records` from record index `first` out over the plane grid.
     pub(super) fn fill(
         &mut self,
-        mi_cols: usize,
+        extent: (usize, usize),
         records: &[DeblockBlock],
         first: usize,
-        mi_rows: usize,
     ) -> Result<(), DeblockError> {
-        let (sub_x, sub_y, cols) = (self.sub_x, self.sub_y, self.cell_cols);
-        let extent = (mi_rows, mi_cols);
-        for (index, block) in (first..).zip(records) {
+        if records.is_empty() {
+            return Ok(());
+        }
+        match (self.sub_x, self.sub_y) {
+            (0, 0) => self.fill_subsampled(extent, records, first, (0, 0)),
+            (1, 1) => self.fill_subsampled(extent, records, first, (1, 1)),
+            (1, 0) => self.fill_subsampled(extent, records, first, (1, 0)),
+            sub => self.fill_subsampled(extent, records, first, sub),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "folds subsampling shifts in MI grid fill"
+    )]
+    #[inline(always)]
+    fn fill_subsampled(
+        &mut self,
+        extent: (usize, usize),
+        records: &[DeblockBlock],
+        first: usize,
+        sub: (usize, usize),
+    ) -> Result<(), DeblockError> {
+        let cols = self.cell_cols;
+        for (offset, block) in records.iter().enumerate() {
+            let [rows, columns] = block_cells(block, extent, sub);
+            if rows.is_empty() || columns.is_empty() {
+                continue;
+            }
             let mark = MiCell {
-                base: mi_block_index(index)? + 1,
+                base: mi_block_index(first + offset)? + 1,
             };
-            for (_, span) in block_spans(block, extent, (sub_x, sub_y), cols) {
-                if let Some(cells) = self.cells.get_mut(span) {
-                    cells.fill(mark);
+            let mut at = rows.start * cols + columns.start;
+            let width = columns.len();
+            for _ in rows {
+                if let Some(span) = self.cells.get_mut(at..at + width) {
+                    span.fill(mark);
                 }
+                at += cols;
             }
         }
         Ok(())

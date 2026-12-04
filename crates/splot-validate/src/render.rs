@@ -14,11 +14,11 @@
 //! for text output and [`ValidationReport::rendered`] for JSON, so all
 //! presentation logic lives in this crate rather than the thin CLI.
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 
 use serde::Serialize;
 
-use crate::diagnostic::{Diagnostic, ValidationReport};
+use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
 
 /// How to present a [`ValidationReport`]. The default is the full, uncapped output.
 #[derive(Debug, Clone, Copy, Default)]
@@ -86,37 +86,25 @@ pub struct RenderedReport<'a> {
 }
 
 impl ValidationReport {
-    /// The `(errors, warnings, info)` counts over the full report, matching the
-    /// [`core::fmt::Display`] tally.
-    fn counts(&self) -> (usize, usize, usize) {
-        let errors = self.errors().count();
-        let warnings = self.warnings().count();
-        let info = self.diagnostics.len().saturating_sub(errors + warnings);
-        (errors, warnings, info)
-    }
-
-    /// The error-based summary counts derived from the full report (`conformant`
-    /// reflects [`ValidationReport::is_conformant`], i.e. no errors).
+    /// Counts all diagnostics and reports conformance from the error count.
     #[must_use]
     pub fn summary(&self) -> ReportSummary {
-        self.build_summary(self.is_conformant())
+        self.build_summary(None)
     }
 
-    /// Builds a [`ReportSummary`] over the full counts with the given conformance.
-    fn build_summary(&self, conformant: bool) -> ReportSummary {
-        let (errors, warnings, info) = self.counts();
+    fn build_summary(&self, acceptable: Option<bool>) -> ReportSummary {
+        let mut errors = 0;
+        let mut warnings = 0;
+        for diagnostic in &self.diagnostics {
+            errors += usize::from(diagnostic.severity == Severity::Error);
+            warnings += usize::from(diagnostic.severity == Severity::Warning);
+        }
         ReportSummary {
             errors,
             warnings,
-            info,
-            conformant,
+            info: self.diagnostics.len() - errors - warnings,
+            conformant: acceptable.unwrap_or(errors == 0),
         }
-    }
-
-    /// The conformance to report: [`RenderOptions::acceptable`] when set, else
-    /// [`ValidationReport::is_conformant`] (so the default render matches `Display`).
-    fn conformant_for(&self, options: &RenderOptions) -> bool {
-        options.acceptable.unwrap_or_else(|| self.is_conformant())
     }
 
     /// Renders the report as text under `options`. With
@@ -124,7 +112,8 @@ impl ValidationReport {
     /// summary line counts are always computed from the full report.
     #[must_use]
     pub fn render_text(&self, options: &RenderOptions) -> String {
-        let mut out = String::new();
+        // Each report includes two summary lines.
+        let mut out = String::with_capacity(64);
         if !options.summary_only {
             let cap = options.max_diagnostics.unwrap_or(self.diagnostics.len());
             for diagnostic in self.diagnostics.iter().take(cap) {
@@ -138,23 +127,31 @@ impl ValidationReport {
                 );
             }
         }
-        let (errors, warnings, info) = self.counts();
-        let _ = writeln!(out, "{errors} error(s), {warnings} warning(s), {info} info");
-        if self.conformant_for(options) {
-            let _ = writeln!(out, "conformant: no errors found");
-        } else {
-            let _ = writeln!(out, "NOT conformant");
-        }
+        let _ = self.write_summary(&mut out, options.acceptable);
         out
+    }
+
+    fn write_summary(&self, out: &mut impl fmt::Write, acceptable: Option<bool>) -> fmt::Result {
+        let ReportSummary {
+            errors,
+            warnings,
+            info,
+            conformant,
+        } = self.build_summary(acceptable);
+        writeln!(out, "{errors} error(s), {warnings} warning(s), {info} info")?;
+        if conformant {
+            writeln!(out, "conformant: no errors found")
+        } else {
+            writeln!(out, "NOT conformant")
+        }
     }
 
     /// Builds the machine-readable view of the report under `options`.
     #[must_use]
     pub fn rendered(&self, options: &RenderOptions) -> RenderedReport<'_> {
-        let conformant = self.conformant_for(options);
         if options.summary_only {
             return RenderedReport {
-                summary: Some(self.build_summary(conformant)),
+                summary: Some(self.build_summary(options.acceptable)),
                 diagnostics: Vec::new(),
                 truncation: None,
             };
@@ -168,12 +165,23 @@ impl ValidationReport {
             total,
             omitted: total - shown,
         });
-        let summary = truncation.is_some().then(|| self.build_summary(conformant));
+        let summary = truncation
+            .is_some()
+            .then(|| self.build_summary(options.acceptable));
         RenderedReport {
             summary,
             diagnostics,
             truncation,
         }
+    }
+}
+
+impl fmt::Display for ValidationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for diagnostic in &self.diagnostics {
+            writeln!(f, "{diagnostic}")?;
+        }
+        self.write_summary(f, None)
     }
 }
 

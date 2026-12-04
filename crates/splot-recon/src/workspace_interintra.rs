@@ -10,39 +10,6 @@ use crate::{IntraRectBlockSize, PlaneId, ReconError, ReconSample, Result};
 use fearless_simd::{Simd, i32x4, i32x8, i32x16, prelude::*, u8x16, u16x8};
 use splot_core::simd::SimdBackend;
 
-trait InterIntraRunner: Copy {
-    fn subsample_mask(self, luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32);
-
-    fn blend_u8<'m>(
-        self,
-        rows: (&mut [u8], usize),
-        intra: (&[u8], usize),
-        width: usize,
-        masks: impl Iterator<Item = (&'m [u8], u8)>,
-    );
-
-    fn blend_u16<'m>(
-        self,
-        rows: (&mut [u16], usize),
-        intra: (&[u16], usize),
-        width: usize,
-        masks: impl Iterator<Item = (&'m [u8], u8)>,
-    );
-
-    fn bawp<T: ReconSample>(
-        self,
-        rows: &mut [T],
-        shape: (usize, usize, usize),
-        params: (i16, i32, i32),
-    );
-}
-
-#[derive(Clone, Copy)]
-struct BaselineInterIntra;
-
-#[derive(Clone, Copy)]
-struct TypedInterIntra<B>(B);
-
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn can_use_bawp_u8_avx2(width: usize, height: usize, max_sample: i32) -> bool {
@@ -91,128 +58,26 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
     }
 }
 
-impl InterIntraRunner for BaselineInterIntra {
-    #[inline]
-    fn subsample_mask(self, luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32) {
-        crate::blend_mask::subsample_mask(luma, stride, mask, w, sub_y);
+#[inline]
+fn apply_bawp_with<T: ReconSample>(
+    backend: SimdBackend,
+    rows: &mut [T],
+    (stride, width, height): (usize, usize, usize),
+    (alpha, beta, max_sample): (i16, i32, i32),
+) {
+    #[cfg(target_arch = "x86_64")]
+    if can_use_bawp_u8_avx2(width, height, max_sample)
+        && let Some(token) = backend.avx2_token()
+        && let Some(rows) = T::u8_slice_mut(rows)
+    {
+        bawp_u8_avx2(token, rows, stride, width, alpha, beta);
+        return;
     }
-
-    #[inline]
-    fn blend_u8<'m>(
-        self,
-        rows: (&mut [u8], usize),
-        intra: (&[u8], usize),
-        width: usize,
-        masks: impl Iterator<Item = (&'m [u8], u8)>,
-    ) {
-        baseline_simd!(simd => blend_interintra_rows::<_, 16>(
-            rows, intra, width, masks,
-            |row, intra, mask| blend_interintra_u8(simd, row, intra, mask),
-        ));
-    }
-
-    #[inline]
-    fn blend_u16<'m>(
-        self,
-        rows: (&mut [u16], usize),
-        intra: (&[u16], usize),
-        width: usize,
-        masks: impl Iterator<Item = (&'m [u8], u8)>,
-    ) {
-        baseline_simd!(simd => blend_interintra_rows::<_, 8>(
-            rows, intra, width, masks,
-            |row, intra, mask| blend_interintra_u16(simd, row, intra, mask),
-        ));
-    }
-
-    #[inline]
-    fn bawp<T: ReconSample>(
-        self,
-        rows: &mut [T],
-        (stride, width, height): (usize, usize, usize),
-        (alpha, beta, max_sample): (i16, i32, i32),
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if can_use_bawp_u8_avx2(width, height, max_sample)
-            && let Some(token) = fearless_simd::Level::baseline().as_avx2()
-            && let Some(rows) = T::u8_slice_mut(rows)
-        {
-            bawp_u8_avx2(token, rows, stride, width, alpha, beta);
-            return;
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = height;
-        baseline_simd!(simd => {
-            apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max_sample));
-        });
-    }
-}
-
-impl<B: SimdBackend> InterIntraRunner for TypedInterIntra<B> {
-    #[inline]
-    fn subsample_mask(self, luma: &[u8], stride: usize, mask: &mut [u8], w: usize, sub_y: u32) {
-        crate::blend_mask::subsample_mask_with(self.0, luma, stride, mask, w, sub_y);
-    }
-
-    #[inline]
-    fn blend_u8<'m>(
-        self,
-        rows: (&mut [u8], usize),
-        intra: (&[u8], usize),
-        width: usize,
-        masks: impl Iterator<Item = (&'m [u8], u8)>,
-    ) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| {
-            blend_interintra_rows::<_, 16>(rows, intra, width, masks, |row, intra, mask| {
-                blend_interintra_u8(narrow.token(), row, intra, mask);
-            });
-        });
-    }
-
-    #[inline]
-    fn blend_u16<'m>(
-        self,
-        rows: (&mut [u16], usize),
-        intra: (&[u16], usize),
-        width: usize,
-        masks: impl Iterator<Item = (&'m [u8], u8)>,
-    ) {
-        let narrow = self.0.narrow();
-        narrow.vectorize(|| {
-            blend_interintra_rows::<_, 8>(rows, intra, width, masks, |row, intra, mask| {
-                blend_interintra_u16(narrow.token(), row, intra, mask);
-            });
-        });
-    }
-
-    #[inline]
-    fn bawp<T: ReconSample>(
-        self,
-        rows: &mut [T],
-        (stride, width, height): (usize, usize, usize),
-        (alpha, beta, max_sample): (i16, i32, i32),
-    ) {
-        let narrow = self.0.narrow();
-        #[cfg(target_arch = "x86_64")]
-        if can_use_bawp_u8_avx2(width, height, max_sample)
-            && let Some(token) = narrow.avx2_token()
-            && let Some(rows) = T::u8_slice_mut(rows)
-        {
-            bawp_u8_avx2(token, rows, stride, width, alpha, beta);
-            return;
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = height;
-        narrow.vectorize(|| {
-            apply_bawp_simd(
-                narrow.token(),
-                rows,
-                (stride, width),
-                (alpha, beta, max_sample),
-            );
-        });
-    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = height;
+    splot_core::with_simd!(backend, simd => {
+        apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max_sample));
+    });
 }
 
 /// AV2 § 7.13.3.29 `Ii_Weights_1d[128]` smooth-interintra blending weights.
@@ -508,8 +373,18 @@ pub fn wedge_mask_unit(
     Ok(unit)
 }
 
-fn wedge_mask_into_with_runner<R: InterIntraRunner>(
-    runner: R,
+/// Writes the wedge mask of a `luma` block for a `w x h` plane block, as
+/// § 7.13.3.30 subsamples it by `(sub_x, sub_y)`, into the packed `mask`
+/// using caller-selected `backend`.
+///
+/// # Errors
+/// Returns [`ReconError`] when the block size or the wedge index does not
+/// select an AV2 wedge mask, when the plane block is larger than the
+/// subsampled luma block or, when subsampled, not a multiple of 4 wide, or
+/// when `mask` is shorter than `w * h`.
+#[inline]
+pub fn wedge_mask_into_with(
+    backend: SimdBackend,
     mask: &mut [u8],
     (w, h): (usize, usize),
     (luma_width, luma_height): (usize, usize),
@@ -536,153 +411,45 @@ fn wedge_mask_into_with_runner<R: InterIntraRunner>(
         }
         return Ok(());
     }
-    runner.subsample_mask(window, MASK_MASTER_SIZE, mask, w, sub_y);
+    crate::blend_mask::subsample_mask_with(backend, window, MASK_MASTER_SIZE, mask, w, sub_y);
     Ok(())
 }
 
-/// Writes the wedge mask of a `luma` block for a `w x h` plane block, as
-/// § 7.13.3.30 subsamples it by `(sub_x, sub_y)`, into the packed `mask`.
-/// The mask does not depend on the bit depth.
-///
-/// # Errors
-/// Returns [`ReconError`] when the block size or the wedge index does not
-/// select an AV2 wedge mask, when the plane block is larger than the
-/// subsampled luma block or, when subsampled, not a multiple of 4 wide, or
-/// when `mask` is shorter than `w * h`.
-pub fn wedge_mask_into(
-    mask: &mut [u8],
-    (w, h): (usize, usize),
-    (luma_width, luma_height): (usize, usize),
-    (wedge_index, sign): (usize, bool),
-    (sub_x, sub_y): (u32, u32),
-) -> Result<()> {
-    wedge_mask_into_with_runner(
-        BaselineInterIntra,
-        mask,
-        (w, h),
-        (luma_width, luma_height),
-        (wedge_index, sign),
-        (sub_x, sub_y),
-    )
-}
-
-/// Typed [`wedge_mask_into`] using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation errors as [`wedge_mask_into`].
-pub fn wedge_mask_into_with<B: SimdBackend>(
-    backend: B,
-    mask: &mut [u8],
-    (w, h): (usize, usize),
-    (luma_width, luma_height): (usize, usize),
-    (wedge_index, sign): (usize, bool),
-    (sub_x, sub_y): (u32, u32),
-) -> Result<()> {
-    wedge_mask_into_with_runner(
-        TypedInterIntra(backend.narrow()),
-        mask,
-        (w, h),
-        (luma_width, luma_height),
-        (wedge_index, sign),
-        (sub_x, sub_y),
-    )
-}
-
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    fn blend_smooth_interintra_rect_with_runner<R: InterIntraRunner>(
-        &mut self,
-        runner: R,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        (size, mode, intra): (IntraRectBlockSize, InterIntraMode, &[T]),
-    ) -> Result<()> {
-        let (rect, target) = self.interintra_target_rect(plane, x, y, size, intra.len())?;
-        target.blend_smooth_interintra_rect(runner, rect, size, mode, intra)
-    }
-
     /// Blends caller-supplied intra prediction samples over the in-storage
-    /// inter prediction with the AV2 § 7.13.3.29 smooth-interintra mask:
-    /// `CurrFrame = Round2(m * IntraPred + (64 - m) * CurrFrame, 6)`
-    /// (§ 7.13.3.30 interintra arm; the mask is regenerated at this plane's
-    /// dimensions, so no chroma subsampling applies).
+    /// inter prediction with the AV2 § 7.13.3.29 smooth-interintra mask using
+    /// caller-selected `backend`.
     ///
     /// # Errors
     /// Returns [`ReconError`] when the plane is absent, the target rectangle
     /// is out of bounds or not stored, or `intra.len()` is not the
     /// rectangular sample count.
-    pub fn blend_smooth_interintra_rect(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        mode: InterIntraMode,
-        intra: &[T],
-    ) -> Result<()> {
-        self.blend_smooth_interintra_rect_with_runner(
-            BaselineInterIntra,
-            plane,
-            x,
-            y,
-            (size, mode, intra),
-        )
-    }
-
-    /// Typed [`Self::blend_smooth_interintra_rect`] using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns the same validation errors as [`Self::blend_smooth_interintra_rect`].
     #[expect(clippy::too_many_arguments)]
-    pub fn blend_smooth_interintra_rect_with<B: SimdBackend>(
+    pub fn blend_smooth_interintra_rect_with(
         &mut self,
-        backend: B,
+        backend: SimdBackend,
         plane: PlaneId,
         x: usize,
         y: usize,
         size: IntraRectBlockSize,
         mode: InterIntraMode,
-        intra: &[T],
-    ) -> Result<()> {
-        self.blend_smooth_interintra_rect_with_runner(
-            TypedInterIntra(backend.narrow()),
-            plane,
-            x,
-            y,
-            (size, mode, intra),
-        )
-    }
-
-    fn blend_wedge_interintra_rect_with_runner<R: InterIntraRunner>(
-        &mut self,
-        runner: R,
-        plane: PlaneId,
-        (x, y, size): (usize, usize, IntraRectBlockSize),
-        (luma_width, luma_height, wedge_index): (usize, usize, usize),
-        (sub_x, sub_y): (u32, u32),
         intra: &[T],
     ) -> Result<()> {
         let (rect, target) = self.interintra_target_rect(plane, x, y, size, intra.len())?;
-        target.blend_wedge_interintra_rect(
-            runner,
-            rect,
-            size,
-            (luma_width, luma_height, wedge_index),
-            (sub_x, sub_y),
-            intra,
-        )
+        target.blend_smooth_interintra_rect(backend, rect, size, mode, intra)
     }
 
     /// Blends caller-supplied intra prediction samples over the in-storage inter
     /// prediction with the AV2 § 7.13.3.27 wedge mask and § 7.13.3.30
-    /// interintra blend. Chroma planes average the luma mask when subsampled.
+    /// interintra blend using caller-selected `backend`.
     ///
     /// # Errors
     /// Returns [`ReconError`] when geometry is invalid, the wedge index is
     /// outside the AVM codebook, or the target rows are not stored.
     #[expect(clippy::too_many_arguments)]
-    pub fn blend_wedge_interintra_rect(
+    pub fn blend_wedge_interintra_rect_with(
         &mut self,
+        backend: SimdBackend,
         plane: PlaneId,
         x: usize,
         y: usize,
@@ -694,39 +461,11 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         sub_y: u32,
         intra: &[T],
     ) -> Result<()> {
-        self.blend_wedge_interintra_rect_with_runner(
-            BaselineInterIntra,
-            plane,
-            (x, y, size),
-            (luma_width, luma_height, wedge_index),
-            (sub_x, sub_y),
-            intra,
-        )
-    }
-
-    /// Typed [`Self::blend_wedge_interintra_rect`] using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns the same validation errors as [`Self::blend_wedge_interintra_rect`].
-    #[expect(clippy::too_many_arguments)]
-    pub fn blend_wedge_interintra_rect_with<B: SimdBackend>(
-        &mut self,
-        backend: B,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        luma_width: usize,
-        luma_height: usize,
-        wedge_index: usize,
-        sub_x: u32,
-        sub_y: u32,
-        intra: &[T],
-    ) -> Result<()> {
-        self.blend_wedge_interintra_rect_with_runner(
-            TypedInterIntra(backend.narrow()),
-            plane,
-            (x, y, size),
+        let (rect, target) = self.interintra_target_rect(plane, x, y, size, intra.len())?;
+        target.blend_wedge_interintra_rect(
+            backend,
+            rect,
+            size,
             (luma_width, luma_height, wedge_index),
             (sub_x, sub_y),
             intra,
@@ -752,9 +491,9 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     /// Row `i` of the § 7.13.3.29 mask is `Max(base[j], floor(i))`: the
     /// weights fall as their index grows, so `Ii_Weights_1d[Min(i, j) * s]`
     /// is the larger of the row and column weights.
-    fn blend_smooth_interintra_rect<R: InterIntraRunner>(
+    fn blend_smooth_interintra_rect(
         &mut self,
-        runner: R,
+        backend: SimdBackend,
         rect: crate::PlaneRect,
         size: IntraRectBlockSize,
         mode: InterIntraMode,
@@ -775,12 +514,12 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         let masks = weights
             .iter()
             .map(move |&weight| (&base[..], if column { weight } else { 0 }));
-        self.blend_interintra(runner, rect, size.width(), intra, masks)
+        self.blend_interintra(backend, rect, size.width(), intra, masks)
     }
 
-    fn blend_wedge_interintra_rect<R: InterIntraRunner>(
+    fn blend_wedge_interintra_rect(
         &mut self,
-        runner: R,
+        backend: SimdBackend,
         rect: crate::PlaneRect,
         size: IntraRectBlockSize,
         (luma_width, luma_height, wedge_index): (usize, usize, usize),
@@ -797,12 +536,12 @@ impl<T: ReconSample> CurrentFramePlane<T> {
                 return Err(short());
             }
             let rows = wedge_mask_rows(luma_width, luma_height, wedge_index, false)?;
-            return self.blend_interintra(runner, rect, w, intra, rows.map(|row| (row, 0)));
+            return self.blend_interintra(backend, rect, w, intra, rows.map(|row| (row, 0)));
         }
         let mut mask = [0; 32 * 64];
         let mask = mask.get_mut(..w * h).ok_or_else(short)?;
-        wedge_mask_into_with_runner(
-            runner,
+        wedge_mask_into_with(
+            backend,
             mask,
             (w, h),
             (luma_width, luma_height),
@@ -810,7 +549,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             (sub_x, sub_y),
         )?;
         self.blend_interintra(
-            runner,
+            backend,
             rect,
             w,
             intra,
@@ -822,9 +561,9 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     /// `CurrFrame = Round2(m * IntraPred + (64 - m) * CurrFrame, 6)` over the
     /// storage-clamped `rect`, with `m = Max(mask[j], floor)` of the
     /// `(mask, floor)` of each row. `intra` rows start `intra_stride` apart.
-    fn blend_interintra<'m, R: InterIntraRunner>(
+    fn blend_interintra<'m>(
         &mut self,
-        runner: R,
+        backend: SimdBackend,
         rect: crate::PlaneRect,
         intra_stride: usize,
         intra: &[T],
@@ -844,9 +583,25 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .filter(|_| intra_stride >= width)
             .ok_or_else(short)?;
         if let (Some(rows), Some(intra)) = (T::u8_slice_mut(rows), T::u8_slice(intra)) {
-            runner.blend_u8((rows, stride), (intra, intra_stride), width, masks);
+            splot_core::with_simd!(backend, simd => {
+                blend_interintra_rows::<_, 16>(
+                    (rows, stride),
+                    (intra, intra_stride),
+                    width,
+                    masks,
+                    |row, intra, mask| blend_interintra_u8(simd, row, intra, mask),
+                );
+            });
         } else if let (Some(rows), Some(intra)) = (T::u16_slice_mut(rows), T::u16_slice(intra)) {
-            runner.blend_u16((rows, stride), (intra, intra_stride), width, masks);
+            splot_core::with_simd!(backend, simd => {
+                blend_interintra_rows::<_, 8>(
+                    (rows, stride),
+                    (intra, intra_stride),
+                    width,
+                    masks,
+                    |row, intra, mask| blend_interintra_u16(simd, row, intra, mask),
+                );
+            });
         }
         Ok(())
     }
@@ -927,9 +682,17 @@ fn blend_interintra_u16<S: Simd>(
 }
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    fn apply_bawp_rect_with_runner<R: InterIntraRunner>(
+    /// AV2 § 7.13.3.25 block adaptive weighted prediction application using
+    /// caller-selected `backend`: `CurrFrame = Clip1((orig * alpha + beta) >> 8)`
+    /// in place over the rect, dropping frame-edge overhang like the
+    /// reconstruction writes.
+    ///
+    /// # Errors
+    /// Returns [`ReconError`] when the plane is absent, the rect rows are
+    /// not stored, or the storage-clamped width is not a multiple of 4.
+    pub fn apply_bawp_rect_with(
         &mut self,
-        runner: R,
+        backend: SimdBackend,
         plane: PlaneId,
         rect: crate::PlaneRect,
         alpha: i16,
@@ -941,49 +704,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         if rect.x() >= storage.width() || rect.y() >= storage.height() {
             return Ok(());
         }
-        plane.apply_bawp_rect(runner, rect, alpha, beta, max_sample)
-    }
-
-    /// AV2 § 7.13.3.25 block adaptive weighted prediction application:
-    /// `CurrFrame = Clip1((orig * alpha + beta) >> 8)` in place over the
-    /// rect, dropping frame-edge overhang like the reconstruction writes. A
-    /// rect whose origin lies outside storage scales nothing.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] when the plane is absent, the rect rows are
-    /// not stored, or the storage-clamped width is not a multiple of 4: AV2
-    /// plane storage is `MiCols * 4 >> subX` wide with an even `MiCols`
-    /// (§ 5.18.4.4 `MiCols = 2 * ((FrameWidth + 7) >> 3)`) and BAWP blocks
-    /// start on 4-sample columns, so a decoded block never clamps to one.
-    pub fn apply_bawp_rect(
-        &mut self,
-        plane: PlaneId,
-        rect: crate::PlaneRect,
-        alpha: i16,
-        beta: i32,
-    ) -> Result<()> {
-        self.apply_bawp_rect_with_runner(BaselineInterIntra, plane, rect, alpha, beta)
-    }
-
-    /// Typed [`Self::apply_bawp_rect`] using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns the same validation errors as [`Self::apply_bawp_rect`].
-    pub fn apply_bawp_rect_with<B: SimdBackend>(
-        &mut self,
-        backend: B,
-        plane: PlaneId,
-        rect: crate::PlaneRect,
-        alpha: i16,
-        beta: i32,
-    ) -> Result<()> {
-        self.apply_bawp_rect_with_runner(
-            TypedInterIntra(backend.narrow()),
-            plane,
-            rect,
-            alpha,
-            beta,
-        )
+        plane.apply_bawp_rect(backend, rect, alpha, beta, max_sample)
     }
 }
 
@@ -991,9 +712,9 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     /// Scales the clamped-to-storage rectangle in place: motion compensation
     /// drops frame-edge overhang on write, so the BAWP scale covers the same
     /// clamped samples.
-    fn apply_bawp_rect<R: InterIntraRunner>(
+    fn apply_bawp_rect(
         &mut self,
-        runner: R,
+        backend: SimdBackend,
         rect: crate::PlaneRect,
         alpha: i16,
         beta: i32,
@@ -1014,7 +735,12 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .samples
             .get_mut(first..first + (height - 1) * stride + width)
             .ok_or_else(short)?;
-        runner.bawp(rows, (stride, width, height), (alpha, beta, max_sample));
+        apply_bawp_with(
+            backend,
+            rows,
+            (stride, width, height),
+            (alpha, beta, max_sample),
+        );
         Ok(())
     }
 }
@@ -1231,8 +957,15 @@ mod tests {
                     for (sub_x, sub_y) in [(0, 0), (1, 0), (1, 1)] {
                         let (w, h) = (lw >> sub_x, lh >> sub_y);
                         let wedge = (index, sign);
-                        wedge_mask_into(&mut mask, (w, h), (lw, lh), wedge, (sub_x, sub_y))
-                            .unwrap();
+                        wedge_mask_into_with(
+                            crate::test_backend(),
+                            &mut mask,
+                            (w, h),
+                            (lw, lh),
+                            wedge,
+                            (sub_x, sub_y),
+                        )
+                        .unwrap();
                         for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
                             let want =
                                 wedge_mask_plane_sample(lw, lh, index, sign, sub_x, sub_y, x, y);
@@ -1248,8 +981,28 @@ mod tests {
         }
         assert!(wedge_mask_rows(8, 8, MAX_WEDGE_TYPES, false).is_err());
         assert!(wedge_mask_rows(128, 128, 0, false).is_err());
-        assert!(wedge_mask_into(&mut mask[..63], (8, 8), (8, 8), (0, false), (0, 0)).is_err());
-        assert!(wedge_mask_into(&mut mask, (8, 8), (8, 8), (0, false), (1, 1)).is_err());
+        assert!(
+            wedge_mask_into_with(
+                crate::test_backend(),
+                &mut mask[..63],
+                (8, 8),
+                (8, 8),
+                (0, false),
+                (0, 0)
+            )
+            .is_err()
+        );
+        assert!(
+            wedge_mask_into_with(
+                crate::test_backend(),
+                &mut mask,
+                (8, 8),
+                (8, 8),
+                (0, false),
+                (1, 1)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1303,12 +1056,21 @@ mod tests {
                 let mut workspace = CurrentFrameWorkspace::new(info, fill).unwrap();
                 if let Some(&mode) = modes.get(blend) {
                     workspace
-                        .blend_smooth_interintra_rect(PlaneId::Y, 0, 0, size, mode, &intra)
+                        .blend_smooth_interintra_rect_with(
+                            crate::test_backend(),
+                            PlaneId::Y,
+                            0,
+                            0,
+                            size,
+                            mode,
+                            &intra,
+                        )
                         .unwrap();
                 } else {
                     let wedge = blend - modes.len();
                     workspace
-                        .blend_wedge_interintra_rect(
+                        .blend_wedge_interintra_rect_with(
+                            crate::test_backend(),
                             PlaneId::Y,
                             0,
                             0,
@@ -1419,7 +1181,8 @@ mod tests {
                         Ok(mode) => {
                             let scale = 128 / w.max(h);
                             workspace
-                                .blend_smooth_interintra_rect(
+                                .blend_smooth_interintra_rect_with(
+                                    crate::test_backend(),
                                     PlaneId::Y,
                                     x,
                                     y,
@@ -1439,7 +1202,8 @@ mod tests {
                                     .unwrap()
                             };
                             workspace
-                                .blend_wedge_interintra_rect(
+                                .blend_wedge_interintra_rect_with(
+                                    crate::test_backend(),
                                     PlaneId::Y,
                                     x,
                                     y,
@@ -1492,7 +1256,13 @@ mod tests {
                 let frame = (w + 3, h + 1);
                 let (mut workspace, mut want) = noisy_workspace::<T>(bit_depth, frame, w as u32);
                 let rect = PlaneRect::new(3, 1, w + 4, h).unwrap();
-                let scaled = workspace.apply_bawp_rect(PlaneId::Y, rect, alpha, beta);
+                let scaled = workspace.apply_bawp_rect_with(
+                    crate::test_backend(),
+                    PlaneId::Y,
+                    rect,
+                    alpha,
+                    beta,
+                );
                 assert_eq!(scaled.is_ok(), w % 4 == 0, "{w}x{h}");
                 for (i, sample) in want.iter_mut().enumerate() {
                     if w % 4 != 0 {
@@ -1538,7 +1308,15 @@ mod tests {
         let size = IntraRectBlockSize::new(2, 2).unwrap();
 
         workspace
-            .blend_smooth_interintra_rect(PlaneId::Y, 4, 4, size, InterIntraMode::Dc, &[100; 16])
+            .blend_smooth_interintra_rect_with(
+                crate::test_backend(),
+                PlaneId::Y,
+                4,
+                4,
+                size,
+                InterIntraMode::Dc,
+                &[100; 16],
+            )
             .unwrap();
 
         for y in 0..6 {
@@ -1550,147 +1328,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdBackend, SimdPolicy, SimdScope, resolve_backend};
-
-        struct Check;
-        impl SimdScope<()> for Check {
-            fn run<B: SimdBackend>(self, backend: B) {
-                let mut wcompat = vec![0u8; 8 * 8];
-                let mut wtyped = vec![0u8; 8 * 8];
-                wedge_mask_into(&mut wcompat, (8, 8), (16, 16), (3, true), (1, 1)).unwrap();
-                wedge_mask_into_with(backend, &mut wtyped, (8, 8), (16, 16), (3, true), (1, 1))
-                    .unwrap();
-                assert_eq!(wtyped, wcompat);
-
-                let storage = PlaneSize::new(32, 32).unwrap();
-                let visible = PlaneRect::new(0, 0, 32, 32).unwrap();
-                let info8 = DecodedFrameInfo::new(
-                    OutputIndex::new(0),
-                    BitDepth::Eight,
-                    PixelFormat::Yuv420,
-                    storage,
-                    visible,
-                )
-                .unwrap();
-                let mut ws8_a = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
-                let mut ws8_b = CurrentFrameWorkspace::<u8>::new(info8, 61).unwrap();
-                let size = IntraRectBlockSize::new(3, 3).unwrap();
-                let intra8: Vec<u8> = (0..64).map(|i| ((i * 23 + 9) % 256) as u8).collect();
-                ws8_a
-                    .blend_smooth_interintra_rect(
-                        PlaneId::Y,
-                        8,
-                        8,
-                        size,
-                        InterIntraMode::Smooth,
-                        &intra8,
-                    )
-                    .unwrap();
-                ws8_b
-                    .blend_smooth_interintra_rect_with(
-                        backend,
-                        PlaneId::Y,
-                        8,
-                        8,
-                        size,
-                        InterIntraMode::Smooth,
-                        &intra8,
-                    )
-                    .unwrap();
-                ws8_a
-                    .blend_wedge_interintra_rect(
-                        PlaneId::U,
-                        4,
-                        4,
-                        IntraRectBlockSize::new(2, 2).unwrap(),
-                        8,
-                        8,
-                        2,
-                        1,
-                        1,
-                        &intra8[..16],
-                    )
-                    .unwrap();
-                ws8_b
-                    .blend_wedge_interintra_rect_with(
-                        backend,
-                        PlaneId::U,
-                        4,
-                        4,
-                        IntraRectBlockSize::new(2, 2).unwrap(),
-                        8,
-                        8,
-                        2,
-                        1,
-                        1,
-                        &intra8[..16],
-                    )
-                    .unwrap();
-                let rect16 = PlaneRect::new(0, 0, 16, 16).unwrap();
-                ws8_a.apply_bawp_rect(PlaneId::Y, rect16, 12, 320).unwrap();
-                ws8_b
-                    .apply_bawp_rect_with(backend, PlaneId::Y, rect16, 12, 320)
-                    .unwrap();
-                assert_eq!(
-                    ws8_b.samples(PlaneId::Y).unwrap(),
-                    ws8_a.samples(PlaneId::Y).unwrap()
-                );
-                assert_eq!(
-                    ws8_b.samples(PlaneId::U).unwrap(),
-                    ws8_a.samples(PlaneId::U).unwrap()
-                );
-
-                let info10 = DecodedFrameInfo::new(
-                    OutputIndex::new(0),
-                    BitDepth::Ten,
-                    PixelFormat::Monochrome,
-                    storage,
-                    visible,
-                )
-                .unwrap();
-                let mut ws10_a = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
-                let mut ws10_b = CurrentFrameWorkspace::<u16>::new(info10, 412).unwrap();
-                let intra10: Vec<u16> = (0..64).map(|i| ((i * 89 + 17) % 1024) as u16).collect();
-                ws10_a
-                    .blend_smooth_interintra_rect(
-                        PlaneId::Y,
-                        0,
-                        0,
-                        size,
-                        InterIntraMode::Horizontal,
-                        &intra10,
-                    )
-                    .unwrap();
-                ws10_b
-                    .blend_smooth_interintra_rect_with(
-                        backend,
-                        PlaneId::Y,
-                        0,
-                        0,
-                        size,
-                        InterIntraMode::Horizontal,
-                        &intra10,
-                    )
-                    .unwrap();
-                ws10_a
-                    .apply_bawp_rect(PlaneId::Y, rect16, -9, -150)
-                    .unwrap();
-                ws10_b
-                    .apply_bawp_rect_with(backend, PlaneId::Y, rect16, -9, -150)
-                    .unwrap();
-                assert_eq!(
-                    ws10_b.samples(PlaneId::Y).unwrap(),
-                    ws10_a.samples(PlaneId::Y).unwrap()
-                );
-            }
-        }
-
-        resolve_backend(SimdPolicy::Auto)
-            .expect("auto backend")
-            .enter(Check);
     }
 }

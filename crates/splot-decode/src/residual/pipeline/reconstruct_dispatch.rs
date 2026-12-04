@@ -193,9 +193,9 @@ impl ResidualPlanePlan {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn reconstruct<B: SimdBackend, T: ReconSample>(
+    pub(super) fn reconstruct<T: ReconSample>(
         &self,
-        backend: B,
+        backend: SimdBackend,
         frame: FrameTileCtx,
         scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
         workspace: &mut CurrentFrameWorkspace<T>,
@@ -387,7 +387,10 @@ impl ResidualPlanePlan {
                     )
                 }
             }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedAbove { p_angle, use_tcq }) => {
+            ResidualReconstructionPlan::Luma(
+                RectLumaPlan::OneSidedAbove { p_angle, use_tcq }
+                | RectLumaPlan::OneSidedLeft { p_angle, use_tcq },
+            ) => {
                 let neighbours = self.luma_corner_neighbours(frame, block_decoded);
                 let (w, h) = (1u32 << self.tx.width_log2(), 1u32 << self.tx.height_log2());
                 let apply_ibp = intra_edge.enable_ibp && !(w == 4 && h == 4);
@@ -403,6 +406,12 @@ impl ResidualPlanePlan {
                     w,
                     h,
                 )?;
+                let zone1 = p_angle < 90;
+                let (primary_far, secondary_far) = if zone1 {
+                    (neighbours.num_above_right(), neighbours.num_below_left())
+                } else {
+                    (neighbours.num_below_left(), neighbours.num_above_right())
+                };
                 if apply_ibp && luma_context.angle_delta_y() % 2 == 0 {
                     let secondary_filter = crate::prediction::intra_edge::unit_edge_filter(
                         intra_edge,
@@ -415,6 +424,7 @@ impl ResidualPlanePlan {
                         w,
                         h,
                     )?;
+                    let second_angle = if zone1 { p_angle + 180 } else { p_angle - 180 };
                     crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_ibp_luma_block_into(
                         backend,
                         workspace,
@@ -425,18 +435,18 @@ impl ResidualPlanePlan {
                         self.tx.width_log2(),
                         self.tx.height_log2(),
                         qindex,
-                        neighbours.num_above_right(),
+                        primary_far,
                         edge_filter,
                         crate::pipeline::reconstruct::IbpSecondary {
-                            second_angle: p_angle + 180,
+                            second_angle,
                             edge_filter: secondary_filter,
-                            num4_far: neighbours.num_below_left(),
+                            num4_far: secondary_far,
                         },
                         edges,
                         use_tcq,
                         Some(luma_context),
                     )
-                } else {
+                } else if zone1 {
                     crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_neighbour_block_into(
                         backend,
                         workspace,
@@ -448,8 +458,30 @@ impl ResidualPlanePlan {
                         self.tx.width_log2(),
                         self.tx.height_log2(),
                         qindex,
-                        neighbours.num_above_right(),
-                        crate::pipeline::reconstruct::OneSidedAboveMrl::default(),
+                        primary_far,
+                        AboveMrl::default(),
+                        use_tcq,
+                        Some(luma_context),
+                        None,
+                        edges,
+                        edge_filter,
+                    )
+                } else {
+                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_left_neighbour_block_into(
+                        backend,
+                        workspace,
+                        coeffs,
+                        p_angle,
+                        PlaneId::Y,
+                        x,
+                        y,
+                        self.tx.width_log2(),
+                        self.tx.height_log2(),
+                        qindex,
+                        primary_far,
+                        edges.above,
+                        0,
+                        0,
                         use_tcq,
                         Some(luma_context),
                         None,
@@ -537,79 +569,6 @@ impl ResidualPlanePlan {
                     EdgeAvail::new(edges.has_above(), edges.has_left()),
                 )
             }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedLeft { p_angle, use_tcq }) => {
-                let neighbours = self.luma_corner_neighbours(frame, block_decoded);
-                let (w, h) = (1u32 << self.tx.width_log2(), 1u32 << self.tx.height_log2());
-                let apply_ibp = intra_edge.enable_ibp && !(w == 4 && h == 4);
-                let edges = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                let edge_filter = crate::prediction::intra_edge::unit_edge_filter(
-                    intra_edge,
-                    workspace,
-                    i32::from(p_angle),
-                    crate::prediction::intra_edge::UnitEdgeRole::Primary { apply_ibp },
-                    edges,
-                    x,
-                    y,
-                    w,
-                    h,
-                )?;
-                if apply_ibp && luma_context.angle_delta_y() % 2 == 0 {
-                    let secondary_filter = crate::prediction::intra_edge::unit_edge_filter(
-                        intra_edge,
-                        workspace,
-                        i32::from(p_angle),
-                        crate::prediction::intra_edge::UnitEdgeRole::IbpSecondary,
-                        edges,
-                        x,
-                        y,
-                        w,
-                        h,
-                    )?;
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_ibp_luma_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_below_left(),
-                        edge_filter,
-                        crate::pipeline::reconstruct::IbpSecondary {
-                            second_angle: p_angle - 180,
-                            edge_filter: secondary_filter,
-                            num4_far: neighbours.num_above_right(),
-                        },
-                        edges,
-                        use_tcq,
-                        Some(luma_context),
-                    )
-                } else {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_left_neighbour_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        PlaneId::Y,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_below_left(),
-                        edges.above,
-                        0,
-                        0,
-                        use_tcq,
-                        Some(luma_context),
-                        None,
-                        edges,
-                        edge_filter,
-                    )
-                }
-            }
             ResidualReconstructionPlan::Luma(RectLumaPlan::Cardinal { direction, use_tcq }) => {
                 let neighbours = self.tile_edges(frame);
                 crate::pipeline::reconstruct::reconstruct_general_intra_cardinal_neighbour_block_into(
@@ -633,7 +592,6 @@ impl ResidualPlanePlan {
                 let neighbours = self.tile_edges(frame);
                 crate::pipeline::reconstruct::reconstruct_general_intra_luma_paeth_neighbour_block_into(
                     backend,
-                    scratch,
                     workspace,
                     coeffs,
                     PlaneId::Y,
@@ -747,7 +705,6 @@ impl ResidualPlanePlan {
                 let neighbours = self.plane_neighbours(frame, block_decoded);
                 crate::pipeline::reconstruct::reconstruct_general_intra_chroma_block_into(
                     backend,
-                    scratch,
                     workspace,
                     coeffs,
                     self.plane_id,

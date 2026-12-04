@@ -104,3 +104,28 @@ fn lane_strengths_keep_to_15_bits() {
     ];
     baseline_simd!(simd => assert_groups_match(simd, &cache, &[sides]));
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_strengths() {
+    use crate::kernel_timing::measure;
+    use std::hint::black_box;
+
+    let backend = crate::kernel_backend::selected_backend().backend();
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let cache = StrengthCache::new(-6, 3, depth);
+        splot_core::with_simd!(backend, simd => {
+            for (name, distinct) in [("cached", 1), ("four", 4), ("distinct", 32)] {
+                let sides: Sides = core::array::from_fn(|side| {
+                    core::array::from_fn(|lane| 20 + ((side * GROUP + lane) % distinct) as u16)
+                });
+                let [curr, prev] = sides.map(|side| u16x16::from_slice(simd, &side));
+                let mut strengths = Strengths::new(&cache);
+                assert_eq!(strengths.of(simd, curr, prev).map(SimdBase::to_array), oracle(&cache, sides));
+                measure(&format!("deblock/strengths/{depth:?}/{name}"), || {
+                    black_box(strengths.of(simd, black_box(curr), black_box(prev)));
+                });
+            }
+        });
+    }
+}

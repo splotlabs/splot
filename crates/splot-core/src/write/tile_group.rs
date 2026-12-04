@@ -375,12 +375,7 @@ pub fn write_tile_group_obu(
         .ok_or(WriteError::NonCanonicalTileGroup {
             what: "missing_tile_info",
         })?;
-    let layout = TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    );
+    let layout = TileGroupLayout::from(tile_info);
     let tile_size_bytes = tile_info.tile_size_bytes.unwrap_or(1);
 
     let mut scratch = BitWriter::new();

@@ -329,7 +329,7 @@ impl Config {
         self.validated_presets(|_, _| {}).map(|_| ())
     }
 
-    fn validated_presets(
+    pub(crate) fn validated_presets(
         &self,
         record: impl FnMut(&str, PresetOrigin),
     ) -> Result<[PresetParams; 2]> {
@@ -375,16 +375,18 @@ impl Config {
         {
             return Err(Error::InvalidResize { denominator });
         }
-        let coded = self.coded();
         let chroma = ChromaFormatIdc::try_new(u32::from(self.chroma.chroma_format_idc()));
-        if let Some(window) = self.crop
-            && !chroma.is_some_and(|chroma| window.fits(coded.width, coded.height, chroma))
-        {
-            return Err(Error::InvalidCrop {
-                window,
-                width: coded.width,
-                height: coded.height,
-            });
+        if let Some(window) = self.crop {
+            let (width, height) = self
+                .resized_dimensions()
+                .unwrap_or((self.width, self.height));
+            if !chroma.is_some_and(|chroma| window.fits(width, height, chroma)) {
+                return Err(Error::InvalidCrop {
+                    window,
+                    width,
+                    height,
+                });
+            }
         }
         if let Some(profile) = self.profile
             && !chroma.is_some_and(|chroma| profile.allows_chroma(chroma))
@@ -510,23 +512,29 @@ impl Config {
     /// the input size.
     #[must_use]
     pub fn coded(&self) -> Self {
-        let Some(denominator) = self
+        self.resized().unwrap_or_else(|| self.clone())
+    }
+
+    pub(crate) fn resized(&self) -> Option<Self> {
+        let (width, height) = self.resized_dimensions()?;
+        Some(Self {
+            width,
+            height,
+            resize_denominator: None,
+            ..self.clone()
+        })
+    }
+
+    pub(crate) fn resized_dimensions(&self) -> Option<(u32, u32)> {
+        let denominator = self
             .resize_denominator
-            .filter(|denominator| Self::RESIZE_DENOMINATORS.contains(denominator))
-        else {
-            return self.clone();
-        };
+            .filter(|value| Self::RESIZE_DENOMINATORS.contains(value))?;
         let scale = |value: u32| {
             let scaled =
                 (u64::from(value) * 8 + u64::from(denominator / 2)) / u64::from(denominator);
             u32::try_from(scaled).unwrap_or(value).max(1)
         };
-        Self {
-            width: scale(self.width),
-            height: scale(self.height),
-            resize_denominator: None,
-            ..self.clone()
-        }
+        Some((scale(self.width), scale(self.height)))
     }
 
     /// The constant qindex of [`Self::first_pass_config`].
@@ -608,6 +616,10 @@ impl Config {
     /// # Errors
     /// Returns [`Error::InvalidDimensions`] for a zero dimension.
     pub fn plane_sizes(&self) -> Result<Vec<PlaneSize>> {
+        self.with_plane_sizes(<[PlaneSize]>::to_vec)
+    }
+
+    pub(crate) fn with_plane_sizes<R>(&self, read: impl FnOnce(&[PlaneSize]) -> R) -> Result<R> {
         let invalid = || Error::InvalidDimensions {
             width: self.width,
             height: self.height,
@@ -615,7 +627,10 @@ impl Config {
         let luma =
             PlaneSize::new(self.width as usize, self.height as usize).map_err(|_| invalid())?;
         let chroma = self.chroma.chroma_size(luma).map_err(|_| invalid())?;
-        Ok(chroma.map_or(vec![luma], |chroma| vec![luma, chroma, chroma]))
+        Ok(match chroma {
+            Some(chroma) => read(&[luma, chroma, chroma]),
+            None => read(&[luma]),
+        })
     }
 }
 

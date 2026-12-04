@@ -9,7 +9,7 @@ use splot_core::types::ObuType;
 use super::template::tests::scalar_templates;
 use super::{
     ActiveFilmGrain, GrainDestination, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain,
-    apply_film_grain_into, fill_stripe, init_scaling_lut, output_ranges, plane_axis_lengths,
+    apply_film_grain_into_with, fill_stripe, init_scaling_lut, output_ranges, plane_axis_lengths,
     plane_from_visible, round2, scale_lut, scaling_points_for_plane, stripe_count,
     stripe_row_slice,
 };
@@ -167,8 +167,15 @@ fn grain_into_a_retired_frame_reuses_its_storage_and_matches_a_new_buffer() {
     let retired = apply_film_grain(&first, &model, 0x1234).unwrap();
     let luma = retired.y().samples().as_ptr();
 
-    let reused =
-        apply_film_grain_into(&second, &model, 0x4321, retired.into_plane_samples()).unwrap();
+    let reused = apply_film_grain_into_with(
+        crate::test_backend(),
+        crate::KernelSelection::default(),
+        &second,
+        &model,
+        0x4321,
+        retired.into_plane_samples(),
+    )
+    .unwrap();
 
     assert_eq!(reused.y().samples().as_ptr(), luma);
     assert_eq!(reused, apply_film_grain(&second, &model, 0x4321).unwrap());
@@ -416,17 +423,12 @@ fn measure_wide_grain_noise_rows() {
                     .unwrap();
             })
         };
-        let _ = (narrow(), wide());
         println!("depth,width,round,avx2_ns_per_row,avx512_ns_per_row");
-        for round in 0..12 {
-            let (avx2, avx512) = if round % 2 == 0 {
-                (narrow(), wide())
-            } else {
-                let avx512 = wide();
-                (narrow(), avx512)
-            };
-            println!("{depth},{},{},{avx2:.2},{avx512:.2}", row.len(), round + 1);
-        }
+        crate::wide_kernels::test_support::alternate(
+            &format!("{depth},{}", row.len()),
+            narrow,
+            wide,
+        );
     }
 
     let level = Level::new();
@@ -440,10 +442,9 @@ fn measure_wide_grain_noise_rows() {
 #[test]
 fn wide_luma_lookup_matches_the_exact_table() {
     use super::{NoiseParams, add_luma_noise, noisy_row_scalar};
-    use fearless_simd::{Level, Simd};
+    use fearless_simd::Simd;
 
-    let Some(simd) = Level::new().as_avx512() else {
-        assert!(std::env::var_os("SPLOT_REQUIRE_AVX512").is_none());
+    let Some(simd) = crate::wide_kernels::test_support::native_avx512() else {
         return;
     };
     let mut rng = TestRng(0x69c7_1941_9f31_5afa);
@@ -832,4 +833,126 @@ fn streamed_synthesis_matches_the_whole_noise_image_reference() {
             }
         }
     }
+}
+
+use crate::kernel_timing;
+
+#[test]
+#[ignore = "isolated kernel timing"]
+/// Alternating noise deltas exclude half-way products so the two signs round symmetrically.
+fn kernel_timing_grain() {
+    use super::{
+        ChromaMix, NoiseParams, add_noise_row, blend_noise_row, chroma_index_row, generate_grain,
+        luma_scale_row,
+    };
+    use std::hint::black_box;
+
+    fn run<S: fearless_simd::Simd, T: ReconSample>(simd: S, depth: u8, model: &FilmGrainModel) {
+        let max = (1_i32 << depth) - 1;
+        let grain = ActiveFilmGrain {
+            model,
+            grain_seed: 3001,
+        };
+        let mut rng = TestRng(918_273);
+        let row: Vec<_> = (0..1920)
+            .map(|_| T::try_from_u16((rng.next() & max as u32) as u16).unwrap())
+            .collect();
+        let scale: Vec<_> = (0..row.len()).map(|_| (rng.next() % 256) as i16).collect();
+        let noise: Vec<_> = (0..=row.len())
+            .map(|_| (rng.next() & max as u32) as i16 - (1 << (depth - 1)))
+            .collect();
+        let table = core::array::from_fn(|i| (i % 256) as i16);
+        let mut indices = vec![0; row.len()];
+        let luma = row.repeat(2);
+        let mix = Some(ChromaMix {
+            mult: 77,
+            luma_mult: 23,
+            offset: 3,
+        });
+        let params = NoiseParams {
+            shift: 8,
+            min: 0,
+            max,
+            narrow: depth == 8,
+        };
+        let range = (-(1 << (depth - 1)), (1 << (depth - 1)) - 1);
+        let forward: Vec<_> = noise
+            .iter()
+            .zip(&scale)
+            .map(|(&noise, &scale)| {
+                let limit = (max / 2) as i16;
+                let value = noise.clamp(-limit, limit);
+                if (i32::from(value) * i32::from(scale)) & 255 == 128 {
+                    value - value.signum()
+                } else {
+                    value
+                }
+            })
+            .collect();
+        let backward: Vec<_> = forward.iter().map(|&v| -v).collect();
+        let noise_rows = [&forward, &backward];
+        for width in [1919, 1920] {
+            let label = |name| format!("recon/grain_{name}/{depth}bit/{width}");
+            kernel_timing::measure(&label("luma_scale"), || {
+                luma_scale_row(
+                    black_box(&mut indices[..width]),
+                    black_box(&row[..width]),
+                    &table,
+                );
+            });
+            kernel_timing::measure(&label("chroma_index"), || {
+                chroma_index_row(
+                    simd,
+                    black_box(&mut indices[..width]),
+                    &row[..width],
+                    &luma,
+                    1,
+                    mix,
+                    depth,
+                );
+            });
+            kernel_timing::measure(&label("overlap"), || {
+                blend_noise_row(
+                    simd,
+                    black_box(&mut indices[..width]),
+                    &noise[1..],
+                    &noise,
+                    [17, 27],
+                    range,
+                );
+            });
+            let mut noise_out: Vec<_> = row[..width]
+                .iter()
+                .zip(&scale)
+                .zip(&forward)
+                .map(|((&sample, &scale), &noise)| {
+                    let delta = super::round2(i32::from(scale) * i32::from(noise), params.shift);
+                    let value =
+                        i32::from(sample.to_u16()).clamp((-delta).max(0), max - delta.max(0));
+                    T::try_from_u16(value as u16).unwrap()
+                })
+                .collect();
+            let mut phase = 0;
+            kernel_timing::measure(&label("noise"), || {
+                add_noise_row::<_, _, false>(
+                    simd,
+                    black_box(&mut noise_out),
+                    &scale,
+                    noise_rows[phase],
+                    params,
+                )
+                .unwrap();
+                phase ^= 1;
+            });
+        }
+        kernel_timing::measure(&format!("recon/grain_templates/{depth}bit/420"), || {
+            black_box(generate_grain(simd, black_box(&grain), 1, 1, depth, range).unwrap());
+        });
+    }
+    let model = film_grain_model();
+    let backend = crate::kernel_backend::selected_backend().backend();
+    splot_core::with_simd!(backend, simd => {
+        run::<_, u8>(simd, 8, &model);
+        run::<_, u16>(simd, 10, &model);
+    });
 }

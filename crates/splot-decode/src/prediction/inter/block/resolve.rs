@@ -92,6 +92,23 @@ pub(super) fn resolve_parsed_leaves(
 ) -> Result<()> {
     let local_ibc_end = row.local_ibc_sb_end().min(row.superblocks.len());
     if state.ibc_local.is_some() && local_ibc_end > 0 {
+        if row.last_intrabc_sb.is_none() && state.sb_h4 == 16 {
+            if let Some(ibc) = state.ibc_local.as_mut() {
+                for superblock in &row.superblocks[..local_ibc_end] {
+                    ibc.record_non_intrabc_sb64(
+                        superblock.origin[0],
+                        superblock.origin[1],
+                        superblock.bru_inactive,
+                    );
+                }
+            }
+            return resolve_parsed_leaves_inner::<false>(
+                &row.superblocks,
+                &mut row.entries,
+                &mut row.slots,
+                state,
+            );
+        }
         resolve_parsed_leaves_inner::<true>(
             &row.superblocks[..local_ibc_end],
             &mut row.entries,
@@ -138,10 +155,8 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
         for entry in sb_entries {
             if LOCAL_IBC && matches!(entry.state, EntryState::OutOfFrame) {
                 if let Some(ibc) = state.ibc_local.as_mut() {
-                    let (mi_row, mi_col, n4w, n4h) = entry
-                        .publication
-                        .tree_block(superblock.origin)
-                        .ok_or_else(invalid_inter_tile_scheduling_state)?;
+                    let (mi_row, mi_col, n4w, n4h) =
+                        entry.publication.tree_block(superblock.origin);
                     ibc.record_out_of_frame(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                 }
                 continue;
@@ -156,8 +171,7 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
                 }
                 if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() {
                     let (mi_row, mi_col, n4w, n4h) = luma_block
-                        .or_else(|| entry.publication.tree_block(superblock.origin))
-                        .ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        .unwrap_or_else(|| entry.publication.tree_block(superblock.origin));
                     ibc.enter_leaf(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                     ibc.finish_large_leaf(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                 }
@@ -168,16 +182,8 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
             };
             match slot {
                 LeafSlot::PendingInter(command) => {
-                    let tree_block = if LOCAL_IBC {
-                        Some(
-                            entry
-                                .publication
-                                .tree_block(superblock.origin)
-                                .ok_or_else(invalid_inter_tile_scheduling_state)?,
-                        )
-                    } else {
-                        None
-                    };
+                    let tree_block =
+                        LOCAL_IBC.then(|| entry.publication.tree_block(superblock.origin));
                     if LOCAL_IBC
                         && let Some(ibc) = state.ibc_local.as_mut()
                         && let Some((mi_row, mi_col, n4w, n4h)) = tree_block
@@ -512,7 +518,7 @@ pub(super) struct MvResolutionState<'a> {
     pub(super) ibc_local:
         Option<&'a mut crate::filters::wienerns_lr::intrabc_mv_valid::TileLocalIbcState>,
     pub(super) core: &'a FrameHeaderCore,
-    pub(super) temporal: Option<&'a TemporalMvContext>,
+    pub(super) temporal: Option<&'a TemporalMvView<'a>>,
     pub(super) order_hints: OrderHintMvContext<'a>,
     pub(super) drl_reorder: DrlReorder,
     pub(super) max_drl_bits_minus_1: u32,

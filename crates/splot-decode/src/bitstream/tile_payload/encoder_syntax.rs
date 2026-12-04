@@ -15,7 +15,7 @@ use core::ops::Range;
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{ChromaFormatIdc, SequenceHeader};
-use splot_core::simd::{ResolvedBackend, SimdPolicy, resolve_backend};
+use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::SymbolSink;
 use splot_recon::{
@@ -34,7 +34,7 @@ use super::coeff_loop::max_level::{
 };
 use super::coeff_loop::scan_walk::CoeffScanEntry;
 use super::coeff_loop::sign_symbol::{
-    CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_nonzero_coeff_sign_input,
+    CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_coeff_sign_source,
 };
 use super::coeff_loop::{TX_GEOMETRY, eob_context};
 use super::coeff_state::{
@@ -58,6 +58,7 @@ use super::partition_traversal::{
 };
 use super::tile_frontier::minimal_partition_frame_facts;
 
+mod block_id;
 mod cctx;
 mod coeff_walk;
 mod compound;
@@ -79,6 +80,7 @@ mod warp;
 
 pub use super::cdf::block_context::IntraYMode as IntraMode;
 pub use crate::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
+pub use block_id::{BlockEvidenceId, BlockEvidenceTree};
 pub use compound::{
     COMPOUND_MODES, CompoundMode, CompoundModes, CompoundType, CompoundTypes, InterPrediction,
     JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES, MAX_CWP_NUM,
@@ -183,16 +185,20 @@ impl PartitionNode {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid block size.
     pub fn dimensions(self) -> Result<(usize, usize)> {
         let size = self.0.b_size;
-        Ok((
-            size.width_samples().map_err(rule("block width"))?,
-            size.height_samples().map_err(rule("block height"))?,
-        ))
+        Ok((size.width_samples(), size.height_samples()))
     }
 
     /// Whether the node is in a § 5.20.3.1 `CHROMA_PART` tree.
     #[must_use]
     pub fn is_chroma_part(self) -> bool {
         self.0.tree_type() == PartitionTreeType::ChromaPart
+    }
+
+    /// The identity that block evidence gives the node in tile `tile`, in
+    /// raster order; `None` for an invalid block size.
+    #[must_use]
+    pub fn block_id(self, tile: usize) -> Option<BlockEvidenceId> {
+        BlockEvidenceId::of_call(tile, self.0)
     }
 }
 
@@ -312,6 +318,12 @@ impl LeafBlock {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid block size.
     pub fn dimensions(&self) -> Result<(usize, usize)> {
         PartitionNode(self.call, self.frontier.chroma_ref_geometry()).dimensions()
+    }
+
+    /// [`PartitionNode::block_id`] of the leaf's node.
+    #[must_use]
+    pub fn block_id(&self, tile: usize) -> Option<BlockEvidenceId> {
+        BlockEvidenceId::of_call(tile, self.call)
     }
 
     /// Whether `other` is the same § 5.20.4.1 `decode_block` call: the same
@@ -511,7 +523,7 @@ impl CoeffLevels {
         }
         let entry = CoeffScanEntry::new(0, 0, row, col);
         matches!(
-            derive_nonzero_coeff_sign_input(entry, 1, self.sign_config(plane)).source,
+            derive_coeff_sign_source(entry, 1, self.sign_config(plane)),
             CoeffSignReadSource::Cdf(_)
         )
     }
@@ -693,7 +705,7 @@ pub struct TileEnd {
 
 /// One tile's CDF rows, neighbour state, and reconstruction.
 pub struct IntraTileSyntax {
-    backend: ResolvedBackend,
+    backend: SimdBackend,
     frame: TilePartitionFrameFacts,
     bounds: TilePartitionBounds,
     chroma: ChromaFormatIdc,
@@ -769,10 +781,7 @@ impl IntraTileSyntax {
             .base_q_idx;
         let frame = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
         let (rows, cols) = tile_ranges(core, tile)?;
-        let sb_size4 = frame
-            .sb_size()
-            .num_4x4_wide()
-            .map_err(rule("superblock size"))?;
+        let sb_size4 = frame.sb_size().num_4x4_wide();
         let chroma = seq.general.chroma_format_idc;
         let tools = intra::IntraTools::new(seq, core, base_q_idx)?;
         let cdfs = start.cdfs.tile_copy();
@@ -788,7 +797,8 @@ impl IntraTileSyntax {
         let delta_q = delta_q::DeltaQ::new(core, base_q_idx, tools.bit_depth);
         let segments = segment::Segments::new(seq, core, (rows.clone(), cols.clone()), base_q_idx)?;
         let backend = resolve_backend(SimdPolicy::Auto)
-            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?;
+            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+            .backend();
         let mut coeff = TileCoeffContextState::default();
         coeff
             .reset_for_tile_chroma(rows.clone(), cols.clone(), chroma)
@@ -953,8 +963,7 @@ impl IntraTileSyntax {
     ) -> Result<Vec<PartitionNode>> {
         let call = self.with_cfl_in_sdp(node.0, partition);
         let sub_size = valid_subsize(partition, call.b_size).map_err(rule("partition"))?;
-        let chroma_offset = updated_chroma_offset(call, partition, sub_size, &self.frame)
-            .map_err(rule("partition"))?;
+        let chroma_offset = updated_chroma_offset(call, partition, sub_size, &self.frame);
         let calls = child_calls(
             call,
             node.chroma_ref(),
@@ -978,8 +987,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid node.
     pub fn leaf(&self, node: PartitionNode) -> Result<LeafBlock> {
         let call = self.with_cfl_in_sdp(node.0, Partition::None);
-        let chroma_offset = updated_chroma_offset(call, Partition::None, call.b_size, &self.frame)
-            .map_err(rule("partition"))?;
+        let chroma_offset = updated_chroma_offset(call, Partition::None, call.b_size, &self.frame);
         let part = decode_block_part(call, &self.intra_facts).map_err(rule("partition"))?;
         let frontier = decode_block_frontier(
             call,
@@ -1011,7 +1019,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid geometry.
     pub fn y_mode_index_cdf(&mut self, leaf: &LeafBlock) -> Result<&mut [u16]> {
-        let ctx = self.y_mode_ctx(leaf)?;
+        let ctx = self.y_mode_ctx(leaf);
         self.tile_row(TileCdfSelector::YModeIndex { ctx })
     }
 
@@ -1200,7 +1208,7 @@ impl IntraTileSyntax {
         config.x4 = self.coeff.local_x4(plane, x4).map_err(context)?;
         config.y4 = self.coeff.local_y4(plane, y4).map_err(context)?;
         (config.w4, config.h4) = (w4, h4);
-        match derive_nonzero_coeff_sign_input(entry, 1, config).source {
+        match derive_coeff_sign_source(entry, 1, config) {
             CoeffSignReadSource::Cdf(selector) => self.tile_row(selector.tile_selector()).map(Some),
             CoeffSignReadSource::None | CoeffSignReadSource::SignBit => Ok(None),
         }
@@ -1230,8 +1238,8 @@ impl IntraTileSyntax {
             .map_err(rule("coefficient contexts"))
     }
 
-    fn y_mode_ctx(&self, leaf: &LeafBlock) -> Result<usize> {
-        Ok(self.intra_neighbours(leaf)?.y_mode_index_ctx())
+    fn y_mode_ctx(&self, leaf: &LeafBlock) -> usize {
+        self.intra_neighbours(leaf).y_mode_index_ctx()
     }
 
     fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {

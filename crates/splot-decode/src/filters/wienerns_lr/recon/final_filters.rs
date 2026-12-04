@@ -404,6 +404,100 @@ fn clipped_lr_source_block(
     Ok(clipped)
 }
 
+struct ChromaLrPlane<'a, T: ReconSample> {
+    plane_id: PlaneId,
+    frame_coeffs: Option<[i16; WIENER_NS_CHROMA_COEFFS]>,
+    curr: FramePlane<'a, T>,
+    cdef: &'a StripePlane<T>,
+    overlap: &'a [StripePlane<T>],
+    post_lr: &'a mut StripePlane<T>,
+    blocks: &'a [WienerNsLrSourceBlock],
+    start_y: usize,
+    end_y: usize,
+}
+
+impl<'a, T: ReconSample> ChromaLrPlane<'a, T> {
+    fn new(
+        plane_id: PlaneId,
+        active: bool,
+        plane: Option<&LrPlaneParams>,
+        blocks: &'a [WienerNsLrSourceBlock],
+        (curr, cdef): (Option<FramePlane<'a, T>>, Option<&'a StripePlane<T>>),
+        overlap: &'a [StripePlane<T>],
+        post_lr: Option<&'a mut StripePlane<T>>,
+    ) -> Result<Option<Self>> {
+        let Some(plane) =
+            plane.filter(|p| active && p.restoration_type == FrameRestorationType::WienerNonsep)
+        else {
+            return Ok(None);
+        };
+        let frame_coeffs = plane
+            .frame_filters_on
+            .then(|| chroma_lr_frame_coeffs(plane))
+            .transpose()?;
+        let curr = curr.ok_or_else(super::lr_pipeline_state_error)?;
+        let cdef = cdef.ok_or_else(super::lr_pipeline_state_error)?;
+        let post_lr = post_lr.ok_or_else(super::lr_pipeline_state_error)?;
+        let start_y = post_lr.origin_y();
+        let end_y = post_lr.end_y().ok_or_else(super::lr_pipeline_state_error)?;
+        Ok(Some(Self {
+            plane_id,
+            frame_coeffs,
+            curr,
+            cdef,
+            overlap,
+            post_lr,
+            blocks,
+            start_y,
+            end_y,
+        }))
+    }
+
+    fn peek_block(&mut self) -> Option<WienerNsLrSourceBlock> {
+        while let Some((first, rest)) = self.blocks.split_first() {
+            if let Some(block) = lr_block_in_rows(first, self.start_y, self.end_y) {
+                return Some(block);
+            }
+            self.blocks = rest;
+        }
+        None
+    }
+
+    fn take_if(
+        block: Option<WienerNsLrSourceBlock>,
+        slot: &mut Option<Self>,
+    ) -> Result<Option<(WienerNsLrSourceBlock, &mut Self)>> {
+        let (Some(block), Some(plane)) = (block, slot.as_mut()) else {
+            return Ok(None);
+        };
+        plane.blocks = plane
+            .blocks
+            .split_first()
+            .ok_or_else(super::lr_pipeline_state_error)?
+            .1;
+        if block.restoration_type != LrUnitRestorationType::WienerNonsep {
+            return Err(super::lr_pipeline_state_error());
+        }
+        Ok(Some((block, plane)))
+    }
+}
+
+fn same_chroma_lr_geometry(u: &WienerNsLrSourceBlock, v: &WienerNsLrSourceBlock) -> bool {
+    u.x == v.x
+        && u.y == v.y
+        && u.width == v.width
+        && u.height == v.height
+        && u.tile_mi_row_start == v.tile_mi_row_start
+        && u.tile_mi_row_end == v.tile_mi_row_end
+        && u.tile_mi_col_end == v.tile_mi_col_end
+        && u.luma_start_x == v.luma_start_x
+        && u.luma_end_x == v.luma_end_x
+        && u.luma_start_y == v.luma_start_y
+        && u.luma_end_y == v.luma_end_y
+        && u.luma_stripe_start_y == v.luma_stripe_start_y
+        && u.luma_stripe_end_y == v.luma_stripe_end_y
+}
+
 fn lr_block_in_rows(
     block: &WienerNsLrSourceBlock,
     start_y: usize,
@@ -860,8 +954,8 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
 /// The one value that the `width` columns from `col` of every row hold. A
 /// window narrower than one SIMD check is checked with the columns to its
 /// left that fill one, so it is not flat when they differ.
-fn flat_lr_window<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+fn flat_lr_window<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     rows: &[&[T]],
     col: usize,
     width: usize,
@@ -885,8 +979,8 @@ fn flat_lr_window<B: splot_core::simd::SimdBackend, T: ReconSample>(
 /// column `col`, holds one value `v <= max_sample`: the § 7.20.3 tap
 /// differences are then zero and the § 7.20.4 taps sum to zero, so both
 /// filters return `v`, and no other process reads the strip's classes.
-fn for_each_lr_strip<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+fn for_each_lr_strip<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     rows: &[&[T]],
     col: usize,
     width: usize,
@@ -994,9 +1088,9 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
 
 impl StripeChain<'_> {
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn apply_lr_stripe<'a, B: splot_core::simd::SimdBackend, T: ReconSample>(
+    pub(crate) fn apply_lr_stripe<'a, T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         core: &FrameHeaderCore,
         cdef: CdefFrame<'a, T>,
         cdef_overlap: &CdefOverlap<T>,
@@ -1131,69 +1225,52 @@ impl StripeChain<'_> {
             }
         }
 
-        for plane_id in [PlaneId::U, PlaneId::V] {
-            if !output.active_planes[plane_id.index()] {
-                continue;
-            }
-            let Some(plane) = lr_params.planes.get(plane_id.index()) else {
-                continue;
+        let mut u = ChromaLrPlane::new(
+            PlaneId::U,
+            output.active_planes[PlaneId::U.index()],
+            lr_params.planes.get(PlaneId::U.index()),
+            plane_blocks[PlaneId::U.index()],
+            (frame.deblocked_u, frame.cdef_u.as_ref()),
+            cdef_overlap.plane(PlaneId::U),
+            frame.post_lr_u.as_mut(),
+        )?;
+        let mut v = ChromaLrPlane::new(
+            PlaneId::V,
+            output.active_planes[PlaneId::V.index()],
+            lr_params.planes.get(PlaneId::V.index()),
+            plane_blocks[PlaneId::V.index()],
+            (frame.deblocked_v, frame.cdef_v.as_ref()),
+            cdef_overlap.plane(PlaneId::V),
+            frame.post_lr_v.as_mut(),
+        )?;
+        loop {
+            let (ub, vb) = match (
+                u.as_mut().and_then(ChromaLrPlane::peek_block),
+                v.as_mut().and_then(ChromaLrPlane::peek_block),
+            ) {
+                (Some(ub), Some(vb)) if same_chroma_lr_geometry(&ub, &vb) => (Some(ub), Some(vb)),
+                (Some(ub), Some(vb)) if (ub.y, ub.x) <= (vb.y, vb.x) => (Some(ub), None),
+                (Some(_), Some(vb)) => (None, Some(vb)),
+                (None, None) => break,
+                pair => pair,
             };
-            if plane.restoration_type != FrameRestorationType::WienerNonsep {
-                continue;
-            }
-            let frame_coeffs = if plane.frame_filters_on {
-                Some(chroma_lr_frame_coeffs(plane)?)
-            } else {
-                None
-            };
-            let (curr, cdef, post_lr) = match plane_id {
-                PlaneId::U => (
-                    frame.deblocked_u.as_ref(),
-                    frame.cdef_u.as_ref(),
-                    frame.post_lr_u.as_mut(),
-                ),
-                PlaneId::V => (
-                    frame.deblocked_v.as_ref(),
-                    frame.cdef_v.as_ref(),
-                    frame.post_lr_v.as_mut(),
-                ),
-                PlaneId::Y => return Err(super::lr_pipeline_state_error()),
-            };
-            let curr = curr.ok_or_else(super::lr_pipeline_state_error)?;
-            let cdef = cdef.ok_or_else(super::lr_pipeline_state_error)?;
-            let post_lr = post_lr.ok_or_else(super::lr_pipeline_state_error)?;
-            let start_y = post_lr.origin_y();
-            let end_y = post_lr.end_y().ok_or_else(super::lr_pipeline_state_error)?;
-            for block in plane_blocks[plane_id.index()]
-                .iter()
-                .filter_map(|block| lr_block_in_rows(block, start_y, end_y))
-            {
-                if block.restoration_type != LrUnitRestorationType::WienerNonsep {
-                    return Err(super::lr_pipeline_state_error());
-                }
-                self.compute_chroma_lr_block(
-                    backend,
-                    plane_id,
-                    &block,
-                    lr_unit_filters,
-                    frame_coeffs.as_ref(),
-                    *curr,
-                    cdef,
-                    cdef_overlap.plane(plane_id),
-                    frame.deblocked_y,
-                    &frame.cdef_y,
-                    &cdef_overlap.y,
-                    post_lr,
-                )?;
-            }
+            self.compute_chroma_lr_blocks(
+                backend,
+                [
+                    ChromaLrPlane::take_if(ub, &mut u)?,
+                    ChromaLrPlane::take_if(vb, &mut v)?,
+                ],
+                lr_unit_filters,
+                (frame.deblocked_y, &frame.cdef_y, &cdef_overlap.y),
+            )?;
         }
         Ok(frame)
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn compute_pc_wiener_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn compute_pc_wiener_block<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         block: &WienerNsLrSourceBlock,
         curr_luma: FramePlane<'_, T>,
         cdef_luma: &StripePlane<T>,
@@ -1299,130 +1376,142 @@ impl StripeChain<'_> {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn compute_chroma_lr_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn compute_chroma_lr_blocks<T: ReconSample>(
         &self,
-        backend: B,
-        plane_id: PlaneId,
-        block: &WienerNsLrSourceBlock,
+        backend: splot_core::simd::SimdBackend,
+        targets: [Option<(WienerNsLrSourceBlock, &mut ChromaLrPlane<'_, T>)>; 2],
         lr_unit_filters: &[WienerNsLrUnitFilter],
-        frame_coeffs: Option<&[i16; WIENER_NS_CHROMA_COEFFS]>,
-        curr_chroma: FramePlane<'_, T>,
-        cdef_chroma: &StripePlane<T>,
-        cdef_chroma_overlap: &[StripePlane<T>],
-        curr_luma: FramePlane<'_, T>,
-        cdef_luma: &StripePlane<T>,
-        cdef_luma_overlap: &[StripePlane<T>],
-        post_lr: &mut StripePlane<T>,
+        (curr_luma, cdef_luma, cdef_luma_overlap): (
+            FramePlane<'_, T>,
+            &StripePlane<T>,
+            &[StripePlane<T>],
+        ),
     ) -> Result<()> {
-        let (plane_width, plane_height) = self.plane_dimensions(plane_id);
-        let (sub_x, sub_y) = self.plane_subsampling(plane_id);
-        let block = clipped_lr_source_block(
-            block,
+        let Some((first_block, first_plane)) = targets.iter().flatten().next() else {
+            return Ok(());
+        };
+        let (plane_width, plane_height) = self.plane_dimensions(first_plane.plane_id);
+        let (sub_x, sub_y) = self.plane_subsampling(first_plane.plane_id);
+        let clipped = clipped_lr_source_block(
+            first_block,
             plane_width,
             plane_height,
             self.luma_width,
             self.luma_height,
         )?;
-        let coeffs = match frame_coeffs {
-            Some(coeffs) => *coeffs,
-            None => chroma_lr_unit_coeffs(lr_unit_filters, &block)?,
-        };
         let bounds = crate::filters::wienerns_lr::wienerns_lr_source_block_bounds(
-            &block,
+            &clipped,
             sub_x as u8,
             sub_y as u8,
         );
-        let block_x = usize_to_isize_recon(block.x, "chroma LR block x")
+        let block_x = usize_to_isize_recon(clipped.x, "chroma LR block x")
             .map_err(|_| super::lr_pipeline_state_error())?;
-        let block_y = usize_to_isize_recon(block.y, "chroma LR block y")
+        let block_y = usize_to_isize_recon(clipped.y, "chroma LR block y")
             .map_err(|_| super::lr_pipeline_state_error())?;
-        let (output, output_stride) = lr_block_destination(post_lr, &block)?;
-        {
-            let params = WienerNsChromaFilter {
-                x: block.x,
-                y: block.y,
-                width: block.width,
-                height: block.height,
-                output_stride,
-                bit_depth: self.bit_depth,
-                coeffs: &coeffs,
-                subsampling_x: sub_x as u8,
-                subsampling_y: sub_y as u8,
-                luma_start_x: block.luma_start_x,
-                luma_end_x: block.luma_end_x,
-                mi_rows: self.luma_height.div_ceil(MI_SIZE),
-                cfl_ds_filter_index: self.cfl_ds_filter_index,
-            };
-            with_lr_source_scratch(|scratch| -> Result<()> {
-                let LrSourceScratch {
-                    primary,
-                    secondary,
-                    primary8,
-                    secondary8,
-                    ..
-                } = scratch;
+        let mi_rows = self.luma_height.div_ceil(MI_SIZE);
+        with_lr_source_scratch(|scratch| -> Result<()> {
+            let LrSourceScratch {
+                primary,
+                secondary,
+                primary8,
+                secondary8,
+                ..
+            } = scratch;
+            let mut luma_scratch = Some(T::depth_vec(secondary8, secondary));
+            let mut luma_window = None;
+            for (block, plane) in targets.into_iter().flatten() {
+                let coeffs = match plane.frame_coeffs {
+                    Some(coeffs) => coeffs,
+                    None => chroma_lr_unit_coeffs(lr_unit_filters, &block)?,
+                };
+                let (output, output_stride) = lr_block_destination(plane.post_lr, &clipped)?;
+                let params = WienerNsChromaFilter {
+                    x: clipped.x,
+                    y: clipped.y,
+                    width: clipped.width,
+                    height: clipped.height,
+                    output_stride,
+                    bit_depth: self.bit_depth,
+                    coeffs: &coeffs,
+                    subsampling_x: sub_x as u8,
+                    subsampling_y: sub_y as u8,
+                    luma_start_x: clipped.luma_start_x,
+                    luma_end_x: clipped.luma_end_x,
+                    mi_rows,
+                    cfl_ds_filter_index: self.cfl_ds_filter_index,
+                };
                 let chroma_window = LrSourceRows::resolve(
                     T::depth_vec(primary8, primary),
-                    plane_id,
-                    curr_chroma,
-                    cdef_chroma,
-                    cdef_chroma_overlap,
+                    plane.plane_id,
+                    plane.curr,
+                    plane.cdef,
+                    plane.overlap,
                     &bounds,
                     block_x,
                     block_y,
-                    block.width,
-                    block.height,
+                    clipped.width,
+                    clipped.height,
                     (WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CHROMA_TAP_RADIUS),
                 )
                 .map_err(lr_window_error)?;
                 let chroma_rows = &chroma_window.rows[..chroma_window.len];
-                let luma_window;
                 let padded_source = if params.reads_luma() {
-                    let luma_radius_x = WIENER_NS_CHROMA_TAP_RADIUS << sub_x;
-                    let luma_radius_y = WIENER_NS_CHROMA_TAP_RADIUS << sub_y;
-                    let luma_block_x = block_x
-                        .checked_mul(1 << sub_x)
+                    if luma_window.is_none() {
+                        let luma_scratch = luma_scratch
+                            .take()
+                            .ok_or_else(super::lr_pipeline_state_error)?;
+                        let luma_block_x = block_x
+                            .checked_mul(1 << sub_x)
+                            .ok_or_else(super::lr_pipeline_state_error)?;
+                        let luma_block_y = block_y
+                            .checked_mul(1 << sub_y)
+                            .ok_or_else(super::lr_pipeline_state_error)?;
+                        luma_window = Some(
+                            LrSourceRows::resolve(
+                                luma_scratch,
+                                PlaneId::Y,
+                                curr_luma,
+                                cdef_luma,
+                                cdef_luma_overlap,
+                                &bounds,
+                                luma_block_x,
+                                luma_block_y,
+                                clipped
+                                    .width
+                                    .checked_shl(sub_x as u32)
+                                    .ok_or_else(super::lr_pipeline_state_error)?,
+                                clipped
+                                    .height
+                                    .checked_shl(sub_y as u32)
+                                    .ok_or_else(super::lr_pipeline_state_error)?,
+                                (
+                                    WIENER_NS_CHROMA_TAP_RADIUS << sub_x,
+                                    WIENER_NS_CHROMA_TAP_RADIUS << sub_y,
+                                ),
+                            )
+                            .map_err(lr_window_error)?,
+                        );
+                    }
+                    let luma_rows = luma_window
+                        .as_ref()
+                        .map(|window| &window.rows[..window.len])
                         .ok_or_else(super::lr_pipeline_state_error)?;
-                    let luma_block_y = block_y
-                        .checked_mul(1 << sub_y)
-                        .ok_or_else(super::lr_pipeline_state_error)?;
-                    luma_window = LrSourceRows::resolve(
-                        T::depth_vec(secondary8, secondary),
-                        PlaneId::Y,
-                        curr_luma,
-                        cdef_luma,
-                        cdef_luma_overlap,
-                        &bounds,
-                        luma_block_x,
-                        luma_block_y,
-                        block
-                            .width
-                            .checked_shl(sub_x as u32)
-                            .ok_or_else(super::lr_pipeline_state_error)?,
-                        block
-                            .height
-                            .checked_shl(sub_y as u32)
-                            .ok_or_else(super::lr_pipeline_state_error)?,
-                        (luma_radius_x, luma_radius_y),
-                    )
-                    .map_err(lr_window_error)?;
                     WienerNsChromaPaddedSource::from_rows(
                         (chroma_rows, 0),
-                        (&luma_window.rows[..luma_window.len], 0),
-                        block.width,
-                        block.height,
+                        (luma_rows, 0),
+                        clipped.width,
+                        clipped.height,
                         (sub_x as u8, sub_y as u8),
                     )
                 } else {
                     WienerNsChromaPaddedSource::chroma_from_rows(
                         chroma_rows,
                         0,
-                        block.width,
-                        block.height,
+                        clipped.width,
+                        clipped.height,
                     )
                 }
-                .map_err(|error| lr_plane_window_error(&error, plane_id))?;
+                .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
                 with_reusable_scratch(&WIENER_NS_CHROMA_SCRATCH, |scratch| {
                     wiener_ns_filter_chroma_block_padded_into_with(
                         backend,
@@ -1432,16 +1521,23 @@ impl StripeChain<'_> {
                         scratch,
                     )
                 })
-                .map_err(|error| lr_plane_window_error(&error, plane_id))
-            })?;
-            self.preserve_lossless_lr_samples(plane_id, &block, curr_chroma, output, output_stride)
-        }
+                .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
+                self.preserve_lossless_lr_samples(
+                    plane.plane_id,
+                    &clipped,
+                    plane.curr,
+                    output,
+                    output_stride,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn compute_luma_lr_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn compute_luma_lr_block<T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         block: &WienerNsLrSourceBlock,
         curr_luma: FramePlane<'_, T>,
         cdef_luma: &StripePlane<T>,
@@ -1609,9 +1705,9 @@ impl StripeChain<'_> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn luma_lr_cell_subclasses<'a, B: splot_core::simd::SimdBackend, T: ReconSample>(
+    fn luma_lr_cell_subclasses<'a, T: ReconSample>(
         &self,
-        backend: B,
+        backend: splot_core::simd::SimdBackend,
         block: &WienerNsLrSourceBlock,
         window: &LrSourceRows<'_, T>,
         qindex: u32,
@@ -1660,7 +1756,7 @@ impl StripeChain<'_> {
             tile_end_y,
         };
         with_reusable_scratch(&PC_WIENER_CLASSIFY_SCRATCH, |scratch| {
-            pc_wiener_classify_grid_padded_classes_into_with::<B, T, _>(
+            pc_wiener_classify_grid_padded_classes_into_with::<T, _>(
                 backend,
                 &params,
                 cell_cols,

@@ -11,7 +11,7 @@
 //! runs the cells it covers, then each cell left takes the placement path.
 
 use super::block::{self, Window};
-use super::{CellPlacement, InterpolationFilter, ReferencePlaneView, SubpelRunner};
+use super::{CellPlacement, InterpolationFilter, ReferencePlaneView};
 use crate::format::ReconSample;
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
@@ -20,8 +20,8 @@ use splot_core::simd::SimdBackend;
 pub(super) trait CellSample: block::Sample {
     /// Runs the cells of a program of `(filter, size)` that the program
     /// kernel covers into `planes`, and returns their bits.
-    fn program<R: SubpelRunner>(
-        runner: R,
+    fn program(
+        backend: SimdBackend,
         planes: &mut [Option<Plane<'_, '_, Self>>; 2],
         shape: (usize, usize),
         cells: &[Cell],
@@ -31,27 +31,27 @@ pub(super) trait CellSample: block::Sample {
 
 impl CellSample for u8 {
     #[inline]
-    fn program<R: SubpelRunner>(
-        runner: R,
+    fn program(
+        backend: SimdBackend,
         planes: &mut [Option<Plane<'_, '_, u8>>; 2],
         shape: (usize, usize),
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        super::eight_bit::program(runner, planes, shape, cells, clip)
+        super::eight_bit::program(backend, planes, shape, cells, clip)
     }
 }
 
 impl CellSample for u16 {
     #[inline]
-    fn program<R: SubpelRunner>(
-        runner: R,
+    fn program(
+        backend: SimdBackend,
         planes: &mut [Option<Plane<'_, '_, u16>>; 2],
         shape: (usize, usize),
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        super::sixteen_bit::program(runner, planes, shape, cells, clip)
+        super::sixteen_bit::program(backend, planes, shape, cells, clip)
     }
 }
 
@@ -62,8 +62,8 @@ impl CellSample for u16 {
 #[cfg(test)]
 #[inline]
 #[expect(clippy::too_many_arguments)]
-pub(super) fn compound_at<R: SubpelRunner, P: CellSample>(
-    runner: R,
+pub(super) fn compound_at<P: CellSample>(
+    backend: SimdBackend,
     references: [&ReferencePlaneView<'_, P>; 2],
     interp: InterpolationFilter,
     size: usize,
@@ -77,7 +77,7 @@ pub(super) fn compound_at<R: SubpelRunner, P: CellSample>(
     }
     let windows = placements.map(|(start, _)| Window::new(interp, size, size, start));
     let bounds = placements.map(|(_, bounds)| bounds);
-    block::compound(runner, references, windows, bounds, clip, output, stride)
+    block::compound(backend, references, windows, bounds, clip, output, stride)
 }
 
 /// The COMPOUND_AVERAGE `(a * f + b * (16 - f) + 8) >> 4` of two
@@ -221,8 +221,8 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
 /// The COMPOUND_AVERAGE of two full-sample eight-bit `size`-square cells,
 /// 4 or 8, from `origins` of `sources`; `false` without writing for a
 /// `forward` outside `0..=16`.
-pub(super) fn fullpel_u8<R: SubpelRunner>(
-    runner: R,
+pub(super) fn fullpel_u8(
+    backend: SimdBackend,
     sources: [(&[u8], usize); 2],
     origins: [usize; 2],
     size: usize,
@@ -231,7 +231,9 @@ pub(super) fn fullpel_u8<R: SubpelRunner>(
     stride: usize,
 ) -> bool {
     let 0..=16 = forward else { return false };
-    runner.fullpel_u8(sources, origins, size, forward, output, stride);
+    splot_core::with_simd!(backend, simd => {
+        fullpel_u8_simd(simd, sources, origins, size, forward, output, stride);
+    });
     true
 }
 
@@ -254,8 +256,8 @@ pub(super) fn fullpel_u8_simd<S: Simd>(
 }
 
 /// [`fullpel_u8`] of 16-bit cells, clipped to `clip.1`.
-pub(super) fn fullpel_u16<R: SubpelRunner>(
-    runner: R,
+pub(super) fn fullpel_u16(
+    backend: SimdBackend,
     sources: [(&[u16], usize); 2],
     origins: [usize; 2],
     size: usize,
@@ -265,7 +267,9 @@ pub(super) fn fullpel_u16<R: SubpelRunner>(
 ) -> bool {
     let (forward, _) = clip;
     let 0..=16 = forward else { return false };
-    runner.fullpel_u16(sources, origins, size, clip, output, stride);
+    splot_core::with_simd!(backend, simd => {
+        fullpel_u16_simd(simd, sources, origins, size, clip, output, stride);
+    });
     true
 }
 
@@ -279,13 +283,15 @@ pub(super) fn fullpel_u16_simd<S: Simd>(
     output: &mut [u16],
     stride: usize,
 ) {
-    let (forward, max) = clip;
-    match (size, forward) {
-        (4, 8) => fullpel_cell_u16::<_, 4>(simd, sources, origins, (8, max), output, stride),
-        (4, _) => fullpel_cell_u16::<_, 4>(simd, sources, origins, clip, output, stride),
-        (_, 8) => fullpel_cell_u16::<_, 8>(simd, sources, origins, (8, max), output, stride),
-        _ => fullpel_cell_u16::<_, 8>(simd, sources, origins, clip, output, stride),
-    }
+    splot_core::in_scope!(simd, {
+        let (forward, max) = clip;
+        match (size, forward) {
+            (4, 8) => fullpel_cell_u16::<_, 4>(simd, sources, origins, (8, max), output, stride),
+            (4, _) => fullpel_cell_u16::<_, 4>(simd, sources, origins, clip, output, stride),
+            (_, 8) => fullpel_cell_u16::<_, 8>(simd, sources, origins, (8, max), output, stride),
+            _ => fullpel_cell_u16::<_, 8>(simd, sources, origins, clip, output, stride),
+        }
+    });
 }
 
 /// The most cells one [`CompoundCells`] program holds.
@@ -358,9 +364,23 @@ pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 /// A [`CompoundCells`] cell: output `[row, col]` and both placements.
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
 
+#[cfg(test)]
 #[inline]
-fn subpel_compound_cells_with_runner<R: SubpelRunner, T: ReconSample, O: ReconSample>(
-    runner: R,
+pub(crate) fn subpel_compound_cells<T: ReconSample, O: ReconSample>(
+    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
+    interp: InterpolationFilter,
+    size: usize,
+    cells: &mut CompoundCells,
+    clip: (i16, crate::format::BitDepth),
+) -> Written {
+    subpel_compound_cells_with(crate::test_backend(), planes, interp, size, cells, clip)
+}
+
+/// Runs a [`CompoundCells`] program of `size`-square cells into each plane using `backend`.
+#[doc(hidden)]
+#[inline]
+pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
     mut planes: [Option<CellPlane<'_, '_, T, O>>; 2],
     interp: InterpolationFilter,
     size: usize,
@@ -378,7 +398,7 @@ fn subpel_compound_cells_with_runner<R: SubpelRunner, T: ReconSample, O: ReconSa
             (*stride >= size).then_some((views, O::u8_slice_mut(output)?, *stride))
         });
         return by_geometry(planes, |planes| {
-            program(runner, planes, interp, size, cells, clip)
+            program(backend, planes, interp, size, cells, clip)
         });
     }
     let planes = planes.each_mut().map(|plane| {
@@ -387,47 +407,8 @@ fn subpel_compound_cells_with_runner<R: SubpelRunner, T: ReconSample, O: ReconSa
         (*stride >= size).then_some((views, O::u16_slice_mut(output)?, *stride))
     });
     by_geometry(planes, |planes| {
-        program(runner, planes, interp, size, cells, clip)
+        program(backend, planes, interp, size, cells, clip)
     })
-}
-
-/// Runs a [`CompoundCells`] program of `size`-square cells into each plane
-/// (U and V share one program), clipped to `bit_depth`. Each cell that
-/// `subpel_compound_cell` would store from its position and
-/// placements is stored the same way and sets bit `index % 64` of word
-/// `index / 64` of its plane's mask;
-/// every other cell is left unwritten for the caller to predict.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_compound_cells<T: ReconSample, O: ReconSample>(
-    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
-    interp: InterpolationFilter,
-    size: usize,
-    cells: &mut CompoundCells,
-    clip: (i16, crate::format::BitDepth),
-) -> Written {
-    subpel_compound_cells_with_runner(super::BaselineSubpel, planes, interp, size, cells, clip)
-}
-
-/// Typed [`subpel_compound_cells`] using caller-selected `backend`.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_compound_cells_with<B: SimdBackend, T: ReconSample, O: ReconSample>(
-    backend: B,
-    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
-    interp: InterpolationFilter,
-    size: usize,
-    cells: &mut CompoundCells,
-    clip: (i16, crate::format::BitDepth),
-) -> Written {
-    subpel_compound_cells_with_runner(
-        super::TypedSubpel(backend.narrow()),
-        planes,
-        interp,
-        size,
-        cells,
-        clip,
-    )
 }
 
 /// Runs `run` on both planes when they share their reference geometry,
@@ -458,8 +439,8 @@ fn by_geometry<P: CellSample>(
 /// Runs `cells` into `planes` of one geometry: the cells the program kernel
 /// leaves, each from the windows of its placements.
 #[inline(never)]
-fn program<R: SubpelRunner, P: CellSample>(
-    runner: R,
+fn program<P: CellSample>(
+    backend: SimdBackend,
     mut planes: [Option<Plane<'_, '_, P>>; 2],
     interp: InterpolationFilter,
     size: usize,
@@ -469,14 +450,14 @@ fn program<R: SubpelRunner, P: CellSample>(
     let filter = usize::from(interp.pass_index(size as u32));
     let len = cells.len.min(PROGRAM_CELLS);
     let cells = &cells.cells[..len];
-    let written = P::program(runner, &mut planes, (filter, size), cells, clip);
-    cell_by_cell(runner, &mut planes, (filter, size), cells, clip, written)
+    let written = P::program(backend, &mut planes, (filter, size), cells, clip);
+    cell_by_cell(backend, &mut planes, (filter, size), cells, clip, written)
 }
 
 /// The cells of a program whose bits `written` does not set, each through
 /// [`block::compound`] into every plane, and the bits of all stored cells.
-pub(super) fn cell_by_cell<R: SubpelRunner, P: CellSample>(
-    runner: R,
+pub(super) fn cell_by_cell<P: CellSample>(
+    backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, P>>; 2],
     (filter, size): (usize, usize),
     cells: &[Cell],
@@ -503,7 +484,7 @@ pub(super) fn cell_by_cell<R: SubpelRunner, P: CellSample>(
                 continue;
             };
             if block::compound(
-                runner,
+                backend,
                 [&views[0], &views[1]],
                 windows,
                 bounds,

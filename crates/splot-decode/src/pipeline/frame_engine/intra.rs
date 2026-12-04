@@ -19,7 +19,8 @@ use splot_recon::{BitDepth, CurrentFrameWorkspace, QmFrameLevels, ReconSample};
 use crate::bitstream::tile_payload::{FrameQmScope, FrameQuantizerDeltasScope};
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk};
 use crate::pipeline::{
-    deblock_quant_deltas, derive_tile_plan, ensure_runtime_limits, unsupported_at,
+    TileFactsKind, deblock_quant_deltas, derive_tile_plan_with, ensure_runtime_limits,
+    unsupported_at,
 };
 use crate::prediction::inter::{
     InterBlockDecodeOutput, InterReferenceState, decode_inter_blocks, effective_quantizer_deltas,
@@ -27,8 +28,8 @@ use crate::prediction::inter::{
 use crate::{DecodeOptions, DecodePlannedObu, Result};
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn walk_intra_frame<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(crate) fn walk_intra_frame<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     scratch: &mut crate::prediction::inter::InterDecodeScratch<T>,
     candidate: &DecodePlannedObu,
     bytes: crate::bitstream::byte_stream::SourceBytes<'_>,
@@ -70,7 +71,16 @@ pub(crate) fn walk_intra_frame<B: splot_core::simd::SimdBackend, T: ReconSample>
         .lossless_info
         .as_ref()
         .is_some_and(|lossless| lossless.allow_tcq);
-    let tile_plan = derive_tile_plan(candidate, bytes, sequence, &core, options)?;
+    let tile_plan = derive_tile_plan_with(
+        candidate,
+        bytes,
+        sequence,
+        &core,
+        options,
+        TileFactsKind::Intra,
+        None,
+        &mut scratch.payload,
+    )?;
     let tile_size = tile_plan
         .work_units()
         .iter()
@@ -91,7 +101,12 @@ pub(crate) fn walk_intra_frame<B: splot_core::simd::SimdBackend, T: ReconSample>
         bit_depth,
         sequence.general.chroma_format_idc,
     )?;
-    let workspace = CurrentFrameWorkspace::<T>::new_recycled(geometry.info())?; // § 7.11 writes every coded sample before any read
+    let mut recycled = scratch.pooled_planes();
+    let workspace = CurrentFrameWorkspace::<T>::new_recycled_from(
+        geometry.info(),
+        scratch.kernels(),
+        &mut recycled,
+    )?; // § 7.11 writes every coded sample before any read
 
     let reference = InterReferenceState::<T>::empty().map_err(|_| {
         unsupported_at(
@@ -109,7 +124,7 @@ pub(crate) fn walk_intra_frame<B: splot_core::simd::SimdBackend, T: ReconSample>
         frame_cdfs,
         filter_inputs,
         segment_ids,
-    } = decode_inter_blocks::<B, T>(
+    } = decode_inter_blocks::<T>(
         backend,
         scratch,
         tile_plan,

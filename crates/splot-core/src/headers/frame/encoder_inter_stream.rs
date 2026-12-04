@@ -287,14 +287,7 @@ pub fn build_inter_frame_header(
     {
         return Ok(header);
     }
-    let ref_frame_idx = ref_frame_idx.to_vec();
-    parse_inter_frame_header(
-        seq,
-        refs,
-        params,
-        (position, num_total_refs),
-        &ref_frame_idx,
-    )
+    parse_inter_frame_header(seq, refs, params, (position, num_total_refs), ref_frame_idx)
 }
 
 /// The switch frame `params` of `switch`: `PRIMARY_REF_NONE`, no
@@ -319,18 +312,21 @@ fn build_switch_frame_header(
     if params.leading {
         return Err(unsupported("a leading switch frame"));
     }
-    let map: Vec<u32> = if let Some(id) = switch.ras_long_term_id {
+    let ras_map: Vec<u32>;
+    let implicit_map;
+    let map = if let Some(id) = switch.ras_long_term_id {
         let bits = seq.long_term_frame_id_bits;
         if bits == 0 || id >= (1 << bits) - 1 {
             return Err(unsupported("ref_long_term_id"));
         }
         let (valid, ids) = (refs.ref_valid.unwrap_or(&[]), refs.ref_long_term_id);
-        (0..seq.num_ref_frames)
+        ras_map = (0..seq.num_ref_frames)
             .filter(|&slot| {
                 valid.get(slot as usize) == Some(&true)
                     && ids.and_then(|ids| ids.get(slot as usize)) == Some(&Some(id))
             })
-            .collect()
+            .collect();
+        ras_map.as_slice()
     } else {
         let default = build_inter_frame_header(
             seq,
@@ -343,12 +339,8 @@ fn build_switch_frame_header(
         )?;
         let inter = default.core.inter.ok_or(EncoderHeaderError::Incomplete)?;
         let count = inter.num_total_refs.unwrap_or(0) as usize;
-        inter
-            .ref_frame_idx
-            .into_iter()
-            .take(count)
-            .copied()
-            .collect()
+        implicit_map = inter.ref_frame_idx;
+        &implicit_map[..count.min(implicit_map.len())]
     };
     if map.is_empty() || map.len() > REFS_PER_FRAME {
         return Err(unsupported("a switch frame reference map"));
@@ -362,7 +354,7 @@ fn build_switch_frame_header(
         global_motion_predict: false,
         ..*params
     };
-    let header = parse_inter_frame_header(seq, refs, &params, (None, map.len() as u32), &map)?;
+    let header = parse_inter_frame_header(seq, refs, &params, (None, map.len() as u32), map)?;
     if header.core.refresh_frame_flags != Some(params.refresh_frame_flags) {
         return Err(unsupported("refresh_frame_flags of a RAS frame"));
     }
@@ -398,8 +390,25 @@ fn parse_inter_frame_header(
         (params.explicit_refs.is_some() || params.switch.is_some()).then_some(ref_frame_idx);
     let (bytes, bit_len) =
         inter_frame_header_bits(seq, params, map, (lr_refs, &gm), (weight_coded, explicit))?;
+    parse_encoded_header(seq, refs, params, params.tile_group_type(), bytes, |core| {
+        core.status == FrameHeaderParseStatus::InterHeaderComplete
+            && core.consumed_bits == bit_len
+            && core
+                .inter
+                .as_ref()
+                .is_some_and(|inter| !inter.ref_frame_idx.is_empty())
+    })
+}
+
+fn parse_encoded_header(
+    seq: &CoreSeqView,
+    refs: &FrameReferenceStateView<'_>,
+    params: &InterFrameParams,
+    obu_type: ObuType,
+    bytes: Vec<u8>,
+    complete: impl FnOnce(&FrameHeaderCore) -> bool,
+) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-    let obu_type = params.tile_group_type();
     let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(true))?;
     let mut core = init_core_from_prefix(&prefix, obu_type, true);
     let mfh = encoder_mfh_view(seq, params.tx.multi_frame_header);
@@ -412,18 +421,10 @@ fn parse_inter_frame_header(
         params.tlayer,
     )?;
     core.consumed_bits = reader.consumed_bits();
-    let has_reference = core
-        .inter
-        .as_ref()
-        .is_some_and(|inter| !inter.ref_frame_idx.is_empty());
-    if core.status != FrameHeaderParseStatus::InterHeaderComplete
-        || core.consumed_bits != bit_len
-        || !has_reference
-    {
+    if !complete(&core) {
         return Err(EncoderHeaderError::Incomplete);
     }
-    let bits =
-        RecordedFrameHeaderBits::record(&mut BitReader::new(&bytes, ByteOffset::new(0)), bit_len)?;
+    let bits = RecordedFrameHeaderBits::from_parsed_prefix(bytes, core.consumed_bits);
     Ok(EncodedFrameHeader {
         core,
         bits,
@@ -591,7 +592,6 @@ fn inter_frame_header_bits(
     let output = params.show_frame || params.implicit_output;
     write_film_grain_config(&mut w, seq, output, tx.grain_seed)?;
     let bit_len = w.bit_len();
-    w.align_to_byte();
     Ok((w.into_bytes(), bit_len))
 }
 
@@ -829,31 +829,9 @@ fn intra_header_from_head(
     let tail = (params.base_q_idx, params.tiles, output);
     write_intra_frame_tail(&mut w, seq, tail, &params.filters, params.tx)?;
     let bytes = w.into_bytes();
-    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-    let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(true))?;
-    let mut core = init_core_from_prefix(&prefix, obu_type, true);
-    let mfh = encoder_mfh_view(seq, params.tx.multi_frame_header);
-    parse_core_body_in_tlayer(
-        &mut reader,
-        &mut core,
-        seq,
-        mfh.as_ref(),
-        refs,
-        params.tlayer,
-    )?;
-    let bit_len = reader.consumed_bits();
-    core.consumed_bits = bit_len;
-    if core.status != FrameHeaderParseStatus::IntraHeaderComplete
-        || core.frame_type != Some(frame_type)
-    {
-        return Err(EncoderHeaderError::Incomplete);
-    }
-    let bits =
-        RecordedFrameHeaderBits::record(&mut BitReader::new(&bytes, ByteOffset::new(0)), bit_len)?;
-    Ok(EncodedFrameHeader {
-        core,
-        bits,
-        tlayer: params.tlayer,
+    parse_encoded_header(seq, refs, params, obu_type, bytes, |core| {
+        core.status == FrameHeaderParseStatus::IntraHeaderComplete
+            && core.frame_type == Some(frame_type)
     })
 }
 
@@ -957,12 +935,7 @@ fn write_group_tiles(
         .tile_info
         .as_ref()
         .ok_or(EncoderHeaderError::Incomplete)?;
-    let layout = TileGroupLayout::new(
-        tile_info.tile_cols,
-        tile_info.tile_rows,
-        tile_info.tile_cols_log2,
-        tile_info.tile_rows_log2,
-    );
+    let layout = TileGroupLayout::from(tile_info);
     write_tile_group_structure(payload, structure, layout)?;
     write_tile_group_payload(
         payload,
@@ -1089,40 +1062,18 @@ pub fn build_tip_output_frame_header(
     let bit_len = w.bit_len();
     w.write_trailing_bits(8 - bit_len % 8)?;
     let bytes = w.into_bytes();
-    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
     let obu_type = if params.leading {
         ObuType::LeadingTip
     } else {
         ObuType::RegularTip
     };
-    let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(true))?;
-    let mut core = init_core_from_prefix(&prefix, obu_type, true);
-    let mfh = encoder_mfh_view(seq, params.tx.multi_frame_header);
-    parse_core_body_in_tlayer(
-        &mut reader,
-        &mut core,
-        seq,
-        mfh.as_ref(),
-        refs,
-        params.tlayer,
-    )?;
-    core.consumed_bits = reader.consumed_bits();
-    let as_output = core
-        .inter
-        .as_ref()
-        .is_some_and(|inter| inter.tip_frame_mode == Some(TipFrameMode::AsOutput));
-    if core.status != FrameHeaderParseStatus::InterHeaderComplete
-        || core.consumed_bits != bit_len
-        || !as_output
-    {
-        return Err(EncoderHeaderError::Incomplete);
-    }
-    let bits =
-        RecordedFrameHeaderBits::record(&mut BitReader::new(&bytes, ByteOffset::new(0)), bit_len)?;
-    Ok(EncodedFrameHeader {
-        core,
-        bits,
-        tlayer: params.tlayer,
+    parse_encoded_header(seq, refs, params, obu_type, bytes, |core| {
+        core.status == FrameHeaderParseStatus::InterHeaderComplete
+            && core.consumed_bits == bit_len
+            && core
+                .inter
+                .as_ref()
+                .is_some_and(|inter| inter.tip_frame_mode == Some(TipFrameMode::AsOutput))
     })
 }
 

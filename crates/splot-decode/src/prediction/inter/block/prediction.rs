@@ -18,10 +18,7 @@ pub(super) fn sub8x8_chroma_disables_compound(
 /// § 7.11.3.1 `is_thin_4xn_nx4_block`: a block with a four-sample side whose
 /// long side reaches 16.
 fn is_thin_4xn_nx4_block(size: BlockSize) -> bool {
-    let (Ok(n4w), Ok(n4h)) = (size.num_4x4_wide(), size.num_4x4_high()) else {
-        return false;
-    };
-    let (width, height) = (n4w * 4, n4h * 4);
+    let (width, height) = (size.width_samples(), size.height_samples());
     width.min(height) == 4 && width.max(height) >= 16
 }
 
@@ -33,26 +30,19 @@ pub(super) fn placed_inter_block_at<B>(
     (n4w, n4h): (usize, usize),
     chroma_planes: bool,
     block: B,
-) -> Result<PlacedInterBlock<B>> {
+) -> PlacedInterBlock<B> {
     let luma_x = frontier.c * 4;
     let luma_y = frontier.r * 4;
     let luma_w = n4w * 4;
     let luma_h = n4h * 4;
     let chroma_ref = frontier.chroma_ref_geometry();
     let (chroma_luma_x, chroma_luma_y, chroma_luma_w, chroma_luma_h) = if frontier.has_chroma {
-        let chroma_n4w = chroma_ref
-            .size()
-            .num_4x4_wide()
-            .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
-        let chroma_n4h = chroma_ref
-            .size()
-            .num_4x4_high()
-            .map_err(|_| crate::DecodeHeaderStateError::InvalidBlockGeometry)?;
+        let chroma_size = chroma_ref.size();
         (
             chroma_ref.col() * 4,
             chroma_ref.row() * 4,
-            chroma_n4w * 4,
-            chroma_n4h * 4,
+            chroma_size.width_samples(),
+            chroma_size.height_samples(),
         )
     } else {
         (luma_x, luma_y, luma_w, luma_h)
@@ -69,7 +59,7 @@ pub(super) fn placed_inter_block_at<B>(
             frontier.has_chroma && chroma_ref.col() > tile_col_start,
         ),
     ];
-    Ok(PlacedInterBlock {
+    PlacedInterBlock {
         luma: [luma_x, luma_y, luma_w, luma_h].map(|v| v as u32),
         chroma_luma: [chroma_luma_x, chroma_luma_y, chroma_luma_w, chroma_luma_h].map(|v| v as u32),
         predict_chroma,
@@ -78,12 +68,12 @@ pub(super) fn placed_inter_block_at<B>(
         interintra_chroma: frontier.has_chroma && !mixed_offset_chroma,
         interintra_edges,
         block,
-    })
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn reconstruct_placed_inter_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
     placed: &PlacedInterBlock,
@@ -184,8 +174,8 @@ pub(super) fn reconstruct_placed_inter_block<B: splot_core::simd::SimdBackend, T
 /// current-frame reads, no refined motion) into `sink`: motion compensation,
 /// then residual add.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn reconstruct_pure_inter_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     placed: &PlacedInterBlock,
     residual_blocks: &[InterResidualBlock],
@@ -229,8 +219,8 @@ pub(super) fn reconstruct_pure_inter_block<B: splot_core::simd::SimdBackend, T: 
 /// unit into `units`, then `records` from it (§ 7.22), then with `predict`
 /// every plane from it into `sink`.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn predict_refined_inter_block<B: splot_core::simd::SimdBackend, T: ReconSample>(
-    backend: B,
+pub(super) fn predict_refined_inter_block<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     units: &mut mc::RefinedUnits,
     placed: &PlacedInterBlock,

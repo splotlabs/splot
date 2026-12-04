@@ -13,7 +13,8 @@ Options:
   -o, --output <OUTPUT>        Write the raw composite planes to this file. Use '-' for standard output
       --external-atlas <FILE>  Supply one length-framed atlas OBU from this file. Repeat for additional atlases
       --atlas-id <ATLAS_ID>    Select a global atlas by ID when several layouts apply to the same picture
+      --filter <FILTER>        Select the presentation resampling filter (any pic-scale ResamplingFunction name such as nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or catmull-rom) [default: nearest]
       --threads <THREADS>      Set the number of decoder threads [default: auto]
-      --max-bytes <MAX_BYTES>  Set separate byte limits for one decoded frame, all pending pictures, and the canvas with scratch. The compositor accepts pictures within a window of 32 input temporal units [default: 268435456]
+      --max-bytes <MAX_BYTES>  Set separate byte limits for one decoded frame, all pending pictures, and the compositor workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures within a window of 32 input temporal units [default: 268435456]
   -h, --help                   Print help
   -V, --version                Print version

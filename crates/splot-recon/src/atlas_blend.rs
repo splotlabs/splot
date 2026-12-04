@@ -23,8 +23,8 @@ pub trait AtlasSample: ReconSample {
     ///
     /// # Errors
     /// Returns a length error if the required texture or alpha samples are missing.
-    fn blend_atlas_row<B: SimdBackend>(
-        backend: B,
+    fn blend_atlas_row(
+        backend: SimdBackend,
         canvas: &mut [Self],
         texture: &[Self],
         alpha: AtlasAlphaRow<'_>,
@@ -37,8 +37,8 @@ pub trait AtlasSample: ReconSample {
     ///
     /// # Errors
     /// Returns an error for an empty source, invalid target coordinates, or an overflowing index.
-    fn nearest_atlas_row<B: SimdBackend>(
-        backend: B,
+    fn nearest_atlas_row(
+        backend: SimdBackend,
         out: &mut [Self],
         source: &[Self],
         width: u32,
@@ -48,8 +48,8 @@ pub trait AtlasSample: ReconSample {
 }
 
 impl<T: IntraLaneSample> AtlasSample for T {
-    fn blend_atlas_row<B: SimdBackend>(
-        backend: B,
+    fn blend_atlas_row(
+        backend: SimdBackend,
         canvas: &mut [T],
         texture: &[T],
         alpha: AtlasAlphaRow<'_>,
@@ -68,16 +68,15 @@ impl<T: IntraLaneSample> AtlasSample for T {
                 });
             }
         }
-        let narrow = backend.narrow();
-        narrow.vectorize(|| match alpha {
-            AtlasAlphaRow::Eight(row) => blend(narrow.token(), canvas, texture, row, 8),
-            AtlasAlphaRow::Ten(row) => blend(narrow.token(), canvas, texture, row, 10),
+        splot_core::with_simd!(backend, simd => match alpha {
+            AtlasAlphaRow::Eight(row) => blend(simd, canvas, texture, row, 8),
+            AtlasAlphaRow::Ten(row) => blend(simd, canvas, texture, row, 10),
         });
         Ok(())
     }
 
-    fn nearest_atlas_row<B: SimdBackend>(
-        backend: B,
+    fn nearest_atlas_row(
+        backend: SimdBackend,
         out: &mut [T],
         source: &[T],
         width: u32,
@@ -108,32 +107,52 @@ impl<T: IntraLaneSample> AtlasSample for T {
             out.copy_from_slice(&source[first as usize..][..out.len()]); // splot-copy-ok: place a native row in the presentation canvas
             return Ok(());
         }
-        let narrow = backend.narrow();
-        narrow.vectorize(|| {
-            let simd = narrow.token();
-            for (group, out) in out.chunks_mut(8).enumerate() {
-                let mut indices = [0; 8];
-                for (lane, index) in indices.iter_mut().take(out.len()).enumerate() {
-                    let x = first + (group * 8 + lane) as u32 * step;
-                    *index = (u64::from(x) * u64::from(source_width) / u64::from(width)) as usize;
+        splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+            if width == source_width && step == 2 {
+                let even_lo = u8x16::load_array(
+                    simd,
+                    [
+                        0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                    ],
+                );
+                let even_hi = u8x16::load_array(
+                    simd,
+                    [
+                        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 4, 5, 8, 9, 12, 13,
+                    ],
+                );
+                for (group, out) in out.chunks_mut(8).enumerate() {
+                    let start = first as usize + group * 16;
+                    let lo = load(simd, &source[start..]).bitcast::<u8x16<_>>();
+                    let hi = load(simd, source.get(start + 8..).unwrap_or(&[])).bitcast::<u8x16<_>>();
+                    let value = lo.swizzle_dyn_precise(even_lo) | hi.swizzle_dyn_precise(even_hi);
+                    store(simd, value.bitcast(), out);
                 }
-                let mut value = u8x16::splat(simd, 0);
-                let mut lane = 0;
-                while lane < out.len() {
-                    let start = indices[lane];
-                    let mut select = [0x80; 16];
-                    while lane < out.len() && indices[lane] - start < 8 {
-                        let byte = 2 * (indices[lane] - start) as u8;
-                        select[2 * lane] = byte;
-                        select[2 * lane + 1] = byte + 1;
-                        lane += 1;
+            } else {
+                for (group, out) in out.chunks_mut(8).enumerate() {
+                    let mut indices = [0; 8];
+                    for (lane, index) in indices.iter_mut().take(out.len()).enumerate() {
+                        let x = first + (group * 8 + lane) as u32 * step;
+                        *index = (u64::from(x) * u64::from(source_width) / u64::from(width)) as usize;
                     }
-                    let samples = load(simd, &source[start..]).bitcast::<u8x16<_>>();
-                    value |= samples.swizzle_dyn(u8x16::load_array(simd, select));
+                    let mut value = u8x16::splat(simd, 0);
+                    let mut lane = 0;
+                    while lane < out.len() {
+                        let start = indices[lane];
+                        let mut select = [0x80; 16];
+                        while lane < out.len() && indices[lane] - start < 8 {
+                            let byte = 2 * (indices[lane] - start) as u8;
+                            select[2 * lane] = byte;
+                            select[2 * lane + 1] = byte + 1;
+                            lane += 1;
+                        }
+                        let samples = load(simd, &source[start..]).bitcast::<u8x16<_>>();
+                        value |= samples.swizzle_dyn_precise(u8x16::load_array(simd, select));
+                    }
+                    store(simd, value.bitcast(), out);
                 }
-                store(simd, value.bitcast(), out);
             }
-        });
+        }));
         Ok(())
     }
 }
@@ -147,6 +166,7 @@ fn load<S: Simd, T: IntraLaneSample>(simd: S, source: &[T]) -> u16x8<S> {
     T::load8(simd, &padded)
 }
 
+/// For byte inputs the biased numerator is at most 65,408, so wrapping word arithmetic is exact.
 fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     simd: S,
     canvas: &mut [T],
@@ -154,22 +174,30 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     alpha: &[A],
     depth: u32,
 ) {
-    let alpha_max = 1 << depth;
-    let bias = u32x4::splat(simd, alpha_max / 2);
-    for ((out, foreground), mask) in canvas
-        .chunks_mut(8)
-        .zip(texture.chunks(8))
-        .zip(alpha.chunks(8))
-    {
-        let weights = load(simd, mask);
-        let inverse = u16x8::splat(simd, alpha_max as u16) - weights;
-        let (back_lo, back_hi) = load(simd, out).widening_mul(inverse);
-        let (front_lo, front_hi) = load(simd, foreground).widening_mul(weights);
-        let low = (back_lo + front_lo + bias) >> depth;
-        let high = (back_hi + front_hi + bias) >> depth;
-        let result = low.narrow(high);
-        store(simd, result, out);
-    }
+    splot_core::in_scope!(simd, {
+        let alpha_max = 1 << depth;
+        let bias = u32x4::splat(simd, alpha_max / 2);
+        for ((out, foreground), mask) in canvas
+            .chunks_mut(8)
+            .zip(texture.chunks(8))
+            .zip(alpha.chunks(8))
+        {
+            let weights = load(simd, mask);
+            let background = load(simd, out);
+            let front = load(simd, foreground);
+            let result = if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {
+                ((background << 8) + (front - background) * weights + u16x8::splat(simd, 128)) >> 8
+            } else {
+                let inverse = u16x8::splat(simd, alpha_max as u16) - weights;
+                let (back_lo, back_hi) = background.widening_mul(inverse);
+                let (front_lo, front_hi) = front.widening_mul(weights);
+                let low = (back_lo + front_lo + bias) >> depth;
+                let high = (back_hi + front_hi + bias) >> depth;
+                low.narrow(high)
+            };
+            store(simd, result, out);
+        }
+    });
 }
 
 fn store<S: Simd, T: IntraLaneSample>(simd: S, value: u16x8<S>, out: &mut [T]) {
@@ -200,18 +228,107 @@ mod tests {
 
     #[test]
     fn blend_matches_integer_oracle_for_all_tail_lengths() {
-        let alpha: Vec<u16> = (0..65).map(|x| (x * 157) % 1024).collect();
-        let texture: Vec<u16> = (0..33).map(|x| (x * 259 + 97) % 1024).collect();
-        baseline_simd!(simd => {
-                for width in 0..=texture.len() {
-                    let mut out = vec![1023; width];
-                    blend(simd, &mut out, &texture[..width], &alpha, 10);
-                    for (i, &sample) in out.iter().enumerate() {
-                        let a = u32::from(alpha[i]);
-                        let expected = ((1024 - a) * 1023 + a * u32::from(texture[i]) + 512) >> 10;
-                        assert_eq!(u32::from(sample), expected);
+        fn check<T: AtlasSample>(depth: u8, alpha_depth: u8) {
+            let backend = crate::test_backend();
+            let mask = (1_u16 << depth) - 1;
+            let alpha_max = 1_u32 << alpha_depth;
+            let mut random = 0x75ed_c04au32;
+            let mut next = || {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (random >> 16) as u16
+            };
+            let mut pixels = || {
+                (0..65)
+                    .map(|i| {
+                        let sample = match i % 8 {
+                            0 => 0,
+                            1 => mask,
+                            _ => next() & mask,
+                        };
+                        T::try_from_u16(sample).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initial = pixels();
+            let texture = pixels();
+            let alpha: Vec<_> = (0..65)
+                .map(|i| match i % 8 {
+                    2 => 0,
+                    3 => alpha_max as u16 - 1,
+                    _ => next() & (alpha_max as u16 - 1),
+                })
+                .collect();
+            let bytes: Vec<_> = alpha.iter().map(|&v| v as u8).collect();
+            for len in 0..=initial.len() {
+                let mut out = initial.clone();
+                let row = if alpha_depth == 8 {
+                    AtlasAlphaRow::Eight(&bytes[..len])
+                } else {
+                    AtlasAlphaRow::Ten(&alpha[..len])
+                };
+                T::blend_atlas_row(backend, &mut out[..len], &texture[..len], row).unwrap();
+                for (i, &sample) in out.iter().enumerate() {
+                    let bg = u32::from(initial[i].to_u16());
+                    let fg = u32::from(texture[i].to_u16());
+                    let a = u32::from(alpha[i]);
+                    let want = if i < len {
+                        ((alpha_max - a) * bg + a * fg + alpha_max / 2) >> alpha_depth
+                    } else {
+                        bg
+                    };
+                    assert_eq!(u32::from(sample.to_u16()), want);
+                }
+            }
+        }
+        for alpha_depth in [8, 10] {
+            check::<u8>(8, alpha_depth);
+            check::<u16>(10, alpha_depth);
+        }
+    }
+
+    #[test]
+    fn nearest_atlas_rows_match_scalar_coordinates_across_backends() {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+
+        fn check<T: AtlasSample>(backend: SimdBackend, mask: u16) {
+            let source: Vec<_> = (0..80u16)
+                .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
+                .collect();
+            let guard = T::try_from_u16(251).unwrap();
+            for width in [17u32, 80, 129] {
+                for step in [1u32, 2] {
+                    for first in [0u32, 1, 2, 7, 15] {
+                        for len in 0..=(width - first).div_ceil(step).min(33) as usize {
+                            let mut out = vec![guard; len + 2];
+                            T::nearest_atlas_row(
+                                backend,
+                                &mut out[1..=len],
+                                &source,
+                                width,
+                                first,
+                                step == 2,
+                            )
+                            .unwrap();
+                            assert_eq!(out[0].to_u16(), guard.to_u16());
+                            assert_eq!(out[len + 1].to_u16(), guard.to_u16());
+                            for (i, &got) in out[1..=len].iter().enumerate() {
+                                let x = first as usize + i * step as usize;
+                                assert_eq!(
+                                    got.to_u16(),
+                                    source[x * source.len() / width as usize].to_u16()
+                                );
+                            }
+                        }
                     }
                 }
-        });
+            }
+        }
+
+        for policy in [SimdPolicy::Auto, SimdPolicy::Sse2, SimdPolicy::Avx2] {
+            if let Ok(backend) = resolve_backend(policy) {
+                check::<u8>(backend.backend(), 255);
+                check::<u16>(backend.backend(), 1023);
+            }
+        }
     }
 }

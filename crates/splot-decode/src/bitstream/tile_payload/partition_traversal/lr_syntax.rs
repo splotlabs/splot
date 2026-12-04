@@ -112,8 +112,8 @@ pub(super) fn read_loop_restoration_for_call(
     let TilePartitionLoopRestorationState::Frame(lr) = frame.loop_restoration else {
         return Ok(());
     };
-    let w = call.b_size.num_4x4_wide()?;
-    let h = call.b_size.num_4x4_high()?;
+    let w = call.b_size.num_4x4_wide();
+    let h = call.b_size.num_4x4_high();
     let (plane_start, plane_end) = plane_range_for_tree_type(call.tree_type, frame.num_planes);
     for plane in plane_start..plane_end.min(3) {
         let tool = lr.plane_tool[plane];
@@ -327,8 +327,8 @@ pub(crate) fn superblock_lr_units(
     if call.b_size != frame.sb_size {
         return Ok(units);
     }
-    let w = call.b_size.num_4x4_wide()?;
-    let h = call.b_size.num_4x4_high()?;
+    let w = call.b_size.num_4x4_wide();
+    let h = call.b_size.num_4x4_high();
     let (plane_start, plane_end) = plane_range_for_tree_type(call.tree_type, frame.num_planes);
     for plane in plane_start..plane_end.min(3) {
         let tool = lr.plane_tool[plane];
@@ -380,16 +380,24 @@ pub(crate) fn pc_wiener_unit_source_blocks(
     Ok(activity.active_source_blocks)
 }
 
+fn read_lr_symbol(
+    cdfs: &mut super::cdf::TileCdfSubset,
+    selector: super::cdf::TileCdfSelector,
+    symbols: &mut SymbolDecoder<'_>,
+) -> Result<u8, TilePartitionTraversalError> {
+    let row = cdfs.row_mut(selector)?;
+    symbols
+        .read_symbol_u16(row)
+        .map(splot_core::symbol::Symbol::get)
+        .map_err(TilePartitionTraversalError::LoopRestorationSymbol)
+}
+
 fn read_pc_wiener_lr_unit(
     cdfs: &mut super::cdf::TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
 ) -> Result<LrUnitRestorationType, TilePartitionTraversalError> {
-    let use_pc_wiener = cdfs
-        .with_row_mut(super::cdf::TileCdfSelector::UsePcWiener, |row| {
-            symbols.read_symbol_u16(row)
-        })??
-        .get()
-        != 0;
+    let use_pc_wiener =
+        read_lr_symbol(cdfs, super::cdf::TileCdfSelector::UsePcWiener, symbols)? != 0;
     let restoration_type = if use_pc_wiener {
         LrUnitRestorationType::PcWiener
     } else {
@@ -407,13 +415,11 @@ fn read_switchable_lr_unit(
         .into_iter()
         .enumerate()
     {
-        let found = cdfs
-            .with_row_mut(
-                super::cdf::TileCdfSelector::FlexRestorationType { tool, plane },
-                |row| symbols.read_symbol_u16(row),
-            )??
-            .get()
-            != 0;
+        let found = read_lr_symbol(
+            cdfs,
+            super::cdf::TileCdfSelector::FlexRestorationType { tool, plane },
+            symbols,
+        )? != 0;
         if found {
             return Ok(restoration_type);
         }
@@ -432,12 +438,8 @@ fn read_wiener_ns_lr_unit(
     lr_activity: &mut WienerNsLrUnitActivity,
     limits: DecodeLimits,
 ) -> Result<LrUnitRestorationType, TilePartitionTraversalError> {
-    let use_wiener_ns = cdfs
-        .with_row_mut(super::cdf::TileCdfSelector::UseWienerNs, |row| {
-            symbols.read_symbol_u16(row)
-        })??
-        .get()
-        != 0;
+    let use_wiener_ns =
+        read_lr_symbol(cdfs, super::cdf::TileCdfSelector::UseWienerNs, symbols)? != 0;
     let restoration_type = if use_wiener_ns {
         LrUnitRestorationType::WienerNonsep
     } else {
@@ -510,11 +512,7 @@ pub(super) fn read_wiener_ns_unit_filter(
     let ref_coeffs = state.bank[plane][ref_index];
     let subset = read_wiener_ns_subset_symbol(plane, cdfs, symbols)?;
     let wiener_ns_uv_sym = if plane > 0 && subset > 0 {
-        cdfs.with_row_mut(super::cdf::TileCdfSelector::WienerNsUvSym, |row| {
-            symbols.read_symbol_u16(row)
-        })??
-        .get()
-            != 0
+        read_lr_symbol(cdfs, super::cdf::TileCdfSelector::WienerNsUvSym, symbols)? != 0
     } else {
         false
     };
@@ -586,13 +584,14 @@ fn read_wiener_ns_subset_symbol(
     };
     let mut subset = 0usize;
     while subset < num_subsets.saturating_sub(1) {
-        let wiener_ns_length = cdfs.with_row_mut(
+        let wiener_ns_length = read_lr_symbol(
+            cdfs,
             super::cdf::TileCdfSelector::WienerNsLength {
                 plane_ctx: plane.min(1),
             },
-            |row| symbols.read_symbol_u16(row),
-        )??;
-        if wiener_ns_length.get() == 0 {
+            symbols,
+        )?;
+        if wiener_ns_length == 0 {
             break;
         }
         subset = checked_add("wiener_ns_subset", subset, 1)?;
@@ -659,11 +658,11 @@ fn read_wiener_ns_4part_wref(
     cdfs: &mut super::cdf::TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
 ) -> Result<usize, TilePartitionTraversalError> {
-    let wiener_ns_base = cdfs
-        .with_row_mut(super::cdf::TileCdfSelector::WienerNsBase, |row| {
-            symbols.read_symbol_u16(row)
-        })??
-        .get() as usize;
+    let wiener_ns_base = usize::from(read_lr_symbol(
+        cdfs,
+        super::cdf::TileCdfSelector::WienerNsBase,
+        symbols,
+    )?);
     let nsymb_bits = usize::from(k);
     let part_bits = [
         checked_sub("wiener_ns_4part_bits", nsymb_bits, 3)?,

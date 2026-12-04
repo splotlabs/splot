@@ -496,7 +496,7 @@ impl Search<'_> {
         let format = off.info().pixel_format();
         let shift = format.subsampling_x().max(format.subsampling_y());
         let original = best.params;
-        if !units_fit_tiles(&self.header(&best.params)?, chroma_size << shift) {
+        if !units_fit_tiles(self.first_pass, chroma_size << shift) {
             return Ok(best);
         }
         if best.lr_on.is_empty() {

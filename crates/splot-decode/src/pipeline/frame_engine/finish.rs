@@ -83,19 +83,21 @@ impl FilterSinkSetup {
         info: splot_recon::DecodedFrameInfo,
         plane_sizes: [Option<splot_recon::PlaneSize>; 3],
         filter_inputs: InterFilterInputs,
+        lossless_grid: Option<crate::filters::lossless::LosslessBlockGrid>,
         core: Arc<FrameHeaderCore>,
         progress: Arc<FrameProgress<T>>,
     ) -> Result<(
         crate::filters::wienerns_lr::recon::OwnedFilterSetup<T>,
         DeblockQuantDeltas,
     )> {
-        let sink = WienerNsLrReconSink::for_deferred_filtering(
+        let mut sink = WienerNsLrReconSink::for_deferred_filtering(
             info,
             plane_sizes,
             self.luma_width,
             self.luma_height,
             self.bit_depth,
         );
+        sink.set_lossless_grid(lossless_grid);
         let (sink, disable_loopfilters_across_tiles, deblock_quant_deltas) =
             self.fill_sink(sink, filter_inputs);
         let setup = sink.into_owned_filter_setup_published(
