@@ -278,7 +278,7 @@ mod tests {
                 state ^= state << 5;
                 (state % (u32::from(max_row) + 1)) as u16
             };
-            let mut tops: Vec<u16> = rows.to_vec();
+            let mut tops: Vec<u16> = rows.to_vec(); // splot-copy-ok: test rows extended with random samples
             tops.extend((0..64).map(|_| random()));
             for v in 0..16u16 {
                 for (index, &top) in tops.iter().enumerate() {
