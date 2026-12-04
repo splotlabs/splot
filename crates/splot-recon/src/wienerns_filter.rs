@@ -1358,6 +1358,7 @@ where
     T::try_from_u16(value as u16)
 }
 
+#[cfg(test)]
 pub(super) fn validated_source_sample<T, F>(
     source_sample: &mut F,
     x: isize,

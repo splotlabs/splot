@@ -370,7 +370,7 @@ pub(crate) fn lr_source_blocks_by_plane(
     (blocks, [y_end, u_end])
 }
 
-fn clipped_lr_source_block(
+pub(crate) fn clipped_lr_source_block(
     block: &WienerNsLrSourceBlock,
     plane_width: usize,
     plane_height: usize,

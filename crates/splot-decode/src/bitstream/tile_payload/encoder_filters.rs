@@ -515,6 +515,16 @@ pub struct LrUnit {
     pub col: usize,
 }
 
+/// One block of a restoration unit: the plane samples it filters and the
+/// § 7.20.2 bounds (`LumaStartX` to `LumaStripeEndY`) its source samples obey.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LrSourceBlock {
+    /// The filtered samples, in plane coordinates.
+    pub rect: PlaneRect,
+    /// The source bounds of the block's stripe.
+    pub bounds: splot_recon::LoopRestorationSourceBounds,
+}
+
 /// The restoration-unit layout of one tile of a frame. A `RESTORE_WIENER_NONSEP`
 /// or `RESTORE_SWITCHABLE` plane must code `frame_filters_on = 1`, so a unit codes
 /// its type only.
@@ -600,6 +610,46 @@ impl LrLayout {
             .map(|block| {
                 PlaneRect::new(block.x, block.y, block.width, block.height)
                     .map_err(rule("restoration unit"))
+            })
+            .collect()
+    }
+
+    /// The blocks a unit of the tile filters in a frame `info`, clipped to its
+    /// coded size, each with the § 7.20.2 source bounds of its stripe, as the
+    /// decoder's restoration reads them.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a unit outside the tile or a block
+    /// outside the frame.
+    pub fn unit_sources(
+        &self,
+        unit: LrUnit,
+        info: splot_recon::DecodedFrameInfo,
+    ) -> Result<Vec<LrSourceBlock>> {
+        let luma = info.coded_luma_size();
+        let format = info.pixel_format();
+        let (sub_x, sub_y) = match unit.plane {
+            0 => (0, 0),
+            _ => (format.subsampling_x(), format.subsampling_y()),
+        };
+        self.source_blocks(unit, LrUnitType::PcWiener)?
+            .into_iter()
+            .map(|block| {
+                let block = crate::filters::wienerns_lr::recon::clipped_lr_source_block(
+                    &block,
+                    luma.width().div_ceil(1 << sub_x),
+                    luma.height().div_ceil(1 << sub_y),
+                    luma.width(),
+                    luma.height(),
+                )
+                .map_err(rule("restoration unit"))?;
+                Ok(LrSourceBlock {
+                    rect: PlaneRect::new(block.x, block.y, block.width, block.height)
+                        .map_err(rule("restoration unit"))?,
+                    bounds: crate::filters::wienerns_lr::wienerns_lr_source_block_bounds(
+                        &block, sub_x, sub_y,
+                    ),
+                })
             })
             .collect()
     }

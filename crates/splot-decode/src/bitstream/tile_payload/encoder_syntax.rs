@@ -107,18 +107,15 @@ pub use warp::{
 mod filters;
 mod gdf;
 pub use filters::{
-    CcsoBlockMap, CcsoGrid, CdefIndexMap, CdefSlot, FilterRecorder, LrLayout, LrSymbol, LrUnit,
-    LrUnitType, PcWienerClassMap, apply_loop_filters, ccso_offset, ccso_taps, cdef_unit_grid,
-    merge_tiles, pc_wiener_cell_classes,
+    CcsoBlockMap, CcsoGrid, CdefIndexMap, CdefSlot, FilterRecorder, LrLayout, LrSourceBlock,
+    LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, apply_loop_filters, ccso_offset, ccso_taps,
+    cdef_unit_grid, merge_tiles, pc_wiener_cell_classes,
 };
 pub use gdf::{GdfBlockMap, GdfFlags, GdfGrid, gdf_errors};
 /// The first tap `(dy, dx, coeff_index)` of each § 7.20.3 luma pair; the partner is `(-dy, -dx)`.
 pub use splot_recon::WIENER_NS_CONFIG_Y_PAIRS;
-/// The § 7.20.3 chroma taps `(dy, dx, coeff_index)` and their luma samples.
-pub use splot_recon::{
-    WIENER_NS_CONFIG_UV, pc_wiener_filter_set_index, pc_wiener_subclass_table,
-    wiener_ns_chroma_luma_plane,
-};
+/// The § 7.20.3 chroma taps `(dy, dx, coeff_index)`.
+pub use splot_recon::{WIENER_NS_CONFIG_UV, pc_wiener_filter_set_index, pc_wiener_subclass_table};
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
