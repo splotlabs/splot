@@ -71,8 +71,17 @@ pub struct FilmGrainScalingPoint {
     pub scaling: u32,
 }
 
-/// Parsed `film_grain_model()` syntax (AV2 v1.0.0 § 5.18.10.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl FilmGrainScalingPoint {
+    /// The point `(value, scaling)`.
+    #[must_use]
+    pub const fn new(value: u32, scaling: u32) -> Self {
+        Self { value, scaling }
+    }
+}
+
+/// Parsed `film_grain_model()` syntax (AV2 v1.0.0 § 5.18.10.2); the default
+/// has every field 0, empty or absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FilmGrainModel {
     /// `chroma_scaling_from_luma` (`f(1)`; forced `0` when monochrome).

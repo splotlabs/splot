@@ -157,27 +157,31 @@ pub struct InterFrameParams {
     pub switch: Option<SwitchFrameParams>,
 }
 
-/// The switch-frame fields of an [`InterFrameParams`] (§ 5.18.2).
+/// The switch-frame mode of an [`InterFrameParams`] (§ 5.18.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SwitchFrameParams {
-    /// `restricted_prediction_switch`; the builder refuses `true`.
-    pub restricted_prediction_switch: bool,
-    /// `Some(id)` codes `OBU_RAS_FRAME` with the one `ref_long_term_id` `id`:
-    /// its map references the valid slots that hold `id`, and every other
-    /// slot is refreshed (§ 7.4.5). `None` codes `OBU_SWITCH` over the
-    /// default map (§ 7.7) with `refresh_frame_flags` coded in full.
-    pub ras_long_term_id: Option<u32>,
+pub enum SwitchFrameParams {
+    /// `OBU_SWITCH` with `restricted_prediction_switch = 0` over the default
+    /// map (§ 7.7) with `refresh_frame_flags` coded in full.
+    #[default]
+    Switch,
+    /// `OBU_SWITCH` with `restricted_prediction_switch = 1`: `refs` already
+    /// holds the restricted references (§ 5.18.2).
+    Restricted,
+    /// `OBU_RAS_FRAME` with the one `ref_long_term_id` (§ 7.4.5): its map
+    /// references the valid slots that hold the id, and every other slot is
+    /// refreshed.
+    Ras {
+        /// The one `ref_long_term_id` carried by `OBU_RAS_FRAME`.
+        long_term_id: u32,
+    },
 }
 
 impl InterFrameParams {
     /// The tile-group OBU type of the frame (§ 5.2.1).
     const fn tile_group_type(&self) -> ObuType {
         match self.switch {
-            Some(SwitchFrameParams {
-                ras_long_term_id: Some(_),
-                ..
-            }) => ObuType::RasFrame,
-            Some(_) => ObuType::Switch,
+            Some(SwitchFrameParams::Ras { .. }) => ObuType::RasFrame,
+            Some(SwitchFrameParams::Switch | SwitchFrameParams::Restricted) => ObuType::Switch,
             None if self.leading => ObuType::LeadingTileGroup,
             None => ObuType::RegularTileGroup,
         }
@@ -222,8 +226,8 @@ pub struct EncodedFrameHeader {
 /// Returns [`EncoderHeaderError`] for a zero or too-wide `base_q_idx`, a
 /// single-picture view, `filters` the sequence cannot carry, bits that do not
 /// parse to a complete inter header with `refs`, `refs` without a valid slot,
-/// or a switch frame it cannot code (`restricted_prediction_switch = 1`, a leading
-/// frame, or a RAS frame without its long-term reference).
+/// or a switch frame it cannot code (a leading frame, or a RAS frame without
+/// its long-term reference).
 pub fn build_inter_frame_header(
     seq: &CoreSeqView,
     refs: &FrameReferenceStateView<'_>,
@@ -300,10 +304,9 @@ pub fn build_inter_frame_header(
 /// `use_ref_frame_mvs`, no TIP, and the explicit map of § 5.18.2.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for `restricted_prediction_switch = 1`, a
-/// leading switch frame, a RAS frame in a sequence without long-term ids, an
-/// id that is not in a valid slot, or `refresh_frame_flags` other than the
-/// ones a RAS frame derives.
+/// Returns [`EncoderHeaderError`] for a leading switch frame, a RAS frame in a
+/// sequence without long-term ids, an id that is not in a valid slot, or
+/// `refresh_frame_flags` other than the ones a RAS frame derives.
 #[cold]
 #[inline(never)]
 fn build_switch_frame_header(
@@ -312,15 +315,12 @@ fn build_switch_frame_header(
     params: &InterFrameParams,
     switch: SwitchFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if switch.restricted_prediction_switch {
-        return Err(unsupported("restricted_prediction_switch = 1"));
-    }
     if params.leading {
         return Err(unsupported("a leading switch frame"));
     }
     let ras_map: Vec<u32>;
     let implicit_map;
-    let map = if let Some(id) = switch.ras_long_term_id {
+    let map = if let SwitchFrameParams::Ras { long_term_id: id } = switch {
         let bits = seq.long_term_frame_id_bits;
         if bits == 0 || id >= (1 << bits) - 1 {
             return Err(unsupported("ref_long_term_id"));
@@ -473,8 +473,10 @@ fn inter_frame_header_bits(
         return Err(unsupported("forced screen content tools"));
     }
     match params.switch {
-        Some(switch) if switch.ras_long_term_id.is_some() => {}
-        Some(_) => w.write_bits(params.refresh_frame_flags, seq.num_ref_frames)?,
+        Some(SwitchFrameParams::Ras { .. }) => {}
+        Some(SwitchFrameParams::Switch | SwitchFrameParams::Restricted) => {
+            w.write_bits(params.refresh_frame_flags, seq.num_ref_frames)?;
+        }
         None => write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?,
     }
     write_explicit_ref_map(&mut w, seq, explicit, params.switch.is_none())?;
@@ -1182,113 +1184,39 @@ fn write_tip_weight(w: &mut BitWriter, weight: u8, coded: bool) -> Result<(), En
     }
 }
 
-/// One piecewise-linear `film_grain_model()` scaling function (§ 5.18.10.2):
-/// at most [`Self::MAX_POINTS`] `(point value, scaling)` pairs with strictly
-/// increasing values.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GrainScaling(Vec<(u8, u8)>);
-
-impl GrainScaling {
-    /// The largest `num_*_points` (§ 6.17.10.2).
-    pub const MAX_POINTS: usize = 14;
-
-    /// Checks `points` against the § 6.17.10.2 point rules.
-    ///
-    /// # Errors
-    /// Returns [`EncoderHeaderError`] for more than [`Self::MAX_POINTS`]
-    /// points or values that do not increase.
-    pub fn new(points: Vec<(u8, u8)>) -> Result<Self, EncoderHeaderError> {
-        if points.len() > Self::MAX_POINTS || points.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(unsupported("film grain scaling points"));
-        }
-        Ok(Self(points))
-    }
-
-    /// The `(point value, scaling)` pairs.
-    #[must_use]
-    pub fn points(&self) -> &[(u8, u8)] {
-        &self.0
-    }
-
-    /// Whether the function has no points (the plane gets no grain).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// The `film_grain_model()` (§ 5.18.10.2) of the encoder for `chroma`: the
-/// `[Y, Cb, Cr]` scaling functions, `grain_scaling_minus_8 = 0`,
-/// `ar_coeff_lag = 0` with zero coefficients, and each chroma scaling indexed
-/// by its own sample (`*_mult = 192`, `*_luma_mult = 128`, `*_offset = 256`).
-///
-/// # Errors
-/// Returns [`EncoderHeaderError`] for chroma points in a monochrome model, or
-/// 4:2:0 chroma with points in one of Cb and Cr only (§ 6.17.10.2).
-pub fn encoder_film_grain_model(
-    chroma: ChromaFormatIdc,
-    [y, cb, cr]: [&GrainScaling; 3],
-) -> Result<FilmGrainModel, EncoderHeaderError> {
-    let monochrome = chroma.is_monochrome();
-    if (monochrome && !(cb.is_empty() && cr.is_empty()))
-        || (chroma == ChromaFormatIdc::Yuv420 && cb.is_empty() != cr.is_empty())
-    {
-        return Err(unsupported("film grain chroma points"));
-    }
-    let points = |points: &GrainScaling| {
-        let points: Vec<FilmGrainScalingPoint> = points
-            .points()
-            .iter()
-            .map(|&(value, scaling)| FilmGrainScalingPoint {
-                value: value.into(),
-                scaling: scaling.into(),
-            })
-            .collect();
-        u8::try_from(points.len())
-            .map(|count| (count, points))
-            .map_err(|_| unsupported("film grain scaling points"))
-    };
-    let (num_y_points, point_y) = points(y)?;
-    let (num_cb_points, point_cb) = points(cb)?;
-    let (num_cr_points, point_cr) = points(cr)?;
-    let chroma_coeffs = |num: u8| vec![0; usize::from(num > 0 && num_y_points > 0)];
-    Ok(FilmGrainModel {
-        chroma_scaling_from_luma: false,
-        num_y_points,
-        point_y,
-        num_cb_points,
-        point_cb,
-        num_cr_points,
-        point_cr,
-        grain_scaling_minus_8: 0,
-        ar_coeff_lag: 0,
-        ar_coeffs_y: Vec::new(),
-        ar_coeffs_cb: chroma_coeffs(num_cb_points),
-        ar_coeffs_cr: chroma_coeffs(num_cr_points),
-        ar_coeff_shift_minus_6: 0,
-        grain_scale_shift: 0,
-        cb_mult: (num_cb_points > 0).then_some(192),
-        cb_luma_mult: (num_cb_points > 0).then_some(128),
-        cb_offset: (num_cb_points > 0).then_some(256),
-        cr_mult: (num_cr_points > 0).then_some(192),
-        cr_luma_mult: (num_cr_points > 0).then_some(128),
-        cr_offset: (num_cr_points > 0).then_some(256),
-        overlap_flag: false,
-        clip_to_restricted_range: false,
-        mc_identity: false,
-        film_grain_block_size: false,
-    })
-}
+/// The largest `num_*_points` of a scaling function (§ 6.17.10.2).
+pub const MAX_FILM_GRAIN_POINTS: usize = 14;
 
 /// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in slot 0 for
-/// `chroma`.
+/// `chroma`. The § 6.17.10.2 conformance rules of an encoder model are checked
+/// here: at most [`MAX_FILM_GRAIN_POINTS`] points per scaling function with
+/// strictly increasing values under 256, and 4:2:0 chroma points in both or
+/// neither of Cb and Cr; the writer checks the syntax gates.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a model the OBU cannot code.
+/// Returns [`EncoderHeaderError`] for a model that breaks those rules or that
+/// the OBU cannot code.
 pub fn encode_film_grain_obu(
     chroma: ChromaFormatIdc,
     model: &FilmGrainModel,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let conforms = |points: &[FilmGrainScalingPoint]| {
+        points.len() <= MAX_FILM_GRAIN_POINTS
+            && points.last().is_none_or(|point| point.value < 256)
+            && points.windows(2).all(|pair| pair[0].value < pair[1].value)
+    };
+    if ![&model.point_y, &model.point_cb, &model.point_cr]
+        .iter()
+        .all(|points| conforms(points))
+        || (chroma.is_monochrome()
+            && (!model.point_cb.is_empty()
+                || !model.point_cr.is_empty()
+                || model.chroma_scaling_from_luma))
+        || (chroma == ChromaFormatIdc::Yuv420
+            && model.point_cb.is_empty() != model.point_cr.is_empty())
+    {
+        return Err(unsupported("film grain scaling points"));
+    }
     let (sub_x, sub_y) = chroma.subsampling();
     let obu = FilmGrainObu {
         update_flags: 1,
@@ -1589,10 +1517,14 @@ fn write_switch_head(
     seq: &CoreSeqView,
     switch: SwitchFrameParams,
 ) -> Result<(), EncoderHeaderError> {
-    w.write_flag(switch.restricted_prediction_switch)?;
-    if let Some(id) = switch.ras_long_term_id {
-        w.write_bits(1, 3)?; // num_key_ref_frames
-        w.write_bits(id, seq.long_term_frame_id_bits)?; // ref_long_term_id
+    match switch {
+        SwitchFrameParams::Switch => w.write_flag(false)?,
+        SwitchFrameParams::Restricted => w.write_flag(true)?,
+        SwitchFrameParams::Ras { long_term_id } => {
+            w.write_flag(false)?;
+            w.write_bits(1, 3)?; // num_key_ref_frames
+            w.write_bits(long_term_id, seq.long_term_frame_id_bits)?; // ref_long_term_id
+        }
     }
     Ok(())
 }

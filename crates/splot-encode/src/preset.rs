@@ -356,8 +356,10 @@ pub struct PresetParams {
     /// key frame by its long-term id, which no frame evicts. `1` needs
     /// `long_term_id_bits > 0` and a keyint of at most 256. Random access at
     /// a RAS frame needs that key frame from external means (§ 7.3.9.1); the
-    /// encoder does not write the copy. Needs `switch_frames > 0`. `0` in
-    /// every row.
+    /// encoder does not write the copy. `2` codes `OBU_SWITCH` with
+    /// `restricted_prediction_switch = 1`: later frames read only the samples
+    /// of the frames before it. Needs `switch_frames > 0`. `0` in every
+    /// row.
     pub switch_type: u8,
     /// `max_tlayer_id` (§ 5.4.1), `0..=3`: a frame at mini-GOP depth `d`
     /// codes `obu_tlayer_id = min(d, max_tlayer_id)` (§ 5.2.2), so dropping
@@ -1315,16 +1317,27 @@ impl PresetParams {
             " (above 0 needs long_term_id_bits = 0: closed-loop long-term slots stay \
              valid after an open-loop key frame in sequential decoding only)",
         )?;
+        let ras_refused = self.switch_type == 1 && self.long_term_id_bits == 0;
         check(
             "switch_type",
             self.switch_type,
-            PresetIntegerRange::new(
-                0,
-                i32::from(self.switch_frames > 0 && self.long_term_id_bits > 0),
-            ),
-            " (above 0 needs switch_frames > 0; 1, a RAS frame, needs long_term_id_bits > 0 \
-             for the key frame's id, so open_loop_key > 0 refuses it)",
-        )?;
+            PresetIntegerRange::new(0, if self.switch_frames > 0 { 2 } else { 0 }),
+            " (above 0 needs switch_frames > 0)",
+        )
+        .and(check(
+            "switch_type",
+            self.switch_type,
+            PresetIntegerRange::new(0, if ras_refused { 0 } else { 2 }),
+            " (1, a RAS frame, needs long_term_id_bits > 0 for the key frame's id, so \
+             open_loop_key > 0 refuses it)",
+        ))?;
+        let switch_kind = crate::gop::SwitchKind::from_preset(self.switch_type).map_err(|_| {
+            PresetError::OutOfRange {
+                field: "switch_type",
+                value: self.switch_type.into(),
+                allowed: "0..=2".to_owned(),
+            }
+        })?;
         for mini_gop in [self.mini_gop_size, self.bitrate_mini_gop_size] {
             let slots = match self.num_ref_frames {
                 0 => 8,
@@ -1334,7 +1347,7 @@ impl PresetParams {
                 let mut probe = crate::gop::GopPlanner::new(core::num::NonZeroU32::MAX, mini_gop)
                     .with_ref_slots(slots)
                     .with_max_tlayer_id(max_tlayer_id)
-                    .with_switch_frames(self.switch_frames, self.switch_type);
+                    .with_switch_frames(self.switch_frames, switch_kind);
                 (0..plans).all(|_| {
                     let len = probe.next_len(usize::MAX, true).unwrap_or(1);
                     probe.plan(len).is_ok()
@@ -1826,7 +1839,7 @@ preset_table! {
         open_loop_key:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code the layer-0 frame of every nth mini-GOP as a switch frame. Zero disables switch frames." [0, 255]
         switch_frames:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
-        "Select the switch frame type: 0 codes OBU_SWITCH, 1 codes OBU_RAS_FRAME. Requires switch_frames above zero; 1 requires long_term_id_bits above zero and a keyint of at most 256. Random access at a RAS frame needs the key frame from external means; the encoder does not write that copy." [0, 1]
+        "Select the switch frame type: 0 codes OBU_SWITCH, 1 codes OBU_RAS_FRAME, 2 codes OBU_SWITCH with restricted_prediction_switch. Requires switch_frames above zero; 1 requires long_term_id_bits above zero and a keyint of at most 256. Random access at a RAS frame needs the key frame from external means; the encoder does not write that copy." [0, 2]
         switch_type:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Highest temporal layer: mini-GOP depths above it share it. Zero codes one layer. Requires implicit_output and keyint of at most 255." [0, 3]
         max_tlayer_id:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],

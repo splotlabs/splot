@@ -580,7 +580,7 @@ fn coded_frames(mut planner: GopPlanner, frames: u64) -> Vec<GopFrame> {
 fn every_second_mini_gop_opens_with_a_switch_frame() {
     let planner = GopPlanner::new(NonZeroU32::new(24).unwrap(), 4)
         .with_intra_only(1)
-        .with_switch_frames(2, 0);
+        .with_switch_frames(2, SwitchKind::Switch);
     let frames = coded_frames(planner, 24);
     let shown = |pick: fn(&GopFrame) -> bool| -> Vec<u64> {
         frames
@@ -604,7 +604,8 @@ fn every_second_mini_gop_opens_with_a_switch_frame() {
 /// slot.
 #[test]
 fn ras_frames_keep_only_the_key_frame() {
-    let planner = GopPlanner::new(NonZeroU32::new(24).unwrap(), 4).with_switch_frames(2, 1);
+    let planner =
+        GopPlanner::new(NonZeroU32::new(24).unwrap(), 4).with_switch_frames(2, SwitchKind::Ras);
     let frames = coded_frames(planner, 30);
     let ras: Vec<usize> = (0..frames.len())
         .filter(|&at| frames[at].switch == Some(SwitchKind::Ras))
@@ -710,4 +711,67 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
             }
         }
     }
+}
+
+/// With `switch_type = 2`, with SEF or implicit output (and temporal layers
+/// up to 2), the switch frame of every second mini-GOP is the
+/// first frame of its plan after a key frame alone, finds no hidden frame
+/// waiting for output, makes every held slot restricted and restarts
+/// `OrderHint` at the frame before its mini-GOP, so the order hints stay
+/// under 256 past display index 256 of one key interval. No frame takes a
+/// restricted slot as its primary reference.
+#[test]
+fn restricted_switch_frames_restart_the_order_hint() {
+    for (mini_gop_size, implicit) in [1u8, 4, 16]
+        .into_iter()
+        .flat_map(|size| [(size, false), (size, true)])
+    {
+        let mut planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), mini_gop_size)
+            .with_switch_frames(2, SwitchKind::Restricted)
+            .with_implicit_output(implicit)
+            .with_max_tlayer_id(if implicit { 2 } else { 0 });
+        let (mut queued, mut base, mut switches) = (400, 0, 0);
+        let mut restricted = [false; MAX_REF_SLOTS];
+        while let Some(len) = planner.next_len(queued, true) {
+            queued -= len;
+            let held = planner.slots;
+            let anchor = planner.next_display().saturating_sub(1);
+            let steps = planner.plan(len).unwrap();
+            for (at, step) in steps.iter().enumerate() {
+                let GopStep::Code(frame) = *step else {
+                    continue;
+                };
+                let case = format!(
+                    "mini-GOP {mini_gop_size} implicit {implicit} frame {}",
+                    frame.display_index
+                );
+                if frame.frame_type == FrameType::Key {
+                    (base, restricted) = (frame.display_index, [false; MAX_REF_SLOTS]);
+                }
+                if frame.switch.is_some() {
+                    assert_eq!(frame.switch, Some(SwitchKind::Restricted), "{case}");
+                    assert_eq!(at, 0, "{case}");
+                    assert!(held.iter().flatten().all(|slot| !slot.awaiting_show));
+                    (base, restricted, switches) = (anchor, [true; MAX_REF_SLOTS], switches + 1);
+                }
+                assert_eq!(
+                    u64::from(frame.order_hint),
+                    frame.display_index - base,
+                    "{case}"
+                );
+                assert!(frame.order_hint < 256, "{case}");
+                if let Some(slot) = frame.primary_slot {
+                    assert!(!restricted[slot as usize], "{case}");
+                }
+                for (slot, flag) in restricted.iter_mut().enumerate() {
+                    *flag &= frame.refresh_frame_flags >> slot & 1 == 0;
+                }
+            }
+        }
+        assert!(
+            switches >= 12,
+            "mini-GOP {mini_gop_size}: {switches} switches"
+        );
+    }
+    assert!(SwitchKind::from_preset(3).is_err());
 }

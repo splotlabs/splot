@@ -223,6 +223,21 @@ impl EncoderReferences {
         self.settle()
     }
 
+    /// Marks every slot of embedded layer 0 as a restricted reference before
+    /// an `OBU_SWITCH` with `restricted_prediction_switch = 1` codes, as the
+    /// decoder marks them at its header (§ 5.18.2).
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when the reference state does not settle.
+    #[cold]
+    #[inline(never)]
+    pub fn restrict_for_switch(&mut self) -> Result<()> {
+        let presence = self.sequence.general.mlayer_dependency_map.presence_map();
+        self.buffer
+            .restrict_references_for_switch(EmbeddedLayerId::from_bits(0), &presence);
+        self.settle()
+    }
+
     /// Records a show-existing frame of `slot` with OBU type `obu_type`
     /// (`OBU_REGULAR_SEF` or `OBU_LEADING_SEF`) in its own temporal unit
     /// (§ 7.21): with `derive_sef_order_hint = 1` when `derive`, else with an

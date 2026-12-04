@@ -7,8 +7,8 @@ use crate::headers::frame::GmType;
 use crate::headers::frame::global_motion::DEFAULT_WARP_PARAMS;
 use crate::headers::frame::{
     CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, EncoderStreamParams, EncoderToolFlags,
-    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, SeqTiles, TxMode,
-    build_encoder_sequence_header, parse_frame_header_core,
+    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, RESTRICTED_ORDER_HINT,
+    SeqTiles, TxMode, build_encoder_sequence_header, parse_frame_header_core,
 };
 use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 
@@ -609,15 +609,57 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         )
         .is_err()
     );
-    let points = GrainScaling::new(vec![(16, 40), (112, 64), (240, 9)]).unwrap();
-    let cb = GrainScaling::new(vec![(128, 20)]).unwrap();
-    let none = GrainScaling::default();
-    assert!(GrainScaling::new(vec![(16, 1), (16, 2)]).is_err());
-    assert!(GrainScaling::new((0..15).map(|v| (v, 1)).collect()).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&points, &cb, &none]).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Monochrome, [&points, &cb, &cb]).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Yuv444, [&points, &cb, &none]).is_ok());
-    let model = encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&points, &cb, &cb]).unwrap();
+    let points = |pairs: &[(u32, u32)]| -> Vec<FilmGrainScalingPoint> {
+        pairs
+            .iter()
+            .map(|&(value, scaling)| FilmGrainScalingPoint::new(value, scaling))
+            .collect()
+    };
+    let model = FilmGrainModel {
+        chroma_scaling_from_luma: false,
+        num_y_points: 3,
+        point_y: points(&[(16, 40), (112, 64), (240, 9)]),
+        num_cb_points: 1,
+        point_cb: points(&[(128, 20)]),
+        num_cr_points: 1,
+        point_cr: points(&[(128, 20)]),
+        grain_scaling_minus_8: 1,
+        ar_coeff_lag: 1,
+        ar_coeffs_y: vec![3, -2, 1, 40],
+        ar_coeffs_cb: vec![0, 1, 0, -5, 9],
+        ar_coeffs_cr: vec![0, 0, 0, 0, 0],
+        ar_coeff_shift_minus_6: 1,
+        grain_scale_shift: 0,
+        cb_mult: Some(192),
+        cb_luma_mult: Some(128),
+        cb_offset: Some(256),
+        cr_mult: Some(170),
+        cr_luma_mult: Some(150),
+        cr_offset: Some(200),
+        overlap_flag: false,
+        clip_to_restricted_range: false,
+        mc_identity: false,
+        film_grain_block_size: false,
+    };
+    let refused = |chroma, model: &FilmGrainModel| encode_film_grain_obu(chroma, model).is_err();
+    let mut no_cr = model.clone();
+    (no_cr.num_cr_points, no_cr.point_cr, no_cr.ar_coeffs_cr) = (0, Vec::new(), Vec::new());
+    (no_cr.cr_mult, no_cr.cr_luma_mult, no_cr.cr_offset) = (None, None, None);
+    assert!(refused(ChromaFormatIdc::Yuv420, &no_cr));
+    assert!(!refused(ChromaFormatIdc::Yuv444, &no_cr));
+    assert!(refused(ChromaFormatIdc::Monochrome, &model));
+    let mut equal = model.clone();
+    equal.point_y[1].value = 16;
+    let mut many = model.clone();
+    many.point_y = (0..15)
+        .map(|value| FilmGrainScalingPoint::new(value, 1))
+        .collect();
+    many.num_y_points = 15;
+    let mut wide = model.clone();
+    wide.point_y[2].value = 256;
+    for (name, bad) in [("equal", equal), ("15 points", many), ("256", wide)] {
+        assert!(refused(ChromaFormatIdc::Yuv444, &bad), "{name}");
+    }
     let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
@@ -2183,9 +2225,11 @@ fn temporal_layer_headers_read_only_the_slots_of_their_layer() {
 /// full `refresh_frame_flags` and the default map as an explicit map. A RAS
 /// frame (§ 7.4.5) codes `OBU_RAS_FRAME` with one `ref_long_term_id`,
 /// references only the valid slot that holds it and refreshes every other
-/// slot. Both parse back from their OBU; a cut header, the restricted form, a
-/// leading switch frame, and a RAS frame with another refresh, an id no valid
-/// slot holds, the reserved id or no long-term ids are refused.
+/// slot. A restricted switch frame over restricted slots codes
+/// `restricted_prediction_switch = 1` and an `OrderHint` equal to its low
+/// bits. All parse back from their OBU; a cut header, a leading switch frame,
+/// and a RAS frame with another refresh, an id no valid slot holds, the
+/// reserved id or no long-term ids are refused.
 #[test]
 fn switch_and_ras_headers_parse_back() {
     let stream = |long_term_frame_id_bits| EncoderStreamParams {
@@ -2236,10 +2280,7 @@ fn switch_and_ras_headers_parse_back() {
     let ras = InterFrameParams {
         refresh_frame_flags: 0b1111_1110,
         show_frame: false,
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: false,
-            ras_long_term_id: Some(2),
-        }),
+        switch: Some(SwitchFrameParams::Ras { long_term_id: 2 }),
         ..switch
     };
     let regular = InterFrameParams {
@@ -2248,15 +2289,32 @@ fn switch_and_ras_headers_parse_back() {
     };
     let default = build_inter_frame_header(&view, &refs, &regular).unwrap();
     let default_map = default.core.inter.unwrap().ref_frame_idx;
-    for (params, obu_type, map, refresh) in [
-        (switch, ObuType::Switch, &default_map[..], 0b1000),
-        (ras, ObuType::RasFrame, &[0][..], 0b1111_1110),
+    let mut restricted_slots = Slots::after_key(200, 136, RESTRICTED_ORDER_HINT);
+    restricted_slots.valid = slots.valid;
+    let restricted_refs = FrameReferenceStateView {
+        ref_long_term_id: Some(&ids),
+        ..restricted_slots.view()
+    };
+    let restricted = InterFrameParams {
+        switch: Some(SwitchFrameParams::Restricted),
+        ..switch
+    };
+    for (params, obu_type, map, refs) in [
+        (switch, ObuType::Switch, &default_map[..], refs),
+        (ras, ObuType::RasFrame, &[0][..], refs),
+        (restricted, ObuType::Switch, &[0, 1, 2][..], restricted_refs),
     ] {
         let header = build_inter_frame_header(&view, &refs, &params).unwrap();
         let core = &header.core;
+        let refresh = params.refresh_frame_flags;
+        let restricts = matches!(params.switch, Some(SwitchFrameParams::Restricted));
         assert_eq!(core.obu_type, obu_type);
         assert_eq!(core.frame_type, Some(FrameType::Switch));
-        assert_eq!(core.restricted_prediction_switch, Some(false));
+        assert_eq!(core.restricted_prediction_switch, Some(restricts));
+        assert_eq!(
+            core.reached_qm_reset,
+            obu_type == ObuType::RasFrame || restricts
+        );
         assert_eq!(core.refresh_frame_flags, Some(refresh));
         assert_eq!(core.display_order_hint(), Some(6));
         let inter = core.inter.as_ref().unwrap();
@@ -2306,19 +2364,9 @@ fn switch_and_ras_headers_parse_back() {
     let bad = |params: InterFrameParams| build_inter_frame_header(&view, &refs, &params).is_err();
     let ras_of = |id, refresh_frame_flags| InterFrameParams {
         refresh_frame_flags,
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: false,
-            ras_long_term_id: Some(id),
-        }),
+        switch: Some(SwitchFrameParams::Ras { long_term_id: id }),
         ..ras
     };
-    assert!(bad(InterFrameParams {
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: true,
-            ras_long_term_id: None,
-        }),
-        ..switch
-    }));
     assert!(bad(InterFrameParams {
         leading: true,
         ..switch

@@ -464,7 +464,7 @@ impl Config {
                 reason,
             });
         }
-        if self.keyint.get() > 256 && rows.iter().any(|row| row.switch_type > 0) {
+        if self.keyint.get() > 256 && rows.iter().any(|row| row.switch_type == 1) {
             return Err(crate::preset::PresetError::OutOfRange {
                 field: "switch_type",
                 value: 1,

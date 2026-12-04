@@ -109,12 +109,20 @@ pub(crate) trait FrameCoder {
         leading: bool,
         display_index: u64,
     ) -> Result<Vec<u8>>;
-    /// Ends the leading frames of an open-loop key frame before the first
-    /// regular frame after them codes (§ 5.18.1); nothing without them.
-    fn end_leading_frames(&mut self) -> Result<()>;
+    /// Makes the reference changes the decoder makes at the header of
+    /// `first`, the first frame of a wave, before the wave codes: the end of
+    /// the leading frames of an open-loop key frame at a regular frame
+    /// (§ 5.18.1) and the restricted references of a restricted switch frame
+    /// (§ 5.18.2).
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()>;
     /// Fits the sequence to `first`, the first frame in display order,
     /// before any frame is coded.
     fn start_sequence(&mut self, _first: &SourceFrame) -> Result<()> {
+        Ok(())
+    }
+    /// Fits the film grain model of an unfiltered key frame before its wave
+    /// codes, so temporal filtering does not smooth the modelled noise.
+    fn prepare_key_grain(&mut self, _source: &SourceFrame) -> Result<()> {
         Ok(())
     }
     /// Receives the block importances of the next frames to code, which
@@ -263,14 +271,14 @@ impl Encoder {
             normal.screen_detect.then_some(screen),
         )?;
         let handles = (coder.cancel.clone(), coder.progress.clone());
-        Ok(Self::with_parts(
+        Self::with_parts(
             config,
             resized,
             normal,
             Box::new(coder),
             rate_control,
             handles,
-        ))
+        )
     }
 
     #[cfg(test)]
@@ -279,14 +287,7 @@ impl Encoder {
         let params = config.override_preset(config.preset.params())?;
         let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
-        Ok(Self::with_parts(
-            config,
-            resized,
-            &params,
-            coder,
-            rate_control,
-            handles,
-        ))
+        Self::with_parts(config, resized, &params, coder, rate_control, handles)
     }
 
     fn with_parts(
@@ -296,7 +297,7 @@ impl Encoder {
         coder: Box<dyn FrameCoder + Send>,
         rate_control: Box<dyn RateController + Send>,
         (cancel, progress): (CancelToken, Progress),
-    ) -> Self {
+    ) -> Result<Self> {
         let coded = resized.as_ref().unwrap_or(&config);
         let key = PresetContext {
             frame: FrameKind::Key,
@@ -305,8 +306,8 @@ impl Encoder {
         };
         let mut lookahead = Lookahead::new(coded, params, coder.pool());
         lookahead.cancel = cancel.clone();
-        let planner = gop_planner(&config, params);
-        Self {
+        let planner = gop_planner(&config, params)?;
+        Ok(Self {
             rate_control,
             stats_sink: None,
             pending: VecDeque::new(),
@@ -335,7 +336,7 @@ impl Encoder {
             frames_coded: 0,
             packets: 0,
             trace: None,
-        }
+        })
     }
 
     /// Returns the configuration.
@@ -646,14 +647,15 @@ impl Encoder {
         self.cancel.check()?;
         let mut jobs = Vec::new();
         for (&(plan, qp), filtered) in planned.iter().zip(&filtered) {
-            let frame = match filtered {
-                Some(filtered) => filtered,
-                None => source(plan.display_index)?,
-            };
+            let raw = source(plan.display_index)?;
+            if self.config.film_grain && plan.frame_type == FrameType::Key {
+                self.coder.prepare_key_grain(raw)?;
+            }
+            let frame = filtered.as_ref().unwrap_or(raw);
             jobs.push((frame, plan, qp));
         }
-        if jobs.first().is_some_and(|(_, plan, _)| !plan.leading) {
-            self.coder.end_leading_frames()?;
+        if let Some((_, first, _)) = jobs.first() {
+            self.coder.start_wave(first)?;
         }
         self.coder
             .set_decision_trace(self.trace.as_ref().and_then(Capture::spec));
@@ -905,7 +907,7 @@ impl Encoder {
 }
 
 /// The coding-order planner of `config` with the preset `params`.
-pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> GopPlanner {
+pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
     let mini_gop_size = match config.rate_control {
         RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => params.bitrate_mini_gop_size,
         _ => params.mini_gop_size,
@@ -914,14 +916,15 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> GopPlanner 
         0 => 8,
         slots => slots,
     };
-    GopPlanner::new(config.keyint, mini_gop_size)
+    let switch_kind = crate::gop::SwitchKind::from_preset(params.switch_type)?;
+    Ok(GopPlanner::new(config.keyint, mini_gop_size)
         .with_ref_slots(slots)
         .with_intra_only(params.intra_only)
         .with_open_loop_key(params.open_loop_key)
-        .with_switch_frames(params.switch_frames, params.switch_type)
+        .with_switch_frames(params.switch_frames, switch_kind)
         .with_implicit_output(params.implicit_output)
         .with_sef_repeat(params.sef_repeat)
-        .with_max_tlayer_id(params.max_tlayer_id)
+        .with_max_tlayer_id(params.max_tlayer_id))
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {

@@ -50,7 +50,6 @@ fn grain_stream(
     config.keyint = core::num::NonZeroU32::new(2).unwrap();
     config.film_grain = on;
     config.threads = splot_parallel::ThreadCount::from(threads);
-    let chroma = ChromaFormatIdc::try_new(u32::from(config.chroma.chroma_format_idc())).unwrap();
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let (mut units, mut grained, mut recon) = (Vec::new(), Vec::new(), Vec::new());
     let mut model = None;
@@ -58,8 +57,7 @@ fn grain_stream(
         let source = frame(&config, 11 + index);
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         if plan.frame_type == FrameType::Key {
-            let [y, cb, cr] = grain::estimate(&source, config.chroma).unwrap();
-            model = Some(encoder_film_grain_model(chroma, [&y, &cb, &cr]).unwrap());
+            model = grain::estimate(&source, config.chroma).unwrap();
         }
         let mut coded = coder.code_frame(&source, &plan, 120, &[]).unwrap();
         let frame = &coded.reference.as_ref().unwrap().1;
@@ -106,7 +104,7 @@ fn grain_streams_decode_to_the_recon_plus_grain() {
                 grain_stream(config.clone(), 1, false, grainy_frame);
             assert_eq!(plain_recon, recon, "{name}: grain changed the recon");
             assert_same_samples(&decode(&plain.concat()), &plain_grained, &name);
-            each_case([2], |threads| {
+            each_case([2, 8], |threads| {
                 assert!(
                     grain_stream(config.clone(), threads, true, grainy_frame).0 == units,
                     "{name}: {threads}"
@@ -287,7 +285,26 @@ fn mini_gop_units(on: bool, noisy: bool) -> Vec<Vec<u8>> {
 fn every_output_frame_gets_its_own_grain() {
     let frame_len = 72 * 40 * 3 / 2;
     let plain = decode(&mini_gop_units(false, true).concat());
-    let grained = decode(&mini_gop_units(true, true).concat());
+    let units = mini_gop_units(true, true);
+    let expected_cfg = config(72, 40, BitDepth::Eight, 6, 120);
+    let expected_obu = grain::estimate_obu(
+        &grainy_frame(&expected_cfg, 31),
+        expected_cfg.chroma,
+        splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
+    )
+    .unwrap()
+    .1;
+    let emitted_obu = units
+        .iter()
+        .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)
+        .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+        .map(|obu| obu.payload.to_vec())
+        .unwrap();
+    let expected_payload = splot_core::annexb::parse_annex_b_obus_partial(&expected_obu).obus[0]
+        .payload
+        .to_vec();
+    assert_eq!(emitted_obu, expected_payload);
+    let grained = decode(&units.concat());
     assert_eq!((plain.len(), grained.len()), (9 * frame_len, 9 * frame_len));
     let noise: Vec<Vec<i16>> = plain
         .chunks(frame_len)
@@ -323,8 +340,105 @@ fn every_output_frame_gets_its_own_grain() {
     }
 }
 
+/// A flat 128 (8-bit scale) frame whose planes carry the noise of the
+/// causal filter `n = w + 0.5 * n[x - 1] + 0.3 * n[y - 1]` on the uniform
+/// noise of [`with_noise`] when `CORRELATED`, else that white noise.
+fn flat_noise_frame<const CORRELATED: bool>(config: &Config, seed: u32) -> SourceFrame {
+    let sizes = config.plane_sizes().unwrap();
+    let mid = 128u16 << (config.bit_depth.bits() - 8);
+    let planes = core::array::from_fn(|plane| {
+        vec![
+            mid;
+            sizes
+                .get(plane)
+                .map_or(0, |size| size.width() * size.height())
+        ]
+    });
+    let flat = SourceFrame::new(config, u64::from(seed), planes).unwrap();
+    let white = with_noise(config, &flat, seed);
+    if !CORRELATED {
+        return white;
+    }
+    let planes = core::array::from_fn(|plane| {
+        let Some(width) = sizes.get(plane).map(|size| size.width()) else {
+            return Vec::new();
+        };
+        let samples = &white.planes()[plane];
+        let mut noise = vec![0.0f64; samples.len()];
+        for i in 0..samples.len() {
+            let left = if i % width > 0 { noise[i - 1] } else { 0.0 };
+            let up = if i >= width { noise[i - width] } else { 0.0 };
+            noise[i] = f64::from(samples[i]) - f64::from(mid) + 0.5 * left + 0.3 * up;
+        }
+        noise
+            .iter()
+            .map(|n| (f64::from(mid) + 0.7 * n).round() as u16)
+            .collect()
+    });
+    SourceFrame::new(config, u64::from(seed), planes).unwrap()
+}
+
+/// Streams of white and of filtered noise (lag 0 and lag 1 or more, both
+/// with points) in 4:2:0 8-bit, 4:2:2 10-bit and 4:4:4 8-bit, with the
+/// `ar_coeff_lag` of their key frame model.
+fn lag_streams() -> Vec<(String, u8, GrainStream)> {
+    let cases = [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv422, BitDepth::Ten),
+        (PixelFormat::Yuv444, BitDepth::Eight),
+    ];
+    each_case(cases, |(chroma, bit_depth)| {
+        [false, true].map(|correlated| {
+            let mut config = config(128, 96, bit_depth, 6, 120);
+            config.chroma = chroma;
+            let frame = if correlated {
+                flat_noise_frame::<true>
+            } else {
+                flat_noise_frame::<false>
+            };
+            let stream = grain_stream(config, 1, true, frame);
+            let lag = stream
+                .0
+                .iter()
+                .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)
+                .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+                .map(|obu| {
+                    let mut reader = splot_core::bitio::BitReader::new(
+                        obu.payload,
+                        splot_core::span::ByteOffset::new(0),
+                    );
+                    splot_core::headers::film_grain::parse_film_grain(&mut reader)
+                        .unwrap()
+                        .models[0]
+                        .model
+                        .ar_coeff_lag
+                })
+                .unwrap();
+            (
+                format!("{chroma:?} {bit_depth:?} {correlated}"),
+                lag,
+                stream,
+            )
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// White noise codes a lag-0 model and filtered noise a model of lag 1 or
+/// more, both with points; `splot decode` outputs the recon plus their grain.
+#[test]
+fn fitted_lags_decode_to_the_recon_plus_grain() {
+    for (name, lag, (units, grained, recon)) in lag_streams() {
+        assert_eq!(lag == 0, name.ends_with("false"), "{name}: lag {lag}");
+        assert_ne!(grained, recon, "{name}: no grain");
+        assert_same_samples(&decode(&units.concat()), &grained, &name);
+    }
+}
+
 /// AVM synthesizes the same grain as splot, also with a padded 4:2:0 chroma
-/// plane.
+/// plane and with fitted lag-0 and lag-1+ models in 4:2:0, 4:2:2 and 4:4:4.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_streams_like_splot() {
@@ -340,6 +454,15 @@ fn avm_decodes_grain_streams_like_splot() {
     for (noisy, (units, grained, _)) in one_chroma_streams() {
         let avm = avm_decode(&avmdec, &units, (128, 96), BitDepth::Eight, "grain-one");
         assert!(avm == grained, "{noisy}: AVM output differs");
+    }
+    for (name, _, (units, grained, _)) in lag_streams() {
+        let bit_depth = if name.contains("Ten") {
+            BitDepth::Ten
+        } else {
+            BitDepth::Eight
+        };
+        let avm = avm_decode(&avmdec, &units, (128, 96), bit_depth, "grain-lag");
+        assert!(avm == grained, "{name}: AVM output differs");
     }
     let units = mini_gop_units(true, true);
     let avm = avm_decode(&avmdec, &units, (72, 40), BitDepth::Eight, "grain-sef");

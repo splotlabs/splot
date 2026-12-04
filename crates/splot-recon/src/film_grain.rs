@@ -70,6 +70,7 @@ pub fn apply_film_grain<T: ReconSample>(
 /// # Errors
 ///
 /// See [`apply_film_grain`].
+#[inline(never)]
 pub fn apply_film_grain_into_with<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels: crate::KernelSelection,

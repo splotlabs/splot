@@ -281,7 +281,7 @@ fn decoder_model(
         encoder_buffer_delay,
         low_delay_mode_flag: false,
     });
-    let mut planner = crate::encoder::gop_planner(config, preset);
+    let mut planner = crate::encoder::gop_planner(config, preset)?;
     let mut depth = 0;
     while planner.next_display() <= u64::from(config.keyint.get()) {
         let Some(len) = planner.next_len(usize::MAX, true) else {

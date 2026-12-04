@@ -112,8 +112,8 @@ impl FrameCoder for Recording {
         self.coder.commit(frame)
     }
 
-    fn end_leading_frames(&mut self) -> Result<()> {
-        self.coder.end_leading_frames()
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        self.coder.start_wave(first)
     }
 
     fn show_existing_frame(
