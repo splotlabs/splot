@@ -35,13 +35,20 @@ use crate::headers::frame::{
 };
 use crate::headers::frame::{DELTAWARP, INTERINTRA};
 use crate::headers::frame::{InterpolationFilter, QuantizationParams, TipGlobalMv};
+use crate::headers::layer_config_record::{
+    LayerConfigurationRecord, LcrLocalInfo, LcrSeqProfileTierLevelInfo, LcrXlayerInfo,
+};
 use crate::headers::metadata::{MetadataPayload, MetadataShortObu, MetadataType, MetadataUnit};
-use crate::headers::sequence::{ChromaFormatIdc, SuperblockSize};
+use crate::headers::operating_point_set::{
+    OperatingPointPayload, OperatingPointSet, OpsMlayerInfo, OpsMlayerSource,
+    OpsSeqProfileTierLevelInfo, OpsXlayerEntry,
+};
+use crate::headers::sequence::{ChromaFormatIdc, SequenceHeader, SuperblockSize, Tier};
 use crate::headers::tile_group::{RecordedFrameHeaderBits, TileGroupLayout, TileGroupStructure};
 use crate::hls::MultiFrameHeader;
 use crate::obu::ObuHeader;
 use crate::span::ByteOffset;
-use crate::types::{ObuType, TemporalLayerId};
+use crate::types::{ExtendedLayerId, ObuType, TemporalLayerId};
 use crate::write::write_quantization_params;
 use crate::write::{
     BitWriter, LrReferenceFilters, WriteError, global_motion::write_global_param, write_annexb_obu,
@@ -1328,6 +1335,125 @@ pub fn encode_content_interpretation_obu(
     annexb_obu(
         (ObuType::ContentInterpretation, TemporalLayerId::BASE),
         &crate::obu::ParsedObu::ContentInterpretation(*content),
+        &[],
+    )
+}
+
+/// Serializes a local `OBU_LAYER_CONFIGURATION_RECORD` (§ 5.8.2, § 5.8.4) on
+/// extended layer 0 for `seq`: `lcr_global_id = 0`, `lcr_local_id = seq_lcr_id`,
+/// `lcr_seq_profile_tier_level_info(0)` taken directly from `seq.general`, no
+/// atlas id, and `lcr_xlayer_info(0, 0)` with all four presence flags clear.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] if `seq` is a single-picture header, has
+/// `seq_lcr_id == 0`, or does not serialize.
+#[cold]
+#[inline(never)]
+pub fn encode_local_lcr_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHeaderError> {
+    let general = &seq.general;
+    if general.single_picture_header_flag || general.seq_lcr_id.get() == 0 {
+        return Err(WriteError::NonCanonicalLayerConfigRecord { what: "local_id" }.into());
+    }
+    let record = LayerConfigurationRecord::Local(LcrLocalInfo {
+        xlayer_id: 0,
+        global_id: 0,
+        local_id: general.seq_lcr_id.get(),
+        profile_tier_level_info_present: true,
+        local_atlas_id_present: false,
+        seq_ptl_info: Some(LcrSeqProfileTierLevelInfo {
+            xlayer_id: 0,
+            seq_profile_idc: general.seq_profile_idc,
+            max_level_idx: general.seq_level_idx.get(),
+            tier_flag: matches!(general.seq_tier, Tier::High),
+            max_mlayer_count: general.seq_max_mlayer_count.get(),
+            reserved_2bits: 0,
+        }),
+        local_atlas_id: None,
+        reserved_zero_3bits: 0,
+        reserved_zero_5bits: 0,
+        xlayer_info: LcrXlayerInfo {
+            rep_info: None,
+            purpose_id: None,
+            color_info: None,
+            embedded_layer_info: None,
+            xlayer_atlas: None,
+        },
+    });
+    annexb_obu(
+        (ObuType::LayerConfigurationRecord, TemporalLayerId::BASE),
+        &crate::obu::ParsedObu::LayerConfigurationRecord(Box::new(record)),
+        &[],
+    )
+}
+
+/// Serializes a local `OBU_OPERATING_POINT_SET` (§ 5.10, § 5.11) on extended
+/// layer 0 for `seq`: `ops_reset_flag = 1`, `ops_id = 0`,
+/// `ops_cnt = max_tlayer_id + 1`, with PTL from `seq.general` and operating
+/// point `i` selecting embedded layer 0 and temporal layers `0..=i`
+/// (`ops_mlayer_map = 1`, `ops_tlayer_map = (1 << (i + 1)) - 1`), with no
+/// intent, colour info, or decoder model.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] if `seq` is a single-picture header or does
+/// not serialize.
+#[cold]
+#[inline(never)]
+pub fn encode_local_ops_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHeaderError> {
+    let general = &seq.general;
+    if general.single_picture_header_flag {
+        return Err(WriteError::NonCanonicalOperatingPointSet {
+            what: "single_picture_header_flag",
+        }
+        .into());
+    }
+    let ops_cnt = general.max_tlayer_id.get() + 1;
+    let xlayer = ExtendedLayerId::from_bits(0);
+    let ptl = OpsSeqProfileTierLevelInfo {
+        target_xlayer_id: xlayer,
+        seq_profile_idc: general.seq_profile_idc,
+        level_idx: general.seq_level_idx.get(),
+        tier_flag: matches!(general.seq_tier, Tier::High),
+        mlayer_count: general.seq_max_mlayer_count.get(),
+        reserved_2bits: 0,
+    };
+    let payloads = (0..ops_cnt)
+        .map(|index| OperatingPointPayload {
+            index,
+            declared_size_bytes: 4,
+            computed_size_bytes: 4,
+            op_intent: None,
+            aggregate_info: None,
+            color_info: None,
+            decoder_model_info: None,
+            initial_display_delay_minus_1: None,
+            xlayer_map: None,
+            xlayer_entries: vec![OpsXlayerEntry {
+                xlayer_id: xlayer,
+                ptl_info: Some(ptl.clone()),
+                mlayer: OpsMlayerSource::Explicit(OpsMlayerInfo {
+                    mlayer_map: 1,
+                    tlayer_maps: vec![(0, (1u8 << (index + 1)) - 1)],
+                }),
+            }],
+        })
+        .collect();
+    let ops = OperatingPointSet {
+        xlayer_id: xlayer,
+        reset_flag: true,
+        ops_id: 0,
+        ops_cnt,
+        priority: Some(0),
+        intent: Some(0),
+        intent_present: false,
+        ptl_present: true,
+        color_info_present: false,
+        mlayer_info_idc: None,
+        local_reserved_2bits: Some(0),
+        payloads,
+    };
+    annexb_obu(
+        (ObuType::OperatingPointSet, TemporalLayerId::BASE),
+        &crate::obu::ParsedObu::OperatingPointSet(Box::new(ops)),
         &[],
     )
 }

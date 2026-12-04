@@ -1992,7 +1992,7 @@ fn open_loop_key_headers_keep_the_other_slots() {
         core,
         true,
         (&[&[0x5a; 3]], 1),
-        &[],
+        (&[], &[]),
     )
     .unwrap();
     let parsed = parse_annex_b_obus_partial(&unit);

@@ -22651,6 +22651,38 @@ fixtures = []
 diagnostics = []
 
 [[feature]]
+id = "ENC-LAYER-RECORDS"
+name = "Encoder local LCR and OPS OBUs"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["5.4.1", "5.8.2", "5.8.4", "5.8.6", "5.10", "5.11", "6.8.3", "6.10.1", "7.3.6"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/intra_frame.rs"
+change_id = "feat-encode-layer-records"
+owner = "encoder"
+risk = "medium"
+notes = "PresetParams::layer_records (0..=2, 0 in every row) writes local LCR and local OPS OBUs on extended layer 0 before every key-frame sequence header (§ 7.3.6). Mode 1 sets seq_lcr_id = 1 and writes a local LCR (lcr_global_id = 0, lcr_local_id = 1, PTL from SequenceHeaderGeneral with lcr_max_mlayer_count = 1, no atlas id, and lcr_xlayer_info(0, 0) with all four flags clear). Mode 2 also writes a local OPS (ops_reset_flag = 1, ops_id = 0, ops_cnt = max_tlayer_id + 1, PTL from SequenceHeaderGeneral, ops_mlayer_map = 1, ops_tlayer_map = (1 << (i + 1)) - 1 for operating point i, with no intent, colour info, or decoder model). Single-picture streams refuse layer_records > 0 because seq_lcr_id is inferred 0 (§ 5.4.1). Global LCR/OPS and embedded-layer LCR entries remain future work."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "done"
+encode = "partial"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::local_lcr_and_ops_round_trip_negative_and_eof", "crates/splot-encode/src/intra_frame_layer_records_tests.rs::layer_records_streams_decode_and_match_operating_points", "crates/splot-encode/src/intra_frame_layer_records_tests.rs::layer_records_interactions_with_still_mfh_and_decoder_model", "crates/splot-encode/src/intra_frame_layer_records_tests.rs::avm_decodes_layer_records_and_local_operating_points", "crates/splot-cli/tests/encode_decode_roundtrip.rs::layer_records_streams_validate_strict_and_select_operating_points"]
+commands = ["cargo test -p splot-core local_lcr_and_ops --locked", "cargo test -p splot-encode layer_records --locked", "cargo test -p splot-cli --test encode_decode_roundtrip layer_records --locked"]
+fixtures = []
+diagnostics = []
+
+[[feature]]
 id = "ENC-SINGLE-PICTURE"
 name = "Encoder single-picture stream"
 category = "encoder"

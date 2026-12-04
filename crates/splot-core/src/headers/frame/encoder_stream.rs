@@ -21,7 +21,7 @@ use crate::headers::frame::{
     gdf_per_block_is_coded, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
 };
 use crate::headers::sequence::{
-    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LevelIdx, ProfileIdc,
+    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, ProfileIdc,
     SequenceDecoderModelInfo, SequenceHeader, SuperblockSize, Tier, parse_sequence_header,
 };
 use crate::headers::tile_group::TileGroupFraming;
@@ -212,6 +212,9 @@ pub struct EncoderToolFlags {
     /// `max_tlayer_id` (§ 5.4.1), with the default `TLayerDependencyMap`
     /// (`tlayer_dependency_present_flag = 0`).
     pub max_tlayer_id: TemporalLayerId,
+    /// `seq_lcr_id` (§ 5.4.1), `0..=7`: `0` signals no LCR; a single-picture
+    /// sequence header infers `0` and refuses any other value.
+    pub seq_lcr_id: LcrId,
     /// `seq_profile_idc` (§ 5.4.1); `None` codes the lowest Annex A.2 Table A.1
     /// profile that allows the chroma format.
     pub profile: Option<ProfileIdc>,
@@ -683,14 +686,14 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     w.write_uvlc(u32::from(params.chroma.get()))?;
     w.write_uvlc(u32::from(params.bit_depth.get()))?;
     if single {
-        if tools.max_tlayer_id.get() > 0 || tools.implicit_output {
+        if tools.max_tlayer_id.get() > 0 || tools.implicit_output || tools.seq_lcr_id.get() > 0 {
             return Err(WriteError::NonCanonicalSequenceValue {
                 what: "single_picture_header_flag",
             }
             .into());
         }
     } else {
-        w.write_bits(0, 3)?; // seq_lcr_id
+        w.write_bits_u8(tools.seq_lcr_id.get(), 3)?;
         w.write_flag(false)?; // still_picture
         w.write_bits(u32::from(tools.max_tlayer_id.get()), 2)?;
         w.write_bits(0, 3)?; // max_mlayer_id
@@ -1617,10 +1620,11 @@ fn write_frame_tile_params(
     ))
 }
 
-/// Serializes one Annex B temporal unit: a temporal delimiter, then `seq` when
-/// `with_sequence_header`, then the key frame OBUs of `core` (closed- or
-/// open-loop) that carry
-/// the `tiles` of the frame in tile order in `tile_groups` tile groups (see
+/// Serializes one Annex B temporal unit: a temporal delimiter, then
+/// `pre_seq_obus` (LCR and OPS OBUs, § 7.3.6), then `seq` when
+/// `with_sequence_header`, then `key_obus`, then the key frame OBUs of `core`
+/// (closed- or open-loop) that carry the `tiles` of the frame in tile order in
+/// `tile_groups` tile groups (see
 /// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)).
 ///
 /// # Errors
@@ -1634,13 +1638,14 @@ pub fn encode_key_frame_temporal_unit(
     core: &FrameHeaderCore,
     with_sequence_header: bool,
     (tiles, tile_groups): (&[&[u8]], u32),
-    key_obus: &[u8],
+    (pre_seq_obus, key_obus): (&[u8], &[u8]),
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     let view = CoreSeqView::from_sequence(seq).ok_or(EncoderHeaderError::Incomplete)?;
     if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
         return Err(EncoderHeaderError::Incomplete);
     }
     let mut unit = encode_temporal_delimiter_obu()?;
+    unit.extend_from_slice(pre_seq_obus);
     let mut w = BitWriter::new();
     if with_sequence_header {
         let mut payload = BitWriter::new();

@@ -365,6 +365,14 @@ pub struct PresetParams {
     /// `implicit_output`, so each hidden frame has a temporal unit of its own
     /// (§ 7.3.6), and `keyint` at most 255. `0` in every row (not measured).
     pub max_tlayer_id: u8,
+    /// Layer configuration and operating point set OBUs before each key-frame
+    /// sequence header (§ 5.8.2, § 5.10, § 7.3.6), `0..=2`: `0` off; `1` codes
+    /// a local LCR (`lcr_local_id = 1`, `seq_lcr_id = 1`) with the sequence's
+    /// profile, level and tier; `2` also codes a local OPS (`ops_id = 0`,
+    /// `ops_reset_flag = 1`) with one operating point per temporal layer
+    /// `0..=max_tlayer_id`. Single-picture streams refuse values above `0`
+    /// (`seq_lcr_id` is inferred `0`, § 5.4.1). `0` in every row.
+    pub layer_records: u8,
     /// Explicit reference maps (§ 5.4.6, § 5.18.2), `0..=8`: `0` off; `1` the
     /// sequence sets `explicit_ref_frame_map` and frames keep the default map;
     /// `n` above `1` makes inter frames code their map with at most `n - 1`
@@ -1290,6 +1298,7 @@ impl PresetParams {
              and a higher-layer output loses its output in the lower operating points, \
              which § 7.3.6 forbids)",
         )?;
+        check!(layer_records)?;
         check!(num_ref_frames)?;
         check!(switch_frames)?;
         check(
@@ -1821,6 +1830,8 @@ preset_table! {
         switch_type:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Highest temporal layer: mini-GOP depths above it share it. Zero codes one layer. Requires implicit_output and keyint of at most 255." [0, 3]
         max_tlayer_id:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        "Code local LCR (1) or local LCR and local OPS (2) OBUs before each key-frame sequence header. Single-picture streams require zero." [0, 2]
+        layer_records:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Select the explicit frame reference signaling mode." [0, 8]
         explicit_refs:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Select which tile information the sequence header signals." [0, 3]

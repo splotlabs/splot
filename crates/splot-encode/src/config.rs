@@ -376,6 +376,11 @@ impl Config {
                     .to_owned(),
             });
         }
+        if self.single_picture && rows.iter().any(|row| row.layer_records > 0) {
+            return Err(Error::SinglePictureWith {
+                what: "layer_records (seq_lcr_id is inferred 0, § 5.4.1)".to_owned(),
+            });
+        }
         if let Some(what) = self.decoder_model_refusal(&rows) {
             return Err(Error::DecoderModelWith { what });
         }

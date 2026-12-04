@@ -10,11 +10,11 @@ use std::sync::Arc;
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameHeaderCore,
     FrameTiles, GrainScaling, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
-    build_encoder_sequence_header, encode_film_grain_obu, encode_multi_frame_header_obu,
-    encoder_film_grain_model,
+    build_encoder_sequence_header, encode_film_grain_obu, encode_local_lcr_obu,
+    encode_local_ops_obu, encode_multi_frame_header_obu, encoder_film_grain_model,
 };
 use splot_core::headers::sequence::{
-    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, SequenceHeader, SuperblockSize,
+    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
 use splot_decode::encoder_syntax::{
@@ -78,6 +78,9 @@ pub(crate) struct IntraFrameCoder {
     /// [`Self::preset`].
     screen: Option<PresetParams>,
     references: EncoderReferences,
+    /// The local LCR and OPS OBUs placed before every key-frame sequence header
+    /// (§ 7.3.6); empty when `layer_records == 0`.
+    pre_seq_obus: Vec<u8>,
     /// The content interpretation and metadata OBUs of every key frame;
     /// empty for none.
     content_obus: Vec<u8>,
@@ -388,6 +391,7 @@ impl IntraFrameCoder {
                 long_term_frame_id_bits: preset.long_term_id_bits,
                 implicit_output: preset.implicit_output,
                 max_tlayer_id: splot_core::types::TemporalLayerId::from_bits(preset.max_tlayer_id),
+                seq_lcr_id: LcrId::from_bits(u8::from(preset.layer_records > 0)),
                 profile: config.profile,
                 num_ref_frames: (preset.num_ref_frames > 0).then_some(preset.num_ref_frames),
                 explicit_ref_frame_map: preset.explicit_refs > 0,
@@ -414,6 +418,7 @@ impl IntraFrameCoder {
             let tools = &mut params.tools;
             tools.single_picture = true;
             tools.max_tlayer_id = splot_core::types::TemporalLayerId::from_bits(0);
+            tools.seq_lcr_id = LcrId::from_bits(0);
             tools.implicit_output = false;
             tools.extended_sdp = false;
             tools.gdf &= config.width > 128 || config.height > 128;
@@ -438,10 +443,16 @@ impl IntraFrameCoder {
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset)?;
         let (sequence, view, references) = sequence_state(&params)?;
+        let pre_seq_obus = if preset.layer_records > 0 {
+            layer_record_obus(preset.layer_records, &sequence)?
+        } else {
+            Vec::new()
+        };
         let tiles = frame_tiles(config, preset, (&params, &view))?;
         Ok(Self {
             params,
             references,
+            pre_seq_obus,
             content_obus: content_obus(config)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
@@ -636,10 +647,23 @@ fn content_obus(config: &Config) -> Result<Vec<u8>> {
     Ok(obus)
 }
 
+#[cold]
+#[inline(never)]
+fn layer_record_obus(mode: u8, sequence: &SequenceHeader) -> Result<Vec<u8>> {
+    let mut obus = encode_local_lcr_obu(sequence).map_err(coding("layer configuration record"))?;
+    if mode >= 2 {
+        obus.extend(encode_local_ops_obu(sequence).map_err(coding("operating point set"))?);
+    }
+    Ok(obus)
+}
+
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
     let params = IntraFrameCoder::stream_params(config, preset)?;
-    let (_, view) = sequence_view(&params)?;
+    let (sequence, view) = sequence_view(&params)?;
+    if preset.layer_records > 0 {
+        layer_record_obus(preset.layer_records, &sequence)?;
+    }
     frame_tiles(config, preset, (&params, &view))?;
     content_obus(config)?;
     Ok(())
@@ -668,6 +692,9 @@ impl IntraFrameCoder {
         if tools != self.params.tools {
             self.params.tools = tools;
             (self.sequence, self.view, self.references) = sequence_state(&self.params)?;
+            if self.preset.layer_records > 0 {
+                self.pre_seq_obus = layer_record_obus(self.preset.layer_records, &self.sequence)?;
+            }
         }
         Ok(())
     }
@@ -1219,12 +1246,12 @@ impl IntraFrameCoder {
         )?;
         let tiles: Vec<&[u8]> = tiles.iter().map(Vec::as_slice).collect();
         let temporal_unit = plan.temporal_unit(
-            &self.sequence,
-            &self.view,
+            (&self.sequence, &self.view),
             &self.references,
             (qindex, &filters, tools),
             &core,
-            (&tiles, &key_obus, self.tile_groups),
+            (&tiles, self.tile_groups),
+            (&self.pre_seq_obus, &key_obus),
         )?;
         let coded = CodedFrame {
             temporal_unit,
