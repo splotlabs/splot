@@ -4,6 +4,8 @@
 //! Isolated motion compensation, optical flow and residual-transform timings.
 #![cfg(test)]
 
+#[path = "motion_transform_kernels/blocks.rs"]
+mod blocks;
 #[path = "../../../tests/perf/kernel_backend.rs"]
 mod common;
 #[path = "../../../tests/perf/kernel_timing.rs"]
