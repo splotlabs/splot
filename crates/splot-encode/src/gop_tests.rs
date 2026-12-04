@@ -776,6 +776,20 @@ fn restricted_switch_frames_restart_the_order_hint() {
     assert!(SwitchKind::from_preset(3).is_err());
 }
 
+/// Plans `frames` input frames with `repeats` marked on `planner`.
+fn plan_all(mut planner: GopPlanner, frames: usize, repeats: &[u64]) -> Vec<GopStep> {
+    for &r in repeats {
+        planner.repeat(r);
+    }
+    let mut steps = Vec::new();
+    let mut queued = frames;
+    while let Some(len) = planner.next_len(queued, true) {
+        steps.extend(planner.plan(len).unwrap());
+        queued -= len;
+    }
+    steps
+}
+
 /// A mini-GOP counts coded frames only and spans single and consecutive
 /// repeats of both shown leaf frames and hidden frames. Each repeat's
 /// `ShowExisting` follows the step that outputs its source (or the previous
@@ -785,23 +799,12 @@ fn restricted_switch_frames_restart_the_order_hint() {
 fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
     let repeats: &[u64] = &[2, 5, 6, 8, 10, 11, 14, 17, 20, 23, 25];
     for (mini_gop_size, implicit) in [(4u8, false), (8, false), (4, true), (8, true)] {
-        let mut planner = GopPlanner::new(NonZeroU32::new(20).unwrap(), mini_gop_size)
+        let planner = GopPlanner::new(NonZeroU32::new(20).unwrap(), mini_gop_size)
             .with_sef_repeat(true)
             .with_implicit_output(implicit);
-        for &r in repeats {
-            planner.repeat(r);
-        }
-        let mut steps = Vec::new();
-        let mut queued = 27usize;
-        while let Some(len) = planner.next_len(queued, true) {
-            steps.extend(planner.plan(len).unwrap());
-            queued -= len;
-        }
-        let mut slots = [None::<u64>; MAX_REF_SLOTS];
-        let mut last_output = None::<u64>;
-        let mut outputs = Vec::new();
-        let mut explicit = Vec::new();
-        let mut layer0_inter = 0usize;
+        let steps = plan_all(planner, 27, repeats);
+        let (mut slots, mut last_output) = ([None::<u64>; MAX_REF_SLOTS], None::<u64>);
+        let (mut outputs, mut explicit, mut layer0_inter) = (Vec::new(), Vec::new(), 0usize);
         for step in &steps {
             match *step {
                 GopStep::Code(frame) => {
@@ -815,9 +818,8 @@ fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
                             }
                         }
                     }
-                    if frame.frame_type == FrameType::Inter && frame.layer == 0 {
-                        layer0_inter += 1;
-                    }
+                    layer0_inter +=
+                        usize::from(frame.frame_type == FrameType::Inter && frame.layer == 0);
                     if frame.show_frame {
                         last_output = Some(frame.display_index);
                     }
@@ -828,26 +830,22 @@ fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
                     order_hint: Some(hint),
                     leading,
                 } => {
-                    assert!(!leading, "mini-GOP {mini_gop_size} implicit {implicit}");
+                    assert!(!leading);
                     let source = (0..display_index)
                         .rev()
                         .find(|d| *d % 20 == 0 || !repeats.contains(d))
                         .unwrap();
-                    assert_eq!(
-                        slots[slot as usize],
-                        Some(source),
-                        "mini-GOP {mini_gop_size} implicit {implicit} repeat {display_index}"
-                    );
+                    assert_eq!(slots[slot as usize], Some(source), "repeat {display_index}");
                     assert_eq!(
                         u64::from(hint),
                         display_index % 20,
-                        "mini-GOP {mini_gop_size} implicit {implicit} repeat {display_index}"
+                        "repeat {display_index}"
                     );
                     if !implicit {
                         assert_eq!(
                             last_output,
                             Some(display_index - 1),
-                            "mini-GOP {mini_gop_size} repeat {display_index}"
+                            "repeat {display_index}"
                         );
                     }
                     last_output = Some(display_index);
@@ -871,11 +869,7 @@ fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
             outputs.sort_unstable();
         }
         assert_eq!(outputs, (0..27).collect::<Vec<_>>());
-        let expected_layer0 = if mini_gop_size == 8 { 3 } else { 4 };
-        assert_eq!(
-            layer0_inter, expected_layer0,
-            "mini-GOP {mini_gop_size} implicit {implicit}"
-        );
+        assert_eq!(layer0_inter, if mini_gop_size == 8 { 3 } else { 4 });
     }
 }
 
@@ -885,113 +879,83 @@ fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
 /// with all three switch-frame kinds.
 #[test]
 fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
-    let mut planner = GopPlanner::new(NonZeroU32::new(600).unwrap(), 8).with_sef_repeat(true);
-    let mut repeats = Vec::new();
-    repeats.extend(202..=295);
-    repeats.extend(298..=360);
-    for &r in &repeats {
-        planner.repeat(r);
-    }
-    let mut queued = 380usize;
+    let mut long_reps: Vec<u64> = (202..=295).collect();
+    long_reps.extend(298..=360);
     let mut max_shown = 0u64;
-    while let Some(len) = planner.next_len(queued, true) {
-        queued -= len;
-        for step in planner.plan(len).unwrap() {
+    for step in plan_all(
+        GopPlanner::new(NonZeroU32::new(600).unwrap(), 8).with_sef_repeat(true),
+        380,
+        &long_reps,
+    ) {
+        match step {
+            GopStep::Code(frame) => {
+                assert!(frame.display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW);
+                if frame.show_frame {
+                    max_shown = max_shown.max(frame.display_index);
+                }
+            }
+            GopStep::ShowExisting {
+                display_index,
+                order_hint: Some(_),
+                ..
+            } => assert!(display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW),
+            GopStep::ShowExisting { .. } => {}
+        }
+    }
+
+    let reps: Vec<u64> = (1..60).filter(|d| d % 3 == 2).collect();
+    for (max_tlayer_id, mini_gop_size) in [(2u8, 8u8), (3, 8), (2, 4)] {
+        let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), mini_gop_size)
+            .with_ref_slots(8)
+            .with_implicit_output(true)
+            .with_max_tlayer_id(max_tlayer_id)
+            .with_sef_repeat(true);
+        let mut decoders = [[None::<(u64, u8)>; 16]; 4];
+        for step in plan_all(planner, 60, &reps) {
             match step {
                 GopStep::Code(frame) => {
-                    assert!(
-                        frame.display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW,
-                        "frame {} too far from max_shown {max_shown}",
-                        frame.display_index
-                    );
-                    if frame.show_frame {
-                        max_shown = max_shown.max(frame.display_index);
+                    let tlayer = frame.tlayer.get();
+                    let visible = |slots: &[Option<(u64, u8)>; 16]| {
+                        slots.map(|held| held.filter(|&(_, layer)| layer <= tlayer))
+                    };
+                    let full = visible(&decoders[3]);
+                    for slots in decoders.iter_mut().skip(usize::from(tlayer)) {
+                        assert_eq!(visible(slots), full, "{frame:?}");
+                        if frame.frame_type == FrameType::Key && !frame.open_loop {
+                            *slots = [None; 16];
+                            slots[0] = Some((frame.display_index, 0));
+                        } else {
+                            for (slot, held) in slots.iter_mut().enumerate() {
+                                if frame.refresh_frame_flags >> slot & 1 == 1 {
+                                    *held = Some((frame.display_index, tlayer));
+                                }
+                            }
+                        }
                     }
                 }
                 GopStep::ShowExisting {
+                    slot,
                     display_index,
                     order_hint: Some(_),
                     ..
                 } => {
-                    assert!(
-                        display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW,
-                        "repeat {display_index} too far from max_shown {max_shown}"
-                    );
+                    let (src, tlayer) = decoders[3][slot as usize].unwrap();
+                    assert_eq!(src, display_index - 1);
+                    for slots in decoders.iter().skip(usize::from(tlayer)) {
+                        assert_eq!(slots[slot as usize], Some((src, tlayer)));
+                    }
                 }
                 GopStep::ShowExisting { .. } => {}
             }
         }
     }
 
-    for (max_tlayer_id, mini_gop_size, slots_used) in [(2u8, 8u8, 8u8), (3, 8, 8), (2, 4, 8)] {
-        let mut planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), mini_gop_size)
-            .with_ref_slots(slots_used)
-            .with_implicit_output(true)
-            .with_max_tlayer_id(max_tlayer_id)
-            .with_sef_repeat(true);
-        let reps: Vec<u64> = (1..60).filter(|d| d % 3 == 2).collect();
-        for &r in &reps {
-            planner.repeat(r);
-        }
-        let mut decoders = [[None::<(u64, u8)>; 16]; 4];
-        let mut queued = 60usize;
-        while let Some(len) = planner.next_len(queued, true) {
-            queued -= len;
-            for step in planner.plan(len).unwrap() {
-                match step {
-                    GopStep::Code(frame) => {
-                        let tlayer = frame.tlayer.get();
-                        let visible = |slots: &[Option<(u64, u8)>; 16]| {
-                            slots.map(|held| held.filter(|&(_, layer)| layer <= tlayer))
-                        };
-                        let full = visible(&decoders[3]);
-                        for slots in decoders.iter_mut().skip(usize::from(tlayer)) {
-                            assert_eq!(visible(slots), full, "{frame:?}");
-                            if frame.frame_type == FrameType::Key && !frame.open_loop {
-                                *slots = [None; 16];
-                                slots[0] = Some((frame.display_index, 0));
-                            } else {
-                                for (slot, held) in slots.iter_mut().enumerate() {
-                                    if frame.refresh_frame_flags >> slot & 1 == 1 {
-                                        *held = Some((frame.display_index, tlayer));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    GopStep::ShowExisting {
-                        slot,
-                        display_index,
-                        order_hint: Some(_),
-                        ..
-                    } => {
-                        let (src, tlayer) = decoders[3][slot as usize].unwrap();
-                        assert_eq!(src, display_index - 1);
-                        for slots in decoders.iter().skip(usize::from(tlayer)) {
-                            assert_eq!(slots[slot as usize], Some((src, tlayer)));
-                        }
-                    }
-                    GopStep::ShowExisting { .. } => {}
-                }
-            }
-        }
-    }
-
-    let mut olk = GopPlanner::new(NonZeroU32::new(12).unwrap(), 4)
+    let olk = GopPlanner::new(NonZeroU32::new(12).unwrap(), 4)
         .with_open_loop_key(1)
         .with_sef_repeat(true);
-    for r in [2u64, 8, 10, 11, 13] {
-        olk.repeat(r);
-    }
-    let mut olk_steps = Vec::new();
-    let mut queued = 16usize;
-    while let Some(len) = olk.next_len(queued, true) {
-        olk_steps.extend(olk.plan(len).unwrap());
-        queued -= len;
-    }
-    let leading_repeats: Vec<(u64, bool)> = olk_steps
-        .iter()
-        .filter_map(|step| match *step {
+    let leading_repeats: Vec<(u64, bool)> = plan_all(olk, 16, &[2, 8, 10, 11, 13])
+        .into_iter()
+        .filter_map(|step| match step {
             GopStep::ShowExisting {
                 display_index,
                 order_hint: Some(_),
@@ -1006,25 +970,19 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
         [(2, false), (8, true), (10, true), (11, true), (13, false)]
     );
 
+    let sw_reps: Vec<u64> = (1..320u64).filter(|d| d % 3 == 2).collect();
     for kind in [SwitchKind::Switch, SwitchKind::Ras, SwitchKind::Restricted] {
-        let mut sw = GopPlanner::new(NonZeroU32::new(300).unwrap(), 4)
+        let sw = GopPlanner::new(NonZeroU32::new(300).unwrap(), 4)
             .with_switch_frames(2, kind)
             .with_sef_repeat(true);
-        for d in (1..320u64).filter(|d| d % 3 == 2) {
-            sw.repeat(d);
-        }
-        let mut queued = 320usize;
         let mut outputs = Vec::new();
-        while let Some(len) = sw.next_len(queued, true) {
-            queued -= len;
-            for step in sw.plan(len).unwrap() {
-                if let GopStep::Code(frame) = step
-                    && kind == SwitchKind::Restricted
-                {
-                    assert!(frame.order_hint < 256);
-                }
-                outputs.extend(step.output());
+        for step in plan_all(sw, 320, &sw_reps) {
+            if let GopStep::Code(frame) = step
+                && kind == SwitchKind::Restricted
+            {
+                assert!(frame.order_hint < 256);
             }
+            outputs.extend(step.output());
         }
         assert_eq!(outputs, (0..320).collect::<Vec<_>>());
     }

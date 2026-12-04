@@ -92,16 +92,18 @@ fn explicit_hints(units: &[Vec<u8>]) -> Vec<(u64, u32)> {
     let mut hints = Vec::new();
     for (display, unit) in units.iter().enumerate() {
         let obus = parse_annex_b_obus_partial(unit).obus;
-        let Some(sef) = obus
-            .iter()
-            .find(|obu| obu.header.obu_type == ObuType::RegularSef)
-        else {
+        let Some(sef) = obus.iter().find(|obu| {
+            matches!(
+                obu.header.obu_type,
+                ObuType::RegularSef | ObuType::LeadingSef
+            )
+        }) else {
             continue;
         };
         let input = FrameHeaderParseInput {
-            obu_type: ObuType::RegularSef,
+            obu_type: sef.header.obu_type,
             obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-            obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+            obu_tlayer_id: sef.header.temporal_layer_id,
             first_picture_in_tu: true,
             active_sequence: Some(&seq),
             mfh_record: None,
@@ -111,7 +113,7 @@ fn explicit_hints(units: &[Vec<u8>]) -> Vec<(u64, u32)> {
         let core = parse_frame_header_core(&mut reader, &input).unwrap();
         if core.derive_sef_order_hint == Some(false) {
             let types: Vec<ObuType> = obus.iter().map(|obu| obu.header.obu_type).collect();
-            assert_eq!(types, [ObuType::TemporalDelimiter, ObuType::RegularSef]);
+            assert_eq!(types, [ObuType::TemporalDelimiter, sef.header.obu_type]);
             hints.push((display as u64, core.order_hint_lsb.unwrap()));
         }
     }
@@ -356,6 +358,12 @@ fn mini_gop_spanning_repeats_decode_across_modes_and_threads() {
     for (name, overrides) in feature_cases {
         let cfg = spanning(BitDepth::Eight, PixelFormat::Yuv420, overrides);
         let (units, expected) = repeat_stream(&cfg, &SPANNING_CONTENT, panning_frame);
+        let hints = explicit_hints(&units);
+        assert_eq!(hints.len(), SPANNING_REPEATS.len(), "{name}");
+        if !overrides.iter().any(|&(k, _)| k == "implicit_output") {
+            let displays: Vec<u64> = hints.iter().map(|&(d, _)| d).collect();
+            assert_eq!(displays, SPANNING_REPEATS, "{name}");
+        }
         assert_same_samples(&decode(&units.concat()), &expected, name);
     }
 }
@@ -417,35 +425,63 @@ fn avm_decodes_repeats_like_splot() {
         ],
     );
     let span_444_10 = spanning(BitDepth::Ten, PixelFormat::Yuv444, &[]);
-    let cases: [(&str, &Config, &[u32], Source); 10] = [
-        ("repeat", &base, &CONTENT, panning_frame),
-        ("repeatgrain", &grain, &CONTENT, grainy_frame),
-        ("repeatimplicit", &implicit, &CONTENT, panning_frame),
-        ("repeatcapped", &long, &capped, panning_frame),
-        ("spanplain", &span_plain, &SPANNING_CONTENT, panning_frame),
+    let cases: [(&str, &Config, &[u32], Source, usize); 10] = [
+        ("repeat", &base, &CONTENT, panning_frame, REPEATS.len()),
+        ("repeatgrain", &grain, &CONTENT, grainy_frame, REPEATS.len()),
+        (
+            "repeatimplicit",
+            &implicit,
+            &CONTENT,
+            panning_frame,
+            REPEATS.len(),
+        ),
+        ("repeatcapped", &long, &capped, panning_frame, 124 + 4),
+        (
+            "spanplain",
+            &span_plain,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
         (
             "spanimplicit",
             &span_implicit,
             &SPANNING_CONTENT,
             panning_frame,
+            SPANNING_REPEATS.len(),
         ),
-        ("spanolk", &span_olk, &SPANNING_CONTENT, panning_frame),
+        (
+            "spanolk",
+            &span_olk,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
         (
             "spanolkimp",
             &span_olk_imp,
             &SPANNING_CONTENT,
             panning_frame,
+            SPANNING_REPEATS.len(),
         ),
         (
             "spanswitch2",
             &span_switch2,
             &SPANNING_CONTENT,
             panning_frame,
+            SPANNING_REPEATS.len(),
         ),
-        ("span44410", &span_444_10, &SPANNING_CONTENT, panning_frame),
+        (
+            "span44410",
+            &span_444_10,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
     ];
-    for (name, config, content, frame) in cases {
+    for (name, config, content, frame, expected_repeats) in cases {
         let (units, expected) = repeat_stream(config, content, frame);
+        assert_eq!(explicit_hints(&units).len(), expected_repeats, "{name}");
         let splot = pictures(&units, false).concat();
         if !config.film_grain {
             assert_same_samples(&splot, &expected, name);

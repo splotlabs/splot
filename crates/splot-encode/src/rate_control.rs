@@ -69,8 +69,9 @@ pub struct FramePlanInfo {
 pub trait RateController {
     /// Receives the planned frames of the lookahead window in coding order:
     /// the frames of the next step first, then the frames planned after them,
-    /// up to the preset's `lookahead_frames` input frames (fewer at the end of
-    /// the input). The default ignores them.
+    /// covering at least `lookahead_frames` input frames (or the full next
+    /// step when `sef_repeat` spans repeats past `lookahead_frames`; fewer at
+    /// the end of the input). The default ignores them.
     fn plan_window(&mut self, _window: &[FramePlanInfo]) {}
     /// Returns the `base_q_idx` for the planned frame. The encoder clamps it
     /// to `1..=`[`max_qindex`] of the bit depth.

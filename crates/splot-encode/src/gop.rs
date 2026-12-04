@@ -473,8 +473,9 @@ impl GopPlanner {
         }
     }
 
-    /// Display index of `max_disp` (§ 5.18.2 `get_disp_order_hint`) for
-    /// layer 0, or `self.hint_base` when no non-restricted showable slot exists.
+    /// Display index of `max_disp` (§ 5.18.2 `get_disp_order_hint`,
+    /// `docs/spec/av2/1.0.0/05-syntax-structures.md`) for layer 0, or
+    /// `self.hint_base` when no non-restricted showable slot exists.
     #[cold]
     #[inline(never)]
     fn max_disp_display(&self) -> u64 {

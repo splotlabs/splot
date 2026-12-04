@@ -448,8 +448,11 @@ impl Encoder {
         Ok(())
     }
 
-    /// Returns the next temporal unit. A mini-GOP starts once the preset's
-    /// `lookahead_frames` frames are queued, or after [`Self::flush`]; a call
+    /// Returns the next temporal unit. A mini-GOP starts once at least
+    /// `lookahead_frames` frames are queued and the planner has enough queued
+    /// frames for its next step (under `sef_repeat`, a mini-GOP spanning
+    /// repeated inputs can require more than `lookahead_frames` queued frames,
+    /// up to half the order-hint window), or after [`Self::flush`]; a call
     /// codes its frames only until a unit is complete, so the units of a
     /// mini-GOP come out as they are coded. Returns `None` when no unit is
     /// ready: send more frames, or after [`Self::flush`] the stream is
