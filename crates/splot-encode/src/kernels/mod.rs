@@ -50,6 +50,26 @@ fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
     load_u16_as_u32(simd, samples).bitcast()
 }
 
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// The sums of the signed 64-bit products of the even and of the odd
+    /// `i32` lanes of `a` and `b`: four `i64` lanes whose total is the sum of
+    /// all eight products.
+    #[inline(always)]
+    fn lane_products(
+        t: Avx2,
+        a: core::arch::x86_64::__m256i,
+        b: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::{_mm256_add_epi64, _mm256_mul_epi32, _mm256_srli_epi64};
+        let _ = t;
+        _mm256_add_epi64(
+            _mm256_mul_epi32(a, b),
+            _mm256_mul_epi32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b)),
+        )
+    }
+);
+
 /// An invalid kernel argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum KernelError {

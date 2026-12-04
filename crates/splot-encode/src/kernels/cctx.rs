@@ -74,22 +74,16 @@ fearless_simd::kernel!(
     /// moves back into place.
     #[inline]
     fn chunk_stats_avx2(t: Avx2, u: &[[i32; 8]], v: &[[i32; 8]]) -> [i64; 3] {
-        use core::arch::x86_64::{
-            _mm256_add_epi64, _mm256_mul_epi32, _mm256_setzero_si256, _mm256_srli_epi64,
-        };
+        use core::arch::x86_64::{_mm256_add_epi64, _mm256_setzero_si256};
         let mut sums = [_mm256_setzero_si256(); 3];
         for (a, b) in u.iter().zip(v) {
             let (a, b) = (
                 i32x8::load_array_ref(t, a).into(),
                 i32x8::load_array_ref(t, b).into(),
             );
-            let (a_odd, b_odd) = (_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b));
-            let products = |x, y, x_odd, y_odd| {
-                _mm256_add_epi64(_mm256_mul_epi32(x, y), _mm256_mul_epi32(x_odd, y_odd))
-            };
-            sums[0] = _mm256_add_epi64(sums[0], products(a, a, a_odd, a_odd));
-            sums[1] = _mm256_add_epi64(sums[1], products(b, b, b_odd, b_odd));
-            sums[2] = _mm256_add_epi64(sums[2], products(a, b, a_odd, b_odd));
+            for (sum, (x, y)) in sums.iter_mut().zip([(a, a), (b, b), (a, b)]) {
+                *sum = _mm256_add_epi64(*sum, super::lane_products(t, x, y));
+            }
         }
         sums.map(|sum| {
             let lanes: i64x4<Avx2> = sum.simd_into(t);
