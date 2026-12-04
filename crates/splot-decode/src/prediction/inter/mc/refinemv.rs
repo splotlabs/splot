@@ -261,7 +261,8 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, span: &[T], at: usize) -> u16x
         return u16x8::load_array_ref(simd, samples);
     }
     if let Some(samples) = T::u8_slice(span).and_then(|span| span.get(at..)?.first_chunk::<8>()) {
-        return u16x8::load_array(simd, samples.map(u16::from));
+        let bytes = u64x2::load_array(simd, [u64::from_le_bytes(*samples), 0]);
+        return bytes.bitcast::<u8x16<S>>().widen().0;
     }
     u16x8::from_fn(simd, |lane| {
         span.get(at + lane).map_or(0, |sample| sample.to_u16())
