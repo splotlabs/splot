@@ -284,7 +284,7 @@ fn edge_dimensions_overlap_and_extreme_grain_values_match_reference() {
     }
 }
 
-/// Check the complete batch plus its unchanged short-row tail against the
+/// Check full groups, row ends inside a group and short rows against the
 /// scalar rule in AV2 § 7.21.7.5, including lane-order and signed products.
 #[cfg(target_arch = "x86_64")]
 #[test]
@@ -905,6 +905,8 @@ fn streamed_synthesis_matches_the_whole_noise_image_reference() {
 
 use crate::kernel_timing;
 
+mod rows;
+
 #[test]
 #[ignore = "isolated kernel timing"]
 /// Alternating noise deltas exclude half-way products so the two signs round symmetrically.
@@ -959,8 +961,20 @@ fn kernel_timing_grain() {
             .collect();
         let backward: Vec<_> = forward.iter().map(|&v| -v).collect();
         let noise_rows = [&forward, &backward];
-        for width in [1919, 1920] {
+        for width in [23_usize, 1919, 1920] {
             let label = |name| format!("recon/grain_{name}/{depth}bit/{width}");
+            let chroma = width.div_ceil(2);
+            kernel_timing::measure(&label("chroma_index_420"), || {
+                chroma_index_row(
+                    simd,
+                    black_box(&mut indices[..chroma]),
+                    &row[..chroma],
+                    &row[..width],
+                    1,
+                    mix,
+                    depth,
+                );
+            });
             kernel_timing::measure(&label("luma_scale"), || {
                 luma_scale_row(
                     black_box(&mut indices[..width]),
