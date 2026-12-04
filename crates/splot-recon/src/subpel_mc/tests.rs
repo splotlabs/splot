@@ -612,14 +612,19 @@ fn scaled_steps_match_independent_reference() {
         InterpolationFilter::EightTapSharp,
         InterpolationFilter::Bilinear,
     ];
-    let dims = [4usize, 8, 16];
-    let steps = [1024i32, 1280, 1536, 2048];
+    let dims = [4usize, 8, 16, 32, 64];
+    let steps = [64i32, 512, 896, 1024, 1280, 1536, 2048];
 
     for case in 0..3000 {
+        let bit_depth = if case % 2 == 0 {
+            BitDepth::Ten
+        } else {
+            BitDepth::Eight
+        };
         let samples: Vec<u16> = (0..(ref_w * ref_h))
-            .map(|_| (next() % 1024) as u16)
+            .map(|_| (next() % (u32::from(bit_depth.max_sample()) + 1)) as u16)
             .collect();
-        let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+        let bytes: Vec<u8> = samples.iter().map(|&sample| sample as u8).collect();
 
         let w = dims[(next() % dims.len() as u32) as usize];
         let h = dims[(next() % dims.len() as u32) as usize];
@@ -644,13 +649,19 @@ fn scaled_steps_match_independent_reference() {
             first_y: 0,
             last_x: ref_w as i32 - 1,
             last_y: ref_h as i32 - 1,
-            bit_depth: BitDepth::Ten,
+            bit_depth,
         };
-        let out = subpel_predict_block(&view, &params).unwrap();
+        let out = if bit_depth == BitDepth::Eight {
+            let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+            subpel_predict_block(&view, &params).unwrap()
+        } else {
+            let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+            subpel_predict_block(&view, &params).unwrap()
+        };
         let want = reference_subpel(&samples, ref_w, ref_h, &params);
         assert_eq!(
             out, want,
-            "case {case} w={w} h={h} sx={step_x} sy={step_y} bx={base_x} by={base_y} px={phase_x} py={phase_y}"
+            "case {case} {bit_depth:?} w={w} h={h} sx={step_x} sy={step_y} bx={base_x} by={base_y} px={phase_x} py={phase_y}"
         );
     }
 }

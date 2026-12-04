@@ -617,7 +617,9 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
             params.reference_scale_y,
             REF_SCALE_SHIFT - SCALE_SUBPEL_BITS,
         )) << (WARPEDMODEL_PREC_BITS - SCALE_SUBPEL_BITS);
-        return ext_warp_predict_scaled(reference, params, x4, y4, step_x, step_y, round1);
+        return splot_core::with_simd!(backend, simd => {
+            ext_warp_predict_scaled(simd, reference, params, [x4, y4], [step_x, step_y], round1)
+        });
     }
     let ix4 =
         i32::try_from(x4 >> WARPEDMODEL_PREC_BITS).map_err(|_| ReconError::ArithmeticOverflow {
@@ -685,13 +687,18 @@ fn ext_warp_intermediate<S: Simd, T: ReconSample>(
     intermediate
 }
 
-fn ext_warp_predict_scaled<T: ReconSample>(
+/// The § 7.13.3.20 extended warp of a 4x4 unit against a scaled reference,
+/// from the projected source position `[x4, y4]` and its `[step_x, step_y]`
+/// per output sample. A horizontal output is one multiply-add of the taps of
+/// its phase and its source samples, read at its column offset from the 16
+/// clipped samples of a row; an output row is the tap sum of its
+/// intermediate rows.
+fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
+    simd: S,
     reference: &ReferencePlaneView<'_, T>,
     params: &WarpPredictBlockParams,
-    x4: i64,
-    y4: i64,
-    step_x: i64,
-    step_y: i64,
+    [x4, y4]: [i64; 2],
+    [step_x, step_y]: [i64; 2],
     round1: u32,
 ) -> Result<[i32; 16]> {
     let phase = |s: i64| -> Result<&'static [i32; EXT_WARP_TAPS]> {
@@ -704,12 +711,8 @@ fn ext_warp_predict_scaled<T: ReconSample>(
             .and_then(|offs| EXT_WARPED_FILTERS.get(offs))
             .ok_or(ReconError::WarpFilterOffsetOutOfRange { offset })
     };
-    let fetch = |row: i64, col: i64| -> i32 {
-        let rr = row.clamp(i64::from(params.first_y), i64::from(params.last_y));
-        let cc = col.clamp(i64::from(params.first_x), i64::from(params.last_x));
-        reference.sample(rr as usize, cc as usize)
-    };
-    let iy4 = y4 >> WARPEDMODEL_PREC_BITS;
+    let fraction = (1 << WARPEDMODEL_PREC_BITS) - 1;
+    let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
     let intermediate_height =
         ((y4 + step_y * 3) >> WARPEDMODEL_PREC_BITS) - iy4 + EXT_WARP_TAPS as i64;
     let intermediate_height = usize::try_from(intermediate_height)
@@ -718,54 +721,80 @@ fn ext_warp_predict_scaled<T: ReconSample>(
         .ok_or(ReconError::ArithmeticOverflow {
             context: "scaled extended-warp intermediate height",
         })?;
-    let mut storage = [[0i32; 4]; MAX_EXT_WARP_INTERMEDIATE_ROWS];
-    let intermediate = &mut storage[..intermediate_height];
-    let mut horiz_cols = [0i64; 4];
-    let mut horiz_taps = [&EXT_WARPED_FILTERS[0]; 4];
+    let first_col = i32::try_from(ix4 - 2).map_err(|_| ReconError::ArithmeticOverflow {
+        context: "scaled extended-warp source column",
+    })?;
+    let mut offsets = [0usize; 4];
+    let mut horiz_taps = [[0i16; 8]; 4];
+    let mut rows = [0usize; 4];
+    let mut vert_taps = [&EXT_WARPED_FILTERS[0]; 4];
     for l in 0..4 {
         let sample_x = x4 + step_x * l as i64;
-        horiz_cols[l] = sample_x >> WARPEDMODEL_PREC_BITS;
-        horiz_taps[l] = phase(sample_x & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
-    }
-    for (k, row_out) in intermediate.iter_mut().enumerate() {
-        let int_y = iy4 + k as i64 - 2;
-        for l in 0..4 {
-            let int_x = horiz_cols[l];
-            let mut sum = 0i32;
-            for (m, &tap) in horiz_taps[l].iter().enumerate() {
-                sum += tap * fetch(int_y, int_x - 2 + m as i64);
-            }
-            row_out[l] = round2_i32(sum, INTER_ROUND0);
+        offsets[l] = usize::try_from((sample_x >> WARPEDMODEL_PREC_BITS) - ix4)
+            .ok()
+            .filter(|offset| offset + EXT_WARP_TAPS <= 16)
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: "scaled extended-warp source span",
+            })?;
+        for (slot, &tap) in horiz_taps[l].iter_mut().zip(phase(sample_x & fraction)?) {
+            *slot = tap as i16;
         }
-    }
-    let mut out = [0i32; 16];
-    let round_add = 1i32 << (round1 - 1);
-    for k in 0..4 {
-        let sample_y = y4 + step_y * k as i64;
-        let row = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4).map_err(|_| {
-            ReconError::ArithmeticOverflow {
+        let sample_y = y4 + step_y * l as i64;
+        rows[l] = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4)
+            .ok()
+            .filter(|row| row + EXT_WARP_TAPS <= intermediate_height)
+            .ok_or(ReconError::ArithmeticOverflow {
                 context: "scaled extended-warp intermediate row",
-            }
-        })?;
-        let taps_y = phase(sample_y & ((1 << WARPEDMODEL_PREC_BITS) - 1))?;
-        let window =
-            intermediate
-                .get(row..row + EXT_WARP_TAPS)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "scaled extended-warp intermediate access",
-                })?;
-        let mut sums = [0i32; 4];
-        for (src_row, &tap) in window.iter().zip(taps_y) {
-            for l in 0..4 {
-                sums[l] += tap * src_row[l];
-            }
-        }
-        let dst = &mut out[k * 4..k * 4 + 4];
-        for l in 0..4 {
-            dst[l] = (sums[l] + round_add) >> round1;
-        }
+            })?;
+        vert_taps[l] = phase(sample_y & fraction)?;
     }
-    Ok(out)
+    Ok(splot_core::in_scope!(simd, {
+        let columns = clamped_columns(
+            simd,
+            reference.width(),
+            first_col,
+            [params.first_x, params.last_x],
+        );
+        let fold =
+            |a: i32x4<S>, b: i32x4<S>| simd.unzip_low_i32x4(a, b) + simd.unzip_high_i32x4(a, b);
+        let mut intermediate = [[0i32; 4]; MAX_EXT_WARP_INTERMEDIATE_ROWS];
+        for (k, row_out) in intermediate
+            .iter_mut()
+            .enumerate()
+            .take(intermediate_height)
+        {
+            let row =
+                (iy4 + k as i64 - 2).clamp(i64::from(params.first_y), i64::from(params.last_y));
+            let (low, high) = clamped_span(simd, reference.row(row as usize), columns);
+            let mut line = [0i16; 24];
+            let (head, tail) = line.split_at_mut(8);
+            if let (Some(head), Some(tail)) = (head.first_chunk_mut(), tail.first_chunk_mut()) {
+                low.store_array(head);
+                high.store_array(tail);
+            }
+            let dot = |l: usize| {
+                let lanes = line[offsets[l]..]
+                    .first_chunk::<8>()
+                    .copied()
+                    .unwrap_or_default();
+                simd.pairwise_dot_product_i16x8(
+                    i16x8::load_array(simd, lanes),
+                    i16x8::load_array(simd, horiz_taps[l]),
+                )
+            };
+            let sums = fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)));
+            *row_out = ((sums + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0).to_array();
+        }
+        let mut out = [0i32; 16];
+        for (k, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut sums = i32x4::splat(simd, 0);
+            for (row, &tap) in intermediate[rows[k]..].iter().zip(vert_taps[k]) {
+                sums += i32x4::load_array(simd, *row) * tap;
+            }
+            *out = ((sums + (1i32 << (round1 - 1))) >> round1).to_array();
+        }
+        out
+    }))
 }
 
 /// Runs AV2 § 7.13.3.19 block-warp convolution for one 8x8 section, returning

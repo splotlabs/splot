@@ -11,6 +11,10 @@
 //! horizontal value fits `i16`.
 
 use super::block::{Block, Sink, Taps};
+use super::{
+    INTER_ROUND0, NUM_PHASES, NUM_TAPS, ReferencePlaneView, SCALE_SUBPEL_BITS, SUBPEL_FILTERS,
+    SUBPEL_MASK, SubpelPredictParams, scaled_position,
+};
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
 
 /// Samples the kernels widen to `i16` lanes.
@@ -303,6 +307,162 @@ pub(super) fn run<S: Simd, T: Lanes>(
             );
         }
     }
+}
+
+/// The source columns one row of a scaled block reads at most: the widest
+/// block at the largest step, and the taps.
+const SCALED_LINE: usize = 2 * (super::MAX_BLOCK_DIM - 1) + NUM_TAPS + 1;
+
+/// `SUBPEL_FILTERS` as multiply-add operands.
+static SCALED_TAPS: [[[i16; NUM_TAPS]; NUM_PHASES]; SUBPEL_FILTERS.len()] = {
+    let mut taps = [[[0; NUM_TAPS]; NUM_PHASES]; SUBPEL_FILTERS.len()];
+    let mut index = 0;
+    while index < SUBPEL_FILTERS.len() * NUM_PHASES * NUM_TAPS {
+        let (filter, phase, tap) = (
+            index / (NUM_PHASES * NUM_TAPS),
+            index / NUM_TAPS % NUM_PHASES,
+            index % NUM_TAPS,
+        );
+        let value = SUBPEL_FILTERS[filter][phase][tap];
+        assert!(value == value as i16 as i32);
+        taps[filter][phase][tap] = value as i16;
+        index += 1;
+    }
+    taps
+};
+
+/// The stage length [`scaled`] needs for `rows` intermediate rows of `w`
+/// values: the rows, eight spare values that a vector load past the last
+/// row reads, and one source line with eight spare values of its own.
+pub(super) const fn scaled_stage(rows: usize, w: usize) -> usize {
+    rows * w + 8 + SCALED_LINE + 8
+}
+
+/// The § 7.13.3.18 two-pass convolution of a scaled block into `sink`.
+pub(super) fn scaled<T: Lanes>(
+    backend: splot_core::simd::SimdBackend,
+    reference: &ReferencePlaneView<'_, T>,
+    params: &SubpelPredictParams,
+    sink: &mut Sink<'_>,
+    (stage, rows): (&mut [i16], usize),
+) {
+    splot_core::with_simd!(backend, simd => scaled_with(simd, reference, params, sink, (stage, rows)));
+}
+
+/// [`scaled`] on `simd`. A horizontal output is one multiply-add of its
+/// eight source samples and the taps of its phase, read from a line that
+/// holds the row's source columns with the edge columns repeated; four
+/// outputs fold their lane sums together. An output row is the tap sum of
+/// its eight stage rows.
+#[inline(never)]
+fn scaled_with<S: Simd, T: Lanes>(
+    simd: S,
+    reference: &ReferencePlaneView<'_, T>,
+    params: &SubpelPredictParams,
+    sink: &mut Sink<'_>,
+    (stage, rows): (&mut [i16], usize),
+) {
+    splot_core::in_scope!(simd, {
+        let SubpelPredictParams {
+            interp,
+            w,
+            h,
+            start_x,
+            start_y,
+            step_x,
+            step_y,
+            first_x,
+            first_y,
+            last_x,
+            last_y,
+            bit_depth: _,
+        } = *params;
+        let taps_of = |size: usize| &SCALED_TAPS[interp.pass_index(size as u32) as usize];
+        let (h_taps, v_taps) = (taps_of(w), taps_of(h));
+        let Some((stage, line)) = stage.split_at_mut_checked(rows * w + 8) else {
+            return;
+        };
+        stage[rows * w..].fill(0);
+        let origin = start_x >> SCALE_SUBPEL_BITS;
+        let span = (scaled_position(start_x, step_x, w.saturating_sub(1)) >> SCALE_SUBPEL_BITS)
+            - origin
+            + NUM_TAPS as i32;
+        let first_column = origin - 3;
+        let left = (first_x - first_column).clamp(0, span);
+        let right = (last_x + 1 - first_column).clamp(left, span);
+        let (Ok(span), Ok(left), Ok(right)) = (
+            usize::try_from(span),
+            usize::try_from(left),
+            usize::try_from(right),
+        ) else {
+            return;
+        };
+        if span > SCALED_LINE || line.len() < span + 8 {
+            return;
+        }
+        let load =
+            |lanes: &[i16], at: usize| match lanes.get(at..).and_then(<[i16]>::first_chunk::<8>) {
+                Some(lanes) => i16x8::load_array_ref(simd, lanes),
+                None => i16x8::splat(simd, 0),
+            };
+        let fold =
+            |a: i32x4<S>, b: i32x4<S>| simd.unzip_low_i32x4(a, b) + simd.unzip_high_i32x4(a, b);
+        for (r, row_out) in stage.chunks_exact_mut(w).enumerate().take(rows) {
+            let ref_row = ((start_y >> SCALE_SUBPEL_BITS) + r as i32 - 3).clamp(first_y, last_y);
+            let source = usize::try_from(ref_row)
+                .ok()
+                .and_then(|row| reference.samples.get(row * reference.stride..));
+            let edge = |column: i32| {
+                let sample = usize::try_from(column)
+                    .ok()
+                    .and_then(|column| source?.get(column));
+                sample.map_or(0, |sample| sample.to_u16() as i16)
+            };
+            let inner = usize::try_from(first_column + left as i32)
+                .ok()
+                .and_then(|column| source?.get(column..column + (right - left)));
+            line[..left].fill(edge(first_x));
+            line[right..span].fill(edge(last_x));
+            for (slot, sample) in line[left..right].iter_mut().zip(inner.unwrap_or(&[])) {
+                *slot = sample.to_u16() as i16;
+            }
+            for c in (0..w).step_by(4) {
+                let dot = |lane: usize| {
+                    let p = scaled_position(start_x, step_x, (c + lane).min(w - 1));
+                    let taps = &h_taps[((p >> 6) & SUBPEL_MASK) as usize];
+                    let at = ((p >> SCALE_SUBPEL_BITS) - origin) as usize;
+                    simd.pairwise_dot_product_i16x8(
+                        load(line, at),
+                        i16x8::load_array_ref(simd, taps),
+                    )
+                };
+                let sums = fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)));
+                let sums = (sums + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0;
+                let values = sums.narrow(sums).to_array();
+                for (slot, value) in row_out[c..].iter_mut().zip(&values[..4]) {
+                    *slot = *value;
+                }
+            }
+        }
+        let round1 = sink.inter_round1();
+        for r in 0..h {
+            let p = scaled_position(start_y & ((1 << SCALE_SUBPEL_BITS) - 1), step_y, r);
+            let taps = &v_taps[((p >> 6) & SUBPEL_MASK) as usize];
+            let weights: [i16x8<S>; 8] = core::array::from_fn(|t| i16x8::splat(simd, taps[t]));
+            let base = (p >> SCALE_SUBPEL_BITS) as usize;
+            for col in (0..w).step_by(8) {
+                let sums = tap_sums::<S, 4>(&weights, |t| load(stage, (base + t) * w + col));
+                emit(
+                    simd,
+                    sink,
+                    w,
+                    r,
+                    col,
+                    round(sums, 1 << (round1 - 1), round1),
+                );
+            }
+        }
+    });
 }
 
 /// The active tap weights of `taps` splatted into eight-lane vectors.
