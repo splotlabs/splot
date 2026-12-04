@@ -4,10 +4,7 @@
 use super::*;
 use crate::prediction::inter::mv_scaling::PlaneScaling;
 use crate::prediction::inter::read_mv::{MV_LOW, MV_UPP};
-use fearless_simd::{
-    Bytes, Simd, SimdBase, SimdIntWiden, SimdNarrow, SimdWiden, i16x16, u8x16, u16x8, u16x16,
-    u32x4, u64x2,
-};
+use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x16, u8x16, u16x8, u16x16, u32x4, u64x2};
 
 const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
@@ -159,7 +156,7 @@ fn unclamped_8x8<T: ReconSample>(
         for (row, span) in spans.iter().skip(1).enumerate() {
             let bottom = horizontal(span);
             if let Some(slot) = output.get_mut(row * 8..).and_then(<[u16]>::first_chunk_mut::<8>) {
-                vertical_blend(simd, top, bottom, v, max_sample).store_array(slot);
+                vertical_blend::<_, T>(simd, top, bottom, v, max_sample).store_array(slot);
             }
             top = bottom;
         }
@@ -222,7 +219,7 @@ fn search_window<T: ReconSample, const N: usize, const G: usize, const M: usize>
                 if let Some(slot) =
                     output.get_mut(row * N + 8 * group..).and_then(<[u16]>::first_chunk_mut::<8>)
                 {
-                    vertical_blend(simd, top[group], bottom[group], v, max_sample).store_array(slot);
+                    vertical_blend::<_, T>(simd, top[group], bottom[group], v, max_sample).store_array(slot);
                 }
             }
         };
@@ -269,19 +266,21 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, span: &[T], at: usize) -> u16x
     })
 }
 
-/// `Min(Round2(top * (16 - v) + bottom * v, 8), max)` of two horizontal rows.
+/// `Min(Round2(top * (16 - v) + bottom * v, 8), max)` of two horizontal rows
+/// of `T` samples.
 #[expect(
     clippy::inline_always,
     reason = "a lane step of its caller's SIMD loop"
 )]
 #[inline(always)]
-fn vertical_blend<S: Simd>(simd: S, top: u16x8<S>, bottom: u16x8<S>, v: u16, max: u16) -> u16x8<S> {
-    let (top_low, top_high) = top.widening_mul(u16x8::splat(simd, 16 - v));
-    let (bottom_low, bottom_high) = bottom.widening_mul(u16x8::splat(simd, v));
-    let blend = |top: u32x4<S>, bottom: u32x4<S>| (top + bottom + 128) >> 8;
-    blend(top_low, bottom_low)
-        .narrow(blend(top_high, bottom_high))
-        .min(u16x8::splat(simd, max))
+fn vertical_blend<S: Simd, T: ReconSample>(
+    simd: S,
+    top: u16x8<S>,
+    bottom: u16x8<S>,
+    v: u16,
+    max: u16,
+) -> u16x8<S> {
+    splot_recon::bilinear_blend_rows::<S, T>(top, bottom, v).min(u16x8::splat(simd, max))
 }
 
 /// The bilinear `(w + 8) x (h + 8)` § 7.13.3.6 search areas of one refine-MV

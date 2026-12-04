@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use fearless_simd::{Simd, SimdBase, SimdIntWiden, SimdNarrow, SimdWiden, u8x16, u16x8, u32x4};
+use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
 
 /// Output columns 4..12 of the last block that
 /// [`subpel_predict_12x12_bilinear_overlap_into_with`] predicted, with the reference
@@ -126,9 +126,7 @@ pub(super) type Block12x12<'s, T> = (&'s [T], usize, &'s mut [u16], usize, &'s m
 
 /// Filters a 12x12 bilinear block whose 13x13 source window holds every tap
 /// unclamped into the strided output, keeping columns 4..12 in the carry
-/// columns. With `REUSE`, carried columns 8..12 become columns 0..4. An 8-bit
-/// horizontal value is at most `16 * 255`, so its vertical blend plus the
-/// rounding bias stays below `2^16` in `u16` lanes.
+/// columns. With `REUSE`, carried columns 8..12 become columns 0..4.
 #[expect(clippy::inline_always, reason = "measured TIP predictor hot path")]
 #[inline(always)]
 pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
@@ -150,18 +148,38 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
         (0, _) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, bottom| {
             (top * top_weight + bottom * bottom_weight + 8) >> 4
         }),
-        _ if u8::try_from(T::MAX_VALUE).is_ok() => {
-            bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, bottom| {
-                (top * top_weight + bottom * bottom_weight + 128) >> 8
-            });
-        }
         _ => bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, bottom| {
-            let (top_low, top_high) = top.widening_mul(u16x8::splat(simd, top_weight));
-            let (bottom_low, bottom_high) = bottom.widening_mul(u16x8::splat(simd, bottom_weight));
-            let blend = |top: u32x4<S>, bottom: u32x4<S>| (top + bottom + 128) >> 8;
-            blend(top_low, bottom_low).narrow(blend(top_high, bottom_high))
+            bilinear_blend_rows::<S, T>(top, bottom, v_phase as u16)
         }),
     }
+}
+
+/// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows
+/// of `T` samples, in 16-bit lanes. A row of 8-bit samples is at most
+/// `16 * 255`, so the sum and its rounding bias stay below `2^16`. A row of
+/// 10-bit samples is at most `16 * 1023`: the sum is `16 * top + v * d` for
+/// `d = bottom - top`, and `Floor(v * d / 16)` from the two parts of `d`
+/// keeps every term inside `i16`.
+#[doc(hidden)]
+#[expect(clippy::inline_always, reason = "a lane step of bilinear row loops")]
+#[inline(always)]
+pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
+    top: u16x8<S>,
+    bottom: u16x8<S>,
+    v: u16,
+) -> u16x8<S> {
+    if u8::try_from(T::MAX_VALUE).is_ok() {
+        return (top * (16 - v) + bottom * v + 128) >> 8;
+    }
+    const { assert!(16 * BitDepth::Ten.max_sample() as i32 <= i16::MAX as i32 / 2) };
+    let (top, bottom, v) = (
+        top.bitcast::<i16x8<S>>(),
+        bottom.bitcast::<i16x8<S>>(),
+        v as i16,
+    );
+    let delta = bottom - top;
+    let scaled = (delta >> 4) * v + (((delta & 15) * v) >> 4);
+    ((top + scaled + 8) >> 4).bitcast()
 }
 
 /// Eight samples from `col` as `u16` lanes.
@@ -214,6 +232,46 @@ fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
 mod tests {
     use super::super::tests::full_pel_params;
     use super::*;
+
+    #[test]
+    fn blended_rows_match_the_widened_sum_at_both_depths() {
+        fn check<T: ReconSample>(max_row: u16) {
+            let rows = [
+                0,
+                1,
+                15,
+                16,
+                17,
+                max_row / 2,
+                max_row - 16,
+                max_row - 1,
+                max_row,
+            ];
+            splot_core::with_simd!(crate::test_backend(), simd => {
+                for v in 1..16u16 {
+                    for top in rows {
+                        let bottom: [u16; 8] = core::array::from_fn(|lane| {
+                            let mixed = rows[(lane + usize::from(v)) % rows.len()] & 15;
+                            (rows[lane] ^ mixed).min(max_row)
+                        });
+                        let blended = bilinear_blend_rows::<_, T>(
+                            u16x8::splat(simd, top),
+                            u16x8::load_array(simd, bottom),
+                            v,
+                        );
+                        let expected = bottom.map(|bottom| {
+                            let sum = u32::from(top) * u32::from(16 - v)
+                                + u32::from(bottom) * u32::from(v);
+                            ((sum + 128) >> 8) as u16
+                        });
+                        assert_eq!(blended.to_array(), expected, "v {v} top {top}");
+                    }
+                }
+            });
+        }
+        check::<u8>(16 * 255);
+        check::<u16>(16 * 1023);
+    }
 
     #[test]
     fn bilinear_12x12_overlap_matches_the_block_prediction() {

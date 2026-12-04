@@ -65,7 +65,9 @@ pub use refinemv_window::{REFINEMV_SEARCH_AREA, WindowSample, refinemv_search_wi
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
 };
-pub use tip_overlap::{BilinearOverlapCarry, subpel_predict_12x12_bilinear_overlap_into_with};
+pub use tip_overlap::{
+    BilinearOverlapCarry, bilinear_blend_rows, subpel_predict_12x12_bilinear_overlap_into_with,
+};
 
 /// AV2 § 3 `SCALE_SUBPEL_BITS`: number of fractional bits in the 1/1024-sample
 /// reference coordinates (`startX` / `startY` / `stepX` / `stepY` units).
