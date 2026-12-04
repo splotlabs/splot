@@ -461,10 +461,10 @@ fn predict_smooth_lanes(
     let Ok(left) = <&[u16; LANE_LEN]>::try_from(left) else {
         return;
     };
-    let mut lanes = [*left, [0; LANE_LEN]];
-    above_lanes(above, size.width(), &mut lanes[1]);
+    let mut top = [0; LANE_LEN];
+    above_lanes(above, size.width(), &mut top);
     splot_core::with_simd!(backend, simd => {
-        smooth_lanes(simd, size, mode, &lanes, corners, output, stride);
+        smooth_lanes(simd, size, mode, [left, &top], corners, output, stride);
     });
 }
 
@@ -473,7 +473,7 @@ fn smooth_lanes<S: Simd, P: IntraLaneSample>(
     simd: S,
     size: IntraRectBlockSize,
     mode: IntraSmoothMode,
-    [left, above]: &[[u16; LANE_LEN]; 2],
+    [left, above]: [&[u16; LANE_LEN]; 2],
     [right, bottom]: [u16; 2],
     output: &mut [P],
     stride: usize,
@@ -593,15 +593,16 @@ fn predict_smooth_u8(
     if let Some(token) = backend.avx2_token() {
         return smooth_u8_avx2(token, block, left, above, output, stride);
     }
-    let mut lanes = [left.map(u16::from), [0; LANE_LEN]];
+    let left = left.map(u16::from);
+    let mut top = [0; LANE_LEN];
     let mut row = [0u16; MAX_SMOOTH_SIDE];
     for (lane, &sample) in row.iter_mut().zip(above) {
         *lane = u16::from(sample);
     }
-    above_lanes(&row, width, &mut lanes[1]);
+    above_lanes(&row, width, &mut top);
     let corners = corners.map(u16::from);
     splot_core::with_simd!(backend, simd => {
-        smooth_lanes(simd, size, mode, &lanes, corners, output, stride);
+        smooth_lanes(simd, size, mode, [&left, &top], corners, output, stride);
     });
 }
 

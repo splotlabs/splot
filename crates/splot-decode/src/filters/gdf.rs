@@ -1113,11 +1113,7 @@ fn fill_tile<'b, S: ReconSample>(
             simd::copy_shifted(backend, bytes, copied, shift);
         } else {
             let words = S::u16_slice(src).ok_or_else(gdf_state_error)?;
-            if shift == 0 {
-                copied.copy_from_slice(words);
-            } else {
-                simd::copy_shifted(backend, words, copied, shift);
-            }
+            simd::copy_shifted(backend, words, copied, shift);
         }
         pads.fill(copied[0]);
         posts.fill(copied[mid - 1]);

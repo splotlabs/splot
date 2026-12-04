@@ -9,8 +9,8 @@
 //! before it widens into `u64` lanes.
 
 use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdWiden as _,
-    dispatch, i16x8, i32x8, u64x4,
+    Level, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdWiden as _, dispatch, i16x8,
+    i32x8, u64x4,
 };
 
 use super::distortion::add_squares;
@@ -63,7 +63,9 @@ pub(crate) fn scale_sse_scalar(
 
 /// Adds to `sums` the squared error against `src` of the samples `lr` and of
 /// `lr` with GDF `err` at `GdfPixScale` 1 to 4, over the shortest row;
-/// `shift` is `12 - BitDepth` and `max` the largest sample.
+/// `shift` is `12 - BitDepth` and `max` the largest sample. Every scale is
+/// positive, so a negative error lane rounds ties away from zero with one
+/// less than half.
 pub(crate) fn scale_sse_simd(
     (lr, err, src): (&[u16], &[i16], &[u16]),
     (shift, max): (u32, u16),
@@ -90,6 +92,7 @@ fn scale_sse_kernel<S: Simd>(
         let target = load_u16_as_i32(simd, &src[x..]);
         let (lo, hi) = i16x8::from_slice(simd, &err[x..x + LANES]).widen();
         let e = lo.combine(hi);
+        let bias = (e >> 31) + half;
         let square = |acc: &mut u64x4<S>, sample: i32x8<S>| {
             add_squares(acc, (sample - target).unsigned_abs());
         };
@@ -99,8 +102,7 @@ fn scale_sse_kernel<S: Simd>(
             let rounded = if shift == 0 {
                 value
             } else {
-                let magnitude = (value.abs() + half) >> shift;
-                value.simd_lt(0).select(-magnitude, magnitude)
+                (value + bias) >> shift
             };
             square(
                 &mut acc[scale as usize],
@@ -142,6 +144,19 @@ mod tests {
             scale_sse_simd((&lr, &err, &src), (shift, max), &mut simd);
             scale_sse_scalar((&lr, &err, &src), (shift, max), &mut scalar);
             prop_assert_eq!(simd, scalar);
+        }
+    }
+
+    #[test]
+    fn signed_ties_and_i16_extremes_match_scalar() {
+        for (shift, max) in [(4, 255), (2, 1023), (0, 4095)] {
+            for error in [i16::MIN, i16::MAX, -8, -4, -2, -1, 1, 2, 4, 8] {
+                let rows = (&[max / 2; LANES][..], &[error; LANES][..], &[0; LANES][..]);
+                let (mut simd, mut scalar) = ([0; 5], [0; 5]);
+                scale_sse_simd(rows, (shift, max), &mut simd);
+                scale_sse_scalar(rows, (shift, max), &mut scalar);
+                assert_eq!(simd, scalar, "shift={shift}, error={error}");
+            }
         }
     }
 

@@ -268,6 +268,29 @@ fn d45_mrl_idif_clamps_at_the_widened_max_base() {
 }
 
 #[test]
+fn d45_idif_preserves_reference_edge_capacity_errors() {
+    for (log_side, mrl_index, context) in [
+        (2, 15, "small directional block edge"),
+        (6, 7, "directional padded edge length"),
+    ] {
+        let side = 1 << log_side;
+        let edge = vec![0u8; 2 * side + 4 + 2 * mrl_index];
+        let mut output = vec![251; side * side];
+        let result = predict_intra_directional_angle_rect_one_sided_idif_mrl_into(
+            BitDepth::Eight,
+            rect_size(log_side, log_side),
+            IntraDirectionalAngle::D45,
+            IntraDirectionalAngleIdifEdges::above(&edge),
+            mrl_index,
+            &mut output,
+            side,
+        );
+        assert_eq!(result, Err(ReconError::ArithmeticOverflow { context }));
+        assert!(output.iter().all(|&sample| sample == 251));
+    }
+}
+
+#[test]
 fn d45_one_sided_idif_rejects_wrong_length_edge() {
     let above_idif = [0u8; 8];
     let mut output = [0u8; 16];

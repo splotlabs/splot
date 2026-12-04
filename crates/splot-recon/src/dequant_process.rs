@@ -349,14 +349,33 @@ fn qm_weights<S: Simd>(
     start: usize,
     len: usize,
 ) -> Result<i32x8<S>> {
-    if let Some(row) = qm
-        .built_in_weights(start + len)
-        .and_then(|row| row.get(start..))
-    {
-        let bytes = row
-            .first_chunk()
-            .copied()
-            .unwrap_or_else(|| zero_padded_group(row));
+    let bytes = if let Some(user) = &qm.user {
+        if user.width == 8 && user.height == 8 && params.tx_width == params.tx_height {
+            user.values.first_chunk::<64>().and_then(|matrix| {
+                let w = params.tx_width;
+                Some(match w {
+                    4 => core::array::from_fn(|i| matrix[(start + i) / 4 * 16 + i % 4 * 2]),
+                    8 => matrix[start..].first_chunk::<8>().copied()?,
+                    16 => core::array::from_fn(|i| matrix[start / 32 * 8 + start % 16 / 2 + i / 2]),
+                    32 => {
+                        core::array::from_fn(|i| matrix[start / 128 * 8 + start % 32 / 4 + i / 4])
+                    }
+                    _ => return None,
+                })
+            })
+        } else {
+            None
+        }
+    } else {
+        qm.built_in_weights(start + len)
+            .and_then(|row| row.get(start..))
+            .map(|row| {
+                row.first_chunk()
+                    .copied()
+                    .unwrap_or_else(|| zero_padded_group(row))
+            })
+    };
+    if let Some(bytes) = bytes {
         let bytes: u8x16<S> = u64x2::load_array(simd, [u64::from_le_bytes(bytes), 0]).bitcast();
         let (low, high) = simd.widen_u16x8(simd.widen_u8x16(bytes).0);
         return Ok(simd.combine_u32x4(low, high).bitcast());
@@ -739,12 +758,14 @@ mod tests {
             for &tx_width in &[4usize, 8, 16, 32] {
                 for &tx_height in &[4usize, 8, 16, 32] {
                     for (dq_shift, matrix) in
-                        (0..4u32).flat_map(|s| [(s, 0), (s, 1), (s, 2), (s, 3)])
+                        (0..4u32).flat_map(|s| (0..5).map(move |matrix| (s, matrix)))
                     {
                         let user = QmUserPlane {
                             width: 8,
                             height: if tx_width > tx_height { 4 } else { 8 },
-                            values: (0..64).map(|v| (v * 7 % 255 + 1) as u8).collect(),
+                            values: (0..if matrix == 4 { 17 } else { 64 })
+                                .map(|v| (v * 7 % 255 + 1) as u8)
+                                .collect(),
                         };
                         let (seg_level, chroma) = ((next() % 15) as usize, next() % 2 == 1);
                         let offset = (next() % 2000) as usize;

@@ -1309,6 +1309,7 @@ fn cdef_filter_block_rows<
 >(
     simd: S,
     (pad, h, filter, starts, out, out_stride): CdefRowsArgs<'_, AREA, T>,
+    i8_diffs: bool,
 ) -> Option<()> {
     macro_rules! copy {
         () => {
@@ -1325,7 +1326,7 @@ fn cdef_filter_block_rows<
             copy!()
         );
     }
-    if !HAS_UNAVAILABLE && filter.coeff_shift > 0 && cdef_i8_diffs_fit(filter) {
+    if !HAS_UNAVAILABLE && filter.coeff_shift > 0 && i8_diffs {
         return cdef_by_families!(
             filter,
             cdef_filter_rows_diff8::<S, _, W, STRIDE, CENTER, ROWS, SPAN, AREA>(simd, args),
@@ -1404,7 +1405,7 @@ fn cdef_filter_block_to_valid_stride_simd<
                 8,
                 SPAN,
                 CDEF_PADDED_AREA,
-            >(simd, args)
+            >(simd, args, cdef_i8_diffs_fit(filter))
             .is_none()
         {
             return false;
@@ -1508,7 +1509,7 @@ fn cdef_filter_block_chroma_pair_rows<S: SimdToken>(
             4,
             { 3 * CDEF_PAIR_STRIDE + 8 },
             CDEF_PADDED_AREA,
-        >(simd, args)
+        >(simd, args, cdef_i8_diffs_fit(filter))
         .is_some()
     })
 }

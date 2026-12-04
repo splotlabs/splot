@@ -11,7 +11,7 @@
 //! inside their output buffers for any input; for inputs outside their
 //! contract the written values are unspecified.
 
-use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
+use fearless_simd::{Simd, i16x8, i32x4, i32x8, prelude::*, u8x16, u8x32, u16x8};
 use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
@@ -192,11 +192,14 @@ fn rest<V>(buffer: &[V], start: usize) -> &[V] {
 )]
 #[inline(always)]
 fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
-    let (low, high) = mask.widening_mul(diff);
-    let (base_low, base_high) = p1.widen();
-    let round = |product: i32x4<S>, base: i32x4<S>| ((base << 6) + product + 512) >> 10;
-    let value: i16x8<S> = round(low, base_low).narrow(round(high, base_high));
-    to_bytes(value.max(0).min(255).bitcast())
+    let simd = p1.simd;
+    splot_core::in_scope!(simd, {
+        let scale = i16x8::splat(simd, 64);
+        let low = diff.zip_low(p1).pairwise_dot_product(mask.zip_low(scale));
+        let high = diff.zip_high(p1).pairwise_dot_product(mask.zip_high(scale));
+        let value: i16x8<S> = ((low + 512) >> 10).narrow((high + 512) >> 10);
+        to_bytes(value.max(0).min(255).bitcast())
+    })
 }
 
 /// [`blend`] of `i32` predictors, clipped to `0..=max`.
@@ -209,15 +212,11 @@ fn wide_blend<S: Simd>(
 ) -> [i32x4<S>; 2] {
     splot_core::in_scope!(simd, {
         let (low, high) = mask.widen();
-        let half = {
-            #[inline(always)]
-            |half: usize, mask: i32x4<S>| {
-                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-                (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max)
-            }
-        };
-        [half(0, low), half(1, high)]
+        let mask = simd.combine_i32x4(low, high);
+        let (p0, p1) = (i32x8::from_slice(simd, p0), i32x8::from_slice(simd, p1));
+        let value = (((p1 << 6) + mask * (p0 - p1) + 512) >> 10).max(0).min(max);
+        let (low, high) = simd.split_i32x8(value);
+        [low, high]
     })
 }
 
@@ -231,15 +230,10 @@ fn wide_weight<S: Simd>(
     (round, shift): (i32, u32),
 ) -> i16x8<S> {
     splot_core::in_scope!(simd, {
-        let half = {
-            #[inline(always)]
-            |half: usize| {
-                let p0 = i32x4::from_slice(simd, &p0[4 * half..4 * half + 4]);
-                let p1 = i32x4::from_slice(simd, &p1[4 * half..4 * half + 4]);
-                ((((p0 - p1).abs() + round) >> shift) + 38).min(64)
-            }
-        };
-        (flip - half(0).narrow(half(1))).abs()
+        let (p0, p1) = (i32x8::from_slice(simd, p0), i32x8::from_slice(simd, p1));
+        let weight = ((((p0 - p1).abs() + round) >> shift) + 38).min(64);
+        let (low, high) = simd.split_i32x8(weight);
+        (flip - low.narrow(high)).abs()
     })
 }
 
@@ -582,6 +576,15 @@ fn subsample_mask_simd<S: Simd>(
     let pairs = |y: usize| rest(luma, y * stride).get(..2 * w).unwrap_or_default();
     for (y, out) in mask.chunks_exact_mut(w.max(1)).enumerate() {
         let (upper, lower) = (pairs(y << sub_y), pairs((y << sub_y) + sub_y as usize));
+        let ((wide_upper, upper), (wide_lower, lower)) =
+            (upper.as_chunks::<32>(), lower.as_chunks::<32>());
+        let (wide_out, out) = out.as_chunks_mut::<16>();
+        for ((upper, lower), out) in wide_upper.iter().zip(wide_lower).zip(wide_out) {
+            let sums = u8x32::load_array_ref(simd, upper).pairwise_widening_add()
+                + u8x32::load_array_ref(simd, lower).pairwise_widening_add();
+            let (low, high) = simd.split_u16x16((sums + 2) >> 2);
+            low.narrow(high).store_array(out);
+        }
         let rows = upper.as_chunks().0.iter().zip(lower.as_chunks().0);
         for ((upper, lower), out) in rows.zip(out.as_chunks_mut().0) {
             let sums = load_bytes(simd, *upper).pairwise_widening_add()

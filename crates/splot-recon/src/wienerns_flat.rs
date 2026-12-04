@@ -292,7 +292,7 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
             diff |= lanes(x) ^ splat;
             x += LANES;
         }
-        if diff.reduce_max() != 0 {
+        if simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))) {
             return Err(index);
         }
         let (value, value_row) = *reference.get_or_insert((sample, index));

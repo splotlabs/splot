@@ -70,8 +70,9 @@ fn row_hashes_kernel<S: Simd>(simd: S, row: &[u16], out: &mut [u32]) {
     let mut x = 0;
     while x + LANES <= count {
         let mut hash = u32x8::splat(simd, 0);
+        let samples = &row[x..x + LANES + HASH_SIDE - 1];
         for (i, power) in ROW_POWERS.into_iter().enumerate() {
-            hash += load_u16_as_u32(simd, &row[x + i..]) * power;
+            hash += load_u16_as_u32(simd, &samples[i..]) * power;
         }
         hash.store_slice(&mut out[x..x + LANES]);
         x += LANES;
@@ -123,6 +124,19 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn row_hashes_preserve_the_output_suffix_at_group_boundaries() {
+        let row: [u16; 32] = core::array::from_fn(|i| (i * 1703) as u16);
+        for n in 0..=row.len() {
+            for written in [0, 7, 8, 9, 15, 16, 17, 25, 30] {
+                let (mut actual, mut expected) = ([42; 32], [42; 32]);
+                row_hashes_scalar(&row[..n], &mut expected[..written]);
+                row_hashes_simd(&row[..n], &mut actual[..written]);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     proptest! {
         /// Rows of odd lengths with repeats and full 10-bit values.

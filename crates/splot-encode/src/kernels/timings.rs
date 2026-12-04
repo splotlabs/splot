@@ -97,6 +97,13 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             .forward_transform_2d(&tx, &coefficients, &mut ints)
             .unwrap()
     );
+    let small_tx = ForwardTransform2d::new(2, 2, dct, dct, depth).unwrap();
+    time!(
+        "forward_transform_2d/4x4",
+        kernels
+            .forward_transform_2d(&small_tx, &coefficients[..16], &mut ints[..16])
+            .unwrap()
+    );
     let quantizer = Quantizer::new(160, 240, 2, depth, 96).unwrap();
     time!(
         "quantize",
@@ -108,6 +115,19 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "quantize_error",
         kernels
             .quantize_error(&quantizer, &coefficients, &mut levels, &mut ints)
+            .unwrap()
+    );
+    let zeros = [0; 256];
+    time!(
+        "quantize/zero",
+        kernels
+            .quantize(&quantizer, &zeros, &mut levels, &mut ints)
+            .unwrap()
+    );
+    time!(
+        "quantize_error/zero",
+        kernels
+            .quantize_error(&quantizer, &zeros, &mut levels, &mut ints)
             .unwrap()
     );
     let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
@@ -168,6 +188,10 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
     time!(
         "cctx_stats",
         kernels.cctx_stats(&coefficients, &other_coefficients)
+    );
+    time!(
+        "cctx_stats/64",
+        kernels.cctx_stats(&coefficients[..64], &other_coefficients[..64])
     );
     time!("cctx_rotate", {
         ints.copy_from_slice(&coefficients);
@@ -245,20 +269,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "tcq_step",
         kernels.tcq_step(&[80; tcq::STATES], &branches, 300)
     );
-    let received: Vec<_> = prediction_row.iter().map(|&x| u64::from(x) * 2).collect();
-    let mut output = [0; 256];
-    for (name, blocks) in [("tpl_propagate", 256), ("tpl_propagate/45", 45)] {
-        time!(
-            name,
-            kernels.tpl_propagate(
-                &rows[..blocks],
-                &rows[256..][..blocks],
-                &received[..blocks],
-                16,
-                &mut output[..blocks]
-            )
-        );
-    }
     if depth == BitDepth::Eight {
         let plane: Vec<_> = src.iter().map(|&x| x as u8).collect();
         let reference: Vec<_> = pred.iter().map(|&x| x as u8).collect();
@@ -266,6 +276,10 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         time!(
             "sad8x8_x4",
             kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads)
+        );
+        time!(
+            "sad8x8_x4/one_column",
+            kernels.sad8x8_x4((&plane, 8), (&reference, 11), 1, &mut sads[..1])
         );
         kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads);
         let mut sums = [[0; 4]; 4];
@@ -322,6 +336,27 @@ fn standalone(depth: BitDepth) {
         ($name:expr, $body:expr) => {
             measure(&format!("encode/{}/{}", depth.bits(), $name), || $body);
         };
+    }
+    let costs: Vec<_> = samples(512, depth, 1)
+        .iter()
+        .map(|&x| u32::from(x))
+        .collect();
+    let received: Vec<_> = samples(256, depth, 7)
+        .iter()
+        .map(|&x| u64::from(x) * 2)
+        .collect();
+    let mut amounts = [0; 256];
+    for (name, blocks) in [("tpl_propagate", 256), ("tpl_propagate/45", 45)] {
+        time!(
+            name,
+            tpl::propagate(
+                &costs[..blocks],
+                &costs[256..][..blocks],
+                &received[..blocks],
+                16,
+                &mut amounts[..blocks]
+            )
+        );
     }
     for (width, edge_case, band_case) in [
         (256, "ccso", "ccso_bo"),

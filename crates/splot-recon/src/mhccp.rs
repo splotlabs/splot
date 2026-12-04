@@ -90,11 +90,13 @@ fn gather_mhccp_sums<S: Simd, const N: usize>(
     let mut lanes = LaneSums::new(simd);
     for (e, edge) in edges.iter().enumerate() {
         let len = edge.linear.len().min(edge.centre.len());
+        let targets = chroma.map(|plane| &plane[e][..plane[e].len().min(len)]);
+        let luma = [&edge.linear[..len], &edge.centre[..len]];
         for at in (0..len).step_by(8) {
             let n = (len - at).min(8);
-            let targets = chroma.map(|plane| masked_lanes(simd, lanes8(plane[e], at), n));
+            let targets = targets.map(|samples| WideLanes::widen(simd, lanes8(samples, at)));
             let [linear, centre] =
-                [edge.linear, edge.centre].map(|luma| masked_lanes(simd, lanes8(luma, at), n) >> 3);
+                luma.map(|samples| WideLanes::widen(simd, lanes8(samples, at)) >> 3);
             lanes.add(linear, centre, targets, n, bits);
         }
     }
@@ -201,19 +203,6 @@ impl<S: Simd, const N: usize> LaneSums<S, N> {
         }
         luma.count += self.count;
     }
-}
-
-/// The first `count` (at most 8) of `lanes` as `i32` lanes, the rest zero.
-#[inline]
-fn masked_lanes<S: Simd, L: WideLanes>(simd: S, lanes: [L; 8], count: usize) -> i32x8<S> {
-    let lanes = L::widen(simd, lanes);
-    if count == 8 {
-        return lanes;
-    }
-    let index = i32x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]);
-    index
-        .simd_lt(i32x8::splat(simd, count as i32))
-        .select(lanes, i32x8::splat(simd, 0))
 }
 
 /// The § 7.13.8 Gaussian elimination of each plane's `equations`, which
@@ -815,8 +804,9 @@ mod tests {
                 let luma: Vec<[Vec<i16>; 2]> = lens
                     .iter()
                     .map(|&len| {
-                        core::array::from_fn(|_| {
-                            (0..len)
+                        core::array::from_fn(|edge| {
+                            let padding = (round + edge) % 2 * 3;
+                            (0..len + padding)
                                 .map(|_| q3(sample(&mut state), &mut state))
                                 .collect()
                         })

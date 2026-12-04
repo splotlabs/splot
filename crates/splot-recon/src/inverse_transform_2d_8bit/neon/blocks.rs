@@ -8,21 +8,23 @@ use core::arch::aarch64::*;
 use fearless_simd::Neon;
 
 use super::{
-    COL8, DCT_TABLES, DctTables, FlatDequant, Pass, add8, lanes, load_prefix, narrow, reverse,
-    scale, scaled,
+    COL8, DCT_TABLES, DctTables, FlatDequant, Pass, lanes, load_prefix, narrow, reverse, scale,
+    scaled, unsaturated,
 };
 
 /// An 8x8 block with its rows in registers: no scratch and no loops over
-/// a runtime size.
+/// a runtime size. Each output row `o` goes to `add(o * stride, v)`; with
+/// `WORDS`, nothing does and the result is `false` when a row output is at
+/// an `i16` limit.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn block8(
+pub(super) fn block8<const WORDS: bool>(
     t: Neon,
     (row, col): (Pass, Pass),
     (coeffs, load): (&[i32], (Option<FlatDequant>, bool)),
     (row_shift, col_shift): (int32x4_t, int32x4_t),
-    (dst, stride): (&mut [u8], usize),
-) {
+    (mut add, stride): (impl FnMut(usize, int16x8_t), usize),
+) -> bool {
     let zero = vdupq_n_s16(0);
     let mut inputs = [zero; 8];
     let coded = load_prefix::<false>(t, coeffs, load, true, |i, v| inputs[i % 8] = v);
@@ -44,14 +46,15 @@ pub(super) fn block8(
         Pass::Eight(k) => rows!(|x| eight!(t, k, x)),
         _ => rows!(|x| dct8!(t, &DCT_TABLES, [x])),
     };
-    let put = |dst: &mut [u8], o: usize, [lo, hi]: [int32x4_t; 2]| {
-        add8(dst, o * stride, narrow(lo, hi, col_shift));
-    };
+    if WORDS && !unsaturated(&y) {
+        return false;
+    }
+    let mut put = |o: usize, [lo, hi]: [int32x4_t; 2]| add(o * stride, narrow(lo, hi, col_shift));
     let zero32 = vdupq_n_s32(0);
     match col {
         Pass::Identity(s) => {
             for (r, &y) in y.iter().enumerate().take(coded) {
-                add8(dst, r * stride, scale(y, s, col_shift));
+                add(r * stride, scale(y, s, col_shift));
             }
         }
         Pass::Eight(k) => {
@@ -61,7 +64,7 @@ pub(super) fn block8(
                 col_mac!(acc, y, kv; 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7);
             }
             for (o, &acc) in acc.iter().enumerate() {
-                put(dst, o, acc);
+                put(o, acc);
             }
         }
         _ => {
@@ -72,22 +75,23 @@ pub(super) fn block8(
                 col_mac!(odd, pair[1], kv; 0 4 1 5 2 6 3 7);
             }
             for (o, (e, d)) in even.iter().zip(&odd).enumerate() {
-                put(dst, o, [vaddq_s32(e[0], d[0]), vaddq_s32(e[1], d[1])]);
-                put(dst, 7 - o, [vsubq_s32(e[0], d[0]), vsubq_s32(e[1], d[1])]);
+                put(o, [vaddq_s32(e[0], d[0]), vaddq_s32(e[1], d[1])]);
+                put(7 - o, [vsubq_s32(e[0], d[0]), vsubq_s32(e[1], d[1])]);
             }
         }
     }
+    true
 }
 
 /// A 4x4 block: rows `0, 1` and `2, 3` in two registers.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn block4x4(
+pub(super) fn block4x4<const WORDS: bool>(
     t: Neon,
     (row, col): (Pass, Pass),
     x: [int16x8_t; 2],
     shifts: (int32x4_t, int32x4_t),
-) -> [int16x8_t; 2] {
+) -> Option<[int16x8_t; 2]> {
     let y = x.map(|x| {
         let [a, b] = match row {
             Pass::Four(k) => four!(t, k, x),
@@ -96,7 +100,10 @@ pub(super) fn block4x4(
         };
         narrow(a, b, shifts.0)
     });
-    match col {
+    if WORDS && !unsaturated(&y) {
+        return None;
+    }
+    Some(match col {
         Pass::Four(k) => {
             let kv = [0, 1, 2, 3].map(|r| lanes(t, &k[r][0]));
             let mut acc = [vdupq_n_s32(0); 4];
@@ -109,18 +116,18 @@ pub(super) fn block4x4(
         }
         Pass::Identity(s) => y.map(|y| scale(y, s, shifts.1)),
         _ => [vdupq_n_s16(0); 2],
-    }
+    })
 }
 
 /// An 8x4 block: one row per register.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn block8x4(
+pub(super) fn block8x4<const WORDS: bool>(
     t: Neon,
     (row, col): (Pass, Pass),
     x: [int16x8_t; 4],
     shifts: (int32x4_t, int32x4_t),
-) -> [int16x8_t; 4] {
+) -> Option<[int16x8_t; 4]> {
     let y = x.map(|x| {
         let [a, b] = match row {
             Pass::Eight(k) => eight!(t, k, x),
@@ -129,7 +136,10 @@ pub(super) fn block8x4(
         };
         narrow(a, b, shifts.0)
     });
-    match col {
+    if WORDS && !unsaturated(&y) {
+        return None;
+    }
+    Some(match col {
         Pass::Four(k) => {
             let mut acc = [[vdupq_n_s32(0); 2]; 4];
             for (r, &y) in y.iter().enumerate() {
@@ -140,18 +150,18 @@ pub(super) fn block8x4(
         }
         Pass::Identity(s) => y.map(|y| scale(y, s, shifts.1)),
         _ => [vdupq_n_s16(0); 4],
-    }
+    })
 }
 
 /// A 4x8 block: row pairs `2p, 2p + 1` in four registers.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn block4x8(
+pub(super) fn block4x8<const WORDS: bool>(
     t: Neon,
     (row, col): (Pass, Pass),
     x: [int16x8_t; 4],
     shifts: (int32x4_t, int32x4_t),
-) -> [int16x8_t; 4] {
+) -> Option<[int16x8_t; 4]> {
     let y = x.map(|x| {
         let [a, b] = match row {
             Pass::Four(k) => four!(t, k, x),
@@ -160,8 +170,11 @@ pub(super) fn block4x8(
         };
         narrow(a, b, shifts.0)
     });
+    if WORDS && !unsaturated(&y) {
+        return None;
+    }
     let zero = vdupq_n_s32(0);
-    match col {
+    Some(match col {
         Pass::Eight(k) => {
             let (mut upper, mut lower) = ([zero; 8], [zero; 8]);
             for (p, &y) in y.iter().enumerate() {
@@ -187,5 +200,5 @@ pub(super) fn block4x8(
                 narrow(diff(1), diff(0), shifts.1),
             ]
         }
-    }
+    })
 }

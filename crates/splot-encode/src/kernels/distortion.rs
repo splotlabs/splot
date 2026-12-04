@@ -184,6 +184,40 @@ pub(super) fn sad_simd(
     dispatch!(Level::baseline(), simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
 }
 
+/// Loads a complete strided 4×4 block into contiguous lanes.
+#[inline]
+fn block_4x4(samples: &[u16], stride: usize) -> Option<[[u16; 4]; 4]> {
+    if stride < 4 {
+        return None;
+    }
+    let row = |offset: usize| samples.get(offset..)?.first_chunk::<4>().copied();
+    Some([
+        row(0)?,
+        row(stride)?,
+        row(stride.checked_mul(2)?)?,
+        row(stride.checked_mul(3)?)?,
+    ])
+}
+
+#[inline]
+fn diff_4x4<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+) -> Option<(u32x8<S>, u32x8<S>)> {
+    if dims.width() != 4 || dims.height() != 4 {
+        return None;
+    }
+    let a = block_4x4(src, src_stride)?;
+    let b = block_4x4(pred, pred_stride)?;
+    let a = u16x16::from_slice(simd, a.as_flattened());
+    let b = u16x16::from_slice(simd, b.as_flattened());
+    Some((a.max(b) - a.min(b)).widen())
+}
+
 /// The sum of `|d|` in 8 `u32` lanes.
 #[inline]
 fn sad_kernel<S: Simd>(
@@ -194,6 +228,9 @@ fn sad_kernel<S: Simd>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
+    if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
+        return (lo + hi).reduce_sum();
+    }
     let mut acc = u32x8::splat(simd, 0);
     for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
         row_abs_diff(simd, a, b, |d| acc += d);
@@ -294,6 +331,12 @@ pub(super) fn sse_simd(
     dims: BlockDims,
 ) -> u64 {
     dispatch!(Level::baseline(), simd => {
+        if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
+            let mut sum = u64x4::splat(simd, 0);
+            add_squares(&mut sum, lo);
+            add_squares(&mut sum, hi);
+            return sum.reduce_sum();
+        }
         let mut acc = u64x4::splat(simd, 0);
         for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
             row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
@@ -592,6 +635,31 @@ mod tests {
             SimdKernels.residual(a, sa, b, sb, dims, &mut simd);
             ScalarKernels.residual(a, sa, b, sb, dims, &mut scalar);
             prop_assert_eq!(simd, scalar);
+        }
+    }
+
+    #[test]
+    fn four_by_four_handles_strides_and_short_rows_at_full_sample_range() {
+        let dims = BlockDims::new(4, 4).unwrap();
+        let mut src = [98; 31];
+        let mut pred = [721; 37];
+        for row in 0..4 {
+            for x in 0..4 {
+                src[row * 9 + x] = if (row + x) % 2 == 0 { u16::MAX } else { 0 };
+                pred[row * 11 + x] = u16::MAX - src[row * 9 + x];
+            }
+        }
+        for a in [&src[..], &src[..30]] {
+            for b in [&pred[..], &pred[..36]] {
+                assert_eq!(
+                    SimdKernels.sad(a, 9, b, 11, dims),
+                    ScalarKernels.sad(a, 9, b, 11, dims)
+                );
+                assert_eq!(
+                    SimdKernels.sse(a, 9, b, 11, dims),
+                    ScalarKernels.sse(a, 9, b, 11, dims)
+                );
+            }
         }
     }
 

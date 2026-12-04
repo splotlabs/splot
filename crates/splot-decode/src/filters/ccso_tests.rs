@@ -717,16 +717,25 @@ fn kernel_timing_ccso() {
                 .collect()
         };
         let (center, left, right) = (samples(37), samples(113), samples(251));
+        let luma: Vec<u16> = left
+            .iter()
+            .chain(&center)
+            .chain(&right)
+            .map(|s| s.to_u16())
+            .collect();
+        let original = samples(61);
         for (name, plane, edge) in [
             ("bo", bo_plane(1), false),
             ("edge", edge_plane(2, false, 2, 36), true),
         ] {
             for sub in [0, 1] {
                 let config = prepare_ccso_plane(sub, &plane, &grid, depth, (sub, sub)).unwrap();
-                let mut out = samples(61);
+                let mut out = original.clone();
                 let width = 128 >> sub;
+                let active = 8..8 + width;
                 let offsets = edge.then_some((left.as_slice(), right.as_slice()));
                 let backend = crate::kernel_backend::selected_backend().backend();
+                let label = format!("ccso/{name}/{depth:?}/sub{sub}/{width}");
 
                 let run = |out: &mut [T]| {
                     ccso_simd_row(
@@ -734,14 +743,38 @@ fn kernel_timing_ccso() {
                         black_box(out),
                         black_box(&center),
                         offsets,
-                        8,
-                        8 + width,
+                        active.start,
+                        active.end,
                         (0, 255),
                         &config,
                     )
                 };
-                assert_eq!(run(&mut out), (8, 8 + width));
-                measure(&format!("ccso/{name}/{depth:?}/sub{sub}/{width}"), || {
+                assert_eq!(run(&mut out), (active.start, active.end), "{label}");
+                for (x, (&pre, &actual)) in original.iter().zip(&out).enumerate() {
+                    let expected = if active.contains(&x) {
+                        tile_ref_sample(
+                            pre.to_u16(),
+                            &luma,
+                            center.len(),
+                            (x << sub, 1),
+                            (0, center.len() - 1),
+                            (0, 2),
+                            &plane,
+                            depth,
+                        )
+                    } else {
+                        pre.to_u16()
+                    };
+                    assert_eq!(actual.to_u16(), expected, "{label} at x={x}");
+                }
+
+                let seed = &original[active.clone()];
+                let reset = |out: &mut [T]| {
+                    black_box(&mut out[active.clone()]).copy_from_slice(black_box(seed));
+                };
+                measure(&format!("{label}/reset-only"), || reset(&mut out));
+                measure(&format!("{label}/reset+filter"), || {
+                    reset(&mut out);
                     black_box(run(&mut out));
                 });
             }

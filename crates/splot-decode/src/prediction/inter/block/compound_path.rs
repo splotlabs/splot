@@ -974,17 +974,27 @@ fn wedge_dominant_lists(
     x: usize,
     y: usize,
 ) -> Result<[bool; 2]> {
-    use fearless_simd::{prelude::*, u8x16};
+    use fearless_simd::{prelude::*, u8x16, u8x32};
     let unit = wedge_mask_unit(luma_width, luma_height, (usize::from(index), sign), (x, y))?;
     let dominant = splot_core::with_simd!(backend, simd => {
-        let (one, zero) = (u8x16::splat(simd, 1), u8x16::splat(simd, 0));
-        let (mut first, mut second) = (zero, zero);
-        for lanes in unit.as_chunks::<16>().0 {
-            let mask = u8x16::load_array_ref(simd, lanes);
-            first += mask.saturating_sub(u8x16::splat(simd, 60)).min(one);
-            second += u8x16::splat(simd, 4).saturating_sub(mask).min(one);
+        if cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "popcnt")) {
+            let mut counts = [0; 2];
+            for lanes in unit.as_chunks::<32>().0 {
+                let mask = u8x32::load_array_ref(simd, lanes);
+                counts[0] += mask.simd_gt(u8x32::splat(simd, 60)).to_bitmask().count_ones() as u8;
+                counts[1] += mask.simd_lt(u8x32::splat(simd, 4)).to_bitmask().count_ones() as u8;
+            }
+            counts
+        } else {
+            let (one, zero) = (u8x16::splat(simd, 1), u8x16::splat(simd, 0));
+            let (mut first, mut second) = (zero, zero);
+            for lanes in unit.as_chunks::<16>().0 {
+                let mask = u8x16::load_array_ref(simd, lanes);
+                first += mask.saturating_sub(u8x16::splat(simd, 60)).min(one);
+                second += u8x16::splat(simd, 4).saturating_sub(mask).min(one);
+            }
+            [first.reduce_sum(), second.reduce_sum()]
         }
-        [first.reduce_sum(), second.reduce_sum()]
     });
     Ok(if dominant[0] >= 60 {
         [true, false]

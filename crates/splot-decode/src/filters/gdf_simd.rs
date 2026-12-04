@@ -266,6 +266,8 @@ pub(super) struct GdfSymParams {
     /// Each sum's weights of taps `2j` and `2j + 1` by class times
     /// `2 * scale`, with sums 0 and 1 exchanged for odd classes.
     lane_weights: [[[i16; 8]; GDF_COORDS.len() / 2]; 3],
+    /// Each sum's taps' weights times twice their clip bounds, by class twice.
+    clip_offsets: [[i32; 8]; 3],
     bias: [i32; 3],
     scale: i16,
     /// The tables of the x86 slot kernel.
@@ -292,6 +294,10 @@ impl GdfSymParams {
         });
         let flat_error = i16::from(errors(block, &[flat_pos as u16; 16])[0]);
         let rounding = 12 - u32::from(block.bit_depth.bits());
+        let weight = |sum: usize, k: usize, class: usize| {
+            let sum = if sum < 2 { sum ^ (class & 1) } else { sum };
+            table[sum][k][class] * 2 * scale
+        };
         Self {
             group_bounds: core::array::from_fn(|lane| {
                 let taps = TAP_GROUPS[lane % TAP_GROUPS.len()];
@@ -307,10 +313,14 @@ impl GdfSymParams {
             }),
             lane_weights: core::array::from_fn(|sum| {
                 core::array::from_fn(|pair| {
-                    core::array::from_fn(|lane| {
-                        let class = lane % 4;
-                        let sum = if sum < 2 { sum ^ (class & 1) } else { sum };
-                        table[sum][2 * pair + lane / 4][class] * 2 * scale
+                    core::array::from_fn(|lane| weight(sum, 2 * pair + lane / 4, lane % 4))
+                })
+            }),
+            clip_offsets: core::array::from_fn(|sum| {
+                core::array::from_fn(|lane| {
+                    let class = lane % 4;
+                    (0..GDF_COORDS.len()).fold(0, |offset, k| {
+                        offset + 2 * i32::from(alpha[k][class]) * i32::from(weight(sum, k, class))
                     })
                 })
             }),
@@ -390,7 +400,8 @@ type HalfSums<S> = [i32x8<S>; 3];
 /// every tap's comb times its weight, each lane
 /// with its own class's clip bounds and weights: `index` holds each lane's
 /// byte offsets into a by-class table of two taps. With `CLIP` every tap
-/// clips its differences, with `COMB` its combs.
+/// clips its differences, with `COMB` its combs. With `CLIP` alone `init`
+/// adds the `clip_offsets` and each tap subtracts twice its bound minus its comb.
 #[inline(never)]
 fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const COMB: bool>(
     simd: S,
@@ -441,23 +452,33 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
                 });
                 for (row, (center, sums)) in centers.iter().zip(&mut sums).enumerate() {
                     let at = TAP_REACH + row;
-                    let above = load(at - dy as usize, (TAP_REACH as isize - dx) as usize) - *center;
-                    let below = load(at + dy as usize, (TAP_REACH as isize + dx) as usize) - *center;
-                    let (above, below) = if CLIP {
-                        (above.max(low).min(alpha), below.max(low).min(alpha))
+                    let above = load(at - dy as usize, (TAP_REACH as isize - dx) as usize);
+                    let below = load(at + dy as usize, (TAP_REACH as isize + dx) as usize);
+                    let comb = if CLIP && !COMB {
+                        let high = (*center + alpha).bitcast::<u16x8<S>>();
+                        let twice = (alpha + alpha).bitcast::<u16x8<S>>();
+                        let above = high.saturating_sub(above.bitcast::<u16x8<S>>()).min(twice);
+                        let below = high.saturating_sub(below.bitcast::<u16x8<S>>()).min(twice);
+                        (above + below).bitcast::<i16x8<S>>()
                     } else {
-                        (above, below)
-                    };
-                    let comb = above + below;
-                    let comb = if COMB {
-                        comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
-                    } else {
-                        comb
+                        let (above, below) = (above - *center, below - *center);
+                        let (above, below) = if CLIP {
+                            (above.max(low).min(alpha), below.max(low).min(alpha))
+                        } else {
+                            (above, below)
+                        };
+                        let comb = above + below;
+                        if COMB {
+                            comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
+                        } else {
+                            comb
+                        }
                     };
                     for (sum, (total, weight)) in sums.iter_mut().zip(weights).enumerate() {
                         if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
                             let (first, second) = comb.widening_mul(weight);
-                            *total += simd.combine_i32x4(first, second);
+                            let product = simd.combine_i32x4(first, second);
+                            *total = if CLIP && !COMB { *total - product } else { *total + product };
                         }
                     }
                 }
@@ -513,15 +534,11 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         let factor = 2 * i32::from(params.scale);
         let odd = (classes & 1).simd_ne(i32x8::splat(simd, 0));
         let [b0, b1, b2] = params.bias.map(|bias| i32x8::splat(simd, bias * factor));
-        let spread = {
-            #[inline(always)]
-            |blocks: i32x8<S>| simd.interleave_i32x8(blocks, blocks)
-        };
-        let (first, second, third) = (
-            spread(odd.select(b1, b0)),
-            spread(odd.select(b0, b1)),
-            spread((classes >> 2) * factor + b2),
-        );
+        let sums = [
+            odd.select(b1, b0),
+            odd.select(b0, b1),
+            (classes >> 2) * factor + b2,
+        ];
         let class = (classes & 3) * 0x202 + 0x100;
         let (low, high) = simd.split_u8x32(class.bitcast::<u8x32<S>>());
         let pattern = u8x16::from_slice(simd, &HALF_INDEX);
@@ -530,23 +547,22 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
             index.map(|index| (index.bitcast::<u16x8<S>>() & 2).simd_ne(u16x8::splat(simd, 0)));
         let init = {
             #[inline(always)]
-            |half: usize| -> HalfSums<S> {
-                let half = {
-                    #[inline(always)]
-                    |pair: (i32x8<S>, i32x8<S>)| if half == 0 { pair.0 } else { pair.1 }
-                };
-                [half(first), half(second), half(third)]
+            |half: usize, sums: &[i32x8<S>; 3]| -> HalfSums<S> {
+                sums.map(|sum| {
+                    let (first, second) = simd.interleave_i32x8(sum, sum);
+                    if half == 0 { first } else { second }
+                })
             }
         };
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
-            ($clip:literal, $comb:literal) => {{
+            ($clip:literal, $comb:literal, $sums:expr) => {{
                 let state = (&mut pos, params);
                 rough_half::<S, W, 0, $clip, $comb>(
                     simd,
                     window,
                     (index[0], parity[0]),
-                    &init(0),
+                    &init(0, $sums),
                     state,
                 );
                 let state = (&mut pos, params);
@@ -554,7 +570,7 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
                     simd,
                     window,
                     (index[1], parity[1]),
-                    &init(1),
+                    &init(1, $sums),
                     state,
                 );
             }};
@@ -562,15 +578,23 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         match (clipped != 0, range > LINEAR_RANGE) {
             _ if range == 0 => {
                 for half in 0..2 {
-                    let first = rough_index(simd, init(half), parity[half], params);
+                    let first = rough_index(simd, init(half, &sums), parity[half], params);
                     first.store_slice(&mut pos[0][8 * half..8 * half + 8]);
                 }
                 pos[1] = pos[0];
             }
-            (true, true) => halves!(true, true),
-            (true, false) => halves!(true, false),
-            (false, true) => halves!(false, true),
-            (false, false) => halves!(false, false),
+            (true, true) => halves!(true, true, &sums),
+            (true, false) => {
+                let offsets = ((classes & 3) * 0x0404_0404 + 0x0302_0100).bitcast::<u8x32<S>>();
+                let sums = core::array::from_fn(|sum| {
+                    let table = i32x8::from_slice(simd, &params.clip_offsets[sum]).bitcast();
+                    let offset = simd.swizzle_dyn_within_blocks_u8x32(table, offsets);
+                    sums[sum] + offset.bitcast::<i32x8<S>>()
+                });
+                halves!(true, false, &sums);
+            }
+            (false, true) => halves!(false, true, &sums),
+            (false, false) => halves!(false, false, &sums),
         }
         sink.row(simd, 0, &pos[0], block);
         sink.row(simd, 1, &pos[1], block);
@@ -881,6 +905,13 @@ fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16],
         for (samples, out) in src.as_chunks::<16>().0.iter().zip(dst) {
             chunk(samples, out);
         }
+    } else if let (Some(first), Some(last)) = (src.first_chunk::<8>(), src.last_chunk::<8>()) {
+        let (mut pair, mut out) = ([T::default(); 16], [0; 16]);
+        pair[..8].copy_from_slice(first);
+        pair[8..].copy_from_slice(last);
+        chunk(&pair, &mut out);
+        dst[..8].copy_from_slice(&out[..8]);
+        dst[len - 8..].copy_from_slice(&out[8..]);
     } else {
         let (mut padded, mut out) = ([T::default(); 16], [0; 16]);
         padded[..len].copy_from_slice(&src[..len]);

@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Edge-replicated source planes and block distortion helpers shared across
+//! frame coding, mode decision, motion search, and palette search.
+
+use crate::frame::SourceFrame;
+use crate::kernels::{BlockDims, kernels};
+use crate::tile_writer::TileWriterError;
+use splot_decode::encoder_syntax::{TransformBlock, tx_log2};
+use splot_recon::{PixelFormat, PlaneSize};
+
+/// Source planes extended by edge replication to cover every coded block;
+/// the chroma planes of a monochrome source stay empty.
+pub(crate) struct PaddedSource {
+    planes: [Vec<u16>; 3],
+    strides: [usize; 3],
+    visible: Vec<PlaneSize>,
+}
+
+impl PaddedSource {
+    pub(crate) fn new(
+        source: &SourceFrame,
+        format: PixelFormat,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        let sizes = source.plane_sizes();
+        let (sub_x, sub_y) = (
+            usize::from(format.subsampling_x()),
+            usize::from(format.subsampling_y()),
+        );
+        let strides = [
+            width,
+            width.div_ceil(1 << sub_x),
+            width.div_ceil(1 << sub_x),
+        ];
+        let planes = core::array::from_fn(|plane| {
+            let Some(&size) = sizes.get(plane) else {
+                return Vec::new();
+            };
+            let (w, h) = if plane == 0 {
+                (width, height)
+            } else {
+                (strides[plane], height.div_ceil(1 << sub_y))
+            };
+            let src = &source.planes()[plane];
+            let mut out = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let row = &src[y.min(size.height() - 1) * size.width()..][..size.width()];
+                out.extend_from_slice(row);
+                out.resize(out.len() + w - size.width(), row[size.width() - 1]);
+            }
+            out
+        });
+        Self {
+            planes,
+            strides,
+            visible: sizes.to_vec(),
+        }
+    }
+
+    /// The luma plane, its stride, and its padded `(width, height)`.
+    pub(crate) fn luma(&self) -> (&[u16], usize, usize, usize) {
+        let stride = self.strides[0];
+        (
+            &self.planes[0],
+            stride,
+            stride,
+            self.planes[0].len() / stride,
+        )
+    }
+
+    /// The source samples at the top-left of `tx` and their stride.
+    pub(crate) fn at(&self, tx: &TransformBlock) -> (&[u16], usize) {
+        let stride = self.strides[tx.plane];
+        (&self.planes[tx.plane][tx.y * stride + tx.x..], stride)
+    }
+
+    /// The visible luma width and height.
+    pub(crate) fn visible_luma(&self) -> core::result::Result<(usize, usize), TileWriterError> {
+        self.visible
+            .first()
+            .map(|size| (size.width(), size.height()))
+            .ok_or(TileWriterError::Unsupported("plane index"))
+    }
+
+    /// SATD between the source and the row-major `prediction` of `tx`.
+    pub(crate) fn satd(
+        &self,
+        tx: &TransformBlock,
+        prediction: &[u16],
+    ) -> core::result::Result<u64, TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (source, stride) = self.at(tx);
+        Ok(kernels().satd(
+            source,
+            stride,
+            prediction,
+            1 << log2_w,
+            BlockDims::new(1 << log2_w, 1 << log2_h).map_err(TileWriterError::Kernel)?,
+        ))
+    }
+
+    /// Squared error between the source and the row-major `recon` of `tx`
+    /// over the visible samples.
+    pub(crate) fn sse(
+        &self,
+        tx: &TransformBlock,
+        recon: &[u16],
+    ) -> core::result::Result<u64, TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (w, h) = (1usize << log2_w, 1usize << log2_h);
+        let size = self
+            .visible
+            .get(tx.plane)
+            .ok_or(TileWriterError::Unsupported("plane index"))?;
+        let visible_w = w.min(size.width().saturating_sub(tx.x));
+        let visible_h = h.min(size.height().saturating_sub(tx.y));
+        let (source, stride) = self.at(tx);
+        if visible_w == w && visible_h == h {
+            return Ok(kernels().sse(
+                source,
+                stride,
+                recon,
+                w,
+                BlockDims::new(w, h).map_err(TileWriterError::Kernel)?,
+            ));
+        }
+        Ok(source
+            .chunks(stride)
+            .zip(recon.chunks(w))
+            .take(visible_h)
+            .flat_map(|(src, rec)| src[..visible_w].iter().zip(&rec[..visible_w]))
+            .map(|(&s, &r)| u64::from(s.abs_diff(r)).pow(2))
+            .sum())
+    }
+
+    /// The AC-energy loss of the row-major `recon` of the fully visible block
+    /// `tx` in squared-error units at `psy_rd` percent: the AC energy is the
+    /// SATD against zero less the SAD (the Hadamard DC terms). White noise of
+    /// deviation `a` over `n` samples has about `6.4 * n * a` on 8x8 tiles
+    /// and half that on the 4x4 tiles of a block with a side under 8, which
+    /// the loss doubles, so 100% charges a flat recon of noise its own
+    /// squared error at every block shape. `0` for a block that crosses the
+    /// frame edge.
+    pub(crate) fn ac_loss(
+        &self,
+        tx: &TransformBlock,
+        recon: &[u16],
+        psy_rd: u8,
+    ) -> core::result::Result<u64, TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (w, h) = (1usize << log2_w, 1usize << log2_h);
+        let size = self
+            .visible
+            .get(tx.plane)
+            .ok_or(TileWriterError::Unsupported("plane index"))?;
+        if tx.x + w > size.width() || tx.y + h > size.height() {
+            return Ok(0);
+        }
+        let (source, stride) = self.at(tx);
+        let dims = BlockDims::new(w, h).map_err(TileWriterError::Kernel)?;
+        Ok(ac_energy_loss((source, stride), recon, dims, psy_rd))
+    }
+}
+
+/// [`PaddedSource::ac_loss`] of the strided `source` block and the row-major
+/// `recon` of `dims` (sides at most 64).
+pub(crate) fn ac_energy_loss(
+    (source, stride): (&[u16], usize),
+    recon: &[u16],
+    dims: BlockDims,
+    psy_rd: u8,
+) -> u64 {
+    const ZERO: [u16; 64 * 64] = [0; 64 * 64];
+    let w = dims.width();
+    let ac = |block: &[u16], stride: usize| {
+        let satd = kernels().satd(block, stride, &ZERO, w, dims);
+        satd.saturating_sub(u64::from(kernels().sad(block, stride, &ZERO, w, dims)))
+    };
+    let tile_gain = if w.min(dims.height()) < 8 { 2 } else { 1 };
+    let loss = ac(source, stride).abs_diff(ac(recon, w)) * tile_gain;
+    u64::from(psy_rd) * loss * loss / (41 * (w * dims.height()) as u64 * 100)
+}

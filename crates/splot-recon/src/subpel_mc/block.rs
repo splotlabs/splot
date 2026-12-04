@@ -13,13 +13,11 @@
 //! convolution.
 
 use super::{
-    FILTER_BITS, INTER_ROUND0, INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND,
-    InterpolationFilter, NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, ReferencePlaneView,
-    SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, SubpelPredictParams, plane_bounded,
-    scaled_position, with_compound_pred0, with_subpel_intermediate,
+    INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND, InterpolationFilter, NUM_FILTER_TYPES,
+    NUM_PHASES, NUM_TAPS, ReferencePlaneView, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
+    SubpelPredictParams, plane_bounded, with_compound_pred0, with_subpel_intermediate,
 };
 use crate::format::ReconSample;
-use crate::math::round2_i32;
 use fearless_simd::{Simd, SimdBase, i8x16, prelude::*, u8x16, u16x8};
 
 /// Where the final pass of a block lands. Every value it stores is the
@@ -71,11 +69,10 @@ pub(super) enum Sink<'a> {
 }
 
 /// The COMPOUND_AVERAGE `Round2(f * p0 + (16 - f) * p1, 4 + InterPostRound)`.
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
-#[inline(always)]
+#[cfg(test)]
 pub(super) fn blend(pred0: i32, pred1: i32, forward: i32, max: i32) -> i32 {
-    let post_round = 2 * FILTER_BITS - (INTER_ROUND0 + INTER_ROUND1_COMPOUND);
-    round2_i32(forward * pred0 + (16 - forward) * pred1, 4 + post_round).clamp(0, max)
+    let post_round = 2 * super::FILTER_BITS - (super::INTER_ROUND0 + INTER_ROUND1_COMPOUND);
+    crate::math::round2_i32(forward * pred0 + (16 - forward) * pred1, 4 + post_round).clamp(0, max)
 }
 
 impl Sink<'_> {
@@ -119,76 +116,6 @@ impl Sink<'_> {
                 stride,
                 ..
             } => output.len() >= end(*stride) && pred0.len() >= w * h,
-        }
-    }
-
-    /// Stores the value of output `(row, col)` of a `w`-wide block.
-    pub(super) fn store(&mut self, w: usize, row: usize, col: usize, value: i32) {
-        match self {
-            Self::Put { output, stride } => {
-                if let Some(slot) = output.get_mut(row * *stride + col) {
-                    *slot = value.clamp(0, i32::from(u8::MAX)) as u8;
-                }
-            }
-            Self::PutWide {
-                output,
-                stride,
-                max,
-            } => {
-                if let Some(slot) = output.get_mut(row * *stride + col) {
-                    *slot = value.clamp(0, i32::from(*max)) as u16;
-                }
-            }
-            Self::Prep { output, stride } => {
-                if let Some(slot) = output.get_mut(row * *stride + col) {
-                    *slot = value;
-                }
-            }
-            Self::PrepNarrow { output, stride } => {
-                if let Some(slot) = output.get_mut(row * *stride + col) {
-                    *slot = value as i16;
-                }
-            }
-            Self::AverageNarrow {
-                pred0,
-                forward,
-                output,
-                stride,
-            } => {
-                if let (Some(slot), Some(&first)) = (
-                    output.get_mut(row * *stride + col),
-                    pred0.get(row * w + col),
-                ) {
-                    *slot = blend(i32::from(first), value, *forward, i32::from(u8::MAX)) as u8;
-                }
-            }
-            Self::Average {
-                pred0,
-                forward,
-                output,
-                stride,
-            } => {
-                if let (Some(slot), Some(&first)) = (
-                    output.get_mut(row * *stride + col),
-                    pred0.get(row * w + col),
-                ) {
-                    *slot = blend(first, value, *forward, i32::from(u8::MAX)) as u8;
-                }
-            }
-            Self::AverageWide {
-                pred0,
-                forward,
-                output,
-                stride,
-                max,
-            } => {
-                if let (Some(slot), Some(&first)) = (
-                    output.get_mut(row * *stride + col),
-                    pred0.get(row * w + col),
-                ) {
-                    *slot = blend(first, value, *forward, i32::from(*max)) as u16;
-                }
-            }
         }
     }
 }
@@ -709,12 +636,14 @@ pub(super) fn predict<T: ReconSample>(
         return;
     }
     let params = &plane_bounded(reference, params);
-    with_subpel_intermediate(
-        super::validate_subpel_params(params).unwrap_or(0) * params.w,
-        |stage| {
-            general(reference, params, &mut sink, stage);
-        },
-    );
+    let rows = super::validate_subpel_params(params).unwrap_or(0);
+    with_subpel_intermediate(super::portable::scaled_stage(rows, params.w), |stage| {
+        if let Some(view) = reference.as_u8() {
+            super::portable::scaled(backend, &view, params, &mut sink, (stage, rows));
+        } else if let Some(view) = reference.as_u16() {
+            super::portable::scaled(backend, &view, params, &mut sink, (stage, rows));
+        }
+    });
 }
 
 /// Runs `f` on a stage of `len` values: `scratch` when it holds them, else
@@ -1029,58 +958,4 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         kernels(backend, blocks[1], &mut sink, None);
         true
     })
-}
-
-/// The § 7.13.3.18 two-pass convolution sample by sample, for scaled
-/// blocks: `intermediate` holds `intermediateHeight * w` values.
-fn general<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
-    params: &SubpelPredictParams,
-    sink: &mut Sink<'_>,
-    intermediate: &mut [i16],
-) {
-    let SubpelPredictParams {
-        interp,
-        w,
-        h,
-        start_x,
-        start_y,
-        step_x,
-        step_y,
-        first_x,
-        first_y,
-        last_x,
-        last_y,
-        bit_depth: _,
-    } = *params;
-    let h_filter = &SUBPEL_FILTERS[interp.pass_index(w as u32) as usize];
-    let v_filter = &SUBPEL_FILTERS[interp.pass_index(h as u32) as usize];
-    let rows = intermediate.len() / w.max(1);
-    for (r, row_out) in intermediate.chunks_exact_mut(w).enumerate().take(rows) {
-        let ref_row = ((start_y >> SCALE_SUBPEL_BITS) + r as i32 - 3).clamp(first_y, last_y);
-        for (c, out) in row_out.iter_mut().enumerate() {
-            let p = scaled_position(start_x, step_x, c);
-            let taps = &h_filter[((p >> 6) & SUBPEL_MASK) as usize];
-            let mut sum = 0;
-            for (t, &tap) in taps.iter().enumerate() {
-                let ref_col = ((p >> SCALE_SUBPEL_BITS) + t as i32 - 3).clamp(first_x, last_x);
-                sum += tap * reference.sample(ref_row as usize, ref_col as usize);
-            }
-            *out = round2_i32(sum, INTER_ROUND0) as i16;
-        }
-    }
-    let inter_round1 = sink.inter_round1();
-    for r in 0..h {
-        let p = scaled_position(start_y & 1023, step_y, r);
-        let taps = &v_filter[((p >> 6) & SUBPEL_MASK) as usize];
-        let base = (p >> SCALE_SUBPEL_BITS) as usize;
-        for c in 0..w {
-            let mut sum = 0;
-            for (t, &tap) in taps.iter().enumerate() {
-                let value = intermediate.get((base + t) * w + c).copied().unwrap_or(0);
-                sum += tap * i32::from(value);
-            }
-            sink.store(w, r, c, round2_i32(sum, inter_round1));
-        }
-    }
 }

@@ -18,7 +18,7 @@ pub(crate) fn add_luma_noise<S: Simd>(
     params: NoiseParams,
 ) {
     let params = NoiseParams {
-        narrow: true,
+        extra_bits: 0,
         ..params
     };
     let quarters = table.as_chunks::<64>().0;

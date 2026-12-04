@@ -105,7 +105,7 @@ pub(super) fn rows_8x8_sums<S: Simd>(
 /// [`rows_8x8_sums`] of rows that are already paired.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
-fn sums<S: Simd>(
+pub(super) fn sums<S: Simd>(
     simd: S,
     weighted: [i16x16<S>; 4],
     difference: [i16x16<S>; 4],

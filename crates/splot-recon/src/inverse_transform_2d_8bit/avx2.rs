@@ -17,6 +17,11 @@
 //! The row `Clip3` is the `packssdw` saturation. Before the § 7.14.3 add the
 //! column `Clip3` folds into the saturating `i16` add, since
 //! `Clip1(p + Clip3(-256, 255, r)) == Clip1(p + Sat16(r))` for 8-bit `p`.
+//!
+//! A deeper block takes the same passes while its row inputs and outputs stay
+//! inside `i16`, where its wider row `Clip3` does not bind either:
+//! [`transform_words`] reports a block that leaves that range before it writes any
+//! sample.
 
 use core::arch::x86_64::*;
 
@@ -1229,6 +1234,100 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
     }
 }
 
+/// Whether every row input of `coeffs` (dequantized by `dequant` as it loads)
+/// is inside `i16`, from the largest coefficient magnitude: the § 7.14.4
+/// level of the larger quantizer bounds every level, and its 24-bit mask only
+/// lowers one.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
+    let (chunks, rest) = coeffs.as_chunks::<8>();
+    let mut tail = [0i32; 8];
+    for (slot, &coeff) in tail.iter_mut().zip(rest) {
+        *slot = coeff;
+    }
+    let mut largest = _mm256_abs_epi32(i32x8::load_array(t, tail).into());
+    for chunk in chunks {
+        let lanes = _mm256_abs_epi32(i32x8::load_array_ref(t, chunk).into());
+        largest = _mm256_max_epu32(largest, lanes);
+    }
+    let halves = _mm_max_epu32(
+        _mm256_castsi256_si128(largest),
+        _mm256_extracti128_si256::<1>(largest),
+    );
+    let pairs = _mm_max_epu32(halves, _mm_shuffle_epi32::<0x4E>(halves));
+    let largest = _mm_cvtsi128_si32(_mm_max_epu32(pairs, _mm_shuffle_epi32::<0x55>(pairs))) as u32;
+    let level = match dequant {
+        Some(dq) => (u64::from(largest) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift),
+        None => u64::from(largest),
+    };
+    i16::try_from(level).is_ok()
+}
+
+/// Whether a written pair of the row pass holds an `i16` limit, as a row
+/// output that `packssdw` saturated does.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mask: u32, w: usize) -> bool {
+    let (low, high) = (_mm256_set1_epi16(i16::MIN), _mm256_set1_epi16(i16::MAX));
+    let mut limits = _mm256_setzero_si256();
+    for q in (0..16).filter(|q| mask & (1 << q) != 0) {
+        for c in 0..(w / 8).max(1) {
+            let v = load8(t, pairs, q * PAIR + 8 * c);
+            let at_limit = _mm256_or_si256(_mm256_cmpeq_epi16(v, low), _mm256_cmpeq_epi16(v, high));
+            limits = _mm256_or_si256(limits, at_limit);
+        }
+    }
+    !is_zero(limits)
+}
+
+/// Adds the residuals `res` to the first 8 samples of `out`, or to the 4 of
+/// a shorter one, with the § 7.14.3 `Clip1` for samples up to `max`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn add_words(t: Avx2, out: &mut [u16], res: __m128i, max: __m128i) {
+    let clip = |pred: __m128i| {
+        _mm_min_epi16(
+            _mm_max_epi16(_mm_adds_epi16(pred, res), _mm_setzero_si128()),
+            max,
+        )
+    };
+    if let Some(out) = out.first_chunk_mut::<8>() {
+        let sum: fearless_simd::u16x8<Avx2> =
+            clip(fearless_simd::u16x8::load_array_ref(t, out).into()).simd_into(t);
+        sum.store_array(out);
+    } else if let Some(out) = out.first_chunk_mut::<4>() {
+        let pred = out
+            .iter()
+            .rev()
+            .fold(0, |bits, &p| bits << 16 | i64::from(p));
+        let sum = _mm_cvtsi128_si64(clip(_mm_cvtsi64_si128(pred)));
+        *out = core::array::from_fn(|lane| (sum >> (16 * lane)) as u16);
+    }
+}
+
+/// [`add_words`] over the `w x h` block at the start of `dst`: `res(r, c)`
+/// holds the residuals of columns `8 * c..` of row `r`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn add_block_words(
+    t: Avx2,
+    (w, h): (usize, usize),
+    (dst, stride): (&mut [u16], usize),
+    max: i16,
+    res: impl Fn(usize, usize) -> __m128i,
+) {
+    let max = _mm_set1_epi16(max);
+    for (r, row) in dst.chunks_mut(stride.max(1)).take(h).enumerate() {
+        for c in 0..(w / 8).max(1) {
+            let Some(out) = row.get_mut(8 * c..w) else {
+                return;
+            };
+            add_words(t, out, res(r, c), max);
+        }
+    }
+}
+
 /// Adds the `h` rows of the `W`-wide `i16` `tile` (`W` 16 or 32) to the 8-bit
 /// block at the start of `dst` with the § 7.14.3 `Clip1`, one row at a time.
 #[inline(never)]
@@ -1514,6 +1613,42 @@ fn cols<const OUT: u8>(
     }
 }
 
+/// The row pass of `$shape` over `$coeffs`, dequantized by `$dequant` as they
+/// load, into the column `$pairs`, with the inputs of a block over 8 wide
+/// staged in `$staged`: the written pairs. A macro so that each kernel keeps
+/// the pass in its own body.
+macro_rules! row_passes {
+    ($t:ident, $shape:ident, $dequant:ident, $coeffs:ident, $rows8:ident, $pairs:ident, $staged:ident) => {{
+        let (w, h) = ($shape.w(), $shape.h());
+        let none = FlatDequant {
+            dc: 0,
+            ac: 0,
+            denom_shift: 0,
+        };
+        let dq = $dequant.as_ref().unwrap_or(&none);
+        if w <= 8 {
+            rows_direct($t, $shape, ($coeffs, dq, $dequant.is_some()), $pairs)
+        } else if $rows8 {
+            let (coeff_rows, _) = $coeffs.as_chunks::<8>();
+            let rows = Rows8 {
+                rows: coeff_rows.get(..h).unwrap_or(coeff_rows),
+                rescale: $shape.rescale,
+            };
+            rows8_pass($t, $shape, rows, $pairs)
+        } else {
+            let coded = ($coeffs.len() + w - 1) >> $shape.w_log2;
+            let count = coded * w;
+            match ($dequant.is_some(), $shape.rescale) {
+                (true, false) => stage::<true, false>($t, $coeffs, dq, count, $staged),
+                (true, true) => stage::<true, true>($t, $coeffs, dq, count, $staged),
+                (false, false) => stage::<false, false>($t, $coeffs, dq, count, $staged),
+                (false, true) => stage::<false, true>($t, $coeffs, dq, count, $staged),
+            }
+            rows($t, $shape, $staged, coded, $pairs)
+        }
+    }};
+}
+
 fearless_simd::kernel!(
     /// Runs `shape` over `coeffs` (dequantized by `dequant` as they load, or
     /// already dequantized) into `sink`, with the 32x32 `scratch` holding the
@@ -1545,35 +1680,10 @@ fearless_simd::kernel!(
             }
             return;
         }
-        let none = FlatDequant {
-            dc: 0,
-            ac: 0,
-            denom_shift: 0,
-        };
-        let dq = dequant.as_ref().unwrap_or(&none);
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
             return;
         };
-        let mask = if w <= 8 {
-            rows_direct(t, shape, (coeffs, dq, dequant.is_some()), pairs)
-        } else if rows8 {
-            let (coeff_rows, _) = coeffs.as_chunks::<8>();
-            let rows = Rows8 {
-                rows: coeff_rows.get(..h).unwrap_or(coeff_rows),
-                rescale: shape.rescale,
-            };
-            rows8_pass(t, shape, rows, pairs)
-        } else {
-            let coded = (coeffs.len() + w - 1) >> shape.w_log2;
-            let count = coded * w;
-            match (dequant.is_some(), shape.rescale) {
-                (true, false) => stage::<true, false>(t, coeffs, dq, count, staged),
-                (true, true) => stage::<true, true>(t, coeffs, dq, count, staged),
-                (false, false) => stage::<false, false>(t, coeffs, dq, count, staged),
-                (false, true) => stage::<false, true>(t, coeffs, dq, count, staged),
-            }
-            rows(t, shape, staged, coded, pairs)
-        };
+        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged);
         if mask == 0 {
             if let Some(residual) = residual {
                 residual.fill(0);
@@ -1607,5 +1717,55 @@ fearless_simd::kernel!(
             dst: (&mut [], 0),
         };
         cols::<RESIDUAL>(t, shape, pairs, mask, sinks);
+    }
+);
+
+fearless_simd::kernel!(
+    /// [`transform`] added in place to the block of `bit_depth` samples at the
+    /// start of `dst`, whose rows are `stride` apart. `false`, with `dst`
+    /// unwritten, when a row input or output may leave `i16`.
+    pub(super) fn transform_words(
+        t: Avx2,
+        shape: &InverseTransformAdd,
+        dequant: Option<FlatDequant>,
+        coeffs: &[i32],
+        rows8: bool,
+        block: (&mut [u16], usize, crate::BitDepth),
+        scratch: &mut [i32; 32 * 32],
+    ) -> bool {
+        let (dst, stride, bit_depth) = block;
+        let (w, h) = (shape.w(), shape.h());
+        let max = bit_depth.max_sample() as i16;
+        if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
+            let flat = _mm_set1_epi16(value as i16);
+            add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
+            return true;
+        }
+        if !inputs_fit(t, coeffs, dequant.as_ref()) {
+            return false;
+        }
+        let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
+            return false;
+        };
+        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged);
+        if mask == 0 {
+            return true;
+        }
+        let Some(tile) = staged.first_chunk_mut::<512>() else {
+            return false;
+        };
+        if rows_saturated(t, pairs, mask, w) {
+            return false;
+        }
+        let sinks = Sinks {
+            tile,
+            residual: &mut [],
+            dst: (&mut [], 0),
+        };
+        cols::<TILE>(t, shape, pairs, mask, sinks);
+        add_block_words(t, (w, h.min(32)), (dst, stride), max, |r, c| {
+            load4(t, tile, r * TILE_ROW + 4 * c)
+        });
+        true
     }
 );
