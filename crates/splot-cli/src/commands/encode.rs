@@ -14,9 +14,9 @@ use clap::{Args, ValueEnum};
 use splot_encode::ivf::IvfWriter;
 use splot_encode::y4m::Y4mReader;
 use splot_encode::{
-    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder, FirstPass,
-    FrameHash, LevelIdx, MasteringDisplay, Preset, ProfileIdc, RateControlMode, SourceFrame,
-    ThreadCount, Tier, TileLayout, Tune,
+    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
+    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MasteringDisplay, Preset, ProfileIdc,
+    RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// Arguments for `splot encode`.
@@ -158,6 +158,14 @@ pub(crate) struct EncodeArgs {
     /// include the grain.
     #[arg(long)]
     film_grain: bool,
+    /// Luma block size of film grain synthesis: `16` (default) or `32`;
+    /// requires `--film-grain`.
+    #[arg(long, value_enum, default_value_t = FilmGrainBlockSizeArg::Size16)]
+    film_grain_block_size: FilmGrainBlockSizeArg,
+    /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`);
+    /// requires `--film-grain`, off by default.
+    #[arg(long)]
+    film_grain_overlap: bool,
     /// CBR filler: a temporal unit that would overflow the decoder buffer
     /// ends with a padding OBU of the overflow, so the stream keeps the
     /// target bitrate. Only with `--rc cbr`; off by default.
@@ -336,6 +344,15 @@ fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
             })
         })
         .ok_or_else(|| format!("`{value}` is not CLL,FALL"))
+}
+
+/// Luma block sizes of `splot encode --film-grain-block-size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FilmGrainBlockSizeArg {
+    #[value(name = "16")]
+    Size16,
+    #[value(name = "32")]
+    Size32,
 }
 
 /// Ranges of `splot encode --color-range`.
@@ -588,6 +605,11 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         TierArg::High => Some(Tier::High),
     };
     config.film_grain = args.film_grain;
+    config.film_grain_block_size = match args.film_grain_block_size {
+        FilmGrainBlockSizeArg::Size16 => FilmGrainBlockSize::Size16,
+        FilmGrainBlockSizeArg::Size32 => FilmGrainBlockSize::Size32,
+    };
+    config.film_grain_overlap = args.film_grain_overlap;
     config.cbr_padding = args.cbr_padding;
     config.tune = match args.tune {
         TuneArg::Psnr => Tune::Psnr,

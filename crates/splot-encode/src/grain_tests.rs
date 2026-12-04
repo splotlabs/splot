@@ -156,7 +156,9 @@ fn white_noise_synthesizes_its_deviation() {
     ] {
         for sigma in [3.0, 8.0] {
             let (frame, clean) = noisy_frame(bit_depth, chroma, (0.0, 0.0), |_, _| sigma);
-            let model = estimate(&frame, chroma).unwrap().unwrap();
+            let model = estimate(&frame, chroma, GrainModes::default())
+                .unwrap()
+                .unwrap();
             let name = format!("{bit_depth:?} {chroma:?} {sigma}");
             assert_eq!(model.ar_coeff_lag, 0, "{name}: {model:?}");
             let values: Vec<u32> = model.point_y.iter().map(|point| point.value).collect();
@@ -196,7 +198,9 @@ fn correlated_noise_synthesizes_its_correlation() {
         (BitDepth::Ten, PixelFormat::Yuv444),
     ] {
         let (frame, clean) = noisy_frame(bit_depth, chroma, (0.5, 0.3), |_, _| 5.0);
-        let model = estimate(&frame, chroma).unwrap().unwrap();
+        let model = estimate(&frame, chroma, GrainModes::default())
+            .unwrap()
+            .unwrap();
         let name = format!("{bit_depth:?} {chroma:?}");
         assert!(model.ar_coeff_lag >= 1, "{name}: {model:?}");
         let scale = f64::from(1u32 << (bit_depth.bits() - 8));
@@ -244,7 +248,9 @@ fn chroma_noise_that_follows_luma_indexes_by_luma() {
         }
     };
     let (frame, clean) = noisy_frame(BitDepth::Eight, chroma, (0.0, 0.0), sigma);
-    let model = estimate(&frame, chroma).unwrap().unwrap();
+    let model = estimate(&frame, chroma, GrainModes::default())
+        .unwrap()
+        .unwrap();
     assert!(!model.chroma_scaling_from_luma);
     assert_ne!(model.cb_luma_mult, Some(128), "{model:?}");
     let out = grained(BitDepth::Eight, chroma, &clean, &model);
@@ -271,7 +277,9 @@ fn equal_noise_takes_chroma_scaling_from_luma() {
             if luma < 100.0 { 3.0 } else { 6.0 }
         },
     );
-    let model = estimate(&frame, PixelFormat::Yuv444).unwrap().unwrap();
+    let model = estimate(&frame, PixelFormat::Yuv444, GrainModes::default())
+        .unwrap()
+        .unwrap();
     assert!(model.chroma_scaling_from_luma, "{model:?}");
     assert!(model.point_cb.is_empty() && model.cb_mult.is_none());
     assert_eq!(model.ar_coeffs_cb.len(), 1);
@@ -285,7 +293,9 @@ fn quiet_sources_get_no_grain() {
             sigma
         });
         assert!(
-            estimate(&frame, PixelFormat::Yuv420).unwrap().is_none(),
+            estimate(&frame, PixelFormat::Yuv420, GrainModes::default())
+                .unwrap()
+                .is_none(),
             "{sigma}"
         );
     }
@@ -305,7 +315,9 @@ fn chroma_420_pads_the_plane_without_points() {
             let (frame, _) = noisy_frame(BitDepth::Eight, chroma, (0.0, 0.0), |plane, _| {
                 if plane == noisy { 5.0 } else { 0.0 }
             });
-            let model = estimate(&frame, chroma).unwrap().unwrap();
+            let model = estimate(&frame, chroma, GrainModes::default())
+                .unwrap()
+                .unwrap();
             let name = format!("{chroma:?} {noisy}");
             let (own, other) = if noisy == 1 {
                 (&model.point_cb, &model.point_cr)
@@ -376,7 +388,9 @@ fn textured_frame_isolates_flat_noise() {
     let mut config = Config::new(WIDTH as u32, HEIGHT as u32);
     config.chroma = chroma;
     frame = SourceFrame::new(&config, 0, planes).unwrap();
-    let model = estimate(&frame, chroma).unwrap().unwrap();
+    let model = estimate(&frame, chroma, GrainModes::default())
+        .unwrap()
+        .unwrap();
     let out = grained(BitDepth::Eight, chroma, &clean, &model);
     let (measured, _) = measure(&out[0], &clean[0], (WIDTH, 16), 0..32, 1.0);
     assert!(
@@ -430,7 +444,9 @@ fn mixed_zero_and_noisy_blocks_keep_noise() {
     }
     let config = Config::new(WIDTH as u32, HEIGHT as u32);
     let mixed = SourceFrame::new(&config, 0, planes).unwrap();
-    let model = estimate(&mixed, PixelFormat::Yuv420).unwrap().unwrap();
+    let model = estimate(&mixed, PixelFormat::Yuv420, GrainModes::default())
+        .unwrap()
+        .unwrap();
     assert!(!model.point_y.is_empty(), "{model:?}");
 }
 
@@ -446,7 +462,9 @@ fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
             if plane == 1 { 5.0 } else { 0.0 }
         },
     );
-    let model = estimate(&frame, PixelFormat::Yuv420).unwrap().unwrap();
+    let model = estimate(&frame, PixelFormat::Yuv420, GrainModes::default())
+        .unwrap()
+        .unwrap();
     assert!(model.ar_coeff_lag >= 1, "{model:?}");
     let lag = usize::from(model.ar_coeff_lag);
     let expected_taps = 2 * lag * (lag + 1);
@@ -493,14 +511,74 @@ fn uniform_coherent_texture_gets_no_grain() {
         stripe + checker
     });
     assert!(
-        estimate(&stripes_and_checker, config.chroma)
+        estimate(&stripes_and_checker, config.chroma, GrainModes::default())
             .unwrap()
             .is_none(),
         "uniform vertical stripes + 1-sample checkerboard must produce no grain"
     );
     let pure_checker = make_frame(|x, y| if (x + y) % 2 == 0 { 40 } else { -40 });
     assert!(
-        estimate(&pure_checker, config.chroma).unwrap().is_none(),
+        estimate(&pure_checker, config.chroma, GrainModes::default())
+            .unwrap()
+            .is_none(),
         "uniform 1-sample checkerboard must produce no grain"
     );
+}
+
+/// [`ContentDescription::film_grain_clipping`] enables restricted-range
+/// clipping only when colour code points are declared without `full_range`,
+/// and sets `fg_mc_identity` only when `matrix_coefficients` is `0` under
+/// restricted range.
+#[test]
+fn content_description_derives_clip_and_mc_identity() {
+    let mut content = crate::content::ContentDescription::default();
+    assert_eq!(content.film_grain_clipping(), (false, false));
+    content.timing_info = true;
+    content.sample_aspect_ratio = Some((1, 1));
+    assert_eq!(content.film_grain_clipping(), (false, false));
+    content.color_primaries = 1;
+    assert_eq!(content.film_grain_clipping(), (true, false));
+    content.full_range = true;
+    assert_eq!(content.film_grain_clipping(), (false, false));
+    content.full_range = false;
+    content.matrix_coefficients = crate::content::ContentDescription::MATRIX_IDENTITY;
+    assert_eq!(content.film_grain_clipping(), (true, true));
+    content.full_range = true;
+    assert_eq!(content.film_grain_clipping(), (false, false));
+}
+
+/// Requested block size, overlap, restricted-range clipping and identity
+/// matrix propagate into the model, and overlap calibration keeps the
+/// synthesized deviation within 12% of the source for 16x16 and 32x32 blocks.
+#[test]
+fn grain_modes_calibrate_block_size_overlap_and_clipping() {
+    for (block_size, overlap, clip, mc_identity) in [
+        (FilmGrainBlockSize::Size16, false, false, false),
+        (FilmGrainBlockSize::Size32, false, false, false),
+        (FilmGrainBlockSize::Size16, true, false, false),
+        (FilmGrainBlockSize::Size32, true, true, false),
+        (FilmGrainBlockSize::Size32, true, true, true),
+    ] {
+        let modes = GrainModes {
+            block_size,
+            overlap,
+            clip_to_restricted_range: clip,
+            mc_identity,
+        };
+        let (frame, clean) =
+            noisy_frame(BitDepth::Eight, PixelFormat::Yuv444, (0.0, 0.0), |_, _| 5.0);
+        let model = estimate(&frame, PixelFormat::Yuv444, modes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.film_grain_block_size, block_size.is_32());
+        assert_eq!(model.overlap_flag, overlap);
+        assert_eq!(model.clip_to_restricted_range, clip);
+        assert_eq!(model.mc_identity, clip && mc_identity);
+        let out = grained(BitDepth::Eight, PixelFormat::Yuv444, &clean, &model);
+        let (measured, _) = measure(&out[0], &clean[0], (WIDTH, 16), 0..WIDTH, 1.0);
+        assert!(
+            (measured / 5.0 - 1.0).abs() < 0.12,
+            "{modes:?}: luma sigma {measured} vs 5.0"
+        );
+    }
 }

@@ -507,6 +507,25 @@ mod tests {
     }
 
     #[test]
+    fn truncated_film_grain_tail_flags_is_error() {
+        let mut bits = Bits::default();
+        bits.f(0b0000_0001, 8);
+        bits.uvlc(CHROMA_FORMAT_444);
+        bits.bit(0);
+        bits.f(0, 4);
+        bits.f(0, 4);
+        bits.f(0, 4);
+        bits.f(0, 2);
+        bits.f(0, 2);
+        bits.f(0, 2);
+        bits.f(0, 2);
+        bits.bit(1);
+        bits.bit(1);
+        let bytes = bits.into_bytes();
+        assert!(parse(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
     fn chroma_subsampling_table_matches_spec() {
         assert_eq!(chroma_subsampling(CHROMA_FORMAT_420), (true, true));
         assert_eq!(chroma_subsampling(CHROMA_FORMAT_400), (true, true));
