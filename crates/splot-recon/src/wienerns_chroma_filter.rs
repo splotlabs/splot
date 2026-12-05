@@ -673,10 +673,11 @@ fn downsample_luma<L: LrBackend, T: ReconSample>(
 
     let step = scale_x as usize;
     let blend_420 = filter_420.filter(|&index| index != PICK_420);
-    let middle = usize::try_from(context.luma_last_x - luma_origin_x)
+    let middle = usize::try_from(context.luma_last_x.saturating_sub(luma_origin_x))
         .ok()
         .map(|last| {
-            let start = usize::try_from(context.luma_start_x - luma_origin_x).unwrap_or(0);
+            let start =
+                usize::try_from(context.luma_start_x.saturating_sub(luma_origin_x)).unwrap_or(0);
             start.div_ceil(step)..(last / step + 1).min(output_stride)
         })
         .filter(|middle| !middle.is_empty());
