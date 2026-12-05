@@ -562,6 +562,16 @@ pub struct LrUnit {
     pub col: usize,
 }
 
+/// One block of a restoration unit: the plane samples it filters and the
+/// § 7.20.2 bounds (`LumaStartX` to `LumaStripeEndY`) its source samples obey.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LrSourceBlock {
+    /// The filtered samples, in plane coordinates.
+    pub rect: PlaneRect,
+    /// The source bounds of the block's stripe.
+    pub bounds: splot_recon::LoopRestorationSourceBounds,
+}
+
 /// The restoration-unit layout of one tile of a frame. A `RESTORE_WIENER_NONSEP`
 /// or `RESTORE_SWITCHABLE` plane must code `frame_filters_on = 1`, so a unit codes
 /// its type only.
@@ -636,19 +646,60 @@ impl LrLayout {
         Ok(units)
     }
 
-    /// The plane rectangles a unit of the tile filters, which can reach past
-    /// the visible frame.
+    /// The blocks a unit of the tile filters in a frame `info`, clipped to its
+    /// storage size (the `MiCols * MI_SIZE` by `MiRows * MI_SIZE` samples the
+    /// decoder's restoration filters from), each with the § 7.20.2 source
+    /// bounds of its stripe, as the decoder's restoration reads them.
     ///
     /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a unit outside the tile.
-    pub fn unit_rects(&self, unit: LrUnit) -> Result<Vec<PlaneRect>> {
-        self.source_blocks(unit, LrUnitType::PcWiener)?
+    /// Returns [`EncoderSyntaxError`] for a unit outside the tile or a block
+    /// outside the frame.
+    pub fn unit_sources(
+        &self,
+        unit: LrUnit,
+        info: splot_recon::DecodedFrameInfo,
+    ) -> Result<Vec<LrSourceBlock>> {
+        let luma = info.storage_luma_size();
+        let format = info.pixel_format();
+        let (sub_x, sub_y) = match unit.plane {
+            0 => (0, 0),
+            _ => (format.subsampling_x(), format.subsampling_y()),
+        };
+        self.unit_blocks(unit)?
             .into_iter()
             .map(|block| {
-                PlaneRect::new(block.x, block.y, block.width, block.height)
-                    .map_err(rule("restoration unit"))
+                let block = crate::filters::wienerns_lr::recon::clipped_lr_source_block(
+                    &block,
+                    luma.width().div_ceil(1 << sub_x),
+                    luma.height().div_ceil(1 << sub_y),
+                    luma.width(),
+                    luma.height(),
+                )
+                .map_err(rule("restoration unit"))?;
+                Ok(LrSourceBlock {
+                    rect: PlaneRect::new(block.x, block.y, block.width, block.height)
+                        .map_err(rule("restoration unit"))?,
+                    bounds: crate::filters::wienerns_lr::wienerns_lr_source_block_bounds(
+                        &block, sub_x, sub_y,
+                    ),
+                })
             })
             .collect()
+    }
+
+    /// The blocks of `unit` with their § 7.20.1 geometry, which does not
+    /// depend on the unit's type; each is marked PC-Wiener.
+    fn unit_blocks(
+        &self,
+        unit: LrUnit,
+    ) -> Result<Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>> {
+        if unit.tile != self.tile {
+            return Err(EncoderSyntaxError::Unsupported(
+                "a restoration unit of another tile",
+            ));
+        }
+        pc_wiener_unit_source_blocks(self.frame, self.bounds, unit.plane, unit.row, unit.col)
+            .map_err(rule("restoration unit"))
     }
 
     fn source_blocks(
@@ -656,14 +707,7 @@ impl LrLayout {
         unit: LrUnit,
         kind: LrUnitType,
     ) -> Result<Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>> {
-        if unit.tile != self.tile {
-            return Err(EncoderSyntaxError::Unsupported(
-                "a restoration unit of another tile",
-            ));
-        }
-        let mut blocks =
-            pc_wiener_unit_source_blocks(self.frame, self.bounds, unit.plane, unit.row, unit.col)
-                .map_err(rule("restoration unit"))?;
+        let mut blocks = self.unit_blocks(unit)?;
         if kind == LrUnitType::WienerNs {
             for block in &mut blocks {
                 block.restoration_type = LrUnitRestorationType::WienerNonsep;

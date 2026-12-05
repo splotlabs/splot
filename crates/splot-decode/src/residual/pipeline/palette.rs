@@ -13,8 +13,8 @@ use crate::bitstream::tile_payload::{
 };
 
 use super::transform_units::tx_size_log2;
-use super::{LumaPalette, RectLumaPlan, ResidualPlanePlan, ResidualReconstructionPlan};
-use crate::tile::block_context::FrameTileCtx;
+use super::{LumaPalette, ResidualPlaneArena, ResidualPlanePlan};
+use crate::tile::block_context::{BlockRect, FrameTileCtx};
 
 #[cfg(test)]
 const PALETTE_COLOR_CONTEXTS: usize = 5;
@@ -95,123 +95,135 @@ impl ResidualPlanePlan {
         }
         Ok(Some(offset))
     }
+}
 
-    #[inline]
-    pub(super) fn read_palette_color_map(
-        &self,
-        frame: FrameTileCtx,
-        work_unit: &mut DecodeTileWorkUnit,
-        symbols: &mut SymbolDecoder<'_>,
-        maps: &mut Vec<u8>,
-    ) -> core::result::Result<Option<NonZeroU32>, GeneralIntraResidualError> {
-        let ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, .. }) =
-            self.reconstruction
-        else {
-            return Ok(None);
-        };
-        let start = maps.len();
-        let offset = palette_offset(start)?;
-        let end = start + (1 << (self.tx.width_log2() + self.tx.height_log2()));
-        maps.resize(end, 0);
-        self.read_palette_colors(frame, palette, work_unit, symbols, &mut maps[start..end])?;
-        Ok(Some(offset))
-    }
-
+impl ResidualPlaneArena {
+    /// Reads § 5.20.8.4 `palette_tokens` into the arena before `read_block_tx_size`
+    /// (§ 5.20.4 `decode_block`).
+    #[cold]
     #[inline(never)]
-    fn read_palette_colors(
-        &self,
-        frame: FrameTileCtx,
+    pub(crate) fn read_palette_color_map(
+        &mut self,
+        block: BlockRect,
         palette: LumaPalette,
         work_unit: &mut DecodeTileWorkUnit,
         symbols: &mut SymbolDecoder<'_>,
-        color_map: &mut [u8],
-    ) -> Result<(), GeneralIntraResidualError> {
-        let plane_width = 1usize << self.tx.width_log2();
-        let plane_height = 1usize << self.tx.height_log2();
-        let frame_width = frame.frame_mi_cols().saturating_mul(4);
-        let frame_height = frame.frame_mi_rows().saturating_mul(4);
-        let cols = plane_width.min(frame_width.saturating_sub(self.x as usize));
-        let rows = plane_height.min(frame_height.saturating_sub(self.y as usize));
-        let direction = if plane_width < 64 && plane_height < 64 {
-            read_palette_literal(symbols, 1, PALETTE_DIRECTION_REASON)? != 0
-        } else {
-            false
-        };
-        let axis1_limit = if direction { rows } else { cols };
-        let axis2_limit = if direction { cols } else { rows };
-        let mut prev_identity_row_flag = 0usize;
+    ) -> core::result::Result<NonZeroU32, GeneralIntraResidualError> {
+        let plane_width = block.width4() * 4;
+        let plane_height = block.height4() * 4;
+        let start = self.palette_maps.len();
+        let offset = palette_offset(start)?;
+        let end = start + plane_width * plane_height;
+        self.palette_maps.resize(end, 0);
+        read_palette_colors(
+            self.frame,
+            block.col4() * 4,
+            block.row4() * 4,
+            plane_width,
+            plane_height,
+            palette,
+            work_unit,
+            symbols,
+            &mut self.palette_maps[start..end],
+        )?;
+        Ok(offset)
+    }
+}
 
-        for ax2 in 0..axis2_limit {
-            let ctx = if ax2 == 0 { 3 } else { prev_identity_row_flag };
-            let identity_row_flag = work_unit
-                .cdf_mut()
-                .tile_cdfs_mut()
-                .read_block_symbol_trace(TileCdfSelector::IdentityRowY { ctx }, symbols)
-                .map(splot_core::symbol::Symbol::get)
-                .map_err(|source| GeneralIntraResidualError::PaletteSymbolRead { source })?;
-            if identity_row_flag == PALETTE_ROW_COPY_PREVIOUS && ax2 == 0 {
-                return Err(GeneralIntraResidualError::PaletteInvalidIdentityRow);
-            }
-            let line = ax2 * plane_width;
-            if identity_row_flag == PALETTE_ROW_COPY_PREVIOUS {
-                if direction {
-                    for at in (ax2..).step_by(plane_width).take(rows) {
-                        color_map[at] = color_map[at - 1];
-                    }
-                } else {
-                    color_map.copy_within(line - plane_width..line - plane_width + cols, line);
+#[expect(clippy::too_many_arguments)]
+fn read_palette_colors(
+    frame: FrameTileCtx,
+    origin_x: usize,
+    origin_y: usize,
+    plane_width: usize,
+    plane_height: usize,
+    palette: LumaPalette,
+    work_unit: &mut DecodeTileWorkUnit,
+    symbols: &mut SymbolDecoder<'_>,
+    color_map: &mut [u8],
+) -> Result<(), GeneralIntraResidualError> {
+    let frame_width = frame.frame_mi_cols().saturating_mul(4);
+    let frame_height = frame.frame_mi_rows().saturating_mul(4);
+    let cols = plane_width.min(frame_width.saturating_sub(origin_x));
+    let rows = plane_height.min(frame_height.saturating_sub(origin_y));
+    let direction = if plane_width < 64 && plane_height < 64 {
+        read_palette_literal(symbols, 1, PALETTE_DIRECTION_REASON)? != 0
+    } else {
+        false
+    };
+    let axis1_limit = if direction { rows } else { cols };
+    let axis2_limit = if direction { cols } else { rows };
+    let mut prev_identity_row_flag = 0usize;
+
+    for ax2 in 0..axis2_limit {
+        let ctx = if ax2 == 0 { 3 } else { prev_identity_row_flag };
+        let identity_row_flag = work_unit
+            .cdf_mut()
+            .tile_cdfs_mut()
+            .read_block_symbol_trace(TileCdfSelector::IdentityRowY { ctx }, symbols)
+            .map(splot_core::symbol::Symbol::get)
+            .map_err(|source| GeneralIntraResidualError::PaletteSymbolRead { source })?;
+        if identity_row_flag == PALETTE_ROW_COPY_PREVIOUS && ax2 == 0 {
+            return Err(GeneralIntraResidualError::PaletteInvalidIdentityRow);
+        }
+        let line = ax2 * plane_width;
+        if identity_row_flag == PALETTE_ROW_COPY_PREVIOUS {
+            if direction {
+                for at in (ax2..).step_by(plane_width).take(rows) {
+                    color_map[at] = color_map[at - 1];
                 }
             } else {
-                let one_color = identity_row_flag == PALETTE_ROW_COPY_LAST;
-                let coded = if one_color {
-                    axis1_limit.min(1)
+                color_map.copy_within(line - plane_width..line - plane_width + cols, line);
+            }
+        } else {
+            let one_color = identity_row_flag == PALETTE_ROW_COPY_LAST;
+            let coded = if one_color {
+                axis1_limit.min(1)
+            } else {
+                axis1_limit
+            };
+            for ax1 in 0..coded {
+                let (y, x) = if direction { (ax1, ax2) } else { (ax2, ax1) };
+                color_map[y * plane_width + x] = if ax2 == 0 && ax1 == 0 {
+                    read_palette_uniform(symbols, palette.size())? as u8
                 } else {
-                    axis1_limit
-                };
-                for ax1 in 0..coded {
-                    let (y, x) = if direction { (ax1, ax2) } else { (ax2, ax1) };
-                    color_map[y * plane_width + x] = if ax2 == 0 && ax1 == 0 {
-                        read_palette_uniform(symbols, palette.size())? as u8
-                    } else {
-                        let (color_ctx, color_order) =
-                            palette_color_index_context(color_map, plane_width, y, x).map_err(
-                                |color| GeneralIntraResidualError::PaletteColorIndex {
-                                    color_index: usize::from(color),
-                                    palette_size: palette.size(),
-                                },
-                            )?;
-                        let color_idx = work_unit
-                            .cdf_mut()
-                            .tile_cdfs_mut()
-                            .read_palette_y_color(palette.size(), color_ctx, symbols)
-                            .map_err(|source| GeneralIntraResidualError::PaletteSymbolRead {
-                                source,
-                            })? as usize;
-                        *color_order.get(color_idx).ok_or_else(|| {
-                            GeneralIntraResidualError::PaletteColorIndex {
-                                color_index: color_idx,
+                    let (color_ctx, color_order) =
+                        palette_color_index_context(color_map, plane_width, y, x).map_err(
+                            |color| GeneralIntraResidualError::PaletteColorIndex {
+                                color_index: usize::from(color),
                                 palette_size: palette.size(),
-                            }
-                        })?
-                    };
-                }
-                if coded < axis1_limit {
-                    if direction {
-                        let first = color_map[ax2];
-                        for at in (ax2..).step_by(plane_width).take(rows).skip(1) {
-                            color_map[at] = first;
+                            },
+                        )?;
+                    let color_idx = work_unit
+                        .cdf_mut()
+                        .tile_cdfs_mut()
+                        .read_palette_y_color(palette.size(), color_ctx, symbols)
+                        .map_err(|source| GeneralIntraResidualError::PaletteSymbolRead { source })?
+                        as usize;
+                    *color_order.get(color_idx).ok_or_else(|| {
+                        GeneralIntraResidualError::PaletteColorIndex {
+                            color_index: color_idx,
+                            palette_size: palette.size(),
                         }
-                    } else {
-                        let first = color_map[line];
-                        color_map[line + 1..line + cols].fill(first);
+                    })?
+                };
+            }
+            if coded < axis1_limit {
+                if direction {
+                    let first = color_map[ax2];
+                    for at in (ax2..).step_by(plane_width).take(rows).skip(1) {
+                        color_map[at] = first;
                     }
+                } else {
+                    let first = color_map[line];
+                    color_map[line + 1..line + cols].fill(first);
                 }
             }
-            prev_identity_row_flag = usize::from(identity_row_flag);
         }
-        extend_palette_map(color_map, plane_width, cols, rows);
-        Ok(())
+        prev_identity_row_flag = usize::from(identity_row_flag);
     }
+    extend_palette_map(color_map, plane_width, cols, rows);
+    Ok(())
 }
 
 /// Extends the visible `cols` x `rows` corner of the row-major `map` over the
