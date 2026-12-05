@@ -71,6 +71,13 @@ impl IntraTileSyntax {
         self.tools.qm
     }
 
+    /// The § 5.13 user-defined quantizer-matrix planes attached to the frame,
+    /// for [`super::recon_params_with_user_qm`].
+    #[must_use]
+    pub const fn user_quant_matrices(&self) -> Option<&super::EncoderUserQm> {
+        self.tools.user_qm.as_ref()
+    }
+
     /// The § 7.14.2 plane quantizer deltas of the frame, for [`super::recon_params`].
     #[must_use]
     pub const fn quantizer_deltas(&self) -> splot_recon::QuantizerDeltas {

@@ -5765,14 +5765,14 @@ id = "ENC-QUANT-MATRIX"
 name = "Encoder quantizer matrices"
 category = "encoder"
 kind = "encoder-tool"
-spec_sections = ["5.18.2", "5.18.6.2", "7.14.4"]
+spec_sections = ["5.4.11", "5.13", "5.18.2", "5.18.6.2", "6.12", "6.17.6.2", "7.14.4"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-encode"
 module = "crates/splot-encode/src/tx_choice.rs"
 change_id = "enc-quant-matrices"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::quant_matrices (2026-11-22, 0 = off in every row): values 1, 2 and 3 fix the level band [10, 14], [5, 9] and [0, 14]; every frame codes using_qmatrix = 1 with qm_y = qm_u = qm_v = min + base_q_idx * (max - min + 1) / (MaxQ + 1), so the matrix gets flatter as the quantizer gets coarser. The encoder_syntax facade resolves useQm and segLvl with the decoder's own rule (recon_params takes IntraTileSyntax::quant_matrices) and reconstructs under the frame levels; the deadzone quantizer, RDOQ and TCQ use q2 = Round2(q * m, 5) of each coefficient with the built-in Quantizer_Matrix weights from splot-tables. Not done: user matrices in the quantizer matrix OBU (AV2-5.4.11-USER-QM), per-segment levels (every segment of ENC-SEGMENTATION shares the frame level, pic_qm_num_minus_1 = 0)."
+notes = "PresetParams::quant_matrices (0 = off in every row): values 1, 2 and 3 fix the built-in level bands [10, 14], [5, 9] and [0, 14] (rising linearly with base_q_idx); value 4 emits user-defined radial frequency-tilted 8x8/8x4/4x8 matrices in OBU_QUANTIZATION_MATRIX (§ 5.13, § 5.4.11, with symmetry/transpose/copy flags) at level 8 before each key frame and RAS/restricted SWITCH reset point (§ 5.18.2, § 6.12). The encoder_syntax facade resolves useQm, useUserQm (<= 8x8, including 4x4 subsampling of 8x8) and segLvl with the decoder's own rule across tile and wavefront threads; deadzone, RDOQ and TCQ use q2 = Round2(q * m, 5) with built-in or user weights. Not done: per-segment levels (pic_qm_num_minus_1 = 0)."
 
 [feature.status]
 mapped = "done"
@@ -5787,8 +5787,8 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_qm_tests.rs::qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::facade_resolves_the_matrix_level_of_each_block", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_level_rises_with_qindex_inside_its_band", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_qm_streams_like_splot", "crates/splot-encode/src/kernels/quantize_tests.rs::weighted_simd_matches_scalar_and_the_decoder", "crates/splot-core/src/headers/frame/encoder_stream_tests.rs"]
-commands = ["cargo test -p splot-encode qm --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib avm_decodes_qm -- --ignored"]
+tests = ["crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome", "crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_rejects_invalid_models", "crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_truncations_error_without_panic", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/user_qm.rs::recon_params_with_user_qm_applies_only_up_to_8x8_and_is_thread_safe", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::user_qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::user_qm_reemits_before_every_key_frame_and_refuses_lossless", "crates/splot-encode/src/intra_frame_qm_tests.rs::builtin_as_user_qm_matches_part1_builtin_stream_byte_for_byte", "crates/splot-encode/src/intra_frame_qm_tests.rs::facade_resolves_the_matrix_level_of_each_block", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_level_rises_with_qindex_inside_its_band", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_qm_streams_like_splot", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_user_qm_streams_like_splot", "crates/splot-encode/src/kernels/quantize_tests.rs::weighted_simd_matches_scalar_and_the_decoder", "crates/splot-core/src/headers/frame/encoder_stream_tests.rs"]
+commands = ["cargo test -p splot-encode qm --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib intra_frame::tests::qm::avm_decodes -- --ignored"]
 fixtures = []
 diagnostics = []
 

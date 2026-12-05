@@ -159,7 +159,7 @@ fn clamp(bits: Bits) -> u32 {
 }
 
 impl CoeffRates for CdfCoeffRates<'_> {
-    fn eob(&mut self, _block: &RdoqBlock, eob: usize) -> u32 {
+    fn eob(&mut self, _block: &RdoqBlock<'_>, eob: usize) -> u32 {
         let mut sink = RateSink::frozen();
         let mut price = || -> Result<()> {
             let row = self.syntax.txb_skip_cdf(self.tx, false)?;
