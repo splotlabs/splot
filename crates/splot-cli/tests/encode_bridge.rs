@@ -101,7 +101,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
         + frame_bytes(320, 200);
     assert_eq!(std::fs::read(&raw).expect("read raw").len(), expected_len);
 
-    // Refused without --resize-schedule or with denominator > 32.
     for bad_args in [
         &["encode", input_s, "-o", ivf_s, "--bridge-frames"][..],
         &[

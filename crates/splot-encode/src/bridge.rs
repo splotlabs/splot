@@ -217,8 +217,6 @@ fn select_bridge_source(
         }
     }
 
-    // If the newest eligible reference is already at or below target size, no
-    // down-scale bridge is needed.
     if let Some((_, _, w, h)) = newest_any
         && w <= target.width
         && h <= target.height
@@ -230,8 +228,6 @@ fn select_bridge_source(
         return Some((slot, w, h, None));
     }
 
-    // All larger slots are protected; only bridge into a free slot when no
-    // valid reference satisfies the § 6.17.2 scaling bounds.
     if !has_scale_valid_ref
         && let (Some((_, src, w, h)), Some(dst)) = (newest_protected_larger, first_free_slot)
     {

@@ -282,10 +282,6 @@ fn bridge_frames_step_down_over_2x_and_match_splot_decode_with_all_filters() {
     let annexb: Vec<u8> = units.concat();
 
     let (bridges, coded) = parse_stream_headers(&annexb);
-    // Frame 0: 320x200
-    // Before Frame 1 (128x80): chained bridges 320x200 -> 160x100 -> 128x80
-    // Before Frame 2 (107x67): single bridge 128x80 -> 107x67
-    // Frame 3 (160x100) and Frame 4 (320x200): upscale -> no bridges
     assert_eq!(
         bridges,
         vec![

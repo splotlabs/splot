@@ -23,7 +23,7 @@ use crate::prediction::inter::{
 impl EncoderReferences {
     /// Reconstructs the `OBU_BRIDGE_FRAME` described by `core` against the
     /// current § 7.23 reference buffer by delegating to the decoder's
-    /// deterministic [`bridge::reconstruct`] path (§ 5.20.5.2).
+    /// deterministic `bridge::reconstruct` path (§ 5.20.5.2).
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] when `core` is not a complete
@@ -288,7 +288,6 @@ mod tests {
             )
             .unwrap();
 
-            // Step 1: 320x200 -> 160x100 in-place on slot 0.
             let b1 = build_bridge_frame_header(
                 &view,
                 &refs.header_view(),
@@ -303,7 +302,6 @@ mod tests {
             assert_eq!(refs.header_view().ref_frame_width.unwrap()[0], 160);
             assert_eq!(refs.header_view().ref_frame_height.unwrap()[0], 100);
 
-            // Step 2: 160x100 -> 120x80 with bridge_frame_overwrite_flag = 1 into slot 2.
             let mut b2_params = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
             b2_params.overwrite_refresh_flags = Some(1 << 2);
             let b2 = build_bridge_frame_header(&view, &refs.header_view(), &b2_params).unwrap();
@@ -319,7 +317,6 @@ mod tests {
             assert_eq!(refs.header_view().ref_frame_height.unwrap()[2], 80);
             assert_eq!(refs.header_view().ref_base_q_idx.unwrap()[2], 96);
 
-            // Non-bridge header is refused.
             assert!(refs.bridge_frame(&key_core).is_err());
         }
     }

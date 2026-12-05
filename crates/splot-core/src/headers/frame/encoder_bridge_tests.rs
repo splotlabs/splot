@@ -184,7 +184,6 @@ fn bridge_frame_in_place_and_overwrite_round_trip_with_exact_bits() {
         assert!(!reader.read_flag().unwrap(), "trailing_zero_bit must be 0");
     }
 
-    // Overwrite mode with explicit bitmask and non-default layers.
     let overwrite = BridgeFrameParams {
         ref_idx: 2,
         overwrite_refresh_flags: Some(0b0101_0001),
@@ -241,7 +240,6 @@ fn bridge_frame_supports_non_default_num_ref_frames_and_short_refresh() {
         assert_eq!(ow_header.core.refresh_frame_flags, Some(1));
     }
 
-    // enable_short_refresh_frame_flags = true: single-slot overwrite succeeds, multi-slot fails.
     let (_, short_view) = test_seq(320, 200, 6, true, 0);
     let mut slots = RefSlots::new(6);
     slots.set(4, (320, 200), 12, 100, [0, 0]);
@@ -270,7 +268,6 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
     slots.set(0, (240, 160), 5, 90, [0, 0]);
     let refs = slots.view();
 
-    // Out-of-range ref_idx and empty slot.
     assert!(
         build_bridge_frame_header(
             &view,
@@ -288,7 +285,6 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
         .is_err()
     );
 
-    // Zero dimensions, exceeding ref dims, exceeding sequence max, and beyond 2x shrink.
     for bad_size in [
         FrameSize::new(0, 80),
         FrameSize::new(120, 0),
@@ -305,24 +301,20 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
         );
     }
 
-    // Zero refresh_frame_flags or bit beyond NumRefFrames.
     for bad_flags in [0u32, 1 << 8] {
         let mut p = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
         p.overwrite_refresh_flags = Some(bad_flags);
         assert!(build_bridge_frame_header(&view, &refs, &p).is_err());
     }
 
-    // Film grain on non-output bridge frame.
     let mut with_grain = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
     with_grain.film_grain = Some(FrameFilmGrain { fgm_id: 0, seed: 1 });
     assert!(build_bridge_frame_header(&view, &refs, &with_grain).is_err());
 
-    // Extended layer > 30.
     let mut bad_xlayer = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
     bad_xlayer.layers.xlayer = ExtendedLayerId::from_bits(31);
     assert!(build_bridge_frame_header(&view, &refs, &bad_xlayer).is_err());
 
-    // Single-picture sequence refused.
     let sp_params = EncoderStreamParams {
         width: 320,
         height: 200,
@@ -345,7 +337,6 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
         Err(EncoderHeaderError::SinglePictureView)
     ));
 
-    // Non-bridge header passed to encode_bridge_frame_obu is refused.
     let mut full_slots = RefSlots::new(8);
     full_slots.set(0, (320, 200), 0, 90, [0, 0]);
     let full_refs = full_slots.view();
@@ -363,7 +354,6 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
     .unwrap();
     assert!(encode_bridge_frame_obu(&inter).is_err());
 
-    // Truncated bridge payload reports EOF / incomplete parse.
     let valid_hdr = build_bridge_frame_header(
         &view,
         &refs,
