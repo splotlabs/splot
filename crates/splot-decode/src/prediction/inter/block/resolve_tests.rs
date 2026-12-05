@@ -187,3 +187,72 @@ fn local_intrabc_replays_chroma_partition_padding_in_leaf_order() {
     assert_eq!(ibc.buffers().cur(), (1, 0));
     assert_eq!(ibc.buffers().stored()[1], Some((0, 1)));
 }
+
+/// § 7.12.2.1: a `TIP_FRAME` block whose `YMode` is forced to `GLOBALMV` by
+/// `SEG_LVL_SKIP` or `SEG_LVL_GLOBALMV` (§ 5.20.5) resolves to a zero MV and
+/// carries no global warp model.
+#[test]
+fn tip_globalmv_resolves_to_zero_mv_without_global_warp() {
+    let core = rotzoom_core();
+    let block = MvBlockContext {
+        mi_row: 8,
+        mi_col: 8,
+        bw4: 8,
+        bh4: 8,
+        sb_h4: 16,
+        ref_frame0: TIP_REF_FRAME,
+        ref_frame1: None,
+        mi_rows: MI_DIM,
+        mi_cols: MI_DIM,
+    };
+    let single = SingleMotionSyntax {
+        mode: SINGLE_MODE_GLOBALMV,
+        tip_ref: true,
+        ref_mv_idx: 0,
+        mvd: MotionVector::ZERO,
+        use_temporal_first: false,
+    };
+    let syntax = InterBlockSyntax {
+        motion: InterMotionSyntax::Single(single),
+        interp: ReconInterpolationFilter::EightTapSharp,
+        precision: BlockPrecisionRecord::most_probable(MV_PRECISION_QUARTER_PEL),
+        skip: true,
+        use_amvd: false,
+        tip_size_16x16: true,
+        blend: mc::CompoundBlend::default(),
+    };
+    let mut grid = NeighbourMvGrid::new_for_tile(0..MI_DIM, 0..MI_DIM).unwrap();
+    let leaf = grid.record_flags(8, 8, 8, 8, syntax.flag_syntax(TIP_REF_FRAME));
+    let order_hints = [Some(0), Some(2)];
+    let mut state = MvResolutionState {
+        #[cfg(feature = "block-evidence")]
+        evidence: None,
+        grid: &mut grid,
+        ref_mv_bank: &mut None,
+        warp_param_bank: &mut WarpParamBank::new(),
+        ibc_local: None,
+        core: &core,
+        temporal: None,
+        order_hints: OrderHintMvContext::new(1, &order_hints, 0),
+        drl_reorder: DrlReorder::Disabled,
+        max_drl_bits_minus_1: 0,
+        frame_precision: MV_PRECISION_QUARTER_PEL,
+        tile_offset: ByteOffset::new(0),
+        sb_h4: block.sb_h4,
+        mi_rows: MI_DIM,
+        mi_cols: MI_DIM,
+    };
+
+    let resolved = resolve_inter_block(&block, &syntax, leaf, &mut state).unwrap();
+    assert_eq!(resolved.mv, [MotionVector::ZERO, MotionVector::ZERO]);
+    assert_eq!(resolved.warp_params, [None, None]);
+
+    let stack = single_mv_stack(&block, true, false, &state, 0);
+    let InterMotionSyntax::Single(ref single) = syntax.motion else {
+        unreachable!("syntax holds single motion");
+    };
+    assert_eq!(
+        single_mode_mv(single, &stack, (syntax.precision, false), &block, &state),
+        MotionVector::ZERO
+    );
+}
