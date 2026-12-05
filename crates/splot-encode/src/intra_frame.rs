@@ -1028,6 +1028,13 @@ impl IntraFrameCoder {
                 tools.2.3 = Some(tip);
             }
             if self.preset.opfl_refine_choose && tools.2.5 != gop::REFINE_NONE {
+                let probe = plan.header(
+                    &self.view,
+                    &self.references,
+                    qindex,
+                    &FrameFilterParams::default(),
+                    tools,
+                )?;
                 tools.2.5 = crate::mode_decision::choose_opfl_refine_type(
                     &self.sequence,
                     &probe,

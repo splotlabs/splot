@@ -415,6 +415,34 @@ fn opfl_refine_choose_without_compound_codes_refine_none() {
     assert_same_samples(&decode(&units), &expected, "no-compound");
 }
 
+/// With `opfl_refine_choose` and TIP enabled on a forward-only IPPP stream
+/// with multiple past references (`tip_pair_available == false`), the chooser
+/// rebuilds its probe after TIP is cleared, codes `REFINE_NONE` without error,
+/// and decodes bit-exact to encoder recon.
+#[test]
+fn opfl_refine_choose_handles_tip_disabled_multi_ref_frames() {
+    let config = config(72, 40, BitDepth::Eight, 6, 160);
+    let preset = Box::leak(Box::new(PresetParams {
+        opfl_refine_choose: true,
+        mini_gop_size: 1,
+        tip: 1,
+        tip_output: 0,
+        mv_prediction: true,
+        ..fast_p6()
+    }));
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let (units, expected, cores, _) =
+        super::carry::planned_stream_frames(&config, coder, panning_frame, 160, 4);
+    let types: Vec<u32> = cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter_map(|inter| inter.opfl_refine_type)
+        .collect();
+    assert_eq!(types.len(), 3);
+    assert!(types.iter().all(|&t| t == 0), "{types:?}");
+    assert_same_samples(&decode(&units), &expected, "ippp-tip-cleared");
+}
+
 /// AVM decodes `opfl_refine_choose` multi-frame streams bit-exact with splot
 /// across 4:2:0, 4:2:2, and 4:4:4.
 #[test]
