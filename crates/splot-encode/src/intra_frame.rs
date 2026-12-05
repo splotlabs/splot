@@ -570,6 +570,15 @@ impl FrameCoder for IntraFrameCoder {
         Ok(())
     }
 
+    fn emit_bridges(
+        &mut self,
+        plan: &mut GopFrame,
+        target: FrameSize,
+        protected_slots: u32,
+    ) -> Result<Vec<u8>> {
+        crate::bridge::emit_bridges_for_frame(self, plan, target, protected_slots)
+    }
+
     fn show_existing_frame(
         &mut self,
         slot: u32,

@@ -33,9 +33,11 @@ pub enum Error {
         denominator: u8,
     },
 
-    /// A per-frame resize schedule denominator is outside
-    /// [`crate::Config::RESIZE_SCHEDULE_DENOMINATORS`].
-    #[error("resize schedule denominator {denominator} is outside 8..=16")]
+    /// A per-frame resize schedule denominator is outside the allowed range
+    /// (`8..=16`, or `8..=32` when [`crate::Config::bridge_frames`] is enabled).
+    #[error(
+        "resize schedule denominator {denominator} is outside 8..=16 (or 8..=32 with bridge_frames)"
+    )]
     InvalidResizeSchedule {
         /// Requested denominator.
         denominator: u8,
@@ -45,6 +47,14 @@ pub enum Error {
     /// that per-frame resize does not support.
     #[error("resize_schedule cannot use {what}")]
     ResizeScheduleWith {
+        /// The refused setting.
+        what: &'static str,
+    },
+
+    /// A [`crate::Config::bridge_frames`] configuration asks for a setting
+    /// that bridge-frame emission does not support.
+    #[error("bridge_frames cannot use {what}")]
+    BridgeFramesWith {
         /// The refused setting.
         what: &'static str,
     },

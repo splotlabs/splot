@@ -22905,3 +22905,35 @@ tests = ["crates/splot-core/src/headers/frame/encoder_bru_tests.rs::sequence_hea
 commands = ["cargo test -p splot-core bru --locked", "cargo test -p splot-encode --lib --locked bru::tests::", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib --locked bru::tests:: -- --include-ignored", "cargo test -p splot-cli --test encode_bru --locked"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-BRIDGE-FRAME"
+name = "Encoder bridge frames (OBU_BRIDGE_FRAME)"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["5.18.2", "5.18.4.2", "5.18.7.3", "5.20.5.2", "6.17.2", "7.23"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/bridge.rs"
+change_id = "feat/encode-bridge-frames"
+owner = "encoder"
+risk = "low"
+notes = "Config::bridge_frames (false by default; CLI --bridge-frames) emits normative OBU_BRIDGE_FRAME headers (frame_header(1) per § 5.18.2, bridge_frame_ref_idx, bridge_frame_overwrite_flag 0/1, frame_size_with_bridge() per § 5.18.4.2, forced uniform tile spacing per § 5.18.7.3, and zero-bit film_grain_config()) before down-scaled inter frames under Config::resize_schedule. Unlocks resize_schedule denominators 8..=32 by chaining <= 2x bridge steps per § 6.17.2, reconstructing and updating the § 7.23 reference buffer via EncoderReferences::bridge_frame / update_bridge without modifying decoder behavior. Config::validate refuses incompatible modes (empty resize_schedule, single_picture, lossless, resize_denominator, crop, explicit tiles, bru, embedded_layers > 1, decoder_model, open_loop_key, switch_frames). Verified bit-exact against splot decode and avmdec on > 256px 8-bit 4:2:0, 10-bit 4:4:4, natural paris_352_288_30, all loop filters, mini-GOP, strict validation, and 1/2/8-thread determinism."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "done"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-core/src/headers/frame/encoder_bridge_tests.rs::bridge_frame_in_place_and_overwrite_round_trip_with_exact_bits", "crates/splot-core/src/headers/frame/encoder_bridge_tests.rs::bridge_frame_supports_non_default_num_ref_frames_and_short_refresh", "crates/splot-core/src/headers/frame/encoder_bridge_tests.rs::bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/bridge.rs::tests::encoder_references_bridge_chains_over_256px_and_updates_dpb", "crates/splot-encode/src/config/tests.rs::bridge_frames_validates_bounds_and_incompatibilities", "crates/splot-encode/src/intra_frame_bridge_tests.rs::bridge_frames_step_down_over_2x_and_match_splot_decode_with_all_filters", "crates/splot-encode/src/intra_frame_bridge_tests.rs::bridge_frames_10bit_and_444_over_256px_match_splot_decode", "crates/splot-encode/src/intra_frame_bridge_tests.rs::bridge_frames_is_byte_identical_across_1_2_and_8_threads_and_mini_gop", "crates/splot-encode/src/intra_frame_bridge_tests.rs::bridge_frames_matches_avm_decoder_bit_for_bit", "crates/splot-cli/tests/encode_bridge.rs::bridge_frames_cli_round_trip_validates_strict_and_decodes"]
+commands = ["cargo test -p splot-core --lib encoder_bridge --locked", "cargo test -p splot-decode --lib encoder_references_bridge --locked", "cargo test -p splot-encode --lib bridge --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib bridge_frames_matches_avm_decoder_bit_for_bit --locked -- --include-ignored", "cargo test -p splot-cli --test encode_bridge --locked"]
+fixtures = []
+diagnostics = []

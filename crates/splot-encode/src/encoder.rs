@@ -133,6 +133,16 @@ pub(crate) trait FrameCoder {
     /// (§ 5.18.1) and the restricted references of a restricted switch frame
     /// (§ 5.18.2).
     fn start_wave(&mut self, first: &GopFrame) -> Result<()>;
+    /// Emits `OBU_BRIDGE_FRAME`s (plus a leading temporal delimiter when
+    /// `plan.opens_temporal_unit`) before coding a down-scaled inter frame.
+    fn emit_bridges(
+        &mut self,
+        _plan: &mut GopFrame,
+        _target: splot_core::headers::frame::FrameSize,
+        _protected_slots: u32,
+    ) -> Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
     /// Fits the sequence to `first`, the first frame in display order, before
     /// any frame is coded.
     fn start_sequence(&mut self, _first: GrainInput<'_>) -> Result<()> {
@@ -1076,15 +1086,47 @@ impl Encoder {
         }
         self.coder
             .set_decision_trace(self.trace.as_ref().and_then(Capture::spec));
-        let mut coded = jobs.iter().zip(self.coder.encode_wave(&jobs)?);
+        let mut parallel_coded = if self.config.bridge_frames {
+            None
+        } else {
+            Some(self.coder.encode_wave(&jobs)?.into_iter())
+        };
+        let mut next_job = 0usize;
         for step in wave {
             *position += 1;
             match *step {
                 GopStep::Code(_) => {
-                    let (&(coded_source, plan, qp), coded) =
-                        coded.next().ok_or(Error::Unsupported {
+                    let (coded_source, mut plan, qp) =
+                        jobs.get(next_job).copied().ok_or(Error::Unsupported {
                             what: "a wave with fewer coded frames than planned",
                         })?;
+                    next_job += 1;
+                    let coded = match parallel_coded.as_mut() {
+                        Some(iter) => iter.next().ok_or(Error::Unsupported {
+                            what: "a wave with fewer coded frames than planned",
+                        })?,
+                        None => {
+                            let size = coded_source.plane_sizes()[0];
+                            let protected = crate::bridge::protected_sef_slots(
+                                steps.get(*position..).unwrap_or(&[]),
+                            );
+                            let bridges = self.coder.emit_bridges(
+                                &mut plan,
+                                splot_core::headers::frame::FrameSize::new(
+                                    size.width() as u32,
+                                    size.height() as u32,
+                                ),
+                                protected,
+                            )?;
+                            self.tu_data.extend(bridges);
+                            self.coder
+                                .encode_wave(&[(coded_source, plan, qp)])?
+                                .pop()
+                                .ok_or(Error::Unsupported {
+                                    what: "a wave with fewer coded frames than planned",
+                                })?
+                        }
+                    };
                     let (mut later, crosses) =
                         frames_later_in_unit(steps.get(*position - 1..).unwrap_or(&[]));
                     if crosses {

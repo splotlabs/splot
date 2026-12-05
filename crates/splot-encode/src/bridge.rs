@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Bridge frame (`OBU_BRIDGE_FRAME`) planning and emission for per-frame
+//! down-scaling under [`crate::Config::bridge_frames`] (§ 5.18.2, § 5.18.4.2,
+//! § 6.17.2).
+
+use splot_core::headers::frame::{
+    BridgeFrameParams, FrameReferenceStateView, FrameSize, ObuLayerScope, RESTRICTED_ORDER_HINT,
+    build_bridge_frame_header, encode_bridge_frame_obu, encode_temporal_delimiter_obu,
+};
+use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+
+use crate::error::{Error, Result};
+use crate::gop::{GopFrame, GopStep};
+use crate::intra_frame::{IntraFrameCoder, coding};
+use crate::rate_control::FrameType;
+
+/// Bitmask of reference slots awaiting a later `ShowExisting` output in `remaining`.
+#[cold]
+#[inline(never)]
+pub(crate) fn protected_sef_slots(remaining: &[GopStep]) -> u32 {
+    let mut mask = 0u32;
+    for step in remaining {
+        if let GopStep::ShowExisting { slot, .. } = *step
+            && slot < 32
+        {
+            mask |= 1u32 << slot;
+        }
+    }
+    mask
+}
+
+/// Emits zero or more chained `OBU_BRIDGE_FRAME`s (each shrinking at most 2x
+/// per axis per § 6.17.2) before coding a down-scaled inter frame `plan` at
+/// `target` dimensions, updating `coder.references` and clearing stale
+/// `slot_intra` / `slot_hash` entries for refreshed slots.
+///
+/// When at least one bridge OBU is emitted and `plan.opens_temporal_unit` is
+/// set, prepends `OBU_TEMPORAL_DELIMITER` to the returned bytes and clears
+/// `plan.opens_temporal_unit` so the bridge(s) and following frame share one
+/// temporal unit.
+#[cold]
+#[inline(never)]
+pub(crate) fn emit_bridges_for_frame(
+    coder: &mut IntraFrameCoder,
+    plan: &mut GopFrame,
+    target: FrameSize,
+    protected_sef: u32,
+) -> Result<Vec<u8>> {
+    if plan.frame_type != FrameType::Inter || plan.intra_only || plan.leading {
+        return Ok(Vec::new());
+    }
+
+    let Some((mut cur_slot, mut cur_w, mut cur_h, mut overwrite_dst)) = select_bridge_source(
+        &coder.references.header_view(),
+        (plan.mlayer, plan.tlayer),
+        target,
+        protected_sef,
+    ) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    while cur_w > target.width || cur_h > target.height {
+        let next_w = cur_w.div_ceil(2).max(target.width).min(cur_w);
+        let next_h = cur_h.div_ceil(2).max(target.height).min(cur_h);
+        if next_w == cur_w && next_h == cur_h {
+            break;
+        }
+        let bridge_tlayer = coder
+            .references
+            .slot_tlayer_id(cur_slot)
+            .unwrap_or(TemporalLayerId::BASE);
+        let params = BridgeFrameParams {
+            ref_idx: cur_slot,
+            overwrite_refresh_flags: overwrite_dst.map(|dst| 1u32 << dst),
+            frame_size: FrameSize::new(next_w, next_h),
+            film_grain: None,
+            layers: ObuLayerScope {
+                xlayer: coder.xlayer,
+                mlayer: plan.mlayer,
+                tlayer: bridge_tlayer,
+            },
+        };
+        let header =
+            build_bridge_frame_header(&coder.view, &coder.references.header_view(), &params)
+                .map_err(|source| Error::Coding {
+                    stage: "bridge frame header",
+                    source: Box::new(source),
+                })?;
+        if out.is_empty() && plan.opens_temporal_unit {
+            let td = encode_temporal_delimiter_obu().map_err(|source| Error::Coding {
+                stage: "bridge temporal delimiter",
+                source: Box::new(source),
+            })?;
+            out.extend_from_slice(&td);
+            plan.opens_temporal_unit = false;
+        }
+        let obu = encode_bridge_frame_obu(&header).map_err(|source| Error::Coding {
+            stage: "bridge frame OBU",
+            source: Box::new(source),
+        })?;
+        out.extend_from_slice(&obu);
+
+        coder
+            .references
+            .update_bridge(&header.core, (plan.mlayer, bridge_tlayer))
+            .map_err(coding("bridge reference update"))?;
+
+        let refreshed = header.core.refresh_frame_flags.unwrap_or(0);
+        for (slot, (intra, hash)) in coder
+            .slot_intra
+            .iter_mut()
+            .zip(coder.slot_hash.iter_mut())
+            .enumerate()
+        {
+            if (refreshed >> slot) & 1 == 1 {
+                *intra = None;
+                hash.clear();
+            }
+        }
+        if let Some(dst) = overwrite_dst.take() {
+            cur_slot = dst;
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+
+    Ok(out)
+}
+
+/// Chooses `(src_slot, src_w, src_h, overwrite_dst)` to bridge down toward
+/// `target`, or `None` when the newest eligible reference already fits within
+/// `target` (upscaling or same-size).
+#[cold]
+#[inline(never)]
+fn select_bridge_source(
+    refs: &FrameReferenceStateView<'_>,
+    (mlayer, max_tlayer): (EmbeddedLayerId, TemporalLayerId),
+    target: FrameSize,
+    protected_sef: u32,
+) -> Option<(u32, u32, u32, Option<u32>)> {
+    let valid = refs.ref_valid?;
+    let widths = refs.ref_frame_width?;
+    let heights = refs.ref_frame_height?;
+    let hints = refs.ref_order_hint?;
+    let counters = refs.ref_counter?;
+    let count = valid.len();
+
+    let mut newest_any: Option<(u32, u32, u32, u32)> = None;
+    let mut newest_unprotected_larger: Option<(u32, u32, u32, u32)> = None;
+    let mut newest_protected_larger: Option<(u32, u32, u32, u32)> = None;
+    let mut has_scale_valid_ref = false;
+    let mut first_free_slot: Option<u32> = None;
+
+    for slot in 0..count {
+        let slot_u32 = slot as u32;
+        if !valid[slot] {
+            if first_free_slot.is_none() && (protected_sef >> slot) & 1 == 0 {
+                first_free_slot = Some(slot_u32);
+            }
+            continue;
+        }
+        if hints.get(slot).copied() == Some(RESTRICTED_ORDER_HINT) {
+            continue;
+        }
+        if refs
+            .ref_mlayer_id
+            .and_then(|layers| layers.get(slot))
+            .is_some_and(|&m| m != mlayer.get())
+        {
+            continue;
+        }
+        if refs
+            .ref_tlayer_id
+            .and_then(|layers| layers.get(slot))
+            .is_some_and(|&t| t > max_tlayer.get())
+        {
+            continue;
+        }
+        let w = *widths.get(slot)?;
+        let h = *heights.get(slot)?;
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if u64::from(target.width) * 2 >= u64::from(w)
+            && u64::from(target.height) * 2 >= u64::from(h)
+            && u64::from(target.width) <= u64::from(w) * 16
+            && u64::from(target.height) <= u64::from(h) * 16
+        {
+            has_scale_valid_ref = true;
+        }
+        let counter = *counters.get(slot).unwrap_or(&0);
+        if newest_any.is_none_or(|(best, ..)| counter >= best) {
+            newest_any = Some((counter, slot_u32, w, h));
+        }
+        if w <= target.width && h <= target.height {
+            continue;
+        }
+        let is_protected = (protected_sef >> slot) & 1 != 0
+            || refs
+                .ref_implicit_output_frame
+                .and_then(|flags| flags.get(slot))
+                .copied()
+                .unwrap_or(false)
+            || refs
+                .ref_long_term_id
+                .and_then(|ids| ids.get(slot))
+                .is_some_and(Option::is_some);
+        if !is_protected {
+            if newest_unprotected_larger.is_none_or(|(best, ..)| counter >= best) {
+                newest_unprotected_larger = Some((counter, slot_u32, w, h));
+            }
+        } else if newest_protected_larger.is_none_or(|(best, ..)| counter >= best) {
+            newest_protected_larger = Some((counter, slot_u32, w, h));
+        }
+    }
+
+    // If the newest eligible reference is already at or below target size, no
+    // down-scale bridge is needed.
+    if let Some((_, _, w, h)) = newest_any
+        && w <= target.width
+        && h <= target.height
+    {
+        return None;
+    }
+
+    if let Some((_, slot, w, h)) = newest_unprotected_larger {
+        return Some((slot, w, h, None));
+    }
+
+    // All larger slots are protected; only bridge into a free slot when no
+    // valid reference satisfies the § 6.17.2 scaling bounds.
+    if !has_scale_valid_ref
+        && let (Some((_, src, w, h)), Some(dst)) = (newest_protected_larger, first_free_slot)
+    {
+        return Some((src, w, h, Some(dst)));
+    }
+
+    None
+}
+
+#[cfg(test)]
+#[path = "intra_frame_bridge_tests.rs"]
+mod tests;

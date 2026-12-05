@@ -359,10 +359,12 @@ config_options! {
     )), "Encode each axis at eight divided by this value.", "Lossless coding requires the original size.";
     resize_schedule, Setting, ValueShape::List(&integer(
         *Config::RESIZE_SCHEDULE_DENOMINATORS.start() as u64,
-        *Config::RESIZE_SCHEDULE_DENOMINATORS.end() as u64,
+        *Config::RESIZE_SCHEDULE_BRIDGE_DENOMINATORS.end() as u64,
         "",
-    )), "Cycle per-frame resize denominators (8..=16) by display frame index.",
-        "Empty disables per-frame resize. 8 codes the sequence maximum size; 9..=16 scale each axis to 8/D. Refused with lossless, single picture, resize_denominator, crop, bru, embedded_layers > 1, or explicit tile layouts.";
+    )), "Cycle per-frame resize denominators (8..=16, or 8..=32 with bridge_frames) by display frame index.",
+        "Empty disables per-frame resize. 8 codes the sequence maximum size; 9..=16 (or 9..=32 with bridge_frames) scale each axis to 8/D. Refused with lossless, single picture, resize_denominator, crop, bru, embedded_layers > 1, or explicit tile layouts.";
+    bridge_frames, Setting, ValueShape::Boolean, "Emit OBU_BRIDGE_FRAMEs before down-scaled inter frames under resize_schedule.",
+        "Unlocks resize_schedule denominators 8..=32 by stepping active references down within the 2x AV2 scaling bound. Requires resize_schedule; refused with lossless, single picture, resize_denominator, crop, bru, embedded_layers > 1, decoder_model, open_loop_key, switch_frames, or explicit tile layouts.";
     crop, Setting, ValueShape::Optional(&CROP), "Set the crop window after resize.",
         "The window must fit the coded frame. Its origin must align with the chroma grid.";
     profile, Setting, ValueShape::Optional(&ValueShape::Choice(PROFILES)), "Request a seq_profile_idc.",
