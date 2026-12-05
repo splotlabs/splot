@@ -35,6 +35,7 @@ use splot_core::simd::SimdBackend;
 use splot_tables::tables::quantizer::QUANTIZER_MATRIX;
 
 use crate::intra_dc_math::round2_u32;
+use crate::sample_range::zero_padded_group;
 use crate::{BitDepth, ReconError, Result};
 
 mod cctx;
@@ -283,31 +284,6 @@ fn dequantize_groups<S: Simd>(
         *half = simd.split_i32x8(last).0.into();
     }
     Ok(())
-}
-
-/// The one to seven values of `tail` in the low lanes of a group, zero above
-/// them. Moves of a fixed size that overlap cover every length, so the length
-/// never reaches a library copy.
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.14.4 dequantization hot path"
-)]
-#[inline(always)]
-pub(crate) fn zero_padded_group<T: Copy + Default>(tail: &[T]) -> [T; 8] {
-    debug_assert!(tail.len() < 8);
-    let mut lanes = [T::default(); 8];
-    let len = tail.len();
-    if let (Some(head), Some(last)) = (tail.first_chunk::<4>(), tail.last_chunk::<4>()) {
-        lanes[len - 4..len].copy_from_slice(last); // splot-copy-ok: four lanes of the padded group
-        lanes[..4].copy_from_slice(head); // splot-copy-ok: four lanes of the padded group
-    } else if let (Some(&first), Some(&middle), Some(&last)) =
-        (tail.first(), tail.get(len / 2), tail.last())
-    {
-        lanes[len - 1] = last;
-        lanes[len / 2] = middle;
-        lanes[0] = first;
-    }
-    lanes
 }
 
 /// The § 7.14.4 quantizers of the `len <= 8` coefficients of lane group

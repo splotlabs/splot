@@ -195,7 +195,12 @@ pub(super) fn zooming_stream(
                 } => {
                     units.extend(
                         coder
-                            .show_existing_frame(slot, None, false, display_index)
+                            .show_existing_frame(
+                                slot,
+                                None,
+                                crate::gop::ShowExistingFlags::REGULAR,
+                                display_index,
+                            )
                             .unwrap(),
                     );
                 }
@@ -441,6 +446,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                 &SuperblockDecision {
                     tree: PartitionTree::Leaf(LeafChoice::DC),
                     segment: None,
+                    bru_mode: None,
                 },
                 &mut residual,
             )

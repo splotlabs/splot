@@ -1065,7 +1065,7 @@ fn avm_decodes_ist_frames_like_splot() {
 /// zero for an exact recon.
 #[test]
 fn ac_energy_loss_charges_lost_texture() {
-    use crate::intra_frame::ac_energy_loss;
+    use crate::padded_source::ac_energy_loss;
     for (w, h) in [(16, 8), (4, 32), (32, 4)] {
         let dims = crate::kernels::BlockDims::new(w, h).unwrap();
         let mut state = 0x2545_f491_u32;

@@ -75,9 +75,22 @@ pub(crate) fn avm_decoder() -> Option<PathBuf> {
 pub(crate) fn avm_decode(
     avmdec: &Path,
     units: &[Vec<u8>],
+    size: (u32, u32),
+    bit_depth: BitDepth,
+    name: &str,
+) -> Vec<u8> {
+    avm_decode_with_args(avmdec, units, size, bit_depth, name, &[])
+}
+
+/// Like [`avm_decode`], passing `extra_args` to `avmdec` (for example
+/// `--select-local-ops=0,0,N`).
+pub(crate) fn avm_decode_with_args(
+    avmdec: &Path,
+    units: &[Vec<u8>],
     (width, height): (u32, u32),
     bit_depth: BitDepth,
     name: &str,
+    extra_args: &[&str],
 ) -> Vec<u8> {
     let delimiter = splot_core::headers::frame::encode_temporal_delimiter_obu().unwrap();
     let mut records: Vec<Vec<u8>> = Vec::new();
@@ -113,6 +126,7 @@ pub(crate) fn avm_decode(
         .arg(&input)
         .arg("--rawvideo")
         .arg(format!("--output-bit-depth={}", bit_depth.bits()))
+        .args(extra_args)
         .arg("-o")
         .arg(&output)
         .stdout(Stdio::null())
@@ -121,6 +135,148 @@ pub(crate) fn avm_decode(
         .unwrap();
     assert!(status.success(), "avmdec failed on {name}");
     std::fs::read(&output).unwrap()
+}
+
+/// Decodes a variable-frame-size stream with AVM (`--rawvideo --output-bit-depth=N`,
+/// never passing `-S`) and splits the raw output according to each frame's coded
+/// `(width, height)` in display order.
+pub(crate) fn avm_decode_variable_sizes(
+    avmdec: &Path,
+    units: &[Vec<u8>],
+    max_size: (u32, u32),
+    frame_sizes: &[(u32, u32)],
+    chroma: splot_recon::PixelFormat,
+    bit_depth: BitDepth,
+    name: &str,
+) -> Vec<Vec<u8>> {
+    let raw = avm_decode(avmdec, units, max_size, bit_depth, name);
+    let sample_bytes = match bit_depth {
+        BitDepth::Eight => 1usize,
+        BitDepth::Ten => 2usize,
+    };
+    let mut frames = Vec::with_capacity(frame_sizes.len());
+    let mut offset = 0usize;
+    for &(w, h) in frame_sizes {
+        let luma = splot_recon::PlaneSize::new(w as usize, h as usize).unwrap();
+        let luma_samples = luma.width() * luma.height();
+        let chroma_samples = chroma
+            .chroma_size(luma)
+            .unwrap()
+            .map_or(0, |c| 2 * c.width() * c.height());
+        let frame_bytes = (luma_samples + chroma_samples) * sample_bytes;
+        assert!(
+            offset + frame_bytes <= raw.len(),
+            "{name}: avmdec output too short ({} bytes, need {} for frame {w}x{h})",
+            raw.len(),
+            offset + frame_bytes
+        );
+        frames.push(raw[offset..offset + frame_bytes].to_vec());
+        offset += frame_bytes;
+    }
+    assert_eq!(
+        offset,
+        raw.len(),
+        "{name}: avmdec output length mismatch (consumed {offset}, total {})",
+        raw.len()
+    );
+    frames
+}
+
+/// Output layout of one frame decoded by [`avm_decode_segments`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameLayout {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) chroma: splot_recon::PixelFormat,
+    pub(crate) bit_depth: BitDepth,
+}
+
+impl FrameLayout {
+    pub(crate) fn byte_len(self) -> usize {
+        let bytes_per_sample = match self.bit_depth {
+            BitDepth::Eight => 1,
+            BitDepth::Ten => 2,
+        };
+        let y = (self.width as usize) * (self.height as usize);
+        let chroma = if self.chroma == splot_recon::PixelFormat::Monochrome {
+            0
+        } else {
+            let cw = (self.width as usize).div_ceil(1 << self.chroma.subsampling_x());
+            let ch = (self.height as usize).div_ceil(1 << self.chroma.subsampling_y());
+            2 * cw * ch
+        };
+        (y + chroma) * bytes_per_sample
+    }
+}
+
+/// Decodes a multi-segment Annex B stream with AVM (`--rawvideo`, without `-S`
+/// or `--output-bit-depth`) and splits the concatenated raw output by each
+/// frame's `(width, height, chroma, bit_depth)` layout.
+pub(crate) fn avm_decode_segments(
+    avmdec: &Path,
+    units: &[Vec<u8>],
+    frames: &[FrameLayout],
+    name: &str,
+) -> Vec<Vec<u8>> {
+    assert!(!frames.is_empty(), "{name}: empty frame layout list");
+    let delimiter = splot_core::headers::frame::encode_temporal_delimiter_obu().unwrap();
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    for unit in units {
+        match records.last_mut() {
+            Some(record) if !unit.starts_with(&delimiter) => record.extend_from_slice(unit),
+            _ => records.push(unit.clone()),
+        }
+    }
+    let work = std::env::temp_dir().join(format!("splot-encode-avm-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let mut ivf = Vec::new();
+    splot_core::ivf::write_ivf_header(
+        &mut ivf,
+        &splot_core::ivf::IvfHeader::new(
+            *b"AV02",
+            frames[0].width as u16,
+            frames[0].height as u16,
+            30,
+            1,
+            records.len() as u32,
+        ),
+    )
+    .unwrap();
+    for (pts, unit) in records.iter().enumerate() {
+        splot_core::ivf::write_ivf_frame(&mut ivf, pts as u64, unit).unwrap();
+    }
+    let input = work.join(format!("{name}.ivf"));
+    let output = work.join(format!("{name}.yuv"));
+    std::fs::write(&input, &ivf).unwrap();
+    let status = Command::new(avmdec)
+        .arg(&input)
+        .arg("--rawvideo")
+        .arg("-o")
+        .arg(&output)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "avmdec failed on {name}");
+    let raw = std::fs::read(&output).unwrap();
+    let expected: usize = frames.iter().map(|f| f.byte_len()).sum();
+    assert_eq!(
+        raw.len(),
+        expected,
+        "{name}: avmdec raw output length {} != expected {}",
+        raw.len(),
+        expected
+    );
+    let mut cursor = 0;
+    frames
+        .iter()
+        .map(|layout| {
+            let len = layout.byte_len();
+            let slice = raw[cursor..cursor + len].to_vec();
+            cursor += len;
+            slice
+        })
+        .collect()
 }
 
 /// An empty reference buffer for the key frames of `seq`.

@@ -14,14 +14,15 @@ use clap::{Args, ValueEnum};
 use splot_encode::ivf::IvfWriter;
 use splot_encode::y4m::Y4mReader;
 use splot_encode::{
-    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder, FirstPass,
-    FrameHash, LevelIdx, MasteringDisplay, Preset, ProfileIdc, RateControlMode, SourceFrame,
-    ThreadCount, Tier, TileLayout, Tune,
+    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
+    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
+    Packet, Preset, ProfileIdc, RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// Arguments for `splot encode`.
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("buffered").multiple(true).args(["rc", "max_bitrate"])))]
+#[command(group(clap::ArgGroup::new("film_grain_mode").multiple(true).args(["film_grain", "denoise_noise_level"])))]
 pub(crate) struct EncodeArgs {
     /// Input Y4M file, or `-` for standard input.
     input: PathBuf,
@@ -75,6 +76,12 @@ pub(crate) struct EncodeArgs {
     /// shown) and `lookahead_frames=1` before `--preset-set`; off by default.
     #[arg(long)]
     low_delay: bool,
+    /// Backward Reference Update (BRU): enable `enable_bru = 1` and update the
+    /// backward reference in place with whole-frame inactive copies and
+    /// active/support/inactive superblock coding; requires `--low-delay`
+    /// (IPPP); off by default.
+    #[arg(long)]
+    bru: bool,
     /// The metric the encoder tunes for: `psnr` (default), `ssim`
     /// (superblock lambda and qindex follow the luma variance) or `vq`
     /// (trials keep the AC energy of the source); before `--preset-set`.
@@ -93,6 +100,25 @@ pub(crate) struct EncodeArgs {
     /// (`single_picture_header_flag = 1`) and reads no other frame.
     #[arg(long)]
     still: bool,
+    /// Decoder model: signals the Annex E decoder model with a removal time
+    /// per decoded frame. Needs `--level` other than `max`, `--timing-info`,
+    /// and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms.
+    #[arg(long)]
+    decoder_model: bool,
+    /// Embedded quality layers per temporal unit: `1` (default, single layer)
+    /// or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+).
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    embedded_layers: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the
+    /// OBU header extension on base-layer OBUs; `1..=30` tags every coded
+    /// extended-layer OBU with the 2-byte extension header.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    extended_layer: u8,
+    /// Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`)
+    /// `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit;
+    /// off by default.
+    #[arg(long)]
+    atlas: bool,
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
@@ -123,6 +149,11 @@ pub(crate) struct EncodeArgs {
     /// `--stats` PSNR (against the resized source) are at the coded size.
     #[arg(long, value_name = "D")]
     resize_denominator: Option<u8>,
+    /// Per-frame resize schedule: comma-separated denominators in 8..=16,
+    /// cycling by display frame index (`8` = full sequence maximum size,
+    /// `9..=16` = 8/D per axis with scaled references); off by default.
+    #[arg(long, value_name = "D1,D2,..", value_delimiter = ',')]
+    resize_schedule: Vec<u8>,
     /// Cropping window: cut L, R, T and B luma samples off the left, right,
     /// top and bottom of the coded frame (after --resize-denominator); the
     /// stream decodes to the rest. L and T fall on a chroma sample (even for
@@ -149,10 +180,28 @@ pub(crate) struct EncodeArgs {
     tier: TierArg,
     /// Film grain: each key frame codes a grain model fitted to the noise of
     /// its source, and every output frame applies it at decode; off by
-    /// default. The encoder does not denoise, so the stats PSNR does not
-    /// include the grain.
+    /// default. Without `--denoise-noise-level`, the encoder does not denoise,
+    /// so the stats PSNR does not include the grain.
     #[arg(long)]
     film_grain: bool,
+    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off):
+    /// denoises each input frame before coding, enables film grain synthesis,
+    /// and fits the film grain model to the removed noise residual.
+    #[arg(long, value_name = "N")]
+    denoise_noise_level: Option<u8>,
+    /// Luma block size of film grain synthesis: `16` (default) or `32`;
+    /// requires `--film-grain` or `--denoise-noise-level`.
+    #[arg(long, value_enum, requires = "film_grain_mode")]
+    film_grain_block_size: Option<FilmGrainBlockSizeArg>,
+    /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`);
+    /// requires `--film-grain` or `--denoise-noise-level`, off by default.
+    #[arg(long, requires = "film_grain_mode")]
+    film_grain_overlap: bool,
+    /// Update film grain model slots (`fgm_id` 0..7) per output frame across a
+    /// GOP, reusing matching slots; requires `--film-grain` or
+    /// `--denoise-noise-level`, off by default.
+    #[arg(long, requires = "film_grain_mode", conflicts_with = "still")]
+    film_grain_update: bool,
     /// CBR filler: a temporal unit that would overflow the decoder buffer
     /// ends with a padding OBU of the overflow, so the stream keeps the
     /// target bitrate. Only with `--rc cbr`; off by default.
@@ -231,9 +280,102 @@ pub(crate) struct EncodeArgs {
     /// Distance between key frames, in frames.
     #[arg(long, default_value_t = Config::DEFAULT_KEYINT)]
     keyint: NonZeroU32,
+    /// Start a new coded video sequence at input frame FRAME with dimensions WxH;
+    /// repeat with strictly increasing frame indices > 0. Dimension changes require
+    /// `--output-format annexb`.
+    #[arg(long, value_name = "FRAME:WxH", value_parser = parse_sequence_change)]
+    sequence_change: Vec<(u64, u32, u32)>,
     /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout.
     #[arg(long)]
     stats: bool,
+}
+
+/// Parses `--sequence-change FRAME:WxH`.
+#[cold]
+#[inline(never)]
+fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
+    let invalid = || format!("`{value}` is not FRAME:WxH");
+    let (frame, dims) = value.split_once(':').ok_or_else(invalid)?;
+    let (width, height) = dims.split_once('x').ok_or_else(invalid)?;
+    let frame: u64 = frame.parse().map_err(|_| invalid())?;
+    if frame == 0 {
+        return Err("`--sequence-change` frame index must be > 0".to_owned());
+    }
+    let width: u32 = width.parse().map_err(|_| invalid())?;
+    let height: u32 = height.parse().map_err(|_| invalid())?;
+    if !(1..=MAX_FRAME_DIMENSION).contains(&width) || !(1..=MAX_FRAME_DIMENSION).contains(&height) {
+        return Err(format!(
+            "`--sequence-change` size {width}x{height} is outside 1..={MAX_FRAME_DIMENSION}"
+        ));
+    }
+    Ok((frame, width, height))
+}
+
+/// Validates `--sequence-change` schedule, container compatibility, and
+/// every scheduled replacement configuration before opening output.
+#[cold]
+#[inline(never)]
+fn validate_sequence_changes(
+    args: &EncodeArgs,
+    base_config: &Config,
+    header: &splot_encode::y4m::Y4mHeader,
+    ivf: bool,
+) -> Result<()> {
+    if args.still {
+        bail!("--sequence-change cannot be used with --still");
+    }
+    if args.two_pass {
+        bail!("--sequence-change cannot be used with --two-pass");
+    }
+    let mut prev = 0u64;
+    for &(frame, width, height) in &args.sequence_change {
+        if frame <= prev {
+            bail!("--sequence-change frame indices must be strictly increasing");
+        }
+        prev = frame;
+        if let Some(limit) = args.limit
+            && frame >= limit.get()
+        {
+            bail!(
+                "--sequence-change frame {frame} is not reached before --limit {}",
+                limit.get()
+            );
+        }
+        if ivf && (width != header.width || height != header.height) {
+            bail!(
+                "--sequence-change with changed dimensions ({width}x{height} != {}x{}) requires --output-format annexb",
+                header.width,
+                header.height
+            );
+        }
+        let mut next_config = base_config.clone();
+        next_config.width = width;
+        next_config.height = height;
+        next_config
+            .validate()
+            .with_context(|| format!("invalid --sequence-change {frame}:{width}x{height}"))?;
+    }
+    Ok(())
+}
+
+/// Applies a scheduled `--sequence-change` at `(width, height)`, flushing the
+/// previous coded video sequence.
+#[cold]
+#[inline(never)]
+fn apply_sequence_change(
+    encoder: &mut Encoder,
+    current_config: &mut Config,
+    width: u32,
+    height: u32,
+) -> Result<Vec<Packet>> {
+    let mut next_config = current_config.clone();
+    next_config.width = width;
+    next_config.height = height;
+    let flushed = encoder
+        .reconfigure(next_config.clone())
+        .context("failed to reconfigure the encoder for --sequence-change")?;
+    *current_config = next_config;
+    Ok(flushed)
 }
 
 /// Parses `--tiles COLSxROWS`.
@@ -331,6 +473,15 @@ fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
             })
         })
         .ok_or_else(|| format!("`{value}` is not CLL,FALL"))
+}
+
+/// Luma block sizes of `splot encode --film-grain-block-size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FilmGrainBlockSizeArg {
+    #[value(name = "16")]
+    Size16,
+    #[value(name = "32")]
+    Size32,
 }
 
 /// Ranges of `splot encode --color-range`.
@@ -477,6 +628,27 @@ impl EncodeArgs {
 /// Returns an error for unreadable or malformed input, an unsupported input
 /// format or setting, an encoder failure, or an output write failure.
 pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
+    if let Some(level) = args.denoise_noise_level
+        && level > Config::MAX_DENOISE_NOISE_LEVEL
+    {
+        bail!(
+            "denoise_noise_level {level} is outside 0..={}",
+            Config::MAX_DENOISE_NOISE_LEVEL
+        );
+    }
+    let denoise_active = args.denoise_noise_level.is_some_and(|level| level > 0);
+    if args.lossless && denoise_active {
+        bail!("--lossless cannot be used with --denoise-noise-level > 0");
+    }
+    if !(args.film_grain || denoise_active)
+        && (args.film_grain_block_size.is_some()
+            || args.film_grain_overlap
+            || args.film_grain_update)
+    {
+        bail!(
+            "--film-grain-block-size, --film-grain-overlap and --film-grain-update require --film-grain or --denoise-noise-level > 0"
+        );
+    }
     if args.rc != Some(RcMode::Cbr)
         && args.max_bitrate.is_none()
         && (args.buffer.is_some() || args.initial_buffer.is_some())
@@ -574,8 +746,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.disable_loopfilters_across_tiles = args.disable_loopfilters_across_tiles;
     config.keyint = args.keyint;
     config.resize_denominator = args.resize_denominator;
+    config.resize_schedule.clone_from(&args.resize_schedule);
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
+    config.embedded_layers = args.embedded_layers;
+    config.extended_layer = args.extended_layer;
+    config.atlas = args.atlas;
+    config.bru = args.bru;
     config.level = args.level.0;
     config.tier = match args.tier {
         TierArg::Auto => None,
@@ -583,6 +760,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         TierArg::High => Some(Tier::High),
     };
     config.film_grain = args.film_grain;
+    config.denoise_noise_level = args.denoise_noise_level.unwrap_or(0);
+    config.film_grain_block_size = match args.film_grain_block_size {
+        Some(FilmGrainBlockSizeArg::Size32) => FilmGrainBlockSize::Size32,
+        Some(FilmGrainBlockSizeArg::Size16) | None => FilmGrainBlockSize::Size16,
+    };
+    config.film_grain_overlap = args.film_grain_overlap;
+    config.film_grain_update = args.film_grain_update;
     config.cbr_padding = args.cbr_padding;
     config.tune = match args.tune {
         TuneArg::Psnr => Tune::Psnr,
@@ -592,11 +776,16 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.fast_decode = args.fast_decode;
     config.multi_frame_header = args.multi_frame_header;
     config.single_picture = args.still;
+    config.decoder_model = args.decoder_model;
     let ivf = args.output_format == OutputFormat::Ivf;
     if ivf && (u16::try_from(header.width).is_err() || u16::try_from(header.height).is_err()) {
         bail!("IVF output supports at most 65535 samples per side");
     }
+    if !args.sequence_change.is_empty() {
+        validate_sequence_changes(args, &config, &header, ivf)?;
+    }
     if args.two_pass {
+        config.validate().context("failed to create the encoder")?;
         config.first_pass = first_pass(args, &config)?;
     }
     let mut encoder = Encoder::new(config.clone()).context("failed to create the encoder")?;
@@ -607,32 +796,30 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     if args.stats {
         writeln!(stdout, "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v")?;
     }
-    let mut drain = |encoder: &mut Encoder| -> Result<()> {
-        while let Some(packet) = encoder.receive_packet()? {
-            if writer.is_none() {
-                let output = File::create(&args.output).with_context(|| {
-                    format!("failed to create output file: {}", args.output.display())
-                })?;
-                let output = BufWriter::new(output);
-                writer = Some(if ivf {
-                    Output::Ivf(IvfWriter::new(output, &config)?)
-                } else {
-                    Output::AnnexB(output)
-                });
-            }
-            match &mut writer {
-                Some(Output::Ivf(writer)) => writer.write_packet(&packet)?,
-                Some(Output::AnnexB(writer)) => writer.write_all(&packet.data)?,
-                None => {}
-            }
-            if args.stats {
-                for s in &packet.stats {
-                    writeln!(
-                        stdout,
-                        "{},{},{},{},{:.4},{:.4},{:.4}",
-                        s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
-                    )?;
-                }
+    let mut emit_packet = |packet: &Packet| -> Result<()> {
+        if writer.is_none() {
+            let output = File::create(&args.output).with_context(|| {
+                format!("failed to create output file: {}", args.output.display())
+            })?;
+            let output = BufWriter::new(output);
+            writer = Some(if ivf {
+                Output::Ivf(IvfWriter::new(output, &config)?)
+            } else {
+                Output::AnnexB(output)
+            });
+        }
+        match &mut writer {
+            Some(Output::Ivf(writer)) => writer.write_packet(packet)?,
+            Some(Output::AnnexB(writer)) => writer.write_all(&packet.data)?,
+            None => {}
+        }
+        if args.stats {
+            for s in &packet.stats {
+                writeln!(
+                    stdout,
+                    "{},{},{},{},{:.4},{:.4},{:.4}",
+                    s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
+                )?;
             }
         }
         Ok(())
@@ -643,15 +830,48 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     } else {
         args.limit.map_or(u64::MAX, NonZeroU64::get)
     };
+    let mut current_config = config.clone();
+    let mut next_change = 0usize;
+    let mut frames_read = 0u64;
     for pts in 0..limit {
         let Some(planes) = reader.read_frame().context("failed to read Y4M input")? else {
             break;
         };
-        encoder.send_frame(SourceFrame::new(&config, pts, planes)?)?;
-        drain(&mut encoder)?;
+        frames_read += 1;
+        if let Some(&(_, width, height)) = args
+            .sequence_change
+            .get(next_change)
+            .filter(|&&(at, _, _)| at == pts)
+        {
+            for packet in apply_sequence_change(&mut encoder, &mut current_config, width, height)? {
+                emit_packet(&packet)?;
+            }
+            next_change += 1;
+        }
+        let frame = SourceFrame::new(&config, pts, planes)?;
+        let frame =
+            if current_config.width == header.width && current_config.height == header.height {
+                frame
+            } else {
+                frame.resized(&current_config)?
+            };
+        encoder.send_frame(frame)?;
+        while let Some(packet) = encoder.receive_packet()? {
+            emit_packet(&packet)?;
+        }
+    }
+    if let Some(&(frame, _, _)) = args.sequence_change.get(next_change) {
+        if writer.take().is_some() {
+            let _ = std::fs::remove_file(&args.output);
+        }
+        bail!(
+            "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
+        );
     }
     encoder.flush()?;
-    drain(&mut encoder)?;
+    while let Some(packet) = encoder.receive_packet()? {
+        emit_packet(&packet)?;
+    }
     match writer {
         Some(Output::Ivf(writer)) => {
             writer.finish()?;

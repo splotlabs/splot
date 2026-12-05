@@ -71,8 +71,17 @@ pub struct FilmGrainScalingPoint {
     pub scaling: u32,
 }
 
-/// Parsed `film_grain_model()` syntax (AV2 v1.0.0 § 5.18.10.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl FilmGrainScalingPoint {
+    /// The point `(value, scaling)`.
+    #[must_use]
+    pub const fn new(value: u32, scaling: u32) -> Self {
+        Self { value, scaling }
+    }
+}
+
+/// Parsed `film_grain_model()` syntax (AV2 v1.0.0 § 5.18.10.2); the default
+/// has every field 0, empty or absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FilmGrainModel {
     /// `chroma_scaling_from_luma` (`f(1)`; forced `0` when monochrome).
@@ -495,6 +504,25 @@ mod tests {
         bits.f(5, 4); // num_y_points = 5, but no point payload follows -> EOF
         let data = bits.into_bytes();
         assert!(parse(&data).is_err());
+    }
+
+    #[test]
+    fn truncated_film_grain_tail_flags_is_error() {
+        let mut bits = Bits::default();
+        bits.f(0b0000_0001, 8);
+        bits.uvlc(CHROMA_FORMAT_444);
+        bits.bit(0);
+        bits.f(0, 4);
+        bits.f(0, 4);
+        bits.f(0, 4);
+        bits.f(0, 2);
+        bits.f(0, 2);
+        bits.f(0, 2);
+        bits.f(0, 2);
+        bits.bit(1);
+        bits.bit(1);
+        let bytes = bits.into_bytes();
+        assert!(parse(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]

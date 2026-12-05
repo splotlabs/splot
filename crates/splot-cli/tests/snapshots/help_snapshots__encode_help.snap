@@ -38,6 +38,8 @@ Options:
           Overrides one field of the preset, as FIELD=VALUE; repeat for more fields. It wins over the screen-content switch. Flags take 0, 1, false or true; a per-frame-kind field (`intra_modes`, `tcq`, `tf_frames`, `tf_strength`) takes one value or four comma-separated values for key, base, mid and leaf frames; `mvd_tools` takes three comma-separated flags. An unknown FIELD lists the valid names
       --low-delay
           Low delay: one packet per input frame, in display order. Sets `mini_gop_size=1` and `bitrate_mini_gop_size=1` (IPPP, every frame shown) and `lookahead_frames=1` before `--preset-set`; off by default
+      --bru
+          Backward Reference Update (BRU): enable `enable_bru = 1` and update the backward reference in place with whole-frame inactive copies and active/support/inactive superblock coding; requires `--low-delay` (IPPP); off by default
       --tune <TUNE>
           The metric the encoder tunes for: `psnr` (default), `ssim` (superblock lambda and qindex follow the luma variance) or `vq` (trials keep the AC energy of the source); before `--preset-set` [default: psnr] [possible values: psnr, ssim, vq]
       --fast-decode
@@ -46,6 +48,14 @@ Options:
           Multi-frame header: each key frame codes a multi-frame header OBU, and every frame header refers to it instead of the sequence header; off by default
       --still
           Single picture: codes the first input frame as a still picture (`single_picture_header_flag = 1`) and reads no other frame
+      --decoder-model
+          Decoder model: signals the Annex E decoder model with a removal time per decoded frame. Needs `--level` other than `max`, `--timing-info`, and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms
+      --embedded-layers <N>
+          Embedded quality layers per temporal unit: `1` (default, single layer) or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+) [default: 1]
+      --extended-layer <N>
+          Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the OBU header extension on base-layer OBUs; `1..=30` tags every coded extended-layer OBU with the 2-byte extension header [default: 0]
+      --atlas
+          Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit; off by default
       --threads <THREADS>
           Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto) [default: auto]
       --tiles <TILES>
@@ -62,6 +72,8 @@ Options:
           Stop after this many input frames
       --resize-denominator <D>
           Fixed-ratio resize: codes every frame at 8/D of the input size per axis, D in 9..=16; off by default. The IVF, its decode and the `--stats` PSNR (against the resized source) are at the coded size
+      --resize-schedule <D1,D2,..>
+          Per-frame resize schedule: comma-separated denominators in 8..=16, cycling by display frame index (`8` = full sequence maximum size, `9..=16` = 8/D per axis with scaled references); off by default
       --crop <L,R,T,B>
           Cropping window: cut L, R, T and B luma samples off the left, right, top and bottom of the coded frame (after --resize-denominator); the stream decodes to the rest. L and T fall on a chroma sample (even for 4:2:0, L even for 4:2:2). Off by default. The `--stats` PSNR covers the full coded frame
       --profile <PROFILE>
@@ -71,7 +83,15 @@ Options:
       --tier <TIER>
           Tier: `main` (default), `high` (level 4.0 and above) or `auto` (main first) [default: main] [possible values: auto, main, high]
       --film-grain
-          Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. The encoder does not denoise, so the stats PSNR does not include the grain
+          Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. Without `--denoise-noise-level`, the encoder does not denoise, so the stats PSNR does not include the grain
+      --denoise-noise-level <N>
+          Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off): denoises each input frame before coding, enables film grain synthesis, and fits the film grain model to the removed noise residual
+      --film-grain-block-size <FILM_GRAIN_BLOCK_SIZE>
+          Luma block size of film grain synthesis: `16` (default) or `32`; requires `--film-grain` or `--denoise-noise-level` [possible values: 16, 32]
+      --film-grain-overlap
+          Blend the edges of adjacent film grain blocks (`overlap_flag = 1`); requires `--film-grain` or `--denoise-noise-level`, off by default
+      --film-grain-update
+          Update film grain model slots (`fgm_id` 0..7) per output frame across a GOP, reusing matching slots; requires `--film-grain` or `--denoise-noise-level`, off by default
       --cbr-padding
           CBR filler: a temporal unit that would overflow the decoder buffer ends with a padding OBU of the overflow, so the stream keeps the target bitrate. Only with `--rc cbr`; off by default
       --color-primaries <N>
@@ -110,6 +130,8 @@ Options:
           Every output frame carries an MD5 decoded frame hash metadata OBU (AV2 § 6.16.13) of its samples before film grain, after its frame [possible values: frame, per-plane]
       --keyint <KEYINT>
           Distance between key frames, in frames [default: 120]
+      --sequence-change <FRAME:WxH>
+          Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`
       --stats
           Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout
   -h, --help

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Snapshots of validate, inspect, encode, compose and explain help (CONF-CLI-SNAPSHOT-COVERAGE).
+//! Snapshots of validate, inspect, encode, compose, mux and explain help (CONF-CLI-SNAPSHOT-COVERAGE).
 //! Top-level help is excluded because decoder wording changes independently.
 
 #![expect(clippy::expect_used)]
@@ -46,4 +46,9 @@ fn encode_help() {
 #[test]
 fn compose_help() {
     insta::assert_snapshot!("compose_help", help("compose"));
+}
+
+#[test]
+fn mux_help() {
+    insta::assert_snapshot!("mux_help", help("mux"));
 }

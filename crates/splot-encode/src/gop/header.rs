@@ -4,22 +4,99 @@
 //! The frame-level tools, frame headers and OBUs of the planned frames.
 
 use splot_core::headers::frame::{
-    CoreSeqView, EncodedFrameHeader, EncoderHeaderError, FrameFilterParams, FrameHeaderCore,
-    FrameTiles, InterFrameParams, InterpolationFilter, KeyFrameTxParams, REFS_PER_FRAME,
-    SwitchFrameParams, TipGlobalMv, build_inter_frame_header, build_intra_only_frame_header,
-    build_key_frame_header, build_open_loop_key_frame_header, build_tip_output_frame_header,
-    encode_inter_frame_obu, encode_key_frame_temporal_unit, encode_show_existing_frame_obu,
-    encode_temporal_delimiter_obu, encode_tip_output_frame_obu,
+    BruFrameParams, CoreSeqView, EncodedFrameHeader, EncoderHeaderError, EncoderStreamParams,
+    FrameFilmGrain, FrameFilterParams, FrameHeaderCore, FrameSize, FrameTiles, InterFrameParams,
+    InterpolationFilter, KeyFrameTxParams, REFS_PER_FRAME, ShowExistingFrameOptions,
+    SwitchFrameParams, TipGlobalMv, build_hidden_key_frame_header, build_inter_frame_header,
+    build_intra_only_frame_header, build_key_frame_header, build_open_loop_key_frame_header,
+    build_tip_output_frame_header, encode_inter_frame_obu_with_bru, encode_key_frame_temporal_unit,
+    encode_show_existing_frame_obu_in_xlayer, encode_temporal_delimiter_obu,
+    encode_tip_output_frame_obu,
 };
 use splot_core::headers::sequence::SequenceHeader;
-use splot_core::types::TemporalLayerId;
+use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
+use splot_core::types::{ExtendedLayerId, TemporalLayerId};
 use splot_decode::encoder_syntax::EncoderReferences;
 
+use crate::config::{Config, TileLayout};
 use crate::error::{Error, Result};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rate_control::FrameType;
 
-use super::{GopFrame, SwitchKind};
+use super::{GopFrame, ShowExistingFlags, SwitchKind};
+
+/// The frame tile layout of `config` and `preset` over the frames of the
+/// sequence of `params` and `view`:
+/// an explicit layout gets the start of each listed size, and one more
+/// column or row when the sizes end inside the frame.
+pub(crate) fn frame_tiles(
+    config: &Config,
+    preset: &PresetParams,
+    (params, view): (&EncoderStreamParams, &CoreSeqView),
+) -> Result<FrameTiles> {
+    let refused = |reason| Error::InvalidTiles {
+        tiles: config.tiles.clone(),
+        reason,
+    };
+    let base = FrameTiles {
+        middle_cdf_update_tile: preset.cdf_update_tile == 1,
+        reuse_tile_info: preset.seq_tile_info < 3,
+        ..FrameTiles::default()
+    };
+    let tiles = match &config.tiles {
+        &TileLayout::Uniform {
+            cols_log2,
+            rows_log2,
+        } => FrameTiles {
+            cols_log2,
+            rows_log2,
+            ..base
+        },
+        TileLayout::Explicit { widths, heights } => {
+            let sb = 4 * splot_core::tile::num_4x4_blocks_wide(params.sb_size);
+            let axis = |sizes: &[u32], frame: u32, max: u32| {
+                let sbs = frame.next_multiple_of(8).div_ceil(sb);
+                let mut starts = TileStarts::default();
+                let mut start = 0u32;
+                for &size in core::iter::once(&0).chain(sizes) {
+                    start = start.saturating_add(size);
+                    if start < sbs {
+                        if starts.len() == max as usize {
+                            return Err(refused("more than 64 tile columns or rows"));
+                        }
+                        starts
+                            .push(start)
+                            .ok_or(refused("more than 64 tile columns or rows"))?;
+                    } else if start > sbs {
+                        return Err(refused("tiles beyond the frame edge"));
+                    }
+                }
+                Ok(starts)
+            };
+            FrameTiles {
+                explicit: Some([
+                    axis(widths, params.width, MAX_TILE_COLS)?,
+                    axis(heights, params.height, MAX_TILE_ROWS)?,
+                ]),
+                ..base
+            }
+        }
+    };
+    tiles
+        .check(view)
+        .map_err(|_| refused("a layout that tile_params() does not code (§ 5.18.7.3)"))?;
+    for &denominator in &config.resize_schedule {
+        if denominator != 8 {
+            let (w, h) = crate::config::scale_dimensions(config.width, config.height, denominator);
+            tiles
+                .check_for_size(view, FrameSize::new(w, h))
+                .map_err(|_| {
+                    refused("a layout that tile_params() does not code for a scheduled resize")
+                })?;
+        }
+    }
+    Ok(tiles)
+}
 
 /// The frame-level tool choices of `preset` in `context` for a frame at `qindex`: the
 /// transform parameters, whether inter frames code compound and skip-mode
@@ -95,23 +172,38 @@ pub(crate) type FrameTools = (
     FrameTiles,
 );
 
-/// A temporal delimiter, the prefix `metadata` OBUs and the
-/// `OBU_REGULAR_SEF`, or the `OBU_LEADING_SEF` when `leading`, that outputs
-/// `slot`, with the explicit `order_hint` when given, and the film grain of
-/// `grain_seed`, in the temporal layer `tlayer` of the frame it shows; with
-/// `multi_frame_header` it codes `cur_mfh_id = 1`.
+/// A temporal delimiter (when `sef_flags.opens_temporal_unit`), the prefix
+/// `metadata` OBUs and the `OBU_REGULAR_SEF`, or the `OBU_LEADING_SEF` when
+/// `sef_flags.leading`, that outputs `slot`, with the explicit `order_hint`
+/// when given, and the film grain of `film_grain`, in the temporal layer
+/// `tlayer` of the frame it shows; with `multi_frame_header` it codes
+/// `cur_mfh_id = 1`.
 pub(crate) fn show_existing_unit(
     view: &CoreSeqView,
     slot: u32,
     order_hint: Option<u32>,
-    (grain_seed, multi_frame_header, leading, metadata): (Option<u16>, bool, bool, &[u8]),
-    tlayer: TemporalLayerId,
+    (film_grain, multi_frame_header, sef_flags, metadata): (
+        Option<FrameFilmGrain>,
+        bool,
+        ShowExistingFlags,
+        &[u8],
+    ),
+    (xlayer, tlayer): (ExtendedLayerId, TemporalLayerId),
 ) -> Result<Vec<u8>> {
-    let mut unit = encode_temporal_delimiter_obu().map_err(header_error)?;
+    let mut unit = if sef_flags.opens_temporal_unit {
+        encode_temporal_delimiter_obu().map_err(header_error)?
+    } else {
+        Vec::new()
+    };
     unit.extend_from_slice(metadata);
-    let flags = (multi_frame_header, leading, tlayer);
+    let options = ShowExistingFrameOptions {
+        multi_frame_header,
+        leading: sef_flags.leading,
+        xlayer,
+        tlayer,
+    };
     unit.extend(
-        encode_show_existing_frame_obu(view, slot, order_hint, grain_seed, flags)
+        encode_show_existing_frame_obu_in_xlayer(view, slot, order_hint, film_grain, options)
             .map_err(header_error)?,
     );
     Ok(unit)
@@ -147,21 +239,57 @@ impl GopFrame {
         filters: &FrameFilterParams,
         (tx, compound, mv_tools, tiles): FrameTools,
     ) -> Result<FrameHeaderCore> {
+        self.header_with_bru(
+            view,
+            refs,
+            qindex,
+            filters,
+            (tx, compound, mv_tools, tiles),
+            None,
+        )
+    }
+
+    /// [`Self::header`] with optional § 5.18.2 BRU parameters.
+    pub(crate) fn header_with_bru(
+        &self,
+        view: &CoreSeqView,
+        refs: &EncoderReferences,
+        qindex: u32,
+        filters: &FrameFilterParams,
+        (tx, compound, mv_tools, tiles): FrameTools,
+        bru: Option<BruFrameParams>,
+    ) -> Result<FrameHeaderCore> {
         let core = match self.frame_type {
             FrameType::Key if self.open_loop => {
-                let params =
-                    self.inter_params(refs, qindex, filters, (tx, compound, mv_tools, tiles))?;
+                let params = self.inter_params(
+                    refs,
+                    qindex,
+                    filters,
+                    (tx, compound, mv_tools, tiles),
+                    ExtendedLayerId::BASE,
+                    None,
+                )?;
                 build_open_loop_key_frame_header(view, &refs.header_view(), &params)
                     .map_err(header_error)?
                     .core
+            }
+            FrameType::Key if !self.show_frame => {
+                build_hidden_key_frame_header(view, qindex, self.order_hint, filters, tx, &tiles)
+                    .map_err(header_error)?
             }
             FrameType::Key => {
                 build_key_frame_header(view, qindex, self.order_hint, filters, tx, tiles)
                     .map_err(header_error)?
             }
             FrameType::Inter => {
-                let params =
-                    self.inter_params(refs, qindex, filters, (tx, compound, mv_tools, tiles))?;
+                let params = self.inter_params(
+                    refs,
+                    qindex,
+                    filters,
+                    (tx, compound, mv_tools, tiles),
+                    ExtendedLayerId::BASE,
+                    bru,
+                )?;
                 inter_header(view, refs, &params, self.intra_only)?.core
             }
         };
@@ -177,18 +305,44 @@ impl GopFrame {
     /// The OBUs of the frame `core` built by [`Self::header`] with
     /// `(qindex, filters, tools)`, whose `tile_groups` tile groups carry
     /// `tiles`, after a temporal delimiter when the frame opens its temporal
-    /// unit; a key frame repeats the sequence header, followed by `key_obus`,
-    /// its content interpretation, metadata and film grain OBUs; an inter
-    /// frame codes `key_obus`, its frame metadata, before its frame OBUs. The
-    /// header codes the smallest `TileSizeBytes` that fits the tiles.
+    /// unit; a key frame writes `pre_seq_obus` (LCR and OPS, § 7.3.6), repeats
+    /// the sequence header, and writes `key_obus`, its content interpretation,
+    /// metadata and film grain OBUs; an inter frame codes `key_obus`, its
+    /// frame metadata, before its frame OBUs. The header codes the smallest
+    /// `TileSizeBytes` that fits the tiles.
+    #[cfg(test)]
     pub(crate) fn temporal_unit(
         &self,
-        seq: &SequenceHeader,
-        view: &CoreSeqView,
+        seq_view: (&SequenceHeader, &CoreSeqView),
         refs: &EncoderReferences,
         (qindex, filters, (tx, compound, mv_tools, layout)): (u32, &FrameFilterParams, FrameTools),
         core: &FrameHeaderCore,
-        (tiles, key_obus, tile_groups): (&[&[u8]], &[u8], u32),
+        tile_data: (&[&[u8]], u32),
+        obus: (&[u8], &[u8], ExtendedLayerId),
+    ) -> Result<Vec<u8>> {
+        self.temporal_unit_with_bru(
+            seq_view,
+            refs,
+            (qindex, filters, (tx, compound, mv_tools, layout)),
+            core,
+            tile_data,
+            obus,
+            None,
+        )
+    }
+
+    /// [`Self::temporal_unit`] with optional § 5.18.2 / § 5.19 BRU parameters
+    /// and per-tile `bru_tile_active` flags.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn temporal_unit_with_bru(
+        &self,
+        (seq, view): (&SequenceHeader, &CoreSeqView),
+        refs: &EncoderReferences,
+        (qindex, filters, (tx, compound, mv_tools, layout)): (u32, &FrameFilterParams, FrameTools),
+        core: &FrameHeaderCore,
+        (tiles, tile_groups): (&[&[u8]], u32),
+        (pre_seq_obus, key_obus, xlayer): (&[u8], &[u8], ExtendedLayerId),
+        bru: Option<(BruFrameParams, &[bool])>,
     ) -> Result<Vec<u8>> {
         let longest = tiles.split_last().map_or(0, |(_, rest)| {
             rest.iter()
@@ -218,14 +372,22 @@ impl GopFrame {
                 &core,
                 true,
                 (tiles, tile_groups),
-                key_obus,
+                (pre_seq_obus, key_obus),
+                xlayer,
             )
             .map_err(header_error);
         }
         let header = inter_header(
             view,
             refs,
-            &self.inter_params(refs, qindex, filters, (tx, compound, mv_tools, layout))?,
+            &self.inter_params(
+                refs,
+                qindex,
+                filters,
+                (tx, compound, mv_tools, layout),
+                xlayer,
+                bru.map(|(params, _)| params),
+            )?,
             self.intra_only,
         )?;
         if header.core != expected {
@@ -239,12 +401,90 @@ impl GopFrame {
             Vec::new()
         };
         unit.extend_from_slice(key_obus);
-        unit.extend(encode_inter_frame_obu(&header, tiles, tile_groups).map_err(header_error)?);
+        unit.extend(
+            encode_inter_frame_obu_with_bru(
+                &header,
+                tiles,
+                tile_groups,
+                bru.map(|(_, actives)| actives),
+            )
+            .map_err(header_error)?,
+        );
         Ok(unit)
     }
 
+    /// Builds and serializes a whole-frame inactive BRU temporal unit
+    /// (`use_bru = 1, bru_inactive = 1`, § 5.18.2 / § 5.19) updating `bru_slot`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn bru_inactive_unit(
+        &self,
+        view: &CoreSeqView,
+        refs: &EncoderReferences,
+        bru_slot: u32,
+        (qindex, tx): (u32, KeyFrameTxParams),
+        (key_obus, xlayer): (&[u8], ExtendedLayerId),
+    ) -> Result<(FrameHeaderCore, Vec<u8>)> {
+        let probe = InterFrameParams {
+            base_q_idx: qindex,
+            order_hint: self.order_hint,
+            refresh_frame_flags: self.refresh_frame_flags,
+            show_frame: self.show_frame,
+            primary_slot: self.primary_slot,
+            leading: self.leading,
+            tlayer: self.tlayer,
+            mlayer: self.mlayer,
+            xlayer,
+            tx,
+            ..InterFrameParams::default()
+        };
+        let probed = inter_header(view, refs, &probe, false)?;
+        let bru_ref = probed
+            .core
+            .inter
+            .as_ref()
+            .and_then(|inter| {
+                let count = inter.num_total_refs.unwrap_or(0) as usize;
+                inter
+                    .ref_frame_idx
+                    .iter()
+                    .take(count)
+                    .zip(inter.order_hints.iter())
+                    .position(|(&slot, &hint)| {
+                        slot == bru_slot
+                            && hint != splot_core::headers::frame::RESTRICTED_ORDER_HINT
+                    })
+            })
+            .and_then(|pos| u32::try_from(pos).ok())
+            .ok_or(Error::Unsupported {
+                what: "BRU reference slot absent from reference list",
+            })?;
+        let params = InterFrameParams {
+            bru: Some(BruFrameParams {
+                bru_ref,
+                inactive: true,
+            }),
+            ..probe
+        };
+        let header = inter_header(view, refs, &params, false)?;
+        if header.core.display_order_hint() != Some(self.order_hint) {
+            return Err(Error::OrderHintMismatch {
+                planned: self.order_hint,
+                derived: header.core.display_order_hint(),
+            });
+        }
+        let mut unit = if self.opens_temporal_unit {
+            encode_temporal_delimiter_obu().map_err(header_error)?
+        } else {
+            Vec::new()
+        };
+        unit.extend_from_slice(key_obus);
+        unit.extend(encode_inter_frame_obu_with_bru(&header, &[], 1, None).map_err(header_error)?);
+        Ok((header.core, unit))
+    }
+
     /// The header and OBUs of the frame as a `TIP_FRAME_AS_OUTPUT` frame with
-    /// `tip_global_wtd_index` `weight`, the film grain of `grain_seed` and the
+    /// `tip_global_wtd_index` `weight`, the film grain of `film_grain` and the
     /// chroma of the plane quantizer deltas `plane_delta_q` over
     /// the reference map `ref_frame_idx` references, after a temporal
     /// delimiter when the frame opens its temporal unit and the prefix
@@ -256,8 +496,13 @@ impl GopFrame {
         view: &CoreSeqView,
         refs: &EncoderReferences,
         ref_frame_idx: &[u32],
-        (weight, grain_seed, plane_delta_q): (u8, Option<u16>, [i8; 3]),
-        (multi_frame_header, metadata): (bool, &[u8]),
+        (weight, film_grain, plane_delta_q, frame_size): (
+            u8,
+            Option<FrameFilmGrain>,
+            [i8; 3],
+            Option<FrameSize>,
+        ),
+        (multi_frame_header, metadata, xlayer): (bool, &[u8], ExtendedLayerId),
         (qindex, mv, filter, deblocking): TipOutputChoice,
     ) -> Result<(FrameHeaderCore, Vec<u8>)> {
         let params = InterFrameParams {
@@ -272,10 +517,13 @@ impl GopFrame {
             tip_hole_fill: true,
             leading: self.leading,
             tlayer: self.tlayer,
+            mlayer: self.mlayer,
+            xlayer,
             tx: KeyFrameTxParams {
-                grain_seed,
+                film_grain,
                 plane_delta_q,
                 multi_frame_header,
+                frame_size,
                 ..KeyFrameTxParams::default()
             },
             ..InterFrameParams::default()
@@ -326,11 +574,14 @@ impl GopFrame {
             ),
             tiles,
         ): FrameTools,
+        xlayer: ExtendedLayerId,
+        bru: Option<BruFrameParams>,
     ) -> Result<InterFrameParams> {
         let switch = match self.switch {
             None => None,
-            Some(SwitchKind::Switch) => Some(SwitchFrameParams::default()),
+            Some(SwitchKind::Switch) => Some(SwitchFrameParams::Switch),
             Some(SwitchKind::Ras) => Some(ras_params(refs, self.ref_slots)?),
+            Some(SwitchKind::Restricted) => Some(SwitchFrameParams::Restricted),
         };
         Ok(InterFrameParams {
             base_q_idx: qindex,
@@ -361,6 +612,9 @@ impl GopFrame {
             leading: self.leading,
             switch,
             tlayer: self.tlayer,
+            mlayer: self.mlayer,
+            xlayer,
+            bru,
         })
     }
 }
@@ -430,10 +684,7 @@ fn ras_params(refs: &EncoderReferences, ref_slots: u32) -> Result<SwitchFramePar
         .ok_or(Error::Unsupported {
             what: "a RAS frame whose key frame has no long-term id",
         })?;
-    Ok(SwitchFrameParams {
-        restricted_prediction_switch: false,
-        ras_long_term_id: Some(id),
-    })
+    Ok(SwitchFrameParams::Ras { long_term_id: id })
 }
 
 fn header_error<E: std::error::Error + Send + Sync + 'static>(source: E) -> Error {

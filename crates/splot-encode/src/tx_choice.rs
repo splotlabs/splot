@@ -6,7 +6,9 @@
 //! The RD search prices each choice with the writer's own syntax.
 
 use splot_core::headers::frame::{KeyFrameTxParams, TxMode};
-use splot_decode::encoder_syntax::{IntraTileSyntax, TransformBlock, recon_params, tx_log2};
+use splot_decode::encoder_syntax::{
+    IntraTileSyntax, TransformBlock, recon_params_with_user_qm, tx_log2,
+};
 use splot_recon::{
     BitDepth, KernelSelection, PlaneId,
     reconstruct_transform_block_residual_with_secondary_and_backend,
@@ -42,9 +44,13 @@ pub(crate) fn key_frame_tx_params(
 }
 
 /// The § 5.18.6.2 level `qm_y = qm_u = qm_v` of a frame at `qindex`:
-/// `min + qindex * (max - min + 1) / (MaxQ + 1)` over the band of
-/// [`PresetParams::quant_matrices`]; `None` codes `using_qmatrix = 0`.
+/// `min + qindex * (max - min + 1) / (MaxQ + 1)` over the built-in band of
+/// [`PresetParams::quant_matrices`] (`1..=3`), [`crate::user_qm::USER_QM_LEVEL`]
+/// for `4` (user-defined matrices), or `None` (`using_qmatrix = 0`) for `0`.
 pub(crate) fn qm_level(preset: &PresetParams, qindex: u32, bit_depth: BitDepth) -> Option<u8> {
+    if preset.quant_matrices == 4 {
+        return Some(crate::user_qm::USER_QM_LEVEL);
+    }
     let (min, max) = match preset.quant_matrices {
         1 => (10, 14),
         2 => (5, 9),
@@ -93,7 +99,7 @@ pub(crate) fn reconstruct(
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     let (adj_w, adj_h) = adjusted_log2(tx.tx_size)?;
     let tcq = syntax.uses_tcq(tx);
-    let (params, transform) = recon_params(
+    let (params, transform) = recon_params_with_user_qm(
         qindex,
         [PlaneId::Y, PlaneId::U, PlaneId::V][tx.plane.min(2)],
         (log2_w, log2_h),
@@ -103,6 +109,7 @@ pub(crate) fn reconstruct(
             syntax.quant_matrices(),
             syntax.quantizer_deltas(),
         ),
+        syntax.user_quant_matrices(),
     )?;
     dequant.clear();
     dequant.resize(1 << (adj_w + adj_h), 0);

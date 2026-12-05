@@ -4,6 +4,10 @@
 //! Fixed-ratio resize of source frames before coding. The resampler is the
 //! § 7.13.3.18 stepped `EIGHTTAP_SMOOTH` convolution of scaled references.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use splot_core::headers::frame::{FrameReferenceStateView, FrameSize, InterControl};
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSize, ReferencePlaneView, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
@@ -12,6 +16,11 @@ use splot_recon::{
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
+use crate::global_motion::GlobalModels;
+use crate::gop::{GopFrame, GopStep};
+use crate::hme::FrameMotion;
+use crate::intra_frame::reference_pairs;
+use crate::lookahead::OpenLoopMotion;
 
 /// Output tile side of one convolution call; at most the 256-sample block limit.
 const TILE: usize = 64;
@@ -19,10 +28,27 @@ const TILE: usize = 64;
 const ONE: i64 = 1 << 10;
 
 impl SourceFrame {
-    /// The frame resampled to the plane sizes of `config`, at most 2x smaller
-    /// per axis.
-    pub(crate) fn resized(&self, config: &Config) -> Result<Self> {
+    /// Returns the frame resampled to the plane sizes of `config`, using the
+    /// SIMD-backed § 7.13.3.18 `EIGHTTAP_SMOOTH` resampler (in multi-step
+    /// stages when a side scales by more than 2x down or 16x up).
+    ///
+    /// # Errors
+    /// Returns [`Error::BitDepthMismatch`] when `config.bit_depth` differs
+    /// from the frame's bit depth, [`Error::FrameConfigMismatch`] when the
+    /// chroma plane count differs, a configuration error from
+    /// [`Config::plane_sizes`], or a coding error if resampling or buffer
+    /// allocation fails.
+    pub fn resized(&self, config: &Config) -> Result<Self> {
+        if config.bit_depth != self.bit_depth() {
+            return Err(Error::BitDepthMismatch {
+                expected: config.bit_depth,
+                actual: self.bit_depth(),
+            });
+        }
         let sizes = config.plane_sizes()?;
+        if sizes.len() != self.plane_sizes().len() {
+            return Err(Error::FrameConfigMismatch);
+        }
         let mut planes: [Vec<u16>; 3] = Default::default();
         for (plane, (out, &size)) in planes.iter_mut().zip(&sizes).enumerate() {
             let (Some(samples), Some(&from)) =
@@ -34,10 +60,223 @@ impl SourceFrame {
         }
         Self::new(config, self.pts(), planes)
     }
+
+    /// Resamples the frame to coded luma size `(width, height)` for per-frame
+    /// resize, preserving its format, bit depth, and pts.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resized_to(&self, width: u32, height: u32, config: &Config) -> Result<Self> {
+        let mut target = Config::new(width, height);
+        target.bit_depth = config.bit_depth;
+        target.chroma = config.chroma;
+        self.resized(&target)
+    }
+}
+
+/// Returns `Some(FrameSize)` when `source` differs from the sequence maximum
+/// `(max_width, max_height)`, else `None`.
+pub(crate) fn frame_size_override(
+    source: &SourceFrame,
+    (max_width, max_height): (u32, u32),
+) -> Option<FrameSize> {
+    let luma = source.plane_sizes()[0];
+    let (w, h) = (luma.width() as u32, luma.height() as u32);
+    (w != max_width || h != max_height).then_some(FrameSize::new(w, h))
+}
+
+/// Whether reference `slot` in `refs` has stored dimensions equal to `(width, height)`.
+pub(crate) fn ref_slot_matches_size(
+    refs: &FrameReferenceStateView<'_>,
+    slot: u32,
+    (width, height): (u32, u32),
+) -> bool {
+    let idx = slot as usize;
+    refs.ref_frame_width.and_then(|w| w.get(idx)).copied() == Some(width)
+        && refs.ref_frame_height.and_then(|h| h.get(idx)).copied() == Some(height)
+}
+
+/// Whether any reference of `core` has stored dimensions different from
+/// `core.frame_size`.
+pub(crate) fn any_ref_scaled(
+    core: &splot_core::headers::frame::FrameHeaderCore,
+    refs: &FrameReferenceStateView<'_>,
+) -> bool {
+    let (Some(size), Some(inter)) = (core.frame_size, core.inter.as_ref()) else {
+        return false;
+    };
+    let count = (inter.num_total_refs.unwrap_or(0) as usize).min(inter.ref_frame_idx.len());
+    inter.ref_frame_idx[..count]
+        .iter()
+        .any(|&slot| !ref_slot_matches_size(refs, slot, (size.width, size.height)))
+}
+
+/// Fills `dst` with lookahead global motion models for references whose stored
+/// dimensions match the sequence maximum `max_size`.
+pub(crate) fn fill_unscaled_global_models(
+    dst: &mut [Option<[i32; 6]>],
+    plan: &GopFrame,
+    inter: Option<&InterControl>,
+    refs: &FrameReferenceStateView<'_>,
+    models: &GlobalModels,
+    max_size: (u32, u32),
+) {
+    let Some(inter) = inter else {
+        return;
+    };
+    for ((model, pair), &slot) in dst
+        .iter_mut()
+        .zip(reference_pairs(plan, &inter.order_hints))
+        .zip(&inter.ref_frame_idx)
+    {
+        *model = pair
+            .filter(|_| ref_slot_matches_size(refs, slot, max_size))
+            .and_then(|pair| models.get(&pair))
+            .copied();
+    }
+}
+
+/// Collects lookahead open-loop motion fields for references whose stored
+/// dimensions match the sequence maximum `max_size`.
+pub(crate) fn collect_unscaled_open_loop(
+    plan: &GopFrame,
+    inter: &InterControl,
+    refs: &FrameReferenceStateView<'_>,
+    open_loop: &OpenLoopMotion,
+    max_size: (u32, u32),
+) -> Vec<Option<Arc<FrameMotion>>> {
+    reference_pairs(plan, &inter.order_hints)
+        .zip(&inter.ref_frame_idx)
+        .map(|(pair, &slot)| {
+            pair.filter(|_| ref_slot_matches_size(refs, slot, max_size))
+                .and_then(|pair| open_loop.get(&pair).cloned())
+        })
+        .collect()
+}
+
+/// Per-wave resized source frames for [`Config::resize_schedule`]. Empty when
+/// per-frame resize is disabled.
+#[derive(Default)]
+pub(crate) struct WaveResized {
+    raw: BTreeMap<u64, SourceFrame>,
+    originals: BTreeMap<u64, SourceFrame>,
+}
+
+impl WaveResized {
+    /// Resamples frames in `wave` (and their temporally filtered / original
+    /// counterparts) whose scheduled size differs from `(config.width, config.height)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn build<'a>(
+        config: &Config,
+        wave: &[GopStep],
+        planned: &[(GopFrame, u16)],
+        filtered: &mut [Option<SourceFrame>],
+        source: impl Fn(u64) -> Result<&'a SourceFrame>,
+        original: impl Fn(u64) -> Option<&'a SourceFrame>,
+    ) -> Result<Self> {
+        let mut out = Self::default();
+        let max_size = (config.width, config.height);
+        for step in wave {
+            let display_index = match *step {
+                GopStep::Code(plan) => plan.display_index,
+                GopStep::ShowExisting { display_index, .. } => display_index,
+            };
+            let Some((w, h)) = config.scheduled_dimensions(display_index) else {
+                continue;
+            };
+            if (w, h) == max_size || out.raw.contains_key(&display_index) {
+                continue;
+            }
+            if let Ok(frame) = source(display_index) {
+                out.raw
+                    .insert(display_index, frame.resized_to(w, h, config)?);
+            }
+            if let Some(orig) = original(display_index) {
+                out.originals
+                    .insert(display_index, orig.resized_to(w, h, config)?);
+            }
+        }
+        for ((plan, _), slot) in planned.iter().zip(filtered.iter_mut()) {
+            let Some(frame) = slot.as_ref() else {
+                continue;
+            };
+            if let Some((w, h)) = config.scheduled_dimensions(plan.display_index)
+                && (w, h) != max_size
+            {
+                *slot = Some(frame.resized_to(w, h, config)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn raw(&self, display_index: u64) -> Option<&SourceFrame> {
+        self.raw.get(&display_index)
+    }
+
+    pub(crate) fn original(&self, display_index: u64) -> Option<&SourceFrame> {
+        self.originals.get(&display_index)
+    }
+}
+
+/// The § 7.13.3.18 step for scaling `from` samples to `to` samples.
+const fn scale_step(from: usize, to: usize) -> i64 {
+    ((from as i64 * ONE) + to as i64 / 2) / to as i64
 }
 
 /// The `from`-sized `samples` resampled to `to`, sample centres aligned.
+/// Runs multiple SIMD stages when an axis exceeds the single-pass 2x downscale
+/// or 16x upscale step limit.
 fn resample(
+    samples: &[u16],
+    from: PlaneSize,
+    to: PlaneSize,
+    bit_depth: BitDepth,
+) -> Result<Vec<u16>> {
+    let step_x = scale_step(from.width(), to.width());
+    let step_y = scale_step(from.height(), to.height());
+    if (ONE / 16..=2 * ONE).contains(&step_x) && (ONE / 16..=2 * ONE).contains(&step_y) {
+        return resample_step(samples, from, to, bit_depth);
+    }
+    resample_multi_step(samples, from, to, bit_depth)
+}
+
+#[cold]
+#[inline(never)]
+fn resample_multi_step(
+    samples: &[u16],
+    from: PlaneSize,
+    to: PlaneSize,
+    bit_depth: BitDepth,
+) -> Result<Vec<u16>> {
+    let next_axis = |cur: usize, dst: usize| -> usize {
+        let step = scale_step(cur, dst);
+        if step > 2 * ONE {
+            cur.div_ceil(2).max(dst)
+        } else if step < ONE / 16 {
+            cur.saturating_mul(15).min(dst)
+        } else {
+            dst
+        }
+    };
+    let mut cur_size = from;
+    let mut owned = Vec::new();
+    let mut cur: &[u16] = samples;
+    while cur_size != to {
+        let next_w = next_axis(cur_size.width(), to.width());
+        let next_h = next_axis(cur_size.height(), to.height());
+        let next_size = PlaneSize::new(next_w, next_h).map_err(|source| Error::Coding {
+            stage: "resize",
+            source: Box::new(source),
+        })?;
+        owned = resample_step(cur, cur_size, next_size, bit_depth)?;
+        cur = &owned;
+        cur_size = next_size;
+    }
+    Ok(owned)
+}
+
+/// Single-stage SIMD resample of `from`-sized `samples` to `to`.
+fn resample_step(
     samples: &[u16],
     from: PlaneSize,
     to: PlaneSize,
@@ -50,7 +289,7 @@ fn resample(
     let reference =
         ReferencePlaneView::new(samples, from.width(), from.height()).map_err(failed)?;
     let axis = |from: usize, to: usize| {
-        let step = ((from as i64 * ONE) + to as i64 / 2) / to as i64;
+        let step = scale_step(from, to);
         (step, (step - ONE) / 2)
     };
     let (step_x, offset_x) = axis(from.width(), to.width());
@@ -64,7 +303,18 @@ fn resample(
     let backend = crate::simd_backend().ok_or(Error::Unsupported {
         what: "SIMD backend",
     })?;
-    let mut out = vec![0; to.width() * to.height()];
+    let len = to
+        .width()
+        .checked_mul(to.height())
+        .ok_or(Error::Unsupported {
+            what: "resize buffer size",
+        })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|source| Error::Coding {
+        stage: "resize allocation",
+        source: Box::new(source),
+    })?;
+    out.resize(len, 0);
     for y in (0..to.height()).step_by(TILE) {
         for x in (0..to.width()).step_by(TILE) {
             let params = SubpelPredictParams {
@@ -94,6 +344,10 @@ fn resample(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "intra_frame_resize_tests.rs"]
+mod intra_frame_resize_tests;
 
 #[cfg(test)]
 mod tests {
@@ -142,6 +396,39 @@ mod tests {
                 "{x}: {sample} vs {expected}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_step_downscale_and_upscale_preserve_flat_planes() -> Result<()> {
+        let flat = vec![142u16; 352 * 288];
+        let small = resample(&flat, size(352, 288), size(48, 32), BitDepth::Eight)?;
+        assert_eq!(small.len(), 48 * 32);
+        assert!(small.iter().all(|&s| s == 142));
+
+        let tiny = vec![512u16; 4 * 4];
+        let big = resample(&tiny, size(4, 4), size(80, 72), BitDepth::Ten)?;
+        assert_eq!(big.len(), 80 * 72);
+        assert!(big.iter().all(|&s| s == 512));
+
+        let src_cfg = Config::new(64, 64);
+        let src = SourceFrame::new(
+            &src_cfg,
+            7,
+            [vec![80; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+        )?;
+        let mut bad_bd = Config::new(32, 32);
+        bad_bd.bit_depth = BitDepth::Ten;
+        assert!(matches!(
+            src.resized(&bad_bd),
+            Err(Error::BitDepthMismatch { .. })
+        ));
+        let mut bad_chroma = Config::new(32, 32);
+        bad_chroma.chroma = splot_recon::PixelFormat::Monochrome;
+        assert!(matches!(
+            src.resized(&bad_chroma),
+            Err(Error::FrameConfigMismatch)
+        ));
         Ok(())
     }
 }

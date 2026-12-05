@@ -112,19 +112,19 @@ impl FrameCoder for Recording {
         self.coder.commit(frame)
     }
 
-    fn end_leading_frames(&mut self) -> Result<()> {
-        self.coder.end_leading_frames()
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        self.coder.start_wave(first)
     }
 
     fn show_existing_frame(
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        leading: bool,
+        flags: crate::gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
         self.coder
-            .show_existing_frame(slot, order_hint, leading, display_index)
+            .show_existing_frame(slot, order_hint, flags, display_index)
     }
 }
 

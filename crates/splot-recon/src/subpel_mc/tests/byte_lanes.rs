@@ -294,12 +294,19 @@ fn byte_search_window_and_sads_match_the_general_path() {
 #[test]
 fn word_search_matches_a_scalar_search() {
     for (bit_depth, max) in [(BitDepth::Eight, 255u16), (BitDepth::Ten, 1023)] {
-        for seed in 0..6usize {
+        for seed in 0..8usize {
             let noise =
                 |i: usize, salt: usize| ((i * 37 + i / 5 + seed * salt) % 4096) as u16 & max;
             let windows: [Vec<u16>; 2] = match seed {
                 4 => [vec![max; 576], vec![0; 576]],
                 5 => [vec![7; 576], vec![7; 576]],
+                6 => [
+                    (0..576)
+                        .map(|i| if (64..80).contains(&i) { u16::MAX } else { 0 })
+                        .collect(),
+                    vec![0; 576],
+                ],
+                7 => [vec![6000; 576], vec![0; 576]],
                 _ => [
                     (0..576).map(|i| noise(i, 11)).collect(),
                     (0..576).map(|i| noise(i * 91 + 13, 7 + seed)).collect(),
@@ -347,6 +354,17 @@ fn word_search_matches_a_scalar_search() {
                         ),
                         best,
                         "{sad_w}x{sad_h} seed {seed} {bit_depth:?} centre {allow_center}"
+                    );
+                    let generic = baseline_simd!(simd => refinemv_window::search_words_generic(
+                        simd,
+                        pair,
+                        [stride, sad_h],
+                        allow_center,
+                        shift,
+                    ));
+                    assert_eq!(
+                        generic, best,
+                        "generic {sad_w}x{sad_h} seed {seed} {bit_depth:?} centre {allow_center}"
                     );
                 }
             }

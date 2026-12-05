@@ -61,12 +61,14 @@ fn plan(display: u64, frame_type: FrameType) -> GopFrame {
         ref_slots: 1,
         primary_slot: None,
         opens_temporal_unit: true,
+        closes_temporal_unit: frame_type == FrameType::Key,
         intra_only: false,
         implicit_output: false,
         open_loop: false,
         leading: false,
         switch: None,
         tlayer: splot_core::types::TemporalLayerId::BASE,
+        mlayer: splot_core::types::EmbeddedLayerId::BASE,
     }
 }
 

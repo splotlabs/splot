@@ -14,6 +14,7 @@ pub(crate) mod decode;
 pub(crate) mod encode;
 pub(crate) mod explain;
 pub(crate) mod inspect;
+pub(crate) mod mux;
 pub(crate) mod validate;
 
 /// Reads an input file into memory, attaching context on failure.

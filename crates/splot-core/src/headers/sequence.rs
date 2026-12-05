@@ -36,6 +36,9 @@ pub const MAX_SEQ_NUM: u32 = 16;
 pub struct SequenceHeaderId(u8);
 
 impl SequenceHeaderId {
+    /// Sequence header id `0`.
+    pub const ZERO: Self = Self(0);
+
     /// Creates a sequence-header id if `value < MAX_SEQ_NUM`.
     #[must_use]
     pub const fn try_new(value: u32) -> Option<Self> {
@@ -193,8 +196,8 @@ impl BitDepthIdc {
     }
 }
 
-/// `seq_lcr_id` (AV2 v1.0.0 § 5.4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `seq_lcr_id` (AV2 v1.0.0 § 5.4.1). `Default` is `0` (no LCR).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LcrId(u8);
 
 impl LcrId {

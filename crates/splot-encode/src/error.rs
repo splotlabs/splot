@@ -33,6 +33,22 @@ pub enum Error {
         denominator: u8,
     },
 
+    /// A per-frame resize schedule denominator is outside
+    /// [`crate::Config::RESIZE_SCHEDULE_DENOMINATORS`].
+    #[error("resize schedule denominator {denominator} is outside 8..=16")]
+    InvalidResizeSchedule {
+        /// Requested denominator.
+        denominator: u8,
+    },
+
+    /// A [`crate::Config::resize_schedule`] configuration asks for a setting
+    /// that per-frame resize does not support.
+    #[error("resize_schedule cannot use {what}")]
+    ResizeScheduleWith {
+        /// The refused setting.
+        what: &'static str,
+    },
+
     /// The cropping window does not fit the coded frame
     /// ([`CroppingWindow::fits`]).
     #[error("cropping window {window:?} does not fit the {width}x{height} coded frame")]
@@ -117,6 +133,95 @@ pub enum Error {
         what: String,
     },
 
+    /// A [`crate::Config::decoder_model`] configuration asks for a form that
+    /// the decoder model does not cover.
+    #[error("the decoder model cannot code {what}")]
+    DecoderModelWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
+    /// [`crate::Config::embedded_layers`] is outside `1..=2`.
+    #[error("embedded_layers {count} is outside 1..=2")]
+    InvalidEmbeddedLayers {
+        /// Requested embedded layer count.
+        count: u8,
+    },
+
+    /// A [`crate::Config::embedded_layers`] configuration asks for a form that
+    /// multi-layer coding does not cover.
+    #[error("embedded layers cannot use {what}")]
+    EmbeddedLayersWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
+    /// [`crate::Config::extended_layer`] is outside `0..=30`.
+    #[error("extended_layer {id} is outside 0..=30")]
+    InvalidExtendedLayer {
+        /// Requested extended layer id.
+        id: u8,
+    },
+
+    /// A [`crate::Config::atlas`] configuration asks for a form that
+    /// single-stream atlas coding does not cover.
+    #[error("atlas cannot use {what}")]
+    AtlasWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
+    /// A [`crate::Config::bru`] configuration asks for a form that
+    /// backward reference update coding does not allow (§ 6.18.2).
+    #[error("BRU cannot use {what}")]
+    BruWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
+    /// [`crate::mux_streams`] received fewer than 2 or more than 8 streams.
+    #[error("mux requires 2..=8 streams, got {count}")]
+    InvalidMuxStreamCount {
+        /// Number of input streams supplied.
+        count: usize,
+    },
+
+    /// Two inputs to [`crate::mux_streams`] target the same extended layer id.
+    #[error("duplicate extended layer {id} in mux input")]
+    DuplicateMuxExtendedLayer {
+        /// Repeated extended layer id.
+        id: u8,
+    },
+
+    /// [`crate::MuxOptions::layer_records`] is outside `0..=2`.
+    #[error("mux layer_records {value} is outside 0..=2")]
+    InvalidMuxLayerRecords {
+        /// Requested layer_records level.
+        value: u8,
+    },
+
+    /// A sub-stream in [`crate::mux_streams`] has a different temporal-unit
+    /// count than the first stream.
+    #[error("mux stream xlayer {xlayer} has {actual} temporal units, expected {expected}")]
+    MuxTemporalUnitCountMismatch {
+        /// Extended layer id of the disagreeing stream.
+        xlayer: u8,
+        /// Temporal unit count of that stream.
+        actual: usize,
+        /// Temporal unit count of the first stream.
+        expected: usize,
+    },
+
+    /// A sub-stream in [`crate::mux_streams`] is malformed or breaks a
+    /// multistream constraint.
+    #[error("mux stream xlayer {xlayer}: {what}")]
+    MuxInputInvalid {
+        /// Extended layer id of the offending stream.
+        xlayer: u8,
+        /// The constraint that failed.
+        what: String,
+    },
+
     /// The rate factor is outside `1..=63`.
     #[error("crf {crf} is outside 1..={max}", max = crate::rate_control::Crf::MAX)]
     InvalidCrf {
@@ -137,6 +242,22 @@ pub enum Error {
     /// [`crate::Config::cbr_padding`] is set without CBR rate control.
     #[error("CBR padding needs CBR rate control")]
     PaddingWithoutCbr,
+
+    /// [`crate::Config::denoise_noise_level`] is outside `0..=50`.
+    #[error("denoise_noise_level {level} is outside 0..={max}", max = crate::Config::MAX_DENOISE_NOISE_LEVEL)]
+    InvalidDenoiseNoiseLevel {
+        /// Requested noise level.
+        level: u8,
+    },
+
+    /// A film-grain mode setting is non-default while both
+    /// [`crate::Config::film_grain`] is off and
+    /// [`crate::Config::denoise_noise_level`] is 0.
+    #[error("{what} needs film grain")]
+    FilmGrainOptionWithoutFilmGrain {
+        /// The film-grain setting that was enabled.
+        what: &'static str,
+    },
 
     /// A bitrate setting is zero or too large.
     #[error("{what} {value} is outside 1..={max}")]
@@ -262,6 +383,10 @@ pub enum Error {
     #[error("send_frame was called after flush")]
     SendAfterFlush,
 
+    /// `reconfigure` was called after `flush`.
+    #[error("reconfigure was called after flush")]
+    ReconfigureAfterFlush,
+
     /// An earlier coding error stopped the encoder.
     #[error("the encoder stopped after an earlier error")]
     Failed,
@@ -302,3 +427,12 @@ pub enum Error {
 
 /// A specialized [`Result`](core::result::Result) for encoder operations.
 pub type Result<T> = core::result::Result<T, Error>;
+
+pub(crate) fn coding<E: std::error::Error + Send + Sync + 'static>(
+    stage: &'static str,
+) -> impl FnOnce(E) -> Error {
+    move |source| Error::Coding {
+        stage,
+        source: Box::new(source),
+    }
+}

@@ -19,6 +19,8 @@ use crate::filters::wienerns_lr::tx_records::{
 pub(super) struct DeltaQ {
     /// `delta_q_res` of a frame with `delta_q_present`.
     res: Option<u8>,
+    /// Frame `base_q_idx` for § 5.20.5.2 `bru_mode_info()` resets.
+    base: i32,
     max_q: i32,
     /// `CurrentQIndex` after the last coded delta.
     coded: i32,
@@ -37,6 +39,7 @@ impl DeltaQ {
                 .delta_q_params
                 .filter(|dq| dq.delta_q_present)
                 .map(|dq| dq.delta_q_res),
+            base,
             max_q: max_quantizer_index(bit_depth) as i32,
             coded: base,
             planned: (base, 0),
@@ -141,6 +144,17 @@ impl IntraTileSyntax {
     /// Starts `ReadDeltas` for a new superblock.
     pub(super) const fn begin_delta_q(&mut self) {
         self.delta_q.pending = self.delta_q.res.is_some();
+    }
+
+    /// § 5.20.5.2 `bru_mode_info()`: resets `CurrentQIndex` to `base_q_idx`
+    /// without coding `delta_q_abs`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn enter_bru_block(&mut self) {
+        self.delta_q.coded = self.delta_q.base;
+        self.delta_q.planned = (self.delta_q.base, 0);
+        self.delta_q.pending = false;
+        self.apply_qindex(self.delta_q.base);
     }
 
     pub(super) fn apply_qindex(&mut self, qindex: i32) {

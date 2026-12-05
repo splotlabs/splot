@@ -29,6 +29,7 @@ pub(crate) fn test_simd_backend() -> splot_core::simd::SimdBackend {
     simd_backend().expect("supported host SIMD backend")
 }
 
+mod bru;
 pub mod cancel;
 mod cfl_filter;
 pub mod config;
@@ -50,6 +51,8 @@ mod lookahead;
 mod loop_filter;
 mod mode_decision;
 mod motion_search;
+pub mod mux;
+mod padded_source;
 mod palette;
 pub mod preset;
 pub mod progress;
@@ -65,14 +68,15 @@ mod tile_writer;
 mod tpl;
 pub mod trace;
 mod tx_choice;
+mod user_qm;
 mod warp;
 mod wavefront;
 pub mod y4m;
 
 pub use cancel::CancelToken;
 pub use config::{
-    Config, MAX_FRAME_DIMENSION, PresetOrigin, RateControlMode, ResolvedConfig, ResolvedPreset,
-    TileLayout, Tune,
+    Config, FilmGrainBlockSize, MAX_FRAME_DIMENSION, PresetOrigin, RateControlMode, ResolvedConfig,
+    ResolvedPreset, TileLayout, Tune,
 };
 pub use content::{
     ChromaSamplePosition, ContentDescription, ContentLightLevel, FrameHash, FrameMetadata,
@@ -81,6 +85,7 @@ pub use content::{
 pub use encoder::{Encoder, Packet, StatsSink};
 pub use error::{Error, Result};
 pub use frame::SourceFrame;
+pub use mux::{MuxOptions, MuxStream, mux_streams};
 pub use preset::{PRESETS, Preset, PresetError, PresetParams};
 pub use progress::Progress;
 pub use rate_control::{

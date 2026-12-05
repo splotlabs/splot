@@ -193,6 +193,7 @@ fn arbitrary_seq_view() -> impl Strategy<Value = CoreSeqView> {
                     scc,
                 ) = general;
                 CoreSeqView {
+                    seq_header_id: crate::headers::sequence::SequenceHeaderId::ZERO,
                     num_ref_frames,
                     order_hint_bits,
                     long_term_frame_id_bits,

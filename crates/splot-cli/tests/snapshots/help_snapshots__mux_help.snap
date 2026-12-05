@@ -1,0 +1,19 @@
+---
+source: crates/splot-cli/tests/help_snapshots.rs
+expression: "help(\"mux\")"
+---
+Mux independent Annex B AV2 streams into a multistream bitstream
+
+Usage: splot mux [OPTIONS] --output <FILE> <INPUT>...
+
+Arguments:
+  <INPUT>...  Input Annex B AV2 streams (2 to 8 files)
+
+Options:
+  -o, --output <FILE>                  Write the muxed Annex B bitstream to this file
+      --xlayers <LIST>                 Comma-separated extended layer IDs (0..=30), one per input (default: 0,1,...)
+      --layer-records <LAYER_RECORDS>  Global layer records: 0 = MSDO only, 1 = MSDO + global LCR, 2 = MSDO + global LCR + OPS [default: 0]
+      --atlas                          Emit a global multistream mode-3 OBU_ATLAS_SEGMENT arranging inputs side-by-side
+      --doh-constraint                 Enforce display order hint (DOH) alignment across sub-streams and set the DOH constraint flag
+  -h, --help                           Print help
+  -V, --version                        Print version
