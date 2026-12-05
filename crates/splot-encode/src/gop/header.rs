@@ -6,10 +6,11 @@
 use splot_core::headers::frame::{
     CoreSeqView, EncodedFrameHeader, EncoderHeaderError, FrameFilmGrain, FrameFilterParams,
     FrameHeaderCore, FrameTiles, InterFrameParams, InterpolationFilter, KeyFrameTxParams,
-    REFS_PER_FRAME, SwitchFrameParams, TipGlobalMv, build_inter_frame_header,
-    build_intra_only_frame_header, build_key_frame_header, build_open_loop_key_frame_header,
-    build_tip_output_frame_header, encode_inter_frame_obu, encode_key_frame_temporal_unit,
-    encode_show_existing_frame_obu, encode_temporal_delimiter_obu, encode_tip_output_frame_obu,
+    REFS_PER_FRAME, SwitchFrameParams, TipGlobalMv, build_hidden_key_frame_header,
+    build_inter_frame_header, build_intra_only_frame_header, build_key_frame_header,
+    build_open_loop_key_frame_header, build_tip_output_frame_header, encode_inter_frame_obu,
+    encode_key_frame_temporal_unit, encode_show_existing_frame_obu, encode_temporal_delimiter_obu,
+    encode_tip_output_frame_obu,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::types::TemporalLayerId;
@@ -19,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rate_control::FrameType;
 
-use super::{GopFrame, SwitchKind};
+use super::{GopFrame, ShowExistingFlags, SwitchKind};
 
 /// The frame-level tool choices of `preset` in `context` for a frame at `qindex`: the
 /// transform parameters, whether inter frames code compound and skip-mode
@@ -95,26 +96,31 @@ pub(crate) type FrameTools = (
     FrameTiles,
 );
 
-/// A temporal delimiter, the prefix `metadata` OBUs and the
-/// `OBU_REGULAR_SEF`, or the `OBU_LEADING_SEF` when `leading`, that outputs
-/// `slot`, with the explicit `order_hint` when given, and the film grain of
-/// `film_grain`, in the temporal layer `tlayer` of the frame it shows; with
-/// `multi_frame_header` it codes `cur_mfh_id = 1`.
+/// A temporal delimiter (when `sef_flags.opens_temporal_unit`), the prefix
+/// `metadata` OBUs and the `OBU_REGULAR_SEF`, or the `OBU_LEADING_SEF` when
+/// `sef_flags.leading`, that outputs `slot`, with the explicit `order_hint`
+/// when given, and the film grain of `film_grain`, in the temporal layer
+/// `tlayer` of the frame it shows; with `multi_frame_header` it codes
+/// `cur_mfh_id = 1`.
 pub(crate) fn show_existing_unit(
     view: &CoreSeqView,
     slot: u32,
     order_hint: Option<u32>,
-    (film_grain, multi_frame_header, leading, metadata): (
+    (film_grain, multi_frame_header, sef_flags, metadata): (
         Option<FrameFilmGrain>,
         bool,
-        bool,
+        ShowExistingFlags,
         &[u8],
     ),
     tlayer: TemporalLayerId,
 ) -> Result<Vec<u8>> {
-    let mut unit = encode_temporal_delimiter_obu().map_err(header_error)?;
+    let mut unit = if sef_flags.opens_temporal_unit {
+        encode_temporal_delimiter_obu().map_err(header_error)?
+    } else {
+        Vec::new()
+    };
     unit.extend_from_slice(metadata);
-    let flags = (multi_frame_header, leading, tlayer);
+    let flags = (multi_frame_header, sef_flags.leading, tlayer);
     unit.extend(
         encode_show_existing_frame_obu(view, slot, order_hint, film_grain, flags)
             .map_err(header_error)?,
@@ -159,6 +165,10 @@ impl GopFrame {
                 build_open_loop_key_frame_header(view, &refs.header_view(), &params)
                     .map_err(header_error)?
                     .core
+            }
+            FrameType::Key if !self.show_frame => {
+                build_hidden_key_frame_header(view, qindex, self.order_hint, filters, tx, &tiles)
+                    .map_err(header_error)?
             }
             FrameType::Key => {
                 build_key_frame_header(view, qindex, self.order_hint, filters, tx, tiles)

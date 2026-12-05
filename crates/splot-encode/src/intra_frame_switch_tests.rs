@@ -163,7 +163,9 @@ fn switch_types_refuse_what_they_cannot_code() {
         ("long_term_id_bits", "3"),
     ];
     assert!(validates(&ras, 256));
-    assert!(!validates(&ras, 257));
+    assert!(validates(&ras, 300));
+    assert!(validates(&ras, 65536));
+    assert!(!validates(&ras, 65537));
     assert!(!validates(&ras[..2], 30));
     assert!(!validates(&[("switch_type", "1"), ras[2]], 30));
     assert!(!validates(&[ras[0], ("switch_type", "3"), ras[2]], 30));
@@ -224,7 +226,12 @@ fn planned_stream(
                     display_index,
                     ..
                 } => {
-                    let unit = coder.show_existing_frame(slot, None, false, display_index);
+                    let unit = coder.show_existing_frame(
+                        slot,
+                        None,
+                        crate::gop::ShowExistingFlags::REGULAR,
+                        display_index,
+                    );
                     units.push(unit.unwrap());
                 }
             }
