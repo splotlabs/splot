@@ -23,11 +23,13 @@ use std::process::{Command, Stdio};
 
 const FRAMES: u32 = 8;
 
+type LayeredRecons = Arc<Mutex<BTreeMap<(u64, u8), Vec<u8>>>>;
+
 /// Records encoder recon bytes keyed by `(display_index, mlayer_id)`.
 struct LayeredRecording {
     coder: IntraFrameCoder,
     bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<(u64, u8), Vec<u8>>>>,
+    recons: LayeredRecons,
 }
 
 impl FrameCoder for LayeredRecording {

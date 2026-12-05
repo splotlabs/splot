@@ -580,6 +580,13 @@ pub(super) struct FrameLayerIds {
     pub(super) tlayer: TemporalLayerId,
 }
 
+impl FrameLayerIds {
+    const BASE: Self = Self {
+        mlayer: EmbeddedLayerId::BASE,
+        tlayer: TemporalLayerId::BASE,
+    };
+}
+
 /// Derives `OrderHint` per AV2 v1.0.0 § 5.18.2 `get_disp_order_hint()`.
 fn get_disp_order_hint(
     obu_type: ObuType,
@@ -797,14 +804,15 @@ pub(crate) fn parse_core_body(
     mfh: Option<&MfhFrameView>,
     reference_state: &FrameReferenceStateView<'_>,
 ) -> Result<()> {
-    parse_core_body_in_layers(
-        reader,
+    let mut noop = NoopObserver;
+    let mut sr = SyntaxReader::new(reader, &mut noop);
+    parse_core_body_with_reader(
+        &mut sr,
         core,
         seq,
         mfh,
         reference_state,
-        EmbeddedLayerId::BASE,
-        TemporalLayerId::BASE,
+        FrameLayerIds::BASE,
     )
 }
 
