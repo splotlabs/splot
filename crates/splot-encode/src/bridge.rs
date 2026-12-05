@@ -16,19 +16,64 @@ use crate::gop::{GopFrame, GopStep};
 use crate::intra_frame::{IntraFrameCoder, coding};
 use crate::rate_control::FrameType;
 
-/// Bitmask of reference slots awaiting a later `ShowExisting` output in `remaining`.
+/// Bitmask of reference slots whose current contents are still needed by a
+/// later `ShowExisting` step (either in `remaining` before any intervening
+/// refresh, or deferred in `pending_sef`).
 #[cold]
 #[inline(never)]
-pub(crate) fn protected_sef_slots(remaining: &[GopStep]) -> u32 {
+pub(crate) fn protected_sef_slots(
+    current_refresh: u32,
+    remaining: &[GopStep],
+    pending_sef: Option<u32>,
+) -> u32 {
     let mut mask = 0u32;
+    let mut refreshed = current_refresh;
     for step in remaining {
-        if let GopStep::ShowExisting { slot, .. } = *step
-            && slot < 32
-        {
-            mask |= 1u32 << slot;
+        match *step {
+            GopStep::Code(frame) => {
+                refreshed |= if frame.frame_type == FrameType::Key {
+                    u32::MAX
+                } else {
+                    frame.refresh_frame_flags
+                };
+            }
+            GopStep::ShowExisting { slot, .. } if slot < 32 => {
+                if (refreshed >> slot) & 1 == 0 {
+                    mask |= 1u32 << slot;
+                }
+            }
+            GopStep::ShowExisting { .. } => {}
         }
     }
+    if let Some(slot) = pending_sef
+        && slot < 32
+        && (refreshed >> slot) & 1 == 0
+    {
+        mask |= 1u32 << slot;
+    }
     mask
+}
+
+/// Upper bound on `OBU_BRIDGE_FRAME` headers emitted per coded frame for
+/// `schedule` under `Config::bridge_frames` (used by Annex A.4 header-rate
+/// admission).
+#[cold]
+#[inline(never)]
+pub(crate) fn max_bridges_per_frame(schedule: &[u8]) -> u32 {
+    let (Some(&min_d), Some(&max_d)) = (schedule.iter().min(), schedule.iter().max()) else {
+        return 0;
+    };
+    if min_d == 0 || max_d <= min_d {
+        return 0;
+    }
+    let mut steps = 0u32;
+    let mut cur = u32::from(min_d);
+    let target = u32::from(max_d);
+    while cur < target {
+        cur = cur.saturating_mul(2);
+        steps += 1;
+    }
+    steps
 }
 
 struct BridgeSource {

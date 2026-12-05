@@ -370,6 +370,47 @@ fn bridge_frames_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
 }
 
 #[test]
+fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot() {
+    let mut deferred = Config::new(160, 128);
+    deferred.preset = Preset::new(8).unwrap();
+    deferred.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    deferred.resize_schedule = vec![8, 16, 8];
+    deferred.bridge_frames = true;
+    deferred.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "2".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "2".to_owned()),
+        ("max_tlayer_id".to_owned(), "1".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+    ];
+    let frames = moving_frames(&deferred, 4);
+    let annexb: Vec<u8> = encode_units(&deferred, frames).concat();
+    let decoded = decode(&annexb);
+    let frame_bytes = |w: usize, h: usize| w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
+    let expected_len =
+        frame_bytes(160, 128) + frame_bytes(80, 64) + frame_bytes(160, 128) + frame_bytes(160, 128);
+    assert_eq!(decoded.len(), expected_len);
+
+    let mut two_slot_lt = Config::new(160, 128);
+    two_slot_lt.preset = Preset::new(8).unwrap();
+    two_slot_lt.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    two_slot_lt.resize_schedule = vec![8, 16, 32];
+    two_slot_lt.bridge_frames = true;
+    two_slot_lt.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "2".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "2".to_owned()),
+        ("max_tlayer_id".to_owned(), "0".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+        ("num_ref_frames".to_owned(), "2".to_owned()),
+        ("long_term_id_bits".to_owned(), "1".to_owned()),
+    ];
+    let frames2 = moving_frames(&two_slot_lt, 3);
+    let annexb2: Vec<u8> = encode_units(&two_slot_lt, frames2).concat();
+    let decoded2 = decode(&annexb2);
+    let expected_len2 = frame_bytes(160, 128) + frame_bytes(80, 64) + frame_bytes(40, 32);
+    assert_eq!(decoded2.len(), expected_len2);
+}
+
+#[test]
 #[ignore = "requires SPLOT_AVM_DECODER"]
 fn bridge_frames_matches_avm_decoder_bit_for_bit() {
     let Some(avmdec) = avm_decoder() else {
@@ -439,4 +480,29 @@ fn bridge_frames_matches_avm_decoder_bit_for_bit() {
     .flatten()
     .collect();
     assert_same_samples(&gop_avm, &gop_splot, "a09-bridge-minigop splot vs avmdec");
+}
+
+#[test]
+fn bridge_frames_count_against_level_frame_header_rate() {
+    let mut cfg = Config::new(64, 64);
+    cfg.frame_rate = (100, 1);
+    cfg.level = Some(splot_core::headers::sequence::LevelIdx::from_bits(0));
+    cfg.resize_schedule = vec![8, 16];
+    cfg.bridge_frames = false;
+    assert!(Encoder::new(cfg.clone()).is_ok());
+
+    cfg.bridge_frames = true;
+    let err = Encoder::new(cfg).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::Error::LevelExceeded {
+                limit: "NumFrameHeadersPerSec",
+                value: 200,
+                max: 150,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
 }

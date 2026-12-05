@@ -490,4 +490,21 @@ fn bridge_frames_validates_bounds_and_incompatibilities() {
         ("sef_repeat".to_owned(), "false".to_owned()),
     ];
     assert!(matches!(with_bru.validate(), Err(Error::BruWith { .. })));
+
+    let mut with_one_lt_ref = config.clone();
+    with_one_lt_ref.preset_overrides = vec![
+        ("num_ref_frames".to_owned(), "1".to_owned()),
+        ("long_term_id_bits".to_owned(), "1".to_owned()),
+        ("mini_gop_size".to_owned(), "1".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+        ("max_tlayer_id".to_owned(), "0".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+        ("sef_repeat".to_owned(), "false".to_owned()),
+    ];
+    assert!(matches!(
+        with_one_lt_ref.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "num_ref_frames=1 with long_term_id_bits above 0"
+        })
+    ));
 }

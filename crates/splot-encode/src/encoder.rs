@@ -1111,7 +1111,9 @@ impl Encoder {
                     } else {
                         let size = coded_source.plane_sizes()[0];
                         let protected = crate::bridge::protected_sef_slots(
+                            plan.refresh_frame_flags,
                             steps.get(*position..).unwrap_or(&[]),
+                            self.planner.pending_sef_slot(),
                         );
                         let bridges = self.coder.emit_bridges(
                             &mut plan,

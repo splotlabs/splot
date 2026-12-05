@@ -75,7 +75,8 @@ impl BridgeFrameParams {
 /// Returns [`EncoderHeaderError`] for a single-picture sequence, an invalid or
 /// out-of-range `ref_idx`, zero/oversized/out-of-scale `frame_size` (§ 5.18.4.2,
 /// § 6.17.2), invalid `overwrite_refresh_flags` (zero or out of range, § 6.17.2),
-/// non-`None` `film_grain`, `xlayer > 30`, or missing reference quantizer state.
+/// non-`None` `film_grain`, `xlayer > 30`, `mlayer > max_mlayer_id`,
+/// `tlayer > max_tlayer_id`, or missing reference quantizer state.
 #[cold]
 #[inline(never)]
 pub fn build_bridge_frame_header(
@@ -88,6 +89,12 @@ pub fn build_bridge_frame_header(
     }
     if params.layers.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
+    }
+    if params.layers.mlayer.get() > seq.max_mlayer_id {
+        return Err(unsupported("embedded layer id exceeds max_mlayer_id"));
+    }
+    if params.layers.tlayer.get() > seq.max_tlayer_id {
+        return Err(unsupported("temporal layer id exceeds max_tlayer_id"));
     }
     if seq.num_ref_frames == 0 || seq.num_ref_frames > MAX_REF_FRAMES as u32 {
         return Err(unsupported("num_ref_frames outside 1..=MAX_REF_FRAMES"));

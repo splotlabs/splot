@@ -904,6 +904,11 @@ impl Config {
             "open_loop_key"
         } else if rows.iter().any(|row| row.switch_frames > 0) {
             "switch_frames"
+        } else if rows
+            .iter()
+            .any(|row| row.num_ref_frames == 1 && row.long_term_id_bits > 0)
+        {
+            "num_ref_frames=1 with long_term_id_bits above 0"
         } else {
             return None;
         })

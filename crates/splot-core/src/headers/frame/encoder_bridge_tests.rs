@@ -93,6 +93,24 @@ fn test_seq(
     short_refresh: bool,
     seq_header_id: u8,
 ) -> (crate::headers::sequence::SequenceHeader, CoreSeqView) {
+    test_seq_with_tlayer(
+        width,
+        height,
+        num_ref_frames,
+        short_refresh,
+        seq_header_id,
+        0,
+    )
+}
+
+fn test_seq_with_tlayer(
+    width: u32,
+    height: u32,
+    num_ref_frames: u8,
+    short_refresh: bool,
+    seq_header_id: u8,
+    max_tlayer_id: u8,
+) -> (crate::headers::sequence::SequenceHeader, CoreSeqView) {
     let params = EncoderStreamParams {
         width,
         height,
@@ -103,6 +121,7 @@ fn test_seq(
             num_ref_frames: Some(num_ref_frames),
             short_refresh,
             seq_header_id,
+            max_tlayer_id: TemporalLayerId::from_bits(max_tlayer_id),
             ..EncoderToolFlags::default()
         },
     };
@@ -113,7 +132,7 @@ fn test_seq(
 
 #[test]
 fn bridge_frame_in_place_and_overwrite_round_trip_with_exact_bits() {
-    let (seq, view) = test_seq(320, 200, 8, false, 3);
+    let (seq, view) = test_seq_with_tlayer(320, 200, 8, false, 3, 1);
     let mut slots = RefSlots::new(8);
     slots.set(2, (320, 200), 17, 96, [-2, 5]);
     let refs = slots.view();
@@ -314,6 +333,14 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
     let mut bad_xlayer = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
     bad_xlayer.layers.xlayer = ExtendedLayerId::from_bits(31);
     assert!(build_bridge_frame_header(&view, &refs, &bad_xlayer).is_err());
+
+    let mut bad_tlayer = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
+    bad_tlayer.layers.tlayer = TemporalLayerId::from_bits(1);
+    assert!(build_bridge_frame_header(&view, &refs, &bad_tlayer).is_err());
+
+    let mut bad_mlayer = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
+    bad_mlayer.layers.mlayer = EmbeddedLayerId::from_bits(1);
+    assert!(build_bridge_frame_header(&view, &refs, &bad_mlayer).is_err());
 
     let sp_params = EncoderStreamParams {
         width: 320,

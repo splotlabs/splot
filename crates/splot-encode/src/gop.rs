@@ -427,6 +427,11 @@ impl GopPlanner {
         Self { sef_repeat, ..self }
     }
 
+    /// Deferred show-existing slot waiting to be flushed at the next emit point.
+    pub(crate) fn pending_sef_slot(&self) -> Option<u32> {
+        self.pending_sef.map(|sef| sef.slot)
+    }
+
     /// Whether the planner takes repeats.
     pub(crate) fn sef_repeat(&self) -> bool {
         self.sef_repeat
