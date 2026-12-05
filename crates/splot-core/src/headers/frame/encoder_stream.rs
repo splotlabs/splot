@@ -212,6 +212,9 @@ pub struct EncoderToolFlags {
     /// `max_tlayer_id` (§ 5.4.1), with the default `TLayerDependencyMap`
     /// (`tlayer_dependency_present_flag = 0`).
     pub max_tlayer_id: TemporalLayerId,
+    /// `max_mlayer_id` (§ 5.4.1), with `seq_max_mlayer_cnt_minus_1 = max_mlayer_id`
+    /// and the default `MLayerDependencyMap` (`mlayer_dependency_present_flag = 0`).
+    pub max_mlayer_id: EmbeddedLayerId,
     /// `seq_lcr_id` (§ 5.4.1), `0..=7`: `0` signals no LCR; a single-picture
     /// sequence header infers `0` and refuses any other value.
     pub seq_lcr_id: LcrId,
@@ -659,12 +662,20 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     let monochrome = params.chroma.is_monochrome();
     let width_bits = dimension_bits(params.width)?;
     let height_bits = dimension_bits(params.height)?;
-    let profile = tools.profile.unwrap_or(lowest_profile(params.chroma));
+    let profile = tools
+        .profile
+        .unwrap_or(lowest_profile(params.chroma, tools.max_mlayer_id));
     if !profile.allows_chroma(params.chroma) {
         return Err(EncoderHeaderError::InvalidProfile {
             profile,
             chroma: params.chroma,
         });
+    }
+    if !profile_allows_mlayer(profile, tools.max_mlayer_id) {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "max_mlayer_id",
+        }
+        .into());
     }
     let level = tools.level.unwrap_or(MAX_PARAMETERS_LEVEL);
     let single = tools.single_picture;
@@ -686,7 +697,11 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     w.write_uvlc(u32::from(params.chroma.get()))?;
     w.write_uvlc(u32::from(params.bit_depth.get()))?;
     if single {
-        if tools.max_tlayer_id.get() > 0 || tools.implicit_output || tools.seq_lcr_id.get() > 0 {
+        if tools.max_tlayer_id.get() > 0
+            || tools.max_mlayer_id.get() > 0
+            || tools.implicit_output
+            || tools.seq_lcr_id.get() > 0
+        {
             return Err(WriteError::NonCanonicalSequenceValue {
                 what: "single_picture_header_flag",
             }
@@ -696,7 +711,11 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
         w.write_bits_u8(tools.seq_lcr_id.get(), 3)?;
         w.write_flag(false)?; // still_picture
         w.write_bits(u32::from(tools.max_tlayer_id.get()), 2)?;
-        w.write_bits(0, 3)?; // max_mlayer_id
+        let max_mlayer = tools.max_mlayer_id.get();
+        w.write_bits(u32::from(max_mlayer), 3)?;
+        if max_mlayer > 0 {
+            w.write_bits(u32::from(max_mlayer), ceil_log2(u32::from(max_mlayer) + 1))?;
+        }
         w.write_flag(!tools.implicit_output)?; // monotonic_output_order_flag
     }
     w.write_bits(width_bits - 1, 4)?;
@@ -739,6 +758,9 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
                 write_sequence_decoder_model_info(&mut w, info)?;
             }
         }
+    }
+    if tools.max_mlayer_id.get() > 0 {
+        w.write_flag(false)?;
     }
     if tools.max_tlayer_id.get() > 0 {
         w.write_flag(false)?; // tlayer_dependency_present_flag
@@ -854,11 +876,27 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     Ok(w.into_bytes())
 }
 
-const fn lowest_profile(chroma: ChromaFormatIdc) -> ProfileIdc {
+const fn lowest_profile(chroma: ChromaFormatIdc, max_mlayer_id: EmbeddedLayerId) -> ProfileIdc {
     match chroma {
-        ChromaFormatIdc::Yuv420 | ChromaFormatIdc::Monochrome => ProfileIdc::Main420Ip0,
+        ChromaFormatIdc::Yuv420 | ChromaFormatIdc::Monochrome => match max_mlayer_id.get() {
+            0 => ProfileIdc::Main420Ip0,
+            1 => ProfileIdc::Main420Ip1,
+            2 => ProfileIdc::Main420Ip2,
+            _ => ProfileIdc::Configurable,
+        },
         ChromaFormatIdc::Yuv422 => ProfileIdc::Main422Ip1,
         ChromaFormatIdc::Yuv444 => ProfileIdc::Main444Ip1,
+    }
+}
+
+const fn profile_allows_mlayer(profile: ProfileIdc, max_mlayer_id: EmbeddedLayerId) -> bool {
+    let max_m = max_mlayer_id.get();
+    match profile {
+        ProfileIdc::Main420Ip0 => max_m == 0,
+        ProfileIdc::Main420Ip1 | ProfileIdc::Main422Ip1 | ProfileIdc::Main444Ip1 => max_m <= 1,
+        ProfileIdc::Main420Ip2 => max_m <= 2,
+        ProfileIdc::Configurable => max_m <= 7,
+        ProfileIdc::Reserved(_) => false,
     }
 }
 
@@ -1068,6 +1106,13 @@ fn key_frame_header_bits(
         w.write_flag(false)?; // frame_size_override_flag
     }
     w.write_bits(order_hint & order_hint_mask, seq.order_hint_bits)?;
+    if !seq.single_picture_header_flag && seq.max_mlayer_id > 0 {
+        if seq.enable_short_refresh_frame_flags {
+            w.write_bits(0, ceil_log2(seq.num_ref_frames))?;
+        } else {
+            w.write_bits(1, seq.num_ref_frames)?;
+        }
+    }
     write_intra_frame_tail(&mut w, seq, (base_q_idx, tiles, true), filters, tx)?;
     Ok(w.into_bytes())
 }
@@ -1699,13 +1744,22 @@ pub(super) fn tile_framing(core: &FrameHeaderCore, tiles: &[&[u8]]) -> TileGroup
 }
 
 pub(super) const fn obu_header(obu_type: ObuType, tlayer: TemporalLayerId) -> ObuHeader {
+    obu_header_in_layer(obu_type, EmbeddedLayerId::BASE, tlayer)
+}
+
+pub(super) const fn obu_header_in_layer(
+    obu_type: ObuType,
+    mlayer: EmbeddedLayerId,
+    tlayer: TemporalLayerId,
+) -> ObuHeader {
+    let has_header_extension = mlayer.get() > 0;
     ObuHeader {
-        has_header_extension: false,
+        has_header_extension,
         obu_type,
         temporal_layer_id: tlayer,
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
+        embedded_layer_id: mlayer,
         extended_layer_id: ExtendedLayerId::from_bits(0),
-        header_size_bytes: 1,
+        header_size_bytes: if has_header_extension { 2 } else { 1 },
     }
 }
 
