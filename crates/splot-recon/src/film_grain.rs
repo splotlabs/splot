@@ -428,7 +428,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                         geometry.sub_x,
                         plane_noise.mix,
                         bit_depth,
-                    );
+                    )?;
                     for (scale, &index) in scale.iter_mut().zip(index.iter()) {
                         *scale = table[usize::from(index as u16).min(SCALE_TABLE_LEN - 1)];
                     }
@@ -570,6 +570,11 @@ fn merged_index<T: ReconSample>(
 }
 
 /// § 7.21.7.5 `merged` scaling index of each chroma sample of a row.
+///
+/// # Errors
+///
+/// Returns [`ReconError::BufferLengthMismatch`] when `luma` does not reach
+/// the luma sample of the last chroma column.
 fn chroma_index_row<S: Simd, T: ReconSample>(
     simd: S,
     index: &mut [i16],
@@ -578,13 +583,22 @@ fn chroma_index_row<S: Simd, T: ReconSample>(
     sub_x: usize,
     mix: Option<ChromaMix>,
     bit_depth: u8,
-) {
+) -> Result<()> {
+    let columns = index.len().min(chroma.len());
+    let needed = columns.checked_sub(1).map_or(0, |last| (last << sub_x) + 1);
+    if luma.len() < needed {
+        return Err(ReconError::BufferLengthMismatch {
+            expected: needed,
+            actual: luma.len(),
+        });
+    }
     let max_index = (1_i32 << bit_depth) - 1;
     if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
         chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index);
     } else if let (Some(chroma), Some(luma)) = (T::u16_slice(chroma), T::u16_slice(luma)) {
         chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index);
     }
+    Ok(())
 }
 
 /// The last `N` of `values`, or all of them zero-padded when fewer: the
@@ -665,11 +679,12 @@ impl GrainLanes for u16 {
     }
 }
 
-/// Lane-group [`chroma_index_row`]. Indices are at most `max_index`, below
-/// `2^15`. A row that ends inside a group, or whose odd luma width leaves
-/// the last group without its final luma sample, ends on one more group over
-/// its last 16 columns; a shorter row takes one padded group. That group
-/// repeats a missing final luma sample, the clamp of § 7.21.7.5 `lumaNextX`.
+/// Lane-group [`chroma_index_row`] over a `luma` row that reaches the luma
+/// sample of the last column. Indices are at most `max_index`, below `2^15`.
+/// A row that ends inside a group, or whose odd luma width leaves the last
+/// group without its final luma sample, ends on one more group over its last
+/// 16 columns; a shorter row takes one padded group. That group repeats a
+/// missing final luma sample, the clamp of § 7.21.7.5 `lumaNextX`.
 #[inline]
 fn chroma_index_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -726,7 +741,7 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
     }
     let start = len.saturating_sub(16);
     let luma_end = luma.len().min(len << sub_x);
-    let window = luma.get(start << sub_x..luma_end).unwrap_or_default();
+    let window = &luma[start << sub_x..luma_end];
     let average = if sub_x == 1 {
         let mut pairs: [L; 32] = last_group(window);
         if window.len() % 2 == 1
@@ -764,10 +779,13 @@ pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
     noise: &[i16],
     params: NoiseParams,
 ) -> Result<()> {
-    if i32::from(T::MAX_VALUE) < params.max {
+    let value = u16::try_from(params.max).map_err(|_| ReconError::ArithmeticOverflow {
+        context: "film grain sample maximum",
+    })?;
+    if value > T::MAX_VALUE {
         return Err(ReconError::SampleValueUnsupportedStorage {
             sample_type: T::TYPE_NAME,
-            value: u16::try_from(params.max).unwrap_or(u16::MAX),
+            value,
             max: T::MAX_VALUE,
         });
     }

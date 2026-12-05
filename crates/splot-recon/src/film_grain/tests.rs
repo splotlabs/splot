@@ -973,7 +973,8 @@ fn kernel_timing_grain() {
                     1,
                     mix,
                     depth,
-                );
+                )
+                .unwrap();
             });
             kernel_timing::measure(&label("luma_scale"), || {
                 luma_scale_row(
@@ -991,7 +992,8 @@ fn kernel_timing_grain() {
                     1,
                     mix,
                     depth,
-                );
+                )
+                .unwrap();
             });
             kernel_timing::measure(&label("overlap"), || {
                 blend_noise_row(

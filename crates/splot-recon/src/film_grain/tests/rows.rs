@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The chroma index and noise row kernels against the AV2 § 7.21.7.5 sample
-//! rule at every row length: each remainder of a vector group, rows shorter
+//! rule (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-21-7`) at every row
+//! length: each remainder of a vector group, rows shorter
 //! than one group and odd luma widths under horizontal subsampling. Slots past
 //! the row must keep their guard value.
 
 use fearless_simd::{Level, Simd};
 
 use super::TestRng;
+use crate::ReconError;
 use crate::film_grain::{ChromaMix, NoiseParams, add_noise_row, chroma_index_row, round2};
 
 const GUARD: i16 = 0x5a5a;
@@ -107,11 +109,13 @@ fn chroma_index_matches<S: Simd>(simd: S) {
                                 let (chroma, luma) = (narrow(&chroma), narrow(&luma));
                                 chroma_index_row(
                                     simd, &mut index, &chroma, &luma, sub_x, mix, depth,
-                                );
+                                )
+                                .unwrap();
                             } else {
                                 chroma_index_row(
                                     simd, &mut index, &chroma, &luma, sub_x, mix, depth,
-                                );
+                                )
+                                .unwrap();
                             }
                             let context = format!(
                                 "{depth}-bit, sub_x {sub_x}, {len} columns, luma {luma_width}, \
@@ -227,5 +231,27 @@ fn noise_beyond_the_sample_storage_is_an_error() {
     };
     let mut row = [0_u8; 4];
     let result = baseline_simd!(simd => add_noise_row::<_, _, false>(simd, &mut row, &[0; 4], &[0; 4], params));
-    assert!(result.is_err());
+    assert_eq!(
+        result,
+        Err(ReconError::SampleValueUnsupportedStorage {
+            sample_type: "u8",
+            value: 1023,
+            max: 255,
+        })
+    );
+    assert_eq!(row, [0; 4]);
+}
+
+#[test]
+fn luma_short_of_the_last_chroma_column_is_an_error() {
+    let mut index = [GUARD; 4];
+    let result = baseline_simd!(simd => chroma_index_row(simd, &mut index, &[0_u8; 4], &[0_u8; 6], 1, None, 8));
+    assert_eq!(
+        result,
+        Err(ReconError::BufferLengthMismatch {
+            expected: 7,
+            actual: 6,
+        })
+    );
+    assert_eq!(index, [GUARD; 4]);
 }
