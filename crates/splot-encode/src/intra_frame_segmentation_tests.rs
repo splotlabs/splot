@@ -34,36 +34,41 @@ fn ext_seg_frame(config: &Config, index: u32) -> SourceFrame {
     let peak = (1u16 << config.bit_depth.bits()) - 1;
     let luma = |x: usize, y: usize| -> u16 {
         let v8 = if y < 128 && x < 128 {
-            // Flat static region across all frames -> SEG_LVL_SKIP.
             64u16
         } else if y < 128 {
-            // Slight temporal change (delta ~12 in 8-bit) -> SEG_LVL_GLOBALMV.
             let base = (96 + ((x + y) & 15) * 3) as i32;
             let ripple = if index.is_multiple_of(2) { 0 } else { 12 };
             (base + ripple).clamp(0, 255) as u16
         } else if x < 128 {
-            // High-variance moving texture -> high-activity ALT_Q segment.
             let dx = x.wrapping_add(index as usize * 17);
             let dy = y.wrapping_add(index as usize * 11);
             ((((dx * 37) ^ (dy * 53)) & 1) * 200 + 20) as u16
         } else {
-            // Medium-variance moving gradient -> mid-activity ALT_Q segment.
             let dx = x.wrapping_add(index as usize * 23);
             ((dx * 5 + y * 3) % 220 + 16) as u16
         };
         (v8 << shift).min(peak)
     };
     let width = config.width as usize;
-    let mut planes = panning_frame(config, index).planes().clone();
+    let base = panning_frame(config, index);
+    let mut planes = base.planes().clone();
+    let sizes = base.plane_sizes();
     for (i, sample) in planes[0].iter_mut().enumerate() {
         *sample = luma(i % width, i / width);
+    }
+    let mid = (128u16 << shift).min(peak);
+    for plane_idx in 1..planes.len() {
+        let cw = sizes[plane_idx].width();
+        let ch = sizes[plane_idx].height();
+        let sub_y = usize::from(ch * 2 <= config.height as usize);
+        let static_rows = (128usize >> sub_y).min(ch);
+        planes[plane_idx][..static_rows * cw].fill(mid);
     }
     SourceFrame::new(config, u64::from(index), planes).unwrap()
 }
 
-/// Encodes a 4-frame sequence with `segmentation` (`0..=2`) and
-/// `quant_matrices`, returning `(stream_bytes, recon, seq_header,
-/// frame_headers, ext_seg_stats)`.
+/// Encodes a 5-frame sequence with `segmentation` (`0..=2`), `quant_matrices`,
+/// and non-empty superblock `delta_q` offsets when `strength > 0`.
 fn ext_segment_stream_mode(
     (chroma, bit_depth, qp): (PixelFormat, BitDepth, u16),
     segmentation: u8,
@@ -86,12 +91,59 @@ fn ext_segment_stream_mode(
         .push(("quant_matrices".into(), quant_matrices.to_string()));
     cfg.preset_overrides
         .push(("tpl_delta_q".into(), strength.to_string()));
-    let coder = IntraFrameCoder::new(&cfg).unwrap();
+    let mut coder = IntraFrameCoder::new(&cfg).unwrap();
     let seq = coder.sequence.clone();
     if threads == 1 {
         crate::tile_writer::CODED_EXT_SEG.set([0; 5]);
     }
-    let (units, recon, cores, _) = super::carry::planned_stream_of(&cfg, coder, ext_seg_frame, qp);
+    let mini_gop = coder.preset.mini_gop_size.min(4);
+    let mut planner =
+        crate::gop::GopPlanner::new(cfg.keyint, mini_gop).with_intra_only(coder.preset.intra_only);
+    let (mut units, mut recons, mut cores) =
+        (Vec::new(), std::collections::BTreeMap::new(), Vec::new());
+    let mut queued = 5usize;
+    while let Some(len) = planner.next_len(queued, true) {
+        queued -= len;
+        for step in planner.plan(len).unwrap() {
+            match step {
+                crate::gop::GopStep::Code(plan) => {
+                    let source = ext_seg_frame(&cfg, plan.display_index as u32);
+                    let sb_quant = if strength > 0 {
+                        super::delta_q::offsets(&cfg, plan.display_index as usize)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut coded = coder.code_frame(&source, &plan, qp, &sb_quant).unwrap();
+                    cores.push(
+                        coded
+                            .tip_output
+                            .clone()
+                            .unwrap_or_else(|| coded.reference.as_ref().unwrap().0.clone()),
+                    );
+                    coder.commit(&mut coded).unwrap();
+                    recons.insert(plan.display_index, recon_bytes(&coded, cfg.bit_depth));
+                    units.extend(coded.temporal_unit);
+                }
+                crate::gop::GopStep::ShowExisting {
+                    slot,
+                    display_index,
+                    ..
+                } => {
+                    units.extend(
+                        coder
+                            .show_existing_frame(
+                                slot,
+                                None,
+                                crate::gop::ShowExistingFlags::REGULAR,
+                                display_index,
+                            )
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    let recon = recons.into_values().flatten().collect();
     let stats = if threads == 1 {
         crate::tile_writer::CODED_EXT_SEG.get()
     } else {
@@ -169,19 +221,21 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
         let (units, recon, seq, cores, stats) =
             ext_segment_stream(case, quant_matrices, strength, 1);
 
-        // Sequence header: enable_ext_seg = 1 (16 segments).
         let seq_seg = seq.segment.unwrap();
         assert!(seq_seg.enable_ext_seg, "{name}: enable_ext_seg must be set");
         assert_eq!(seq_seg.max_segments, 16, "{name}: max_segments");
 
-        // Frame headers: key + inter segmentation & per-segment QM.
         let mut saw_key = false;
         let mut saw_inter_features = false;
         let mut saw_temporal_update = false;
+        let mut saw_delta_q = false;
         for core in cores
             .iter()
             .filter(|core| core.obu_type != ObuType::RegularTip)
         {
+            if core.delta_q_params.is_some_and(|dq| dq.delta_q_present) {
+                saw_delta_q = true;
+            }
             let seg = core.segmentation_params.unwrap();
             assert!(seg.segmentation_enabled, "{name}");
             assert!(seg.segmentation_update_map, "{name}");
@@ -232,8 +286,8 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
             "{name}: SEG_LVL_SKIP + SEG_LVL_GLOBALMV"
         );
         assert!(saw_temporal_update, "{name}: segmentation_temporal_update");
+        assert_eq!(saw_delta_q, strength > 0, "{name}: delta_q_present");
 
-        // Tile-level proof that every extended segmentation syntax path actually ran.
         assert!(stats[0] > 0, "{name}: SEG_LVL_SKIP leaves = {}", stats[0]);
         assert!(
             stats[1] > 0,
@@ -252,17 +306,14 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
             stats[4]
         );
 
-        // Encoder recon == splot decode bit-for-bit.
         assert_same_samples(&decode(&units), &recon, &name);
 
-        // Byte-identical across 1, 2, and 8 threads.
         for threads in [2usize, 8] {
             let (mt_units, _, _, _, _) =
                 ext_segment_stream(case, quant_matrices, strength, threads);
             assert!(mt_units == units, "{name}: {threads} threads differ");
         }
 
-        // Differs from segmentation = 1 (and = 0 when quant_matrices == 0).
         let (seg1_units, _, _, seg1_cores, _) =
             ext_segment_stream_mode(case, 1, quant_matrices, strength, 1);
         assert!(seg1_units != units, "{name}: segmentation=2 matched =1");
@@ -280,6 +331,58 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
             assert!(seg0_units != units, "{name}: segmentation=2 matched =0");
         }
     });
+}
+
+#[test]
+fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() {
+    let mut preset = *crate::preset::Preset::new(6).unwrap().params();
+    preset.segmentation = 2;
+    let mut inter_header = splot_core::headers::frame::EncoderSegmentation::default();
+    inter_header.alt_q[0] = Some(-10);
+    inter_header.globalmv_mask = 1 << crate::segmentation::GLOBALMV_SEGMENT;
+    assert_eq!(
+        crate::segmentation::segment_lambda_log2(
+            &preset,
+            Some(&inter_header),
+            crate::segmentation::GLOBALMV_SEGMENT,
+        ),
+        0
+    );
+    let mut intra_header = splot_core::headers::frame::EncoderSegmentation::default();
+    intra_header.alt_q[usize::from(crate::segmentation::GLOBALMV_SEGMENT)] = Some(10);
+    assert!(
+        crate::segmentation::segment_lambda_log2(
+            &preset,
+            Some(&intra_header),
+            crate::segmentation::GLOBALMV_SEGMENT,
+        ) > 0
+    );
+
+    let mut cfg = config(128, 128, BitDepth::Eight, 6, 120);
+    cfg.preset_overrides
+        .push(("segmentation".into(), "2".into()));
+    let mut coder = IntraFrameCoder::new(&cfg).unwrap();
+    let mut base_planes = panning_frame(&cfg, 0).planes().clone();
+    base_planes[0].fill(64);
+    base_planes[1].fill(16);
+    base_planes[2].fill(128);
+    let f0 = SourceFrame::new(&cfg, 0, base_planes.clone()).unwrap();
+    let mut changed_planes = base_planes;
+    changed_planes[1].fill(240);
+    let f1 = SourceFrame::new(&cfg, 1, changed_planes).unwrap();
+    let p0 = crate::gop::plan(0, cfg.keyint);
+    let mut c0 = coder.code_frame(&f0, &p0, 120, &[]).unwrap();
+    coder.commit(&mut c0).unwrap();
+    crate::tile_writer::CODED_EXT_SEG.set([0; 5]);
+    let p1 = crate::gop::plan(1, cfg.keyint);
+    let mut c1 = coder.code_frame(&f1, &p1, 120, &[]).unwrap();
+    let stats = crate::tile_writer::CODED_EXT_SEG.get();
+    coder.commit(&mut c1).unwrap();
+    assert_eq!(stats[0], 0, "chroma change must not become SEG_LVL_SKIP");
+    assert_eq!(
+        stats[1], 0,
+        "chroma change must not become SEG_LVL_GLOBALMV"
+    );
 }
 
 #[test]
