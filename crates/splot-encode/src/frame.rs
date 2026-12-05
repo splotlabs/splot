@@ -4,7 +4,7 @@
 //! Owned source frames: three tightly packed `u16` planes for every bit depth;
 //! the chroma planes of a monochrome frame are empty.
 
-use splot_recon::{BitDepth, PlaneSize, ReconSample};
+use splot_recon::{BitDepth, DecodedFrame, PlaneId, PlaneSize, ReconSample};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -165,6 +165,25 @@ fn check_samples(samples: &[u16], plane: usize, max: u16) -> Result<()> {
         return Err(Error::SampleOutOfRange { plane, sample, max });
     }
     Ok(())
+}
+
+/// The visible samples of each plane, packed like [`SourceFrame`] planes.
+pub(crate) fn visible_planes(recon: &DecodedFrame<u16>) -> Result<[Vec<u16>; 3]> {
+    let view = recon.as_frame_ref();
+    let mut planes: [Vec<u16>; 3] = Default::default();
+    let ids = [PlaneId::Y, PlaneId::U, PlaneId::V];
+    let count = if recon.info().pixel_format().is_monochrome() {
+        1
+    } else {
+        3
+    };
+    for (out, id) in planes.iter_mut().zip(ids).take(count) {
+        let plane = view.plane(id).ok_or(Error::ReconSizeMismatch)?;
+        for row in plane.visible_rows() {
+            out.extend_from_slice(row);
+        }
+    }
+    Ok(planes)
 }
 
 #[cfg(test)]

@@ -390,6 +390,8 @@ config_options! {
         "Values 1..=30 tag every coded extended-layer OBU with the 2-byte extension header. Refused with single_picture or atlas.";
     atlas, Setting, ValueShape::Boolean, "Emit a global single-mode OBU_ATLAS_SEGMENT in each key-frame temporal unit.",
         "Refused with single_picture or extended_layer above 0.";
+    bru, Setting, ValueShape::Boolean, "Enable backward reference update (BRU) in low-delay IPPP coding.",
+        "Requires low-delay IPPP (mini_gop_size = 1) and keyint above 1; refused with single_picture, embedded_layers above 1, temporal layers, open_loop_key, switch_frames, implicit_output, or sef_repeat.";
     first_pass, FirstPass, ValueShape::List(&integer(0, u64::MAX, "bits per frame")),
         "Supply the coded frame sizes from the first pass.", "Only VBR uses these values. An empty list selects one pass.";
 }

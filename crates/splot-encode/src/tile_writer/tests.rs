@@ -117,6 +117,7 @@ impl Case {
                 initial_display_delay_minus_1: None,
                 num_units_in_decoding_tick: None,
                 decoder_model_info: None,
+                bru: false,
                 max_tlayer_id: splot_core::types::TemporalLayerId::BASE,
                 max_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
                 seq_lcr_id: splot_core::headers::sequence::LcrId::from_bits(0),
@@ -764,7 +765,14 @@ fn encode_case(
             })
             .unwrap();
         writer
-            .write_superblock(&SuperblockDecision { tree, segment }, &mut coder)
+            .write_superblock(
+                &SuperblockDecision {
+                    tree,
+                    segment,
+                    bru_mode: None,
+                },
+                &mut coder,
+            )
             .unwrap();
     }
     if case.tx.segment_alt_q.is_some() {
@@ -1390,7 +1398,8 @@ fn rejects_sdp_tree_mismatches() {
             writer.write_superblock(
                 &SuperblockDecision {
                     tree,
-                    segment: None
+                    segment: None,
+                    bru_mode: None,
                 },
                 &mut coder
             ),
@@ -1426,7 +1435,8 @@ fn rejects_unsupported_decisions() {
         writer.write_superblock(
             &SuperblockDecision {
                 tree,
-                segment: None
+                segment: None,
+                bru_mode: None,
             },
             &mut RandomLevels {
                 rng: Rng(1),
@@ -1762,6 +1772,7 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
             &SuperblockDecision {
                 tree,
                 segment: None,
+                bru_mode: None,
             },
             &mut coder,
         )

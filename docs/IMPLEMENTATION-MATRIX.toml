@@ -22841,3 +22841,35 @@ tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::extended_
 commands = ["cargo test -p splot-core extended_layer --locked", "cargo test -p splot-encode extended_layer_atlas --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_extended_layer_and_single_atlas_streams", "cargo test -p splot-cli --test encode_decode_roundtrip extended_layer --locked", "cargo test -p splot-cli --test encode_decode_roundtrip single_atlas --locked"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-BRU"
+name = "Encoder Backward Reference Update (BRU)"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["5.4.6", "5.18.2", "5.19", "5.20.2.1", "5.20.5.2", "6.18.2", "6.19.7.5", "7.2", "7.17", "7.19", "7.20"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/bru.rs"
+change_id = "feat-encode-bru"
+owner = "encoder"
+risk = "low"
+notes = "Config::bru (false by default; CLI --bru) emits enable_bru = 1 in the sequence header and updates reference slot 0 in place across low-delay IPPP inter frames. Unchanged frames emit use_bru = 1, bru_inactive = 1 with a trailing-bits-only tile group OBU and zero-copy slot-0 reference update. Partially changed frames emit use_bru = 1, bru_inactive = 0 with a minimal § 7.2 valid BRU_ACTIVE / BRU_SUPPORT / BRU_INACTIVE superblock grid, per-tile bru_tile_active flags, § 5.20.5.2 bru_mode_info() leaves for non-active superblocks, § 6.19.7.5 bru_ref exclusion on active inter leaves, and BRU-gated deblock, CDEF, CCSO, GDF, and LR filtering. Fully changed frames fall back to use_bru = 0. Config::validate refuses incompatible modes (mini_gop_size > 1, keyint == 1, single_picture, embedded_layers > 1, temporal layers, open_loop_key, switch_frames, implicit_output, sef_repeat)."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "done"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-core/src/headers/frame/encoder_bru_tests.rs::sequence_enable_bru_flag_round_trips", "crates/splot-core/src/headers/frame/encoder_bru_tests.rs::bru_active_header_and_tile_group_round_trip_and_eof", "crates/splot-core/src/headers/frame/encoder_bru_tests.rs::bru_inactive_header_and_trailing_bits_obu_round_trip_and_eof", "crates/splot-core/src/headers/frame/encoder_bru_tests.rs::bru_header_and_obu_reject_invalid_combinations", "crates/splot-core/src/write/tile_group_tests.rs::structure_with_bru::round_trips_multi_tile_bru_tile_active_flags", "crates/splot-encode/src/bru_tests.rs::build_bru_mode_grid_satisfies_spec_region_valid", "crates/splot-encode/src/bru_tests.rs::config_validation_rejects_incompatible_bru_modes", "crates/splot-encode/src/bru_tests.rs::bru_inactive_and_partial_active_roundtrip_and_validate", "crates/splot-encode/src/bru_tests.rs::bru_multi_tile_emits_both_active_and_inactive_tiles_and_is_thread_deterministic", "crates/splot-encode/src/bru_tests.rs::bru_10bit_and_444_with_all_loop_filters_and_lossless", "crates/splot-encode/src/bru_tests.rs::avm_oracle_bru_8bit_420_single_and_multi_tile", "crates/splot-encode/src/bru_tests.rs::avm_oracle_bru_10bit_and_444_with_loop_filters", "crates/splot-cli/tests/encode_decode_roundtrip.rs::bru_low_delay_cli_round_trip_validates_strict_and_decodes"]
+commands = ["cargo test -p splot-core bru --locked", "cargo test -p splot-encode --lib --locked bru::tests::", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib --locked bru::tests:: -- --include-ignored", "cargo test -p splot-cli --test encode_decode_roundtrip bru_low_delay --locked"]
+fixtures = []
+diagnostics = []

@@ -237,6 +237,7 @@ fn leaf_frame_rates(bit_depth: BitDepthIdc, qindex: u32, seed: u64) -> (f64, f64
             &SuperblockDecision {
                 tree,
                 segment: None,
+                bru_mode: None,
             },
             &mut coder,
         )

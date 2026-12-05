@@ -26,9 +26,9 @@ use splot_decode::encoder_syntax::{
 use splot_recon::{DecodedFrame, ReconError};
 
 pub(crate) use decision::{
-    CompoundMode, CompoundModes, CompoundType, INTRA_MODES, InterMode, InterModes, InterPrediction,
-    IntrabcModes, Ist, LeafChoice, MotionVector, Partition, PartitionTree, ResidualCoder,
-    SuperblockDecision, TransformDecision, TxType,
+    BruMode, CompoundMode, CompoundModes, CompoundType, INTRA_MODES, InterMode, InterModes,
+    InterPrediction, IntrabcModes, Ist, LeafChoice, MotionVector, Partition, PartitionTree,
+    ResidualCoder, SuperblockDecision, TransformDecision, TxType,
 };
 
 /// Output byte cap of one tile; larger than any 4096x2160 tile of 10-bit levels needs.
@@ -96,6 +96,8 @@ pub(crate) struct KeyFrameTileWriter {
     superblocks: usize,
     written: usize,
     filters: filters::TileFilters,
+    /// § 5.19 `BruTileActive` of this tile in a `use_bru == 1` frame; `None` without BRU.
+    bru_tile_active: Option<bool>,
 }
 
 impl KeyFrameTileWriter {
@@ -140,6 +142,7 @@ impl KeyFrameTileWriter {
             superblocks: cols.len().div_ceil(sb4) * rows.len().div_ceil(sb4),
             written: 0,
             filters: filters::TileFilters::new(seq, core, tile)?,
+            bru_tile_active: None,
         })
     }
 
@@ -180,6 +183,13 @@ impl KeyFrameTileWriter {
         self.written = row * self.sb_cols;
     }
 
+    /// Sets the § 5.19 `BruTileActive` flag of this tile for a `use_bru == 1` frame.
+    #[cold]
+    #[inline(never)]
+    pub(crate) const fn set_bru_tile_active(&mut self, active: Option<bool>) {
+        self.bru_tile_active = active;
+    }
+
     /// Writes the next superblock. After an error the writer state is partial; drop it.
     pub(crate) fn write_superblock(
         &mut self,
@@ -208,6 +218,9 @@ impl KeyFrameTileWriter {
         let root = self
             .next_superblock_root()
             .ok_or(TileWriterError::TileComplete)?;
+        if let Some(mode) = decision.bru_mode {
+            return self.code_bru_superblock(root, decision, mode, coder, write);
+        }
         self.syntax.begin_superblock(root);
         if let Some(segment) = decision.segment {
             self.syntax.set_superblock_segment(segment)?;
@@ -229,6 +242,80 @@ impl KeyFrameTileWriter {
             Walk::trial(&mut self.syntax, &mut sink).write_node(root, &decision.tree, coder)?;
         }
         self.written += 1;
+        Ok(())
+    }
+
+    /// Codes one superblock of a `use_bru == 1` frame: writes `bru_mode` when
+    /// `BruTileActive`, records the superblock mode for loop-filter gating,
+    /// and for non-active superblocks walks the unread/none partition tree
+    /// through § 5.20.5.2 `bru_mode_info()`.
+    #[cold]
+    #[inline(never)]
+    fn code_bru_superblock(
+        &mut self,
+        root: PartitionNode,
+        decision: &SuperblockDecision,
+        mode: BruMode,
+        coder: &mut impl ResidualCoder,
+        write: bool,
+    ) -> Result<()> {
+        self.syntax.begin_superblock(root);
+        if write && self.bru_tile_active == Some(true) {
+            self.syntax.write_bru_mode(mode, &mut self.symbols)?;
+        }
+        self.filters.record_bru_mode(root, mode);
+        if mode == BruMode::Active {
+            if let Some(segment) = decision.segment {
+                self.syntax.set_superblock_segment(segment)?;
+            }
+            if write {
+                if self.syntax.sdp_roots(root).is_none() {
+                    self.filters
+                        .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
+                }
+                Walk {
+                    syntax: &mut self.syntax,
+                    sink: &mut self.symbols,
+                    filters: Some(&mut self.filters),
+                    coded: false,
+                }
+                .write_node(root, &decision.tree, coder)?;
+            } else {
+                let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+                Walk::trial(&mut self.syntax, &mut sink).write_node(root, &decision.tree, coder)?;
+            }
+        } else {
+            if write && self.syntax.sdp_roots(root).is_none() {
+                self.filters
+                    .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
+            }
+            self.write_bru_non_active_node(root, write)?;
+        }
+        self.written += 1;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_bru_non_active_node(&mut self, node: PartitionNode, write: bool) -> Result<()> {
+        if !self.syntax.in_frame(node) {
+            return Ok(());
+        }
+        if let Some(partition) = self.syntax.partition_options(node)?.unread()
+            && partition != Partition::None
+        {
+            for child in self.syntax.children(node, partition)? {
+                self.write_bru_non_active_node(child, write)?;
+            }
+            return Ok(());
+        }
+        let leaf = self.syntax.leaf(node)?;
+        if write {
+            self.filters
+                .write_bru_leaf_syntax(&mut self.syntax, &mut self.symbols, &leaf)?;
+        }
+        self.syntax.code_bru_leaf(&leaf)?;
+        self.filters.record_bru_leaf(&self.syntax, &leaf)?;
         Ok(())
     }
 

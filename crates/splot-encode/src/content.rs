@@ -625,3 +625,53 @@ fn banding_hints(bytes: &[u8]) -> Result<splot_core::headers::metadata::Metadata
         }),
     }
 }
+
+pub(crate) fn content_obus(
+    config: &crate::config::Config,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>> {
+    let mfh_obu = if config.multi_frame_header {
+        splot_core::headers::frame::encode_multi_frame_header_obu(xlayer)
+            .map_err(crate::intra_frame::coding("multi-frame header"))?
+    } else {
+        Vec::new()
+    };
+    let mut obus = config.content.obus(
+        config.frame_rate,
+        &mfh_obu,
+        config.frame_metadata.scan_type,
+        xlayer,
+    )?;
+    obus.extend(config.key_frame_metadata.obus(xlayer)?);
+    Ok(obus)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn pre_sequence_obus(
+    atlas: bool,
+    lcr_mode: u8,
+    sequence: &splot_core::headers::sequence::SequenceHeader,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>> {
+    let mut obus = Vec::new();
+    if atlas {
+        obus.extend(
+            splot_core::headers::frame::encode_single_atlas_obu(sequence)
+                .map_err(crate::intra_frame::coding("atlas segment"))?,
+        );
+    }
+    if lcr_mode > 0 {
+        obus.extend(
+            splot_core::headers::frame::encode_local_lcr_obu(sequence, xlayer)
+                .map_err(crate::intra_frame::coding("layer configuration record"))?,
+        );
+        if lcr_mode >= 2 {
+            obus.extend(
+                splot_core::headers::frame::encode_local_ops_obu(sequence, xlayer)
+                    .map_err(crate::intra_frame::coding("operating point set"))?,
+            );
+        }
+    }
+    Ok(obus)
+}

@@ -80,6 +80,19 @@ pub(crate) struct CodedFrame {
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`FrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,
+    /// The header, copied reconstruction, and layers of a whole-frame inactive
+    /// BRU frame (`use_bru = 1, bru_inactive = 1`), committed in place of
+    /// `reference`.
+    pub(crate) bru_inactive: Option<(
+        FrameHeaderCore,
+        splot_recon::SharedFrame<u16>,
+        (
+            splot_core::types::EmbeddedLayerId,
+            splot_core::types::TemporalLayerId,
+        ),
+    )>,
+    /// Source frame and base qindex cached for slot 0 when `Config::bru` is on.
+    pub(crate) bru_source: Option<(std::sync::Arc<SourceFrame>, u32)>,
     /// How the inter frame used warped motion; `None` for key frames and for
     /// `TIP_FRAME_AS_OUTPUT` frames, which code no leaves.
     pub(crate) warp: Option<crate::warp::WarpUse>,
@@ -1136,7 +1149,8 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
         .with_implicit_output(params.implicit_output)
         .with_sef_repeat(params.sef_repeat)
         .with_max_tlayer_id(max_tlayer_id)
-        .with_embedded_layers(config.embedded_layers))
+        .with_embedded_layers(config.embedded_layers)
+        .with_bru(config.bru))
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {

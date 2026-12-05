@@ -29,6 +29,7 @@ pub(crate) fn test_simd_backend() -> splot_core::simd::SimdBackend {
     simd_backend().expect("supported host SIMD backend")
 }
 
+mod bru;
 pub mod cancel;
 mod cfl_filter;
 pub mod config;

@@ -446,6 +446,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                 &SuperblockDecision {
                     tree: PartitionTree::Leaf(LeafChoice::DC),
                     segment: None,
+                    bru_mode: None,
                 },
                 &mut residual,
             )

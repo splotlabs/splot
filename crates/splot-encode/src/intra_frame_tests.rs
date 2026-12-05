@@ -1726,6 +1726,7 @@ fn inter_stream_of(
                 &SuperblockDecision {
                     tree,
                     segment: None,
+                    bru_mode: None,
                 },
                 &mut residual,
             )
@@ -1963,6 +1964,7 @@ fn search_frame_at(
                 &SuperblockDecision {
                     tree: tree.clone(),
                     segment: None,
+                    bru_mode: None,
                 },
                 &mut counting,
             )

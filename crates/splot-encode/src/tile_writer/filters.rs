@@ -18,8 +18,9 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::SymbolSink;
 use splot_decode::encoder_syntax::{
-    CcsoBlockMap, CcsoGrid, CdefIndexMap, FilterRecorder, GdfBlockMap, GdfGrid, IntraTileSyntax,
-    LeafBlock, LrLayout, LrSymbol, LrUnit, LrUnitType, PartitionNode, TransformBlock,
+    BruMode, CcsoBlockMap, CcsoGrid, CdefIndexMap, FilterRecorder, GdfBlockMap, GdfGrid,
+    IntraTileSyntax, LeafBlock, LrLayout, LrSymbol, LrUnit, LrUnitType, PartitionNode,
+    TransformBlock,
 };
 
 use super::{Result, TileWriterError};
@@ -237,6 +238,46 @@ impl TileFilters {
         skip: bool,
     ) -> Result<()> {
         Ok(self.recorder.record_inter_leaf(syntax, leaf, skip)?)
+    }
+
+    /// Records the § 5.20.2.1 `bru_mode` of the superblock at `root`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_bru_mode(&mut self, root: PartitionNode, mode: BruMode) {
+        self.recorder
+            .record_bru_mode(root.row4(), root.col4(), mode);
+    }
+
+    /// Writes `use_gdf` and `ccso_blk` for a § 5.20.5.2 `bru_mode_info()` leaf
+    /// (neither `cdef_idx` nor `delta_q_abs` is coded).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write_bru_leaf_syntax(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        symbols: &mut impl SymbolSink,
+        leaf: &LeafBlock,
+    ) -> Result<()> {
+        if let Some((row, col)) = self.gdf.unit(leaf) {
+            let on = self
+                .syntax
+                .gdf_blocks
+                .get(row * self.gdf_cols + col)
+                .is_some_and(|&value| value != 0);
+            symbols.symbol(syntax.use_gdf_cdf()?, Symbol::new(u8::from(on)))?;
+        }
+        self.write_ccso_blocks(syntax, symbols, leaf)
+    }
+
+    /// Records a § 5.20.5.2 `bru_mode_info()` leaf after [`IntraTileSyntax::code_bru_leaf`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_bru_leaf(
+        &mut self,
+        syntax: &IntraTileSyntax,
+        leaf: &LeafBlock,
+    ) -> Result<()> {
+        Ok(self.recorder.record_bru_leaf(syntax, leaf)?)
     }
 
     /// The records and the coded choices.

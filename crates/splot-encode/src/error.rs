@@ -155,6 +155,14 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// A [`crate::Config::bru`] configuration asks for a form that
+    /// backward reference update coding does not allow (§ 6.18.2).
+    #[error("BRU cannot use {what}")]
+    BruWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
     /// The rate factor is outside `1..=63`.
     #[error("crf {crf} is outside 1..={max}", max = crate::rate_control::Crf::MAX)]
     InvalidCrf {

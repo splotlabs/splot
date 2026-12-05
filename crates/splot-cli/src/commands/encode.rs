@@ -76,6 +76,12 @@ pub(crate) struct EncodeArgs {
     /// shown) and `lookahead_frames=1` before `--preset-set`; off by default.
     #[arg(long)]
     low_delay: bool,
+    /// Backward Reference Update (BRU): enable `enable_bru = 1` and update the
+    /// backward reference in place with whole-frame inactive copies and
+    /// active/support/inactive superblock coding; requires `--low-delay`
+    /// (IPPP); off by default.
+    #[arg(long)]
+    bru: bool,
     /// The metric the encoder tunes for: `psnr` (default), `ssim`
     /// (superblock lambda and qindex follow the luma variance) or `vq`
     /// (trials keep the AC energy of the source); before `--preset-set`.
@@ -647,6 +653,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.embedded_layers = args.embedded_layers;
     config.extended_layer = args.extended_layer;
     config.atlas = args.atlas;
+    config.bru = args.bru;
     config.level = args.level.0;
     config.tier = match args.tier {
         TierArg::Auto => None,

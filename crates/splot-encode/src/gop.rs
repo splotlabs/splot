@@ -265,6 +265,8 @@ pub(crate) struct GopPlanner {
     pending_sef: Option<PendingSef>,
     /// Embedded quality layers per temporal unit (`1` or `2`).
     embedded_layers: u8,
+    /// Backward reference update (`enable_bru`): inter frames update slot 0 in place.
+    bru: bool,
 }
 
 impl GopPlanner {
@@ -298,10 +300,17 @@ impl GopPlanner {
             order_hint_bits: DEFAULT_ORDER_HINT_BITS,
             pending_sef: None,
             embedded_layers: 1,
+            bru: false,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
         }
+    }
+
+    /// Enables backward reference update: inter frames refresh slot 0 in place
+    /// so `refresh_frame_flags & (1 << ref_frame_idx[bru_ref]) != 0` (§ 6.18.2).
+    pub(crate) fn with_bru(self, bru: bool) -> Self {
+        Self { bru, ..self }
     }
 
     /// The planner over a sequence with `OrderHintBits = bits` (`1..=16`).
@@ -718,6 +727,8 @@ impl GopPlanner {
             (Some(0), flags)
         } else if show_frame && layer > 0 && !keep_slot {
             (None, 0)
+        } else if self.bru {
+            (Some(0), 1)
         } else {
             let slot = self.refresh_slot_in(0..pool_end, show_frame, tlayer)?;
             (Some(slot), 1 << slot)
@@ -982,7 +993,9 @@ pub(crate) fn plan(frame_index: u64, keyint: NonZeroU32) -> GopFrame {
 
 mod header;
 mod repack;
-pub(crate) use header::{coded_grain_seed, frame_tools, show_existing_unit, shown_grain_seed};
+pub(crate) use header::{
+    FrameTools, coded_grain_seed, frame_tools, show_existing_unit, shown_grain_seed,
+};
 use repack::PendingSef;
 
 #[cfg(test)]
