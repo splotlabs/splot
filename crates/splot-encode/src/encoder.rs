@@ -1101,10 +1101,13 @@ impl Encoder {
                             what: "a wave with fewer coded frames than planned",
                         })?;
                     next_job += 1;
-                    let coded = if let Some(iter) = parallel_coded.as_mut() {
-                        iter.next().ok_or(Error::Unsupported {
-                            what: "a wave with fewer coded frames than planned",
-                        })?
+                    let (bridge_prefix, coded) = if let Some(iter) = parallel_coded.as_mut() {
+                        (
+                            Vec::new(),
+                            iter.next().ok_or(Error::Unsupported {
+                                what: "a wave with fewer coded frames than planned",
+                            })?,
+                        )
                     } else {
                         let size = coded_source.plane_sizes()[0];
                         let protected = crate::bridge::protected_sef_slots(
@@ -1118,13 +1121,21 @@ impl Encoder {
                             ),
                             protected,
                         )?;
-                        self.tu_data.extend(bridges);
-                        self.coder
+                        let mut coded = self
+                            .coder
                             .encode_wave(&[(coded_source, plan, qp)])?
                             .pop()
                             .ok_or(Error::Unsupported {
                                 what: "a wave with fewer coded frames than planned",
-                            })?
+                            })?;
+                        if !bridges.is_empty() {
+                            let mut unit =
+                                Vec::with_capacity(bridges.len() + coded.temporal_unit.len());
+                            unit.extend_from_slice(&bridges);
+                            unit.extend_from_slice(&coded.temporal_unit);
+                            coded.temporal_unit = unit;
+                        }
+                        (bridges, coded)
                     };
                     let (mut later, crosses) =
                         frames_later_in_unit(steps.get(*position - 1..).unwrap_or(&[]));
@@ -1136,7 +1147,7 @@ impl Encoder {
                     }
                     let room = self.buffer.as_ref().map(|buffer| buffer.room(later));
                     let (qp, mut coded) =
-                        self.fit_buffer((coded_source, plan, qp), coded, later)?;
+                        self.fit_buffer((coded_source, plan, qp), coded, later, &bridge_prefix)?;
                     let frame = raw_source(plan.display_index)?;
                     let committed = FrameOutcome::Committed(CommittedFrame {
                         frame_type: coded.frame_type,
@@ -1210,6 +1221,7 @@ impl Encoder {
         (source, plan, mut qp): (&SourceFrame, GopFrame, u16),
         mut coded: CodedFrame,
         later: (u64, u64),
+        bridge_prefix: &[u8],
     ) -> Result<(u16, CodedFrame)> {
         let Some(buffer) = &self.buffer else {
             return Ok((qp, coded));
@@ -1238,6 +1250,12 @@ impl Encoder {
                     .ok_or(Error::Unsupported {
                         what: "a frame coded again without its result",
                     })?;
+            if !bridge_prefix.is_empty() {
+                let mut unit = Vec::with_capacity(bridge_prefix.len() + coded.temporal_unit.len());
+                unit.extend_from_slice(bridge_prefix);
+                unit.extend_from_slice(&coded.temporal_unit);
+                coded.temporal_unit = unit;
+            }
             tries.push((qp, coded.temporal_unit.len() as u64 * 8));
         }
         if let Some(buffer) = &mut self.buffer {

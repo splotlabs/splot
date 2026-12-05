@@ -363,7 +363,7 @@ config_options! {
         "",
     )), "Cycle per-frame resize denominators (8..=16, or 8..=32 with bridge_frames) by display frame index.",
         "Empty disables per-frame resize. 8 codes the sequence maximum size; 9..=16 (or 9..=32 with bridge_frames) scale each axis to 8/D. Refused with lossless, single picture, resize_denominator, crop, bru, embedded_layers > 1, or explicit tile layouts.";
-    bridge_frames, Setting, ValueShape::Boolean, "Emit OBU_BRIDGE_FRAMEs before down-scaled inter frames under resize_schedule.",
+    bridge_frames, Setting, ValueShape::Boolean, "Emit OBU_BRIDGE_FRAME OBUs before down-scaled inter frames under resize_schedule.",
         "Unlocks resize_schedule denominators 8..=32 by stepping active references down within the 2x AV2 scaling bound. Requires resize_schedule; refused with lossless, single picture, resize_denominator, crop, bru, embedded_layers > 1, decoder_model, open_loop_key, switch_frames, or explicit tile layouts.";
     crop, Setting, ValueShape::Optional(&CROP), "Set the crop window after resize.",
         "The window must fit the coded frame. Its origin must align with the chroma grid.";

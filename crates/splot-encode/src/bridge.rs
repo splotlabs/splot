@@ -31,6 +31,13 @@ pub(crate) fn protected_sef_slots(remaining: &[GopStep]) -> u32 {
     mask
 }
 
+struct BridgeSource {
+    slot: u32,
+    width: u32,
+    height: u32,
+    overwrite_dst: Option<u32>,
+}
+
 /// Emits zero or more chained `OBU_BRIDGE_FRAME`s (each shrinking at most 2x
 /// per axis per § 6.17.2) before coding a down-scaled inter frame `plan` at
 /// `target` dimensions, updating `coder.references` and clearing stale
@@ -52,12 +59,18 @@ pub(crate) fn emit_bridges_for_frame(
         return Ok(Vec::new());
     }
 
-    let Some((mut cur_slot, mut cur_w, mut cur_h, mut overwrite_dst)) = select_bridge_source(
+    let Some(BridgeSource {
+        slot: mut cur_slot,
+        width: mut cur_w,
+        height: mut cur_h,
+        mut overwrite_dst,
+    }) = select_bridge_source(
         &coder.references.header_view(),
         (plan.mlayer, plan.tlayer),
         target,
         protected_sef,
-    ) else {
+    )?
+    else {
         return Ok(Vec::new());
     };
 
@@ -130,9 +143,9 @@ pub(crate) fn emit_bridges_for_frame(
     Ok(out)
 }
 
-/// Chooses `(src_slot, src_w, src_h, overwrite_dst)` to bridge down toward
-/// `target`, or `None` when the newest eligible reference already fits within
-/// `target` (upscaling or same-size).
+/// Chooses the reference slot and optional destination slot to bridge down
+/// toward `target`, or `None` when the newest eligible reference already fits
+/// within `target` (upscaling or same-size).
 #[cold]
 #[inline(never)]
 fn select_bridge_source(
@@ -140,12 +153,16 @@ fn select_bridge_source(
     (mlayer, max_tlayer): (EmbeddedLayerId, TemporalLayerId),
     target: FrameSize,
     protected_sef: u32,
-) -> Option<(u32, u32, u32, Option<u32>)> {
-    let valid = refs.ref_valid?;
-    let widths = refs.ref_frame_width?;
-    let heights = refs.ref_frame_height?;
-    let hints = refs.ref_order_hint?;
-    let counters = refs.ref_counter?;
+) -> Result<Option<BridgeSource>> {
+    let (Some(valid), Some(widths), Some(heights), Some(hints), Some(counters)) = (
+        refs.ref_valid,
+        refs.ref_frame_width,
+        refs.ref_frame_height,
+        refs.ref_order_hint,
+        refs.ref_counter,
+    ) else {
+        return Ok(None);
+    };
     let count = valid.len();
 
     let mut newest_any: Option<(u32, u32, u32, u32)> = None;
@@ -179,8 +196,9 @@ fn select_bridge_source(
         {
             continue;
         }
-        let w = *widths.get(slot)?;
-        let h = *heights.get(slot)?;
+        let (Some(&w), Some(&h)) = (widths.get(slot), heights.get(slot)) else {
+            continue;
+        };
         if w == 0 || h == 0 {
             continue;
         }
@@ -221,20 +239,37 @@ fn select_bridge_source(
         && w <= target.width
         && h <= target.height
     {
-        return None;
+        return Ok(None);
     }
 
-    if let Some((_, slot, w, h)) = newest_unprotected_larger {
-        return Some((slot, w, h, None));
+    if let Some((_, slot, width, height)) = newest_unprotected_larger {
+        return Ok(Some(BridgeSource {
+            slot,
+            width,
+            height,
+            overwrite_dst: None,
+        }));
     }
 
-    if !has_scale_valid_ref
-        && let (Some((_, src, w, h)), Some(dst)) = (newest_protected_larger, first_free_slot)
-    {
-        return Some((src, w, h, Some(dst)));
+    if !has_scale_valid_ref {
+        if let (Some((_, slot, width, height)), Some(dst)) =
+            (newest_protected_larger, first_free_slot)
+        {
+            return Ok(Some(BridgeSource {
+                slot,
+                width,
+                height,
+                overwrite_dst: Some(dst),
+            }));
+        }
+        if newest_protected_larger.is_some() {
+            return Err(Error::Unsupported {
+                what: "no unprotected or free reference slot available for bridge frame",
+            });
+        }
     }
 
-    None
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use crate::headers::frame::{
     CoreSeqView, EncoderHeaderError, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
     init_core_from_prefix, parse_core_body_in_layers, parse_frame_header_prefix,
 };
+use crate::headers::sequence::MAX_REF_FRAMES;
 use crate::headers::tile_group::RecordedFrameHeaderBits;
 use crate::span::ByteOffset;
 use crate::types::ObuType;
@@ -88,6 +89,9 @@ pub fn build_bridge_frame_header(
     if params.layers.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
+    if seq.num_ref_frames == 0 || seq.num_ref_frames > MAX_REF_FRAMES as u32 {
+        return Err(unsupported("num_ref_frames outside 1..=MAX_REF_FRAMES"));
+    }
     if params.ref_idx >= seq.num_ref_frames {
         return Err(unsupported("bridge_frame_ref_idx out of range"));
     }
@@ -114,7 +118,7 @@ pub fn build_bridge_frame_header(
     }
     let expected_refresh = match params.overwrite_refresh_flags {
         Some(flags) => {
-            if flags == 0 || flags >> seq.num_ref_frames != 0 {
+            if flags == 0 || u64::from(flags) >> seq.num_ref_frames != 0 {
                 return Err(unsupported("bridge refresh_frame_flags"));
             }
             flags
