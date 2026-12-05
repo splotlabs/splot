@@ -1898,8 +1898,13 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
     };
     for slot in 0..8u8 {
         let tlayer = TemporalLayerId::from_bits(slot % 4);
-        let obu =
-            encode_film_grain_slot_obu(ChromaFormatIdc::Yuv420, slot, (EmbeddedLayerId::BASE, tlayer), &model).unwrap();
+        let obu = encode_film_grain_slot_obu(
+            ChromaFormatIdc::Yuv420,
+            slot,
+            (EmbeddedLayerId::BASE, tlayer),
+            &model,
+        )
+        .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
         assert!(parsed.error.is_none());
         assert_eq!(parsed.obus[0].header.temporal_layer_id, tlayer);
@@ -1967,8 +1972,13 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
     }
 
     assert!(
-        encode_film_grain_slot_obu(ChromaFormatIdc::Yuv420, 8, (EmbeddedLayerId::BASE, TemporalLayerId::BASE), &model)
-            .is_err()
+        encode_film_grain_slot_obu(
+            ChromaFormatIdc::Yuv420,
+            8,
+            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            &model
+        )
+        .is_err()
     );
     let bad_fg = FrameFilmGrain::new(8, 0x1234);
     assert!(
