@@ -6,7 +6,9 @@
 mod tests {
     use super::*;
     use crate::bitio::BitReader;
-    use crate::headers::quantizer_matrix::parse_quantizer_matrix;
+    use crate::headers::quantizer_matrix::{
+        QuantizerMatrixLevel, UserDefinedQmPlane, parse_quantizer_matrix,
+    };
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
 
@@ -335,5 +337,225 @@ mod tests {
         let mut qm = parse(&long_form_level0_body(1));
         qm.levels[0].matrices.as_mut().unwrap()[0].planes[0].values[0] = 0; // unrepresentable
         assert_eq!(what(&write_err(&qm)), "coefficient_zero");
+    }
+
+    fn radial_matrix(w: usize, h: usize, slope: usize) -> UserDefinedQmPlane {
+        let mut values = Vec::with_capacity(w * h);
+        for row in 0..h {
+            let fy = row * (8 / h);
+            for col in 0..w {
+                let fx = col * (8 / w);
+                let r2 = fx * fx + fy * fy;
+                values.push((32 + (r2 * slope + 49) / 98) as u8);
+            }
+        }
+        UserDefinedQmPlane::new(w as u8, h as u8, values)
+    }
+
+    fn symmetric_3plane_obu(level: u8) -> QuantizerMatrixObu {
+        let transforms = FundamentalQmTransform::ALL
+            .into_iter()
+            .map(|transform| {
+                let (w, h) = transform.dimensions();
+                let y = radial_matrix(usize::from(w), usize::from(h), 40);
+                let uv = radial_matrix(usize::from(w), usize::from(h), 24);
+                UserDefinedQmTransform::new(transform, vec![y, uv.clone(), uv])
+            })
+            .collect();
+        QuantizerMatrixObu::new(
+            1u16 << level,
+            true,
+            vec![QuantizerMatrixLevel::user_defined(level, transforms)],
+        )
+    }
+
+    fn monochrome_obu(level: u8) -> QuantizerMatrixObu {
+        let transforms = FundamentalQmTransform::ALL
+            .into_iter()
+            .map(|transform| {
+                let (w, h) = transform.dimensions();
+                let y = radial_matrix(usize::from(w), usize::from(h), 40);
+                UserDefinedQmTransform::new(transform, vec![y])
+            })
+            .collect();
+        QuantizerMatrixObu::new(
+            1u16 << level,
+            false,
+            vec![QuantizerMatrixLevel::user_defined(level, transforms)],
+        )
+    }
+
+    #[test]
+    fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
+        use crate::annexb::parse_annex_b_obus_partial;
+        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::quantizer_matrix::parse_quantizer_matrix_observed;
+        use crate::headers::sequence::ChromaFormatIdc;
+        use crate::obu::finish_obu_payload;
+        use crate::syntax::{SyntaxLimits, SyntaxRecorder, SyntaxValue};
+        use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
+
+        let model = symmetric_3plane_obu(8);
+        let obu = encode_quantizer_matrix_obu(
+            ChromaFormatIdc::Yuv420,
+            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            &model,
+        )
+        .unwrap();
+        let parsed = parse_annex_b_obus_partial(&obu);
+        assert!(parsed.error.is_none());
+        let [env] = &parsed.obus[..] else {
+            panic!("expected one OBU");
+        };
+        assert_eq!(env.header.obu_type, ObuType::QuantizationMatrix);
+        assert_eq!(env.header.embedded_layer_id, EmbeddedLayerId::BASE);
+        assert_eq!(env.header.temporal_layer_id, TemporalLayerId::BASE);
+
+        let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(1024, 16));
+        let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
+        let decoded = parse_quantizer_matrix_observed(&mut reader, &mut recorder).unwrap();
+        finish_obu_payload(&mut reader, env.payload, false).unwrap();
+        assert_eq!(decoded, model);
+        let trace = recorder.finish();
+        let count_true = |name: &str| {
+            trace
+                .fields_read()
+                .filter(|f| f.name == name && f.value == SyntaxValue::Bool(true))
+                .count()
+        };
+        assert_eq!(count_true("symmetric"), 2, "Y and U 8x8 use qm_8x8_is_symmetric");
+        assert_eq!(
+            count_true("is_transpose_of_8x4"),
+            2,
+            "Y and U 4x8 use qm_4x8_is_transpose_of_8x4"
+        );
+        assert_eq!(
+            count_true("copy_from_previous_plane"),
+            3,
+            "V copies U via qm_copy_from_previous_plane for all 3 shapes"
+        );
+        assert!(
+            env.payload.len() < write_model(&model).len(),
+            "compact encoding must beat long form"
+        );
+
+        let mono = monochrome_obu(4);
+        let mono_obu = encode_quantizer_matrix_obu(
+            ChromaFormatIdc::Monochrome,
+            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            &mono,
+        )
+        .unwrap();
+        let mono_env = &parse_annex_b_obus_partial(&mono_obu).obus[0];
+        let mut reader = BitReader::new(mono_env.payload, ByteOffset::new(0));
+        let mono_decoded = parse_quantizer_matrix(&mut reader).unwrap();
+        finish_obu_payload(&mut reader, mono_env.payload, false).unwrap();
+        assert_eq!(mono_decoded, mono);
+    }
+
+    #[test]
+    fn encode_quantizer_matrix_obu_round_trips_asymmetric_extreme_values() {
+        use crate::annexb::parse_annex_b_obus_partial;
+        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::sequence::ChromaFormatIdc;
+        use crate::obu::finish_obu_payload;
+        use crate::types::{EmbeddedLayerId, TemporalLayerId};
+
+        let make_plane = |w: usize, h: usize, seed: usize| {
+            let values = (0..w * h)
+                .map(|i| match (i + seed) % 5 {
+                    0 => 1u8,
+                    1 => 255,
+                    2 => 32,
+                    3 => 160,
+                    _ => ((i * 13 + seed * 7) % 255 + 1) as u8,
+                })
+                .collect();
+            UserDefinedQmPlane::new(w as u8, h as u8, values)
+        };
+        let transforms = FundamentalQmTransform::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(t, transform)| {
+                let (w, h) = transform.dimensions();
+                let planes = (0..3)
+                    .map(|p| make_plane(usize::from(w), usize::from(h), t * 11 + p * 3 + 1))
+                    .collect();
+                UserDefinedQmTransform::new(transform, planes)
+            })
+            .collect();
+        let model = QuantizerMatrixObu::new(
+            1u16 << 14,
+            true,
+            vec![QuantizerMatrixLevel::user_defined(14, transforms)],
+        );
+        let obu = encode_quantizer_matrix_obu(
+            ChromaFormatIdc::Yuv444,
+            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            &model,
+        )
+        .unwrap();
+        let env = &parse_annex_b_obus_partial(&obu).obus[0];
+        let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
+        let decoded = parse_quantizer_matrix(&mut reader).unwrap();
+        finish_obu_payload(&mut reader, env.payload, false).unwrap();
+        assert_eq!(decoded, model);
+    }
+
+    #[test]
+    fn encode_quantizer_matrix_obu_rejects_invalid_models() {
+        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::sequence::ChromaFormatIdc;
+        use crate::types::{EmbeddedLayerId, TemporalLayerId};
+
+        let base = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+        let model = symmetric_3plane_obu(8);
+
+        assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Monochrome, base, &model).is_err());
+        assert!(
+            encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &monochrome_obu(8)).is_err()
+        );
+
+        let mut bad_bitmap = model.clone();
+        bad_bitmap.qm_bit_map = 1u16 << 15;
+        assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &bad_bitmap).is_err());
+
+        let mut bad_planes = model.clone();
+        bad_planes.num_planes = 1;
+        assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &bad_planes).is_err());
+
+        let mut zero_in_copied_v = model.clone();
+        zero_in_copied_v.levels[0].matrices.as_mut().unwrap()[0].planes[2].values[63] = 0;
+        assert!(
+            encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &zero_in_copied_v).is_err()
+        );
+
+        let mut zero_in_4x8 = model;
+        zero_in_4x8.levels[0].matrices.as_mut().unwrap()[2].planes[0].values[7] = 0;
+        assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &zero_in_4x8).is_err());
+    }
+
+    #[test]
+    fn encode_quantizer_matrix_obu_truncations_error_without_panic() {
+        use crate::annexb::parse_annex_b_obus_partial;
+        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::sequence::ChromaFormatIdc;
+        use crate::obu::finish_obu_payload;
+        use crate::types::{EmbeddedLayerId, TemporalLayerId};
+
+        let obu = encode_quantizer_matrix_obu(
+            ChromaFormatIdc::Yuv420,
+            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            &symmetric_3plane_obu(8),
+        )
+        .unwrap();
+        let env = &parse_annex_b_obus_partial(&obu).obus[0];
+        for len in 0..env.payload.len() {
+            let slice = &env.payload[..len];
+            let mut reader = BitReader::new(slice, ByteOffset::new(0));
+            let res = parse_quantizer_matrix(&mut reader)
+                .and_then(|_| finish_obu_payload(&mut reader, slice, false));
+            assert!(res.is_err(), "truncated payload len {len} must error");
+        }
     }
 }

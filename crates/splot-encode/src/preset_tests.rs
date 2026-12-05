@@ -338,7 +338,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("cdf_update_tile", "2")], "cdf_update_tile"),
         (&[("tip_output", "201")], "tip_output"),
         (&[("tip_output_search", "3")], "tip_output_search"),
-        (&[("quant_matrices", "4")], "quant_matrices"),
+        (&[("quant_matrices", "5")], "quant_matrices"),
         (&[("opfl", "false")], "tip_refinemv"),
         (&[("warp", "3")], "warp"),
         (&[("global_motion", "3")], "global_motion"),

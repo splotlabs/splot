@@ -33,8 +33,7 @@
 //! dispatch's generic non-extensible tail (`trailing_bits()` only); this writer emits the body.
 
 use crate::headers::quantizer_matrix::{
-    FundamentalQmTransform, QuantizerMatrixObu, UserDefinedQmPlane, UserDefinedQmTransform,
-    diagonal_scan_2d,
+    FundamentalQmTransform, QuantizerMatrixObu, UserDefinedQmTransform, diagonal_scan_2d,
 };
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
@@ -70,6 +69,29 @@ const QUANT_DELTA_MAX: i32 = 127;
 /// All checks run before any bit reaches `writer` (the body is drafted into a scratch and appended
 /// only on full success), so a rejected model leaves `writer` unchanged and the writer never panics.
 pub fn write_quantizer_matrix(writer: &mut BitWriter, qm: &QuantizerMatrixObu) -> WriteResult<()> {
+    write_quantizer_matrix_with(writer, qm, false)
+}
+
+/// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13 / § 5.4.11) using
+/// the § 5.4.11 `qm_copy_from_previous_plane`, `qm_8x8_is_symmetric`, and
+/// `qm_4x8_is_transpose_of_8x4` flags whenever the plane values allow them.
+///
+/// # Errors
+/// As [`write_quantizer_matrix`].
+#[cold]
+#[inline(never)]
+pub fn write_quantizer_matrix_compact(
+    writer: &mut BitWriter,
+    qm: &QuantizerMatrixObu,
+) -> WriteResult<()> {
+    write_quantizer_matrix_with(writer, qm, true)
+}
+
+fn write_quantizer_matrix_with(
+    writer: &mut BitWriter,
+    qm: &QuantizerMatrixObu,
+    compact: bool,
+) -> WriteResult<()> {
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
@@ -96,7 +118,7 @@ pub fn write_quantizer_matrix(writer: &mut BitWriter, qm: &QuantizerMatrixObu) -
             (true, None) => scratch.write_bit(1)?,
             (false, Some(matrices)) => {
                 scratch.write_bit(0)?;
-                write_user_defined_qm_level(&mut scratch, matrices, qm.num_planes)?;
+                write_user_defined_qm_level(&mut scratch, matrices, qm.num_planes, compact)?;
             }
             _ => return Err(non_canonical("is_default_gate")),
         }
@@ -112,6 +134,7 @@ fn write_user_defined_qm_level(
     scratch: &mut BitWriter,
     matrices: &[UserDefinedQmTransform],
     num_planes: u8,
+    compact: bool,
 ) -> WriteResult<()> {
     if matrices.len() != FundamentalQmTransform::ALL.len() {
         return Err(non_canonical("transform_count"));
@@ -123,23 +146,22 @@ fn write_user_defined_qm_level(
         if matrix.planes.len() != usize::from(num_planes) {
             return Err(non_canonical("plane_count"));
         }
-        for (plane_idx, plane) in matrix.planes.iter().enumerate() {
-            write_user_defined_qm_plane(scratch, plane, t, plane_idx)?;
+        for plane_idx in 0..matrix.planes.len() {
+            write_user_defined_qm_plane(scratch, matrices, t, plane_idx, compact)?;
         }
     }
     Ok(())
 }
 
-/// Writes one `user_defined_qm(level, t, plane)` matrix in canonical long form (AV2 v1.0.0
-/// § 5.4.11): the skip flags (`qm_copy_from_previous_plane` for `plane > 0`, `qm_8x8_is_symmetric`
-/// for `t == 0`, `qm_4x8_is_transpose_of_8x4` for `t == 2`) emitted as `0`, then one `svlc()`
-/// `quant_delta` per cell in 2D diagonal scan order.
+/// Writes one `user_defined_qm(level, t, plane)` matrix (AV2 v1.0.0 § 5.4.11).
 fn write_user_defined_qm_plane(
     scratch: &mut BitWriter,
-    plane: &UserDefinedQmPlane,
+    matrices: &[UserDefinedQmTransform],
     t: usize,
     plane_idx: usize,
+    compact: bool,
 ) -> WriteResult<()> {
+    let plane = &matrices[t].planes[plane_idx];
     let (width, height) = FundamentalQmTransform::ALL[t].dimensions();
     if plane.width != width || plane.height != height {
         return Err(non_canonical("plane_dimensions"));
@@ -148,26 +170,52 @@ fn write_user_defined_qm_plane(
     if plane.values.len() != w * h {
         return Err(non_canonical("plane_value_count"));
     }
+    if plane.values.contains(&0) {
+        return Err(non_canonical("coefficient_zero"));
+    }
 
     if plane_idx > 0 {
-        scratch.write_bit(0)?;
+        let copy = compact && plane.values == matrices[t].planes[plane_idx - 1].values;
+        scratch.write_flag(copy)?;
+        if copy {
+            return Ok(());
+        }
     }
-    if t == 0 || t == 2 {
-        scratch.write_bit(0)?;
+    let mut symmetric = false;
+    if t == 0 {
+        symmetric = compact && is_symmetric_8x8(&plane.values);
+        scratch.write_flag(symmetric)?;
+    } else if t == 2 {
+        let transpose = compact
+            && is_transpose_4x8_of_8x4(&plane.values, &matrices[1].planes[plane_idx].values);
+        scratch.write_flag(transpose)?;
+        if transpose {
+            return Ok(());
+        }
     }
 
     let scan = diagonal_scan_2d(w, h);
     let mut quant = INITIAL_QM_QUANT;
     for pos in scan {
-        let value = plane.values[pos];
-        if value == 0 {
-            return Err(non_canonical("coefficient_zero"));
+        let row = pos / w;
+        let col = pos % w;
+        if t == 0 && symmetric && col > row {
+            quant = i32::from(plane.values[col * w + row]);
+            continue;
         }
-        let target = i32::from(value);
+        let target = i32::from(plane.values[pos]);
         scratch.write_svlc(quant_delta_for(quant, target))?;
         quant = target;
     }
     Ok(())
+}
+
+fn is_symmetric_8x8(values: &[u8]) -> bool {
+    (0..8).all(|r| ((r + 1)..8).all(|c| values[r * 8 + c] == values[c * 8 + r]))
+}
+
+fn is_transpose_4x8_of_8x4(tx4x8: &[u8], tx8x4: &[u8]) -> bool {
+    (0..8).all(|row| (0..4).all(|col| tx4x8[row * 4 + col] == tx8x4[col * 8 + row]))
 }
 
 /// Returns the unique `quant_delta` in `-128..=127` (AV2 § 6.4.11) with

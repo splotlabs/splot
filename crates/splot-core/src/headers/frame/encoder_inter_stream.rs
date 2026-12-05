@@ -44,6 +44,7 @@ use crate::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsMlayerInfo, OpsMlayerSource,
     OpsSeqProfileTierLevelInfo, OpsXlayerEntry,
 };
+use crate::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu};
 use crate::headers::sequence::{ChromaFormatIdc, SequenceHeader, SuperblockSize, Tier};
 use crate::headers::tile_group::{RecordedFrameHeaderBits, TileGroupLayout, TileGroupStructure};
 use crate::hls::MultiFrameHeader;
@@ -1288,6 +1289,51 @@ pub fn encode_buffer_removal_timing_obu(
         &crate::obu::ParsedObu::BufferRemovalTiming(BufferRemovalTiming::ExtendedLayer { br_time }),
         &[],
     )
+}
+
+/// Serializes an `OBU_QUANTIZATION_MATRIX` (§ 5.13, § 5.4.11) in layer
+/// `(mlayer, tlayer)` for `chroma`, enforcing the § 6.12 / § 6.17.6.2
+/// plane-count and range rules and emitting the § 5.4.11 copy, symmetry, and
+/// transpose flags when the matrices permit them.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] if `qm` disagrees with `chroma`
+/// (`qm_chroma_info_present_flag != !monochrome`), has a `qm_bit_map` outside
+/// `f(15)`, violates the § 5.13 / § 5.4.11 layout, or contains a zero
+/// coefficient.
+#[cold]
+#[inline(never)]
+pub fn encode_quantizer_matrix_obu(
+    chroma: ChromaFormatIdc,
+    (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
+    qm: &QuantizerMatrixObu,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    let want_chroma = !chroma.is_monochrome();
+    let want_planes: u8 = if want_chroma { 3 } else { 1 };
+    if qm.chroma_info_present != want_chroma || qm.num_planes != want_planes {
+        return Err(WriteError::NonCanonicalQuantizationMatrix {
+            what: "chroma_info_present",
+        }
+        .into());
+    }
+    if usize::from(qm.qm_bit_map) >= (1usize << NUM_CUSTOM_QMS) {
+        return Err(WriteError::ValueTooWide {
+            width_bits: NUM_CUSTOM_QMS as u32,
+            value: u64::from(qm.qm_bit_map),
+        }
+        .into());
+    }
+    let mut payload = BitWriter::new();
+    crate::write::write_quantizer_matrix_compact(&mut payload, qm)?;
+    let nb_bits = 8 - (payload.bit_len() % 8);
+    payload.write_trailing_bits(nb_bits)?;
+    let mut w = BitWriter::new();
+    write_annexb_obu(
+        &mut w,
+        &obu_header_in_layer(ObuType::QuantizationMatrix, mlayer, tlayer),
+        &payload.into_bytes(),
+    )?;
+    Ok(w.into_bytes())
 }
 
 /// Serializes the `OBU_CONTENT_INTERPRETATION` (§ 5.15) of `content`.
