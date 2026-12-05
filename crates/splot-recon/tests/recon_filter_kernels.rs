@@ -928,6 +928,32 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
         )
         .unwrap();
     });
+    for (name, sub, origin) in [
+        ("wiener_ns_chroma_422", (1, 0), 4),
+        ("wiener_ns_chroma_444", (0, 0), 4),
+        ("wiener_ns_chroma_422_edge", (1, 0), 0),
+        ("wiener_ns_chroma_444_edge", (0, 0), 0),
+    ] {
+        let filter = WienerNsChromaFilter {
+            x: origin,
+            y: origin,
+            subsampling_x: sub.0,
+            subsampling_y: sub.1,
+            ..chroma
+        };
+        let source =
+            WienerNsChromaPaddedSource::from_rows((&rows, 0), (&rows, 0), w, w, sub).unwrap();
+        measure_warm_scratch(&label(name), || {
+            wiener_ns_filter_chroma_block_padded_into_with(
+                backend,
+                black_box(&mut out),
+                &filter,
+                &source,
+                &mut scratch,
+            )
+            .unwrap();
+        });
+    }
     if w == 16 {
         wiener_ns_filter_chroma_block_padded_into_with(
             backend,

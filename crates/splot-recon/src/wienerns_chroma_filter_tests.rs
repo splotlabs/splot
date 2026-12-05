@@ -1163,3 +1163,160 @@ fn typed_chroma_padded_matches_oracle_across_backend_scratch_reuse() {
         }
     }
 }
+
+#[test]
+fn downsample_luma_matches_scalar_oracle_across_subsamplings_widths_and_edges() {
+    use splot_core::simd::{SimdPolicy, resolve_backend};
+
+    let backend = resolve_backend(SimdPolicy::Auto)
+        .expect("supported host baseline")
+        .backend();
+    let coeffs = [1i16; WIENER_NS_CHROMA_COEFFS];
+    let r = WIENER_NS_CHROMA_TAP_RADIUS;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut scratch = WienerNsChromaScratch::default();
+    let mut scratch8 = WienerNsChromaScratch::default();
+
+    for (sub_x, sub_y) in [(0u8, 0u8), (1, 0), (0, 1), (1, 1)] {
+        for width in [1usize, 2, 4, 7, 11, 12, 13, 15, 16, 17, 23, 32, 33] {
+            let height = 3usize;
+            let padded_w = width + 2 * r;
+            let padded_h = height + 2 * r;
+            let luma_w = padded_w << sub_x;
+            let luma_h = padded_h << sub_y;
+            let chroma_u16: Vec<u16> = (0..padded_w * padded_h)
+                .map(|i| match i % 9 {
+                    0 => 0,
+                    1 => 1023,
+                    _ => (next() % 1024) as u16,
+                })
+                .collect();
+            let luma_u16: Vec<u16> = (0..luma_w * luma_h)
+                .map(|i| match i % 11 {
+                    0 => 0,
+                    1 => 1023,
+                    _ => (next() % 1024) as u16,
+                })
+                .collect();
+            let chroma_u8: Vec<u8> = chroma_u16.iter().map(|&v| v as u8).collect();
+            let luma_u8: Vec<u8> = luma_u16.iter().map(|&v| v as u8).collect();
+            let chroma_rows: Vec<&[u16]> = chroma_u16.chunks(padded_w).collect();
+            let luma_rows: Vec<&[u16]> = luma_u16.chunks(luma_w).collect();
+            let chroma_rows8: Vec<&[u8]> = chroma_u8.chunks(padded_w).collect();
+            let luma_rows8: Vec<&[u8]> = luma_u8.chunks(luma_w).collect();
+            let source10 = WienerNsChromaPaddedSource::from_rows(
+                (&chroma_rows, 0),
+                (&luma_rows, 0),
+                width,
+                height,
+                (sub_x, sub_y),
+            )
+            .unwrap();
+            let source8 = WienerNsChromaPaddedSource::from_rows(
+                (&chroma_rows8, 0),
+                (&luma_rows8, 0),
+                width,
+                height,
+                (sub_x, sub_y),
+            )
+            .unwrap();
+
+            let max_end_x = ((width + r) << sub_x) + 16;
+            let cases = [
+                (4usize, 4usize, 0usize, max_end_x, 24usize),
+                (0, 0, 0, ((width + r) << sub_x) - 1, 2),
+                (
+                    2,
+                    2,
+                    1,
+                    ((width + r) << sub_x)
+                        .saturating_sub(2)
+                        .max(1 + usize::from(sub_x)),
+                    ((height + r) << sub_y).div_ceil(4).max(1),
+                ),
+                (0, 0, 2, 2 + usize::from(sub_x), 1),
+            ];
+            for (x, y, luma_start_x, luma_end_x, mi_rows) in cases {
+                for filter_index in 0..=3u8 {
+                    let params10 = WienerNsChromaFilter {
+                        x,
+                        y,
+                        width,
+                        height,
+                        output_stride: width,
+                        bit_depth: BitDepth::Ten,
+                        coeffs: &coeffs,
+                        subsampling_x: sub_x,
+                        subsampling_y: sub_y,
+                        luma_start_x,
+                        luma_end_x,
+                        mi_rows,
+                        cfl_ds_filter_index: filter_index,
+                    };
+                    let origin_cx = x as isize - r as isize;
+                    let origin_cy = y as isize - r as isize;
+                    let origin_lx = origin_cx << sub_x;
+                    let origin_ly = origin_cy << sub_y;
+                    let chroma_at = |cx: isize, cy: isize| {
+                        let c = (cx - origin_cx) as usize;
+                        let row = (cy - origin_cy) as usize;
+                        chroma_u16[row * padded_w + c]
+                    };
+                    let luma_at = |lx: isize, ly: isize| {
+                        let c = (lx - origin_lx) as usize;
+                        let row = (ly - origin_ly) as usize;
+                        luma_u16[row * luma_w + c]
+                    };
+                    let mut expected10 = vec![0u16; width * height];
+                    wiener_ns_filter_chroma_block(&mut expected10, &params10, chroma_at, luma_at)
+                        .unwrap();
+                    let mut actual10 = vec![0u16; width * height];
+                    wiener_ns_filter_chroma_block_padded_into_with(
+                        backend,
+                        &mut actual10,
+                        &params10,
+                        &source10,
+                        &mut scratch,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual10, expected10,
+                        "10-bit sub=({sub_x},{sub_y}) w={width} x={x} start={luma_start_x} end={luma_end_x} f={filter_index}"
+                    );
+
+                    let params8 = WienerNsChromaFilter {
+                        bit_depth: BitDepth::Eight,
+                        ..params10
+                    };
+                    let mut expected8 = vec![0u8; width * height];
+                    wiener_ns_filter_chroma_block(
+                        &mut expected8,
+                        &params8,
+                        |cx, cy| chroma_at(cx, cy) as u8,
+                        |lx, ly| luma_at(lx, ly) as u8,
+                    )
+                    .unwrap();
+                    let mut actual8 = vec![0u8; width * height];
+                    wiener_ns_filter_chroma_block_padded_into_with(
+                        backend,
+                        &mut actual8,
+                        &params8,
+                        &source8,
+                        &mut scratch8,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual8, expected8,
+                        "8-bit sub=({sub_x},{sub_y}) w={width} x={x} start={luma_start_x} end={luma_end_x} f={filter_index}"
+                    );
+                }
+            }
+        }
+    }
+}
