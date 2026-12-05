@@ -14,7 +14,9 @@ use crate::test_support::{assert_same_samples, avm_decoder, raw_bytes};
 use crate::{BitDepth, Config, Encoder, PixelFormat, Preset, RateControlMode, SourceFrame};
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegmentMode};
+use splot_core::headers::content_interpretation::ContentInterpretation;
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
+use splot_core::headers::sequence::TimingInfo;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
 use splot_decode::{
@@ -862,6 +864,233 @@ fn mux_four_and_eight_streams_structure_and_decode() {
         panic!("expected atlas");
     };
     assert_eq!(atlas.num_segments, 8);
+}
+
+fn inject_ci_timing(annexb: &[u8], per_tu: &[Option<TimingInfo>]) -> Vec<u8> {
+    let obus = parse_annex_b_obus(annexb).unwrap();
+    let mut out = BitWriter::new();
+    let mut tu_idx = 0usize;
+    let mut saw_first_td = false;
+    for obu in obus {
+        if obu.header.obu_type == ObuType::SequenceHeader {
+            let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) =
+                obu.payload_status().unwrap()
+            else {
+                panic!("expected sequence header");
+            };
+            seq.general.seq_level_idx = LevelIdx::from_bits(0);
+            let mut seq_payload = BitWriter::new();
+            write_obu_payload(
+                &mut seq_payload,
+                &ParsedObu::SequenceHeader(seq),
+                ObuType::SequenceHeader.is_extensible_obu(),
+                &[],
+            )
+            .unwrap();
+            write_annexb_obu(&mut out, &obu.header, &seq_payload.into_bytes()).unwrap();
+            if let Some(Some(ti)) = per_tu.get(tu_idx) {
+                let mut ci = ContentInterpretation::progressive();
+                ci.timing_info = Some(*ti);
+                let mut payload = BitWriter::new();
+                write_obu_payload(
+                    &mut payload,
+                    &ParsedObu::ContentInterpretation(ci),
+                    ObuType::ContentInterpretation.is_extensible_obu(),
+                    &[],
+                )
+                .unwrap();
+                let hdr = ObuHeader {
+                    obu_type: ObuType::ContentInterpretation,
+                    has_header_extension: false,
+                    temporal_layer_id: TemporalLayerId::BASE,
+                    embedded_layer_id: EmbeddedLayerId::BASE,
+                    extended_layer_id: ExtendedLayerId::from_bits(0),
+                    header_size_bytes: 1,
+                };
+                write_annexb_obu(&mut out, &hdr, &payload.into_bytes()).unwrap();
+            }
+            continue;
+        }
+        write_annexb_obu(&mut out, &obu.header, obu.payload).unwrap();
+        if obu.header.obu_type == ObuType::TemporalDelimiter {
+            if saw_first_td {
+                tu_idx += 1;
+            }
+            saw_first_td = true;
+        }
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn mux_timing_and_truncated_frame_checks() {
+    let cfg = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, 1);
+    let (base, _) = encode_stream(&cfg, 2, 5);
+    let opts = MuxOptions::default();
+
+    let ti_90k_30fps = TimingInfo {
+        num_units_in_display_tick: 1,
+        time_scale: 90_000,
+        equal_picture_interval: true,
+        num_ticks_per_picture_minus_1: Some(2_999),
+    };
+    let ti_3k_30fps = TimingInfo {
+        num_units_in_display_tick: 100,
+        time_scale: 3_000,
+        equal_picture_interval: true,
+        num_ticks_per_picture_minus_1: Some(0),
+    };
+    let ti_60fps = TimingInfo {
+        num_units_in_display_tick: 1,
+        time_scale: 60,
+        equal_picture_interval: true,
+        num_ticks_per_picture_minus_1: Some(0),
+    };
+    let ti_var = TimingInfo {
+        num_units_in_display_tick: 1,
+        time_scale: 90_000,
+        equal_picture_interval: false,
+        num_ticks_per_picture_minus_1: None,
+    };
+
+    let s_90k = inject_ci_timing(&base, &[Some(ti_90k_30fps), None]);
+    let s_3k = inject_ci_timing(&base, &[Some(ti_3k_30fps), None]);
+    let s_60 = inject_ci_timing(&base, &[Some(ti_60fps), None]);
+    let s_var = inject_ci_timing(&base, &[Some(ti_var), None]);
+
+    let eq_mux = mux_streams(
+        &[
+            MuxStream {
+                xlayer: 0,
+                data: &s_90k,
+            },
+            MuxStream {
+                xlayer: 1,
+                data: &s_3k,
+            },
+        ],
+        &opts,
+    )
+    .unwrap();
+    let eq_obus = parse_annex_b_obus(&eq_mux).unwrap();
+    let PayloadStatus::Parsed(ParsedObu::Msdo(eq_msdo)) = eq_obus
+        .iter()
+        .find(|o| o.header.obu_type == ObuType::Msdo)
+        .unwrap()
+        .payload_status()
+        .unwrap()
+    else {
+        panic!("expected MSDO");
+    };
+    assert!(eq_msdo.multistream_level_idx < 31);
+
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &s_90k
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &s_60
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
+
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &s_90k
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &s_var
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
+
+    let ti_fast = TimingInfo {
+        num_units_in_display_tick: 1,
+        time_scale: 5_000,
+        equal_picture_interval: true,
+        num_ticks_per_picture_minus_1: Some(0),
+    };
+    let s_fast_then_slow = inject_ci_timing(&base, &[Some(ti_fast), Some(ti_90k_30fps)]);
+    let fs_mux = mux_streams(
+        &[
+            MuxStream {
+                xlayer: 0,
+                data: &s_fast_then_slow,
+            },
+            MuxStream {
+                xlayer: 1,
+                data: &s_fast_then_slow,
+            },
+        ],
+        &opts,
+    )
+    .unwrap();
+    let fs_obus = parse_annex_b_obus(&fs_mux).unwrap();
+    let PayloadStatus::Parsed(ParsedObu::Msdo(fs_msdo)) = fs_obus
+        .iter()
+        .find(|o| o.header.obu_type == ObuType::Msdo)
+        .unwrap()
+        .payload_status()
+        .unwrap()
+    else {
+        panic!("expected MSDO");
+    };
+    assert!(fs_msdo.multistream_level_idx > eq_msdo.multistream_level_idx);
+
+    let obus = parse_annex_b_obus(&base).unwrap();
+    let mut trunc_sef = BitWriter::new();
+    let mut td_count = 0usize;
+    for obu in obus {
+        if obu.header.obu_type == ObuType::TemporalDelimiter {
+            td_count += 1;
+            write_annexb_obu(&mut trunc_sef, &obu.header, obu.payload).unwrap();
+            if td_count == 2 {
+                let sef_hdr = ObuHeader {
+                    obu_type: ObuType::RegularSef,
+                    has_header_extension: false,
+                    temporal_layer_id: TemporalLayerId::BASE,
+                    embedded_layer_id: EmbeddedLayerId::BASE,
+                    extended_layer_id: ExtendedLayerId::from_bits(0),
+                    header_size_bytes: 1,
+                };
+                write_annexb_obu(&mut trunc_sef, &sef_hdr, &[0x00]).unwrap();
+                break;
+            }
+        } else if td_count == 1 {
+            write_annexb_obu(&mut trunc_sef, &obu.header, obu.payload).unwrap();
+        }
+    }
+    let trunc_sef_bytes = trunc_sef.into_bytes();
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &base
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &trunc_sef_bytes
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
 }
 
 fn avm_decode_annexb(

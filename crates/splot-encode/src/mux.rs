@@ -109,7 +109,8 @@ struct ParsedSubStream<'a> {
     per_tu_doh: Vec<TuDoh>,
     used_local_lcr_ids: u8,
     needs_direct_global_lcr: bool,
-    timing_info: Option<TimingInfo>,
+    per_tu_timing: Vec<Option<TimingInfo>>,
+    max_display_rate: Option<u64>,
     max_profile: ProfileIdc,
     max_level: LevelIdx,
     max_tier: Tier,
@@ -204,6 +205,9 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
         }
     }
 
+    let tu_count = expected_tus.unwrap_or(0);
+    verify_output_times(&parsed, tu_count)?;
+
     if options.atlas {
         let expected_fmt = parsed[0].atlas_format;
         for sub in &parsed[1..] {
@@ -236,7 +240,6 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
     };
 
     let doh_constraint = options.doh_constraint || !monotonic;
-    let tu_count = expected_tus.unwrap_or(0);
     if doh_constraint {
         verify_doh_alignment(&parsed, tu_count)?;
     }
@@ -400,9 +403,12 @@ fn parse_sub_stream<'a>(
     let mut per_tu_has_seq = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_dims = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_doh = Vec::with_capacity(tu_ranges.len());
+    let mut per_tu_timing = Vec::with_capacity(tu_ranges.len());
     let mut local_lcr_ids = 0u8;
     let mut needs_direct_global_lcr = false;
-    let mut timing_info: Option<TimingInfo> = None;
+    let mut active_timing: Option<TimingInfo> = None;
+    let mut max_display_rate: Option<u64> = None;
+    let mut display_rate_unresolved = false;
     let mut max_profile = ProfileIdc::Main420Ip0;
     let mut max_level = LevelIdx::from_bits(0);
     let mut max_tier = Tier::Main;
@@ -527,7 +533,7 @@ fn parse_sub_stream<'a>(
                     })?;
                     if let PayloadStatus::Parsed(ParsedObu::ContentInterpretation(ci)) = parsed {
                         if let Some(ti) = ci.timing_info {
-                            timing_info = Some(ti);
+                            active_timing = Some(ti);
                         }
                         if options.atlas && !is_atlas_compatible_color(ci.derived_color()) {
                             return Err(mux_err(
@@ -610,12 +616,18 @@ fn parse_sub_stream<'a>(
         let active = active_seq_id
             .and_then(|id| sequences[id].as_ref())
             .ok_or_else(|| mux_err(xlayer_u8, "no active sequence header"))?;
+        if let Some(rate) = sequence_display_rate(active, active_timing) {
+            max_display_rate = Some(max_display_rate.map_or(rate, |prev| prev.max(rate)));
+        } else {
+            display_rate_unresolved = true;
+        }
         per_tu_has_seq.push(has_seq);
         per_tu_dims.push(tu_frame_dims.unwrap_or((
             active.general.max_frame_width.get(),
             active.general.max_frame_height.get(),
         )));
         per_tu_doh.push(tu_doh);
+        per_tu_timing.push(active_timing);
     }
 
     Ok(ParsedSubStream {
@@ -628,7 +640,12 @@ fn parse_sub_stream<'a>(
         per_tu_doh,
         used_local_lcr_ids: local_lcr_ids,
         needs_direct_global_lcr,
-        timing_info,
+        per_tu_timing,
+        max_display_rate: if display_rate_unresolved {
+            None
+        } else {
+            max_display_rate
+        },
         max_profile,
         max_level,
         max_tier,
@@ -760,6 +777,9 @@ fn inspect_frame_obu(
             xlayer: xlayer_u8,
             what: format!("invalid frame header: {err}"),
         })?;
+    if core.status.is_truncated_in_modeled_region() {
+        return Err(mux_err(xlayer_u8, "truncated frame header"));
+    }
 
     if let Some(tile_info) = core.tile_info.as_ref() {
         *observed_max_tile_cols = (*observed_max_tile_cols).max(tile_info.tile_cols);
@@ -786,7 +806,7 @@ fn inspect_frame_obu(
             core.frame_to_show_map_idx
                 .and_then(|idx| usize::try_from(idx).ok())
                 .filter(|&idx| idx < num_refs && ref_order.valid[idx])
-                .map(|idx| ref_order.full[idx])
+                .and(core.order_hint)
         };
         tu_doh.output_hints.push((oh_bits, hint));
         return Ok(());
@@ -800,15 +820,7 @@ fn inspect_frame_obu(
     let immediate = core.immediate_output_frame.unwrap_or(false);
     let implicit = core.implicit_output_frame.unwrap_or(false);
     if let (Some(lsb), Some(full)) = (core.order_hint_lsb, resolved_full_hint) {
-        let refresh = if obu_type == ObuType::ClosedLoopKey {
-            if num_refs >= 32 {
-                u32::MAX
-            } else {
-                (1u32 << num_refs) - 1
-            }
-        } else {
-            core.refresh_frame_flags.unwrap_or(0)
-        };
+        let refresh = core.refresh_frame_flags.unwrap_or(0);
         for slot in 0..num_refs {
             if refresh & (1u32 << slot) != 0 {
                 ref_order.lsbs[slot] = lsb;
@@ -982,23 +994,74 @@ fn build_descriptor(
 
 #[cold]
 #[inline(never)]
-fn sub_stream_display_rate(sub: &ParsedSubStream<'_>) -> Option<u64> {
-    if let Some(ti) = sub.timing_info
+fn verify_output_times(parsed: &[ParsedSubStream<'_>], tu_count: usize) -> Result<()> {
+    if tu_count <= 1 {
+        return Ok(());
+    }
+    for tu_idx in 0..tu_count {
+        let mut expected_interval: Option<(u128, u128)> = None;
+        let mut saw_none = false;
+        for sub in parsed {
+            match sub.per_tu_timing[tu_idx] {
+                None => {
+                    if expected_interval.is_some() {
+                        return Err(mux_err(
+                            sub.xlayer.get(),
+                            "sub-stream omits timing_info while another signals picture intervals (§ 7.3.1)",
+                        ));
+                    }
+                    saw_none = true;
+                }
+                Some(ti) => {
+                    let Some(ticks_minus_1) = ti.num_ticks_per_picture_minus_1 else {
+                        return Err(mux_err(
+                            sub.xlayer.get(),
+                            "variable-interval timing_info cannot verify shared temporal-unit output times (§ 7.3.1)",
+                        ));
+                    };
+                    if saw_none {
+                        return Err(mux_err(
+                            sub.xlayer.get(),
+                            "sub-stream signals timing_info while another omits it (§ 7.3.1)",
+                        ));
+                    }
+                    let num =
+                        u128::from(ti.num_units_in_display_tick) * (u128::from(ticks_minus_1) + 1);
+                    let den = u128::from(ti.time_scale);
+                    if let Some((exp_num, exp_den)) = expected_interval {
+                        if num * exp_den != exp_num * den {
+                            return Err(mux_err(
+                                sub.xlayer.get(),
+                                "sub-stream timing_info picture interval disagrees with another sub-stream (§ 7.3.1)",
+                            ));
+                        }
+                    } else {
+                        expected_interval = Some((num, den));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn sequence_display_rate(seq: &SequenceHeader, timing: Option<TimingInfo>) -> Option<u64> {
+    if let Some(ti) = timing
         && ti.num_units_in_display_tick > 0
         && ti.time_scale > 0
+        && let Some(ticks_minus_1) = ti.num_ticks_per_picture_minus_1
     {
-        let mut max_rate = 0u64;
-        for seq in &sub.all_sequences {
-            let area = u128::from(seq.general.max_frame_width.get())
-                * u128::from(seq.general.max_frame_height.get());
-            let layers = u128::from(seq.general.seq_max_mlayer_count.get().max(1));
-            let rate = (area * layers * u128::from(ti.time_scale))
-                .div_ceil(u128::from(ti.num_units_in_display_tick));
-            max_rate = max_rate.max(u64::try_from(rate).unwrap_or(u64::MAX));
-        }
-        return Some(max_rate);
+        let area = u128::from(seq.general.max_frame_width.get())
+            * u128::from(seq.general.max_frame_height.get());
+        let layers = u128::from(seq.general.seq_max_mlayer_count.get().max(1));
+        let ticks_per_picture = u128::from(ticks_minus_1) + 1;
+        let rate = (area * layers * u128::from(ti.time_scale))
+            .div_ceil(u128::from(ti.num_units_in_display_tick) * ticks_per_picture);
+        return Some(u64::try_from(rate).unwrap_or(u64::MAX));
     }
-    level_rate_limits(sub.max_level.get()).map(|r| r.max_display_rate)
+    level_rate_limits(seq.general.seq_level_idx.get()).map(|r| r.max_display_rate)
 }
 
 #[cold]
@@ -1013,7 +1076,7 @@ fn msdo_level_fits(desc: &MultistreamDescriptor, streams: &[ParsedSubStream<'_>]
     let per_stream_rate_cap = agg_rates.max_display_rate / 4;
     let mut total_display_rate = 0u64;
     for sub in streams {
-        let Some(sub_rate) = sub_stream_display_rate(sub) else {
+        let Some(sub_rate) = sub.max_display_rate else {
             return false;
         };
         if sub_rate > per_stream_rate_cap {
