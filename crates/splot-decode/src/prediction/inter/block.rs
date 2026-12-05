@@ -1731,18 +1731,14 @@ fn decode_block(
     let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
     let tip_frame_mode = params.tip_frame_mode;
     let segment_forces_globalmv = segment_skips || segment_globalmv;
-    let tip_ref = if segment_forces_globalmv {
-        false
-    } else {
-        tip::read_reference(
-            cdfs,
-            symbols,
-            tip_frame_mode,
-            frontier,
-            &neighbour_ctx,
-            (n4w, n4h),
-        )
-    };
+    let tip_ref = tip::read_reference(
+        cdfs,
+        symbols,
+        tip_frame_mode,
+        frontier,
+        &neighbour_ctx,
+        (n4w, n4h),
+    );
     let uses_compound = if !segment_forces_globalmv
         && !tip_ref
         && params.reference_select
@@ -1772,10 +1768,10 @@ fn decode_block(
         });
     }
 
-    let ref_frame0: i8 = if segment_forces_globalmv {
-        params.skip_segment_ref
-    } else if tip_ref {
+    let ref_frame0: i8 = if tip_ref {
         TIP_REF_FRAME
+    } else if segment_forces_globalmv {
+        params.skip_segment_ref
     } else if params.num_total_refs >= 2 {
         let counts = neighbour_ctx.ref_counts();
         super::single_ref::read_single_ref(cdfs, symbols, params.num_total_refs, |ref_idx| {
