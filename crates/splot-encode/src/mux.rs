@@ -406,7 +406,7 @@ fn parse_sub_stream<'a>(
     let mut per_tu_timing = Vec::with_capacity(tu_ranges.len());
     let mut local_lcr_ids = 0u8;
     let mut needs_direct_global_lcr = false;
-    let mut active_timing: [Option<TimingInfo>; 8] = [None; 8];
+    let mut active_ci: [Option<Option<TimingInfo>>; 8] = [None; 8];
     let mut max_display_rate: Option<u64> = None;
     let mut display_rate_unresolved = false;
     let mut max_profile = ProfileIdc::Main420Ip0;
@@ -434,7 +434,7 @@ fn parse_sub_stream<'a>(
                 obu.header.obu_type,
                 ObuType::ClosedLoopKey | ObuType::OpenLoopKey
             ) {
-                active_timing[usize::from(obu.header.embedded_layer_id.get())] = None;
+                active_ci = [None; 8];
                 has_rap = true;
             } else if obu.header.obu_type == ObuType::RasFrame {
                 has_rap = true;
@@ -546,8 +546,8 @@ fn parse_sub_stream<'a>(
                         what: format!("invalid content interpretation OBU: {err}"),
                     })?;
                     if let PayloadStatus::Parsed(ParsedObu::ContentInterpretation(ci)) = parsed {
-                        active_timing[usize::from(obu.header.embedded_layer_id.get())] =
-                            ci.timing_info;
+                        active_ci[usize::from(obu.header.embedded_layer_id.get())] =
+                            Some(ci.timing_info);
                         if options.atlas && !is_atlas_compatible_color(ci.derived_color()) {
                             return Err(mux_err(
                                 xlayer_u8,
@@ -630,7 +630,13 @@ fn parse_sub_stream<'a>(
         let active = active_seq_id
             .and_then(|id| sequences[id].as_ref())
             .ok_or_else(|| mux_err(xlayer_u8, "no active sequence header"))?;
-        let tu_timing = (0..=tu_mlayer).rev().find_map(|l| active_timing[l]);
+        let presence = active.general.mlayer_dependency_map.presence_map();
+        let target_ml = EmbeddedLayerId::from_bits(tu_mlayer as u8);
+        let tu_timing = (0..=tu_mlayer)
+            .rev()
+            .filter(|&l| presence.is_present(target_ml, EmbeddedLayerId::from_bits(l as u8)))
+            .find_map(|l| active_ci[l])
+            .flatten();
         if let Some(rate) = sequence_display_rate(active, tu_timing) {
             max_display_rate = Some(max_display_rate.map_or(rate, |prev| prev.max(rate)));
         } else {
@@ -823,13 +829,17 @@ fn inspect_frame_obu(
     tu_doh.order_hint_bits.get_or_insert(oh_bits);
 
     if matches!(obu_type, ObuType::LeadingSef | ObuType::RegularSef) {
+        let valid_slot = core
+            .frame_to_show_map_idx
+            .and_then(|idx| usize::try_from(idx).ok())
+            .filter(|&idx| idx < num_refs && ref_order.valid[idx]);
+        if let Some(idx) = valid_slot {
+            *tu_frame_dims = Some((ref_order.width[idx], ref_order.height[idx]));
+        }
         let hint = if oh_bits == 0 {
             Some(0)
         } else {
-            core.frame_to_show_map_idx
-                .and_then(|idx| usize::try_from(idx).ok())
-                .filter(|&idx| idx < num_refs && ref_order.valid[idx])
-                .and(core.order_hint)
+            valid_slot.and(core.order_hint)
         };
         tu_doh.output_hints.push((oh_bits, hint));
         return Ok(());
