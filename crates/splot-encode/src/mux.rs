@@ -965,16 +965,30 @@ fn build_descriptor(
 
     let mut sub_streams = Vec::with_capacity(streams.len());
     for sub in streams {
-        let p = sub.max_profile.get();
-        if p == 3 {
-            has_422_profile = true;
-        } else if p == 4 {
-            has_444_profile = true;
+        let mut sub_has_422 = false;
+        let mut sub_has_444 = false;
+        for seq in &sub.all_sequences {
+            match seq.general.seq_profile_idc.get() {
+                3 => {
+                    sub_has_422 = true;
+                    has_422_profile = true;
+                }
+                4 => {
+                    sub_has_444 = true;
+                    has_444_profile = true;
+                }
+                _ => {}
+            }
         }
+        let sub_profile = if sub_has_422 && sub_has_444 {
+            ProfileIdc::Configurable
+        } else {
+            sub.max_profile
+        };
         if sub.max_mlayer_id.get() > 0 {
             has_embedded = true;
         }
-        max_profile_raw = max_profile_raw.max(p);
+        max_profile_raw = max_profile_raw.max(sub_profile.get());
         if sub.max_level.get() == 31 {
             any_max_params = true;
         } else {
@@ -986,7 +1000,7 @@ fn build_descriptor(
         let (width, height) = sub.per_tu_dims[0];
         sub_streams.push(MultistreamSubStreamInfo {
             xlayer: sub.xlayer,
-            max_profile: sub.max_profile,
+            max_profile: sub_profile,
             max_level: sub.max_level,
             max_tier: sub.max_tier,
             max_mlayer_id: sub.max_mlayer_id,
