@@ -171,10 +171,15 @@ fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) ->
         let (mut d_pad, mut e_pad) = ([0; 2 * LANES], [0; 2 * LANES]);
         let d = last_group(de, &mut d_pad).as_chunks::<LANES>().0;
         let e = last_group(ee, &mut e_pad).as_chunks::<LANES>().0;
-        let keep = fresh_lanes::<i32, { 2 * LANES }>(fresh);
+        let fresh = [fresh.saturating_sub(LANES), fresh.min(LANES)];
         for (half, m) in [lo, hi].into_iter().enumerate() {
             let load = |lanes: &[[i32; LANES]]| i32x8::load_array_ref(simd, &lanes[half]);
-            add(m, load(d), load(e), load(keep.as_chunks().0));
+            add(
+                m,
+                load(d),
+                load(e),
+                i32x8::load_array(simd, fresh_lanes(fresh[half])),
+            );
         }
     }
     acc.map(SimdBase::reduce_sum)

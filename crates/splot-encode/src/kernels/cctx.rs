@@ -7,10 +7,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
-use fearless_simd::{
-    Level, Select as _, Simd, SimdBase as _, SimdIntWiden as _, SimdMask as _, dispatch, i32x8,
-    i64x4, mask32x8,
-};
+use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4};
 
 #[cfg(test)]
 use splot_recon::math::round2_signed_i32;
@@ -129,21 +126,24 @@ pub(crate) fn rotate_scalar(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     }
 }
 
-/// [`rotate_scalar`] in eight lanes. The final group runs first, so that it
-/// reads no lane the loop has just stored.
+/// [`rotate_scalar`] in eight lanes.
 pub(crate) fn rotate_simd(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
-    let len = u.len().min(v.len());
-    let (u, v) = (&mut u[..len], &mut v[..len]);
-    if !len.is_multiple_of(LANES) {
-        dispatch!(Level::baseline(), simd => rotate_last(simd, u, v, rotation));
-    }
     dispatch!(Level::baseline(), simd => rotate_kernel(simd, u, v, rotation));
 }
 
+/// The final group ([`last_group`]) is rotated from the original
+/// coefficients before the loop and stored after it, so no load follows an
+/// overlapping store; its lanes that the whole groups take hold what the
+/// loop stores there.
 #[inline]
 fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     let len = u.len().min(v.len());
     let (u, v) = (&mut u[..len], &mut v[..len]);
+    let last = (!len.is_multiple_of(LANES)).then(|| {
+        let group = |row: &[i32]| i32x8::load_array_ref(simd, last_group(row, &mut [0; LANES]));
+        let (ru, rv) = rotate(group(u), group(v), rotation);
+        (<[i32; LANES]>::from(ru), <[i32; LANES]>::from(rv))
+    });
     let (mut u_chunks, mut v_chunks) = (u.chunks_exact_mut(LANES), v.chunks_exact_mut(LANES));
     for (cu, cv) in (&mut u_chunks).zip(&mut v_chunks) {
         let (ru, rv) = rotate(
@@ -154,19 +154,10 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
         ru.store_slice(cu);
         rv.store_slice(cv);
     }
-}
-
-/// The final group of [`rotate_simd`], whose lanes the whole groups take
-/// keep their values for [`rotate_kernel`] to rotate.
-#[inline]
-fn rotate_last<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
-    let fresh = u.len() % LANES;
-    let group = |row: &[i32]| i32x8::load_array_ref(simd, last_group(row, &mut [0; LANES]));
-    let (gu, gv) = (group(u), group(v));
-    let (ru, rv) = rotate(gu, gv, rotation);
-    let keep = mask32x8::from_slice(simd, &fresh_lanes::<i32, LANES>(fresh));
-    store_last(u, &keep.select(ru, gu).into());
-    store_last(v, &keep.select(rv, gv).into());
+    if let Some((ru, rv)) = last {
+        store_last(u, &ru);
+        store_last(v, &rv);
+    }
 }
 
 /// The forward rotation of eight lanes, `(cos·u + sin·v, cos·v − sin·u) >>

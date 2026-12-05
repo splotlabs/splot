@@ -10,7 +10,7 @@ use fearless_simd::{
     SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, f64x4, u16x8, u32x8, u32x16, u64x4,
 };
 
-use super::{fresh_lanes, last_group, load_u16_as_u32, store_last};
+use super::{last_group, load_u16_as_u32, store_last};
 
 /// The 16x16 quadrants of a 64x64 block.
 pub(crate) const QUADRANTS: usize = 16;
@@ -85,27 +85,26 @@ pub(crate) fn accumulate_scalar(pred: &[u16], weight: u32, accum: &mut [u32]) {
     }
 }
 
-/// [`accumulate_scalar`] in eight `u32` lanes. The final group, dispatched
-/// on its own so that it leaves the loop as it is, runs first: it adds
-/// nothing to the lanes the whole groups take (their samples are cleared),
-/// and it reads no lane the loop has just stored.
+/// [`accumulate_scalar`] in eight `u32` lanes. The final group
+/// ([`last_group`]) is computed from the original sums before the loop and
+/// stored after it, so no load follows an overlapping store; its lanes that
+/// the whole groups take hold the sums the loop stores there.
 pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
     let len = pred.len().min(accum.len());
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
-    let fresh = len % LANES;
-    if fresh != 0 {
-        dispatch!(Level::baseline(), simd => {
-            let mask = u32x8::load_array(simd, fresh_lanes(fresh));
-            let samples = load_u16_as_u32(simd, last_group(pred, &mut [0; LANES])) & mask;
-            let acc = u32x8::load_array_ref(simd, last_group(accum, &mut [0; LANES]));
-            store_last(accum, &(acc + samples * weight).into());
-        });
-    }
-    let mut chunks = accum.chunks_exact_mut(LANES);
     dispatch!(Level::baseline(), simd => {
+        let last = (!len.is_multiple_of(LANES)).then(|| {
+            let samples = load_u16_as_u32(simd, last_group(pred, &mut [0; LANES]));
+            let acc = u32x8::load_array_ref(simd, last_group(accum, &mut [0; LANES]));
+            <[u32; LANES]>::from(acc + samples * weight)
+        });
+        let mut chunks = accum.chunks_exact_mut(LANES);
         for (acc, samples) in (&mut chunks).zip(pred.chunks_exact(LANES)) {
             let sum = u32x8::from_slice(simd, acc) + load_u16_as_u32(simd, samples) * weight;
             sum.store_slice(acc);
+        }
+        if let Some(last) = last {
+            store_last(accum, &last);
         }
     });
 }

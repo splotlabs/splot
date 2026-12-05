@@ -86,8 +86,8 @@ pub(crate) fn accumulate_scalar(features: &[&[i32]], target: &[i32], stats: &mut
     accumulate_samples(features, target, 0..target.len(), stats);
 }
 
-/// Adds `f[i] * t` and `f[i] * f[j]` (`i <= j`) of the `L` samples at `x`
-/// to the lane sums.
+/// Adds `f[i] * t` and `f[i] * f[j]` (`i <= j`) of `L` samples to the lane
+/// sums.
 #[expect(
     clippy::inline_always,
     reason = "the loop and the final group call it; out of line it loses the target features"
@@ -96,9 +96,7 @@ pub(crate) fn accumulate_scalar(features: &[&[i32]], target: &[i32], stats: &mut
 fn add_products<S, V, const L: usize, const N: usize>(
     simd: S,
     (pairs, cross): (&mut [[[i32; L]; N]; N], &mut [[i32; L]; N]),
-    features: &[&[i32]; N],
-    target: &[i32],
-    x: usize,
+    (f, t): (&[V; N], V),
 ) where
     S: Simd,
     V: SimdBase<S, Element = i32, Array = [i32; L]>,
@@ -106,11 +104,6 @@ fn add_products<S, V, const L: usize, const N: usize>(
     let add = |lanes: &mut [i32; L], product: V| {
         (V::load_array_ref(simd, lanes) + product).store_slice(lanes);
     };
-    let mut f = [V::splat(simd, 0); N];
-    for k in 0..N {
-        f[k] = V::from_slice(simd, &features[k][x..x + L]);
-    }
-    let t = V::from_slice(simd, &target[x..x + L]);
     for i in 0..N {
         add(&mut cross[i], f[i] * t);
         for j in i..N {
@@ -119,27 +112,54 @@ fn add_products<S, V, const L: usize, const N: usize>(
     }
 }
 
+/// The features and the target of the `L` samples at `x`.
+#[expect(
+    clippy::inline_always,
+    reason = "its vectors stay in registers only inlined"
+)]
+#[inline(always)]
+fn group_at<S, V, const L: usize, const N: usize>(
+    simd: S,
+    features: &[&[i32]; N],
+    target: &[i32],
+    x: usize,
+) -> ([V; N], V)
+where
+    S: Simd,
+    V: SimdBase<S, Element = i32, Array = [i32; L]>,
+{
+    let mut f = [V::splat(simd, 0); N];
+    for k in 0..N {
+        f[k] = V::from_slice(simd, &features[k][x..x + L]);
+    }
+    (f, V::from_slice(simd, &target[x..x + L]))
+}
+
 /// The final group ([`last_group`]) of the first `len` samples of the rows,
 /// with the features of the lanes an earlier group took cleared, so they add
 /// nothing.
-#[inline]
-fn last_rows<S, V, const L: usize, const N: usize>(
+#[expect(
+    clippy::inline_always,
+    reason = "its vectors stay in registers only inlined"
+)]
+#[inline(always)]
+fn last_samples<S, V, const L: usize, const N: usize>(
     simd: S,
     features: &[&[i32]; N],
     target: &[i32],
     len: usize,
-) -> ([[i32; L]; N], [i32; L])
+) -> ([V; N], V)
 where
     S: Simd,
     V: SimdBase<S, Element = i32, Array = [i32; L]> + core::ops::BitAnd<Output = V>,
 {
     let keep = V::load_array(simd, fresh_lanes(len % L));
-    let mut rows = [[0; L]; N];
+    let group = |row: &[i32]| V::load_array_ref(simd, last_group(&row[..len], &mut [0; L]));
+    let mut f = [keep; N];
     for k in 0..N {
-        let group = V::load_array_ref(simd, last_group(&features[k][..len], &mut [0; L]));
-        (group & keep).store_slice(&mut rows[k]);
+        f[k] = group(features[k]) & keep;
     }
-    (rows, *last_group(&target[..len], &mut [0; L]))
+    (f, group(target))
 }
 
 /// The `i64` sum of `lanes`, which it zeroes.
@@ -172,33 +192,42 @@ impl<const N: usize> WienerAccumulator<N> {
     }
 
     /// Accumulates the rows `features[k]` and `target`, which have the same
-    /// length, into the lanes; a final group of its own dispatch adds the
-    /// samples the whole groups do not cover.
+    /// length, into the lanes; a final group adds the samples the whole
+    /// groups do not cover.
     pub(crate) fn add(&mut self, features: &[&[i32]; N], target: &[i32], stats: &mut WienerStats) {
         let len = target.len();
-        let mut x = 0;
         stats.samples += len as u64;
-        dispatch!(Level::baseline(), simd => while x + LANES <= len {
-            if self.chunks == self.budget {
-                self.flush(stats);
+        dispatch!(Level::baseline(), simd => {
+            let mut x = 0;
+            while x + LANES <= len {
+                let (f, t) = group_at::<_, i32x8<_>, LANES, N>(simd, features, target, x);
+                self.add_group(simd, (&f, t), stats);
+                x += LANES;
             }
-            let lanes = (&mut self.pairs, &mut self.cross);
-            add_products::<_, i32x8<_>, LANES, N>(simd, lanes, features, target, x);
-            x += LANES;
-            self.chunks += 1;
+            if !len.is_multiple_of(LANES) {
+                let (f, t) = last_samples::<_, i32x8<_>, LANES, N>(simd, features, target, len);
+                self.add_group(simd, (&f, t), stats);
+            }
         });
-        if !len.is_multiple_of(LANES) {
-            if self.chunks == self.budget {
-                self.flush(stats);
-            }
-            dispatch!(Level::baseline(), simd => {
-                let (rows, target) = last_rows::<_, i32x8<_>, LANES, N>(simd, features, target, len);
-                let rows = core::array::from_fn(|k| rows[k].as_slice());
-                let lanes = (&mut self.pairs, &mut self.cross);
-                add_products::<_, i32x8<_>, LANES, N>(simd, lanes, &rows, &target, 0);
-            });
-            self.chunks += 1;
+    }
+
+    /// Adds the products of one group of samples to the lanes.
+    #[expect(
+        clippy::inline_always,
+        reason = "the loop and the final group call it; out of line it loses the target features"
+    )]
+    #[inline(always)]
+    fn add_group<S: Simd>(
+        &mut self,
+        simd: S,
+        samples: (&[i32x8<S>; N], i32x8<S>),
+        stats: &mut WienerStats,
+    ) {
+        if self.chunks == self.budget {
+            self.flush(stats);
         }
+        add_products::<_, i32x8<_>, LANES, N>(simd, (&mut self.pairs, &mut self.cross), samples);
+        self.chunks += 1;
     }
 
     /// Moves the lane sums into `stats`.
@@ -244,7 +273,7 @@ impl<const N: usize> WienerClassAccumulator<N> {
 
     /// Accumulates the rows `features[k]` and `target`, whose samples
     /// `4 * i .. 4 * i + 4` have class `cells[i]`, into the lanes; a final
-    /// cell of its own dispatch adds the samples the whole cells do not cover.
+    /// cell adds the samples the whole cells do not cover.
     pub(crate) fn add(
         &mut self,
         features: &[&[i32]; N],
@@ -255,37 +284,42 @@ impl<const N: usize> WienerClassAccumulator<N> {
         let len = target.len();
         dispatch!(Level::baseline(), simd => {
             for (i, &class) in cells.iter().enumerate().take(len / CELL) {
-                let class = usize::from(class);
-                if self.chunks[class] == self.budget {
-                    self.flush_class(class, stats);
-                }
-                if self.chunks[class] == 0 {
-                    self.touched.push(class);
-                }
-                let lanes = (&mut self.pairs[class], &mut self.cross[class]);
-                add_products::<_, i32x4<_>, CELL, N>(simd, lanes, features, target, i * CELL);
-                self.chunks[class] += 1;
-                stats[class].samples += CELL as u64;
+                let (f, t) = group_at::<_, i32x4<_>, CELL, N>(simd, features, target, i * CELL);
+                self.add_cell(simd, usize::from(class), (&f, t), CELL, stats);
+            }
+            let fresh = len % CELL;
+            if let Some(&class) = cells.get(len / CELL).filter(|_| fresh != 0) {
+                let (f, t) = last_samples::<_, i32x4<_>, CELL, N>(simd, features, target, len);
+                self.add_cell(simd, usize::from(class), (&f, t), fresh, stats);
             }
         });
-        let fresh = len % CELL;
-        if let Some(&class) = cells.get(len / CELL).filter(|_| fresh != 0) {
-            let class = usize::from(class);
-            if self.chunks[class] == self.budget {
-                self.flush_class(class, stats);
-            }
-            if self.chunks[class] == 0 {
-                self.touched.push(class);
-            }
-            dispatch!(Level::baseline(), simd => {
-                let (rows, target) = last_rows::<_, i32x4<_>, CELL, N>(simd, features, target, len);
-                let rows = core::array::from_fn(|k| rows[k].as_slice());
-                let lanes = (&mut self.pairs[class], &mut self.cross[class]);
-                add_products::<_, i32x4<_>, CELL, N>(simd, lanes, &rows, &target, 0);
-            });
-            self.chunks[class] += 1;
-            stats[class].samples += fresh as u64;
+    }
+
+    /// Adds the products of the `count` samples of one cell to the lanes of
+    /// its class.
+    #[expect(
+        clippy::inline_always,
+        reason = "the loop and the final cell call it; out of line it loses the target features"
+    )]
+    #[inline(always)]
+    fn add_cell<S: Simd>(
+        &mut self,
+        simd: S,
+        class: usize,
+        samples: (&[i32x4<S>; N], i32x4<S>),
+        count: usize,
+        stats: &mut [WienerStats],
+    ) {
+        if self.chunks[class] == self.budget {
+            self.flush_class(class, stats);
         }
+        if self.chunks[class] == 0 {
+            self.touched.push(class);
+        }
+        let lanes = (&mut self.pairs[class], &mut self.cross[class]);
+        add_products::<_, i32x4<_>, CELL, N>(simd, lanes, samples);
+        self.chunks[class] += 1;
+        stats[class].samples += count as u64;
     }
 
     /// Moves the lane sums of every class into `stats` and returns the classes
@@ -322,58 +356,65 @@ impl<const N: usize> WienerClassAccumulator<N> {
 /// shortest input: the symmetric tap pair feature of the Wiener-NS fit.
 pub(crate) fn pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut Vec<i32>) {
     let n = plus.len().min(minus.len()).min(centre.len());
-    out.clear();
-    out.reserve(n);
-    let p = plus[..n].as_chunks::<WIDE>().0;
-    let m = minus[..n].as_chunks::<WIDE>().0;
-    let c = centre[..n].as_chunks::<WIDE>().0;
-    dispatch!(Level::baseline(), simd => for ((p, m), c) in p.iter().zip(m).zip(c) {
-        let mut lanes = [0; WIDE];
-        for (half, lanes) in lanes.chunks_exact_mut(LANES).enumerate() {
-            let wide = |v: &[u16; WIDE]| load_u16_as_i32(simd, &v[half * LANES..]);
-            (wide(p) + wide(m) - wide(c) * 2).store_slice(lanes);
-        }
-        out.extend_from_slice(&lanes);
-    });
-    weighted_last([&plus[..n], &minus[..n], &centre[..n]], [1, 1, -2], out);
+    let rows = [&plus[..n], &minus[..n], &centre[..n]];
+    let [p, m, c] = rows.map(|row| row.as_chunks::<WIDE>().0);
+    let groups = p.iter().zip(m).zip(c).map(|((p, m), c)| [&p[..], m, c]);
+    weighted_rows(rows, groups, [1, 1, -2], out);
 }
 
 /// Feature rows take 16 samples a step.
 const WIDE: usize = 2 * LANES;
 
-/// Appends to `out` `Σ weights[k] · rows[k][x]` of the samples of the equal
-/// rows that the whole groups of 16 do not cover, from a final group
-/// ([`last_group`]) of its own dispatch.
-fn weighted_last<const K: usize>(rows: [&[u16]; K], weights: [i32; K], out: &mut Vec<i32>) {
+/// `Σ weights[k] · rows[k][x]` of each sample `x` of the equal `rows` into
+/// `out`: the whole `groups` of 16 samples, then a final group
+/// ([`last_group`]) that replaces the values it overlaps with equal ones.
+#[inline]
+fn weighted_rows<'a, const K: usize>(
+    rows: [&[u16]; K],
+    groups: impl Iterator<Item = [&'a [u16]; K]>,
+    weights: [i32; K],
+    out: &mut Vec<i32>,
+) {
     let n = rows[0].len();
-    let fresh = n % WIDE;
-    if fresh == 0 {
-        return;
-    }
-    if n > WIDE {
-        let lanes = weighted_group(rows.map(|row| &row[n - WIDE..]), weights);
-        out.truncate(n - WIDE);
-        out.extend_from_slice(&lanes);
-    } else {
-        let pads = rows.map(|row| *last_group(row, &mut [0; WIDE]));
-        let lanes = weighted_group(pads.each_ref().map(|pad| &pad[..]), weights);
-        out.extend_from_slice(&lanes[WIDE - fresh..]);
-    }
+    out.clear();
+    out.reserve(n);
+    dispatch!(Level::baseline(), simd => {
+        for groups in groups {
+            out.extend_from_slice(&weighted_group(simd, groups, 0, weights));
+        }
+        if n > WIDE && !n.is_multiple_of(WIDE) {
+            let lanes = weighted_group(simd, rows, n - WIDE, weights);
+            out.truncate(n - WIDE);
+            out.extend_from_slice(&lanes);
+        } else if n < WIDE {
+            let pads = rows.map(|row| *last_group(row, &mut [0; WIDE]));
+            let lanes = weighted_group(simd, pads.each_ref().map(|pad| &pad[..]), 0, weights);
+            out.extend_from_slice(&lanes[WIDE - n..]);
+        }
+    });
 }
 
-/// `Σ weights[k] · groups[k][x]` of 16 samples.
-fn weighted_group<const K: usize>(groups: [&[u16]; K], weights: [i32; K]) -> [i32; WIDE] {
-    dispatch!(Level::baseline(), simd => {
-        let mut lanes = [0; WIDE];
-        for half in [0, LANES] {
-            let mut sum = i32x8::splat(simd, 0);
-            for k in 0..K {
-                sum += load_u16_as_i32(simd, &groups[k][half..]) * weights[k];
-            }
-            sum.store_slice(&mut lanes[half..half + LANES]);
+/// [`weighted_rows`] of the 16 samples from `at` of `groups`.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn weighted_group<S: Simd, const K: usize>(
+    simd: S,
+    groups: [&[u16]; K],
+    at: usize,
+    weights: [i32; K],
+) -> [i32; WIDE] {
+    let mut lanes = [0; WIDE];
+    for half in [0, LANES] {
+        let mut sum = i32x8::splat(simd, 0);
+        for k in 0..K {
+            sum += load_u16_as_i32(simd, &groups[k][at + half..]) * weights[k];
         }
-        lanes
-    })
+        sum.store_slice(&mut lanes[half..half + LANES]);
+    }
+    lanes
 }
 
 #[cfg(test)]
@@ -390,19 +431,10 @@ fn pair_features_scalar(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut V
 /// `a - b` per sample into `out`, the length of the shorter input.
 pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
     let n = a.len().min(b.len());
-    out.clear();
-    out.reserve(n);
-    let (a, b) = (&a[..n], &b[..n]);
-    let (a_groups, b_groups) = (a.as_chunks::<WIDE>().0, b.as_chunks::<WIDE>().0);
-    dispatch!(Level::baseline(), simd => for (a, b) in a_groups.iter().zip(b_groups) {
-        let mut lanes = [0; WIDE];
-        for (half, lanes) in lanes.chunks_exact_mut(LANES).enumerate() {
-            let wide = |v: &[u16; WIDE]| load_u16_as_i32(simd, &v[half * LANES..]);
-            (wide(a) - wide(b)).store_slice(lanes);
-        }
-        out.extend_from_slice(&lanes);
-    });
-    weighted_last([a, b], [1, -1], out);
+    let rows = [&a[..n], &b[..n]];
+    let [a, b] = rows.map(|row| row.as_chunks::<WIDE>().0);
+    let groups = a.iter().zip(b).map(|(a, b)| [&a[..], b]);
+    weighted_rows(rows, groups, [1, -1], out);
 }
 
 #[cfg(test)]

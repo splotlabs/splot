@@ -133,14 +133,10 @@ pub(crate) fn accumulate_simd<const N: usize>(
     dispatch!(Level::baseline(), simd => {
         accumulate_kernel(simd, row, quant_step, band_shift, stats);
     });
-    if !row.len().is_multiple_of(LANES) {
-        dispatch!(Level::baseline(), simd => {
-            accumulate_last(simd, row, quant_step, band_shift, stats);
-        });
-    }
 }
 
-/// The whole groups of [`accumulate_simd`].
+/// [`accumulate_simd`] in groups of 16 samples. A final group adds only the
+/// lanes no earlier group took.
 #[inline]
 fn accumulate_kernel<S: Simd, const N: usize>(
     simd: S,
@@ -162,19 +158,9 @@ fn accumulate_kernel<S: Simd, const N: usize>(
         }
         x += LANES;
     }
-}
-
-/// The final group of [`accumulate_simd`], whose lanes an earlier group
-/// took add nothing.
-#[inline]
-fn accumulate_last<S: Simd, const N: usize>(
-    simd: S,
-    row: CcsoRow<'_>,
-    quant_step: u16,
-    band_shift: u32,
-    stats: &mut CcsoStats<N>,
-) {
-    let len = row.len();
+    if len.is_multiple_of(LANES) {
+        return;
+    }
     let group = |samples: &[u16]| {
         u16x16::load_array_ref(simd, last_group(&samples[..len], &mut [0; LANES]))
     };

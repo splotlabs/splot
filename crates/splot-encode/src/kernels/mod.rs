@@ -104,8 +104,8 @@ fn fresh_lanes<T: Copy + Default + core::ops::Not<Output = T>, const N: usize>(
     })
 }
 
-/// Copies `src` into `dst` of the same length, below 32, with two fixed-size
-/// moves that overlap, so no length reaches a library copy.
+/// Copies `src` into `dst` of the same length; below 32 values with two
+/// fixed-size moves that overlap, so a short row reaches no library copy.
 #[inline(always)]
 fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
     #[expect(
@@ -123,9 +123,10 @@ fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
             }
         }
     }
-    debug_assert!(dst.len() == src.len() && src.len() < 32);
+    debug_assert_eq!(dst.len(), src.len());
     match src.len() {
-        16.. => moves::<T, 16>(dst, src),
+        32.. => dst.copy_from_slice(src),
+        16..32 => moves::<T, 16>(dst, src),
         8..16 => moves::<T, 8>(dst, src),
         4..8 => moves::<T, 4>(dst, src),
         2..4 => moves::<T, 2>(dst, src),

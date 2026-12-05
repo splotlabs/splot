@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn simd_matches_scalar_at_every_tail_length() {
-        for bits in [8u32, 10] {
+        for bits in [8u32, 10, 12] {
             let max = ((1u32 << bits) - 1) as u16;
             for len in tail_lengths(LANES) {
                 let lr = test_samples(len, bits, 1);

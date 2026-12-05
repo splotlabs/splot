@@ -37,47 +37,35 @@ pub(crate) fn downsample_scalar(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out:
     }
 }
 
-/// [`downsample_scalar`] in eight lanes. The groups whose columns lie inside
-/// every row run in one dispatch; the first group, any group whose columns
-/// leave a row (read clamped from a copy) and a final group that overlaps the
-/// one before it run in a second.
+/// [`downsample_scalar`] in eight lanes. A group whose columns leave a row
+/// reads them clamped from a copy, and a final group overlaps the one before
+/// it.
 pub(crate) fn downsample_simd(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
-    let len = rows.iter().map(|row| row.len()).min().unwrap_or(0);
-    let n = out.len();
-    let mut i = LANES;
-    dispatch!(Level::baseline(), simd => {
-        while i + LANES <= n && 2 * i + WINDOW - 1 <= len {
-            group(simd, weights, rows, 2 * i - 1).store_slice(&mut out[i..i + LANES]);
-            i += LANES;
-        }
-    });
-    dispatch!(Level::baseline(), simd => downsample_edges(simd, weights, rows, out, i));
+    dispatch!(Level::baseline(), simd => downsample_kernel(simd, weights, rows, out));
 }
 
-/// The outputs of [`downsample_simd`] outside the groups before `from`
-/// that its first dispatch took.
 #[inline]
-fn downsample_edges<S: Simd>(
+fn downsample_kernel<S: Simd>(
     simd: S,
     weights: &[[i32; 3]; 3],
     rows: [&[u16]; 3],
     out: &mut [i32],
-    mut from: usize,
 ) {
     let len = rows.iter().map(|row| row.len()).min().unwrap_or(0);
     let n = out.len();
-    if n < LANES {
-        let lanes: [i32; LANES] = group_at(simd, weights, rows, len, 0).into();
-        copy_short(out, &lanes[..n]);
+    let mut i = 0;
+    while i + LANES <= n {
+        group_at(simd, weights, rows, len, i).store_slice(&mut out[i..i + LANES]);
+        i += LANES;
+    }
+    if n.is_multiple_of(LANES) {
         return;
     }
-    group_at(simd, weights, rows, len, 0).store_slice(&mut out[..LANES]);
-    while from + LANES <= n {
-        group_at(simd, weights, rows, len, from).store_slice(&mut out[from..from + LANES]);
-        from += LANES;
-    }
-    if !n.is_multiple_of(LANES) {
+    if n > LANES {
         store_last(out, &group_at(simd, weights, rows, len, n - LANES).into());
+    } else {
+        let lanes: [i32; LANES] = group_at(simd, weights, rows, len, 0).into();
+        copy_short(out, &lanes[..n]);
     }
 }
 
