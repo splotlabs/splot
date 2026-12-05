@@ -27,14 +27,11 @@ use splot_recon::{
     BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
 
-use crate::bru::{
-    BruPrepared, apply_bru_tile_actives, commit_bru_inactive, non_active_decision,
-    prepare_bru_frame,
-};
+use crate::bru::{self, BruPrepared};
 use crate::cfl_filter::cfl_ds_filter;
 use crate::config::{Config, TileLayout};
-use crate::content::{content_obus, pre_sequence_obus};
 use crate::encoder::{CodedFrame, FrameCoder};
+pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 pub(crate) use crate::frame::visible_planes;
@@ -310,14 +307,18 @@ impl IntraFrameCoder {
     #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Result<Self> {
         let [normal, screen] = config.validated_presets(|_, _| {})?;
-        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen))
+        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
     /// temporal layers, implicit output or extended SDP, and no GDF in a frame
     /// inside one GDF block (`GDF_MIN_SIZE` 128): § 5.18.7.9 infers
     /// `gdf_frame_enable = 1` and codes no `gdf_per_block` there.
-    fn stream_params(config: &Config, preset: &PresetParams) -> Result<EncoderStreamParams> {
+    fn stream_params(
+        config: &Config,
+        preset: &PresetParams,
+        seq_id: u8,
+    ) -> Result<EncoderStreamParams> {
         let mut params = EncoderStreamParams {
             width: config.width,
             height: config.height,
@@ -438,6 +439,7 @@ impl IntraFrameCoder {
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
                 bru: config.bru,
+                seq_header_id: seq_id,
                 ..EncoderToolFlags::default()
             },
         };
@@ -462,22 +464,23 @@ impl IntraFrameCoder {
     fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
         let screen = (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
             .then(|| config.preset.screen_params());
-        Self::from_presets(config, preset, screen)
+        Self::from_presets(config, preset, screen, 0)
     }
 
     pub(crate) fn from_presets(
         config: &Config,
         preset: &PresetParams,
         screen: Option<&PresetParams>,
+        seq_header_id: u8,
     ) -> Result<Self> {
-        let params = Self::stream_params(config, preset)?;
+        let params = Self::stream_params(config, preset, seq_header_id)?;
         let (sequence, view, references) = sequence_state(&params)?;
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let lcr_mode = preset
             .layer_records
             .max(u8::from(config.embedded_layers > 1));
         let pre_seq_obus = if config.atlas || lcr_mode > 0 {
-            pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
+            crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
         } else {
             Vec::new()
         };
@@ -490,7 +493,7 @@ impl IntraFrameCoder {
             pre_seq_obus,
             xlayer,
             atlas: config.atlas,
-            content_obus: content_obus(config, xlayer)?,
+            content_obus: crate::content::content_obus(config, xlayer, seq_header_id)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
@@ -579,7 +582,12 @@ impl FrameCoder for IntraFrameCoder {
         }
         if let Some(inactive) = frame.bru_inactive.take() {
             let hash = self.frame_hash_obu(&frame.recon, inactive.2)?;
-            return commit_bru_inactive(&mut self.references, &mut self.slot_hash, inactive, &hash);
+            return bru::commit_bru_inactive(
+                &mut self.references,
+                &mut self.slot_hash,
+                inactive,
+                &hash,
+            );
         }
         let (core, recon, initial, cdfs, ccso_blocks, layers) =
             frame.reference.take().ok_or(Error::Unsupported {
@@ -726,17 +734,17 @@ impl FrameCoder for IntraFrameCoder {
 
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
-    let params = IntraFrameCoder::stream_params(config, preset)?;
+    let params = IntraFrameCoder::stream_params(config, preset, 0)?;
     let (sequence, view) = sequence_view(&params)?;
     let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
     let lcr_mode = preset
         .layer_records
         .max(u8::from(config.embedded_layers > 1));
     if config.atlas || lcr_mode > 0 {
-        pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
+        crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
     }
     frame_tiles(config, preset, (&params, &view))?;
-    content_obus(config, xlayer)?;
+    crate::content::content_obus(config, xlayer, 0)?;
     Ok(())
 }
 
@@ -758,6 +766,12 @@ fn sequence_state(
 }
 
 impl IntraFrameCoder {
+    pub(crate) fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
+        self.decoded_frames = next_frame;
+        self.random_access = next_frame;
+        self.presentation = crate::content::PresentationClock::at(display_index);
+    }
+
     /// Rebuilds the sequence with `tools`; call it before the first frame.
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {
@@ -768,8 +782,12 @@ impl IntraFrameCoder {
                 .layer_records
                 .max(u8::from(self.params.tools.max_mlayer_id.get() > 0));
             if self.atlas || lcr_mode > 0 {
-                self.pre_seq_obus =
-                    pre_sequence_obus(self.atlas, lcr_mode, &self.sequence, self.xlayer)?;
+                self.pre_seq_obus = crate::content::pre_sequence_obus(
+                    self.atlas,
+                    lcr_mode,
+                    &self.sequence,
+                    self.xlayer,
+                )?;
             }
         }
         Ok(())
@@ -1104,7 +1122,7 @@ impl IntraFrameCoder {
             }
         }
         let (bru_params, bru_modes) = if self.params.tools.bru {
-            match prepare_bru_frame(self, source, plan, qindex, &mut tools, &key_obus)? {
+            match bru::prepare_bru_frame(self, source, plan, qindex, &mut tools, &key_obus)? {
                 BruPrepared::Inactive(coded) => return Ok(*coded),
                 BruPrepared::Code { params, modes } => (params, modes),
             }
@@ -1134,7 +1152,7 @@ impl IntraFrameCoder {
             .map_err(coding("tile setup"))?;
         let bru_tile_active = bru_modes
             .as_ref()
-            .map(|(modes, cols)| apply_bru_tile_actives(&mut writers, modes, *cols));
+            .map(|(modes, cols)| bru::apply_bru_tile_actives(&mut writers, modes, *cols));
         let first = writers.first().ok_or(Error::Unsupported {
             what: "a frame without tiles",
         })?;
@@ -1206,7 +1224,7 @@ impl IntraFrameCoder {
                 .and_then(|(modes, _)| modes.get(index).copied());
             if let Some(mode) = bru_mode.filter(|&mode| mode != BruMode::Active) {
                 self.progress.superblock(superblocks);
-                return Ok((non_active_decision(mode), None));
+                return Ok((bru::non_active_decision(mode), None));
             }
             let segment = segments.get(index).copied();
             let (lambda, target, block_qindex) = match (sb_quant.get(index), segment) {
@@ -1616,15 +1634,6 @@ pub(crate) fn map_tiles<T: Send, R: Send>(
             .into_iter()
             .collect(),
         None => items.into_iter().map(f).collect(),
-    }
-}
-
-pub(crate) fn coding<E: std::error::Error + Send + Sync + 'static>(
-    stage: &'static str,
-) -> impl FnOnce(E) -> Error {
-    move |source| Error::Coding {
-        stage,
-        source: Box::new(source),
     }
 }
 

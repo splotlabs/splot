@@ -462,7 +462,7 @@ fn show_existing_frame_obu_parses_complete() {
 /// (§ 5.18.2).
 #[test]
 fn multi_frame_header_obu_and_references_parse_back() {
-    let obu = encode_multi_frame_header_obu(ExtendedLayerId::BASE).unwrap();
+    let obu = encode_multi_frame_header_obu(ExtendedLayerId::BASE, 0).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
     assert_eq!(parsed.obus.len(), 1);

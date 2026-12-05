@@ -51,6 +51,7 @@ mod lookahead;
 mod loop_filter;
 mod mode_decision;
 mod motion_search;
+pub mod mux;
 mod padded_source;
 mod palette;
 pub mod preset;
@@ -84,6 +85,7 @@ pub use content::{
 pub use encoder::{Encoder, Packet, StatsSink};
 pub use error::{Error, Result};
 pub use frame::SourceFrame;
+pub use mux::{MuxOptions, MuxStream, mux_streams};
 pub use preset::{PRESETS, Preset, PresetError, PresetParams};
 pub use progress::Progress;
 pub use rate_control::{
