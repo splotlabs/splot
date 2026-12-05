@@ -144,30 +144,53 @@ impl ValidatorContext {
         let Some(boundary) = boundary else {
             return;
         };
-        let key = (
-            obu.header.extended_layer_id,
-            obu.header.embedded_layer_id,
-            obu.header.temporal_layer_id,
-        );
+        let xlayer = obu.header.extended_layer_id;
+        let x = usize::from(xlayer.get());
+        let m = usize::from(obu.header.embedded_layer_id.get());
+        let t = usize::from(obu.header.temporal_layer_id.get());
 
         let is_tile_group = obu.header.obu_type.is_tile_group();
         match boundary {
             FrameBoundary::OpensNewUnit => {
-                self.frame_header_copy_record.remove(&key);
+                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut() {
+                    layer[m][t] = None;
+                }
                 if is_tile_group && let Some(recorded) = Self::record_first_frame_header(obu, core)
                 {
-                    self.frame_header_copy_record.insert(key, recorded);
+                    self.frame_header_copy_xlayers.insert(xlayer);
+                    self.frame_header_copy_record[x].get_or_insert_default()[m][t] = Some(recorded);
                 }
             }
             FrameBoundary::ContinuesUnit => {
-                if is_tile_group && let Some(recorded) = self.frame_header_copy_record.get(&key) {
+                if is_tile_group
+                    && let Some(recorded) = self.frame_header_copy_record[x]
+                        .as_deref()
+                        .and_then(|layer| layer[m][t].as_ref())
+                {
                     check_frame_header_copy(obu, recorded, report);
                 }
             }
             FrameBoundary::Ambiguous => {
-                self.frame_header_copy_record.remove(&key);
+                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut() {
+                    layer[m][t] = None;
+                }
             }
         }
+    }
+
+    pub(super) fn clear_frame_header_copy_records(&mut self) {
+        for xlayer in self.frame_header_copy_xlayers.iter() {
+            if let Some(layer) =
+                self.frame_header_copy_record[usize::from(xlayer.get())].as_deref_mut()
+            {
+                for row in layer.iter_mut() {
+                    for slot in row.iter_mut() {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        self.frame_header_copy_xlayers.clear();
     }
 
     pub(super) fn record_first_frame_header(

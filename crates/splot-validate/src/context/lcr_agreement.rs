@@ -79,9 +79,8 @@ impl ValidatorContext {
         boundary_tu_index: u64,
     ) -> Option<(u8, &GlobalLcrRecord)> {
         self.activated_global_lcr_where(|xlayer, _record| {
-            self.frame_confirmed_activation_tu
-                .get(&xlayer)
-                .is_some_and(|&tu| tu == boundary_tu_index)
+            self.frame_confirmed_activation_tu[usize::from(xlayer.get())]
+                .is_some_and(|tu| tu == boundary_tu_index)
         })
     }
 
@@ -96,7 +95,7 @@ impl ValidatorContext {
         &self,
         accept: impl Fn(ExtendedLayerId, &GlobalLcrRecord) -> bool,
     ) -> Option<(u8, &GlobalLcrRecord)> {
-        for &xlayer in &self.frame_confirmed_xlayers {
+        for xlayer in self.frame_confirmed_xlayers.iter() {
             let Some((seq_header_id, _)) = self.agreement_activation_for(xlayer) else {
                 continue;
             };
@@ -189,7 +188,7 @@ impl ValidatorContext {
             .filter_map(|(active, xlayer)| {
                 let active = active.as_ref()?;
                 (active.activation_tu >= start
-                    && declared.is_none_or(|msdo| msdo.ceilings.contains_key(&xlayer)))
+                    && declared.is_none_or(|msdo| msdo.ceilings[usize::from(xlayer)].is_some()))
                 .then_some((xlayer, active))
             });
         let Some((expected, offset)) = active_in_group
@@ -273,7 +272,11 @@ impl ValidatorContext {
         }
 
         for sub in &msdo.sub_streams {
-            if !global.xlayer_ids.contains(&sub.sub_xlayer_id) {
+            if sub.sub_xlayer_id >= 32
+                || !global
+                    .xlayer_ids
+                    .contains(ExtendedLayerId::from_bits(sub.sub_xlayer_id))
+            {
                 self.push_lcr_agreement(
                     "lcr/msdo-sub-xlayer-not-in-lcr",
                     global_id,
@@ -434,7 +437,11 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         for sub in &msdo.sub_streams {
-            let Some(ptl) = global.seq_ptl_by_xlayer.get(&sub.sub_xlayer_id) else {
+            let Some(ptl) = global
+                .seq_ptl_by_xlayer
+                .get(usize::from(sub.sub_xlayer_id))
+                .and_then(Option::as_ref)
+            else {
                 continue;
             };
             if sub.max_profile != ptl.seq_profile_idc
@@ -491,7 +498,7 @@ impl ValidatorContext {
             return;
         }
         let xlayers = self.frame_confirmed_xlayers_in_current_cmvs();
-        for xlayer in xlayers {
+        for xlayer in xlayers.iter() {
             let Some((seq_header_id, general)) = self.active_general_for(xlayer) else {
                 continue;
             };
@@ -606,7 +613,11 @@ impl ValidatorContext {
                     .global_lcr_embedded
                     .get(&(seq_lcr_id, xlayer))
                     .cloned(),
-                global_record: self.global_lcr_records.get(&seq_lcr_id).cloned(),
+                global_record: self
+                    .global_lcr_records
+                    .get(usize::from(seq_lcr_id))
+                    .and_then(Option::as_ref)
+                    .cloned(),
                 ptl: self.hls.global_lcr_ptl.get(&(seq_lcr_id, xlayer)).copied(),
                 rep_info: self
                     .hls

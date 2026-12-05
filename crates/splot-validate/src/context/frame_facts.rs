@@ -156,12 +156,11 @@ impl ValidatorContext {
     /// AV2 § 5.18.2 makes every single-picture frame an immediate output frame; a bridge in
     /// a video sequence remains the § 7.3.4 non-output bridge form.
     fn bridge_output_class(&self, obu: &ObuEnvelope<'_>) -> Option<bool> {
-        let seq_id = self
-            .active_sequence_by_xlayer
-            .get(&obu.header.extended_layer_id)?;
+        let seq_id =
+            self.active_sequence_by_xlayer[usize::from(obu.header.extended_layer_id.get())]?;
         let seq = self
             .hls
-            .sequence_header(obu.header.extended_layer_id, *seq_id)?;
+            .sequence_header(obu.header.extended_layer_id, seq_id)?;
         Some(seq.general.single_picture_header_flag)
     }
 
@@ -230,15 +229,14 @@ impl ValidatorContext {
         let (flag_output, order_hint, bits) = match core {
             Some(core) => {
                 let flag_output = core_output_class(Some(core));
-                let bits = self
-                    .active_sequence_by_xlayer
-                    .get(&obu.header.extended_layer_id)
-                    .and_then(|seq_id| {
-                        self.hls
-                            .sequence_header(obu.header.extended_layer_id, *seq_id)
-                    })
-                    .and_then(|seq| seq.inter.as_ref())
-                    .map(|inter| u32::from(inter.order_hint_bits));
+                let bits = self.active_sequence_by_xlayer
+                    [usize::from(obu.header.extended_layer_id.get())]
+                .and_then(|seq_id| {
+                    self.hls
+                        .sequence_header(obu.header.extended_layer_id, seq_id)
+                })
+                .and_then(|seq| seq.inter.as_ref())
+                .map(|inter| u32::from(inter.order_hint_bits));
                 (flag_output, core.order_hint_lsb, bits)
             }
             None => (None, None, None),

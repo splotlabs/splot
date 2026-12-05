@@ -157,17 +157,17 @@ impl ValidatorContext {
         let cvs_started = self.cvs.cvs_started(ops.xlayer_id);
         let tu_index = self.cvs.tu_index;
 
-        if ops.ops_cnt > 0 {
-            let ops_explicitly_carries: BTreeSet<u8> = ops
-                .payloads
-                .iter()
-                .filter(|payload| payload.decoder_model_info.is_some())
-                .map(|payload| payload.index)
-                .collect();
+        if ops.ops_cnt > 0 && !self.ops_buffer_delay_sums.is_empty() {
+            let mut explicit_mask = 0u32;
+            for payload in &ops.payloads {
+                if payload.decoder_model_info.is_some() && payload.index < 32 {
+                    explicit_mask |= 1u32 << payload.index;
+                }
+            }
             self.ops_buffer_delay_sums.retain(|key, _| {
                 key.xlayer != ops.xlayer_id
                     || key.ops_id != ops.ops_id
-                    || ops_explicitly_carries.contains(&key.op_index)
+                    || (key.op_index < 32 && (explicit_mask & (1u32 << key.op_index)) != 0)
             });
         }
 
@@ -240,14 +240,15 @@ impl ValidatorContext {
         let Some((seq_header_id, general)) = self.agreement_activation_for(xlayer) else {
             return;
         };
+        let x_idx = usize::from(xlayer.get());
         let Some(info) = general.decoder_model_info else {
-            self.seq_buffer_delay_sums.remove(&xlayer);
+            self.seq_buffer_delay_sums[x_idx] = None;
             return;
         };
         let sum = u64::from(info.decoder_buffer_delay) + u64::from(info.encoder_buffer_delay);
         let cvs_epoch = self.cvs.cvs_generation_epoch(xlayer);
 
-        if let Some(previous) = self.seq_buffer_delay_sums.get(&xlayer)
+        if let Some(previous) = self.seq_buffer_delay_sums[x_idx]
             && previous.cvs_epoch != cvs_epoch
             && previous.sum != sum
         {
@@ -272,14 +273,11 @@ impl ValidatorContext {
             );
         }
 
-        self.seq_buffer_delay_sums.insert(
-            xlayer,
-            SeqBufferDelayBaseline {
-                sum,
-                cvs_epoch,
-                seq_header_id,
-            },
-        );
+        self.seq_buffer_delay_sums[x_idx] = Some(SeqBufferDelayBaseline {
+            sum,
+            cvs_epoch,
+            seq_header_id,
+        });
     }
 
     /// Observes a buffer removal timing OBU. For the OPS-dependent form (§ 5.12,

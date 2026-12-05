@@ -73,7 +73,7 @@ pub struct LayerMetadataTracker {
     active_ci: BTreeMap<ExtendedLayerId, CiEpoch>,
     pending_ci: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), CiLayer>,
     pending_rap: BTreeMap<ExtendedLayerId, Option<Rap>>,
-    seen_frames: BTreeSet<ExtendedLayerId>,
+    seen_frames: XLayerSet,
     tu_index: u64,
     pending: bool,
 }
@@ -96,7 +96,7 @@ impl LayerMetadataTracker {
             active_ci: BTreeMap::new(),
             pending_ci: BTreeMap::new(),
             pending_rap: BTreeMap::new(),
-            seen_frames: BTreeSet::new(),
+            seen_frames: XLayerSet::default(),
             tu_index: 0,
             pending: false,
         }

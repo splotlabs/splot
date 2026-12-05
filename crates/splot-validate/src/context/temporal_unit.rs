@@ -29,7 +29,7 @@ pub(super) struct TemporalUnitState {
     /// is out of order: `obu-order/non-global-hls-before-coded-layer`. Tracking a
     /// *set* (not the last layer alone) catches a reordered header for an earlier
     /// extended layer after a later layer's frame region has begun.
-    pub(super) coded_frame_started_xlayer: BTreeSet<ExtendedLayerId>,
+    pub(super) coded_frame_started_xlayer: XLayerSet,
 }
 
 impl TemporalUnitState {
@@ -237,7 +237,7 @@ impl TemporalUnitState {
                 | ObuType::SequenceHeader
         );
         if is_hls_header {
-            if self.coded_frame_started_xlayer.contains(&xlayer) {
+            if self.coded_frame_started_xlayer.contains(xlayer) {
                 report.push(
                     ordering_error(
                         "obu-order/non-global-hls-before-coded-layer",

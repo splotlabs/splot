@@ -387,7 +387,7 @@ impl ValidatorContext {
             return;
         }
         let xlayers = self.frame_confirmed_xlayers_in_current_cmvs();
-        for xlayer in xlayers {
+        for xlayer in xlayers.iter() {
             self.check_doh_constraint_required(xlayer, options, report);
         }
     }
@@ -491,7 +491,14 @@ impl ValidatorContext {
         };
         let flag = general.monotonic_output_order_flag;
         let mut disagreements = Vec::new();
-        for &other_xlayer in self.active_sequence_by_xlayer.keys() {
+        for (idx, active) in self.active_sequence_by_xlayer.iter().enumerate() {
+            if active.is_none() {
+                continue;
+            }
+            let Ok(x_u8) = u8::try_from(idx) else {
+                continue;
+            };
+            let other_xlayer = ExtendedLayerId::from_bits(x_u8);
             if other_xlayer == xlayer {
                 continue;
             }

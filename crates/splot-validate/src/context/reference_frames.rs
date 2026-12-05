@@ -180,15 +180,14 @@ impl ValidatorContext {
         }
 
         if core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey {
-            let num_ref_frames = self
-                .active_sequence_by_xlayer
-                .get(&obu.header.extended_layer_id)
-                .and_then(|seq_id| {
-                    self.hls
-                        .sequence_header(obu.header.extended_layer_id, *seq_id)
-                })
-                .and_then(|seq| seq.inter.as_ref())
-                .map_or(NUM_REF_FRAMES, |inter| usize::from(inter.num_ref_frames));
+            let num_ref_frames = self.active_sequence_by_xlayer
+                [usize::from(obu.header.extended_layer_id.get())]
+            .and_then(|seq_id| {
+                self.hls
+                    .sequence_header(obu.header.extended_layer_id, seq_id)
+            })
+            .and_then(|seq| seq.inter.as_ref())
+            .map_or(NUM_REF_FRAMES, |inter| usize::from(inter.num_ref_frames));
             return FrameRefUpdate::ClkReset {
                 num_ref_frames,
                 refresh_frame_flags,

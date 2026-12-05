@@ -93,9 +93,11 @@ impl ValidatorContext {
         if prefix.is_key_frame && !xlayer.is_global() {
             self.activate_global_lcr_reference(xlayer, seq_id);
         }
-        let prior_seq = self.active_sequence_by_xlayer.get(&xlayer).copied();
-        let prior_frame_confirmed = self.frame_confirmed_xlayers.contains(&xlayer);
-        let prior_activation_cvs = self.frame_confirmed_activation_cvs.get(&xlayer).copied();
+        let x_idx = usize::from(xlayer.get());
+        let prior_seq = self.active_sequence_by_xlayer[x_idx];
+        let prior_frame_confirmed = self.frame_confirmed_xlayers.contains(xlayer);
+        let prior_activation_cvs =
+            prior_frame_confirmed.then_some(self.frame_confirmed_activation_cvs[x_idx]);
         self.check_single_active_sequence_header(
             obu,
             seq_id,
@@ -106,25 +108,20 @@ impl ValidatorContext {
             report,
         );
 
-        let previous = self.active_sequence_by_xlayer.insert(xlayer, seq_id);
+        let previous = self.active_sequence_by_xlayer[x_idx].replace(seq_id);
         let newly_confirmed = self.frame_confirmed_xlayers.insert(xlayer);
-        self.frame_confirmed_activation_cvs
-            .insert(xlayer, self.cvs.cvs_epoch(xlayer));
-        self.frame_confirmed_activation_tu
-            .insert(xlayer, self.cvs.tu_index);
+        self.frame_confirmed_activation_cvs[x_idx] = self.cvs.cvs_epoch(xlayer);
+        self.frame_confirmed_activation_tu[x_idx] = Some(self.cvs.tu_index);
         if let Some(activated) = self.hls.sequence(xlayer, seq_id) {
             if activated.offset.is_none() {
                 self.sequence_fingerprints
                     .entry((xlayer, seq_id))
                     .or_insert((activated.fingerprint, self.cvs.tu_index));
             }
-            self.frame_confirmed_activated_limits.insert(
-                xlayer,
-                (
-                    activated.header.general.max_tlayer_id,
-                    activated.header.general.max_mlayer_id,
-                ),
-            );
+            self.frame_confirmed_activated_limits[x_idx] = Some((
+                activated.header.general.max_tlayer_id,
+                activated.header.general.max_mlayer_id,
+            ));
         }
         if previous != Some(seq_id) || newly_confirmed {
             self.on_sequence_activation(xlayer, obu.offset, options, report);

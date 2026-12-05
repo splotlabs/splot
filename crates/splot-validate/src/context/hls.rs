@@ -26,9 +26,9 @@ pub(super) struct LayerHls {
 #[derive(Debug, Default)]
 pub(super) struct HlsAvailabilityStore {
     pub(super) layers: [Option<Box<LayerHls>>; GLOBAL_XLAYER_ID.get() as usize + 1],
-    /// `lcr_xlayer_map` of each global LCR, keyed by `lcr_global_config_record_id`,
+    /// `lcr_xlayer_map` of each global LCR, indexed by `lcr_global_config_record_id` (`0..8`),
     /// seen in-band so far (§ 7.3.8.3).
-    pub(super) global_lcr_xlayer_maps: BTreeMap<u8, u32>,
+    pub(super) global_lcr_xlayer_maps: [Option<u32>; 8],
     /// `lcr_local_id` values of local LCRs, keyed by their `obu_xlayer_id`, seen
     /// in-band so far (§ 7.3.8.3).
     pub(super) local_lcr_parents: BTreeMap<(ExtendedLayerId, u8), u8>,
@@ -66,9 +66,9 @@ pub(super) struct HlsAvailabilityStore {
     /// for an xlayer whose global payload carried rep info; a redefinition clears and
     /// re-records this id's entries.
     pub(super) global_lcr_rep_info: BTreeMap<(u8, ExtendedLayerId), LcrRepInfoSnapshot>,
-    /// `(obu_xlayer_id, atlas_segment_id)` of local atlas segment OBUs seen in-band so
-    /// far (§ 7.3.8.4).
-    pub(super) local_atlases: BTreeSet<(ExtendedLayerId, u8)>,
+    /// Bitmask of `atlas_segment_id` (`0..8`) values of local atlas segment OBUs seen
+    /// in-band per `obu_xlayer_id` (§ 7.3.8.4).
+    pub(super) local_atlases: [u8; 32],
 }
 
 /// How a referenced HLS object resolves against available objects (AV2 § 7.3.8).
@@ -199,13 +199,18 @@ impl HlsAvailabilityStore {
     /// as available in-band (AV2 § 7.3.8.3). A redefinition overwrites the map but
     /// keeps the id available, preserving monotonic availability.
     pub(super) fn record_global_lcr(&mut self, global_id: u8, xlayer_map: u32) {
-        self.global_lcr_xlayer_maps.insert(global_id, xlayer_map);
+        if let Some(slot) = self.global_lcr_xlayer_maps.get_mut(usize::from(global_id)) {
+            *slot = Some(xlayer_map);
+        }
     }
 
     /// Returns the `lcr_xlayer_map` of the available global LCR with
     /// `lcr_global_config_record_id == global_id`, if any (AV2 § 7.3.8.3).
     pub(super) fn global_lcr_xlayer_map(&self, global_id: u8) -> Option<u32> {
-        self.global_lcr_xlayer_maps.get(&global_id).copied()
+        self.global_lcr_xlayer_maps
+            .get(usize::from(global_id))
+            .copied()
+            .flatten()
     }
 
     /// Records a local LCR (by `obu_xlayer_id` and `lcr_local_id`) as available in-band
@@ -260,13 +265,15 @@ impl HlsAvailabilityStore {
     /// Records a local atlas segment OBU (by `obu_xlayer_id` and `atlas_segment_id`)
     /// as available in-band (AV2 § 7.3.8.4).
     pub(super) fn record_local_atlas(&mut self, xlayer: ExtendedLayerId, atlas_id: u8) {
-        self.local_atlases.insert((xlayer, atlas_id));
+        if atlas_id < 8 {
+            self.local_atlases[usize::from(xlayer.get())] |= 1u8 << atlas_id;
+        }
     }
 
     /// Returns `true` if a local atlas segment OBU with `atlas_segment_id == atlas_id`
     /// is available in the extended layer `xlayer` (AV2 § 7.3.8.4).
     pub(super) fn has_local_atlas(&self, xlayer: ExtendedLayerId, atlas_id: u8) -> bool {
-        self.local_atlases.contains(&(xlayer, atlas_id))
+        atlas_id < 8 && (self.local_atlases[usize::from(xlayer.get())] & (1u8 << atlas_id)) != 0
     }
 }
 

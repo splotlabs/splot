@@ -42,7 +42,7 @@ pub(super) struct CvsTracker {
     pub(super) tu_index: u64,
     /// For each extended layer, the temporal unit in which its most recent coded
     /// video sequence started (§ 7.3.6 CLK boundary events).
-    pub(super) cvs_started_in_tu: BTreeMap<ExtendedLayerId, u64>,
+    pub(super) cvs_started_in_tu: [Option<u64>; 32],
     /// Monotonic count of coded-video-sequence starts across the whole bitstream,
     /// incremented once per § 7.3.6 CLK boundary event (idempotent within a temporal
     /// unit). A global (`GLOBAL_XLAYER_ID`) scope, which spans the whole multistream
@@ -52,9 +52,9 @@ pub(super) struct CvsTracker {
     /// it only adds boundaries, never removes one). See [`CvsTracker::cvs_generation_epoch`].
     pub(super) cvs_generation: u64,
     /// For each extended layer, the [`CvsTracker::cvs_generation`] value at which its
-    /// most recent coded video sequence started — the per-layer CVS epoch used to
-    /// scope the § 6.10.5 buffer-delay sum-constancy comparison.
-    pub(super) cvs_generation_for: BTreeMap<ExtendedLayerId, u64>,
+    /// most recent coded video sequence started (0 before any CLK) — the per-layer CVS
+    /// epoch used to scope the § 6.10.5 buffer-delay sum-constancy comparison.
+    pub(super) cvs_generation_for: [u64; 32],
     /// Deferred cross-temporal-unit CVS-scoped diagnostics, tagged with the extended
     /// layer that scopes the comparison; flushed when the temporal unit completes. Each
     /// entry may carry an optional `on_drop` replacement diagnostic emitted in place of
@@ -125,11 +125,12 @@ impl CvsTracker {
     /// boundary, so every entry present here is necessarily tagged to this temporal unit.
     /// Idempotent within a temporal unit.
     pub(super) fn start_cvs(&mut self, xlayer: ExtendedLayerId, report: &mut ValidationReport) {
-        if self.cvs_started_in_tu.get(&xlayer) != Some(&self.tu_index) {
+        let idx = usize::from(xlayer.get());
+        if self.cvs_started_in_tu[idx] != Some(self.tu_index) {
             self.cvs_generation += 1;
-            self.cvs_generation_for.insert(xlayer, self.cvs_generation);
+            self.cvs_generation_for[idx] = self.cvs_generation;
         }
-        self.cvs_started_in_tu.insert(xlayer, self.tu_index);
+        self.cvs_started_in_tu[idx] = Some(self.tu_index);
         for entry in self
             .pending_cross_tu
             .extract_if(.., |entry| entry.xlayer == xlayer)
@@ -153,7 +154,7 @@ impl CvsTracker {
     /// across a first-temporal-unit CLK is correctly treated as a new coded video
     /// sequence.
     pub(super) fn cvs_epoch(&self, xlayer: ExtendedLayerId) -> Option<u64> {
-        self.cvs_started_in_tu.get(&xlayer).copied()
+        self.cvs_started_in_tu[usize::from(xlayer.get())]
     }
 
     /// The generation-counter CVS epoch scoping the § 6.10.5 / § 6.4.13 buffer-delay
@@ -167,7 +168,7 @@ impl CvsTracker {
         if xlayer.is_global() {
             self.cvs_generation
         } else {
-            self.cvs_generation_for.get(&xlayer).copied().unwrap_or(0)
+            self.cvs_generation_for[usize::from(xlayer.get())]
         }
     }
 
@@ -270,15 +271,18 @@ impl CvsTracker {
     /// as any extended layer having done so (documented approximation, sound: it only
     /// drops comparisons).
     pub(super) fn flush_completed_tu(&mut self, report: &mut ValidationReport) {
+        if self.pending_cross_tu.is_empty() {
+            return;
+        }
         let tu_index = self.tu_index;
-        let any_started_this_tu = self.cvs_started_in_tu.values().any(|&tu| tu == tu_index);
+        let any_started_this_tu = self.cvs_started_in_tu.contains(&Some(tu_index));
         for entry in std::mem::take(&mut self.pending_cross_tu) {
             match entry.polarity {
                 PendingPolarity::CvsScoped => {
                     let started_this_tu = if entry.xlayer.is_global() {
                         any_started_this_tu
                     } else {
-                        self.cvs_started_in_tu.get(&entry.xlayer) == Some(&tu_index)
+                        self.cvs_started_in_tu[usize::from(entry.xlayer.get())] == Some(tu_index)
                     };
                     if started_this_tu {
                         if let Some(replacement) = entry.on_drop {
@@ -372,7 +376,7 @@ impl ValidatorContext {
             self.complete_rap_replay_tu(completed_tu_index, options, report);
             self.frames_seen_in_tu.clear();
             self.frame_unit.reset_temporal_unit(report);
-            self.frame_header_copy_record.clear();
+            self.clear_frame_header_copy_records();
             self.celu.set_doh_flag_active(
                 self.doh_constraint_flag_active_for_completed_tu(cmvs_window_before_completion),
             );
@@ -420,7 +424,7 @@ impl ValidatorContext {
     ) {
         self.cvs.start_cvs(xlayer, report);
         let tu_index = self.cvs.tu_index;
-        let ci_state = self.ci_first_celu.entry(xlayer).or_default();
+        let ci_state = self.ci_first_celu[usize::from(xlayer.get())].get_or_insert_default();
         if ci_state.first_celu_tu != Some(tu_index) {
             *ci_state = CiFirstCeluState {
                 first_celu_tu: Some(tu_index),
@@ -449,8 +453,7 @@ impl ValidatorContext {
         self.hdr_baselines.retain(|record| {
             !record.association.touches_xlayer(xlayer) || record.tu_index >= tu_index
         });
-        self.embedded_layer_first_picture_seen
-            .retain(|(record_xlayer, _), _| *record_xlayer != xlayer);
+        self.embedded_layer_first_picture_seen[usize::from(xlayer.get())] = [None; 8];
         self.distinct_mlayer.reset_cvs(xlayer, tu_index);
     }
 }

@@ -13,17 +13,17 @@ use super::*;
 /// the full record of whichever global LCR the chain resolved as *activated*.
 #[derive(Debug, Clone)]
 pub(super) struct GlobalLcrRecord {
-    /// `LcrXLayerID[]` = the set-bit indices of `lcr_xlayer_map`, ascending (AV2 § 5.8.1):
+    /// `LcrXLayerID[]` = the set-bit indices (`0..31`) of `lcr_xlayer_map`, ascending (AV2 § 5.8.1):
     /// the § 6.8.2 constraint-2 membership set. Its length is `LcrMaxNumXLayerCount`, the
     /// § 6.8.2 constraint-1 stream count and the Table A.3 extended-layer count.
-    pub(super) xlayer_ids: BTreeSet<u8>,
+    pub(super) xlayer_ids: XLayerSet,
     /// `lcr_aggregate_info()` when `lcr_aggregate_info_present_flag == 1` (§ 6.8.2
     /// constraint 3, lines 1657-1664).
     pub(super) aggregate_info: Option<LcrAggregateInfo>,
     /// `lcr_seq_profile_idc[i]` / `lcr_max_level_idx[i]` / `lcr_tier_flag[i]` indexed by
     /// `obu_xlayer_id` (i), present when `lcr_seq_profile_tier_level_info_present_flag ==
     /// 1` (§ 6.8.2 constraint 4 (the "1." numbered as constraint 4), lines 1666-1671).
-    pub(super) seq_ptl_by_xlayer: BTreeMap<u8, LcrSeqPtl>,
+    pub(super) seq_ptl_by_xlayer: [Option<LcrSeqPtl>; 32],
     /// `lcr_seq_profile_tier_level_info_present_flag`.
     pub(super) seq_ptl_present: bool,
     /// `lcr_doh_constraint_flag` (§ 6.8.2 constraint 5 and the § 6.8.2 DOH requirement,
@@ -405,23 +405,22 @@ impl ValidatorContext {
                     },
                     obu.header.extended_layer_id,
                 );
-                let xlayer_ids: BTreeSet<u8> = (0u8..31)
-                    .filter(|i| info.xlayer_map & (1 << i) != 0)
-                    .collect();
-                let mut seq_ptl_by_xlayer: BTreeMap<u8, LcrSeqPtl> = BTreeMap::new();
+                let xlayer_ids = XLayerSet::from_mask(info.xlayer_map & 0x7FFF_FFFF);
+                let mut seq_ptl_by_xlayer = [None; 32];
                 for ptl in &info.seq_ptl_infos {
-                    seq_ptl_by_xlayer.insert(
-                        ptl.xlayer_id,
-                        LcrSeqPtl {
+                    if let Some(slot) = seq_ptl_by_xlayer.get_mut(usize::from(ptl.xlayer_id)) {
+                        *slot = Some(LcrSeqPtl {
                             seq_profile_idc: ptl.seq_profile_idc.get(),
                             max_level_idx: ptl.max_level_idx,
                             tier_flag: u8::from(ptl.tier_flag),
-                        },
-                    );
+                        });
+                    }
                 }
-                self.global_lcr_records.insert(
-                    info.global_config_record_id,
-                    GlobalLcrRecord {
+                if let Some(slot) = self
+                    .global_lcr_records
+                    .get_mut(usize::from(info.global_config_record_id))
+                {
+                    *slot = Some(GlobalLcrRecord {
                         xlayer_ids,
                         aggregate_info: info.aggregate_info,
                         seq_ptl_by_xlayer,
@@ -429,8 +428,8 @@ impl ValidatorContext {
                         doh_constraint_flag: info.doh_constraint_flag,
                         offset: obu.offset,
                         observed_tu_index: self.cvs.tu_index,
-                    },
-                );
+                    });
+                }
                 self.hls
                     .clear_global_lcr_embedded(info.global_config_record_id);
                 self.hls

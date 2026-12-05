@@ -10,9 +10,9 @@ use super::*;
 /// A sequence activated by substream i belongs to sub_xlayer_id[i].
 #[derive(Debug, Clone)]
 pub(super) struct MsdoSubstreamMax {
-    /// Per-layer ceiling. Duplicate sub_xlayer_id values retain the minimum
-    /// in each PTL dimension: § 6.6 binds every declaration and requires no uniqueness.
-    pub(super) ceilings: BTreeMap<u8, SubStreamCeiling>,
+    /// Per-layer ceiling indexed by `sub_xlayer_id` (`0..32`). Duplicate sub_xlayer_id values
+    /// retain the minimum in each PTL dimension: § 6.6 binds every declaration and requires no uniqueness.
+    pub(super) ceilings: [Option<SubStreamCeiling>; 32],
     /// `multistream_doh_constraint_flag` of the recorded MSDO, for the § 6.6
     /// DOH-constraint requirement (`msdo/doh-constraint-required`).
     pub(super) doh_constraint_flag: bool,
@@ -284,21 +284,23 @@ impl ValidatorContext {
         self.msdo_identity
             .note_msdo(payload_fingerprint(obu.payload), obu.offset);
 
-        let mut ceilings: BTreeMap<u8, SubStreamCeiling> = BTreeMap::new();
+        let mut ceilings: [Option<SubStreamCeiling>; 32] = [None; 32];
         for sub in msdo.sub_streams() {
             let declared = SubStreamCeiling {
                 max_profile: sub.sub_stream_max_profile,
                 max_level: sub.sub_stream_max_level,
                 max_tier: sub.sub_stream_max_tier,
             };
-            ceilings
-                .entry(sub.sub_xlayer_id)
-                .and_modify(|existing| {
-                    existing.max_profile = existing.max_profile.min(declared.max_profile);
-                    existing.max_level = existing.max_level.min(declared.max_level);
-                    existing.max_tier = existing.max_tier.min(declared.max_tier);
-                })
-                .or_insert(declared);
+            if let Some(slot) = ceilings.get_mut(usize::from(sub.sub_xlayer_id)) {
+                match slot {
+                    Some(existing) => {
+                        existing.max_profile = existing.max_profile.min(declared.max_profile);
+                        existing.max_level = existing.max_level.min(declared.max_level);
+                        existing.max_tier = existing.max_tier.min(declared.max_tier);
+                    }
+                    None => *slot = Some(declared),
+                }
+            }
         }
         let aggregate = MsdoAggregate {
             profile_idc: msdo.multistream_profile_idc.get(),
@@ -333,8 +335,7 @@ impl ValidatorContext {
             offset: obu.offset,
         });
 
-        let xlayers: Vec<ExtendedLayerId> = self.frame_confirmed_xlayers.iter().copied().collect();
-        for xlayer in xlayers {
+        for xlayer in self.frame_confirmed_xlayers.iter() {
             self.check_substream_max_ceilings(xlayer, options, report);
         }
     }
@@ -352,13 +353,13 @@ impl ValidatorContext {
         if external_declares_sequence_header(options) {
             return;
         }
-        if !self.frame_confirmed_xlayers.contains(&xlayer) {
+        if !self.frame_confirmed_xlayers.contains(xlayer) {
             return;
         }
         let Some(substream_max) = self.msdo_substream_max.as_ref() else {
             return;
         };
-        let Some(&ceiling) = substream_max.ceilings.get(&xlayer.get()) else {
+        let Some(ceiling) = substream_max.ceilings[usize::from(xlayer.get())] else {
             return;
         };
         let msdo_offset = substream_max.offset;
@@ -451,7 +452,7 @@ impl ValidatorContext {
         if external_declares_sequence_header(options) {
             return;
         }
-        if !self.frame_confirmed_xlayers.contains(&xlayer) {
+        if !self.frame_confirmed_xlayers.contains(xlayer) {
             return;
         }
         let Some(substream_max) = self.msdo_substream_max.as_ref() else {

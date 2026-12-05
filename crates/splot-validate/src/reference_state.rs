@@ -18,8 +18,6 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::MAX_NUM_MLAYERS;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 
-use std::collections::BTreeMap;
-
 /// `NUM_REF_FRAMES` — the number of reference-frame slots (AV2 v1.0.0 § 3, symbol
 /// table mirror `03-symbols.md` :607: "NUM_REF_FRAMES 16"). The § 7.23 loop runs `i`
 /// over `0..NUM_REF_FRAMES`; the active sequence header's `NumRefFrames` (≤ 16) bounds
@@ -236,8 +234,8 @@ impl LayerReferenceState {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ReferenceStateTracker {
     /// Per extended layer, its `NUM_REF_FRAMES`-slot buffer. A layer with no entry has
-    /// an all-[`SlotState::Unknown`] buffer (lazily inserted on first observation).
-    layers: BTreeMap<ExtendedLayerId, LayerReferenceState>,
+    /// an all-[`SlotState::Unknown`] buffer (lazily allocated on first observation).
+    layers: [Option<Box<LayerReferenceState>>; 32],
 }
 
 #[derive(Default)]
@@ -339,7 +337,7 @@ impl ReferenceStateTracker {
     /// frame's facts are known and before any later frame's reference checks consult the
     /// buffer — matching § 7.23's "final step in decoding a frame" ordering.
     pub(crate) fn apply(&mut self, xlayer: ExtendedLayerId, update: &FrameRefUpdate) {
-        let layer = self.layers.entry(xlayer).or_default();
+        let layer = self.layers[usize::from(xlayer.get())].get_or_insert_default();
         match *update {
             FrameRefUpdate::ClkReset {
                 num_ref_frames,
@@ -365,7 +363,7 @@ impl ReferenceStateTracker {
         obu_type: ObuType,
         first_picture_in_tu: bool,
     ) {
-        if let Some(layer) = self.layers.get_mut(&xlayer) {
+        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
             layer.prepare_for_frame(obu_type, first_picture_in_tu);
         }
     }
@@ -378,7 +376,7 @@ impl ReferenceStateTracker {
         first_picture_in_tu: bool,
         refresh_frame_flags: u32,
     ) {
-        if let Some(layer) = self.layers.get_mut(&xlayer) {
+        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
             layer.note_frame(mlayer, obu_type, first_picture_in_tu, refresh_frame_flags);
         }
     }
@@ -396,8 +394,8 @@ impl ReferenceStateTracker {
 
     /// The modeled slots for the layer, empty until a frame establishes its buffer.
     pub(crate) fn layer_slots(&self, xlayer: ExtendedLayerId) -> &[SlotState] {
-        self.layers
-            .get(&xlayer)
+        self.layers[usize::from(xlayer.get())]
+            .as_deref()
             .map_or(&[], |layer| layer.slots.as_slice())
     }
 
@@ -435,7 +433,7 @@ impl ReferenceStateTracker {
         xlayer: ExtendedLayerId,
         scratch: &'a mut ReferenceStateScratch,
     ) -> Option<FrameReferenceStateView<'a>> {
-        let layer = self.layers.get(&xlayer)?;
+        let layer = self.layers[usize::from(xlayer.get())].as_deref()?;
         if layer.slots[..layer.num_ref_frames].contains(&SlotState::Unknown) {
             return None;
         }
@@ -494,7 +492,7 @@ impl ReferenceStateTracker {
     /// Whether no per-layer state has been observed yet.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.layers.is_empty()
+        self.layers.iter().all(Option::is_none)
     }
 }
 

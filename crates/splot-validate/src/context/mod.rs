@@ -54,6 +54,7 @@ use crate::reference_state::{
     FrameRefUpdate, NUM_REF_FRAMES, ReferenceStateScratch, ReferenceStateTracker, SlotFacts,
     SlotState, is_key_or_switch, slot_facts,
 };
+use crate::{MLayerSet, XLayerSet};
 
 mod annex_a_frame_limits;
 mod annex_a_iop;
@@ -126,10 +127,12 @@ pub(super) fn payload_fingerprint(payload: &[u8]) -> u64 {
     hash
 }
 
+type LayerFrameHeaderCopyRecords = [[Option<FrameHeaderCopyRecord>; 4]; 8];
+
 /// Stateful validator data derived from parseable high-level syntax OBUs.
 #[derive(Debug, Default)]
 pub(crate) struct ValidatorContext {
-    active_sequence_by_xlayer: BTreeMap<ExtendedLayerId, SequenceHeaderId>,
+    active_sequence_by_xlayer: [Option<SequenceHeaderId>; 32],
     /// Payload fingerprints for activated sequence headers, keyed by
     /// `(obu_xlayer_id, seq_header_id)`, used to detect non-bit-identical repeats
     /// of an activated sequence header within a coded video sequence (AV2 § 7.3.6).
@@ -167,7 +170,7 @@ pub(crate) struct ValidatorContext {
     /// § 6.4.12 timing, § 7.3.6 stores) deliberately ignores it — an OLK does
     /// not start a new coded video sequence during sequential decoding
     /// (§ 7.4.4).
-    ci_rap_started_in_tu: BTreeMap<ExtendedLayerId, u64>,
+    ci_rap_started_in_tu: [Option<u64>; 32],
     /// The temporal unit in which [`ValidatorContext::repair_post_rap_ci_pairings`]
     /// last ran for each extended layer, so the § 7.3.8.11 RAP re-pair is idempotent
     /// within one temporal unit: a malformed temporal unit carrying two CLK/OLK random
@@ -175,7 +178,7 @@ pub(crate) struct ValidatorContext {
     /// against the same post-epoch CI snapshot and duplicate every repaired diagnostic.
     /// The second CLK/OLK's `observe_ci_rap` keeps the epoch at this temporal unit and
     /// drops nothing new, so the guard short-circuits the redundant re-pair.
-    repaired_post_rap_in_tu: BTreeMap<ExtendedLayerId, u64>,
+    repaired_post_rap_in_tu: [Option<u64>; 32],
     /// Scan-type metadata observations per coded-video-sequence scope, for the
     /// § 6.16.10 Table 6.18 consistency checks; see [`ScanTypeCvsState`]. Scoped to
     /// the coded video sequence via the [`CvsTracker`] CLK hook and flushed at the
@@ -194,7 +197,7 @@ pub(crate) struct ValidatorContext {
     /// global temporal delimiter. Derives the per-extended-layer `FirstPictureInTU`
     /// — "the first frame unit in a coded extended layer unit in a temporal unit"
     /// (AV2 § 6.17.2) — for parsed frame headers (AV2 § 5.18.2 `startCVS`).
-    frames_seen_in_tu: BTreeSet<ExtendedLayerId>,
+    frames_seen_in_tu: XLayerSet,
     /// Already-emitted § 6.10.7 / § 6.8.9 layer-dependency agreement findings, so
     /// the activation-driven re-checks never duplicate a diagnostic for the same
     /// pairing (a different activated sequence header gets a distinct key).
@@ -216,7 +219,7 @@ pub(crate) struct ValidatorContext {
     /// opposed to the first-seen OBU-order fallback. The § 6.10.7 / § 6.8.9
     /// agreement checks treat a fallback activation as decidable only while it
     /// is the sole in-band candidate (see `agreement_activation_for`).
-    frame_confirmed_xlayers: BTreeSet<ExtendedLayerId>,
+    frame_confirmed_xlayers: XLayerSet,
     /// § 6.4.1 LCR-association snapshots keyed by `(xlayer, seq_header_id)`:
     /// the header's `seq_lcr_id` resolved local-first-then-global against the
     /// LCRs present prior to the *latest observation* of that header, with the
@@ -250,14 +253,14 @@ pub(crate) struct ValidatorContext {
     /// sequence: a CLK that starts a new coded video sequence advances the epoch, so a
     /// re-activation across a CLK does not match. `None` is the implicit pre-first-CLK
     /// coded video sequence.
-    frame_confirmed_activation_cvs: BTreeMap<ExtendedLayerId, Option<u64>>,
+    frame_confirmed_activation_cvs: [Option<u64>; 32],
     /// For each extended layer, the [`CvsTracker::tu_index`] of its latest frame-confirmed
     /// sequence-header activation. Scopes the § 6.8.2 LCR DOH loop and the § 6.6 MSDO DOH
     /// loop to only the headers activated within the *current* CMVS window
     /// (`>= cmvs_start_tu_index`): both loops otherwise iterate the whole-history
     /// `frame_confirmed_xlayers` accumulator and would flag a non-monotonic header left
     /// active from an earlier, already-ended coded video sequence outside the current CMVS.
-    frame_confirmed_activation_tu: BTreeMap<ExtendedLayerId, u64>,
+    frame_confirmed_activation_tu: [Option<u64>; 32],
     /// For each extended layer with a frame-confirmed activation, the
     /// `(max_tlayer_id, max_mlayer_id)` of the header *as activated* by the latest
     /// § 5.18.2 `load_sequence_header` (frame-confirmed) path — the in-force activated
@@ -275,7 +278,7 @@ pub(crate) struct ValidatorContext {
     /// limit follows the activation window, not the parse-order live store. A layer with only
     /// the first-seen OBU-order fallback (no frame confirmation) has no entry and falls back to
     /// the live store, preserving the eager pre-frame behavior.
-    frame_confirmed_activated_limits: BTreeMap<ExtendedLayerId, (TemporalLayerId, EmbeddedLayerId)>,
+    frame_confirmed_activated_limits: [Option<(TemporalLayerId, EmbeddedLayerId)>; 32],
     /// Last explicitly signalled `ops_decoder_buffer_delay + ops_encoder_buffer_delay`
     /// sum per `(obu_xlayer_id, ops_id, operating-point index)`, with the CVS epoch and
     /// § 6.10.1 reset generation in which it was observed, for the § 6.10.5
@@ -290,7 +293,7 @@ pub(crate) struct ValidatorContext {
     /// frame-confirmed activations with explicit `seq_decoder_model_info()` populate
     /// this map; fallback-guess activations and headers without decoder-model info do
     /// not participate.
-    seq_buffer_delay_sums: BTreeMap<ExtendedLayerId, SeqBufferDelayBaseline>,
+    seq_buffer_delay_sums: [Option<SeqBufferDelayBaseline>; 32],
     /// Already-emitted Annex A profile/level/tier value-space findings, keyed by
     /// `(xlayer, seq_header_id, cvs_generation_epoch, value_space_fingerprint)`, so the
     /// activation-driven re-checks emit each finding once per activated header per coded
@@ -358,7 +361,7 @@ pub(crate) struct ValidatorContext {
     /// availability and § 6.4.1 association checks; this fuller record is what the § 6.8.2
     /// MSDO↔global-LCR agreement consumes once the chain has resolved an *activated*
     /// global LCR.
-    global_lcr_records: BTreeMap<u8, GlobalLcrRecord>,
+    global_lcr_records: [Option<GlobalLcrRecord>; 8],
     /// Already-emitted § 6.8.2 MSDO↔global-LCR agreement findings, keyed by the resolved
     /// `(global_config_record_id, MSDO/header byte offset, global-LCR byte offset, rule id,
     /// field discriminant)`, so the deferred CMVS-resolution evaluation does not re-emit the
@@ -404,8 +407,8 @@ pub(crate) struct ValidatorContext {
     /// the recorded header can no longer pair until the next [`FrameBoundary::OpensNewUnit`]
     /// re-records. Cleared at each global temporal delimiter (a coded frame does not span
     /// temporal units).
-    frame_header_copy_record:
-        BTreeMap<(ExtendedLayerId, EmbeddedLayerId, TemporalLayerId), FrameHeaderCopyRecord>,
+    frame_header_copy_record: [Option<Box<LayerFrameHeaderCopyRecords>>; 32],
+    frame_header_copy_xlayers: XLayerSet,
     /// Coded-extended-layer-unit constraints (§ 7.3.6) and the § 7.3.7 / § 7.4.6 DOH
     /// OrderHint / OrderHintBits checks; see [`CodedExtendedLayerTracker`]. Sits above
     /// the frame-unit segmenter (keyed per `obu_xlayer_id` across a temporal unit). Reset
@@ -429,7 +432,7 @@ pub(crate) struct ValidatorContext {
     /// repeat-content check defers an earlier-TU baseline. The CLK hook still prunes
     /// the entries for its extended layer at the boundary so a new CVS re-establishes
     /// its own first-picture state.
-    embedded_layer_first_picture_seen: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), u64>,
+    embedded_layer_first_picture_seen: [[Option<u64>; 8]; 32],
     /// Per extended layer, the § 7.3.6 "content interpretation present in any CELU shall also
     /// be present in the first CELU of the sequence" PRESENCE state (mirror lines 560-562,
     /// `07-decoding-process.md#s-7-3-6`). For each extended layer it records the embedded
@@ -440,7 +443,7 @@ pub(crate) struct ValidatorContext {
     /// per coded video sequence in [`Self::start_cvs_for_xlayer`]. The contents-identity half
     /// of the same sentence is owned by `content-interpretation/repeated-ci-not-identical`
     /// (§ 6.14); this state owns only the presence half. See [`CiFirstCeluState`].
-    ci_first_celu: BTreeMap<ExtendedLayerId, CiFirstCeluState>,
+    ci_first_celu: [Option<CiFirstCeluState>; 32],
     /// The `(xlayer, mlayer)` content-interpretation OBUs observed in the CURRENT temporal
     /// unit, each with the byte offset of its first appearance (the diagnostic anchor). Cleared
     /// at every temporal-unit boundary. Resolved against the per-CVS [`Self::ci_first_celu`]
@@ -449,7 +452,8 @@ pub(crate) struct ValidatorContext {
     /// membership is final only once the temporal unit (with any CLK) is complete — the
     /// presence judgment is therefore deferred to the boundary rather than fired eagerly at
     /// CI-observation time. See [`Self::resolve_ci_first_celu_for_tu`].
-    ci_observed_in_tu: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), ByteOffset>,
+    ci_observed_in_tu: [[Option<ByteOffset>; 8]; 32],
+    ci_observed_xlayers: XLayerSet,
     /// The § 7.23 reference-frame buffer state model, per extended layer (see
     /// [`ReferenceStateTracker`]). Updated at each completed frame's coded-frame
     /// boundary from the parsed `refresh_frame_flags` / `OrderHint` / dimensions
@@ -593,8 +597,9 @@ impl ValidatorContext {
             );
             if !obu.header.extended_layer_id.is_global() {
                 self.embedded_layer_first_picture_seen
-                    .entry((obu.header.extended_layer_id, obu.header.embedded_layer_id))
-                    .or_insert(self.cvs.tu_index);
+                    [usize::from(obu.header.extended_layer_id.get())]
+                    [usize::from(obu.header.embedded_layer_id.get())]
+                .get_or_insert(self.cvs.tu_index);
             }
         }
     }
@@ -622,9 +627,10 @@ impl ValidatorContext {
         self.flush_annex_a_iop_window(options, report);
         self.complete_msdo_temporal_unit(report);
         self.complete_rap_replay_tu(self.cvs.tu_index, options, report);
-        let scope_keys: Vec<ExtendedLayerId> = self.scan_type.scopes.keys().copied().collect();
-        for scope_key in scope_keys {
-            self.flush_scan_type_scope(scope_key, u64::MAX, report);
+        for x in 0u8..32 {
+            if self.scan_type.scopes[usize::from(x)].is_some() {
+                self.flush_scan_type_scope(ExtendedLayerId::from_bits(x), u64::MAX, report);
+            }
         }
         self.drop_pending_timecode_inference();
         self.frame_unit.finish(report);
@@ -640,6 +646,6 @@ impl ValidatorContext {
     /// a coded extended layer unit in a temporal unit" (AV2 § 6.17.2): `true` until
     /// a frame-bearing OBU for `xlayer` is observed in the current temporal unit.
     pub(crate) fn first_picture_in_tu(&self, xlayer: ExtendedLayerId) -> bool {
-        !self.frames_seen_in_tu.contains(&xlayer)
+        !self.frames_seen_in_tu.contains(xlayer)
     }
 }
