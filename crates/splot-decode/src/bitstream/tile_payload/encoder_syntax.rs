@@ -59,6 +59,7 @@ use super::partition_traversal::{
 use super::tile_frontier::minimal_partition_frame_facts;
 
 mod block_id;
+mod bru;
 mod cctx;
 mod coeff_walk;
 mod compound;
@@ -82,6 +83,7 @@ mod warp;
 pub use super::cdf::block_context::IntraYMode as IntraMode;
 pub use crate::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
 pub use block_id::{BlockEvidenceId, BlockEvidenceTree};
+pub use bru::BruMode;
 pub use compound::{
     COMPOUND_MODES, CompoundMode, CompoundModes, CompoundType, CompoundTypes, InterPrediction,
     JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES, MAX_CWP_NUM,
@@ -113,7 +115,7 @@ pub use filters::{
     LrUnitType, PcWienerClassMap, apply_loop_filters, ccso_offset, ccso_taps, cdef_unit_grid,
     merge_tiles, pc_wiener_cell_classes,
 };
-pub use gdf::{GdfBlockMap, GdfFlags, GdfGrid, gdf_errors};
+pub use gdf::{GdfBlockMap, GdfFlags, GdfGrid, gdf_errors, gdf_errors_with_recorder};
 /// The first tap `(dy, dx, coeff_index)` of each § 7.20.3 luma pair; the partner is `(-dy, -dx)`.
 pub use splot_recon::WIENER_NS_CONFIG_Y_PAIRS;
 /// The § 7.20.3 chroma taps `(dy, dx, coeff_index)` and their luma samples.
@@ -222,6 +224,13 @@ impl PartitionOptions {
     #[must_use]
     pub const fn implied(self) -> Option<Partition> {
         self.implied
+    }
+
+    /// The single partition inferred without reading any partition symbol
+    /// (§ 5.20.3.2), matching the decoder's `unread_partition()`.
+    #[must_use]
+    pub const fn unread(self) -> Option<Partition> {
+        self.facts.unread_partition()
     }
 }
 

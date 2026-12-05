@@ -184,6 +184,22 @@ pub fn gdf_errors(
     (deblocked, cdef): (&DecodedFrame<u16>, &DecodedFrame<u16>),
     gdf: GdfFlags<'_>,
 ) -> Result<(usize, Vec<i16>)> {
+    gdf_errors_with_recorder(seq, core, (deblocked, cdef), gdf, None)
+}
+
+/// Like [`gdf_errors`], applying § 7.20.5 BRU superblock gating from
+/// `recorder` when `core` has `use_bru == 1`.
+///
+/// # Errors
+/// Returns [`EncoderSyntaxError`] for the same conditions as [`gdf_errors`],
+/// or when recorded BRU superblock modes fail § 7.2 validation.
+pub fn gdf_errors_with_recorder(
+    seq: &SequenceHeader,
+    core: &FrameHeaderCore,
+    (deblocked, cdef): (&DecodedFrame<u16>, &DecodedFrame<u16>),
+    gdf: GdfFlags<'_>,
+    recorder: Option<&super::FilterRecorder>,
+) -> Result<(usize, Vec<i16>)> {
     if core
         .lossless_info
         .is_some_and(|info| info.has_lossless_segment)
@@ -192,6 +208,10 @@ pub fn gdf_errors(
             "GDF errors of a frame with a lossless segment",
         ));
     }
+    let bru_modes = match recorder {
+        Some(rec) => rec.bru_mode_map(seq, core)?,
+        None => None,
+    };
     let (grid, reference) = GdfFlags::decoder_inputs(Some(gdf), seq, core)?;
     let size = cdef.y().storage_size();
     let (width, height) = (size.width(), size.height());
@@ -239,6 +259,7 @@ pub fn gdf_errors(
             cdef.bit_depth(),
             disable_across_tiles,
             reference,
+            bru_modes.as_deref(),
         )
         .map_err(rule("GDF"))?;
         for (error, &sample) in errors[rows].iter_mut().zip(output.samples()) {

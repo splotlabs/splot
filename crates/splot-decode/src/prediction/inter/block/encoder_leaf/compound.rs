@@ -141,6 +141,9 @@ impl EncoderInterTile {
                 precision: Some(precision),
                 ..
             }) => BlockPrecisionRecord::explicit(precision),
+            EncoderMotion::Bru { .. } => {
+                BlockPrecisionRecord::explicit(super::super::super::read_mv::MV_PRECISION_ONE_PEL)
+            }
             _ => BlockPrecisionRecord::most_probable(self.precision),
         }
     }
@@ -177,7 +180,7 @@ impl EncoderInterTile {
                     && allowed(single.use_amvd),
                 1,
             ),
-            EncoderMotion::Warp(_) => (false, false, 1),
+            EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => (false, false, 1),
             EncoderMotion::Compound(compound) => (
                 compound.use_amvd,
                 matches!(
@@ -416,7 +419,13 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
     ) -> Result<(ReconInterpolationFilter, Option<(TileCdfSelector, u8)>)> {
-        if motion.skip_mode() || matches!(motion, EncoderMotion::Single(single) if single.tip) {
+        if motion.skip_mode()
+            || matches!(
+                motion,
+                EncoderMotion::Bru { .. }
+                    | EncoderMotion::Single(EncoderSingleMotion { tip: true, .. })
+            )
+        {
             return Ok((ReconInterpolationFilter::EightTapSharp, None));
         }
         if let EncoderMotion::Compound(compound) = motion {
@@ -434,7 +443,9 @@ impl EncoderInterTile {
                 compound.y_mode == CompoundMode::GlobalGlobal,
                 compound.interp,
             ),
-            EncoderMotion::Warp(_) => return Ok((ReconInterpolationFilter::EightTap, None)),
+            EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => {
+                return Ok((ReconInterpolationFilter::EightTap, None));
+            }
         };
         let (ref_frame0, ref_frame1) = motion.refs();
         match self.interp_filter_selector(frontier, (ref_frame0, ref_frame1.is_some()), global) {
@@ -588,7 +599,7 @@ impl EncoderInterTile {
             block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
         let tip_pair = match motion {
             EncoderMotion::Compound(_) => self.tip_ref_pair(),
-            EncoderMotion::Single(_) | EncoderMotion::Warp(_) => None,
+            EncoderMotion::Single(_) | EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => None,
         };
         let mode_ctx = find_mode_ctx_with_tip(&self.grid, &block, tip_pair);
         let new_mv = mode_ctx.new_mv_context;
@@ -703,6 +714,7 @@ impl EncoderInterTile {
                     compound,
                 )?;
             }
+            EncoderMotion::Bru { .. } => {}
         }
         Ok(())
     }

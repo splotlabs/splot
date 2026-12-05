@@ -323,6 +323,7 @@ pub(crate) fn error_stripe(
     bit_depth: BitDepth,
     disable_loopfilters_across_tiles: bool,
     reference: Option<GdfReferenceContext>,
+    bru_modes: Option<&super::bru::BruModeMap>,
 ) -> Result<()> {
     let Some(config) = gdf_config(core, block_grid, bit_depth, reference)? else {
         return Ok(());
@@ -341,7 +342,7 @@ pub(crate) fn error_stripe(
         (block_grid, None),
         bit_depth,
         disable_loopfilters_across_tiles,
-        None,
+        bru_modes,
     )
 }
 

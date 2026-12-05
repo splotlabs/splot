@@ -261,6 +261,7 @@ pub struct FilterRecorder {
     deblock_blocks: Vec<DeblockBlock>,
     chroma_blocks: ChromaDeblockRecords,
     tx_skip: Vec<WienerNsLrTxSkipTransformRecord>,
+    bru_modes: Vec<(usize, usize, u8)>,
 }
 
 impl FilterRecorder {
@@ -282,6 +283,7 @@ impl FilterRecorder {
             deblock_blocks: Vec::new(),
             chroma_blocks: ChromaDeblockRecords::new(),
             tx_skip: Vec::new(),
+            bru_modes: Vec::new(),
         })
     }
 
@@ -337,6 +339,50 @@ impl FilterRecorder {
         self.deblock_blocks.append(&mut other.deblock_blocks);
         self.chroma_blocks.append(&mut other.chroma_blocks);
         self.tx_skip.append(&mut other.tx_skip);
+        self.bru_modes.append(&mut other.bru_modes);
+    }
+
+    /// Builds and validates the § 7.2 [`BruModeMap`] for `core` when
+    /// `use_bru == 1`; returns `Ok(None)` otherwise.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn bru_mode_map(
+        &self,
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+    ) -> Result<Option<std::sync::Arc<crate::filters::bru::BruModeMap>>> {
+        if core.inter.as_ref().and_then(|inter| inter.use_bru) == Some(true) {
+            let frame_facts =
+                minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
+            Ok(Some(build_bru_mode_map(&frame_facts, &self.bru_modes)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Records the § 5.20.2.1 `bru_mode` of the superblock at `(row4, col4)`.
+    #[cold]
+    #[inline(never)]
+    pub fn record_bru_mode(&mut self, row4: usize, col4: usize, mode: super::BruMode) {
+        self.bru_modes.push((row4, col4, mode as u8));
+    }
+
+    /// Records a § 5.20.5.2 BRU leaf (`bru_mode != BRU_ACTIVE`) after
+    /// [`IntraTileSyntax::code_bru_leaf`].
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when the frame is not a `use_bru` inter frame.
+    #[cold]
+    #[inline(never)]
+    pub fn record_bru_leaf(&mut self, syntax: &IntraTileSyntax, leaf: &LeafBlock) -> Result<()> {
+        syntax.record_bru_filters(
+            leaf,
+            (
+                &mut self.deblock_blocks,
+                &mut self.chroma_blocks,
+                &mut self.tx_skip,
+            ),
+        )
     }
 
     /// Records the planned inter leaf `leaf` of `syntax`, coded with `skip_txfm
@@ -691,6 +737,15 @@ pub fn apply_loop_filters(
         luma.height(),
         frame.bit_depth(),
     );
+    let bru_modes = if core
+        .inter
+        .as_ref()
+        .is_some_and(|inter| inter.use_bru == Some(true))
+    {
+        Some(build_bru_mode_map(&frame_facts, &recorder.bru_modes)?)
+    } else {
+        None
+    };
     sink.set_filter_records(FrameFilterRecords {
         has_deblock_sub_pu: [
             recorder
@@ -706,6 +761,7 @@ pub fn apply_loop_filters(
         chroma_deblock_blocks: recorder.chroma_blocks.clone(),
         tx_skip_records: recorder.tx_skip.clone(),
         lr_source_blocks,
+        bru_modes,
         ..FrameFilterRecords::default()
     });
     sink.set_cdef_grid(Some(cdef_grid));
@@ -726,6 +782,32 @@ pub fn apply_loop_filters(
         filtered.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)
     })
     .map_err(rule("loop filters"))
+}
+
+#[cold]
+#[inline(never)]
+fn build_bru_mode_map(
+    frame_facts: &super::super::partition_traversal::TilePartitionFrameFacts,
+    modes: &[(usize, usize, u8)],
+) -> Result<Arc<crate::filters::bru::BruModeMap>> {
+    let map = crate::filters::bru::BruModeMap::new(
+        frame_facts.mi_rows(),
+        frame_facts.mi_cols(),
+        frame_facts.sb_size().num_4x4_wide(),
+    )
+    .ok_or(EncoderSyntaxError::Unsupported("BRU mode map geometry"))?;
+    for &(row4, col4, mode) in modes {
+        map.set(row4, col4, mode);
+    }
+    map.validate_regions(|row4, col4| {
+        crate::pipeline::malformed_tile_payload(
+            splot_core::span::ByteOffset::new((row4 * 4) as u64 + col4 as u64),
+            "7.2",
+            "Invalid BRU superblock region.",
+        )
+    })
+    .map_err(rule("BRU region validation"))?;
+    Ok(Arc::new(map))
 }
 
 /// The decoder's CCSO grid of the frame `core` with `blocks`, or `None` when

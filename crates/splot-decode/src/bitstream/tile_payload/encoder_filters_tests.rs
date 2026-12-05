@@ -184,6 +184,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         deblock_blocks: Vec::new(),
         chroma_blocks: Vec::new(),
         tx_skip,
+        bru_modes: Vec::new(),
     };
     let (rows, cols) = cdef_unit_grid((height / 4, width / 4));
     let cdef = vec![Some(0); rows * cols];
