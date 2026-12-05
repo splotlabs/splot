@@ -806,10 +806,10 @@ where
 }
 
 /// Lane-group [`add_noise_row`]. The wide backend processes all 32 samples
-/// in the group together. A row that ends inside a group computes one more
+/// in the group together. A row that ends inside a group takes one more
 /// group over its last 32 samples, or one padded group for a shorter row,
-/// from the source samples before the full groups update theirs, and stores
-/// it last: the samples both groups cover take the same value from each.
+/// copied from the source samples before the full groups update theirs and
+/// stored last: the samples both groups cover take the same value from each.
 #[expect(
     clippy::inline_always,
     reason = "keep the row in the selected SIMD scope"
@@ -842,8 +842,8 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
     };
     let len = row.len().min(scale.len()).min(noise.len());
     let (row, scale, noise) = (&mut row[..len], &scale[..len], &noise[..len]);
-    let tail = (!len.is_multiple_of(32))
-        .then(|| group(&last_group(row), &last_group(scale), &last_group(noise)));
+    let tail =
+        (!len.is_multiple_of(32)).then(|| (last_group(row), last_group(scale), last_group(noise)));
     for ((samples, scale), noise) in row
         .as_chunks_mut::<32>()
         .0
@@ -854,7 +854,8 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
         let (low, high) = group(samples, scale, noise);
         L::store32(low, high, samples);
     }
-    if let Some((low, high)) = tail {
+    if let Some((samples, scale, noise)) = tail {
+        let (low, high) = group(&samples, &scale, &noise);
         store_last_group(row, |slot| L::store32(low, high, slot));
     }
 }
