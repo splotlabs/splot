@@ -92,17 +92,26 @@ impl FrameCoder for RecordingCoder {
     fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
         self.coder.set_open_loop_motion(motion);
     }
-    fn start_sequence(&mut self, first: &SourceFrame) -> Result<()> {
+    fn start_sequence(&mut self, first: crate::grain::GrainInput<'_>) -> Result<()> {
         self.coder.start_sequence(first)
     }
     fn start_grain_wave(&mut self) {
         self.coder.start_grain_wave();
     }
-    fn prepare_frame_grain(&mut self, source: &SourceFrame, plan: &GopFrame) -> Result<()> {
-        self.coder.prepare_frame_grain(source, plan)
+    fn prepare_frame_grain(
+        &mut self,
+        input: crate::grain::GrainInput<'_>,
+        plan: &GopFrame,
+    ) -> Result<()> {
+        self.coder.prepare_frame_grain(input, plan)
     }
-    fn prepare_sef_grain(&mut self, source: &SourceFrame, slot: u32, leading: bool) -> Result<()> {
-        self.coder.prepare_sef_grain(source, slot, leading)
+    fn prepare_sef_grain(
+        &mut self,
+        input: crate::grain::GrainInput<'_>,
+        slot: u32,
+        leading: bool,
+    ) -> Result<()> {
+        self.coder.prepare_sef_grain(input, slot, leading)
     }
     fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
         self.coder.set_decision_trace(spec);
@@ -492,6 +501,79 @@ fn mux_validation_rejects_invalid_inputs() {
         ),
         Err(Error::MuxInputInvalid { xlayer: 1, .. })
     ));
+
+    let obus_a = parse_annex_b_obus(&stream_a).unwrap();
+    let mut header_only = BitWriter::new();
+    for obu in &obus_a[..2] {
+        write_annexb_obu(&mut header_only, &obu.header, obu.payload).unwrap();
+    }
+    let header_only_bytes = header_only.into_bytes();
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &one_frame
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &header_only_bytes
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
+
+    let mut mixed_src = BitWriter::new();
+    for (idx, obu) in obus_a.iter().enumerate() {
+        let mut hdr = obu.header;
+        if hdr.obu_type != ObuType::TemporalDelimiter && idx % 2 == 1 {
+            hdr.has_header_extension = true;
+            hdr.header_size_bytes = 2;
+            hdr.extended_layer_id = ExtendedLayerId::from_bits(2);
+        }
+        write_annexb_obu(&mut mixed_src, &hdr, obu.payload).unwrap();
+    }
+    let mixed_src_bytes = mixed_src.into_bytes();
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &stream_a
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &mixed_src_bytes
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
+
+    let cfg_10 = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Ten, 3);
+    let (stream_10, _) = encode_stream(&cfg_10, 3, 12);
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &stream_a
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &stream_10
+                },
+            ],
+            &MuxOptions {
+                atlas: true,
+                ..opts
+            }
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
 }
 
 #[test]
@@ -674,6 +756,31 @@ fn mux_two_and_three_streams_decode_exact_and_compose() {
         },
     )
     .unwrap();
+    let mux3_obus = parse_annex_b_obus(&mux3).unwrap();
+    let msdo3 = mux3_obus
+        .iter()
+        .find(|o| o.header.obu_type == ObuType::Msdo)
+        .unwrap();
+    let PayloadStatus::Parsed(ParsedObu::Msdo(msdo3)) = msdo3.payload_status().unwrap() else {
+        panic!("expected MSDO");
+    };
+    assert!(msdo3.multistream_level_idx >= 2);
+    let global_lcr3 = mux3_obus
+        .iter()
+        .find(|o| {
+            o.header.obu_type == ObuType::LayerConfigurationRecord
+                && o.header.extended_layer_id == GLOBAL_XLAYER_ID
+        })
+        .unwrap();
+    let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(lcr3)) =
+        global_lcr3.payload_status().unwrap()
+    else {
+        panic!("expected global LCR");
+    };
+    let LayerConfigurationRecord::Global(g3) = *lcr3 else {
+        panic!("expected global variant");
+    };
+    assert_eq!(g3.global_config_record_id, 2);
     for (xlayer, recon) in [(0u8, r0), (2u8, r1), (5u8, r2)] {
         let exp: Vec<u8> = recon.into_iter().flatten().collect();
         let dec = decode_selected(

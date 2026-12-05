@@ -3,7 +3,6 @@
 
 //! Multistream AV2 Annex B muxing (`splot mux`).
 
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -71,7 +70,10 @@ pub(crate) fn run(args: &MuxArgs) -> Result<ExitCode> {
         doh_constraint: args.doh_constraint,
     };
     let muxed = mux_streams(&streams, &options).context("failed to mux multistream bitstream")?;
-    fs::write(&args.output, muxed)
-        .with_context(|| format!("failed to write output file: {}", args.output.display()))?;
+    super::decode::publish_composite(&args.output, |writer| {
+        writer
+            .write_all(&muxed)
+            .with_context(|| format!("failed to write output file: {}", args.output.display()))
+    })?;
     Ok(ExitCode::SUCCESS)
 }

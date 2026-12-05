@@ -106,6 +106,18 @@ fn validate_sub_streams(
             }
             .into());
         }
+        if sub.max_mlayer_id.get() > 7 {
+            return Err(WriteError::NonCanonicalOperatingPointSet {
+                what: "mlayer_tlayer_maps",
+            }
+            .into());
+        }
+        if sub.max_tlayer_id.get() > 3 {
+            return Err(WriteError::NonCanonicalOperatingPointSet {
+                what: "mlayer_tlayer_maps",
+            }
+            .into());
+        }
         if prev.is_some_and(|p| id <= p) {
             return Err(WriteError::NonCanonicalMsdo {
                 what: "sub_xlayer_order",
@@ -224,10 +236,16 @@ pub fn encode_global_lcr_obu(
             reserved_2bits: 0,
         })
         .collect();
+    let aggregate_info = (!desc.profile_idc.is_configurable()).then(|| LcrAggregateInfo {
+        config_idc: config_idc_for_profile(desc.profile_idc),
+        aggregate_level_idx: desc.level_idx.get(),
+        max_tier_flag: desc.tier == Tier::High,
+        max_interop: max_interop_for_profile(desc.profile_idc),
+    });
     let record = LayerConfigurationRecord::Global(LcrGlobalInfo {
         global_config_record_id: global_id,
         xlayer_map,
-        aggregate_info_present: true,
+        aggregate_info_present: aggregate_info.is_some(),
         seq_ptl_info_present: true,
         global_payload_present: false,
         dependent_xlayers_flag: false,
@@ -238,12 +256,7 @@ pub fn encode_global_lcr_obu(
         global_atlas_id: atlas_id,
         reserved_zero_3bits: 0,
         reserved_zero_5bits: 0,
-        aggregate_info: Some(LcrAggregateInfo {
-            config_idc: config_idc_for_profile(desc.profile_idc),
-            aggregate_level_idx: desc.level_idx.get(),
-            max_tier_flag: desc.tier == Tier::High,
-            max_interop: max_interop_for_profile(desc.profile_idc),
-        }),
+        aggregate_info,
         seq_ptl_infos,
         payloads: Vec::new(),
     });
@@ -263,23 +276,24 @@ pub fn encode_global_lcr_obu(
 #[inline(never)]
 fn global_op_payload(
     index: u8,
-    aggregate: OpsAggregateInfo,
+    aggregate: Option<OpsAggregateInfo>,
     subs: &[MultistreamSubStreamInfo],
 ) -> OperatingPointPayload {
     let xlayer_map = subs
         .iter()
         .fold(0u32, |mask, sub| mask | (1u32 << sub.xlayer.get()));
-    let mut total_bits = 49u32;
+    let ptl_present = aggregate.is_some();
+    let mut total_bits = if ptl_present { 49u32 } else { 33u32 };
     let mut xlayer_entries = Vec::with_capacity(subs.len());
     for sub in subs {
         let max_m = sub.max_mlayer_id.get();
         let max_t = sub.max_tlayer_id.get();
         let mlayer_map = u8::MAX >> (7 - max_m);
         let tlayer_mask = (1u8 << (max_t + 1)) - 1;
-        total_bits += 24 + 4 * u32::from(max_m + 1);
+        total_bits += if ptl_present { 24 } else { 8 } + 4 * u32::from(max_m + 1);
         xlayer_entries.push(OpsXlayerEntry {
             xlayer_id: sub.xlayer,
-            ptl_info: Some(OpsSeqProfileTierLevelInfo {
+            ptl_info: ptl_present.then(|| OpsSeqProfileTierLevelInfo {
                 target_xlayer_id: sub.xlayer,
                 seq_profile_idc: sub.max_profile,
                 level_idx: sub.max_level.get(),
@@ -299,7 +313,7 @@ fn global_op_payload(
         declared_size_bytes: size_bytes,
         computed_size_bytes: size_bytes,
         op_intent: None,
-        aggregate_info: Some(aggregate),
+        aggregate_info: aggregate,
         color_info: None,
         decoder_model_info: None,
         initial_display_delay_minus_1: None,
@@ -325,25 +339,30 @@ pub fn encode_global_ops_obus(
     desc: &MultistreamDescriptor,
 ) -> Result<Vec<Vec<u8>>, EncoderHeaderError> {
     validate_sub_streams(&desc.sub_streams)?;
-    let mut specs: Vec<(OpsAggregateInfo, Vec<MultistreamSubStreamInfo>)> =
+    let ptl_present = !desc.profile_idc.is_configurable()
+        && desc
+            .sub_streams
+            .iter()
+            .all(|s| !s.max_profile.is_configurable());
+    let mut specs: Vec<(Option<OpsAggregateInfo>, Vec<MultistreamSubStreamInfo>)> =
         Vec::with_capacity(desc.sub_streams.len() + 1);
     specs.push((
-        OpsAggregateInfo {
+        ptl_present.then(|| OpsAggregateInfo {
             config_idc: config_idc_for_profile(desc.profile_idc),
             aggregate_level_idx: desc.level_idx.get(),
             max_tier_flag: desc.tier == Tier::High,
             max_interop: max_interop_for_profile(desc.profile_idc),
-        },
+        }),
         desc.sub_streams.clone(),
     ));
     for &sub in &desc.sub_streams {
         specs.push((
-            OpsAggregateInfo {
+            ptl_present.then(|| OpsAggregateInfo {
                 config_idc: config_idc_for_profile(sub.max_profile),
                 aggregate_level_idx: sub.max_level.get(),
                 max_tier_flag: sub.max_tier == Tier::High,
                 max_interop: max_interop_for_profile(sub.max_profile),
-            },
+            }),
             vec![sub],
         ));
     }
@@ -362,7 +381,7 @@ pub fn encode_global_ops_obus(
             priority: Some(0),
             intent: Some(0),
             intent_present: false,
-            ptl_present: true,
+            ptl_present,
             color_info_present: false,
             mlayer_info_idc: Some(1),
             local_reserved_2bits: None,
@@ -595,5 +614,35 @@ mod tests {
         let mut zero_dim = sample_desc(2);
         zero_dim.sub_streams[0].width = 0;
         assert!(encode_multistream_atlas_obu(&zero_dim).is_err());
+
+        let mut bad_ml = sample_desc(2);
+        bad_ml.sub_streams[0].max_mlayer_id = EmbeddedLayerId::from_bits(8);
+        assert!(encode_global_ops_obus(&bad_ml).is_err());
+
+        let mut bad_tl = sample_desc(2);
+        bad_tl.sub_streams[0].max_tlayer_id = TemporalLayerId::from_bits(4);
+        assert!(encode_global_ops_obus(&bad_tl).is_err());
+
+        let mut cfg_desc = sample_desc(2);
+        cfg_desc.profile_idc = ProfileIdc::Configurable;
+        let lcr_bytes = encode_global_lcr_obu(&cfg_desc, 1, None).unwrap();
+        let lcr_obus = parse_annex_b_obus(&lcr_bytes).unwrap();
+        let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(lcr)) =
+            lcr_obus[0].payload_status().unwrap()
+        else {
+            panic!("expected global LCR");
+        };
+        let LayerConfigurationRecord::Global(global) = *lcr else {
+            panic!("expected global variant");
+        };
+        assert!(!global.aggregate_info_present);
+        let ops_list = encode_global_ops_obus(&cfg_desc).unwrap();
+        let ops_obus = parse_annex_b_obus(&ops_list[0]).unwrap();
+        let PayloadStatus::Parsed(ParsedObu::OperatingPointSet(ops)) =
+            ops_obus[0].payload_status().unwrap()
+        else {
+            panic!("expected global OPS");
+        };
+        assert!(!ops.ptl_present);
     }
 }
