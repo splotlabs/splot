@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rate_control::FrameType;
 
-use super::{GopFrame, SwitchKind};
+use super::{GopFrame, ShowExistingFlags, SwitchKind};
 
 /// The frame-level tool choices of `preset` in `context` for a frame at `qindex`: the
 /// transform parameters, whether inter frames code compound and skip-mode
@@ -104,22 +104,21 @@ pub(crate) fn show_existing_unit(
     view: &CoreSeqView,
     slot: u32,
     order_hint: Option<u32>,
-    (grain_seed, multi_frame_header, leading, opens_temporal_unit, metadata): (
+    (grain_seed, multi_frame_header, sef_flags, metadata): (
         Option<u16>,
         bool,
-        bool,
-        bool,
+        ShowExistingFlags,
         &[u8],
     ),
     tlayer: TemporalLayerId,
 ) -> Result<Vec<u8>> {
-    let mut unit = if opens_temporal_unit {
+    let mut unit = if sef_flags.opens_temporal_unit {
         encode_temporal_delimiter_obu().map_err(header_error)?
     } else {
         Vec::new()
     };
     unit.extend_from_slice(metadata);
-    let flags = (multi_frame_header, leading, tlayer);
+    let flags = (multi_frame_header, sef_flags.leading, tlayer);
     unit.extend(
         encode_show_existing_frame_obu(view, slot, order_hint, grain_seed, flags)
             .map_err(header_error)?,

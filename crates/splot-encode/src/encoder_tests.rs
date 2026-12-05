@@ -34,10 +34,10 @@ impl FrameCoder for FakeCoder {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        (_leading, opens_temporal_unit): (bool, bool),
+        flags: ShowExistingFlags,
         _display_index: u64,
     ) -> Result<Vec<u8>> {
-        let mut unit = if opens_temporal_unit {
+        let mut unit = if flags.opens_temporal_unit {
             vec![0xd0, 0x5e, slot as u8]
         } else {
             vec![0x5e, slot as u8]

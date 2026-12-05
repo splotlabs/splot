@@ -70,7 +70,12 @@ pub(super) fn planned_stream_frames(
                 } => {
                     units.extend(
                         coder
-                            .show_existing_frame(slot, None, (false, true), display_index)
+                            .show_existing_frame(
+                                slot,
+                                None,
+                                crate::gop::ShowExistingFlags::REGULAR,
+                                display_index,
+                            )
                             .unwrap(),
                     );
                 }

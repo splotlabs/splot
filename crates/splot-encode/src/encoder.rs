@@ -17,7 +17,7 @@ use crate::cancel::CancelToken;
 use crate::config::{Config, RateControlMode};
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
-use crate::gop::{self, GopFrame, GopPlanner, GopStep};
+use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
@@ -109,7 +109,7 @@ pub(crate) trait FrameCoder {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        flags: (bool, bool),
+        flags: ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>>;
     /// Makes the reference changes the decoder makes at the header of
@@ -500,7 +500,10 @@ impl Encoder {
                         if let Err(error) = self.emit_show_existing(
                             slot,
                             order_hint,
-                            (leading, opens_temporal_unit),
+                            ShowExistingFlags {
+                                leading,
+                                opens_temporal_unit,
+                            },
                             display_index,
                         ) {
                             self.state = State::Failed;
@@ -657,7 +660,7 @@ impl Encoder {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        flags: (bool, bool),
+        flags: ShowExistingFlags,
         display_index: u64,
     ) -> Result<()> {
         let unit = self
@@ -809,7 +812,10 @@ impl Encoder {
                     self.emit_show_existing(
                         slot,
                         order_hint,
-                        (leading, opens_temporal_unit),
+                        ShowExistingFlags {
+                            leading,
+                            opens_temporal_unit,
+                        },
                         display_index,
                     )?;
                 }
@@ -1020,7 +1026,7 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
     );
     Ok(GopPlanner::new(config.keyint, mini_gop_size)
         .with_ref_slots(slots)
-        .with_order_hint_bits(order_hint_bits)
+        .with_order_hint_bits(order_hint_bits)?
         .with_intra_only(params.intra_only)
         .with_open_loop_key(params.open_loop_key)
         .with_switch_frames(params.switch_frames, switch_kind)

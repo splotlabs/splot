@@ -988,4 +988,16 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
         }
         assert_eq!(outputs, (0..320).collect::<Vec<_>>());
     }
+    for bad in [0u8, 17, 255] {
+        assert!(
+            GopPlanner::new(NonZeroU32::new(60).unwrap(), 4)
+                .with_order_hint_bits(bad)
+                .is_err()
+        );
+    }
+    assert!(
+        GopPlanner::new(NonZeroU32::new(60).unwrap(), 4)
+            .with_order_hint_bits(16)
+            .is_ok()
+    );
 }

@@ -226,7 +226,12 @@ fn planned_stream(
                     display_index,
                     ..
                 } => {
-                    let unit = coder.show_existing_frame(slot, None, (false, true), display_index);
+                    let unit = coder.show_existing_frame(
+                        slot,
+                        None,
+                        crate::gop::ShowExistingFlags::REGULAR,
+                        display_index,
+                    );
                     units.push(unit.unwrap());
                 }
             }

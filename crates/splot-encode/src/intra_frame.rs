@@ -612,7 +612,7 @@ impl FrameCoder for IntraFrameCoder {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        (leading, opens_temporal_unit): (bool, bool),
+        flags: gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
         let seed = self.grain_active.then(|| {
@@ -633,17 +633,11 @@ impl FrameCoder for IntraFrameCoder {
             &self.view,
             slot,
             order_hint,
-            (
-                seed,
-                self.multi_frame_header,
-                leading,
-                opens_temporal_unit,
-                &metadata,
-            ),
+            (seed, self.multi_frame_header, flags, &metadata),
             tlayer,
         )?;
         unit.extend(self.slot_hash.get(slot as usize).into_iter().flatten());
-        let obu_type = if leading {
+        let obu_type = if flags.leading {
             splot_core::types::ObuType::LeadingSef
         } else {
             splot_core::types::ObuType::RegularSef

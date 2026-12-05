@@ -120,7 +120,7 @@ impl FrameCoder for Recording {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        flags: (bool, bool),
+        flags: crate::gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
         self.coder
