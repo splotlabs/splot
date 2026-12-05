@@ -601,7 +601,7 @@ impl Encoder {
         let next_frame = self.planner.next_frame();
         let next_display = self.planner.next_display();
         let planner = base_planner.with_start(next_frame, next_display);
-        coder.set_presentation_start(next_display);
+        coder.set_sequence_start(next_frame, next_display);
 
         self.config = config;
         self.resized = resized;

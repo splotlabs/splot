@@ -579,6 +579,52 @@ fn reconfigure_preserves_custom_rate_controller_and_decision_trace() {
 }
 
 #[test]
+fn reconfigure_resets_buffer_removal_timing_per_sequence() {
+    let make_dm_cfg = |w, h| {
+        let mut cfg = Config::new(w, h);
+        cfg.preset = Preset::new(10).unwrap();
+        cfg.preset_overrides = vec![
+            ("mini_gop_size".to_owned(), "1".to_owned()),
+            ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+            ("lookahead_frames".to_owned(), "1".to_owned()),
+        ];
+        cfg.level = None;
+        cfg.content.timing_info = true;
+        cfg.decoder_model = true;
+        cfg.rate_control = RateControlMode::Cbr {
+            bitrate_kbps: 200,
+            buffer_ms: 500,
+            initial_ms: 250,
+        };
+        cfg
+    };
+
+    let cfg1 = make_dm_cfg(64, 64);
+    let cfg2 = make_dm_cfg(48, 48);
+    let (packets, _) = encode_segments(&[(cfg1, 3), (cfg2, 3)]);
+    let annexb: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
+    let parsed = parse_annex_b_obus_partial(&annexb);
+    assert!(parsed.error.is_none());
+    let br_times: Vec<u32> = parsed
+        .obus
+        .iter()
+        .filter(|o| o.header.obu_type == ObuType::BufferRemovalTiming)
+        .map(|o| {
+            let mut reader = BitReader::new(o.payload, ByteOffset::new(0));
+            match splot_core::headers::buffer_removal_timing::parse_buffer_removal_timing(
+                &mut reader,
+            )
+            .unwrap()
+            {
+                splot_core::headers::BufferRemovalTiming::ExtendedLayer { br_time } => br_time,
+                other => panic!("unexpected buffer removal timing: {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(br_times, vec![0, 1, 2, 0, 1, 2]);
+}
+
+#[test]
 #[ignore = "needs SPLOT_AVM_DECODER=<avm>/build/avmdec"]
 fn avm_decodes_sequence_change_segments() {
     let Some(avmdec) = avm_decoder() else {

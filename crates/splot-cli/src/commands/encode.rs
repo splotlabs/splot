@@ -848,6 +848,9 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         }
     }
     if let Some(&(frame, _, _)) = args.sequence_change.get(next_change) {
+        if writer.take().is_some() {
+            let _ = std::fs::remove_file(&args.output);
+        }
         bail!(
             "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
         );

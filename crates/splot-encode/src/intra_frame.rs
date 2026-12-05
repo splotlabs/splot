@@ -748,7 +748,9 @@ fn sequence_state(
 }
 
 impl IntraFrameCoder {
-    pub(crate) fn set_presentation_start(&mut self, display_index: u64) {
+    pub(crate) fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
+        self.decoded_frames = next_frame;
+        self.random_access = next_frame;
         self.presentation = crate::content::PresentationClock::at(display_index);
     }
 
