@@ -176,8 +176,16 @@ pub enum Error {
     #[error("CBR padding needs CBR rate control")]
     PaddingWithoutCbr,
 
-    /// A film-grain mode setting is non-default while
-    /// [`crate::Config::film_grain`] is off.
+    /// [`crate::Config::denoise_noise_level`] is outside `0..=50`.
+    #[error("denoise_noise_level {level} is outside 0..={max}", max = crate::Config::MAX_DENOISE_NOISE_LEVEL)]
+    InvalidDenoiseNoiseLevel {
+        /// Requested noise level.
+        level: u8,
+    },
+
+    /// A film-grain mode setting is non-default while both
+    /// [`crate::Config::film_grain`] is off and
+    /// [`crate::Config::denoise_noise_level`] is 0.
     #[error("{what} needs film grain")]
     FilmGrainOptionWithoutFilmGrain {
         /// The film-grain setting that was enabled.

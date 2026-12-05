@@ -22,6 +22,7 @@ use splot_encode::{
 /// Arguments for `splot encode`.
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("buffered").multiple(true).args(["rc", "max_bitrate"])))]
+#[command(group(clap::ArgGroup::new("film_grain_mode").multiple(true).args(["film_grain", "denoise_noise_level"])))]
 pub(crate) struct EncodeArgs {
     /// Input Y4M file, or `-` for standard input.
     input: PathBuf,
@@ -168,21 +169,27 @@ pub(crate) struct EncodeArgs {
     tier: TierArg,
     /// Film grain: each key frame codes a grain model fitted to the noise of
     /// its source, and every output frame applies it at decode; off by
-    /// default. The encoder does not denoise, so the stats PSNR does not
-    /// include the grain.
+    /// default. Without `--denoise-noise-level`, the encoder does not denoise,
+    /// so the stats PSNR does not include the grain.
     #[arg(long)]
     film_grain: bool,
+    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off):
+    /// denoises each input frame before coding, enables film grain synthesis,
+    /// and fits the film grain model to the removed noise residual.
+    #[arg(long, value_name = "N")]
+    denoise_noise_level: Option<u8>,
     /// Luma block size of film grain synthesis: `16` (default) or `32`;
-    /// requires `--film-grain`.
-    #[arg(long, value_enum, requires = "film_grain")]
+    /// requires `--film-grain` or `--denoise-noise-level`.
+    #[arg(long, value_enum, requires = "film_grain_mode")]
     film_grain_block_size: Option<FilmGrainBlockSizeArg>,
     /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`);
-    /// requires `--film-grain`, off by default.
-    #[arg(long, requires = "film_grain")]
+    /// requires `--film-grain` or `--denoise-noise-level`, off by default.
+    #[arg(long, requires = "film_grain_mode")]
     film_grain_overlap: bool,
     /// Update film grain model slots (`fgm_id` 0..7) per output frame across a
-    /// GOP, reusing matching slots; requires `--film-grain`, off by default.
-    #[arg(long, requires = "film_grain", conflicts_with = "still")]
+    /// GOP, reusing matching slots; requires `--film-grain` or
+    /// `--denoise-noise-level`, off by default.
+    #[arg(long, requires = "film_grain_mode", conflicts_with = "still")]
     film_grain_update: bool,
     /// CBR filler: a temporal unit that would overflow the decoder buffer
     /// ends with a padding OBU of the overflow, so the stream keeps the
@@ -517,6 +524,27 @@ impl EncodeArgs {
 /// Returns an error for unreadable or malformed input, an unsupported input
 /// format or setting, an encoder failure, or an output write failure.
 pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
+    if let Some(level) = args.denoise_noise_level
+        && level > Config::MAX_DENOISE_NOISE_LEVEL
+    {
+        bail!(
+            "denoise_noise_level {level} is outside 0..={}",
+            Config::MAX_DENOISE_NOISE_LEVEL
+        );
+    }
+    let denoise_active = args.denoise_noise_level.is_some_and(|level| level > 0);
+    if args.lossless && denoise_active {
+        bail!("--lossless cannot be used with --denoise-noise-level > 0");
+    }
+    if !(args.film_grain || denoise_active)
+        && (args.film_grain_block_size.is_some()
+            || args.film_grain_overlap
+            || args.film_grain_update)
+    {
+        bail!(
+            "--film-grain-block-size, --film-grain-overlap and --film-grain-update require --film-grain or --denoise-noise-level > 0"
+        );
+    }
     if args.rc != Some(RcMode::Cbr)
         && args.max_bitrate.is_none()
         && (args.buffer.is_some() || args.initial_buffer.is_some())
@@ -626,6 +654,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         TierArg::High => Some(Tier::High),
     };
     config.film_grain = args.film_grain;
+    config.denoise_noise_level = args.denoise_noise_level.unwrap_or(0);
     config.film_grain_block_size = match args.film_grain_block_size {
         Some(FilmGrainBlockSizeArg::Size32) => FilmGrainBlockSize::Size32,
         Some(FilmGrainBlockSizeArg::Size16) | None => FilmGrainBlockSize::Size16,
