@@ -337,7 +337,8 @@ fn chroma_420_pads_the_plane_without_points() {
                         chroma.chroma_format_idc()
                     ))
                     .unwrap(),
-                    &model
+                    &model,
+                    splot_core::types::ExtendedLayerId::BASE,
                 )
                 .is_ok(),
                 "{name}"
@@ -474,6 +475,7 @@ fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
         splot_core::headers::frame::encode_film_grain_obu(
             splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
             &model,
+            splot_core::types::ExtendedLayerId::BASE,
         )
         .is_ok()
     );

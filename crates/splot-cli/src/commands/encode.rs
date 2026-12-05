@@ -102,6 +102,16 @@ pub(crate) struct EncodeArgs {
     /// or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+).
     #[arg(long, value_name = "N", default_value_t = 1)]
     embedded_layers: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the
+    /// OBU header extension on base-layer OBUs; `1..=30` tags every coded
+    /// extended-layer OBU with the 2-byte extension header.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    extended_layer: u8,
+    /// Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`)
+    /// `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit;
+    /// off by default.
+    #[arg(long)]
+    atlas: bool,
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
@@ -603,6 +613,8 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
     config.embedded_layers = args.embedded_layers;
+    config.extended_layer = args.extended_layer;
+    config.atlas = args.atlas;
     config.level = args.level.0;
     config.tier = match args.tier {
         TierArg::Auto => None,

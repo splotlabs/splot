@@ -297,6 +297,7 @@ fn every_output_frame_gets_its_own_grain() {
         expected_cfg.chroma,
         splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
         grain::GrainModes::from_config(&expected_cfg),
+        splot_core::types::ExtendedLayerId::BASE,
     )
     .unwrap()
     .1;

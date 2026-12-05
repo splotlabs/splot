@@ -1285,3 +1285,229 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// `--extended-layer N` emits a strict-conformant stream whose OBUs carry
+/// `obu_xlayer_id = N`, decodes under `--extended-layer N` (both IVF and
+/// Annex B), and refuses invalid flag combinations with exit code 2.
+#[test]
+fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
+    let frames = 6;
+    let (y4m, _) = synthetic_y4m(8, YUV420, frames);
+    let input = temp_input("y4m", &y4m);
+    let obu = temp_output("obu");
+    let ivf = temp_output("ivf");
+    let raw_obu = temp_output("yuv");
+    let raw_ivf = temp_output("yuv");
+    let (input_s, obu_s, ivf_s, raw_obu_s, raw_ivf_s) = (
+        input.to_str().unwrap(),
+        obu.to_str().unwrap(),
+        ivf.to_str().unwrap(),
+        raw_obu.to_str().unwrap(),
+        raw_ivf.to_str().unwrap(),
+    );
+
+    let enc_obu = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--keyint",
+        "3",
+        "--extended-layer",
+        "3",
+        "--preset-set",
+        "layer_records=2",
+    ]);
+    assert!(enc_obu.status.success(), "{enc_obu:?}");
+    let val_obu = splot(&["validate", "--strict", obu_s]);
+    assert!(val_obu.status.success(), "{val_obu:?}");
+
+    let inspect_obu = splot(&["inspect", "--json", obu_s]);
+    assert!(inspect_obu.status.success(), "{inspect_obu:?}");
+    let json = String::from_utf8(inspect_obu.stdout).unwrap();
+    assert!(json.contains("\"extended_layer_id\": 3"), "{json}");
+    assert!(json.contains("\"extended_layer_id\": 31"), "{json}");
+
+    let frame_bytes: usize = plane_sizes(YUV420).into_iter().map(|(w, h)| w * h).sum();
+    let dec_obu = splot(&[
+        "decode",
+        obu_s,
+        "--extended-layer",
+        "3",
+        "--output",
+        raw_obu_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(dec_obu.status.success(), "{dec_obu:?}");
+    let obu_pixels = std::fs::read(&raw_obu).unwrap();
+    assert_eq!(obu_pixels.len(), frames * frame_bytes);
+
+    let missing = splot(&[
+        "decode",
+        obu_s,
+        "--extended-layer",
+        "0",
+        "--output",
+        raw_ivf_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(!missing.status.success(), "xlayer 0 must be absent");
+
+    let enc_ivf = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--keyint",
+        "3",
+        "--extended-layer",
+        "3",
+        "--preset-set",
+        "layer_records=2",
+    ]);
+    assert!(enc_ivf.status.success(), "{enc_ivf:?}");
+    let val_ivf = splot(&["validate", "--strict", ivf_s]);
+    assert!(val_ivf.status.success(), "{val_ivf:?}");
+    let dec_ivf = splot(&[
+        "decode",
+        ivf_s,
+        "--extended-layer",
+        "3",
+        "--output",
+        raw_ivf_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(dec_ivf.status.success(), "{dec_ivf:?}");
+    assert_eq!(std::fs::read(&raw_ivf).unwrap(), obu_pixels);
+
+    let enc_ml = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--keyint",
+        "3",
+        "--extended-layer",
+        "7",
+        "--embedded-layers",
+        "2",
+        "--preset-set",
+        "layer_records=2",
+    ]);
+    assert!(enc_ml.status.success(), "{enc_ml:?}");
+    let val_ml = splot(&["validate", "--strict", obu_s]);
+    assert!(val_ml.status.success(), "{val_ml:?}");
+
+    let enc_pad = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--keyint",
+        "3",
+        "--extended-layer",
+        "5",
+        "--bitrate",
+        "500",
+        "--rc",
+        "cbr",
+        "--cbr-padding",
+    ]);
+    assert!(enc_pad.status.success(), "{enc_pad:?}");
+    let val_pad = splot(&["validate", "--strict", obu_s]);
+    assert!(val_pad.status.success(), "{val_pad:?}");
+
+    for bad in [
+        &["encode", input_s, "-o", obu_s, "--extended-layer", "31"][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            obu_s,
+            "--extended-layer",
+            "3",
+            "--still",
+        ][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            obu_s,
+            "--extended-layer",
+            "3",
+            "--atlas",
+        ][..],
+        &["encode", input_s, "-o", obu_s, "--atlas", "--still"][..],
+    ] {
+        let out = splot(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+    }
+
+    for path in [input, obu, ivf, raw_obu, raw_ivf] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `--atlas` emits a global single-mode `OBU_ATLAS_SEGMENT` in each key TU,
+/// passes `splot validate --strict`, appears in `splot inspect --json`, and
+/// decodes cleanly.
+#[test]
+fn single_atlas_streams_validate_strict_inspect_and_decode() {
+    let frames = 6;
+    let (y4m, _) = synthetic_y4m(8, YUV420, frames);
+    let input = temp_input("y4m", &y4m);
+    let obu = temp_output("obu");
+    let raw = temp_output("yuv");
+    let (input_s, obu_s, raw_s) = (
+        input.to_str().unwrap(),
+        obu.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    );
+
+    let enc = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--keyint",
+        "3",
+        "--atlas",
+        "--preset-set",
+        "layer_records=2",
+    ]);
+    assert!(enc.status.success(), "{enc:?}");
+
+    let val = splot(&["validate", "--strict", obu_s]);
+    assert!(val.status.success(), "{val:?}");
+
+    let inspect = splot(&["inspect", "--json", obu_s]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let json = String::from_utf8(inspect.stdout).unwrap();
+    assert_eq!(
+        json.matches("\"syntax\": \"atlas_segment_info_obu\"")
+            .count(),
+        2,
+        "{json}"
+    );
+    assert!(json.contains("\"mode\": 2"), "{json}");
+
+    let dec = splot(&["decode", obu_s, "--output", raw_s, "--output-format", "raw"]);
+    assert!(dec.status.success(), "{dec:?}");
+    let frame_bytes: usize = plane_sizes(YUV420).into_iter().map(|(w, h)| w * h).sum();
+    assert_eq!(std::fs::read(&raw).unwrap().len(), frames * frame_bytes);
+
+    for path in [input, obu, raw] {
+        let _ = std::fs::remove_file(path);
+    }
+}

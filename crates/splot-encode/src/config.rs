@@ -296,6 +296,17 @@ pub struct Config {
     /// (§ 5.4.1, § 5.8.8, § 7.3.6), emitting a local LCR automatically and
     /// selecting an IOP 1+ profile when [`Self::profile`] is `None`.
     pub embedded_layers: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`; § 5.2.2): `0`, the
+    /// default, omits the OBU header extension on base-layer OBUs; values
+    /// `1..=30` tag every coded extended-layer OBU with the 2-byte extension
+    /// header while keeping `OBU_TEMPORAL_DELIMITER` global (`31`).
+    pub extended_layer: u8,
+    /// Single-stream atlas segment OBU (`OBU_ATLAS_SEGMENT`, `SINGLE_ATLAS`
+    /// mode, § 5.9, § 7.3.7): when `true`, each key-frame temporal unit emits
+    /// a global (`obu_xlayer_id = 31`) single-mode atlas OBU after the
+    /// temporal delimiter and before the coded extended layer unit. Off by
+    /// default.
+    pub atlas: bool,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
     /// budget over the frames in proportion to them. Empty (the default) is
@@ -369,6 +380,8 @@ impl Config {
             single_picture: false,
             decoder_model: false,
             embedded_layers: 1,
+            extended_layer: 0,
+            atlas: false,
         }
     }
 
@@ -384,6 +397,7 @@ impl Config {
     /// [`Error::InvalidCrf`], [`Error::InvalidBitrate`], [`Error::LosslessWith`],
     /// [`Error::SinglePictureWith`], [`Error::DecoderModelWith`],
     /// [`Error::InvalidEmbeddedLayers`], [`Error::EmbeddedLayersWith`],
+    /// [`Error::InvalidExtendedLayer`], [`Error::AtlasWith`],
     /// [`Error::PaddingWithoutCbr`],
     /// [`Error::FilmGrainOptionWithoutFilmGrain`],
     /// [`Error::KeyintWithTemporalLayers`] or
@@ -433,6 +447,26 @@ impl Config {
         }
         if let Some(what) = self.embedded_layers_refusal(&rows) {
             return Err(Error::EmbeddedLayersWith { what });
+        }
+        if self.extended_layer > 30 {
+            return Err(Error::InvalidExtendedLayer {
+                id: self.extended_layer,
+            });
+        }
+        if self.single_picture && self.extended_layer > 0 {
+            return Err(Error::SinglePictureWith {
+                what: "extended_layer".to_owned(),
+            });
+        }
+        if self.single_picture && self.atlas {
+            return Err(Error::SinglePictureWith {
+                what: "atlas".to_owned(),
+            });
+        }
+        if self.atlas && self.extended_layer > 0 {
+            return Err(Error::AtlasWith {
+                what: "extended_layer above 0 (single-stream atlas targets extended layer 0)",
+            });
         }
         if self.keyint.get() > MAX_TEMPORAL_LAYER_KEYINT
             && rows.iter().any(|row| row.max_tlayer_id > 0)
@@ -718,6 +752,8 @@ impl Config {
         first.cbr_padding = false;
         first.crop = None;
         first.embedded_layers = 1;
+        first.extended_layer = 0;
+        first.atlas = false;
         first.first_pass = Vec::new();
         first.preset_overrides.push((
             "mini_gop_size".to_owned(),

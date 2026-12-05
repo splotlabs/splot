@@ -8,11 +8,12 @@ use splot_core::headers::frame::{
     FrameTiles, InterFrameParams, InterpolationFilter, KeyFrameTxParams, REFS_PER_FRAME,
     SwitchFrameParams, TipGlobalMv, build_inter_frame_header, build_intra_only_frame_header,
     build_key_frame_header, build_open_loop_key_frame_header, build_tip_output_frame_header,
-    encode_inter_frame_obu, encode_key_frame_temporal_unit, encode_show_existing_frame_obu,
-    encode_temporal_delimiter_obu, encode_tip_output_frame_obu,
+    encode_inter_frame_obu, encode_key_frame_temporal_unit,
+    encode_show_existing_frame_obu_in_xlayer, encode_temporal_delimiter_obu,
+    encode_tip_output_frame_obu,
 };
 use splot_core::headers::sequence::SequenceHeader;
-use splot_core::types::TemporalLayerId;
+use splot_core::types::{ExtendedLayerId, TemporalLayerId};
 use splot_decode::encoder_syntax::EncoderReferences;
 
 use crate::error::{Error, Result};
@@ -105,13 +106,13 @@ pub(crate) fn show_existing_unit(
     slot: u32,
     order_hint: Option<u32>,
     (grain_seed, multi_frame_header, leading, metadata): (Option<u16>, bool, bool, &[u8]),
-    tlayer: TemporalLayerId,
+    (xlayer, tlayer): (ExtendedLayerId, TemporalLayerId),
 ) -> Result<Vec<u8>> {
     let mut unit = encode_temporal_delimiter_obu().map_err(header_error)?;
     unit.extend_from_slice(metadata);
-    let flags = (multi_frame_header, leading, tlayer);
+    let flags = (multi_frame_header, leading, xlayer, tlayer);
     unit.extend(
-        encode_show_existing_frame_obu(view, slot, order_hint, grain_seed, flags)
+        encode_show_existing_frame_obu_in_xlayer(view, slot, order_hint, grain_seed, flags)
             .map_err(header_error)?,
     );
     Ok(unit)
@@ -149,8 +150,13 @@ impl GopFrame {
     ) -> Result<FrameHeaderCore> {
         let core = match self.frame_type {
             FrameType::Key if self.open_loop => {
-                let params =
-                    self.inter_params(refs, qindex, filters, (tx, compound, mv_tools, tiles))?;
+                let params = self.inter_params(
+                    refs,
+                    qindex,
+                    filters,
+                    (tx, compound, mv_tools, tiles),
+                    ExtendedLayerId::BASE,
+                )?;
                 build_open_loop_key_frame_header(view, &refs.header_view(), &params)
                     .map_err(header_error)?
                     .core
@@ -160,8 +166,13 @@ impl GopFrame {
                     .map_err(header_error)?
             }
             FrameType::Inter => {
-                let params =
-                    self.inter_params(refs, qindex, filters, (tx, compound, mv_tools, tiles))?;
+                let params = self.inter_params(
+                    refs,
+                    qindex,
+                    filters,
+                    (tx, compound, mv_tools, tiles),
+                    ExtendedLayerId::BASE,
+                )?;
                 inter_header(view, refs, &params, self.intra_only)?.core
             }
         };
@@ -189,7 +200,7 @@ impl GopFrame {
         (qindex, filters, (tx, compound, mv_tools, layout)): (u32, &FrameFilterParams, FrameTools),
         core: &FrameHeaderCore,
         (tiles, tile_groups): (&[&[u8]], u32),
-        (pre_seq_obus, key_obus): (&[u8], &[u8]),
+        (pre_seq_obus, key_obus, xlayer): (&[u8], &[u8], ExtendedLayerId),
     ) -> Result<Vec<u8>> {
         let longest = tiles.split_last().map_or(0, |(_, rest)| {
             rest.iter()
@@ -220,13 +231,20 @@ impl GopFrame {
                 true,
                 (tiles, tile_groups),
                 (pre_seq_obus, key_obus),
+                xlayer,
             )
             .map_err(header_error);
         }
         let header = inter_header(
             view,
             refs,
-            &self.inter_params(refs, qindex, filters, (tx, compound, mv_tools, layout))?,
+            &self.inter_params(
+                refs,
+                qindex,
+                filters,
+                (tx, compound, mv_tools, layout),
+                xlayer,
+            )?,
             self.intra_only,
         )?;
         if header.core != expected {
@@ -258,7 +276,7 @@ impl GopFrame {
         refs: &EncoderReferences,
         ref_frame_idx: &[u32],
         (weight, grain_seed, plane_delta_q): (u8, Option<u16>, [i8; 3]),
-        (multi_frame_header, metadata): (bool, &[u8]),
+        (multi_frame_header, metadata, xlayer): (bool, &[u8], ExtendedLayerId),
         (qindex, mv, filter, deblocking): TipOutputChoice,
     ) -> Result<(FrameHeaderCore, Vec<u8>)> {
         let params = InterFrameParams {
@@ -274,6 +292,7 @@ impl GopFrame {
             leading: self.leading,
             tlayer: self.tlayer,
             mlayer: self.mlayer,
+            xlayer,
             tx: KeyFrameTxParams {
                 grain_seed,
                 plane_delta_q,
@@ -328,6 +347,7 @@ impl GopFrame {
             ),
             tiles,
         ): FrameTools,
+        xlayer: ExtendedLayerId,
     ) -> Result<InterFrameParams> {
         let switch = match self.switch {
             None => None,
@@ -365,6 +385,7 @@ impl GopFrame {
             switch,
             tlayer: self.tlayer,
             mlayer: self.mlayer,
+            xlayer,
         })
     }
 }

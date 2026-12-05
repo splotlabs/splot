@@ -22809,3 +22809,35 @@ tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::embedded_
 commands = ["cargo test -p splot-core embedded_layers --locked", "cargo test -p splot-encode embedded_layers --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_embedded_layers_annexb_and_stripped_ml0", "cargo test -p splot-cli --test encode_decode_roundtrip embedded_layers --locked"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-EXTENDED-LAYER-ATLAS"
+name = "Encoder single-stream extended layer id and single-mode atlas segment OBU"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["5.2.2", "5.8.2", "5.9", "5.10", "6.2.2", "6.9", "7.3.6", "7.3.7"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/intra_frame.rs"
+change_id = "feat-encode-extended-layer-atlas"
+owner = "encoder"
+risk = "low"
+notes = "Config::extended_layer (0..=30, 0 by default; CLI --extended-layer N) tags every coded extended-layer OBU (sequence header, local LCR/OPS, MFH, content interpretation, BRT, film grain, metadata, frame/tile group, SEF, TIP output, padding) with the 2-byte OBU header extension carrying obu_xlayer_id = N while keeping OBU_TEMPORAL_DELIMITER global (31). Config::atlas (false by default; CLI --atlas) emits a global (obu_xlayer_id = 31) SINGLE_ATLAS (mode 2) OBU_ATLAS_SEGMENT in each key-frame temporal unit after the temporal delimiter and before the coded extended layer unit. Config::validate refuses extended_layer > 30, extended_layer > 0 or atlas with single_picture, and atlas with extended_layer > 0; multistream muxing remains separate."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "done"
+encode = "partial"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::extended_layer_and_single_atlas_round_trip_negative_and_eof", "crates/splot-core/src/headers/frame/encoder_extended_layer_tests.rs::extended_layer_tags_all_inter_and_auxiliary_obus", "crates/splot-core/src/headers/frame/encoder_input.rs::tests::padding_obu_in_xlayer_tags_extension_and_keeps_size", "crates/splot-encode/src/intra_frame_extended_layer_atlas_tests.rs::extended_layer_and_atlas_config_validation", "crates/splot-encode/src/intra_frame_extended_layer_atlas_tests.rs::extended_layer_streams_tag_every_celu_obu_and_decode_exact", "crates/splot-encode/src/intra_frame_extended_layer_atlas_tests.rs::single_atlas_streams_emit_global_atlas_and_decode_exact", "crates/splot-encode/src/intra_frame_extended_layer_atlas_tests.rs::avm_decodes_extended_layer_and_single_atlas_streams", "crates/splot-cli/tests/encode_decode_roundtrip.rs::extended_layer_streams_validate_strict_and_decode_selected_layer", "crates/splot-cli/tests/encode_decode_roundtrip.rs::single_atlas_streams_validate_strict_inspect_and_decode"]
+commands = ["cargo test -p splot-core extended_layer --locked", "cargo test -p splot-encode extended_layer_atlas --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_extended_layer_and_single_atlas_streams", "cargo test -p splot-cli --test encode_decode_roundtrip extended_layer --locked", "cargo test -p splot-cli --test encode_decode_roundtrip single_atlas --locked"]
+fixtures = []
+diagnostics = []
