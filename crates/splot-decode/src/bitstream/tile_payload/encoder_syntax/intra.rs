@@ -36,8 +36,8 @@ use super::super::general_intra_block::{
     INTER_FSC_MODE_CONTEXT, allow_fsc_intra, dip_mode_info_allowed, fsc_bsize_group,
 };
 use super::super::general_intra_residual::{
-    FrameQmScope, FrameQuantizerDeltasScope, LumaTransformTypeContext, ZERO_QUANTIZER_DELTAS,
-    intra_chroma_plane_tx_type,
+    FrameQmScope, FrameQuantizerDeltasScope, FrameUserQmScope, LumaTransformTypeContext,
+    ZERO_QUANTIZER_DELTAS, intra_chroma_plane_tx_type,
 };
 use super::super::intra_joint_modes::{IntraNeighbours, LumaPalette};
 use super::super::partition_traversal::{
@@ -266,6 +266,8 @@ pub(super) struct IntraTools {
     pub(super) scalar_trial: bool,
     /// The § 7.14.4 quantizer-matrix levels of `using_qmatrix`.
     pub(super) qm: Option<QmFrameLevels>,
+    /// Active § 5.13 user-defined quantizer-matrix planes.
+    pub(super) user_qm: Option<super::EncoderUserQm>,
     /// `CodedLossless` (§ 5.18.6.1): every block is `Lossless`.
     pub(super) lossless: bool,
     /// The § 7.14.2 plane quantizer deltas of the frame.
@@ -273,11 +275,19 @@ pub(super) struct IntraTools {
 }
 
 impl IntraTools {
-    /// Installs the frame's quantizer matrices and plane deltas for a reconstruction.
-    pub(super) fn quant_scopes(&self) -> (FrameQmScope, FrameQuantizerDeltasScope) {
+    /// Installs the frame's quantizer matrices, user matrices and plane deltas
+    /// for a reconstruction.
+    pub(super) fn quant_scopes(
+        &self,
+    ) -> (
+        FrameQmScope,
+        FrameQuantizerDeltasScope,
+        Option<FrameUserQmScope>,
+    ) {
         (
             FrameQmScope::install(self.qm),
             FrameQuantizerDeltasScope::install(self.deltas),
+            super::EncoderUserQm::install_scope(self.user_qm.as_ref()),
         )
     }
 
@@ -342,6 +352,7 @@ impl IntraTools {
             tcq: lossless.is_some_and(|info| info.allow_tcq),
             scalar_trial: false,
             qm: crate::pipeline::frame_engine::intra::build_frame_qm_levels(core),
+            user_qm: None,
             lossless: coded_lossless,
             deltas: core
                 .quantization_params

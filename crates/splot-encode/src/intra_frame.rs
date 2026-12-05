@@ -10,8 +10,7 @@ use std::sync::Arc;
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
     FrameHeaderCore, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
-    build_encoder_sequence_header, encode_local_lcr_obu, encode_local_ops_obu,
-    encode_multi_frame_header_obu, encode_single_atlas_obu,
+    build_encoder_sequence_header,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
@@ -20,13 +19,13 @@ use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
 use splot_core::types::ExtendedLayerId;
 use splot_decode::encoder_syntax::{
     EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
-    PartitionNode, TransformBlock, TxType, recon_params, tile_count, tx_log2,
+    PartitionNode, TransformBlock, TxType, recon_params_with_user_qm, tile_count, tx_log2,
 };
 use splot_parallel::WorkerPool;
 use splot_parallel::prelude::*;
 use splot_recon::{
-    BitDepth, CCTX_MTX, DecodedFrame, DequantBlockParams, DpcmDirection, PixelFormat, PlaneId,
-    QmFrameLevels, QuantizerDeltas, secondary_transform_layout,
+    BitDepth, CCTX_MTX, DecodedFrame, DequantBlockParams, PixelFormat, PlaneId,
+    secondary_transform_layout,
 };
 
 use crate::cfl_filter::cfl_ds_filter;
@@ -58,6 +57,7 @@ use crate::tile_writer::{
 };
 use crate::tpl;
 use crate::tx_choice;
+use crate::user_qm;
 use crate::wavefront;
 
 /// The TCQ trellis multiplier in percent of the RDOQ one: measured best near
@@ -113,6 +113,8 @@ pub(crate) struct IntraFrameCoder {
     shown_existing: u64,
     /// Film grain estimation, slot table, and prepared per-wave decisions.
     grain: grain::GrainSession,
+    /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
+    user_qm: Option<user_qm::UserQmConfig>,
     /// Key frames committed so far; their long-term ids cycle over it.
     key_frames: u32,
     /// Frames committed so far: the coding index of the next one.
@@ -473,18 +475,20 @@ impl IntraFrameCoder {
             .layer_records
             .max(u8::from(config.embedded_layers > 1));
         let pre_seq_obus = if config.atlas || lcr_mode > 0 {
-            pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
+            crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
         } else {
             Vec::new()
         };
         let tiles = frame_tiles(config, preset, (&params, &view))?;
+        let user_qm =
+            user_qm::UserQmConfig::for_preset(preset, sequence.general.chroma_format_idc)?;
         Ok(Self {
             params,
             references,
             pre_seq_obus,
             xlayer,
             atlas: config.atlas,
-            content_obus: content_obus(config, xlayer, seq_header_id)?,
+            content_obus: crate::content::content_obus(config, xlayer, seq_header_id)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
@@ -507,6 +511,7 @@ impl IntraFrameCoder {
             open_loop: crate::lookahead::OpenLoopMotion::new(),
             shown_existing: 0,
             grain: grain::GrainSession::new(config),
+            user_qm,
             key_frames: 0,
             decoded_frames: 0,
             random_access: 0,
@@ -709,48 +714,6 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-fn content_obus(config: &Config, xlayer: ExtendedLayerId, seq_header_id: u8) -> Result<Vec<u8>> {
-    let mfh_obu = if config.multi_frame_header {
-        encode_multi_frame_header_obu(xlayer, seq_header_id)
-            .map_err(coding("multi-frame header"))?
-    } else {
-        Vec::new()
-    };
-    let mut obus = config.content.obus(
-        config.frame_rate,
-        &mfh_obu,
-        config.frame_metadata.scan_type,
-        xlayer,
-    )?;
-    obus.extend(config.key_frame_metadata.obus(xlayer)?);
-    Ok(obus)
-}
-
-#[cold]
-#[inline(never)]
-fn pre_sequence_obus(
-    atlas: bool,
-    lcr_mode: u8,
-    sequence: &SequenceHeader,
-    xlayer: ExtendedLayerId,
-) -> Result<Vec<u8>> {
-    let mut obus = Vec::new();
-    if atlas {
-        obus.extend(encode_single_atlas_obu(sequence).map_err(coding("atlas segment"))?);
-    }
-    if lcr_mode > 0 {
-        obus.extend(
-            encode_local_lcr_obu(sequence, xlayer).map_err(coding("layer configuration record"))?,
-        );
-        if lcr_mode >= 2 {
-            obus.extend(
-                encode_local_ops_obu(sequence, xlayer).map_err(coding("operating point set"))?,
-            );
-        }
-    }
-    Ok(obus)
-}
-
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
     let params = IntraFrameCoder::stream_params(config, preset, 0)?;
@@ -760,10 +723,10 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
         .layer_records
         .max(u8::from(config.embedded_layers > 1));
     if config.atlas || lcr_mode > 0 {
-        pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
+        crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
     }
     frame_tiles(config, preset, (&params, &view))?;
-    content_obus(config, xlayer, 0)?;
+    crate::content::content_obus(config, xlayer, 0)?;
     Ok(())
 }
 
@@ -795,8 +758,12 @@ impl IntraFrameCoder {
                 .layer_records
                 .max(u8::from(self.params.tools.max_mlayer_id.get() > 0));
             if self.atlas || lcr_mode > 0 {
-                self.pre_seq_obus =
-                    pre_sequence_obus(self.atlas, lcr_mode, &self.sequence, self.xlayer)?;
+                self.pre_seq_obus = crate::content::pre_sequence_obus(
+                    self.atlas,
+                    lcr_mode,
+                    &self.sequence,
+                    self.xlayer,
+                )?;
             }
         }
         Ok(())
@@ -1062,7 +1029,8 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.qm_level = crate::tx_choice::qm_level(&self.preset, qindex, self.bit_depth);
+        let user_qm = self.user_qm.as_ref();
+        tools.0.qm_level = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         if qindex == 0 {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
@@ -1103,7 +1071,16 @@ impl IntraFrameCoder {
         } else {
             &[]
         };
-        let key_obus = [content, &removal, &grain_obu, &self.frame_obus(plan)?].concat();
+        let chroma = self.sequence.general.chroma_format_idc;
+        let qm_obu = user_qm::obu_for_frame(user_qm, chroma, self.xlayer, plan)?;
+        let key_obus = [
+            content,
+            &removal,
+            &qm_obu,
+            &grain_obu,
+            &self.frame_obus(plan)?,
+        ]
+        .concat();
         tools.0.film_grain = film_grain;
         if tools.2.3.is_some() || tools.2.5 != 0 {
             let probe = plan.header(
@@ -1124,10 +1101,11 @@ impl IntraFrameCoder {
             plan.header(&self.view, &self.references, qindex, filters, tools)
         };
         let core = header(&FrameFilterParams::default())?;
-        let initial = self
+        let start = self
             .references
             .frame_start(&core)
             .map_err(coding("initial CDFs"))?;
+        let initial = user_qm::attach_frame_start(user_qm, start);
         let writers = (0..tile_count(&core))
             .map(|tile| {
                 KeyFrameTileWriter::with_start(
@@ -1873,12 +1851,10 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let mut scratch = core::mem::take(&mut self.scratch);
         let [residual, coeffs, dequant] = &mut scratch;
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let use_tcq = syntax.uses_tcq(tx);
-        let ddt = syntax.uses_ddt();
-        let qm = (syntax.quant_matrices(), syntax.quantizer_deltas());
         let (params, forward) = self.forward(
-            (tx, syntax.dpcm(tx)),
-            (use_tcq, ddt, qm),
+            tx,
+            syntax,
+            syntax.uses_tcq(tx),
             prediction,
             residual,
             coeffs,
@@ -1994,12 +1970,10 @@ impl SourceResidualCoder<'_> {
         [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
         [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
     ) -> core::result::Result<Vec<[Vec<i32>; 3]>, TileWriterError> {
-        let quant = (syntax.quant_matrices(), syntax.quantizer_deltas());
-        let ddt = (false, syntax.uses_ddt(), quant);
         let (u_params, u_forward) =
-            self.forward((u, syntax.dpcm(u)), ddt, u_prediction, residual, u_coeffs)?;
+            self.forward(u, syntax, false, u_prediction, residual, u_coeffs)?;
         let (v_params, v_forward) =
-            self.forward((v, syntax.dpcm(v)), ddt, v_prediction, residual, v_coeffs)?;
+            self.forward(v, syntax, false, v_prediction, residual, v_coeffs)?;
         let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
         let energy = |[c, s]: [i32; 2]| {
             let (c, s) = (i128::from(c), i128::from(s));
@@ -2111,7 +2085,8 @@ impl SourceResidualCoder<'_> {
         dequant.resize(len, 0);
         let use_tcq = syntax.uses_tcq(tx);
         let mut levels = vec![0; len];
-        let (block, lambda_q8) = self.rdoq_block(tx, params, forward)?;
+        let mut user_4x4 = [0u8; 16];
+        let (block, lambda_q8) = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let parity = syntax.parity_hiding(tx);
         let (rows, trellis) = &mut self.rates;
         let fsc = syntax.uses_fsc(tx);
@@ -2157,12 +2132,14 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The RDOQ view of `tx` and its coefficient lambda.
-    fn rdoq_block(
+    #[inline]
+    fn rdoq_block<'a>(
         &self,
         tx: &TransformBlock,
-        params: &DequantBlockParams,
+        params: &'a DequantBlockParams,
         forward: &ForwardTransform2d,
-    ) -> core::result::Result<(RdoqBlock, u64), TileWriterError> {
+        user_4x4: &'a mut [u8; 16],
+    ) -> core::result::Result<(RdoqBlock<'a>, u64), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let block = RdoqBlock {
             dc_q2: params.dc_quant,
@@ -2173,13 +2150,7 @@ impl SourceResidualCoder<'_> {
             log2_height: forward.coeff_height().ilog2(),
             plane: tx.plane,
             tx_type: tx.tx_type,
-            qm: match &params.qm {
-                Some(qm) => Some(
-                    qm.built_in_weights(params.tx_width * params.tx_height)
-                        .ok_or(TileWriterError::Unsupported("user quantizer matrices"))?,
-                ),
-                None => None,
-            },
+            qm: user_qm::resolve_block_weights(params, user_4x4)?,
         };
         let lambda_q8 = self
             .lambda
@@ -2193,8 +2164,9 @@ impl SourceResidualCoder<'_> {
     /// a lossless IDTX `tx` the residual itself (§ 7.15.4).
     fn forward(
         &self,
-        (tx, dpcm): (&TransformBlock, Option<DpcmDirection>),
-        (use_tcq, use_ddt, (qm, deltas)): (bool, bool, (Option<QmFrameLevels>, QuantizerDeltas)),
+        tx: &TransformBlock,
+        syntax: &IntraTileSyntax,
+        use_tcq: bool,
         prediction: &[u16],
         residual: &mut Vec<i32>,
         coeffs: &mut Vec<i32>,
@@ -2205,12 +2177,17 @@ impl SourceResidualCoder<'_> {
         let dims = BlockDims::new(w, h).map_err(kernel)?;
         residual.resize(w * h, 0);
         kernels().residual(source, stride, prediction, w, dims, residual);
-        let (params, transform) = recon_params(
+        let (params, transform) = recon_params_with_user_qm(
             self.qindex,
             plane_id(tx.plane)?,
             (log2_w, log2_h),
-            (tx.tx_type, use_tcq, use_ddt),
-            (self.bit_depth, qm, deltas),
+            (tx.tx_type, use_tcq, syntax.uses_ddt()),
+            (
+                self.bit_depth,
+                syntax.quant_matrices(),
+                syntax.quantizer_deltas(),
+            ),
+            syntax.user_quant_matrices(),
         )?;
         let forward = ForwardTransform2d::new(
             log2_w,
@@ -2228,7 +2205,10 @@ impl SourceResidualCoder<'_> {
         if self.lossless {
             let block = <&[i32; 16]>::try_from(residual.as_slice())
                 .map_err(|_| TileWriterError::Shape("a lossless block that is not 4x4"))?;
-            coeffs.copy_from_slice(&crate::kernels::forward_lossless_4x4(block, dpcm));
+            coeffs.copy_from_slice(&crate::kernels::forward_lossless_4x4(
+                block,
+                syntax.dpcm(tx),
+            ));
             return Ok((params, forward));
         }
         kernels()
@@ -2297,18 +2277,9 @@ impl SourceResidualCoder<'_> {
         [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
         levels: &mut Vec<i32>,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let (params, forward) = self.forward(
-            (tx, syntax.dpcm(tx)),
-            (
-                false,
-                syntax.uses_ddt(),
-                (syntax.quant_matrices(), syntax.quantizer_deltas()),
-            ),
-            prediction,
-            residual,
-            coeffs,
-        )?;
-        let (block, lambda_q8) = self.rdoq_block(tx, &params, &forward)?;
+        let (params, forward) = self.forward(tx, syntax, false, prediction, residual, coeffs)?;
+        let mut user_4x4 = [0u8; 16];
+        let (block, lambda_q8) = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
         let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
         levels.resize(coeffs.len(), 0);
         dequant.resize(coeffs.len(), 0);
@@ -2371,12 +2342,9 @@ impl SourceResidualCoder<'_> {
         let mut scratch = core::mem::take(&mut self.scratch);
         let [residual, coeffs, work] = &mut scratch;
         let found = self.forward(
-            (tx, syntax.dpcm(tx)),
-            (
-                syntax.uses_tcq(tx),
-                syntax.uses_ddt(),
-                (syntax.quant_matrices(), syntax.quantizer_deltas()),
-            ),
+            tx,
+            syntax,
+            syntax.uses_tcq(tx),
             prediction,
             residual,
             coeffs,
@@ -2449,7 +2417,7 @@ impl SourceResidualCoder<'_> {
 /// the scan index 0 level moves. Returns the `J` change of the move.
 fn hide<R: CoeffRates>(
     parity: Option<ParityHiding>,
-    (block, coeffs, lambda_q8): (&RdoqBlock, &[i32], u64),
+    (block, coeffs, lambda_q8): (&RdoqBlock<'_>, &[i32], u64),
     rates: Option<&mut R>,
     (levels, dequant): (&mut [i32], &mut [i32]),
 ) -> core::result::Result<i128, TileWriterError> {

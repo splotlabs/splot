@@ -6,6 +6,7 @@
 use super::*;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ObuType;
+use splot_decode::encoder_syntax::recon_params;
 use splot_recon::{QmFrameLevels, QuantizerDeltas};
 
 /// Preset 6 with `quant_matrices`.
@@ -157,4 +158,298 @@ fn avm_decodes_qm_streams_like_splot() {
         let avm = avm_decode(&avmdec, &[units], (136, 72), case.1, "qm");
         assert!(avm == recon, "{case:?}: AVM output differs");
     }
+}
+
+/// Parses every `OBU_QUANTIZATION_MATRIX` payload inside an Annex B byte stream.
+fn parsed_qm_obus(stream: &[u8]) -> Vec<splot_core::headers::quantizer_matrix::QuantizerMatrixObu> {
+    use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
+    use splot_core::obu::finish_obu_payload;
+    use splot_core::span::ByteOffset;
+
+    let parsed = parse_annex_b_obus_partial(stream);
+    assert!(
+        parsed.error.is_none(),
+        "Annex B parse error: {:?}",
+        parsed.error
+    );
+    parsed
+        .obus
+        .iter()
+        .filter(|env| env.header.obu_type == ObuType::QuantizationMatrix)
+        .map(|env| {
+            let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
+            let qm = parse_quantizer_matrix(&mut reader).unwrap();
+            finish_obu_payload(&mut reader, env.payload, false).unwrap();
+            qm
+        })
+        .collect()
+}
+
+/// User QM streams (`quant_matrices = 4`) emit `OBU_QUANTIZATION_MATRIX` in
+/// the key frame TU, code `using_qmatrix = 1` at level 8 on every frame
+/// (intra + inter), decode to encoder recon on 4:2:0/4:2:2/4:4:4 and
+/// 8-bit/10-bit, differ from `quant_matrices = 0` and built-in `2`, and are
+/// byte-identical on 1, 2, and 8 threads.
+#[test]
+fn user_qm_streams_decode_to_the_encoder_recon_on_any_thread_count() {
+    let cases = [
+        (PixelFormat::Yuv420, BitDepth::Eight, 160u16),
+        (PixelFormat::Yuv422, BitDepth::Ten, 220),
+        (PixelFormat::Yuv444, BitDepth::Ten, 200),
+    ];
+    each_case(cases, |case| {
+        let name = format!("{case:?} user_qm");
+        let (units, recon, cores) = qm_stream(case, 4, 1);
+        let qm_obus = parsed_qm_obus(&units);
+        assert_eq!(qm_obus.len(), 1, "{name}: one QM OBU per key frame");
+        assert_eq!(
+            qm_obus[0].qm_bit_map,
+            1u16 << crate::user_qm::USER_QM_LEVEL,
+            "{name}"
+        );
+        assert!(qm_obus[0].chroma_info_present, "{name}");
+        assert!(!qm_obus[0].levels[0].is_default, "{name}");
+        for core in cores
+            .iter()
+            .filter(|core| core.obu_type != ObuType::RegularTip)
+        {
+            let qm = core.setup_qm_params.unwrap();
+            assert!(qm.using_qmatrix, "{name}");
+            let levels = qm.levels[0];
+            assert_eq!(
+                [levels.qm_y, levels.qm_u, levels.qm_v],
+                [crate::user_qm::USER_QM_LEVEL; 3],
+                "{name}"
+            );
+        }
+        assert!(cores.len() > 2, "{name}");
+        assert_same_samples(&decode(&units), &recon, &name);
+        assert!(qm_stream(case, 0, 1).0 != units, "{name}: differs from off");
+        assert!(
+            qm_stream(case, 2, 1).0 != units,
+            "{name}: differs from built-in level 8"
+        );
+        for threads in [2usize, 8] {
+            assert!(
+                qm_stream(case, 4, threads).0 == units,
+                "{name}: {threads} threads"
+            );
+        }
+    });
+}
+
+fn encode_packets(cfg: &Config, frames: u32) -> Vec<Vec<u8>> {
+    let mut enc = Encoder::new(cfg.clone()).unwrap();
+    let mut out = Vec::new();
+    for i in 0..frames {
+        enc.send_frame(panning_frame(cfg, i)).unwrap();
+        while let Some(pkt) = enc.receive_packet().unwrap() {
+            out.push(pkt.data);
+        }
+    }
+    enc.flush().unwrap();
+    while let Some(pkt) = enc.receive_packet().unwrap() {
+        out.push(pkt.data);
+    }
+    out
+}
+
+/// Multi-key-frame stream (`keyint = 2`, 4 frames): `reset_qm()` runs at each
+/// key frame and `OBU_QUANTIZATION_MATRIX` is re-emitted before every key
+/// frame TU; `splot decode` matches encoder recon and lossless refuses `4`.
+#[test]
+fn user_qm_reemits_before_every_key_frame_and_refuses_lossless() {
+    let mut cfg = config(136, 72, BitDepth::Eight, 6, 160);
+    cfg.keyint = core::num::NonZeroU32::new(2).unwrap();
+    cfg.preset_overrides
+        .push(("quant_matrices".into(), "4".into()));
+    let packets = encode_packets(&cfg, 4);
+    let mut key_frames = 0usize;
+    for (idx, packet) in packets.iter().enumerate() {
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(packet);
+        assert!(parsed.error.is_none(), "packet {idx}: {:?}", parsed.error);
+        let qm_positions: Vec<usize> = parsed
+            .obus
+            .iter()
+            .enumerate()
+            .filter_map(|(i, env)| {
+                (env.header.obu_type == ObuType::QuantizationMatrix).then_some(i)
+            })
+            .collect();
+        let key_pos = parsed.obus.iter().position(|env| {
+            matches!(
+                env.header.obu_type,
+                ObuType::ClosedLoopKey | ObuType::OpenLoopKey
+            )
+        });
+        if let Some(key_pos) = key_pos {
+            key_frames += 1;
+            assert_eq!(
+                qm_positions.len(),
+                1,
+                "packet {idx}: key frame TU must carry exactly one QM OBU"
+            );
+            assert!(
+                qm_positions[0] < key_pos,
+                "packet {idx}: QM OBU must precede key frame OBU"
+            );
+        } else {
+            assert!(
+                qm_positions.is_empty(),
+                "packet {idx}: non-key TU must not carry a QM OBU"
+            );
+        }
+    }
+    assert!(
+        key_frames >= 2,
+        "expected >= 2 key frames for keyint=2 over 4 frames, got {key_frames}"
+    );
+    let stream: Vec<u8> = packets.iter().flatten().copied().collect();
+    let qm_obus = parsed_qm_obus(&stream);
+    assert_eq!(qm_obus.len(), key_frames);
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), 4 * 136 * 72 * 3 / 2);
+
+    let mut lossless_cfg = config(64, 64, BitDepth::Eight, 6, 0);
+    lossless_cfg
+        .preset_overrides
+        .push(("quant_matrices".into(), "4".into()));
+    assert!(
+        lossless_cfg.validate().is_err(),
+        "lossless must refuse quant_matrices = 4"
+    );
+}
+
+/// Mandatory built-in-as-user self-check: writing the AV2 § 9.4 built-in
+/// default `8x8`, `8x4`, and `4x8` matrices of level `L` as user-defined
+/// matrices in `OBU_QUANTIZATION_MATRIX` produces decoded pixels byte-for-byte
+/// identical to the Part-1 built-in level `L` stream (on streams with no 4x4
+/// transform blocks, where § 7.14.4 `useUserQm` subsamples 8x8 rather than
+/// reading the distinct built-in 4x4 table).
+fn builtin_as_user_pair(
+    chroma: PixelFormat,
+    bit_depth: BitDepth,
+    min_block_log2: u8,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let qp = 160u16;
+    let mut cfg = config(128, 64, bit_depth, 6, qp);
+    cfg.chroma = chroma;
+    let mut base_preset = *Preset::new(6).unwrap().params();
+    base_preset.min_block_log2 = Levels::all(min_block_log2);
+    base_preset.tx_partition_search = Levels::all(false);
+
+    let builtin_preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        quant_matrices: 2,
+        ..base_preset
+    }));
+    let level = crate::tx_choice::qm_level(builtin_preset, u32::from(qp), bit_depth).unwrap();
+    let builtin_coder = IntraFrameCoder::with_preset(&cfg, builtin_preset).unwrap();
+    let (builtin_units, builtin_recon, builtin_cores, _) =
+        super::carry::planned_stream_of(&cfg, builtin_coder, panning_frame, qp);
+    for core in builtin_cores
+        .iter()
+        .filter(|core| core.obu_type != ObuType::RegularTip)
+    {
+        assert_eq!(core.setup_qm_params.unwrap().levels[0].qm_y, level);
+    }
+
+    let user_preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        quant_matrices: 4,
+        ..base_preset
+    }));
+    let mut user_coder = IntraFrameCoder::with_preset(&cfg, user_preset).unwrap();
+    let chroma_idc = match chroma {
+        PixelFormat::Yuv420 => ChromaFormatIdc::Yuv420,
+        PixelFormat::Yuv422 => ChromaFormatIdc::Yuv422,
+        PixelFormat::Yuv444 => ChromaFormatIdc::Yuv444,
+        PixelFormat::Monochrome => ChromaFormatIdc::Monochrome,
+    };
+    let obu = crate::user_qm::builtin_as_user_obu(level, chroma_idc);
+    user_coder.user_qm = Some(crate::user_qm::UserQmConfig::from_obu(level, obu).unwrap());
+    let (user_units, user_recon, _, _) =
+        super::carry::planned_stream_of(&cfg, user_coder, panning_frame, qp);
+    assert_eq!(parsed_qm_obus(&user_units).len(), 1);
+    (builtin_units, builtin_recon, user_units, user_recon)
+}
+
+#[test]
+fn builtin_as_user_qm_matches_part1_builtin_stream_byte_for_byte() {
+    for (chroma, bit_depth, min_block_log2) in [
+        (PixelFormat::Yuv444, BitDepth::Eight, 3u8),
+        (PixelFormat::Yuv420, BitDepth::Eight, 4u8),
+        (PixelFormat::Yuv422, BitDepth::Ten, 4u8),
+    ] {
+        let (builtin_units, builtin_recon, user_units, user_recon) =
+            builtin_as_user_pair(chroma, bit_depth, min_block_log2);
+        assert!(
+            user_recon == builtin_recon,
+            "{chroma:?}: encoder recon differs from built-in level 8"
+        );
+        let decoded_builtin = decode(&builtin_units);
+        let decoded_user = decode(&user_units);
+        assert!(
+            decoded_user == decoded_builtin,
+            "{chroma:?}: decoded pixels differ from built-in level 8"
+        );
+        assert_same_samples(&decoded_user, &user_recon, "builtin-as-user");
+    }
+}
+
+/// AVM decodes user-QM streams (`quant_matrices = 4`, multi-key-frame,
+/// 4:2:0 8-bit, 4:2:2 10-bit, 4:4:4 10-bit) and the built-in-as-user
+/// self-check stream byte-for-byte like `splot decode` and encoder recon.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_user_qm_streams_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let cases = [
+        (PixelFormat::Yuv420, BitDepth::Eight, 160u16),
+        (PixelFormat::Yuv422, BitDepth::Ten, 220),
+        (PixelFormat::Yuv444, BitDepth::Ten, 200),
+    ];
+    for case in cases {
+        let (units, recon, _) = qm_stream(case, 4, 1);
+        let avm = avm_decode(&avmdec, &[units], (136, 72), case.1, "user-qm");
+        assert!(avm == recon, "{case:?}: AVM output differs from recon");
+    }
+
+    let mut cfg = config(136, 72, BitDepth::Eight, 6, 160);
+    cfg.keyint = core::num::NonZeroU32::new(2).unwrap();
+    cfg.preset_overrides
+        .push(("quant_matrices".into(), "4".into()));
+    let units = encode_packets(&cfg, 4);
+    let flat: Vec<u8> = units.iter().flatten().copied().collect();
+    let splot_out = decode(&flat);
+    let avm_multi = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, "user-qm-multi");
+    assert!(
+        avm_multi == splot_out,
+        "multi-key-frame: AVM output differs from splot decode"
+    );
+
+    let (builtin_units, builtin_recon, user_units, user_recon) =
+        builtin_as_user_pair(PixelFormat::Yuv444, BitDepth::Eight, 3);
+    let avm_builtin = avm_decode(
+        &avmdec,
+        &[builtin_units],
+        (128, 64),
+        BitDepth::Eight,
+        "user-qm-selfcheck-builtin",
+    );
+    let avm_user = avm_decode(
+        &avmdec,
+        &[user_units],
+        (128, 64),
+        BitDepth::Eight,
+        "user-qm-selfcheck-user",
+    );
+    assert!(avm_user == avm_builtin, "self-check: AVM user != built-in");
+    assert!(avm_user == user_recon, "self-check: AVM user != recon");
+    assert!(
+        avm_builtin == builtin_recon,
+        "self-check: AVM built-in != recon"
+    );
 }
