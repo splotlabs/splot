@@ -278,18 +278,24 @@ pub struct Config {
     /// its source (none under a threshold), and every output frame applies it
     /// (§ 5.14, § 5.18.10.1). Off by default; TIP output frames stay off.
     pub film_grain: bool,
+    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off).
+    /// Values `1..=50` denoise each input frame before coding and temporal
+    /// filtering, automatically enable film grain synthesis, and fit the film
+    /// grain model to the removed noise residual (`source - denoised`).
+    pub denoise_noise_level: u8,
     /// Luma block size of § 7.21.7 film-grain synthesis
     /// (`film_grain_block_size`, § 5.18.10.2). 16x16 by default; requires
-    /// [`Self::film_grain`].
+    /// [`Self::film_grain`] or [`Self::denoise_noise_level`] above 0.
     pub film_grain_block_size: FilmGrainBlockSize,
     /// Overlap blending between adjacent § 7.21.7 film-grain blocks
     /// (`overlap_flag`, § 5.18.10.2). Off by default; requires
-    /// [`Self::film_grain`].
+    /// [`Self::film_grain`] or [`Self::denoise_noise_level`] above 0.
     pub film_grain_overlap: bool,
     /// Per-frame film grain model updates through the 8 § 5.14 `fgm_id` slots
     /// (`0..=7`), reusing matching slots and evicting least-recently-used slots
     /// (§ 5.18.10.1, § 7.3.8.8). Off by default; requires [`Self::film_grain`]
-    /// and is refused with [`Self::single_picture`].
+    /// or [`Self::denoise_noise_level`] above 0 and is refused with
+    /// [`Self::single_picture`].
     pub film_grain_update: bool,
     /// CBR filler: when a temporal unit leaves the decoder buffer of
     /// [`RateControlMode::Cbr`] fuller than its size, the unit ends with one
@@ -365,6 +371,9 @@ impl Config {
         None => NonZeroU32::MIN,
     };
 
+    /// Largest valid [`Self::denoise_noise_level`].
+    pub const MAX_DENOISE_NOISE_LEVEL: u8 = 50;
+
     /// The `resize_denominator` range: down to half size, the largest step
     /// of the § 7.13.3.18 resampler.
     pub const RESIZE_DENOMINATORS: core::ops::RangeInclusive<u8> = 9..=16;
@@ -407,6 +416,7 @@ impl Config {
             level: Some(LevelIdx::from_bits(31)),
             tier: Some(Tier::Main),
             film_grain: false,
+            denoise_noise_level: 0,
             film_grain_block_size: FilmGrainBlockSize::default(),
             film_grain_overlap: false,
             film_grain_update: false,
@@ -437,6 +447,7 @@ impl Config {
     /// [`Error::InvalidEmbeddedLayers`], [`Error::EmbeddedLayersWith`],
     /// [`Error::InvalidExtendedLayer`], [`Error::AtlasWith`],
     /// [`Error::PaddingWithoutCbr`],
+    /// [`Error::InvalidDenoiseNoiseLevel`],
     /// [`Error::FilmGrainOptionWithoutFilmGrain`],
     /// [`Error::KeyintWithTemporalLayers`] or
     /// [`Error::Preset`].
@@ -444,12 +455,25 @@ impl Config {
         self.validated_presets(|_, _| {}).map(|_| ())
     }
 
+    /// Whether film grain synthesis is active (`film_grain` or
+    /// `denoise_noise_level > 0`).
+    #[must_use]
+    pub(crate) const fn film_grain_enabled(&self) -> bool {
+        self.film_grain || self.denoise_noise_level > 0
+    }
+
     pub(crate) fn validated_presets(
         &self,
         record: impl FnMut(&str, PresetOrigin),
     ) -> Result<[PresetParams; 2]> {
+        if self.denoise_noise_level > Self::MAX_DENOISE_NOISE_LEVEL {
+            return Err(Error::InvalidDenoiseNoiseLevel {
+                level: self.denoise_noise_level,
+            });
+        }
         let lossless_refused = [
             (self.film_grain, "film grain"),
+            (self.denoise_noise_level > 0, "denoise_noise_level"),
             (self.resize_denominator.is_some(), "resize"),
         ];
         if let Some(&(_, what)) = lossless_refused
@@ -604,7 +628,7 @@ impl Config {
         if self.cbr_padding && !matches!(self.rate_control, RateControlMode::Cbr { .. }) {
             return Err(Error::PaddingWithoutCbr);
         }
-        if !self.film_grain {
+        if !self.film_grain_enabled() {
             if self.film_grain_block_size != FilmGrainBlockSize::default() {
                 return Err(Error::FilmGrainOptionWithoutFilmGrain {
                     what: "film_grain_block_size",
@@ -795,6 +819,7 @@ impl Config {
             qp: Self::FIRST_PASS_QP,
         };
         first.film_grain = false;
+        first.denoise_noise_level = 0;
         first.film_grain_block_size = FilmGrainBlockSize::default();
         first.film_grain_overlap = false;
         first.film_grain_update = false;

@@ -576,6 +576,32 @@ fn config_validates_film_grain_mode_options() {
         grain_update.validate(),
         Err(Error::SinglePictureWith { .. })
     ));
+
+    let mut denoise_cfg = Config::new(64, 64);
+    denoise_cfg.denoise_noise_level = Config::MAX_DENOISE_NOISE_LEVEL + 1;
+    assert!(matches!(
+        denoise_cfg.validate(),
+        Err(Error::InvalidDenoiseNoiseLevel { level: 51 })
+    ));
+    denoise_cfg.denoise_noise_level = 20;
+    denoise_cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 0 };
+    assert!(matches!(
+        denoise_cfg.validate(),
+        Err(Error::LosslessWith { ref what }) if what == "denoise_noise_level"
+    ));
+    denoise_cfg.rate_control = crate::RateControlMode::ConstantQp { qp: 80 };
+    denoise_cfg.film_grain_block_size = FilmGrainBlockSize::Size32;
+    denoise_cfg.film_grain_overlap = true;
+    denoise_cfg.film_grain_update = true;
+    assert!(denoise_cfg.validate().is_ok());
+    let first_pass = denoise_cfg.first_pass_config().unwrap();
+    assert_eq!(first_pass.denoise_noise_level, 0);
+    assert!(!first_pass.film_grain);
+    assert!(!first_pass.film_grain_overlap);
+    assert!(!first_pass.film_grain_update);
+    assert!(first_pass.validate().is_ok());
+    denoise_cfg.denoise_noise_level = Config::MAX_DENOISE_NOISE_LEVEL;
+    assert!(denoise_cfg.validate().is_ok());
 }
 
 /// [`ContentDescription::film_grain_clipping`] enables restricted-range
@@ -773,4 +799,183 @@ fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
         .unwrap();
     assert_eq!(s4, 4, "regular frame must not reuse a leading-frame slot");
     assert!(!obu4.is_empty());
+}
+
+#[test]
+fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
+    let modes = GrainModes::default();
+    for (chroma, bit_depth, correlated) in [
+        (PixelFormat::Monochrome, BitDepth::Eight, false),
+        (PixelFormat::Yuv420, BitDepth::Eight, false),
+        (PixelFormat::Yuv420, BitDepth::Eight, true),
+        (PixelFormat::Yuv422, BitDepth::Ten, false),
+        (PixelFormat::Yuv444, BitDepth::Ten, true),
+    ] {
+        let mut cfg = Config::new(256, 256);
+        cfg.chroma = chroma;
+        cfg.bit_depth = bit_depth;
+        let shift = bit_depth.bits() - 8;
+        let scale = f64::from(1u32 << shift);
+        let max = i32::from(bit_depth.max_sample());
+        let sizes = cfg.plane_sizes().unwrap();
+        let mut state = 0x7a2b_419du32;
+        let planes = core::array::from_fn(|p| {
+            let Some(size) = sizes.get(p) else {
+                return Vec::new();
+            };
+            let (w, h) = (size.width(), size.height());
+            let mut raw = vec![0.0f64; w * h];
+            for sample in &mut raw {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *sample = ((state % 15) as i32 - 7) as f64 * scale;
+            }
+            if correlated {
+                let mut filt = vec![0.0f64; w * h];
+                for i in 0..w * h {
+                    let left = if i % w > 0 { filt[i - 1] } else { 0.0 };
+                    let up = if i >= w { filt[i - w] } else { 0.0 };
+                    filt[i] = raw[i] + 0.50 * left + 0.25 * up;
+                }
+                raw = filt.into_iter().map(|v| 0.7 * v).collect();
+            }
+            let mut out = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let base = if y < h / 2 { 80i32 } else { 176i32 } << shift;
+                let gain = if y < h / 2 { 1.0 } else { 1.4 };
+                for x in 0..w {
+                    let n = (raw[y * w + x] * gain).round() as i32;
+                    out.push((base + n).clamp(0, max) as u16);
+                }
+            }
+            out
+        });
+        let noisy = SourceFrame::new(&cfg, 0, planes).unwrap();
+        let cancel = crate::CancelToken::default();
+        let denoised = denoise(&noisy, core::num::NonZeroU8::new(20).unwrap(), &cancel).unwrap();
+        let model = estimate_with_original(GrainInput::new(&denoised, Some(&noisy)), chroma, modes)
+            .unwrap()
+            .expect("noisy residual must produce a film grain model");
+        assert!(model.num_y_points > 0, "{chroma:?} {bit_depth:?}");
+        if correlated {
+            assert!(
+                model.ar_coeff_lag >= 1,
+                "{chroma:?} {bit_depth:?}: expected AR lag >= 1 for correlated residual"
+            );
+        }
+        let luma_size = sizes[0];
+        let info = splot_recon::DecodedFrameInfo::new(
+            splot_recon::OutputIndex::new(0),
+            bit_depth,
+            chroma,
+            luma_size,
+            splot_recon::PlaneRect::new(0, 0, luma_size.width(), luma_size.height()).unwrap(),
+        )
+        .unwrap();
+        let synth_y = if bit_depth == BitDepth::Eight {
+            let make = |p: usize, s: splot_recon::PlaneSize| {
+                let data: Vec<u8> = denoised.planes()[p].iter().map(|&v| v as u8).collect();
+                let rect = splot_recon::PlaneRect::new(0, 0, s.width(), s.height()).unwrap();
+                splot_recon::Plane::from_vec(s, s.width(), rect, data).unwrap()
+            };
+            let (u, v) = if sizes.len() == 3 {
+                (Some(make(1, sizes[1])), Some(make(2, sizes[2])))
+            } else {
+                (None, None)
+            };
+            let df = splot_recon::DecodedFrame::try_new(
+                info,
+                splot_recon::FramePlanes::new(make(0, sizes[0]), u, v),
+            )
+            .unwrap();
+            let grained = splot_recon::apply_film_grain(&df, &model, 0x1357).unwrap();
+            grained
+                .as_frame_ref()
+                .plane(splot_recon::PlaneId::Y)
+                .unwrap()
+                .visible_rows()
+                .flatten()
+                .map(|&v| f64::from(v))
+                .collect::<Vec<_>>()
+        } else {
+            let make = |p: usize, s: splot_recon::PlaneSize| {
+                let rect = splot_recon::PlaneRect::new(0, 0, s.width(), s.height()).unwrap();
+                splot_recon::Plane::from_vec(s, s.width(), rect, denoised.planes()[p].clone())
+                    .unwrap()
+            };
+            let (u, v) = if sizes.len() == 3 {
+                (Some(make(1, sizes[1])), Some(make(2, sizes[2])))
+            } else {
+                (None, None)
+            };
+            let df = splot_recon::DecodedFrame::try_new(
+                info,
+                splot_recon::FramePlanes::new(make(0, sizes[0]), u, v),
+            )
+            .unwrap();
+            let grained = splot_recon::apply_film_grain(&df, &model, 0x1357).unwrap();
+            grained
+                .as_frame_ref()
+                .plane(splot_recon::PlaneId::Y)
+                .unwrap()
+                .visible_rows()
+                .flatten()
+                .map(|&v| f64::from(v))
+                .collect::<Vec<_>>()
+        };
+        let rms = |xs: &[f64]| (xs.iter().map(|v| v * v).sum::<f64>() / xs.len() as f64).sqrt();
+        let removed_y: Vec<f64> = noisy.planes()[0]
+            .iter()
+            .zip(&denoised.planes()[0])
+            .map(|(&s, &d)| f64::from(s) - f64::from(d))
+            .collect();
+        let added_y: Vec<f64> = synth_y
+            .iter()
+            .zip(&denoised.planes()[0])
+            .map(|(&g, &d)| g - f64::from(d))
+            .collect();
+        let (std_removed, std_added) = (rms(&removed_y), rms(&added_y));
+        let rel_err = (std_added - std_removed).abs() / std_removed.max(1e-6);
+        assert!(
+            rel_err < 0.25,
+            "{chroma:?} {bit_depth:?} corr={correlated}: synthesized std {std_added:.2} vs removed {std_removed:.2} (rel {rel_err:.2})"
+        );
+    }
+
+    let cfg = Config::new(128, 96);
+    let sizes = cfg.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|p| {
+        let s = sizes[p];
+        let (w, h) = (s.width(), s.height());
+        let mut buf = vec![128u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if x < w / 3 && y < h / 2 {
+                    buf[y * w + x] = if (x / 2 + y / 2) % 2 == 0 { 40 } else { 210 };
+                } else {
+                    buf[y * w + x] = 100 + ((x + y) / 4) as u16;
+                }
+            }
+        }
+        buf
+    });
+    let clean_textured = SourceFrame::new(&cfg, 0, planes).unwrap();
+    let cancel = crate::CancelToken::default();
+    let denoised = denoise(
+        &clean_textured,
+        core::num::NonZeroU8::new(20).unwrap(),
+        &cancel,
+    )
+    .unwrap();
+    let model = estimate_with_original(
+        GrainInput::new(&denoised, Some(&clean_textured)),
+        cfg.chroma,
+        modes,
+    )
+    .unwrap();
+    assert!(
+        model.is_none(),
+        "clean textured frame should not produce a film grain model: {model:?}"
+    );
 }

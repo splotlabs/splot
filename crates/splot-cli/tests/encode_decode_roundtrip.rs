@@ -764,6 +764,180 @@ fn film_grain_update_validates_and_decodes() {
     }
 }
 
+/// `--denoise-noise-level` denoises input frames, enables film grain synthesis
+/// standalone (including with `--film-grain-update`, `--film-grain-overlap`,
+/// and `--film-grain-block-size 32`), reduces coded size versus `--film-grain`
+/// alone, validates under `--strict`, decodes cleanly, and rejects invalid
+/// levels or lossless combinations.
+#[test]
+fn denoise_noise_level_validates_and_decodes() {
+    let mut y4m = b"YUV4MPEG2 W128 H96 F30:1 Ip C420jpeg\n".to_vec();
+    let mut state = 0x4c11_db71u32;
+    let frame_samples = 128 * 96 + 2 * 64 * 48;
+    for frame in 0..FRAMES {
+        y4m.extend_from_slice(b"FRAME\n");
+        let amp = if frame < 3 { 8i32 } else { 15i32 };
+        let span = (2 * amp + 1) as u32;
+        for _ in 0..frame_samples {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let delta = (state % span) as i32 - amp;
+            y4m.push((128 + delta).clamp(0, 255) as u8);
+        }
+    }
+    let input = temp_input("y4m", &y4m);
+    let ivf_fg = temp_output("ivf");
+    let ivf_dn = temp_output("ivf");
+    let ivf_upd = temp_output("ivf");
+    let raw = temp_output("yuv");
+    let (input_s, ivf_fg_s, ivf_dn_s, ivf_upd_s, raw_s) = (
+        input.to_str().unwrap(),
+        ivf_fg.to_str().unwrap(),
+        ivf_dn.to_str().unwrap(),
+        ivf_upd.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    );
+    let enc_fg = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_fg_s,
+        "--preset",
+        "8",
+        "--crf",
+        "32",
+        "--film-grain",
+    ]);
+    assert!(enc_fg.status.success(), "{enc_fg:?}");
+    let enc_dn = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_dn_s,
+        "--preset",
+        "8",
+        "--crf",
+        "32",
+        "--denoise-noise-level",
+        "20",
+    ]);
+    assert!(enc_dn.status.success(), "{enc_dn:?}");
+    assert!(
+        std::fs::metadata(&ivf_dn).unwrap().len() < std::fs::metadata(&ivf_fg).unwrap().len(),
+        "denoised IVF should be smaller than non-denoised --film-grain"
+    );
+    let validate = splot(&["validate", "--strict", ivf_dn_s]);
+    assert!(validate.status.success(), "{validate:?}");
+    let inspect = splot(&["inspect", "--json", ivf_dn_s]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let json = String::from_utf8(inspect.stdout).unwrap();
+    assert!(json.contains("\"slot\": 0"), "{json}");
+    let decode = splot(&[
+        "decode",
+        ivf_dn_s,
+        "--output",
+        raw_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(decode.status.success(), "{decode:?}");
+    assert_eq!(std::fs::read(&raw).unwrap().len(), FRAMES * frame_samples);
+
+    let enc_upd = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_upd_s,
+        "--preset",
+        "8",
+        "--crf",
+        "32",
+        "--denoise-noise-level",
+        "20",
+        "--film-grain-update",
+        "--film-grain-overlap",
+        "--film-grain-block-size",
+        "32",
+    ]);
+    assert!(enc_upd.status.success(), "{enc_upd:?}");
+    assert!(splot(&["validate", "--strict", ivf_upd_s]).status.success());
+
+    let bad_level = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_dn_s,
+        "--denoise-noise-level",
+        "51",
+    ]);
+    assert!(!bad_level.status.success());
+    let bad_lossless = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_dn_s,
+        "--denoise-noise-level",
+        "20",
+        "--lossless",
+    ]);
+    assert!(!bad_lossless.status.success(), "{bad_lossless:?}");
+    let ok_lossless_zero = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_dn_s,
+        "--limit",
+        "1",
+        "--denoise-noise-level",
+        "0",
+        "--lossless",
+    ]);
+    assert!(ok_lossless_zero.status.success(), "{ok_lossless_zero:?}");
+    let ok_fg_zero = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_dn_s,
+        "--limit",
+        "1",
+        "--preset",
+        "8",
+        "--film-grain",
+        "--denoise-noise-level",
+        "0",
+    ]);
+    assert!(ok_fg_zero.status.success(), "{ok_fg_zero:?}");
+    for bad_zero in [
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_dn_s,
+            "--denoise-noise-level",
+            "0",
+            "--film-grain-overlap",
+        ][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_dn_s,
+            "--denoise-noise-level",
+            "0",
+            "--film-grain-block-size",
+            "16",
+        ][..],
+    ] {
+        let bad = splot(bad_zero);
+        assert!(!bad.status.success(), "{bad:?}");
+    }
+
+    for path in [input, ivf_fg, ivf_dn, ivf_upd, raw] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[test]
 fn crf_and_bitrate_clips_encode_validate_and_decode_to_the_encoder_stats() {
     round_trip(8, YUV420, &["--crf", "25"]);

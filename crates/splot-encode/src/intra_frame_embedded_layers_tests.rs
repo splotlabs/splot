@@ -76,7 +76,7 @@ impl FrameCoder for LayeredRecording {
         self.coder.set_open_loop_motion(motion);
     }
 
-    fn start_sequence(&mut self, first: &SourceFrame) -> Result<()> {
+    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         self.coder.start_sequence(first)
     }
 
@@ -84,12 +84,17 @@ impl FrameCoder for LayeredRecording {
         self.coder.start_grain_wave();
     }
 
-    fn prepare_frame_grain(&mut self, source: &SourceFrame, plan: &GopFrame) -> Result<()> {
-        self.coder.prepare_frame_grain(source, plan)
+    fn prepare_frame_grain(&mut self, input: grain::GrainInput<'_>, plan: &GopFrame) -> Result<()> {
+        self.coder.prepare_frame_grain(input, plan)
     }
 
-    fn prepare_sef_grain(&mut self, source: &SourceFrame, slot: u32, leading: bool) -> Result<()> {
-        self.coder.prepare_sef_grain(source, slot, leading)
+    fn prepare_sef_grain(
+        &mut self,
+        input: grain::GrainInput<'_>,
+        slot: u32,
+        leading: bool,
+    ) -> Result<()> {
+        self.coder.prepare_sef_grain(input, slot, leading)
     }
 
     fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
