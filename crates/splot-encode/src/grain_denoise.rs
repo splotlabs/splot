@@ -5,10 +5,10 @@
 //!
 //! Each plane is denoised independently in overlapping 16x16 blocks with an
 //! orthonormal 2D separable DCT-II, per-band empirical Wiener shrinkage on the
-//! 255 AC coefficients (leaving DC untouched so local mean brightness and
-//! chroma never drift), and symmetric raised-cosine synthesis overlap-add with
-//! per-sample weight normalization for exact unity gain across arbitrary and
-//! odd plane dimensions.
+//! 255 AC coefficients (preserving each transform block's DC coefficient before
+//! overlap-add and rounding), and symmetric raised-cosine synthesis overlap-add
+//! with per-sample weight normalization for exact unity gain across arbitrary
+//! and odd plane dimensions.
 //!
 //! When a plane has at least [`MIN_PSD_BLOCKS`] non-overlapping 16x16 blocks,
 //! a fast first pass over the quietest quarter of blocks estimates the 2D
@@ -20,6 +20,8 @@
 use core::f64::consts::PI;
 use core::num::NonZeroU8;
 
+use crate::cancel::CancelToken;
+use crate::error::Result;
 use crate::frame::SourceFrame;
 
 /// Transform block side length in samples; 16x16 gives 255 AC subbands,
@@ -110,10 +112,15 @@ impl Dct16Tables {
 }
 
 /// Denoises every active plane of `frame` using a 2D DCT empirical Wiener
-/// filter scaled to `level` (`1..=50`) and the frame's bit depth.
+/// filter scaled to `level` (`1..=50`) and the frame's bit depth, checking
+/// `cancel` between planes and block rows.
 #[cold]
 #[inline(never)]
-pub(crate) fn denoise_frame(frame: &SourceFrame, level: NonZeroU8) -> SourceFrame {
+pub(crate) fn denoise_frame(
+    frame: &SourceFrame,
+    level: NonZeroU8,
+    cancel: &CancelToken,
+) -> Result<SourceFrame> {
     let tables = Dct16Tables::new();
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
@@ -121,20 +128,20 @@ pub(crate) fn denoise_frame(frame: &SourceFrame, level: NonZeroU8) -> SourceFram
     let target_var = sigma * sigma;
     let max_sample = f32::from(bit_depth.max_sample());
     let sizes = frame.plane_sizes();
-    let planes = core::array::from_fn(|plane| {
-        let Some(size) = sizes.get(plane) else {
-            return Vec::new();
-        };
-        denoise_plane(
+    let mut planes: [Vec<u16>; 3] = Default::default();
+    for (plane, size) in sizes.iter().enumerate() {
+        cancel.check()?;
+        planes[plane] = denoise_plane(
             &frame.planes()[plane],
             size.width(),
             size.height(),
             target_var,
             max_sample,
             &tables,
-        )
-    });
-    frame.with_planes(planes)
+            cancel,
+        )?;
+    }
+    Ok(frame.with_planes(planes))
 }
 
 /// Denoises one tightly packed plane of `width x height` samples.
@@ -147,12 +154,13 @@ fn denoise_plane(
     target_var: f64,
     max_sample: f32,
     tables: &Dct16Tables,
-) -> Vec<u16> {
+    cancel: &CancelToken,
+) -> Result<Vec<u16>> {
     let total = width * height;
     if total == 0 || samples.len() < total {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let noise_psd = estimate_noise_psd(samples, width, height, target_var, tables);
+    let noise_psd = estimate_noise_psd(samples, width, height, target_var, tables, cancel)?;
     let mut accum = vec![0.0f32; total];
     let mut weights = vec![0.0f32; total];
     let row_origins = block_origins(height);
@@ -162,6 +170,7 @@ fn denoise_plane(
     let mut scratch = [0.0f32; BLOCK_AREA];
 
     for &top in &row_origins {
+        cancel.check()?;
         for &left in &col_origins {
             load_block(samples, width, height, top, left, &mut block);
             transform_2d(&block, &mut freq, &mut scratch, &tables.fwd);
@@ -192,7 +201,7 @@ fn denoise_plane(
         }
     }
 
-    accum
+    Ok(accum
         .iter()
         .zip(&weights)
         .map(|(&sum, &w)| {
@@ -202,11 +211,13 @@ fn denoise_plane(
                 0
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Estimates per-band Wiener shrinkage thresholds `alpha * P_n(u,v)` from the
-/// quietest quarter of non-overlapping 16x16 blocks, capped by `target_var`.
+/// quietest quarter of non-zero-energy non-overlapping 16x16 blocks, capped by
+/// `target_var`. Exact-zero blocks (such as letterbox bars) are excluded from
+/// the anchor while a completely flat plane returns zero thresholds.
 #[cold]
 #[inline(never)]
 fn estimate_noise_psd(
@@ -215,19 +226,21 @@ fn estimate_noise_psd(
     height: usize,
     target_var: f64,
     tables: &Dct16Tables,
-) -> [f32; BLOCK_AREA] {
+    cancel: &CancelToken,
+) -> Result<[f32; BLOCK_AREA]> {
     let flat_threshold = (WIENER_ALPHA * target_var) as f32;
     let cols = width / BLOCK_SIZE;
     let rows = height / BLOCK_SIZE;
     let num_blocks = cols * rows;
     if num_blocks < MIN_PSD_BLOCKS {
-        return [flat_threshold; BLOCK_AREA];
+        return Ok([flat_threshold; BLOCK_AREA]);
     }
     let mut energies = Vec::with_capacity(num_blocks);
     let mut block = [0.0f32; BLOCK_AREA];
     let mut freq = [0.0f32; BLOCK_AREA];
     let mut scratch = [0.0f32; BLOCK_AREA];
     for by in 0..rows {
+        cancel.check()?;
         let top = by * BLOCK_SIZE;
         for bx in 0..cols {
             let left = bx * BLOCK_SIZE;
@@ -238,13 +251,18 @@ fn estimate_noise_psd(
                 .skip(1)
                 .map(|&c| f64::from(c) * f64::from(c))
                 .sum();
-            energies.push((ac_energy, top, left));
+            if ac_energy > 0.0 {
+                energies.push((ac_energy, top, left));
+            }
         }
     }
+    if energies.is_empty() {
+        return Ok([0.0; BLOCK_AREA]);
+    }
     energies.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let anchor_len = (num_blocks / FLAT_FRACTION_DIVISOR)
+    let anchor_len = (energies.len() / FLAT_FRACTION_DIVISOR)
         .max(MIN_PSD_BLOCKS)
-        .min(num_blocks);
+        .min(energies.len());
     let mut psd = [0.0f64; BLOCK_AREA];
     for &(_, top, left) in &energies[..anchor_len] {
         load_block(samples, width, height, top, left, &mut block);
@@ -262,7 +280,7 @@ fn estimate_noise_psd(
     let ac_bins = (BLOCK_AREA - 1) as f64;
     mean_ac /= ac_bins;
     if mean_ac <= 1e-9 {
-        return [0.0; BLOCK_AREA];
+        return Ok([0.0; BLOCK_AREA]);
     }
     let effective_var = target_var.min(FLAT_VAR_HEADROOM * mean_ac);
     let mut shape_sum = 0.0;
@@ -275,7 +293,7 @@ fn estimate_noise_psd(
     for (dst, &shape) in thresholds.iter_mut().zip(&psd).skip(1) {
         *dst = (WIENER_ALPHA * effective_var * shape * norm) as f32;
     }
-    thresholds
+    Ok(thresholds)
 }
 
 /// Copies a 16x16 block anchored at `(top, left)` with edge replication.
@@ -403,13 +421,68 @@ mod tests {
                 vec![(117u16 + p as u16 * 23) << shift; s.width() * s.height()]
             });
             let frame = SourceFrame::new(&cfg, 0, planes).unwrap();
-            let denoised = denoise_frame(&frame, NonZeroU8::new(30).unwrap());
+            let cancel = CancelToken::default();
+            let denoised = denoise_frame(&frame, NonZeroU8::new(30).unwrap(), &cancel).unwrap();
             assert_eq!(
                 denoised.planes(),
                 frame.planes(),
                 "{chroma:?} {bit_depth:?} {dims:?}"
             );
         }
+    }
+
+    #[test]
+    fn letterbox_zero_bars_do_not_disable_picture_denoising() {
+        let cfg = Config::new(128, 96);
+        let mut y = vec![0u16; 128 * 96];
+        let mut state = 0x51a7_3319u32;
+        for row in 16..80 {
+            for col in 0..128 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let noise = (state % 19) as i32 - 9;
+                y[row * 128 + col] = (128 + noise) as u16;
+            }
+        }
+        let u = vec![128u16; 64 * 48];
+        let v = vec![128u16; 64 * 48];
+        let frame = SourceFrame::new(&cfg, 0, [y, u, v]).unwrap();
+        let cancel = CancelToken::default();
+        let denoised = denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel).unwrap();
+        let active_std = |plane: &[u16]| {
+            let slice = &plane[16 * 128..80 * 128];
+            let mean = slice.iter().map(|&s| f64::from(s)).sum::<f64>() / slice.len() as f64;
+            (slice
+                .iter()
+                .map(|&s| (f64::from(s) - mean).powi(2))
+                .sum::<f64>()
+                / slice.len() as f64)
+                .sqrt()
+        };
+        let src_std = active_std(&frame.planes()[0]);
+        let dst_std = active_std(&denoised.planes()[0]);
+        assert!(
+            dst_std < src_std * 0.45,
+            "letterbox bars disabled denoising: active std {src_std:.2} -> {dst_std:.2}"
+        );
+    }
+
+    #[test]
+    fn denoiser_respects_cancellation_token() {
+        let cfg = Config::new(64, 64);
+        let frame = SourceFrame::new(
+            &cfg,
+            0,
+            [vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+        )
+        .unwrap();
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        assert!(matches!(
+            denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel),
+            Err(crate::Error::Cancelled)
+        ));
     }
 
     #[test]
@@ -456,7 +529,8 @@ mod tests {
                     .collect()
             });
             let noisy = SourceFrame::new(&cfg, 0, planes).unwrap();
-            let denoised = denoise_frame(&noisy, NonZeroU8::new(25).unwrap());
+            let cancel = CancelToken::default();
+            let denoised = denoise_frame(&noisy, NonZeroU8::new(25).unwrap(), &cancel).unwrap();
             for (p, size) in sizes.iter().enumerate() {
                 let src = &noisy.planes()[p];
                 let out = &denoised.planes()[p];
@@ -477,25 +551,43 @@ mod tests {
                     "{chroma:?} {bit_depth:?} corr={correlated} p{p}: noise barely reduced {ss:.2} -> {sd:.2}"
                 );
                 let (w, h) = (size.width(), size.height());
-                let (mut boundary_e, mut boundary_n, mut interior_e, mut interior_n) =
-                    (0.0, 0usize, 0.0, 0usize);
+                let (mut hb_e, mut hb_n, mut hi_e, mut hi_n) = (0.0, 0usize, 0.0, 0usize);
                 for y in 0..h {
                     for x in 1..w {
                         let d = f64::from(out[y * w + x]) - f64::from(out[y * w + x - 1]);
                         if x % HOP_SIZE == 0 {
-                            boundary_e += d * d;
-                            boundary_n += 1;
+                            hb_e += d * d;
+                            hb_n += 1;
                         } else {
-                            interior_e += d * d;
-                            interior_n += 1;
+                            hi_e += d * d;
+                            hi_n += 1;
                         }
                     }
                 }
-                let boundary_rms = (boundary_e / boundary_n.max(1) as f64).sqrt();
-                let interior_rms = (interior_e / interior_n.max(1) as f64).sqrt();
+                let hb_rms = (hb_e / hb_n.max(1) as f64).sqrt();
+                let hi_rms = (hi_e / hi_n.max(1) as f64).sqrt();
                 assert!(
-                    boundary_rms <= interior_rms * 1.25 + 0.1 * scale,
-                    "{chroma:?} {bit_depth:?} corr={correlated} p{p}: block seam {boundary_rms:.3} vs {interior_rms:.3}"
+                    hb_rms <= hi_rms * 1.25 + 0.1 * scale,
+                    "{chroma:?} {bit_depth:?} corr={correlated} p{p}: horizontal block seam {hb_rms:.3} vs {hi_rms:.3}"
+                );
+                let (mut vb_e, mut vb_n, mut vi_e, mut vi_n) = (0.0, 0usize, 0.0, 0usize);
+                for y in 1..h {
+                    for x in 0..w {
+                        let d = f64::from(out[y * w + x]) - f64::from(out[(y - 1) * w + x]);
+                        if y % HOP_SIZE == 0 {
+                            vb_e += d * d;
+                            vb_n += 1;
+                        } else {
+                            vi_e += d * d;
+                            vi_n += 1;
+                        }
+                    }
+                }
+                let vb_rms = (vb_e / vb_n.max(1) as f64).sqrt();
+                let vi_rms = (vi_e / vi_n.max(1) as f64).sqrt();
+                assert!(
+                    vb_rms <= vi_rms * 1.25 + 0.1 * scale,
+                    "{chroma:?} {bit_depth:?} corr={correlated} p{p}: vertical block seam {vb_rms:.3} vs {vi_rms:.3}"
                 );
             }
         }

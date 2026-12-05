@@ -371,12 +371,12 @@ config_options! {
         "Denoise input frames before coding and fit the film grain model to the removed noise.",
         "0 disables denoising. Values 1 to 50 also enable film grain synthesis. Lossless coding does not support denoising.";
     film_grain_block_size, Setting, ValueShape::Choice(FILM_GRAIN_BLOCK_SIZES),
-        "Set the luma block size for film grain synthesis.", "Requires film grain or denoise noise level.";
+        "Set the luma block size for film grain synthesis.", "Requires film_grain or denoise_noise_level > 0.";
     film_grain_overlap, Setting, ValueShape::Boolean,
-        "Blend the edges of adjacent film grain blocks.", "Requires film grain or denoise noise level.";
+        "Blend the edges of adjacent film grain blocks.", "Requires film_grain or denoise_noise_level > 0.";
     film_grain_update, Setting, ValueShape::Boolean,
         "Update film grain model slots per frame across a GOP.",
-        "Requires film grain or denoise noise level. Not allowed with single picture.";
+        "Requires film_grain or denoise_noise_level > 0. Not allowed with single picture.";
     cbr_padding, Setting, ValueShape::Boolean, "Add padding to maintain the target bitrate.", "Requires CBR.";
     tune, Setting, ValueShape::Choice(TUNES), "Select the quality metric.";
     fast_decode, Setting, ValueShape::Boolean, "Apply the fast-decode preset overrides.";

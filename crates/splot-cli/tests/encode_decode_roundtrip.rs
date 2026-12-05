@@ -881,17 +881,57 @@ fn denoise_noise_level_validates_and_decodes() {
         "20",
         "--lossless",
     ]);
-    assert_eq!(bad_lossless.status.code(), Some(2), "{bad_lossless:?}");
-    let bad_zero_mode = splot(&[
+    assert!(!bad_lossless.status.success(), "{bad_lossless:?}");
+    let ok_lossless_zero = splot(&[
         "encode",
         input_s,
         "-o",
         ivf_dn_s,
+        "--limit",
+        "1",
         "--denoise-noise-level",
         "0",
-        "--film-grain-overlap",
+        "--lossless",
     ]);
-    assert!(!bad_zero_mode.status.success());
+    assert!(ok_lossless_zero.status.success(), "{ok_lossless_zero:?}");
+    let ok_fg_zero = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_dn_s,
+        "--limit",
+        "1",
+        "--preset",
+        "8",
+        "--film-grain",
+        "--denoise-noise-level",
+        "0",
+    ]);
+    assert!(ok_fg_zero.status.success(), "{ok_fg_zero:?}");
+    for bad_zero in [
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_dn_s,
+            "--denoise-noise-level",
+            "0",
+            "--film-grain-overlap",
+        ][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_dn_s,
+            "--denoise-noise-level",
+            "0",
+            "--film-grain-block-size",
+            "16",
+        ][..],
+    ] {
+        let bad = splot(bad_zero);
+        assert!(!bad.status.success(), "{bad:?}");
+    }
 
     for path in [input, ivf_fg, ivf_dn, ivf_upd, raw] {
         let _ = std::fs::remove_file(path);

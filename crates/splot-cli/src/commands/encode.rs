@@ -37,7 +37,7 @@ pub(crate) struct EncodeArgs {
     #[arg(long, conflicts_with_all = ["crf", "bitrate"], value_parser = clap::value_parser!(u16).range(1..=303))]
     qp: Option<u16>,
     /// Lossless: every frame at `base_q_idx` 0, so the decoder output equals the input samples.
-    #[arg(long, conflicts_with_all = ["qp", "crf", "bitrate", "max_bitrate", "film_grain", "denoise_noise_level"])]
+    #[arg(long, conflicts_with_all = ["qp", "crf", "bitrate", "max_bitrate", "film_grain"])]
     lossless: bool,
     /// Constant quality with lookahead offsets: rate factor 1..=63, higher is smaller; the default mode, at 20.
     #[arg(long, conflicts_with = "bitrate")]
@@ -524,6 +524,27 @@ impl EncodeArgs {
 /// Returns an error for unreadable or malformed input, an unsupported input
 /// format or setting, an encoder failure, or an output write failure.
 pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
+    if let Some(level) = args.denoise_noise_level
+        && level > Config::MAX_DENOISE_NOISE_LEVEL
+    {
+        bail!(
+            "denoise_noise_level {level} is outside 0..={}",
+            Config::MAX_DENOISE_NOISE_LEVEL
+        );
+    }
+    let denoise_active = args.denoise_noise_level.is_some_and(|level| level > 0);
+    if args.lossless && denoise_active {
+        bail!("--lossless cannot be used with --denoise-noise-level > 0");
+    }
+    if !(args.film_grain || denoise_active)
+        && (args.film_grain_block_size.is_some()
+            || args.film_grain_overlap
+            || args.film_grain_update)
+    {
+        bail!(
+            "--film-grain-block-size, --film-grain-overlap and --film-grain-update require --film-grain or --denoise-noise-level > 0"
+        );
+    }
     if args.rc != Some(RcMode::Cbr)
         && args.max_bitrate.is_none()
         && (args.buffer.is_some() || args.initial_buffer.is_some())
