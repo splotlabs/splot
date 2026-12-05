@@ -24,9 +24,41 @@ pub use resolution::{PresetOrigin, ResolvedConfig, ResolvedPreset};
 pub const MAX_FRAME_DIMENSION: u32 = 1 << 16;
 
 /// The longest key frame interval with temporal layers: below the top layer
-/// the key frame is the only shown reference of § 5.18.2
-/// `get_disp_order_hint`, which then resolves only 8-bit `OrderHint`s.
-const MAX_TEMPORAL_LAYER_KEYINT: u32 = 255;
+/// `get_disp_order_hint` (§ 5.18.2) resolves up to 16-bit `OrderHint`s
+/// (`order_hint_bits_minus_1` is `f(4)`, § 5.4.6), and an open-loop key frame
+/// codes `OrderHint = keyint`.
+const MAX_TEMPORAL_LAYER_KEYINT: u32 = (1 << 16) - 1;
+
+/// The longest key frame interval with RAS frames (`switch_type = 1`, § 7.4.5):
+/// every RAS frame codes an `OrderHint` below `1 << OrderHintBits`, at most
+/// `1 << 16` (§ 5.4.6).
+const MAX_RAS_KEYINT: u32 = 1 << 16;
+
+/// `OrderHintBits` (§ 5.4.6, `8..=16`) needed for `keyint` under
+/// `max_tlayer_id` and `switch_type`: keeps `8` for default streams and
+/// widens up to `16` when temporal layers (`keyint > 255`) or RAS frames
+/// (`switch_type == 1`, `keyint > 256`) need wider `OrderHint`s (§ 5.18.2,
+/// § 7.4.5).
+pub(crate) const fn required_order_hint_bits(
+    keyint: u32,
+    max_tlayer_id: u8,
+    switch_type: u8,
+) -> u8 {
+    let mut bits = 8u8;
+    if max_tlayer_id > 0 && keyint > 255 {
+        let needed = (keyint.ilog2() + 1) as u8;
+        if needed > bits {
+            bits = needed;
+        }
+    }
+    if switch_type == 1 && keyint > 256 {
+        let needed = ((keyint - 1).ilog2() + 1) as u8;
+        if needed > bits {
+            bits = needed;
+        }
+    }
+    if bits > 16 { 16 } else { bits }
+}
 
 /// The quality metric the encoder tunes its choices for; each takes
 /// [`Tune::overrides`] before [`Config::preset_overrides`].
@@ -52,6 +84,26 @@ impl Tune {
             Self::Ssim => &[("ssim_aq", "30")],
             Self::Vq => &[("ssim_aq", "30"), ("psy_rd", "50")],
         }
+    }
+}
+
+/// Luma block size of § 7.21.7 film-grain synthesis (`film_grain_block_size`,
+/// § 5.18.10.2, § 6.17.10.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FilmGrainBlockSize {
+    /// 16x16 luma blocks (`film_grain_block_size = 0`), the default.
+    #[default]
+    Size16,
+    /// 32x32 luma blocks (`film_grain_block_size = 1`).
+    Size32,
+}
+
+impl FilmGrainBlockSize {
+    /// The § 5.18.10.2 `film_grain_block_size` bit (`false` for 16x16, `true`
+    /// for 32x32).
+    #[must_use]
+    pub const fn is_32(self) -> bool {
+        matches!(self, Self::Size32)
     }
 }
 
@@ -199,8 +251,10 @@ pub struct Config {
     /// default, codes no window.
     pub crop: Option<CroppingWindow>,
     /// The `seq_profile_idc` of the stream (Annex A.2 Table A.1). `None`, the
-    /// default, codes the lowest profile that allows [`Self::chroma`]: 0 for
-    /// 4:0:0 and 4:2:0, 3 for 4:2:2, 4 for 4:4:4.
+    /// default, codes the lowest profile that allows [`Self::chroma`] and
+    /// [`Self::embedded_layers`]: 0 for 4:0:0 and 4:2:0 (or 1 when
+    /// `embedded_layers > 1`, since Annex A.2 Table A.3 requires IOP 1+),
+    /// 3 for 4:2:2, and 4 for 4:4:4.
     pub profile: Option<ProfileIdc>,
     /// The `seq_level_idx` of the stream (Annex A.4 Table A.7). The default
     /// is 31, the maximum parameters level, which has no level constraints.
@@ -214,14 +268,35 @@ pub struct Config {
     /// Annex A.4 limits: picture size, width, height and the 16-sample
     /// minimum; tile count and tile columns; display rate and frame-header
     /// rate at the frame rate; reference frames; and the CBR, VBR or capped
-    /// CRF bitrate. The caller is responsible for the other limits:
-    /// `CompressedSize`, `FrameSymbolCount`, the decode rate, the Annex E
-    /// buffer model, and the bitrate of CRF and constant-QP streams.
+    /// CRF bitrate; with [`Self::decoder_model`] also the decode rate and the
+    /// tile count at one frame per decoding tick. The caller is responsible
+    /// for the other limits: `CompressedSize`, `FrameSymbolCount`, the decode
+    /// rate without the decoder model, the Annex E buffer model, and the
+    /// bitrate of CRF and constant-QP streams.
     pub tier: Option<Tier>,
     /// Film grain: every key frame codes a grain model fitted to the noise of
     /// its source (none under a threshold), and every output frame applies it
     /// (§ 5.14, § 5.18.10.1). Off by default; TIP output frames stay off.
     pub film_grain: bool,
+    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off).
+    /// Values `1..=50` denoise each input frame before coding and temporal
+    /// filtering, automatically enable film grain synthesis, and fit the film
+    /// grain model to the removed noise residual (`source - denoised`).
+    pub denoise_noise_level: u8,
+    /// Luma block size of § 7.21.7 film-grain synthesis
+    /// (`film_grain_block_size`, § 5.18.10.2). 16x16 by default; requires
+    /// [`Self::film_grain`] or [`Self::denoise_noise_level`] above 0.
+    pub film_grain_block_size: FilmGrainBlockSize,
+    /// Overlap blending between adjacent § 7.21.7 film-grain blocks
+    /// (`overlap_flag`, § 5.18.10.2). Off by default; requires
+    /// [`Self::film_grain`] or [`Self::denoise_noise_level`] above 0.
+    pub film_grain_overlap: bool,
+    /// Per-frame film grain model updates through the 8 § 5.14 `fgm_id` slots
+    /// (`0..=7`), reusing matching slots and evicting least-recently-used slots
+    /// (§ 5.18.10.1, § 7.3.8.8). Off by default; requires [`Self::film_grain`]
+    /// or [`Self::denoise_noise_level`] above 0 and is refused with
+    /// [`Self::single_picture`].
+    pub film_grain_update: bool,
     /// CBR filler: when a temporal unit leaves the decoder buffer of
     /// [`RateControlMode::Cbr`] fuller than its size, the unit ends with one
     /// `OBU_PADDING` (§ 5.16) of the overflow, so the stream keeps the
@@ -240,6 +315,41 @@ pub struct Config {
     /// with `single_picture_header_flag = 1` (§ 5.4.1, § 5.18.2); a second
     /// frame is refused. Off by default.
     pub single_picture: bool,
+    /// Decoder model in decoding schedule mode (Annex E.4.2): the sequence
+    /// header codes `seq_initial_display_delay_minus_1` (the largest distance
+    /// from coding order to display order), `num_units_in_decoding_tick`
+    /// (one frame period) and `seq_decoder_model_info()`, and each frame unit
+    /// that decodes a frame codes a buffer removal timing OBU whose `br_time`
+    /// counts the decoded frames since the last random access point
+    /// (§ 5.4.1, § 5.4.13, § 5.12). The smoothing buffer fills at the level
+    /// BitRate (Annex E.3); `decoder_buffer_delay` is the initial buffer of
+    /// the rate control, 90 units per millisecond, and `encoder_buffer_delay`
+    /// makes their sum one second (Annex E.7.8). Off by default.
+    ///
+    /// It needs a level other than 31, [`ContentDescription::timing_info`],
+    /// CBR or capped CRF with an initial buffer of 1 to 1000 ms, a `keyint`
+    /// up to 511, and a preset without `open_loop_key` and `sef_repeat`. The
+    /// level also refuses a decode rate or tile count above its limits at one
+    /// frame per decoding tick (Annex A.4). The encoder does not run the
+    /// Annex E model: the rate control keeps its own buffer.
+    pub decoder_model: bool,
+    /// Embedded quality layers (`1` or `2`): `1`, the default, codes one
+    /// single-layer stream; `2` codes ML0 at the base quantizer and an ML1
+    /// quality refinement layer at a finer quantizer in each temporal unit
+    /// (§ 5.4.1, § 5.8.8, § 7.3.6), emitting a local LCR automatically and
+    /// selecting an IOP 1+ profile when [`Self::profile`] is `None`.
+    pub embedded_layers: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`; § 5.2.2): `0`, the
+    /// default, omits the OBU header extension on base-layer OBUs; values
+    /// `1..=30` tag every coded extended-layer OBU with the 2-byte extension
+    /// header while keeping `OBU_TEMPORAL_DELIMITER` global (`31`).
+    pub extended_layer: u8,
+    /// Single-stream atlas segment OBU (`OBU_ATLAS_SEGMENT`, `SINGLE_ATLAS`
+    /// mode, § 5.9, § 7.3.7): when `true`, each key-frame temporal unit emits
+    /// a global (`obu_xlayer_id = 31`) single-mode atlas OBU after the
+    /// temporal delimiter and before the coded extended layer unit. Off by
+    /// default.
+    pub atlas: bool,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
     /// budget over the frames in proportion to them. Empty (the default) is
@@ -260,6 +370,9 @@ impl Config {
         Some(keyint) => keyint,
         None => NonZeroU32::MIN,
     };
+
+    /// Largest valid [`Self::denoise_noise_level`].
+    pub const MAX_DENOISE_NOISE_LEVEL: u8 = 50;
 
     /// The `resize_denominator` range: down to half size, the largest step
     /// of the § 7.13.3.18 resampler.
@@ -303,12 +416,20 @@ impl Config {
             level: Some(LevelIdx::from_bits(31)),
             tier: Some(Tier::Main),
             film_grain: false,
+            denoise_noise_level: 0,
+            film_grain_block_size: FilmGrainBlockSize::default(),
+            film_grain_overlap: false,
+            film_grain_update: false,
             cbr_padding: false,
             tune: Tune::Psnr,
             first_pass: Vec::new(),
             fast_decode: false,
             multi_frame_header: false,
             single_picture: false,
+            decoder_model: false,
+            embedded_layers: 1,
+            extended_layer: 0,
+            atlas: false,
         }
     }
 
@@ -322,19 +443,37 @@ impl Config {
     /// `field` names the failed record, `key_frame_metadata` first),
     /// [`Error::InvalidTiles`], [`Error::InvalidQp`],
     /// [`Error::InvalidCrf`], [`Error::InvalidBitrate`], [`Error::LosslessWith`],
-    /// [`Error::SinglePictureWith`],
-    /// [`Error::PaddingWithoutCbr`], [`Error::KeyintWithTemporalLayers`] or
+    /// [`Error::SinglePictureWith`], [`Error::DecoderModelWith`],
+    /// [`Error::InvalidEmbeddedLayers`], [`Error::EmbeddedLayersWith`],
+    /// [`Error::InvalidExtendedLayer`], [`Error::AtlasWith`],
+    /// [`Error::PaddingWithoutCbr`],
+    /// [`Error::InvalidDenoiseNoiseLevel`],
+    /// [`Error::FilmGrainOptionWithoutFilmGrain`],
+    /// [`Error::KeyintWithTemporalLayers`] or
     /// [`Error::Preset`].
     pub fn validate(&self) -> Result<()> {
         self.validated_presets(|_, _| {}).map(|_| ())
+    }
+
+    /// Whether film grain synthesis is active (`film_grain` or
+    /// `denoise_noise_level > 0`).
+    #[must_use]
+    pub(crate) const fn film_grain_enabled(&self) -> bool {
+        self.film_grain || self.denoise_noise_level > 0
     }
 
     pub(crate) fn validated_presets(
         &self,
         record: impl FnMut(&str, PresetOrigin),
     ) -> Result<[PresetParams; 2]> {
+        if self.denoise_noise_level > Self::MAX_DENOISE_NOISE_LEVEL {
+            return Err(Error::InvalidDenoiseNoiseLevel {
+                level: self.denoise_noise_level,
+            });
+        }
         let lossless_refused = [
             (self.film_grain, "film grain"),
+            (self.denoise_noise_level > 0, "denoise_noise_level"),
             (self.resize_denominator.is_some(), "resize"),
         ];
         if let Some(&(_, what)) = lossless_refused
@@ -353,6 +492,47 @@ impl Config {
             return Err(Error::SinglePictureWith {
                 what: "cdef_on_skip_mode (CdefOnSkipTxfm is inferred adaptive, § 5.4.10)"
                     .to_owned(),
+            });
+        }
+        if self.single_picture && rows.iter().any(|row| row.layer_records > 0) {
+            return Err(Error::SinglePictureWith {
+                what: "layer_records (seq_lcr_id is inferred 0, § 5.4.1)".to_owned(),
+            });
+        }
+        if self.single_picture && self.film_grain_update {
+            return Err(Error::SinglePictureWith {
+                what: "film_grain_update (a single picture codes only one frame)".to_owned(),
+            });
+        }
+        if let Some(what) = self.decoder_model_refusal(&rows) {
+            return Err(Error::DecoderModelWith { what });
+        }
+        if !(1..=2).contains(&self.embedded_layers) {
+            return Err(Error::InvalidEmbeddedLayers {
+                count: self.embedded_layers,
+            });
+        }
+        if let Some(what) = self.embedded_layers_refusal(&rows) {
+            return Err(Error::EmbeddedLayersWith { what });
+        }
+        if self.extended_layer > 30 {
+            return Err(Error::InvalidExtendedLayer {
+                id: self.extended_layer,
+            });
+        }
+        if self.single_picture && self.extended_layer > 0 {
+            return Err(Error::SinglePictureWith {
+                what: "extended_layer".to_owned(),
+            });
+        }
+        if self.single_picture && self.atlas {
+            return Err(Error::SinglePictureWith {
+                what: "atlas".to_owned(),
+            });
+        }
+        if self.atlas && self.extended_layer > 0 {
+            return Err(Error::AtlasWith {
+                what: "extended_layer above 0 (single-stream atlas targets extended layer 0)",
             });
         }
         if self.keyint.get() > MAX_TEMPORAL_LAYER_KEYINT
@@ -435,18 +615,35 @@ impl Config {
                 reason,
             });
         }
-        if self.keyint.get() > 256 && rows.iter().any(|row| row.switch_type > 0) {
+        if self.keyint.get() > MAX_RAS_KEYINT && rows.iter().any(|row| row.switch_type == 1) {
             return Err(crate::preset::PresetError::OutOfRange {
                 field: "switch_type",
                 value: 1,
-                allowed: "0 with a keyint above 256: a RAS frame codes an OrderHint under \
-                          256, 1 << OrderHintBits (§ 7.4.5)"
+                allowed: "0 with a keyint above 65536: a RAS frame codes an OrderHint under \
+                          65536, 1 << 16 (§ 7.4.5)"
                     .to_owned(),
             }
             .into());
         }
         if self.cbr_padding && !matches!(self.rate_control, RateControlMode::Cbr { .. }) {
             return Err(Error::PaddingWithoutCbr);
+        }
+        if !self.film_grain_enabled() {
+            if self.film_grain_block_size != FilmGrainBlockSize::default() {
+                return Err(Error::FilmGrainOptionWithoutFilmGrain {
+                    what: "film_grain_block_size",
+                });
+            }
+            if self.film_grain_overlap {
+                return Err(Error::FilmGrainOptionWithoutFilmGrain {
+                    what: "film_grain_overlap",
+                });
+            }
+            if self.film_grain_update {
+                return Err(Error::FilmGrainOptionWithoutFilmGrain {
+                    what: "film_grain_update",
+                });
+            }
         }
         match self.rate_control {
             RateControlMode::ConstantQp { qp } if qp > max_qindex(self.bit_depth) => {
@@ -506,6 +703,71 @@ impl Config {
         Some((level, reason))
     }
 
+    /// The decoder buffer level before the first frame of CBR and capped
+    /// CRF, in milliseconds.
+    pub(crate) const fn initial_buffer_ms(&self) -> Option<u32> {
+        match self.rate_control {
+            RateControlMode::Cbr { initial_ms, .. }
+            | RateControlMode::CappedCrf { initial_ms, .. } => Some(initial_ms),
+            _ => None,
+        }
+    }
+
+    /// Why [`Self::decoder_model`] cannot code this configuration with the
+    /// preset `rows`; level 31 is refused when the level is chosen.
+    fn decoder_model_refusal(&self, rows: &[PresetParams; 2]) -> Option<&'static str> {
+        if !self.decoder_model {
+            return None;
+        }
+        let initial_ms = self.initial_buffer_ms();
+        Some(if self.single_picture {
+            "a single picture, which codes no decoder model (§ 5.4.1)"
+        } else if !self.content.timing_info {
+            "a stream without timing_info(), which gives DecCT its time_scale (§ 6.4.1)"
+        } else if initial_ms.is_none() {
+            "a rate control without a decoder buffer: it needs CBR or capped CRF"
+        } else if !initial_ms.is_some_and(|ms| (1..=1000).contains(&ms)) {
+            "an initial buffer outside 1..=1000 ms: decoder_buffer_delay is 1..=90000 (Annex E.7.8)"
+        } else if self.keyint.get() > 511 {
+            "a keyint above 511: br_time rg(4) codes at most 511 ticks (§ 4.11.10)"
+        } else if rows.iter().any(|row| row.open_loop_key > 0) {
+            "open_loop_key: random access there drops the leading frames (Annex E.7.1)"
+        } else if rows.iter().any(|row| row.sef_repeat) {
+            "sef_repeat: a repeat decodes no frame, so removal runs ahead of the output"
+        } else {
+            return None;
+        })
+    }
+
+    /// Why [`Self::embedded_layers`] above 1 cannot code this configuration
+    /// with the preset `rows`.
+    fn embedded_layers_refusal(&self, rows: &[PresetParams; 2]) -> Option<&'static str> {
+        if self.embedded_layers <= 1 {
+            return None;
+        }
+        Some(if self.single_picture {
+            "single_picture (max_mlayer_id is inferred 0, § 5.4.1)"
+        } else if self.is_lossless() {
+            "lossless coding"
+        } else if self.decoder_model {
+            "decoder_model"
+        } else if self.profile == Some(ProfileIdc::Main420Ip0) {
+            "profile 0 (Annex A.2 Table A.3 requires IOP 1 or higher)"
+        } else if rows.iter().any(|row| row.open_loop_key > 0) {
+            "open_loop_key"
+        } else if rows.iter().any(|row| row.switch_frames > 0) {
+            "switch_frames"
+        } else if rows.iter().any(|row| row.sef_repeat) {
+            "sef_repeat"
+        } else if rows.iter().any(|row| row.max_tlayer_id > 0) {
+            "max_tlayer_id"
+        } else if rows.iter().any(|row| row.num_ref_frames == 1) {
+            "num_ref_frames=1 (disjoint layer pools require at least 2 slots)"
+        } else {
+            return None;
+        })
+    }
+
     /// The configuration of the coded frames: the frame size after
     /// [`Self::resize_denominator`], which it clears. A denominator outside
     /// [`Self::RESIZE_DENOMINATORS`], which [`Self::validate`] rejects, keeps
@@ -557,8 +819,15 @@ impl Config {
             qp: Self::FIRST_PASS_QP,
         };
         first.film_grain = false;
+        first.denoise_noise_level = 0;
+        first.film_grain_block_size = FilmGrainBlockSize::default();
+        first.film_grain_overlap = false;
+        first.film_grain_update = false;
         first.cbr_padding = false;
         first.crop = None;
+        first.embedded_layers = 1;
+        first.extended_layer = 0;
+        first.atlas = false;
         first.first_pass = Vec::new();
         first.preset_overrides.push((
             "mini_gop_size".to_owned(),
@@ -635,258 +904,4 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `preset_overrides` win over the tune and fast-decode overrides:
-    /// `--tune ssim` with `ssim_aq=0` codes the `--tune psnr` row, and
-    /// `max_block_log2=7` undoes the 64x64 superblocks of `--fast-decode`.
-    #[test]
-    fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
-        let mut config = Config::new(64, 64);
-        let psnr = config.override_preset(config.preset.params())?;
-        config.tune = Tune::Ssim;
-        config.fast_decode = true;
-        let tuned = config.override_preset(config.preset.params())?;
-        assert_eq!((tuned.ssim_aq, tuned.max_block_log2), (30, 6));
-        config.fast_decode = false;
-        config.preset_overrides = vec![("ssim_aq".into(), "0".into())];
-        assert_eq!(config.override_preset(config.preset.params())?, psnr);
-        config.fast_decode = true;
-        config
-            .preset_overrides
-            .push(("max_block_log2".into(), "7".into()));
-        let row = config.override_preset(config.preset.params())?;
-        assert_eq!(
-            (row.ssim_aq, row.max_block_log2, row.gdf_candidates),
-            (0, 7, 0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn default_config_is_valid() {
-        assert!(Config::new(64, 64).validate().is_ok());
-    }
-
-    #[test]
-    fn rejects_unsupported_settings() {
-        let mut config = Config::new(0, 64);
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidDimensions { .. })
-        ));
-        config.width = MAX_FRAME_DIMENSION + 1;
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidDimensions { .. })
-        ));
-        config = Config::new(64, 64);
-        config.tiles = TileLayout::Uniform {
-            cols_log2: 0,
-            rows_log2: TileLayout::MAX_LOG2 + 1,
-        };
-        assert!(matches!(config.validate(), Err(Error::InvalidTiles { .. })));
-        for (widths, preset_set, reason) in [
-            (vec![1, 0], None, "a tile of 0 superblocks"),
-            (
-                vec![1],
-                Some(1),
-                "seq_tile_info codes only a uniform layout",
-            ),
-        ] {
-            config = Config::new(64, 64);
-            config.tiles = TileLayout::Explicit {
-                widths,
-                heights: Vec::new(),
-            };
-            config.preset_overrides = preset_set
-                .map(|value: u8| vec![("seq_tile_info".to_owned(), value.to_string())])
-                .unwrap_or_default();
-            assert!(
-                matches!(config.validate(), Err(Error::InvalidTiles { reason: r, .. }) if r == reason)
-            );
-        }
-        config = Config::new(64, 64);
-        config.frame_rate = (30, 0);
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidFrameRate { .. })
-        ));
-        config = Config::new(64, 64);
-        config.rate_control = RateControlMode::ConstantQp { qp: 0 };
-        assert!(config.validate().is_ok() && config.is_lossless());
-        let refused = |config: &Config| match config.validate() {
-            Err(Error::LosslessWith { what }) => what,
-            _ => String::new(),
-        };
-        for (name, value) in [
-            ("segmentation", "1"),
-            ("quant_matrices", "2"),
-            ("y_dc_delta_q", "-3"),
-            ("u_delta_q", "4"),
-            ("v_delta_q", "1"),
-        ] {
-            let mut explicit = config.clone();
-            explicit
-                .preset_overrides
-                .push((name.to_owned(), value.to_owned()));
-            assert_eq!(refused(&explicit), name);
-        }
-        let mut grain = config.clone();
-        grain.film_grain = true;
-        assert_eq!(refused(&grain), "film grain");
-        let mut resized = config.clone();
-        resized.resize_denominator = Some(12);
-        assert_eq!(refused(&resized), "resize");
-        config
-            .preset_overrides
-            .push(("tcq".to_owned(), "1".to_owned()));
-        let row = config.override_preset(config.preset.params());
-        assert!(row.is_ok_and(|row| {
-            !row.tcq.at(crate::preset::PresetContext::default()) && row.tpl_delta_q == 0
-        }));
-        config.rate_control = RateControlMode::ConstantQp { qp: 256 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidQp { qp: 256, max: 255 })
-        ));
-        config.bit_depth = BitDepth::Ten;
-        assert!(config.validate().is_ok());
-        config.rate_control = RateControlMode::ConstantQp { qp: 304 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidQp { max: 303, .. })
-        ));
-        config.bit_depth = BitDepth::Eight;
-        config.rate_control = RateControlMode::Crf { crf: 64 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidCrf { crf: 64 })
-        ));
-        config.rate_control = RateControlMode::Cbr {
-            bitrate_kbps: 100,
-            buffer_ms: 0,
-            initial_ms: 0,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate {
-                what: "buffer_ms",
-                ..
-            })
-        ));
-        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 0 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate { .. })
-        ));
-        config.rate_control = RateControlMode::Vbr {
-            bitrate_kbps: u32::MAX,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate {
-                what: "bitrate_kbps",
-                ..
-            })
-        ));
-        config.rate_control = RateControlMode::Cbr {
-            bitrate_kbps: 100,
-            buffer_ms: u32::MAX,
-            initial_ms: 0,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate {
-                what: "buffer_ms",
-                ..
-            })
-        ));
-        config.rate_control = RateControlMode::Cbr {
-            bitrate_kbps: 100,
-            buffer_ms: 500,
-            initial_ms: 501,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidInitialBuffer {
-                initial_ms: 501,
-                buffer_ms: 500,
-            })
-        ));
-        let capped = |crf, max_bitrate_kbps, (buffer_ms, initial_ms)| RateControlMode::CappedCrf {
-            crf,
-            max_bitrate_kbps,
-            buffer_ms,
-            initial_ms,
-        };
-        for (mode, what) in [
-            (capped(30, 0, (500, 0)), "bitrate_kbps"),
-            (capped(30, 100, (0, 0)), "buffer_ms"),
-        ] {
-            config.rate_control = mode;
-            assert!(
-                matches!(config.validate(), Err(Error::InvalidBitrate { what: w, .. }) if w == what)
-            );
-        }
-        config.rate_control = capped(0, 100, (500, 250));
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidCrf { crf: 0 })
-        ));
-        config.rate_control = capped(30, 100, (500, 501));
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidInitialBuffer {
-                initial_ms: 501,
-                ..
-            })
-        ));
-        config.rate_control = capped(30, 100, (500, 500));
-        assert!(config.validate().is_ok());
-        config.rate_control = RateControlMode::Crf { crf: 63 };
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn odd_sizes_round_chroma_up() -> Result<()> {
-        let mut config = Config::new(5, 3);
-        let &[y, u, v] = config.plane_sizes()?.as_slice() else {
-            unreachable!("4:2:0 has three planes")
-        };
-        assert_eq!((y.width(), y.height()), (5, 3));
-        assert_eq!((u.width(), u.height()), (3, 2));
-        assert_eq!(u, v);
-        config.chroma = PixelFormat::Monochrome;
-        assert!(config.validate().is_ok());
-        assert_eq!(config.plane_sizes()?, [y]);
-        Ok(())
-    }
-
-    #[test]
-    fn resize_scales_the_coded_size_by_8_over_the_denominator() {
-        let mut config = Config::new(160, 90);
-        assert_eq!(config.coded(), config);
-        for (denominator, size) in [(9, (142, 80)), (12, (107, 60)), (16, (80, 45))] {
-            config.resize_denominator = Some(denominator);
-            assert!(config.validate().is_ok());
-            let coded = config.coded();
-            assert_eq!(
-                ((coded.width, coded.height), coded.resize_denominator),
-                (size, None)
-            );
-        }
-        config.width = 1;
-        assert_eq!(config.coded().width, 1);
-        config.width = 160;
-        for denominator in [0, 8, 17] {
-            config.resize_denominator = Some(denominator);
-            assert_eq!((config.coded().width, config.coded().height), (160, 90));
-            assert!(matches!(
-                config.validate(),
-                Err(Error::InvalidResize { denominator: d }) if d == denominator
-            ));
-        }
-    }
-}
+mod tests;

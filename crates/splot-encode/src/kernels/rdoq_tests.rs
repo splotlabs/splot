@@ -27,7 +27,7 @@ const TYPES: [TxType; 6] = [
     TxType::VFlipadst,
 ];
 
-fn block() -> impl Strategy<Value = RdoqBlock> {
+fn block() -> impl Strategy<Value = RdoqBlock<'static>> {
     (
         (any::<bool>(), 0u32..=1000, -64i32..=64),
         2u32..=5,
@@ -63,7 +63,7 @@ fn coefficient() -> impl Strategy<Value = i32> {
 }
 
 /// A block with its coefficients and a `lambda_q8`.
-fn case() -> impl Strategy<Value = (RdoqBlock, Vec<i32>, u64)> {
+fn case() -> impl Strategy<Value = (RdoqBlock<'static>, Vec<i32>, u64)> {
     block().prop_flat_map(|b| {
         let n = 1usize << (b.log2_width + b.log2_height);
         (
@@ -76,7 +76,7 @@ fn case() -> impl Strategy<Value = (RdoqBlock, Vec<i32>, u64)> {
 
 fn run(
     k: &dyn EncoderKernels,
-    b: &RdoqBlock,
+    b: &RdoqBlock<'_>,
     coeffs: &[i32],
     lambda: u64,
 ) -> (Vec<i32>, Vec<i32>, usize) {
@@ -95,7 +95,7 @@ fn run(
     (levels, dequant, eob)
 }
 
-fn quantize(b: &RdoqBlock, rounding_q8: u32, coeffs: &[i32]) -> (Vec<i32>, Vec<i32>) {
+fn quantize(b: &RdoqBlock<'_>, rounding_q8: u32, coeffs: &[i32]) -> (Vec<i32>, Vec<i32>) {
     let q = Quantizer::new(b.dc_q2, b.ac_q2, b.dq_denom, b.bit_depth, rounding_q8).unwrap();
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
@@ -106,7 +106,7 @@ fn quantize(b: &RdoqBlock, rounding_q8: u32, coeffs: &[i32]) -> (Vec<i32>, Vec<i
 }
 
 /// The rate of `levels` in the writer's coding order under `rates`.
-fn block_rate(b: &RdoqBlock, levels: &[i32], rates: &mut impl CoeffRates) -> u64 {
+fn block_rate(b: &RdoqBlock<'_>, levels: &[i32], rates: &mut impl CoeffRates) -> u64 {
     let mut walk = Walk::new(b).unwrap();
     let scan = walk.scan;
     let eob = scan
@@ -125,7 +125,7 @@ fn block_rate(b: &RdoqBlock, levels: &[i32], rates: &mut impl CoeffRates) -> u64
 
 /// Checks that every context [`rdoq`] passes matches the scan position.
 struct CheckedRates {
-    block: RdoqBlock,
+    block: RdoqBlock<'static>,
     scan: &'static [u16],
 }
 
@@ -143,7 +143,7 @@ impl CheckedRates {
 }
 
 impl CoeffRates for CheckedRates {
-    fn eob(&mut self, block: &RdoqBlock, eob: usize) -> u32 {
+    fn eob(&mut self, block: &RdoqBlock<'_>, eob: usize) -> u32 {
         ApproxCoeffRates.eob(block, eob)
     }
 
@@ -169,7 +169,7 @@ struct FacadeRates {
 }
 
 impl CoeffRates for FacadeRates {
-    fn eob(&mut self, block: &RdoqBlock, eob: usize) -> u32 {
+    fn eob(&mut self, block: &RdoqBlock<'_>, eob: usize) -> u32 {
         assert!(self.syntax.txb_skip_cdf(&self.tx, false).unwrap().len() >= 2);
         assert!(self.syntax.eob_pt_cdf(0, self.tx.tx_size).unwrap().len() >= 5);
         ApproxCoeffRates.eob(block, eob)
@@ -479,7 +479,7 @@ struct Totals {
 impl Totals {
     fn add(
         &mut self,
-        b: &RdoqBlock,
+        b: &RdoqBlock<'_>,
         coeffs: &[i32],
         (levels, dequant): (&[i32], &[i32]),
         lambda: u64,

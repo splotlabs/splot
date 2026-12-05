@@ -145,6 +145,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         );
         assert!(fast.opfl <= slow.opfl);
         assert!(fast.tip_refinemv <= slow.tip_refinemv);
+        assert!(fast.layer_records <= slow.layer_records);
         assert!(
             fast.inter_tx_split == 0
                 || (slow.inter_tx_split != 0 && fast.inter_tx_split >= slow.inter_tx_split)
@@ -337,13 +338,14 @@ fn validate_rejects_unsupported_ranges() {
         (&[("cdf_update_tile", "2")], "cdf_update_tile"),
         (&[("tip_output", "201")], "tip_output"),
         (&[("tip_output_search", "3")], "tip_output_search"),
-        (&[("quant_matrices", "4")], "quant_matrices"),
+        (&[("quant_matrices", "5")], "quant_matrices"),
         (&[("opfl", "false")], "tip_refinemv"),
         (&[("warp", "3")], "warp"),
         (&[("global_motion", "3")], "global_motion"),
         (&[("compound_types", "4")], "compound_types"),
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
         (&[("intrabc_inter", "1")], "intrabc_inter"),
+        (&[("layer_records", "3")], "layer_records"),
     ] {
         let mut params = PRESETS[6];
         for (name, value) in overrides {

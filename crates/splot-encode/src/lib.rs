@@ -50,6 +50,7 @@ mod lookahead;
 mod loop_filter;
 mod mode_decision;
 mod motion_search;
+mod padded_source;
 mod palette;
 pub mod preset;
 pub mod progress;
@@ -65,14 +66,15 @@ mod tile_writer;
 mod tpl;
 pub mod trace;
 mod tx_choice;
+mod user_qm;
 mod warp;
 mod wavefront;
 pub mod y4m;
 
 pub use cancel::CancelToken;
 pub use config::{
-    Config, MAX_FRAME_DIMENSION, PresetOrigin, RateControlMode, ResolvedConfig, ResolvedPreset,
-    TileLayout, Tune,
+    Config, FilmGrainBlockSize, MAX_FRAME_DIMENSION, PresetOrigin, RateControlMode, ResolvedConfig,
+    ResolvedPreset, TileLayout, Tune,
 };
 pub use content::{
     ChromaSamplePosition, ContentDescription, ContentLightLevel, FrameHash, FrameMetadata,

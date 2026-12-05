@@ -193,8 +193,8 @@ impl BitDepthIdc {
     }
 }
 
-/// `seq_lcr_id` (AV2 v1.0.0 § 5.4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// `seq_lcr_id` (AV2 v1.0.0 § 5.4.1). `Default` is `0` (no LCR).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LcrId(u8);
 
 impl LcrId {

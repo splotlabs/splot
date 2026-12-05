@@ -46,6 +46,14 @@ Options:
           Multi-frame header: each key frame codes a multi-frame header OBU, and every frame header refers to it instead of the sequence header; off by default
       --still
           Single picture: codes the first input frame as a still picture (`single_picture_header_flag = 1`) and reads no other frame
+      --decoder-model
+          Decoder model: signals the Annex E decoder model with a removal time per decoded frame. Needs `--level` other than `max`, `--timing-info`, and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms
+      --embedded-layers <N>
+          Embedded quality layers per temporal unit: `1` (default, single layer) or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+) [default: 1]
+      --extended-layer <N>
+          Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the OBU header extension on base-layer OBUs; `1..=30` tags every coded extended-layer OBU with the 2-byte extension header [default: 0]
+      --atlas
+          Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit; off by default
       --threads <THREADS>
           Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto) [default: auto]
       --tiles <TILES>
@@ -71,7 +79,15 @@ Options:
       --tier <TIER>
           Tier: `main` (default), `high` (level 4.0 and above) or `auto` (main first) [default: main] [possible values: auto, main, high]
       --film-grain
-          Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. The encoder does not denoise, so the stats PSNR does not include the grain
+          Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. Without `--denoise-noise-level`, the encoder does not denoise, so the stats PSNR does not include the grain
+      --denoise-noise-level <N>
+          Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off): denoises each input frame before coding, enables film grain synthesis, and fits the film grain model to the removed noise residual
+      --film-grain-block-size <FILM_GRAIN_BLOCK_SIZE>
+          Luma block size of film grain synthesis: `16` (default) or `32`; requires `--film-grain` or `--denoise-noise-level` [possible values: 16, 32]
+      --film-grain-overlap
+          Blend the edges of adjacent film grain blocks (`overlap_flag = 1`); requires `--film-grain` or `--denoise-noise-level`, off by default
+      --film-grain-update
+          Update film grain model slots (`fgm_id` 0..7) per output frame across a GOP, reusing matching slots; requires `--film-grain` or `--denoise-noise-level`, off by default
       --cbr-padding
           CBR filler: a temporal unit that would overflow the decoder buffer ends with a padding OBU of the overflow, so the stream keeps the target bitrate. Only with `--rc cbr`; off by default
       --color-primaries <N>

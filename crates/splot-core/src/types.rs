@@ -39,7 +39,9 @@ impl TemporalLayerId {
 }
 
 /// `obu_mlayer_id`: embedded layer id of an OBU (3 bits; AV2 § 6.2.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct EmbeddedLayerId(u8);
 
 impl EmbeddedLayerId {
@@ -69,10 +71,15 @@ impl EmbeddedLayerId {
 /// `obu_xlayer_id`: extended layer id of an OBU (5 bits; AV2 § 6.2.2).
 ///
 /// The value [`GLOBAL_XLAYER_ID`] (31) denotes global scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct ExtendedLayerId(u8);
 
 impl ExtendedLayerId {
+    /// Extended layer id 0 (the base extended layer).
+    pub const BASE: Self = Self(0);
+
     /// Creates an extended layer id from a value already known to fit the 5-bit
     /// `obu_xlayer_id` field.
     #[must_use]

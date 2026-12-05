@@ -987,19 +987,19 @@ impl FrameCoder for Recording {
         self.coder.commit(frame)
     }
 
-    fn end_leading_frames(&mut self) -> Result<()> {
-        self.coder.end_leading_frames()
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        self.coder.start_wave(first)
     }
 
     fn show_existing_frame(
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        leading: bool,
+        flags: crate::gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
         self.coder
-            .show_existing_frame(slot, order_hint, leading, display_index)
+            .show_existing_frame(slot, order_hint, flags, display_index)
     }
 
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
@@ -1126,7 +1126,12 @@ fn order_hints_wrap_and_decode_to_the_encoder_recon() {
                     display_index,
                     ..
                 } => coder
-                    .show_existing_frame(slot, None, false, display_index)
+                    .show_existing_frame(
+                        slot,
+                        None,
+                        crate::gop::ShowExistingFlags::REGULAR,
+                        display_index,
+                    )
                     .unwrap(),
             };
             units.push(unit);
@@ -1729,12 +1734,12 @@ fn inter_stream_of(
     let (tile, recon) = writer.finish().unwrap();
     let unit = plan
         .temporal_unit(
-            &coder.sequence,
-            &coder.view,
+            (&coder.sequence, &coder.view),
             &coder.references,
             (qindex, &filters, tools),
             &core,
-            (&[&tile], &[], 1),
+            (&[&tile], 1),
+            (&[], &[], ExtendedLayerId::BASE),
         )
         .unwrap();
     let planes = visible_planes(&recon).unwrap();
@@ -2237,18 +2242,28 @@ mod compound;
 mod content;
 #[path = "intra_frame_crop_tests.rs"]
 mod crop;
+#[path = "intra_frame_decoder_model_tests.rs"]
+mod decoder_model;
 #[path = "intra_frame_delta_q_tests.rs"]
 mod delta_q;
+#[path = "intra_frame_embedded_layers_tests.rs"]
+mod embedded_layers;
 #[path = "intra_frame_ext_sdp_tests.rs"]
 mod ext_sdp;
+#[path = "intra_frame_extended_layer_atlas_tests.rs"]
+mod extended_layer_atlas;
 #[path = "intra_frame_filter_tiles_tests.rs"]
 mod filter_tiles;
 #[path = "intra_frame_gdf_tests.rs"]
 mod gdf;
 #[path = "intra_frame_gm_tests.rs"]
 mod gm;
+#[path = "intra_frame_grain_denoise_tests.rs"]
+mod grain_denoise_streams;
 #[path = "intra_frame_grain_tests.rs"]
 mod grain_streams;
+#[path = "intra_frame_grain_update_tests.rs"]
+mod grain_update_streams;
 #[path = "intra_frame_inter_ist_tests.rs"]
 mod inter_ist;
 #[path = "intra_frame_inter_tx_tests.rs"]
@@ -2259,6 +2274,8 @@ mod intra_tools;
 mod intrabc_inter;
 #[path = "intra_frame_large_inter_tests.rs"]
 mod large_inter;
+#[path = "intra_frame_layer_records_tests.rs"]
+mod layer_records;
 #[path = "intra_frame_level_tests.rs"]
 mod level;
 #[path = "intra_frame_lossless_tests.rs"]

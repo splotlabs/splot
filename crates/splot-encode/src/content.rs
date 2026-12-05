@@ -11,7 +11,9 @@ use splot_core::headers::content_interpretation::{
     AspectRatioInfo, ChromaSamplePosition as CodedChromaSamplePosition, ColorDescription,
     ColorPrimariesTriple, ContentInterpretation, DerivedColorInfo,
 };
-use splot_core::headers::frame::{encode_content_interpretation_obu, encode_metadata_obu};
+use splot_core::headers::frame::{
+    MetadataObuScope, encode_content_interpretation_obu, encode_metadata_obu,
+};
 pub use splot_core::headers::metadata::MetadataHdrCll as ContentLightLevel;
 use splot_core::headers::metadata::{
     MetadataDecodedFrameHash, MetadataHdrMdcv, MetadataIccProfile, MetadataItutT35,
@@ -20,7 +22,7 @@ use splot_core::headers::metadata::{
 };
 use splot_core::headers::sequence::TimingInfo;
 use splot_core::span::ByteOffset;
-use splot_core::types::TemporalLayerId;
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::{BitDepth, PixelFormat, for_each_sample_byte_chunk};
 
 use crate::error::{Error, Result};
@@ -160,6 +162,24 @@ impl ContentDescription {
     /// `CP_UNSPECIFIED`, `TC_UNSPECIFIED` and `MC_UNSPECIFIED` (§ 6.14).
     pub const UNSPECIFIED: u8 = 2;
 
+    /// `MC_IDENTITY` (§ 6.10.2 Table 6.15, § 6.14).
+    pub const MATRIX_IDENTITY: u8 = 0;
+
+    /// `(clip_to_restricted_range, fg_mc_identity)` for a § 5.18.10.2 film
+    /// grain model: restricted range when colour code points are declared
+    /// without `full_range`, and identity matrix when `matrix_coefficients` is
+    /// [`Self::MATRIX_IDENTITY`] under restricted range.
+    pub(crate) const fn film_grain_clipping(&self) -> (bool, bool) {
+        let has_color = self.color_primaries != Self::UNSPECIFIED
+            || self.transfer_characteristics != Self::UNSPECIFIED
+            || self.matrix_coefficients != Self::UNSPECIFIED;
+        let clip = has_color && !self.full_range;
+        (
+            clip,
+            clip && self.matrix_coefficients == Self::MATRIX_IDENTITY,
+        )
+    }
+
     /// Checks the description against the chroma format `chroma` and the
     /// § 6.16.6 mastering display rules.
     pub(crate) fn validate(&self, chroma: PixelFormat) -> Result<()> {
@@ -198,6 +218,7 @@ impl ContentDescription {
         frame_rate: (u32, u32),
         mfh: &[u8],
         progressive: bool,
+        xlayer: ExtendedLayerId,
     ) -> Result<Vec<u8>> {
         let code_points = ColorPrimariesTriple {
             color_primaries: self.color_primaries,
@@ -225,7 +246,7 @@ impl ContentDescription {
         });
         let mut obus = Vec::new();
         if progressive || content != ContentInterpretation::progressive() {
-            obus = encode_content_interpretation_obu(&content)
+            obus = encode_content_interpretation_obu(&content, xlayer)
                 .map_err(crate::intra_frame::coding("content interpretation"))?;
         }
         obus.extend_from_slice(mfh);
@@ -244,8 +265,10 @@ impl ContentDescription {
                 MetadataType::HdrMdcv,
                 payload,
                 &[],
-                (0, TemporalLayerId::BASE),
-                false,
+                MetadataObuScope {
+                    xlayer,
+                    ..MetadataObuScope::default()
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding("mastering display"))?);
         }
@@ -255,8 +278,10 @@ impl ContentDescription {
                 MetadataType::HdrCll,
                 payload,
                 &[],
-                (0, TemporalLayerId::BASE),
-                false,
+                MetadataObuScope {
+                    xlayer,
+                    ..MetadataObuScope::default()
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding("content light level"))?);
         }
@@ -314,15 +339,17 @@ impl KeyFrameMetadata {
     }
 
     /// The Annex B metadata OBUs: ICC profile, T.35, then user data.
-    pub(crate) fn obus(&self) -> Result<Vec<u8>> {
+    pub(crate) fn obus(&self, xlayer: ExtendedLayerId) -> Result<Vec<u8>> {
         let mut obus = Vec::new();
         let mut push = |metadata_type, payload, passthrough: &[u8], what| -> Result<()> {
             let obu = encode_metadata_obu(
                 metadata_type,
                 payload,
                 passthrough,
-                (0, TemporalLayerId::BASE),
-                false,
+                MetadataObuScope {
+                    xlayer,
+                    ..MetadataObuScope::default()
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding(what))?);
             Ok(())
@@ -424,18 +451,33 @@ impl FrameMetadata {
     }
 
     /// The Annex B metadata OBUs of the output frame `display_index`, timed
-    /// by `presentation`, at
-    /// `frame_rate`, in its temporal layer `tlayer`: timecode, temporal point
-    /// info, scan type, then banding hints.
+    /// by `presentation`, at `frame_rate`, in its `(xlayer, mlayer, tlayer)`:
+    /// timecode, temporal point info, scan type, then banding hints.
     pub(crate) fn obus(
         &self,
         display_index: u64,
         presentation: PresentationClock,
-        (frame_rate, tlayer): ((u32, u32), TemporalLayerId),
+        (frame_rate, xlayer, mlayer, tlayer): (
+            (u32, u32),
+            ExtendedLayerId,
+            EmbeddedLayerId,
+            TemporalLayerId,
+        ),
     ) -> Result<Vec<u8>> {
         let mut obus = Vec::new();
         let mut push = |metadata_type, payload, what| -> Result<()> {
-            let obu = encode_metadata_obu(metadata_type, payload, &[], (2, tlayer), false);
+            let obu = encode_metadata_obu(
+                metadata_type,
+                payload,
+                &[],
+                MetadataObuScope {
+                    persistence_idc: 2,
+                    xlayer,
+                    mlayer,
+                    tlayer,
+                    is_suffix: false,
+                },
+            );
             obus.extend(obu.map_err(crate::intra_frame::coding(what))?);
             Ok(())
         };
@@ -490,7 +532,7 @@ impl FrameMetadata {
 impl FrameHash {
     /// The suffix `metadata_decoded_frame_hash()` OBU (§ 5.17.12) of the
     /// visible output `planes` at `bit_depth`, `hash_type` 0 (MD5) over the
-    /// § 6.16.13 sample bytes, in the frame's temporal layer `tlayer`; a
+    /// § 6.16.13 sample bytes, in the frame's `(mlayer, tlayer)`; a
     /// `monochrome` frame hashes only Y.
     #[cold]
     #[inline(never)]
@@ -499,7 +541,7 @@ impl FrameHash {
         planes: &[Vec<u16>; 3],
         bit_depth: BitDepth,
         monochrome: bool,
-        tlayer: TemporalLayerId,
+        (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
     ) -> Result<Vec<u8>> {
         let planes = &planes[..if monochrome { 1 } else { 3 }];
         let mut frame = Md5::new();
@@ -528,8 +570,13 @@ impl FrameHash {
             MetadataType::DecodedFrameHash,
             payload,
             &[],
-            (2, tlayer),
-            true,
+            MetadataObuScope {
+                persistence_idc: 2,
+                xlayer,
+                mlayer,
+                tlayer,
+                is_suffix: true,
+            },
         )
         .map_err(crate::intra_frame::coding("decoded frame hash"))
     }

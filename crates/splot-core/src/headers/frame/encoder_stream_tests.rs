@@ -106,7 +106,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         delta_q_res: [None, Some(0), Some(3)][index],
                         allow_intrabc: index == 1,
                         allow_local_intrabc: index == 1 && sb == SuperblockSize::Block64x64,
-                        grain_seed: None,
+                        film_grain: None,
                         disable_cdf_update: index == 2,
                         disable_cross_frame_cdf_init: false,
                         choose_primary_ref_frame: false,
@@ -210,6 +210,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         global_motion: true,
         long_term_frame_id_bits: 3,
         num_ref_frames: Some(5),
+        order_hint_bits: Some(12),
         explicit_ref_frame_map: true,
         implicit_output: true,
         profile: Some(ProfileIdc::Configurable),
@@ -228,7 +229,12 @@ fn every_tool_flag_reaches_the_parsed_header() {
         interintra: true,
         bawp: true,
         crop: None,
+        initial_display_delay_minus_1: None,
+        num_units_in_decoding_tick: None,
+        decoder_model_info: None,
         max_tlayer_id: TemporalLayerId::BASE,
+        max_mlayer_id: EmbeddedLayerId::BASE,
+        seq_lcr_id: LcrId::from_bits(1),
     };
     let mut p = params(640, 360, BitDepthIdc::Ten, SuperblockSize::Block64x64);
     p.tools = tools;
@@ -250,6 +256,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert!(tq.enable_chroma_dctonly && tq.reduced_tx_part_set);
     assert!(tq.enable_avg_cdf && tq.avg_cdf_type == 0);
     let inter = seq.inter.unwrap();
+    assert_eq!(inter.order_hint_bits, 12);
     assert!(inter.enable_ref_frame_mvs && !inter.reduced_ref_frame_mvs_mode);
     assert!(inter.enable_refmvbank && inter.drl_reorder == DrlReorder::Constraint);
     assert_eq!(inter.seq_max_drl_bits_minus_1, 3);
@@ -821,8 +828,15 @@ fn temporal_unit_carries_delimiter_sequence_and_frame() {
             vec![ObuType::TemporalDelimiter, ObuType::ClosedLoopKey],
         ),
     ] {
-        let unit =
-            encode_key_frame_temporal_unit(&seq, &core, with_seq, (&[&tile], 1), &[]).unwrap();
+        let unit = encode_key_frame_temporal_unit(
+            &seq,
+            &core,
+            with_seq,
+            (&[&tile], 1),
+            (&[], &[]),
+            ExtendedLayerId::BASE,
+        )
+        .unwrap();
         let parsed = parse_annex_b_obus_partial(&unit);
         assert!(parsed.error.is_none());
         let types: Vec<_> = parsed.obus.iter().map(|o| o.header.obu_type).collect();
@@ -830,7 +844,17 @@ fn temporal_unit_carries_delimiter_sequence_and_frame() {
         let frame = parsed.obus.last().unwrap();
         assert!(frame.payload.ends_with(&tile));
     }
-    assert!(encode_key_frame_temporal_unit(&seq, &core, true, (&[&[]], 1), &[]).is_err());
+    assert!(
+        encode_key_frame_temporal_unit(
+            &seq,
+            &core,
+            true,
+            (&[&[]], 1),
+            (&[], &[]),
+            ExtendedLayerId::BASE,
+        )
+        .is_err()
+    );
 }
 
 /// A 200x136 frame with 64x64 superblocks has 4 superblock columns and 3 rows,
@@ -891,7 +915,15 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
             .map(|tile| vec![tile as u8 + 1; 3 + 70 * tile as usize])
             .collect();
         let slices: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-        let unit = encode_key_frame_temporal_unit(&seq, &core, false, (&slices, 1), &[]).unwrap();
+        let unit = encode_key_frame_temporal_unit(
+            &seq,
+            &core,
+            false,
+            (&slices, 1),
+            (&[], &[]),
+            ExtendedLayerId::BASE,
+        )
+        .unwrap();
         let parsed = parse_annex_b_obus_partial(&unit);
         assert!(parsed.error.is_none());
         let payload = parsed.obus.last().unwrap().payload;
@@ -1003,6 +1035,7 @@ fn explicit_tiles_round_trip_and_bad_starts_are_refused() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
+            true,
         )
         .unwrap();
         let cut = &bytes[..bytes.len() / 2];
@@ -1198,6 +1231,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
                     plane_delta_q: d,
                     ..KeyFrameTxParams::default()
                 },
+                true,
             )
             .unwrap();
             for len in 0..core.consumed_bits.div_ceil(8) as usize {
@@ -1460,4 +1494,894 @@ fn requested_level_and_tier_reach_the_parsed_header_or_are_refused() {
             "{level} {tier:?}"
         );
     }
+}
+
+/// The initial display delay and the decoder model (§ 5.4.1, § 5.4.13) reach
+/// the parsed header; a header cut inside `num_units_in_decoding_tick` does
+/// not parse; `seq_decoder_model_info()` without a decoding tick, a zero
+/// tick and any of them in a single-picture header are refused.
+#[test]
+fn decoder_model_reaches_the_parsed_header_or_is_refused() {
+    let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    let plain = sequence_header_bits(&p).unwrap();
+    let info = SequenceDecoderModelInfo {
+        decoder_buffer_delay: 45_000,
+        encoder_buffer_delay: 45_000,
+        low_delay_mode_flag: false,
+    };
+    p.tools.initial_display_delay_minus_1 = Some(3);
+    p.tools.num_units_in_decoding_tick = Some(1001);
+    p.tools.decoder_model_info = Some(info);
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    let general = &seq.general;
+    assert_eq!(general.seq_initial_display_delay_minus_1, Some(3));
+    assert!(general.decoder_model_info_present_flag);
+    assert_eq!(general.num_units_in_decoding_tick, Some(1001));
+    assert!(general.seq_decoder_model_info_present_flag);
+    assert_eq!(general.decoder_model_info, Some(info));
+    assert_eq!(reparse_sequence(&seq), seq);
+    let bytes = sequence_header_bits(&p).unwrap();
+    assert!(bytes.len() > plain.len());
+    let cut = &bytes[..plain.len() - 1];
+    assert!(parse_sequence_header(&mut BitReader::new(cut, ByteOffset::new(0))).is_err());
+
+    p.tools.decoder_model_info = None;
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    assert!(seq.general.decoder_model_info_present_flag);
+    assert!(!seq.general.seq_decoder_model_info_present_flag);
+    p.tools.num_units_in_decoding_tick = None;
+    p.tools.decoder_model_info = Some(info);
+    let refused = |p: &EncoderStreamParams| {
+        matches!(
+            build_encoder_sequence_header(p),
+            Err(EncoderHeaderError::Write(
+                WriteError::NonCanonicalSequenceValue {
+                    what: "decoder_model_info_present_flag"
+                }
+            ))
+        )
+    };
+    assert!(refused(&p));
+    p.tools.num_units_in_decoding_tick = Some(0);
+    assert!(refused(&p));
+    p.tools.num_units_in_decoding_tick = None;
+    p.tools.decoder_model_info = None;
+    p.tools.single_picture = true;
+    assert!(refused(&p));
+    p.tools.initial_display_delay_minus_1 = None;
+    p.tools.num_units_in_decoding_tick = Some(1);
+    assert!(refused(&p));
+}
+
+/// Positive, negative and EOF coverage for `seq_lcr_id`, local LCR, local OPS,
+/// and the pre-sequence OBU slot of [`encode_key_frame_temporal_unit`]
+/// (§ 5.4.1, § 5.8.2, § 5.10, § 5.11, § 7.3.6).
+#[test]
+fn local_lcr_and_ops_round_trip_negative_and_eof() {
+    use crate::headers::frame::{encode_local_lcr_obu, encode_local_ops_obu};
+    use crate::headers::layer_config_record::{
+        LayerConfigurationRecord, parse_layer_config_record,
+    };
+    use crate::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
+    use crate::obu::finish_obu_payload;
+
+    for (chroma, profile, level, tier, max_tlayer) in [
+        (
+            ChromaFormatIdc::Yuv420,
+            None,
+            None,
+            Tier::Main,
+            TemporalLayerId::BASE,
+        ),
+        (
+            ChromaFormatIdc::Yuv444,
+            Some(ProfileIdc::from_bits(4)),
+            Some(LevelIdx::from_bits(8)),
+            Tier::High,
+            TemporalLayerId::from_bits(2),
+        ),
+        (
+            ChromaFormatIdc::Yuv420,
+            Some(ProfileIdc::from_bits(0)),
+            Some(LevelIdx::from_bits(4)),
+            Tier::Main,
+            TemporalLayerId::from_bits(3),
+        ),
+    ] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.chroma = chroma;
+        p.tools.profile = profile;
+        p.tools.level = level;
+        p.tools.tier = tier;
+        p.tools.max_tlayer_id = max_tlayer;
+        p.tools.seq_lcr_id = LcrId::from_bits(1);
+        let seq = build_encoder_sequence_header(&p).unwrap();
+        assert_eq!(seq.general.seq_lcr_id, LcrId::from_bits(1));
+        assert_eq!(reparse_sequence(&seq), seq);
+
+        let lcr_bytes = encode_local_lcr_obu(&seq, ExtendedLayerId::BASE).unwrap();
+        let parsed_lcr = parse_annex_b_obus_partial(&lcr_bytes);
+        assert!(parsed_lcr.error.is_none());
+        assert_eq!(parsed_lcr.obus.len(), 1);
+        let lcr_obu = &parsed_lcr.obus[0];
+        assert_eq!(lcr_obu.header.obu_type, ObuType::LayerConfigurationRecord);
+        assert!(!lcr_obu.header.has_header_extension);
+        assert_eq!(lcr_obu.header.temporal_layer_id, TemporalLayerId::BASE);
+        assert_eq!(lcr_obu.header.embedded_layer_id, EmbeddedLayerId::BASE);
+        assert_eq!(lcr_obu.header.extended_layer_id.get(), 0);
+        let mut reader = BitReader::new(lcr_obu.payload, lcr_obu.payload_offset());
+        let lcr = parse_layer_config_record(&mut reader, lcr_obu.header.extended_layer_id).unwrap();
+        finish_obu_payload(&mut reader, lcr_obu.payload, true).unwrap();
+        assert!(!lcr.has_nonzero_reserved_bits());
+        let LayerConfigurationRecord::Local(local) = lcr else {
+            panic!("expected local LCR");
+        };
+        assert_eq!(local.global_id, 0);
+        assert_eq!(local.local_id, 1);
+        assert!(local.profile_tier_level_info_present);
+        assert!(!local.local_atlas_id_present);
+        let ptl = local.seq_ptl_info.unwrap();
+        assert_eq!(ptl.seq_profile_idc, seq.general.seq_profile_idc);
+        assert_eq!(ptl.max_level_idx, seq.general.seq_level_idx.get());
+        assert_eq!(ptl.tier_flag, seq.general.seq_tier == Tier::High);
+        assert_eq!(ptl.max_mlayer_count, 1);
+        assert!(local.xlayer_info.rep_info.is_none());
+        assert!(local.xlayer_info.purpose_id.is_none());
+        assert!(local.xlayer_info.color_info.is_none());
+        assert!(local.xlayer_info.embedded_layer_info.is_none());
+
+        for cut in 0..lcr_obu.payload.len() {
+            let mut r = BitReader::new(&lcr_obu.payload[..cut], ByteOffset::new(0));
+            let ok = parse_layer_config_record(&mut r, lcr_obu.header.extended_layer_id)
+                .and_then(|_| finish_obu_payload(&mut r, &lcr_obu.payload[..cut], true))
+                .is_ok();
+            assert!(!ok, "truncated LCR at {cut} bytes must fail");
+        }
+
+        let ops_bytes = encode_local_ops_obu(&seq, ExtendedLayerId::BASE).unwrap();
+        let parsed_ops = parse_annex_b_obus_partial(&ops_bytes);
+        assert!(parsed_ops.error.is_none());
+        assert_eq!(parsed_ops.obus.len(), 1);
+        let ops_obu = &parsed_ops.obus[0];
+        assert_eq!(ops_obu.header.obu_type, ObuType::OperatingPointSet);
+        assert!(!ops_obu.header.has_header_extension);
+        assert_eq!(ops_obu.header.temporal_layer_id, TemporalLayerId::BASE);
+        assert_eq!(ops_obu.header.embedded_layer_id, EmbeddedLayerId::BASE);
+        assert_eq!(ops_obu.header.extended_layer_id.get(), 0);
+        let mut reader = BitReader::new(ops_obu.payload, ops_obu.payload_offset());
+        let ops = parse_operating_point_set(&mut reader, ops_obu.header.extended_layer_id).unwrap();
+        finish_obu_payload(&mut reader, ops_obu.payload, true).unwrap();
+        assert!(!ops.has_nonzero_local_reserved_bits());
+        assert!(ops.reset_flag);
+        assert_eq!(ops.ops_id, 0);
+        assert_eq!(ops.ops_cnt, max_tlayer.get() + 1);
+        assert!(!ops.intent_present);
+        assert!(ops.ptl_present);
+        assert!(!ops.color_info_present);
+        assert_eq!(ops.payloads.len(), usize::from(max_tlayer.get() + 1));
+        for (i, payload) in ops.payloads.iter().enumerate() {
+            assert_eq!(payload.index, i as u8);
+            assert!(!payload.has_size_mismatch());
+            assert!(payload.decoder_model_info.is_none());
+            assert!(payload.initial_display_delay_minus_1.is_none());
+            assert_eq!(payload.xlayer_entries.len(), 1);
+            let entry = &payload.xlayer_entries[0];
+            let entry_ptl = entry.ptl_info.as_ref().unwrap();
+            assert_eq!(entry_ptl.seq_profile_idc, seq.general.seq_profile_idc);
+            assert_eq!(entry_ptl.level_idx, seq.general.seq_level_idx.get());
+            assert_eq!(entry_ptl.tier_flag, seq.general.seq_tier == Tier::High);
+            assert_eq!(entry_ptl.mlayer_count, 1);
+            let OpsMlayerSource::Explicit(mlayer) = &entry.mlayer else {
+                panic!("expected explicit mlayer info");
+            };
+            assert_eq!(mlayer.mlayer_map, 1);
+            assert_eq!(mlayer.tlayer_maps, vec![(0, (1u8 << (i + 1)) - 1)]);
+        }
+
+        for cut in 0..ops_obu.payload.len() {
+            let mut r = BitReader::new(&ops_obu.payload[..cut], ByteOffset::new(0));
+            let ok = parse_operating_point_set(&mut r, ops_obu.header.extended_layer_id)
+                .and_then(|_| finish_obu_payload(&mut r, &ops_obu.payload[..cut], true))
+                .is_ok();
+            assert!(!ok, "truncated OPS at {cut} bytes must fail");
+        }
+
+        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let core = build_key_frame_header(
+            &view,
+            60,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            FrameTiles::default(),
+        )
+        .unwrap();
+        let pre_seq = [lcr_bytes, ops_bytes].concat();
+        let unit = encode_key_frame_temporal_unit(
+            &seq,
+            &core,
+            true,
+            (&[&[0x11, 0x22]], 1),
+            (&pre_seq, &[]),
+            ExtendedLayerId::BASE,
+        )
+        .unwrap();
+        let types: Vec<_> = parse_annex_b_obus_partial(&unit)
+            .obus
+            .iter()
+            .map(|o| o.header.obu_type)
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ObuType::TemporalDelimiter,
+                ObuType::LayerConfigurationRecord,
+                ObuType::OperatingPointSet,
+                ObuType::SequenceHeader,
+                ObuType::ClosedLoopKey,
+            ]
+        );
+    }
+
+    let mut bad = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    let seq_no_lcr = build_encoder_sequence_header(&bad).unwrap();
+    assert!(encode_local_lcr_obu(&seq_no_lcr, ExtendedLayerId::BASE).is_err());
+
+    bad.tools.seq_lcr_id = LcrId::from_bits(8);
+    assert!(build_encoder_sequence_header(&bad).is_err());
+
+    bad.tools.seq_lcr_id = LcrId::from_bits(1);
+    bad.tools.single_picture = true;
+    assert!(build_encoder_sequence_header(&bad).is_err());
+
+    bad.tools.seq_lcr_id = LcrId::from_bits(0);
+    let seq_single = build_encoder_sequence_header(&bad).unwrap();
+    assert!(encode_local_lcr_obu(&seq_single, ExtendedLayerId::BASE).is_err());
+    assert!(encode_local_ops_obu(&seq_single, ExtendedLayerId::BASE).is_err());
+}
+
+/// Positive, negative and EOF coverage for `max_mlayer_id = 1` in the sequence
+/// header, CLK explicit `refresh_frame_flags`, local LCR
+/// `lcr_embedded_layer_info` (§ 5.8.8), and local OPS embedded-layer operating
+/// points (§ 5.10, § 5.11).
+#[test]
+fn embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof() {
+    use crate::headers::frame::{encode_local_lcr_obu, encode_local_ops_obu};
+    use crate::headers::layer_config_record::{
+        LayerConfigurationRecord, parse_layer_config_record,
+    };
+    use crate::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
+    use crate::obu::finish_obu_payload;
+
+    for (chroma, expected_profile, short_refresh) in [
+        (ChromaFormatIdc::Yuv420, ProfileIdc::Main420Ip1, false),
+        (ChromaFormatIdc::Yuv420, ProfileIdc::Main420Ip1, true),
+        (ChromaFormatIdc::Yuv422, ProfileIdc::Main422Ip1, false),
+        (ChromaFormatIdc::Yuv444, ProfileIdc::Main444Ip1, false),
+    ] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.chroma = chroma;
+        p.tools.max_mlayer_id = EmbeddedLayerId::from_bits(1);
+        p.tools.seq_lcr_id = LcrId::from_bits(1);
+        p.tools.short_refresh = short_refresh;
+        let seq = build_encoder_sequence_header(&p).unwrap();
+        assert_eq!(seq.general.seq_profile_idc, expected_profile);
+        assert_eq!(seq.general.max_mlayer_id, EmbeddedLayerId::from_bits(1));
+        assert_eq!(seq.general.seq_max_mlayer_count.get(), 2);
+        assert!(!seq.general.mlayer_dependency_present_flag);
+        assert!(
+            seq.general
+                .mlayer_dependency_map
+                .depends_on(EmbeddedLayerId::from_bits(1), EmbeddedLayerId::from_bits(0),)
+        );
+        assert!(
+            !seq.general
+                .mlayer_dependency_map
+                .depends_on(EmbeddedLayerId::from_bits(0), EmbeddedLayerId::from_bits(1),)
+        );
+        assert_eq!(reparse_sequence(&seq), seq);
+
+        let seq_bytes = sequence_header_bits(&p).unwrap();
+        assert!(
+            parse_sequence_header(&mut BitReader::new(
+                &seq_bytes[..seq_bytes.len() - 1],
+                ByteOffset::new(0)
+            ))
+            .is_err()
+        );
+
+        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let core = build_key_frame_header(
+            &view,
+            60,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            FrameTiles::default(),
+        )
+        .unwrap();
+        assert_eq!(core.refresh_frame_flags, Some(1));
+
+        let lcr_bytes = encode_local_lcr_obu(&seq, ExtendedLayerId::BASE).unwrap();
+        let lcr_obu = &parse_annex_b_obus_partial(&lcr_bytes).obus[0];
+        let mut r = BitReader::new(lcr_obu.payload, lcr_obu.payload_offset());
+        let LayerConfigurationRecord::Local(local) =
+            parse_layer_config_record(&mut r, lcr_obu.header.extended_layer_id).unwrap()
+        else {
+            panic!("expected local LCR");
+        };
+        finish_obu_payload(&mut r, lcr_obu.payload, true).unwrap();
+        assert_eq!(local.seq_ptl_info.unwrap().max_mlayer_count, 2);
+        let embedded = local.xlayer_info.embedded_layer_info.unwrap();
+        assert_eq!(embedded.mlayer_map, 0b11);
+        assert_eq!(embedded.layers.len(), 2);
+        assert_eq!(embedded.layers[0].mlayer_index, 0);
+        assert_eq!(embedded.layers[0].tlayer_map, 0b1);
+        assert_eq!(embedded.layers[0].dependent_layer_map, None);
+        assert!(embedded.layers[0].same_sh_max_resolution_flag);
+        assert_eq!(embedded.layers[1].mlayer_index, 1);
+        assert_eq!(embedded.layers[1].tlayer_map, 0b1);
+        assert_eq!(embedded.layers[1].dependent_layer_map, Some(1));
+        assert!(embedded.layers[1].same_sh_max_resolution_flag);
+
+        for cut in 0..lcr_obu.payload.len() {
+            let mut r = BitReader::new(&lcr_obu.payload[..cut], ByteOffset::new(0));
+            let ok = parse_layer_config_record(&mut r, lcr_obu.header.extended_layer_id)
+                .and_then(|_| finish_obu_payload(&mut r, &lcr_obu.payload[..cut], true))
+                .is_ok();
+            assert!(!ok, "truncated embedded LCR at {cut} bytes must fail");
+        }
+
+        let ops_bytes = encode_local_ops_obu(&seq, ExtendedLayerId::BASE).unwrap();
+        let ops_obu = &parse_annex_b_obus_partial(&ops_bytes).obus[0];
+        let mut r = BitReader::new(ops_obu.payload, ops_obu.payload_offset());
+        let ops = parse_operating_point_set(&mut r, ops_obu.header.extended_layer_id).unwrap();
+        finish_obu_payload(&mut r, ops_obu.payload, true).unwrap();
+        assert_eq!(ops.ops_cnt, 2);
+        assert!(!ops.payloads[0].has_size_mismatch());
+        assert!(!ops.payloads[1].has_size_mismatch());
+        assert_eq!(
+            ops.payloads[0].xlayer_entries[0]
+                .ptl_info
+                .as_ref()
+                .unwrap()
+                .mlayer_count,
+            1
+        );
+        assert_eq!(
+            ops.payloads[1].xlayer_entries[0]
+                .ptl_info
+                .as_ref()
+                .unwrap()
+                .mlayer_count,
+            2
+        );
+        let OpsMlayerSource::Explicit(op0) = &ops.payloads[0].xlayer_entries[0].mlayer else {
+            panic!("expected explicit mlayer info");
+        };
+        assert_eq!(op0.mlayer_map, 0b01);
+        assert_eq!(op0.tlayer_maps, vec![(0, 0b1)]);
+        let OpsMlayerSource::Explicit(op1) = &ops.payloads[1].xlayer_entries[0].mlayer else {
+            panic!("expected explicit mlayer info");
+        };
+        assert_eq!(op1.mlayer_map, 0b11);
+        assert_eq!(op1.tlayer_maps, vec![(0, 0b1), (1, 0b1)]);
+
+        for cut in 0..ops_obu.payload.len() {
+            let mut r = BitReader::new(&ops_obu.payload[..cut], ByteOffset::new(0));
+            let ok = parse_operating_point_set(&mut r, ops_obu.header.extended_layer_id)
+                .and_then(|_| finish_obu_payload(&mut r, &ops_obu.payload[..cut], true))
+                .is_ok();
+            assert!(!ok, "truncated embedded OPS at {cut} bytes must fail");
+        }
+    }
+
+    let mut bad = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    bad.tools.max_mlayer_id = EmbeddedLayerId::from_bits(1);
+    bad.tools.profile = Some(ProfileIdc::Main420Ip0);
+    assert!(build_encoder_sequence_header(&bad).is_err());
+
+    bad.tools.profile = Some(ProfileIdc::Main420Ip1);
+    bad.tools.single_picture = true;
+    assert!(build_encoder_sequence_header(&bad).is_err());
+
+    bad.tools.single_picture = false;
+    bad.tools.max_tlayer_id = TemporalLayerId::from_bits(3);
+    let seq_too_many_ops = build_encoder_sequence_header(&bad).unwrap();
+    assert!(encode_local_ops_obu(&seq_too_many_ops, ExtendedLayerId::BASE).is_err());
+
+    for chroma in [ChromaFormatIdc::Yuv422, ChromaFormatIdc::Yuv444] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.chroma = chroma;
+        p.tools.max_mlayer_id = EmbeddedLayerId::from_bits(2);
+        let seq = build_encoder_sequence_header(&p).unwrap();
+        assert_eq!(seq.general.seq_profile_idc, ProfileIdc::Configurable);
+    }
+}
+
+/// Positive, negative and EOF coverage for non-zero extended-layer headers,
+/// local LCR/OPS on non-zero `obu_xlayer_id`, and global `SINGLE_ATLAS`
+/// `OBU_ATLAS_SEGMENT` (§ 5.2.2, § 5.8.2, § 5.9, § 5.10, § 7.3.6, § 7.3.7).
+#[test]
+fn extended_layer_and_single_atlas_round_trip_negative_and_eof() {
+    use crate::headers::atlas_segment::{
+        AtlasModeInfo, AtlasSegmentMode, parse_scoped_atlas_segment,
+    };
+    use crate::headers::frame::{
+        encode_local_lcr_obu, encode_local_ops_obu, encode_single_atlas_obu,
+    };
+    use crate::headers::layer_config_record::{
+        LayerConfigurationRecord, parse_layer_config_record,
+    };
+    use crate::headers::operating_point_set::parse_operating_point_set;
+    use crate::obu::finish_obu_payload;
+    use crate::types::GLOBAL_XLAYER_ID;
+
+    let mut p = params(192, 128, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    p.tools.seq_lcr_id = LcrId::from_bits(1);
+    p.tools.max_mlayer_id = EmbeddedLayerId::from_bits(1);
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let core = build_key_frame_header(
+        &view,
+        60,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        FrameTiles::default(),
+    )
+    .unwrap();
+
+    for xid in [3u8, 7, 30] {
+        let xlayer = ExtendedLayerId::from_bits(xid);
+        let lcr_bytes = encode_local_lcr_obu(&seq, xlayer).unwrap();
+        let parsed_lcr = parse_annex_b_obus_partial(&lcr_bytes);
+        assert!(parsed_lcr.error.is_none());
+        let lcr_obu = &parsed_lcr.obus[0];
+        assert!(lcr_obu.header.has_header_extension);
+        assert_eq!(lcr_obu.header.header_size_bytes, 2);
+        assert_eq!(lcr_obu.header.extended_layer_id, xlayer);
+        assert_eq!(lcr_obu.header.embedded_layer_id, EmbeddedLayerId::BASE);
+        assert_eq!(lcr_obu.header.temporal_layer_id, TemporalLayerId::BASE);
+        let mut r = BitReader::new(lcr_obu.payload, lcr_obu.payload_offset());
+        let LayerConfigurationRecord::Local(local) =
+            parse_layer_config_record(&mut r, xlayer).unwrap()
+        else {
+            panic!("expected local LCR");
+        };
+        finish_obu_payload(&mut r, lcr_obu.payload, true).unwrap();
+        assert_eq!(local.xlayer_id, xid);
+        assert_eq!(local.seq_ptl_info.unwrap().xlayer_id, xid);
+
+        for cut in 0..lcr_obu.payload.len() {
+            let mut r = BitReader::new(&lcr_obu.payload[..cut], ByteOffset::new(0));
+            let ok = parse_layer_config_record(&mut r, xlayer)
+                .and_then(|_| finish_obu_payload(&mut r, &lcr_obu.payload[..cut], true))
+                .is_ok();
+            assert!(!ok, "truncated xlayer {xid} LCR at {cut} must fail");
+        }
+
+        let ops_bytes = encode_local_ops_obu(&seq, xlayer).unwrap();
+        let parsed_ops = parse_annex_b_obus_partial(&ops_bytes);
+        assert!(parsed_ops.error.is_none());
+        let ops_obu = &parsed_ops.obus[0];
+        assert!(ops_obu.header.has_header_extension);
+        assert_eq!(ops_obu.header.header_size_bytes, 2);
+        assert_eq!(ops_obu.header.extended_layer_id, xlayer);
+        let mut r = BitReader::new(ops_obu.payload, ops_obu.payload_offset());
+        let ops = parse_operating_point_set(&mut r, xlayer).unwrap();
+        finish_obu_payload(&mut r, ops_obu.payload, true).unwrap();
+        assert_eq!(ops.xlayer_id, xlayer);
+        for payload in &ops.payloads {
+            assert_eq!(payload.xlayer_entries[0].xlayer_id, xlayer);
+            assert_eq!(
+                payload.xlayer_entries[0]
+                    .ptl_info
+                    .as_ref()
+                    .unwrap()
+                    .target_xlayer_id,
+                xlayer
+            );
+        }
+
+        for cut in 0..ops_obu.payload.len() {
+            let mut r = BitReader::new(&ops_obu.payload[..cut], ByteOffset::new(0));
+            let ok = parse_operating_point_set(&mut r, xlayer)
+                .and_then(|_| finish_obu_payload(&mut r, &ops_obu.payload[..cut], true))
+                .is_ok();
+            assert!(!ok, "truncated xlayer {xid} OPS at {cut} must fail");
+        }
+
+        let pre_seq = [lcr_bytes, ops_bytes].concat();
+        let unit = encode_key_frame_temporal_unit(
+            &seq,
+            &core,
+            true,
+            (&[&[0x11, 0x22]], 1),
+            (&pre_seq, &[]),
+            xlayer,
+        )
+        .unwrap();
+        let parsed = parse_annex_b_obus_partial(&unit);
+        assert!(parsed.error.is_none());
+        assert_eq!(parsed.obus.len(), 5);
+        assert_eq!(parsed.obus[0].header.obu_type, ObuType::TemporalDelimiter);
+        assert!(!parsed.obus[0].header.has_header_extension);
+        assert_eq!(parsed.obus[0].header.extended_layer_id, GLOBAL_XLAYER_ID);
+        for obu in &parsed.obus[1..] {
+            assert!(obu.header.has_header_extension);
+            assert_eq!(obu.header.header_size_bytes, 2);
+            assert_eq!(obu.header.extended_layer_id, xlayer);
+        }
+    }
+
+    assert!(encode_local_lcr_obu(&seq, GLOBAL_XLAYER_ID).is_err());
+    assert!(encode_local_lcr_obu(&seq, ExtendedLayerId::from_bits(32)).is_err());
+    assert!(encode_local_ops_obu(&seq, GLOBAL_XLAYER_ID).is_err());
+    assert!(encode_local_ops_obu(&seq, ExtendedLayerId::from_bits(32)).is_err());
+    assert!(
+        encode_key_frame_temporal_unit(
+            &seq,
+            &core,
+            true,
+            (&[&[0x11]], 1),
+            (&[], &[]),
+            GLOBAL_XLAYER_ID,
+        )
+        .is_err()
+    );
+
+    let atlas_bytes = encode_single_atlas_obu(&seq).unwrap();
+    let parsed_atlas = parse_annex_b_obus_partial(&atlas_bytes);
+    assert!(parsed_atlas.error.is_none());
+    assert_eq!(parsed_atlas.obus.len(), 1);
+    let atlas_obu = &parsed_atlas.obus[0];
+    assert_eq!(atlas_obu.header.obu_type, ObuType::AtlasSegment);
+    assert!(atlas_obu.header.has_header_extension);
+    assert_eq!(atlas_obu.header.header_size_bytes, 2);
+    assert_eq!(atlas_obu.header.extended_layer_id, GLOBAL_XLAYER_ID);
+    assert_eq!(atlas_obu.header.embedded_layer_id, EmbeddedLayerId::BASE);
+    assert_eq!(atlas_obu.header.temporal_layer_id, TemporalLayerId::BASE);
+    let mut r = BitReader::new(atlas_obu.payload, atlas_obu.payload_offset());
+    let atlas = parse_scoped_atlas_segment(&mut r, atlas_obu.header.extended_layer_id).unwrap();
+    finish_obu_payload(&mut r, atlas_obu.payload, true).unwrap();
+    assert_eq!(atlas.atlas_segment_id, 0);
+    assert_eq!(atlas.mode, AtlasSegmentMode::Single);
+    assert_eq!(atlas.num_segments, 1);
+    let AtlasModeInfo::Single(single) = atlas.mode_info else {
+        panic!("expected SINGLE_ATLAS mode info");
+    };
+    assert_eq!(single.nominal_width_minus_1, 191);
+    assert_eq!(single.nominal_height_minus_1, 127);
+    assert!(!atlas.label.signaled_atlas_segment_ids);
+    assert_eq!(atlas.label.segment_ids, vec![0]);
+
+    for cut in 0..atlas_obu.payload.len() {
+        let mut r = BitReader::new(&atlas_obu.payload[..cut], ByteOffset::new(0));
+        let ok = parse_scoped_atlas_segment(&mut r, GLOBAL_XLAYER_ID)
+            .and_then(|_| finish_obu_payload(&mut r, &atlas_obu.payload[..cut], true))
+            .is_ok();
+        assert!(!ok, "truncated single atlas at {cut} must fail");
+    }
+
+    let lcr0 = encode_local_lcr_obu(&seq, ExtendedLayerId::BASE).unwrap();
+    let pre_seq = [atlas_bytes, lcr0].concat();
+    let unit = encode_key_frame_temporal_unit(
+        &seq,
+        &core,
+        true,
+        (&[&[0x11, 0x22]], 1),
+        (&pre_seq, &[]),
+        ExtendedLayerId::BASE,
+    )
+    .unwrap();
+    let parsed = parse_annex_b_obus_partial(&unit);
+    assert!(parsed.error.is_none());
+    let summary: Vec<_> = parsed
+        .obus
+        .iter()
+        .map(|o| (o.header.obu_type, o.header.extended_layer_id.get()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (ObuType::TemporalDelimiter, 31),
+            (ObuType::AtlasSegment, 31),
+            (ObuType::LayerConfigurationRecord, 0),
+            (ObuType::SequenceHeader, 0),
+            (ObuType::ClosedLoopKey, 0),
+        ]
+    );
+
+    let mut sp = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    sp.tools.single_picture = true;
+    let seq_single = build_encoder_sequence_header(&sp).unwrap();
+    assert!(encode_single_atlas_obu(&seq_single).is_err());
+}
+
+/// `order_hint_bits` codes `1..=16` (§ 5.4.6), rejects `0` and `17`, carries
+/// wide `OrderHint`s in key headers, and fails on truncated header bytes.
+#[test]
+fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
+    for bits in [1u8, 8, 9, 12, 16] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.tools.order_hint_bits = Some(bits);
+        let seq = build_encoder_sequence_header(&p).unwrap();
+        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        assert_eq!(view.order_hint_bits, u32::from(bits));
+        let max_hint = (1u32 << bits) - 1;
+        let core = build_key_frame_header(
+            &view,
+            60,
+            max_hint,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            FrameTiles::default(),
+        )
+        .unwrap();
+        assert_eq!(core.order_hint_lsb, Some(max_hint));
+        assert_eq!(core.display_order_hint(), Some(max_hint));
+    }
+    for invalid in [0u8, 17, 255] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.tools.order_hint_bits = Some(invalid);
+        assert!(build_encoder_sequence_header(&p).is_err(), "{invalid}");
+    }
+
+    let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    p.tools.order_hint_bits = Some(16);
+    p.tools.film_grain = true;
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let hidden = build_hidden_key_frame_header(
+        &view,
+        60,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    assert_eq!(hidden.immediate_output_frame, Some(false));
+    assert_eq!(hidden.implicit_output_frame, Some(false));
+    assert_eq!(hidden.display_order_hint(), Some(0));
+
+    let bytes = key_frame_header_bits(
+        &view,
+        (60, FrameTiles::default()),
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        false,
+    )
+    .unwrap();
+    for cut in 0..bytes.len() {
+        let mut r = BitReader::new(&bytes[..cut], ByteOffset::new(0));
+        let parsed = parse_frame_header_prefix(&mut r, ObuType::ClosedLoopKey, Some(true))
+            .and_then(|prefix| {
+                let mut core = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
+                parse_core_body(
+                    &mut r,
+                    &mut core,
+                    &view,
+                    None,
+                    &FrameReferenceStateView::unknown(),
+                )?;
+                Ok(core)
+            });
+        assert!(
+            parsed.as_ref().is_err_and(|_| true)
+                || parsed
+                    .as_ref()
+                    .is_ok_and(|c| c.status != FrameHeaderParseStatus::IntraHeaderComplete),
+            "truncated hidden key header at {cut} bytes must not parse complete"
+        );
+    }
+
+    let tx_with_grain = KeyFrameTxParams {
+        film_grain: Some(FrameFilmGrain::new(0, 7)),
+        ..KeyFrameTxParams::default()
+    };
+    assert!(
+        build_hidden_key_frame_header(
+            &view,
+            60,
+            0,
+            &FrameFilterParams::default(),
+            tx_with_grain,
+            &FrameTiles::default(),
+        )
+        .is_err()
+    );
+
+    let mut still = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    still.tools.single_picture = true;
+    let still_seq = build_encoder_sequence_header(&still).unwrap();
+    let still_view = CoreSeqView::from_sequence(&still_seq).unwrap();
+    assert!(
+        build_hidden_key_frame_header(
+            &still_view,
+            60,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            &FrameTiles::default(),
+        )
+        .is_err()
+    );
+}
+
+/// `OBU_FILM_GRAIN` slot updates (`0..=7`) across temporal layers `0..=3` and
+/// `fgm_id` (`0..=7`) in key, inter, intra-only and SEF headers round-trip,
+/// out-of-range slots/ids (`>= 8`) are rejected, and truncated payloads fail
+/// parsing cleanly.
+#[test]
+fn film_grain_slots_and_fgm_ids_round_trip() {
+    use crate::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint, parse_film_grain};
+    use crate::headers::frame::{
+        FrameHeaderParseInput, InterFrameParams, ObuLayerScope, build_inter_frame_header,
+        build_intra_only_frame_header, encode_film_grain_slot_obu, encode_show_existing_frame_obu,
+        parse_frame_header_core,
+    };
+
+    let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    p.tools.film_grain = true;
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+
+    let model = FilmGrainModel {
+        num_y_points: 2,
+        point_y: vec![
+            FilmGrainScalingPoint::new(16, 32),
+            FilmGrainScalingPoint::new(240, 48),
+        ],
+        ..FilmGrainModel::default()
+    };
+    for slot in 0..8u8 {
+        let tlayer = TemporalLayerId::from_bits(slot % 4);
+        let obu = encode_film_grain_slot_obu(
+            ChromaFormatIdc::Yuv420,
+            slot,
+            ObuLayerScope {
+                tlayer,
+                ..ObuLayerScope::default()
+            },
+            &model,
+        )
+        .unwrap();
+        let parsed = parse_annex_b_obus_partial(&obu);
+        assert!(parsed.error.is_none());
+        assert_eq!(parsed.obus[0].header.temporal_layer_id, tlayer);
+        let fg = parse_film_grain(&mut BitReader::new(
+            parsed.obus[0].payload,
+            ByteOffset::new(0),
+        ))
+        .unwrap();
+        assert_eq!(
+            (fg.update_flags, fg.models[0].slot, &fg.models[0].model),
+            (1u8 << slot, slot, &model)
+        );
+        assert!(
+            parse_film_grain(&mut BitReader::new(
+                &parsed.obus[0].payload[..parsed.obus[0].payload.len() - 1],
+                ByteOffset::new(0),
+            ))
+            .is_err()
+        );
+
+        let seed = 0x2000u16 + u16::from(slot);
+        let fg_cfg = FrameFilmGrain::new(slot, seed);
+        let key_core = build_key_frame_header(
+            &view,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                film_grain: Some(fg_cfg),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .unwrap();
+        let kg = key_core.intra_tail.unwrap().film_grain;
+        assert_eq!(
+            (kg.apply_grain, kg.fgm_id, kg.grain_seed),
+            (true, Some(slot), Some(seed))
+        );
+
+        let sef =
+            encode_show_existing_frame_obu(&view, 2, None, Some(fg_cfg), (false, false, tlayer))
+                .unwrap();
+        let parsed_sef = parse_annex_b_obus_partial(&sef);
+        assert!(parsed_sef.error.is_none());
+        assert_eq!(parsed_sef.obus[0].header.temporal_layer_id, tlayer);
+        let sef_core = parse_frame_header_core(
+            &mut BitReader::new(parsed_sef.obus[0].payload, ByteOffset::new(0)),
+            &FrameHeaderParseInput {
+                obu_type: ObuType::RegularSef,
+                obu_mlayer_id: EmbeddedLayerId::BASE,
+                obu_tlayer_id: tlayer,
+                first_picture_in_tu: true,
+                active_sequence: Some(&seq),
+                mfh_record: None,
+                reference_state: FrameReferenceStateView::unknown(),
+            },
+        )
+        .unwrap();
+        let sg = sef_core.sef_film_grain.unwrap();
+        assert_eq!(
+            (sg.apply_grain, sg.fgm_id, sg.grain_seed),
+            (true, Some(slot), Some(seed))
+        );
+    }
+
+    assert!(
+        encode_film_grain_slot_obu(ChromaFormatIdc::Yuv420, 8, ObuLayerScope::default(), &model)
+            .is_err()
+    );
+    let bad_fg = FrameFilmGrain::new(8, 0x1234);
+    assert!(
+        build_key_frame_header(
+            &view,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                film_grain: Some(bad_fg),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        encode_show_existing_frame_obu(
+            &view,
+            2,
+            None,
+            Some(bad_fg),
+            (false, false, TemporalLayerId::BASE),
+        )
+        .is_err()
+    );
+
+    let (valid, hints, widths, heights, base_q, shown, hidden, counters) = (
+        [true, false, false, false, false, false, false, false],
+        [0u32; 8],
+        [64u32; 8],
+        [64u32; 8],
+        [60u32; 8],
+        [true; 8],
+        [false; 8],
+        [0u32; 8],
+    );
+    let refs = FrameReferenceStateView::from_slots_with_base_q_idx(
+        &valid, &hints, &widths, &heights, &base_q,
+    )
+    .with_single_layer_order_hint_state(&hints, &hidden, &shown)
+    .with_primary_reference_state(&counters, &hidden);
+    let inter_params = InterFrameParams {
+        base_q_idx: 90,
+        order_hint: 1,
+        refresh_frame_flags: 2,
+        show_frame: true,
+        primary_slot: Some(0),
+        tx: KeyFrameTxParams {
+            film_grain: Some(FrameFilmGrain::new(7, 0x7777)),
+            ..KeyFrameTxParams::default()
+        },
+        ..InterFrameParams::default()
+    };
+    let inter = build_inter_frame_header(&view, &refs, &inter_params).unwrap();
+    let ig = inter.core.inter_tail.unwrap().film_grain;
+    assert_eq!(
+        (ig.apply_grain, ig.fgm_id, ig.grain_seed),
+        (true, Some(7), Some(0x7777))
+    );
+    let intra_only = build_intra_only_frame_header(&view, &refs, &inter_params).unwrap();
+    let iog = intra_only.core.intra_tail.unwrap().film_grain;
+    assert_eq!(
+        (iog.apply_grain, iog.fgm_id, iog.grain_seed),
+        (true, Some(7), Some(0x7777))
+    );
 }

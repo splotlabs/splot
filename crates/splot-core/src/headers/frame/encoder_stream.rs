@@ -9,6 +9,7 @@
 //! tile in an Annex B temporal unit.
 
 use crate::bitio::BitReader;
+use crate::headers::film_grain::MAX_FILM_GRAIN;
 use crate::headers::frame::IntrabcParams;
 use crate::headers::frame::restoration::default_restoration_size;
 use crate::headers::frame::size::ceil_log2;
@@ -21,8 +22,8 @@ use crate::headers::frame::{
     gdf_per_block_is_coded, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
 };
 use crate::headers::sequence::{
-    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LevelIdx, ProfileIdc,
-    SequenceHeader, SuperblockSize, Tier, parse_sequence_header,
+    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, ProfileIdc,
+    SequenceDecoderModelInfo, SequenceHeader, SuperblockSize, Tier, parse_sequence_header,
 };
 use crate::headers::tile_group::TileGroupFraming;
 use crate::obu::{ObuHeader, ParsedObu};
@@ -30,6 +31,7 @@ use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature};
 use crate::span::ByteOffset;
 use crate::tile::{TileParamsInput, TileSpacing, TileStarts};
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
+use crate::write::seq_header::write_sequence_decoder_model_info;
 use crate::write::seq_tile::{explicit_tile_layout, uniform_tile_layout, write_tile_params};
 use crate::write::{
     BitWriter, LrReferenceFilters, WriteError, write_annexb_obu, write_ccso_plane_params,
@@ -63,8 +65,9 @@ fn segmentation_params(alt_q: Option<[i16; 4]>) -> SegmentationParams {
 /// `seq_level_idx == 31`: the maximum parameters level, without level
 /// constraints (Annex A.4) or tile-size limits (§ 5.18.7.3).
 const MAX_PARAMETERS_LEVEL: LevelIdx = LevelIdx::from_bits(31);
-/// `order_hint_bits_minus_1` written by [`build_encoder_sequence_header`].
-const ORDER_HINT_BITS_MINUS_1: u32 = 7;
+/// Default `OrderHintBits` written by [`build_encoder_sequence_header`] when
+/// [`EncoderToolFlags::order_hint_bits`] is `None` (§ 5.4.6).
+const DEFAULT_ORDER_HINT_BITS: u8 = 8;
 /// `base_*_delta_q` value that gives a zero `Base*DeltaQ` (`-DELTA_DCQUANT_MIN`, § 3).
 const ZERO_BASE_DELTA_Q: u32 = 23;
 /// `df_par_bits_minus_2` without `EncoderToolFlags::df_par_bits_extra`:
@@ -211,6 +214,12 @@ pub struct EncoderToolFlags {
     /// `max_tlayer_id` (§ 5.4.1), with the default `TLayerDependencyMap`
     /// (`tlayer_dependency_present_flag = 0`).
     pub max_tlayer_id: TemporalLayerId,
+    /// `max_mlayer_id` (§ 5.4.1), with `seq_max_mlayer_cnt_minus_1 = max_mlayer_id`
+    /// and the default `MLayerDependencyMap` (`mlayer_dependency_present_flag = 0`).
+    pub max_mlayer_id: EmbeddedLayerId,
+    /// `seq_lcr_id` (§ 5.4.1), `0..=7`: `0` signals no LCR; a single-picture
+    /// sequence header infers `0` and refuses any other value.
+    pub seq_lcr_id: LcrId,
     /// `seq_profile_idc` (§ 5.4.1); `None` codes the lowest Annex A.2 Table A.1
     /// profile that allows the chroma format.
     pub profile: Option<ProfileIdc>,
@@ -227,6 +236,9 @@ pub struct EncoderToolFlags {
     /// `explicit_num_ref_frames` with `NumRefFrames`, `1..=16` (§ 5.4.6);
     /// `None` keeps the default 8 slots.
     pub num_ref_frames: Option<u8>,
+    /// `OrderHintBits` (`order_hint_bits_minus_1 + 1`, § 5.4.6), `1..=16`;
+    /// `None` keeps the default 8 bits.
+    pub order_hint_bits: Option<u8>,
     /// `explicit_ref_frame_map` (§ 5.4.6): inter frames code
     /// `frame_explicit_ref_frame_map`.
     pub explicit_ref_frame_map: bool,
@@ -271,6 +283,15 @@ pub struct EncoderToolFlags {
     /// of the maximum frame (§ 5.4.1); the decoder outputs the
     /// `CropWidth x CropHeight` window (§ 5.18.4.4, § 7.21.2).
     pub crop: Option<CroppingWindow>,
+    /// `seq_initial_display_delay_minus_1`, `0..=15` (§ 5.4.1); `None` codes
+    /// `seq_initial_display_delay_present_flag = 0`.
+    pub initial_display_delay_minus_1: Option<u8>,
+    /// `num_units_in_decoding_tick` (§ 5.4.1), above 0; `None` codes
+    /// `decoder_model_info_present_flag = 0`.
+    pub num_units_in_decoding_tick: Option<u32>,
+    /// `seq_decoder_model_info()` (§ 5.4.13); it needs
+    /// [`Self::num_units_in_decoding_tick`].
+    pub decoder_model_info: Option<SequenceDecoderModelInfo>,
 }
 
 /// Stream-level inputs of [`build_encoder_sequence_header`].
@@ -353,6 +374,24 @@ pub struct FrameWienerNs {
     pub bank: WienerNsFrameFilterBank,
 }
 
+/// § 5.18.10.1 `film_grain_config()` values for an output frame with
+/// `apply_grain = 1`: the model slot `fgm_id` (`0..=7`) and `grain_seed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFilmGrain {
+    /// Model slot `fgm_id` (`0..MAX_FILM_GRAIN`).
+    pub fgm_id: u8,
+    /// `grain_seed` (`f(16)`).
+    pub seed: u16,
+}
+
+impl FrameFilmGrain {
+    /// Creates a frame film grain selection for `fgm_id` (`0..=7`) and `seed`.
+    #[must_use]
+    pub const fn new(fgm_id: u8, seed: u16) -> Self {
+        Self { fgm_id, seed }
+    }
+}
+
 /// Transform choices of [`build_key_frame_header`].
 ///
 /// `Default` is `TX_MODE_LARGEST` with `reduced_tx_set = 2`, under which every
@@ -372,10 +411,10 @@ pub struct KeyFrameTxParams {
     pub allow_intrabc: bool,
     /// With `allow_intrabc`, `allow_local_intrabc` (else 0).
     pub allow_local_intrabc: bool,
-    /// `grain_seed` of an output frame of a sequence with
+    /// Film grain slot and seed of an output frame of a sequence with
     /// `film_grain_params_present`, which codes `apply_grain = 1` with
-    /// `fgm_id = 0` (§ 5.18.10.1); `None` codes `apply_grain = 0`.
-    pub grain_seed: Option<u16>,
+    /// `fgm_id` and `grain_seed` (§ 5.18.10.1); `None` codes `apply_grain = 0`.
+    pub film_grain: Option<FrameFilmGrain>,
     /// `disable_cdf_update` (§ 5.18.2): the frame codes every symbol with
     /// CDFs that do not adapt.
     pub disable_cdf_update: bool,
@@ -417,7 +456,7 @@ impl Default for KeyFrameTxParams {
             delta_q_res: None,
             allow_intrabc: false,
             allow_local_intrabc: false,
-            grain_seed: None,
+            film_grain: None,
             disable_cdf_update: false,
             disable_cross_frame_cdf_init: false,
             choose_primary_ref_frame: false,
@@ -646,12 +685,20 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     let monochrome = params.chroma.is_monochrome();
     let width_bits = dimension_bits(params.width)?;
     let height_bits = dimension_bits(params.height)?;
-    let profile = tools.profile.unwrap_or(lowest_profile(params.chroma));
+    let profile = tools
+        .profile
+        .unwrap_or(lowest_profile(params.chroma, tools.max_mlayer_id));
     if !profile.allows_chroma(params.chroma) {
         return Err(EncoderHeaderError::InvalidProfile {
             profile,
             chroma: params.chroma,
         });
+    }
+    if !profile_allows_mlayer(profile, tools.max_mlayer_id) {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "max_mlayer_id",
+        }
+        .into());
     }
     let level = tools.level.unwrap_or(MAX_PARAMETERS_LEVEL);
     let single = tools.single_picture;
@@ -673,17 +720,25 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     w.write_uvlc(u32::from(params.chroma.get()))?;
     w.write_uvlc(u32::from(params.bit_depth.get()))?;
     if single {
-        if tools.max_tlayer_id.get() > 0 || tools.implicit_output {
+        if tools.max_tlayer_id.get() > 0
+            || tools.max_mlayer_id.get() > 0
+            || tools.implicit_output
+            || tools.seq_lcr_id.get() > 0
+        {
             return Err(WriteError::NonCanonicalSequenceValue {
                 what: "single_picture_header_flag",
             }
             .into());
         }
     } else {
-        w.write_bits(0, 3)?; // seq_lcr_id
+        w.write_bits_u8(tools.seq_lcr_id.get(), 3)?;
         w.write_flag(false)?; // still_picture
         w.write_bits(u32::from(tools.max_tlayer_id.get()), 2)?;
-        w.write_bits(0, 3)?; // max_mlayer_id
+        let max_mlayer = tools.max_mlayer_id.get();
+        w.write_bits(u32::from(max_mlayer), 3)?;
+        if max_mlayer > 0 {
+            w.write_bits(u32::from(max_mlayer), ceil_log2(u32::from(max_mlayer) + 1))?;
+        }
         w.write_flag(!tools.implicit_output)?; // monotonic_output_order_flag
     }
     w.write_bits(width_bits - 1, 4)?;
@@ -703,9 +758,32 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
             w.write_uvlc(offset)?;
         }
     }
+    let delay = tools.initial_display_delay_minus_1;
+    let tick = tools.num_units_in_decoding_tick;
+    let info_without_tick = tick.is_none() && tools.decoder_model_info.is_some();
+    let zero_tick = tick == Some(0);
+    if info_without_tick || zero_tick || single && (delay.is_some() || tick.is_some()) {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "decoder_model_info_present_flag",
+        }
+        .into());
+    }
     if !single {
-        w.write_flag(false)?; // seq_initial_display_delay_present_flag
-        w.write_flag(false)?; // decoder_model_info_present_flag
+        w.write_flag(delay.is_some())?; // seq_initial_display_delay_present_flag
+        if let Some(delay) = delay {
+            w.write_bits(u32::from(delay), 4)?;
+        }
+        w.write_flag(tick.is_some())?; // decoder_model_info_present_flag
+        if let Some(tick) = tick {
+            w.write_bits(tick, 32)?;
+            w.write_flag(tools.decoder_model_info.is_some())?;
+            if let Some(info) = &tools.decoder_model_info {
+                write_sequence_decoder_model_info(&mut w, info)?;
+            }
+        }
+    }
+    if tools.max_mlayer_id.get() > 0 {
+        w.write_flag(false)?;
     }
     if tools.max_tlayer_id.get() > 0 {
         w.write_flag(false)?; // tlayer_dependency_present_flag
@@ -821,11 +899,30 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     Ok(w.into_bytes())
 }
 
-const fn lowest_profile(chroma: ChromaFormatIdc) -> ProfileIdc {
+const fn lowest_profile(chroma: ChromaFormatIdc, max_mlayer_id: EmbeddedLayerId) -> ProfileIdc {
     match chroma {
-        ChromaFormatIdc::Yuv420 | ChromaFormatIdc::Monochrome => ProfileIdc::Main420Ip0,
+        ChromaFormatIdc::Yuv420 | ChromaFormatIdc::Monochrome => match max_mlayer_id.get() {
+            0 => ProfileIdc::Main420Ip0,
+            1 => ProfileIdc::Main420Ip1,
+            2 => ProfileIdc::Main420Ip2,
+            _ => ProfileIdc::Configurable,
+        },
+        ChromaFormatIdc::Yuv422 | ChromaFormatIdc::Yuv444 if max_mlayer_id.get() > 1 => {
+            ProfileIdc::Configurable
+        }
         ChromaFormatIdc::Yuv422 => ProfileIdc::Main422Ip1,
         ChromaFormatIdc::Yuv444 => ProfileIdc::Main444Ip1,
+    }
+}
+
+const fn profile_allows_mlayer(profile: ProfileIdc, max_mlayer_id: EmbeddedLayerId) -> bool {
+    let max_m = max_mlayer_id.get();
+    match profile {
+        ProfileIdc::Main420Ip0 => max_m == 0,
+        ProfileIdc::Main420Ip1 | ProfileIdc::Main422Ip1 | ProfileIdc::Main444Ip1 => max_m <= 1,
+        ProfileIdc::Main420Ip2 => max_m <= 2,
+        ProfileIdc::Configurable => max_m <= 7,
+        ProfileIdc::Reserved(_) => false,
     }
 }
 
@@ -865,7 +962,13 @@ fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), 
     if tools.ref_frame_mvs {
         w.write_flag(false)?; // reduced_ref_frame_mvs_mode
     }
-    w.write_bits(ORDER_HINT_BITS_MINUS_1, 4)?;
+    let order_hint_bits = tools.order_hint_bits.unwrap_or(DEFAULT_ORDER_HINT_BITS);
+    if !(1..=16).contains(&order_hint_bits) {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "order_hint_bits_minus_1",
+        });
+    }
+    w.write_bits(u32::from(order_hint_bits) - 1, 4)?;
     w.write_flag(tools.refmvbank)?;
     w.write_flag(tools.drl_reorder.is_none())?; // disable_drl_reorder
     if let Some(constrain) = tools.drl_reorder {
@@ -995,7 +1098,47 @@ pub fn build_key_frame_header(
     tx: KeyFrameTxParams,
     tiles: FrameTiles,
 ) -> Result<FrameHeaderCore, EncoderHeaderError> {
-    let bytes = key_frame_header_bits(seq, (base_q_idx, tiles), order_hint, filters, tx)?;
+    build_key_frame_header_with_output(seq, base_q_idx, order_hint, filters, tx, &tiles, true)
+}
+
+/// Builds a hidden `OBU_CLOSED_LOOP_KEY` frame header with
+/// `immediate_output_frame = 0` and `implicit_output_frame = 0` (§ 5.18.2),
+/// shown later in its temporal unit by an `OBU_REGULAR_SEF`.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] for a single-picture sequence (§ 6.18.2
+/// requires `immediate_output_frame = 1`), a grain seed on a non-output frame,
+/// or any error of [`build_key_frame_header`].
+#[cold]
+#[inline(never)]
+pub fn build_hidden_key_frame_header(
+    seq: &CoreSeqView,
+    base_q_idx: u32,
+    order_hint: u32,
+    filters: &FrameFilterParams,
+    tx: KeyFrameTxParams,
+    tiles: &FrameTiles,
+) -> Result<FrameHeaderCore, EncoderHeaderError> {
+    build_key_frame_header_with_output(seq, base_q_idx, order_hint, filters, tx, tiles, false)
+}
+
+fn build_key_frame_header_with_output(
+    seq: &CoreSeqView,
+    base_q_idx: u32,
+    order_hint: u32,
+    filters: &FrameFilterParams,
+    tx: KeyFrameTxParams,
+    tiles: &FrameTiles,
+    show_frame: bool,
+) -> Result<FrameHeaderCore, EncoderHeaderError> {
+    let bytes = key_frame_header_bits(
+        seq,
+        (base_q_idx, *tiles),
+        order_hint,
+        filters,
+        tx,
+        show_frame,
+    )?;
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
     let prefix = parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true))?;
     let mut core = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
@@ -1019,7 +1162,14 @@ fn key_frame_header_bits(
     order_hint: u32,
     filters: &FrameFilterParams,
     tx: KeyFrameTxParams,
+    show_frame: bool,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if seq.single_picture_header_flag && !show_frame {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "immediate_output_frame",
+        }
+        .into());
+    }
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, tx.multi_frame_header)?;
@@ -1031,11 +1181,21 @@ fn key_frame_header_bits(
     }
     if !seq.single_picture_header_flag {
         w.write_bits(tx.long_term_id_plus_1, seq.long_term_frame_id_bits)?;
-        w.write_flag(true)?; // immediate_output_frame
+        w.write_flag(show_frame)?; // immediate_output_frame
+        if !show_frame && !seq.monotonic_output_order_flag {
+            w.write_flag(false)?; // implicit_output_frame
+        }
         w.write_flag(false)?; // frame_size_override_flag
     }
     w.write_bits(order_hint & order_hint_mask, seq.order_hint_bits)?;
-    write_intra_frame_tail(&mut w, seq, (base_q_idx, tiles, true), filters, tx)?;
+    if !seq.single_picture_header_flag && seq.max_mlayer_id > 0 {
+        if seq.enable_short_refresh_frame_flags {
+            w.write_bits(0, ceil_log2(seq.num_ref_frames))?;
+        } else {
+            w.write_bits(1, seq.num_ref_frames)?;
+        }
+    }
+    write_intra_frame_tail(&mut w, seq, (base_q_idx, tiles, show_frame), filters, tx)?;
     Ok(w.into_bytes())
 }
 
@@ -1076,7 +1236,7 @@ pub(super) fn write_intra_frame_tail(
         w.write_flag(tx.tx_mode == TxMode::Select)?; // tx_mode_select
     }
     w.write_bits(u32::from(tx.reduced_tx_set), 2)?;
-    write_film_grain_config(w, seq, show, tx.grain_seed)?;
+    write_film_grain_config(w, seq, show, tx.film_grain)?;
     w.align_to_byte();
     Ok(())
 }
@@ -1099,35 +1259,39 @@ pub(super) fn check_tx_params(
 }
 
 /// § 5.18.10.1 `film_grain_config()` of a frame with `immediate_output_frame`
-/// `output`: `apply_grain`, then `fgm_id = 0` and `grain_seed` when `seed`.
+/// `output`: `apply_grain`, then `fgm_id` and `grain_seed` when `grain` is set.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a seed that the frame cannot code.
+/// Returns [`EncoderHeaderError`] for a grain config that the frame cannot code
+/// or an `fgm_id` outside `0..MAX_FILM_GRAIN`.
 pub(super) fn write_film_grain_config(
     w: &mut BitWriter,
     seq: &CoreSeqView,
     output: bool,
-    seed: Option<u16>,
+    grain: Option<FrameFilmGrain>,
 ) -> Result<(), EncoderHeaderError> {
     if seq.film_grain_params_present != Some(true) || !output {
-        return match seed {
+        return match grain {
             Some(_) => Err(WriteError::NonCanonicalFrameHeader { what: "grain_seed" }.into()),
             None => Ok(()),
         };
     }
     if seq.single_picture_header_flag {
-        if seed.is_none() {
+        if grain.is_none() {
             return Err(WriteError::NonCanonicalFrameHeader {
                 what: "apply_grain",
             }
             .into());
         }
     } else {
-        w.write_flag(seed.is_some())?; // apply_grain
+        w.write_flag(grain.is_some())?; // apply_grain
     }
-    if let Some(seed) = seed {
-        w.write_bits(0, 3)?; // fgm_id
-        w.write_bits(u32::from(seed), 16)?;
+    if let Some(grain) = grain {
+        if usize::from(grain.fgm_id) >= MAX_FILM_GRAIN {
+            return Err(WriteError::NonCanonicalFrameHeader { what: "fgm_id" }.into());
+        }
+        w.write_bits(u32::from(grain.fgm_id), 3)?; // fgm_id
+        w.write_bits(u32::from(grain.seed), 16)?;
     }
     Ok(())
 }
@@ -1587,30 +1751,41 @@ fn write_frame_tile_params(
     ))
 }
 
-/// Serializes one Annex B temporal unit: a temporal delimiter, then `seq` when
-/// `with_sequence_header`, then the key frame OBUs of `core` (closed- or
-/// open-loop) that carry
-/// the `tiles` of the frame in tile order in `tile_groups` tile groups (see
-/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)).
+/// Serializes one Annex B temporal unit: a temporal delimiter, then
+/// `pre_seq_obus` (global atlas and local LCR/OPS OBUs, § 7.3.6, § 7.3.7),
+/// then `seq` when `with_sequence_header`, then `key_obus`, then the key frame
+/// OBUs of `core` (closed- or open-loop) that carry the `tiles` of the frame
+/// in tile order in `tile_groups` tile groups (see
+/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)). The
+/// sequence header and key-frame OBUs carry `obu_xlayer_id = xlayer`
+/// (§ 5.2.2); the temporal delimiter stays global (`31`).
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `seq` has no complete view, a tile is empty or
-/// too long for `TileSizeBytes`, the tile count differs from the header, or an OBU
-/// does not serialize. The OBUs `key_obus` (empty for none) follow the sequence
-/// header: a content interpretation OBU, then metadata and film grain OBUs
-/// (§ 7.3.3).
+/// Returns [`EncoderHeaderError`] if `seq` has no complete view, `xlayer` is
+/// outside `0..=30`, a tile is empty or too long for `TileSizeBytes`, the tile
+/// count differs from the header, or an OBU does not serialize. The OBUs
+/// `key_obus` (empty for none) follow the sequence header: a content
+/// interpretation OBU, then metadata and film grain OBUs (§ 7.3.3).
 pub fn encode_key_frame_temporal_unit(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     with_sequence_header: bool,
     (tiles, tile_groups): (&[&[u8]], u32),
-    key_obus: &[u8],
+    (pre_seq_obus, key_obus): (&[u8], &[u8]),
+    xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "extended layer id outside 0..=30",
+        }
+        .into());
+    }
     let view = CoreSeqView::from_sequence(seq).ok_or(EncoderHeaderError::Incomplete)?;
     if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
         return Err(EncoderHeaderError::Incomplete);
     }
     let mut unit = encode_temporal_delimiter_obu()?;
+    unit.extend_from_slice(pre_seq_obus);
     let mut w = BitWriter::new();
     if with_sequence_header {
         let mut payload = BitWriter::new();
@@ -1622,7 +1797,12 @@ pub fn encode_key_frame_temporal_unit(
         )?;
         write_annexb_obu(
             &mut w,
-            &obu_header(ObuType::SequenceHeader, TemporalLayerId::BASE),
+            &obu_header_in_layers(
+                ObuType::SequenceHeader,
+                xlayer,
+                EmbeddedLayerId::BASE,
+                TemporalLayerId::BASE,
+            ),
             &payload.into_bytes(),
         )?;
     }
@@ -1630,7 +1810,12 @@ pub fn encode_key_frame_temporal_unit(
     unit.extend_from_slice(key_obus);
     let groups = crate::headers::frame::encoder_inter_stream::write_tile_groups(
         core,
-        obu_header(core.obu_type, TemporalLayerId::BASE),
+        obu_header_in_layers(
+            core.obu_type,
+            xlayer,
+            EmbeddedLayerId::BASE,
+            TemporalLayerId::BASE,
+        ),
         (tiles, tile_groups),
         |structure, tiles| {
             let mut payload = BitWriter::new();
@@ -1663,14 +1848,24 @@ pub(super) fn tile_framing(core: &FrameHeaderCore, tiles: &[&[u8]]) -> TileGroup
     TileGroupFraming::tiles(&sizes, size_bytes)
 }
 
-pub(super) const fn obu_header(obu_type: ObuType, tlayer: TemporalLayerId) -> ObuHeader {
+pub(super) const fn obu_header_in_layers(
+    obu_type: ObuType,
+    xlayer: ExtendedLayerId,
+    mlayer: EmbeddedLayerId,
+    tlayer: TemporalLayerId,
+) -> ObuHeader {
+    let has_header_extension = if obu_type.requires_global_xlayer() {
+        mlayer.get() > 0 || !xlayer.is_global()
+    } else {
+        xlayer.get() > 0 || mlayer.get() > 0
+    };
     ObuHeader {
-        has_header_extension: false,
+        has_header_extension,
         obu_type,
         temporal_layer_id: tlayer,
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        extended_layer_id: ExtendedLayerId::from_bits(0),
-        header_size_bytes: 1,
+        embedded_layer_id: mlayer,
+        extended_layer_id: xlayer,
+        header_size_bytes: if has_header_extension { 2 } else { 1 },
     }
 }
 

@@ -26,7 +26,7 @@ impl FrameCoder for FakeCoder {
         Ok(())
     }
 
-    fn end_leading_frames(&mut self) -> Result<()> {
+    fn start_wave(&mut self, _first: &crate::gop::GopFrame) -> Result<()> {
         Ok(())
     }
 
@@ -34,10 +34,14 @@ impl FrameCoder for FakeCoder {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        _leading: bool,
+        flags: ShowExistingFlags,
         _display_index: u64,
     ) -> Result<Vec<u8>> {
-        let mut unit = vec![0xd0, 0x5e, slot as u8];
+        let mut unit = if flags.opens_temporal_unit {
+            vec![0xd0, 0x5e, slot as u8]
+        } else {
+            vec![0x5e, slot as u8]
+        };
         unit.extend(order_hint.map(|hint| hint as u8));
         Ok(unit)
     }
@@ -623,5 +627,28 @@ fn state_machine_rejects_invalid_operations() -> Result<()> {
     ));
     assert!(matches!(encoder.receive_packet(), Err(Error::Failed)));
     assert!(matches!(encoder.flush(), Err(Error::Failed)));
+    Ok(())
+}
+
+/// Under hidden-frame repacking, an unclosed key TU reports `crosses = true`
+/// and reserves room for the hidden frames the next mini-GOP will append
+/// before the deferred show-existing output closes the TU.
+#[test]
+fn repacked_tu_reserves_buffer_for_next_mini_gop_hidden_frames() -> Result<()> {
+    let mut planner = GopPlanner::new(core::num::NonZeroU32::new(60).unwrap(), 8)
+        .with_max_tlayer_id(2)
+        .with_implicit_output(false);
+    let key_steps = planner.plan(1)?;
+    assert_eq!(frames_later_in_unit(&key_steps), ((0, 1), true));
+    assert_eq!(planner.next_hidden_before_flush(8, false), 3);
+    assert_eq!(planner.next_hidden_before_flush(4, true), 2);
+    assert_eq!(planner.next_hidden_before_flush(1, true), 1);
+    assert_eq!(planner.next_hidden_before_flush(0, true), 0);
+    let next_steps = planner.plan(8)?;
+    let hidden_before_sef = next_steps
+        .iter()
+        .take_while(|step| step.output().is_none())
+        .count() as u64;
+    assert_eq!(hidden_before_sef, 3);
     Ok(())
 }

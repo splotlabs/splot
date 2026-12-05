@@ -50,7 +50,6 @@ fn grain_stream(
     config.keyint = core::num::NonZeroU32::new(2).unwrap();
     config.film_grain = on;
     config.threads = splot_parallel::ThreadCount::from(threads);
-    let chroma = ChromaFormatIdc::try_new(u32::from(config.chroma.chroma_format_idc())).unwrap();
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let (mut units, mut grained, mut recon) = (Vec::new(), Vec::new(), Vec::new());
     let mut model = None;
@@ -58,8 +57,12 @@ fn grain_stream(
         let source = frame(&config, 11 + index);
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         if plan.frame_type == FrameType::Key {
-            let [y, cb, cr] = grain::estimate(&source, config.chroma).unwrap();
-            model = Some(encoder_film_grain_model(chroma, [&y, &cb, &cr]).unwrap());
+            model = grain::estimate(
+                &source,
+                config.chroma,
+                grain::GrainModes::from_config(&config),
+            )
+            .unwrap();
         }
         let mut coded = coder.code_frame(&source, &plan, 120, &[]).unwrap();
         let frame = &coded.reference.as_ref().unwrap().1;
@@ -106,7 +109,7 @@ fn grain_streams_decode_to_the_recon_plus_grain() {
                 grain_stream(config.clone(), 1, false, grainy_frame);
             assert_eq!(plain_recon, recon, "{name}: grain changed the recon");
             assert_same_samples(&decode(&plain.concat()), &plain_grained, &name);
-            each_case([2], |threads| {
+            each_case([2, 8], |threads| {
                 assert!(
                     grain_stream(config.clone(), threads, true, grainy_frame).0 == units,
                     "{name}: {threads}"
@@ -287,7 +290,28 @@ fn mini_gop_units(on: bool, noisy: bool) -> Vec<Vec<u8>> {
 fn every_output_frame_gets_its_own_grain() {
     let frame_len = 72 * 40 * 3 / 2;
     let plain = decode(&mini_gop_units(false, true).concat());
-    let grained = decode(&mini_gop_units(true, true).concat());
+    let units = mini_gop_units(true, true);
+    let expected_cfg = config(72, 40, BitDepth::Eight, 6, 120);
+    let expected_obu = grain::estimate_obu(
+        &grainy_frame(&expected_cfg, 31),
+        expected_cfg.chroma,
+        splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
+        grain::GrainModes::from_config(&expected_cfg),
+        splot_core::types::ExtendedLayerId::BASE,
+    )
+    .unwrap()
+    .1;
+    let emitted_obu = units
+        .iter()
+        .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)
+        .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+        .map(|obu| obu.payload.to_vec())
+        .unwrap();
+    let expected_payload = splot_core::annexb::parse_annex_b_obus_partial(&expected_obu).obus[0]
+        .payload
+        .to_vec();
+    assert_eq!(emitted_obu, expected_payload);
+    let grained = decode(&units.concat());
     assert_eq!((plain.len(), grained.len()), (9 * frame_len, 9 * frame_len));
     let noise: Vec<Vec<i16>> = plain
         .chunks(frame_len)
@@ -323,8 +347,105 @@ fn every_output_frame_gets_its_own_grain() {
     }
 }
 
+/// A flat 128 (8-bit scale) frame whose planes carry the noise of the
+/// causal filter `n = w + 0.5 * n[x - 1] + 0.3 * n[y - 1]` on the uniform
+/// noise of [`with_noise`] when `CORRELATED`, else that white noise.
+fn flat_noise_frame<const CORRELATED: bool>(config: &Config, seed: u32) -> SourceFrame {
+    let sizes = config.plane_sizes().unwrap();
+    let mid = 128u16 << (config.bit_depth.bits() - 8);
+    let planes = core::array::from_fn(|plane| {
+        vec![
+            mid;
+            sizes
+                .get(plane)
+                .map_or(0, |size| size.width() * size.height())
+        ]
+    });
+    let flat = SourceFrame::new(config, u64::from(seed), planes).unwrap();
+    let white = with_noise(config, &flat, seed);
+    if !CORRELATED {
+        return white;
+    }
+    let planes = core::array::from_fn(|plane| {
+        let Some(width) = sizes.get(plane).map(|size| size.width()) else {
+            return Vec::new();
+        };
+        let samples = &white.planes()[plane];
+        let mut noise = vec![0.0f64; samples.len()];
+        for i in 0..samples.len() {
+            let left = if i % width > 0 { noise[i - 1] } else { 0.0 };
+            let up = if i >= width { noise[i - width] } else { 0.0 };
+            noise[i] = f64::from(samples[i]) - f64::from(mid) + 0.5 * left + 0.3 * up;
+        }
+        noise
+            .iter()
+            .map(|n| (f64::from(mid) + 0.7 * n).round() as u16)
+            .collect()
+    });
+    SourceFrame::new(config, u64::from(seed), planes).unwrap()
+}
+
+/// Streams of white and of filtered noise (lag 0 and lag 1 or more, both
+/// with points) in 4:2:0 8-bit, 4:2:2 10-bit and 4:4:4 8-bit, with the
+/// `ar_coeff_lag` of their key frame model.
+fn lag_streams() -> Vec<(String, u8, GrainStream)> {
+    let cases = [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv422, BitDepth::Ten),
+        (PixelFormat::Yuv444, BitDepth::Eight),
+    ];
+    each_case(cases, |(chroma, bit_depth)| {
+        [false, true].map(|correlated| {
+            let mut config = config(128, 96, bit_depth, 6, 120);
+            config.chroma = chroma;
+            let frame = if correlated {
+                flat_noise_frame::<true>
+            } else {
+                flat_noise_frame::<false>
+            };
+            let stream = grain_stream(config, 1, true, frame);
+            let lag = stream
+                .0
+                .iter()
+                .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)
+                .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+                .map(|obu| {
+                    let mut reader = splot_core::bitio::BitReader::new(
+                        obu.payload,
+                        splot_core::span::ByteOffset::new(0),
+                    );
+                    splot_core::headers::film_grain::parse_film_grain(&mut reader)
+                        .unwrap()
+                        .models[0]
+                        .model
+                        .ar_coeff_lag
+                })
+                .unwrap();
+            (
+                format!("{chroma:?} {bit_depth:?} {correlated}"),
+                lag,
+                stream,
+            )
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// White noise codes a lag-0 model and filtered noise a model of lag 1 or
+/// more, both with points; `splot decode` outputs the recon plus their grain.
+#[test]
+fn fitted_lags_decode_to_the_recon_plus_grain() {
+    for (name, lag, (units, grained, recon)) in lag_streams() {
+        assert_eq!(lag == 0, name.ends_with("false"), "{name}: lag {lag}");
+        assert_ne!(grained, recon, "{name}: no grain");
+        assert_same_samples(&decode(&units.concat()), &grained, &name);
+    }
+}
+
 /// AVM synthesizes the same grain as splot, also with a padded 4:2:0 chroma
-/// plane.
+/// plane and with fitted lag-0 and lag-1+ models in 4:2:0, 4:2:2 and 4:4:4.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_streams_like_splot() {
@@ -341,10 +462,251 @@ fn avm_decodes_grain_streams_like_splot() {
         let avm = avm_decode(&avmdec, &units, (128, 96), BitDepth::Eight, "grain-one");
         assert!(avm == grained, "{noisy}: AVM output differs");
     }
+    for (name, _, (units, grained, _)) in lag_streams() {
+        let bit_depth = if name.contains("Ten") {
+            BitDepth::Ten
+        } else {
+            BitDepth::Eight
+        };
+        let avm = avm_decode(&avmdec, &units, (128, 96), bit_depth, "grain-lag");
+        assert!(avm == grained, "{name}: AVM output differs");
+    }
     let units = mini_gop_units(true, true);
     let avm = avm_decode(&avmdec, &units, (72, 40), BitDepth::Eight, "grain-sef");
     assert!(
         avm == decode(&units.concat()),
         "mini-GOP: AVM output differs"
     );
+}
+
+/// First parsed `FilmGrainModel` of `units`.
+fn first_grain_model(units: &[Vec<u8>]) -> splot_core::headers::film_grain::FilmGrainModel {
+    units
+        .iter()
+        .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)
+        .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+        .map(|obu| {
+            let mut reader = splot_core::bitio::BitReader::new(
+                obu.payload,
+                splot_core::span::ByteOffset::new(0),
+            );
+            splot_core::headers::film_grain::parse_film_grain(&mut reader)
+                .unwrap()
+                .models[0]
+                .model
+                .clone()
+        })
+        .unwrap()
+}
+
+/// A frame whose top half sits near the upper restricted-range edge (luma 232,
+/// chroma 237 on the 8-bit scale) and bottom half near the lower edge (18),
+/// plus seeded noise, so `clip_to_restricted_range` and `fg_mc_identity` clip
+/// samples on the 16 / 235 / 240 boundaries.
+fn near_range_grainy_frame(config: &Config, seed: u32) -> SourceFrame {
+    let sizes = config.plane_sizes().unwrap();
+    let shift = config.bit_depth.bits() - 8;
+    let planes = core::array::from_fn(|plane| {
+        let Some(size) = sizes.get(plane) else {
+            return Vec::new();
+        };
+        let (w, h) = (size.width(), size.height());
+        let high = if plane == 0 { 232u16 } else { 237u16 } << shift;
+        let low = 18u16 << shift;
+        (0..w * h)
+            .map(|i| if i / w < h / 2 { high } else { low })
+            .collect()
+    });
+    let base = SourceFrame::new(config, u64::from(seed), planes).unwrap();
+    with_noise(config, &base, seed)
+}
+
+/// Expected `(film_grain_block_size, overlap_flag, clip_to_restricted_range, mc_identity)`.
+type ModeFlags = (bool, bool, bool, bool);
+
+/// Mode test matrix: `(name, config, expected flags)`.
+fn mode_configs() -> Vec<(&'static str, Config, ModeFlags)> {
+    let build = |chroma, bit_depth, block_size, overlap, cp, mc, full_range| {
+        let mut cfg = config(72, 40, bit_depth, 6, 120);
+        cfg.chroma = chroma;
+        cfg.film_grain_block_size = block_size;
+        cfg.film_grain_overlap = overlap;
+        cfg.content.color_primaries = cp;
+        cfg.content.matrix_coefficients = mc;
+        cfg.content.full_range = full_range;
+        cfg
+    };
+    let u = crate::content::ContentDescription::UNSPECIFIED;
+    let id = crate::content::ContentDescription::MATRIX_IDENTITY;
+    vec![
+        (
+            "420-8-b32",
+            build(
+                PixelFormat::Yuv420,
+                BitDepth::Eight,
+                crate::FilmGrainBlockSize::Size32,
+                false,
+                u,
+                u,
+                false,
+            ),
+            (true, false, false, false),
+        ),
+        (
+            "420-8-b16-ovl-clip",
+            build(
+                PixelFormat::Yuv420,
+                BitDepth::Eight,
+                crate::FilmGrainBlockSize::Size16,
+                true,
+                1,
+                1,
+                false,
+            ),
+            (false, true, true, false),
+        ),
+        (
+            "422-10-b32-ovl-clip",
+            build(
+                PixelFormat::Yuv422,
+                BitDepth::Ten,
+                crate::FilmGrainBlockSize::Size32,
+                true,
+                1,
+                1,
+                false,
+            ),
+            (true, true, true, false),
+        ),
+        (
+            "444-8-b16-mcid",
+            build(
+                PixelFormat::Yuv444,
+                BitDepth::Eight,
+                crate::FilmGrainBlockSize::Size16,
+                false,
+                u,
+                id,
+                false,
+            ),
+            (false, false, true, true),
+        ),
+        (
+            "444-10-b32-ovl-mcid",
+            build(
+                PixelFormat::Yuv444,
+                BitDepth::Ten,
+                crate::FilmGrainBlockSize::Size32,
+                true,
+                u,
+                id,
+                false,
+            ),
+            (true, true, true, true),
+        ),
+        (
+            "444-8-b32-mcid-full",
+            build(
+                PixelFormat::Yuv444,
+                BitDepth::Eight,
+                crate::FilmGrainBlockSize::Size32,
+                false,
+                u,
+                id,
+                true,
+            ),
+            (true, false, false, false),
+        ),
+    ]
+}
+
+/// Checks every sample of `decoded` against restricted-range bounds when
+/// `clip_to_restricted_range` is active.
+fn assert_restricted_bounds(decoded: &[u8], config: &Config, mc_identity: bool, name: &str) {
+    let shift = config.bit_depth.bits() - 8;
+    let min_val = 16u16 << shift;
+    let max_y = 235u16 << shift;
+    let max_c = if mc_identity { 235u16 } else { 240u16 } << shift;
+    let sizes = config.plane_sizes().unwrap();
+    let sample_bytes = if config.bit_depth == BitDepth::Eight {
+        1
+    } else {
+        2
+    };
+    let plane_samples: Vec<usize> = sizes.iter().map(|s| s.width() * s.height()).collect();
+    let frame_bytes: usize = plane_samples.iter().sum::<usize>() * sample_bytes;
+    for frame in decoded.chunks_exact(frame_bytes) {
+        let mut offset = 0;
+        for (plane, &count) in plane_samples.iter().enumerate() {
+            let max = if plane == 0 { max_y } else { max_c };
+            let slice = &frame[offset..offset + count * sample_bytes];
+            offset += count * sample_bytes;
+            if sample_bytes == 1 {
+                assert!(
+                    slice
+                        .iter()
+                        .all(|&s| (min_val..=max).contains(&u16::from(s))),
+                    "{name}: plane {plane} sample outside {min_val}..={max}"
+                );
+            } else {
+                assert!(
+                    slice.chunks_exact(2).all(|pair| {
+                        let s = u16::from_le_bytes([pair[0], pair[1]]);
+                        (min_val..=max).contains(&s)
+                    }),
+                    "{name}: plane {plane} sample outside {min_val}..={max}"
+                );
+            }
+        }
+    }
+}
+
+/// Film-grain block size (16/32), overlap, restricted-range clipping and
+/// `fg_mc_identity` code into `OBU_FILM_GRAIN`, decode to recon plus § 7.21.7
+/// grain across 4:2:0, 4:2:2 and 4:4:4 at 8 and 10 bits, enforce restricted
+/// bounds, and give the same bytes on 1, 2 and 8 threads.
+#[test]
+fn grain_modes_decode_to_the_recon_plus_grain() {
+    for (name, cfg, expected) in mode_configs() {
+        let (units, grained, recon) = grain_stream(cfg.clone(), 1, true, near_range_grainy_frame);
+        let model = first_grain_model(&units);
+        assert_eq!(
+            (
+                model.film_grain_block_size,
+                model.overlap_flag,
+                model.clip_to_restricted_range,
+                model.mc_identity,
+            ),
+            expected,
+            "{name}"
+        );
+        assert_ne!(grained, recon, "{name}: no grain");
+        let decoded = decode(&units.concat());
+        assert_same_samples(&decoded, &grained, name);
+        if expected.2 {
+            assert_restricted_bounds(&decoded, &cfg, expected.3, name);
+        }
+        each_case([2, 8], |threads| {
+            assert!(
+                grain_stream(cfg.clone(), threads, true, near_range_grainy_frame).0 == units,
+                "{name}: {threads}"
+            );
+        });
+    }
+}
+
+/// AVM synthesizes the same grain as splot for 16x16 and 32x32 block sizes,
+/// overlap blending, `clip_to_restricted_range`, `fg_mc_identity = 1`, and
+/// 4:2:0 / 4:2:2 / 4:4:4 at 8 and 10 bits.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_grain_modes_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (name, cfg, _) in mode_configs() {
+        let (units, grained, _) = grain_stream(cfg.clone(), 1, true, near_range_grainy_frame);
+        let avm = avm_decode(&avmdec, &units, (72, 40), cfg.bit_depth, name);
+        assert!(avm == grained, "{name}: AVM output differs");
+    }
 }

@@ -7,14 +7,14 @@ use crate::headers::frame::GmType;
 use crate::headers::frame::global_motion::DEFAULT_WARP_PARAMS;
 use crate::headers::frame::{
     CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, EncoderStreamParams, EncoderToolFlags,
-    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, SeqTiles, TxMode,
-    build_encoder_sequence_header, parse_frame_header_core,
+    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, RESTRICTED_ORDER_HINT,
+    SeqTiles, TxMode, build_encoder_sequence_header, parse_frame_header_core,
 };
 use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 
 /// The § 7.23 slot state after one closed-loop key frame refreshed every slot:
 /// only slot 0 is valid (§ 7.20), with order hint `hint`.
-struct Slots {
+pub(super) struct Slots {
     valid: [bool; 8],
     hints: [u32; 8],
     widths: [u32; 8],
@@ -26,7 +26,7 @@ struct Slots {
 }
 
 impl Slots {
-    fn after_key(width: u32, height: u32, hint: u32) -> Self {
+    pub(super) fn after_key(width: u32, height: u32, hint: u32) -> Self {
         let mut valid = [false; 8];
         valid[0] = true;
         Self {
@@ -41,7 +41,7 @@ impl Slots {
         }
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
+    pub(super) fn view(&self) -> FrameReferenceStateView<'_> {
         FrameReferenceStateView::from_slots_with_base_q_idx(
             &self.valid,
             &self.hints,
@@ -54,7 +54,12 @@ impl Slots {
     }
 }
 
-fn sequence(width: u32, height: u32, bit_depth: BitDepthIdc, sb: SuperblockSize) -> SequenceHeader {
+pub(super) fn sequence(
+    width: u32,
+    height: u32,
+    bit_depth: BitDepthIdc,
+    sb: SuperblockSize,
+) -> SequenceHeader {
     build_encoder_sequence_header(&EncoderStreamParams {
         width,
         height,
@@ -160,6 +165,8 @@ fn inter_headers_parse_with_the_reference_state() {
                         implicit_output: false,
                         leading: false,
                         tlayer: TemporalLayerId::BASE,
+                        mlayer: EmbeddedLayerId::BASE,
+                        xlayer: ExtendedLayerId::BASE,
                     };
                     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
                     let core = &header.core;
@@ -256,6 +263,8 @@ fn order_hints_unwrap_against_the_reference_slots() {
         implicit_output: false,
         leading: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
+        xlayer: ExtendedLayerId::BASE,
     };
     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
     let inter = header.core.inter.as_ref().unwrap();
@@ -365,6 +374,8 @@ fn inter_obu_carries_the_recorded_header_and_tile() {
             implicit_output: false,
             leading: false,
             tlayer: TemporalLayerId::BASE,
+            mlayer: EmbeddedLayerId::BASE,
+            xlayer: ExtendedLayerId::BASE,
         },
     )
     .unwrap();
@@ -448,7 +459,7 @@ fn show_existing_frame_obu_parses_complete() {
 /// (§ 5.18.2).
 #[test]
 fn multi_frame_header_obu_and_references_parse_back() {
-    let obu = encode_multi_frame_header_obu().unwrap();
+    let obu = encode_multi_frame_header_obu(ExtendedLayerId::BASE).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
     assert_eq!(parsed.obus.len(), 1);
@@ -559,7 +570,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
     let view = CoreSeqView::from_sequence(&seq).unwrap();
     assert_eq!(view.film_grain_params_present, Some(true));
     let tx = KeyFrameTxParams {
-        grain_seed: Some(0xa5c3),
+        film_grain: Some(FrameFilmGrain::new(0, 0xa5c3)),
         ..KeyFrameTxParams::default()
     };
     let core = crate::headers::frame::build_key_frame_header(
@@ -580,7 +591,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         &view,
         2,
         None,
-        Some(0x0f0f),
+        Some(FrameFilmGrain::new(0, 0x0f0f)),
         (false, false, TemporalLayerId::BASE),
     )
     .unwrap();
@@ -593,7 +604,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
             &plain,
             2,
             None,
-            Some(1),
+            Some(FrameFilmGrain::new(0, 1)),
             (false, false, TemporalLayerId::BASE)
         )
         .is_err()
@@ -609,16 +620,88 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         )
         .is_err()
     );
-    let points = GrainScaling::new(vec![(16, 40), (112, 64), (240, 9)]).unwrap();
-    let cb = GrainScaling::new(vec![(128, 20)]).unwrap();
-    let none = GrainScaling::default();
-    assert!(GrainScaling::new(vec![(16, 1), (16, 2)]).is_err());
-    assert!(GrainScaling::new((0..15).map(|v| (v, 1)).collect()).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&points, &cb, &none]).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Monochrome, [&points, &cb, &cb]).is_err());
-    assert!(encoder_film_grain_model(ChromaFormatIdc::Yuv444, [&points, &cb, &none]).is_ok());
-    let model = encoder_film_grain_model(ChromaFormatIdc::Yuv420, [&points, &cb, &cb]).unwrap();
-    let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model).unwrap();
+    let points = |pairs: &[(u32, u32)]| -> Vec<FilmGrainScalingPoint> {
+        pairs
+            .iter()
+            .map(|&(value, scaling)| FilmGrainScalingPoint::new(value, scaling))
+            .collect()
+    };
+    let model = FilmGrainModel {
+        chroma_scaling_from_luma: false,
+        num_y_points: 3,
+        point_y: points(&[(16, 40), (112, 64), (240, 9)]),
+        num_cb_points: 1,
+        point_cb: points(&[(128, 20)]),
+        num_cr_points: 1,
+        point_cr: points(&[(128, 20)]),
+        grain_scaling_minus_8: 1,
+        ar_coeff_lag: 1,
+        ar_coeffs_y: vec![3, -2, 1, 40],
+        ar_coeffs_cb: vec![0, 1, 0, -5, 9],
+        ar_coeffs_cr: vec![0, 0, 0, 0, 0],
+        ar_coeff_shift_minus_6: 1,
+        grain_scale_shift: 0,
+        cb_mult: Some(192),
+        cb_luma_mult: Some(128),
+        cb_offset: Some(256),
+        cr_mult: Some(170),
+        cr_luma_mult: Some(150),
+        cr_offset: Some(200),
+        overlap_flag: false,
+        clip_to_restricted_range: false,
+        mc_identity: false,
+        film_grain_block_size: false,
+    };
+    let refused = |chroma, model: &FilmGrainModel| {
+        encode_film_grain_obu(chroma, model, ExtendedLayerId::BASE).is_err()
+    };
+    let mut no_cr = model.clone();
+    (no_cr.num_cr_points, no_cr.point_cr, no_cr.ar_coeffs_cr) = (0, Vec::new(), Vec::new());
+    (no_cr.cr_mult, no_cr.cr_luma_mult, no_cr.cr_offset) = (None, None, None);
+    assert!(refused(ChromaFormatIdc::Yuv420, &no_cr));
+    assert!(!refused(ChromaFormatIdc::Yuv444, &no_cr));
+    assert!(refused(ChromaFormatIdc::Monochrome, &model));
+    let mut equal = model.clone();
+    equal.point_y[1].value = 16;
+    let mut many = model.clone();
+    many.point_y = (0..15)
+        .map(|value| FilmGrainScalingPoint::new(value, 1))
+        .collect();
+    many.num_y_points = 15;
+    let mut wide = model.clone();
+    wide.point_y[2].value = 256;
+    for (name, bad) in [("equal", equal), ("15 points", many), ("256", wide)] {
+        assert!(refused(ChromaFormatIdc::Yuv444, &bad), "{name}");
+    }
+    let mut bad_identity = model.clone();
+    bad_identity.mc_identity = true;
+    assert!(refused(ChromaFormatIdc::Yuv444, &bad_identity));
+    for (overlap_flag, clip_to_restricted_range, mc_identity, film_grain_block_size) in [
+        (false, false, false, false),
+        (false, false, false, true),
+        (true, false, false, false),
+        (true, false, false, true),
+        (false, true, false, false),
+        (true, true, true, true),
+    ] {
+        let mut variant = model.clone();
+        variant.overlap_flag = overlap_flag;
+        variant.clip_to_restricted_range = clip_to_restricted_range;
+        variant.mc_identity = mc_identity;
+        variant.film_grain_block_size = film_grain_block_size;
+        let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv444, &variant, ExtendedLayerId::BASE)
+            .unwrap();
+        let parsed = parse_annex_b_obus_partial(&obu);
+        assert!(parsed.error.is_none());
+        let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
+            parsed.obus[0].payload,
+            ByteOffset::new(0),
+        ))
+        .unwrap();
+        assert_eq!(fg.models[0].model, variant);
+    }
+    let obu =
+        encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model, ExtendedLayerId::BASE).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
     let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
@@ -698,8 +781,12 @@ fn metadata_obus_parse_back() {
             metadata_type,
             payload.clone(),
             passthrough,
-            (persistence, TemporalLayerId::from_bits(persistence)),
-            suffix,
+            MetadataObuScope {
+                persistence_idc: persistence,
+                tlayer: TemporalLayerId::from_bits(persistence),
+                is_suffix: suffix,
+                ..MetadataObuScope::default()
+            },
         )
         .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
@@ -729,6 +816,7 @@ fn metadata_obus_parse_back() {
             assert!(parse(&envelope.payload[..envelope.payload.len() - 2]).is_err());
         }
     }
+    let base_meta = MetadataObuScope::default();
     for (metadata_type, payload, passthrough, kept) in [
         (
             MetadataType::ItutT35,
@@ -743,14 +831,7 @@ fn metadata_obus_parse_back() {
             8,
         ),
     ] {
-        let obu = encode_metadata_obu(
-            metadata_type,
-            payload,
-            passthrough,
-            (0, TemporalLayerId::BASE),
-            false,
-        )
-        .unwrap();
+        let obu = encode_metadata_obu(metadata_type, payload, passthrough, base_meta).unwrap();
         let envelope = &parse_annex_b_obus_partial(&obu).obus[0];
         let cut = [&envelope.payload[..2 + kept], &[0x80]].concat();
         assert!(parse(&cut).is_err(), "{metadata_type:?}");
@@ -760,8 +841,7 @@ fn metadata_obus_parse_back() {
             MetadataType::HdrCll,
             MetadataPayload::HdrMdcv(display),
             &[],
-            (0, TemporalLayerId::BASE),
-            false
+            base_meta,
         )
         .is_err()
     );
@@ -770,11 +850,31 @@ fn metadata_obus_parse_back() {
             MetadataType::IccProfile,
             MetadataPayload::IccProfile(icc),
             &[1],
-            (0, TemporalLayerId::BASE),
-            false
+            base_meta,
         )
         .is_err()
     );
+
+    let ml1_meta = encode_metadata_obu(
+        MetadataType::HdrMdcv,
+        MetadataPayload::HdrMdcv(display),
+        &[],
+        MetadataObuScope {
+            persistence_idc: 2,
+            mlayer: EmbeddedLayerId::from_bits(1),
+            ..MetadataObuScope::default()
+        },
+    )
+    .unwrap();
+    let parsed_ml1 = parse_annex_b_obus_partial(&ml1_meta);
+    assert!(parsed_ml1.error.is_none());
+    let env = &parsed_ml1.obus[0];
+    assert!(env.header.has_header_extension);
+    assert_eq!(env.header.header_size_bytes, 2);
+    assert_eq!(env.header.embedded_layer_id, EmbeddedLayerId::from_bits(1));
+    assert_eq!(env.header.extended_layer_id.get(), 0);
+    let short_ml1 = parse(env.payload).unwrap();
+    assert_eq!(short_ml1.muh_layer_idc, 2);
 }
 
 #[test]
@@ -811,6 +911,8 @@ fn rejects_out_of_range_inter_inputs() {
         implicit_output: false,
         leading: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
+        xlayer: ExtendedLayerId::BASE,
     };
     assert!(matches!(
         build_inter_frame_header(&view, &slots.view(), &params),
@@ -891,7 +993,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     assert!(build_tip_output_frame_header(&view, &slots.view(), &params, &[0]).is_err());
     let seeded = InterFrameParams {
         tx: KeyFrameTxParams {
-            grain_seed: Some(0x5a3c),
+            film_grain: Some(FrameFilmGrain::new(5, 0x5a3c)),
             ..KeyFrameTxParams::default()
         },
         ..params
@@ -901,7 +1003,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     let grain_view =
         CoreSeqView::from_sequence(&build_encoder_sequence_header(&stream).unwrap()).unwrap();
     for (params, expected) in [
-        (seeded, (true, Some(0), Some(0x5a3c))),
+        (seeded, (true, Some(5), Some(0x5a3c))),
         (params, (false, None, None)),
     ] {
         let header =
@@ -1349,6 +1451,8 @@ fn cdf_controls_parse_back_and_cut_headers_fail() {
         tip_filter: None,
         tip_deblocking: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
+        xlayer: ExtendedLayerId::BASE,
     };
     let with = |tx: KeyFrameTxParams| {
         build_inter_frame_header(&view, &slots.view(), &InterFrameParams { tx, ..params }).unwrap()
@@ -1454,6 +1558,8 @@ fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
             tip_deblocking: false,
             leading: false,
             tlayer: TemporalLayerId::BASE,
+            mlayer: EmbeddedLayerId::BASE,
+            xlayer: ExtendedLayerId::BASE,
         };
         let with = |allow_intrabc, allow_local_intrabc| {
             let tx = KeyFrameTxParams {
@@ -1535,29 +1641,8 @@ fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
         refresh_frame_flags: 2,
         show_frame: true,
         filters,
-        tx: KeyFrameTxParams::default(),
-        tiles: FrameTiles::default(),
-        reference_select: false,
-        skip_mode_present: false,
         primary_slot: Some(0),
-        use_ref_frame_mvs: false,
-        high_precision_mv: false,
-        switchable_interp_filter: false,
-        tip_weight: None,
-        tip_hole_fill: false,
-        opfl_refine_type: 0,
-        force_integer_mv: false,
-        warp: false,
-        global_motion: [None; 7],
-        tip_global_mv: TipGlobalMv::default(),
-        tip_filter: None,
-        tip_deblocking: false,
-        global_motion_predict: false,
-        explicit_refs: None,
-        switch: None,
-        implicit_output: false,
-        leading: false,
-        tlayer: TemporalLayerId::BASE,
+        ..InterFrameParams::default()
     };
     let build = |filters| build_inter_frame_header(&view, &slots.view(), &params(filters));
     let fresh = build(coded).unwrap();
@@ -1992,7 +2077,8 @@ fn open_loop_key_headers_keep_the_other_slots() {
         core,
         true,
         (&[&[0x5a; 3]], 1),
-        &[],
+        (&[], &[]),
+        ExtendedLayerId::BASE,
     )
     .unwrap();
     let parsed = parse_annex_b_obus_partial(&unit);
@@ -2094,7 +2180,7 @@ fn hidden_frames_code_implicit_output() {
     assert!(!seqs[1].general.monotonic_output_order_flag);
     let [monotonic, free] = [0, 1].map(|i| CoreSeqView::from_sequence(&seqs[i]).unwrap());
     let slots = Slots::after_key(64, 64, 0);
-    let params = |show_frame, implicit_output, grain_seed| InterFrameParams {
+    let params = |show_frame, implicit_output, film_grain| InterFrameParams {
         base_q_idx: 90,
         order_hint: 4,
         refresh_frame_flags: 2,
@@ -2102,14 +2188,15 @@ fn hidden_frames_code_implicit_output() {
         primary_slot: Some(0),
         implicit_output,
         tx: KeyFrameTxParams {
-            grain_seed,
+            film_grain,
             ..KeyFrameTxParams::default()
         },
         ..InterFrameParams::default()
     };
-    for (implicit, seed) in [(false, None), (true, None), (true, Some(0x1234))] {
-        let header =
-            build_inter_frame_header(&free, &slots.view(), &params(false, implicit, seed)).unwrap();
+    let fg = |id, s| Some(FrameFilmGrain::new(id, s));
+    for (implicit, grain) in [(false, None), (true, None), (true, fg(3, 0x1234))] {
+        let p = params(false, implicit, grain);
+        let header = build_inter_frame_header(&free, &slots.view(), &p).unwrap();
         assert_eq!(header.core.implicit_output_frame, Some(implicit));
         assert_eq!(
             header.core.consumed_bits,
@@ -2117,9 +2204,8 @@ fn hidden_frames_code_implicit_output() {
         );
         assert_cut_header_fails(&seqs[1], &header, &slots.view());
     }
-    assert!(
-        build_inter_frame_header(&free, &slots.view(), &params(false, false, Some(7))).is_err()
-    );
+    let bad = params(false, false, fg(0, 7));
+    assert!(build_inter_frame_header(&free, &slots.view(), &bad).is_err());
     assert!(build_inter_frame_header(&free, &slots.view(), &params(true, true, None)).is_err());
     assert!(
         build_inter_frame_header(&monotonic, &slots.view(), &params(false, true, None)).is_err()
@@ -2183,9 +2269,11 @@ fn temporal_layer_headers_read_only_the_slots_of_their_layer() {
 /// full `refresh_frame_flags` and the default map as an explicit map. A RAS
 /// frame (§ 7.4.5) codes `OBU_RAS_FRAME` with one `ref_long_term_id`,
 /// references only the valid slot that holds it and refreshes every other
-/// slot. Both parse back from their OBU; a cut header, the restricted form, a
-/// leading switch frame, and a RAS frame with another refresh, an id no valid
-/// slot holds, the reserved id or no long-term ids are refused.
+/// slot. A restricted switch frame over restricted slots codes
+/// `restricted_prediction_switch = 1` and an `OrderHint` equal to its low
+/// bits. All parse back from their OBU; a cut header, a leading switch frame,
+/// and a RAS frame with another refresh, an id no valid slot holds, the
+/// reserved id or no long-term ids are refused.
 #[test]
 fn switch_and_ras_headers_parse_back() {
     let stream = |long_term_frame_id_bits| EncoderStreamParams {
@@ -2236,10 +2324,7 @@ fn switch_and_ras_headers_parse_back() {
     let ras = InterFrameParams {
         refresh_frame_flags: 0b1111_1110,
         show_frame: false,
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: false,
-            ras_long_term_id: Some(2),
-        }),
+        switch: Some(SwitchFrameParams::Ras { long_term_id: 2 }),
         ..switch
     };
     let regular = InterFrameParams {
@@ -2248,15 +2333,32 @@ fn switch_and_ras_headers_parse_back() {
     };
     let default = build_inter_frame_header(&view, &refs, &regular).unwrap();
     let default_map = default.core.inter.unwrap().ref_frame_idx;
-    for (params, obu_type, map, refresh) in [
-        (switch, ObuType::Switch, &default_map[..], 0b1000),
-        (ras, ObuType::RasFrame, &[0][..], 0b1111_1110),
+    let mut restricted_slots = Slots::after_key(200, 136, RESTRICTED_ORDER_HINT);
+    restricted_slots.valid = slots.valid;
+    let restricted_refs = FrameReferenceStateView {
+        ref_long_term_id: Some(&ids),
+        ..restricted_slots.view()
+    };
+    let restricted = InterFrameParams {
+        switch: Some(SwitchFrameParams::Restricted),
+        ..switch
+    };
+    for (params, obu_type, map, refs) in [
+        (switch, ObuType::Switch, &default_map[..], refs),
+        (ras, ObuType::RasFrame, &[0][..], refs),
+        (restricted, ObuType::Switch, &[0, 1, 2][..], restricted_refs),
     ] {
         let header = build_inter_frame_header(&view, &refs, &params).unwrap();
         let core = &header.core;
+        let refresh = params.refresh_frame_flags;
+        let restricts = matches!(params.switch, Some(SwitchFrameParams::Restricted));
         assert_eq!(core.obu_type, obu_type);
         assert_eq!(core.frame_type, Some(FrameType::Switch));
-        assert_eq!(core.restricted_prediction_switch, Some(false));
+        assert_eq!(core.restricted_prediction_switch, Some(restricts));
+        assert_eq!(
+            core.reached_qm_reset,
+            obu_type == ObuType::RasFrame || restricts
+        );
         assert_eq!(core.refresh_frame_flags, Some(refresh));
         assert_eq!(core.display_order_hint(), Some(6));
         let inter = core.inter.as_ref().unwrap();
@@ -2306,19 +2408,9 @@ fn switch_and_ras_headers_parse_back() {
     let bad = |params: InterFrameParams| build_inter_frame_header(&view, &refs, &params).is_err();
     let ras_of = |id, refresh_frame_flags| InterFrameParams {
         refresh_frame_flags,
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: false,
-            ras_long_term_id: Some(id),
-        }),
+        switch: Some(SwitchFrameParams::Ras { long_term_id: id }),
         ..ras
     };
-    assert!(bad(InterFrameParams {
-        switch: Some(SwitchFrameParams {
-            restricted_prediction_switch: true,
-            ras_long_term_id: None,
-        }),
-        ..switch
-    }));
     assert!(bad(InterFrameParams {
         leading: true,
         ..switch
@@ -2329,4 +2421,64 @@ fn switch_and_ras_headers_parse_back() {
     let no_ids = build_encoder_sequence_header(&stream(0)).unwrap();
     let no_ids = CoreSeqView::from_sequence(&no_ids).unwrap();
     assert!(build_inter_frame_header(&no_ids, &refs, &ras).is_err());
+}
+
+#[test]
+fn inter_frame_mlayer_extension_and_dependency_gating() {
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            max_mlayer_id: EmbeddedLayerId::from_bits(1),
+            seq_lcr_id: crate::headers::sequence::LcrId::from_bits(1),
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let mut slots = Slots::after_key(64, 64, 0);
+    slots.valid[4] = true;
+    slots.hints[4] = 0;
+    slots.widths[4] = 64;
+    slots.heights[4] = 64;
+    slots.base_q[4] = 40;
+    slots.counters[4] = 2;
+    let mlayers = [0u8, 0, 0, 0, 1, 0, 0, 0];
+    let refs = slots.view().with_mlayer_id_state(&mlayers);
+    let ml0 = build_inter_frame_header(
+        &view,
+        &refs,
+        &InterFrameParams {
+            base_q_idx: 80,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ml0.core.inter.as_ref().unwrap().ref_frame_idx[..], [0]);
+    let ml1 = build_inter_frame_header(
+        &view,
+        &refs,
+        &InterFrameParams {
+            base_q_idx: 60,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 5,
+            show_frame: true,
+            mlayer: EmbeddedLayerId::from_bits(1),
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ml1.core.inter.as_ref().unwrap().ref_frame_idx[..], [4, 0]);
+    let obu = encode_inter_frame_obu(&ml1, &[&[0x5a; 3]], 1).unwrap();
+    let env = &parse_annex_b_obus_partial(&obu).obus[0];
+    assert!(env.header.has_header_extension);
+    assert_eq!(env.header.header_size_bytes, 2);
+    assert_eq!(env.header.embedded_layer_id, EmbeddedLayerId::from_bits(1));
+    assert_eq!(env.header.extended_layer_id.get(), 0);
 }

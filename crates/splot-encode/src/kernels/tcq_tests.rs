@@ -169,7 +169,7 @@ fn tcq_doubles_dq_denom_for_luma_2d_only() {
 /// writer codes it: distortion of the TCQ reconstruction plus the rates.
 fn path_cost(
     rates: &mut impl CoeffRates,
-    b: &RdoqBlock,
+    b: &RdoqBlock<'_>,
     coeffs: &[i32],
     levels: &[i32],
     lambda: u64,
@@ -281,7 +281,7 @@ fn walk(
 /// level is one whose distortion beats zero.
 fn brute_force(
     rates: &mut impl CoeffRates,
-    b: &RdoqBlock,
+    b: &RdoqBlock<'_>,
     coeffs: &[i32],
     end: usize,
     lambda: u64,

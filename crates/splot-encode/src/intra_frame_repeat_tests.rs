@@ -21,6 +21,14 @@ const CONTENT: [u32; 16] = [0, 0, 1, 2, 3, 3, 4, 4, 4, 5, 6, 7, 8, 9, 10, 10];
 /// The display indices of [`CONTENT`] that code a show-existing frame; 8 is
 /// the scheduled key frame.
 const REPEATS: [u64; 4] = [1, 5, 7, 15];
+/// Content indices spanning multiple full 8-frame mini-GOPs and a key frame
+/// boundary (`keyint = 16`), with single and consecutive repeats of both
+/// hidden and shown frames.
+const SPANNING_CONTENT: [u32; 26] = [
+    0, 1, 1, 2, 3, 3, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17,
+];
+/// The display indices of [`SPANNING_CONTENT`] that code a show-existing frame.
+const SPANNING_REPEATS: [u64; 8] = [2, 5, 6, 9, 13, 17, 20, 24];
 
 /// Makes the source frame of a content index.
 type Source = fn(&Config, u32) -> SourceFrame;
@@ -84,16 +92,18 @@ fn explicit_hints(units: &[Vec<u8>]) -> Vec<(u64, u32)> {
     let mut hints = Vec::new();
     for (display, unit) in units.iter().enumerate() {
         let obus = parse_annex_b_obus_partial(unit).obus;
-        let Some(sef) = obus
-            .iter()
-            .find(|obu| obu.header.obu_type == ObuType::RegularSef)
-        else {
+        let Some(sef) = obus.iter().find(|obu| {
+            matches!(
+                obu.header.obu_type,
+                ObuType::RegularSef | ObuType::LeadingSef
+            )
+        }) else {
             continue;
         };
         let input = FrameHeaderParseInput {
-            obu_type: ObuType::RegularSef,
+            obu_type: sef.header.obu_type,
             obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-            obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+            obu_tlayer_id: sef.header.temporal_layer_id,
             first_picture_in_tu: true,
             active_sequence: Some(&seq),
             mfh_record: None,
@@ -103,7 +113,7 @@ fn explicit_hints(units: &[Vec<u8>]) -> Vec<(u64, u32)> {
         let core = parse_frame_header_core(&mut reader, &input).unwrap();
         if core.derive_sef_order_hint == Some(false) {
             let types: Vec<ObuType> = obus.iter().map(|obu| obu.header.obu_type).collect();
-            assert_eq!(types, [ObuType::TemporalDelimiter, ObuType::RegularSef]);
+            assert_eq!(types, [ObuType::TemporalDelimiter, sef.header.obu_type]);
             hints.push((display as u64, core.order_hint_lsb.unwrap()));
         }
     }
@@ -133,12 +143,12 @@ fn repeats_decode_to_the_frames_they_show_on_any_thread_count() {
                 .all(|&(display, hint)| u64::from(hint) == display % 8)
         );
         assert_same_samples(&decode(&units.concat()), &expected, &case);
-        {
-            let threads = 2;
+        for threads in [2, 8] {
             config.threads = splot_parallel::ThreadCount::from(threads);
             let other = repeat_stream(&config, &CONTENT, panning_frame).0;
             assert!(other == units, "{case}: {threads} threads");
         }
+        config.threads = splot_parallel::ThreadCount::from(1);
         config.preset_overrides.clear();
         let plain = repeat_stream(&config, &CONTENT, panning_frame).0;
         assert!(explicit_hints(&plain).is_empty(), "{case}: off");
@@ -278,8 +288,89 @@ fn repeats_with_film_grain_get_their_own_seed() {
     }
 }
 
-/// AVM decodes repeat streams like splot: the plain, grain, capped and
-/// `implicit_output` streams.
+/// Full 8-frame mini-GOPs span internal repeats across multiple mini-GOPs
+/// and key intervals, keeping hidden-frame pyramids intact; 4:2:0 8-bit and
+/// 4:4:4 10-bit decode to encoder recon on 1/2/8 threads, and `implicit_output`,
+/// `max_tlayer_id`, `open_loop_key`, and `switch_frames` all decode cleanly.
+#[test]
+fn mini_gop_spanning_repeats_decode_across_modes_and_threads() {
+    let spanning = |bit_depth, chroma, overrides: &[(&str, &str)]| {
+        let mut cfg = repeat_config(config(72, 40, bit_depth, 6, 150), overrides);
+        cfg.keyint = core::num::NonZeroU32::new(16).unwrap();
+        cfg.chroma = chroma;
+        cfg
+    };
+    for (chroma, bit_depth) in [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv444, BitDepth::Ten),
+    ] {
+        let mut cfg = spanning(bit_depth, chroma, &[]);
+        let case = format!("{chroma:?} {bit_depth:?}");
+        let (units, expected) = repeat_stream(&cfg, &SPANNING_CONTENT, panning_frame);
+        let hints = explicit_hints(&units);
+        let displays: Vec<u64> = hints.iter().map(|&(d, _)| d).collect();
+        assert_eq!(displays, SPANNING_REPEATS, "{case}");
+        let derived_sefs: usize = units
+            .iter()
+            .filter(|unit| {
+                let obus = parse_annex_b_obus_partial(unit).obus;
+                obus.iter()
+                    .any(|obu| obu.header.obu_type == ObuType::RegularSef && obus.len() == 2)
+            })
+            .count()
+            - hints.len();
+        assert!(
+            derived_sefs >= 6,
+            "{case}: mini-GOP should span repeats with a full pyramid ({derived_sefs} derived SEFs)"
+        );
+        assert_same_samples(&decode(&units.concat()), &expected, &case);
+        for threads in [2, 8] {
+            cfg.threads = splot_parallel::ThreadCount::from(threads);
+            let other = repeat_stream(&cfg, &SPANNING_CONTENT, panning_frame).0;
+            assert!(other == units, "{case}: {threads} threads");
+        }
+    }
+    let feature_cases: [(&str, &[(&str, &str)]); 6] = [
+        ("implicit", &[("implicit_output", "true")]),
+        (
+            "tlayer",
+            &[("implicit_output", "true"), ("max_tlayer_id", "2")],
+        ),
+        ("olk", &[("open_loop_key", "1"), ("mini_gop_size", "4")]),
+        (
+            "olk_implicit",
+            &[
+                ("open_loop_key", "1"),
+                ("mini_gop_size", "4"),
+                ("implicit_output", "true"),
+            ],
+        ),
+        ("switch0", &[("switch_frames", "2"), ("mini_gop_size", "4")]),
+        (
+            "switch2",
+            &[
+                ("switch_frames", "2"),
+                ("switch_type", "2"),
+                ("mini_gop_size", "4"),
+            ],
+        ),
+    ];
+    for (name, overrides) in feature_cases {
+        let cfg = spanning(BitDepth::Eight, PixelFormat::Yuv420, overrides);
+        let (units, expected) = repeat_stream(&cfg, &SPANNING_CONTENT, panning_frame);
+        let hints = explicit_hints(&units);
+        assert_eq!(hints.len(), SPANNING_REPEATS.len(), "{name}");
+        if !overrides.iter().any(|&(k, _)| k == "implicit_output") {
+            let displays: Vec<u64> = hints.iter().map(|&(d, _)| d).collect();
+            assert_eq!(displays, SPANNING_REPEATS, "{name}");
+        }
+        assert_same_samples(&decode(&units.concat()), &expected, name);
+    }
+}
+
+/// AVM decodes repeat streams like splot: plain, grain, capped,
+/// `implicit_output`, and mini-GOP-spanning streams across keyints,
+/// `max_tlayer_id`, `open_loop_key`, `switch_frames`, and 4:4:4 10-bit.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_repeats_like_splot() {
@@ -298,16 +389,104 @@ fn avm_decodes_repeats_like_splot() {
     let capped: Vec<u32> = (0..135u32)
         .map(|display| display.saturating_sub(129))
         .collect();
-    let cases: [(&str, &Config, &[u32], Source); 4] = [
-        ("repeat", &base, &CONTENT, panning_frame),
-        ("repeatgrain", &grain, &CONTENT, grainy_frame),
-        ("repeatimplicit", &implicit, &CONTENT, panning_frame),
-        ("repeatcapped", &long, &capped, panning_frame),
+    let spanning = |bit_depth, chroma, overrides: &[(&str, &str)]| {
+        let mut cfg = repeat_config(config(72, 40, bit_depth, 6, 150), overrides);
+        cfg.keyint = core::num::NonZeroU32::new(16).unwrap();
+        cfg.chroma = chroma;
+        cfg
+    };
+    let span_plain = spanning(BitDepth::Eight, PixelFormat::Yuv420, &[]);
+    let span_implicit = spanning(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        &[("implicit_output", "true"), ("max_tlayer_id", "2")],
+    );
+    let span_olk = spanning(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        &[("open_loop_key", "1"), ("mini_gop_size", "4")],
+    );
+    let span_olk_imp = spanning(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        &[
+            ("open_loop_key", "1"),
+            ("mini_gop_size", "4"),
+            ("implicit_output", "true"),
+        ],
+    );
+    let span_switch2 = spanning(
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        &[
+            ("switch_frames", "2"),
+            ("switch_type", "2"),
+            ("mini_gop_size", "4"),
+        ],
+    );
+    let span_444_10 = spanning(BitDepth::Ten, PixelFormat::Yuv444, &[]);
+    let cases: [(&str, &Config, &[u32], Source, usize); 10] = [
+        ("repeat", &base, &CONTENT, panning_frame, REPEATS.len()),
+        ("repeatgrain", &grain, &CONTENT, grainy_frame, REPEATS.len()),
+        (
+            "repeatimplicit",
+            &implicit,
+            &CONTENT,
+            panning_frame,
+            REPEATS.len(),
+        ),
+        ("repeatcapped", &long, &capped, panning_frame, 124 + 4),
+        (
+            "spanplain",
+            &span_plain,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
+        (
+            "spanimplicit",
+            &span_implicit,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
+        (
+            "spanolk",
+            &span_olk,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
+        (
+            "spanolkimp",
+            &span_olk_imp,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
+        (
+            "spanswitch2",
+            &span_switch2,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
+        (
+            "span44410",
+            &span_444_10,
+            &SPANNING_CONTENT,
+            panning_frame,
+            SPANNING_REPEATS.len(),
+        ),
     ];
-    for (name, config, content, frame) in cases {
-        let (units, _) = repeat_stream(config, content, frame);
+    for (name, config, content, frame, expected_repeats) in cases {
+        let (units, expected) = repeat_stream(config, content, frame);
+        assert_eq!(explicit_hints(&units).len(), expected_repeats, "{name}");
         let splot = pictures(&units, false).concat();
-        let avm = avm_decode(&avmdec, &units, (72, 40), BitDepth::Eight, name);
+        if !config.film_grain {
+            assert_same_samples(&splot, &expected, name);
+        }
+        let avm = avm_decode(&avmdec, &units, (72, 40), config.bit_depth, name);
         assert!(avm == splot, "{name}: AVM output differs");
     }
 }

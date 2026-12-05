@@ -130,9 +130,11 @@ impl EncoderReferences {
     /// the saved CDFs and motion field of its final `tiles`, in tile order,
     /// and its `ccso_blk` flags `ccso_blocks` (as [`apply_loop_filters`] takes
     /// them), in the slots its `refresh_frame_flags` name (§ 7.23), whose
-    /// `RefTLayerId` becomes the frame's `obu_tlayer_id` `tlayer`. `initial`
-    /// is the [`Self::frame_start`] of `core`. A frame that refreshes no slot,
-    /// or a sequence without `enable_ref_frame_mvs`, stores no motion field.
+    /// `RefMLayerId` and `RefTLayerId` become the frame's `(mlayer, tlayer)`.
+    /// A closed-loop key frame invalidates every slot before refreshing
+    /// (§ 5.18.2). `initial` is the [`Self::frame_start`] of `core`. A frame
+    /// that refreshes no slot, or a sequence without `enable_ref_frame_mvs`,
+    /// stores no motion field.
     ///
     /// [`apply_loop_filters`]: super::apply_loop_filters
     ///
@@ -146,7 +148,7 @@ impl EncoderReferences {
         initial: &FrameStart,
         tiles: &[TileEnd],
         ccso_blocks: &[Vec<u8>],
-        tlayer: splot_core::types::TemporalLayerId,
+        (mlayer, tlayer): (EmbeddedLayerId, splot_core::types::TemporalLayerId),
     ) -> Result<()> {
         let cdfs = Arc::new(saved_cdfs(&self.sequence, core, initial, tiles)?);
         let ccso = super::filters::ccso_unit_grid(&self.sequence, core, ccso_blocks)?;
@@ -168,14 +170,12 @@ impl EncoderReferences {
             })
             .transpose()
             .map_err(rule("motion field"))?;
+        if core.obu_type == ObuType::ClosedLoopKey {
+            self.buffer.invalidate_all();
+        }
         self.buffer.prepare_for_frame(core.obu_type, true);
-        let update = frame_ref_update_from_core(
-            core,
-            ByteOffset::new(0),
-            EmbeddedLayerId::from_bits(0),
-            tlayer,
-        )
-        .map_err(rule("reference update"))?;
+        let update = frame_ref_update_from_core(core, ByteOffset::new(0), mlayer, tlayer)
+            .map_err(rule("reference update"))?;
         let index = (0..=self.frames.len())
             .find(|&index| !self.buffer.retains(index))
             .unwrap_or(self.frames.len());
@@ -223,6 +223,21 @@ impl EncoderReferences {
         self.settle()
     }
 
+    /// Marks every slot of embedded layer 0 as a restricted reference before
+    /// an `OBU_SWITCH` with `restricted_prediction_switch = 1` codes, as the
+    /// decoder marks them at its header (§ 5.18.2).
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when the reference state does not settle.
+    #[cold]
+    #[inline(never)]
+    pub fn restrict_for_switch(&mut self) -> Result<()> {
+        let presence = self.sequence.general.mlayer_dependency_map.presence_map();
+        self.buffer
+            .restrict_references_for_switch(EmbeddedLayerId::from_bits(0), &presence);
+        self.settle()
+    }
+
     /// Records a show-existing frame of `slot` with OBU type `obu_type`
     /// (`OBU_REGULAR_SEF` or `OBU_LEADING_SEF`) in its own temporal unit
     /// (§ 7.21): with `derive_sef_order_hint = 1` when `derive`, else with an
@@ -251,6 +266,12 @@ impl EncoderReferences {
     #[must_use]
     pub fn slot_tlayer_id(&self, slot: u32) -> Option<splot_core::types::TemporalLayerId> {
         self.state.metadata.slot_tlayer_id(slot as usize)
+    }
+
+    /// `RefMLayerId` of `slot` (§ 7.23); `None` outside the slots.
+    #[must_use]
+    pub fn slot_mlayer_id(&self, slot: u32) -> Option<EmbeddedLayerId> {
+        self.state.metadata.slot_mlayer_id(slot as usize)
     }
 
     /// The reference state the next frame header parses with.
@@ -292,6 +313,7 @@ impl EncoderReferences {
                 super::intra::sequence_bit_depth(&self.sequence),
             )
             .map_err(rule("temporal motion field"))?,
+            user_qm: None,
         })
     }
 

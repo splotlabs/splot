@@ -42,7 +42,7 @@ pub(crate) const BR_SYMBOLS: usize = COEFF_BASE_RANGE as usize + 1;
 
 /// The quantizer and the adjusted shape of one transform block.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RdoqBlock {
+pub(crate) struct RdoqBlock<'a> {
     /// § 7.14.2 DC quantizer step.
     pub(crate) dc_q2: u32,
     /// § 7.14.2 AC quantizer step.
@@ -60,10 +60,10 @@ pub(crate) struct RdoqBlock {
     /// The coded type: its class picks the scan and the contexts.
     pub(crate) tx_type: TxType,
     /// The § 7.14.4 quantizer-matrix weight of each raster coefficient.
-    pub(crate) qm: Option<&'static [u8]>,
+    pub(crate) qm: Option<&'a [u8]>,
 }
 
-impl RdoqBlock {
+impl RdoqBlock<'_> {
     /// The § 7.14.4 `q2` of raster coefficient `pos`.
     pub(crate) fn q2(&self, pos: usize) -> u32 {
         let q = if pos == 0 { self.dc_q2 } else { self.ac_q2 };
@@ -124,7 +124,7 @@ pub(crate) struct LevelContext<'a> {
 /// error; the model can return a high cost for it.
 pub(crate) trait CoeffRates {
     /// The cost of `all_zero` and, for `eob >= 1`, of the `eob` syntax elements.
-    fn eob(&mut self, block: &RdoqBlock, eob: usize) -> u32;
+    fn eob(&mut self, block: &RdoqBlock<'_>, eob: usize) -> u32;
 
     /// Index `b` is the cost of base level `b` (`coeff_base_eob` symbol `b - 1`
     /// when `is_last`; index 0 is then not used).
@@ -159,7 +159,7 @@ const LEVEL_STEP_COST: u32 = BIT * 6 / 5;
 
 #[cfg(test)]
 impl CoeffRates for ApproxCoeffRates {
-    fn eob(&mut self, block: &RdoqBlock, eob: usize) -> u32 {
+    fn eob(&mut self, block: &RdoqBlock<'_>, eob: usize) -> u32 {
         if eob == 0 {
             return BIT;
         }
@@ -211,7 +211,7 @@ impl CoeffRates for ApproxCoeffRates {
 /// block, and [`KernelError::InvalidQuantizer`] for an invalid step.
 pub(crate) fn rdoq<R: CoeffRates + ?Sized>(
     kernels: &dyn EncoderKernels,
-    block: &RdoqBlock,
+    block: &RdoqBlock<'_>,
     coeffs: &[i32],
     rates: &mut R,
     lambda_q8: u64,
@@ -260,7 +260,7 @@ fn refill<T: Clone>(buffer: &mut Vec<T>, len: usize, value: T) -> &mut Vec<T> {
 fn rdoq_in<R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
     kernels: &dyn EncoderKernels,
-    block: &RdoqBlock,
+    block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, lambda_q8): (&mut R, u64),
     levels: &mut [i32],
@@ -385,7 +385,7 @@ pub(crate) struct ParityMove {
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an invalid block.
 pub(crate) fn parity_moves<R: CoeffRates + ?Sized>(
-    block: &RdoqBlock,
+    block: &RdoqBlock<'_>,
     coeffs: &[i32],
     mut rates: Option<&mut R>,
     lambda_q8: u64,
@@ -492,7 +492,7 @@ pub(crate) fn hide_parity<E: From<KernelError>>(
 
 /// The writer's reverse-scan state: the level grids and `hrLevelAvg`.
 struct Walk<'b> {
-    block: &'b RdoqBlock,
+    block: &'b RdoqBlock<'b>,
     width: usize,
     height: usize,
     scan: &'static [u16],
@@ -516,7 +516,7 @@ struct LevelCosts {
 }
 
 impl<'b> Walk<'b> {
-    fn new(block: &'b RdoqBlock) -> Result<Self, KernelError> {
+    fn new(block: &'b RdoqBlock<'b>) -> Result<Self, KernelError> {
         let invalid = || shape_error(block);
         if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
             return Err(invalid());
@@ -629,7 +629,7 @@ impl<'b> Walk<'b> {
     }
 }
 
-fn shape_error(block: &RdoqBlock) -> KernelError {
+fn shape_error(block: &RdoqBlock<'_>) -> KernelError {
     KernelError::InvalidTransformShape {
         log2_width: block.log2_width,
         log2_height: block.log2_height,

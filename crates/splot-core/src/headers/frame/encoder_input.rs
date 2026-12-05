@@ -582,25 +582,43 @@ pub fn encode_minimal_intra_clk_temporal_unit_with_base_q_idx(
 }
 
 /// Serializes an `OBU_PADDING` (§ 5.16) of the fewest bytes, at least
-/// `bytes` and at least 2, in Annex B framing: zero `obu_padding_byte`s and
-/// then the trailing-bits byte `0x80`, so the last payload byte is not zero
-/// (§ 6.15). A size that the `leb128` prefix cannot hit takes one byte more.
+/// `bytes` and at least 2, in Annex B framing on extended layer 0: zero
+/// `obu_padding_byte`s and then the trailing-bits byte `0x80`, so the last
+/// payload byte is not zero (§ 6.15). A size that the `leb128` prefix cannot
+/// hit takes one byte more.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the Annex B OBU framing cannot be serialized.
 pub fn encode_padding_obu(bytes: usize) -> Result<Vec<u8>, WriteError> {
+    encode_padding_obu_in_xlayer(bytes, ExtendedLayerId::BASE)
+}
+
+/// Like [`encode_padding_obu`], tagging `obu_xlayer_id` with `xlayer`
+/// (§ 5.2.2, § 7.3.6). When `xlayer` is nonzero, the 2-byte OBU header
+/// extension is written and the minimum OBU size is 3 bytes.
+///
+/// # Errors
+/// Returns [`WriteError`] if `xlayer` exceeds 5 bits or the Annex B OBU
+/// framing cannot be serialized.
+pub fn encode_padding_obu_in_xlayer(
+    bytes: usize,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>, WriteError> {
+    let has_header_extension = xlayer.get() > 0;
+    let header_size_bytes = if has_header_extension { 2 } else { 1 };
     let header = ObuHeader {
-        has_header_extension: false,
+        has_header_extension,
         obu_type: ObuType::Padding,
         temporal_layer_id: TemporalLayerId::from_bits(0),
         embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        extended_layer_id: ExtendedLayerId::from_bits(0),
-        header_size_bytes: 1,
+        extended_layer_id: xlayer,
+        header_size_bytes,
     };
+    let header_len = usize::from(header_size_bytes);
     let leb128_len =
         |value: usize| (usize::BITS - value.max(1).leading_zeros()).div_ceil(7) as usize;
-    let total = |payload: usize| leb128_len(1 + payload) + 1 + payload;
-    let mut payload = bytes.saturating_sub(2);
+    let total = |payload: usize| leb128_len(header_len + payload) + header_len + payload;
+    let mut payload = bytes.saturating_sub(header_len + 1);
     while payload > 0 && total(payload - 1) >= bytes {
         payload -= 1;
     }
@@ -642,6 +660,29 @@ mod tests {
             assert_eq!(parsed.obus[0].header.obu_type, ObuType::Padding);
             assert!(obu.len() == 2 || obu.last() == Some(&0x80), "{bytes}");
         }
+    }
+
+    #[test]
+    fn padding_obu_in_xlayer_tags_extension_and_keeps_size() {
+        let xlayer = ExtendedLayerId::from_bits(7);
+        for bytes in 0..200 {
+            let obu = encode_padding_obu_in_xlayer(bytes, xlayer).unwrap();
+            let want = bytes.max(3);
+            assert!(
+                obu.len() == want || (obu.len() == want + 1 && want == 129),
+                "{bytes}"
+            );
+            let parsed = parse_annex_b_obus_partial(&obu);
+            assert!(parsed.error.is_none(), "{bytes}");
+            assert_eq!(parsed.obus.len(), 1);
+            let hdr = parsed.obus[0].header;
+            assert_eq!(hdr.obu_type, ObuType::Padding);
+            assert!(hdr.has_header_extension);
+            assert_eq!(hdr.header_size_bytes, 2);
+            assert_eq!(hdr.extended_layer_id, xlayer);
+            assert!(obu.len() == 3 || obu.last() == Some(&0x80), "{bytes}");
+        }
+        assert!(encode_padding_obu_in_xlayer(8, ExtendedLayerId::from_bits(32)).is_err());
     }
 
     #[test]

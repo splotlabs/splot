@@ -14,14 +14,15 @@ use clap::{Args, ValueEnum};
 use splot_encode::ivf::IvfWriter;
 use splot_encode::y4m::Y4mReader;
 use splot_encode::{
-    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder, FirstPass,
-    FrameHash, LevelIdx, MasteringDisplay, Preset, ProfileIdc, RateControlMode, SourceFrame,
-    ThreadCount, Tier, TileLayout, Tune,
+    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
+    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MasteringDisplay, Preset, ProfileIdc,
+    RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// Arguments for `splot encode`.
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("buffered").multiple(true).args(["rc", "max_bitrate"])))]
+#[command(group(clap::ArgGroup::new("film_grain_mode").multiple(true).args(["film_grain", "denoise_noise_level"])))]
 pub(crate) struct EncodeArgs {
     /// Input Y4M file, or `-` for standard input.
     input: PathBuf,
@@ -93,6 +94,25 @@ pub(crate) struct EncodeArgs {
     /// (`single_picture_header_flag = 1`) and reads no other frame.
     #[arg(long)]
     still: bool,
+    /// Decoder model: signals the Annex E decoder model with a removal time
+    /// per decoded frame. Needs `--level` other than `max`, `--timing-info`,
+    /// and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms.
+    #[arg(long)]
+    decoder_model: bool,
+    /// Embedded quality layers per temporal unit: `1` (default, single layer)
+    /// or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+).
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    embedded_layers: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the
+    /// OBU header extension on base-layer OBUs; `1..=30` tags every coded
+    /// extended-layer OBU with the 2-byte extension header.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    extended_layer: u8,
+    /// Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`)
+    /// `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit;
+    /// off by default.
+    #[arg(long)]
+    atlas: bool,
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
@@ -149,10 +169,28 @@ pub(crate) struct EncodeArgs {
     tier: TierArg,
     /// Film grain: each key frame codes a grain model fitted to the noise of
     /// its source, and every output frame applies it at decode; off by
-    /// default. The encoder does not denoise, so the stats PSNR does not
-    /// include the grain.
+    /// default. Without `--denoise-noise-level`, the encoder does not denoise,
+    /// so the stats PSNR does not include the grain.
     #[arg(long)]
     film_grain: bool,
+    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off):
+    /// denoises each input frame before coding, enables film grain synthesis,
+    /// and fits the film grain model to the removed noise residual.
+    #[arg(long, value_name = "N")]
+    denoise_noise_level: Option<u8>,
+    /// Luma block size of film grain synthesis: `16` (default) or `32`;
+    /// requires `--film-grain` or `--denoise-noise-level`.
+    #[arg(long, value_enum, requires = "film_grain_mode")]
+    film_grain_block_size: Option<FilmGrainBlockSizeArg>,
+    /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`);
+    /// requires `--film-grain` or `--denoise-noise-level`, off by default.
+    #[arg(long, requires = "film_grain_mode")]
+    film_grain_overlap: bool,
+    /// Update film grain model slots (`fgm_id` 0..7) per output frame across a
+    /// GOP, reusing matching slots; requires `--film-grain` or
+    /// `--denoise-noise-level`, off by default.
+    #[arg(long, requires = "film_grain_mode", conflicts_with = "still")]
+    film_grain_update: bool,
     /// CBR filler: a temporal unit that would overflow the decoder buffer
     /// ends with a padding OBU of the overflow, so the stream keeps the
     /// target bitrate. Only with `--rc cbr`; off by default.
@@ -333,6 +371,15 @@ fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
         .ok_or_else(|| format!("`{value}` is not CLL,FALL"))
 }
 
+/// Luma block sizes of `splot encode --film-grain-block-size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FilmGrainBlockSizeArg {
+    #[value(name = "16")]
+    Size16,
+    #[value(name = "32")]
+    Size32,
+}
+
 /// Ranges of `splot encode --color-range`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ColorRangeArg {
@@ -477,6 +524,27 @@ impl EncodeArgs {
 /// Returns an error for unreadable or malformed input, an unsupported input
 /// format or setting, an encoder failure, or an output write failure.
 pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
+    if let Some(level) = args.denoise_noise_level
+        && level > Config::MAX_DENOISE_NOISE_LEVEL
+    {
+        bail!(
+            "denoise_noise_level {level} is outside 0..={}",
+            Config::MAX_DENOISE_NOISE_LEVEL
+        );
+    }
+    let denoise_active = args.denoise_noise_level.is_some_and(|level| level > 0);
+    if args.lossless && denoise_active {
+        bail!("--lossless cannot be used with --denoise-noise-level > 0");
+    }
+    if !(args.film_grain || denoise_active)
+        && (args.film_grain_block_size.is_some()
+            || args.film_grain_overlap
+            || args.film_grain_update)
+    {
+        bail!(
+            "--film-grain-block-size, --film-grain-overlap and --film-grain-update require --film-grain or --denoise-noise-level > 0"
+        );
+    }
     if args.rc != Some(RcMode::Cbr)
         && args.max_bitrate.is_none()
         && (args.buffer.is_some() || args.initial_buffer.is_some())
@@ -576,6 +644,9 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.resize_denominator = args.resize_denominator;
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
+    config.embedded_layers = args.embedded_layers;
+    config.extended_layer = args.extended_layer;
+    config.atlas = args.atlas;
     config.level = args.level.0;
     config.tier = match args.tier {
         TierArg::Auto => None,
@@ -583,6 +654,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         TierArg::High => Some(Tier::High),
     };
     config.film_grain = args.film_grain;
+    config.denoise_noise_level = args.denoise_noise_level.unwrap_or(0);
+    config.film_grain_block_size = match args.film_grain_block_size {
+        Some(FilmGrainBlockSizeArg::Size32) => FilmGrainBlockSize::Size32,
+        Some(FilmGrainBlockSizeArg::Size16) | None => FilmGrainBlockSize::Size16,
+    };
+    config.film_grain_overlap = args.film_grain_overlap;
+    config.film_grain_update = args.film_grain_update;
     config.cbr_padding = args.cbr_padding;
     config.tune = match args.tune {
         TuneArg::Psnr => Tune::Psnr,
@@ -592,11 +670,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.fast_decode = args.fast_decode;
     config.multi_frame_header = args.multi_frame_header;
     config.single_picture = args.still;
+    config.decoder_model = args.decoder_model;
     let ivf = args.output_format == OutputFormat::Ivf;
     if ivf && (u16::try_from(header.width).is_err() || u16::try_from(header.height).is_err()) {
         bail!("IVF output supports at most 65535 samples per side");
     }
     if args.two_pass {
+        config.validate().context("failed to create the encoder")?;
         config.first_pass = first_pass(args, &config)?;
     }
     let mut encoder = Encoder::new(config.clone()).context("failed to create the encoder")?;

@@ -92,6 +92,22 @@ pub struct QuantizerMatrixObu {
 }
 
 impl QuantizerMatrixObu {
+    /// Builds a `QuantizerMatrixObu`, deriving `num_planes` from
+    /// `chroma_info_present` (`3` if true, `1` if false, AV2 § 5.13).
+    #[must_use]
+    pub const fn new(
+        qm_bit_map: u16,
+        chroma_info_present: bool,
+        levels: Vec<QuantizerMatrixLevel>,
+    ) -> Self {
+        Self {
+            qm_bit_map,
+            chroma_info_present,
+            num_planes: if chroma_info_present { 3 } else { 1 },
+            levels,
+        }
+    }
+
     /// Returns `true` for the reset/default OBU (`qm_bit_map == 0`, § 6.12).
     #[must_use]
     pub const fn is_reset(&self) -> bool {
@@ -114,6 +130,28 @@ pub struct QuantizerMatrixLevel {
     pub matrices: Option<Vec<UserDefinedQmTransform>>,
 }
 
+impl QuantizerMatrixLevel {
+    /// Builds a default-matrix level (`qm_is_default_flag = 1`, AV2 § 5.13).
+    #[must_use]
+    pub const fn default_level(level: u8) -> Self {
+        Self {
+            level,
+            is_default: true,
+            matrices: None,
+        }
+    }
+
+    /// Builds a user-defined level (`qm_is_default_flag = 0`, AV2 § 5.13).
+    #[must_use]
+    pub const fn user_defined(level: u8, matrices: Vec<UserDefinedQmTransform>) -> Self {
+        Self {
+            level,
+            is_default: false,
+            matrices: Some(matrices),
+        }
+    }
+}
+
 /// One fundamental-transform matrix set within a user-defined quantizer-matrix level
 /// (AV2 v1.0.0 § 5.4.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +161,14 @@ pub struct UserDefinedQmTransform {
     pub transform: FundamentalQmTransform,
     /// One plane per `numPlanes`, in plane order (`Y`, then `U`, then `V`).
     pub planes: Vec<UserDefinedQmPlane>,
+}
+
+impl UserDefinedQmTransform {
+    /// Builds a fundamental-transform matrix set for `transform` and `planes`.
+    #[must_use]
+    pub const fn new(transform: FundamentalQmTransform, planes: Vec<UserDefinedQmPlane>) -> Self {
+        Self { transform, planes }
+    }
 }
 
 /// A single user-defined quantizer matrix plane (AV2 v1.0.0 § 5.4.11).
@@ -137,6 +183,18 @@ pub struct UserDefinedQmPlane {
     /// Coefficients are in `1..=255`; a `quant2 == 0` result triggers coefficient
     /// repeat (the last value is replicated to the end) rather than a stored `0`.
     pub values: Vec<u8>,
+}
+
+impl UserDefinedQmPlane {
+    /// Builds a user-defined quantizer matrix plane with row-major `values`.
+    #[must_use]
+    pub const fn new(width: u8, height: u8, values: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            values,
+        }
+    }
 }
 
 /// Parses a `quantizer_matrix_obu()` (AV2 v1.0.0 § 5.13).

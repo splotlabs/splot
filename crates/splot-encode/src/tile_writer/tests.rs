@@ -95,6 +95,7 @@ impl Case {
                 global_motion: false,
                 long_term_frame_id_bits: 0,
                 num_ref_frames: None,
+                order_hint_bits: None,
                 explicit_ref_frame_map: false,
                 implicit_output: false,
                 profile: None,
@@ -113,7 +114,12 @@ impl Case {
                 interintra: false,
                 bawp: false,
                 crop: None,
+                initial_display_delay_minus_1: None,
+                num_units_in_decoding_tick: None,
+                decoder_model_info: None,
                 max_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+                max_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+                seq_lcr_id: splot_core::headers::sequence::LcrId::from_bits(0),
             },
             max_level: 12,
             chroma: ChromaFormatIdc::Yuv420,
@@ -124,7 +130,7 @@ impl Case {
                 delta_q_res: None,
                 allow_intrabc: false,
                 allow_local_intrabc: false,
-                grain_seed: None,
+                film_grain: None,
                 disable_cdf_update: false,
                 disable_cross_frame_cdf_init: false,
                 choose_primary_ref_frame: false,
@@ -765,7 +771,15 @@ fn encode_case(
         assert!(writer.syntax().coded_segment_ids() > 0);
     }
     let (tile, recon) = writer.finish().unwrap();
-    let unit = encode_key_frame_temporal_unit(&seq, &core, true, (&[&tile], 1), &[]).unwrap();
+    let unit = encode_key_frame_temporal_unit(
+        &seq,
+        &core,
+        true,
+        (&[&tile], 1),
+        (&[], &[]),
+        splot_core::types::ExtendedLayerId::BASE,
+    )
+    .unwrap();
     (unit, recon, modes, coder.coverage)
 }
 
@@ -1753,7 +1767,15 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
         )
         .unwrap();
     let (tile, recon) = writer.finish().unwrap();
-    let unit = encode_key_frame_temporal_unit(&seq, &core, true, (&[&tile], 1), &[]).unwrap();
+    let unit = encode_key_frame_temporal_unit(
+        &seq,
+        &core,
+        true,
+        (&[&tile], 1),
+        (&[], &[]),
+        splot_core::types::ExtendedLayerId::BASE,
+    )
+    .unwrap();
     let view = recon.as_frame_ref();
     let expected = raw_bytes(
         [PlaneId::Y, PlaneId::U, PlaneId::V]

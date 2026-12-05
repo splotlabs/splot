@@ -76,6 +76,7 @@ mod rollback;
 mod segment;
 mod tcq;
 mod transform;
+mod user_qm;
 mod warp;
 
 pub use super::cdf::block_context::IntraYMode as IntraMode;
@@ -99,6 +100,7 @@ use rollback::{CdfJournal, CdfRow};
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
 pub use tcq::{TCQ_STATES, tcq_index, tcq_next_state, tcq_quantizer};
 pub use transform::{IST_SETS, Ist, TX_PARTITIONS, TxPartition};
+pub use user_qm::EncoderUserQm;
 pub use warp::{
     WARP_CANDIDATES, WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes, WarpOptions,
 };
@@ -647,6 +649,61 @@ pub fn recon_params(
     (tx_type, use_tcq, use_ddt): (TxType, bool, bool),
     (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
 ) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
+    recon_params_with_user_qm(
+        qindex,
+        plane,
+        (log2_width, log2_height),
+        (tx_type, use_tcq, use_ddt),
+        (bit_depth, qm, deltas),
+        None,
+    )
+}
+
+/// [`recon_params`] with optional § 5.13 / § 7.14.4 user-defined quantizer
+/// matrices `user_qm` ([`IntraTileSyntax::user_quant_matrices`]), scoped to
+/// the calling thread so parallel tile and wavefront workers stay isolated.
+///
+/// # Errors
+/// Returns [`EncoderSyntaxError::Rule`] for an invalid shape.
+pub fn recon_params_with_user_qm(
+    qindex: u32,
+    plane: PlaneId,
+    (log2_width, log2_height): (u32, u32),
+    (tx_type, use_tcq, use_ddt): (TxType, bool, bool),
+    (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
+    user_qm: Option<&EncoderUserQm>,
+) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
+    if let Some(user_qm) = user_qm {
+        return recon_params_with_user_qm_cold(
+            qindex,
+            plane,
+            (log2_width, log2_height),
+            (tx_type, use_tcq, use_ddt),
+            (bit_depth, qm, deltas),
+            user_qm,
+        );
+    }
+    block_recon_params(
+        qindex,
+        plane,
+        (log2_width, log2_height),
+        (tx_type as usize, use_tcq, use_ddt),
+        (bit_depth, qm, deltas),
+    )
+    .map_err(rule("recon parameters"))
+}
+
+#[cold]
+#[inline(never)]
+fn recon_params_with_user_qm_cold(
+    qindex: u32,
+    plane: PlaneId,
+    (log2_width, log2_height): (u32, u32),
+    (tx_type, use_tcq, use_ddt): (TxType, bool, bool),
+    (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
+    user_qm: &EncoderUserQm,
+) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
+    let _user_qm = EncoderUserQm::install_scope(Some(user_qm));
     block_recon_params(
         qindex,
         plane,
@@ -685,12 +742,29 @@ pub fn tile_ranges(core: &FrameHeaderCore, tile: usize) -> Result<(Range<usize>,
     ))
 }
 
-/// The state a frame starts from, shared by its tiles: the CDFs (§ 5.18.2)
-/// and, with `use_ref_frame_mvs`, the projected motion field (§ 7.9).
+/// The state a frame starts from, shared by its tiles: the CDFs (§ 5.18.2),
+/// the projected motion field (§ 7.9) with `use_ref_frame_mvs`, and any active
+/// § 5.13 user-defined quantizer matrices.
 #[derive(Clone)]
 pub struct FrameStart {
     cdfs: std::sync::Arc<FrameCdfSubset>,
     temporal: Option<std::sync::Arc<crate::prediction::inter::TemporalMvContext>>,
+    user_qm: Option<EncoderUserQm>,
+}
+
+impl FrameStart {
+    /// Returns a copy of this frame start with § 5.13 user-defined quantizer
+    /// matrices attached for every tile and wavefront worker of the frame.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn with_user_qm(&self, user_qm: Option<EncoderUserQm>) -> Self {
+        Self {
+            cdfs: std::sync::Arc::clone(&self.cdfs),
+            temporal: self.temporal.clone(),
+            user_qm,
+        }
+    }
 }
 
 /// The CDFs and § 7.22 motion records of a coded tile after its last leaf,
@@ -780,7 +854,8 @@ impl IntraTileSyntax {
         let (rows, cols) = tile_ranges(core, tile)?;
         let sb_size4 = frame.sb_size().num_4x4_wide();
         let chroma = seq.general.chroma_format_idc;
-        let tools = intra::IntraTools::new(seq, core, base_q_idx)?;
+        let mut tools = intra::IntraTools::new(seq, core, base_q_idx)?;
+        tools.user_qm.clone_from(&start.user_qm);
         let cdfs = start.cdfs.tile_copy();
         let journal = CdfJournal::new(&cdfs);
         let inter = inter::InterLeafState::new(

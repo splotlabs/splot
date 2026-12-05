@@ -163,7 +163,7 @@ const fn sign(coeff: i32) -> i32 {
 }
 
 /// Whether `coeff` at `pos` reaches the first nonzero reconstruction, half a step.
-fn reaches_half_step(block: &RdoqBlock, pos: usize, coeff: i32) -> bool {
+fn reaches_half_step(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> bool {
     let q2 = block.q2(pos);
     u64::from(coeff.unsigned_abs()) * 8 * u64::from(block.dq_denom) >= u64::from(q2)
 }
@@ -171,7 +171,7 @@ fn reaches_half_step(block: &RdoqBlock, pos: usize, coeff: i32) -> bool {
 /// Zero and the two levels around `coeff` at `pos` of each quantizer, with
 /// their distortions; [`MAX_DIST`] marks a missing even level. A level `q` of
 /// quantizer `z` reconstructs reconstruction index `2q - z` (§ 5.20.7.27).
-pub(crate) fn candidates(block: &RdoqBlock, pos: usize, coeff: i32) -> Candidates {
+pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candidates {
     let q2 = block.q2(pos);
     let below =
         u64::from(coeff.unsigned_abs()) * 8 * u64::from(block.dq_denom) / u64::from(q2.max(1));
@@ -249,7 +249,7 @@ impl TcqScratch {
 /// the block.
 pub(crate) fn tcq<R: CoeffRates + ?Sized>(
     kernels: &dyn EncoderKernels,
-    block: &RdoqBlock,
+    block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, scratch): (&mut R, &mut TcqScratch),
     lambda_q8: u64,
