@@ -79,7 +79,7 @@ fn encode_ippp_with_recon(
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(u32, u32)>) {
     let [normal, screen] = config.validated_presets(|_, _| {}).unwrap();
     let mut coder =
-        IntraFrameCoder::from_presets(config, &normal, normal.screen_detect.then_some(&screen))
+        IntraFrameCoder::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
             .unwrap();
     let mut planner = GopPlanner::new(config.keyint, 1);
     let mut units = Vec::new();
