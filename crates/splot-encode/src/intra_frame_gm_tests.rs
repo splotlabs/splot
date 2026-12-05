@@ -128,6 +128,7 @@ struct Counting {
     bit_depth: BitDepth,
     recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
     global_frames: Arc<Mutex<(usize, usize, usize)>>,
+    tip_outputs: Arc<Mutex<std::collections::BTreeSet<u64>>>,
 }
 
 impl FrameCoder for Counting {
@@ -139,6 +140,9 @@ impl FrameCoder for Counting {
                 .lock()
                 .unwrap()
                 .insert(plan.display_index, recon);
+            if frame.tip_output.is_some() {
+                self.tip_outputs.lock().unwrap().insert(plan.display_index);
+            }
             let tail = frame
                 .reference
                 .as_ref()
@@ -209,13 +213,34 @@ fn estimated_stream(
     estimated_stream_with(case, global_motion, threads, &[])
 }
 
+/// Result of encoding an estimated global-motion test stream.
+struct EstimatedStream {
+    units: Vec<u8>,
+    recons: BTreeMap<u64, Vec<u8>>,
+    counts: (usize, usize, usize),
+    tip_outputs: std::collections::BTreeSet<u64>,
+}
+
 /// [`estimated_stream`] with extra `preset_overrides` appended.
 fn estimated_stream_with(
+    case: (u32, u32, u8, u16),
+    global_motion: (u8, bool),
+    threads: usize,
+    extra: &[(&str, &str)],
+) -> (Vec<u8>, Vec<u8>, (usize, usize, usize)) {
+    let stream = estimated_stream_frames(case, global_motion, threads, extra);
+    let expected = stream.recons.into_values().flatten().collect();
+    (stream.units, expected, stream.counts)
+}
+
+/// [`estimated_stream_with`] keeping each displayed frame's reconstruction by
+/// display index and the display indices coded as `TIP_FRAME_AS_OUTPUT`.
+fn estimated_stream_frames(
     (width, height, preset, qp): (u32, u32, u8, u16),
     (level, predict): (u8, bool),
     threads: usize,
     extra: &[(&str, &str)],
-) -> (Vec<u8>, Vec<u8>, (usize, usize, usize)) {
+) -> EstimatedStream {
     let mut config = config(width, height, BitDepth::Eight, preset, qp);
     config.preset_overrides = vec![
         ("global_motion".to_owned(), level.to_string()),
@@ -226,12 +251,13 @@ fn estimated_stream_with(
         .preset_overrides
         .extend(extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
     config.threads = splot_parallel::ThreadCount::from(threads);
-    let (recons, global_frames) = (Arc::default(), Arc::default());
+    let (recons, global_frames, tip_outputs) = (Arc::default(), Arc::default(), Arc::default());
     let coder = Counting {
         coder: IntraFrameCoder::new(&config).unwrap(),
         bit_depth: config.bit_depth,
         recons: Arc::clone(&recons),
         global_frames: Arc::clone(&global_frames),
+        tip_outputs: Arc::clone(&tip_outputs),
     };
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
     let mut units = Vec::new();
@@ -247,9 +273,15 @@ fn estimated_stream_with(
             units.extend(packet.data);
         }
     }
-    let expected: Vec<u8> = recons.lock().unwrap().values().flatten().copied().collect();
+    let recons = recons.lock().unwrap().clone();
     let counts = *global_frames.lock().unwrap();
-    (units, expected, counts)
+    let tip_outputs = tip_outputs.lock().unwrap().clone();
+    EstimatedStream {
+        units,
+        recons,
+        counts,
+        tip_outputs,
+    }
 }
 
 /// The encoder with `global_motion = 1` estimates zoom models from its
@@ -337,23 +369,40 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 
 /// With `tip_output` enabled, `global_motion_predict` shrinks the coded header
 /// of a normal inter frame and can lower its RD cost below `TIP_FRAME_AS_OUTPUT`,
-/// keeping the normal frame (and its global-motion models and recon) while still
-/// decoding to the encoder recon.
+/// keeping the normal frame (and its global-motion models and recon) while leaving
+/// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
     let case = (160, 96, 6, 120);
-    let (_, plain_recon, plain_counts) = estimated_stream(case, (2, false), 1);
-    let (units, expected, counts) = estimated_stream(case, (2, true), 1);
-    assert!(counts.2 > 0 && plain_counts.2 == 0, "{counts:?}");
-    assert!(
-        counts.0 > plain_counts.0 && counts.1 > plain_counts.1,
-        "expected predict to keep a normal frame over TIP_FRAME_AS_OUTPUT: plain={plain_counts:?} predict={counts:?}"
+    let plain = estimated_stream_frames(case, (2, false), 1, &[]);
+    let predict = estimated_stream_frames(case, (2, true), 1, &[]);
+    assert_eq!(plain.counts, (6, 16, 0));
+    assert_eq!(predict.counts, (7, 20, 6));
+    let switched: Vec<u64> = plain
+        .tip_outputs
+        .difference(&predict.tip_outputs)
+        .copied()
+        .collect();
+    assert_eq!(switched, vec![4]);
+    assert!(predict.tip_outputs.is_subset(&plain.tip_outputs));
+    assert_eq!(
+        predict.recons.keys().copied().collect::<Vec<_>>(),
+        plain.recons.keys().copied().collect::<Vec<_>>()
     );
-    assert!(
-        expected != plain_recon,
-        "keeping the normal frame over TIP_FRAME_AS_OUTPUT should change its recon"
+    let changed: Vec<u64> = predict
+        .recons
+        .iter()
+        .filter_map(|(&index, samples)| {
+            (plain.recons.get(&index) != Some(samples)).then_some(index)
+        })
+        .collect();
+    assert_eq!(changed, vec![4]);
+    let expected: Vec<u8> = predict.recons.into_values().flatten().collect();
+    assert_same_samples(
+        &decode(&predict.units),
+        &expected,
+        "predict with tip_output",
     );
-    assert_same_samples(&decode(&units), &expected, "predict with tip_output");
 }
 
 /// A mini-GOP zooming stream whose compound leaves code `GLOBAL_GLOBALMV`
