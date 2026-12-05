@@ -22,11 +22,25 @@ fn lossless_stream(
 /// [`lossless_stream`] of the frames that `content` makes.
 fn lossless_stream_of(
     content: fn(&Config, u32) -> SourceFrame,
-    (chroma, bit_depth, preset, intra_only): (PixelFormat, BitDepth, u8, u8),
+    case: (PixelFormat, BitDepth, u8, u8),
     threads: usize,
     frames: u32,
     overrides: &[(&str, &str)],
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let (units, source, _) =
+        lossless_stream_traced(content, case, threads, frames, overrides, false);
+    (units, source)
+}
+
+/// Like [`lossless_stream_of`], optionally capturing committed block decisions.
+fn lossless_stream_traced(
+    content: fn(&Config, u32) -> SourceFrame,
+    (chroma, bit_depth, preset, intra_only): (PixelFormat, BitDepth, u8, u8),
+    threads: usize,
+    frames: u32,
+    overrides: &[(&str, &str)],
+    capture_trace: bool,
+) -> (Vec<Vec<u8>>, Vec<u8>, Option<crate::trace::DecisionTrace>) {
     let mut config = config(96, 72, bit_depth, preset, 0);
     config.chroma = chroma;
     config.keyint = core::num::NonZeroU32::new(6).unwrap();
@@ -40,6 +54,12 @@ fn lossless_stream_of(
             .push((name.to_owned(), value.to_owned()));
     }
     let mut encoder = Encoder::new(config.clone()).unwrap();
+    if capture_trace {
+        encoder.start_decision_trace(
+            crate::trace::DecisionTraceRequest::new(0..u64::from(frames), usize::MAX, usize::MAX)
+                .with_kind(crate::trace::DecisionKind::CommittedBlocks),
+        );
+    }
     let mut source = Vec::new();
     for index in 0..frames {
         let frame = content(&config, index);
@@ -53,7 +73,8 @@ fn lossless_stream_of(
     let units = core::iter::from_fn(|| encoder.receive_packet().unwrap())
         .map(|packet| packet.data)
         .collect();
-    (units, source)
+    let trace = encoder.take_decision_trace();
+    (units, source, trace)
 }
 
 const CASES: [(PixelFormat, BitDepth, u8, u8); 5] = [
@@ -226,6 +247,74 @@ fn lossless_fsc_large_transforms_decode_to_the_source() {
             let [_, large, _] = crate::tile_writer::LOSSLESS_FSC_CODED.get();
             assert!(large > 0, "{name}: no lossless_tx_size = 1 FSC leaf");
             assert_same_samples(&decode(&units.concat()), &source, &name);
+        }
+    }
+}
+
+/// Resets `FORCE_LOSSLESS_FSC` on drop so an assertion failure cannot leak
+/// thread-local state into another test.
+struct ResetForceLosslessFsc;
+
+impl Drop for ResetForceLosslessFsc {
+    fn drop(&mut self) {
+        crate::mode_decision::FORCE_LOSSLESS_FSC.set(false);
+    }
+}
+
+/// Counts committed chroma-bearing intra leaves that keep
+/// `lossless_tx_size = 1` with non-DPCM chroma.
+fn count_chroma_lossless_tx_size(trace: &crate::trace::DecisionTrace) -> usize {
+    trace
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                crate::trace::DecisionEvent::Committed(crate::trace::CommittedNode {
+                    block,
+                    data: crate::trace::CommittedData::Block(crate::trace::LeafCandidate {
+                        prediction: crate::trace::LeafPrediction::Intra { modes, dpcm },
+                        lossless_tx_size: true,
+                        ..
+                    }),
+                }) if block.tree == crate::trace::BlockEvidenceTree::Shared
+                    && block.coded.width() >= 8
+                    && block.coded.height() >= 8
+                    && modes.fsc
+                    && !dpcm.uv
+            )
+        })
+        .count()
+}
+
+/// Chroma-bearing lossless intra leaves (`sdp = 0`, `lossless_fsc = 2`) keep
+/// `lossless_tx_size = 1` across `intra_choice`'s non-DPCM chroma shortlist;
+/// streams decode bit-exact to source and match on 1, 2 and 8 threads.
+#[test]
+fn lossless_fsc_chroma_shortlist_preserves_lossless_tx_size() {
+    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    for case in [CASES[0], CASES[1], CASES[3]] {
+        let name = format!("{case:?} {overrides:?}");
+        let (forced_units, forced_source, forced_trace) = {
+            let _reset = ResetForceLosslessFsc;
+            crate::mode_decision::FORCE_LOSSLESS_FSC.set(true);
+            lossless_stream_traced(TEXT, case, 1, 2, overrides, true)
+        };
+        assert!(
+            count_chroma_lossless_tx_size(forced_trace.as_ref().unwrap()) > 0,
+            "{name}: chroma shortlist dropped lossless_tx_size under FORCE_LOSSLESS_FSC"
+        );
+        assert_same_samples(&decode(&forced_units.concat()), &forced_source, &name);
+
+        let (units, source, trace) = lossless_stream_traced(TEXT, case, 1, 4, overrides, true);
+        assert!(
+            count_chroma_lossless_tx_size(trace.as_ref().unwrap()) > 0,
+            "{name}: natural RD did not keep lossless_tx_size on chroma intra leaves"
+        );
+        assert_same_samples(&decode(&units.concat()), &source, &name);
+        for threads in [2, 8] {
+            let other = lossless_stream_of(TEXT, case, threads, 4, overrides).0;
+            assert_eq!(other, units, "{name} {threads}");
         }
     }
 }
@@ -404,4 +493,37 @@ fn avm_decodes_lossless_palette_to_the_source() {
 #[ignore = "needs SPLOT_AVM_DECODER"]
 fn avm_decodes_lossless_intrabc_to_the_source() {
     check_lossless_with_avm(TEXT, &INTRABC, "lossless-intrabc");
+}
+
+#[test]
+#[ignore = "needs SPLOT_AVM_DECODER"]
+fn avm_decodes_lossless_fsc_chroma_to_the_source() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    for case in [CASES[0], CASES[1], CASES[3]] {
+        let name = format!("{case:?} {overrides:?}");
+        let (forced_units, forced_source, forced_trace) = {
+            let _reset = ResetForceLosslessFsc;
+            crate::mode_decision::FORCE_LOSSLESS_FSC.set(true);
+            lossless_stream_traced(TEXT, case, 1, 2, overrides, true)
+        };
+        assert!(
+            count_chroma_lossless_tx_size(forced_trace.as_ref().unwrap()) > 0,
+            "{name}"
+        );
+        let avm_forced = avm_decode(
+            &avmdec,
+            &forced_units,
+            (96, 72),
+            case.1,
+            "fsc-chroma-forced",
+        );
+        assert_same_samples(&avm_forced, &forced_source, &name);
+
+        let (units, source) = lossless_stream_of(TEXT, case, 1, 4, overrides);
+        let avm = avm_decode(&avmdec, &units, (96, 72), case.1, "fsc-chroma");
+        assert_same_samples(&avm, &source, &name);
+    }
 }

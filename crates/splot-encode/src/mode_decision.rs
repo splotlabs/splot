@@ -1592,9 +1592,8 @@ impl TrialCoder<'_, '_> {
                 .shortlist(ranked)
                 .into_iter()
                 .map(|candidate| LeafChoice {
-                    tx_partition: choice.tx_partition,
-                    dpcm: choice.dpcm,
-                    ..candidate
+                    modes: candidate.modes,
+                    ..choice
                 })
                 .collect();
             self.push_dpcm(&mut chroma, choice, false);
