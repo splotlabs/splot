@@ -108,6 +108,8 @@ type WindowPlanes<'a, T> = (
     [Option<crate::filters::source::FramePlane<'a, T>>; 3],
 );
 
+type ExternalDeblocked<'a, T> = [Option<crate::filters::source::FramePlane<'a, T>>; 3];
+
 type LrBlockRanges = [core::ops::Range<usize>; 3];
 
 struct StripePlan {
@@ -511,8 +513,9 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     }
 
     /// Runs loop restoration alone over a workspace that already holds the
-    /// post-CDEF/CCSO frame while reading § 7.20.2 rows past each stripe (and
-    /// lossless samples) from `deblocked`.
+    /// post-CDEF/CCSO frame while reading § 7.20.2
+    /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) rows past each stripe
+    /// (and lossless samples) from `deblocked`.
     pub(crate) fn into_restored_frame(
         self,
         backend: splot_core::simd::SimdBackend,
@@ -718,7 +721,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
     fn run_inline_with(
         mut self,
         backend: splot_core::simd::SimdBackend,
-        external_deblocked: Option<[Option<crate::filters::source::FramePlane<'_, T>>; 3]>,
+        external_deblocked: Option<ExternalDeblocked<'_, T>>,
     ) -> Result<OwnedFilterFinish<T>> {
         while let Some(stripe) = self.deblock_next_stripe(backend)? {
             let setup = self
@@ -989,14 +992,15 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn finish_window_stripe(
         &self,
         backend: splot_core::simd::SimdBackend,
         stripe: usize,
         range: &(usize, usize),
-        window: &crate::filters::source::DeblockedWindow<T>,
-        external_deblocked: Option<[Option<crate::filters::source::FramePlane<'_, T>>; 3]>,
+        (window, external_deblocked): (
+            &crate::filters::source::DeblockedWindow<T>,
+            Option<ExternalDeblocked<'_, T>>,
+        ),
         (target, direct): (
             crate::pipeline::frame_progress::DirectStripeTarget<T>,
             crate::pipeline::frame_progress::DirectStripeLease<T>,
@@ -1008,8 +1012,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let frame = self.run_planes(
             backend,
             range,
-            &(planes, lower),
-            external_deblocked,
+            (&(planes, lower), external_deblocked),
             target,
             blocks,
             in_place,
@@ -1026,7 +1029,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         stripe: usize,
         frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
         window: &mut crate::filters::source::DeblockedWindow<T>,
-        external_deblocked: Option<[Option<crate::filters::source::FramePlane<'_, T>>; 3]>,
+        external_deblocked: Option<ExternalDeblocked<'_, T>>,
     ) -> Result<()> {
         let range = self
             .ready_stripe(stripe, frame.final_luma_rows())?
@@ -1048,8 +1051,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             backend,
             stripe,
             range,
-            window,
-            external_deblocked,
+            (window, external_deblocked),
             (target, direct),
             (plan.blocks, plan.in_place),
         )
@@ -1091,8 +1093,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 backend,
                 stripe,
                 range,
-                window,
-                None,
+                (window, None),
                 (target, direct),
                 (plan.blocks, plan.in_place),
             )
@@ -1398,13 +1399,14 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         [chroma && luma, chroma, luma && !chroma]
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn run_planes(
         &self,
         backend: splot_core::simd::SimdBackend,
         &(start, end): &(usize, usize),
-        &(deblocked, lower): &WindowPlanes<'_, T>,
-        external_deblocked: Option<[Option<crate::filters::source::FramePlane<'_, T>>; 3]>,
+        (&(deblocked, lower), external_deblocked): (
+            &WindowPlanes<'_, T>,
+            Option<ExternalDeblocked<'_, T>>,
+        ),
         mut target: crate::pipeline::frame_progress::DirectStripeTarget<T>,
         blocks: LrBlockRanges,
         [all_in_place, chroma_in_place, luma_in_place]: [bool; 3],

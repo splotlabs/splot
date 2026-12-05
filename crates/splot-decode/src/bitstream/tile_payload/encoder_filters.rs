@@ -15,7 +15,8 @@
 //!   [`CcsoGrid`] the frame's CCSO unit grid.
 //! - [`apply_loop_filters`] runs the decoder's own § 7.2 filter chain on a frame,
 //!   and [`apply_loop_restoration`] runs loop restoration alone on a
-//!   `(deblocked, post-CDEF/CCSO)` pair (§ 7.20.2).
+//!   `(deblocked, post-CDEF/CCSO)` pair (§ 7.20.2,
+//!   `docs/spec/av2/1.0.0/07-decoding-process.md`).
 //! - [`GdfBlockMap`](super::GdfBlockMap) is the tile's `use_gdf` state of
 //!   § 5.20.10.3, and [`GdfGrid`](super::GdfGrid) the frame's GDF unit grid.
 //! - [`merge_tiles`] puts the tiles of a frame, each coded by its own facade,
@@ -761,7 +762,8 @@ pub fn apply_loop_filters(
     .map_err(rule("loop filters"))
 }
 
-/// The § 7.20.2 source frames of [`apply_loop_restoration`].
+/// The § 7.20.2 (`docs/spec/av2/1.0.0/07-decoding-process.md`) source frames
+/// of [`apply_loop_restoration`].
 #[derive(Clone, Copy)]
 pub struct RestorationSources<'a> {
     /// Deblocked frame read for the two rows past each restoration stripe and
@@ -771,7 +773,8 @@ pub struct RestorationSources<'a> {
     pub filtered: &'a DecodedFrame<u16>,
 }
 
-/// Runs the decoder's loop restoration (§ 7.20) alone on `sources.filtered`,
+/// Runs the decoder's loop restoration (§ 7.20,
+/// `docs/spec/av2/1.0.0/07-decoding-process.md`) alone on `sources.filtered`,
 /// the CDEF and CCSO output, while taking the § 7.20.2 source samples past
 /// each restoration stripe (and any lossless samples) from `sources.deblocked`.
 ///

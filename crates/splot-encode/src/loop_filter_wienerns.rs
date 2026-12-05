@@ -235,7 +235,7 @@ impl Search<'_> {
     /// restoration off returns no units. The deblocking, CDEF and CCSO
     /// output is filtered once; each candidate runs the decoder's restoration
     /// alone on it while reading the two rows past each stripe from `pre_cdef`
-    /// (§ 7.20.2).
+    /// (§ 7.20.2, `docs/spec/av2/1.0.0/07-decoding-process.md`).
     pub(super) fn restoration_rd(
         &self,
         pc: &FrameFilterParams,
@@ -574,7 +574,8 @@ impl Search<'_> {
     }
 
     /// `sources.cdef` restored alone by the decoder with the restoration of
-    /// `params` on the units of `lr_on`, reading § 7.20.2 stripe borders from
+    /// `params` on the units of `lr_on`, reading § 7.20.2
+    /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) stripe borders from
     /// `sources.curr`.
     fn restored(
         &self,
