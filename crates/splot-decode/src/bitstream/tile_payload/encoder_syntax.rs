@@ -708,7 +708,11 @@ pub fn recon_params_for_segment(
     user_qm: Option<&EncoderUserQm>,
     segment_id: u8,
 ) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
-    if user_qm.is_some() || segment_id != 0 {
+    let seg = usize::from(segment_id);
+    if seg >= splot_core::segment::MAX_SEGMENTS {
+        return Err(EncoderSyntaxError::Unsupported("segment id"));
+    }
+    if user_qm.is_some() || seg != 0 {
         return recon_params_for_segment_cold(
             qindex,
             plane,
@@ -716,7 +720,7 @@ pub fn recon_params_for_segment(
             (tx_type, use_tcq, use_ddt),
             (bit_depth, qm, deltas),
             user_qm,
-            usize::from(segment_id),
+            seg,
         );
     }
     block_recon_params(

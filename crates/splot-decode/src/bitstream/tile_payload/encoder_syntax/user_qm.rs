@@ -350,5 +350,17 @@ mod tests {
         assert_eq!(level_for(14, PlaneId::V, (3, 2)), Some(13));
         assert_eq!(level_for(14, PlaneId::Y, (4, 4)), Some(4));
         assert_eq!(level_for(3, PlaneId::U, (4, 3)), Some(5));
+        assert!(
+            super::super::recon_params_for_segment(
+                120,
+                PlaneId::Y,
+                (3, 3),
+                (TxType::DctDct, false, false),
+                (BitDepth::Eight, Some(qm_levels), QuantizerDeltas::default()),
+                None,
+                16,
+            )
+            .is_err()
+        );
     }
 }
