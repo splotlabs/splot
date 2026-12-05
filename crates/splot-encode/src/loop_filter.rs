@@ -373,6 +373,8 @@ pub(crate) struct FirstPass {
     /// The state the frame starts from, which the filter pass starts from too.
     pub(crate) start: FrameStart,
     pub(crate) tiles: Vec<CodedTile>,
+    /// Per-tile `bru_tile_active` flags of a `use_bru == 1` frame; `None` without BRU.
+    pub(crate) bru_tile_active: Option<Vec<bool>>,
 }
 
 /// A coded frame: its header, its filters, its tiles and their final CDFs,
@@ -457,6 +459,9 @@ pub(crate) fn finish_frame(
         .enumerate()
         .map(|(tile, decisions)| {
             let mut writer = KeyFrameTileWriter::with_start(seq, &core, refs, &pass.start, tile)?;
+            if let Some(ref actives) = pass.bru_tile_active {
+                writer.set_bru_tile_active(actives.get(tile).copied());
+            }
             writer.set_filter_syntax(syntax.clone());
             Ok((writer, decisions))
         })

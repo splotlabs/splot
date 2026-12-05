@@ -350,6 +350,11 @@ pub struct Config {
     /// temporal delimiter and before the coded extended layer unit. Off by
     /// default.
     pub atlas: bool,
+    /// Backward reference update (`enable_bru`, § 5.4.6, § 5.18.2, § 7.2):
+    /// allows inter frames in low-delay IPPP coding to update a reference slot
+    /// in place, copying unchanged frames (`bru_inactive = 1`) or unchanged
+    /// superblocks (`BRU_INACTIVE` / `BRU_SUPPORT`). Off by default.
+    pub bru: bool,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
     /// budget over the frames in proportion to them. Empty (the default) is
@@ -430,6 +435,7 @@ impl Config {
             embedded_layers: 1,
             extended_layer: 0,
             atlas: false,
+            bru: false,
         }
     }
 
@@ -446,7 +452,7 @@ impl Config {
     /// [`Error::SinglePictureWith`], [`Error::DecoderModelWith`],
     /// [`Error::InvalidEmbeddedLayers`], [`Error::EmbeddedLayersWith`],
     /// [`Error::InvalidExtendedLayer`], [`Error::AtlasWith`],
-    /// [`Error::PaddingWithoutCbr`],
+    /// [`Error::BruWith`], [`Error::PaddingWithoutCbr`],
     /// [`Error::InvalidDenoiseNoiseLevel`],
     /// [`Error::FilmGrainOptionWithoutFilmGrain`],
     /// [`Error::KeyintWithTemporalLayers`] or
@@ -534,6 +540,9 @@ impl Config {
             return Err(Error::AtlasWith {
                 what: "extended_layer above 0 (single-stream atlas targets extended layer 0)",
             });
+        }
+        if let Some(what) = self.bru_refusal(&rows) {
+            return Err(Error::BruWith { what });
         }
         if self.keyint.get() > MAX_TEMPORAL_LAYER_KEYINT
             && rows.iter().any(|row| row.max_tlayer_id > 0)
@@ -768,6 +777,42 @@ impl Config {
         })
     }
 
+    /// Why [`Self::bru`] cannot code this configuration with `rows` (§ 6.18.2).
+    fn bru_refusal(&self, rows: &[PresetParams; 2]) -> Option<&'static str> {
+        if !self.bru {
+            return None;
+        }
+        let bitrate_rc = matches!(
+            self.rate_control,
+            RateControlMode::Vbr { .. }
+                | RateControlMode::Cbr { .. }
+                | RateControlMode::CappedCrf { .. }
+        );
+        Some(if self.single_picture {
+            "single_picture (no inter frames, § 5.4.1)"
+        } else if self.embedded_layers > 1 {
+            "embedded_layers above 1 (requires single-layer immediate output, § 6.18.2)"
+        } else if self.keyint.get() == 1 {
+            "keyint 1 (all-intra has no inter frames to update)"
+        } else if rows.iter().any(|row| row.mini_gop_size > 1)
+            || (bitrate_rc && rows.iter().any(|row| row.bitrate_mini_gop_size > 1))
+        {
+            "mini_gop_size above 1 (BRU requires low-delay IPPP coding, § 6.18.2)"
+        } else if rows.iter().any(|row| row.max_tlayer_id > 0) {
+            "max_tlayer_id above 0"
+        } else if rows.iter().any(|row| row.open_loop_key > 0) {
+            "open_loop_key"
+        } else if rows.iter().any(|row| row.switch_frames > 0) {
+            "switch_frames"
+        } else if rows.iter().any(|row| row.implicit_output) {
+            "implicit_output"
+        } else if rows.iter().any(|row| row.sef_repeat) {
+            "sef_repeat"
+        } else {
+            return None;
+        })
+    }
+
     /// The configuration of the coded frames: the frame size after
     /// [`Self::resize_denominator`], which it clears. A denominator outside
     /// [`Self::RESIZE_DENOMINATORS`], which [`Self::validate`] rejects, keeps
@@ -828,6 +873,7 @@ impl Config {
         first.embedded_layers = 1;
         first.extended_layer = 0;
         first.atlas = false;
+        first.bru = false;
         first.first_pass = Vec::new();
         first.preset_overrides.push((
             "mini_gop_size".to_owned(),

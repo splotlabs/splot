@@ -1502,7 +1502,7 @@ pub(crate) fn bru_inactive_frame(core: &FrameHeaderCore) -> bool {
 }
 
 /// The reference slot `ref_frame_idx[ bru_ref ]` of a `use_bru == 1` frame.
-fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
+pub(crate) fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
     let inter = core.inter.as_ref()?;
     let bru_ref = usize::try_from(inter.bru_ref?).ok()?;
     inter.ref_frame_idx.get(bru_ref).copied()
@@ -2424,7 +2424,7 @@ pub(crate) fn effective_quantizer_deltas(
 
 mod bawp;
 mod block;
-mod bridge;
+pub(crate) mod bridge;
 mod compound;
 pub(crate) mod cross_frame;
 mod find_mv_stack;
@@ -2455,6 +2455,7 @@ pub(crate) use block::{
 };
 pub use compound::CompoundMode;
 use cross_frame::{ResolvedCdfLoad, resolve_cdf_load};
+pub(crate) use find_mv_stack::reference_order_hints;
 pub(crate) use find_mv_stack::{
     FixedStack, MotionFieldLayout, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalMotionBlock, TemporalMotionField, TemporalMvContext,

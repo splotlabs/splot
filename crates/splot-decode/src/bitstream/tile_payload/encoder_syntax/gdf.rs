@@ -176,13 +176,31 @@ impl GdfFlags<'_> {
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frames differ in size, the frame
-/// has a lossless segment (whose samples GDF leaves alone), or a GDF stage
-/// rejects its inputs.
+/// has a lossless segment (whose samples GDF leaves alone), `core` has
+/// `use_bru == 1` (use [`gdf_errors_with_recorder`] with a [`super::FilterRecorder`]
+/// so § 7.20.5 BRU gating is applied), or a GDF stage rejects its inputs.
 pub fn gdf_errors(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     (deblocked, cdef): (&DecodedFrame<u16>, &DecodedFrame<u16>),
     gdf: GdfFlags<'_>,
+) -> Result<(usize, Vec<i16>)> {
+    gdf_errors_with_recorder(seq, core, (deblocked, cdef), gdf, None)
+}
+
+/// Like [`gdf_errors`], applying § 7.20.5 BRU superblock gating from
+/// `recorder` when `core` has `use_bru == 1`.
+///
+/// # Errors
+/// Returns [`EncoderSyntaxError`] for the same conditions as [`gdf_errors`],
+/// when `core` has `use_bru == 1` without a `recorder`, or when recorded BRU
+/// superblock modes fail § 7.2 validation.
+pub fn gdf_errors_with_recorder(
+    seq: &SequenceHeader,
+    core: &FrameHeaderCore,
+    (deblocked, cdef): (&DecodedFrame<u16>, &DecodedFrame<u16>),
+    gdf: GdfFlags<'_>,
+    recorder: Option<&super::FilterRecorder>,
 ) -> Result<(usize, Vec<i16>)> {
     if core
         .lossless_info
@@ -192,6 +210,19 @@ pub fn gdf_errors(
             "GDF errors of a frame with a lossless segment",
         ));
     }
+    let bru_modes = match recorder {
+        Some(rec) => rec.bru_mode_map(seq, core)?,
+        None if core
+            .inter
+            .as_ref()
+            .is_some_and(|inter| inter.use_bru == Some(true)) =>
+        {
+            return Err(EncoderSyntaxError::Unsupported(
+                "GDF errors of a BRU frame without a FilterRecorder",
+            ));
+        }
+        None => None,
+    };
     let (grid, reference) = GdfFlags::decoder_inputs(Some(gdf), seq, core)?;
     let size = cdef.y().storage_size();
     let (width, height) = (size.width(), size.height());
@@ -239,6 +270,7 @@ pub fn gdf_errors(
             cdef.bit_depth(),
             disable_across_tiles,
             reference,
+            bru_modes.as_deref(),
         )
         .map_err(rule("GDF"))?;
         for (error, &sample) in errors[rows].iter_mut().zip(output.samples()) {

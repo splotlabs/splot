@@ -4,8 +4,8 @@
 //! Coding decisions of one superblock, the input of the key-frame tile writer.
 
 pub(crate) use splot_decode::encoder_syntax::{
-    CompoundMode, CompoundModes, CompoundType, InterMode, InterModes, InterPrediction, IntraMode,
-    IntraModes, IntrabcModes, Ist, MotionVector, Partition, TxPartition, TxType,
+    BruMode, CompoundMode, CompoundModes, CompoundType, InterMode, InterModes, InterPrediction,
+    IntraMode, IntraModes, IntrabcModes, Ist, MotionVector, Partition, TxPartition, TxType,
 };
 use splot_decode::encoder_syntax::{Dpcm, IntraTileSyntax, LeafBlock, Palette, TransformBlock};
 
@@ -34,6 +34,8 @@ pub(crate) struct SuperblockDecision {
     pub(crate) tree: PartitionTree,
     /// The segment its leaves code in a frame with segmentation.
     pub(crate) segment: Option<u8>,
+    /// The § 5.20.2.1 `bru_mode` of a `use_bru == 1` frame; `None` without BRU.
+    pub(crate) bru_mode: Option<BruMode>,
 }
 
 /// One `decode_partition` call: a coded leaf or a split into child calls.

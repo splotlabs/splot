@@ -232,6 +232,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         initial_display_delay_minus_1: None,
         num_units_in_decoding_tick: None,
         decoder_model_info: None,
+        bru: false,
         max_tlayer_id: TemporalLayerId::BASE,
         max_mlayer_id: EmbeddedLayerId::BASE,
         seq_lcr_id: LcrId::from_bits(1),

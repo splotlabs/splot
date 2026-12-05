@@ -207,4 +207,22 @@ impl IntraTileSyntax {
     pub(super) fn leaf_segment(&self) -> u8 {
         self.segments.as_ref().map_or(0, |segments| segments.leaf)
     }
+
+    /// § 5.20.5.2 `bru_mode_info()`: records `segment_id = 0` and clears
+    /// left/above segment prediction contexts for `leaf`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_bru_segment(&mut self, leaf: &LeafBlock) {
+        if let Some(segments) = &mut self.segments {
+            let n4w = leaf.frontier.b_size.num_4x4_wide();
+            let n4h = leaf.frontier.b_size.num_4x4_high();
+            segments
+                .ids
+                .record_block(leaf.row4(), leaf.col4(), n4w, n4h, 0);
+            segments
+                .ids
+                .record_predicted(leaf.row4(), leaf.col4(), n4w, n4h, false);
+            segments.leaf = 0;
+        }
+    }
 }
