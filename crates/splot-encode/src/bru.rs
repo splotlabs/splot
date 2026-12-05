@@ -50,7 +50,7 @@ pub(crate) fn prepare_bru_frame(
         plan,
         &coder.references,
         coder.slot0_source.as_ref(),
-        coder.superblock_grid(plan),
+        coder.superblock_grid(plan, source),
         (qindex, coder.bit_depth, coder.chroma),
     ) {
         BruFramePlan::Off => Ok(BruPrepared::Code {

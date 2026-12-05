@@ -142,7 +142,12 @@ fn check(
         return Err(refused("the level is reserved (Annex A.4 Table A.7)"));
     };
     let (width, height) = (u64::from(params.width), u64::from(params.height));
-    if width.min(height) < 16 {
+    if width.min(height) < 16
+        || config.resize_schedule.iter().any(|&d| {
+            let (w, h) = crate::config::scale_dimensions(config.width, config.height, d);
+            w.min(h) < 16
+        })
+    {
         return Err(refused("a frame under 16x16 holds only level 31"));
     }
     exceeded("FrameWidth", width, u64::from(frame.max_width))?;
