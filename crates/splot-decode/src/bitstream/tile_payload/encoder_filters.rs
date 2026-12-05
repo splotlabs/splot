@@ -761,34 +761,55 @@ pub fn apply_loop_filters(
     .map_err(rule("loop filters"))
 }
 
-/// Runs the decoder's loop restoration (§ 7.20) alone on `filtered`, the
-/// CDEF and CCSO output, while taking the § 7.20.2 source samples past each
-/// restoration stripe (and any lossless samples) from `deblocked`.
+/// The § 7.20.2 source frames of [`apply_loop_restoration`].
+#[derive(Clone, Copy)]
+pub struct RestorationSources<'a> {
+    /// Deblocked frame read for the two rows past each restoration stripe and
+    /// for lossless samples.
+    pub deblocked: &'a DecodedFrame<u16>,
+    /// Post-CDEF/CCSO frame read inside each restoration stripe.
+    pub filtered: &'a DecodedFrame<u16>,
+}
+
+/// Runs the decoder's loop restoration (§ 7.20) alone on `sources.filtered`,
+/// the CDEF and CCSO output, while taking the § 7.20.2 source samples past
+/// each restoration stripe (and any lossless samples) from `sources.deblocked`.
 ///
 /// # Errors
-/// Returns [`EncoderSyntaxError::Unsupported`] when `deblocked` and `filtered`
-/// differ in geometry, or [`EncoderSyntaxError::Rule`] when loop restoration
-/// rejects its inputs.
+/// Returns [`EncoderSyntaxError::Unsupported`] when `sources.deblocked` and
+/// `sources.filtered` differ in sample geometry, or [`EncoderSyntaxError::Rule`]
+/// when loop restoration rejects its inputs.
 pub fn apply_loop_restoration(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     recorder: &FilterRecorder,
-    (deblocked, filtered): (&DecodedFrame<u16>, &DecodedFrame<u16>),
+    sources: RestorationSources<'_>,
     lr_on: &[(LrUnit, LrUnitType)],
 ) -> Result<DecodedFrame<u16>> {
-    if deblocked.info() != filtered.info() {
+    let (a, b) = (sources.deblocked.info(), sources.filtered.info());
+    if a.bit_depth() != b.bit_depth()
+        || a.pixel_format() != b.pixel_format()
+        || a.coded_luma_size() != b.coded_luma_size()
+        || a.storage_luma_size() != b.storage_luma_size()
+    {
         return Err(EncoderSyntaxError::Unsupported(
             "restoration source frames differ in geometry",
         ));
     }
-    let (backend, sink) =
-        prepare_filter_sink(seq, core, recorder, filtered, (&[], &[], None), lr_on)?;
+    let (backend, sink) = prepare_filter_sink(
+        seq,
+        core,
+        recorder,
+        sources.filtered,
+        (&[], &[], None),
+        lr_on,
+    )?;
     sink.into_restored_frame(
         backend,
         core.clone(),
         seq.filter
             .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
-        deblocked,
+        sources.deblocked,
     )
     .and_then(|(restored, _)| {
         restored.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)

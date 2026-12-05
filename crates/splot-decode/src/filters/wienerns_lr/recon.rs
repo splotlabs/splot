@@ -520,7 +520,12 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         disable_loopfilters_across_tiles: bool,
         deblocked: &DecodedFrame<T>,
     ) -> FrozenFrame<T> {
-        if deblocked.info() != self.info {
+        let (a, b) = (deblocked.info(), self.info);
+        if a.bit_depth() != b.bit_depth()
+            || a.pixel_format() != b.pixel_format()
+            || a.coded_luma_size() != b.coded_luma_size()
+            || a.storage_luma_size() != b.storage_luma_size()
+        {
             return Err(lr_pipeline_state_error());
         }
         let mut external_deblocked = [None; 3];

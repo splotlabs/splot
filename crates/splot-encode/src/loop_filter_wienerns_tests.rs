@@ -603,9 +603,17 @@ fn candidates_restore_like_the_full_chain() {
             &lr_on,
         )
         .unwrap();
-        let candidate =
-            apply_loop_restoration(&seq, &full_core, &recorder, (&recon, &cdef_out), &lr_on)
-                .unwrap();
+        let candidate = apply_loop_restoration(
+            &seq,
+            &full_core,
+            &recorder,
+            RestorationSources {
+                deblocked: &recon,
+                filtered: &cdef_out,
+            },
+            &lr_on,
+        )
+        .unwrap();
         for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
             assert_eq!(
                 candidate.plane(plane).unwrap().samples(),
@@ -613,9 +621,17 @@ fn candidates_restore_like_the_full_chain() {
                 "{label} {plane:?}"
             );
         }
-        let approx =
-            apply_loop_restoration(&seq, &full_core, &recorder, (&cdef_out, &cdef_out), &lr_on)
-                .unwrap();
+        let approx = apply_loop_restoration(
+            &seq,
+            &full_core,
+            &recorder,
+            RestorationSources {
+                deblocked: &cdef_out,
+                filtered: &cdef_out,
+            },
+            &lr_on,
+        )
+        .unwrap();
         let target_plane = match label {
             "chroma_u_wiener_ns" => PlaneId::U,
             "chroma_v_wiener_ns" => PlaneId::V,

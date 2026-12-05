@@ -27,7 +27,7 @@ use splot_core::simd::SimdBackend;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_decode::encoder_syntax::{
-    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, WIENER_NS_CONFIG_UV,
+    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, RestorationSources, WIENER_NS_CONFIG_UV,
     WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, apply_loop_restoration, pc_wiener_cell_classes,
 };
 use splot_parallel::WorkerPool;
@@ -587,7 +587,10 @@ impl Search<'_> {
             self.seq,
             &core,
             self.recorder,
-            (sources.curr, sources.cdef),
+            RestorationSources {
+                deblocked: sources.curr,
+                filtered: sources.cdef,
+            },
             lr_on,
         )
         .map_err(coding("loop restoration"))
