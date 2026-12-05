@@ -22,8 +22,9 @@ use crate::headers::frame::{
     gdf_per_block_is_coded, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
 };
 use crate::headers::sequence::{
-    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, ProfileIdc,
-    SequenceDecoderModelInfo, SequenceHeader, SuperblockSize, Tier, parse_sequence_header,
+    BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, MAX_SEQ_NUM,
+    ProfileIdc, SequenceDecoderModelInfo, SequenceHeader, SuperblockSize, Tier,
+    parse_sequence_header,
 };
 use crate::headers::tile_group::TileGroupFraming;
 use crate::obu::{ObuHeader, ParsedObu};
@@ -292,6 +293,8 @@ pub struct EncoderToolFlags {
     /// `seq_decoder_model_info()` (§ 5.4.13); it needs
     /// [`Self::num_units_in_decoding_tick`].
     pub decoder_model_info: Option<SequenceDecoderModelInfo>,
+    /// `seq_header_id` (§ 5.4.1 / § 6.4.1), in `0..MAX_SEQ_NUM`.
+    pub seq_header_id: u8,
 }
 
 /// Stream-level inputs of [`build_encoder_sequence_header`].
@@ -470,14 +473,15 @@ impl Default for KeyFrameTxParams {
 }
 
 /// Writes `cur_mfh_id` (§ 5.18.2): `1` with `multi_frame_header`, else `0`
-/// followed by `seq_header_id_in_frame_header = 0`.
+/// followed by `seq_header_id_in_frame_header` from `seq`.
 pub(crate) fn write_mfh_reference(
     w: &mut BitWriter,
+    seq: &CoreSeqView,
     multi_frame_header: bool,
 ) -> Result<(), WriteError> {
     w.write_uvlc(u32::from(multi_frame_header))?; // cur_mfh_id
     if !multi_frame_header {
-        w.write_uvlc(0)?; // seq_header_id_in_frame_header
+        w.write_uvlc(u32::from(seq.seq_header_id.get()))?; // seq_header_id_in_frame_header
     }
     Ok(())
 }
@@ -709,8 +713,14 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
             tier: tools.tier,
         });
     }
+    if u32::from(tools.seq_header_id) >= MAX_SEQ_NUM {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "seq_header_id",
+        }
+        .into());
+    }
     let mut w = BitWriter::new();
-    w.write_uvlc(0)?; // seq_header_id
+    w.write_uvlc(u32::from(tools.seq_header_id))?; // seq_header_id
     w.write_bits(u32::from(profile.get()), 5)?;
     w.write_flag(single)?; // single_picture_header_flag
     w.write_bits(u32::from(level.get()), 5)?;
@@ -1172,7 +1182,7 @@ fn key_frame_header_bits(
     }
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     let mut w = BitWriter::new();
-    write_mfh_reference(&mut w, tx.multi_frame_header)?;
+    write_mfh_reference(&mut w, seq, tx.multi_frame_header)?;
     if tx.long_term_id_plus_1 >> seq.long_term_frame_id_bits != 0 {
         return Err(WriteError::NonCanonicalFrameHeader {
             what: "long_term_id_plus_1",

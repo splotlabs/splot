@@ -1892,3 +1892,77 @@ fn explicit_output_temporal_layers_validate_strict_and_select_operating_points()
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[test]
+fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
+    let (y4m, _) = synthetic_y4m(8, YUV420, 8);
+    let input = temp_input("y4m", &y4m);
+    let obu = temp_output("obu");
+    let ivf = temp_output("ivf");
+    let ivf_same = temp_output("ivf");
+    let raw = temp_output("yuv");
+    let [input_s, obu_s, ivf_s, ivf_same_s, raw_s] =
+        [&input, &obu, &ivf, &ivf_same, &raw].map(|p| p.to_str().unwrap());
+
+    let bad_ivf = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--output-format",
+        "ivf",
+        "--preset",
+        "10",
+        "--sequence-change",
+        "4:48x24",
+    ]);
+    assert!(!bad_ivf.status.success(), "{bad_ivf:?}");
+    let stderr = String::from_utf8_lossy(&bad_ivf.stderr);
+    assert!(stderr.contains("--output-format annexb"), "{stderr}");
+
+    let ok_ivf = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_same_s,
+        "--output-format",
+        "ivf",
+        "--preset",
+        "10",
+        "--sequence-change",
+        "4:72x24",
+    ]);
+    assert!(ok_ivf.status.success(), "{ok_ivf:?}");
+    let val_ivf = splot(&["validate", "--strict", ivf_same_s]);
+    assert!(val_ivf.status.success(), "strict validate ivf: {val_ivf:?}");
+
+    let encode = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--preset",
+        "10",
+        "--sequence-change",
+        "4:48x24",
+    ]);
+    assert!(encode.status.success(), "{encode:?}");
+
+    let validate = splot(&["validate", "--strict", obu_s]);
+    assert!(
+        validate.status.success(),
+        "strict validate annexb: {validate:?}"
+    );
+
+    let decode = splot(&["decode", obu_s, "--output", raw_s, "--output-format", "raw"]);
+    assert!(decode.status.success(), "{decode:?}");
+    let decoded = std::fs::read(&raw).unwrap();
+    let expected_len = 4 * (WIDTH * HEIGHT * 3 / 2) + 4 * (48 * 24 * 3 / 2);
+    assert_eq!(decoded.len(), expected_len);
+
+    for path in [input, obu, ivf, ivf_same, raw] {
+        let _ = std::fs::remove_file(path);
+    }
+}

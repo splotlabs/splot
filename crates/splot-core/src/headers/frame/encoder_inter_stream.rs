@@ -47,7 +47,9 @@ use crate::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsMlayerInfo, OpsMlayerSource,
     OpsSeqProfileTierLevelInfo, OpsXlayerEntry,
 };
-use crate::headers::sequence::{ChromaFormatIdc, SequenceHeader, SuperblockSize, Tier};
+use crate::headers::sequence::{
+    ChromaFormatIdc, MAX_SEQ_NUM, SequenceHeader, SuperblockSize, Tier,
+};
 use crate::headers::tile_group::{RecordedFrameHeaderBits, TileGroupLayout, TileGroupStructure};
 use crate::hls::MultiFrameHeader;
 use crate::obu::ObuHeader;
@@ -469,7 +471,7 @@ fn inter_frame_header_bits(
         return Err(EncoderHeaderError::SinglePictureView);
     }
     let mut w = BitWriter::new();
-    write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
+    write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     match params.switch {
         Some(switch) => write_switch_head(&mut w, seq, switch)?,
         None => w.write_flag(true)?, // frame_is_inter
@@ -775,7 +777,7 @@ pub fn build_intra_only_frame_header(
         return Err(EncoderHeaderError::SinglePictureView);
     }
     let mut w = BitWriter::new();
-    write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
+    write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     w.write_flag(false)?; // frame_is_inter
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
@@ -816,7 +818,7 @@ pub fn build_open_loop_key_frame_header(
         return Err(unsupported("long_term_id_plus_1"));
     }
     let mut w = BitWriter::new();
-    write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
+    write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     w.write_bits(params.tx.long_term_id_plus_1, bits)?;
     if bits != 0 {
         w.write_bits(0, 3)?; // num_key_ref_frames
@@ -1038,7 +1040,7 @@ pub fn build_tip_output_frame_header(
         .tip_weight
         .ok_or(unsupported("tip_global_wtd_index"))?;
     let mut w = BitWriter::new();
-    write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
+    write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
     w.write_flag(false)?; // frame_size_override_flag
@@ -1256,7 +1258,7 @@ pub fn encode_show_existing_frame_obu_in_xlayer(
     seq.film_grain_params_present
         .ok_or(EncoderHeaderError::Incomplete)?;
     let mut w = BitWriter::new();
-    write_mfh_reference(&mut w, multi_frame_header)?;
+    write_mfh_reference(&mut w, seq, multi_frame_header)?;
     w.write_bits(frame_to_show_map_idx, ceil_log2(seq.num_ref_frames))?;
     w.write_flag(order_hint.is_none())?; // derive_sef_order_hint
     if let Some(order_hint) = order_hint {
@@ -1671,17 +1673,24 @@ pub fn encode_single_atlas_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderH
 
 /// Serializes the `OBU_MULTI_FRAME_HEADER` (§ 5.7) in `xlayer` that frames
 /// with [`KeyFrameTxParams::multi_frame_header`] refer to:
-/// `mfh_id_minus_1 = 0` for sequence header 0, with no frame size, deblocking
-/// update or segmentation information.
+/// `mfh_id_minus_1 = 0` for sequence header `seq_header_id` (`0..MAX_SEQ_NUM`),
+/// with no frame size, deblocking update or segmentation information.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `xlayer` is outside `0..=30` or the OBU
-/// does not serialize.
+/// Returns [`EncoderHeaderError`] if `xlayer` is outside `0..=30`,
+/// `seq_header_id` is `>= MAX_SEQ_NUM`, or the OBU does not serialize.
 pub fn encode_multi_frame_header_obu(
     xlayer: ExtendedLayerId,
+    seq_header_id: u8,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     if xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
+    }
+    if u32::from(seq_header_id) >= MAX_SEQ_NUM {
+        return Err(WriteError::NonCanonicalMultiFrameHeader {
+            what: "mfh_seq_header_id",
+        }
+        .into());
     }
     annexb_obu(
         (
@@ -1691,7 +1700,7 @@ pub fn encode_multi_frame_header_obu(
             TemporalLayerId::BASE,
         ),
         &crate::obu::ParsedObu::MultiFrameHeader(Box::new(MultiFrameHeader {
-            mfh_seq_header_id: 0,
+            mfh_seq_header_id: u32::from(seq_header_id),
             mfh_id_minus_1: 0,
             mfh_frame_size: None,
             mfh_deblocking_filter_update: false,
@@ -1871,3 +1880,7 @@ mod tests;
 #[cfg(test)]
 #[path = "encoder_extended_layer_tests.rs"]
 mod extended_layer_tests;
+
+#[cfg(test)]
+#[path = "encoder_seq_id_tests.rs"]
+mod seq_id_tests;

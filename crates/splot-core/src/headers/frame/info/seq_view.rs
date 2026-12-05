@@ -17,7 +17,8 @@ use crate::headers::frame::restoration::{CoreSeqCcsoView, CoreSeqRestorationView
 use crate::headers::frame::segmentation::{CoreSeqSegView, MfhSegView};
 use crate::headers::frame::tiling::CoreSeqTileView;
 use crate::headers::sequence::{
-    ChromaFormatIdc, MLayerDependencyMap, SequenceHeader, SuperblockSize, TLayerDependencyMap,
+    ChromaFormatIdc, MLayerDependencyMap, SequenceHeader, SequenceHeaderId, SuperblockSize,
+    TLayerDependencyMap,
 };
 use crate::hls::MultiFrameHeaderRecord;
 
@@ -72,6 +73,7 @@ pub struct CoreSeqInterView {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct CoreSeqView {
+    pub(crate) seq_header_id: SequenceHeaderId,
     pub(crate) num_ref_frames: u32,
     pub(crate) order_hint_bits: u32,
     pub(crate) long_term_frame_id_bits: u32,
@@ -148,6 +150,7 @@ impl CoreSeqView {
         let film_grain_params_present = seq.film_grain_params_present;
         let general = &seq.general;
         Some(Self {
+            seq_header_id: general.seq_header_id,
             num_ref_frames: u32::from(inter.num_ref_frames),
             order_hint_bits: u32::from(inter.order_hint_bits),
             long_term_frame_id_bits: u32::from(inter.long_term_frame_id_bits),

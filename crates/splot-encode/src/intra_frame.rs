@@ -301,14 +301,18 @@ impl IntraFrameCoder {
     #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Result<Self> {
         let [normal, screen] = config.validated_presets(|_, _| {})?;
-        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen))
+        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
     /// temporal layers, implicit output or extended SDP, and no GDF in a frame
     /// inside one GDF block (`GDF_MIN_SIZE` 128): § 5.18.7.9 infers
     /// `gdf_frame_enable = 1` and codes no `gdf_per_block` there.
-    fn stream_params(config: &Config, preset: &PresetParams) -> Result<EncoderStreamParams> {
+    fn stream_params(
+        config: &Config,
+        preset: &PresetParams,
+        seq_id: u8,
+    ) -> Result<EncoderStreamParams> {
         let mut params = EncoderStreamParams {
             width: config.width,
             height: config.height,
@@ -428,6 +432,7 @@ impl IntraFrameCoder {
                 plane_delta_q: preset.plane_delta_q(),
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
+                seq_header_id: seq_id,
                 ..EncoderToolFlags::default()
             },
         };
@@ -452,15 +457,16 @@ impl IntraFrameCoder {
     fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
         let screen = (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
             .then(|| config.preset.screen_params());
-        Self::from_presets(config, preset, screen)
+        Self::from_presets(config, preset, screen, 0)
     }
 
     pub(crate) fn from_presets(
         config: &Config,
         preset: &PresetParams,
         screen: Option<&PresetParams>,
+        seq_header_id: u8,
     ) -> Result<Self> {
-        let params = Self::stream_params(config, preset)?;
+        let params = Self::stream_params(config, preset, seq_header_id)?;
         let (sequence, view, references) = sequence_state(&params)?;
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let lcr_mode = preset
@@ -478,7 +484,7 @@ impl IntraFrameCoder {
             pre_seq_obus,
             xlayer,
             atlas: config.atlas,
-            content_obus: content_obus(config, xlayer)?,
+            content_obus: content_obus(config, xlayer, seq_header_id)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
@@ -703,9 +709,10 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-fn content_obus(config: &Config, xlayer: ExtendedLayerId) -> Result<Vec<u8>> {
+fn content_obus(config: &Config, xlayer: ExtendedLayerId, seq_header_id: u8) -> Result<Vec<u8>> {
     let mfh_obu = if config.multi_frame_header {
-        encode_multi_frame_header_obu(xlayer).map_err(coding("multi-frame header"))?
+        encode_multi_frame_header_obu(xlayer, seq_header_id)
+            .map_err(coding("multi-frame header"))?
     } else {
         Vec::new()
     };
@@ -746,7 +753,7 @@ fn pre_sequence_obus(
 
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
-    let params = IntraFrameCoder::stream_params(config, preset)?;
+    let params = IntraFrameCoder::stream_params(config, preset, 0)?;
     let (sequence, view) = sequence_view(&params)?;
     let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
     let lcr_mode = preset
@@ -756,7 +763,7 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
         pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
     }
     frame_tiles(config, preset, (&params, &view))?;
-    content_obus(config, xlayer)?;
+    content_obus(config, xlayer, 0)?;
     Ok(())
 }
 
