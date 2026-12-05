@@ -201,8 +201,8 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
     }
     for (name, len) in [("cctx_rotate", 256), ("cctx_rotate/60", 60)] {
         time!(name, {
-            ints.copy_from_slice(&coefficients);
-            levels.copy_from_slice(&other_coefficients);
+            ints[..len].copy_from_slice(&coefficients[..len]);
+            levels[..len].copy_from_slice(&other_coefficients[..len]);
             kernels.cctx_rotate(&mut ints[..len], &mut levels[..len], [181, 181]);
         });
     }
