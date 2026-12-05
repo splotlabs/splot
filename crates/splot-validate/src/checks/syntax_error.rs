@@ -16,7 +16,6 @@ use splot_core::error::{
 use splot_core::span::{BitOffset, ByteOffset};
 
 use crate::diagnostic::Diagnostic;
-use crate::error_location::{error_bit_offset, error_offset};
 
 /// Converts core payload-boundary syntax errors into stable validator diagnostics.
 #[must_use]
@@ -281,6 +280,45 @@ pub(crate) fn payload_parse_error_diagnostic(
         diagnostic = diagnostic.with_bit_offset(bit_offset);
     }
     diagnostic
+}
+
+fn error_offset(error: &Error) -> Option<ByteOffset> {
+    match error {
+        Error::UnexpectedEof { offset, .. }
+        | Error::InvalidLeb128 { offset, .. }
+        | Error::InvalidUvlc { offset, .. }
+        | Error::InvalidNs { offset, .. }
+        | Error::InvalidRg { offset, .. }
+        | Error::InvalidQuantizerMatrix { offset, .. }
+        | Error::InvalidObuHeader { offset, .. }
+        | Error::InvalidTrailingBits { offset, .. }
+        | Error::InvalidByteAlignment { offset, .. }
+        | Error::InvalidSequenceHeader { offset, .. }
+        | Error::InvalidLayerConfigRecord { offset, .. }
+        | Error::InvalidAtlasSegment { offset, .. }
+        | Error::InvalidPadding { offset, .. }
+        | Error::InvalidMetadata { offset, .. }
+        | Error::ObuSizeOutOfRange { offset, .. }
+        | Error::ObuPayloadOutOfRange { offset, .. } => Some(*offset),
+        _ => None,
+    }
+}
+
+fn error_bit_offset(error: &Error) -> Option<BitOffset> {
+    match error {
+        Error::InvalidUvlc { bit_offset, .. }
+        | Error::InvalidNs { bit_offset, .. }
+        | Error::InvalidRg { bit_offset, .. }
+        | Error::InvalidQuantizerMatrix { bit_offset, .. }
+        | Error::InvalidTrailingBits { bit_offset, .. }
+        | Error::InvalidByteAlignment { bit_offset, .. }
+        | Error::InvalidSequenceHeader { bit_offset, .. }
+        | Error::InvalidLayerConfigRecord { bit_offset, .. }
+        | Error::InvalidAtlasSegment { bit_offset, .. }
+        | Error::InvalidPadding { bit_offset, .. }
+        | Error::InvalidMetadata { bit_offset, .. } => Some(*bit_offset),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

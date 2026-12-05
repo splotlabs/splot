@@ -187,9 +187,9 @@ pub(super) fn frame_qm_reference_checks(
     options: &ValidationOptions,
     obu: &ObuEnvelope<'_>,
     report: &mut ValidationReport,
-) -> Vec<u8> {
+) -> u16 {
     if !setup_qm.using_qmatrix {
-        return Vec::new();
+        return 0;
     }
     let num_planes: u8 = if active_sequence.general.chroma_format_idc.is_monochrome() {
         1
@@ -197,27 +197,26 @@ pub(super) fn frame_qm_reference_checks(
         3
     };
     let qm_num = usize::from(setup_qm.pic_qm_num_minus_1) + 1;
-    let mut referenced = [false; NUM_CUSTOM_QMS];
+    let mut referenced_mask = 0u16;
     for set in setup_qm.levels.iter().take(qm_num) {
-        if let Some(slot) = referenced.get_mut(usize::from(set.qm_y)) {
-            *slot = true;
+        if usize::from(set.qm_y) < NUM_CUSTOM_QMS {
+            referenced_mask |= 1u16 << set.qm_y;
         }
         if num_planes > 1 {
-            if let Some(slot) = referenced.get_mut(usize::from(set.qm_u)) {
-                *slot = true;
+            if usize::from(set.qm_u) < NUM_CUSTOM_QMS {
+                referenced_mask |= 1u16 << set.qm_u;
             }
-            if let Some(slot) = referenced.get_mut(usize::from(set.qm_v)) {
-                *slot = true;
+            if usize::from(set.qm_v) < NUM_CUSTOM_QMS {
+                referenced_mask |= 1u16 << set.qm_v;
             }
         }
     }
     let availability_decidable = !matches!(options.external_hls, ExternalHlsMode::Provided(_));
-    let mut replay_levels = Vec::new();
-    for (level, _) in referenced
-        .iter()
-        .enumerate()
-        .filter(|(_, referenced)| **referenced)
-    {
+    let mut replay_mask = 0u16;
+    let mut rem = referenced_mask;
+    while rem != 0 {
+        let level = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
         if qm_state.availability_poisoned(level) {
             continue;
         }
@@ -294,10 +293,10 @@ pub(super) fn frame_qm_reference_checks(
             }
         }
         if availability_decidable {
-            replay_levels.push(level as u8);
+            replay_mask |= 1u16 << level;
         }
     }
-    replay_levels
+    replay_mask
 }
 
 impl ValidatorContext {
@@ -346,6 +345,7 @@ impl ValidatorContext {
         obu: &ObuEnvelope<'_>,
         first_picture_in_tu: bool,
         resolved: Option<SequenceHeaderId>,
+        core: Option<&FrameHeaderCore>,
     ) {
         let xlayer = obu.header.extended_layer_id;
         match obu.header.obu_type {
@@ -362,9 +362,6 @@ impl ValidatorContext {
                     })
                     .map(|header| header.general.mlayer_dependency_map.presence_map());
                 let obu_mlayer_id = obu.header.embedded_layer_id;
-                let core = resolved.and_then(|seq_id| {
-                    self.frame_core_against_resolved_header(obu, first_picture_in_tu, seq_id)
-                });
                 let state = self.hls.layer_mut(xlayer);
                 match core {
                     Some(core) if core.reached_qm_reset => {
@@ -385,28 +382,15 @@ impl ValidatorContext {
 
     /// Observes a quantizer matrix OBU (§ 5.13), running the locally-checkable § 6.12
     /// duplicate-reset / duplicate-level diagnostics and recording per-level
-    /// availability. A parse failure or malformed payload tail is silent (the OBU is
-    /// not-yet-validated coverage in that case), consistent with the OPS observer.
+    /// availability.
     pub(super) fn observe_quantizer_matrix(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        qm: &QuantizerMatrixObu,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(qm) = parse_quantizer_matrix(&mut reader) else {
-            return;
-        };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
-        self.emit_quantizer_matrix_diagnostics(obu, &qm, report);
-        self.check_quantizer_matrix(obu, &qm);
+        self.emit_quantizer_matrix_diagnostics(obu, qm, report);
+        self.check_quantizer_matrix(obu, qm);
     }
 
     /// Emits the § 6.12 quantizer-matrix diagnostics for `qm`, reading the window and

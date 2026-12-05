@@ -265,54 +265,47 @@ impl ValidatorContext {
     /// checks. A parse failure is silent, matching
     /// `observe_content_interpretation` — the stateless `MetadataSyntax` check owns
     /// failure reporting.
-    pub(super) fn observe_metadata(
+    pub(super) fn observe_metadata_short(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        short: &splot_core::headers::metadata::MetadataShortObu,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        match obu.header.obu_type {
-            ObuType::MetadataShort => {
-                let Ok(short) = parse_metadata_short(&mut reader, obu.payload.len()) else {
-                    return;
-                };
-                let Some(unit) = short.unit else {
-                    return;
-                };
-                self.observe_metadata_unit(
-                    obu,
-                    &MetadataUnitHeader {
-                        layer_idc: short.muh_layer_idc,
-                        xlayer_map: None,
-                        mlayer_maps: &[],
-                    },
-                    &unit,
-                    report,
-                );
-            }
-            ObuType::MetadataGroup => {
-                let Ok(group) = parse_metadata_group(&mut reader, obu.header.extended_layer_id)
-                else {
-                    return;
-                };
-                for group_unit in group.units {
-                    let (Some(layer_idc), Some(unit)) = (group_unit.muh_layer_idc, group_unit.unit)
-                    else {
-                        continue;
-                    };
-                    self.observe_metadata_unit(
-                        obu,
-                        &MetadataUnitHeader {
-                            layer_idc,
-                            xlayer_map: group_unit.muh_xlayer_map,
-                            mlayer_maps: &group_unit.muh_mlayer_maps,
-                        },
-                        &unit,
-                        report,
-                    );
-                }
-            }
-            _ => {}
+        let Some(unit) = &short.unit else {
+            return;
+        };
+        self.observe_metadata_unit(
+            obu,
+            &MetadataUnitHeader {
+                layer_idc: short.muh_layer_idc,
+                xlayer_map: None,
+                mlayer_maps: &[],
+            },
+            unit,
+            report,
+        );
+    }
+
+    pub(super) fn observe_metadata_group(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        group: &splot_core::headers::metadata::MetadataGroupObu,
+        report: &mut ValidationReport,
+    ) {
+        for group_unit in &group.units {
+            let (Some(layer_idc), Some(unit)) = (group_unit.muh_layer_idc, &group_unit.unit) else {
+                continue;
+            };
+            self.observe_metadata_unit(
+                obu,
+                &MetadataUnitHeader {
+                    layer_idc,
+                    xlayer_map: group_unit.muh_xlayer_map,
+                    mlayer_maps: &group_unit.muh_mlayer_maps,
+                },
+                unit,
+                report,
+            );
         }
     }
 

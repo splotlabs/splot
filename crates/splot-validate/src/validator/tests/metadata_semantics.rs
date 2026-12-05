@@ -221,7 +221,8 @@ fn metadata_truncated_observer_is_silent() {
     let mut observer_report = ValidationReport::new();
     let mut context = ValidatorContext::default();
     for obu in &obus {
-        context.observe_obu(obu, &options, &mut observer_report);
+        let mut parsed = crate::checks::ParsedObuPayload::parse(obu);
+        context.observe_obu(obu, &mut parsed, &options, &mut observer_report);
     }
     assert!(
         observer_report.diagnostics.is_empty(),

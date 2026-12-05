@@ -307,13 +307,11 @@ impl ValidatorContext {
     pub(super) fn observe_multi_frame_header(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        mfh: &splot_core::hls::MultiFrameHeader,
+        tail_ok: bool,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(mfh) = parse_multi_frame_header(&mut reader) else {
-            return;
-        };
         if !mfh.seq_header_id_in_range() {
             return;
         }
@@ -347,17 +345,11 @@ impl ValidatorContext {
             }
         }
 
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
+        if !tail_ok {
             return;
         }
 
-        if let Some(mfh_id) = self.hls.save_multi_frame_header(obu, &mfh) {
+        if let Some(mfh_id) = self.hls.save_multi_frame_header(obu, mfh) {
             let mfh_id_value = mfh_id.get();
             self.rap_replay.note_resend(
                 RapHlsKey::MultiFrameHeader(obu.header.extended_layer_id, mfh_id_value),
@@ -381,29 +373,14 @@ impl ValidatorContext {
     /// availability (AV2 § 7.3.8.4). A global atlas (§ 7.3.8.4 uses "can be available",
     /// not a hard requirement) is not recorded. Recording is gated on a successful
     /// parse and a valid § 5.2.1 payload tail.
-    pub(super) fn observe_atlas_segment(&mut self, obu: &ObuEnvelope<'_>) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(atlas) = parse_scoped_atlas_segment(&mut reader, obu.header.extended_layer_id)
-        else {
-            return;
-        };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
-
+    pub(super) fn observe_atlas_segment(&mut self, obu: &ObuEnvelope<'_>, atlas_segment_id: u8) {
         let xlayer = obu.header.extended_layer_id;
         if !xlayer.is_global() {
-            self.hls.record_local_atlas(xlayer, atlas.atlas_segment_id);
+            self.hls.record_local_atlas(xlayer, atlas_segment_id);
             self.rap_replay.note_resend(
                 RapHlsKey::Atlas {
                     xlayer: xlayer.get(),
-                    id: atlas.atlas_segment_id,
+                    id: atlas_segment_id,
                 },
                 xlayer,
             );

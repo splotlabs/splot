@@ -296,7 +296,8 @@ fn repeated_headers_replace_the_same_id_only_in_their_layer()
     let opts = ValidationOptions::default();
     for _ in 0..4 {
         for obu in &obus {
-            ctx.observe_obu(obu, &opts, &mut report);
+            let mut parsed = crate::checks::ParsedObuPayload::parse(obu);
+            ctx.observe_obu(obu, &mut parsed, &opts, &mut report);
         }
     }
     assert_eq!(ctx.hls.layers.iter().flatten().count(), 2);

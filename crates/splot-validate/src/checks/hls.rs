@@ -1,235 +1,184 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! High-level-syntax OBU checks: MSDO, multi-frame header, layer configuration
-//! record, atlas segment, operating point set, buffer removal timing, quantizer
-//! matrix, film grain, and content interpretation (AV2 § 5.6 – § 5.15). Each
-//! parses the full payload, emits the locally decidable conformance diagnostics,
-//! and validates the § 5.2.1 payload tail. Cross-OBU stateful checks live in
-//! [`crate::context`].
+//! Stateless high-level-syntax OBU checks: MSDO, multi-frame header, layer
+//! configuration record, and content interpretation (AV2 § 5.6 – § 5.15).
+//! Cross-OBU stateful checks live in [`crate::context`].
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::bitio::BitReader;
-use splot_core::headers::atlas_segment::parse_scoped_atlas_segment;
-use splot_core::headers::buffer_removal_timing::parse_buffer_removal_timing;
-use splot_core::headers::content_interpretation::parse_content_interpretation;
-use splot_core::headers::film_grain::parse_film_grain;
-use splot_core::headers::layer_config_record::{
-    LayerConfigurationRecord, parse_layer_config_record,
-};
-use splot_core::headers::operating_point_set::parse_operating_point_set;
-use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
-use splot_core::hls::{parse_msdo, parse_multi_frame_header};
-use splot_core::types::ObuType;
+use splot_core::error::Error;
+use splot_core::headers::content_interpretation::ContentInterpretation;
+use splot_core::headers::layer_config_record::LayerConfigurationRecord;
+use splot_core::hls::{MultiFrameHeader, MultistreamDecoderOperation};
 
-use super::{
-    Check, finish_payload_or_emit, payload_parse_error_diagnostic, run_payload_syntax_check,
-};
+use super::{emit_tail_error, payload_parse_error_diagnostic, syntax_error_diagnostic};
 use crate::diagnostic::{Diagnostic, ValidationReport};
 
 /// `OBU_MSDO` layer-id and `num_streams_minus_2` constraints (AV2 § 6.6).
-pub(super) struct MsdoSyntax;
-
-impl Check for MsdoSyntax {
-    fn id(&self) -> &'static str {
-        "msdo/syntax"
+pub(super) fn check_msdo(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<(MultistreamDecoderOperation, Result<(), Error>), Error>,
+    report: &mut ValidationReport,
+) {
+    let header = &obu.header;
+    if header.temporal_layer_id.get() != 0
+        || header.embedded_layer_id.get() != 0
+        || !header.extended_layer_id.is_global()
+    {
+        report.push(
+            Diagnostic::error(
+                "msdo/non-global-layer-id",
+                format!(
+                    "OBU_MSDO requires obu_tlayer_id == 0, obu_mlayer_id == 0, and \
+                     obu_xlayer_id == GLOBAL_XLAYER_ID (found tlayer={}, mlayer={}, xlayer={})",
+                    header.temporal_layer_id.get(),
+                    header.embedded_layer_id.get(),
+                    header.extended_layer_id.get()
+                ),
+            )
+            .with_spec_section("6.6")
+            .with_byte_offset(obu.offset),
+        );
     }
 
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("6.6")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        if obu.header.obu_type != ObuType::Msdo {
-            return;
-        }
-
-        let header = &obu.header;
-        if header.temporal_layer_id.get() != 0
-            || header.embedded_layer_id.get() != 0
-            || !header.extended_layer_id.is_global()
-        {
-            report.push(
-                Diagnostic::error(
-                    "msdo/non-global-layer-id",
-                    format!(
-                        "OBU_MSDO requires obu_tlayer_id == 0, obu_mlayer_id == 0, and \
-                         obu_xlayer_id == GLOBAL_XLAYER_ID (found tlayer={}, mlayer={}, xlayer={})",
-                        header.temporal_layer_id.get(),
-                        header.embedded_layer_id.get(),
-                        header.extended_layer_id.get()
-                    ),
-                )
-                .with_spec_section("6.6")
-                .with_byte_offset(obu.offset),
-            );
-        }
-
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        match parse_msdo(&mut reader) {
-            Ok(msdo) => {
-                if msdo.num_streams_minus_2 > 2 {
+    match result {
+        Ok((msdo, tail)) => {
+            if msdo.num_streams_minus_2 > 2 {
+                report.push(
+                    Diagnostic::error(
+                        "msdo/too-many-streams",
+                        format!(
+                            "num_streams_minus_2 {} must not exceed 2",
+                            msdo.num_streams_minus_2
+                        ),
+                    )
+                    .with_spec_section("6.6")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            for (i, sub) in msdo.sub_streams().iter().enumerate() {
+                if msdo.multistream_profile_idc.get() < sub.sub_stream_max_profile {
                     report.push(
                         Diagnostic::error(
-                            "msdo/too-many-streams",
+                            "msdo/profile-below-substream-max",
                             format!(
-                                "num_streams_minus_2 {} must not exceed 2",
-                                msdo.num_streams_minus_2
+                                "multistream_profile_idc {} is below \
+                                 sub_stream_max_profile[{i}] {} (§ 6.6: \
+                                 multistream_profile_idc must be >= every \
+                                 sub_stream_max_profile[i])",
+                                msdo.multistream_profile_idc.get(),
+                                sub.sub_stream_max_profile
                             ),
                         )
                         .with_spec_section("6.6")
                         .with_byte_offset(obu.offset),
                     );
                 }
-                for (i, sub) in msdo.sub_streams().iter().enumerate() {
-                    if msdo.multistream_profile_idc.get() < sub.sub_stream_max_profile {
-                        report.push(
-                            Diagnostic::error(
-                                "msdo/profile-below-substream-max",
-                                format!(
-                                    "multistream_profile_idc {} is below \
-                                     sub_stream_max_profile[{i}] {} (§ 6.6: \
-                                     multistream_profile_idc must be >= every \
-                                     sub_stream_max_profile[i])",
-                                    msdo.multistream_profile_idc.get(),
-                                    sub.sub_stream_max_profile
-                                ),
-                            )
-                            .with_spec_section("6.6")
-                            .with_byte_offset(obu.offset),
-                        );
-                    }
-                }
-                if crate::annex_a::is_reserved_level(msdo.multistream_level_idx) {
-                    report.push(
-                        Diagnostic::error(
-                            "annex-a/level-reserved",
-                            format!(
-                                "multistream_level_idx {} is reserved by Table A.7.",
-                                msdo.multistream_level_idx
-                            ),
-                        )
-                        .with_spec_section("A.4")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                if msdo.multistream_profile_idc.is_reserved() {
-                    report.push(
-                        Diagnostic::error(
-                            "annex-a/profile-reserved",
-                            format!(
-                                "multistream_profile_idc {} is reserved (5..=30); it conforms \
-                                 to no AV2 profile defined in this version of the specification \
-                                 (§ 6.6 binds its value space to seq_profile_idc / Annex A.2 \
-                                 Table A.1; the spec's \"Table A.4\" cross-reference is an \
-                                 erratum)",
-                                msdo.multistream_profile_idc.get()
-                            ),
-                        )
-                        .with_spec_section("A.2")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                finish_payload_or_emit(&mut reader, obu.payload, false, report);
             }
-            Err(error) => report.push(payload_parse_error_diagnostic(&error, "5.6")),
+            if crate::annex_a::is_reserved_level(msdo.multistream_level_idx) {
+                report.push(
+                    Diagnostic::error(
+                        "annex-a/level-reserved",
+                        format!(
+                            "multistream_level_idx {} is reserved by Table A.7.",
+                            msdo.multistream_level_idx
+                        ),
+                    )
+                    .with_spec_section("A.4")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            if msdo.multistream_profile_idc.is_reserved() {
+                report.push(
+                    Diagnostic::error(
+                        "annex-a/profile-reserved",
+                        format!(
+                            "multistream_profile_idc {} is reserved (5..=30); it conforms \
+                             to no AV2 profile defined in this version of the specification \
+                             (§ 6.6 binds its value space to seq_profile_idc / Annex A.2 \
+                             Table A.1; the spec's \"Table A.4\" cross-reference is an \
+                             erratum)",
+                            msdo.multistream_profile_idc.get()
+                        ),
+                    )
+                    .with_spec_section("A.2")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            emit_tail_error(tail, report);
         }
+        Err(error) => report.push(payload_parse_error_diagnostic(error, "5.6")),
     }
 }
 
 /// `OBU_MULTI_FRAME_HEADER` local id ranges (AV2 § 5.7 / § 6.4.1).
-pub(super) struct MultiFrameHeaderSyntax;
-
-impl Check for MultiFrameHeaderSyntax {
-    fn id(&self) -> &'static str {
-        "mfh/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.7")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        if obu.header.obu_type != ObuType::MultiFrameHeader {
-            return;
-        }
-
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        match parse_multi_frame_header(&mut reader) {
-            Ok(mfh) => {
-                if !mfh.seq_header_id_in_range() {
-                    report.push(
-                        Diagnostic::error(
-                            "mfh/seq-header-id-out-of-range",
-                            format!(
-                                "mfh_seq_header_id {} must be less than MAX_SEQ_NUM (16)",
-                                mfh.mfh_seq_header_id
-                            ),
-                        )
-                        .with_spec_section("6.4.1")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                if !mfh.mfh_id_in_range() {
-                    report.push(
-                        Diagnostic::error(
-                            "mfh/id-out-of-range",
-                            format!("mfhId {} must be less than MAX_MFH_NUM (16)", mfh.mfh_id()),
-                        )
-                        .with_spec_section("5.7")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                finish_payload_or_emit(&mut reader, obu.payload, true, report);
+pub(super) fn check_multi_frame_header(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<(Box<MultiFrameHeader>, Result<(), Error>), Error>,
+    report: &mut ValidationReport,
+) {
+    match result {
+        Ok((mfh, tail)) => {
+            if !mfh.seq_header_id_in_range() {
+                report.push(
+                    Diagnostic::error(
+                        "mfh/seq-header-id-out-of-range",
+                        format!(
+                            "mfh_seq_header_id {} must be less than MAX_SEQ_NUM (16)",
+                            mfh.mfh_seq_header_id
+                        ),
+                    )
+                    .with_spec_section("6.4.1")
+                    .with_byte_offset(obu.offset),
+                );
             }
-            Err(error) => report.push(payload_parse_error_diagnostic(&error, "5.7")),
+            if !mfh.mfh_id_in_range() {
+                report.push(
+                    Diagnostic::error(
+                        "mfh/id-out-of-range",
+                        format!("mfhId {} must be less than MAX_MFH_NUM (16)", mfh.mfh_id()),
+                    )
+                    .with_spec_section("5.7")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            emit_tail_error(tail, report);
         }
+        Err(error) => report.push(payload_parse_error_diagnostic(error, "5.7")),
     }
 }
 
-/// `OBU_LAYER_CONFIGURATION_RECORD` syntax: full `layer_config_record_obu()` parse,
-/// the reserved-zero-bits anomaly, and payload-tail conformance (AV2 § 5.8 / § 6.8).
-/// Cross-OBU LCR/atlas availability is stateful and handled in [`crate::context`].
-pub(super) struct LayerConfigRecordSyntax;
-
-impl Check for LayerConfigRecordSyntax {
-    fn id(&self) -> &'static str {
-        "lcr/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.8")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::LayerConfigurationRecord,
-            "5.8",
-            true,
-            |reader| parse_layer_config_record(reader, obu.header.extended_layer_id),
-            |record, obu, report| {
-                if record.has_nonzero_reserved_bits() {
-                    report.push(
-                        Diagnostic::warning(
-                            "lcr/reserved-bits-nonzero",
-                            "a layer configuration record reserved-zero field is non-zero; \
-                             the value is ignored by a decoder",
-                        )
-                        .with_spec_section("6.8")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                check_layer_config_record_semantics(record, obu, report);
-            },
-        );
+/// `OBU_LAYER_CONFIGURATION_RECORD` syntax and local semantics (AV2 § 5.8 / § 6.8).
+pub(super) fn check_layer_config_record(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<(Box<LayerConfigurationRecord>, Result<(), Error>), Error>,
+    report: &mut ValidationReport,
+) {
+    match result {
+        Ok((record, tail)) => {
+            if record.has_nonzero_reserved_bits() {
+                report.push(
+                    Diagnostic::warning(
+                        "lcr/reserved-bits-nonzero",
+                        "a layer configuration record reserved-zero field is non-zero; \
+                         the value is ignored by a decoder",
+                    )
+                    .with_spec_section("6.8")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            check_layer_config_record_semantics(record, obu, report);
+            emit_tail_error(tail, report);
+        }
+        Err(error) => report.push(
+            syntax_error_diagnostic(error)
+                .unwrap_or_else(|| payload_parse_error_diagnostic(error, "5.8")),
+        ),
     }
 }
 
 /// Checks the locally decidable § 6.8.2 / § 6.8.3 / § 6.8.4 layer-configuration-record
-/// id, map, and aggregate-info value-space constraints on a parsed record and pushes any
-/// `lcr/*` diagnostics.
+/// id, map, and aggregate-info value-space constraints on a parsed record.
 fn check_layer_config_record_semantics(
     record: &LayerConfigurationRecord,
     obu: &ObuEnvelope<'_>,
@@ -324,213 +273,64 @@ fn check_layer_config_record_semantics(
     }
 }
 
-/// `OBU_ATLAS_SEGMENT` syntax: full `atlas_segment_info_obu()` parse (including the
-/// mode and segment/region range checks) and payload-tail conformance
-/// (AV2 § 5.9 / § 6.9). Cross-OBU atlas availability is stateful and handled in
-/// [`crate::context`].
-pub(super) struct AtlasSegmentSyntax;
-
-impl Check for AtlasSegmentSyntax {
-    fn id(&self) -> &'static str {
-        "atlas/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.9")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::AtlasSegment,
-            "5.9",
-            true,
-            |reader| parse_scoped_atlas_segment(reader, obu.header.extended_layer_id),
-            |_, _, _| {},
-        );
-    }
-}
-
-/// `OBU_OPERATING_POINT_SET` syntax: full `operating_point_set_obu()` parse (including
-/// `operating_point_payload()` and its children) and payload-tail conformance
-/// (AV2 § 5.10 / § 5.11). The locally decidable § 6.10 semantics and cross-OBU OPS
-/// availability are stateful and handled in [`crate::context`].
-pub(super) struct OperatingPointSetSyntax;
-
-impl Check for OperatingPointSetSyntax {
-    fn id(&self) -> &'static str {
-        "ops/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.10")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::OperatingPointSet,
-            "5.10",
-            true,
-            |reader| parse_operating_point_set(reader, obu.header.extended_layer_id),
-            |_, _, _| {},
-        );
-    }
-}
-
-/// `OBU_BUFFER_REMOVAL_TIMING` syntax: full `buffer_removal_timing_obu()` parse and
-/// payload-tail conformance (AV2 § 5.12). The cross-OBU OPS reference checks are
-/// stateful and handled in [`crate::context`].
-pub(super) struct BufferRemovalTimingSyntax;
-
-impl Check for BufferRemovalTimingSyntax {
-    fn id(&self) -> &'static str {
-        "brt/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.12")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::BufferRemovalTiming,
-            "5.12",
-            false,
-            parse_buffer_removal_timing,
-            |_, _, _| {},
-        );
-    }
-}
-
-/// `OBU_QUANTIZATION_MATRIX` syntax: full `quantizer_matrix_obu()` parse and
-/// payload-tail conformance (AV2 § 5.13). The cross-OBU § 6.12 duplicate-reset /
-/// duplicate-level checks are stateful and handled in [`crate::context`].
-pub(super) struct QuantizerMatrixSyntax;
-
-impl Check for QuantizerMatrixSyntax {
-    fn id(&self) -> &'static str {
-        "qm/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.13")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::QuantizationMatrix,
-            "5.13",
-            false,
-            parse_quantizer_matrix,
-            |_, _, _| {},
-        );
-    }
-}
-
-/// `OBU_FILM_GRAIN` syntax: full `film_grain_obu()` / `film_grain_model()` parse and
-/// payload-tail conformance (AV2 § 5.14 / § 5.18.10.2). The cross-OBU § 6.13 update-
-/// flags / chroma-idc / duplicate-slot checks are stateful and handled in
-/// [`crate::context`].
-pub(super) struct FilmGrainSyntax;
-
-impl Check for FilmGrainSyntax {
-    fn id(&self) -> &'static str {
-        "film-grain/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.14")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::FilmGrain,
-            "5.14",
-            false,
-            parse_film_grain,
-            |_, _, _| {},
-        );
-    }
-}
-
-/// `OBU_CONTENT_INTERPRETATION` syntax: reserved-bits and payload-tail conformance
-/// (AV2 § 5.15 / § 6.14). Cross-embedded-layer timing consistency and repeated-CI
-/// identity are stateful and handled in [`crate::context`].
-pub(super) struct ContentInterpretationSyntax;
-
-impl Check for ContentInterpretationSyntax {
-    fn id(&self) -> &'static str {
-        "content-interpretation/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.15")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        run_payload_syntax_check(
-            obu,
-            report,
-            ObuType::ContentInterpretation,
-            "5.15",
-            true,
-            parse_content_interpretation,
-            |content_interpretation, obu, report| {
-                if content_interpretation.reserved_2bit != 0 {
-                    report.push(
-                        Diagnostic::warning(
-                            "content-interpretation/reserved-bits-nonzero",
-                            format!(
-                                "ci_reserved_2bit must be 0 (found {}); the value is ignored by a \
-                                 decoder",
-                                content_interpretation.reserved_2bit
-                            ),
-                        )
-                        .with_spec_section("6.14")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                if let Some(chroma) = content_interpretation.chroma_sample_position
-                    && (chroma.top > 5 || chroma.bottom > 5)
-                {
-                    report.push(
-                        Diagnostic::error(
-                            "content-interpretation/chroma-sample-position-out-of-range",
-                            format!(
-                                "ci_chroma_sample_position top {} / bottom {} must each be <= 5",
-                                chroma.top, chroma.bottom
-                            ),
-                        )
-                        .with_spec_section("6.14")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-                if let Some(aspect_ratio) = content_interpretation.aspect_ratio
-                    && aspect_ratio.aspect_ratio_idc != 255
-                    && aspect_ratio.aspect_ratio_idc > 16
-                {
-                    report.push(
-                        Diagnostic::error(
-                            "content-interpretation/aspect-ratio-idc-out-of-range",
-                            format!(
-                                "ci_aspect_ratio_idc {} must be <= 16 when not equal to 255",
-                                aspect_ratio.aspect_ratio_idc
-                            ),
-                        )
-                        .with_spec_section("6.14")
-                        .with_byte_offset(obu.offset),
-                    );
-                }
-            },
-        );
+/// `OBU_CONTENT_INTERPRETATION` local syntax checks (AV2 § 5.15 / § 6.14).
+pub(super) fn check_content_interpretation(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<(ContentInterpretation, Result<(), Error>), Error>,
+    report: &mut ValidationReport,
+) {
+    match result {
+        Ok((content_interpretation, tail)) => {
+            if content_interpretation.reserved_2bit != 0 {
+                report.push(
+                    Diagnostic::warning(
+                        "content-interpretation/reserved-bits-nonzero",
+                        format!(
+                            "ci_reserved_2bit must be 0 (found {}); the value is ignored by a \
+                             decoder",
+                            content_interpretation.reserved_2bit
+                        ),
+                    )
+                    .with_spec_section("6.14")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            if let Some(chroma) = content_interpretation.chroma_sample_position
+                && (chroma.top > 5 || chroma.bottom > 5)
+            {
+                report.push(
+                    Diagnostic::error(
+                        "content-interpretation/chroma-sample-position-out-of-range",
+                        format!(
+                            "ci_chroma_sample_position top {} / bottom {} must each be <= 5",
+                            chroma.top, chroma.bottom
+                        ),
+                    )
+                    .with_spec_section("6.14")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            if let Some(aspect_ratio) = content_interpretation.aspect_ratio
+                && aspect_ratio.aspect_ratio_idc != 255
+                && aspect_ratio.aspect_ratio_idc > 16
+            {
+                report.push(
+                    Diagnostic::error(
+                        "content-interpretation/aspect-ratio-idc-out-of-range",
+                        format!(
+                            "ci_aspect_ratio_idc {} must be <= 16 when not equal to 255",
+                            aspect_ratio.aspect_ratio_idc
+                        ),
+                    )
+                    .with_spec_section("6.14")
+                    .with_byte_offset(obu.offset),
+                );
+            }
+            emit_tail_error(tail, report);
+        }
+        Err(error) => report.push(
+            syntax_error_diagnostic(error)
+                .unwrap_or_else(|| payload_parse_error_diagnostic(error, "5.15")),
+        ),
     }
 }

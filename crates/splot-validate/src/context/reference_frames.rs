@@ -33,6 +33,7 @@ impl ValidatorContext {
         &mut self,
         obu: &ObuEnvelope<'_>,
         first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
         boundary: Option<FrameBoundary>,
         report: &mut ValidationReport,
     ) {
@@ -48,8 +49,8 @@ impl ValidatorContext {
                     obu.header.obu_type,
                     first_picture_in_tu,
                 );
-                self.reference_state_checks(obu, first_picture_in_tu, report);
-                let update = self.derive_ref_update(obu, first_picture_in_tu);
+                self.reference_state_checks(obu, core, report);
+                let update = self.derive_ref_update(obu, core);
                 self.pending_ref_update = Some((obu.header, first_picture_in_tu, update));
             }
             FrameBoundary::Ambiguous => {
@@ -114,9 +115,9 @@ impl ValidatorContext {
     pub(super) fn derive_ref_update(
         &self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
     ) -> FrameRefUpdate {
-        let Some(core) = self.frame_core_against_referenced_header(obu, first_picture_in_tu) else {
+        let Some(core) = core else {
             return FrameRefUpdate::PoisonAll;
         };
 
@@ -143,7 +144,7 @@ impl ValidatorContext {
             .map(|quant| (quant.base_q_idx, quant.delta_q_u_ac, quant.delta_q_v_ac))
             .or_else(|| {
                 infer_tip_output_quantizer(
-                    &core,
+                    core,
                     obu.header.extended_layer_id,
                     &self.reference_state,
                 )
@@ -217,10 +218,10 @@ impl ValidatorContext {
     pub(super) fn reference_state_checks(
         &self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
         report: &mut ValidationReport,
     ) {
-        let Some(core) = self.frame_core_against_referenced_header(obu, first_picture_in_tu) else {
+        let Some(core) = core else {
             return;
         };
         if core.show_existing_frame == Some(true)
@@ -408,7 +409,7 @@ impl ValidatorContext {
                 .tip_frame_mode
                 .is_some_and(|mode| mode != TipFrameMode::Disabled)
             && let Some([(past_slot, past), (future_slot, future)]) = tip_reference_pair(
-                &core,
+                core,
                 inter,
                 obu.header.extended_layer_id,
                 &self.reference_state,

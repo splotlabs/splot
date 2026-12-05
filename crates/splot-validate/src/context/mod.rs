@@ -9,14 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use splot_core::error::{Error, TileParamsErrorKind};
-use splot_core::headers::atlas_segment::parse_scoped_atlas_segment;
-use splot_core::headers::buffer_removal_timing::parse_buffer_removal_timing;
-use splot_core::headers::content_interpretation::{
-    ContentInterpretation, parse_content_interpretation,
-};
-use splot_core::headers::film_grain::{
-    FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN, parse_film_grain,
-};
+use splot_core::headers::content_interpretation::ContentInterpretation;
+use splot_core::headers::film_grain::{FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN};
 use splot_core::headers::frame::{
     CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
     FrameHeaderPrefix, FrameReferenceStateView, FrameType, InterControl, RESTRICTED_ORDER_HINT,
@@ -24,33 +18,23 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrAggregateInfo, LcrFormatInfo, LcrRepInfo,
-    parse_layer_config_record,
 };
 use splot_core::headers::metadata::{
-    MetadataPayload, MetadataScanType, MetadataTimecode, MetadataUnit, parse_metadata_group,
-    parse_metadata_short,
+    MetadataPayload, MetadataScanType, MetadataTimecode, MetadataUnit,
 };
-use splot_core::headers::operating_point_set::{
-    OperatingPointSet, OpsMlayerInfo, OpsMlayerSource, parse_operating_point_set,
-};
-use splot_core::headers::quantizer_matrix::{
-    NUM_CUSTOM_QMS, QuantizerMatrixObu, parse_quantizer_matrix,
-};
+use splot_core::headers::operating_point_set::{OperatingPointSet, OpsMlayerInfo, OpsMlayerSource};
+use splot_core::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu};
 use splot_core::headers::sequence::{
     CroppingWindow, MAX_NUM_MLAYERS, MAX_SEQ_NUM, MLayerDependencyMap, MLayerPresenceMap,
     SequenceHeader, SequenceHeaderGeneral, SequenceHeaderId, TLayerDependencyMap, Tier, TimingInfo,
-    parse_sequence_header,
 };
 use splot_core::headers::tile_group::{
     FrameHeaderCopyOutcome, RecordedFrameHeaderBits, TileFramingDefect, TileGroupLayout,
     TileGroupStructureOutcome, parse_frame_header_copy, parse_tile_group_framing,
     parse_tile_group_prefix, parse_tile_group_structure,
 };
-use splot_core::hls::{
-    MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, MultistreamDecoderOperation, parse_msdo,
-    parse_multi_frame_header,
-};
-use splot_core::obu::{ObuHeader, finish_obu_payload};
+use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, MultistreamDecoderOperation};
+use splot_core::obu::ObuHeader;
 use splot_core::span::{BitOffset, ByteOffset};
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS};
 use splot_core::types::{
@@ -62,6 +46,7 @@ use crate::annex_a::{
     is_defined_config_idc, is_reserved_level, level_limits,
 };
 use crate::celu::{CeluRole, CodedExtendedLayerTracker, FrameFacts, Leadingness};
+use crate::checks::ParsedObuPayload;
 use crate::diagnostic::{Diagnostic, ValidationReport};
 use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole, type_decided_output};
 use crate::options::{ExternalHlsMode, ValidationOptions};
@@ -82,7 +67,6 @@ mod film_grain;
 mod frame_facts;
 mod frame_header_checks;
 mod frame_header_copy;
-mod frame_header_diagnostics;
 mod frame_headers;
 mod hls;
 pub(crate) mod layer_metadata;
@@ -98,7 +82,6 @@ mod rap_replay;
 mod reference_frames;
 mod scan_type;
 mod sequence;
-mod shared;
 mod temporal_unit;
 #[cfg(test)]
 mod tests;
@@ -115,7 +98,7 @@ use self::film_grain::*;
 use self::frame_facts::*;
 use self::frame_header_checks::*;
 use self::frame_header_copy::*;
-use self::frame_header_diagnostics::*;
+use self::frame_headers::*;
 use self::hls::*;
 use self::lcr::*;
 use self::lcr_agreement::ActiveGlobalLcrReference;
@@ -127,10 +110,21 @@ use self::quantizer_matrix::*;
 use self::rap_replay::*;
 use self::scan_type::*;
 use self::sequence::*;
-use self::shared::*;
 use self::temporal_unit::*;
 use self::tile_groups::*;
 use self::timecode::*;
+
+/// Computes a stable 64-bit FNV-1a fingerprint over an OBU payload's bytes.
+pub(super) fn payload_fingerprint(payload: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in payload {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
 
 /// Stateful validator data derived from parseable high-level syntax OBUs.
 #[derive(Debug, Default)]
@@ -482,6 +476,7 @@ impl ValidatorContext {
     pub(crate) fn observe_obu(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        parsed: &mut ParsedObuPayload,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
@@ -507,47 +502,74 @@ impl ValidatorContext {
                 .note_leading_frame(obu.header.extended_layer_id);
         }
 
-        if obu.header.obu_type == ObuType::SequenceHeader {
-            self.observe_sequence_header(obu, options, report);
+        let observed_frame = if obu.header.obu_type == ObuType::SequenceHeader {
+            if let ParsedObuPayload::SequenceHeader(Ok(seq)) = parsed
+                && seq.tail.as_ref().is_none_or(Result::is_ok)
+                && let Some(sequence) = seq.header.take()
+            {
+                self.observe_sequence_header(obu, *sequence, options, report);
+            }
+            ObservedFrame::default()
         } else {
-            self.observe_frame_bearing_obu(obu, options, report);
+            let observed = self.observe_frame_bearing_obu(obu, options, report);
             self.validate_active_sequence_limits(obu, options, report);
-        }
+            observed
+        };
 
         self.count_distinct_mlayer(obu, options, report);
 
-        match obu.header.obu_type {
-            ObuType::ContentInterpretation => self.observe_content_interpretation(obu, report),
-            ObuType::MultiFrameHeader => self.observe_multi_frame_header(obu, options, report),
-            ObuType::LayerConfigurationRecord => {
-                self.observe_layer_config_record(obu, options, report);
+        match parsed {
+            ParsedObuPayload::ContentInterpretation(Ok((ci, _))) => {
+                self.observe_content_interpretation(obu, *ci, report);
             }
-            ObuType::AtlasSegment => self.observe_atlas_segment(obu),
-            ObuType::OperatingPointSet => {
-                self.observe_operating_point_set(obu, options, report);
+            ParsedObuPayload::MultiFrameHeader(Ok((mfh, tail))) => {
+                self.observe_multi_frame_header(obu, mfh, tail.is_ok(), options, report);
             }
-            ObuType::BufferRemovalTiming => {
-                self.observe_buffer_removal_timing(obu, options, report);
+            ParsedObuPayload::LayerConfigurationRecord(Ok((record, Ok(())))) => {
+                self.observe_layer_config_record(obu, record, options, report);
             }
-            ObuType::QuantizationMatrix => self.observe_quantizer_matrix(obu, report),
-            ObuType::FilmGrain => self.observe_film_grain(obu, report),
-            ObuType::MetadataShort | ObuType::MetadataGroup => {
-                self.observe_metadata(obu, report);
+            ParsedObuPayload::AtlasSegment(Ok((atlas, Ok(())))) => {
+                self.observe_atlas_segment(obu, atlas.atlas_segment_id);
             }
-            ObuType::Msdo => self.observe_msdo(obu, options, report),
+            ParsedObuPayload::OperatingPointSet(Ok((ops, Ok(())))) => {
+                self.observe_operating_point_set(obu, ops, options, report);
+            }
+            ParsedObuPayload::BufferRemovalTiming(Ok((brt, Ok(())))) => {
+                self.observe_buffer_removal_timing(obu, brt, options, report);
+            }
+            ParsedObuPayload::QuantizationMatrix(Ok((qm, Ok(())))) => {
+                self.observe_quantizer_matrix(obu, qm, report);
+            }
+            ParsedObuPayload::FilmGrain(Ok((fg, Ok(())))) => {
+                self.observe_film_grain(obu, fg, report);
+            }
+            ParsedObuPayload::MetadataShort(Ok((short, _))) => {
+                self.observe_metadata_short(obu, short, report);
+            }
+            ParsedObuPayload::MetadataGroup(Ok((group, _))) => {
+                self.observe_metadata_group(obu, group, report);
+            }
+            ParsedObuPayload::Msdo(result) => {
+                let valid_msdo = match result {
+                    Ok((msdo, Ok(()))) => Some(*msdo),
+                    _ => None,
+                };
+                self.observe_msdo(obu, valid_msdo, options, report);
+            }
             _ => {}
         }
 
-        if is_frame_bearing(obu.header.obu_type) {
+        let frame_bearing = is_frame_bearing(obu.header.obu_type);
+        if frame_bearing {
             self.reset_coded_frame_window(obu.header.extended_layer_id);
         }
-        let role = self.seg_role_for(obu, first_picture_in_tu);
+        let role = self.seg_role_for(obu, &observed_frame);
         let boundary = self.frame_unit.observe(obu, role, report);
 
-        self.observe_frame_header_copy(obu, first_picture_in_tu, boundary, report);
+        self.observe_frame_header_copy(obu, observed_frame.core.as_ref(), boundary, report);
 
-        let celu_role = if is_frame_bearing(obu.header.obu_type) {
-            let (facts, bits) = self.frame_celu_facts(obu, first_picture_in_tu, boundary);
+        let celu_role = if frame_bearing {
+            let (facts, bits) = self.frame_celu_facts(obu, observed_frame.core.as_ref(), boundary);
             if !obu.header.extended_layer_id.is_global() {
                 match facts.boundary {
                     FrameBoundary::OpensNewUnit => self.celu.note_order_hint_bits(bits, obu.offset),
@@ -561,14 +583,19 @@ impl ValidatorContext {
         };
         self.celu.observe(obu, celu_role, report);
 
-        if is_frame_bearing(obu.header.obu_type) {
-            self.observe_reference_state(obu, first_picture_in_tu, boundary, report);
-        }
-
-        if is_frame_bearing(obu.header.obu_type) && !obu.header.extended_layer_id.is_global() {
-            self.embedded_layer_first_picture_seen
-                .entry((obu.header.extended_layer_id, obu.header.embedded_layer_id))
-                .or_insert(self.cvs.tu_index);
+        if frame_bearing {
+            self.observe_reference_state(
+                obu,
+                first_picture_in_tu,
+                observed_frame.core.as_ref(),
+                boundary,
+                report,
+            );
+            if !obu.header.extended_layer_id.is_global() {
+                self.embedded_layer_first_picture_seen
+                    .entry((obu.header.extended_layer_id, obu.header.embedded_layer_id))
+                    .or_insert(self.cvs.tu_index);
+            }
         }
     }
 

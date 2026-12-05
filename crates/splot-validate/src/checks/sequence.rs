@@ -5,62 +5,33 @@
 //! `tile_params()` constraints (AV2 § 5.4).
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::bitio::BitReader;
-use splot_core::headers::sequence::parse_sequence_header;
+use splot_core::error::Error;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileParams};
-use splot_core::types::ObuType;
 
 use super::{
-    Check, finish_payload_or_emit, payload_parse_error_diagnostic, syntax_error_diagnostic,
+    ParsedSequenceHeader, emit_tail_error, payload_parse_error_diagnostic, syntax_error_diagnostic,
 };
 use crate::diagnostic::{Diagnostic, ValidationReport};
 
-/// Parses the full `sequence_header_obu()` syntax (general fields plus every
-/// implemented § 5.4 child config) and maps violations into stable diagnostics.
-///
-/// A child config that is intentionally bounded (`seg_info()` / `tile_params()`) is
-/// not a conformance error; the header is accepted in that case. A fully parsed
-/// header additionally has its § 5.2.1 payload tail (`obu_extension_flag` /
-/// `trailing_bits`) validated, so a truncated or malformed child config is reported by
-/// `validate`.
-pub(super) struct SequenceHeaderSyntax;
-
-impl Check for SequenceHeaderSyntax {
-    fn id(&self) -> &'static str {
-        "sequence-header/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.4")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        if obu.header.obu_type != ObuType::SequenceHeader {
-            return;
+/// Validates a parsed `sequence_header_obu()`'s tile params and § 5.2.1 payload tail.
+pub(super) fn check_sequence_header(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<ParsedSequenceHeader, Error>,
+    report: &mut ValidationReport,
+) {
+    match result {
+        Ok(parsed) => {
+            if let Some(params) = &parsed.tile_params {
+                check_tile_params(params, obu, report);
+            }
+            if let Some(tail) = &parsed.tail {
+                emit_tail_error(tail, report);
+            }
         }
-
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        match parse_sequence_header(&mut reader) {
-            Ok(header) => {
-                if let Some(tile) = header.tile.as_ref()
-                    && let Some(params) = tile.params.as_ref()
-                {
-                    check_tile_params(params, obu, report);
-                }
-                if header.is_fully_parsed() {
-                    finish_payload_or_emit(
-                        &mut reader,
-                        obu.payload,
-                        obu.header.obu_type.is_extensible_obu(),
-                        report,
-                    );
-                }
-            }
-            Err(error) => {
-                let diagnostic = syntax_error_diagnostic(&error)
-                    .unwrap_or_else(|| payload_parse_error_diagnostic(&error, "5.4"));
-                report.push(diagnostic);
-            }
+        Err(error) => {
+            let diagnostic = syntax_error_diagnostic(error)
+                .unwrap_or_else(|| payload_parse_error_diagnostic(error, "5.4"));
+            report.push(diagnostic);
         }
     }
 }
@@ -142,7 +113,7 @@ mod tests {
     use super::*;
     use splot_core::obu::ObuHeader;
     use splot_core::span::ByteOffset;
-    use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
+    use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
 
     /// A minimal sequence-header OBU envelope for `check_tile_params` unit tests.
     fn dummy_obu() -> ObuEnvelope<'static> {

@@ -20,9 +20,10 @@ use crate::context::ValidatorContext;
 use crate::diagnostic::{Severity, ValidationReport};
 use crate::options::ValidationOptions;
 
-use super::diagnostics::{ivf_error_diagnostic, ivf_warning_diagnostic, parse_error_diagnostic};
-use super::runner::process_obu;
-use super::{ValidationCompletion, ValidationExecution, ValidationLimits};
+use super::{
+    ValidationCompletion, ValidationExecution, ValidationLimits, ivf_error_diagnostic,
+    ivf_warning_diagnostic, parse_error_diagnostic, process_obu,
+};
 
 /// A streaming-validation failure that is **not** a bitstream conformance finding.
 ///

@@ -137,7 +137,7 @@ impl ValidatorContext {
     pub(super) fn observe_frame_header_copy(
         &mut self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
         boundary: Option<FrameBoundary>,
         report: &mut ValidationReport,
     ) {
@@ -154,8 +154,7 @@ impl ValidatorContext {
         match boundary {
             FrameBoundary::OpensNewUnit => {
                 self.frame_header_copy_record.remove(&key);
-                if is_tile_group
-                    && let Some(recorded) = self.record_first_frame_header(obu, first_picture_in_tu)
+                if is_tile_group && let Some(recorded) = Self::record_first_frame_header(obu, core)
                 {
                     self.frame_header_copy_record.insert(key, recorded);
                 }
@@ -171,22 +170,11 @@ impl ValidatorContext {
         }
     }
 
-    /// Records the bits AND tile layout of a first tile group's frame header when it parses
-    /// to completion (AV2 § 5.18.1 `NumFrameHeaderBits` + § 5.18.7.2 tile facts). Returns
-    /// `None` (record nothing → Unknown routing) when the active sequence header is
-    /// unavailable, the referenced header is not the active one, the core parse did not reach
-    /// [`FrameHeaderParseStatus::IntraHeaderComplete`], the bits cannot be re-read, or the
-    /// completed header carries no `tile_info()` (an `IntraHeaderComplete` core always parses
-    /// `tile_info()`, so the last case is defensive). The captured layout (`NumTiles` /
-    /// `tileBits` / `TileSizeBytes`) is what every *continuation* tile group of this coded
-    /// frame uses to re-derive its §5.19 structure (§5.18.1: a non-first tile group reads
-    /// `frame_header_copy()`, not a fresh `tile_info()`).
     pub(super) fn record_first_frame_header(
-        &self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
     ) -> Option<FrameHeaderCopyRecord> {
-        let core = self.frame_core_against_referenced_header(obu, first_picture_in_tu)?;
+        let core = core?;
         if core.status != FrameHeaderParseStatus::IntraHeaderComplete {
             return None;
         }

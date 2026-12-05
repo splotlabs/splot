@@ -385,24 +385,10 @@ impl ValidatorContext {
     pub(super) fn observe_layer_config_record(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        record: &LayerConfigurationRecord,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(record) = parse_layer_config_record(&mut reader, obu.header.extended_layer_id)
-        else {
-            return;
-        };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
-
         let xlayer = obu.header.extended_layer_id;
         let lcr_availability_decidable =
             !matches!(options.external_hls, ExternalHlsMode::Provided(_));

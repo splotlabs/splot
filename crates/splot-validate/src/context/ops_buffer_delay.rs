@@ -290,23 +290,10 @@ impl ValidatorContext {
     pub(super) fn observe_buffer_removal_timing(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        brt: &splot_core::headers::buffer_removal_timing::BufferRemovalTiming,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(brt) = parse_buffer_removal_timing(&mut reader) else {
-            return;
-        };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
-
         let Some((br_ops_id, br_ops_cnt)) = brt.ops_reference() else {
             return;
         };

@@ -264,23 +264,14 @@ impl ValidatorContext {
     pub(super) fn observe_msdo(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        msdo: Option<MultistreamDecoderOperation>,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
         self.frame_allocations.note_msdo();
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(msdo) = parse_msdo(&mut reader) else {
+        let Some(msdo) = msdo else {
             return;
         };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
         self.frame_allocations.latest = Some(msdo);
         let observation = self.msdo.observe(&msdo);
         self.cmvs.note_msdo(observation);

@@ -12,7 +12,7 @@
 //! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
 //! separate written license from Bartosz Tomczyk.
 
-pub mod checks;
+pub(crate) mod checks;
 pub mod diagnostic;
 pub mod explain;
 pub mod options;
@@ -22,7 +22,6 @@ pub mod validator;
 mod annex_a;
 mod celu;
 mod context;
-mod error_location;
 mod frame_unit;
 mod reference_state;
 

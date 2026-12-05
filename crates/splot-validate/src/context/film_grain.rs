@@ -171,24 +171,12 @@ impl ValidatorContext {
     pub(super) fn observe_film_grain(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        fg: &FilmGrainObu,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(fg) = parse_film_grain(&mut reader) else {
-            return;
-        };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
-        self.emit_film_grain_diagnostics(obu, &fg, report);
-        Self::emit_film_grain_model_diagnostics(obu, &fg, report);
-        self.record_film_grain(obu, &fg);
+        self.emit_film_grain_diagnostics(obu, fg, report);
+        Self::emit_film_grain_model_diagnostics(obu, fg, report);
+        self.record_film_grain(obu, fg);
     }
 
     /// Emits the locally-decidable § 6.17.10.2 film-grain *model* conformance

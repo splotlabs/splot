@@ -227,23 +227,10 @@ impl ValidatorContext {
     pub(super) fn observe_sequence_header(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        sequence_header: SequenceHeader,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(sequence_header) = parse_sequence_header(&mut reader) else {
-            return;
-        };
-        if sequence_header.is_fully_parsed()
-            && finish_obu_payload(
-                &mut reader,
-                obu.payload,
-                obu.header.obu_type.is_extensible_obu(),
-            )
-            .is_err()
-        {
-            return;
-        }
         let general = sequence_header.general;
 
         if !sequence_header_can_activate(obu) {

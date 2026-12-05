@@ -201,30 +201,17 @@ impl ValidatorContext {
     pub(super) fn observe_operating_point_set(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        ops: &OperatingPointSet,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(ops) = parse_operating_point_set(&mut reader, obu.header.extended_layer_id) else {
-            return;
-        };
-        if finish_obu_payload(
-            &mut reader,
-            obu.payload,
-            obu.header.obu_type.is_extensible_obu(),
-        )
-        .is_err()
-        {
-            return;
-        }
+        self.check_operating_point_set_semantics(obu, ops, report);
 
-        self.check_operating_point_set_semantics(obu, &ops, report);
+        check_ops_level_tier_value_space(obu, ops, report);
 
-        check_ops_level_tier_value_space(obu, &ops, report);
+        self.check_ops_buffer_delay_sums(obu, ops, options, report);
 
-        self.check_ops_buffer_delay_sums(obu, &ops, options, report);
-
-        let explicit_entries = ops_explicit_entries(&ops);
+        let explicit_entries = ops_explicit_entries(ops);
         self.check_ops_entries_against_active(
             obu.offset,
             ops.ops_id,

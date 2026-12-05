@@ -260,13 +260,9 @@ impl ValidatorContext {
     pub(super) fn observe_content_interpretation(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        content_interpretation: ContentInterpretation,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(content_interpretation) = parse_content_interpretation(&mut reader) else {
-            return;
-        };
-
         let xlayer = obu.header.extended_layer_id;
         let mlayer = obu.header.embedded_layer_id;
         let tu_index = self.cvs.tu_index;
