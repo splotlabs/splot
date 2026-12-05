@@ -448,9 +448,10 @@ fn residual_kernel<S: Simd>(
                     simd,
                     [b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3]],
                 );
-                let ((alo, ahi), (blo, bhi)) = (a.widen(), b.widen());
-                (alo.combine(ahi).bitcast::<i32x8<S>>() - blo.combine(bhi).bitcast::<i32x8<S>>())
-                    .store_slice(&mut out[out_at..out_at + 8]);
+                let ((a_lo, a_hi), (b_lo, b_hi)) = (a.widen(), b.widen());
+                (a_lo.combine(a_hi).bitcast::<i32x8<S>>()
+                    - b_lo.combine(b_hi).bitcast::<i32x8<S>>())
+                .store_slice(&mut out[out_at..out_at + 8]);
                 src_at += src_stride * 2;
                 pred_at += pred_stride * 2;
                 out_at += 8;
