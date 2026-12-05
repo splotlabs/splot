@@ -80,7 +80,7 @@ fn header_bytes(bits: &crate::headers::tile_group::RecordedFrameHeaderBits) -> V
 fn reparse_inter(
     encoded: &crate::headers::frame::EncodedFrameHeader,
     seq: &SequenceHeader,
-    refs: FrameReferenceStateView<'_>,
+    refs: &FrameReferenceStateView<'_>,
 ) -> FrameHeaderCore {
     let bytes = header_bytes(&encoded.bits);
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
@@ -93,7 +93,7 @@ fn reparse_inter(
             first_picture_in_tu: true,
             active_sequence: Some(seq),
             mfh_record: None,
-            reference_state: refs,
+            reference_state: *refs,
         },
     )
     .unwrap()
@@ -191,7 +191,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
             },
         )
         .unwrap();
-        let reparsed = reparse_inter(&inter, &seq, ref_state);
+        let reparsed = reparse_inter(&inter, &seq, &ref_state);
         assert_eq!(reparsed, inter.core);
         let iseg = reparsed.segmentation_params.unwrap();
         assert!(iseg.segmentation_temporal_update);

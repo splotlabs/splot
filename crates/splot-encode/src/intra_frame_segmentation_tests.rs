@@ -39,13 +39,13 @@ fn ext_seg_frame(config: &Config, index: u32) -> SourceFrame {
         } else if y < 128 {
             // Slight temporal change (delta ~12 in 8-bit) -> SEG_LVL_GLOBALMV.
             let base = (96 + ((x + y) & 15) * 3) as i32;
-            let ripple = if index % 2 == 0 { 0 } else { 12 };
+            let ripple = if index.is_multiple_of(2) { 0 } else { 12 };
             (base + ripple).clamp(0, 255) as u16
         } else if x < 128 {
             // High-variance moving texture -> high-activity ALT_Q segment.
             let dx = x.wrapping_add(index as usize * 17);
             let dy = y.wrapping_add(index as usize * 11);
-            (((dx * 37 ^ dy * 53) & 1) * 200 + 20) as u16
+            ((((dx * 37) ^ (dy * 53)) & 1) * 200 + 20) as u16
         } else {
             // Medium-variance moving gradient -> mid-activity ALT_Q segment.
             let dx = x.wrapping_add(index as usize * 23);
