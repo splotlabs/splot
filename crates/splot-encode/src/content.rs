@@ -12,7 +12,9 @@ use splot_core::headers::content_interpretation::{
     ColorPrimariesTriple, ContentInterpretation, DerivedColorInfo,
 };
 use splot_core::headers::frame::{
-    MetadataObuScope, encode_content_interpretation_obu, encode_metadata_obu,
+    MetadataObuScope, encode_content_interpretation_obu, encode_local_lcr_obu,
+    encode_local_ops_obu, encode_metadata_obu, encode_multi_frame_header_obu,
+    encode_single_atlas_obu,
 };
 pub use splot_core::headers::metadata::MetadataHdrCll as ContentLightLevel;
 use splot_core::headers::metadata::{
@@ -20,11 +22,12 @@ use splot_core::headers::metadata::{
     MetadataPayload, MetadataScanType, MetadataTemporalPointInfo, MetadataTimecode, MetadataType,
     MetadataUserDataUnregistered, parse_metadata_banding_hints,
 };
-use splot_core::headers::sequence::TimingInfo;
+use splot_core::headers::sequence::{SequenceHeader, TimingInfo};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::{BitDepth, PixelFormat, for_each_sample_byte_chunk};
 
+use crate::config::Config;
 use crate::error::{Error, Result};
 
 /// Where the chroma samples of a 4:2:0 or 4:2:2 picture sit against the luma
@@ -591,6 +594,14 @@ pub(crate) struct PresentationClock {
 }
 
 impl PresentationClock {
+    /// Initializes the clock at the starting display index of a sequence.
+    pub(crate) const fn at(display_index: u64) -> Self {
+        Self {
+            current_key: display_index,
+            previous_key: display_index,
+        }
+    }
+
     /// Records the key frame `display_index` once it is committed.
     pub(crate) fn key(&mut self, display_index: u64) {
         self.previous_key = core::mem::replace(&mut self.current_key, display_index);
@@ -624,4 +635,55 @@ fn banding_hints(bytes: &[u8]) -> Result<splot_core::headers::metadata::Metadata
             what: "banding hints are one metadata_banding_hints() padded to a byte (§ 5.17.8)",
         }),
     }
+}
+
+pub(crate) fn content_obus(
+    config: &Config,
+    xlayer: ExtendedLayerId,
+    seq_header_id: u8,
+) -> Result<Vec<u8>> {
+    let mfh_obu = if config.multi_frame_header {
+        encode_multi_frame_header_obu(xlayer, seq_header_id)
+            .map_err(crate::intra_frame::coding("multi-frame header"))?
+    } else {
+        Vec::new()
+    };
+    let mut obus = config.content.obus(
+        config.frame_rate,
+        &mfh_obu,
+        config.frame_metadata.scan_type,
+        xlayer,
+    )?;
+    obus.extend(config.key_frame_metadata.obus(xlayer)?);
+    Ok(obus)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn pre_sequence_obus(
+    atlas: bool,
+    lcr_mode: u8,
+    sequence: &SequenceHeader,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>> {
+    let mut obus = Vec::new();
+    if atlas {
+        obus.extend(
+            encode_single_atlas_obu(sequence)
+                .map_err(crate::intra_frame::coding("atlas segment"))?,
+        );
+    }
+    if lcr_mode > 0 {
+        obus.extend(
+            encode_local_lcr_obu(sequence, xlayer)
+                .map_err(crate::intra_frame::coding("layer configuration record"))?,
+        );
+        if lcr_mode >= 2 {
+            obus.extend(
+                encode_local_ops_obu(sequence, xlayer)
+                    .map_err(crate::intra_frame::coding("operating point set"))?,
+            );
+        }
+    }
+    Ok(obus)
 }

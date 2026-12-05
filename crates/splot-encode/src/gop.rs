@@ -214,6 +214,8 @@ pub(crate) struct GopPlanner {
     ref_slots: usize,
     next_display: u64,
     next_frame: u64,
+    /// First display index of the current coded video sequence.
+    start_display: u64,
     key_display: u64,
     /// The display index of `OrderHint` 0.
     hint_base: u64,
@@ -278,6 +280,7 @@ impl GopPlanner {
             ref_slots: DEFAULT_REF_SLOTS,
             next_display: 0,
             next_frame: 0,
+            start_display: 0,
             key_display: 0,
             hint_base: 0,
             scheduled_key: 0,
@@ -302,6 +305,29 @@ impl GopPlanner {
             switch_kind: SwitchKind::Switch,
             switch_next: false,
         }
+    }
+
+    /// The planner starting a new coded video sequence at coding index
+    /// `next_frame` and input display index `start_display` (with
+    /// `OrderHint` 0 at `start_display`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn with_start(self, next_frame: u64, start_display: u64) -> Self {
+        Self {
+            next_display: start_display,
+            next_frame,
+            start_display,
+            key_display: start_display,
+            hint_base: start_display,
+            scheduled_key: start_display,
+            last_display: start_display,
+            ..self
+        }
+    }
+
+    /// Coding-order index of the next frame to be planned.
+    pub(crate) const fn next_frame(&self) -> u64 {
+        self.next_frame
     }
 
     /// The planner over a sequence with `OrderHintBits = bits` (`1..=16`).
@@ -378,7 +404,7 @@ impl GopPlanner {
     /// periodic one that no scene cut comes before or at.
     fn open_loop_next(&self) -> bool {
         self.open_loop_key > 0
-            && self.scheduled_key > 0
+            && self.scheduled_key > self.start_display
             && self
                 .cuts
                 .first()
@@ -528,7 +554,7 @@ impl GopPlanner {
         }
         if first == key_at {
             self.flush_pending_sef(&mut steps);
-            if first == self.scheduled_key && self.scheduled_key > 0 {
+            if first == self.scheduled_key && self.scheduled_key > self.start_display {
                 self.periodic_keys += 1;
             }
             self.cuts.retain(|&cut| cut > first);

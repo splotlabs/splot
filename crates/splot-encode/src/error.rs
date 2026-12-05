@@ -155,6 +155,49 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// [`crate::mux_streams`] received fewer than 2 or more than 8 streams.
+    #[error("mux requires 2..=8 streams, got {count}")]
+    InvalidMuxStreamCount {
+        /// Number of input streams supplied.
+        count: usize,
+    },
+
+    /// Two inputs to [`crate::mux_streams`] target the same extended layer id.
+    #[error("duplicate extended layer {id} in mux input")]
+    DuplicateMuxExtendedLayer {
+        /// Repeated extended layer id.
+        id: u8,
+    },
+
+    /// [`crate::MuxOptions::layer_records`] is outside `0..=2`.
+    #[error("mux layer_records {value} is outside 0..=2")]
+    InvalidMuxLayerRecords {
+        /// Requested layer_records level.
+        value: u8,
+    },
+
+    /// A sub-stream in [`crate::mux_streams`] has a different temporal-unit
+    /// count than the first stream.
+    #[error("mux stream xlayer {xlayer} has {actual} temporal units, expected {expected}")]
+    MuxTemporalUnitCountMismatch {
+        /// Extended layer id of the disagreeing stream.
+        xlayer: u8,
+        /// Temporal unit count of that stream.
+        actual: usize,
+        /// Temporal unit count of the first stream.
+        expected: usize,
+    },
+
+    /// A sub-stream in [`crate::mux_streams`] is malformed or breaks a
+    /// multistream constraint.
+    #[error("mux stream xlayer {xlayer}: {what}")]
+    MuxInputInvalid {
+        /// Extended layer id of the offending stream.
+        xlayer: u8,
+        /// The constraint that failed.
+        what: String,
+    },
+
     /// The rate factor is outside `1..=63`.
     #[error("crf {crf} is outside 1..={max}", max = crate::rate_control::Crf::MAX)]
     InvalidCrf {
@@ -315,6 +358,10 @@ pub enum Error {
     /// A frame was sent after `flush`.
     #[error("send_frame was called after flush")]
     SendAfterFlush,
+
+    /// `reconfigure` was called after `flush`.
+    #[error("reconfigure was called after flush")]
+    ReconfigureAfterFlush,
 
     /// An earlier coding error stopped the encoder.
     #[error("the encoder stopped after an earlier error")]
