@@ -367,14 +367,15 @@ impl FilterRecorder {
         self.bru_modes.push((row4, col4, mode as u8));
     }
 
-    /// Records a § 5.20.5.2 BRU leaf (`bru_mode != BRU_ACTIVE`) after
-    /// [`IntraTileSyntax::code_bru_leaf`].
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] when the frame is not a `use_bru` inter frame.
+    /// Records a § 5.20.5.2 BRU leaf (`bru_mode != BRU_ACTIVE`) while segment 0
+    /// and `base_q_idx` are still active inside [`IntraTileSyntax::code_bru_leaf`].
     #[cold]
     #[inline(never)]
-    pub fn record_bru_leaf(&mut self, syntax: &IntraTileSyntax, leaf: &LeafBlock) -> Result<()> {
+    pub(super) fn record_bru_leaf(
+        &mut self,
+        syntax: &IntraTileSyntax,
+        leaf: &LeafBlock,
+    ) -> Result<()> {
         syntax.record_bru_filters(
             leaf,
             (

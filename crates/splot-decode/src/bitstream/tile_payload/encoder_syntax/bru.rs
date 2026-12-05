@@ -60,21 +60,28 @@ impl IntraTileSyntax {
             .map_err(rule("bru_mode"))
     }
 
-    /// Reconstructs and publishes one § 5.20.5.2 `bru_mode_info()` leaf of a
-    /// non-active (`BRU_SUPPORT` or `BRU_INACTIVE`) superblock.
+    /// Reconstructs, records loop-filter metadata for, and publishes one
+    /// § 5.20.5.2 `bru_mode_info()` leaf of a non-active (`BRU_SUPPORT` or
+    /// `BRU_INACTIVE`) superblock.
     ///
     /// Resets segment id and segment prediction contexts to 0, resets
     /// `CurrentQIndex` to `base_q_idx`, copies pixels from `bru_ref` with a
     /// zero motion vector (`EIGHTTAP_SHARP`), clears skip coefficient contexts,
     /// records leaf motion in the neighbour grid without updating `RefMvBank`,
-    /// and publishes leaf MI/block-decoded state.
+    /// publishes leaf MI/block-decoded state, records deblocking/LR metadata
+    /// at segment 0's `base_q_idx`, and restores the superblock's planned
+    /// segment afterwards.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] on an intra frame, a frame without
     /// `use_bru == 1`, or a prediction/publication failure.
     #[cold]
     #[inline(never)]
-    pub fn code_bru_leaf(&mut self, leaf: &LeafBlock) -> Result<()> {
+    pub fn code_bru_leaf(
+        &mut self,
+        leaf: &LeafBlock,
+        filters: &mut super::FilterRecorder,
+    ) -> Result<()> {
         self.clear_inter_plan();
         self.record_bru_segment(leaf);
         self.enter_bru_block();
@@ -110,6 +117,7 @@ impl IntraTileSyntax {
             )
             .map_err(rule("BRU leaf publish"))?;
         self.publish_non_intra_modes(leaf)?;
+        filters.record_bru_leaf(self, leaf)?;
         self.end_leaf_segment();
         Ok(())
     }
@@ -201,18 +209,14 @@ impl EncoderReferences {
                 .as_ref()
                 .is_some_and(|inter| inter.enable_ref_frame_mvs);
         let motion = if stores_motion {
-            let ref_hints: Vec<Option<u32>> = core
-                .inter
-                .as_ref()
-                .map(|inter| {
-                    reference_order_hints(
-                        &inter.ref_frame_idx,
-                        &self.state.ref_valid,
-                        &self.state.ref_order_hint,
-                    )
-                    .to_vec()
-                })
-                .unwrap_or_else(|| vec![Some(reference_order_hint)]);
+            let inter = core.inter.as_ref().ok_or(EncoderSyntaxError::Unsupported(
+                "bru_inactive without inter header",
+            ))?;
+            let ref_hints = reference_order_hints(
+                &inter.ref_frame_idx,
+                &self.state.ref_valid,
+                &self.state.ref_order_hint,
+            );
             let field = crate::prediction::inter::bridge::motion_field(
                 frame_size,
                 current_order_hint,

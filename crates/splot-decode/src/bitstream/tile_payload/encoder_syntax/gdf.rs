@@ -176,8 +176,9 @@ impl GdfFlags<'_> {
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frames differ in size, the frame
-/// has a lossless segment (whose samples GDF leaves alone), or a GDF stage
-/// rejects its inputs.
+/// has a lossless segment (whose samples GDF leaves alone), `core` has
+/// `use_bru == 1` (use [`gdf_errors_with_recorder`] with a [`super::FilterRecorder`]
+/// so § 7.20.5 BRU gating is applied), or a GDF stage rejects its inputs.
 pub fn gdf_errors(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -192,7 +193,8 @@ pub fn gdf_errors(
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] for the same conditions as [`gdf_errors`],
-/// or when recorded BRU superblock modes fail § 7.2 validation.
+/// when `core` has `use_bru == 1` without a `recorder`, or when recorded BRU
+/// superblock modes fail § 7.2 validation.
 pub fn gdf_errors_with_recorder(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -210,6 +212,15 @@ pub fn gdf_errors_with_recorder(
     }
     let bru_modes = match recorder {
         Some(rec) => rec.bru_mode_map(seq, core)?,
+        None if core
+            .inter
+            .as_ref()
+            .is_some_and(|inter| inter.use_bru == Some(true)) =>
+        {
+            return Err(EncoderSyntaxError::Unsupported(
+                "GDF errors of a BRU frame without a FilterRecorder",
+            ));
+        }
         None => None,
     };
     let (grid, reference) = GdfFlags::decoder_inputs(Some(gdf), seq, core)?;
