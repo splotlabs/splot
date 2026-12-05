@@ -190,15 +190,16 @@ fn check(
         u128::from(config.frame_rate.1),
     );
     let per_second = |count: u128| u64::try_from((count * num).div_ceil(den)).unwrap_or(u64::MAX);
+    let layers = u128::from(config.embedded_layers);
     exceeded(
         "TotalDisplayLumaSampleRate",
-        per_second(u128::from(width * height)),
+        per_second(u128::from(width * height) * layers),
         rates.max_display_rate,
     )?;
     let high = u64::from(tier == Tier::High);
     exceeded(
         "NumFrameHeadersPerSec",
-        per_second(1),
+        per_second(layers),
         u64::from(frame.max_header_rate) * (1 + 2 * high),
     )?;
     let decode_twice = decodes_twice(preset);

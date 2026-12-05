@@ -260,6 +260,12 @@ pub struct Config {
     /// frame per decoding tick (Annex A.4). The encoder does not run the
     /// Annex E model: the rate control keeps its own buffer.
     pub decoder_model: bool,
+    /// Embedded quality layers (`1` or `2`): `1`, the default, codes one
+    /// single-layer stream; `2` codes ML0 at the base quantizer and an ML1
+    /// quality refinement layer at a finer quantizer in each temporal unit
+    /// (§ 5.4.1, § 5.8.8, § 7.3.6), emitting a local LCR automatically and
+    /// selecting an IOP 1+ profile when [`Self::profile`] is `None`.
+    pub embedded_layers: u8,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
     /// budget over the frames in proportion to them. Empty (the default) is
@@ -330,6 +336,7 @@ impl Config {
             multi_frame_header: false,
             single_picture: false,
             decoder_model: false,
+            embedded_layers: 1,
         }
     }
 
@@ -344,6 +351,7 @@ impl Config {
     /// [`Error::InvalidTiles`], [`Error::InvalidQp`],
     /// [`Error::InvalidCrf`], [`Error::InvalidBitrate`], [`Error::LosslessWith`],
     /// [`Error::SinglePictureWith`], [`Error::DecoderModelWith`],
+    /// [`Error::InvalidEmbeddedLayers`], [`Error::EmbeddedLayersWith`],
     /// [`Error::PaddingWithoutCbr`], [`Error::KeyintWithTemporalLayers`] or
     /// [`Error::Preset`].
     pub fn validate(&self) -> Result<()> {
@@ -383,6 +391,14 @@ impl Config {
         }
         if let Some(what) = self.decoder_model_refusal(&rows) {
             return Err(Error::DecoderModelWith { what });
+        }
+        if !(1..=2).contains(&self.embedded_layers) {
+            return Err(Error::InvalidEmbeddedLayers {
+                count: self.embedded_layers,
+            });
+        }
+        if let Some(what) = self.embedded_layers_refusal(&rows) {
+            return Err(Error::EmbeddedLayersWith { what });
         }
         if self.keyint.get() > MAX_TEMPORAL_LAYER_KEYINT
             && rows.iter().any(|row| row.max_tlayer_id > 0)
@@ -571,6 +587,35 @@ impl Config {
         })
     }
 
+    /// Why [`Self::embedded_layers`] above 1 cannot code this configuration
+    /// with the preset `rows`.
+    fn embedded_layers_refusal(&self, rows: &[PresetParams; 2]) -> Option<&'static str> {
+        if self.embedded_layers <= 1 {
+            return None;
+        }
+        Some(if self.single_picture {
+            "single_picture (max_mlayer_id is inferred 0, § 5.4.1)"
+        } else if self.is_lossless() {
+            "lossless coding"
+        } else if self.decoder_model {
+            "decoder_model"
+        } else if self.profile == Some(ProfileIdc::Main420Ip0) {
+            "profile 0 (Annex A.2 Table A.3 requires IOP 1 or higher)"
+        } else if rows.iter().any(|row| row.open_loop_key > 0) {
+            "open_loop_key"
+        } else if rows.iter().any(|row| row.switch_frames > 0) {
+            "switch_frames"
+        } else if rows.iter().any(|row| row.sef_repeat) {
+            "sef_repeat"
+        } else if rows.iter().any(|row| row.max_tlayer_id > 0) {
+            "max_tlayer_id"
+        } else if rows.iter().any(|row| row.num_ref_frames == 1) {
+            "num_ref_frames=1 (disjoint layer pools require at least 2 slots)"
+        } else {
+            return None;
+        })
+    }
+
     /// The configuration of the coded frames: the frame size after
     /// [`Self::resize_denominator`], which it clears. A denominator outside
     /// [`Self::RESIZE_DENOMINATORS`], which [`Self::validate`] rejects, keeps
@@ -624,6 +669,7 @@ impl Config {
         first.film_grain = false;
         first.cbr_padding = false;
         first.crop = None;
+        first.embedded_layers = 1;
         first.first_pass = Vec::new();
         first.preset_overrides.push((
             "mini_gop_size".to_owned(),

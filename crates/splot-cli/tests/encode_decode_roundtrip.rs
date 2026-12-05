@@ -1077,3 +1077,109 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// `--embedded-layers 2` emits a strict-conformant two-layer Annex B stream
+/// whose `--embedded-layer 0` decode matches base-layer output, whose
+/// `--embedded-layer all` decode outputs both layers per TU, and whose
+/// incompatible CLI flags fail with exit code 2.
+#[test]
+fn embedded_layers_streams_validate_strict_and_select_layers() {
+    let frames = 6;
+    let (y4m, _) = synthetic_y4m(8, YUV420, frames);
+    let input = temp_input("y4m", &y4m);
+    let obu = temp_output("obu");
+    let raw_ml0 = temp_output("yuv");
+    let raw_all = temp_output("yuv");
+    let (input_s, obu_s, raw_ml0_s, raw_all_s) = (
+        input.to_str().unwrap(),
+        obu.to_str().unwrap(),
+        raw_ml0.to_str().unwrap(),
+        raw_all.to_str().unwrap(),
+    );
+
+    let enc = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--keyint",
+        "4",
+        "--embedded-layers",
+        "2",
+        "--preset-set",
+        "layer_records=2",
+        "--frame-hash",
+        "frame",
+    ]);
+    assert!(enc.status.success(), "{enc:?}");
+
+    let val = splot(&["validate", "--strict", obu_s]);
+    assert!(val.status.success(), "{val:?}");
+
+    let frame_bytes: usize = plane_sizes(YUV420).into_iter().map(|(w, h)| w * h).sum();
+    let dec_ml0 = splot(&[
+        "decode",
+        obu_s,
+        "--embedded-layer",
+        "0",
+        "--output",
+        raw_ml0_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(dec_ml0.status.success(), "{dec_ml0:?}");
+    let ml0_bytes = std::fs::read(&raw_ml0).unwrap();
+    assert_eq!(ml0_bytes.len(), frames * frame_bytes);
+
+    let dec_all = splot(&[
+        "decode",
+        obu_s,
+        "--embedded-layer",
+        "all",
+        "--output",
+        raw_all_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(dec_all.status.success(), "{dec_all:?}");
+    let all_bytes = std::fs::read(&raw_all).unwrap();
+    assert_eq!(all_bytes.len(), frames * 2 * frame_bytes);
+    for (tu, pair) in all_bytes.chunks_exact(frame_bytes * 2).enumerate() {
+        assert_eq!(
+            &pair[..frame_bytes],
+            &ml0_bytes[tu * frame_bytes..(tu + 1) * frame_bytes],
+            "TU {tu} ML0 frame in --embedded-layer all must match --embedded-layer 0"
+        );
+    }
+
+    for bad in [
+        &[
+            "encode",
+            input_s,
+            "-o",
+            obu_s,
+            "--embedded-layers",
+            "2",
+            "--still",
+        ][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            obu_s,
+            "--embedded-layers",
+            "2",
+            "--profile",
+            "0",
+        ][..],
+    ] {
+        let out = splot(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+    }
+
+    for path in [input, obu, raw_ml0, raw_all] {
+        let _ = std::fs::remove_file(path);
+    }
+}

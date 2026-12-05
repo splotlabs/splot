@@ -50,7 +50,7 @@
 
 use core::num::NonZeroU32;
 
-use splot_core::types::TemporalLayerId;
+use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
 use crate::error::{Error, Result};
 use crate::rate_control::FrameType;
@@ -83,6 +83,9 @@ pub(crate) struct GopFrame {
     /// `obu_tlayer_id` (§ 5.2.2): `layer`, at most the planner's
     /// `max_tlayer_id`.
     pub(crate) tlayer: TemporalLayerId,
+    /// `obu_mlayer_id` (§ 5.2.2): `0` for the base layer, `1` for the
+    /// embedded quality refinement layer.
+    pub(crate) mlayer: EmbeddedLayerId,
     /// `refresh_frame_flags`.
     pub(crate) refresh_frame_flags: u32,
     /// The slots that hold a frame when this frame is coded: the frames it may
@@ -92,6 +95,8 @@ pub(crate) struct GopFrame {
     pub(crate) primary_slot: Option<u32>,
     /// The frame starts its temporal unit, after the temporal delimiter.
     pub(crate) opens_temporal_unit: bool,
+    /// The frame finishes its temporal unit, so the encoder emits a packet.
+    pub(crate) closes_temporal_unit: bool,
     /// An inter-type frame coded as `INTRA_ONLY_FRAME` (§ 5.18.2): intra
     /// blocks, `PRIMARY_REF_NONE`, and the slots it does not refresh keep
     /// their frames.
@@ -162,9 +167,7 @@ impl GopStep {
     /// the temporal unit.
     pub(crate) fn output(&self) -> Option<u64> {
         match *self {
-            Self::Code(frame) => {
-                (frame.show_frame || frame.implicit_output).then_some(frame.display_index)
-            }
+            Self::Code(frame) => frame.closes_temporal_unit.then_some(frame.display_index),
             Self::ShowExisting { display_index, .. } => Some(display_index),
         }
     }
@@ -234,6 +237,8 @@ pub(crate) struct GopPlanner {
     switch_next: bool,
     /// `max_tlayer_id`: the highest temporal layer a frame takes.
     max_tlayer_id: u8,
+    /// Embedded quality layers per temporal unit (`1` or `2`).
+    embedded_layers: u8,
 }
 
 impl GopPlanner {
@@ -264,6 +269,7 @@ impl GopPlanner {
             periodic_keys: 0,
             open_loop_display: None,
             max_tlayer_id: 0,
+            embedded_layers: 1,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
@@ -290,6 +296,15 @@ impl GopPlanner {
     pub(crate) fn with_max_tlayer_id(self, max_tlayer_id: u8) -> Self {
         Self {
             max_tlayer_id,
+            ..self
+        }
+    }
+
+    /// The planner that codes `embedded_layers` (`1` or `2`) quality layers
+    /// per temporal unit with disjoint reference slot pools.
+    pub(crate) fn with_embedded_layers(self, embedded_layers: u8) -> Self {
+        Self {
+            embedded_layers: embedded_layers.clamp(1, 2),
             ..self
         }
     }
@@ -476,7 +491,13 @@ impl GopPlanner {
             }
             self.cuts.retain(|&cut| cut > first);
             self.scheduled_key = first + self.keyint;
-            steps.push(self.code(first, FrameType::Key, true, 0)?);
+            let base = self.code(first, FrameType::Key, true, 0)?;
+            steps.push(base);
+            if self.embedded_layers > 1
+                && let GopStep::Code(frame) = base
+            {
+                steps.push(self.code_embedded_layer1(&frame)?);
+            }
             anchor = first;
         } else if last == self.scheduled_key && self.open_loop_next() {
             self.periodic_keys += 1;
@@ -513,7 +534,13 @@ impl GopPlanner {
     /// Codes `hi` at `layer` and the frames between the coded frame `lo` and `hi`.
     fn place(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
         if hi - lo == 1 {
-            steps.push(self.code(hi, FrameType::Inter, true, layer)?);
+            let base = self.code(hi, FrameType::Inter, true, layer)?;
+            steps.push(base);
+            if self.embedded_layers > 1
+                && let GopStep::Code(frame) = base
+            {
+                steps.push(self.code_embedded_layer1(&frame)?);
+            }
             return Ok(());
         }
         let frame_type = if self.open_loop_display == Some(hi) {
@@ -574,24 +601,34 @@ impl GopPlanner {
             return self.code_ras(display_index, show_frame);
         }
         let tlayer = self.tlayer(layer);
+        let pool_end = if self.embedded_layers > 1 {
+            self.ref_slots / 2
+        } else {
+            self.ref_slots
+        };
         let (slot, refresh_frame_flags) = if open_loop {
-            let slot = self.refresh_slot(false, tlayer)?;
+            let slot = self.refresh_slot_in(0..pool_end, false, tlayer)?;
             (Some(slot), 1 << slot)
         } else if frame_type == FrameType::Key {
             self.slots = [None; MAX_REF_SLOTS];
             self.key_display = display_index;
             self.hint_base = display_index;
-            (Some(0), (1 << self.ref_slots) - 1)
+            let flags = if self.embedded_layers > 1 {
+                1
+            } else {
+                (1 << self.ref_slots) - 1
+            };
+            (Some(0), flags)
         } else if show_frame && layer > 0 && display_index + 1 != self.last_display {
             (None, 0)
         } else {
-            let slot = self.refresh_slot(show_frame, tlayer)?;
+            let slot = self.refresh_slot_in(0..pool_end, show_frame, tlayer)?;
             (Some(slot), 1 << slot)
         };
-        let ref_slots = (0..self.ref_slots)
+        let ref_slots = (0..pool_end)
             .filter(|&slot| self.slots[slot].is_some())
             .fold(0, |mask, slot| mask | 1 << slot);
-        let primary_slot = (0..self.ref_slots)
+        let primary_slot = (0..pool_end)
             .filter_map(|slot| {
                 self.slots[slot]
                     .filter(|held| held.layer <= layer && !held.restricted)
@@ -616,6 +653,8 @@ impl GopPlanner {
                 restricted: false,
             });
         }
+        let closes_temporal_unit =
+            self.embedded_layers <= 1 && (show_frame || self.implicit_output);
         let frame = GopFrame {
             frame_index: self.next_frame,
             display_index,
@@ -624,10 +663,12 @@ impl GopPlanner {
             show_frame,
             layer,
             tlayer: TemporalLayerId::from_bits(tlayer),
+            mlayer: EmbeddedLayerId::BASE,
             refresh_frame_flags,
             ref_slots,
             primary_slot,
             opens_temporal_unit: self.after_output,
+            closes_temporal_unit,
             intra_only,
             implicit_output: self.implicit_output && !show_frame,
             open_loop,
@@ -635,7 +676,64 @@ impl GopPlanner {
             switch,
         };
         self.next_frame += 1;
-        self.after_output = show_frame || self.implicit_output;
+        self.after_output = closes_temporal_unit;
+        Ok(GopStep::Code(frame))
+    }
+
+    /// Codes the embedded quality refinement layer (`obu_mlayer_id = 1`) for
+    /// the temporal unit opened by `base` (`obu_mlayer_id = 0`), refreshing a
+    /// slot in the upper disjoint half of the reference buffer.
+    #[cold]
+    #[inline(never)]
+    fn code_embedded_layer1(&mut self, base: &GopFrame) -> Result<GopStep> {
+        let ml0_slots = self.ref_slots / 2;
+        let slot = self.refresh_slot_in(ml0_slots..self.ref_slots, true, 0)?;
+        let ref_slots = (0..self.ref_slots)
+            .filter(|&index| self.slots[index].is_some())
+            .fold(0, |mask, index| mask | 1 << index);
+        let primary_slot = (ml0_slots..self.ref_slots)
+            .filter_map(|index| {
+                self.slots[index].map(|held| {
+                    (
+                        held.display_index.abs_diff(base.display_index),
+                        index as u32,
+                    )
+                })
+            })
+            .min()
+            .map(|(_, index)| index)
+            .or_else(|| {
+                (base.refresh_frame_flags != 0).then(|| base.refresh_frame_flags.trailing_zeros())
+            });
+        self.slots[slot] = Some(Slot {
+            display_index: base.display_index,
+            layer: 0,
+            awaiting_show: false,
+            shown: true,
+            restricted: false,
+        });
+        let frame = GopFrame {
+            frame_index: self.next_frame,
+            display_index: base.display_index,
+            frame_type: FrameType::Inter,
+            order_hint: base.order_hint,
+            show_frame: true,
+            layer: 0,
+            tlayer: TemporalLayerId::BASE,
+            mlayer: EmbeddedLayerId::from_bits(1),
+            refresh_frame_flags: 1 << slot,
+            ref_slots,
+            primary_slot,
+            opens_temporal_unit: false,
+            closes_temporal_unit: true,
+            intra_only: false,
+            implicit_output: false,
+            open_loop: false,
+            leading: false,
+            switch: None,
+        };
+        self.next_frame += 1;
+        self.after_output = true;
         Ok(GopStep::Code(frame))
     }
 
@@ -677,12 +775,14 @@ impl GopPlanner {
             ref_slots: 1 << key_slot,
             primary_slot: None,
             opens_temporal_unit: self.after_output,
+            closes_temporal_unit: show_frame || self.implicit_output,
             intra_only: false,
             implicit_output: self.implicit_output && !show_frame,
             open_loop: false,
             leading: false,
             switch: Some(SwitchKind::Ras),
             tlayer: TemporalLayerId::BASE,
+            mlayer: EmbeddedLayerId::BASE,
         };
         self.next_frame += 1;
         self.after_output = show_frame || self.implicit_output;
@@ -720,15 +820,16 @@ impl GopPlanner {
     /// frame waits for, other than the newest frame shown when coded; a shown
     /// frame, which becomes the newest shown frame, may take that one last.
     /// A slot of a lower temporal layer than `tlayer` is never taken.
-    fn refresh_slot(&self, show_frame: bool, tlayer: u8) -> Result<usize> {
-        if let Some(empty) = self.slots[..self.ref_slots]
-            .iter()
-            .position(Option::is_none)
-        {
+    fn refresh_slot_in(
+        &self,
+        range: core::ops::Range<usize>,
+        show_frame: bool,
+        tlayer: u8,
+    ) -> Result<usize> {
+        if let Some(empty) = range.clone().find(|&slot| self.slots[slot].is_none()) {
             return Ok(empty);
         }
-        let newest_shown = self
-            .slots
+        let newest_shown = self.slots[range.clone()]
             .iter()
             .flatten()
             .filter(|held| held.shown && !held.restricted)
@@ -737,7 +838,7 @@ impl GopPlanner {
         let pinned = (self.switch_kind == SwitchKind::Ras && self.switch_frames > 0)
             .then(|| self.key_slot())
             .flatten();
-        (0..self.ref_slots)
+        range
             .filter(|&slot| Some(slot) != pinned)
             .filter_map(|slot| {
                 self.slots[slot]
