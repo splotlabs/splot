@@ -8,6 +8,7 @@
 //! documents. An unknown rule id is a clean operational error (exit 2), never a
 //! panic.
 
+use std::io::{self, BufWriter, Write as _};
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
@@ -61,8 +62,10 @@ pub(crate) fn run(args: &ExplainArgs) -> Result<ExitCode> {
     };
 
     if args.json {
-        let json = serde_json::to_string_pretty(info)?;
-        println!("{json}");
+        let mut out = BufWriter::new(io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, info)?;
+        writeln!(out)?;
+        out.flush()?;
     } else {
         print_info(info);
     }
@@ -71,14 +74,16 @@ pub(crate) fn run(args: &ExplainArgs) -> Result<ExitCode> {
 
 /// Lists every known rule id (text: one id per line; JSON: the full catalog).
 fn list(json: bool) -> Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     if json {
-        let json = serde_json::to_string_pretty(explain::all())?;
-        println!("{json}");
+        serde_json::to_writer_pretty(&mut out, explain::all())?;
+        writeln!(out)?;
     } else {
         for info in explain::all() {
-            println!("{}", info.rule_id);
+            writeln!(out, "{}", info.rule_id)?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 

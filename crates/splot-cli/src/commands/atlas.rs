@@ -16,12 +16,12 @@ pub(super) struct AtlasSegmentView {
 }
 
 impl AtlasSegmentView {
-    pub(super) fn new(atlas: &AtlasSegment) -> Self {
+    pub(super) fn new(atlas: AtlasSegment) -> Self {
         Self {
             atlas_id: atlas.atlas_segment_id,
             mode: atlas.mode.idc(),
             explicit_segment_ids: atlas.label.signaled_atlas_segment_ids,
-            segment_ids: atlas.label.segment_ids.clone(),
+            segment_ids: atlas.label.segment_ids,
         }
     }
 }

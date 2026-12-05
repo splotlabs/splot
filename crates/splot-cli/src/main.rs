@@ -53,20 +53,22 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    // The decode driver recurses through the partition walk; the main thread's
-    // stack is platform-sized, so the command runs on a worker-sized one.
-    let result = splot_parallel::run_on_thread("splot-main", || match cli.command {
+    // Decode and encode recurse through the partition walk; the main thread's
+    // stack is platform-sized, so only those commands run on a worker-sized one.
+    let result = match cli.command {
         Command::Validate(args) => commands::validate::run(&args),
         Command::Inspect(args) => commands::inspect::run(&args),
         Command::Compose(args) => commands::compose::run(&args),
-        Command::Decode(args) => commands::decode::run(&args),
-        Command::Encode(args) => commands::encode::run(&args),
+        Command::Decode(args) => {
+            splot_parallel::run_on_thread("splot-main", move || commands::decode::run(&args))
+                .unwrap_or_else(|error| Err(error.into()))
+        }
+        Command::Encode(args) => {
+            splot_parallel::run_on_thread("splot-main", move || commands::encode::run(&args))
+                .unwrap_or_else(|error| Err(error.into()))
+        }
         Command::Mux(args) => commands::mux::run(&args),
         Command::Explain(args) => commands::explain::run(&args),
-    });
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => Err(error.into()),
     };
 
     match result {

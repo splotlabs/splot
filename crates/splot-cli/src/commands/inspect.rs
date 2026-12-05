@@ -17,10 +17,9 @@
 //! are consistent by construction — the stateful views never contradict the stateless
 //! prefix, they extend it.
 
+use std::io::{self, BufWriter, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
-
-use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
 use clap::Args;
@@ -47,12 +46,14 @@ use splot_core::headers::metadata::{
 };
 use splot_core::headers::operating_point_set::{OperatingPointSet, parse_operating_point_set};
 use splot_core::headers::quantizer_matrix::{QuantizerMatrixObu, parse_quantizer_matrix};
-use splot_core::headers::sequence::{SequenceHeader, SequenceHeaderId, parse_sequence_header};
+use splot_core::headers::sequence::{
+    MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId, parse_sequence_header,
+};
 use splot_core::headers::tile_group::{
     TileFramingDefect, TileGroupLayout, TileGroupStructure, parse_tile_group_framing,
     parse_tile_group_structure,
 };
-use splot_core::hls::{MfhId, MultiFrameHeaderRecord, parse_multi_frame_header};
+use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, parse_multi_frame_header};
 use splot_core::ivf::{IvfFrame, IvfHeader, IvfWarning};
 use splot_core::obu::{FramePayloadPrefix, ObuHeader, ParsedObu, PayloadStatus};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
@@ -103,8 +104,8 @@ impl InspectRecord {
     fn new(
         index: usize,
         obu: &ObuEnvelope<'_>,
-        sequences: &mut BTreeMap<u8, SequenceHeader>,
-        multi_frame_headers: &mut BTreeMap<u32, MultiFrameHeaderRecord>,
+        sequences: &mut [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
+        multi_frame_headers: &mut [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
         ivf_header: Option<IvfHeader>,
         ivf_frame: Option<IvfFrame<'_>>,
     ) -> Self {
@@ -163,13 +164,16 @@ impl InspectSyntax {
     fn from_payload(
         parsed: ParsedObu,
         obu: &ObuEnvelope<'_>,
-        sequences: &mut BTreeMap<u8, SequenceHeader>,
-        multi_frame_headers: &mut BTreeMap<u32, MultiFrameHeaderRecord>,
+        sequences: &mut [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
+        multi_frame_headers: &mut [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
     ) -> Option<Self> {
         Some(match parsed {
             ParsedObu::SequenceHeader(sequence) => {
                 let view = SequenceHeaderView::new(&sequence);
-                sequences.insert(sequence.general.seq_header_id.get(), *sequence);
+                let idx = usize::from(sequence.general.seq_header_id.get());
+                if let Some(slot) = sequences.get_mut(idx) {
+                    *slot = Some(sequence);
+                }
                 Self::SequenceHeader(view)
             }
             ParsedObu::MultiFrameHeader(mfh) => {
@@ -177,28 +181,26 @@ impl InspectSyntax {
                     && mfh.seq_header_id_in_range()
                     && let Some(seq_id) = SequenceHeaderId::try_new(mfh.mfh_seq_header_id)
                     && let Ok(id) = u32::try_from(mfh.mfh_id())
+                    && let Some(slot) = multi_frame_headers.get_mut(id as usize)
                 {
-                    multi_frame_headers.insert(
-                        id,
-                        MultiFrameHeaderRecord {
-                            mfh_id: MfhId::from_raw(id),
-                            mfh_seq_header_id: seq_id,
-                            mfh_tlayer_id: obu.header.temporal_layer_id,
-                            mfh_mlayer_id: obu.header.embedded_layer_id,
-                            mfh_frame_size: mfh.mfh_frame_size,
-                            mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
-                            mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
-                            mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
-                            mfh_segment_info: mfh.segment_info,
-                            mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
-                            mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
-                            offset: obu.offset,
-                        },
-                    );
+                    *slot = Some(Box::new(MultiFrameHeaderRecord {
+                        mfh_id: MfhId::from_raw(id),
+                        mfh_seq_header_id: seq_id,
+                        mfh_tlayer_id: obu.header.temporal_layer_id,
+                        mfh_mlayer_id: obu.header.embedded_layer_id,
+                        mfh_frame_size: mfh.mfh_frame_size,
+                        mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
+                        mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
+                        mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
+                        mfh_segment_info: mfh.segment_info,
+                        mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
+                        mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
+                        offset: obu.offset,
+                    }));
                 }
                 return None;
             }
-            ParsedObu::AtlasSegment(atlas) => Self::AtlasSegment(AtlasSegmentView::new(&atlas)),
+            ParsedObu::AtlasSegment(atlas) => Self::AtlasSegment(AtlasSegmentView::new(*atlas)),
             ParsedObu::BufferRemovalTiming(brt) => {
                 Self::BufferRemovalTiming(BufferRemovalTimingView::new(&brt))
             }
@@ -576,8 +578,8 @@ struct FilmGrainModelView {
 fn inspect_frame_views(
     obu: &ObuEnvelope<'_>,
     prefix: Option<&FrameHeaderPrefix>,
-    sequences: &BTreeMap<u8, SequenceHeader>,
-    multi_frame_headers: &BTreeMap<u32, MultiFrameHeaderRecord>,
+    sequences: &[Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
+    multi_frame_headers: &[Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
 ) -> (Option<FrameHeaderCoreView>, Option<TileGroupStructureView>) {
     let Some(prefix) = prefix else {
         return (None, None);
@@ -752,7 +754,7 @@ impl FrameHeaderPrefixView {
 /// (AV2 § 5.18.2 `load_sequence_header`).
 fn resolve_inspect_sequence<'a>(
     prefix: &FrameHeaderPrefix,
-    sequences: &'a BTreeMap<u8, SequenceHeader>,
+    sequences: &'a [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
     mfh_record: Option<&MultiFrameHeaderRecord>,
 ) -> Option<&'a SequenceHeader> {
     let seq_id = if prefix.cur_mfh_id.is_zero() {
@@ -760,7 +762,7 @@ fn resolve_inspect_sequence<'a>(
     } else {
         mfh_record?.mfh_seq_header_id
     };
-    sequences.get(&seq_id.get())
+    sequences.get(usize::from(seq_id.get()))?.as_deref()
 }
 
 /// Surfaces the § 5.19 `tile_group_obu()` structure after `frame_header()` for the first
@@ -845,13 +847,15 @@ fn tile_group_structure_view(
 /// `None` for a `cur_mfh_id == 0` direct reference or an unresolved id.
 fn resolve_inspect_mfh<'a>(
     prefix: &FrameHeaderPrefix,
-    multi_frame_headers: &'a BTreeMap<u32, MultiFrameHeaderRecord>,
+    multi_frame_headers: &'a [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
 ) -> Option<&'a MultiFrameHeaderRecord> {
     let cur_mfh_id = prefix.cur_mfh_id;
     if cur_mfh_id.is_zero() || !cur_mfh_id.in_range() {
         return None;
     }
-    multi_frame_headers.get(&cur_mfh_id.get())
+    multi_frame_headers
+        .get(cur_mfh_id.get() as usize)?
+        .as_deref()
 }
 
 /// A frame-header core summary for `--json`. `status` makes explicit how far the core
@@ -1714,11 +1718,13 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
 
     if args.json {
         let records = inspect_records(&parsed);
-        let json =
-            serde_json::to_string_pretty(&records).context("failed to serialize inspection")?;
-        println!("{json}");
+        let mut out = BufWriter::new(io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, &records)
+            .context("failed to serialize inspection")?;
+        writeln!(out)?;
+        out.flush()?;
     } else {
-        print_human(&parsed, args.headers);
+        print_human(&parsed, args.headers)?;
     }
 
     if print_parse_issues(&parsed) {
@@ -1729,8 +1735,9 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
 }
 
 fn inspect_records(parsed: &ParsedBitstream<'_>) -> Vec<InspectRecord> {
-    let mut sequences: BTreeMap<u8, SequenceHeader> = BTreeMap::new();
-    let mut multi_frame_headers: BTreeMap<u32, MultiFrameHeaderRecord> = BTreeMap::new();
+    let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
+    let mut multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize] =
+        Default::default();
     let mut records = Vec::new();
 
     match parsed {
@@ -1769,11 +1776,13 @@ fn inspect_records(parsed: &ParsedBitstream<'_>) -> Vec<InspectRecord> {
     records
 }
 
-fn print_human(parsed: &ParsedBitstream<'_>, headers_only: bool) {
+fn print_human(parsed: &ParsedBitstream<'_>, headers_only: bool) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     if let ParsedBitstream::Ivf(parsed) = parsed
         && let Some(header) = parsed.header
     {
-        println!(
+        writeln!(
+            out,
             "IVF fourcc={} {}x{} timebase={}/{} declared_frames={}",
             fourcc_string(header.fourcc),
             header.width,
@@ -1781,30 +1790,38 @@ fn print_human(parsed: &ParsedBitstream<'_>, headers_only: bool) {
             header.timebase_numerator,
             header.timebase_denominator,
             header.frame_count
-        );
+        )?;
     }
 
     match parsed {
         ParsedBitstream::AnnexB(parsed) => {
-            print_obus(parsed.obus.len(), parsed.obus.iter(), headers_only);
+            print_obus(
+                &mut out,
+                parsed.obus.len(),
+                parsed.obus.iter(),
+                headers_only,
+            )?;
         }
         ParsedBitstream::Ivf(parsed) => {
             let count = parsed.frames.iter().map(|frame| frame.obus.len()).sum();
             let obus = parsed.frames.iter().flat_map(|frame| frame.obus.iter());
-            print_obus(count, obus, headers_only);
+            print_obus(&mut out, count, obus, headers_only)?;
         }
     }
+    out.flush()
 }
 
 fn print_obus<'data>(
+    out: &mut impl io::Write,
     count: usize,
     obus: impl Iterator<Item = &'data ObuEnvelope<'data>>,
     headers_only: bool,
-) {
-    println!("{count} OBU(s)");
+) -> io::Result<()> {
+    writeln!(out, "{count} OBU(s)")?;
     for (index, obu) in obus.enumerate() {
         let header = &obu.header;
-        println!(
+        writeln!(
+            out,
             "OBU #{index}  @byte {}  size={}  type={}({})  ext={}  tlayer={} mlayer={} xlayer={}",
             obu.offset,
             obu.size,
@@ -1814,11 +1831,12 @@ fn print_obus<'data>(
             header.temporal_layer_id.get(),
             header.embedded_layer_id.get(),
             header.extended_layer_id.get(),
-        );
+        )?;
         if !headers_only {
-            println!("        payload: {} byte(s)", obu.payload.len());
+            writeln!(out, "        payload: {} byte(s)", obu.payload.len())?;
         }
     }
+    Ok(())
 }
 
 fn print_parse_issues(parsed: &ParsedBitstream<'_>) -> bool {

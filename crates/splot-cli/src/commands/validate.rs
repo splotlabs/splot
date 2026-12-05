@@ -4,7 +4,7 @@
 //! `splot validate` — validate raw AV2 Annex B or IVF-wrapped Annex B bitstreams.
 
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, BufWriter, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -69,9 +69,11 @@ pub(crate) fn run(args: &ValidateArgs) -> Result<ExitCode> {
         acceptable: Some(acceptable),
     };
     if args.json {
-        let json = serde_json::to_string_pretty(&report.rendered(&render))
+        let mut out = BufWriter::new(io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, &report.rendered(&render))
             .context("failed to serialize report")?;
-        println!("{json}");
+        writeln!(out)?;
+        out.flush()?;
     } else {
         print!("{}", report.render_text(&render));
     }
