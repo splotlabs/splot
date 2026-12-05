@@ -1956,7 +1956,9 @@ impl TrialCoder<'_, '_> {
                 self.preset.intrabc_small,
                 self.preset.intrabc_subpel,
                 self.preset.intrabc_morph,
+                self.preset.intrabc_drl,
             ),
+            self.lambda,
         )?);
         if inter {
             let inter = self.inter_candidates(&leaf)?;

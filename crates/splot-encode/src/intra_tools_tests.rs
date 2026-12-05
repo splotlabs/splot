@@ -825,12 +825,201 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         }
     });
     let (one, _) = stream((1, PixelFormat::Yuv420, BitDepth::Ten));
-    each_case([2], |threads| {
+    each_case([2, 8], |threads| {
         assert!(
             stream((threads, PixelFormat::Yuv420, BitDepth::Ten)).0 == one,
             "{threads} threads"
         );
     });
+}
+
+/// With `intrabc_drl = 2`, BVP DRL selection minimizes the real coded
+/// `intrabc_mode + drl_idx + bvd` rate: it picks `drl = 0` over a slightly
+/// closer far index when the extra DRL unary bits outweigh any BVD saving,
+/// picks a far index `>= 2` when zero-BVD or a much smaller BVD saves real
+/// bits, and seeds valid reference vectors as zero-BVD candidates even when
+/// the hash table misses.
+#[test]
+fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
+    let preset = preset_with(|p| {
+        (p.intrabc, p.intrabc_local, p.intrabc_drl, p.sdp) = (true, true, 2, false);
+    });
+    let config = config(256, 128, BitDepth::Eight, 9, 90);
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let key = crate::gop::plan(0, config.keyint);
+    let core = key
+        .header(
+            &coder.view,
+            &coder.references,
+            90,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools(
+                (&coder.preset, crate::preset::PresetContext::default()),
+                &coder.tiles,
+                90,
+            ),
+        )
+        .unwrap();
+    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
+    let sb = writer.syntax().superblock_size4() * 4;
+    let source = tiled_text(&config, 0);
+    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
+    let mut residual =
+        SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &coder.preset, lambda);
+    let (luma, stride, width, height) = padded.luma();
+    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    residual.intrabc = Some(&bv_search);
+    for _ in 0..6 {
+        let tree = PartitionTree::Leaf(LeafChoice::largest(
+            splot_decode::encoder_syntax::IntraModes::DC,
+        ));
+        writer
+            .write_superblock(
+                &SuperblockDecision {
+                    tree,
+                    segment: None,
+                    bru_mode: None,
+                },
+                &mut residual,
+            )
+            .unwrap();
+    }
+    let root = writer.next_superblock_root().unwrap();
+    let syntax = writer.syntax_mut();
+    let row = syntax.children(root, Partition::Horz).unwrap()[0];
+    let node = syntax.children(row, Partition::Vert).unwrap()[0];
+    let leaf = syntax.leaf(node).unwrap();
+    let refs = syntax.intrabc_ref_bvs(&leaf).unwrap();
+    assert_eq!(refs.len(), 4);
+    let far = (2..refs.len())
+        .find(|&i| refs[i] != refs[0] && refs[i] != refs[1])
+        .expect("expected a distinct far BVP reference");
+    let rate_zero = crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], 0)
+        .unwrap()
+        .unwrap();
+    let rate_far = crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], far)
+        .unwrap()
+        .unwrap();
+    assert!(
+        rate_far < rate_zero,
+        "zero-BVD at drl={far} ({rate_far:?}) should beat drl=0 + BVD ({rate_zero:?})"
+    );
+    assert_eq!(
+        crate::intrabc::best_drl_by_rate(syntax, &leaf, refs[far], refs.len())
+            .unwrap()
+            .unwrap()
+            .0,
+        far
+    );
+    let near_far = MotionVector {
+        row: refs[far].row - 8,
+        col: refs[far].col,
+    };
+    let rate_near_zero = crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, 0)
+        .unwrap()
+        .unwrap();
+    let rate_near_far = crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, far)
+        .unwrap()
+        .unwrap();
+    assert!(
+        rate_near_far < rate_near_zero,
+        "small BVD at drl={far} ({rate_near_far:?}) should beat far BVD at drl=0 ({rate_near_zero:?})"
+    );
+    assert_eq!(
+        crate::intrabc::best_drl_by_rate(syntax, &leaf, near_far, refs.len())
+            .unwrap()
+            .unwrap()
+            .0,
+        far
+    );
+    let l1 = |a: MotionVector, b: MotionVector| {
+        (a.row - b.row).unsigned_abs() + (a.col - b.col).unsigned_abs()
+    };
+    let mid = MotionVector {
+        row: ((refs[0].row + refs[far].row) / 16) * 8,
+        col: ((refs[0].col + refs[far].col) / 16) * 8,
+    };
+    let mut found_drl_wins = false;
+    for dr in -8..=8 {
+        for dc in -8..=8 {
+            let bv = MotionVector {
+                row: mid.row + dr * 8,
+                col: mid.col + dc * 8,
+            };
+            if refs.contains(&bv) {
+                continue;
+            }
+            let l1_nearest = (0..refs.len()).min_by_key(|&i| l1(bv, refs[i])).unwrap();
+            if l1_nearest < 2 {
+                continue;
+            }
+            let r0 = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0)
+                .unwrap()
+                .unwrap();
+            let rf = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, l1_nearest)
+                .unwrap()
+                .unwrap();
+            if r0 < rf {
+                let (picked, _) = crate::intrabc::best_drl_by_rate(syntax, &leaf, bv, refs.len())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(picked, 0);
+                found_drl_wins = true;
+                break;
+            }
+        }
+        if found_drl_wins {
+            break;
+        }
+    }
+    assert!(
+        found_drl_wins,
+        "expected a vector slightly closer to a far ref where drl=0 costs fewer total bits"
+    );
+    let unique = SourceFrame::new(
+        &config,
+        0,
+        [
+            (0..256 * 128u32)
+                .map(|i| ((i.wrapping_mul(2_654_435_761) >> 24) & 0xff) as u16)
+                .collect(),
+            vec![128; 128 * 64],
+            vec![128; 128 * 64],
+        ],
+    )
+    .unwrap();
+    let padded_unique =
+        PaddedSource::new(&unique, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let mut residual_unique =
+        SourceResidualCoder::new(&padded_unique, 90, BitDepth::Eight, &coder.preset, lambda);
+    let (uluma, ustride, uw, uh) = padded_unique.luma();
+    let unique_search = crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh));
+    residual_unique.intrabc = Some(&unique_search);
+    let off = crate::intrabc::intrabc_choices(
+        syntax,
+        &residual_unique,
+        &leaf,
+        (false, false, false, 0),
+        lambda,
+    )
+    .unwrap();
+    assert!(off.is_empty(), "unique noise has no 8x8 hash match");
+    let seeded = crate::intrabc::intrabc_choices(
+        syntax,
+        &residual_unique,
+        &leaf,
+        (false, false, false, 2),
+        lambda,
+    )
+    .unwrap();
+    assert!(
+        seeded
+            .iter()
+            .any(|choice| choice.intrabc.is_some_and(|m| m.bv == refs[m.drl])),
+        "intrabc_drl > 0 should seed a valid zero-BVD reference candidate"
+    );
 }
 
 /// AVM decodes key frames whose IntraBC leaves pick among four reference

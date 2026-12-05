@@ -615,7 +615,7 @@ pub struct PresetParams {
     /// screen-content rows too: not measured.
     pub intrabc_inter: bool,
     /// `seq_max_bvp_drl_bits_minus_1`, `0..=2`: IntraBC leaves choose the
-    /// nearest of `intrabc_drl + 2` reference block vectors. 0 in every row,
+    /// cheapest of `intrabc_drl + 2` reference block vectors. 0 in every row,
     /// the screen-content rows too: not measured.
     pub intrabc_drl: u8,
     /// With `intrabc`, leaves under 8 samples on a side, chroma-offset
