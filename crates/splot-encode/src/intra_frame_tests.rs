@@ -849,9 +849,9 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     );
 }
 
-/// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded from main
-/// c449dab0f.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 7_325_615_198_436_183_569;
+/// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
+/// Wiener-NS normal equations on the § 7.20.2 stripe sources.
+const DIP_ONE_TRIAL_GOLDEN: u64 = 15_783_191_488_983_402_867;
 
 /// TCQ off codes no TCQ syntax; every row turns TCQ on in key and base
 /// frames only.

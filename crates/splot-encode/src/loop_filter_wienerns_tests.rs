@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! The Wiener-NS normal equations read the § 7.20.2 source samples of the
+//! decoder's restoration.
+
+use splot_core::headers::frame::{
+    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header,
+};
+use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+use splot_recon::{
+    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
+    PlaneSize,
+};
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::frame::SourceFrame;
+
+/// One plane of a test frame, row after row.
+struct Plane {
+    samples: Vec<u16>,
+    width: usize,
+}
+
+impl Plane {
+    fn at(&self, x: isize, y: isize) -> i32 {
+        i32::from(self.samples[y as usize * self.width + x as usize])
+    }
+}
+
+/// The luma rectangle a § 7.20.2 source sample may come from, and the stripe
+/// of the output row, in luma samples (inclusive), from § 7.20.1.
+#[derive(Clone, Copy)]
+struct Extent {
+    x: (isize, isize),
+    y: (isize, isize),
+    stripe: (isize, isize),
+}
+
+/// The `Extent` of the output row `row` of plane `sub_y` in the tile of luma
+/// columns `cols` and rows `rows` of a `width x height` frame (§ 7.20.1):
+/// the stripes of a tile start 8 rows above each 64-row band of the tile,
+/// and without `across` the extent is the frame's `MiCols * MI_SIZE` by
+/// `MiRows * MI_SIZE` samples.
+fn extent(
+    (row, sub_y): (usize, u8),
+    (cols, rows): (Range<usize>, Range<usize>),
+    across: bool,
+    (width, height): (usize, usize),
+) -> Extent {
+    let mi_row = (row << sub_y) / 4;
+    let stripe_num = ((mi_row * 4 - rows.start) + 8) / 64;
+    let start = (rows.start + stripe_num * 64) as isize - 8;
+    let (x, y) = if across {
+        ((cols.start, cols.end - 1), (rows.start, rows.end - 1))
+    } else {
+        ((0, aligned(width) - 1), (0, aligned(height) - 1))
+    };
+    let (x, y) = ((x.0 as isize, x.1 as isize), (y.0 as isize, y.1 as isize));
+    Extent {
+        x,
+        y,
+        stripe: (start.max(y.0), (start + 63).min(y.1)),
+    }
+}
+
+/// § 7.20.2 `get_source_sample` of plane `(sub_x, sub_y)` from `curr` and
+/// `cdef` in `extent`.
+fn source_sample(
+    (curr, cdef): (&Plane, &Plane),
+    (sub_x, sub_y): (u8, u8),
+    extent: Extent,
+    (x, y): (isize, isize),
+) -> i32 {
+    let x = x.clamp(extent.x.0 >> sub_x, extent.x.1 >> sub_x);
+    let y = y.clamp(extent.y.0 >> sub_y, extent.y.1 >> sub_y);
+    let (start, end) = (extent.stripe.0 >> sub_y, extent.stripe.1 >> sub_y);
+    if y < start {
+        curr.at(x, (start - 2).max(y))
+    } else if y > end {
+        curr.at(x, (end + 2).min(y))
+    } else {
+        cdef.at(x, y)
+    }
+}
+
+/// § 7.20.3 `get_luma_sample` at chroma `(x, y)` from the luma planes of a
+/// frame `height` rows high.
+fn luma_sample(
+    luma: (&Plane, &Plane),
+    (sub_x, sub_y): (u8, u8),
+    (extent, height, cfl): (Extent, usize, u8),
+    (x, y): (isize, isize),
+) -> i32 {
+    let last_y = aligned(height) as isize - 1 - isize::from(sub_y);
+    let x = (x << sub_x).clamp(extent.x.0, extent.x.1 - isize::from(sub_x));
+    let y = (y << sub_y).clamp(0, last_y);
+    let filter = if cfl == 3 { 0 } else { cfl };
+    let at = |dx, dy| source_sample(luma, (0, 0), extent, (x + dx, y + dy));
+    match (sub_x, sub_y, filter) {
+        (1, 1, 0) => (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) >> 2,
+        (1, 1, 1) => (2 * at(0, 0) + 2 * at(0, 1)) >> 2,
+        _ => at(0, 0),
+    }
+}
+
+/// A `width x height` frame at `bit_depth` and `format` whose storage holds
+/// `planes` (luma first) over its `MiCols * MI_SIZE` by `MiRows * MI_SIZE`
+/// luma samples.
+fn frame(
+    (width, height): (usize, usize),
+    (bit_depth, format): (BitDepth, PixelFormat),
+    planes: &[Plane],
+) -> DecodedFrame<u16> {
+    let info = DecodedFrameInfo::new(
+        OutputIndex::new(0),
+        bit_depth,
+        format,
+        PlaneSize::new(width, height).unwrap(),
+        PlaneRect::new(0, 0, width, height).unwrap(),
+    )
+    .unwrap()
+    .with_storage_luma_size(PlaneSize::new(aligned(width), aligned(height)).unwrap())
+    .unwrap();
+    let mut workspace = CurrentFrameWorkspace::new(info, 0).unwrap();
+    for (plane, id) in planes.iter().zip([PlaneId::Y, PlaneId::U, PlaneId::V]) {
+        let rows = plane.samples.len() / plane.width;
+        let rect = PlaneRect::new(0, 0, plane.width, rows).unwrap();
+        workspace
+            .write_rect_with(
+                crate::test_simd_backend(),
+                id,
+                rect,
+                &plane.samples,
+                plane.width,
+            )
+            .unwrap();
+    }
+    workspace.freeze().unwrap()
+}
+
+/// `MiCols * MI_SIZE` (or `MiRows * MI_SIZE`) of a frame `size` samples wide
+/// (or high).
+fn aligned(size: usize) -> usize {
+    2 * size.div_ceil(8) * 4
+}
+
+/// A `width x height` plane of a deterministic texture `seed`.
+fn texture((width, height): (usize, usize), seed: usize, max: u16) -> Plane {
+    let samples = (0..width * height)
+        .map(|k| {
+            let (x, y) = (k % width, k / width);
+            ((x * 7919 + y * 104_729 + seed * 31 + (x * y) % 97) % (usize::from(max) + 1)) as u16
+        })
+        .collect();
+    Plane { samples, width }
+}
+
+/// One stream layout of the check.
+struct Case {
+    format: PixelFormat,
+    bit_depth: BitDepth,
+    tiles: (u8, u8),
+    across: bool,
+    cfl: u8,
+}
+
+/// The normal equations of every unit, and of every PC-Wiener class, that
+/// the production entry points accumulate are the ones accumulated from the
+/// § 7.20.2 and § 7.20.3 samples of the decoder's restoration: rows past a
+/// stripe read the deblocked frame, which here differs from the CDEF output
+/// everywhere, and the stripes start again at each tile row. 4:2:0, 4:2:2
+/// and 4:4:4 at 8 and 10 bits, one and two tile rows, the filters across
+/// tile edges on and off, every `cfl_ds_filter_index`, and a frame whose
+/// size is not a multiple of 8, whose taps read the decoded samples up to
+/// `MiCols * MI_SIZE - 1` and `MiRows * MI_SIZE - 1` (§ 7.20.1).
+#[test]
+fn equations_read_the_restoration_source_samples() {
+    let cases = [
+        (PixelFormat::Yuv420, BitDepth::Eight, (0, 0), false, 0),
+        (PixelFormat::Yuv420, BitDepth::Ten, (0, 1), false, 1),
+        (PixelFormat::Yuv420, BitDepth::Eight, (1, 1), true, 2),
+        (PixelFormat::Yuv420, BitDepth::Ten, (0, 1), true, 3),
+        (PixelFormat::Yuv422, BitDepth::Ten, (1, 1), false, 0),
+        (PixelFormat::Yuv444, BitDepth::Ten, (0, 1), true, 0),
+    ];
+    for (format, bit_depth, tiles, across, cfl) in cases {
+        let case = Case {
+            format,
+            bit_depth,
+            tiles,
+            across,
+            cfl,
+        };
+        check_equations(&case, (136, 264));
+    }
+    for across in [false, true] {
+        let case = Case {
+            format: PixelFormat::Yuv420,
+            bit_depth: BitDepth::Ten,
+            tiles: (1, 1),
+            across,
+            cfl: 0,
+        };
+        check_equations(&case, (474, 270));
+    }
+}
+
+/// A § 7.20.4 class for each luma sample, which spreads the samples over
+/// several classes.
+fn class(x: usize, y: usize) -> u8 {
+    ((x / 4 + 3 * (y / 4)) % 7) as u8
+}
+
+/// Adds the samples `features[k][i]`, `target[i]` one at a time to `stats`.
+fn accumulate(features: &[Vec<i32>], target: &[i32], stats: &mut WienerStats) {
+    let rows: Vec<&[i32]> = features.iter().map(Vec::as_slice).collect();
+    crate::kernels::wiener::accumulate_scalar(&rows, target, stats);
+}
+
+fn check_equations(case: &Case, (width, height): (usize, usize)) {
+    let (sub_x, sub_y) = (case.format.subsampling_x(), case.format.subsampling_y());
+    let chroma_size = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+    let stored = (aligned(width), aligned(height));
+    let stored_chroma = (stored.0.div_ceil(1 << sub_x), stored.1.div_ceil(1 << sub_y));
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: width as u32,
+        height: height as u32,
+        bit_depth: match case.bit_depth {
+            BitDepth::Eight => BitDepthIdc::Eight,
+            BitDepth::Ten => BitDepthIdc::Ten,
+        },
+        chroma: match case.format {
+            PixelFormat::Yuv420 => ChromaFormatIdc::Yuv420,
+            PixelFormat::Yuv422 => ChromaFormatIdc::Yuv422,
+            _ => ChromaFormatIdc::Yuv444,
+        },
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            loop_restoration: true,
+            cdef: true,
+            cfl: true,
+            cfl_ds_filter: case.cfl,
+            disable_loopfilters_across_tiles: case.across,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let chroma_bank = choice(
+        None,
+        &one_class_bank(0, false, &[0; CHROMA_COEFFS]).unwrap(),
+    );
+    let filters = FrameFilterParams {
+        lr_luma_unit_size: Some(64),
+        lr_luma_wiener_ns: Some(luma_probe().unwrap()),
+        lr_chroma_unit_size: Some(64 >> sub_y),
+        lr_chroma_wiener_ns: [Some(chroma_bank); 2],
+        ..FrameFilterParams::default()
+    };
+    let core = build_key_frame_header(
+        &CoreSeqView::from_sequence(&seq).unwrap(),
+        120,
+        0,
+        &filters,
+        KeyFrameTxParams::default(),
+        FrameTiles {
+            cols_log2: case.tiles.0,
+            rows_log2: case.tiles.1,
+            size_bytes: 4,
+            ..FrameTiles::default()
+        },
+    )
+    .unwrap();
+    let info = core.tile_info.as_ref().unwrap();
+    assert_eq!(info.mi_row_starts.len(), usize::from(case.tiles.1) + 2);
+    let max = case.bit_depth.max_sample();
+    let planes = |seed: usize, (luma, chroma)| -> Vec<Plane> {
+        let mut planes = vec![texture(luma, seed, max)];
+        for k in 1..3 {
+            planes.push(texture(chroma, seed + k, max));
+        }
+        planes
+    };
+    let (curr, cdef) = (
+        planes(1, (stored, stored_chroma)),
+        planes(7, (stored, stored_chroma)),
+    );
+    let original: [Plane; 3] = planes(13, ((width, height), chroma_size))
+        .try_into()
+        .unwrap_or_else(|_| unreachable!());
+    let sources = Sources {
+        curr: &frame((width, height), (case.bit_depth, case.format), &curr),
+        cdef: &frame((width, height), (case.bit_depth, case.format), &cdef),
+    };
+    let mut config = crate::Config::new(width as u32, height as u32);
+    config.bit_depth = case.bit_depth;
+    config.chroma = case.format;
+    let source = SourceFrame::new(&config, 0, original.map(|plane| plane.samples)).unwrap();
+    let input = StatsInput {
+        source: &source,
+        sources,
+        pool: None,
+        cfl: case.cfl,
+    };
+    let units = Units::new(&seq, &core, sources.cdef.info()).unwrap();
+    let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();
+    let mut classes = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
+    let tile_cols = info.mi_col_starts.len() - 1;
+    let tile_of =
+        |starts: &[u32], mi: usize| starts.windows(2).position(|w| mi < w[1] as usize).unwrap();
+    for plane in 0..3 {
+        let (sub, size, unit_size) = if plane == 0 {
+            ((0, 0), (width, height), 64)
+        } else {
+            ((sub_x, sub_y), chroma_size, 64 >> sub_y)
+        };
+        let source_plane = (&curr[plane], &cdef[plane]);
+        let luma = (&curr[0], &cdef[0]);
+        let coeffs = if plane == 0 {
+            LUMA_COEFFS
+        } else {
+            CHROMA_COEFFS
+        };
+        for y in 0..size.1 {
+            let mi_row = (y << sub.1) / 4;
+            let tile_row = tile_of(&info.mi_row_starts, mi_row);
+            let rows =
+                info.mi_row_starts[tile_row] as usize..info.mi_row_starts[tile_row + 1] as usize;
+            for x in 0..size.0 {
+                let mi_col = (x << sub.0) / 4;
+                let tile_col = tile_of(&info.mi_col_starts, mi_col);
+                let cols = info.mi_col_starts[tile_col] as usize
+                    ..info.mi_col_starts[tile_col + 1] as usize;
+                let axis = |range: &Range<usize>, mi: usize, s: u8, bias: usize| {
+                    let samples = (range.len() * 4) >> s;
+                    let units = ((samples + unit_size / 2) / unit_size).max(1);
+                    ((range.start * 4) >> s) / unit_size
+                        + (((mi - range.start) * 4 + bias) >> s)
+                            .div_euclid(unit_size)
+                            .min(units - 1)
+                };
+                let key = (
+                    plane,
+                    tile_row * tile_cols + tile_col,
+                    axis(&rows, mi_row, sub.1, 8),
+                    axis(&cols, mi_col, sub.0, 0),
+                );
+                let tile = (cols.start * 4..cols.end * 4, rows.start * 4..rows.end * 4);
+                let extent = extent((y, sub.1), tile, case.across, (width, height));
+                let s = |(dy, dx): (isize, isize)| {
+                    source_sample(
+                        source_plane,
+                        sub,
+                        extent,
+                        (x as isize + dx, y as isize + dy),
+                    )
+                };
+                let l = |(dy, dx): (isize, isize)| {
+                    luma_sample(
+                        luma,
+                        (sub_x, sub_y),
+                        (extent, height, case.cfl),
+                        (x as isize + dx, y as isize + dy),
+                    )
+                };
+                let m = s((0, 0));
+                let target = [i32::from(source.planes()[plane][y * size.0 + x]) - m];
+                let pair = |tap: (isize, isize)| s(tap) + s((-tap.0, -tap.1)) - 2 * m;
+                let mut features = vec![Vec::new(); coeffs];
+                if plane == 0 {
+                    for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_Y_PAIRS.iter().enumerate() {
+                        features[k].push(pair((dy, dx)));
+                    }
+                    accumulate(&features, &target, &mut classes[usize::from(class(x, y))]);
+                } else {
+                    for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate() {
+                        if k % 2 == 0 {
+                            features[k / 2].push(pair((dy, dx)));
+                        }
+                        features[CHROMA_SHORT + k].push(l((dy, dx)) - l((0, 0)));
+                    }
+                }
+                let stats = by_unit
+                    .entry(key)
+                    .or_insert_with(|| WienerStats::new(coeffs));
+                accumulate(&features, &target, stats);
+            }
+        }
+    }
+    let mut expected: [Vec<WienerStats>; 3] = Default::default();
+    for &(_, unit) in &units.coded {
+        let key = (unit.plane, unit.tile, unit.row, unit.col);
+        expected[unit.plane].push(
+            by_unit
+                .remove(&key)
+                .unwrap_or_else(|| panic!("unit {key:?} has no visible sample")),
+        );
+    }
+    assert!(
+        by_unit.is_empty(),
+        "samples outside every unit: {:?}",
+        by_unit.keys()
+    );
+    let context = format!(
+        "{width}x{height} {:?} {:?} tiles {:?} across {} cfl {}",
+        case.format, case.bit_depth, case.tiles, case.across, case.cfl
+    );
+    assert!(
+        luma_stats(input, &units).unwrap() == expected[0],
+        "{context}: luma"
+    );
+    let [u, v] = chroma_stats(input, &units).unwrap();
+    assert!(u == expected[1], "{context}: U");
+    assert!(v == expected[2], "{context}: V");
+    let (singles, totals) =
+        luma_class_stats(input, &units, &|x, y| Some(class(x, y)), None).unwrap();
+    assert!(
+        singles == expected[0],
+        "{context}: luma units of the class pass"
+    );
+    assert!(totals == classes, "{context}: classes");
+    assert!(
+        classes.iter().filter(|class| class.samples > 0).count() > 1,
+        "{context}"
+    );
+}
