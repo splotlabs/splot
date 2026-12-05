@@ -1718,3 +1718,356 @@ fn explicit_output_temporal_layers_validate_strict_and_select_operating_points()
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// `splot mux` joins 2-stream (4:2:0 8-bit) and 3-stream (4:4:4 10-bit)
+/// multi-key-TU Annex B encodes into a multistream bitstream that passes
+/// `splot validate --strict`, decodes each extended layer and global operating
+/// point byte-for-byte, and composes pixel-for-pixel with `splot compose`.
+#[test]
+fn multistream_mux_validates_strict_decodes_and_composes() {
+    let frames = 6usize;
+    let (y4m_a, _) = synthetic_y4m(8, YUV420, frames);
+    let (y4m_b, _) = synthetic_y4m(8, YUV420, frames);
+    let (y4m_short, _) = synthetic_y4m(8, YUV420, 3);
+    let in_a = temp_input("y4m", &y4m_a);
+    let in_b = temp_input("y4m", &y4m_b);
+    let in_short = temp_input("y4m", &y4m_short);
+    let obu_a = temp_output("obu");
+    let obu_b = temp_output("obu");
+    let obu_short = temp_output("obu");
+    let mux_msdo = temp_output("obu");
+    let mux_full = temp_output("obu");
+    let mux_atlas_only = temp_output("obu");
+    let raw_a = temp_output("yuv");
+    let raw_b = temp_output("yuv");
+    let raw_x3 = temp_output("yuv");
+    let raw_x7 = temp_output("yuv");
+    let raw_op1 = temp_output("yuv");
+    let raw_op2 = temp_output("yuv");
+    let composed = temp_output("yuv");
+
+    let [in_a_s, in_b_s, in_short_s, obu_a_s, obu_b_s, obu_short_s] =
+        [&in_a, &in_b, &in_short, &obu_a, &obu_b, &obu_short].map(|p| p.to_str().unwrap());
+    let [mux_msdo_s, mux_full_s, mux_atlas_only_s] =
+        [&mux_msdo, &mux_full, &mux_atlas_only].map(|p| p.to_str().unwrap());
+    let [
+        raw_a_s,
+        raw_b_s,
+        raw_x3_s,
+        raw_x7_s,
+        raw_op1_s,
+        raw_op2_s,
+        composed_s,
+    ] = [
+        &raw_a, &raw_b, &raw_x3, &raw_x7, &raw_op1, &raw_op2, &composed,
+    ]
+    .map(|p| p.to_str().unwrap());
+
+    for (inp, out, qp) in [
+        (in_a_s, obu_a_s, "90"),
+        (in_b_s, obu_b_s, "120"),
+        (in_short_s, obu_short_s, "100"),
+    ] {
+        let enc = splot(&[
+            "encode",
+            inp,
+            "-o",
+            out,
+            "--output-format",
+            "annexb",
+            "--preset",
+            "10",
+            "--qp",
+            qp,
+            "--keyint",
+            "3",
+        ]);
+        assert!(enc.status.success(), "{enc:?}");
+    }
+
+    assert!(
+        splot(&[
+            "decode",
+            obu_a_s,
+            "--output",
+            raw_a_s,
+            "--output-format",
+            "raw"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        splot(&[
+            "decode",
+            obu_b_s,
+            "--output",
+            raw_b_s,
+            "--output-format",
+            "raw"
+        ])
+        .status
+        .success()
+    );
+    let ref_a = std::fs::read(&raw_a).unwrap();
+    let ref_b = std::fs::read(&raw_b).unwrap();
+
+    let run_msdo = splot(&["mux", obu_a_s, obu_b_s, "-o", mux_msdo_s]);
+    assert!(run_msdo.status.success(), "{run_msdo:?}");
+    let val_msdo = splot(&["validate", "--strict", mux_msdo_s]);
+    assert!(val_msdo.status.success(), "{val_msdo:?}");
+
+    let run_atlas = splot(&[
+        "mux",
+        obu_a_s,
+        obu_b_s,
+        "-o",
+        mux_atlas_only_s,
+        "--xlayers",
+        "0,1",
+        "--atlas",
+    ]);
+    assert!(run_atlas.status.success(), "{run_atlas:?}");
+    let val_atlas = splot(&["validate", "--strict", mux_atlas_only_s]);
+    assert!(val_atlas.status.success(), "{val_atlas:?}");
+
+    let run_full = splot(&[
+        "mux",
+        obu_a_s,
+        obu_b_s,
+        "-o",
+        mux_full_s,
+        "--xlayers",
+        "3,7",
+        "--layer-records",
+        "2",
+        "--atlas",
+        "--doh-constraint",
+    ]);
+    assert!(run_full.status.success(), "{run_full:?}");
+    let val_full = splot(&["validate", "--strict", mux_full_s]);
+    assert!(val_full.status.success(), "{val_full:?}");
+
+    assert!(
+        splot(&[
+            "decode",
+            mux_full_s,
+            "--extended-layer",
+            "3",
+            "--output",
+            raw_x3_s,
+            "--output-format",
+            "raw",
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        splot(&[
+            "decode",
+            mux_full_s,
+            "--extended-layer",
+            "7",
+            "--output",
+            raw_x7_s,
+            "--output-format",
+            "raw",
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(std::fs::read(&raw_x3).unwrap(), ref_a);
+    assert_eq!(std::fs::read(&raw_x7).unwrap(), ref_b);
+
+    assert!(
+        splot(&[
+            "decode",
+            mux_full_s,
+            "--operating-point",
+            "global:0:1",
+            "--output",
+            raw_op1_s,
+            "--output-format",
+            "raw",
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        splot(&[
+            "decode",
+            mux_full_s,
+            "--operating-point",
+            "global:0:2",
+            "--output",
+            raw_op2_s,
+            "--output-format",
+            "raw",
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(std::fs::read(&raw_op1).unwrap(), ref_a);
+    assert_eq!(std::fs::read(&raw_op2).unwrap(), ref_b);
+
+    for stream_s in [mux_atlas_only_s, mux_full_s] {
+        let comp = splot(&["compose", stream_s, "-o", composed_s]);
+        assert!(comp.status.success(), "{comp:?}");
+        let comp_bytes = std::fs::read(&composed).unwrap();
+        let (w, h) = (WIDTH, HEIGHT);
+        let cw = w / 2;
+        let ch = h / 2;
+        let frame_src = w * h + 2 * cw * ch;
+        let frame_dst = (2 * w) * h + 2 * (2 * cw) * ch;
+        assert_eq!(comp_bytes.len(), frames * frame_dst);
+        for f in 0..frames {
+            let fa = &ref_a[f * frame_src..(f + 1) * frame_src];
+            let fb = &ref_b[f * frame_src..(f + 1) * frame_src];
+            let fd = &comp_bytes[f * frame_dst..(f + 1) * frame_dst];
+            for row in 0..h {
+                assert_eq!(
+                    &fd[row * 2 * w..row * 2 * w + w],
+                    &fa[row * w..(row + 1) * w]
+                );
+                assert_eq!(
+                    &fd[row * 2 * w + w..(row + 1) * 2 * w],
+                    &fb[row * w..(row + 1) * w]
+                );
+            }
+            let dst_u_off = 2 * w * h;
+            let src_u_off = w * h;
+            for plane in 0..2usize {
+                let du = dst_u_off + plane * (2 * cw * ch);
+                let su = src_u_off + plane * (cw * ch);
+                for row in 0..ch {
+                    assert_eq!(
+                        &fd[du + row * 2 * cw..du + row * 2 * cw + cw],
+                        &fa[su + row * cw..su + (row + 1) * cw]
+                    );
+                    assert_eq!(
+                        &fd[du + row * 2 * cw + cw..du + (row + 1) * 2 * cw],
+                        &fb[su + row * cw..su + (row + 1) * cw]
+                    );
+                }
+            }
+        }
+    }
+
+    let (y4m_10, _) = synthetic_y4m(10, YUV444, frames);
+    let in_10 = temp_input("y4m", &y4m_10);
+    let obu_10 = temp_output("obu");
+    let mux_10 = temp_output("obu");
+    let raw_10_ref = temp_output("yuv");
+    let raw_10_x5 = temp_output("yuv");
+    let [in_10_s, obu_10_s, mux_10_s, raw_10_ref_s, raw_10_x5_s] =
+        [&in_10, &obu_10, &mux_10, &raw_10_ref, &raw_10_x5].map(|p| p.to_str().unwrap());
+    assert!(
+        splot(&[
+            "encode",
+            in_10_s,
+            "-o",
+            obu_10_s,
+            "--output-format",
+            "annexb",
+            "--preset",
+            "10",
+            "--qp",
+            "100",
+            "--keyint",
+            "3",
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        splot(&[
+            "decode",
+            obu_10_s,
+            "--output",
+            raw_10_ref_s,
+            "--output-format",
+            "raw",
+        ])
+        .status
+        .success()
+    );
+    let run_3 = splot(&[
+        "mux",
+        obu_10_s,
+        obu_10_s,
+        obu_10_s,
+        "-o",
+        mux_10_s,
+        "--xlayers",
+        "0,2,5",
+        "--layer-records",
+        "2",
+        "--atlas",
+        "--doh-constraint",
+    ]);
+    assert!(run_3.status.success(), "{run_3:?}");
+    let val_3 = splot(&["validate", "--strict", mux_10_s]);
+    assert!(val_3.status.success(), "{val_3:?}");
+    assert!(
+        splot(&[
+            "decode",
+            mux_10_s,
+            "--extended-layer",
+            "5",
+            "--output",
+            raw_10_x5_s,
+            "--output-format",
+            "raw",
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(
+        std::fs::read(&raw_10_x5).unwrap(),
+        std::fs::read(&raw_10_ref).unwrap()
+    );
+
+    for bad in [
+        &["mux", obu_a_s, "-o", mux_msdo_s][..],
+        &["mux", obu_a_s, obu_b_s, "-o", mux_msdo_s, "--xlayers", "0"][..],
+        &[
+            "mux",
+            obu_a_s,
+            obu_b_s,
+            "-o",
+            mux_msdo_s,
+            "--xlayers",
+            "2,2",
+        ][..],
+        &["mux", obu_a_s, obu_short_s, "-o", mux_msdo_s][..],
+    ] {
+        let out = splot(bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+    }
+
+    for path in [
+        in_a,
+        in_b,
+        in_short,
+        obu_a,
+        obu_b,
+        obu_short,
+        mux_msdo,
+        mux_full,
+        mux_atlas_only,
+        raw_a,
+        raw_b,
+        raw_x3,
+        raw_x7,
+        raw_op1,
+        raw_op2,
+        composed,
+        in_10,
+        obu_10,
+        mux_10,
+        raw_10_ref,
+        raw_10_x5,
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+}
