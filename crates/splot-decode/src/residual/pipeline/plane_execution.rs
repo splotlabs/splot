@@ -45,7 +45,7 @@ pub(crate) struct ResidualPlaneArena {
     planes: Vec<ParsedResidualPlane>,
     units: Vec<ParsedTransformUnit>,
     /// Palette map offsets in planes and units address this row's samples.
-    palette_maps: Vec<u8>,
+    pub(super) palette_maps: Vec<u8>,
     pub(crate) frame: FrameTileCtx,
 }
 
@@ -145,6 +145,7 @@ impl ResidualPlaneArena {
         uv_mode: usize,
         luma_transform_type_context: LumaTransformTypeContext,
         luma_tx_partition_context: Option<LumaTransformPartitionContext>,
+        luma_palette_map: Option<NonZeroU32>,
         transform_tool_residual_policy: TransformToolResidualPolicy,
         deblock: &mut DeblockRecorder<'_>,
         coeffs_arena: &mut Vec<i32>,
@@ -170,6 +171,9 @@ impl ResidualPlaneArena {
                 } else {
                     (CctxRole::None, eob_u_nonzero)
                 };
+            let plane_palette_map = (plane.plane_id == PlaneId::Y)
+                .then_some(luma_palette_map)
+                .flatten();
             let kind = plane.parse(
                 frame,
                 work_unit,
@@ -178,6 +182,7 @@ impl ResidualPlaneArena {
                 uv_mode,
                 luma_transform_type_context,
                 luma_tx_partition_context,
+                plane_palette_map,
                 transform_tool_residual_policy,
                 segment_lossless,
                 pass_eob_u_nonzero,
@@ -227,6 +232,7 @@ impl ResidualPlanePlan {
         uv_mode: usize,
         luma_transform_type_context: LumaTransformTypeContext,
         luma_tx_partition_context: Option<LumaTransformPartitionContext>,
+        palette_color_map: Option<NonZeroU32>,
         transform_tool_residual_policy: TransformToolResidualPolicy,
         segment_lossless: Option<bool>,
         eob_u_nonzero: bool,
@@ -245,8 +251,6 @@ impl ResidualPlanePlan {
         );
         let angle_delta_uv =
             chroma_angle_delta_uv(self.plane_id, uv_mode, luma_transform_type_context);
-        let palette_color_map =
-            self.read_palette_color_map(frame, work_unit, symbols, palette_maps)?;
         let coeff_block = PlaneCoeffBlock {
             plane: self.plane_id.index(),
             tx_size: usize::from(self.tx_size),
