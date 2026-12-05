@@ -775,3 +775,215 @@ fn restricted_switch_frames_restart_the_order_hint() {
     }
     assert!(SwitchKind::from_preset(3).is_err());
 }
+
+/// Plans `frames` input frames with `repeats` marked on `planner`.
+fn plan_all(mut planner: GopPlanner, frames: usize, repeats: &[u64]) -> Vec<GopStep> {
+    for &r in repeats {
+        planner.repeat(r);
+    }
+    let mut steps = Vec::new();
+    let mut queued = frames;
+    while let Some(len) = planner.next_len(queued, true) {
+        steps.extend(planner.plan(len).unwrap());
+        queued -= len;
+    }
+    steps
+}
+
+/// A mini-GOP counts coded frames only and spans single and consecutive
+/// repeats of both shown leaf frames and hidden frames. Each repeat's
+/// `ShowExisting` follows the step that outputs its source (or the previous
+/// repeat of that source), references the slot still holding that source,
+/// and carries its display `order_hint`. Works with `implicit_output` too.
+#[test]
+fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
+    let repeats: &[u64] = &[2, 5, 6, 8, 10, 11, 14, 17, 20, 23, 25];
+    for (mini_gop_size, implicit) in [(4u8, false), (8, false), (4, true), (8, true)] {
+        let planner = GopPlanner::new(NonZeroU32::new(20).unwrap(), mini_gop_size)
+            .with_sef_repeat(true)
+            .with_implicit_output(implicit);
+        let steps = plan_all(planner, 27, repeats);
+        let (mut slots, mut last_output) = ([None::<u64>; MAX_REF_SLOTS], None::<u64>);
+        let (mut outputs, mut explicit, mut layer0_inter) = (Vec::new(), Vec::new(), 0usize);
+        for step in &steps {
+            match *step {
+                GopStep::Code(frame) => {
+                    if frame.frame_type == FrameType::Key && !frame.open_loop {
+                        slots = [None; MAX_REF_SLOTS];
+                        slots[0] = Some(frame.display_index);
+                    } else {
+                        for (slot, held) in slots.iter_mut().enumerate() {
+                            if frame.refresh_frame_flags >> slot & 1 == 1 {
+                                *held = Some(frame.display_index);
+                            }
+                        }
+                    }
+                    layer0_inter +=
+                        usize::from(frame.frame_type == FrameType::Inter && frame.layer == 0);
+                    if frame.show_frame {
+                        last_output = Some(frame.display_index);
+                    }
+                }
+                GopStep::ShowExisting {
+                    slot,
+                    display_index,
+                    order_hint: Some(hint),
+                    leading,
+                } => {
+                    assert!(!leading);
+                    let source = (0..display_index)
+                        .rev()
+                        .find(|d| *d % 20 == 0 || !repeats.contains(d))
+                        .unwrap();
+                    assert_eq!(slots[slot as usize], Some(source), "repeat {display_index}");
+                    assert_eq!(
+                        u64::from(hint),
+                        display_index % 20,
+                        "repeat {display_index}"
+                    );
+                    if !implicit {
+                        assert_eq!(
+                            last_output,
+                            Some(display_index - 1),
+                            "repeat {display_index}"
+                        );
+                    }
+                    last_output = Some(display_index);
+                    explicit.push(display_index);
+                }
+                GopStep::ShowExisting {
+                    slot,
+                    display_index,
+                    order_hint: None,
+                    ..
+                } => {
+                    assert_eq!(slots[slot as usize], Some(display_index));
+                    last_output = Some(display_index);
+                }
+            }
+            outputs.extend(step.output());
+        }
+        let expected_repeats: Vec<u64> = repeats.iter().copied().filter(|&d| d % 20 != 0).collect();
+        assert_eq!(explicit, expected_repeats);
+        if implicit {
+            outputs.sort_unstable();
+        }
+        assert_eq!(outputs, (0..27).collect::<Vec<_>>());
+        assert_eq!(layer0_inter, if mini_gop_size == 8 { 3 } else { 4 });
+    }
+}
+
+/// Repeats inside mini-GOPs respect the half order-hint window past display
+/// index 256, preserve operating-point slot state with `max_tlayer_id`, emit
+/// `OBU_LEADING_SEF` for leading frames of open-loop key frames, and work
+/// with all three switch-frame kinds.
+#[test]
+fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
+    let mut long_reps: Vec<u64> = (202..=295).collect();
+    long_reps.extend(298..=360);
+    let mut max_shown = 0u64;
+    for step in plan_all(
+        GopPlanner::new(NonZeroU32::new(600).unwrap(), 8).with_sef_repeat(true),
+        380,
+        &long_reps,
+    ) {
+        match step {
+            GopStep::Code(frame) => {
+                assert!(frame.display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW);
+                if frame.show_frame {
+                    max_shown = max_shown.max(frame.display_index);
+                }
+            }
+            GopStep::ShowExisting {
+                display_index,
+                order_hint: Some(_),
+                ..
+            } => assert!(display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW),
+            GopStep::ShowExisting { .. } => {}
+        }
+    }
+
+    let reps: Vec<u64> = (1..60).filter(|d| d % 3 == 2).collect();
+    for (max_tlayer_id, mini_gop_size) in [(2u8, 8u8), (3, 8), (2, 4)] {
+        let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), mini_gop_size)
+            .with_ref_slots(8)
+            .with_implicit_output(true)
+            .with_max_tlayer_id(max_tlayer_id)
+            .with_sef_repeat(true);
+        let mut decoders = [[None::<(u64, u8)>; 16]; 4];
+        for step in plan_all(planner, 60, &reps) {
+            match step {
+                GopStep::Code(frame) => {
+                    let tlayer = frame.tlayer.get();
+                    let visible = |slots: &[Option<(u64, u8)>; 16]| {
+                        slots.map(|held| held.filter(|&(_, layer)| layer <= tlayer))
+                    };
+                    let full = visible(&decoders[3]);
+                    for slots in decoders.iter_mut().skip(usize::from(tlayer)) {
+                        assert_eq!(visible(slots), full, "{frame:?}");
+                        if frame.frame_type == FrameType::Key && !frame.open_loop {
+                            *slots = [None; 16];
+                            slots[0] = Some((frame.display_index, 0));
+                        } else {
+                            for (slot, held) in slots.iter_mut().enumerate() {
+                                if frame.refresh_frame_flags >> slot & 1 == 1 {
+                                    *held = Some((frame.display_index, tlayer));
+                                }
+                            }
+                        }
+                    }
+                }
+                GopStep::ShowExisting {
+                    slot,
+                    display_index,
+                    order_hint: Some(_),
+                    ..
+                } => {
+                    let (src, tlayer) = decoders[3][slot as usize].unwrap();
+                    assert_eq!(src, display_index - 1);
+                    for slots in decoders.iter().skip(usize::from(tlayer)) {
+                        assert_eq!(slots[slot as usize], Some((src, tlayer)));
+                    }
+                }
+                GopStep::ShowExisting { .. } => {}
+            }
+        }
+    }
+
+    let olk = GopPlanner::new(NonZeroU32::new(12).unwrap(), 4)
+        .with_open_loop_key(1)
+        .with_sef_repeat(true);
+    let leading_repeats: Vec<(u64, bool)> = plan_all(olk, 16, &[2, 8, 10, 11, 13])
+        .into_iter()
+        .filter_map(|step| match step {
+            GopStep::ShowExisting {
+                display_index,
+                order_hint: Some(_),
+                leading,
+                ..
+            } => Some((display_index, leading)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        leading_repeats,
+        [(2, false), (8, true), (10, true), (11, true), (13, false)]
+    );
+
+    let sw_reps: Vec<u64> = (1..320u64).filter(|d| d % 3 == 2).collect();
+    for kind in [SwitchKind::Switch, SwitchKind::Ras, SwitchKind::Restricted] {
+        let sw = GopPlanner::new(NonZeroU32::new(300).unwrap(), 4)
+            .with_switch_frames(2, kind)
+            .with_sef_repeat(true);
+        let mut outputs = Vec::new();
+        for step in plan_all(sw, 320, &sw_reps) {
+            if let GopStep::Code(frame) = step
+                && kind == SwitchKind::Restricted
+            {
+                assert!(frame.order_hint < 256);
+            }
+            outputs.extend(step.output());
+        }
+        assert_eq!(outputs, (0..320).collect::<Vec<_>>());
+    }
+}

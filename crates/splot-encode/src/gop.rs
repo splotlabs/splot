@@ -42,11 +42,11 @@
 //! Encoder policy: a hidden frame is shown by a show-existing frame with
 //! `derive_sef_order_hint = 1`, or with the preset's `implicit_output` codes
 //! `implicit_output_frame` in a temporal unit of its own; with the preset's
-//! `sef_repeat` an input frame equal to the frame before it is a temporal
-//! unit with a show-existing frame of that frame's slot and an explicit
-//! `sef_order_hint`, between mini-GOPs; motion vectors are
-//! eighth-pel when the preset refines to eighth samples at the frame's
-//! quantizer, else quarter-pel.
+//! `sef_repeat` mini-GOPs count coded frames only and each repeat is a
+//! temporal unit with a show-existing frame of its source's slot and an
+//! explicit `sef_order_hint`, right after its source is output; motion
+//! vectors are eighth-pel when the preset refines to eighth samples at the
+//! frame's quantizer, else quarter-pel.
 
 use core::num::NonZeroU32;
 
@@ -349,6 +349,7 @@ impl GopPlanner {
         };
         if self.sef_repeat
             && display_index >= self.next_display
+            && self.repeats.last().is_none_or(|&last| display_index > last)
             && display_index - source + self.mini_gop_size <= HALF_ORDER_HINT_WINDOW
         {
             self.repeats.push(display_index);
@@ -412,28 +413,89 @@ impl GopPlanner {
     }
 
     /// The number of frames the next [`Self::plan`] takes from `queued` input
-    /// frames: a key frame alone, else a mini-GOP that stops before the next
-    /// key frame. `None` while too few frames are queued, unless the input has
-    /// `ended`.
+    /// frames: a key frame alone, a leading repeat alone, else a mini-GOP of
+    /// up to `mini_gop_size` coded frames that stops before the next key frame
+    /// and within half the order-hint window of the last shown reference.
+    /// `None` while too few frames are queued, unless the input has `ended`.
     pub(crate) fn next_len(&self, queued: usize, ended: bool) -> Option<usize> {
+        if queued == 0 {
+            return None;
+        }
         let to_key = self.next_key().saturating_sub(self.next_display);
-        let to_repeat = self
-            .repeats
-            .iter()
-            .find(|&&repeat| repeat >= self.next_display)
-            .map_or(u64::MAX, |&repeat| repeat - self.next_display);
-        let to_end = if self.open_loop_next() && to_key > 0 {
+        if to_key == 0 {
+            return Some(1);
+        }
+        let to_end = if self.open_loop_next() {
             to_key + 1
         } else {
             to_key
         };
-        let wanted = if to_key == 0 || to_repeat == 0 {
-            1
+        if self.sef_repeat {
+            return self.next_len_with_repeats(queued, ended, to_end);
+        }
+        let wanted = usize::try_from(to_end.min(self.mini_gop_size)).unwrap_or(usize::MAX);
+        (queued >= wanted || ended).then_some(queued.min(wanted))
+    }
+
+    /// [`Self::next_len`] with `sef_repeat`: a leading repeat takes one frame;
+    /// else the mini-GOP spans repeats up to `mini_gop_size` coded frames.
+    #[cold]
+    #[inline(never)]
+    fn next_len_with_repeats(&self, queued: usize, ended: bool, to_end: u64) -> Option<usize> {
+        let first = self.next_display;
+        let next_key = self.next_key();
+        let oh_repeat_limit = self.max_disp_display() + HALF_ORDER_HINT_WINDOW;
+        if first < oh_repeat_limit && self.is_marked_repeat(first, next_key) {
+            return Some(1);
+        }
+        let end_limit = first
+            .saturating_add(to_end)
+            .min(oh_repeat_limit + 1)
+            .max(first + 1);
+        let stop = end_limit.min(first.saturating_add(queued as u64));
+        let mut coded = 0u64;
+        let mut last_coded = first;
+        let mut display = first;
+        while display < stop {
+            if display == first || !self.is_marked_repeat(display, next_key) {
+                coded += 1;
+                last_coded = display;
+                if coded == self.mini_gop_size {
+                    return usize::try_from(last_coded - first + 1).ok();
+                }
+            }
+            display += 1;
+        }
+        if display == end_limit || ended {
+            usize::try_from(last_coded - first + 1).ok()
         } else {
-            to_end.min(to_repeat).min(self.mini_gop_size)
-        };
-        let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
-        (queued > 0 && (queued >= wanted || ended)).then_some(queued.min(wanted))
+            None
+        }
+    }
+
+    /// Display index of `max_disp` (§ 5.18.2 `get_disp_order_hint`,
+    /// `docs/spec/av2/1.0.0/05-syntax-structures.md`) for layer 0, or
+    /// `self.hint_base` when no non-restricted showable slot exists.
+    #[cold]
+    #[inline(never)]
+    fn max_disp_display(&self) -> u64 {
+        (0..self.ref_slots)
+            .filter_map(|slot| self.slots[slot])
+            .filter(|held| {
+                !held.restricted
+                    && (held.shown || self.implicit_output)
+                    && self.tlayer(held.layer) == 0
+            })
+            .map(|held| held.display_index)
+            .max()
+            .unwrap_or(self.hint_base)
+    }
+
+    /// Whether `display_index` was marked as a repeat and is not `next_key`.
+    #[cold]
+    #[inline(never)]
+    fn is_marked_repeat(&self, display_index: u64, next_key: u64) -> bool {
+        display_index != next_key && self.repeats.binary_search(&display_index).is_ok()
     }
 
     /// Plans the next `len` input frames, as [`Self::next_len`] returned.
@@ -450,33 +512,21 @@ impl GopPlanner {
         let first = self.next_display;
         let last = first + len as u64 - 1;
         let mut anchor = first.saturating_sub(1);
-        self.repeats.retain(|&repeat| repeat >= first);
-        if first != self.next_key() && self.repeats.first() == Some(&first) {
-            self.repeats.remove(0);
-            let slot = (0..self.ref_slots)
-                .filter_map(|slot| self.slots[slot].map(|held| (held.display_index, slot as u32)))
-                .max()
-                .map(|(_, slot)| slot)
-                .ok_or(Error::Unsupported {
-                    what: "a repeat without a coded frame",
-                })?;
-            steps.push(GopStep::ShowExisting {
-                slot,
-                display_index: first,
-                order_hint: Some((first - self.hint_base) as u32),
-                leading: false,
-            });
-            self.after_output = true;
-            self.next_display = first + 1;
-            return Ok(steps);
+        let key_at = self.next_key();
+        if self.sef_repeat {
+            self.repeats.retain(|&repeat| repeat >= first);
+            let oh_repeat_limit = self.max_disp_display() + HALF_ORDER_HINT_WINDOW;
+            if first < oh_repeat_limit && self.is_marked_repeat(first, key_at) {
+                return self.plan_leading_repeat(first);
+            }
         }
-        if first == self.next_key() {
+        if first == key_at {
             if first == self.scheduled_key && self.scheduled_key > 0 {
                 self.periodic_keys += 1;
             }
             self.cuts.retain(|&cut| cut > first);
             self.scheduled_key = first + self.keyint;
-            steps.push(self.code(first, FrameType::Key, true, 0)?);
+            steps.push(self.code(first, FrameType::Key, true, 0, false)?);
             anchor = first;
         } else if last == self.scheduled_key && self.open_loop_next() {
             self.periodic_keys += 1;
@@ -496,12 +546,17 @@ impl GopPlanner {
             if self.switch_next && self.switch_kind == SwitchKind::Restricted {
                 self.restrict(anchor);
             }
-            self.last_display = last;
-            self.place(anchor, last, 0, &mut steps)?;
+            let start = anchor + 1;
+            if self.sef_repeat && self.repeats.iter().any(|&r| r > start && r <= last) {
+                self.plan_mini_gop_with_repeats(start, last, key_at, &mut steps)?;
+            } else {
+                self.last_display = last;
+                self.place(anchor, last, 0, &mut steps)?;
+            }
         }
-        if self.open_loop_display.take().is_some() {
+        if let Some(open_loop) = self.open_loop_display.take() {
             for held in &mut self.slots {
-                if held.is_some_and(|held| held.display_index != last) {
+                if held.is_some_and(|held| held.display_index != open_loop) {
                     *held = None;
                 }
             }
@@ -510,10 +565,163 @@ impl GopPlanner {
         Ok(steps)
     }
 
+    /// Emits a leading repeat at `first` from the slot of the newest coded
+    /// frame already shown.
+    #[cold]
+    #[inline(never)]
+    fn plan_leading_repeat(&mut self, first: u64) -> Result<Vec<GopStep>> {
+        self.repeats.remove(0);
+        let slot = (0..self.ref_slots)
+            .filter_map(|slot| self.slots[slot].map(|held| (held.display_index, slot as u32)))
+            .max()
+            .map(|(_, slot)| slot)
+            .ok_or(Error::Unsupported {
+                what: "a repeat without a coded frame",
+            })?;
+        self.after_output = true;
+        self.next_display = first + 1;
+        Ok(vec![GopStep::ShowExisting {
+            slot,
+            display_index: first,
+            order_hint: Some((first - self.hint_base) as u32),
+            leading: false,
+        }])
+    }
+
+    /// Plans a mini-GOP over the coded frames in `start..=last`, emitting each
+    /// coded frame's repeats right after the step that outputs it.
+    #[cold]
+    #[inline(never)]
+    fn plan_mini_gop_with_repeats(
+        &mut self,
+        start: u64,
+        last: u64,
+        key_at: u64,
+        steps: &mut Vec<GopStep>,
+    ) -> Result<()> {
+        let coded: Vec<u64> = (start..=last)
+            .filter(|&d| d == start || !self.is_marked_repeat(d, key_at))
+            .collect();
+        if coded.is_empty() {
+            return Ok(());
+        }
+        self.place_coded(&coded, last, 0, coded.len(), 0, steps)
+    }
+
+    /// Codes `coded[hi - 1]` at `layer` and the coded frames in `lo..hi`,
+    /// emitting each frame's repeats directly after it is output.
+    #[cold]
+    #[inline(never)]
+    fn place_coded(
+        &mut self,
+        coded: &[u64],
+        last: u64,
+        lo: usize,
+        hi: usize,
+        layer: u8,
+        steps: &mut Vec<GopStep>,
+    ) -> Result<()> {
+        let display = coded[hi - 1];
+        let next_coded = coded.get(hi).copied().unwrap_or(last + 1);
+        let has_repeats = display + 1 < next_coded;
+        if hi - lo == 1 {
+            let keep_slot = hi + 1 == coded.len() || has_repeats;
+            let step = self.code(display, FrameType::Inter, true, layer, keep_slot)?;
+            let slot = match step {
+                GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
+                    Some(frame.refresh_frame_flags.trailing_zeros())
+                }
+                _ => None,
+            };
+            steps.push(step);
+            if has_repeats {
+                let slot = slot.ok_or(Error::Unsupported {
+                    what: "a repeat of a frame without a reference slot",
+                })?;
+                self.emit_repeats(slot, (display + 1)..next_coded, steps);
+            }
+            return Ok(());
+        }
+        let frame_type = if self.open_loop_display == Some(display) {
+            FrameType::Key
+        } else {
+            FrameType::Inter
+        };
+        steps.push(self.code(display, frame_type, false, layer, true)?);
+        self.fill_coded(coded, last, lo, hi, layer + 1, steps)?;
+        let (slot, held) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find_map(|(slot, held)| {
+                held.as_mut()
+                    .filter(|held| held.display_index == display && held.awaiting_show)
+                    .map(|held| (slot as u32, held))
+            })
+            .ok_or(Error::Unsupported {
+                what: "a show-existing frame of an evicted frame",
+            })?;
+        held.awaiting_show = false;
+        if !self.implicit_output {
+            steps.push(GopStep::ShowExisting {
+                slot,
+                display_index: display,
+                order_hint: None,
+                leading: self.leading(display),
+            });
+        }
+        self.after_output = true;
+        if has_repeats {
+            self.emit_repeats(slot, (display + 1)..next_coded, steps);
+        }
+        Ok(())
+    }
+
+    /// Codes the coded frames strictly between `lo` and `hi` from `layer` on.
+    #[cold]
+    #[inline(never)]
+    fn fill_coded(
+        &mut self,
+        coded: &[u64],
+        last: u64,
+        lo: usize,
+        hi: usize,
+        layer: u8,
+        steps: &mut Vec<GopStep>,
+    ) -> Result<()> {
+        if hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            self.place_coded(coded, last, lo, mid, layer, steps)?;
+            self.fill_coded(coded, last, mid, hi, layer + 1, steps)?;
+        }
+        Ok(())
+    }
+
+    /// Appends explicit-order-hint show-existing steps for `repeats` from `slot`.
+    #[cold]
+    #[inline(never)]
+    fn emit_repeats(
+        &mut self,
+        slot: u32,
+        repeats: core::ops::Range<u64>,
+        steps: &mut Vec<GopStep>,
+    ) {
+        for repeat in repeats {
+            steps.push(GopStep::ShowExisting {
+                slot,
+                display_index: repeat,
+                order_hint: Some((repeat - self.hint_base) as u32),
+                leading: self.leading(repeat),
+            });
+        }
+        self.after_output = true;
+    }
+
     /// Codes `hi` at `layer` and the frames between the coded frame `lo` and `hi`.
     fn place(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
         if hi - lo == 1 {
-            steps.push(self.code(hi, FrameType::Inter, true, layer)?);
+            let keep_slot = hi + 1 == self.last_display;
+            steps.push(self.code(hi, FrameType::Inter, true, layer, keep_slot)?);
             return Ok(());
         }
         let frame_type = if self.open_loop_display == Some(hi) {
@@ -521,7 +729,7 @@ impl GopPlanner {
         } else {
             FrameType::Inter
         };
-        steps.push(self.code(hi, frame_type, false, layer)?);
+        steps.push(self.code(hi, frame_type, false, layer, true)?);
         self.fill(lo, hi, layer + 1, steps)?;
         let (slot, held) = self
             .slots
@@ -564,6 +772,7 @@ impl GopPlanner {
         frame_type: FrameType,
         show_frame: bool,
         layer: u8,
+        keep_slot: bool,
     ) -> Result<GopStep> {
         let open_loop = frame_type == FrameType::Key && !show_frame;
         let switch = (frame_type == FrameType::Inter && layer == 0)
@@ -582,7 +791,7 @@ impl GopPlanner {
             self.key_display = display_index;
             self.hint_base = display_index;
             (Some(0), (1 << self.ref_slots) - 1)
-        } else if show_frame && layer > 0 && display_index + 1 != self.last_display {
+        } else if show_frame && layer > 0 && !keep_slot {
             (None, 0)
         } else {
             let slot = self.refresh_slot(show_frame, tlayer)?;
