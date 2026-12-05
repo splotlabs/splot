@@ -86,9 +86,7 @@ pub fn apply_film_grain_into_with<T: ReconSample>(
     splot_core::with_simd!(backend, simd => {
         let add_noise = |row: &mut [T], scale: &[i16], noise: &[i16], params| {
             #[cfg(target_arch = "x86_64")]
-            if let Some(wide) = wide
-                && row.len() >= 32
-            {
+            if let Some(wide) = wide {
                 if let Some(row) = T::u8_slice_mut(row) {
                     return (wide.grain_u8)(row, scale, noise, params);
                 }
@@ -431,7 +429,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                         geometry.sub_x,
                         plane_noise.mix,
                         bit_depth,
-                    );
+                    )?;
                     for (scale, &index) in scale.iter_mut().zip(index.iter()) {
                         *scale = table[usize::from(index as u16).min(SCALE_TABLE_LEN - 1)];
                     }
@@ -573,6 +571,11 @@ fn merged_index<T: ReconSample>(
 }
 
 /// § 7.21.7.5 `merged` scaling index of each chroma sample of a row.
+///
+/// # Errors
+///
+/// Returns [`ReconError::BufferLengthMismatch`] when `luma` does not reach
+/// the luma sample of the last chroma column.
 fn chroma_index_row<S: Simd, T: ReconSample>(
     simd: S,
     index: &mut [i16],
@@ -581,22 +584,52 @@ fn chroma_index_row<S: Simd, T: ReconSample>(
     sub_x: usize,
     mix: Option<ChromaMix>,
     bit_depth: u8,
-) {
+) -> Result<()> {
+    let columns = index.len().min(chroma.len());
+    let needed = columns.checked_sub(1).map_or(0, |last| (last << sub_x) + 1);
+    if luma.len() < needed {
+        return Err(ReconError::BufferLengthMismatch {
+            expected: needed,
+            actual: luma.len(),
+        });
+    }
     let max_index = (1_i32 << bit_depth) - 1;
-    let done = if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
-        chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index)
+    if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
+        chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index);
     } else if let (Some(chroma), Some(luma)) = (T::u16_slice(chroma), T::u16_slice(luma)) {
-        chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index)
+        chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index);
+    }
+    Ok(())
+}
+
+/// The last `N` of `values`, or all of them zero-padded when fewer: the
+/// final group of a row that ends inside a group, overlapping the one before.
+#[inline]
+fn last_group<T: Copy + Default, const N: usize>(values: &[T]) -> [T; N] {
+    values
+        .last_chunk::<N>()
+        .copied()
+        .unwrap_or_else(|| crate::sample_range::zero_padded_group(values))
+}
+
+/// Stores the group `store` writes over the last `N` of `values`, or its low
+/// lanes over all of them when fewer.
+#[inline]
+fn store_last_group<T: Copy + Default, const N: usize>(
+    values: &mut [T],
+    store: impl FnOnce(&mut [T; N]),
+) {
+    if let Some(last) = values.last_chunk_mut::<N>() {
+        store(last);
     } else {
-        0
-    };
-    for (col, (slot, &orig)) in index.iter_mut().zip(chroma).enumerate().skip(done) {
-        *slot = merged_index(orig, luma, col, sub_x, mix, bit_depth) as i16;
+        let mut group = [T::default(); N];
+        store(&mut group);
+        values.copy_from_slice(&group[..values.len()]); // splot-copy-ok: a row shorter than one group
     }
 }
 
 /// Samples a lane kernel loads and stores as `i16` lanes.
-trait GrainLanes: Copy {
+trait GrainLanes: Copy + Default {
     fn load16<S: Simd>(simd: S, samples: &[Self; 16]) -> i16x16<S>;
     fn load32<S: Simd>(simd: S, samples: &[Self; 32]) -> (i16x16<S>, i16x16<S>);
     /// Stores lanes already clamped to the sample range.
@@ -647,8 +680,12 @@ impl GrainLanes for u16 {
     }
 }
 
-/// Lane-group [`chroma_index_row`]; returns the columns done. Indices are
-/// at most `max_index`, below `2^15`.
+/// Lane-group [`chroma_index_row`] over a `luma` row that reaches the luma
+/// sample of the last column. Indices are at most `max_index`, below `2^15`.
+/// A row that ends inside a group, or whose odd luma width leaves the last
+/// group without its final luma sample, ends on one more group over its last
+/// 16 columns; a shorter row takes one padded group. That group repeats a
+/// missing final luma sample, the clamp of § 7.21.7.5 `lumaNextX`.
 #[inline]
 fn chroma_index_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -658,7 +695,7 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
     sub_x: usize,
     mix: Option<ChromaMix>,
     max_index: i32,
-) -> usize {
+) {
     let weights = mix.map(|mix| {
         let lanes = i16x16::from_fn(simd, |lane| {
             if lane % 2 == 0 {
@@ -670,37 +707,55 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
         (lanes, mix.offset)
     });
     let (zero, max) = (i32x8::splat(simd, 0), i32x8::splat(simd, max_index));
-    let mut col = 0;
-    while let (Some(slot), Some(orig)) = (
-        index
-            .get_mut(col..)
-            .and_then(<[i16]>::first_chunk_mut::<16>),
-        chroma.get(col..).and_then(<[L]>::first_chunk::<16>),
-    ) {
-        let average = if sub_x == 1 {
-            let Some(pairs) = luma.get(2 * col..).and_then(<[L]>::first_chunk::<32>) else {
-                break;
-            };
-            let (low, high) = L::load32(simd, pairs);
-            let (even, odd) = low.deinterleave(high);
-            (even + odd + 1) >> 1
-        } else {
-            let Some(luma) = luma.get(col..).and_then(<[L]>::first_chunk::<16>) else {
-                break;
-            };
-            L::load16(simd, luma)
-        };
-        let merged = weights.map_or(average, |(weights, offset)| {
+    let pair_average = |pairs: &[L; 32]| {
+        let (low, high) = L::load32(simd, pairs);
+        let (even, odd) = low.deinterleave(high);
+        (even + odd + 1) >> 1
+    };
+    let merge = |average: i16x16<S>, orig: &[L; 16]| {
+        weights.map_or(average, |(weights, offset)| {
             let (low, high) = average.interleave(L::load16(simd, orig));
             let merge = |pairs: i16x16<S>| {
                 ((pairs.pairwise_dot_product(weights) >> 6) + offset).clamp(zero, max)
             };
             merge(low).narrow(merge(high))
-        });
-        merged.store_array(slot);
-        col += 16;
+        })
+    };
+    let len = index.len().min(chroma.len());
+    let (index, chroma) = (&mut index[..len], &chroma[..len]);
+    let groups = index.as_chunks_mut::<16>().0.iter_mut();
+    let groups = groups.zip(chroma.as_chunks::<16>().0);
+    let mut done = 0;
+    if sub_x == 1 {
+        for ((slot, orig), pairs) in groups.zip(luma.as_chunks::<32>().0) {
+            merge(pair_average(pairs), orig).store_array(slot);
+            done += 16;
+        }
+    } else {
+        for ((slot, orig), luma) in groups.zip(luma.as_chunks::<16>().0) {
+            merge(L::load16(simd, luma), orig).store_array(slot);
+            done += 16;
+        }
     }
-    col
+    if done == len {
+        return;
+    }
+    let start = len.saturating_sub(16);
+    let luma_end = luma.len().min(len << sub_x);
+    let window = &luma[start << sub_x..luma_end];
+    let average = if sub_x == 1 {
+        let mut pairs: [L; 32] = last_group(window);
+        if window.len() % 2 == 1
+            && let Some(&last) = window.last()
+        {
+            pairs[window.len()] = last;
+        }
+        pair_average(&pairs)
+    } else {
+        L::load16(simd, &last_group(window))
+    };
+    let merged = merge(average, &last_group(chroma));
+    store_last_group(index, |slot| merged.store_array(slot));
 }
 
 #[derive(Clone, Copy)]
@@ -725,19 +780,20 @@ pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
     noise: &[i16],
     params: NoiseParams,
 ) -> Result<()> {
-    let done = if i32::from(T::MAX_VALUE) < params.max {
-        0
-    } else if let Some(row) = T::u8_slice_mut(row) {
-        add_noise_lanes::<_, _, WIDE>(simd, row, scale, noise, params)
+    let value = u16::try_from(params.max).map_err(|_| ReconError::ArithmeticOverflow {
+        context: "film grain sample maximum",
+    })?;
+    if value > T::MAX_VALUE {
+        return Err(ReconError::SampleValueUnsupportedStorage {
+            sample_type: T::TYPE_NAME,
+            value,
+            max: T::MAX_VALUE,
+        });
+    }
+    if let Some(row) = T::u8_slice_mut(row) {
+        add_noise_lanes::<_, _, WIDE>(simd, row, scale, noise, params);
     } else if let Some(row) = T::u16_slice_mut(row) {
-        add_noise_lanes::<_, _, WIDE>(simd, row, scale, noise, params)
-    } else {
-        0
-    };
-    for ((sample, &scale), &noise) in row.iter_mut().zip(scale).zip(noise).skip(done) {
-        let orig = i32::from(sample.to_u16());
-        let delta = round2(i32::from(scale) * i32::from(noise), params.shift);
-        *sample = T::try_from_u16((orig + delta).clamp(params.min, params.max) as u16)?;
+        add_noise_lanes::<_, _, WIDE>(simd, row, scale, noise, params);
     }
     Ok(())
 }
@@ -768,8 +824,11 @@ where
     )
 }
 
-/// Lane-group [`add_noise_row`]; returns the columns done. The wide backend
-/// processes all 32 samples in the group together.
+/// Lane-group [`add_noise_row`]. The wide backend processes all 32 samples
+/// in the group together. A row that ends inside a group takes one more
+/// group over its last 32 samples, or one padded group for a shorter row,
+/// copied from the source samples before the full groups update theirs and
+/// stored last: the samples both groups cover take the same value from each.
 #[expect(
     clippy::inline_always,
     reason = "keep the row in the selected SIMD scope"
@@ -781,15 +840,10 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
     scale: &[i16],
     noise: &[i16],
     params: NoiseParams,
-) -> usize {
-    let mut col = 0;
-    while let (Some(samples), Some(scale), Some(noise)) = (
-        row.get_mut(col..).and_then(<[L]>::first_chunk_mut::<32>),
-        scale.get(col..).and_then(<[i16]>::first_chunk::<32>),
-        noise.get(col..).and_then(<[i16]>::first_chunk::<32>),
-    ) {
+) {
+    let group = |samples: &[L; 32], scale: &[i16; 32], noise: &[i16; 32]| {
         let (orig_low, orig_high) = L::load32(simd, samples);
-        let (low, high) = if WIDE {
+        if WIDE {
             let orig = simd.combine_i16x16(orig_low, orig_high);
             let scale = i16x32::load_array_ref(simd, scale);
             let noise = i16x32::load_array_ref(simd, noise);
@@ -803,11 +857,26 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
                 add_noise_vector(simd, orig_low, scale_low, noise_low, params),
                 add_noise_vector(simd, orig_high, scale_high, noise_high, params),
             )
-        };
+        }
+    };
+    let len = row.len().min(scale.len()).min(noise.len());
+    let (row, scale, noise) = (&mut row[..len], &scale[..len], &noise[..len]);
+    let tail =
+        (!len.is_multiple_of(32)).then(|| (last_group(row), last_group(scale), last_group(noise)));
+    for ((samples, scale), noise) in row
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(scale.as_chunks::<32>().0)
+        .zip(noise.as_chunks::<32>().0)
+    {
+        let (low, high) = group(samples, scale, noise);
         L::store32(low, high, samples);
-        col += 32;
     }
-    col
+    if let Some((samples, scale, noise)) = tail {
+        let (low, high) = group(&samples, &scale, &noise);
+        store_last_group(row, |slot| L::store32(low, high, slot));
+    }
 }
 
 /// The § 7.21.7.5 vertical overlap of two noise rows, exact in `i16` lanes
