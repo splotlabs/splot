@@ -75,7 +75,7 @@ Options:
       --film-grain
           Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. The encoder does not denoise, so the stats PSNR does not include the grain
       --film-grain-block-size <FILM_GRAIN_BLOCK_SIZE>
-          Luma block size of film grain synthesis: `16` (default) or `32`; requires `--film-grain` [default: 16] [possible values: 16, 32]
+          Luma block size of film grain synthesis: `16` (default) or `32`; requires `--film-grain` [possible values: 16, 32]
       --film-grain-overlap
           Blend the edges of adjacent film grain blocks (`overlap_flag = 1`); requires `--film-grain`, off by default
       --cbr-padding

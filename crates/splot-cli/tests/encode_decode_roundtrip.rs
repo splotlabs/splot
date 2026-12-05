@@ -651,6 +651,14 @@ fn film_grain_modes_validate_and_decode() {
             "-o",
             ivf_s,
             "--film-grain-block-size",
+            "16",
+        ][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_s,
+            "--film-grain-block-size",
             "32",
         ][..],
     ] {

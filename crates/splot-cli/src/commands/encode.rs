@@ -160,11 +160,11 @@ pub(crate) struct EncodeArgs {
     film_grain: bool,
     /// Luma block size of film grain synthesis: `16` (default) or `32`;
     /// requires `--film-grain`.
-    #[arg(long, value_enum, default_value_t = FilmGrainBlockSizeArg::Size16)]
-    film_grain_block_size: FilmGrainBlockSizeArg,
+    #[arg(long, value_enum, requires = "film_grain")]
+    film_grain_block_size: Option<FilmGrainBlockSizeArg>,
     /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`);
     /// requires `--film-grain`, off by default.
-    #[arg(long)]
+    #[arg(long, requires = "film_grain")]
     film_grain_overlap: bool,
     /// CBR filler: a temporal unit that would overflow the decoder buffer
     /// ends with a padding OBU of the overflow, so the stream keeps the
@@ -606,8 +606,8 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     };
     config.film_grain = args.film_grain;
     config.film_grain_block_size = match args.film_grain_block_size {
-        FilmGrainBlockSizeArg::Size16 => FilmGrainBlockSize::Size16,
-        FilmGrainBlockSizeArg::Size32 => FilmGrainBlockSize::Size32,
+        Some(FilmGrainBlockSizeArg::Size32) => FilmGrainBlockSize::Size32,
+        Some(FilmGrainBlockSizeArg::Size16) | None => FilmGrainBlockSize::Size16,
     };
     config.film_grain_overlap = args.film_grain_overlap;
     config.cbr_padding = args.cbr_padding;
@@ -625,6 +625,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         bail!("IVF output supports at most 65535 samples per side");
     }
     if args.two_pass {
+        config.validate().context("failed to create the encoder")?;
         config.first_pass = first_pass(args, &config)?;
     }
     let mut encoder = Encoder::new(config.clone()).context("failed to create the encoder")?;

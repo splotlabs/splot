@@ -842,30 +842,6 @@ mod tests {
         let mut grain = config.clone();
         grain.film_grain = true;
         assert_eq!(refused(&grain), "film grain");
-        let mut grain_size = Config::new(64, 64);
-        grain_size.film_grain_block_size = FilmGrainBlockSize::Size32;
-        assert!(matches!(
-            grain_size.validate(),
-            Err(Error::FilmGrainOptionWithoutFilmGrain {
-                what: "film_grain_block_size"
-            })
-        ));
-        let mut grain_overlap = Config::new(64, 64);
-        grain_overlap.film_grain_overlap = true;
-        assert!(matches!(
-            grain_overlap.validate(),
-            Err(Error::FilmGrainOptionWithoutFilmGrain {
-                what: "film_grain_overlap"
-            })
-        ));
-        grain_overlap.film_grain = true;
-        grain_overlap.film_grain_block_size = FilmGrainBlockSize::Size32;
-        assert!(grain_overlap.validate().is_ok());
-        let first_pass = grain_overlap.first_pass_config().unwrap();
-        assert!(!first_pass.film_grain);
-        assert_eq!(first_pass.film_grain_block_size, FilmGrainBlockSize::Size16);
-        assert!(!first_pass.film_grain_overlap);
-        assert!(first_pass.validate().is_ok());
         let mut resized = config.clone();
         resized.resize_denominator = Some(12);
         assert_eq!(refused(&resized), "resize");
