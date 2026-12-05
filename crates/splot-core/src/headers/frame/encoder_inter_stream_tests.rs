@@ -2204,14 +2204,10 @@ fn hidden_frames_code_implicit_output() {
         },
         ..InterFrameParams::default()
     };
-    for (implicit, grain) in [
-        (false, None),
-        (true, None),
-        (true, Some(FrameFilmGrain::new(3, 0x1234))),
-    ] {
-        let header =
-            build_inter_frame_header(&free, &slots.view(), &params(false, implicit, grain))
-                .unwrap();
+    let fg = |id, s| Some(FrameFilmGrain::new(id, s));
+    for (implicit, grain) in [(false, None), (true, None), (true, fg(3, 0x1234))] {
+        let p = params(false, implicit, grain);
+        let header = build_inter_frame_header(&free, &slots.view(), &p).unwrap();
         assert_eq!(header.core.implicit_output_frame, Some(implicit));
         assert_eq!(
             header.core.consumed_bits,
@@ -2219,14 +2215,8 @@ fn hidden_frames_code_implicit_output() {
         );
         assert_cut_header_fails(&seqs[1], &header, &slots.view());
     }
-    assert!(
-        build_inter_frame_header(
-            &free,
-            &slots.view(),
-            &params(false, false, Some(FrameFilmGrain::new(0, 7)))
-        )
-        .is_err()
-    );
+    let bad = params(false, false, fg(0, 7));
+    assert!(build_inter_frame_header(&free, &slots.view(), &bad).is_err());
     assert!(build_inter_frame_header(&free, &slots.view(), &params(true, true, None)).is_err());
     assert!(
         build_inter_frame_header(&monotonic, &slots.view(), &params(false, true, None)).is_err()
