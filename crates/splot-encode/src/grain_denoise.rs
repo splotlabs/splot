@@ -244,7 +244,9 @@ fn estimate_noise_psd(
         let top = by * BLOCK_SIZE;
         for bx in 0..cols {
             let left = bx * BLOCK_SIZE;
-            load_block(samples, width, height, top, left, &mut block);
+            if load_block(samples, width, height, top, left, &mut block) {
+                continue;
+            }
             transform_2d(&block, &mut freq, &mut scratch, &tables.fwd);
             let ac_energy: f64 = freq
                 .iter()
@@ -265,6 +267,7 @@ fn estimate_noise_psd(
         .min(energies.len());
     let mut psd = [0.0f64; BLOCK_AREA];
     for &(_, top, left) in &energies[..anchor_len] {
+        cancel.check()?;
         load_block(samples, width, height, top, left, &mut block);
         transform_2d(&block, &mut freq, &mut scratch, &tables.fwd);
         for (dst, &c) in psd.iter_mut().zip(&freq).skip(1) {
@@ -296,7 +299,8 @@ fn estimate_noise_psd(
     Ok(thresholds)
 }
 
-/// Copies a 16x16 block anchored at `(top, left)` with edge replication.
+/// Copies a 16x16 block anchored at `(top, left)` with edge replication,
+/// returning `true` when every sample in the block has the same value.
 fn load_block(
     samples: &[u16],
     width: usize,
@@ -304,15 +308,20 @@ fn load_block(
     top: usize,
     left: usize,
     block: &mut [f32; BLOCK_AREA],
-) {
+) -> bool {
+    let first = samples[top.min(height - 1) * width + left.min(width - 1)];
+    let mut constant = true;
     for r in 0..BLOCK_SIZE {
         let y = (top + r).min(height - 1);
         let row_offset = y * width;
         for c in 0..BLOCK_SIZE {
             let x = (left + c).min(width - 1);
-            block[r * BLOCK_SIZE + c] = f32::from(samples[row_offset + x]);
+            let sample = samples[row_offset + x];
+            constant &= sample == first;
+            block[r * BLOCK_SIZE + c] = f32::from(sample);
         }
     }
+    constant
 }
 
 /// Block start coordinates along an axis of length `len`, stepping by
@@ -434,38 +443,40 @@ mod tests {
     #[test]
     fn letterbox_zero_bars_do_not_disable_picture_denoising() {
         let cfg = Config::new(128, 96);
-        let mut y = vec![0u16; 128 * 96];
-        let mut state = 0x51a7_3319u32;
-        for row in 16..80 {
-            for col in 0..128 {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                let noise = (state % 19) as i32 - 9;
-                y[row * 128 + col] = (128 + noise) as u16;
-            }
-        }
-        let u = vec![128u16; 64 * 48];
-        let v = vec![128u16; 64 * 48];
-        let frame = SourceFrame::new(&cfg, 0, [y, u, v]).unwrap();
         let cancel = CancelToken::default();
-        let denoised = denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel).unwrap();
-        let active_std = |plane: &[u16]| {
-            let slice = &plane[16 * 128..80 * 128];
-            let mean = slice.iter().map(|&s| f64::from(s)).sum::<f64>() / slice.len() as f64;
-            (slice
-                .iter()
-                .map(|&s| (f64::from(s) - mean).powi(2))
-                .sum::<f64>()
-                / slice.len() as f64)
-                .sqrt()
-        };
-        let src_std = active_std(&frame.planes()[0]);
-        let dst_std = active_std(&denoised.planes()[0]);
-        assert!(
-            dst_std < src_std * 0.45,
-            "letterbox bars disabled denoising: active std {src_std:.2} -> {dst_std:.2}"
-        );
+        for bar_level in [0u16, 16u16] {
+            let mut y = vec![bar_level; 128 * 96];
+            let mut state = 0x51a7_3319u32;
+            for row in 16..80 {
+                for col in 0..128 {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let noise = (state % 19) as i32 - 9;
+                    y[row * 128 + col] = (128 + noise) as u16;
+                }
+            }
+            let u = vec![128u16; 64 * 48];
+            let v = vec![128u16; 64 * 48];
+            let frame = SourceFrame::new(&cfg, 0, [y, u, v]).unwrap();
+            let denoised = denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel).unwrap();
+            let active_std = |plane: &[u16]| {
+                let slice = &plane[16 * 128..80 * 128];
+                let mean = slice.iter().map(|&s| f64::from(s)).sum::<f64>() / slice.len() as f64;
+                (slice
+                    .iter()
+                    .map(|&s| (f64::from(s) - mean).powi(2))
+                    .sum::<f64>()
+                    / slice.len() as f64)
+                    .sqrt()
+            };
+            let src_std = active_std(&frame.planes()[0]);
+            let dst_std = active_std(&denoised.planes()[0]);
+            assert!(
+                dst_std < src_std * 0.45,
+                "letterbox bar {bar_level} disabled denoising: active std {src_std:.2} -> {dst_std:.2}"
+            );
+        }
     }
 
     #[test]
