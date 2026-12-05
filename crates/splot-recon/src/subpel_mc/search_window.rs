@@ -908,6 +908,29 @@ pub(super) mod generic {
         )
     }
 
+    #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
+    #[inline(always)]
+    fn add_abs_diff_u16x8<S: Simd>(acc: u16x8<S>, x: u16x8<S>, y: u16x8<S>) -> u16x8<S> {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(neon) = acc.simd.level().as_neon() {
+            let sum =
+                super::neon::add_abs_diff_u16(neon, acc.to_array(), x.to_array(), y.to_array());
+            return u16x8::load_array(acc.simd, sum);
+        }
+        acc + (x.max(y) - x.min(y))
+    }
+
+    #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
+    #[inline(always)]
+    fn add_abs_diff_u16x16<S: Simd>(acc: u16x16<S>, x: u16x16<S>, y: u16x16<S>) -> u16x16<S> {
+        #[cfg(target_arch = "aarch64")]
+        if acc.simd.level().as_neon().is_some() {
+            let ((acc0, acc1), (x0, x1), (y0, y1)) = (acc.split(), x.split(), y.split());
+            return add_abs_diff_u16x8(acc0, x0, y0).combine(add_abs_diff_u16x8(acc1, x1, y1));
+        }
+        acc + (x.max(y) - x.min(y))
+    }
+
     /// Searches the 16-bit windows using fixed-size spans. Each span ends
     /// immediately after the last sampled row's vector loads.
     #[inline]
@@ -948,11 +971,11 @@ pub(super) mod generic {
                     let at = row * STRIDE;
                     let x = u16x16::from_slice(simd, &a[at..at + 16]);
                     let y = u16x16::from_slice(simd, &b[at..at + 16]);
-                    head += x.max(y) - x.min(y);
+                    head = add_abs_diff_u16x16(head, x, y);
                     if STRIDE == 24 {
                         let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
                         let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
-                        tail += x.max(y) - x.min(y);
+                        tail = add_abs_diff_u16x8(tail, x, y);
                     }
                 }
 
@@ -1029,7 +1052,22 @@ pub(super) mod neon {
         uint8x16_t, uint16x8_t, vdupq_n_u8, vdupq_n_u16, vget_low_u8, vmlal_high_u8, vmlal_u8,
         vmull_high_u8, vmull_u8, vmulq_u16, vqtbl1q_u8, vraddhn_high_u16, vraddhn_u16,
     };
-    use fearless_simd::{Neon, SimdBase, SimdFrom, u8x16};
+    use fearless_simd::{Neon, SimdBase, SimdFrom, u8x16, u16x8};
+
+    fearless_simd::kernel!(
+        /// `acc + |x - y|` in eight `u16` lanes.
+        #[inline(always)]
+        pub(super) fn add_abs_diff_u16(
+            t: Neon,
+            acc: [u16; 8],
+            x: [u16; 8],
+            y: [u16; 8],
+        ) -> [u16; 8] {
+            use core::arch::aarch64::vabaq_u16;
+            let [acc, x, y] = [acc, x, y].map(|lanes| u16x8::load_array(t, lanes).into());
+            u16x8::<Neon>::simd_from(t, vabaq_u16(acc, x, y)).to_array()
+        }
+    );
 
     /// Left taps `max(c, 1) - 1` of columns `0..16` from the row at column 1,
     /// right taps `min(c, 14)` of a 16-wide window, and the left then right
