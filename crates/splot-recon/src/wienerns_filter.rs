@@ -779,59 +779,76 @@ fn filter_padded_luma_rows_simd<'a, L: LrBackend, S, T: LumaSimdSource + 'a, O: 
         } else {
             0
         };
-        let cells_done = filter_luma_cell_groups(
-            backend,
-            output,
-            output_stride,
-            &source,
-            (first, end, rows.start),
-            (lanes_done, params.width),
-            prepared_classes,
-            subclasses,
-            (max_sample, &flat),
-        )?;
-        if cells_done >= params.width {
-            first = end;
-            continue;
+        if lanes_done < params.width {
+            filter_padded_luma_remaining_cols(
+                backend,
+                output,
+                output_stride,
+                &source,
+                (first, end, rows.start),
+                (lanes_done, params.width),
+                prepared_classes,
+                subclasses,
+                (max_sample, &flat),
+            )?;
         }
-        for_each_luma_segment(
-            first,
-            params.width,
-            subclasses,
-            |segment_start, len, subclass| {
-                let (segment_start, len) = if segment_start + len <= cells_done {
-                    return Ok(());
-                } else if segment_start < cells_done {
-                    (cells_done, segment_start + len - cells_done)
-                } else {
-                    (segment_start, len)
-                };
-                let class = prepared_classes
-                    .get(subclass)
-                    .ok_or_else(|| luma_segment_error(params.width))?;
-                for r in first..end {
-                    let start = (r - rows.start) * output_stride + segment_start;
-                    let (Some(window), Some(filtered)) = (
-                        source[r - first..].first_chunk::<LUMA_WINDOW_ROWS>(),
-                        output.get_mut(start..start + len),
-                    ) else {
-                        return Err(luma_segment_error(params.width));
-                    };
-                    filter_luma_segment_simd(
-                        backend,
-                        filtered,
-                        window,
-                        segment_start,
-                        class,
-                        max_sample,
-                    );
-                }
-                Ok(())
-            },
-        )?;
         first = end;
     }
     Ok(())
+}
+
+/// Filters the columns not handled by the 8-bit fast path, out of line so its
+/// stack frame stays off the 8-bit loop.
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn filter_padded_luma_remaining_cols<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
+    backend: L,
+    output: &mut [O],
+    output_stride: usize,
+    source: &[&[T]; LUMA_WINDOW_ROWS + 3],
+    (first, end, origin): (usize, usize, usize),
+    (lanes_done, width): (usize, usize),
+    prepared_classes: &[PreparedLumaClass],
+    subclasses: LumaSubclassLayout<'_>,
+    (max_sample, flat): (u16, &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>),
+) -> Result<()> {
+    let cells_done = filter_luma_cell_groups(
+        backend,
+        output,
+        output_stride,
+        source,
+        (first, end, origin),
+        (lanes_done, width),
+        prepared_classes,
+        subclasses,
+        (max_sample, flat),
+    )?;
+    if cells_done >= width {
+        return Ok(());
+    }
+    for_each_luma_segment(first, width, subclasses, |segment_start, len, subclass| {
+        let (segment_start, len) = if segment_start + len <= cells_done {
+            return Ok(());
+        } else if segment_start < cells_done {
+            (cells_done, segment_start + len - cells_done)
+        } else {
+            (segment_start, len)
+        };
+        let class = prepared_classes
+            .get(subclass)
+            .ok_or_else(|| luma_segment_error(width))?;
+        for r in first..end {
+            let start = (r - origin) * output_stride + segment_start;
+            let (Some(window), Some(filtered)) = (
+                source[r - first..].first_chunk::<LUMA_WINDOW_ROWS>(),
+                output.get_mut(start..start + len),
+            ) else {
+                return Err(luma_segment_error(width));
+            };
+            filter_luma_segment_simd(backend, filtered, window, segment_start, class, max_sample);
+        }
+        Ok(())
+    })
 }
 
 /// Filters the rows `first..end` of the 4x4 cell row they share in groups of

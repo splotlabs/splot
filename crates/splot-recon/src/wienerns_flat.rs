@@ -32,13 +32,13 @@ const LANES: usize = 16;
 /// columns past each side of the output.
 pub(crate) struct FlatChunks<const R: usize> {
     /// First source row of the last group's window.
-    first: usize,
+    first: u32,
     /// Chunk `k` holds `values[k]` in source rows `first..flat_until[k]`.
-    flat_until: [usize; MAX_CHUNKS],
+    flat_until: [u32; MAX_CHUNKS],
     values: [u16; MAX_CHUNKS],
     /// Every window that holds source row `rough_until[k] - 1` shows two
     /// values in chunk `k`.
-    rough_until: [usize; MAX_CHUNKS],
+    rough_until: [u32; MAX_CHUNKS],
     /// Bit `k` marks chunk `k` flat in the last group.
     mask: u32,
 }
@@ -85,17 +85,18 @@ impl<const R: usize> FlatChunks<R> {
         first: usize,
         width: usize,
     ) {
-        if first < self.first {
+        let first_u32 = first as u32;
+        if first_u32 < self.first {
             *self = Self::new();
         }
-        self.first = first;
+        self.first = first_u32;
         self.mask = 0;
         let full = (width / CHUNK).min(MAX_CHUNKS);
         for chunk in 0..full {
-            self.update_chunk(backend, window, first, chunk, CHUNK + 2 * R);
+            self.update_chunk(backend, window, first_u32, chunk, CHUNK + 2 * R);
         }
         if full < MAX_CHUNKS && !width.is_multiple_of(CHUNK) && width % CHUNK + 2 * R >= LANES {
-            self.update_chunk(backend, window, first, full, width % CHUNK + 2 * R);
+            self.update_chunk(backend, window, first_u32, full, width % CHUNK + 2 * R);
         }
     }
 
@@ -108,14 +109,14 @@ impl<const R: usize> FlatChunks<R> {
         &mut self,
         backend: L,
         window: &[&[T]],
-        first: usize,
+        first: u32,
         chunk: usize,
         reach: usize,
     ) {
         if self.rough_until[chunk] > first {
             return;
         }
-        let known = self.flat_until[chunk].saturating_sub(first);
+        let known = self.flat_until[chunk].saturating_sub(first) as usize;
         self.flat_until[chunk] = 0;
         match flat_value(
             backend,
@@ -128,9 +129,9 @@ impl<const R: usize> FlatChunks<R> {
             Ok(value) => {
                 self.mask |= 1 << chunk;
                 self.values[chunk] = value;
-                self.flat_until[chunk] = first + window.len();
+                self.flat_until[chunk] = first + window.len() as u32;
             }
-            Err(row) => self.rough_until[chunk] = first + row + 1,
+            Err(row) => self.rough_until[chunk] = first + row as u32 + 1,
         }
     }
 
