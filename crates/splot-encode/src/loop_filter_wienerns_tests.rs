@@ -286,7 +286,9 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         planes(1, (stored, stored_chroma)),
         planes(7, (stored, stored_chroma)),
     );
-    let original = planes(13, ((width, height), chroma_size));
+    let original: [Plane; 3] = planes(13, ((width, height), chroma_size))
+        .try_into()
+        .unwrap_or_else(|_| unreachable!());
     let sources = Sources {
         curr: &frame((width, height), (case.bit_depth, case.format), &curr),
         cdef: &frame((width, height), (case.bit_depth, case.format), &cdef),
@@ -294,12 +296,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     let mut config = crate::Config::new(width as u32, height as u32);
     config.bit_depth = case.bit_depth;
     config.chroma = case.format;
-    let source = SourceFrame::new(
-        &config,
-        0,
-        core::array::from_fn(|k| original[k].samples.clone()),
-    )
-    .unwrap();
+    let source = SourceFrame::new(&config, 0, original.map(|plane| plane.samples)).unwrap();
     let input = StatsInput {
         source: &source,
         sources,
@@ -346,7 +343,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
                 };
                 for x in rect.x()..(rect.x() + rect.width()).min(size.0) {
                     let m = s(x, (0, 0));
-                    let target = [i32::from(original[unit.plane].samples[y * size.0 + x]) - m];
+                    let target = [i32::from(source.planes()[unit.plane][y * size.0 + x]) - m];
                     let pair = |tap: (isize, isize)| s(x, tap) + s(x, (-tap.0, -tap.1)) - 2 * m;
                     let mut features = vec![Vec::new(); coeffs];
                     if unit.plane == 0 {
