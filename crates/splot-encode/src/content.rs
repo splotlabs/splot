@@ -11,7 +11,9 @@ use splot_core::headers::content_interpretation::{
     AspectRatioInfo, ChromaSamplePosition as CodedChromaSamplePosition, ColorDescription,
     ColorPrimariesTriple, ContentInterpretation, DerivedColorInfo,
 };
-use splot_core::headers::frame::{encode_content_interpretation_obu, encode_metadata_obu};
+use splot_core::headers::frame::{
+    MetadataObuScope, encode_content_interpretation_obu, encode_metadata_obu,
+};
 pub use splot_core::headers::metadata::MetadataHdrCll as ContentLightLevel;
 use splot_core::headers::metadata::{
     MetadataDecodedFrameHash, MetadataHdrMdcv, MetadataIccProfile, MetadataItutT35,
@@ -263,8 +265,10 @@ impl ContentDescription {
                 MetadataType::HdrMdcv,
                 payload,
                 &[],
-                (0, xlayer, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-                false,
+                MetadataObuScope {
+                    xlayer,
+                    ..MetadataObuScope::default()
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding("mastering display"))?);
         }
@@ -274,8 +278,10 @@ impl ContentDescription {
                 MetadataType::HdrCll,
                 payload,
                 &[],
-                (0, xlayer, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-                false,
+                MetadataObuScope {
+                    xlayer,
+                    ..MetadataObuScope::default()
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding("content light level"))?);
         }
@@ -340,8 +346,10 @@ impl KeyFrameMetadata {
                 metadata_type,
                 payload,
                 passthrough,
-                (0, xlayer, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-                false,
+                MetadataObuScope {
+                    xlayer,
+                    ..MetadataObuScope::default()
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding(what))?);
             Ok(())
@@ -462,8 +470,13 @@ impl FrameMetadata {
                 metadata_type,
                 payload,
                 &[],
-                (2, xlayer, mlayer, tlayer),
-                false,
+                MetadataObuScope {
+                    persistence_idc: 2,
+                    xlayer,
+                    mlayer,
+                    tlayer,
+                    is_suffix: false,
+                },
             );
             obus.extend(obu.map_err(crate::intra_frame::coding(what))?);
             Ok(())
@@ -557,8 +570,13 @@ impl FrameHash {
             MetadataType::DecodedFrameHash,
             payload,
             &[],
-            (2, xlayer, mlayer, tlayer),
-            true,
+            MetadataObuScope {
+                persistence_idc: 2,
+                xlayer,
+                mlayer,
+                tlayer,
+                is_suffix: true,
+            },
         )
         .map_err(crate::intra_frame::coding("decoded frame hash"))
     }

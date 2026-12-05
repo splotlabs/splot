@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN};
-use splot_core::headers::frame::{FrameFilmGrain, encode_film_grain_slot_obu};
+use splot_core::headers::frame::{FrameFilmGrain, ObuLayerScope, encode_film_grain_slot_obu};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;
@@ -255,9 +255,12 @@ impl GrainSession {
         let Some(model) = estimate(source, chroma, self.modes)? else {
             return Ok((None, Vec::new()));
         };
-        let (fgm_id, obu) =
-            self.slots
-                .select(model, chroma_idc, (self.xlayer, layers.0, layers.1), leading)?;
+        let (fgm_id, obu) = self.slots.select(
+            model,
+            chroma_idc,
+            (self.xlayer, layers.0, layers.1),
+            leading,
+        )?;
         Ok((Some(fgm_id), obu))
     }
 }
@@ -310,11 +313,20 @@ impl GrainSlotTable {
             return Ok((slot as u8, Vec::new()));
         }
         let target = self.pick_slot_to_write((mlayer, tlayer), leading);
-        let obu = encode_film_grain_slot_obu(chroma_idc, target, (xlayer, mlayer, tlayer), &model)
-            .map_err(|source| Error::Coding {
-                stage: "film grain",
-                source: Box::new(source),
-            })?;
+        let obu = encode_film_grain_slot_obu(
+            chroma_idc,
+            target,
+            ObuLayerScope {
+                xlayer,
+                mlayer,
+                tlayer,
+            },
+            &model,
+        )
+        .map_err(|source| Error::Coding {
+            stage: "film grain",
+            source: Box::new(source),
+        })?;
         self.slots[usize::from(target)] = Some(SlotEntry {
             model,
             mlayer,

@@ -257,8 +257,8 @@ fn extended_layer_streams_tag_every_celu_obu_and_decode_exact() {
         if cbr_padding {
             cfg.rate_control = RateControlMode::Cbr {
                 bitrate_kbps: 2000,
-                buffer_ms: 500,
-                initial_ms: 250,
+                buffer_ms: 100,
+                initial_ms: 80,
             };
             cfg.cbr_padding = true;
         } else {
@@ -275,6 +275,7 @@ fn extended_layer_streams_tag_every_celu_obu_and_decode_exact() {
         let mut saw_ops = 0usize;
         let mut saw_mfh = 0usize;
         let mut saw_inter = 0usize;
+        let mut saw_padding = 0usize;
         for obu in &parsed.obus {
             if obu.header.obu_type == ObuType::TemporalDelimiter {
                 assert!(!obu.header.has_header_extension, "{name}: TD ext");
@@ -314,6 +315,7 @@ fn extended_layer_streams_tag_every_celu_obu_and_decode_exact() {
                 }
                 ObuType::MultiFrameHeader => saw_mfh += 1,
                 ObuType::RegularTileGroup => saw_inter += 1,
+                ObuType::Padding => saw_padding += 1,
                 _ => {}
             }
         }
@@ -322,6 +324,12 @@ fn extended_layer_streams_tag_every_celu_obu_and_decode_exact() {
         assert_eq!(saw_ops, 2, "{name}: 2 local OPSs");
         assert_eq!(saw_mfh, 2, "{name}: 2 MFHs");
         assert!(saw_inter > 0, "{name}: must code inter frames");
+        if cbr_padding {
+            assert!(
+                saw_padding > 0,
+                "{name}: CBR padding must emit at least one OBU_PADDING"
+            );
+        }
 
         let decoded = decode_selected(
             &annexb,

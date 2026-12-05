@@ -781,13 +781,12 @@ fn metadata_obus_parse_back() {
             metadata_type,
             payload.clone(),
             passthrough,
-            (
-                persistence,
-                ExtendedLayerId::BASE,
-                EmbeddedLayerId::BASE,
-                TemporalLayerId::from_bits(persistence),
-            ),
-            suffix,
+            MetadataObuScope {
+                persistence_idc: persistence,
+                tlayer: TemporalLayerId::from_bits(persistence),
+                is_suffix: suffix,
+                ..MetadataObuScope::default()
+            },
         )
         .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
@@ -817,12 +816,7 @@ fn metadata_obus_parse_back() {
             assert!(parse(&envelope.payload[..envelope.payload.len() - 2]).is_err());
         }
     }
-    let base_meta = (
-        0,
-        ExtendedLayerId::BASE,
-        EmbeddedLayerId::BASE,
-        TemporalLayerId::BASE,
-    );
+    let base_meta = MetadataObuScope::default();
     for (metadata_type, payload, passthrough, kept) in [
         (
             MetadataType::ItutT35,
@@ -837,8 +831,7 @@ fn metadata_obus_parse_back() {
             8,
         ),
     ] {
-        let obu =
-            encode_metadata_obu(metadata_type, payload, passthrough, base_meta, false).unwrap();
+        let obu = encode_metadata_obu(metadata_type, payload, passthrough, base_meta).unwrap();
         let envelope = &parse_annex_b_obus_partial(&obu).obus[0];
         let cut = [&envelope.payload[..2 + kept], &[0x80]].concat();
         assert!(parse(&cut).is_err(), "{metadata_type:?}");
@@ -849,7 +842,6 @@ fn metadata_obus_parse_back() {
             MetadataPayload::HdrMdcv(display),
             &[],
             base_meta,
-            false
         )
         .is_err()
     );
@@ -859,7 +851,6 @@ fn metadata_obus_parse_back() {
             MetadataPayload::IccProfile(icc),
             &[1],
             base_meta,
-            false
         )
         .is_err()
     );
@@ -868,13 +859,11 @@ fn metadata_obus_parse_back() {
         MetadataType::HdrMdcv,
         MetadataPayload::HdrMdcv(display),
         &[],
-        (
-            2,
-            ExtendedLayerId::BASE,
-            EmbeddedLayerId::from_bits(1),
-            TemporalLayerId::BASE,
-        ),
-        false,
+        MetadataObuScope {
+            persistence_idc: 2,
+            mlayer: EmbeddedLayerId::from_bits(1),
+            ..MetadataObuScope::default()
+        },
     )
     .unwrap();
     let parsed_ml1 = parse_annex_b_obus_partial(&ml1_meta);

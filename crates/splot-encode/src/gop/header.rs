@@ -6,11 +6,11 @@
 use splot_core::headers::frame::{
     CoreSeqView, EncodedFrameHeader, EncoderHeaderError, FrameFilmGrain, FrameFilterParams,
     FrameHeaderCore, FrameTiles, InterFrameParams, InterpolationFilter, KeyFrameTxParams,
-    REFS_PER_FRAME, SwitchFrameParams, TipGlobalMv, build_inter_frame_header,
-    build_intra_only_frame_header, build_key_frame_header, build_open_loop_key_frame_header,
-    build_tip_output_frame_header, encode_inter_frame_obu, encode_key_frame_temporal_unit,
-    encode_show_existing_frame_obu_in_xlayer, encode_temporal_delimiter_obu,
-    encode_tip_output_frame_obu,
+    REFS_PER_FRAME, ShowExistingFrameOptions, SwitchFrameParams, TipGlobalMv,
+    build_inter_frame_header, build_intra_only_frame_header, build_key_frame_header,
+    build_open_loop_key_frame_header, build_tip_output_frame_header, encode_inter_frame_obu,
+    encode_key_frame_temporal_unit, encode_show_existing_frame_obu_in_xlayer,
+    encode_temporal_delimiter_obu, encode_tip_output_frame_obu,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::types::{ExtendedLayerId, TemporalLayerId};
@@ -115,9 +115,14 @@ pub(crate) fn show_existing_unit(
 ) -> Result<Vec<u8>> {
     let mut unit = encode_temporal_delimiter_obu().map_err(header_error)?;
     unit.extend_from_slice(metadata);
-    let flags = (multi_frame_header, leading, xlayer, tlayer);
+    let options = ShowExistingFrameOptions {
+        multi_frame_header,
+        leading,
+        xlayer,
+        tlayer,
+    };
     unit.extend(
-        encode_show_existing_frame_obu_in_xlayer(view, slot, order_hint, film_grain, flags)
+        encode_show_existing_frame_obu_in_xlayer(view, slot, order_hint, film_grain, options)
             .map_err(header_error)?,
     );
     Ok(unit)

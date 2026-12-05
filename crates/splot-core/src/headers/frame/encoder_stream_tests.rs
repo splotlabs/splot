@@ -2103,7 +2103,7 @@ fn extended_layer_and_single_atlas_round_trip_negative_and_eof() {
 fn film_grain_slots_and_fgm_ids_round_trip() {
     use crate::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint, parse_film_grain};
     use crate::headers::frame::{
-        FrameHeaderParseInput, InterFrameParams, build_inter_frame_header,
+        FrameHeaderParseInput, InterFrameParams, ObuLayerScope, build_inter_frame_header,
         build_intra_only_frame_header, encode_film_grain_slot_obu, encode_show_existing_frame_obu,
         parse_frame_header_core,
     };
@@ -2126,7 +2126,10 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
         let obu = encode_film_grain_slot_obu(
             ChromaFormatIdc::Yuv420,
             slot,
-            (ExtendedLayerId::BASE, EmbeddedLayerId::BASE, tlayer),
+            ObuLayerScope {
+                tlayer,
+                ..ObuLayerScope::default()
+            },
             &model,
         )
         .unwrap();
@@ -2197,17 +2200,8 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
     }
 
     assert!(
-        encode_film_grain_slot_obu(
-            ChromaFormatIdc::Yuv420,
-            8,
-            (
-                ExtendedLayerId::BASE,
-                EmbeddedLayerId::BASE,
-                TemporalLayerId::BASE,
-            ),
-            &model
-        )
-        .is_err()
+        encode_film_grain_slot_obu(ChromaFormatIdc::Yuv420, 8, ObuLayerScope::default(), &model)
+            .is_err()
     );
     let bad_fg = FrameFilmGrain::new(8, 0x1234);
     assert!(

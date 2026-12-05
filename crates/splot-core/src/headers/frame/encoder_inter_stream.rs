@@ -1147,6 +1147,47 @@ pub fn encode_tip_output_frame_obu(
     Ok(w.into_bytes())
 }
 
+/// Layer placement `(obu_xlayer_id, obu_mlayer_id, obu_tlayer_id)` of a coded
+/// OBU (§ 5.2.2, § 6.2.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObuLayerScope {
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`).
+    pub xlayer: ExtendedLayerId,
+    /// Embedded layer id (`obu_mlayer_id`, `0..=7`).
+    pub mlayer: EmbeddedLayerId,
+    /// Temporal layer id (`obu_tlayer_id`, `0..=3`).
+    pub tlayer: TemporalLayerId,
+}
+
+/// Layer and framing options for [`encode_show_existing_frame_obu_in_xlayer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShowExistingFrameOptions {
+    /// Whether the frame references `cur_mfh_id = 1` (§ 5.18.2).
+    pub multi_frame_header: bool,
+    /// Whether to emit `OBU_LEADING_SEF` instead of `OBU_REGULAR_SEF`.
+    pub leading: bool,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`, § 5.2.2).
+    pub xlayer: ExtendedLayerId,
+    /// Temporal layer id (`obu_tlayer_id`, § 5.2.2).
+    pub tlayer: TemporalLayerId,
+}
+
+/// Persistence, suffix flag, and layer placement of an `OBU_METADATA_SHORT`
+/// (§ 5.17.2, § 6.16.3, § 7.3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetadataObuScope {
+    /// `muh_persistence_idc` (§ 6.16.3): `0` global, `2` current frame.
+    pub persistence_idc: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`, § 5.2.2).
+    pub xlayer: ExtendedLayerId,
+    /// Embedded layer id (`obu_mlayer_id`, `0..=7`).
+    pub mlayer: EmbeddedLayerId,
+    /// Temporal layer id (`obu_tlayer_id`, `0..=3`).
+    pub tlayer: TemporalLayerId,
+    /// Whether the OBU is a suffix metadata unit (`metadata_is_suffix`).
+    pub is_suffix: bool,
+}
+
 /// Serializes an `OBU_REGULAR_SEF` OBU, or an `OBU_LEADING_SEF` when
 /// `leading`, on extended layer 0 that shows reference slot
 /// `frame_to_show_map_idx` (§ 5.18.2) with the `film_grain_config()` of
@@ -1173,23 +1214,34 @@ pub fn encode_show_existing_frame_obu(
         frame_to_show_map_idx,
         order_hint,
         film_grain,
-        (multi_frame_header, leading, ExtendedLayerId::BASE, tlayer),
+        ShowExistingFrameOptions {
+            multi_frame_header,
+            leading,
+            xlayer: ExtendedLayerId::BASE,
+            tlayer,
+        },
     )
 }
 
-/// Like [`encode_show_existing_frame_obu`], tagging `obu_xlayer_id` with
-/// `xlayer` (`0..=30`, § 5.2.2).
+/// Like [`encode_show_existing_frame_obu`], taking named framing and layer
+/// options (`options.xlayer` in `0..=30`, § 5.2.2).
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `xlayer` is outside `0..=30`, or for any
-/// error of [`encode_show_existing_frame_obu`].
+/// Returns [`EncoderHeaderError`] if `options.xlayer` is outside `0..=30`, or
+/// for any error of [`encode_show_existing_frame_obu`].
 pub fn encode_show_existing_frame_obu_in_xlayer(
     seq: &CoreSeqView,
     frame_to_show_map_idx: u32,
     order_hint: Option<u32>,
     film_grain: Option<FrameFilmGrain>,
-    (multi_frame_header, leading, xlayer, tlayer): (bool, bool, ExtendedLayerId, TemporalLayerId),
+    options: ShowExistingFrameOptions,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let ShowExistingFrameOptions {
+        multi_frame_header,
+        leading,
+        xlayer,
+        tlayer,
+    } = options;
     if xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
@@ -1267,28 +1319,36 @@ pub fn encode_film_grain_obu(
     encode_film_grain_slot_obu(
         chroma,
         0,
-        (xlayer, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+        ObuLayerScope {
+            xlayer,
+            ..ObuLayerScope::default()
+        },
         model,
     )
 }
 
 /// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in `slot`
-/// (`0..MAX_FILM_GRAIN`) in layer `(xlayer, mlayer, tlayer)` for `chroma`. The
-/// § 6.17.10.2 conformance rules of an encoder model are checked here: at most
+/// (`0..MAX_FILM_GRAIN`) in `scope` for `chroma`. The § 6.17.10.2 conformance
+/// rules of an encoder model are checked here: at most
 /// [`MAX_FILM_GRAIN_POINTS`] points per scaling function with strictly
 /// increasing values under 256, and 4:2:0 chroma points in both or neither of
 /// Cb and Cr; the writer checks the syntax gates.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for `xlayer` outside `0..=30`, a `slot`
-/// outside `0..MAX_FILM_GRAIN`, a model that breaks those rules, or one that
-/// the OBU cannot code.
+/// Returns [`EncoderHeaderError`] for `scope.xlayer` outside `0..=30`, a
+/// `slot` outside `0..MAX_FILM_GRAIN`, a model that breaks those rules, or one
+/// that the OBU cannot code.
 pub fn encode_film_grain_slot_obu(
     chroma: ChromaFormatIdc,
     slot: u8,
-    (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
+    scope: ObuLayerScope,
     model: &FilmGrainModel,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let ObuLayerScope {
+        xlayer,
+        mlayer,
+        tlayer,
+    } = scope;
     if xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
@@ -1645,32 +1705,30 @@ pub fn encode_multi_frame_header_obu(
     )
 }
 
-/// Serializes an `OBU_METADATA_SHORT` (§ 5.17.2) of `metadata_type`, a
-/// suffix one when `metadata_is_suffix`, with `muh_layer_idc = 1`
-/// (`LAYER_GLOBAL`) on layer 0 and `2` (`LAYER_CURRENT`) on embedded layers
-/// above 0, the `muh_persistence_idc` of § 6.16.3 (0 `GLOBAL_PERSISTENCE` for
-/// the whole sequence, 2 `NO_PERSISTENCE` for the current frame), in the
-/// `(xlayer, mlayer, tlayer)` of the frame unit it joins (§ 7.3.3).
-/// `passthrough` holds the bytes of a T.35, ICC profile or user data payload
-/// (§ 5.17.4, § 5.17.9, § 5.17.13); the unit is the payload rounded up to
-/// whole bytes.
+/// Serializes an `OBU_METADATA_SHORT` (§ 5.17.2) of `metadata_type` with
+/// `muh_layer_idc = 1` (`LAYER_GLOBAL`) on layer 0 and `2` (`LAYER_CURRENT`)
+/// on embedded layers above 0, using the persistence, suffix flag, and layer
+/// placement in `scope` (§ 6.16.3, § 7.3.3). `passthrough` holds the bytes of
+/// a T.35, ICC profile or user data payload (§ 5.17.4, § 5.17.9, § 5.17.13);
+/// the unit is the payload rounded up to whole bytes.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `xlayer` is outside `0..=30`,
+/// Returns [`EncoderHeaderError`] if `scope.xlayer` is outside `0..=30`,
 /// `metadata_type` does not select `payload`, `passthrough` does not match
 /// it, or the OBU does not serialize.
 pub fn encode_metadata_obu(
     metadata_type: MetadataType,
     payload: MetadataPayload,
     passthrough: &[u8],
-    (muh_persistence_idc, xlayer, mlayer, tlayer): (
-        u8,
-        ExtendedLayerId,
-        EmbeddedLayerId,
-        TemporalLayerId,
-    ),
-    metadata_is_suffix: bool,
+    scope: MetadataObuScope,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let MetadataObuScope {
+        persistence_idc: muh_persistence_idc,
+        xlayer,
+        mlayer,
+        tlayer,
+        is_suffix: metadata_is_suffix,
+    } = scope;
     if xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }

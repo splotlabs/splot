@@ -60,7 +60,10 @@ fn extended_layer_tags_all_inter_and_auxiliary_obus() {
         0,
         None,
         None,
-        (false, false, xlayer, TemporalLayerId::BASE),
+        ShowExistingFrameOptions {
+            xlayer,
+            ..ShowExistingFrameOptions::default()
+        },
     )
     .unwrap();
     let sef_env = &parse_annex_b_obus_partial(&sef).obus[0];
@@ -72,7 +75,10 @@ fn extended_layer_tags_all_inter_and_auxiliary_obus() {
             0,
             None,
             None,
-            (false, false, GLOBAL_XLAYER_ID, TemporalLayerId::BASE),
+            ShowExistingFrameOptions {
+                xlayer: GLOBAL_XLAYER_ID,
+                ..ShowExistingFrameOptions::default()
+            },
         )
         .is_err()
     );
@@ -114,8 +120,10 @@ fn extended_layer_tags_all_inter_and_auxiliary_obus() {
         MetadataType::HdrCll,
         cll.clone(),
         &[],
-        (0, xlayer, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-        false,
+        MetadataObuScope {
+            xlayer,
+            ..MetadataObuScope::default()
+        },
     )
     .unwrap();
     assert_eq!(
@@ -129,13 +137,39 @@ fn extended_layer_tags_all_inter_and_auxiliary_obus() {
             MetadataType::HdrCll,
             cll,
             &[],
-            (
-                0,
-                GLOBAL_XLAYER_ID,
-                EmbeddedLayerId::BASE,
-                TemporalLayerId::BASE,
-            ),
-            false,
+            MetadataObuScope {
+                xlayer: GLOBAL_XLAYER_ID,
+                ..MetadataObuScope::default()
+            },
+        )
+        .is_err()
+    );
+
+    let model = crate::headers::film_grain::FilmGrainModel::default();
+    let fg = encode_film_grain_slot_obu(
+        ChromaFormatIdc::Yuv420,
+        3,
+        ObuLayerScope {
+            xlayer,
+            tlayer: TemporalLayerId::from_bits(1),
+            ..ObuLayerScope::default()
+        },
+        &model,
+    )
+    .unwrap();
+    let fg_env = &parse_annex_b_obus_partial(&fg).obus[0];
+    assert!(fg_env.header.has_header_extension);
+    assert_eq!(fg_env.header.extended_layer_id, xlayer);
+    assert_eq!(fg_env.header.temporal_layer_id.get(), 1);
+    assert!(
+        encode_film_grain_slot_obu(
+            ChromaFormatIdc::Yuv420,
+            3,
+            ObuLayerScope {
+                xlayer: GLOBAL_XLAYER_ID,
+                ..ObuLayerScope::default()
+            },
+            &model,
         )
         .is_err()
     );
