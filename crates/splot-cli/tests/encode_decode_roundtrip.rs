@@ -1169,11 +1169,13 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
     let input = temp_input("y4m", &y4m);
     let obu = temp_output("obu");
     let raw_ml0 = temp_output("yuv");
+    let raw_ml1 = temp_output("yuv");
     let raw_all = temp_output("yuv");
-    let (input_s, obu_s, raw_ml0_s, raw_all_s) = (
+    let (input_s, obu_s, raw_ml0_s, raw_ml1_s, raw_all_s) = (
         input.to_str().unwrap(),
         obu.to_str().unwrap(),
         raw_ml0.to_str().unwrap(),
+        raw_ml1.to_str().unwrap(),
         raw_all.to_str().unwrap(),
     );
 
@@ -1213,6 +1215,21 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
     let ml0_bytes = std::fs::read(&raw_ml0).unwrap();
     assert_eq!(ml0_bytes.len(), frames * frame_bytes);
 
+    let dec_ml1 = splot(&[
+        "decode",
+        obu_s,
+        "--embedded-layer",
+        "1",
+        "--output",
+        raw_ml1_s,
+        "--output-format",
+        "raw",
+    ]);
+    assert!(dec_ml1.status.success(), "{dec_ml1:?}");
+    let ml1_bytes = std::fs::read(&raw_ml1).unwrap();
+    assert_eq!(ml1_bytes.len(), frames * frame_bytes);
+    assert_ne!(ml1_bytes, ml0_bytes, "ML1 output must differ from ML0");
+
     let dec_all = splot(&[
         "decode",
         obu_s,
@@ -1231,6 +1248,11 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
             &pair[..frame_bytes],
             &ml0_bytes[tu * frame_bytes..(tu + 1) * frame_bytes],
             "TU {tu} ML0 frame in --embedded-layer all must match --embedded-layer 0"
+        );
+        assert_eq!(
+            &pair[frame_bytes..],
+            &ml1_bytes[tu * frame_bytes..(tu + 1) * frame_bytes],
+            "TU {tu} ML1 frame in --embedded-layer all must match --embedded-layer 1"
         );
     }
 
@@ -1259,7 +1281,7 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
         assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
     }
 
-    for path in [input, obu, raw_ml0, raw_all] {
+    for path in [input, obu, raw_ml0, raw_ml1, raw_all] {
         let _ = std::fs::remove_file(path);
     }
 }

@@ -884,6 +884,9 @@ const fn lowest_profile(chroma: ChromaFormatIdc, max_mlayer_id: EmbeddedLayerId)
             2 => ProfileIdc::Main420Ip2,
             _ => ProfileIdc::Configurable,
         },
+        ChromaFormatIdc::Yuv422 | ChromaFormatIdc::Yuv444 if max_mlayer_id.get() > 1 => {
+            ProfileIdc::Configurable
+        }
         ChromaFormatIdc::Yuv422 => ProfileIdc::Main422Ip1,
         ChromaFormatIdc::Yuv444 => ProfileIdc::Main444Ip1,
     }

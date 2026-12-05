@@ -1860,4 +1860,12 @@ fn embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof() {
     bad.tools.max_tlayer_id = TemporalLayerId::from_bits(3);
     let seq_too_many_ops = build_encoder_sequence_header(&bad).unwrap();
     assert!(encode_local_ops_obu(&seq_too_many_ops).is_err());
+
+    for chroma in [ChromaFormatIdc::Yuv422, ChromaFormatIdc::Yuv444] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.chroma = chroma;
+        p.tools.max_mlayer_id = EmbeddedLayerId::from_bits(2);
+        let seq = build_encoder_sequence_header(&p).unwrap();
+        assert_eq!(seq.general.seq_profile_idc, ProfileIdc::Configurable);
+    }
 }
