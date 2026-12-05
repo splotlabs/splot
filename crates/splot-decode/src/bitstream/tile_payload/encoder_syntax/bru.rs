@@ -221,6 +221,16 @@ impl EncoderReferences {
             let inter = core.inter.as_ref().ok_or(EncoderSyntaxError::Unsupported(
                 "bru_inactive without inter header",
             ))?;
+            let partition = self
+                .sequence
+                .partition
+                .ok_or(EncoderSyntaxError::Unsupported(
+                    "missing sequence partition",
+                ))?;
+            let frame_is_intra = core
+                .frame_is_intra
+                .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;
+            let sb_h4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
             let ref_hints = reference_order_hints(
                 &inter.ref_frame_idx,
                 &self.state.ref_valid,
@@ -228,6 +238,7 @@ impl EncoderReferences {
             );
             let field = crate::prediction::inter::bridge::motion_field(
                 frame_size,
+                sb_h4,
                 current_order_hint,
                 reference_order_hint,
                 &ref_hints,
