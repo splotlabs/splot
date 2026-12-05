@@ -264,24 +264,15 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     )
 }
 
-fn derived_primary_is_none(
-    control: &InterControl,
+pub(super) fn chosen_primary_is_none(
     reference_state: &FrameReferenceStateView<'_>,
-    frame_type: FrameType,
+    ref_frame_idx: &[u32],
 ) -> Option<bool> {
-    if frame_type == FrameType::Switch {
-        return Some(true);
-    }
-    if control.signal_primary_ref_frame == Some(true) {
-        return control
-            .primary_ref_frame
-            .map(|primary| primary == PRIMARY_REF_NONE);
-    }
     let valid = reference_state.ref_valid?;
     let order_hint = reference_state.ref_order_hint?;
     let counter = reference_state.ref_counter?;
     let is_inter = reference_state.ref_frame_is_inter?;
-    for &slot in &control.ref_frame_idx {
+    for &slot in ref_frame_idx {
         let index = usize::try_from(slot).ok()?;
         let slot_valid = *valid.get(index)?;
         let slot_counter = *counter.get(index)?;
@@ -299,6 +290,22 @@ fn derived_primary_is_none(
         }
     }
     Some(true)
+}
+
+fn derived_primary_is_none(
+    control: &InterControl,
+    reference_state: &FrameReferenceStateView<'_>,
+    frame_type: FrameType,
+) -> Option<bool> {
+    if frame_type == FrameType::Switch {
+        return Some(true);
+    }
+    if control.signal_primary_ref_frame == Some(true) {
+        return control
+            .primary_ref_frame
+            .map(|primary| primary == PRIMARY_REF_NONE);
+    }
+    chosen_primary_is_none(reference_state, &control.ref_frame_idx)
 }
 
 type FilterTaps<'a> = [Vec<Option<&'a [i16]>>; 3];

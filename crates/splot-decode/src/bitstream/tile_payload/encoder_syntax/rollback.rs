@@ -269,8 +269,8 @@ pub struct SyntaxSnapshot {
     sdp: super::SdpPartitionState,
     samples: Vec<(PlaneId, PlaneRect, Vec<u16>)>,
     inter: super::inter::InterSnapshot,
-    /// The coded `segment_id` count and the leaf segment.
-    segment: (u64, u8),
+    /// The segment counters and active leaf segment.
+    segment: super::segment::SegmentSnapshot,
     #[cfg(debug_assertions)]
     check: Option<Box<WholeState>>,
 }
@@ -410,7 +410,7 @@ impl IntraTileSyntax {
             sdp: self.sdp,
             samples,
             inter: self.inter_snapshot((x, y, w, h), since),
-            segment: (self.coded_segment_ids(), self.leaf_segment()),
+            segment: self.segment_snapshot(),
             #[cfg(debug_assertions)]
             check,
         })

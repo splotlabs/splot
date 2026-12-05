@@ -212,14 +212,12 @@ pub struct PresetParams {
     /// niklas SSIM-BD -2.70% for PSNR-BD +2.95%; 50 gave -2.75% for +7.61%,
     /// and 200 lost 7% SSIM-BD on paris).
     pub ssim_aq: u8,
-    /// Segmentation (§ 5.18.7.1), `0..=1`: `0` off; `1` codes a source
-    /// activity map of 4 `SEG_LVL_ALT_Q` segments. A superblock's segment is
-    /// the bin of the mean log2 luma variance of its 16x16 blocks against the
-    /// frame mean (`tpl::ssim_lambda_log2` at 100), with edges at -1, 0 and
-    /// +1 octave; segments 0..=3 move the lambda by -0.75, -0.25, +0.25 and
-    /// +0.75 octave and the qindex by -9, -3, +3 and +9 (`tpl::quant_of`),
-    /// clamped to `base_q_idx + ALT_Q >= 1`. Every leaf codes its
-    /// superblock's segment; the qindex adds to the delta-q one (§ 7.12.2).
+    /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
+    /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
+    /// `enable_ext_seg` (16 segments), `SEG_LVL_GLOBALMV` / `SEG_LVL_SKIP` on
+    /// static inter superblocks, `segmentation_temporal_update` over a
+    /// compatible primary reference, and per-segment quantizer matrices
+    /// (`pic_qm_num_minus_1 > 0`) when `quant_matrices > 0`.
     pub segmentation: u8,
     /// Temporal filtering, `0..=8` per frame kind, `0` off; the lookahead
     /// reads it at the normal coefficient level. Key frames: the most later
@@ -1991,7 +1989,7 @@ preset_table! {
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
-        "Enable segmentation for quantizer adjustments. Lossless mode requires zero." [0, 1]
+        "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
         tf_frames:             frames([

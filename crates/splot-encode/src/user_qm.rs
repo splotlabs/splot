@@ -60,7 +60,17 @@ impl UserQmConfig {
         chroma: ChromaFormatIdc,
     ) -> Result<Option<Self>> {
         (preset.quant_matrices == 4)
-            .then(|| Self::default_for(chroma))
+            .then(|| {
+                if preset.segmentation == 2 {
+                    let levels = crate::segmentation::segment_qm_levels(USER_QM_LEVEL);
+                    Self::default_for_with_defaults(
+                        chroma,
+                        &levels.levels[1..usize::from(levels.count)],
+                    )
+                } else {
+                    Self::default_for(chroma)
+                }
+            })
             .transpose()
     }
 
@@ -73,6 +83,15 @@ impl UserQmConfig {
     #[cold]
     #[inline(never)]
     pub(crate) fn default_for(chroma: ChromaFormatIdc) -> Result<Self> {
+        Self::default_for_with_defaults(chroma, &[])
+    }
+
+    /// Like [`Self::default_for`], additionally declaring `extra_defaults`
+    /// (`qm_is_default_flag = 1`, § 5.13) so per-segment QM headers satisfy
+    /// § 7.3.8.9 availability.
+    #[cold]
+    #[inline(never)]
+    fn default_for_with_defaults(chroma: ChromaFormatIdc, extra_defaults: &[u8]) -> Result<Self> {
         let chroma_present = !chroma.is_monochrome();
         let transforms = FundamentalQmTransform::ALL
             .into_iter()
@@ -88,14 +107,19 @@ impl UserQmConfig {
                 UserDefinedQmTransform::new(transform, planes)
             })
             .collect();
-        let obu = QuantizerMatrixObu::new(
-            1u16 << USER_QM_LEVEL,
-            chroma_present,
-            vec![QuantizerMatrixLevel::user_defined(
-                USER_QM_LEVEL,
-                transforms,
-            )],
-        );
+        let mut bit_map = 1u16 << USER_QM_LEVEL;
+        let mut levels = vec![QuantizerMatrixLevel::user_defined(
+            USER_QM_LEVEL,
+            transforms,
+        )];
+        for &level in extra_defaults {
+            if level != USER_QM_LEVEL && bit_map & (1u16 << level) == 0 {
+                bit_map |= 1u16 << level;
+                levels.push(QuantizerMatrixLevel::default_level(level));
+            }
+        }
+        levels.sort_by_key(|entry| entry.level);
+        let obu = QuantizerMatrixObu::new(bit_map, chroma_present, levels);
         Self::from_obu(USER_QM_LEVEL, obu)
     }
 
@@ -165,17 +189,51 @@ pub(crate) fn frame_qm_level(
     )
 }
 
-/// Encodes the user QM OBU for `plan` when `user_qm` is active.
+/// Encodes the QM OBU for `plan` when user QM or extended per-segment QM is
+/// active (§ 5.13, § 7.3.8.9).
 pub(crate) fn obu_for_frame(
     user_qm: Option<&UserQmConfig>,
+    preset: &PresetParams,
     chroma: ChromaFormatIdc,
     xlayer: ExtendedLayerId,
     plan: &GopFrame,
 ) -> Result<Vec<u8>> {
-    user_qm
-        .map(|qm| qm.obu_for_frame(chroma, xlayer, plan))
-        .transpose()
-        .map(Option::unwrap_or_default)
+    if let Some(qm) = user_qm {
+        qm.obu_for_frame(chroma, xlayer, plan)
+    } else if preset.segmentation == 2 && preset.quant_matrices > 0 {
+        default_reset_obu_for_frame(chroma, xlayer, plan)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Emits the 2-byte reset-to-defaults `OBU_QUANTIZATION_MATRIX`
+/// (`qm_bit_map = 0`, § 5.13) before key / RAS / restricted SWITCH frames so
+/// built-in per-segment QM levels satisfy § 7.3.8.9 availability.
+#[cold]
+#[inline(never)]
+fn default_reset_obu_for_frame(
+    chroma: ChromaFormatIdc,
+    xlayer: ExtendedLayerId,
+    plan: &GopFrame,
+) -> Result<Vec<u8>> {
+    if plan.frame_type == FrameType::Key
+        || matches!(plan.switch, Some(SwitchKind::Ras | SwitchKind::Restricted))
+    {
+        let obu = QuantizerMatrixObu::new(0, !chroma.is_monochrome(), Vec::new());
+        encode_quantizer_matrix_obu(
+            chroma,
+            ObuLayerScope {
+                xlayer,
+                mlayer: plan.mlayer,
+                tlayer: plan.tlayer,
+            },
+            &obu,
+        )
+        .map_err(coding("default quantizer matrix OBU"))
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// Attaches active user QM planes to `initial`, or returns `initial` untouched.

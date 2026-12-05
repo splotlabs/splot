@@ -5772,7 +5772,7 @@ module = "crates/splot-encode/src/tx_choice.rs"
 change_id = "enc-quant-matrices"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::quant_matrices (0 = off in every row): values 1, 2 and 3 fix the built-in level bands [10, 14], [5, 9] and [0, 14] (rising linearly with base_q_idx); value 4 emits user-defined radial frequency-tilted 8x8/8x4/4x8 matrices in OBU_QUANTIZATION_MATRIX (§ 5.13, § 5.4.11, with symmetry/transpose/copy flags) at level 8 before each key frame and RAS/restricted SWITCH reset point (§ 5.18.2, § 6.12). The encoder_syntax facade resolves useQm, useUserQm (<= 8x8, including 4x4 subsampling of 8x8) and segLvl with the decoder's own rule across tile and wavefront threads; deadzone, RDOQ and TCQ use q2 = Round2(q * m, 5) with built-in or user weights. Not done: per-segment levels (pic_qm_num_minus_1 = 0)."
+notes = "PresetParams::quant_matrices (0 = off in every row): values 1, 2 and 3 fix the built-in level bands [10, 14], [5, 9] and [0, 14] (rising linearly with base_q_idx); value 4 emits user-defined radial frequency-tilted 8x8/8x4/4x8 matrices in OBU_QUANTIZATION_MATRIX (§ 5.13, § 5.4.11, with symmetry/transpose/copy flags) at level 8 before each key frame and RAS/restricted SWITCH reset point (§ 5.18.2, § 6.12). Under segmentation = 2 with quant_matrices > 0, frames code per-segment quantizer matrix levels (pic_qm_num_minus_1 = 3, four distinct QM sets across segments, keeping set 0 at USER_QM_LEVEL for value 4). The encoder_syntax facade resolves useQm, useUserQm (<= 8x8, including 4x4 subsampling of 8x8) and per-segment segLvl with the decoder's own rule across tile and wavefront threads; deadzone, RDOQ and TCQ use q2 = Round2(q * m, 5) with built-in or user weights."
 
 [feature.status]
 mapped = "done"
@@ -5780,14 +5780,14 @@ types = "done"
 parse = "not-applicable"
 validate = "not-applicable"
 write = "done"
-encode = "partial"
+encode = "done"
 decode_check = "done"
 tests = "done"
 avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome", "crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_rejects_invalid_models", "crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_truncations_error_without_panic", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/user_qm.rs::recon_params_with_user_qm_applies_only_up_to_8x8_and_is_thread_safe", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::user_qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::user_qm_reemits_before_every_key_frame_and_refuses_lossless", "crates/splot-encode/src/intra_frame_qm_tests.rs::builtin_as_user_qm_matches_part1_builtin_stream_byte_for_byte", "crates/splot-encode/src/intra_frame_qm_tests.rs::facade_resolves_the_matrix_level_of_each_block", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_level_rises_with_qindex_inside_its_band", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_qm_streams_like_splot", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_user_qm_streams_like_splot", "crates/splot-encode/src/kernels/quantize_tests.rs::weighted_simd_matches_scalar_and_the_decoder", "crates/splot-core/src/headers/frame/encoder_stream_tests.rs"]
+tests = ["crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome", "crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_rejects_invalid_models", "crates/splot-core/src/write/quantizer_matrix_tests.rs::encode_quantizer_matrix_obu_truncations_error_without_panic", "crates/splot-core/src/headers/frame/encoder_seg_qm_tests.rs::ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter", "crates/splot-core/src/headers/frame/encoder_seg_qm_tests.rs::invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/user_qm.rs::recon_params_with_user_qm_applies_only_up_to_8x8_and_is_thread_safe", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/user_qm.rs::recon_params_for_segment_resolves_per_segment_levels", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::user_qm_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_qm_tests.rs::user_qm_reemits_before_every_key_frame_and_refuses_lossless", "crates/splot-encode/src/intra_frame_qm_tests.rs::builtin_as_user_qm_matches_part1_builtin_stream_byte_for_byte", "crates/splot-encode/src/intra_frame_qm_tests.rs::facade_resolves_the_matrix_level_of_each_block", "crates/splot-encode/src/intra_frame_qm_tests.rs::qm_level_rises_with_qindex_inside_its_band", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_qm_streams_like_splot", "crates/splot-encode/src/intra_frame_qm_tests.rs::avm_decodes_user_qm_streams_like_splot", "crates/splot-encode/src/intra_frame_segmentation_tests.rs::ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm", "crates/splot-encode/src/intra_frame_segmentation_tests.rs::avm_decodes_ext_segmentation_and_per_segment_qm_like_splot", "crates/splot-encode/src/kernels/quantize_tests.rs::weighted_simd_matches_scalar_and_the_decoder", "crates/splot-core/src/headers/frame/encoder_stream_tests.rs"]
 commands = ["cargo test -p splot-encode qm --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib intra_frame::tests::qm::avm_decodes -- --ignored"]
 fixtures = []
 diagnostics = []
@@ -5829,14 +5829,14 @@ id = "ENC-SEGMENTATION"
 name = "Encoder source-activity segmentation"
 category = "encoder"
 kind = "encoder-tool"
-spec_sections = ["5.18.7.1", "5.20.5.7", "5.20.5.8", "5.20.7.2", "7.12.2"]
+spec_sections = ["5.18.6.2", "5.18.7.1", "5.20.5.7", "5.20.5.8", "5.20.7.2", "5.20.7.10", "7.12.2", "7.14.4"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-encode"
-module = "crates/splot-encode/src/intra_frame.rs"
+module = "crates/splot-encode/src/segmentation.rs"
 change_id = "enc-segmentation"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::segmentation (2026-11-22, 0 = off in every row): value 1 codes segmentation_enabled with 4 SEG_LVL_ALT_Q segments in every frame, segmentation_update_map = 1 and no temporal update. A superblock's segment is the bin of the mean log2 luma variance of its 16x16 blocks against the frame mean (edges -1, 0, +1 octave); segments 0..=3 take ALT_Q -9, -3, +3, +9 and lambda moves of -0.75, -0.25, +0.25, +0.75 octave, with base_q_idx + ALT_Q >= 1. The block qindex is the § 7.12.2 get_qindex on top of the delta-q CurrentQIndex. The encoder_syntax facade writes segment_id against the decoder's prediction (a skipped leaf takes the prediction) and keeps the segment ids in snapshots and superblock edges. Not done: SEG_LVL_SKIP, SEG_LVL_GLOBALMV, temporal update, enable_ext_seg, per-segment quantizer-matrix levels, a searched map."
+notes = "PresetParams::segmentation (0 = off in every row): value 1 codes segmentation_enabled with 4 SEG_LVL_ALT_Q segments in every frame, segmentation_update_map = 1 and no temporal update (16x16 luma log2-variance bins against the frame mean; ALT_Q -9/-3/+3/+9). Value 2 enables enable_ext_seg = 1 (16 segments) in the sequence header, codes 8 ALT_Q segments plus SEG_LVL_GLOBALMV (segment 8) and SEG_LVL_SKIP (segment 9, with seg_id_pre_skip = 1 and normative TipMode = 0 when tip_allowed holds) for low-SAD static superblocks on eligible inter frames, enables segmentation_temporal_update = 1 when the primary reference has a compatible segment map (coding seg_id_predicted against the projected reference map), and emits per-segment quantizer-matrix levels (pic_qm_num_minus_1 = 3) when quant_matrices > 0. The block qindex is § 7.12.2 get_qindex on top of delta-q CurrentQIndex; encoder_syntax preserves segment ids and temporal prediction flags in snapshots and superblock edges. Not done: SEG_LVL_REF_FRAME and an RD-searched map."
 
 [feature.status]
 mapped = "done"
@@ -5851,8 +5851,8 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_segmentation_tests.rs::segment_maps_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/tile_writer/tests.rs::superblock_segments_round_trip_over_delta_q", "crates/splot-core/src/write/frame_segmentation_tests.rs::coded_map_flags_follow_the_feature_data"]
-commands = ["cargo test -p splot-encode segment --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib avm_decodes_segment_maps -- --ignored"]
+tests = ["crates/splot-encode/src/intra_frame_segmentation_tests.rs::segment_maps_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_segmentation_tests.rs::ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm", "crates/splot-encode/src/intra_frame_segmentation_tests.rs::avm_decodes_ext_segmentation_and_per_segment_qm_like_splot", "crates/splot-encode/src/tile_writer/tests.rs::superblock_segments_round_trip_over_delta_q", "crates/splot-core/src/write/frame_segmentation_tests.rs::coded_map_flags_follow_the_feature_data", "crates/splot-core/src/headers/frame/encoder_seg_qm_tests.rs::ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter", "crates/splot-core/src/headers/frame/encoder_seg_qm_tests.rs::invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected", "crates/splot-core/src/headers/frame/encoder_seg_qm_tests.rs::choose_primary_ref_frame_syncs_segmentation_syntax_with_parser"]
+commands = ["cargo test -p splot-encode segment --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib intra_frame::tests::segmentation::avm_decodes -- --ignored"]
 fixtures = []
 diagnostics = []
 

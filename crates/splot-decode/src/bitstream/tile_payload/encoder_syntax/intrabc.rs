@@ -213,6 +213,11 @@ impl IntraTileSyntax {
                 None => Ok(()),
             };
         };
+        if skip.is_some() && self.leaf_segment_forces_globalmv() {
+            return Err(EncoderSyntaxError::Unsupported(
+                "IntraBC in SEG_LVL_SKIP or SEG_LVL_GLOBALMV segment",
+            ));
+        }
         let ctx = contexts.use_intrabc;
         self.put(
             symbols,

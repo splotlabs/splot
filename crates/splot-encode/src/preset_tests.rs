@@ -315,7 +315,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("tf_frames", "9")], "tf_frames"),
         (&[("gdf_candidates", "17")], "gdf_candidates"),
         (&[("ssim_aq", "201")], "ssim_aq"),
-        (&[("segmentation", "2")], "segmentation"),
+        (&[("segmentation", "3")], "segmentation"),
         (&[("psy_rd", "201")], "psy_rd"),
         (&[("cdef_strengths", "0")], "cdef_strengths"),
         (&[("ccso_candidates", "113")], "ccso_candidates"),
