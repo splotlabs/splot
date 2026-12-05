@@ -85,6 +85,32 @@ pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     }
 }
 
+/// The values of `tail`, fewer than `N`, in the low lanes of a group, zero
+/// above them. Two overlapping moves of the largest power of two that fits
+/// cover every length, so the length never reaches a library copy.
+#[inline(always)]
+pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -> [T; N] {
+    #[inline]
+    fn cover<T: Copy, const W: usize, const N: usize>(lanes: &mut [T; N], tail: &[T]) {
+        if let (Some(head), Some(last)) = (tail.first_chunk::<W>(), tail.last_chunk::<W>()) {
+            let len = tail.len();
+            lanes[len - W..len].copy_from_slice(last); // splot-copy-ok: the end of the padded group
+            lanes[..W].copy_from_slice(head); // splot-copy-ok: the start of the padded group
+        }
+    }
+    debug_assert!(tail.len() < N);
+    let mut lanes = [T::default(); N];
+    match tail.len() {
+        1 => cover::<T, 1, N>(&mut lanes, tail),
+        2..=3 => cover::<T, 2, N>(&mut lanes, tail),
+        4..=7 => cover::<T, 4, N>(&mut lanes, tail),
+        8..=15 if N > 8 => cover::<T, 8, N>(&mut lanes, tail),
+        16..=31 if N > 16 => cover::<T, 16, N>(&mut lanes, tail),
+        _ => {}
+    }
+    lanes
+}
+
 /// Samples [`sum_samples_with`] adds: `u8`, `u16` and non-negative `i16`, each
 /// widened to `u16` lanes.
 pub trait SummedSample: Copy + Default {
