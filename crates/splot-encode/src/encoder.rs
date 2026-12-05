@@ -19,6 +19,7 @@ use crate::config::{Config, RateControlMode};
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
+use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
@@ -119,37 +120,25 @@ pub(crate) trait FrameCoder {
     /// (§ 5.18.1) and the restricted references of a restricted switch frame
     /// (§ 5.18.2).
     fn start_wave(&mut self, first: &GopFrame) -> Result<()>;
-    /// Fits the sequence to `first`, the first frame in display order (with its
-    /// pre-denoise `original` when denoising is active), before any frame is coded.
-    fn start_sequence(
-        &mut self,
-        _first: &SourceFrame,
-        _original: Option<&SourceFrame>,
-    ) -> Result<()> {
+    /// Fits the sequence to `first`, the first frame in display order, before
+    /// any frame is coded.
+    fn start_sequence(&mut self, _first: GrainInput<'_>) -> Result<()> {
         Ok(())
     }
     /// Clears any per-wave prepared film grain state before preparing the next
     /// wave's frames and show-existing outputs in bitstream order.
     fn start_grain_wave(&mut self) {}
-    /// Fits film grain state for an unfiltered coded frame (with its
-    /// pre-denoise `original` when denoising is active) before its wave runs,
-    /// so temporal filtering does not smooth the modelled noise and slot
+    /// Fits film grain state for an unfiltered coded frame before its wave
+    /// runs, so temporal filtering does not smooth the modelled noise and slot
     /// updates remain deterministic across thread counts.
-    fn prepare_frame_grain(
-        &mut self,
-        _source: &SourceFrame,
-        _original: Option<&SourceFrame>,
-        _plan: &GopFrame,
-    ) -> Result<()> {
+    fn prepare_frame_grain(&mut self, _input: GrainInput<'_>, _plan: &GopFrame) -> Result<()> {
         Ok(())
     }
-    /// Fits film grain state for an unfiltered show-existing frame (with its
-    /// pre-denoise `original` when denoising is active) before its wave runs,
-    /// in bitstream order relative to the wave's coded frames.
+    /// Fits film grain state for an unfiltered show-existing frame before its
+    /// wave runs, in bitstream order relative to the wave's coded frames.
     fn prepare_sef_grain(
         &mut self,
-        _source: &SourceFrame,
-        _original: Option<&SourceFrame>,
+        _input: GrainInput<'_>,
         _slot: u32,
         _leading: bool,
     ) -> Result<()> {
@@ -552,8 +541,7 @@ impl Encoder {
                                 })?;
                                 self.coder.start_grain_wave();
                                 self.coder.prepare_sef_grain(
-                                    prev,
-                                    self.last_coded_original.as_ref(),
+                                    GrainInput::new(prev, self.last_coded_original.as_ref()),
                                     slot,
                                     leading,
                                 )?;
@@ -709,7 +697,8 @@ impl Encoder {
         if first == 0
             && let Some(frame) = frames.first()
         {
-            self.coder.start_sequence(frame, originals.first())?;
+            self.coder
+                .start_sequence(GrainInput::new(frame, originals.first()))?;
         }
         for (i, frame) in frames.iter().enumerate() {
             self.pending_outputs
@@ -828,11 +817,11 @@ impl Encoder {
             for step in wave {
                 match *step {
                     GopStep::Code(plan) => {
-                        self.coder.prepare_frame_grain(
+                        let input = GrainInput::new(
                             source(plan.display_index)?,
                             original(plan.display_index),
-                            &plan,
-                        )?;
+                        );
+                        self.coder.prepare_frame_grain(input, &plan)?;
                     }
                     GopStep::ShowExisting {
                         slot,
@@ -840,15 +829,14 @@ impl Encoder {
                         leading,
                         ..
                     } => {
-                        let (sef_frame, sef_original) = if display_index + 1 == first
+                        let input = if display_index + 1 == first
                             && let Some(prev) = self.last_coded.as_ref()
                         {
-                            (prev, self.last_coded_original.as_ref())
+                            GrainInput::new(prev, self.last_coded_original.as_ref())
                         } else {
-                            (source(display_index)?, original(display_index))
+                            GrainInput::new(source(display_index)?, original(display_index))
                         };
-                        self.coder
-                            .prepare_sef_grain(sef_frame, sef_original, slot, leading)?;
+                        self.coder.prepare_sef_grain(input, slot, leading)?;
                     }
                 }
             }

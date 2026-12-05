@@ -654,24 +654,19 @@ impl FrameCoder for IntraFrameCoder {
     /// Fixes the sequence tools for the `first` frame. A single picture
     /// infers `apply_grain = 1` (§ 5.18.10.1), so a frame without noise
     /// takes a sequence without film grain.
-    fn start_sequence(
-        &mut self,
-        first: &SourceFrame,
-        original: Option<&SourceFrame>,
-    ) -> Result<()> {
+    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
-        if let Some(screen) = self.screen.filter(|_| is_screen_content(first)) {
+        if let Some(screen) = self.screen.filter(|_| is_screen_content(first.frame)) {
             self.preset = screen;
             tools.fsc = screen.fsc;
             tools.screen_content = screen.palette || screen.integer_mv;
         }
         if self.preset.cfl_filter {
-            tools.cfl_ds_filter = cfl_ds_filter(first);
+            tools.cfl_ds_filter = cfl_ds_filter(first.frame);
         }
         if tools.single_picture && tools.film_grain {
             tools.film_grain =
-                grain::estimate_with_original(first, original, self.chroma, self.grain.modes())?
-                    .is_some();
+                grain::estimate_with_original(first, self.chroma, self.grain.modes())?.is_some();
         }
         self.set_tools(tools)
     }
@@ -680,23 +675,17 @@ impl FrameCoder for IntraFrameCoder {
         self.grain.start_wave();
     }
 
-    fn prepare_frame_grain(
-        &mut self,
-        source: &SourceFrame,
-        original: Option<&SourceFrame>,
-        plan: &GopFrame,
-    ) -> Result<()> {
+    fn prepare_frame_grain(&mut self, input: grain::GrainInput<'_>, plan: &GopFrame) -> Result<()> {
         if self.params.tools.film_grain {
             self.grain
-                .prepare_frame(source, original, plan, self.chroma, self.params.chroma)?;
+                .prepare_frame(input, plan, self.chroma, self.params.chroma)?;
         }
         Ok(())
     }
 
     fn prepare_sef_grain(
         &mut self,
-        source: &SourceFrame,
-        original: Option<&SourceFrame>,
+        input: grain::GrainInput<'_>,
         slot: u32,
         leading: bool,
     ) -> Result<()> {
@@ -709,14 +698,8 @@ impl FrameCoder for IntraFrameCoder {
             .ok_or(Error::Unsupported {
                 what: "a show-existing frame of a slot outside the sequence",
             })?;
-        self.grain.prepare_sef(
-            source,
-            original,
-            self.chroma,
-            self.params.chroma,
-            tlayer,
-            leading,
-        )
+        self.grain
+            .prepare_sef(input, self.chroma, self.params.chroma, tlayer, leading)
     }
 }
 

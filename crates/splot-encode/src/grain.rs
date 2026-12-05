@@ -144,6 +144,20 @@ impl PlaneNoise {
     }
 }
 
+/// A frame to model for film grain, paired with its pre-denoise original when
+/// [`Config::denoise_noise_level`] is active.
+#[derive(Clone, Copy)]
+pub(crate) struct GrainInput<'a> {
+    pub(crate) frame: &'a SourceFrame,
+    pub(crate) original: Option<&'a SourceFrame>,
+}
+
+impl<'a> GrainInput<'a> {
+    pub(crate) const fn new(frame: &'a SourceFrame, original: Option<&'a SourceFrame>) -> Self {
+        Self { frame, original }
+    }
+}
+
 /// Synthesis modes of a § 5.18.10.2 film grain model derived from [`Config`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GrainModes {
@@ -177,22 +191,26 @@ pub(crate) fn estimate_obu(
     modes: GrainModes,
     xlayer: ExtendedLayerId,
 ) -> Result<(bool, Vec<u8>)> {
-    estimate_obu_with_original(frame, None, chroma, chroma_idc, modes, xlayer)
+    estimate_obu_with_original(
+        GrainInput::new(frame, None),
+        chroma,
+        chroma_idc,
+        modes,
+        xlayer,
+    )
 }
 
-/// Estimates and serializes the `OBU_FILM_GRAIN` from `(original, frame)` when
-/// pre-denoising is active, or from `frame` alone when `original` is `None`.
+/// Estimates and serializes the `OBU_FILM_GRAIN` from `input`.
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate_obu_with_original(
-    frame: &SourceFrame,
-    original: Option<&SourceFrame>,
+    input: GrainInput<'_>,
     chroma: PixelFormat,
     chroma_idc: ChromaFormatIdc,
     modes: GrainModes,
     xlayer: ExtendedLayerId,
 ) -> Result<(bool, Vec<u8>)> {
-    let Some(model) = estimate_with_original(frame, original, chroma, modes)? else {
+    let Some(model) = estimate_with_original(input, chroma, modes)? else {
         return Ok((false, Vec::new()));
     };
     let obu =
@@ -215,20 +233,20 @@ pub(crate) fn estimate(
     chroma: PixelFormat,
     modes: GrainModes,
 ) -> Result<Option<FilmGrainModel>> {
-    estimate_with_original(frame, None, chroma, modes)
+    estimate_with_original(GrainInput::new(frame, None), chroma, modes)
 }
 
-/// Fits a film grain model from the extracted residual `original - frame`
-/// (using `frame` as the intensity bin signal) when `original` is `Some`, or
-/// directly from `frame` when `original` is `None`.
+/// Fits a film grain model from `input`: uses `original - frame` (with `frame`
+/// as the intensity bin signal) when `input.original` is `Some`, or `frame`
+/// directly otherwise.
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate_with_original(
-    frame: &SourceFrame,
-    original: Option<&SourceFrame>,
+    input: GrainInput<'_>,
     chroma: PixelFormat,
     modes: GrainModes,
 ) -> Result<Option<FilmGrainModel>> {
+    let (frame, original) = (input.frame, input.original);
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
     let sizes = frame.plane_sizes();

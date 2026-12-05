@@ -853,7 +853,7 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
         });
         let noisy = SourceFrame::new(&cfg, 0, planes).unwrap();
         let denoised = denoise(&noisy, core::num::NonZeroU8::new(20).unwrap());
-        let model = estimate_with_original(&denoised, Some(&noisy), chroma, modes)
+        let model = estimate_with_original(GrainInput::new(&denoised, Some(&noisy)), chroma, modes)
             .unwrap()
             .expect("noisy residual must produce a film grain model");
         assert!(model.num_y_points > 0, "{chroma:?} {bit_depth:?}");
@@ -961,8 +961,12 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
     });
     let clean_textured = SourceFrame::new(&cfg, 0, planes).unwrap();
     let denoised = denoise(&clean_textured, core::num::NonZeroU8::new(20).unwrap());
-    let model =
-        estimate_with_original(&denoised, Some(&clean_textured), cfg.chroma, modes).unwrap();
+    let model = estimate_with_original(
+        GrainInput::new(&denoised, Some(&clean_textured)),
+        cfg.chroma,
+        modes,
+    )
+    .unwrap();
     assert!(
         model.is_none(),
         "clean textured frame should not produce a film grain model: {model:?}"
