@@ -279,6 +279,7 @@ pub(crate) fn decode_one_general_intra_block(
             ResidualPlanInput::Chroma {
                 chroma_plan,
                 lossless_luma_fsc,
+                lossless,
             },
             &LeafResidualFacts {
                 block_ctx: &block_ctx,

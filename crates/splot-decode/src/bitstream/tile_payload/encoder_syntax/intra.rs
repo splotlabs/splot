@@ -745,6 +745,7 @@ impl IntraTileSyntax {
             ResidualPlanInput::Chroma {
                 chroma_plan: chroma,
                 lossless_luma_fsc: lossless_chroma_fsc,
+                lossless: self.tools.lossless,
             }
         } else {
             let luma = rect_luma_plan(&block_modes, &block_ctx, self.tools.tcq, self.sb_size4)

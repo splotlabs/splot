@@ -145,13 +145,13 @@ impl GeneralIntraResidualPlan {
                 luma_y,
             );
             units.push(if fills {
-                unit
-            } else {
                 ResidualPlanePlan {
-                    residual_width4: luma.residual_width4,
-                    residual_height4: luma.residual_height4,
+                    residual_width4: unit.tx.width4() as u16,
+                    residual_height4: unit.tx.height4() as u16,
                     ..unit
                 }
+            } else {
+                unit
             });
         }
         self.planes.splice(0..1, units);
@@ -176,11 +176,7 @@ impl GeneralIntraResidualPlan {
                     if plane.lossless_unit_starts_in_frame(self.frame, x, y) {
                         let empty = LumaCoeffBlock::empty(0, false);
                         let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
-                        units.push(ResidualPlanePlan {
-                            residual_width4: plane.residual_width4,
-                            residual_height4: plane.residual_height4,
-                            ..plane.transform_unit_plan(self.frame, &block)?
-                        });
+                        units.push(plane.transform_unit_plan(self.frame, &block)?);
                     }
                 }
             }
@@ -344,8 +340,6 @@ impl ResidualPlanePlan {
             x: block.x,
             y: block.y,
             tx,
-            residual_width4: width4 as u16,
-            residual_height4: height4 as u16,
             zero_corners: block.middle,
             reconstruction,
             ..*self

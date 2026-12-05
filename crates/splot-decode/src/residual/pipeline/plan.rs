@@ -32,6 +32,7 @@ pub(crate) enum ResidualPlanInput {
     Chroma {
         chroma_plan: RectChromaPlan,
         lossless_luma_fsc: bool,
+        lossless: bool,
     },
 }
 
@@ -60,7 +61,8 @@ impl ResidualPlanInput {
             Self::Chroma {
                 chroma_plan,
                 lossless_luma_fsc,
-            } => plan_chroma(sink, block_ctx, chroma_plan, lossless_luma_fsc),
+                lossless,
+            } => plan_chroma(sink, block_ctx, chroma_plan, lossless_luma_fsc, lossless),
         }
     }
 }
@@ -111,6 +113,7 @@ impl GeneralIntraResidualPlan {
             ResidualPlanInput::Chroma {
                 chroma_plan,
                 lossless_luma_fsc,
+                lossless: lossless_luma_fsc,
             },
         )
     }
@@ -158,6 +161,7 @@ fn plan_chroma<E: From<ResidualPlanError>>(
     block_ctx: BlockCtx,
     chroma_plan: RectChromaPlan,
     lossless_luma_fsc: bool,
+    lossless: bool,
 ) -> Result<(), E> {
     let chroma_block = block_ctx.plane_block(PlaneId::U);
     let mut sink = |mut plane: ResidualPlanePlan| {
@@ -174,6 +178,7 @@ fn plan_chroma<E: From<ResidualPlanError>>(
         chroma_block.height4(),
         false,
         false,
+        lossless,
     )
 }
 
@@ -293,6 +298,7 @@ fn plan_rect<E: From<ResidualPlanError>>(
                     chroma_block.height4(),
                     luma_fsc_mode,
                     false,
+                    lossless,
                 )?;
             }
         }
@@ -342,6 +348,7 @@ fn plan_rect<E: From<ResidualPlanError>>(
                             chroma_block.height4(),
                             luma_fsc_mode,
                             defer_chroma_reconstruction,
+                            lossless,
                         )?;
                     }
                 }
@@ -413,6 +420,7 @@ fn residual_chunk_geometry(
     Ok((BlockRect::new(row4, col4, width4, height4), tx))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn push_chroma_plans<E: From<ResidualPlanError>>(
     planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
     block_ctx: BlockCtx,
@@ -421,8 +429,9 @@ fn push_chroma_plans<E: From<ResidualPlanError>>(
     residual_height4: usize,
     txb_skip_fsc_mode: bool,
     defer_reconstruction: bool,
+    lossless: bool,
 ) -> Result<(), E> {
-    let u = ResidualPlanePlan::new(
+    let mut u = ResidualPlanePlan::new(
         block_ctx,
         PlaneId::U,
         reconstruction,
@@ -433,11 +442,43 @@ fn push_chroma_plans<E: From<ResidualPlanError>>(
         None,
         defer_reconstruction,
     )?;
+    if !lossless
+        && let ResidualReconstructionPlan::ChromaDirectional {
+            mode,
+            angle_delta_uv,
+            dpcm,
+        } = u.reconstruction
+    {
+        u.reconstruction = resolve_chroma_directional(mode, angle_delta_uv, dpcm, u.tx);
+    }
     planes(u)?;
     planes(ResidualPlanePlan {
         plane_id: PlaneId::V,
         ..u
     })
+}
+
+pub(super) fn resolve_chroma_directional(
+    mode: SupportedChromaMode,
+    angle_delta_uv: i8,
+    dpcm: Option<splot_recon::DpcmDirection>,
+    tx: TxShape,
+) -> ResidualReconstructionPlan {
+    let Some(base) = mode.directional_base_angle() else {
+        return ResidualReconstructionPlan::Chroma { mode, dpcm };
+    };
+    let nominal = base + i32::from(angle_delta_uv) * 3;
+    let unit_w = 1usize << tx.width_log2();
+    let unit_h = 1usize << tx.height_log2();
+    let mapped = crate::pipeline::general_intra::wide_angle_mapped_p_angle(unit_w, unit_h, nominal);
+    let Ok(p_angle) = u16::try_from(mapped) else {
+        return ResidualReconstructionPlan::Chroma { mode, dpcm };
+    };
+    match p_angle {
+        1..=89 | 181..=270 => ResidualReconstructionPlan::ChromaOneSided(p_angle, dpcm),
+        91..=179 => ResidualReconstructionPlan::ChromaMiddle(p_angle, dpcm),
+        _ => ResidualReconstructionPlan::Chroma { mode, dpcm },
+    }
 }
 
 #[cfg(test)]
