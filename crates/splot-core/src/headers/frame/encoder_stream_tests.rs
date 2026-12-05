@@ -210,6 +210,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         global_motion: true,
         long_term_frame_id_bits: 3,
         num_ref_frames: Some(5),
+        order_hint_bits: Some(12),
         explicit_ref_frame_map: true,
         implicit_output: true,
         profile: Some(ProfileIdc::Configurable),
@@ -255,6 +256,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert!(tq.enable_chroma_dctonly && tq.reduced_tx_part_set);
     assert!(tq.enable_avg_cdf && tq.avg_cdf_type == 0);
     let inter = seq.inter.unwrap();
+    assert_eq!(inter.order_hint_bits, 12);
     assert!(inter.enable_ref_frame_mvs && !inter.reduced_ref_frame_mvs_mode);
     assert!(inter.enable_refmvbank && inter.drl_reorder == DrlReorder::Constraint);
     assert_eq!(inter.seq_max_drl_bits_minus_1, 3);
@@ -1033,6 +1035,7 @@ fn explicit_tiles_round_trip_and_bad_starts_are_refused() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
+            true,
         )
         .unwrap();
         let cut = &bytes[..bytes.len() / 2];
@@ -1228,6 +1231,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
                     plane_delta_q: d,
                     ..KeyFrameTxParams::default()
                 },
+                true,
             )
             .unwrap();
             for len in 0..core.consumed_bits.div_ceil(8) as usize {
@@ -2093,6 +2097,118 @@ fn extended_layer_and_single_atlas_round_trip_negative_and_eof() {
     sp.tools.single_picture = true;
     let seq_single = build_encoder_sequence_header(&sp).unwrap();
     assert!(encode_single_atlas_obu(&seq_single).is_err());
+}
+
+/// `order_hint_bits` codes `1..=16` (§ 5.4.6), rejects `0` and `17`, carries
+/// wide `OrderHint`s in key headers, and fails on truncated header bytes.
+#[test]
+fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
+    for bits in [1u8, 8, 9, 12, 16] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.tools.order_hint_bits = Some(bits);
+        let seq = build_encoder_sequence_header(&p).unwrap();
+        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        assert_eq!(view.order_hint_bits, u32::from(bits));
+        let max_hint = (1u32 << bits) - 1;
+        let core = build_key_frame_header(
+            &view,
+            60,
+            max_hint,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            FrameTiles::default(),
+        )
+        .unwrap();
+        assert_eq!(core.order_hint_lsb, Some(max_hint));
+        assert_eq!(core.display_order_hint(), Some(max_hint));
+    }
+    for invalid in [0u8, 17, 255] {
+        let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+        p.tools.order_hint_bits = Some(invalid);
+        assert!(build_encoder_sequence_header(&p).is_err(), "{invalid}");
+    }
+
+    let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    p.tools.order_hint_bits = Some(16);
+    p.tools.film_grain = true;
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let hidden = build_hidden_key_frame_header(
+        &view,
+        60,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    assert_eq!(hidden.immediate_output_frame, Some(false));
+    assert_eq!(hidden.implicit_output_frame, Some(false));
+    assert_eq!(hidden.display_order_hint(), Some(0));
+
+    let bytes = key_frame_header_bits(
+        &view,
+        (60, FrameTiles::default()),
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        false,
+    )
+    .unwrap();
+    for cut in 0..bytes.len() {
+        let mut r = BitReader::new(&bytes[..cut], ByteOffset::new(0));
+        let parsed = parse_frame_header_prefix(&mut r, ObuType::ClosedLoopKey, Some(true))
+            .and_then(|prefix| {
+                let mut core = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
+                parse_core_body(
+                    &mut r,
+                    &mut core,
+                    &view,
+                    None,
+                    &FrameReferenceStateView::unknown(),
+                )?;
+                Ok(core)
+            });
+        assert!(
+            parsed.as_ref().is_err_and(|_| true)
+                || parsed
+                    .as_ref()
+                    .is_ok_and(|c| c.status != FrameHeaderParseStatus::IntraHeaderComplete),
+            "truncated hidden key header at {cut} bytes must not parse complete"
+        );
+    }
+
+    let tx_with_grain = KeyFrameTxParams {
+        film_grain: Some(FrameFilmGrain::new(0, 7)),
+        ..KeyFrameTxParams::default()
+    };
+    assert!(
+        build_hidden_key_frame_header(
+            &view,
+            60,
+            0,
+            &FrameFilterParams::default(),
+            tx_with_grain,
+            &FrameTiles::default(),
+        )
+        .is_err()
+    );
+
+    let mut still = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    still.tools.single_picture = true;
+    let still_seq = build_encoder_sequence_header(&still).unwrap();
+    let still_view = CoreSeqView::from_sequence(&still_seq).unwrap();
+    assert!(
+        build_hidden_key_frame_header(
+            &still_view,
+            60,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams::default(),
+            &FrameTiles::default(),
+        )
+        .is_err()
+    );
 }
 
 /// `OBU_FILM_GRAIN` slot updates (`0..=7`) across temporal layers `0..=3` and

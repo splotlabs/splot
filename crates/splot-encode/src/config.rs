@@ -24,9 +24,41 @@ pub use resolution::{PresetOrigin, ResolvedConfig, ResolvedPreset};
 pub const MAX_FRAME_DIMENSION: u32 = 1 << 16;
 
 /// The longest key frame interval with temporal layers: below the top layer
-/// the key frame is the only shown reference of § 5.18.2
-/// `get_disp_order_hint`, which then resolves only 8-bit `OrderHint`s.
-const MAX_TEMPORAL_LAYER_KEYINT: u32 = 255;
+/// `get_disp_order_hint` (§ 5.18.2) resolves up to 16-bit `OrderHint`s
+/// (`order_hint_bits_minus_1` is `f(4)`, § 5.4.6), and an open-loop key frame
+/// codes `OrderHint = keyint`.
+const MAX_TEMPORAL_LAYER_KEYINT: u32 = (1 << 16) - 1;
+
+/// The longest key frame interval with RAS frames (`switch_type = 1`, § 7.4.5):
+/// every RAS frame codes an `OrderHint` below `1 << OrderHintBits`, at most
+/// `1 << 16` (§ 5.4.6).
+const MAX_RAS_KEYINT: u32 = 1 << 16;
+
+/// `OrderHintBits` (§ 5.4.6, `8..=16`) needed for `keyint` under
+/// `max_tlayer_id` and `switch_type`: keeps `8` for default streams and
+/// widens up to `16` when temporal layers (`keyint > 255`) or RAS frames
+/// (`switch_type == 1`, `keyint > 256`) need wider `OrderHint`s (§ 5.18.2,
+/// § 7.4.5).
+pub(crate) const fn required_order_hint_bits(
+    keyint: u32,
+    max_tlayer_id: u8,
+    switch_type: u8,
+) -> u8 {
+    let mut bits = 8u8;
+    if max_tlayer_id > 0 && keyint > 255 {
+        let needed = (keyint.ilog2() + 1) as u8;
+        if needed > bits {
+            bits = needed;
+        }
+    }
+    if switch_type == 1 && keyint > 256 {
+        let needed = ((keyint - 1).ilog2() + 1) as u8;
+        if needed > bits {
+            bits = needed;
+        }
+    }
+    if bits > 16 { 16 } else { bits }
+}
 
 /// The quality metric the encoder tunes its choices for; each takes
 /// [`Tune::overrides`] before [`Config::preset_overrides`].
@@ -559,12 +591,12 @@ impl Config {
                 reason,
             });
         }
-        if self.keyint.get() > 256 && rows.iter().any(|row| row.switch_type == 1) {
+        if self.keyint.get() > MAX_RAS_KEYINT && rows.iter().any(|row| row.switch_type == 1) {
             return Err(crate::preset::PresetError::OutOfRange {
                 field: "switch_type",
                 value: 1,
-                allowed: "0 with a keyint above 256: a RAS frame codes an OrderHint under \
-                          256, 1 << OrderHintBits (§ 7.4.5)"
+                allowed: "0 with a keyint above 65536: a RAS frame codes an OrderHint under \
+                          65536, 1 << 16 (§ 7.4.5)"
                     .to_owned(),
             }
             .into());

@@ -354,7 +354,8 @@ pub struct PresetParams {
     /// `0` codes `OBU_SWITCH` over the default references; `1` codes
     /// `OBU_RAS_FRAME` (§ 7.4.5) that references only the last closed-loop
     /// key frame by its long-term id, which no frame evicts. `1` needs
-    /// `long_term_id_bits > 0` and a keyint of at most 256. Random access at
+    /// `long_term_id_bits > 0` and a keyint of at most 65536 (widening
+    /// `OrderHintBits` above 256). Random access at
     /// a RAS frame needs that key frame from external means (§ 7.3.9.1); the
     /// encoder does not write the copy. `2` codes `OBU_SWITCH` with
     /// `restricted_prediction_switch = 1`: later frames read only the samples
@@ -363,9 +364,11 @@ pub struct PresetParams {
     pub switch_type: u8,
     /// `max_tlayer_id` (§ 5.4.1), `0..=3`: a frame at mini-GOP depth `d`
     /// codes `obu_tlayer_id = min(d, max_tlayer_id)` (§ 5.2.2), so dropping
-    /// the higher temporal layers leaves a decodable stream. Needs
-    /// `implicit_output`, so each hidden frame has a temporal unit of its own
-    /// (§ 7.3.6), and `keyint` at most 255. `0` in every row (not measured).
+    /// the higher temporal layers leaves a decodable stream. Without
+    /// `implicit_output`, hidden frames repack into the preceding
+    /// lower-or-equal-layer output's temporal unit (§ 7.3.6); `open_loop_key`
+    /// requires `implicit_output`, and `keyint` may reach 65535 (widening
+    /// `OrderHintBits` above 255). `0` in every row (not measured).
     pub max_tlayer_id: u8,
     /// Layer configuration and operating point set OBUs before each key-frame
     /// sequence header (§ 5.8.2, § 5.10, § 7.3.6), `0..=2`: `0` off; `1` codes
@@ -1285,24 +1288,11 @@ impl PresetParams {
         check!(tip)?;
         check!(cdf_update_tile)?;
         check!(long_term_id_bits)?;
-        check(
-            "max_tlayer_id",
-            self.max_tlayer_id,
-            PresetIntegerRange::new(
-                0,
-                if self.implicit_output {
-                    ranges::max_tlayer_id.max
-                } else {
-                    0
-                },
-            ),
-            " (above 0 needs implicit_output: a temporal unit that holds a hidden frame \
-             and a higher-layer output loses its output in the lower operating points, \
-             which § 7.3.6 forbids)",
-        )?;
+        check!(max_tlayer_id)?;
         check!(layer_records)?;
         check!(num_ref_frames)?;
         check!(switch_frames)?;
+        let olk_tlayer_refused = self.max_tlayer_id > 0 && !self.implicit_output;
         check(
             "open_loop_key",
             self.open_loop_key,
@@ -1316,7 +1306,21 @@ impl PresetParams {
             ),
             " (above 0 needs long_term_id_bits = 0: closed-loop long-term slots stay \
              valid after an open-loop key frame in sequential decoding only)",
-        )?;
+        )
+        .and(check(
+            "open_loop_key",
+            self.open_loop_key,
+            PresetIntegerRange::new(
+                0,
+                if olk_tlayer_refused {
+                    0
+                } else {
+                    i32::from(u8::MAX)
+                },
+            ),
+            " (above 0 with max_tlayer_id > 0 needs implicit_output: OBU_OPEN_LOOP_KEY \
+             is non-output and cannot share a temporal unit with leading frames, § 7.3.6)",
+        ))?;
         let ras_refused = self.switch_type == 1 && self.long_term_id_bits == 0;
         check(
             "switch_type",
@@ -1346,6 +1350,7 @@ impl PresetParams {
             let fits = |max_tlayer_id, plans| {
                 let mut probe = crate::gop::GopPlanner::new(core::num::NonZeroU32::MAX, mini_gop)
                     .with_ref_slots(slots)
+                    .with_implicit_output(self.implicit_output)
                     .with_max_tlayer_id(max_tlayer_id)
                     .with_switch_frames(self.switch_frames, switch_kind);
                 (0..plans).all(|_| {
@@ -1839,9 +1844,9 @@ preset_table! {
         open_loop_key:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code the layer-0 frame of every nth mini-GOP as a switch frame. Zero disables switch frames." [0, 255]
         switch_frames:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
-        "Select the switch frame type: 0 codes OBU_SWITCH, 1 codes OBU_RAS_FRAME, 2 codes OBU_SWITCH with restricted_prediction_switch. Requires switch_frames above zero; 1 requires long_term_id_bits above zero and a keyint of at most 256. Random access at a RAS frame needs the key frame from external means; the encoder does not write that copy." [0, 2]
+        "Select the switch frame type: 0 codes OBU_SWITCH, 1 codes OBU_RAS_FRAME, 2 codes OBU_SWITCH with restricted_prediction_switch. Requires switch_frames above zero; 1 requires long_term_id_bits above zero and a keyint of at most 65536. Random access at a RAS frame needs the key frame from external means; the encoder does not write that copy." [0, 2]
         switch_type:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
-        "Highest temporal layer: mini-GOP depths above it share it. Zero codes one layer. Requires implicit_output and keyint of at most 255." [0, 3]
+        "Highest temporal layer: mini-GOP depths above it share it. Zero codes one layer. Keyint may reach 65535; open_loop_key requires implicit_output." [0, 3]
         max_tlayer_id:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code local LCR (1) or local LCR and local OPS (2) OBUs before each key-frame sequence header. Single-picture streams require zero." [0, 2]
         layer_records:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
