@@ -908,7 +908,7 @@ fn block_reference_out_of_range(index: i8, list_len: usize) -> DecodeError {
     DecodeReferenceStateError::ReferenceListIndexOutOfRange { index, list_len }.into()
 }
 
-fn hold_reference_slot<T: ReconSample>(
+pub(crate) fn hold_reference_slot<T: ReconSample>(
     reference: &InterReferenceState<T>,
     slot: u32,
 ) -> Result<reference::HeldFrameSamples<'_, T>> {
@@ -2349,7 +2349,7 @@ fn validate_ras_reference_ids(
     Ok(())
 }
 
-fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
+pub(crate) fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
     if core.status != FrameHeaderParseStatus::InterHeaderComplete
         || core.frame_is_intra.is_none()
         || core.show_existing_frame != Some(false)
