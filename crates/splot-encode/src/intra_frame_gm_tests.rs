@@ -202,9 +202,19 @@ impl FrameCoder for Counting {
 /// `level` and `global_motion_predict` `predict` on `threads` threads, and
 /// the [`Counting`] counts.
 fn estimated_stream(
+    case: (u32, u32, u8, u16),
+    global_motion: (u8, bool),
+    threads: usize,
+) -> (Vec<u8>, Vec<u8>, (usize, usize, usize)) {
+    estimated_stream_with(case, global_motion, threads, &[])
+}
+
+/// [`estimated_stream`] with extra `preset_overrides` appended.
+fn estimated_stream_with(
     (width, height, preset, qp): (u32, u32, u8, u16),
     (level, predict): (u8, bool),
     threads: usize,
+    extra: &[(&str, &str)],
 ) -> (Vec<u8>, Vec<u8>, (usize, usize, usize)) {
     let mut config = config(width, height, BitDepth::Eight, preset, qp);
     config.preset_overrides = vec![
@@ -212,6 +222,9 @@ fn estimated_stream(
         ("global_motion_predict".to_owned(), predict.to_string()),
         ("short_refresh".to_owned(), "false".to_owned()),
     ];
+    config
+        .preset_overrides
+        .extend(extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
     config.threads = splot_parallel::ThreadCount::from(threads);
     let (recons, global_frames) = (Arc::default(), Arc::default());
     let coder = Counting {
@@ -289,31 +302,58 @@ fn the_quarter_sample_estimator_codes_global_motion_on_any_thread_count() {
     });
 }
 
-/// With `global_motion_predict` the estimated streams code frames with
-/// `our_ref != NumTotalRefs` (§ 5.18.9.1) and the same recon in fewer bytes,
-/// decode to that recon, and code the same bytes on 1, 2 and 8 threads.
+/// With `global_motion_predict` and no `TIP_FRAME_AS_OUTPUT` frame competition
+/// (`tip_output = 0`), the estimated streams code the same global-motion frames
+/// and models with `our_ref != NumTotalRefs` (§ 5.18.9.1) and the same recon in
+/// fewer bytes, decode to that recon, and code the same bytes on 1 and 2 threads.
 #[test]
 fn global_motion_predict_changes_only_the_parameter_bits() {
-    each_case([(160, 96, 6, 130), (192, 112, 9, 90)], |case| {
-        let (plain, plain_recon, plain_counts) = estimated_stream(case, (2, false), 1);
-        let (units, expected, counts) = estimated_stream(case, (2, true), 1);
-        assert!(counts.2 > 0 && plain_counts.2 == 0, "{case:?}: {counts:?}");
-        assert_eq!(
-            counts.0..=counts.1,
-            plain_counts.0..=plain_counts.1,
-            "{case:?}"
-        );
-        assert!(expected == plain_recon, "{case:?}: recon changed");
-        assert!(units.len() < plain.len(), "{case:?}");
-        assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
-        {
-            let threads = 2;
-            assert!(
-                estimated_stream(case, (2, true), threads).0 == units,
-                "{case:?} {threads}"
+    let extra = [("tip_output", "0")];
+    each_case(
+        [(160, 96, 6, 120), (160, 96, 6, 130), (192, 112, 9, 90)],
+        |case| {
+            let (plain, plain_recon, plain_counts) =
+                estimated_stream_with(case, (2, false), 1, &extra);
+            let (units, expected, counts) = estimated_stream_with(case, (2, true), 1, &extra);
+            assert!(counts.2 > 0 && plain_counts.2 == 0, "{case:?}: {counts:?}");
+            assert_eq!(
+                counts.0..=counts.1,
+                plain_counts.0..=plain_counts.1,
+                "{case:?}"
             );
-        }
-    });
+            assert!(expected == plain_recon, "{case:?}: recon changed");
+            assert!(units.len() < plain.len(), "{case:?}");
+            assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
+            {
+                let threads = 2;
+                assert!(
+                    estimated_stream_with(case, (2, true), threads, &extra).0 == units,
+                    "{case:?} {threads}"
+                );
+            }
+        },
+    );
+}
+
+/// With `tip_output` enabled, `global_motion_predict` shrinks the coded header
+/// of a normal inter frame and can lower its RD cost below `TIP_FRAME_AS_OUTPUT`,
+/// keeping the normal frame (and its global-motion models and recon) while still
+/// decoding to the encoder recon.
+#[test]
+fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
+    let case = (160, 96, 6, 120);
+    let (_, plain_recon, plain_counts) = estimated_stream(case, (2, false), 1);
+    let (units, expected, counts) = estimated_stream(case, (2, true), 1);
+    assert!(counts.2 > 0 && plain_counts.2 == 0, "{counts:?}");
+    assert!(
+        counts.0 > plain_counts.0 && counts.1 > plain_counts.1,
+        "expected predict to keep a normal frame over TIP_FRAME_AS_OUTPUT: plain={plain_counts:?} predict={counts:?}"
+    );
+    assert!(
+        expected != plain_recon,
+        "keeping the normal frame over TIP_FRAME_AS_OUTPUT should change its recon"
+    );
+    assert_same_samples(&decode(&units), &expected, "predict with tip_output");
 }
 
 /// A mini-GOP zooming stream whose compound leaves code `GLOBAL_GLOBALMV`
