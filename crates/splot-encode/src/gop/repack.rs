@@ -60,6 +60,43 @@ impl GopPlanner {
         steps.pop()
     }
 
+    /// Hidden frames the next mini-GOP will code before flushing an active
+    /// `pending_sef` into the still-open temporal unit (§ 7.3.6).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn next_hidden_before_flush(&self, queued: usize, ended: bool) -> u64 {
+        if self.pending_sef.is_none() || (ended && queued == 0) {
+            return 0;
+        }
+        let first = self.next_display;
+        let next_key = self.next_key();
+        if first == next_key
+            || self.switch_barrier_next()
+            || (self.sef_repeat
+                && first < self.repeat_order_hint_limit()
+                && self.is_marked_repeat(first, next_key))
+        {
+            return 0;
+        }
+        let mut span = next_key.saturating_sub(first);
+        if ended {
+            span = span.min(queued as u64);
+        }
+        let coded = if self.sef_repeat && ended {
+            (first..first + span)
+                .filter(|&d| d == first || !self.is_marked_repeat(d, next_key))
+                .count() as u64
+        } else {
+            span
+        };
+        let n = coded.min(self.mini_gop_size);
+        if n == 0 {
+            0
+        } else {
+            u64::from(n.ilog2().max(1))
+        }
+    }
+
     /// Codes a 1-frame hidden RAS or restricted switch barrier at `first` and
     /// defers its show-existing output under hidden-frame repacking (§ 7.3.6).
     #[cold]

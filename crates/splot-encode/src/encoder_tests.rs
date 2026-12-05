@@ -629,3 +629,26 @@ fn state_machine_rejects_invalid_operations() -> Result<()> {
     assert!(matches!(encoder.flush(), Err(Error::Failed)));
     Ok(())
 }
+
+/// Under hidden-frame repacking, an unclosed key TU reports `crosses = true`
+/// and reserves room for the hidden frames the next mini-GOP will append
+/// before the deferred show-existing output closes the TU.
+#[test]
+fn repacked_tu_reserves_buffer_for_next_mini_gop_hidden_frames() -> Result<()> {
+    let mut planner = GopPlanner::new(core::num::NonZeroU32::new(60).unwrap(), 8)
+        .with_max_tlayer_id(2)
+        .with_implicit_output(false);
+    let key_steps = planner.plan(1)?;
+    assert_eq!(frames_later_in_unit(&key_steps), ((0, 0), true));
+    assert_eq!(planner.next_hidden_before_flush(8, false), 3);
+    assert_eq!(planner.next_hidden_before_flush(4, true), 2);
+    assert_eq!(planner.next_hidden_before_flush(1, true), 1);
+    assert_eq!(planner.next_hidden_before_flush(0, true), 0);
+    let next_steps = planner.plan(8)?;
+    let hidden_before_sef = next_steps
+        .iter()
+        .take_while(|step| step.output().is_none())
+        .count() as u64;
+    assert_eq!(hidden_before_sef, 3);
+    Ok(())
+}

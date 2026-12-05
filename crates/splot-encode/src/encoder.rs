@@ -766,7 +766,14 @@ impl Encoder {
                         coded.next().ok_or(Error::Unsupported {
                             what: "a wave with fewer coded frames than planned",
                         })?;
-                    let later = frames_later_in_unit(steps.get(*position - 1..).unwrap_or(&[]));
+                    let (mut later, crosses) =
+                        frames_later_in_unit(steps.get(*position - 1..).unwrap_or(&[]));
+                    if crosses {
+                        later.0 += self.planner.next_hidden_before_flush(
+                            self.pending.len(),
+                            self.state == State::Flushed,
+                        );
+                    }
                     let room = self.buffer.as_ref().map(|buffer| buffer.room(later));
                     let (qp, mut coded) =
                         self.fit_buffer((coded_source, plan, qp), coded, later)?;
@@ -1066,14 +1073,14 @@ fn plan_info(window: &[FramePlanInfo], frame: &GopFrame) -> Option<FramePlanInfo
 }
 
 /// The hidden and the shown frames coded after `steps[0]` in its temporal
-/// unit.
-fn frames_later_in_unit(steps: &[GopStep]) -> (u64, u64) {
+/// unit, plus whether the temporal unit continues past the end of `steps`.
+fn frames_later_in_unit(steps: &[GopStep]) -> ((u64, u64), bool) {
     let mut later = (0, 0);
     let Some((first, rest)) = steps.split_first() else {
-        return later;
+        return (later, false);
     };
     if first.output().is_some() {
-        return later;
+        return (later, false);
     }
     for step in rest {
         if let GopStep::Code(frame) = step {
@@ -1084,10 +1091,10 @@ fn frames_later_in_unit(steps: &[GopStep]) -> (u64, u64) {
             }
         }
         if step.output().is_some() {
-            break;
+            return (later, false);
         }
     }
-    later
+    (later, true)
 }
 
 #[cfg(test)]
