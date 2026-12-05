@@ -53,23 +53,8 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     if options.qps.len() < 4 {
         bail!("bd-rate needs at least four --qp values");
     }
-    let stem = options
-        .clip
-        .as_deref()
-        .and_then(Path::file_stem)
-        .map_or_else(|| "synthetic".into(), |stem| stem.to_string_lossy());
-    let label: String = core::iter::once(stem.as_ref())
-        .chain(options.encoder_args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join("_")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let work = root
-        .join("target")
-        .join("bd-rate")
-        .join(format!("{label}-{}", std::process::id()));
-    std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
+    let work = run_directory(&root.join("target").join("bd-rate"))?;
+    println!("bd-rate streams in {}", work.display());
     let clip = if let Some(clip) = &options.clip {
         clip.clone()
     } else {
@@ -128,6 +113,29 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         .context("the two curves share no PSNR range; widen the QPs")?;
     println!("BD-rate splot vs anchor (luma): {rate:+.2}%");
     Ok(())
+}
+
+/// A new directory `run-<pid>` (or `run-<pid>-<n>` for the first free `n`)
+/// under `parent`, created exclusively so no other run shares it.
+fn run_directory(parent: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let pid = std::process::id();
+    for n in 0.. {
+        let name = if n == 0 {
+            format!("run-{pid}")
+        } else {
+            format!("run-{pid}-{n}")
+        };
+        let path = parent.join(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("create {}", path.display()));
+            }
+        }
+    }
+    bail!("no free run directory under {}", parent.display())
 }
 
 /// The encode command line for `encoder` at `qp`.
@@ -353,7 +361,17 @@ fn cubic_fit(points: &[(f64, f64)]) -> Option<[f64; 4]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Luma, bd_rate, luma_psnr, y4m_luma};
+    use super::{Luma, bd_rate, luma_psnr, run_directory, y4m_luma};
+
+    #[test]
+    fn each_run_gets_a_new_directory() {
+        let parent = std::env::temp_dir().join(format!("splot-bd-rate-{}", std::process::id()));
+        let first = run_directory(&parent).unwrap();
+        let second = run_directory(&parent).unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
 
     /// A Y4M clip of `colour`, `width x height`, with `frames` of
     /// `bytes_per_sample`-byte samples: luma `k` of frame `f` is `f * 100 + k`
