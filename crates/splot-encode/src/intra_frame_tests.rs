@@ -2255,6 +2255,8 @@ mod gdf;
 mod gm;
 #[path = "intra_frame_grain_tests.rs"]
 mod grain_streams;
+#[path = "intra_frame_grain_update_tests.rs"]
+mod grain_update_streams;
 #[path = "intra_frame_inter_ist_tests.rs"]
 mod inter_ist;
 #[path = "intra_frame_inter_tx_tests.rs"]

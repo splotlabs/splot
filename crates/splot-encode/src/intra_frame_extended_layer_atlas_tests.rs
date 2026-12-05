@@ -95,8 +95,14 @@ impl FrameCoder for Recording {
     fn start_sequence(&mut self, first: &SourceFrame) -> Result<()> {
         self.coder.start_sequence(first)
     }
-    fn prepare_key_grain(&mut self, source: &SourceFrame) -> Result<()> {
-        self.coder.prepare_key_grain(source)
+    fn start_grain_wave(&mut self) {
+        self.coder.start_grain_wave();
+    }
+    fn prepare_frame_grain(&mut self, source: &SourceFrame, plan: &GopFrame) -> Result<()> {
+        self.coder.prepare_frame_grain(source, plan)
+    }
+    fn prepare_sef_grain(&mut self, source: &SourceFrame, slot: u32, leading: bool) -> Result<()> {
+        self.coder.prepare_sef_grain(source, slot, leading)
     }
     fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
         self.coder.set_decision_trace(spec);

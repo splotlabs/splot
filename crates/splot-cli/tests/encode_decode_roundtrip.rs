@@ -670,6 +670,100 @@ fn film_grain_modes_validate_and_decode() {
     }
 }
 
+/// `--film-grain-update` populates multiple `fgm_id` slots on a clip with
+/// changing noise, validates under `--strict` (including with temporal layers),
+/// and decodes cleanly; without `--film-grain` or with `--still` it fails as a
+/// usage error.
+#[test]
+fn film_grain_update_validates_and_decodes() {
+    let mut y4m = b"YUV4MPEG2 W128 H96 F30:1 Ip C420jpeg\n".to_vec();
+    let mut state = 0x91e1_0da5u32;
+    let amps = [4i32, 4, 18, 18, 4, 18];
+    let frame_samples = 128 * 96 + 2 * 64 * 48;
+    for amp in amps {
+        y4m.extend_from_slice(b"FRAME\n");
+        let span = (2 * amp + 1) as u32;
+        for _ in 0..frame_samples {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let delta = (state % span) as i32 - amp;
+            y4m.push((128 + delta).clamp(0, 255) as u8);
+        }
+    }
+    let input = temp_input("y4m", &y4m);
+    let ivf = temp_output("ivf");
+    let ivf_tl = temp_output("ivf");
+    let raw = temp_output("yuv");
+    let (input_s, ivf_s, ivf_tl_s, raw_s) = (
+        input.to_str().unwrap(),
+        ivf.to_str().unwrap(),
+        ivf_tl.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    );
+    let encode = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--preset",
+        "8",
+        "--film-grain",
+        "--film-grain-update",
+    ]);
+    assert!(encode.status.success(), "{encode:?}");
+    let validate = splot(&["validate", "--strict", ivf_s]);
+    assert!(validate.status.success(), "{validate:?}");
+    let inspect = splot(&["inspect", "--json", ivf_s]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let json = String::from_utf8(inspect.stdout).unwrap();
+    assert!(json.contains("\"slot\": 0"), "{json}");
+    assert!(json.contains("\"slot\": 1"), "{json}");
+    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
+    assert!(decode.status.success(), "{decode:?}");
+    assert_eq!(
+        std::fs::read(&raw).unwrap().len(),
+        amps.len() * frame_samples
+    );
+
+    let encode_tl = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_tl_s,
+        "--preset",
+        "6",
+        "--film-grain",
+        "--film-grain-update",
+        "--preset-set",
+        "max_tlayer_id=2",
+        "--preset-set",
+        "implicit_output=true",
+    ]);
+    assert!(encode_tl.status.success(), "{encode_tl:?}");
+    let validate_tl = splot(&["validate", "--strict", ivf_tl_s]);
+    assert!(validate_tl.status.success(), "{validate_tl:?}");
+
+    for bad_args in [
+        &["encode", input_s, "-o", ivf_s, "--film-grain-update"][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_s,
+            "--film-grain",
+            "--film-grain-update",
+            "--still",
+        ][..],
+    ] {
+        let bad = splot(bad_args);
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    }
+    for path in [input, ivf, ivf_tl, raw] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[test]
 fn crf_and_bitrate_clips_encode_validate_and_decode_to_the_encoder_stats() {
     round_trip(8, YUV420, &["--crf", "25"]);

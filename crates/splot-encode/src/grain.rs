@@ -25,6 +25,10 @@ use crate::frame::SourceFrame;
 
 #[path = "grain_ar.rs"]
 mod ar;
+#[path = "grain_slots.rs"]
+mod slots;
+
+pub(crate) use slots::GrainSession;
 
 /// Luma side of a noise block; a chroma block is its co-located area.
 const BLOCK: usize = 16;

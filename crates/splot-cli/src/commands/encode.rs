@@ -180,6 +180,10 @@ pub(crate) struct EncodeArgs {
     /// requires `--film-grain`, off by default.
     #[arg(long, requires = "film_grain")]
     film_grain_overlap: bool,
+    /// Update film grain model slots (`fgm_id` 0..7) per output frame across a
+    /// GOP, reusing matching slots; requires `--film-grain`, off by default.
+    #[arg(long, requires = "film_grain", conflicts_with = "still")]
+    film_grain_update: bool,
     /// CBR filler: a temporal unit that would overflow the decoder buffer
     /// ends with a padding OBU of the overflow, so the stream keeps the
     /// target bitrate. Only with `--rc cbr`; off by default.
@@ -627,6 +631,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         Some(FilmGrainBlockSizeArg::Size16) | None => FilmGrainBlockSize::Size16,
     };
     config.film_grain_overlap = args.film_grain_overlap;
+    config.film_grain_update = args.film_grain_update;
     config.cbr_padding = args.cbr_padding;
     config.tune = match args.tune {
         TuneArg::Psnr => Tune::Psnr,
