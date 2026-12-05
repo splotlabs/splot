@@ -316,4 +316,39 @@ mod tests {
             handle.join().unwrap();
         }
     }
+
+    #[test]
+    fn recon_params_for_segment_resolves_per_segment_levels() {
+        let mut levels_le8 = [[0u8; 3]; 16];
+        levels_le8[0] = [8, 8, 8];
+        levels_le8[3] = [6, 7, 9];
+        levels_le8[14] = [11, 12, 13];
+        let qm_levels = QmFrameLevels {
+            levels_gt8: [4, 5, 6],
+            levels_le8,
+        };
+        let level_for = |seg: u8, plane: PlaneId, log2: (u32, u32)| {
+            super::super::recon_params_for_segment(
+                120,
+                plane,
+                log2,
+                (TxType::DctDct, false, false),
+                (BitDepth::Eight, Some(qm_levels), QuantizerDeltas::default()),
+                None,
+                seg,
+            )
+            .unwrap()
+            .0
+            .qm
+            .map(|q| q.seg_level)
+        };
+        assert_eq!(level_for(0, PlaneId::Y, (3, 3)), Some(8));
+        assert_eq!(level_for(3, PlaneId::Y, (3, 3)), Some(6));
+        assert_eq!(level_for(3, PlaneId::U, (2, 2)), Some(7));
+        assert_eq!(level_for(3, PlaneId::V, (2, 3)), Some(9));
+        assert_eq!(level_for(14, PlaneId::Y, (3, 3)), Some(11));
+        assert_eq!(level_for(14, PlaneId::V, (3, 2)), Some(13));
+        assert_eq!(level_for(14, PlaneId::Y, (4, 4)), Some(4));
+        assert_eq!(level_for(3, PlaneId::U, (4, 3)), Some(5));
+    }
 }

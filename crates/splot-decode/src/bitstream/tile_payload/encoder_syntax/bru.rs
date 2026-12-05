@@ -249,7 +249,7 @@ impl EncoderReferences {
         if index == self.frames.len() {
             self.frames.push(None);
         }
-        self.frames[index] = Some((frame, cdfs, motion, Arc::new(core.clone()), None));
+        self.frames[index] = Some((frame, cdfs, motion, Arc::new(core.clone()), None, None));
         self.buffer.update(index, &update, is_key_or_switch(core));
         self.buffer.note_frame(core.obu_type, true, &update);
         self.leading = core.obu_type == ObuType::OpenLoopKey
