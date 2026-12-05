@@ -580,4 +580,21 @@ mod tests {
             }
         }
     }
+
+    /// A class that only the last, partial cell of a row reaches is returned
+    /// by `flush` with its samples, as the caller copies and resets only the
+    /// returned classes.
+    #[test]
+    fn flush_returns_a_class_only_a_partial_cell_reaches() {
+        let rows: Vec<Vec<i32>> = (0..16)
+            .map(|k| (0..6).map(|x| k + x - 3).collect())
+            .collect();
+        let features: [&[i32]; 16] = core::array::from_fn(|k| rows[k].as_slice());
+        let target = [1, -2, 3, -4, 5, -6];
+        let mut stats = vec![WienerStats::new(16); 2];
+        let mut lanes = WienerClassAccumulator::<16>::new(2, 1 << 20);
+        lanes.add(&features, &target, &[0, 1], &mut stats);
+        assert_eq!(lanes.flush(&mut stats), [0, 1]);
+        assert_eq!((stats[0].samples, stats[1].samples), (4, 2));
+    }
 }
