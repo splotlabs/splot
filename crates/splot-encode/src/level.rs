@@ -317,6 +317,7 @@ pub(crate) fn removal_timing_obu(
     tools: &EncoderToolFlags,
     plan: &GopFrame,
     random_access: u64,
+    xlayer: splot_core::types::ExtendedLayerId,
 ) -> Result<Vec<u8>> {
     if tools.decoder_model_info.is_none() {
         return Ok(Vec::new());
@@ -328,5 +329,5 @@ pub(crate) fn removal_timing_obu(
         .ok_or(Error::Unsupported {
             what: "a frame coded before its random access point",
         })?;
-    encode_buffer_removal_timing_obu(br_time, plan.tlayer).map_err(coding("removal timing"))
+    encode_buffer_removal_timing_obu(br_time, xlayer, plan.tlayer).map_err(coding("removal timing"))
 }

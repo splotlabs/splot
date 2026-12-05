@@ -11,12 +11,13 @@ use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
     FrameHeaderCore, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
     build_encoder_sequence_header, encode_local_lcr_obu, encode_local_ops_obu,
-    encode_multi_frame_header_obu,
+    encode_multi_frame_header_obu, encode_single_atlas_obu,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
+use splot_core::types::ExtendedLayerId;
 use splot_decode::encoder_syntax::{
     EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
     PartitionNode, TransformBlock, TxType, recon_params, tile_count, tx_log2,
@@ -78,9 +79,13 @@ pub(crate) struct IntraFrameCoder {
     /// [`Self::preset`].
     screen: Option<PresetParams>,
     references: EncoderReferences,
-    /// The local LCR and OPS OBUs placed before every key-frame sequence header
-    /// (§ 7.3.6); empty when `layer_records == 0`.
+    /// The global atlas and local LCR/OPS OBUs placed before every key-frame
+    /// sequence header (§ 7.3.6, § 7.3.7); empty when neither is enabled.
     pre_seq_obus: Vec<u8>,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`) of this stream (§ 5.2.2).
+    xlayer: ExtendedLayerId,
+    /// Whether each key-frame temporal unit emits a global `SINGLE_ATLAS` OBU.
+    atlas: bool,
     /// The content interpretation and metadata OBUs of every key frame;
     /// empty for none.
     content_obus: Vec<u8>,
@@ -457,11 +462,12 @@ impl IntraFrameCoder {
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset)?;
         let (sequence, view, references) = sequence_state(&params)?;
+        let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let lcr_mode = preset
             .layer_records
             .max(u8::from(config.embedded_layers > 1));
-        let pre_seq_obus = if lcr_mode > 0 {
-            layer_record_obus(lcr_mode, &sequence)?
+        let pre_seq_obus = if config.atlas || lcr_mode > 0 {
+            pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
         } else {
             Vec::new()
         };
@@ -470,7 +476,9 @@ impl IntraFrameCoder {
             params,
             references,
             pre_seq_obus,
-            content_obus: content_obus(config)?,
+            xlayer,
+            atlas: config.atlas,
+            content_obus: content_obus(config, xlayer)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
@@ -629,7 +637,7 @@ impl FrameCoder for IntraFrameCoder {
             slot,
             order_hint,
             (film_grain, self.multi_frame_header, flags, &metadata),
-            tlayer,
+            (self.xlayer, tlayer),
         )?;
         unit.extend(self.slot_hash.get(slot as usize).into_iter().flatten());
         let obu_type = if flags.leading {
@@ -689,26 +697,43 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-fn content_obus(config: &Config) -> Result<Vec<u8>> {
+fn content_obus(config: &Config, xlayer: ExtendedLayerId) -> Result<Vec<u8>> {
     let mfh_obu = if config.multi_frame_header {
-        encode_multi_frame_header_obu().map_err(coding("multi-frame header"))?
+        encode_multi_frame_header_obu(xlayer).map_err(coding("multi-frame header"))?
     } else {
         Vec::new()
     };
-    let mut obus =
-        config
-            .content
-            .obus(config.frame_rate, &mfh_obu, config.frame_metadata.scan_type)?;
-    obus.extend(config.key_frame_metadata.obus()?);
+    let mut obus = config.content.obus(
+        config.frame_rate,
+        &mfh_obu,
+        config.frame_metadata.scan_type,
+        xlayer,
+    )?;
+    obus.extend(config.key_frame_metadata.obus(xlayer)?);
     Ok(obus)
 }
 
 #[cold]
 #[inline(never)]
-fn layer_record_obus(mode: u8, sequence: &SequenceHeader) -> Result<Vec<u8>> {
-    let mut obus = encode_local_lcr_obu(sequence).map_err(coding("layer configuration record"))?;
-    if mode >= 2 {
-        obus.extend(encode_local_ops_obu(sequence).map_err(coding("operating point set"))?);
+fn pre_sequence_obus(
+    atlas: bool,
+    lcr_mode: u8,
+    sequence: &SequenceHeader,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>> {
+    let mut obus = Vec::new();
+    if atlas {
+        obus.extend(encode_single_atlas_obu(sequence).map_err(coding("atlas segment"))?);
+    }
+    if lcr_mode > 0 {
+        obus.extend(
+            encode_local_lcr_obu(sequence, xlayer).map_err(coding("layer configuration record"))?,
+        );
+        if lcr_mode >= 2 {
+            obus.extend(
+                encode_local_ops_obu(sequence, xlayer).map_err(coding("operating point set"))?,
+            );
+        }
     }
     Ok(obus)
 }
@@ -717,14 +742,15 @@ fn layer_record_obus(mode: u8, sequence: &SequenceHeader) -> Result<Vec<u8>> {
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
     let params = IntraFrameCoder::stream_params(config, preset)?;
     let (sequence, view) = sequence_view(&params)?;
+    let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
     let lcr_mode = preset
         .layer_records
         .max(u8::from(config.embedded_layers > 1));
-    if lcr_mode > 0 {
-        layer_record_obus(lcr_mode, &sequence)?;
+    if config.atlas || lcr_mode > 0 {
+        pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
     }
     frame_tiles(config, preset, (&params, &view))?;
-    content_obus(config)?;
+    content_obus(config, xlayer)?;
     Ok(())
 }
 
@@ -755,8 +781,9 @@ impl IntraFrameCoder {
                 .preset
                 .layer_records
                 .max(u8::from(self.params.tools.max_mlayer_id.get() > 0));
-            if lcr_mode > 0 {
-                self.pre_seq_obus = layer_record_obus(lcr_mode, &self.sequence)?;
+            if self.atlas || lcr_mode > 0 {
+                self.pre_seq_obus =
+                    pre_sequence_obus(self.atlas, lcr_mode, &self.sequence, self.xlayer)?;
             }
         }
         Ok(())
@@ -937,7 +964,12 @@ impl IntraFrameCoder {
             .0
             .decoded_frame_hash
             .map_or(Ok(Vec::new()), |hash| {
-                hash.obu(recon, self.bit_depth, self.chroma.is_monochrome(), layers)
+                hash.obu(
+                    recon,
+                    self.bit_depth,
+                    self.chroma.is_monochrome(),
+                    (self.xlayer, layers.0, layers.1),
+                )
             })
     }
 
@@ -955,7 +987,7 @@ impl IntraFrameCoder {
         metadata.obus(
             display_index,
             self.presentation,
-            (*frame_rate, mlayer, tlayer),
+            (*frame_rate, self.xlayer, mlayer, tlayer),
         )
     }
 
@@ -1051,7 +1083,8 @@ impl IntraFrameCoder {
         let segments = segments.map_or(Vec::new(), |(map, _)| map);
         let (film_grain, grain_obu) = self.film_grain(source, plan)?;
         let grain_obu_empty = grain_obu.is_empty();
-        let removal = removal_timing_obu(&self.params.tools, plan, self.random_access)?;
+        let removal =
+            removal_timing_obu(&self.params.tools, plan, self.random_access, self.xlayer)?;
         let content: &[u8] = if plan.frame_type == FrameType::Key {
             &self.content_obus
         } else {
@@ -1312,7 +1345,7 @@ impl IntraFrameCoder {
             (qindex, &filters, tools),
             &core,
             (&tiles, self.tile_groups),
-            (&self.pre_seq_obus, &key_obus),
+            (&self.pre_seq_obus, &key_obus, self.xlayer),
         )?;
         let coded = CodedFrame {
             temporal_unit,
@@ -1407,11 +1440,17 @@ impl IntraFrameCoder {
                 (
                     self.multi_frame_header,
                     &[
-                        removal_timing_obu(&self.params.tools, plan, self.random_access)?,
+                        removal_timing_obu(
+                            &self.params.tools,
+                            plan,
+                            self.random_access,
+                            self.xlayer,
+                        )?,
                         grain_obu.to_vec(),
                         self.frame_obus(plan)?,
                     ]
                     .concat(),
+                    self.xlayer,
                 ),
                 (qindex, mv, filter, deblocking),
             )?;

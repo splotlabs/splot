@@ -383,6 +383,10 @@ config_options! {
         "Requires a level other than 31, timing info, CBR or capped CRF with an initial buffer of 1 to 1000 ms, and a keyint up to 511.";
     embedded_layers, Setting, integer(1, 2, "layers"), "Code embedded quality layers in each temporal unit.",
         "1 codes a single layer. 2 codes ML0 and an ML1 quality refinement layer with a local LCR and an IOP 1+ profile.";
+    extended_layer, Setting, integer(0, 30, ""), "Set the extended layer id (obu_xlayer_id) of the stream.",
+        "Values 1..=30 tag every coded extended-layer OBU with the 2-byte extension header. Refused with single_picture or atlas.";
+    atlas, Setting, ValueShape::Boolean, "Emit a global single-mode OBU_ATLAS_SEGMENT in each key-frame temporal unit.",
+        "Refused with single_picture or extended_layer above 0.";
     first_pass, FirstPass, ValueShape::List(&integer(0, u64::MAX, "bits per frame")),
         "Supply the coded frame sizes from the first pass.", "Only VBR uses these values. An empty list selects one pass.";
 }
