@@ -414,7 +414,7 @@ impl IntraFrameCoder {
                 short_refresh: preset.short_refresh,
                 plane_delta_q: preset.plane_delta_q(),
                 tcq: preset.tcq.values().contains(&true),
-                film_grain: config.film_grain,
+                film_grain: config.film_grain_enabled(),
                 ..EncoderToolFlags::default()
             },
         };
@@ -637,7 +637,11 @@ impl FrameCoder for IntraFrameCoder {
     /// Fixes the sequence tools for the `first` frame. A single picture
     /// infers `apply_grain = 1` (§ 5.18.10.1), so a frame without noise
     /// takes a sequence without film grain.
-    fn start_sequence(&mut self, first: &SourceFrame) -> Result<()> {
+    fn start_sequence(
+        &mut self,
+        first: &SourceFrame,
+        original: Option<&SourceFrame>,
+    ) -> Result<()> {
         let mut tools = self.params.tools;
         if let Some(screen) = self.screen.filter(|_| is_screen_content(first)) {
             self.preset = screen;
@@ -648,7 +652,9 @@ impl FrameCoder for IntraFrameCoder {
             tools.cfl_ds_filter = cfl_ds_filter(first);
         }
         if tools.single_picture && tools.film_grain {
-            tools.film_grain = grain::estimate(first, self.chroma, self.grain.modes())?.is_some();
+            tools.film_grain =
+                grain::estimate_with_original(first, original, self.chroma, self.grain.modes())?
+                    .is_some();
         }
         self.set_tools(tools)
     }
@@ -657,15 +663,26 @@ impl FrameCoder for IntraFrameCoder {
         self.grain.start_wave();
     }
 
-    fn prepare_frame_grain(&mut self, source: &SourceFrame, plan: &GopFrame) -> Result<()> {
+    fn prepare_frame_grain(
+        &mut self,
+        source: &SourceFrame,
+        original: Option<&SourceFrame>,
+        plan: &GopFrame,
+    ) -> Result<()> {
         if self.params.tools.film_grain {
             self.grain
-                .prepare_frame(source, plan, self.chroma, self.params.chroma)?;
+                .prepare_frame(source, original, plan, self.chroma, self.params.chroma)?;
         }
         Ok(())
     }
 
-    fn prepare_sef_grain(&mut self, source: &SourceFrame, slot: u32, leading: bool) -> Result<()> {
+    fn prepare_sef_grain(
+        &mut self,
+        source: &SourceFrame,
+        original: Option<&SourceFrame>,
+        slot: u32,
+        leading: bool,
+    ) -> Result<()> {
         if !self.params.tools.film_grain {
             return Ok(());
         }
@@ -675,8 +692,14 @@ impl FrameCoder for IntraFrameCoder {
             .ok_or(Error::Unsupported {
                 what: "a show-existing frame of a slot outside the sequence",
             })?;
-        self.grain
-            .prepare_sef(source, self.chroma, self.params.chroma, tlayer, leading)
+        self.grain.prepare_sef(
+            source,
+            original,
+            self.chroma,
+            self.params.chroma,
+            tlayer,
+            leading,
+        )
     }
 }
 

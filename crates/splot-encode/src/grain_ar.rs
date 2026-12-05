@@ -17,7 +17,7 @@ use splot_recon::{
     PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain,
 };
 
-use super::{BLOCK, PlaneNoise, plane_noise};
+use super::{BLOCK, PlaneNoise, plane_noise, plane_noise_direct};
 use crate::error::{Error, Result};
 
 /// The largest `ar_coeff_lag`.
@@ -257,6 +257,7 @@ pub(super) fn calibrate(
     fit: &ArFit,
     format: PixelFormat,
     bit_depth: BitDepth,
+    from_residual: bool,
 ) -> Result<[f64; 3]> {
     let choose_shift = |taps: &[Vec<f64>; 3], luma: &[f64; 3], ratio: [f64; 3]| {
         let largest = taps
@@ -292,7 +293,7 @@ pub(super) fn calibrate(
             ratio = template.map(|deviation| deviation / template[0]);
         }
         if round < CORRECTIONS {
-            let noise = grain_noise(&planes, format, bit_depth);
+            let noise = grain_noise(&planes, format, bit_depth, from_residual);
             let tile = Some(CALIBRATION_TILE);
             let (fitted, fitted_luma) = taps_at(
                 &normals(&noise, fit.noisy, fit.sub, tile),
@@ -313,7 +314,12 @@ pub(super) fn calibrate(
     model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
     let planes = synthesize(model, format, bit_depth, false)?;
-    Ok(measured_deviations(&planes, format, bit_depth))
+    Ok(measured_deviations(
+        &planes,
+        format,
+        bit_depth,
+        from_residual,
+    ))
 }
 
 /// Codes `taps` into the AR coefficients of the planes of `model` with
@@ -463,6 +469,7 @@ fn grain_noise(
     planes: &[Vec<u16>; 3],
     format: PixelFormat,
     bit_depth: BitDepth,
+    from_residual: bool,
 ) -> Vec<PlaneNoise> {
     let grid = (CALIBRATION_SIZE / BLOCK, CALIBRATION_SIZE / BLOCK);
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
@@ -479,14 +486,12 @@ fn grain_noise(
         };
         let luma = noise.first().map(|luma| luma.blocks.as_slice());
         let block = (BLOCK >> sub_x, BLOCK >> sub_y);
-        noise.push(plane_noise(
-            samples,
-            CALIBRATION_SIZE >> sub_x,
-            block,
-            grid,
-            unit,
-            luma,
-        ));
+        let plane = if from_residual {
+            plane_noise_direct(samples, CALIBRATION_SIZE >> sub_x, block, grid, unit, luma)
+        } else {
+            plane_noise(samples, CALIBRATION_SIZE >> sub_x, block, grid, unit, luma)
+        };
+        noise.push(plane);
     }
     noise
 }
@@ -517,12 +522,14 @@ fn measured_deviations(
     planes: &[Vec<u16>; 3],
     format: PixelFormat,
     bit_depth: BitDepth,
+    from_residual: bool,
 ) -> [f64; 3] {
     let scaling = f64::from(CALIBRATION_SCALING);
     let mut measured = [0.0; 3];
-    for (deviation, noise) in measured
-        .iter_mut()
-        .zip(grain_noise(planes, format, bit_depth))
+    for (deviation, noise) in
+        measured
+            .iter_mut()
+            .zip(grain_noise(planes, format, bit_depth, from_residual))
     {
         let energy: f64 = noise
             .blocks

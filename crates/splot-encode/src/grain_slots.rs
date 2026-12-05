@@ -22,7 +22,10 @@ use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;
 
-use super::{CHROMA_INDEX, GrainModes, ar, estimate, estimate_obu, merged, scaling_at};
+use super::{
+    CHROMA_INDEX, GrainModes, ar, estimate_obu, estimate_obu_with_original, estimate_with_original,
+    merged, scaling_at,
+};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
@@ -112,19 +115,23 @@ impl GrainSession {
     }
 
     /// Prepares film grain state for coded frame `plan` from its unfiltered
-    /// `source` before its wave runs.
+    /// `source` (and pre-denoise `original` when denoising is active) before
+    /// its wave runs.
     #[cold]
     #[inline(never)]
     pub(crate) fn prepare_frame(
         &mut self,
         source: &SourceFrame,
+        original: Option<&SourceFrame>,
         plan: &GopFrame,
         chroma: PixelFormat,
         chroma_idc: ChromaFormatIdc,
     ) -> Result<()> {
         if !self.update {
             if plan.frame_type == FrameType::Key {
-                self.prepared_key = Some(estimate_obu(source, chroma, chroma_idc, self.modes)?);
+                self.prepared_key = Some(estimate_obu_with_original(
+                    source, original, chroma, chroma_idc, self.modes,
+                )?);
             }
             return Ok(());
         }
@@ -136,6 +143,7 @@ impl GrainSession {
         }
         let (fgm_id, obu) = self.select_slot(
             source,
+            original,
             chroma,
             chroma_idc,
             (plan.mlayer, plan.tlayer),
@@ -146,12 +154,14 @@ impl GrainSession {
     }
 
     /// Prepares film grain state for a show-existing output frame from its
-    /// unfiltered `source` at `(tlayer, leading)`, in bitstream order.
+    /// unfiltered `source` (and pre-denoise `original` when denoising is
+    /// active) at `(tlayer, leading)`, in bitstream order.
     #[cold]
     #[inline(never)]
     pub(crate) fn prepare_sef(
         &mut self,
         source: &SourceFrame,
+        original: Option<&SourceFrame>,
         chroma: PixelFormat,
         chroma_idc: ChromaFormatIdc,
         tlayer: TemporalLayerId,
@@ -162,6 +172,7 @@ impl GrainSession {
         }
         let prepared = self.select_slot(
             source,
+            original,
             chroma,
             chroma_idc,
             (EmbeddedLayerId::BASE, tlayer),
@@ -239,12 +250,13 @@ impl GrainSession {
     fn select_slot(
         &mut self,
         source: &SourceFrame,
+        original: Option<&SourceFrame>,
         chroma: PixelFormat,
         chroma_idc: ChromaFormatIdc,
         layers: (EmbeddedLayerId, TemporalLayerId),
         leading: bool,
     ) -> Result<(Option<u8>, Vec<u8>)> {
-        let Some(model) = estimate(source, chroma, self.modes)? else {
+        let Some(model) = estimate_with_original(source, original, chroma, self.modes)? else {
             return Ok((None, Vec::new()));
         };
         let (fgm_id, obu) = self.slots.select(model, chroma_idc, layers, leading)?;

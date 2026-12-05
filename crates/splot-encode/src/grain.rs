@@ -24,9 +24,12 @@ use crate::frame::SourceFrame;
 
 #[path = "grain_ar.rs"]
 mod ar;
+#[path = "grain_denoise.rs"]
+mod denoise;
 #[path = "grain_slots.rs"]
 mod slots;
 
+pub(crate) use denoise::denoise_frame as denoise;
 pub(crate) use slots::GrainSession;
 
 /// Luma side of a noise block; a chroma block is its co-located area.
@@ -86,6 +89,14 @@ const ROUNDING_VARIANCE: f64 = 1.0 / 12.0;
 /// `(cb_mult, cb_luma_mult, cb_offset)` that index a chroma scaling by the
 /// chroma sample alone (§ 7.21.7.5).
 const CHROMA_INDEX: (u8, u8, u16) = (192, 128, 256);
+/// Minimum denoised plane-fit residual deviation, on the 8-bit scale, accepted
+/// as a flat block when fitting on `source - denoised`. Keeps smooth shading
+/// while rejecting sharp edges and dense texture.
+const DENOISED_FLAT_FLOOR: f64 = 4.0;
+/// Multiple of the quietest-block denoised plane-fit deviation accepted as
+/// flat when fitting on `source - denoised`, so heavily noisy frames with
+/// uniform residual noise keep their flat blocks.
+const DENOISED_FLAT_SPAN: f64 = 3.0;
 
 /// The noise of one block of one plane.
 #[derive(Clone, Copy)]
@@ -164,7 +175,21 @@ pub(crate) fn estimate_obu(
     chroma_idc: ChromaFormatIdc,
     modes: GrainModes,
 ) -> Result<(bool, Vec<u8>)> {
-    let Some(model) = estimate(frame, chroma, modes)? else {
+    estimate_obu_with_original(frame, None, chroma, chroma_idc, modes)
+}
+
+/// Estimates and serializes the `OBU_FILM_GRAIN` from `(original, frame)` when
+/// pre-denoising is active, or from `frame` alone when `original` is `None`.
+#[cold]
+#[inline(never)]
+pub(crate) fn estimate_obu_with_original(
+    frame: &SourceFrame,
+    original: Option<&SourceFrame>,
+    chroma: PixelFormat,
+    chroma_idc: ChromaFormatIdc,
+    modes: GrainModes,
+) -> Result<(bool, Vec<u8>)> {
+    let Some(model) = estimate_with_original(frame, original, chroma, modes)? else {
         return Ok((false, Vec::new()));
     };
     let obu = encode_film_grain_obu(chroma_idc, &model).map_err(|source| Error::Coding {
@@ -178,10 +203,25 @@ pub(crate) fn estimate_obu(
 /// every plane's noise stays under [`MIN_SIGMA`]. 4:2:0 keeps both chroma
 /// planes when either is noisy (§ 6.17.10.2); a chroma plane without noise
 /// then gets one point of scaling 0, which adds no noise (§ 7.21.7.5).
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate(
     frame: &SourceFrame,
+    chroma: PixelFormat,
+    modes: GrainModes,
+) -> Result<Option<FilmGrainModel>> {
+    estimate_with_original(frame, None, chroma, modes)
+}
+
+/// Fits a film grain model from the extracted residual `original - frame`
+/// (using `frame` as the intensity bin signal) when `original` is `Some`, or
+/// directly from `frame` when `original` is `None`.
+#[cold]
+#[inline(never)]
+pub(crate) fn estimate_with_original(
+    frame: &SourceFrame,
+    original: Option<&SourceFrame>,
     chroma: PixelFormat,
     modes: GrainModes,
 ) -> Result<Option<FilmGrainModel>> {
@@ -196,6 +236,7 @@ pub(crate) fn estimate(
         usize::from(chroma.subsampling_x()),
         usize::from(chroma.subsampling_y()),
     );
+    let from_residual = original.is_some();
     let mut planes: Vec<PlaneNoise> = Vec::with_capacity(3);
     for (plane, (samples, size)) in frame.planes().iter().zip(sizes).enumerate() {
         let (block, luma) = match planes.first() {
@@ -205,7 +246,18 @@ pub(crate) fn estimate(
             ),
             None => ((BLOCK, BLOCK), None),
         };
-        let noise = plane_noise(samples, size.width(), block, grid, unit, luma);
+        let noise = match original {
+            Some(orig) => plane_noise_residual(
+                &orig.planes()[plane],
+                samples,
+                size.width(),
+                block,
+                grid,
+                unit,
+                luma,
+            ),
+            None => plane_noise(samples, size.width(), block, grid, unit, luma),
+        };
         debug_assert_eq!(plane, planes.len());
         planes.push(noise);
     }
@@ -221,7 +273,7 @@ pub(crate) fn estimate(
     let pad = chroma == PixelFormat::Yuv420 && noisy[1] != noisy[2];
     let fit = ar::fit(&planes, noisy, sub);
     let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad], modes);
-    let gains = ar::calibrate(&mut model, &fit, chroma, bit_depth)?;
+    let gains = ar::calibrate(&mut model, &fit, chroma, bit_depth, from_residual)?;
 
     let mut targets: [Vec<(u8, f64)>; 3] = Default::default();
     let mut chroma_blocks: [Vec<(f64, f64, f64)>; 3] = Default::default();
@@ -363,6 +415,85 @@ fn model_shape(lag: u8, points: [bool; 3], modes: GrainModes) -> FilmGrainModel 
     model
 }
 
+/// Fits a least-squares plane `(mean, slope_x, slope_y)` to a `block_w x
+/// block_h` block read via `at`.
+fn fit_plane(block_w: usize, block_h: usize, at: impl Fn(usize, usize) -> f64) -> (f64, f64, f64) {
+    let count = (block_w * block_h) as f64;
+    let center = |side: usize| (side as f64 - 1.0) / 2.0;
+    let (center_x, center_y) = (center(block_w), center(block_h));
+    let moment = |side: usize| count * (side * side - 1) as f64 / 12.0;
+    let (moment_x, moment_y) = (moment(block_w), moment(block_h));
+    let (mut sum, mut sum_x, mut sum_y) = (0.0, 0.0, 0.0);
+    for y in 0..block_h {
+        for x in 0..block_w {
+            let value = at(x, y);
+            sum += value;
+            sum_x += (x as f64 - center_x) * value;
+            sum_y += (y as f64 - center_y) * value;
+        }
+    }
+    (sum / count, sum_x / moment_x, sum_y / moment_y)
+}
+
+/// Computes the separable 3x3 Laplacian noise estimate and horizontal/vertical
+/// second-difference log anisotropy over a `block_w x block_h` block.
+fn block_lap_aniso(block_w: usize, block_h: usize, at: impl Fn(usize, usize) -> f64) -> (f64, f64) {
+    let (mut lap_e, mut dh_e, mut dv_e) = (0.0, 0.0, 0.0);
+    for y in 1..block_h - 1 {
+        for x in 1..block_w - 1 {
+            let v = at(x - 1, y - 1) - 2.0 * at(x, y - 1) + at(x + 1, y - 1) - 2.0 * at(x - 1, y)
+                + 4.0 * at(x, y)
+                - 2.0 * at(x + 1, y)
+                + at(x - 1, y + 1)
+                - 2.0 * at(x, y + 1)
+                + at(x + 1, y + 1);
+            lap_e += v * v;
+        }
+    }
+    for y in 0..block_h {
+        for x in 1..block_w - 1 {
+            let v = at(x - 1, y) - 2.0 * at(x, y) + at(x + 1, y);
+            dh_e += v * v;
+        }
+    }
+    for y in 1..block_h - 1 {
+        for x in 0..block_w {
+            let v = at(x, y - 1) - 2.0 * at(x, y) + at(x, y + 1);
+            dv_e += v * v;
+        }
+    }
+    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
+    let lap = (lap_e / lap_n).sqrt() / 6.0;
+    let dh = (dh_e / ((block_h * (block_w - 2)) as f64 * 6.0)).sqrt();
+    let dv = (dv_e / (((block_h - 2) * block_w) as f64 * 6.0)).sqrt();
+    let aniso = if dh > 0.0 && dv > 0.0 {
+        (dh / dv).ln()
+    } else {
+        0.0
+    };
+    (lap, aniso)
+}
+
+/// Divides each flat block's residual samples by its block standard deviation.
+fn normalize_flat_residuals(
+    residual: &mut [f32],
+    blocks: &[Block],
+    width: usize,
+    (block_w, block_h): (usize, usize),
+    cols: usize,
+) {
+    for (index, block) in blocks.iter().enumerate() {
+        if block.flat && block.sigma > 0.0 {
+            let (left, top) = (index % cols * block_w, index / cols * block_h);
+            for row in residual[top * width..].chunks_mut(width).take(block_h) {
+                for value in &mut row[left..left + block_w] {
+                    *value /= block.sigma as f32;
+                }
+            }
+        }
+    }
+}
+
 /// The block noise of a plane of row length `width`: each `block` of the
 /// `grid` minus its least-squares plane, with the flat blocks marked; a
 /// chroma plane passes the `luma` blocks.
@@ -377,25 +508,13 @@ fn plane_noise(
     let (block_w, block_h) = block;
     let (cols, rows) = grid;
     let count = (block_w * block_h) as f64;
-    let center = |side: usize| (side as f64 - 1.0) / 2.0;
-    let (center_x, center_y) = (center(block_w), center(block_h));
-    let moment = |side: usize| count * (side * side - 1) as f64 / 12.0;
-    let (moment_x, moment_y) = (moment(block_w), moment(block_h));
+    let (center_x, center_y) = ((block_w as f64 - 1.0) / 2.0, (block_h as f64 - 1.0) / 2.0);
     let mut residual = vec![0.0f32; samples.len()];
     let mut blocks = Vec::with_capacity(cols * rows);
     for top in (0..rows).map(|row| row * block_h) {
         for left in (0..cols).map(|col| col * block_w) {
             let at = |x: usize, y: usize| f64::from(samples[(top + y) * width + left + x]);
-            let (mut sum, mut sum_x, mut sum_y) = (0.0, 0.0, 0.0);
-            for y in 0..block_h {
-                for x in 0..block_w {
-                    let value = at(x, y);
-                    sum += value;
-                    sum_x += (x as f64 - center_x) * value;
-                    sum_y += (y as f64 - center_y) * value;
-                }
-            }
-            let (mean, slope_x, slope_y) = (sum / count, sum_x / moment_x, sum_y / moment_y);
+            let (mean, slope_x, slope_y) = fit_plane(block_w, block_h, at);
             let mut energy = 0.0;
             for y in 0..block_h {
                 for x in 0..block_w {
@@ -407,40 +526,7 @@ fn plane_noise(
                     energy += value * value;
                 }
             }
-            let (mut lap_e, mut dh_e, mut dv_e) = (0.0, 0.0, 0.0);
-            for y in 1..block_h - 1 {
-                for x in 1..block_w - 1 {
-                    let v = at(x - 1, y - 1) - 2.0 * at(x, y - 1) + at(x + 1, y - 1)
-                        - 2.0 * at(x - 1, y)
-                        + 4.0 * at(x, y)
-                        - 2.0 * at(x + 1, y)
-                        + at(x - 1, y + 1)
-                        - 2.0 * at(x, y + 1)
-                        + at(x + 1, y + 1);
-                    lap_e += v * v;
-                }
-            }
-            for y in 0..block_h {
-                for x in 1..block_w - 1 {
-                    let v = at(x - 1, y) - 2.0 * at(x, y) + at(x + 1, y);
-                    dh_e += v * v;
-                }
-            }
-            for y in 1..block_h - 1 {
-                for x in 0..block_w {
-                    let v = at(x, y - 1) - 2.0 * at(x, y) + at(x, y + 1);
-                    dv_e += v * v;
-                }
-            }
-            let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
-            let lap = (lap_e / lap_n).sqrt() / 6.0;
-            let dh = (dh_e / ((block_h * (block_w - 2)) as f64 * 6.0)).sqrt();
-            let dv = (dv_e / (((block_h - 2) * block_w) as f64 * 6.0)).sqrt();
-            let aniso = if dh > 0.0 && dv > 0.0 {
-                (dh / dv).ln()
-            } else {
-                0.0
-            };
+            let (lap, aniso) = block_lap_aniso(block_w, block_h, at);
             blocks.push(Block {
                 mean: mean / unit,
                 sigma: (energy / (count - 3.0)).sqrt(),
@@ -451,17 +537,8 @@ fn plane_noise(
         }
     }
     let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
-    mark_flat(&mut blocks, count - 3.0, lap_n, luma);
-    for (index, block) in blocks.iter().enumerate() {
-        if block.flat && block.sigma > 0.0 {
-            let (left, top) = (index % cols * block_w, index / cols * block_h);
-            for row in residual[top * width..].chunks_mut(width).take(block_h) {
-                for value in &mut row[left..left + block_w] {
-                    *value /= block.sigma as f32;
-                }
-            }
-        }
-    }
+    mark_flat(&mut blocks, count - 3.0, lap_n, luma, None);
+    normalize_flat_residuals(&mut residual, &blocks, width, block, cols);
     PlaneNoise {
         width,
         block,
@@ -469,6 +546,154 @@ fn plane_noise(
         blocks,
         residual,
     }
+}
+
+/// Block noise extracted directly from `source - denoised`, using `denoised`
+/// as the intensity bin signal and gating flat blocks by the denoised plane's
+/// own plane-fit residual so edge leakage is excluded.
+#[cold]
+#[inline(never)]
+fn plane_noise_residual(
+    source: &[u16],
+    denoised: &[u16],
+    width: usize,
+    block: (usize, usize),
+    grid: (usize, usize),
+    unit: f64,
+    luma: Option<&[Block]>,
+) -> PlaneNoise {
+    let (block_w, block_h) = block;
+    let (cols, rows) = grid;
+    let count = (block_w * block_h) as f64;
+    let (center_x, center_y) = ((block_w as f64 - 1.0) / 2.0, (block_h as f64 - 1.0) / 2.0);
+    let mut residual = vec![0.0f32; denoised.len()];
+    let mut blocks = Vec::with_capacity(cols * rows);
+    let mut denoised_sigmas = Vec::with_capacity(cols * rows);
+    for top in (0..rows).map(|row| row * block_h) {
+        for left in (0..cols).map(|col| col * block_w) {
+            let at_d = |x: usize, y: usize| f64::from(denoised[(top + y) * width + left + x]);
+            let (mean_d, slope_x, slope_y) = fit_plane(block_w, block_h, at_d);
+            let mut denoised_e = 0.0;
+            let mut r_sum = 0.0;
+            for y in 0..block_h {
+                for x in 0..block_w {
+                    let idx = (top + y) * width + left + x;
+                    let dv = f64::from(denoised[idx]);
+                    let d_res = dv
+                        - mean_d
+                        - slope_x * (x as f64 - center_x)
+                        - slope_y * (y as f64 - center_y);
+                    denoised_e += d_res * d_res;
+                    r_sum += f64::from(source[idx]) - dv;
+                }
+            }
+            denoised_sigmas.push((denoised_e / (count - 3.0)).sqrt());
+            let r_mean = r_sum / count;
+            let mut energy = 0.0;
+            for y in 0..block_h {
+                for x in 0..block_w {
+                    let idx = (top + y) * width + left + x;
+                    let value = f64::from(source[idx]) - f64::from(denoised[idx]) - r_mean;
+                    residual[idx] = value as f32;
+                    energy += value * value;
+                }
+            }
+            let at_r = |x: usize, y: usize| f64::from(residual[(top + y) * width + left + x]);
+            let (lap, aniso) = block_lap_aniso(block_w, block_h, at_r);
+            blocks.push(Block {
+                mean: mean_d / unit,
+                sigma: (energy / (count - 1.0)).sqrt(),
+                lap,
+                aniso,
+                flat: false,
+            });
+        }
+    }
+    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
+    let eligible = denoised_flat_mask(&denoised_sigmas, unit);
+    mark_flat(&mut blocks, count - 1.0, lap_n, luma, Some(&eligible));
+    normalize_flat_residuals(&mut residual, &blocks, width, block, cols);
+    PlaneNoise {
+        width,
+        block,
+        cols,
+        blocks,
+        residual,
+    }
+}
+
+/// Block noise of a flat calibration synthesis without plane subtraction
+/// (1-DOF block mean removed), matching [`plane_noise_residual`].
+#[cold]
+#[inline(never)]
+fn plane_noise_direct(
+    samples: &[u16],
+    width: usize,
+    block: (usize, usize),
+    grid: (usize, usize),
+    unit: f64,
+    luma: Option<&[Block]>,
+) -> PlaneNoise {
+    let (block_w, block_h) = block;
+    let (cols, rows) = grid;
+    let count = (block_w * block_h) as f64;
+    let mut residual = vec![0.0f32; samples.len()];
+    let mut blocks = Vec::with_capacity(cols * rows);
+    for top in (0..rows).map(|row| row * block_h) {
+        for left in (0..cols).map(|col| col * block_w) {
+            let mut sum = 0.0;
+            for y in 0..block_h {
+                for x in 0..block_w {
+                    sum += f64::from(samples[(top + y) * width + left + x]);
+                }
+            }
+            let mean = sum / count;
+            let mut energy = 0.0;
+            for y in 0..block_h {
+                for x in 0..block_w {
+                    let idx = (top + y) * width + left + x;
+                    let value = f64::from(samples[idx]) - mean;
+                    residual[idx] = value as f32;
+                    energy += value * value;
+                }
+            }
+            let at_r = |x: usize, y: usize| f64::from(residual[(top + y) * width + left + x]);
+            let (lap, aniso) = block_lap_aniso(block_w, block_h, at_r);
+            blocks.push(Block {
+                mean: mean / unit,
+                sigma: (energy / (count - 1.0)).sqrt(),
+                lap,
+                aniso,
+                flat: false,
+            });
+        }
+    }
+    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
+    mark_flat(&mut blocks, count - 1.0, lap_n, luma, None);
+    normalize_flat_residuals(&mut residual, &blocks, width, block, cols);
+    PlaneNoise {
+        width,
+        block,
+        cols,
+        blocks,
+        residual,
+    }
+}
+
+/// Marks blocks whose denoised plane-fit deviation stays within
+/// `max(DENOISED_FLAT_FLOOR * unit, DENOISED_FLAT_SPAN * anchor_median)`.
+fn denoised_flat_mask(sigmas: &[f64], unit: f64) -> Vec<bool> {
+    if sigmas.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = sigmas.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let anchor_len = (sorted.len() / ANCHOR_DIVISOR)
+        .max(MIN_BLOCKS)
+        .min(sorted.len());
+    let floor = sorted[anchor_len / 2];
+    let limit = (DENOISED_FLAT_FLOOR * unit).max(DENOISED_FLAT_SPAN * floor);
+    sigmas.iter().map(|&s| s <= limit).collect()
 }
 
 /// Marks the flat blocks of a plane.
@@ -480,16 +705,23 @@ fn plane_noise(
 /// [`MAX_LAP_SPAN`] of the floor are trimmed per intensity cell against the
 /// cell's lower-tail limit when the cell has at least [`MIN_BLOCKS`]
 /// candidates.
-fn mark_flat(blocks: &mut [Block], freedom: f64, lap_n: f64, luma: Option<&[Block]>) {
+fn mark_flat(
+    blocks: &mut [Block],
+    freedom: f64,
+    lap_n: f64,
+    luma: Option<&[Block]>,
+    eligible: Option<&[bool]>,
+) {
+    let allowed = |index: usize| eligible.is_none_or(|mask| mask[index]);
     let mut nonzero: Vec<usize> = blocks
         .iter()
         .enumerate()
-        .filter(|(_, block)| block.lap > 0.0 && block.sigma > 0.0)
+        .filter(|&(index, block)| allowed(index) && block.lap > 0.0 && block.sigma > 0.0)
         .map(|(index, _)| index)
         .collect();
     if nonzero.is_empty() {
-        for block in blocks {
-            block.flat = block.sigma == 0.0;
+        for (index, block) in blocks.iter_mut().enumerate() {
+            block.flat = allowed(index) && block.sigma == 0.0;
         }
         return;
     }
@@ -523,7 +755,11 @@ fn mark_flat(blocks: &mut [Block], freedom: f64, lap_n: f64, luma: Option<&[Bloc
 
     let candidates: Vec<bool> = blocks
         .iter()
-        .map(|block| {
+        .enumerate()
+        .map(|(index, block)| {
+            if !allowed(index) {
+                return false;
+            }
             if block.sigma == 0.0 {
                 return true;
             }

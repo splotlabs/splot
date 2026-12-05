@@ -2251,6 +2251,8 @@ mod filter_tiles;
 mod gdf;
 #[path = "intra_frame_gm_tests.rs"]
 mod gm;
+#[path = "intra_frame_grain_denoise_tests.rs"]
+mod grain_denoise_streams;
 #[path = "intra_frame_grain_tests.rs"]
 mod grain_streams;
 #[path = "intra_frame_grain_update_tests.rs"]
