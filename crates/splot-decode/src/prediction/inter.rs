@@ -337,8 +337,23 @@ fn decode_bridge_frame<T: ReconSample>(
     .ok_or(inter_allocation!("bridge temporal motion field"))?;
     let frame_cdfs =
         resolve_initial_frame_cdfs(&core, sequence, reference, Some(candidate), offset)?;
+    let partition = sequence
+        .partition
+        .ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
+    let frame_is_intra = core
+        .frame_is_intra
+        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
     let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
-    let frame = bridge::reconstruct(backend, &source, frame_size, visible, 0, offset)?;
+    let frame = bridge::reconstruct(
+        backend,
+        &source,
+        partition,
+        frame_is_intra,
+        frame_size,
+        visible,
+        0,
+        offset,
+    )?;
     products.frame_cdfs()?.reset_output_from(&frame_cdfs);
     let frame_cdfs = products.cdf_output()?;
     let (mi_rows, mi_cols) = segment_id_map_dimensions(&core)?;

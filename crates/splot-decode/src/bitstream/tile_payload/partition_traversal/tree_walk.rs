@@ -15,8 +15,8 @@ use super::{
     PartitionContextInput, PartitionDecisionMemo, PartitionTreeType, PartitionType,
     ROOT_HAS_CHROMA, SquareSplitContextInput, SymbolDecoder, TileIntraFactsState, TileMiSizeState,
     TileMiSizeStateError, TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
-    TilePartitionTraversalError, call_in_frame, checked_mul, child_calls_into, derive_memo_facts,
-    ensure_supported_traversal_frame, h_partition_midsize, partition_subsize,
+    TilePartitionTraversalError, call_in_frame, checked_mul, child_calls, child_calls_into,
+    derive_memo_facts, ensure_supported_traversal_frame, h_partition_midsize, partition_subsize,
     symbol_decoder_for_work_unit,
 };
 
@@ -717,6 +717,73 @@ impl TreeWalker<SymbolDecoder<'_>> {
         let cfl_allowed_in_sdp = self.sdp_state.record_partition(frame, node, partition);
         Ok((partition, node.with_cfl_allowed_in_sdp(cfl_allowed_in_sdp)))
     }
+}
+
+/// Visits every leaf block `(r, c, b_size)` of an all-`BRU_INACTIVE` bridge
+/// frame (AV2 § 5.20.2.1, § 5.20.3.1, § 5.20.5.2), applying boundary-implied
+/// splits on frame edges and `PARTITION_NONE` inside the frame.
+#[cold]
+#[inline(never)]
+pub(crate) fn visit_bridge_partition_leaves(
+    frame: &TilePartitionFrameFacts,
+    on_leaf: &mut dyn FnMut(usize, usize, BlockSize) -> crate::error::Result<()>,
+) -> crate::error::Result<()> {
+    let sb_size = frame.sb_size;
+    let sb_size4 = sb_size.num_4x4_wide();
+    let mut memo = PartitionDecisionMemo::default();
+    for sb_r in (0..frame.mi_rows).step_by(sb_size4) {
+        for sb_c in (0..frame.mi_cols).step_by(sb_size4) {
+            if sb_r + sb_size4 <= frame.mi_rows && sb_c + sb_size4 <= frame.mi_cols {
+                on_leaf(sb_r, sb_c, sb_size)?;
+            } else {
+                let root = TilePartitionCall::root(sb_r, sb_c, sb_size, ROOT_HAS_CHROMA);
+                visit_bridge_partition_node(
+                    frame,
+                    &mut memo,
+                    root,
+                    root.own_chroma_ref(),
+                    on_leaf,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn visit_bridge_partition_node(
+    frame: &TilePartitionFrameFacts,
+    memo: &mut PartitionDecisionMemo,
+    call: TilePartitionCall,
+    chroma_ref: ChromaRefGeometry,
+    on_leaf: &mut dyn FnMut(usize, usize, BlockSize) -> crate::error::Result<()>,
+) -> crate::error::Result<()> {
+    if !call_in_frame(frame, call) {
+        return Ok(());
+    }
+    let facts = memo
+        .facts_at(
+            call.b_size,
+            call.tree_type,
+            usize::from(call.flags),
+            Some([frame.mi_rows - call.r(), frame.mi_cols - call.c()]),
+            || partition_allowed_input(call, frame, None),
+        )
+        .map_err(|_| crate::error::DecodeHeaderStateError::InvalidInterPartitionState)?;
+    let partition = facts.unread_partition().unwrap_or(PartitionType::None);
+    if partition == PartitionType::None {
+        return on_leaf(call.r(), call.c(), call.b_size);
+    }
+    let sub_size = valid_subsize(partition, call.b_size)
+        .map_err(|_| crate::error::DecodeHeaderStateError::InvalidInterPartitionState)?;
+    let chroma_offset = updated_chroma_offset(call, partition, sub_size, frame);
+    let children = child_calls(call, chroma_ref, partition, sub_size, frame, chroma_offset)
+        .map_err(|_| crate::error::DecodeHeaderStateError::InvalidInterPartitionState)?;
+    for (&child, &inherited) in children.as_slice().iter().zip(children.chroma_refs()) {
+        visit_bridge_partition_node(frame, memo, child, inherited, on_leaf)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
