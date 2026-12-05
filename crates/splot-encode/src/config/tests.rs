@@ -267,7 +267,6 @@ fn resize_schedule_validates_bounds_and_incompatibilities() {
     assert_eq!(config.scheduled_dimensions(2), Some((80, 45)));
     assert_eq!(config.scheduled_dimensions(3), Some((160, 90)));
 
-    // first_pass_config clears resize_schedule so VBR two-pass still validates.
     let first = config.first_pass_config().unwrap();
     assert!(first.resize_schedule.is_empty());
     assert!(first.validate().is_ok());

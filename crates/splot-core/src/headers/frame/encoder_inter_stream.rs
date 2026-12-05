@@ -493,15 +493,15 @@ fn write_frame_size_with_refs(
     let mut found = false;
     for &slot in size_refs {
         let matches = ref_dims(refs, slot) == Some((frame_size.width, frame_size.height));
-        w.write_flag(matches)?; // found_ref
+        w.write_flag(matches)?;
         if matches {
             found = true;
             break;
         }
     }
     if !found {
-        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?; // frame_width_minus_1
-        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?;
+        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?;
     }
     Ok(())
 }

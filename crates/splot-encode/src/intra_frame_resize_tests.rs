@@ -54,11 +54,11 @@ fn moving_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
 }
 
 /// Encodes `frames` through `Encoder` and collects the Annex B temporal units.
-fn encode_units(config: &Config, frames: &[SourceFrame]) -> Vec<Vec<u8>> {
+fn encode_units(config: &Config, frames: Vec<SourceFrame>) -> Vec<Vec<u8>> {
     let mut encoder = Encoder::new(config.clone()).unwrap();
     let mut units = Vec::new();
     for frame in frames {
-        encoder.send_frame(frame.clone()).unwrap();
+        encoder.send_frame(frame).unwrap();
         while let Some(pkt) = encoder.receive_packet().unwrap() {
             units.push(pkt.data);
         }
@@ -70,13 +70,15 @@ fn encode_units(config: &Config, frames: &[SourceFrame]) -> Vec<Vec<u8>> {
     units
 }
 
+struct EncodedRun {
+    units: Vec<Vec<u8>>,
+    recons: Vec<Vec<u8>>,
+    dims: Vec<(u32, u32)>,
+}
+
 /// Encodes `frames` with `IntraFrameCoder` directly in IPPP coding order so we capture
 /// exact per-frame encoder reconstructions alongside the Annex B units.
-fn encode_ippp_with_recon(
-    config: &Config,
-    frames: &[SourceFrame],
-    qp: u16,
-) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(u32, u32)>) {
+fn encode_ippp_with_recon(config: &Config, frames: &[SourceFrame], qp: u16) -> EncodedRun {
     let [normal, screen] = config.validated_presets(|_, _| {}).unwrap();
     let mut coder =
         IntraFrameCoder::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
@@ -90,32 +92,38 @@ fn encode_ippp_with_recon(
         let [GopStep::Code(plan)] = steps.as_slice() else {
             panic!("expected single IPPP code step");
         };
-        let (w, h) = config
+        let (width, height) = config
             .scheduled_dimensions(idx as u64)
             .unwrap_or((config.width, config.height));
-        let coded_source = if (w, h) != (config.width, config.height) {
-            frame.resized_to(w, h, config).unwrap()
+        let resized;
+        let coded_source = if (width, height) != (config.width, config.height) {
+            resized = frame.resized_to(width, height, config).unwrap();
+            &resized
         } else {
-            frame.clone()
+            frame
         };
         let mut coded = coder
-            .encode_wave(&[(&coded_source, *plan, qp)])
+            .encode_wave(&[(coded_source, *plan, qp)])
             .unwrap()
             .pop()
             .unwrap();
         coder.commit(&mut coded).unwrap();
-        let [y, u, v] = &coded.recon;
+        let [plane_y, plane_u, plane_v] = &coded.recon;
         let recon_bytes = raw_bytes(
-            [y.as_slice(), u.as_slice(), v.as_slice()]
+            [plane_y.as_slice(), plane_u.as_slice(), plane_v.as_slice()]
                 .into_iter()
                 .filter(|p| !p.is_empty()),
             config.bit_depth,
         );
         units.push(coded.temporal_unit);
         recons.push(recon_bytes);
-        dims.push((w, h));
+        dims.push((width, height));
     }
-    (units, recons, dims)
+    EncodedRun {
+        units,
+        recons,
+        dims,
+    }
 }
 
 /// Parses every frame header in an IPPP Annex B stream and returns `(override_flag, frame_size)`.
@@ -232,10 +240,13 @@ fn resize_schedule_down_and_up_matches_splot_decode_with_all_filters() {
         schedule.clone(),
     );
     let frames = moving_frames(&config, 5);
-    let (units, recons, dims) = encode_ippp_with_recon(&config, &frames, 100);
+    let EncodedRun {
+        units,
+        recons,
+        dims,
+    } = encode_ippp_with_recon(&config, &frames, 100);
     let annexb: Vec<u8> = units.concat();
 
-    // Verify every coded frame header carries the exact scheduled size and override flag.
     let parsed = parsed_frame_sizes(&annexb);
     assert_eq!(parsed.len(), 5);
     for (i, ((flag, size), &d)) in parsed.iter().zip(&schedule).enumerate() {
@@ -245,7 +256,6 @@ fn resize_schedule_down_and_up_matches_splot_decode_with_all_filters() {
         assert_eq!(dims[i], (ew, eh));
     }
 
-    // Encoder reconstruction must match splot-decode bit-for-bit across all 5 frames.
     let expected: Vec<u8> = recons.concat();
     let decoded = decode(&annexb);
     assert_same_samples(&decoded, &expected, "8,12,16,12,8 all-filters 8-bit 4:2:0");
@@ -262,19 +272,13 @@ fn resize_schedule_shrunk_key_frame_matches_splot_decode() {
         schedule.clone(),
     );
     let frames = moving_frames(&config, 4);
-    let (units, recons, _) = encode_ippp_with_recon(&config, &frames, 100);
+    let EncodedRun { units, recons, .. } = encode_ippp_with_recon(&config, &frames, 100);
     let annexb: Vec<u8> = units.concat();
 
     let parsed = parsed_frame_sizes(&annexb);
-    assert_eq!(
-        parsed[0].0, true,
-        "key frame must set frame_size_override_flag"
-    );
+    assert!(parsed[0].0, "key frame must set frame_size_override_flag");
     assert_eq!(parsed[0].1, FrameSize::new(107, 96));
-    assert_eq!(
-        parsed[1].0, false,
-        "full-size inter frame clears override flag"
-    );
+    assert!(!parsed[1].0, "full-size inter frame clears override flag");
     assert_eq!(parsed[1].1, FrameSize::new(160, 144));
 
     let expected: Vec<u8> = recons.concat();
@@ -292,7 +296,7 @@ fn resize_schedule_10bit_and_444_match_splot_decode() {
         let schedule = vec![8, 12, 16, 12];
         let config = all_filters_config(128, 128, bit_depth, chroma, schedule);
         let frames = moving_frames(&config, 4);
-        let (units, recons, _) = encode_ippp_with_recon(&config, &frames, 110);
+        let EncodedRun { units, recons, .. } = encode_ippp_with_recon(&config, &frames, 110);
         let annexb: Vec<u8> = units.concat();
         let expected: Vec<u8> = recons.concat();
         let decoded = decode(&annexb);
@@ -310,13 +314,13 @@ fn resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
         rows_log2: 1,
     };
     base.resize_schedule = vec![8, 12, 16, 12, 8];
-    let frames = moving_frames(&base, 6);
 
     let mut outputs = Vec::new();
     for threads in [1usize, 2, 8] {
         let mut cfg = base.clone();
         cfg.threads = ThreadCount::from(threads);
-        let annexb: Vec<u8> = encode_units(&cfg, &frames).concat();
+        let frames = moving_frames(&cfg, 6);
+        let annexb: Vec<u8> = encode_units(&cfg, frames).concat();
         outputs.push(annexb);
     }
     assert_eq!(
@@ -327,7 +331,6 @@ fn resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
         outputs[0], outputs[2],
         "1 vs 8 threads must be byte-identical"
     );
-    // Also verify the mini-GOP stream decodes cleanly in splot-decode.
     let decoded = decode(&outputs[0]);
     assert!(!decoded.is_empty());
 }
@@ -368,7 +371,11 @@ fn resize_schedule_matches_avm_decoder_bit_for_bit() {
         let count = schedule.len();
         let config = all_filters_config(w, h, bit_depth, chroma, schedule);
         let frames = moving_frames(&config, count);
-        let (units, recons, dims) = encode_ippp_with_recon(&config, &frames, 100);
+        let EncodedRun {
+            units,
+            recons,
+            dims,
+        } = encode_ippp_with_recon(&config, &frames, 100);
         let annexb: Vec<u8> = units.concat();
         let splot_raw = decode(&annexb);
         let avm_frames =
@@ -382,13 +389,12 @@ fn resize_schedule_matches_avm_decoder_bit_for_bit() {
         }
     }
 
-    // Also test full Encoder (with mini-GOP reordering & show-existing frames) vs avmdec.
     let mut gop_cfg = Config::new(160, 144);
     gop_cfg.preset = Preset::new(6).unwrap();
     gop_cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
     gop_cfg.resize_schedule = vec![8, 12, 16, 12, 8];
     let gop_frames = moving_frames(&gop_cfg, 6);
-    let gop_units = encode_units(&gop_cfg, &gop_frames);
+    let gop_units = encode_units(&gop_cfg, gop_frames);
     let gop_annexb: Vec<u8> = gop_units.concat();
     let gop_splot = decode(&gop_annexb);
     let gop_dims: Vec<(u32, u32)> = (0..6u64)

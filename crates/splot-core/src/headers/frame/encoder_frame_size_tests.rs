@@ -117,7 +117,6 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
     assert_eq!(hidden.frame_size_override_flag, Some(true));
     assert_eq!(hidden.frame_size, Some(small));
 
-    // Equal to sequence max clears frame_size_override_flag.
     let full = build_key_frame_header(
         &view,
         80,
@@ -133,7 +132,6 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
     assert_eq!(full.frame_size_override_flag, Some(false));
     assert_eq!(full.frame_size, Some(FrameSize::new(256, 192)));
 
-    // Intra-only and open-loop key headers also round-trip frame_size_override_flag = 1.
     let mut slots = TestSlots::new();
     slots.set(0, 0, 256, 192, 0);
     let refs = slots.view();
@@ -240,8 +238,6 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
     .unwrap();
     let view = CoreSeqView::from_sequence(&seq).unwrap();
     let mut slots = TestSlots::new();
-    // All three sizes share the same 2x2 64-SB grid so tile_params() has identical width.
-    // Same area floor_log2 (13) so § 7.7 ranks purely by recency: slot 2, slot 1, slot 0.
     slots.set(0, 0, 120, 120, 0);
     slots.set(1, 1, 112, 112, 1);
     slots.set(2, 2, 104, 104, 2);
@@ -267,7 +263,6 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
         .unwrap()
     };
 
-    // Inspect the actual § 7.7 ranking so ref0 and ref1 hits are proven by rank order.
     let miss = build(FrameSize::new(96, 96), None);
     let ranked = miss.core.inter.as_ref().unwrap().ref_frame_idx.as_slice();
     let ref_size = |idx: usize| {
@@ -286,8 +281,6 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
         assert_eq!(hdr.core.frame_size, Some(expected));
         assert_eq!(hdr.core.consumed_bits, hdr.bits.num_frame_header_bits());
     }
-    // `found_ref = 1` on ref 0 takes 1 bit; on ref 1 takes 2 bits; miss takes
-    // `NumTotalRefs` zero bits plus `frame_width_bits + frame_height_bits`.
     let nrefs = ranked.len() as u64;
     let size_bits = u64::from(view.frame_width_bits + view.frame_height_bits);
     assert_eq!(
@@ -299,7 +292,6 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
         (nrefs - 1) + size_bits
     );
 
-    // Explicit reference map also round-trips found_ref hit and miss.
     let exp_hit = build(s0, Some(2));
     let exp_miss = build(FrameSize::new(96, 96), Some(2));
     assert_eq!(exp_hit.core.frame_size, Some(s0));
@@ -309,7 +301,6 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
         1 + size_bits
     );
 
-    // Truncating the encoded OBU header before the explicit frame size fails cleanly (EOF).
     let obu = encode_inter_frame_obu(&miss, &[&[0x80]], 1).unwrap();
     let payload = parse_annex_b_obus_partial(&obu).obus[0].payload;
     for cut in 1..payload.len().min(8) {
@@ -333,7 +324,6 @@ fn inter_frame_drops_references_outside_scale_bounds() {
         build_encoder_sequence_header(&seq_params(256, 192, EncoderToolFlags::default())).unwrap();
     let view = CoreSeqView::from_sequence(&seq).unwrap();
     let mut slots = TestSlots::new();
-    // Slot 0 is 256x192 (violates 2 * 96 < 256); slot 1 is 160x120 (valid for 96x72).
     slots.set(0, 0, 256, 192, 0);
     slots.set(1, 1, 160, 120, 1);
     let refs = slots.view();
@@ -357,7 +347,6 @@ fn inter_frame_drops_references_outside_scale_bounds() {
     let inter = hdr.core.inter.as_ref().unwrap();
     assert_eq!(inter.ref_frame_idx.as_slice(), &[1]);
 
-    // When NO reference satisfies 2 * FrameWidth >= RefFrameWidth, the builder fails.
     let mut only_large = TestSlots::new();
     only_large.set(0, 0, 256, 192, 0);
     assert!(

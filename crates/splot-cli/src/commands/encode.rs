@@ -740,7 +740,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.disable_loopfilters_across_tiles = args.disable_loopfilters_across_tiles;
     config.keyint = args.keyint;
     config.resize_denominator = args.resize_denominator;
-    config.resize_schedule = args.resize_schedule.clone();
+    config.resize_schedule.clone_from(&args.resize_schedule);
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
     config.embedded_layers = args.embedded_layers;

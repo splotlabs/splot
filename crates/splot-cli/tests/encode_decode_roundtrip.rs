@@ -543,14 +543,12 @@ fn resize_schedule_clips_validate_and_decode_at_scheduled_sizes() {
         "8,12,16,12,8",
     ]);
     assert!(encode.status.success(), "{encode:?}");
-    // IVF header keeps sequence max dimensions (72x24).
     let header = std::fs::read(&ivf).unwrap();
     assert_eq!(header[12..16], [72, 0, 24, 0]);
     let validate = splot(&["validate", "--strict", ivf_s]);
     assert!(validate.status.success(), "{validate:?}");
     let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
     assert!(decode.status.success(), "{decode:?}");
-    // 72x24 (D=8), 48x16 (D=12), 36x12 (D=16), 48x16 (D=12), 72x24 (D=8) in 4:2:0 8-bit.
     let frame_bytes = |w: usize, h: usize| w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
     let expected_len = frame_bytes(72, 24)
         + frame_bytes(48, 16)
@@ -559,7 +557,6 @@ fn resize_schedule_clips_validate_and_decode_at_scheduled_sizes() {
         + frame_bytes(72, 24);
     assert_eq!(std::fs::read(&raw).unwrap().len(), expected_len);
 
-    // Invalid schedule denominators or combining with --resize-denominator fail cleanly.
     for bad_args in [
         &["encode", input_s, "-o", ivf_s, "--resize-schedule", "7"][..],
         &["encode", input_s, "-o", ivf_s, "--resize-schedule", "8,17"][..],
