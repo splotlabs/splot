@@ -447,10 +447,11 @@ fn prediction_sse(
     Ok(Some(sse))
 }
 
-/// Chooses `opfl_refine_type` (§ 5.18.3.2) for an eligible inter frame by probing
-/// sampled bidirectional compound blocks with and without optical flow against `source`
-/// and comparing the rate-distortion cost of `REFINE_NONE`, `REFINE_SWITCHABLE`, and
-/// `REFINE_ALL`.
+/// Chooses `opfl_refine_type` (§ 5.18.3.2) for an eligible inter frame with a
+/// frame-level probe heuristic: samples bidirectional `NEW_NEWMV` blocks that
+/// read `use_optflow` with and without optical flow against `source`, and
+/// compares `RdCost` across `REFINE_NONE`, `REFINE_SWITCHABLE` (estimating one
+/// `use_optflow` bit per probed block), and `REFINE_ALL`.
 #[cold]
 #[inline(never)]
 pub(crate) fn choose_opfl_refine_type(
@@ -459,7 +460,7 @@ pub(crate) fn choose_opfl_refine_type(
     references: &EncoderReferences,
     source: &SourceFrame,
     (chroma, bit_depth, qindex): (PixelFormat, BitDepth, u32),
-    (preset, context): (&PresetParams, PresetContext),
+    (preset, context, cancel): (&PresetParams, PresetContext, &crate::cancel::CancelToken),
 ) -> crate::Result<u8> {
     if core.frame_type == Some(FrameType::Switch)
         || core.inter.is_none()
@@ -478,12 +479,9 @@ pub(crate) fn choose_opfl_refine_type(
     let mut switch_sse = 0u64;
     let mut probed = 0u32;
     let mut chosen_pair = None;
-    let mut no_pair = false;
     let mut nodes = Vec::new();
     for tile in 0..tile_count(core) {
-        if no_pair {
-            break;
-        }
+        cancel.check()?;
         let mut writer = KeyFrameTileWriter::with_start(sequence, core, references, &initial, tile)
             .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
@@ -512,12 +510,15 @@ pub(crate) fn choose_opfl_refine_type(
         };
         writer
             .probe_superblocks(|syntax, root| {
-                if no_pair {
+                if cancel.is_cancelled() {
                     return Ok(());
                 }
                 nodes.clear();
                 collect_probe_nodes(syntax, root, (mi_rows, mi_cols, probe4, step4), &mut nodes)?;
                 for &node in &nodes {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
                     let leaf = syntax.leaf(node)?;
                     if !syntax.compound_allowed(&leaf) {
                         continue;
@@ -526,8 +527,7 @@ pub(crate) fn choose_opfl_refine_type(
                         pair
                     } else {
                         let Some(found) = first_opfl_pair(syntax, &leaf)? else {
-                            no_pair = true;
-                            return Ok(());
+                            continue;
                         };
                         chosen_pair = Some(found);
                         found
@@ -553,6 +553,15 @@ pub(crate) fn choose_opfl_refine_type(
                     else {
                         continue;
                     };
+                    if !codable(
+                        syntax
+                            .compound_refinements(&leaf, plain)
+                            .map_err(Into::into),
+                    )?
+                    .is_some_and(|(reads_optflow, ..)| reads_optflow)
+                    {
+                        continue;
+                    }
                     let refined = CompoundModes {
                         optflow: true,
                         ..plain
@@ -570,6 +579,7 @@ pub(crate) fn choose_opfl_refine_type(
                 Ok(())
             })
             .map_err(coding("OPFL refine choice"))?;
+        cancel.check()?;
     }
     if probed == 0 {
         return Ok(REFINE_NONE);

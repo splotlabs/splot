@@ -1056,7 +1056,10 @@ impl IntraFrameCoder {
                 tools,
             )?;
             if !self.references.tip_pair_available(&probe) {
-                (tools.2.3, tools.2.5) = (None, 0);
+                tools.2.3 = None;
+                if !self.preset.opfl_refine_choose {
+                    tools.2.5 = gop::REFINE_NONE;
+                }
             } else if crate::resize::any_ref_scaled(&probe, &self.references.header_view()) {
                 tools.2.3 = None;
             } else if tools.2.3.is_some() && self.preset.tip >= 2 && !self.params.tools.tip_refinemv
@@ -1070,7 +1073,7 @@ impl IntraFrameCoder {
                     &self.references,
                     source,
                     (self.chroma, self.bit_depth, qindex),
-                    (&self.preset, context),
+                    (&self.preset, context, &self.cancel),
                 )?;
             }
         }
