@@ -41,6 +41,8 @@ const MAX_LEVEL: usize = 2;
 const EDGE: usize = 80;
 /// Full samples, in `1/8` units.
 const FULL: i32 = 8;
+/// `1 << SCALE_SUBPEL_BITS`: unscaled § 7.13.3.18 step per sample.
+const SCALE_ONE: i32 = 1 << 10;
 /// The eight neighbours of a sub-pixel refinement step, `(row, col)`.
 pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
     (-1, -1),
@@ -132,21 +134,30 @@ impl MotionSearch {
         if syntax.reference_count() == 0 {
             return Ok(None);
         }
+        let (luma, stride, width, height) = source.luma();
+        let (vis_w, vis_h) = source.visible_luma()?;
         let mut references = Vec::with_capacity(syntax.reference_count());
         for ref_frame in 0..syntax.reference_count() {
             let base = syntax.with_luma_subpel(
                 ref_frame,
                 (0, 0, 8, 8),
                 (MotionVector::default(), InterpolationFilter::EightTap),
-                |view: &ReferencePlaneView<'_, u16>, _| {
-                    Plane::build(view.width(), view.height(), EDGE, |y, row| {
-                        row.copy_from_slice(view.row(y));
-                    })
+                |view: &ReferencePlaneView<'_, u16>, params| {
+                    if params.step_x == SCALE_ONE
+                        && params.step_y == SCALE_ONE
+                        && view.width() >= vis_w
+                        && view.height() >= vis_h
+                    {
+                        Ok(Plane::build(view.width(), view.height(), EDGE, |y, row| {
+                            row.copy_from_slice(view.row(y));
+                        }))
+                    } else {
+                        resample_scaled_reference(view, params, (vis_w, vis_h))
+                    }
                 },
-            )?;
+            )??;
             references.push(pyramid(base));
         }
-        let (luma, stride, width, height) = source.luma();
         let mv_step = syntax.mv_step().unsigned_abs();
         let source = pyramid(Plane::build(width, height, 0, |y, row| {
             row.copy_from_slice(&luma[y * stride..][..width]);
@@ -474,6 +485,55 @@ fn predicts_alone(
             .iter()
             .filter_map(|field| leaf_view(field.as_ref()?, block))
             .any(|leaf| u64::from(leaf.sad) * 16 <= threshold * u64::from(leaf.samples))
+}
+
+/// Resamples a differently sized reference luma plane to the current frame's
+/// coded size using the § 7.13.3.18 stepped convolution at zero MV so coarse
+/// pyramid search operates in current-frame coordinates.
+#[cold]
+#[inline(never)]
+fn resample_scaled_reference(
+    view: &ReferencePlaneView<'_, u16>,
+    base: &splot_recon::SubpelPredictParams,
+    (width, height): (usize, usize),
+) -> Result<Plane<u16>> {
+    const TILE: usize = 64;
+    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
+        context: "SIMD backend",
+    })?;
+    let mut out = vec![0u16; width * height];
+    for y in (0..height).step_by(TILE) {
+        for x in (0..width).step_by(TILE) {
+            let start_x = i64::from(base.start_x) + x as i64 * i64::from(base.step_x);
+            let start_y = i64::from(base.start_y) + y as i64 * i64::from(base.step_y);
+            let params = splot_recon::SubpelPredictParams {
+                interp: InterpolationFilter::EightTap,
+                w: TILE.min(width - x),
+                h: TILE.min(height - y),
+                start_x: i32::try_from(start_x).map_err(|_| {
+                    splot_recon::ReconError::ArithmeticOverflow {
+                        context: "scaled reference x",
+                    }
+                })?,
+                start_y: i32::try_from(start_y).map_err(|_| {
+                    splot_recon::ReconError::ArithmeticOverflow {
+                        context: "scaled reference y",
+                    }
+                })?,
+                ..*base
+            };
+            subpel_predict_block_strided_into_with(
+                backend,
+                view,
+                &params,
+                &mut out[y * width + x..],
+                width,
+            )?;
+        }
+    }
+    Ok(Plane::build(width, height, EDGE, |y, row| {
+        row.copy_from_slice(&out[y * width..][..width]);
+    }))
 }
 
 /// The decoder's row-major luma prediction of `block` from list reference

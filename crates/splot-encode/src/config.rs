@@ -245,6 +245,11 @@ pub struct Config {
     /// input size per axis, `9..=16`; `None` codes the input size. AV2 has no
     /// superres, so the stream decodes to the coded size.
     pub resize_denominator: Option<u8>,
+    /// Per-frame resize schedule: denominators in `8..=16` cycling by display
+    /// frame index (`8` = full sequence maximum size, `9..=16` = `8 / D` per
+    /// axis via `frame_size_override_flag` and scaled references, § 5.18.4,
+    /// § 7.13.3.17). Empty (the default) disables per-frame resize.
+    pub resize_schedule: Vec<u8>,
     /// Cropping window, in luma samples of the coded frame (after
     /// [`Self::resize_denominator`]): the stream codes it in the sequence
     /// header (§ 5.4.1) and decodes to the window (§ 5.18.4.4). `None`, the
@@ -378,6 +383,11 @@ impl Config {
     /// of the § 7.13.3.18 resampler.
     pub const RESIZE_DENOMINATORS: core::ops::RangeInclusive<u8> = 9..=16;
 
+    /// The `resize_schedule` denominator range: `8` keeps the sequence maximum
+    /// size and `9..=16` scales each axis to `8 / D`, keeping every pair of
+    /// frames within the AV2 § 6.17.2 2x reference-scaling bound.
+    pub const RESIZE_SCHEDULE_DENOMINATORS: core::ops::RangeInclusive<u8> = 8..=16;
+
     /// The preset overrides of [`Self::fast_decode`]: 64x64 superblocks, no
     /// Wiener-NS or GDF, and at most two CDEF strength sets.
     pub const FAST_DECODE: [(&str, &str); 5] = [
@@ -411,6 +421,7 @@ impl Config {
             disable_loopfilters_across_tiles: false,
             keyint: Self::DEFAULT_KEYINT,
             resize_denominator: None,
+            resize_schedule: Vec::new(),
             crop: None,
             profile: None,
             level: Some(LevelIdx::from_bits(31)),
@@ -475,6 +486,7 @@ impl Config {
             (self.film_grain, "film grain"),
             (self.denoise_noise_level > 0, "denoise_noise_level"),
             (self.resize_denominator.is_some(), "resize"),
+            (!self.resize_schedule.is_empty(), "resize_schedule"),
         ];
         if let Some(&(_, what)) = lossless_refused
             .iter()
@@ -554,6 +566,34 @@ impl Config {
             && !Self::RESIZE_DENOMINATORS.contains(&denominator)
         {
             return Err(Error::InvalidResize { denominator });
+        }
+        if !self.resize_schedule.is_empty() {
+            if let Some(&denominator) = self
+                .resize_schedule
+                .iter()
+                .find(|d| !Self::RESIZE_SCHEDULE_DENOMINATORS.contains(d))
+            {
+                return Err(Error::InvalidResizeSchedule { denominator });
+            }
+            if self.single_picture {
+                return Err(Error::SinglePictureWith {
+                    what: "resize_schedule (frame_size_override_flag is inferred 0, § 5.18.2)"
+                        .to_owned(),
+                });
+            }
+            if self.resize_denominator.is_some() {
+                return Err(Error::ResizeScheduleWith {
+                    what: "resize_denominator",
+                });
+            }
+            if self.crop.is_some() {
+                return Err(Error::ResizeScheduleWith { what: "crop" });
+            }
+            if matches!(self.tiles, TileLayout::Explicit { .. }) {
+                return Err(Error::ResizeScheduleWith {
+                    what: "explicit tile layout",
+                });
+            }
         }
         let chroma = ChromaFormatIdc::try_new(u32::from(self.chroma.chroma_format_idc()));
         if let Some(window) = self.crop {
@@ -761,6 +801,8 @@ impl Config {
             "sef_repeat"
         } else if rows.iter().any(|row| row.max_tlayer_id > 0) {
             "max_tlayer_id"
+        } else if !self.resize_schedule.is_empty() {
+            "resize_schedule"
         } else if rows.iter().any(|row| row.num_ref_frames == 1) {
             "num_ref_frames=1 (disjoint layer pools require at least 2 slots)"
         } else {
@@ -783,6 +825,7 @@ impl Config {
             width,
             height,
             resize_denominator: None,
+            resize_schedule: Vec::new(),
             ..self.clone()
         })
     }
@@ -791,12 +834,21 @@ impl Config {
         let denominator = self
             .resize_denominator
             .filter(|value| Self::RESIZE_DENOMINATORS.contains(value))?;
-        let scale = |value: u32| {
-            let scaled =
-                (u64::from(value) * 8 + u64::from(denominator / 2)) / u64::from(denominator);
-            u32::try_from(scaled).unwrap_or(value).max(1)
-        };
-        Some((scale(self.width), scale(self.height)))
+        Some(scale_dimensions(self.width, self.height, denominator))
+    }
+
+    /// Coded luma dimensions `(width, height)` for display frame `display_index`
+    /// under [`Self::resize_schedule`], or `None` when per-frame resize is off.
+    pub(crate) fn scheduled_dimensions(&self, display_index: u64) -> Option<(u32, u32)> {
+        if self.resize_schedule.is_empty() {
+            return None;
+        }
+        let idx = usize::try_from(display_index % self.resize_schedule.len() as u64).ok()?;
+        Some(scale_dimensions(
+            self.width,
+            self.height,
+            self.resize_schedule[idx],
+        ))
     }
 
     /// The constant qindex of [`Self::first_pass_config`].
@@ -815,6 +867,7 @@ impl Config {
         let params = self.override_preset(self.preset.params())?;
         let mut first = self.clone();
         first.resize_denominator = Some(16);
+        first.resize_schedule.clear();
         first.rate_control = RateControlMode::ConstantQp {
             qp: Self::FIRST_PASS_QP,
         };
@@ -901,6 +954,19 @@ impl Config {
             None => read(&[luma]),
         })
     }
+}
+
+/// Scales `(width, height)` by `8 / denominator` (rounded, at least 1 per axis).
+/// A denominator of `8` returns `(width, height)` unchanged.
+pub(crate) fn scale_dimensions(width: u32, height: u32, denominator: u8) -> (u32, u32) {
+    if denominator == 8 {
+        return (width, height);
+    }
+    let scale = |value: u32| {
+        let scaled = (u64::from(value) * 8 + u64::from(denominator / 2)) / u64::from(denominator);
+        u32::try_from(scaled).unwrap_or(value).max(1)
+    };
+    (scale(width), scale(height))
 }
 
 #[cfg(test)]

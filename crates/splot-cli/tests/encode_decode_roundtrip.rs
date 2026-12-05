@@ -523,6 +523,65 @@ fn resized_clips_code_and_decode_at_the_scaled_size() {
     }
 }
 
+#[test]
+fn resize_schedule_clips_validate_and_decode_at_scheduled_sizes() {
+    let (y4m, _) = synthetic_y4m(8, YUV420, 5);
+    let input = temp_input("y4m", &y4m);
+    let ivf = temp_output("ivf");
+    let raw = temp_output("yuv");
+    let (input_s, ivf_s, raw_s) = (
+        input.to_str().unwrap(),
+        ivf.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    );
+    let encode = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--resize-schedule",
+        "8,12,16,12,8",
+    ]);
+    assert!(encode.status.success(), "{encode:?}");
+    // IVF header keeps sequence max dimensions (72x24).
+    let header = std::fs::read(&ivf).unwrap();
+    assert_eq!(header[12..16], [72, 0, 24, 0]);
+    let validate = splot(&["validate", "--strict", ivf_s]);
+    assert!(validate.status.success(), "{validate:?}");
+    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
+    assert!(decode.status.success(), "{decode:?}");
+    // 72x24 (D=8), 48x16 (D=12), 36x12 (D=16), 48x16 (D=12), 72x24 (D=8) in 4:2:0 8-bit.
+    let frame_bytes = |w: usize, h: usize| w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
+    let expected_len = frame_bytes(72, 24)
+        + frame_bytes(48, 16)
+        + frame_bytes(36, 12)
+        + frame_bytes(48, 16)
+        + frame_bytes(72, 24);
+    assert_eq!(std::fs::read(&raw).unwrap().len(), expected_len);
+
+    // Invalid schedule denominators or combining with --resize-denominator fail cleanly.
+    for bad_args in [
+        &["encode", input_s, "-o", ivf_s, "--resize-schedule", "7"][..],
+        &["encode", input_s, "-o", ivf_s, "--resize-schedule", "8,17"][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_s,
+            "--resize-schedule",
+            "8,12",
+            "--resize-denominator",
+            "12",
+        ][..],
+    ] {
+        let bad = splot(bad_args);
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    }
+    for path in [input, ivf, raw] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// `--crop 2,5,2,4` codes the 72x24 clip with a cropping window: the IVF
 /// header keeps the coded size, the validated stream decodes to the 65x18
 /// window, and a window larger than the frame or an odd 4:2:0 left offset

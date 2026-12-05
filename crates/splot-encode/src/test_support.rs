@@ -137,6 +137,51 @@ pub(crate) fn avm_decode_with_args(
     std::fs::read(&output).unwrap()
 }
 
+/// Decodes a variable-frame-size stream with AVM (`--rawvideo --output-bit-depth=N`,
+/// never passing `-S`) and splits the raw output according to each frame's coded
+/// `(width, height)` in display order.
+pub(crate) fn avm_decode_variable_sizes(
+    avmdec: &Path,
+    units: &[Vec<u8>],
+    max_size: (u32, u32),
+    frame_sizes: &[(u32, u32)],
+    chroma: splot_recon::PixelFormat,
+    bit_depth: BitDepth,
+    name: &str,
+) -> Vec<Vec<u8>> {
+    let raw = avm_decode(avmdec, units, max_size, bit_depth, name);
+    let sample_bytes = match bit_depth {
+        BitDepth::Eight => 1usize,
+        BitDepth::Ten => 2usize,
+    };
+    let mut frames = Vec::with_capacity(frame_sizes.len());
+    let mut offset = 0usize;
+    for &(w, h) in frame_sizes {
+        let luma = splot_recon::PlaneSize::new(w as usize, h as usize).unwrap();
+        let luma_samples = luma.width() * luma.height();
+        let chroma_samples = chroma
+            .chroma_size(luma)
+            .unwrap()
+            .map_or(0, |c| 2 * c.width() * c.height());
+        let frame_bytes = (luma_samples + chroma_samples) * sample_bytes;
+        assert!(
+            offset + frame_bytes <= raw.len(),
+            "{name}: avmdec output too short ({} bytes, need {} for frame {w}x{h})",
+            raw.len(),
+            offset + frame_bytes
+        );
+        frames.push(raw[offset..offset + frame_bytes].to_vec());
+        offset += frame_bytes;
+    }
+    assert_eq!(
+        offset,
+        raw.len(),
+        "{name}: avmdec output length mismatch (consumed {offset}, total {})",
+        raw.len()
+    );
+    frames
+}
+
 /// An empty reference buffer for the key frames of `seq`.
 pub(crate) fn refs_for(
     seq: &splot_core::headers::sequence::SequenceHeader,

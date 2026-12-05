@@ -4,6 +4,10 @@
 //! Fixed-ratio resize of source frames before coding. The resampler is the
 //! § 7.13.3.18 stepped `EIGHTTAP_SMOOTH` convolution of scaled references.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use splot_core::headers::frame::{FrameReferenceStateView, FrameSize, InterControl};
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSize, ReferencePlaneView, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
@@ -12,6 +16,11 @@ use splot_recon::{
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
+use crate::global_motion::GlobalModels;
+use crate::gop::{GopFrame, GopStep};
+use crate::hme::FrameMotion;
+use crate::intra_frame::reference_pairs;
+use crate::lookahead::OpenLoopMotion;
 
 /// Output tile side of one convolution call; at most the 256-sample block limit.
 const TILE: usize = 64;
@@ -33,6 +42,162 @@ impl SourceFrame {
             *out = resample(samples, from, size, self.bit_depth())?;
         }
         Self::new(config, self.pts(), planes)
+    }
+
+    /// Resamples the frame to coded luma size `(width, height)` for per-frame
+    /// resize, preserving its format, bit depth, and pts.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resized_to(&self, width: u32, height: u32, config: &Config) -> Result<Self> {
+        let mut target = Config::new(width, height);
+        target.bit_depth = config.bit_depth;
+        target.chroma = config.chroma;
+        self.resized(&target)
+    }
+}
+
+/// Returns `Some(FrameSize)` when `source` differs from the sequence maximum
+/// `(max_width, max_height)`, else `None`.
+pub(crate) fn frame_size_override(
+    source: &SourceFrame,
+    (max_width, max_height): (u32, u32),
+) -> Option<FrameSize> {
+    let luma = source.plane_sizes()[0];
+    let (w, h) = (luma.width() as u32, luma.height() as u32);
+    (w != max_width || h != max_height).then_some(FrameSize::new(w, h))
+}
+
+/// Whether reference `slot` in `refs` has stored dimensions equal to `(width, height)`.
+pub(crate) fn ref_slot_matches_size(
+    refs: &FrameReferenceStateView<'_>,
+    slot: u32,
+    (width, height): (u32, u32),
+) -> bool {
+    let idx = slot as usize;
+    refs.ref_frame_width.and_then(|w| w.get(idx)).copied() == Some(width)
+        && refs.ref_frame_height.and_then(|h| h.get(idx)).copied() == Some(height)
+}
+
+/// Whether any reference of `core` has stored dimensions different from
+/// `core.frame_size`.
+pub(crate) fn any_ref_scaled(
+    core: &splot_core::headers::frame::FrameHeaderCore,
+    refs: &FrameReferenceStateView<'_>,
+) -> bool {
+    let (Some(size), Some(inter)) = (core.frame_size, core.inter.as_ref()) else {
+        return false;
+    };
+    inter
+        .ref_frame_idx
+        .iter()
+        .any(|&slot| !ref_slot_matches_size(refs, slot, (size.width, size.height)))
+}
+
+/// Fills `dst` with lookahead global motion models for references whose stored
+/// dimensions match the sequence maximum `max_size`.
+pub(crate) fn fill_unscaled_global_models(
+    dst: &mut [Option<[i32; 6]>],
+    plan: &GopFrame,
+    inter: Option<&InterControl>,
+    refs: &FrameReferenceStateView<'_>,
+    models: &GlobalModels,
+    max_size: (u32, u32),
+) {
+    let Some(inter) = inter else {
+        return;
+    };
+    for ((model, pair), &slot) in dst
+        .iter_mut()
+        .zip(reference_pairs(plan, &inter.order_hints))
+        .zip(&inter.ref_frame_idx)
+    {
+        *model = pair
+            .filter(|_| ref_slot_matches_size(refs, slot, max_size))
+            .and_then(|pair| models.get(&pair))
+            .copied();
+    }
+}
+
+/// Collects lookahead open-loop motion fields for references whose stored
+/// dimensions match the sequence maximum `max_size`.
+pub(crate) fn collect_unscaled_open_loop(
+    plan: &GopFrame,
+    inter: &InterControl,
+    refs: &FrameReferenceStateView<'_>,
+    open_loop: &OpenLoopMotion,
+    max_size: (u32, u32),
+) -> Vec<Option<Arc<FrameMotion>>> {
+    reference_pairs(plan, &inter.order_hints)
+        .zip(&inter.ref_frame_idx)
+        .map(|(pair, &slot)| {
+            pair.filter(|_| ref_slot_matches_size(refs, slot, max_size))
+                .and_then(|pair| open_loop.get(&pair).cloned())
+        })
+        .collect()
+}
+
+/// Per-wave resized source frames for [`Config::resize_schedule`]. Empty when
+/// per-frame resize is disabled.
+#[derive(Default)]
+pub(crate) struct WaveResized {
+    raw: BTreeMap<u64, SourceFrame>,
+    originals: BTreeMap<u64, SourceFrame>,
+}
+
+impl WaveResized {
+    /// Resamples frames in `wave` (and their temporally filtered / original
+    /// counterparts) whose scheduled size differs from `(config.width, config.height)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn build<'a>(
+        config: &Config,
+        wave: &[GopStep],
+        planned: &[(GopFrame, u16)],
+        filtered: &mut [Option<SourceFrame>],
+        source: impl Fn(u64) -> Result<&'a SourceFrame>,
+        original: impl Fn(u64) -> Option<&'a SourceFrame>,
+    ) -> Result<Self> {
+        let mut out = Self::default();
+        let max_size = (config.width, config.height);
+        for step in wave {
+            let display_index = match *step {
+                GopStep::Code(plan) => plan.display_index,
+                GopStep::ShowExisting { display_index, .. } => display_index,
+            };
+            let Some((w, h)) = config.scheduled_dimensions(display_index) else {
+                continue;
+            };
+            if (w, h) == max_size || out.raw.contains_key(&display_index) {
+                continue;
+            }
+            if let Ok(frame) = source(display_index) {
+                out.raw
+                    .insert(display_index, frame.resized_to(w, h, config)?);
+            }
+            if let Some(orig) = original(display_index) {
+                out.originals
+                    .insert(display_index, orig.resized_to(w, h, config)?);
+            }
+        }
+        for ((plan, _), slot) in planned.iter().zip(filtered.iter_mut()) {
+            let Some(frame) = slot.as_ref() else {
+                continue;
+            };
+            if let Some((w, h)) = config.scheduled_dimensions(plan.display_index)
+                && (w, h) != max_size
+            {
+                *slot = Some(frame.resized_to(w, h, config)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn raw(&self, display_index: u64) -> Option<&SourceFrame> {
+        self.raw.get(&display_index)
+    }
+
+    pub(crate) fn original(&self, display_index: u64) -> Option<&SourceFrame> {
+        self.originals.get(&display_index)
     }
 }
 
@@ -94,6 +259,10 @@ fn resample(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "intra_frame_resize_tests.rs"]
+mod intra_frame_resize_tests;
 
 #[cfg(test)]
 mod tests {

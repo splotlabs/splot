@@ -16,7 +16,7 @@ use crate::headers::frame::size::ceil_log2;
 use crate::headers::frame::{
     CcsoPlaneParams, CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqView,
     DeblockingFilterParams, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
-    FrameRestorationType, GdfGeometry, GdfParams, LrGeometry, LrParams, LrPlaneParams,
+    FrameRestorationType, FrameSize, GdfGeometry, GdfParams, LrGeometry, LrParams, LrPlaneParams,
     MfhDeblockingView, MfhFrameView, QmSetLevels, QuantizationParams, SegmentationParams,
     SetupQmParams, TxMode, WienerNsFrameFilterBank, encode_temporal_delimiter_obu,
     gdf_per_block_is_coded, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
@@ -445,6 +445,11 @@ pub struct KeyFrameTxParams {
     /// [`encode_multi_frame_header_obu`](crate::headers::frame::encode_multi_frame_header_obu);
     /// `false` codes `cur_mfh_id = 0`.
     pub multi_frame_header: bool,
+    /// Per-frame coded size (§ 5.18.4); `None` (or equal to the sequence
+    /// maximum) codes `frame_size_override_flag = 0`. A smaller size codes
+    /// `frame_size_override_flag = 1` with `frame_size()` on intra and switch
+    /// frames or `frame_size_with_refs()` on inter frames.
+    pub frame_size: Option<FrameSize>,
 }
 
 impl Default for KeyFrameTxParams {
@@ -465,8 +470,32 @@ impl Default for KeyFrameTxParams {
             plane_delta_q: [0; 3],
             segment_alt_q: None,
             multi_frame_header: false,
+            frame_size: None,
         }
     }
+}
+
+/// Validates an optional per-frame size override against `seq` (§ 5.18.4, § 6.17.4.1),
+/// returning `(frame_size, frame_size_override_flag)`.
+pub(super) fn resolved_frame_size(
+    seq: &CoreSeqView,
+    requested: Option<FrameSize>,
+) -> Result<(FrameSize, bool), EncoderHeaderError> {
+    let max = FrameSize::new(seq.max_frame_width, seq.max_frame_height);
+    let Some(size) = requested else {
+        return Ok((max, false));
+    };
+    if size.width == 0 || size.height == 0 || size.width > max.width || size.height > max.height {
+        return Err(WriteError::NonCanonicalFrameHeader { what: "frame_size" }.into());
+    }
+    let override_flag = size != max;
+    if override_flag && seq.single_picture_header_flag {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "frame_size_override_flag",
+        }
+        .into());
+    }
+    Ok((size, override_flag))
 }
 
 /// Writes `cur_mfh_id` (§ 5.18.2): `1` with `multi_frame_header`, else `0`
@@ -561,9 +590,10 @@ impl FrameTiles {
     /// # Errors
     /// Returns the [`WriteError`] of a layout that `tile_params()` does not code.
     pub fn check(&self, seq: &CoreSeqView) -> Result<(), WriteError> {
+        let frame_size = FrameSize::new(seq.max_frame_width, seq.max_frame_height);
         for frame_is_intra in [true, false] {
             let sb_size = seq.tile.frame_sb_size(frame_is_intra);
-            write_frame_tile_params(&mut BitWriter::new(), seq, self, sb_size)?;
+            write_frame_tile_params(&mut BitWriter::new(), seq, self, sb_size, frame_size)?;
         }
         Ok(())
     }
@@ -1179,13 +1209,14 @@ fn key_frame_header_bits(
         }
         .into());
     }
+    let (frame_size, override_size) = resolved_frame_size(seq, tx.frame_size)?;
     if !seq.single_picture_header_flag {
         w.write_bits(tx.long_term_id_plus_1, seq.long_term_frame_id_bits)?;
         w.write_flag(show_frame)?; // immediate_output_frame
         if !show_frame && !seq.monotonic_output_order_flag {
             w.write_flag(false)?; // implicit_output_frame
         }
-        w.write_flag(false)?; // frame_size_override_flag
+        w.write_flag(override_size)?; // frame_size_override_flag
     }
     w.write_bits(order_hint & order_hint_mask, seq.order_hint_bits)?;
     if !seq.single_picture_header_flag && seq.max_mlayer_id > 0 {
@@ -1195,21 +1226,34 @@ fn key_frame_header_bits(
             w.write_bits(1, seq.num_ref_frames)?;
         }
     }
-    write_intra_frame_tail(&mut w, seq, (base_q_idx, tiles, show_frame), filters, tx)?;
+    write_intra_frame_tail(
+        &mut w,
+        seq,
+        (base_q_idx, tiles, show_frame),
+        filters,
+        tx,
+        (frame_size, override_size),
+    )?;
     Ok(w.into_bytes())
 }
 
-/// § 5.18.2 of an intra frame from `screen_content_params()` to
-/// `film_grain_config()`: the `base_q_idx`, `tiles`, `filters` and `tx` of a
-/// frame with `immediate_output_frame` `show`, then the byte alignment.
+/// § 5.18.2 of an intra frame from `frame_size()` to `film_grain_config()`:
+/// explicit dimensions when `override_size`, then `screen_content_params()`,
+/// `base_q_idx`, `tiles`, `filters` and `tx` of a frame with
+/// `immediate_output_frame` `show`, then the byte alignment.
 pub(super) fn write_intra_frame_tail(
     w: &mut BitWriter,
     seq: &CoreSeqView,
     (base_q_idx, tiles, show): (u32, FrameTiles, bool),
     filters: &FrameFilterParams,
     tx: KeyFrameTxParams,
+    (frame_size, override_size): (FrameSize, bool),
 ) -> Result<(), EncoderHeaderError> {
     check_tx_params(base_q_idx, tx)?;
+    if override_size {
+        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?;
+        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?;
+    }
     if seq.seq_force_screen_content_tools == 2 {
         w.write_flag(true)?; // allow_screen_content_tools
         if seq.seq_force_integer_mv == 2 {
@@ -1228,7 +1272,7 @@ pub(super) fn write_intra_frame_tail(
     write_quant_and_filters(
         w,
         seq,
-        (base_q_idx, tiles, tx),
+        (base_q_idx, tiles, tx, frame_size),
         filters,
         (true, false, LrReferenceFilters::default(), None),
     )?;
@@ -1326,7 +1370,7 @@ pub(super) fn plane_quantization(
 pub(super) fn write_quant_and_filters(
     w: &mut BitWriter,
     seq: &CoreSeqView,
-    (base_q_idx, tiles, tx): (u32, FrameTiles, KeyFrameTxParams),
+    (base_q_idx, tiles, tx, frame_size): (u32, FrameTiles, KeyFrameTxParams, FrameSize),
     filters: &FrameFilterParams,
     (frame_is_intra, switch_frame, lr_refs, coded_map): (
         bool,
@@ -1359,7 +1403,7 @@ pub(super) fn write_quant_and_filters(
             limit: 1 << q_bits,
         });
     }
-    let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra)?;
+    let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra, frame_size)?;
     write_quantization_params(
         w,
         &plane_quantization(seq, base_q_idx, tx),
@@ -1411,8 +1455,8 @@ pub(super) fn write_quant_and_filters(
     let mis = |frame: u32| 2 * frame.div_ceil(8);
     let gdf = GdfGeometry {
         sb_size: seq.tile.frame_sb_size(frame_is_intra),
-        mi_cols: mis(seq.max_frame_width),
-        mi_rows: mis(seq.max_frame_height),
+        mi_cols: mis(frame_size.width),
+        mi_rows: mis(frame_size.height),
         tile_cols: col_starts.1,
         tile_rows: row_starts.1,
         mi_col_starts: &col_starts.0,
@@ -1638,9 +1682,10 @@ pub(super) fn write_encoder_tile_info(
     seq: &CoreSeqView,
     tiles: &FrameTiles,
     frame_is_intra: bool,
+    frame_size: FrameSize,
 ) -> Result<([TileSpacing; 2], u32), WriteError> {
     let sb_size = seq.tile.frame_sb_size(frame_is_intra);
-    let ([cols, rows], sb_shift) = match reused_tile_layout(seq, sb_size) {
+    let ([cols, rows], sb_shift) = match reused_tile_layout(seq, sb_size, frame_size) {
         Some(layout) if !seq.tile.allow_tile_info_change || tiles.reuse_tile_info => {
             if seq.tile.allow_tile_info_change {
                 w.write_flag(true)?; // reuse_tile_info
@@ -1651,7 +1696,7 @@ pub(super) fn write_encoder_tile_info(
             if reused.is_some() {
                 w.write_flag(false)?; // reuse_tile_info
             }
-            write_frame_tile_params(w, seq, tiles, sb_size)?
+            write_frame_tile_params(w, seq, tiles, sb_size, frame_size)?
         }
     };
     if cols.count > 1 || rows.count > 1 {
@@ -1679,7 +1724,11 @@ pub(super) fn write_encoder_tile_info(
 /// The § 5.18.7.4 `reuse_tile_params()` layout of the uniform sequence tiles
 /// when a frame of superblock size `sb_size` is eligible to reuse them
 /// (§ 5.18.7.2), else `None`.
-fn reused_tile_layout(seq: &CoreSeqView, sb_size: SuperblockSize) -> Option<[TileSpacing; 2]> {
+fn reused_tile_layout(
+    seq: &CoreSeqView,
+    sb_size: SuperblockSize,
+    frame_size: FrameSize,
+) -> Option<[TileSpacing; 2]> {
     let params = seq
         .tile
         .seq_tile_params
@@ -1688,28 +1737,30 @@ fn reused_tile_layout(seq: &CoreSeqView, sb_size: SuperblockSize) -> Option<[Til
     let mis = |frame: u32| 2 * frame.div_ceil(8);
     let sbs = |frame: u32| mis(frame).div_ceil(1 << sb_log2);
     let eligible = params.uniform_spacing
-        && super::tiling::uniform_eligible(params.tile_rows_log2, sbs(seq.max_frame_height))
-        && super::tiling::uniform_eligible(params.tile_cols_log2, sbs(seq.max_frame_width));
+        && super::tiling::uniform_eligible(params.tile_rows_log2, sbs(frame_size.height))
+        && super::tiling::uniform_eligible(params.tile_cols_log2, sbs(frame_size.width));
     eligible.then(|| {
         [
-            (params.tile_cols_log2, seq.max_frame_width),
-            (params.tile_rows_log2, seq.max_frame_height),
+            (params.tile_cols_log2, frame_size.width),
+            (params.tile_rows_log2, frame_size.height),
         ]
         .map(|(log2, frame)| crate::tile::uniform_spacing(log2, mis(frame), seq.tile.seq_sb_size))
     })
 }
 
-/// The § 5.18.7.3 `tile_params()` bits of `tiles` over the frame of `seq` in
-/// superblocks of `sb_size`; returns the column and row spacing and `sbShift2`.
+/// The § 5.18.7.3 `tile_params()` bits of `tiles` over a `frame_size` frame of
+/// `seq` in superblocks of `sb_size`; returns the column and row spacing and
+/// `sbShift2`.
 fn write_frame_tile_params(
     w: &mut BitWriter,
     seq: &CoreSeqView,
     tiles: &FrameTiles,
     sb_size: SuperblockSize,
+    frame_size: FrameSize,
 ) -> Result<([TileSpacing; 2], u32), WriteError> {
     let input = TileParamsInput {
-        frame_width: seq.max_frame_width,
-        frame_height: seq.max_frame_height,
+        frame_width: frame_size.width,
+        frame_height: frame_size.height,
         uniform_sb_size: seq.tile.seq_sb_size,
         sb_size,
         is_bridge: false,

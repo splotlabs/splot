@@ -139,6 +139,7 @@ impl Case {
                 long_term_id_plus_1: 0,
                 segment_alt_q: None,
                 multi_frame_header: false,
+                frame_size: None,
             },
         }
     }

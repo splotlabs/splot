@@ -33,6 +33,22 @@ pub enum Error {
         denominator: u8,
     },
 
+    /// A per-frame resize schedule denominator is outside
+    /// [`crate::Config::RESIZE_SCHEDULE_DENOMINATORS`].
+    #[error("resize schedule denominator {denominator} is outside 8..=16")]
+    InvalidResizeSchedule {
+        /// Requested denominator.
+        denominator: u8,
+    },
+
+    /// A [`crate::Config::resize_schedule`] configuration asks for a setting
+    /// that per-frame resize does not support.
+    #[error("resize_schedule cannot use {what}")]
+    ResizeScheduleWith {
+        /// The refused setting.
+        what: &'static str,
+    },
+
     /// The cropping window does not fit the coded frame
     /// ([`CroppingWindow::fits`]).
     #[error("cropping window {window:?} does not fit the {width}x{height} coded frame")]

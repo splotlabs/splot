@@ -464,7 +464,12 @@ impl Encoder {
         if self.lookahead.push(&frame, display_index) {
             self.planner.force_key(display_index);
         }
-        if self.planner.sef_repeat() {
+        let same_scheduled_size = self.config.resize_schedule.is_empty()
+            || self.config.scheduled_dimensions(display_index)
+                == self
+                    .config
+                    .scheduled_dimensions(display_index.saturating_sub(1));
+        if self.planner.sef_repeat() && same_scheduled_size {
             let previous = self.pending.back().or_else(|| {
                 self.coding
                     .as_ref()
@@ -810,16 +815,39 @@ impl Encoder {
                 planned.push((plan, self.frame_qp(&plan)?));
             }
         }
-        let filtered = self.temporal_filter(&planned, frames, first);
+        let mut filtered = self.temporal_filter(&planned, frames, first);
         self.cancel.check()?;
+        let wave_resized = if self.config.resize_schedule.is_empty() {
+            crate::resize::WaveResized::default()
+        } else {
+            crate::resize::WaveResized::build(
+                &self.config,
+                wave,
+                &planned,
+                &mut filtered,
+                source,
+                original,
+            )?
+        };
+        let raw_source = |display_index: u64| -> Result<&SourceFrame> {
+            match wave_resized.raw(display_index) {
+                Some(frame) => Ok(frame),
+                None => source(display_index),
+            }
+        };
+        let orig_source = |display_index: u64| -> Option<&SourceFrame> {
+            wave_resized
+                .original(display_index)
+                .or_else(|| original(display_index))
+        };
         if self.config.film_grain_enabled() {
             self.coder.start_grain_wave();
             for step in wave {
                 match *step {
                     GopStep::Code(plan) => {
                         let input = GrainInput::new(
-                            source(plan.display_index)?,
-                            original(plan.display_index),
+                            raw_source(plan.display_index)?,
+                            orig_source(plan.display_index),
                         );
                         self.coder.prepare_frame_grain(input, &plan)?;
                     }
@@ -829,7 +857,9 @@ impl Encoder {
                         leading,
                         ..
                     } => {
-                        let input = if display_index + 1 == first
+                        let input = if let Some(frame) = wave_resized.raw(display_index) {
+                            GrainInput::new(frame, wave_resized.original(display_index))
+                        } else if display_index + 1 == first
                             && let Some(prev) = self.last_coded.as_ref()
                         {
                             GrainInput::new(prev, self.last_coded_original.as_ref())
@@ -843,7 +873,7 @@ impl Encoder {
         }
         let mut jobs = Vec::new();
         for (&(plan, qp), filtered) in planned.iter().zip(&filtered) {
-            let raw = source(plan.display_index)?;
+            let raw = raw_source(plan.display_index)?;
             let frame = filtered.as_ref().unwrap_or(raw);
             jobs.push((frame, plan, qp));
         }
@@ -872,7 +902,7 @@ impl Encoder {
                     let room = self.buffer.as_ref().map(|buffer| buffer.room(later));
                     let (qp, mut coded) =
                         self.fit_buffer((coded_source, plan, qp), coded, later)?;
-                    let frame = source(plan.display_index)?;
+                    let frame = raw_source(plan.display_index)?;
                     let committed = FrameOutcome::Committed(CommittedFrame {
                         frame_type: coded.frame_type,
                         packet: self.packets,

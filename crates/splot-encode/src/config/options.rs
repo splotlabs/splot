@@ -357,6 +357,12 @@ config_options! {
     resize_denominator, Setting, ValueShape::Optional(&integer(
         *Config::RESIZE_DENOMINATORS.start() as u64, *Config::RESIZE_DENOMINATORS.end() as u64, "",
     )), "Encode each axis at eight divided by this value.", "Lossless coding requires the original size.";
+    resize_schedule, Setting, ValueShape::List(&integer(
+        *Config::RESIZE_SCHEDULE_DENOMINATORS.start() as u64,
+        *Config::RESIZE_SCHEDULE_DENOMINATORS.end() as u64,
+        "",
+    )), "Cycle per-frame resize denominators (8..=16) by display frame index.",
+        "Empty disables per-frame resize. 8 codes the sequence maximum size; 9..=16 scale each axis to 8/D. Refused with lossless, single picture, resize_denominator, crop, embedded_layers, or explicit tile layouts.";
     crop, Setting, ValueShape::Optional(&CROP), "Set the crop window after resize.",
         "The window must fit the coded frame. Its origin must align with the chroma grid.";
     profile, Setting, ValueShape::Optional(&ValueShape::Choice(PROFILES)), "Request a seq_profile_idc.",

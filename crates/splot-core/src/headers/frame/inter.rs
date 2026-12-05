@@ -404,7 +404,10 @@ fn ref_valid(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> bool {
 
 /// `RefFrameWidth[idx]` / `RefFrameHeight[idx]` from the modeled reference state, `Some`
 /// only when the slot is proven `RefValid` and its dims are modeled.
-fn ref_dims(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> Option<(u32, u32)> {
+pub(super) fn ref_dims(
+    reference_state: &FrameReferenceStateView<'_>,
+    idx: u32,
+) -> Option<(u32, u32)> {
     if !ref_valid(reference_state, idx) {
         return None;
     }
@@ -1162,6 +1165,29 @@ fn derive_implicit_ref_map(
         tlayer_dependency_map: Some(&seq.tlayer_dependency_map),
     };
     Some(get_ref_frames(&input, check_res))
+}
+
+/// Derives the pre-size implicit reference map (`get_ref_frames(0)`, § 5.18.2 / § 7.7)
+/// used by `frame_size_with_refs()` (§ 5.18.4.3).
+pub(super) fn derive_pre_size_implicit_refs(
+    seq: &InterSeqView,
+    reference_state: &FrameReferenceStateView<'_>,
+    order_hint: u32,
+    obu_mlayer_id: EmbeddedLayerId,
+    obu_tlayer_id: TemporalLayerId,
+) -> Option<RefIdxBuf> {
+    let ctx = InterFrameContext {
+        obu_type: ObuType::RegularTileGroup,
+        obu_mlayer_id,
+        obu_tlayer_id,
+        frame_type: FrameType::Inter,
+        is_bridge: false,
+        bridge_frame_ref_idx: None,
+        default_frame_size: None,
+        order_hint: Some(order_hint),
+        ras_long_term_ref_mask: None,
+    };
+    derive_implicit_ref_map(seq, &ctx, reference_state, false, None).map(|map| map.ref_frame_idx)
 }
 
 #[cfg(test)]

@@ -982,7 +982,9 @@ pub(crate) fn plan(frame_index: u64, keyint: NonZeroU32) -> GopFrame {
 
 mod header;
 mod repack;
-pub(crate) use header::{coded_grain_seed, frame_tools, show_existing_unit, shown_grain_seed};
+pub(crate) use header::{
+    coded_grain_seed, frame_tiles, frame_tools, show_existing_unit, shown_grain_seed,
+};
 use repack::PendingSef;
 
 #[cfg(test)]

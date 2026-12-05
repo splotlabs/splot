@@ -7104,24 +7104,24 @@ diagnostics = []
 
 [[feature]]
 id = "ENC-RESIZE"
-name = "Encoder fixed-ratio resize"
+name = "Encoder fixed-ratio and per-frame resize with scaled references"
 category = "encoder"
 kind = "encoder-tool"
-spec_sections = ["7.13.3.18", "5.4.1"]
+spec_sections = ["5.4.1", "5.18.2", "5.18.4.1", "5.18.4.3", "6.17.2", "7.13.3.17", "7.13.3.18"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-encode"
 module = "crates/splot-encode/src/resize.rs"
-change_id = "enc-resize"
+change_id = "feat/encode-frame-resize"
 owner = "encoder"
 risk = "low"
-notes = "Config::resize_denominator (CLI --resize-denominator D, D in 9..=16, off by default) codes every frame at 8/D of the input size per axis (rounded, at least 1): Encoder::send_frame takes input-size frames and resamples each plane with the § 7.13.3.18 stepped EIGHTTAP_SMOOTH convolution of scaled references (splot_recon::subpel_predict_block_strided_into, sample centres aligned, at most a 2x step), and the sequence header, IVF header and decode carry the coded size (AV2 has no superres or render size). FrameStats compare the recon with the resized source. Deferred (2026-10-30): a per-frame or key-frame-only ratio, which needs frame_size_override_flag and scaled-reference motion compensation through the encoder_syntax facade."
+notes = "Config::resize_denominator (CLI --resize-denominator D, D in 9..=16, off by default) codes every frame at 8/D of the input size per axis (rounded, at least 1) with the sequence header, IVF header and decode at the coded size. Config::resize_schedule (CLI --resize-schedule D1,D2,..., D in 8..=16 cycling per display frame, empty by default) keeps the sequence maximum at the input size, resamples each scheduled frame with the § 7.13.3.18 stepped EIGHTTAP_SMOOTH convolution, codes frame_size_override_flag with frame_size() (intra/switch) or frame_size_with_refs() (inter, § 5.18.4.3), resamples scaled references for coarse motion search while using normative § 7.13.3.17-18 scaled motion compensation through the facade, and gates TIP off on scaled-reference frames. FrameStats compare recon with the frame's coded-size source. Verified bit-exact against splot decode and avmdec (--rawvideo --output-bit-depth=N, without -S) on 8-bit 4:2:0, 10-bit 4:2:0/4:4:4, shrunk key frames, all loop filters on, and mini-GOP reordering."
 
 [feature.status]
 mapped = "done"
 types = "done"
 parse = "not-applicable"
 validate = "not-applicable"
-write = "not-applicable"
+write = "done"
 encode = "done"
 decode_check = "done"
 tests = "done"
@@ -7129,8 +7129,8 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/resize.rs::tests::same_size_is_a_copy", "crates/splot-encode/src/resize.rs::tests::flat_planes_stay_flat_at_every_ratio", "crates/splot-encode/src/resize.rs::tests::ramps_land_on_the_mapped_centres", "crates/splot-encode/src/config.rs::tests::resize_scales_the_coded_size_by_8_over_the_denominator", "crates/splot-encode/src/encoder_tests.rs::resized_streams_code_input_frames_at_the_scaled_size", "crates/splot-cli/tests/encode_decode_roundtrip.rs::resized_clips_code_and_decode_at_the_scaled_size"]
-commands = ["cargo test -p splot-encode resize --locked", "cargo test -p splot-cli --test encode_decode_roundtrip resized --locked"]
+tests = ["crates/splot-core/src/headers/frame/encoder_frame_size_tests.rs::key_and_intra_only_headers_round_trip_frame_size_override", "crates/splot-core/src/headers/frame/encoder_frame_size_tests.rs::invalid_frame_size_overrides_are_rejected", "crates/splot-core/src/headers/frame/encoder_frame_size_tests.rs::inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit", "crates/splot-core/src/headers/frame/encoder_frame_size_tests.rs::inter_frame_drops_references_outside_scale_bounds", "crates/splot-encode/src/resize.rs::tests::same_size_is_a_copy", "crates/splot-encode/src/resize.rs::tests::flat_planes_stay_flat_at_every_ratio", "crates/splot-encode/src/resize.rs::tests::ramps_land_on_the_mapped_centres", "crates/splot-encode/src/config/tests.rs::resize_scales_the_coded_size_by_8_over_the_denominator", "crates/splot-encode/src/config/tests.rs::resize_schedule_validates_bounds_and_incompatibilities", "crates/splot-encode/src/encoder_tests.rs::resized_streams_code_input_frames_at_the_scaled_size", "crates/splot-encode/src/intra_frame_resize_tests.rs::resize_schedule_down_and_up_matches_splot_decode_with_all_filters", "crates/splot-encode/src/intra_frame_resize_tests.rs::resize_schedule_shrunk_key_frame_matches_splot_decode", "crates/splot-encode/src/intra_frame_resize_tests.rs::resize_schedule_10bit_and_444_match_splot_decode", "crates/splot-encode/src/intra_frame_resize_tests.rs::resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop", "crates/splot-encode/src/intra_frame_resize_tests.rs::resize_schedule_matches_avm_decoder_bit_for_bit", "crates/splot-cli/tests/encode_decode_roundtrip.rs::resized_clips_code_and_decode_at_the_scaled_size", "crates/splot-cli/tests/encode_decode_roundtrip.rs::resize_schedule_clips_validate_and_decode_at_scheduled_sizes"]
+commands = ["cargo test -p splot-core --lib frame_size_tests --locked", "cargo test -p splot-encode resize --locked", "cargo test -p splot-cli --test encode_decode_roundtrip resize --locked"]
 fixtures = []
 diagnostics = []
 

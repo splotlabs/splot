@@ -21,20 +21,20 @@ use crate::headers::film_grain::{
 };
 use crate::headers::frame::encoder_stream::{
     FrameFilmGrain, FrameTiles, check_tx_params, encoder_mfh_view, obu_header_in_layers,
-    plane_quantization, tile_framing, write_encoder_tile_info, write_film_grain_config,
-    write_intra_frame_tail, write_mfh_reference, write_quant_and_filters,
+    plane_quantization, resolved_frame_size, tile_framing, write_encoder_tile_info,
+    write_film_grain_config, write_intra_frame_tail, write_mfh_reference, write_quant_and_filters,
 };
 use crate::headers::frame::get_ref_frames::get_relative_dist;
 use crate::headers::frame::global_motion::{DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction};
 use crate::headers::frame::info::build_inter_seq_view;
-use crate::headers::frame::inter::tip_weight_coded;
+use crate::headers::frame::inter::{derive_pre_size_implicit_refs, ref_dims, tip_weight_coded};
 use crate::headers::frame::inter_shared_tail::lr_reference_filters;
 use crate::headers::frame::size::ceil_log2;
 use crate::headers::frame::{
     CcsoPlaneParams, CoreSeqView, EncoderHeaderError, FrameFilterParams, FrameHeaderCore,
-    FrameHeaderParseStatus, FrameReferenceStateView, FrameType, IntrabcParams, KeyFrameTxParams,
-    TipFrameMode, TxMode, init_core_from_prefix, parse_core_body, parse_core_body_in_layers,
-    parse_frame_header_prefix,
+    FrameHeaderParseStatus, FrameReferenceStateView, FrameSize, FrameType, IntrabcParams,
+    KeyFrameTxParams, TipFrameMode, TxMode, init_core_from_prefix, parse_core_body,
+    parse_core_body_in_layers, parse_frame_header_prefix,
 };
 use crate::headers::frame::{DELTAWARP, INTERINTRA};
 use crate::headers::frame::{InterpolationFilter, QuantizationParams, TipGlobalMv};
@@ -333,6 +333,7 @@ fn build_switch_frame_header(
     if params.leading {
         return Err(unsupported("a leading switch frame"));
     }
+    let (frame_size, _) = resolved_frame_size(seq, params.tx.frame_size)?;
     let ras_map: Vec<u32>;
     let implicit_map;
     let map = if let SwitchFrameParams::Ras { long_term_id: id } = switch {
@@ -345,6 +346,7 @@ fn build_switch_frame_header(
             .filter(|&slot| {
                 valid.get(slot as usize) == Some(&true)
                     && ids.and_then(|ids| ids.get(slot as usize)) == Some(&Some(id))
+                    && ref_dims(refs, slot).is_none_or(|(w, h)| ref_scale_valid(frame_size, w, h))
             })
             .collect();
         ras_map.as_slice()
@@ -409,8 +411,14 @@ fn parse_inter_frame_header(
     let gm = cheapest_gm_base(seq, refs, params, map.1, ref_frame_idx)?;
     let explicit =
         (params.explicit_refs.is_some() || params.switch.is_some()).then_some(ref_frame_idx);
-    let (bytes, bit_len) =
-        inter_frame_header_bits(seq, params, map, (lr_refs, &gm), (weight_coded, explicit))?;
+    let (bytes, bit_len) = inter_frame_header_bits(
+        seq,
+        refs,
+        params,
+        map,
+        (lr_refs, &gm),
+        (weight_coded, explicit),
+    )?;
     parse_encoded_header(seq, refs, params, params.tile_group_type(), bytes, |core| {
         core.status == FrameHeaderParseStatus::InterHeaderComplete
             && core.consumed_bits == bit_len
@@ -459,8 +467,46 @@ fn parse_encoded_header(
     })
 }
 
+/// AV2 § 6.17.2 reference scaling bounds: `2 * FrameWidth >= RefFrameWidth`,
+/// `FrameWidth <= 16 * RefFrameWidth`, and the same for height.
+const fn ref_scale_valid(frame: FrameSize, ref_w: u32, ref_h: u32) -> bool {
+    (frame.width as u64) * 2 >= ref_w as u64
+        && (frame.height as u64) * 2 >= ref_h as u64
+        && (frame.width as u64) <= (ref_w as u64) * 16
+        && (frame.height as u64) <= (ref_h as u64) * 16
+}
+
+/// § 5.18.4.3 `frame_size_with_refs()`: emits `found_ref = 1` for the first
+/// reference in `size_refs` matching `frame_size`, else `0` per reference
+/// followed by explicit `frame_width_minus_1` and `frame_height_minus_1`.
+#[cold]
+#[inline(never)]
+fn write_frame_size_with_refs(
+    w: &mut BitWriter,
+    seq: &CoreSeqView,
+    refs: &FrameReferenceStateView<'_>,
+    size_refs: &[u32],
+    frame_size: FrameSize,
+) -> Result<(), EncoderHeaderError> {
+    let mut found = false;
+    for &slot in size_refs {
+        let matches = ref_dims(refs, slot) == Some((frame_size.width, frame_size.height));
+        w.write_flag(matches)?; // found_ref
+        if matches {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?; // frame_width_minus_1
+        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+    }
+    Ok(())
+}
+
 fn inter_frame_header_bits(
     seq: &CoreSeqView,
+    refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     (primary_ref_frame, num_total_refs): (Option<u32>, u32),
     (lr_refs, gm): (LrReferenceFilters<'_>, &GmBase),
@@ -469,6 +515,7 @@ fn inter_frame_header_bits(
     if seq.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
+    let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
     match params.switch {
@@ -478,7 +525,7 @@ fn inter_frame_header_bits(
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
     if params.switch.is_none() {
-        w.write_flag(false)?; // frame_size_override_flag
+        w.write_flag(override_size)?; // frame_size_override_flag
     }
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
@@ -502,8 +549,22 @@ fn inter_frame_header_bits(
     }
     write_explicit_ref_map(&mut w, seq, explicit, params.switch.is_none())?;
     if params.switch.is_some() {
-        w.write_bits(seq.max_frame_width - 1, seq.frame_width_bits)?; // frame_width_minus_1
-        w.write_bits(seq.max_frame_height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?; // frame_width_minus_1
+        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+    } else if override_size {
+        if let Some(slots) = explicit {
+            write_frame_size_with_refs(&mut w, seq, refs, slots, frame_size)?;
+        } else {
+            let pre_size = derive_pre_size_implicit_refs(
+                &build_inter_seq_view(seq),
+                refs,
+                params.order_hint,
+                params.mlayer,
+                params.tlayer,
+            )
+            .ok_or(EncoderHeaderError::Incomplete)?;
+            write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
+        }
     }
     if params.use_ref_frame_mvs && !seq.inter.enable_ref_frame_mvs {
         return Err(unsupported(
@@ -594,7 +655,7 @@ fn inter_frame_header_bits(
     write_quant_and_filters(
         &mut w,
         seq,
-        (params.base_q_idx, params.tiles, tx),
+        (params.base_q_idx, params.tiles, tx, frame_size),
         &params.filters,
         (
             false,
@@ -775,17 +836,25 @@ pub fn build_intra_only_frame_header(
     if seq.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
+    let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
     w.write_flag(false)?; // frame_is_inter
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
-    w.write_flag(false)?; // frame_size_override_flag
+    w.write_flag(override_size)?; // frame_size_override_flag
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
     write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?;
     let obu_type = params.tile_group_type();
-    intra_header_from_head(seq, refs, params, w, (obu_type, FrameType::IntraOnly))
+    intra_header_from_head(
+        seq,
+        refs,
+        params,
+        w,
+        (obu_type, FrameType::IntraOnly),
+        (frame_size, override_size),
+    )
 }
 
 /// Builds the `OBU_OPEN_LOOP_KEY` header (§ 5.18.2) of the hidden key frame
@@ -816,6 +885,7 @@ pub fn build_open_loop_key_frame_header(
     if params.tx.long_term_id_plus_1 >> bits != 0 {
         return Err(unsupported("long_term_id_plus_1"));
     }
+    let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
     w.write_bits(params.tx.long_term_id_plus_1, bits)?;
@@ -823,7 +893,7 @@ pub fn build_open_loop_key_frame_header(
         w.write_bits(0, 3)?; // num_key_ref_frames
     }
     write_implicit_output(&mut w, seq, params)?;
-    w.write_flag(false)?; // frame_size_override_flag
+    w.write_flag(override_size)?; // frame_size_override_flag
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
     let flags = params.refresh_frame_flags;
@@ -841,7 +911,7 @@ pub fn build_open_loop_key_frame_header(
         w.write_bits(flags, seq.num_ref_frames)?;
     }
     let kind = (ObuType::OpenLoopKey, FrameType::Key);
-    intra_header_from_head(seq, refs, params, w, kind)
+    intra_header_from_head(seq, refs, params, w, kind, (frame_size, override_size))
 }
 
 /// Completes the intra header whose bits up to `refresh_frame_flags` are in
@@ -853,10 +923,11 @@ fn intra_header_from_head(
     params: &InterFrameParams,
     mut w: BitWriter,
     (obu_type, frame_type): (ObuType, FrameType),
+    size: (FrameSize, bool),
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     let output = params.show_frame || params.implicit_output;
     let tail = (params.base_q_idx, params.tiles, output);
-    write_intra_frame_tail(&mut w, seq, tail, &params.filters, params.tx)?;
+    write_intra_frame_tail(&mut w, seq, tail, &params.filters, params.tx, size)?;
     let bytes = w.into_bytes();
     parse_encoded_header(seq, refs, params, obu_type, bytes, |core| {
         core.status == FrameHeaderParseStatus::IntraHeaderComplete
@@ -1038,17 +1109,29 @@ pub fn build_tip_output_frame_header(
     let weight = params
         .tip_weight
         .ok_or(unsupported("tip_global_wtd_index"))?;
+    let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, params.tx.multi_frame_header)?;
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
-    w.write_flag(false)?; // frame_size_override_flag
+    w.write_flag(override_size)?; // frame_size_override_flag
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
     w.write_flag(true)?; // signal_primary_ref_frame
     w.write_bits(PRIMARY_REF_NONE, 3)?; // primary_ref_frame
     write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?;
     write_explicit_ref_map(&mut w, seq, None, true)?;
+    if override_size {
+        let pre_size = derive_pre_size_implicit_refs(
+            &build_inter_seq_view(seq),
+            refs,
+            params.order_hint,
+            params.mlayer,
+            params.tlayer,
+        )
+        .ok_or(EncoderHeaderError::Incomplete)?;
+        write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
+    }
     w.write_flag(true)?; // use_ref_frame_mvs
     if seq.tile.frame_sb_size(false) != SuperblockSize::Block64x64 {
         w.write_flag(false)?; // tmvp_sample_step_minus_1
@@ -1091,7 +1174,7 @@ pub fn build_tip_output_frame_header(
         w.write_flag(params.tip_deblocking)?; // allow_df_sub_pu
         if params.tip_deblocking {
             w.write_flag(true)?; // apply_deblocking_filter_tip
-            write_encoder_tile_info(&mut w, seq, &params.tiles, false)?;
+            write_encoder_tile_info(&mut w, seq, &params.tiles, false, frame_size)?;
         }
     }
     let output = params.show_frame || params.implicit_output;
@@ -1925,3 +2008,7 @@ mod tests;
 #[cfg(test)]
 #[path = "encoder_extended_layer_tests.rs"]
 mod extended_layer_tests;
+
+#[cfg(test)]
+#[path = "encoder_frame_size_tests.rs"]
+mod frame_size_tests;
