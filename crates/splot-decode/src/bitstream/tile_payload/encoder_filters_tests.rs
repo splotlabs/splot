@@ -213,9 +213,27 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         apply_loop_filters(&seq, &core, &recorder, &frame, (cdef, ccso, None), &[]).unwrap();
     let out =
         apply_loop_filters(&seq, &core, &recorder, &frame, (cdef, ccso, None), &lr_on).unwrap();
+    let restored =
+        apply_loop_restoration(&seq, &core, &recorder, (&frame, &filtered), &lr_on).unwrap();
+    for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+        assert_eq!(
+            restored.plane(id).unwrap().samples(),
+            out.plane(id).unwrap().samples(),
+            "{bit_depth:?} cdef+ccso {cdef_and_ccso}: {id:?}"
+        );
+    }
     let changed =
         (0..height).any(|y| (0..width).any(|x| plane(&filtered, x, y) != plane(&frame, x, y)));
     assert_eq!(changed, cdef_and_ccso, "{bit_depth:?}");
+    if cdef_and_ccso {
+        let same_border =
+            apply_loop_restoration(&seq, &core, &recorder, (&filtered, &filtered), &lr_on).unwrap();
+        assert_ne!(
+            same_border.plane(PlaneId::Y).unwrap().samples(),
+            out.plane(PlaneId::Y).unwrap().samples(),
+            "{bit_depth:?}: stripe-border samples must come from the deblocked frame"
+        );
+    }
     let classes = pc_wiener_cell_classes(&seq, &core, &recorder, (&frame, &filtered)).unwrap();
     let table =
         splot_recon::pc_wiener_subclass_table(16, splot_recon::pc_wiener_filter_set_index(QINDEX))
@@ -252,4 +270,59 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         }
     }
     assert!(used.iter().filter(|&&u| u).count() >= 4, "{used:?}");
+}
+
+#[test]
+fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 128,
+        height: 128,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            loop_restoration: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let core = build_key_frame_header(
+        &view,
+        QINDEX,
+        0,
+        &FrameFilterParams {
+            lr_luma_unit_size: Some(64),
+            ..FrameFilterParams::default()
+        },
+        KeyFrameTxParams::default(),
+        FrameTiles::default(),
+    )
+    .unwrap();
+    let recorder = FilterRecorder::new(&seq, &core).unwrap();
+    let make_frame = |width, height, bit_depth| {
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            bit_depth,
+            PixelFormat::Yuv420,
+            PlaneSize::new(width, height).unwrap(),
+            PlaneRect::new(0, 0, width, height).unwrap(),
+        )
+        .unwrap();
+        CurrentFrameWorkspace::new(info, 0)
+            .unwrap()
+            .freeze()
+            .unwrap()
+    };
+    let full = make_frame(128, 128, BitDepth::Eight);
+    let smaller = make_frame(64, 64, BitDepth::Eight);
+    let ten_bit = make_frame(128, 128, BitDepth::Ten);
+    for other in [&smaller, &ten_bit] {
+        let error = apply_loop_restoration(&seq, &core, &recorder, (other, &full), &[])
+            .expect_err("mismatched geometry must be rejected");
+        assert!(
+            matches!(error, EncoderSyntaxError::Unsupported(_)),
+            "unexpected error: {error:?}"
+        );
+    }
 }

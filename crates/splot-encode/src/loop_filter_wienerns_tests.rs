@@ -427,3 +427,204 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         "{context}"
     );
 }
+
+/// Restoring a post-CDEF frame with [`apply_loop_restoration`] while passing
+/// the pre-CDEF deblocked frame for § 7.20.2 stripe borders matches running
+/// the full [`apply_loop_filters`] chain across luma PC-Wiener, luma Wiener-NS,
+/// and chroma Wiener-NS on a multi-stripe frame, and differs from using the
+/// post-CDEF frame as its own stripe border.
+#[test]
+fn candidates_restore_like_the_full_chain() {
+    use splot_core::headers::frame::{
+        CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs, WienerNsFrameFilterClass,
+    };
+    use splot_decode::encoder_syntax::{
+        EncoderReferences, FilterRecorder, IntraTileSyntax, Ist, TransformBlock, TxType,
+        cdef_unit_grid,
+    };
+
+    let (width, height) = (128usize, 128usize);
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: width as u32,
+        height: height as u32,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            cdef: true,
+            loop_restoration: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let luma_bank = {
+        let mut coeffs = [0i16; 16];
+        coeffs[0] = 6;
+        coeffs[1] = -4;
+        WienerNsFrameFilterBank {
+            classes: splot_core::tile::InlineVec::from_iter_checked([WienerNsFrameFilterClass {
+                match_index: 0,
+                merged: false,
+                ref_bank: 0,
+                subset: Some(0),
+                wiener_ns_uv_sym: false,
+                coeffs: WienerNsCoeffs::from_iter_checked(coeffs).unwrap(),
+            }])
+            .unwrap(),
+        }
+    };
+    let chroma_bank = {
+        let mut coeffs = [0i16; CHROMA_COEFFS];
+        coeffs[0] = 6;
+        coeffs[1] = -4;
+        coeffs[6] = 4;
+        one_class_bank(2, false, &coeffs).unwrap()
+    };
+    let mut cdef_only = FrameFilterParams {
+        cdef_damping: 6,
+        cdef_strengths: CdefStrengthSets::from_slice(&[CdefStrengthSet {
+            y_pri_strength: 12,
+            y_sec_strength: 4,
+            uv_pri_strength: 12,
+            uv_sec_strength: 4,
+        }])
+        .unwrap(),
+        ..FrameFilterParams::default()
+    };
+    let pattern = |w: usize, h: usize, bias: usize| Plane {
+        samples: (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let base = 100 + ((x / 8 + y / 8 + bias) % 5) * 16;
+                    let ripple = ((x + y * 3 + bias) % 5) * 4;
+                    (base + ripple) as u16
+                })
+            })
+            .collect(),
+        width: w,
+    };
+    let recon = frame(
+        (width, height),
+        (BitDepth::Eight, PixelFormat::Yuv420),
+        &[
+            pattern(width, height, 0),
+            pattern(width / 2, height / 2, 41),
+            pattern(width / 2, height / 2, 97),
+        ],
+    );
+    let cdef_core = build_key_frame_header(
+        &view,
+        120,
+        0,
+        &cdef_only,
+        KeyFrameTxParams::default(),
+        FrameTiles::default(),
+    )
+    .unwrap();
+    let mut recorder = FilterRecorder::new(&seq, &cdef_core).unwrap();
+    let refs = EncoderReferences::new(&seq).unwrap();
+    let syntax = IntraTileSyntax::new(&seq, &cdef_core, &refs, 0).unwrap();
+    let leaf = syntax.leaf(syntax.superblock_root(0, 0)).unwrap();
+    let transforms: Vec<TransformBlock> = (0..height)
+        .step_by(4)
+        .flat_map(|y| {
+            (0..width).step_by(4).map(move |x| TransformBlock {
+                tx_type: TxType::DctDct,
+                plane: 0,
+                x,
+                y,
+                tx_size: 0,
+                fills_block: true,
+                ist: Ist::OFF,
+                cctx: 0,
+            })
+        })
+        .collect();
+    let eobs = vec![1; transforms.len()];
+    recorder
+        .record_leaf(&syntax, &leaf, &transforms, &eobs)
+        .unwrap();
+    let (cdef_rows, cdef_cols) = cdef_unit_grid((height / 4, width / 4));
+    let cdef_indices = vec![Some(0); cdef_rows * cdef_cols];
+    let cdef_out = apply_loop_filters(
+        &seq,
+        &cdef_core,
+        &recorder,
+        &recon,
+        (&cdef_indices, &[], None),
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        recon.plane(PlaneId::Y).unwrap().samples(),
+        cdef_out.plane(PlaneId::Y).unwrap().samples(),
+        "CDEF must alter luma samples"
+    );
+    assert_ne!(
+        recon.plane(PlaneId::U).unwrap().samples(),
+        cdef_out.plane(PlaneId::U).unwrap().samples(),
+        "CDEF must alter chroma samples"
+    );
+
+    cdef_only.lr_luma_unit_size = Some(64);
+    cdef_only.lr_chroma_unit_size = Some(64);
+    cdef_only.lr_luma_wiener_ns = Some(FrameWienerNs {
+        switchable: true,
+        rst_ref_pic_idx: None,
+        bank: luma_bank,
+    });
+    cdef_only.lr_chroma_wiener_ns = [
+        Some(choice(None, &chroma_bank)),
+        Some(choice(None, &chroma_bank)),
+    ];
+    let full_core = build_key_frame_header(
+        &view,
+        120,
+        0,
+        &cdef_only,
+        KeyFrameTxParams::default(),
+        FrameTiles::default(),
+    )
+    .unwrap();
+    let units = Units::new(&seq, &full_core, cdef_out.info()).unwrap();
+    for (label, lr_on) in [
+        ("pc_wiener", units.all(0, LrUnitType::PcWiener)),
+        ("luma_wiener_ns", units.all(0, LrUnitType::WienerNs)),
+        ("chroma_u_wiener_ns", units.all(1, LrUnitType::WienerNs)),
+        ("chroma_v_wiener_ns", units.all(2, LrUnitType::WienerNs)),
+    ] {
+        let full = apply_loop_filters(
+            &seq,
+            &full_core,
+            &recorder,
+            &recon,
+            (&cdef_indices, &[], None),
+            &lr_on,
+        )
+        .unwrap();
+        let candidate =
+            apply_loop_restoration(&seq, &full_core, &recorder, (&recon, &cdef_out), &lr_on)
+                .unwrap();
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            assert_eq!(
+                candidate.plane(plane).unwrap().samples(),
+                full.plane(plane).unwrap().samples(),
+                "{label} {plane:?}"
+            );
+        }
+        let approx =
+            apply_loop_restoration(&seq, &full_core, &recorder, (&cdef_out, &cdef_out), &lr_on)
+                .unwrap();
+        let target_plane = match label {
+            "chroma_u_wiener_ns" => PlaneId::U,
+            "chroma_v_wiener_ns" => PlaneId::V,
+            _ => PlaneId::Y,
+        };
+        assert_ne!(
+            approx.plane(target_plane).unwrap().samples(),
+            full.plane(target_plane).unwrap().samples(),
+            "{label}: stripe borders should depend on the pre-CDEF frame"
+        );
+    }
+}

@@ -13,7 +13,9 @@
 //! - [`LrLayout`] lists the § 5.20.10.4 restoration units of each superblock.
 //! - [`CcsoBlockMap`] is the tile's `ccso_blk` state of § 5.20.10.2, and
 //!   [`CcsoGrid`] the frame's CCSO unit grid.
-//! - [`apply_loop_filters`] runs the decoder's own § 7.2 filter chain on a frame.
+//! - [`apply_loop_filters`] runs the decoder's own § 7.2 filter chain on a frame,
+//!   and [`apply_loop_restoration`] runs loop restoration alone on a
+//!   `(deblocked, post-CDEF/CCSO)` pair (§ 7.20.2).
 //! - [`GdfBlockMap`](super::GdfBlockMap) is the tile's `use_gdf` state of
 //!   § 5.20.10.3, and [`GdfGrid`](super::GdfGrid) the frame's GDF unit grid.
 //! - [`merge_tiles`] puts the tiles of a frame, each coded by its own facade,
@@ -737,6 +739,74 @@ pub fn apply_loop_filters(
     (cdef_indices, ccso_blocks, gdf): (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
     lr_on: &[(LrUnit, LrUnitType)],
 ) -> Result<DecodedFrame<u16>> {
+    let (backend, sink) = prepare_filter_sink(
+        seq,
+        core,
+        recorder,
+        frame,
+        (cdef_indices, ccso_blocks, gdf),
+        lr_on,
+    )?;
+    sink.into_filtered_frame(
+        backend,
+        Arc::new(core.clone()),
+        seq.filter
+            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
+        crate::pipeline::deblock_quant_deltas(seq, core),
+        None,
+    )
+    .and_then(|(filtered, _)| {
+        filtered.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)
+    })
+    .map_err(rule("loop filters"))
+}
+
+/// Runs the decoder's loop restoration (§ 7.20) alone on `filtered`, the
+/// CDEF and CCSO output, while taking the § 7.20.2 source samples past each
+/// restoration stripe (and any lossless samples) from `deblocked`.
+///
+/// # Errors
+/// Returns [`EncoderSyntaxError::Unsupported`] when `deblocked` and `filtered`
+/// differ in geometry, or [`EncoderSyntaxError::Rule`] when loop restoration
+/// rejects its inputs.
+pub fn apply_loop_restoration(
+    seq: &SequenceHeader,
+    core: &FrameHeaderCore,
+    recorder: &FilterRecorder,
+    (deblocked, filtered): (&DecodedFrame<u16>, &DecodedFrame<u16>),
+    lr_on: &[(LrUnit, LrUnitType)],
+) -> Result<DecodedFrame<u16>> {
+    if deblocked.info() != filtered.info() {
+        return Err(EncoderSyntaxError::Unsupported(
+            "restoration source frames differ in geometry",
+        ));
+    }
+    let (backend, sink) =
+        prepare_filter_sink(seq, core, recorder, filtered, (&[], &[], None), lr_on)?;
+    sink.into_restored_frame(
+        backend,
+        core.clone(),
+        seq.filter
+            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
+        deblocked,
+    )
+    .and_then(|(restored, _)| {
+        restored.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)
+    })
+    .map_err(rule("loop restoration"))
+}
+
+fn prepare_filter_sink(
+    seq: &SequenceHeader,
+    core: &FrameHeaderCore,
+    recorder: &FilterRecorder,
+    frame: &DecodedFrame<u16>,
+    (cdef_indices, ccso_blocks, gdf): (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
+    lr_on: &[(LrUnit, LrUnitType)],
+) -> Result<(
+    splot_core::simd::SimdBackend,
+    crate::filters::wienerns_lr::recon::WienerNsLrReconSink<u16>,
+)> {
     let layouts = LrLayout::tiles(seq, core)?;
     let mut lr_source_blocks = Vec::new();
     for &(unit, kind) in lr_on {
@@ -815,18 +885,7 @@ pub fn apply_loop_filters(
     let (grid, reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
     sink.set_gdf_grid(grid);
     sink.set_gdf_reference_context(reference);
-    sink.into_filtered_frame(
-        backend,
-        Arc::new(core.clone()),
-        seq.filter
-            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
-        crate::pipeline::deblock_quant_deltas(seq, core),
-        None,
-    )
-    .and_then(|(filtered, _)| {
-        filtered.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)
-    })
-    .map_err(rule("loop filters"))
+    Ok((backend, sink))
 }
 
 #[cold]
