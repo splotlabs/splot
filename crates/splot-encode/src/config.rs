@@ -850,6 +850,8 @@ impl Config {
             "implicit_output"
         } else if rows.iter().any(|row| row.sef_repeat) {
             "sef_repeat"
+        } else if !self.resize_schedule.is_empty() {
+            "resize_schedule"
         } else {
             return None;
         })

@@ -360,4 +360,21 @@ fn resize_schedule_validates_bounds_and_incompatibilities() {
     ));
     small_level.level = None;
     assert!(crate::Encoder::new(small_level).is_ok());
+
+    let mut with_bru = Config::new(160, 144);
+    with_bru.bru = true;
+    with_bru.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "1".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+        ("max_tlayer_id".to_owned(), "0".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+        ("sef_repeat".to_owned(), "false".to_owned()),
+    ];
+    with_bru.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        with_bru.validate(),
+        Err(Error::BruWith {
+            what: "resize_schedule"
+        })
+    ));
 }
