@@ -32,22 +32,41 @@ impl EncoderUserQm {
     #[cold]
     #[inline(never)]
     pub fn from_obu(obu: &QuantizerMatrixObu) -> Result<Option<Self>> {
+        let expected_planes: u8 = if obu.chroma_info_present { 3 } else { 1 };
+        if obu.num_planes != expected_planes {
+            return Err(EncoderSyntaxError::Unsupported(
+                "user quantizer matrix plane count",
+            ));
+        }
+        if usize::from(obu.qm_bit_map) >= (1usize << NUM_CUSTOM_QMS) {
+            return Err(EncoderSyntaxError::Unsupported(
+                "user quantizer matrix bitmap",
+            ));
+        }
+        let expected_bits: Vec<u8> = (0..NUM_CUSTOM_QMS as u8)
+            .filter(|&bit| obu.qm_bit_map & (1u16 << bit) != 0)
+            .collect();
+        if obu.levels.len() != expected_bits.len() {
+            return Err(EncoderSyntaxError::Unsupported(
+                "user quantizer matrix level count",
+            ));
+        }
         let mut levels: [Option<FrameUserQmLevel>; NUM_CUSTOM_QMS] = core::array::from_fn(|_| None);
         let mut any = false;
-        for level in &obu.levels {
-            let slot = usize::from(level.level);
-            if slot >= NUM_CUSTOM_QMS {
+        for (level, expected_level) in obu.levels.iter().zip(expected_bits) {
+            if level.level != expected_level {
                 return Err(EncoderSyntaxError::Unsupported(
                     "user quantizer matrix level",
                 ));
             }
-            if level.is_default {
-                continue;
-            }
-            let Some(matrices) = level.matrices.as_ref() else {
-                return Err(EncoderSyntaxError::Unsupported(
-                    "missing user quantizer matrices",
-                ));
+            let matrices = match (level.is_default, level.matrices.as_ref()) {
+                (true, None) => continue,
+                (false, Some(matrices)) => matrices,
+                _ => {
+                    return Err(EncoderSyntaxError::Unsupported(
+                        "user quantizer matrix default flag",
+                    ));
+                }
             };
             if matrices.len() != FundamentalQmTransform::ALL.len() {
                 return Err(EncoderSyntaxError::Unsupported(
@@ -56,14 +75,14 @@ impl EncoderUserQm {
             }
             let mut transforms: [[Option<QmUserPlane>; 3]; 3] =
                 core::array::from_fn(|_| core::array::from_fn(|_| None));
-            for matrix in matrices {
-                let t = match matrix.transform {
-                    FundamentalQmTransform::Tx8x8 => 0,
-                    FundamentalQmTransform::Tx8x4 => 1,
-                    FundamentalQmTransform::Tx4x8 => 2,
-                };
+            for (t, matrix) in matrices.iter().enumerate() {
+                if matrix.transform != FundamentalQmTransform::ALL[t] {
+                    return Err(EncoderSyntaxError::Unsupported(
+                        "user quantizer matrix transform order",
+                    ));
+                }
                 let (exp_w, exp_h) = matrix.transform.dimensions();
-                if matrix.planes.is_empty() || matrix.planes.len() > 3 {
+                if matrix.planes.len() != usize::from(obu.num_planes) {
                     return Err(EncoderSyntaxError::Unsupported(
                         "user quantizer matrix plane count",
                     ));
@@ -86,7 +105,7 @@ impl EncoderUserQm {
                     });
                 }
             }
-            levels[slot] = Some(FrameUserQmLevel { transforms });
+            levels[usize::from(level.level)] = Some(FrameUserQmLevel { transforms });
             any = true;
         }
         Ok(any.then(|| Self(Arc::new(levels))))
@@ -175,6 +194,43 @@ mod tests {
         let mut bad_dim = parse_qm_level(3, false, 40, 40);
         bad_dim.levels[0].matrices.as_mut().unwrap()[0].planes[0].width = 4;
         assert!(EncoderUserQm::from_obu(&bad_dim).is_err());
+
+        let mut dup_transform = parse_qm_level(3, false, 40, 40);
+        let first = dup_transform.levels[0].matrices.as_ref().unwrap()[0].clone();
+        dup_transform.levels[0].matrices.as_mut().unwrap()[1] = first;
+        assert!(EncoderUserQm::from_obu(&dup_transform).is_err());
+
+        let mut reordered_transform = parse_qm_level(3, false, 40, 40);
+        reordered_transform.levels[0]
+            .matrices
+            .as_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert!(EncoderUserQm::from_obu(&reordered_transform).is_err());
+
+        let mut bad_bitmap = parse_qm_level(3, false, 40, 40);
+        bad_bitmap.qm_bit_map = (1u16 << 3) | (1u16 << 4);
+        assert!(EncoderUserQm::from_obu(&bad_bitmap).is_err());
+
+        let mut dup_level = parse_qm_level(3, false, 40, 40);
+        dup_level.qm_bit_map = (1u16 << 3) | (1u16 << 4);
+        let copy = dup_level.levels[0].clone();
+        dup_level.levels.push(copy);
+        assert!(EncoderUserQm::from_obu(&dup_level).is_err());
+
+        let mut bad_chroma_planes = parse_qm_level(3, true, 40, 40);
+        bad_chroma_planes.levels[0].matrices.as_mut().unwrap()[0]
+            .planes
+            .truncate(1);
+        assert!(EncoderUserQm::from_obu(&bad_chroma_planes).is_err());
+
+        let mut bad_num_planes = parse_qm_level(3, true, 40, 40);
+        bad_num_planes.num_planes = 1;
+        assert!(EncoderUserQm::from_obu(&bad_num_planes).is_err());
+
+        let mut bad_default_with_data = parse_qm_level(3, false, 40, 40);
+        bad_default_with_data.levels[0].is_default = true;
+        assert!(EncoderUserQm::from_obu(&bad_default_with_data).is_err());
     }
 
     #[test]

@@ -266,13 +266,49 @@ fn user_qm_reemits_before_every_key_frame_and_refuses_lossless() {
     cfg.preset_overrides
         .push(("quant_matrices".into(), "4".into()));
     let packets = encode_packets(&cfg, 4);
+    let mut key_frames = 0usize;
+    for (idx, packet) in packets.iter().enumerate() {
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(packet);
+        assert!(parsed.error.is_none(), "packet {idx}: {:?}", parsed.error);
+        let qm_positions: Vec<usize> = parsed
+            .obus
+            .iter()
+            .enumerate()
+            .filter_map(|(i, env)| {
+                (env.header.obu_type == ObuType::QuantizationMatrix).then_some(i)
+            })
+            .collect();
+        let key_pos = parsed.obus.iter().position(|env| {
+            matches!(
+                env.header.obu_type,
+                ObuType::ClosedLoopKey | ObuType::OpenLoopKey
+            )
+        });
+        if let Some(key_pos) = key_pos {
+            key_frames += 1;
+            assert_eq!(
+                qm_positions.len(),
+                1,
+                "packet {idx}: key frame TU must carry exactly one QM OBU"
+            );
+            assert!(
+                qm_positions[0] < key_pos,
+                "packet {idx}: QM OBU must precede key frame OBU"
+            );
+        } else {
+            assert!(
+                qm_positions.is_empty(),
+                "packet {idx}: non-key TU must not carry a QM OBU"
+            );
+        }
+    }
+    assert!(
+        key_frames >= 2,
+        "expected >= 2 key frames for keyint=2 over 4 frames, got {key_frames}"
+    );
     let stream: Vec<u8> = packets.iter().flatten().copied().collect();
     let qm_obus = parsed_qm_obus(&stream);
-    assert!(
-        qm_obus.len() >= 2,
-        "expected >= 2 QM OBUs across 2 key frames, got {}",
-        qm_obus.len()
-    );
+    assert_eq!(qm_obus.len(), key_frames);
     let decoded = decode(&stream);
     assert_eq!(decoded.len(), 4 * 136 * 72 * 3 / 2);
 
