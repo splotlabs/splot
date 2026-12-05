@@ -11,7 +11,7 @@
 //! overlaps it: a flat chunk needs only its new rows checked, and a row that
 //! shows two values keeps the chunk uneven while the window holds it.
 
-use fearless_simd::{Simd, prelude::*, u16x16};
+use fearless_simd::Simd;
 
 use super::{
     LUMA_WINDOW_ROWS, LumaSimdOutput, LumaSimdSource, LumaSubclassLayout, PreparedLumaClass,
@@ -65,6 +65,15 @@ impl<const R: usize> FlatChunks<R> {
     /// Whether the last row group has a flat chunk.
     pub(crate) const fn any(&self) -> bool {
         self.mask != 0
+    }
+
+    /// Whether every leading `chunks` chunk of the last row group is flat.
+    pub(crate) const fn all_chunks_flat(&self, chunks: usize) -> bool {
+        if chunks == 0 || chunks >= MAX_CHUNKS {
+            return false;
+        }
+        let mask = (1u32 << chunks) - 1;
+        self.mask & mask == mask
     }
 
     /// Finds the flat chunks of the `width`-column output whose padded source
@@ -280,19 +289,7 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
     for (index, row) in window.iter().enumerate().skip(known).rev() {
         let row = row.get(start..start + width).ok_or(index)?;
         let sample = T::scalar(row, 0);
-        let splat = u16x16::splat(simd, sample);
-        let lanes = |at: usize| {
-            row.get(at..)
-                .and_then(<[T]>::first_chunk::<LANES>)
-                .map_or(splat, |lanes| T::widen16(simd, lanes))
-        };
-        let mut diff = lanes(width - LANES) ^ splat;
-        let mut x = 0;
-        while x + LANES < width {
-            diff |= lanes(x) ^ splat;
-            x += LANES;
-        }
-        if simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))) {
+        if !T::row_holds(simd, row, sample) {
             return Err(index);
         }
         let (value, value_row) = *reference.get_or_insert((sample, index));

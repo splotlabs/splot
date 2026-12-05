@@ -151,6 +151,8 @@ pub(super) fn pair_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<Pair
 #[derive(Debug, Default)]
 pub(super) struct EightBitLuma {
     staged: Vec<[u8; STAGE_STRIDE]>,
+    base_row: usize,
+    staged_end: usize,
     classes: Vec<ClassWeights>,
     /// The last bank examined. An empty `classes` marks an ineligible bank.
     prepared: Vec<[i16; WIENER_NS_LUMA_COEFFS]>,
@@ -159,7 +161,63 @@ pub(super) struct EightBitLuma {
     tables: [[u8; 2 * MAX_CLASSES]; UNITS],
 }
 
+/// Rows retained in the L1-resident rolling staging buffer for native byte sources.
+const STREAMING_ROWS: usize = 2 * GROUP_ROWS;
+
 impl EightBitLuma {
+    /// Reserves the L1-resident rolling buffer for native byte source rows.
+    pub(super) fn prepare_streaming(&mut self, width: usize) -> bool {
+        let padded_width = width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
+        if padded_width > STAGE_STRIDE
+            || self
+                .staged
+                .try_reserve(STREAMING_ROWS.saturating_sub(self.staged.len()))
+                .is_err()
+        {
+            return false;
+        }
+        if self.staged.len() < STREAMING_ROWS {
+            self.staged.resize(STREAMING_ROWS, [0; STAGE_STRIDE]);
+        }
+        self.base_row = 0;
+        self.staged_end = 0;
+        true
+    }
+
+    /// Stages the newly entering rows of `window` (starting at source row `first`)
+    /// into the rolling buffer, returning its starting index in `self.staged`.
+    pub(super) fn stage_window(
+        &mut self,
+        window: &[&[u8]],
+        first: usize,
+        padded_width: usize,
+    ) -> Option<usize> {
+        let needed = window.len();
+        if needed > GROUP_ROWS || padded_width > STAGE_STRIDE || self.staged.len() < STREAMING_ROWS
+        {
+            return None;
+        }
+        let reset = self.staged_end == 0
+            || first < self.base_row
+            || (first - self.base_row) + GROUP_ROWS > STREAMING_ROWS;
+        let (local, have) = if reset {
+            self.base_row = first;
+            (0, 0)
+        } else {
+            let local = first - self.base_row;
+            (local, self.staged_end.saturating_sub(first).min(needed))
+        };
+        for (staged, row) in self.staged[local + have..local + needed]
+            .iter_mut()
+            .zip(&window[have..needed])
+        {
+            let src = row.get(..padded_width)?;
+            staged[..padded_width].copy_from_slice(src); // splot-copy-ok: L1-resident fixed-stride byte-lane rows
+        }
+        self.staged_end = first + needed;
+        Some(local)
+    }
+
     /// Narrows the padded rows `rows(i)` of a `width` x `height` block;
     /// returns whether every row is present and every sample at most 255.
     pub(super) fn stage<'r, L: LrBackend, T: crate::ReconSample>(
@@ -183,6 +241,8 @@ impl EightBitLuma {
         if self.staged.len() < len {
             self.staged.resize(len, [0; STAGE_STRIDE]);
         }
+        self.base_row = 0;
+        self.staged_end = padded_rows;
         self.staged
             .iter_mut()
             .take(padded_rows)
@@ -247,6 +307,7 @@ impl EightBitLuma {
         backend: L,
         output: &mut [O],
         output_stride: usize,
+        staged_first: usize,
         (first, end, origin): (usize, usize, usize),
         width: usize,
         layout: LumaSubclassLayout<'_>,
@@ -259,6 +320,7 @@ impl EightBitLuma {
                 self,
                 output,
                 output_stride,
+                staged_first,
                 (first, end, origin),
                 width,
                 layout,
@@ -272,6 +334,7 @@ impl EightBitLuma {
                 self,
                 output,
                 output_stride,
+                staged_first,
                 (first, end, origin),
                 width,
                 layout,
@@ -282,6 +345,7 @@ impl EightBitLuma {
             backend,
             output,
             output_stride,
+            staged_first,
             first,
             end,
             origin,
@@ -516,6 +580,7 @@ mod tests {
                     test_backend(),
                     &mut output[first * width..],
                     width,
+                    first,
                     (first, end, first),
                     width,
                     layout,
@@ -611,16 +676,11 @@ mod avx2 {
         #[inline]
         fn mixed_weights(t: Avx2, tables: &[[u8; 32]; UNITS], cells: &[u8; 8]) -> Weights {
             let classes = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(*cells)));
-            let patterns = [
-                classes,
-                _mm256_shuffle_epi32::<0x50>(classes),
-                _mm256_shuffle_epi32::<0xfa>(classes),
-            ];
-            let selectors = patterns.map(|pattern| {
-                let odd = _mm256_and_si256(pattern, _mm256_set1_epi32(1));
-                let high = _mm256_sub_epi32(_mm256_setzero_si256(), odd);
-                let offset = _mm256_and_si256(high, _mm256_set1_epi8(2));
-                let bytes = _mm256_setr_epi32(
+            let odd = _mm256_and_si256(classes, _mm256_set1_epi32(1));
+            let high = _mm256_sub_epi32(_mm256_setzero_si256(), odd);
+            let offset = _mm256_and_si256(high, _mm256_set1_epi8(2));
+            let bytes = _mm256_or_si256(
+                _mm256_setr_epi32(
                     0x0100_0100,
                     0x0504_0504,
                     0x0908_0908,
@@ -629,21 +689,20 @@ mod avx2 {
                     0x0504_0504,
                     0x0908_0908,
                     0x0d0c_0d0c,
-                );
-                (
-                    _mm256_srli_epi32::<1>(pattern),
-                    _mm256_or_si256(bytes, offset),
-                )
-            });
-            let weights = |unit: usize, set: usize| {
+                ),
+                offset,
+            );
+            let dwords = _mm256_srli_epi32::<1>(classes);
+            let weights = |unit: usize| {
                 let table: __m256i = u8x32::load_array_ref(t, &tables[unit]).into();
-                let (dwords, bytes) = selectors[set];
                 _mm256_shuffle_epi8(_mm256_permutevar8x32_epi32(table, dwords), bytes)
             };
+            let interleaved: [__m256i; INTERLEAVED] =
+                core::array::from_fn(|unit| weights(PAIR_UNITS + unit));
             Weights {
-                pairs: core::array::from_fn(|unit| weights(unit, 0)),
-                low: core::array::from_fn(|unit| weights(PAIR_UNITS + unit, 1)),
-                high: core::array::from_fn(|unit| weights(PAIR_UNITS + unit, 2)),
+                pairs: core::array::from_fn(weights),
+                low: interleaved.map(|w| _mm256_shuffle_epi32::<0x50>(w)),
+                high: interleaved.map(|w| _mm256_shuffle_epi32::<0xfa>(w)),
             }
         }
     );
@@ -746,6 +805,7 @@ mod avx2 {
         luma: &EightBitLuma,
         output: &mut [O],
         output_stride: usize,
+        staged_first: usize,
         (first, end, origin): (usize, usize, usize),
         width: usize,
         layout: LumaSubclassLayout<'_>,
@@ -753,7 +813,7 @@ mod avx2 {
     ) -> usize {
         let Some(group) = luma
             .staged
-            .get(first..)
+            .get(staged_first..)
             .and_then(<[Row]>::first_chunk::<GROUP_ROWS>)
         else {
             return 0;
@@ -901,6 +961,7 @@ mod paired {
         luma: &EightBitLuma,
         output: &mut [O],
         output_stride: usize,
+        staged_first: usize,
         (first, end, origin): (usize, usize, usize),
         width: usize,
         layout: LumaSubclassLayout<'_>,
@@ -908,7 +969,7 @@ mod paired {
     ) -> usize {
         let Some(group) = luma
             .staged
-            .get(first..)
+            .get(staged_first..)
             .and_then(<[Row]>::first_chunk::<GROUP_ROWS>)
         else {
             return 0;
