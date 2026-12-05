@@ -8,9 +8,8 @@
 use fearless_simd::{Simd, SimdBase as _, i32x8};
 use splot_core::simd::SimdBackend;
 
-use super::{
-    DequantBlockParams, dequant_block_prefix, dequant_lanes, group_quantizers, zero_padded_group,
-};
+use super::{DequantBlockParams, dequant_block_prefix, dequant_lanes, group_quantizers};
+use crate::sample_range::zero_padded_group;
 use crate::{ReconError, Result};
 
 /// AV2 § 3 `CCTX_PREC_BITS`: the fraction bits of `Cctx_Mtx`.
