@@ -614,9 +614,10 @@ pub struct PresetParams {
     /// with `intrabc` off. Needs `intrabc_local`. Off in every row, the
     /// screen-content rows too: not measured.
     pub intrabc_inter: bool,
-    /// `seq_max_bvp_drl_bits_minus_1`, `0..=2`: IntraBC leaves choose the
-    /// cheapest of `intrabc_drl + 2` reference block vectors. 0 in every row,
-    /// the screen-content rows too: not measured.
+    /// `seq_max_bvp_drl_bits_minus_1`, `0..=2`: IntraBC leaves pick the
+    /// nearest reference at `0`, or minimize coded syntax rate over
+    /// `intrabc_drl + 2` references at `1..=2`. 0 in every row, the
+    /// screen-content rows too: not measured.
     pub intrabc_drl: u8,
     /// With `intrabc`, leaves under 8 samples on a side, chroma-offset
     /// leaves among them, get an RD trial of the best copy at or within 4
