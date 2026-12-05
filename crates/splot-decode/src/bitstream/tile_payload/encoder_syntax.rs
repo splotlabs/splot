@@ -669,8 +669,9 @@ pub fn recon_params(
 }
 
 /// [`recon_params`] with optional § 5.13 / § 7.14.4 user-defined quantizer
-/// matrices `user_qm` ([`IntraTileSyntax::user_quant_matrices`]), scoped to
-/// the calling thread so parallel tile and wavefront workers stay isolated.
+/// matrices `user_qm` ([`IntraTileSyntax::user_quant_matrices`]) for segment
+/// `0`, scoped to the calling thread so parallel tile and wavefront workers
+/// stay isolated.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError::Rule`] for an invalid shape.
@@ -682,14 +683,44 @@ pub fn recon_params_with_user_qm(
     (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
     user_qm: Option<&EncoderUserQm>,
 ) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
-    if let Some(user_qm) = user_qm {
-        return recon_params_with_user_qm_cold(
+    recon_params_for_segment(
+        qindex,
+        plane,
+        (log2_width, log2_height),
+        (tx_type, use_tcq, use_ddt),
+        (bit_depth, qm, deltas),
+        user_qm,
+        0,
+    )
+}
+
+/// [`recon_params_with_user_qm`] for `segment_id` (`0..16`), selecting
+/// `SegQMLevel[segment_id][plane]` on transforms up to 8x8 (§ 7.14.4).
+///
+/// # Errors
+/// Returns [`EncoderSyntaxError::Rule`] for an invalid shape.
+pub fn recon_params_for_segment(
+    qindex: u32,
+    plane: PlaneId,
+    (log2_width, log2_height): (u32, u32),
+    (tx_type, use_tcq, use_ddt): (TxType, bool, bool),
+    (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
+    user_qm: Option<&EncoderUserQm>,
+    segment_id: u8,
+) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
+    let seg = usize::from(segment_id);
+    if seg >= splot_core::segment::MAX_SEGMENTS {
+        return Err(EncoderSyntaxError::Unsupported("segment id"));
+    }
+    if user_qm.is_some() || seg != 0 {
+        return recon_params_for_segment_cold(
             qindex,
             plane,
             (log2_width, log2_height),
             (tx_type, use_tcq, use_ddt),
             (bit_depth, qm, deltas),
             user_qm,
+            seg,
         );
     }
     block_recon_params(
@@ -697,28 +728,29 @@ pub fn recon_params_with_user_qm(
         plane,
         (log2_width, log2_height),
         (tx_type as usize, use_tcq, use_ddt),
-        (bit_depth, qm, deltas),
+        (bit_depth, qm, deltas, 0),
     )
     .map_err(rule("recon parameters"))
 }
 
 #[cold]
 #[inline(never)]
-fn recon_params_with_user_qm_cold(
+fn recon_params_for_segment_cold(
     qindex: u32,
     plane: PlaneId,
     (log2_width, log2_height): (u32, u32),
     (tx_type, use_tcq, use_ddt): (TxType, bool, bool),
     (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
-    user_qm: &EncoderUserQm,
+    user_qm: Option<&EncoderUserQm>,
+    segment_id: usize,
 ) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
-    let _user_qm = EncoderUserQm::install_scope(Some(user_qm));
+    let _user_qm = EncoderUserQm::install_scope(user_qm);
     block_recon_params(
         qindex,
         plane,
         (log2_width, log2_height),
         (tx_type as usize, use_tcq, use_ddt),
-        (bit_depth, qm, deltas),
+        (bit_depth, qm, deltas, segment_id),
     )
     .map_err(rule("recon parameters"))
 }
@@ -759,6 +791,7 @@ pub struct FrameStart {
     cdfs: std::sync::Arc<FrameCdfSubset>,
     temporal: Option<std::sync::Arc<crate::prediction::inter::TemporalMvContext>>,
     user_qm: Option<EncoderUserQm>,
+    prev_segment_ids: Option<std::sync::Arc<super::FrameSegmentIdMap>>,
 }
 
 impl FrameStart {
@@ -772,15 +805,18 @@ impl FrameStart {
             cdfs: std::sync::Arc::clone(&self.cdfs),
             temporal: self.temporal.clone(),
             user_qm,
+            prev_segment_ids: self.prev_segment_ids.clone(),
         }
     }
 }
 
-/// The CDFs and § 7.22 motion records of a coded tile after its last leaf,
-/// which [`EncoderReferences::update`] folds into the saved state of the frame.
+/// The CDFs, § 7.22 motion records, and segment map of a coded tile after its
+/// last leaf, which [`EncoderReferences::update`] folds into the saved state of
+/// the frame.
 pub struct TileEnd {
     cdfs: TileCdfSubset,
     motion: Vec<crate::prediction::inter::TemporalMotionBlock>,
+    segment_ids: Option<super::TileSegmentIdState>,
 }
 
 /// One tile's CDF rows, neighbour state, and reconstruction.
@@ -876,7 +912,13 @@ impl IntraTileSyntax {
             (base_q_idx, tools.bit_depth),
         )?;
         let delta_q = delta_q::DeltaQ::new(core, base_q_idx, tools.bit_depth);
-        let segments = segment::Segments::new(seq, core, (rows.clone(), cols.clone()), base_q_idx)?;
+        let segments = segment::Segments::new(
+            seq,
+            core,
+            (rows.clone(), cols.clone()),
+            base_q_idx,
+            start.prev_segment_ids.clone(),
+        )?;
         let backend = resolve_backend(SimdPolicy::Auto)
             .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
             .backend();

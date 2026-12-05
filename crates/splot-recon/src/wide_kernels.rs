@@ -34,9 +34,10 @@ pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -
 pub(crate) type GrainFn<O> =
     fn(&mut [O], &[i16], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
 
-/// Luma film-grain noise of one 8-bit row through its packed scaling table.
+/// Luma film-grain noise of one row through its packed scaling table.
 #[cfg(target_arch = "x86_64")]
-pub(crate) type LumaGrainFn = fn(&mut [u8], &[u8; 256], &[i16], crate::film_grain::NoiseParams);
+pub(crate) type LumaGrainFn<O> =
+    fn(&mut [O], &[u8; 256], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
 
 /// The 8x8 secondary-transform sums of one kernel: its paired weight rows,
 /// the input coefficients and whether one exceeds `i16`.
@@ -89,7 +90,10 @@ wide_kernels! {
         crate::film_grain::add_noise_row::<_, _, true>;
     grain_u16(row, scale, noise, params): GrainFn<u16> =>
         crate::film_grain::add_noise_row::<_, _, true>;
-    luma_grain(row, table, noise, params): LumaGrainFn => crate::film_grain::add_luma_noise;
+    luma_grain_u8(row, table, noise, params): LumaGrainFn<u8> =>
+        crate::film_grain::add_luma_noise_u8::<_, true>;
+    luma_grain_u16(row, table, noise, params): LumaGrainFn<u16> =>
+        crate::film_grain::add_luma_noise_u16::<_, true>;
     ist_8x8_sums(pairs, coefs, wide): IstSumsFn => crate::secondary_transform::ist_8x8_sums_wide;
 }
 

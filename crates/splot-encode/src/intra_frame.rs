@@ -18,7 +18,7 @@ use splot_core::headers::sequence::{
 use splot_core::types::ExtendedLayerId;
 use splot_decode::encoder_syntax::{
     BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
-    PartitionNode, TransformBlock, TxType, recon_params_with_user_qm, tile_count, tx_log2,
+    PartitionNode, TransformBlock, TxType, recon_params_for_segment, tile_count, tx_log2,
 };
 use splot_parallel::WorkerPool;
 use splot_parallel::prelude::*;
@@ -309,6 +309,7 @@ impl IntraFrameCoder {
                 extended_sdp: preset.sdp && preset.extended_sdp > 0,
                 ext_partitions: preset.ext_partitions > 0,
                 uneven_4way_partitions: preset.ext_partitions > 1,
+                ext_seg: preset.segmentation == 2,
                 reduce_pb_aspect_ratio: (preset.max_pb_aspect_ratio > 0)
                     .then_some(preset.max_pb_aspect_ratio == 4),
                 chroma_dct_only: preset.chroma_dct_only,
@@ -806,32 +807,6 @@ impl IntraFrameCoder {
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
     }
 
-    /// The source-activity segment of each superblock of `plan` in raster
-    /// order and the `SEG_LVL_ALT_Q` data of each segment at `qindex`, clamped
-    /// to `qindex + data >= 1` so no segment is lossless; `None` with
-    /// [`crate::preset::PresetParams::segmentation`] `0`.
-    fn segment_map(
-        &self,
-        plan: &GopFrame,
-        source: &SourceFrame,
-        qindex: u32,
-    ) -> Option<(Vec<u8>, [i16; 4])> {
-        if self.preset.segmentation == 0 {
-            return None;
-        }
-        let size = source.plane_sizes()[0];
-        let map = tpl::ssim_lambda_log2(
-            &source.planes()[0],
-            (size.width(), size.height()),
-            self.bit_depth,
-            self.superblock_grid(plan, source),
-            100,
-        );
-        let floor = 1 - qindex as i16;
-        let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));
-        Some((map.into_iter().map(tpl::activity_segment).collect(), alt_q))
-    }
-
     /// The `tip_global_wtd_index` whose TIP prediction of `source` has the
     /// least luma SSE over every other in-frame 64x64 block (a checkerboard)
     /// of the frame `core`, a `TIP_FRAME_AS_REF` frame; ties keep the lower
@@ -1005,7 +980,8 @@ impl IntraFrameCoder {
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
         let user_qm = self.user_qm.as_ref();
-        tools.0.qm_level = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
+        let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
+        tools.0.qm_level = frame_qm;
         if qindex == 0 {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
@@ -1040,9 +1016,26 @@ impl IntraFrameCoder {
         }
         tools.2.6 &= self.warp_gate.allows(plan.layer);
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
-        let segments = self.segment_map(plan, source, qindex);
-        tools.0.segment_alt_q = segments.as_ref().map(|&(_, alt_q)| alt_q);
-        let segments = segments.map_or(Vec::new(), |(map, _)| map);
+        let segments = if self.preset.segmentation > 0 {
+            crate::segmentation::configure_frame(
+                &self.preset,
+                &self.view,
+                &self.references,
+                plan,
+                source,
+                self.superblock_grid(plan, source),
+                (
+                    qindex,
+                    self.bit_depth,
+                    self.sequence.general.chroma_format_idc,
+                    frame_qm,
+                    self.params.tools.bru,
+                ),
+                &mut tools,
+            )?
+        } else {
+            Vec::new()
+        };
         let (film_grain, grain_obu) = self.film_grain(source, plan)?;
         let grain_obu_empty = grain_obu.is_empty();
         let removal =
@@ -1053,7 +1046,7 @@ impl IntraFrameCoder {
             &[]
         };
         let chroma = self.sequence.general.chroma_format_idc;
-        let qm_obu = user_qm::obu_for_frame(user_qm, chroma, self.xlayer, plan)?;
+        let qm_obu = user_qm::obu_for_frame(user_qm, &self.preset, chroma, self.xlayer, plan)?;
         let key_obus = [
             content,
             &removal,
@@ -1216,9 +1209,11 @@ impl IntraFrameCoder {
                             .syntax_mut()
                             .set_superblock_segment(segment)
                             .map_err(coding("segment"))?;
-                        lambda_log2 += tpl::SEGMENT_LAMBDA_LOG2
-                            .get(usize::from(segment))
-                            .map_or(0, |&log2| log2);
+                        lambda_log2 += crate::segmentation::segment_lambda_log2(
+                            &self.preset,
+                            tools.0.segmentation.as_ref(),
+                            segment,
+                        );
                     }
                     let applied = 2 * (block_qindex as i32 - qindex as i32);
                     let clip_slack = (1 << self.preset.delta_q_res) + 1;
@@ -2208,7 +2203,7 @@ impl SourceResidualCoder<'_> {
         let dims = BlockDims::new(w, h).map_err(kernel)?;
         residual.resize(w * h, 0);
         kernels().residual(source, stride, prediction, w, dims, residual);
-        let (params, transform) = recon_params_with_user_qm(
+        let (params, transform) = recon_params_for_segment(
             self.qindex,
             plane_id(tx.plane)?,
             (log2_w, log2_h),
@@ -2219,6 +2214,7 @@ impl SourceResidualCoder<'_> {
                 syntax.quantizer_deltas(),
             ),
             syntax.user_quant_matrices(),
+            syntax.leaf_segment_id(),
         )?;
         let forward = ForwardTransform2d::new(
             log2_w,

@@ -162,8 +162,16 @@ impl EncoderReferences {
         if index == self.frames.len() {
             self.frames.push(None);
         }
+        let segment_ids = super::merge_frame_segment_ids(core, &[])?;
         let shared = SharedFrame::new(frame);
-        self.frames[index] = Some((shared.share(), cdfs, motion, Arc::new(core.clone()), None));
+        self.frames[index] = Some((
+            shared.share(),
+            cdfs,
+            motion,
+            Arc::new(core.clone()),
+            None,
+            segment_ids,
+        ));
         self.buffer.update(index, &update, false);
         self.buffer.note_frame(core.obu_type, true, &update);
         self.leading = self.leading && !core.obu_type.is_regular_frame();

@@ -36,8 +36,8 @@ use super::super::general_intra_block::{
     INTER_FSC_MODE_CONTEXT, allow_fsc_intra, dip_mode_info_allowed, fsc_bsize_group,
 };
 use super::super::general_intra_residual::{
-    FrameQmScope, FrameQuantizerDeltasScope, FrameUserQmScope, LumaTransformTypeContext,
-    ZERO_QUANTIZER_DELTAS, intra_chroma_plane_tx_type,
+    FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope, FrameUserQmScope,
+    LumaTransformTypeContext, ZERO_QUANTIZER_DELTAS, intra_chroma_plane_tx_type,
 };
 use super::super::intra_joint_modes::{IntraNeighbours, LumaPalette};
 use super::super::partition_traversal::{
@@ -275,17 +275,20 @@ pub(super) struct IntraTools {
 }
 
 impl IntraTools {
-    /// Installs the frame's quantizer matrices, user matrices and plane deltas
-    /// for a reconstruction.
+    /// Installs the frame's quantizer matrices, active segment id, plane deltas
+    /// and user matrices for a reconstruction.
     pub(super) fn quant_scopes(
         &self,
+        segment_id: usize,
     ) -> (
         FrameQmScope,
+        FrameQmSegmentScope,
         FrameQuantizerDeltasScope,
         Option<FrameUserQmScope>,
     ) {
         (
             FrameQmScope::install(self.qm),
+            FrameQmSegmentScope::install(segment_id),
             FrameQuantizerDeltasScope::install(self.deltas),
             super::EncoderUserQm::install_scope(self.user_qm.as_ref()),
         )
@@ -715,6 +718,7 @@ impl IntraTileSyntax {
     ) -> Result<Vec<TransformBlock>> {
         let modes = part_modes(leaf, modes)?;
         self.clear_inter_plan();
+        self.sync_chroma_segment(leaf);
         self.plan_cctx(leaf);
         self.fsc_leaf = modes.fsc;
         let (block_ctx, _) = self.block_ctx(leaf);
@@ -1012,6 +1016,7 @@ impl IntraTileSyntax {
             super::cctx::block_eob(&u, u_levels)?,
             super::cctx::block_eob(&v, v_levels)?,
         );
+        let segment = usize::from(self.leaf_segment());
         let Recon {
             workspace,
             scratch,
@@ -1021,7 +1026,7 @@ impl IntraTileSyntax {
         } = &mut self.recon;
         let leaf = leaf.as_ref().ok_or(NO_LEAF)?;
         let [u_index, v_index] = [leaf.plan_index(u_index)?, leaf.plan_index(v_index)?];
-        let _quant = self.tools.quant_scopes();
+        let _quant = self.tools.quant_scopes(segment);
         leaf.plan
             .reconstruct_cctx_pair(
                 self.backend,
@@ -1072,6 +1077,7 @@ impl IntraTileSyntax {
         DecodedLeafPublication::new(leaf.call, leaf.call.b_size, self.sb_size4 - 1)
             .publish_block_decoded(&mut self.recon.block_decoded);
         self.recon.set_leaf(None);
+        self.end_leaf_segment();
         self.publish_inter_neighbours(leaf)
     }
 
@@ -1085,12 +1091,14 @@ impl IntraTileSyntax {
             .as_ref()
             .map(|inter| inter.tile.temporal_records())
             .unwrap_or_default();
+        let segment_ids = self.segments.map(|segments| segments.ids);
         let frame = self.recon.workspace.freeze().map_err(rule("frame"))?;
         Ok((
             frame,
             TileEnd {
                 cdfs: self.cdfs,
                 motion,
+                segment_ids,
             },
         ))
     }
@@ -1105,6 +1113,7 @@ impl IntraTileSyntax {
         let use_tcq = self.uses_tcq(coded);
         let (tx_type, ist) = (coded.tx_type, coded.ist.syntax(false));
         let (log2_w, log2_h) = tx_log2(coded.tx_size)?;
+        let segment = usize::from(self.leaf_segment());
         let Recon {
             workspace,
             scratch,
@@ -1121,7 +1130,7 @@ impl IntraTileSyntax {
             )?,
             _ => None,
         };
-        let _quant = self.tools.quant_scopes();
+        let _quant = self.tools.quant_scopes(segment);
         let unit_index = leaf.plan_index(index)?;
         leaf.plan
             .reconstruct_unit(

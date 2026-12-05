@@ -54,6 +54,7 @@ impl Case {
                 extended_sdp: false,
                 ext_partitions: false,
                 uneven_4way_partitions: false,
+                ext_seg: false,
                 reduce_pb_aspect_ratio: None,
                 gdf_unit_matches_sb_size: false,
                 ccso_unit_matches_sb_size: false,
@@ -137,9 +138,10 @@ impl Case {
                 disable_cross_frame_cdf_init: false,
                 choose_primary_ref_frame: false,
                 qm_level: None,
+                segment_qm: None,
                 plane_delta_q: [0; 3],
                 long_term_id_plus_1: 0,
-                segment_alt_q: None,
+                segmentation: None,
                 multi_frame_header: false,
                 frame_size: None,
             },
@@ -687,7 +689,7 @@ fn random_palette(rng: &mut Rng, planned: IntraModes) -> IntraModes {
 /// Encodes one random key frame; `coverage` carries the luma type coverage
 /// across frames.
 fn encode_case(
-    case: Case,
+    case: &Case,
     seed: u64,
     coverage: TxCoverage,
 ) -> (Vec<u8>, DecodedFrame<u16>, ModePicker, TxCoverage) {
@@ -751,10 +753,10 @@ fn encode_case(
                 "{before} {target}"
             );
         }
-        let segment = case.tx.segment_alt_q.map(|alt_q| {
+        let segment = case.tx.segmentation.map(|seg| {
             let segment = rng.below(4) as u8;
             let qindex = writer.syntax_mut().set_superblock_segment(segment).unwrap();
-            let data = i32::from(alt_q[usize::from(segment)]);
+            let data = i32::from(seg.alt_q[usize::from(segment)].unwrap_or(0));
             assert_eq!(
                 qindex as i32,
                 (current as i32 + data).clamp(0, max_q as i32)
@@ -777,7 +779,7 @@ fn encode_case(
             )
             .unwrap();
     }
-    if case.tx.segment_alt_q.is_some() {
+    if case.tx.segmentation.is_some() {
         assert!(writer.syntax().coded_segment_ids() > 0);
     }
     let (tile, recon) = writer.finish().unwrap();
@@ -793,12 +795,12 @@ fn encode_case(
     (unit, recon, modes, coder.coverage)
 }
 
-fn assert_round_trip(case: Case, seed: u64) -> Vec<u8> {
+fn assert_round_trip(case: &Case, seed: u64) -> Vec<u8> {
     assert_round_trip_modes(case, seed, TxCoverage::default()).0
 }
 
 fn assert_round_trip_modes(
-    case: Case,
+    case: &Case,
     seed: u64,
     coverage: TxCoverage,
 ) -> (Vec<u8>, ModePicker, TxCoverage) {
@@ -826,7 +828,7 @@ fn random_key_frames_decode_to_the_encoder_recon() {
         for bit_depth in [BitDepthIdc::Eight, BitDepthIdc::Ten] {
             for sb_size in [SuperblockSize::Block64x64, SuperblockSize::Block128x128] {
                 let case = Case::new(width, height, bit_depth, sb_size);
-                assert_round_trip(case, 0x5eed_0000 + index as u64);
+                assert_round_trip(&case, 0x5eed_0000 + index as u64);
             }
         }
     }
@@ -842,7 +844,7 @@ fn superblock_qindex_deltas_round_trip() {
             let sb_size = [SuperblockSize::Block64x64, SuperblockSize::Block128x128][seed % 2];
             let mut case = Case::new(200, 136, bit_depth, sb_size);
             case.tx.delta_q_res = Some(res);
-            assert_round_trip(case, 0xde17a + seed as u64);
+            assert_round_trip(&case, 0xde17a + seed as u64);
         }
     }
 }
@@ -861,9 +863,12 @@ fn superblock_segments_round_trip_over_delta_q() {
                 let mut case = Case::new(200, 136, bit_depth, SuperblockSize::Block64x64);
                 case.chroma = chroma;
                 case.tx.delta_q_res = delta_q_res;
-                case.tx.segment_alt_q = Some([-49, -3, 4, 40]);
+                case.tx.segmentation =
+                    Some(splot_core::headers::frame::EncoderSegmentation::alt_q_4([
+                        -49, -3, 4, 40,
+                    ]));
                 case.tx.qm_level = (chroma == ChromaFormatIdc::Yuv444).then_some(12);
-                assert_round_trip(case, 0x5e9 + seed as u64);
+                assert_round_trip(&case, 0x5e9 + seed as u64);
             }
         }
     }
@@ -934,7 +939,7 @@ fn every_intra_mode_round_trips() {
             let mut chroma = HashSet::new();
             for seed in 0..4 {
                 let case = Case::new(136, 72, bit_depth, sb_size);
-                let (_, modes, _) = assert_round_trip_modes(case, seed, TxCoverage::default());
+                let (_, modes, _) = assert_round_trip_modes(&case, seed, TxCoverage::default());
                 luma.extend(modes.coded_luma);
                 chroma.extend(modes.coded_chroma);
             }
@@ -957,7 +962,7 @@ fn every_dip_mode_round_trips() {
         let mut case = Case::new(200, 136, bit_depth, SuperblockSize::Block64x64);
         case.tools.dip = true;
         let (_, modes, _) =
-            assert_round_trip_modes(case, 0xd19 + seed as u64, TxCoverage::default());
+            assert_round_trip_modes(&case, 0xd19 + seed as u64, TxCoverage::default());
         dips.extend(modes.coded_dip);
     }
     assert!(dips.len() >= 8, "{dips:?}");
@@ -980,7 +985,7 @@ fn palette_leaves_round_trip() {
         }
         case.tools.screen_content = true;
         let (_, modes, _) =
-            assert_round_trip_modes(case, 0xba1 + seed as u64, TxCoverage::default());
+            assert_round_trip_modes(&case, 0xba1 + seed as u64, TxCoverage::default());
         palettes.extend(modes.coded_palette);
     }
     assert!(palettes.len() >= 20, "{}", palettes.len());
@@ -1002,7 +1007,7 @@ fn fsc_leaves_round_trip() {
         (case.tools.fsc, case.tools.idtx_intra) = (fsc, !fsc);
         (case.tools.tcq, case.tx.allow_tcq) = (true, true);
         let (_, modes, _) =
-            assert_round_trip_modes(case, 0xf5c + seed as u64, TxCoverage::default());
+            assert_round_trip_modes(&case, 0xf5c + seed as u64, TxCoverage::default());
         assert!(modes.coded_fsc, "{bit_depth:?} fsc {fsc}");
     }
 }
@@ -1020,7 +1025,7 @@ fn every_mhccp_direction_round_trips() {
             let mut case = Case::new(136, 72, bit_depth, sb_size);
             case.tools.mhccp = true;
             let (_, modes, _) =
-                assert_round_trip_modes(case, 0x4cc + seed as u64, TxCoverage::default());
+                assert_round_trip_modes(&case, 0x4cc + seed as u64, TxCoverage::default());
             chroma.extend(modes.coded_chroma);
         }
         assert!(
@@ -1045,7 +1050,7 @@ fn every_mrl_line_round_trips() {
             case.tools.mrls = true;
             for case in [case, case.with_tx_search()] {
                 let (_, modes, _) =
-                    assert_round_trip_modes(case, 0x3a1 + seed as u64, TxCoverage::default());
+                    assert_round_trip_modes(&case, 0x3a1 + seed as u64, TxCoverage::default());
                 lines.extend(modes.coded_mrl);
             }
         }
@@ -1071,7 +1076,7 @@ fn every_cctx_type_round_trips() {
             let mut case = Case::new(136, 72, bit_depth, SuperblockSize::Block64x64);
             case.tools.cctx = true;
             case.chroma = chroma;
-            coverage = assert_round_trip_modes(case, 0xcc7 + seed as u64, coverage).2;
+            coverage = assert_round_trip_modes(&case, 0xcc7 + seed as u64, coverage).2;
         }
         assert_eq!(coverage.cctx.len(), 7, "{chroma:?}: {:?}", coverage.cctx);
     }
@@ -1092,7 +1097,7 @@ fn every_ist_kernel_and_set_round_trips() {
             };
             let mut case = Case::new(200, 136, bit_depth, sb_size).with_tx_search();
             case.tools.intra_ist = true;
-            coverage = assert_round_trip_modes(case, 0x157 + seed, coverage).2;
+            coverage = assert_round_trip_modes(&case, 0x157 + seed, coverage).2;
         }
         let types: HashSet<u8> = coverage.ist.iter().map(|&(.., t)| t).collect();
         let kernels: HashSet<(u8, u8)> = coverage.ist.iter().map(|&(k, s, _)| (k, s)).collect();
@@ -1114,7 +1119,7 @@ fn every_luma_tx_type_and_partition_round_trips() {
                 SuperblockSize::Block128x128
             };
             let case = Case::new(264, 200, bit_depth, sb_size).with_tx_search();
-            coverage = assert_round_trip_modes(case, 0x7e00 + seed, coverage).2;
+            coverage = assert_round_trip_modes(&case, 0x7e00 + seed, coverage).2;
         }
         let sizes: HashSet<usize> = coverage.offered.iter().map(|(size, _)| *size).collect();
         assert_eq!(sizes.len(), TX_WIDTH.len(), "{bit_depth:?}: {sizes:?}");
@@ -1142,7 +1147,7 @@ fn reduced_transform_sets_round_trip() {
         let mut case = Case::new(130, 66, BitDepthIdc::Ten, SuperblockSize::Block64x64);
         case.tx.reduced_tx_set = reduced_tx_set;
         case.tx.tx_mode = TxMode::Select;
-        assert_round_trip(case, u64::from(reduced_tx_set) + 40);
+        assert_round_trip(&case, u64::from(reduced_tx_set) + 40);
     }
 }
 
@@ -1152,7 +1157,7 @@ fn intra_prediction_tools_off_round_trip() {
     case.tools.cfl = false;
     case.tools.ibp = false;
     case.tools.intra_edge_filter = false;
-    assert_round_trip(case, 11);
+    assert_round_trip(&case, 11);
 }
 
 #[test]
@@ -1161,11 +1166,11 @@ fn quantizer_and_golomb_extremes_round_trip() {
         let mut case = Case::new(40, 24, BitDepthIdc::Eight, SuperblockSize::Block64x64);
         case.base_q_idx = base_q_idx;
         case.max_level = max_level;
-        assert_round_trip(case, u64::from(base_q_idx));
+        assert_round_trip(&case, u64::from(base_q_idx));
     }
     let mut case = Case::new(72, 40, BitDepthIdc::Ten, SuperblockSize::Block128x128);
     case.base_q_idx = 500;
-    assert_round_trip(case, 7);
+    assert_round_trip(&case, 7);
 }
 
 #[test]
@@ -1207,7 +1212,7 @@ fn extended_partitions_and_frame_filter_tools_round_trip() {
     case.tools.loop_restoration = true;
     case.tools.intra_edge_filter = true;
     for seed in 1..3 {
-        assert_round_trip(case, seed);
+        assert_round_trip(&case, seed);
     }
 }
 
@@ -1217,7 +1222,7 @@ fn extended_partitions_and_frame_filter_tools_round_trip() {
 #[test]
 fn sdp_key_frames_decode_to_the_encoder_recon() {
     for (index, case) in sdp_cases().into_iter().enumerate() {
-        assert_round_trip(case, 0x5d9 + index as u64);
+        assert_round_trip(&case, 0x5d9 + index as u64);
     }
 }
 
@@ -1485,7 +1490,7 @@ fn parity_hiding_round_trips() {
                 Case::new(136, 72, bit_depth, SuperblockSize::Block64x64).with_tx_search();
             case.tools.parity_hiding = true;
             case.max_level = 40;
-            coverage = assert_round_trip_modes(case, 0x9a00 + seed, coverage).2;
+            coverage = assert_round_trip_modes(&case, 0x9a00 + seed, coverage).2;
         }
         assert!(
             coverage.hidden.iter().all(|&n| n > 0),
@@ -1508,7 +1513,7 @@ fn tcq_levels_round_trip() {
             case.tools.tcq = true;
             case.tx.allow_tcq = true;
             case.max_level = 40;
-            assert_round_trip_modes(case, 0x7c00 + seed, TxCoverage::default());
+            assert_round_trip_modes(&case, 0x7c00 + seed, TxCoverage::default());
         }
     }
 }
@@ -1707,7 +1712,7 @@ fn avm_decodes_random_key_frames_like_splot() {
         cases.push(case);
     }
     for (index, case) in cases.into_iter().enumerate() {
-        let unit = assert_round_trip(case, 0xa0 + index as u64);
+        let unit = assert_round_trip(&case, 0xa0 + index as u64);
         let avm = avm_decode(
             &avmdec,
             std::slice::from_ref(&unit),

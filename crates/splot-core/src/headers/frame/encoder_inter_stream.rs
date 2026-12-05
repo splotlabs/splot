@@ -270,6 +270,15 @@ pub fn build_inter_frame_header(
         use_ref_frame_mvs: false,
         bru: None,
         global_motion: [None; REFS_PER_FRAME],
+        tx: KeyFrameTxParams {
+            choose_primary_ref_frame: params.tx.choose_primary_ref_frame
+                && params.tx.segmentation.is_none(),
+            segmentation: params.tx.segmentation.map(|mut seg| {
+                seg.temporal_update = false;
+                seg
+            }),
+            ..params.tx
+        },
         filters: FrameFilterParams {
             lr_luma_unit_size: params
                 .filters
@@ -336,6 +345,8 @@ pub fn build_inter_frame_header(
         && !params.use_ref_frame_mvs
         && params.filters == plain.filters
         && params.global_motion == plain.global_motion
+        && params.tx.segmentation == plain.tx.segmentation
+        && params.tx.choose_primary_ref_frame == plain.tx.choose_primary_ref_frame
     {
         return Ok(header);
     }
@@ -441,13 +452,24 @@ fn parse_inter_frame_header(
     let gm = cheapest_gm_base(seq, refs, params, map.1, ref_frame_idx)?;
     let explicit =
         (params.explicit_refs.is_some() || params.switch.is_some()).then_some(ref_frame_idx);
+    let coded_map = if params.switch.is_some() {
+        None
+    } else if params.tx.choose_primary_ref_frame {
+        match super::inter_shared_tail::chosen_primary_is_none(refs, ref_frame_idx) {
+            Some(false) => Some(false),
+            None if params.tx.segmentation.is_some() => return Err(EncoderHeaderError::Incomplete),
+            Some(true) | None => None,
+        }
+    } else {
+        map.0.map(|_| false)
+    };
     let (bytes, bit_len) = inter_frame_header_bits(
         seq,
         refs,
         params,
         map,
         (lr_refs, &gm),
-        (weight_coded, explicit),
+        (weight_coded, explicit, coded_map),
     )?;
     parse_encoded_header(seq, refs, params, params.tile_group_type(), bytes, |core| {
         core.status == FrameHeaderParseStatus::InterHeaderComplete
@@ -546,7 +568,7 @@ fn inter_frame_header_bits(
     params: &InterFrameParams,
     (primary_ref_frame, num_total_refs): (Option<u32>, u32),
     (lr_refs, gm): (LrReferenceFilters<'_>, &GmBase),
-    (weight_coded, explicit): (bool, Option<&[u32]>),
+    (weight_coded, explicit, coded_map): (bool, Option<&[u32]>, Option<bool>),
 ) -> Result<(Vec<u8>, u64), EncoderHeaderError> {
     if seq.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
@@ -723,12 +745,7 @@ fn inter_frame_header_bits(
         seq,
         (params.base_q_idx, params.tiles, tx, frame_size),
         &params.filters,
-        (
-            false,
-            params.switch.is_some(),
-            lr_refs,
-            primary_ref_frame.map(|_| false),
-        ),
+        (false, params.switch.is_some(), lr_refs, coded_map),
     )?;
     if params.base_q_idx > 0 {
         w.write_flag(tx.tx_mode == TxMode::Select)?; // tx_mode_select

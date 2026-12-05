@@ -60,9 +60,10 @@ pub use encoder_multistream::{
     encode_global_ops_obus, encode_msdo_obu, encode_multistream_atlas_obu,
 };
 pub use encoder_stream::{
-    EncoderHeaderError, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
-    FrameGdf, FrameTiles, FrameWienerNs, KeyFrameTxParams, SeqTiles, build_encoder_sequence_header,
-    build_hidden_key_frame_header, build_key_frame_header, encode_key_frame_temporal_unit,
+    EncoderHeaderError, EncoderSegmentation, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain,
+    FrameFilterParams, FrameGdf, FrameTiles, FrameWienerNs, KeyFrameTxParams, SegmentQmLevels,
+    SeqTiles, build_encoder_sequence_header, build_hidden_key_frame_header, build_key_frame_header,
+    encode_key_frame_temporal_unit,
 };
 pub(crate) use filtering::gdf_per_block_is_coded;
 pub use filtering::{

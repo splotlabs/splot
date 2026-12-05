@@ -381,6 +381,16 @@ impl KeyFrameTileWriter {
                 total: self.superblocks,
             });
         }
+        #[cfg(test)]
+        {
+            let (pred_coded, pred_hits) = self.syntax.coded_segment_predictions();
+            let ext_coded = self.syntax.coded_ext_segment_ids();
+            let mut stats = CODED_EXT_SEG.get();
+            stats[2] += pred_coded;
+            stats[3] += pred_hits;
+            stats[4] += ext_coded;
+            CODED_EXT_SEG.set(stats);
+        }
         let (recon, cdfs) = self.syntax.finish()?;
         Ok((
             self.symbols.finish()?.into_bytes(),
@@ -423,6 +433,10 @@ thread_local! {
     /// `INTRA_REGION` nodes of the final passes on this thread.
     pub(crate) static CODED_REGIONS: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
+    /// Extended segmentation counters of the final passes on this thread:
+    /// `[skip_leaves, globalmv_leaves, pred_coded, pred_hits, ext_coded]`.
+    pub(crate) static CODED_EXT_SEG: core::cell::Cell<[u64; 5]> =
+        const { core::cell::Cell::new([0; 5]) };
     /// Leaves of the final passes on this thread that code explicit CFL
     /// alphas with alpha 0 in one plane.
     pub(crate) static CFL_ZERO_CODED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -853,6 +867,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             }
         }
         PREDICTIONS.set([prediction, v_prediction]);
+        #[cfg(test)]
+        if self.filters.is_some() {
+            let mut stats = CODED_EXT_SEG.get();
+            stats[0] += u64::from(self.syntax.leaf_segment_skip());
+            stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
+            CODED_EXT_SEG.set(stats);
+        }
+        self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
         self.syntax.write_is_inter(leaf, false, self.sink)?;
         self.syntax.write_use_intrabc(leaf, None, self.sink)?;
         self.syntax.write_segment_id(leaf, false, self.sink)?;
@@ -892,7 +914,11 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         let mut blocks = self
             .syntax
             .plan_inter_leaf_partitioned(leaf, prediction, tx_partition)?;
-        let (levels, skip) = self.code_inter_residual(leaf, &mut blocks, coder)?;
+        let (levels, skip) = if self.syntax.leaf_segment_skip() {
+            (Vec::new(), true)
+        } else {
+            self.code_inter_residual(leaf, &mut blocks, coder)?
+        };
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
             count_lossless_idtx(leaf.dimensions()?, &blocks, &levels);
@@ -901,6 +927,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             counts[2] += fsc;
             LOSSLESS_FSC_CODED.set(counts);
         }
+        #[cfg(test)]
+        if self.filters.is_some() {
+            let mut stats = CODED_EXT_SEG.get();
+            stats[0] += u64::from(self.syntax.leaf_segment_skip());
+            stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
+            CODED_EXT_SEG.set(stats);
+        }
+        self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
         self.syntax.write_is_inter(leaf, true, self.sink)?;
         self.syntax.write_skip_txfm(leaf, skip, self.sink)?;
         self.syntax.write_segment_id(leaf, skip, self.sink)?;
@@ -958,6 +992,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             count_lossless_idtx(leaf.dimensions()?, &blocks, &levels);
             count_intrabc_chroma(leaf.dimensions()?, &blocks);
         }
+        #[cfg(test)]
+        if self.filters.is_some() {
+            let mut stats = CODED_EXT_SEG.get();
+            stats[0] += u64::from(self.syntax.leaf_segment_skip());
+            stats[1] += u64::from(self.syntax.leaf_segment_globalmv());
+            CODED_EXT_SEG.set(stats);
+        }
+        self.syntax.write_segment_id_pre_skip(leaf, self.sink)?;
         self.syntax.write_is_inter(leaf, false, self.sink)?;
         self.syntax.write_use_intrabc(leaf, Some(skip), self.sink)?;
         self.syntax.write_segment_id(leaf, skip, self.sink)?;
