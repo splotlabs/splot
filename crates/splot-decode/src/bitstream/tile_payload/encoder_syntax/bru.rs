@@ -146,6 +146,15 @@ impl EncoderReferences {
     #[cold]
     #[inline(never)]
     pub fn reconstruct_bru_inactive(&self, core: &FrameHeaderCore) -> Result<SharedFrame<u16>> {
+        if !core
+            .inter
+            .as_ref()
+            .is_some_and(|inter| inter.use_bru == Some(true) && inter.bru_inactive == Some(true))
+        {
+            return Err(EncoderSyntaxError::Unsupported(
+                "reconstruct_bru_inactive requires use_bru == 1 and bru_inactive == 1",
+            ));
+        }
         let frame_size = core
             .frame_size
             .ok_or(EncoderSyntaxError::Unsupported("missing frame size"))?;
