@@ -14,7 +14,7 @@ use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, Sup
 
 /// The § 7.23 slot state after one closed-loop key frame refreshed every slot:
 /// only slot 0 is valid (§ 7.20), with order hint `hint`.
-struct Slots {
+pub(super) struct Slots {
     valid: [bool; 8],
     hints: [u32; 8],
     widths: [u32; 8],
@@ -26,7 +26,7 @@ struct Slots {
 }
 
 impl Slots {
-    fn after_key(width: u32, height: u32, hint: u32) -> Self {
+    pub(super) fn after_key(width: u32, height: u32, hint: u32) -> Self {
         let mut valid = [false; 8];
         valid[0] = true;
         Self {
@@ -41,7 +41,7 @@ impl Slots {
         }
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
+    pub(super) fn view(&self) -> FrameReferenceStateView<'_> {
         FrameReferenceStateView::from_slots_with_base_q_idx(
             &self.valid,
             &self.hints,
@@ -54,7 +54,12 @@ impl Slots {
     }
 }
 
-fn sequence(width: u32, height: u32, bit_depth: BitDepthIdc, sb: SuperblockSize) -> SequenceHeader {
+pub(super) fn sequence(
+    width: u32,
+    height: u32,
+    bit_depth: BitDepthIdc,
+    sb: SuperblockSize,
+) -> SequenceHeader {
     build_encoder_sequence_header(&EncoderStreamParams {
         width,
         height,
@@ -161,6 +166,7 @@ fn inter_headers_parse_with_the_reference_state() {
                         leading: false,
                         tlayer: TemporalLayerId::BASE,
                         mlayer: EmbeddedLayerId::BASE,
+                        xlayer: ExtendedLayerId::BASE,
                     };
                     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
                     let core = &header.core;
@@ -258,6 +264,7 @@ fn order_hints_unwrap_against_the_reference_slots() {
         leading: false,
         tlayer: TemporalLayerId::BASE,
         mlayer: EmbeddedLayerId::BASE,
+        xlayer: ExtendedLayerId::BASE,
     };
     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
     let inter = header.core.inter.as_ref().unwrap();
@@ -368,6 +375,7 @@ fn inter_obu_carries_the_recorded_header_and_tile() {
             leading: false,
             tlayer: TemporalLayerId::BASE,
             mlayer: EmbeddedLayerId::BASE,
+            xlayer: ExtendedLayerId::BASE,
         },
     )
     .unwrap();
@@ -451,7 +459,7 @@ fn show_existing_frame_obu_parses_complete() {
 /// (§ 5.18.2).
 #[test]
 fn multi_frame_header_obu_and_references_parse_back() {
-    let obu = encode_multi_frame_header_obu().unwrap();
+    let obu = encode_multi_frame_header_obu(ExtendedLayerId::BASE).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
     assert_eq!(parsed.obus.len(), 1);
@@ -644,7 +652,9 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         mc_identity: false,
         film_grain_block_size: false,
     };
-    let refused = |chroma, model: &FilmGrainModel| encode_film_grain_obu(chroma, model).is_err();
+    let refused = |chroma, model: &FilmGrainModel| {
+        encode_film_grain_obu(chroma, model, ExtendedLayerId::BASE).is_err()
+    };
     let mut no_cr = model.clone();
     (no_cr.num_cr_points, no_cr.point_cr, no_cr.ar_coeffs_cr) = (0, Vec::new(), Vec::new());
     (no_cr.cr_mult, no_cr.cr_luma_mult, no_cr.cr_offset) = (None, None, None);
@@ -679,7 +689,8 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         variant.clip_to_restricted_range = clip_to_restricted_range;
         variant.mc_identity = mc_identity;
         variant.film_grain_block_size = film_grain_block_size;
-        let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv444, &variant).unwrap();
+        let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv444, &variant, ExtendedLayerId::BASE)
+            .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
         assert!(parsed.error.is_none());
         let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
@@ -689,7 +700,8 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         .unwrap();
         assert_eq!(fg.models[0].model, variant);
     }
-    let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model).unwrap();
+    let obu =
+        encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model, ExtendedLayerId::BASE).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
     let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
@@ -769,12 +781,12 @@ fn metadata_obus_parse_back() {
             metadata_type,
             payload.clone(),
             passthrough,
-            (
-                persistence,
-                EmbeddedLayerId::BASE,
-                TemporalLayerId::from_bits(persistence),
-            ),
-            suffix,
+            MetadataObuScope {
+                persistence_idc: persistence,
+                tlayer: TemporalLayerId::from_bits(persistence),
+                is_suffix: suffix,
+                ..MetadataObuScope::default()
+            },
         )
         .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
@@ -804,6 +816,7 @@ fn metadata_obus_parse_back() {
             assert!(parse(&envelope.payload[..envelope.payload.len() - 2]).is_err());
         }
     }
+    let base_meta = MetadataObuScope::default();
     for (metadata_type, payload, passthrough, kept) in [
         (
             MetadataType::ItutT35,
@@ -818,14 +831,7 @@ fn metadata_obus_parse_back() {
             8,
         ),
     ] {
-        let obu = encode_metadata_obu(
-            metadata_type,
-            payload,
-            passthrough,
-            (0, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-            false,
-        )
-        .unwrap();
+        let obu = encode_metadata_obu(metadata_type, payload, passthrough, base_meta).unwrap();
         let envelope = &parse_annex_b_obus_partial(&obu).obus[0];
         let cut = [&envelope.payload[..2 + kept], &[0x80]].concat();
         assert!(parse(&cut).is_err(), "{metadata_type:?}");
@@ -835,8 +841,7 @@ fn metadata_obus_parse_back() {
             MetadataType::HdrCll,
             MetadataPayload::HdrMdcv(display),
             &[],
-            (0, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-            false
+            base_meta,
         )
         .is_err()
     );
@@ -845,8 +850,7 @@ fn metadata_obus_parse_back() {
             MetadataType::IccProfile,
             MetadataPayload::IccProfile(icc),
             &[1],
-            (0, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-            false
+            base_meta,
         )
         .is_err()
     );
@@ -855,8 +859,11 @@ fn metadata_obus_parse_back() {
         MetadataType::HdrMdcv,
         MetadataPayload::HdrMdcv(display),
         &[],
-        (2, EmbeddedLayerId::from_bits(1), TemporalLayerId::BASE),
-        false,
+        MetadataObuScope {
+            persistence_idc: 2,
+            mlayer: EmbeddedLayerId::from_bits(1),
+            ..MetadataObuScope::default()
+        },
     )
     .unwrap();
     let parsed_ml1 = parse_annex_b_obus_partial(&ml1_meta);
@@ -905,6 +912,7 @@ fn rejects_out_of_range_inter_inputs() {
         leading: false,
         tlayer: TemporalLayerId::BASE,
         mlayer: EmbeddedLayerId::BASE,
+        xlayer: ExtendedLayerId::BASE,
     };
     assert!(matches!(
         build_inter_frame_header(&view, &slots.view(), &params),
@@ -1444,6 +1452,7 @@ fn cdf_controls_parse_back_and_cut_headers_fail() {
         tip_deblocking: false,
         tlayer: TemporalLayerId::BASE,
         mlayer: EmbeddedLayerId::BASE,
+        xlayer: ExtendedLayerId::BASE,
     };
     let with = |tx: KeyFrameTxParams| {
         build_inter_frame_header(&view, &slots.view(), &InterFrameParams { tx, ..params }).unwrap()
@@ -1550,6 +1559,7 @@ fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
             leading: false,
             tlayer: TemporalLayerId::BASE,
             mlayer: EmbeddedLayerId::BASE,
+            xlayer: ExtendedLayerId::BASE,
         };
         let with = |allow_intrabc, allow_local_intrabc| {
             let tx = KeyFrameTxParams {
@@ -1631,30 +1641,8 @@ fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
         refresh_frame_flags: 2,
         show_frame: true,
         filters,
-        tx: KeyFrameTxParams::default(),
-        tiles: FrameTiles::default(),
-        reference_select: false,
-        skip_mode_present: false,
         primary_slot: Some(0),
-        use_ref_frame_mvs: false,
-        high_precision_mv: false,
-        switchable_interp_filter: false,
-        tip_weight: None,
-        tip_hole_fill: false,
-        opfl_refine_type: 0,
-        force_integer_mv: false,
-        warp: false,
-        global_motion: [None; 7],
-        tip_global_mv: TipGlobalMv::default(),
-        tip_filter: None,
-        tip_deblocking: false,
-        global_motion_predict: false,
-        explicit_refs: None,
-        switch: None,
-        implicit_output: false,
-        leading: false,
-        tlayer: TemporalLayerId::BASE,
-        mlayer: EmbeddedLayerId::BASE,
+        ..InterFrameParams::default()
     };
     let build = |filters| build_inter_frame_header(&view, &slots.view(), &params(filters));
     let fresh = build(coded).unwrap();
@@ -2090,6 +2078,7 @@ fn open_loop_key_headers_keep_the_other_slots() {
         true,
         (&[&[0x5a; 3]], 1),
         (&[], &[]),
+        ExtendedLayerId::BASE,
     )
     .unwrap();
     let parsed = parse_annex_b_obus_partial(&unit);

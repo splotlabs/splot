@@ -829,6 +829,7 @@ fn mini_gop_spans_repeats_and_emits_each_after_its_source() {
                     display_index,
                     order_hint: Some(hint),
                     leading,
+                    ..
                 } => {
                     assert!(!leading);
                     let source = (0..display_index)
@@ -882,6 +883,7 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
     let mut long_reps: Vec<u64> = (202..=295).collect();
     long_reps.extend(298..=360);
     let mut max_shown = 0u64;
+    let half_window = 1u64 << (DEFAULT_ORDER_HINT_BITS - 1);
     for step in plan_all(
         GopPlanner::new(NonZeroU32::new(600).unwrap(), 8).with_sef_repeat(true),
         380,
@@ -889,7 +891,7 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
     ) {
         match step {
             GopStep::Code(frame) => {
-                assert!(frame.display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW);
+                assert!(frame.display_index.saturating_sub(max_shown) <= half_window);
                 if frame.show_frame {
                     max_shown = max_shown.max(frame.display_index);
                 }
@@ -898,7 +900,7 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
                 display_index,
                 order_hint: Some(_),
                 ..
-            } => assert!(display_index.saturating_sub(max_shown) <= HALF_ORDER_HINT_WINDOW),
+            } => assert!(display_index.saturating_sub(max_shown) <= half_window),
             GopStep::ShowExisting { .. } => {}
         }
     }
@@ -986,4 +988,16 @@ fn repeats_inside_mini_gops_preserve_order_hint_window_and_features() {
         }
         assert_eq!(outputs, (0..320).collect::<Vec<_>>());
     }
+    for bad in [0u8, 17, 255] {
+        assert!(
+            GopPlanner::new(NonZeroU32::new(60).unwrap(), 4)
+                .with_order_hint_bits(bad)
+                .is_err()
+        );
+    }
+    assert!(
+        GopPlanner::new(NonZeroU32::new(60).unwrap(), 4)
+            .with_order_hint_bits(16)
+            .is_ok()
+    );
 }

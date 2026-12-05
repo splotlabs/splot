@@ -59,9 +59,8 @@ use crate::rate_control::FrameType;
 const MAX_REF_SLOTS: usize = 16;
 /// `NumRefFrames` of a sequence with `explicit_num_ref_frames = 0`.
 const DEFAULT_REF_SLOTS: usize = 8;
-/// Half the order-hint window of the `OrderHintBits = 8` that every encoder
-/// sequence codes (§ 5.18.2 `get_disp_order_hint`).
-const HALF_ORDER_HINT_WINDOW: u64 = 128;
+/// Default `OrderHintBits` (§ 5.4.6): half the window is `128`.
+const DEFAULT_ORDER_HINT_BITS: u8 = 8;
 
 /// The plan of one coded frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +143,24 @@ impl SwitchKind {
     }
 }
 
+/// Output and OBU-type flags for a show-existing frame step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShowExistingFlags {
+    /// Code `OBU_LEADING_SEF` instead of `OBU_REGULAR_SEF`.
+    pub(crate) leading: bool,
+    /// Start a new temporal unit with a leading `OBU_TEMPORAL_DELIMITER`.
+    pub(crate) opens_temporal_unit: bool,
+}
+
+impl ShowExistingFlags {
+    /// Standalone regular show-existing frame opening a new temporal unit.
+    #[cfg(test)]
+    pub(crate) const REGULAR: Self = Self {
+        leading: false,
+        opens_temporal_unit: true,
+    };
+}
+
 /// One step of the coding order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GopStep {
@@ -151,14 +168,17 @@ pub(crate) enum GopStep {
     Code(GopFrame),
     /// Output the frame in `slot` as `display_index`: a hidden frame with
     /// `derive_sef_order_hint = 1`, or, with `order_hint`, a repeat of a
-    /// shown frame with that `sef_order_hint`. It always starts its temporal
-    /// unit.
+    /// shown frame with that `sef_order_hint`. Starts its temporal unit when
+    /// `opens_temporal_unit` is set; otherwise closes the temporal unit opened
+    /// by preceding repacked hidden frames (§ 7.3.6).
     ShowExisting {
         slot: u32,
         display_index: u64,
         order_hint: Option<u32>,
         /// `OBU_LEADING_SEF`: it outputs a leading frame.
         leading: bool,
+        /// Whether this show-existing frame opens a new temporal unit.
+        opens_temporal_unit: bool,
     },
 }
 
@@ -237,6 +257,12 @@ pub(crate) struct GopPlanner {
     switch_next: bool,
     /// `max_tlayer_id`: the highest temporal layer a frame takes.
     max_tlayer_id: u8,
+    /// `OrderHintBits` (`1..=16`) of the sequence (§ 5.4.6).
+    order_hint_bits: u8,
+    /// Deferred show-existing output when repacking hidden frames into
+    /// lower-or-equal-layer temporal units (`max_tlayer_id > 0 && !implicit_output`,
+    /// § 7.3.6).
+    pending_sef: Option<PendingSef>,
     /// Embedded quality layers per temporal unit (`1` or `2`).
     embedded_layers: u8,
 }
@@ -269,11 +295,34 @@ impl GopPlanner {
             periodic_keys: 0,
             open_loop_display: None,
             max_tlayer_id: 0,
+            order_hint_bits: DEFAULT_ORDER_HINT_BITS,
+            pending_sef: None,
             embedded_layers: 1,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
         }
+    }
+
+    /// The planner over a sequence with `OrderHintBits = bits` (`1..=16`).
+    ///
+    /// # Errors
+    /// Returns [`Error::Unsupported`] when `bits` is outside `1..=16`.
+    pub(crate) fn with_order_hint_bits(self, bits: u8) -> Result<Self> {
+        if !(1..=16).contains(&bits) {
+            return Err(Error::Unsupported {
+                what: "order_hint_bits outside 1..=16 (§ 5.4.6)",
+            });
+        }
+        Ok(Self {
+            order_hint_bits: bits,
+            ..self
+        })
+    }
+
+    /// Half the order-hint window (`1 << (OrderHintBits - 1)`, § 5.18.2).
+    const fn half_order_hint_window(&self) -> u64 {
+        1u64 << (self.order_hint_bits - 1)
     }
 
     /// The planner that codes the layer-0 frame of every `every`th mini-GOP,
@@ -365,7 +414,7 @@ impl GopPlanner {
         if self.sef_repeat
             && display_index >= self.next_display
             && self.repeats.last().is_none_or(|&last| display_index > last)
-            && display_index - source + self.mini_gop_size <= HALF_ORDER_HINT_WINDOW
+            && display_index - source + self.mini_gop_size <= self.half_order_hint_window()
         {
             self.repeats.push(display_index);
             self.last_repeat = Some((display_index, source));
@@ -437,7 +486,7 @@ impl GopPlanner {
             return None;
         }
         let to_key = self.next_key().saturating_sub(self.next_display);
-        if to_key == 0 {
+        if to_key == 0 || self.switch_barrier_next() {
             return Some(1);
         }
         let to_end = if self.open_loop_next() {
@@ -450,67 +499,6 @@ impl GopPlanner {
         }
         let wanted = usize::try_from(to_end.min(self.mini_gop_size)).unwrap_or(usize::MAX);
         (queued >= wanted || ended).then_some(queued.min(wanted))
-    }
-
-    /// [`Self::next_len`] with `sef_repeat`: a leading repeat takes one frame;
-    /// else the mini-GOP spans repeats up to `mini_gop_size` coded frames.
-    #[cold]
-    #[inline(never)]
-    fn next_len_with_repeats(&self, queued: usize, ended: bool, to_end: u64) -> Option<usize> {
-        let first = self.next_display;
-        let next_key = self.next_key();
-        let oh_repeat_limit = self.max_disp_display() + HALF_ORDER_HINT_WINDOW;
-        if first < oh_repeat_limit && self.is_marked_repeat(first, next_key) {
-            return Some(1);
-        }
-        let end_limit = first
-            .saturating_add(to_end)
-            .min(oh_repeat_limit + 1)
-            .max(first + 1);
-        let stop = end_limit.min(first.saturating_add(queued as u64));
-        let mut coded = 0u64;
-        let mut last_coded = first;
-        let mut display = first;
-        while display < stop {
-            if display == first || !self.is_marked_repeat(display, next_key) {
-                coded += 1;
-                last_coded = display;
-                if coded == self.mini_gop_size {
-                    return usize::try_from(last_coded - first + 1).ok();
-                }
-            }
-            display += 1;
-        }
-        if display == end_limit || ended {
-            usize::try_from(last_coded - first + 1).ok()
-        } else {
-            None
-        }
-    }
-
-    /// Display index of `max_disp` (§ 5.18.2 `get_disp_order_hint`,
-    /// `docs/spec/av2/1.0.0/05-syntax-structures.md`) for layer 0, or
-    /// `self.hint_base` when no non-restricted showable slot exists.
-    #[cold]
-    #[inline(never)]
-    fn max_disp_display(&self) -> u64 {
-        (0..self.ref_slots)
-            .filter_map(|slot| self.slots[slot])
-            .filter(|held| {
-                !held.restricted
-                    && (held.shown || self.implicit_output)
-                    && self.tlayer(held.layer) == 0
-            })
-            .map(|held| held.display_index)
-            .max()
-            .unwrap_or(self.hint_base)
-    }
-
-    /// Whether `display_index` was marked as a repeat and is not `next_key`.
-    #[cold]
-    #[inline(never)]
-    fn is_marked_repeat(&self, display_index: u64, next_key: u64) -> bool {
-        display_index != next_key && self.repeats.binary_search(&display_index).is_ok()
     }
 
     /// Plans the next `len` input frames, as [`Self::next_len`] returned.
@@ -530,24 +518,41 @@ impl GopPlanner {
         let key_at = self.next_key();
         if self.sef_repeat {
             self.repeats.retain(|&repeat| repeat >= first);
-            let oh_repeat_limit = self.max_disp_display() + HALF_ORDER_HINT_WINDOW;
-            if first < oh_repeat_limit && self.is_marked_repeat(first, key_at) {
+            let oh_repeat_limit = self.repeat_order_hint_limit();
+            if first < oh_repeat_limit
+                && self.is_marked_repeat(first, key_at)
+                && !self.switch_barrier_next()
+            {
                 return self.plan_leading_repeat(first);
             }
         }
         if first == key_at {
+            self.flush_pending_sef(&mut steps);
             if first == self.scheduled_key && self.scheduled_key > 0 {
                 self.periodic_keys += 1;
             }
             self.cuts.retain(|&cut| cut > first);
             self.scheduled_key = first + self.keyint;
-            let base = self.code(first, FrameType::Key, true, 0, false)?;
-            steps.push(base);
-            if self.embedded_layers > 1
-                && let GopStep::Code(frame) = base
-            {
-                steps.push(self.code_embedded_layer1(&frame)?);
+            if self.repack_hidden() {
+                steps.push(self.code(first, FrameType::Key, false, 0, true)?);
+                self.pending_sef = Some(PendingSef {
+                    slot: 0,
+                    display_index: first,
+                    order_hint: None,
+                    leading: false,
+                });
+            } else {
+                let base = self.code(first, FrameType::Key, true, 0, false)?;
+                steps.push(base);
+                if self.embedded_layers > 1
+                    && let GopStep::Code(frame) = base
+                {
+                    steps.push(self.code_embedded_layer1(&frame)?);
+                }
             }
+            anchor = first;
+        } else if self.switch_barrier_next() {
+            self.plan_switch_barrier(first, anchor, &mut steps)?;
             anchor = first;
         } else if last == self.scheduled_key && self.open_loop_next() {
             self.periodic_keys += 1;
@@ -586,161 +591,32 @@ impl GopPlanner {
         Ok(steps)
     }
 
-    /// Emits a leading repeat at `first` from the slot of the newest coded
-    /// frame already shown.
-    #[cold]
-    #[inline(never)]
-    fn plan_leading_repeat(&mut self, first: u64) -> Result<Vec<GopStep>> {
-        self.repeats.remove(0);
-        let slot = (0..self.ref_slots)
-            .filter_map(|slot| self.slots[slot].map(|held| (held.display_index, slot as u32)))
-            .max()
-            .map(|(_, slot)| slot)
-            .ok_or(Error::Unsupported {
-                what: "a repeat without a coded frame",
-            })?;
-        self.after_output = true;
-        self.next_display = first + 1;
-        Ok(vec![GopStep::ShowExisting {
-            slot,
-            display_index: first,
-            order_hint: Some((first - self.hint_base) as u32),
-            leading: false,
-        }])
-    }
-
-    /// Plans a mini-GOP over the coded frames in `start..=last`, emitting each
-    /// coded frame's repeats right after the step that outputs it.
-    #[cold]
-    #[inline(never)]
-    fn plan_mini_gop_with_repeats(
-        &mut self,
-        start: u64,
-        last: u64,
-        key_at: u64,
-        steps: &mut Vec<GopStep>,
-    ) -> Result<()> {
-        let coded: Vec<u64> = (start..=last)
-            .filter(|&d| d == start || !self.is_marked_repeat(d, key_at))
-            .collect();
-        if coded.is_empty() {
-            return Ok(());
-        }
-        self.place_coded(&coded, last, 0, coded.len(), 0, steps)
-    }
-
-    /// Codes `coded[hi - 1]` at `layer` and the coded frames in `lo..hi`,
-    /// emitting each frame's repeats directly after it is output.
-    #[cold]
-    #[inline(never)]
-    fn place_coded(
-        &mut self,
-        coded: &[u64],
-        last: u64,
-        lo: usize,
-        hi: usize,
-        layer: u8,
-        steps: &mut Vec<GopStep>,
-    ) -> Result<()> {
-        let display = coded[hi - 1];
-        let next_coded = coded.get(hi).copied().unwrap_or(last + 1);
-        let has_repeats = display + 1 < next_coded;
-        if hi - lo == 1 {
-            let keep_slot = hi + 1 == coded.len() || has_repeats;
-            let step = self.code(display, FrameType::Inter, true, layer, keep_slot)?;
-            let slot = match step {
-                GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
-                    Some(frame.refresh_frame_flags.trailing_zeros())
-                }
-                _ => None,
-            };
-            steps.push(step);
-            if has_repeats {
-                let slot = slot.ok_or(Error::Unsupported {
-                    what: "a repeat of a frame without a reference slot",
-                })?;
-                self.emit_repeats(slot, (display + 1)..next_coded, steps);
-            }
-            return Ok(());
-        }
-        let frame_type = if self.open_loop_display == Some(display) {
-            FrameType::Key
-        } else {
-            FrameType::Inter
-        };
-        steps.push(self.code(display, frame_type, false, layer, true)?);
-        self.fill_coded(coded, last, lo, hi, layer + 1, steps)?;
-        let (slot, held) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find_map(|(slot, held)| {
-                held.as_mut()
-                    .filter(|held| held.display_index == display && held.awaiting_show)
-                    .map(|held| (slot as u32, held))
-            })
-            .ok_or(Error::Unsupported {
-                what: "a show-existing frame of an evicted frame",
-            })?;
-        held.awaiting_show = false;
-        if !self.implicit_output {
-            steps.push(GopStep::ShowExisting {
-                slot,
-                display_index: display,
-                order_hint: None,
-                leading: self.leading(display),
-            });
-        }
-        self.after_output = true;
-        if has_repeats {
-            self.emit_repeats(slot, (display + 1)..next_coded, steps);
-        }
-        Ok(())
-    }
-
-    /// Codes the coded frames strictly between `lo` and `hi` from `layer` on.
-    #[cold]
-    #[inline(never)]
-    fn fill_coded(
-        &mut self,
-        coded: &[u64],
-        last: u64,
-        lo: usize,
-        hi: usize,
-        layer: u8,
-        steps: &mut Vec<GopStep>,
-    ) -> Result<()> {
-        if hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            self.place_coded(coded, last, lo, mid, layer, steps)?;
-            self.fill_coded(coded, last, mid, hi, layer + 1, steps)?;
-        }
-        Ok(())
-    }
-
-    /// Appends explicit-order-hint show-existing steps for `repeats` from `slot`.
-    #[cold]
-    #[inline(never)]
-    fn emit_repeats(
-        &mut self,
-        slot: u32,
-        repeats: core::ops::Range<u64>,
-        steps: &mut Vec<GopStep>,
-    ) {
-        for repeat in repeats {
-            steps.push(GopStep::ShowExisting {
-                slot,
-                display_index: repeat,
-                order_hint: Some((repeat - self.hint_base) as u32),
-                leading: self.leading(repeat),
-            });
-        }
-        self.after_output = true;
-    }
-
     /// Codes `hi` at `layer` and the frames between the coded frame `lo` and `hi`.
     fn place(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
         if hi - lo == 1 {
+            if layer == 0 && self.repack_hidden() {
+                let step = self.code(hi, FrameType::Inter, false, 0, true)?;
+                let slot = match step {
+                    GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
+                        frame.refresh_frame_flags.trailing_zeros()
+                    }
+                    _ => {
+                        return Err(Error::Unsupported {
+                            what: "a layer-0 frame without a reference slot",
+                        });
+                    }
+                };
+                steps.push(step);
+                self.flush_pending_sef(steps);
+                self.pending_sef = Some(PendingSef {
+                    slot,
+                    display_index: hi,
+                    order_hint: None,
+                    leading: self.leading(hi),
+                });
+                return Ok(());
+            }
+            self.flush_pending_sef(steps);
             let keep_slot = hi + 1 == self.last_display;
             let base = self.code(hi, FrameType::Inter, true, layer, keep_slot)?;
             steps.push(base);
@@ -758,25 +634,37 @@ impl GopPlanner {
         };
         steps.push(self.code(hi, frame_type, false, layer, true)?);
         self.fill(lo, hi, layer + 1, steps)?;
-        let (slot, held) = self
+        self.flush_pending_sef(steps);
+        let slot = self
             .slots
-            .iter_mut()
+            .iter()
             .enumerate()
             .find_map(|(slot, held)| {
-                held.as_mut()
-                    .filter(|held| held.display_index == hi && held.awaiting_show)
-                    .map(|held| (slot as u32, held))
+                held.filter(|held| held.display_index == hi && held.awaiting_show)
+                    .map(|_| slot as u32)
             })
             .ok_or(Error::Unsupported {
                 what: "a show-existing frame of an evicted frame",
             })?;
-        held.awaiting_show = false;
+        if self.repack_hidden() {
+            self.pending_sef = Some(PendingSef {
+                slot,
+                display_index: hi,
+                order_hint: None,
+                leading: self.leading(hi),
+            });
+            return Ok(());
+        }
+        if let Some(held) = self.slots[slot as usize].as_mut() {
+            held.awaiting_show = false;
+        }
         if !self.implicit_output {
             steps.push(GopStep::ShowExisting {
                 slot,
                 display_index: hi,
                 order_hint: None,
                 leading: self.leading(hi),
+                opens_temporal_unit: true,
             });
         }
         self.after_output = true;
@@ -801,7 +689,7 @@ impl GopPlanner {
         layer: u8,
         keep_slot: bool,
     ) -> Result<GopStep> {
-        let open_loop = frame_type == FrameType::Key && !show_frame;
+        let open_loop = self.open_loop_display == Some(display_index);
         let switch = (frame_type == FrameType::Inter && layer == 0)
             .then(|| core::mem::take(&mut self.switch_next))
             .filter(|&next| next)
@@ -1093,7 +981,9 @@ pub(crate) fn plan(frame_index: u64, keyint: NonZeroU32) -> GopFrame {
 }
 
 mod header;
+mod repack;
 pub(crate) use header::{coded_grain_seed, frame_tools, show_existing_unit, shown_grain_seed};
+use repack::PendingSef;
 
 #[cfg(test)]
 #[path = "gop_tests.rs"]

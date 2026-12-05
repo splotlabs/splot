@@ -195,7 +195,12 @@ pub(super) fn zooming_stream(
                 } => {
                     units.extend(
                         coder
-                            .show_existing_frame(slot, None, false, display_index)
+                            .show_existing_frame(
+                                slot,
+                                None,
+                                crate::gop::ShowExistingFlags::REGULAR,
+                                display_index,
+                            )
                             .unwrap(),
                     );
                 }

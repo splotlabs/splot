@@ -24,9 +24,41 @@ pub use resolution::{PresetOrigin, ResolvedConfig, ResolvedPreset};
 pub const MAX_FRAME_DIMENSION: u32 = 1 << 16;
 
 /// The longest key frame interval with temporal layers: below the top layer
-/// the key frame is the only shown reference of § 5.18.2
-/// `get_disp_order_hint`, which then resolves only 8-bit `OrderHint`s.
-const MAX_TEMPORAL_LAYER_KEYINT: u32 = 255;
+/// `get_disp_order_hint` (§ 5.18.2) resolves up to 16-bit `OrderHint`s
+/// (`order_hint_bits_minus_1` is `f(4)`, § 5.4.6), and an open-loop key frame
+/// codes `OrderHint = keyint`.
+const MAX_TEMPORAL_LAYER_KEYINT: u32 = (1 << 16) - 1;
+
+/// The longest key frame interval with RAS frames (`switch_type = 1`, § 7.4.5):
+/// every RAS frame codes an `OrderHint` below `1 << OrderHintBits`, at most
+/// `1 << 16` (§ 5.4.6).
+const MAX_RAS_KEYINT: u32 = 1 << 16;
+
+/// `OrderHintBits` (§ 5.4.6, `8..=16`) needed for `keyint` under
+/// `max_tlayer_id` and `switch_type`: keeps `8` for default streams and
+/// widens up to `16` when temporal layers (`keyint > 255`) or RAS frames
+/// (`switch_type == 1`, `keyint > 256`) need wider `OrderHint`s (§ 5.18.2,
+/// § 7.4.5).
+pub(crate) const fn required_order_hint_bits(
+    keyint: u32,
+    max_tlayer_id: u8,
+    switch_type: u8,
+) -> u8 {
+    let mut bits = 8u8;
+    if max_tlayer_id > 0 && keyint > 255 {
+        let needed = (keyint.ilog2() + 1) as u8;
+        if needed > bits {
+            bits = needed;
+        }
+    }
+    if switch_type == 1 && keyint > 256 {
+        let needed = ((keyint - 1).ilog2() + 1) as u8;
+        if needed > bits {
+            bits = needed;
+        }
+    }
+    if bits > 16 { 16 } else { bits }
+}
 
 /// The quality metric the encoder tunes its choices for; each takes
 /// [`Tune::overrides`] before [`Config::preset_overrides`].
@@ -307,6 +339,17 @@ pub struct Config {
     /// (§ 5.4.1, § 5.8.8, § 7.3.6), emitting a local LCR automatically and
     /// selecting an IOP 1+ profile when [`Self::profile`] is `None`.
     pub embedded_layers: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`; § 5.2.2): `0`, the
+    /// default, omits the OBU header extension on base-layer OBUs; values
+    /// `1..=30` tag every coded extended-layer OBU with the 2-byte extension
+    /// header while keeping `OBU_TEMPORAL_DELIMITER` global (`31`).
+    pub extended_layer: u8,
+    /// Single-stream atlas segment OBU (`OBU_ATLAS_SEGMENT`, `SINGLE_ATLAS`
+    /// mode, § 5.9, § 7.3.7): when `true`, each key-frame temporal unit emits
+    /// a global (`obu_xlayer_id = 31`) single-mode atlas OBU after the
+    /// temporal delimiter and before the coded extended layer unit. Off by
+    /// default.
+    pub atlas: bool,
     /// The coded bits of each input frame in a first pass, in input order
     /// ([`Self::first_pass_config`]); [`RateControlMode::Vbr`] splits its
     /// budget over the frames in proportion to them. Empty (the default) is
@@ -385,6 +428,8 @@ impl Config {
             single_picture: false,
             decoder_model: false,
             embedded_layers: 1,
+            extended_layer: 0,
+            atlas: false,
         }
     }
 
@@ -400,6 +445,7 @@ impl Config {
     /// [`Error::InvalidCrf`], [`Error::InvalidBitrate`], [`Error::LosslessWith`],
     /// [`Error::SinglePictureWith`], [`Error::DecoderModelWith`],
     /// [`Error::InvalidEmbeddedLayers`], [`Error::EmbeddedLayersWith`],
+    /// [`Error::InvalidExtendedLayer`], [`Error::AtlasWith`],
     /// [`Error::PaddingWithoutCbr`],
     /// [`Error::InvalidDenoiseNoiseLevel`],
     /// [`Error::FilmGrainOptionWithoutFilmGrain`],
@@ -468,6 +514,26 @@ impl Config {
         }
         if let Some(what) = self.embedded_layers_refusal(&rows) {
             return Err(Error::EmbeddedLayersWith { what });
+        }
+        if self.extended_layer > 30 {
+            return Err(Error::InvalidExtendedLayer {
+                id: self.extended_layer,
+            });
+        }
+        if self.single_picture && self.extended_layer > 0 {
+            return Err(Error::SinglePictureWith {
+                what: "extended_layer".to_owned(),
+            });
+        }
+        if self.single_picture && self.atlas {
+            return Err(Error::SinglePictureWith {
+                what: "atlas".to_owned(),
+            });
+        }
+        if self.atlas && self.extended_layer > 0 {
+            return Err(Error::AtlasWith {
+                what: "extended_layer above 0 (single-stream atlas targets extended layer 0)",
+            });
         }
         if self.keyint.get() > MAX_TEMPORAL_LAYER_KEYINT
             && rows.iter().any(|row| row.max_tlayer_id > 0)
@@ -549,12 +615,12 @@ impl Config {
                 reason,
             });
         }
-        if self.keyint.get() > 256 && rows.iter().any(|row| row.switch_type == 1) {
+        if self.keyint.get() > MAX_RAS_KEYINT && rows.iter().any(|row| row.switch_type == 1) {
             return Err(crate::preset::PresetError::OutOfRange {
                 field: "switch_type",
                 value: 1,
-                allowed: "0 with a keyint above 256: a RAS frame codes an OrderHint under \
-                          256, 1 << OrderHintBits (§ 7.4.5)"
+                allowed: "0 with a keyint above 65536: a RAS frame codes an OrderHint under \
+                          65536, 1 << 16 (§ 7.4.5)"
                     .to_owned(),
             }
             .into());
@@ -760,6 +826,8 @@ impl Config {
         first.cbr_padding = false;
         first.crop = None;
         first.embedded_layers = 1;
+        first.extended_layer = 0;
+        first.atlas = false;
         first.first_pass = Vec::new();
         first.preset_overrides.push((
             "mini_gop_size".to_owned(),

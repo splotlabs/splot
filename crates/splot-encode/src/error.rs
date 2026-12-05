@@ -140,6 +140,21 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// [`crate::Config::extended_layer`] is outside `0..=30`.
+    #[error("extended_layer {id} is outside 0..=30")]
+    InvalidExtendedLayer {
+        /// Requested extended layer id.
+        id: u8,
+    },
+
+    /// A [`crate::Config::atlas`] configuration asks for a form that
+    /// single-stream atlas coding does not cover.
+    #[error("atlas cannot use {what}")]
+    AtlasWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
     /// The rate factor is outside `1..=63`.
     #[error("crf {crf} is outside 1..={max}", max = crate::rate_control::Crf::MAX)]
     InvalidCrf {

@@ -16,6 +16,7 @@
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::headers::frame::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
 use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_core::types::ExtendedLayerId;
 use splot_recon::PixelFormat;
 
 use crate::config::{Config, FilmGrainBlockSize};
@@ -174,8 +175,9 @@ pub(crate) fn estimate_obu(
     chroma: PixelFormat,
     chroma_idc: ChromaFormatIdc,
     modes: GrainModes,
+    xlayer: ExtendedLayerId,
 ) -> Result<(bool, Vec<u8>)> {
-    estimate_obu_with_original(frame, None, chroma, chroma_idc, modes)
+    estimate_obu_with_original(frame, None, chroma, chroma_idc, modes, xlayer)
 }
 
 /// Estimates and serializes the `OBU_FILM_GRAIN` from `(original, frame)` when
@@ -188,14 +190,16 @@ pub(crate) fn estimate_obu_with_original(
     chroma: PixelFormat,
     chroma_idc: ChromaFormatIdc,
     modes: GrainModes,
+    xlayer: ExtendedLayerId,
 ) -> Result<(bool, Vec<u8>)> {
     let Some(model) = estimate_with_original(frame, original, chroma, modes)? else {
         return Ok((false, Vec::new()));
     };
-    let obu = encode_film_grain_obu(chroma_idc, &model).map_err(|source| Error::Coding {
-        stage: "film grain",
-        source: Box::new(source),
-    })?;
+    let obu =
+        encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(|source| Error::Coding {
+            stage: "film grain",
+            source: Box::new(source),
+        })?;
     Ok((true, obu))
 }
 

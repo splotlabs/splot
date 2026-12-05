@@ -337,7 +337,8 @@ fn chroma_420_pads_the_plane_without_points() {
                         chroma.chroma_format_idc()
                     ))
                     .unwrap(),
-                    &model
+                    &model,
+                    splot_core::types::ExtendedLayerId::BASE,
                 )
                 .is_ok(),
                 "{name}"
@@ -474,6 +475,7 @@ fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
         splot_core::headers::frame::encode_film_grain_obu(
             splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
             &model,
+            splot_core::types::ExtendedLayerId::BASE,
         )
         .is_ok()
     );
@@ -724,12 +726,20 @@ fn slot_model_distance_handles_shifts_lags_and_thresholds() {
 /// clears on RAP reset.
 #[test]
 fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
-    use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+    use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 
     let mut table = slots::GrainSlotTable::default();
     let chroma = ChromaFormatIdc::Yuv420;
-    let base_l = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
-    let t2 = (EmbeddedLayerId::BASE, TemporalLayerId::from_bits(2));
+    let base_l = (
+        ExtendedLayerId::BASE,
+        EmbeddedLayerId::BASE,
+        TemporalLayerId::BASE,
+    );
+    let t2 = (
+        ExtendedLayerId::BASE,
+        EmbeddedLayerId::BASE,
+        TemporalLayerId::from_bits(2),
+    );
 
     let scales = [16u32, 24, 34, 48, 66, 90, 124, 170];
     for (expected, &scale) in scales.iter().enumerate() {

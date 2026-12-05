@@ -995,11 +995,11 @@ impl FrameCoder for Recording {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        leading: bool,
+        flags: crate::gop::ShowExistingFlags,
         display_index: u64,
     ) -> Result<Vec<u8>> {
         self.coder
-            .show_existing_frame(slot, order_hint, leading, display_index)
+            .show_existing_frame(slot, order_hint, flags, display_index)
     }
 
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
@@ -1126,7 +1126,12 @@ fn order_hints_wrap_and_decode_to_the_encoder_recon() {
                     display_index,
                     ..
                 } => coder
-                    .show_existing_frame(slot, None, false, display_index)
+                    .show_existing_frame(
+                        slot,
+                        None,
+                        crate::gop::ShowExistingFlags::REGULAR,
+                        display_index,
+                    )
                     .unwrap(),
             };
             units.push(unit);
@@ -1734,7 +1739,7 @@ fn inter_stream_of(
             (qindex, &filters, tools),
             &core,
             (&[&tile], 1),
-            (&[], &[]),
+            (&[], &[], ExtendedLayerId::BASE),
         )
         .unwrap();
     let planes = visible_planes(&recon).unwrap();
@@ -2245,6 +2250,8 @@ mod delta_q;
 mod embedded_layers;
 #[path = "intra_frame_ext_sdp_tests.rs"]
 mod ext_sdp;
+#[path = "intra_frame_extended_layer_atlas_tests.rs"]
+mod extended_layer_atlas;
 #[path = "intra_frame_filter_tiles_tests.rs"]
 mod filter_tiles;
 #[path = "intra_frame_gdf_tests.rs"]

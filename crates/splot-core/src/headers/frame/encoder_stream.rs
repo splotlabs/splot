@@ -65,8 +65,9 @@ fn segmentation_params(alt_q: Option<[i16; 4]>) -> SegmentationParams {
 /// `seq_level_idx == 31`: the maximum parameters level, without level
 /// constraints (Annex A.4) or tile-size limits (§ 5.18.7.3).
 const MAX_PARAMETERS_LEVEL: LevelIdx = LevelIdx::from_bits(31);
-/// `order_hint_bits_minus_1` written by [`build_encoder_sequence_header`].
-const ORDER_HINT_BITS_MINUS_1: u32 = 7;
+/// Default `OrderHintBits` written by [`build_encoder_sequence_header`] when
+/// [`EncoderToolFlags::order_hint_bits`] is `None` (§ 5.4.6).
+const DEFAULT_ORDER_HINT_BITS: u8 = 8;
 /// `base_*_delta_q` value that gives a zero `Base*DeltaQ` (`-DELTA_DCQUANT_MIN`, § 3).
 const ZERO_BASE_DELTA_Q: u32 = 23;
 /// `df_par_bits_minus_2` without `EncoderToolFlags::df_par_bits_extra`:
@@ -235,6 +236,9 @@ pub struct EncoderToolFlags {
     /// `explicit_num_ref_frames` with `NumRefFrames`, `1..=16` (§ 5.4.6);
     /// `None` keeps the default 8 slots.
     pub num_ref_frames: Option<u8>,
+    /// `OrderHintBits` (`order_hint_bits_minus_1 + 1`, § 5.4.6), `1..=16`;
+    /// `None` keeps the default 8 bits.
+    pub order_hint_bits: Option<u8>,
     /// `explicit_ref_frame_map` (§ 5.4.6): inter frames code
     /// `frame_explicit_ref_frame_map`.
     pub explicit_ref_frame_map: bool,
@@ -958,7 +962,13 @@ fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), 
     if tools.ref_frame_mvs {
         w.write_flag(false)?; // reduced_ref_frame_mvs_mode
     }
-    w.write_bits(ORDER_HINT_BITS_MINUS_1, 4)?;
+    let order_hint_bits = tools.order_hint_bits.unwrap_or(DEFAULT_ORDER_HINT_BITS);
+    if !(1..=16).contains(&order_hint_bits) {
+        return Err(WriteError::NonCanonicalSequenceValue {
+            what: "order_hint_bits_minus_1",
+        });
+    }
+    w.write_bits(u32::from(order_hint_bits) - 1, 4)?;
     w.write_flag(tools.refmvbank)?;
     w.write_flag(tools.drl_reorder.is_none())?; // disable_drl_reorder
     if let Some(constrain) = tools.drl_reorder {
@@ -1088,7 +1098,47 @@ pub fn build_key_frame_header(
     tx: KeyFrameTxParams,
     tiles: FrameTiles,
 ) -> Result<FrameHeaderCore, EncoderHeaderError> {
-    let bytes = key_frame_header_bits(seq, (base_q_idx, tiles), order_hint, filters, tx)?;
+    build_key_frame_header_with_output(seq, base_q_idx, order_hint, filters, tx, &tiles, true)
+}
+
+/// Builds a hidden `OBU_CLOSED_LOOP_KEY` frame header with
+/// `immediate_output_frame = 0` and `implicit_output_frame = 0` (§ 5.18.2),
+/// shown later in its temporal unit by an `OBU_REGULAR_SEF`.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] for a single-picture sequence (§ 6.18.2
+/// requires `immediate_output_frame = 1`), a grain seed on a non-output frame,
+/// or any error of [`build_key_frame_header`].
+#[cold]
+#[inline(never)]
+pub fn build_hidden_key_frame_header(
+    seq: &CoreSeqView,
+    base_q_idx: u32,
+    order_hint: u32,
+    filters: &FrameFilterParams,
+    tx: KeyFrameTxParams,
+    tiles: &FrameTiles,
+) -> Result<FrameHeaderCore, EncoderHeaderError> {
+    build_key_frame_header_with_output(seq, base_q_idx, order_hint, filters, tx, tiles, false)
+}
+
+fn build_key_frame_header_with_output(
+    seq: &CoreSeqView,
+    base_q_idx: u32,
+    order_hint: u32,
+    filters: &FrameFilterParams,
+    tx: KeyFrameTxParams,
+    tiles: &FrameTiles,
+    show_frame: bool,
+) -> Result<FrameHeaderCore, EncoderHeaderError> {
+    let bytes = key_frame_header_bits(
+        seq,
+        (base_q_idx, *tiles),
+        order_hint,
+        filters,
+        tx,
+        show_frame,
+    )?;
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
     let prefix = parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true))?;
     let mut core = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
@@ -1112,7 +1162,14 @@ fn key_frame_header_bits(
     order_hint: u32,
     filters: &FrameFilterParams,
     tx: KeyFrameTxParams,
+    show_frame: bool,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if seq.single_picture_header_flag && !show_frame {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "immediate_output_frame",
+        }
+        .into());
+    }
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, tx.multi_frame_header)?;
@@ -1124,7 +1181,10 @@ fn key_frame_header_bits(
     }
     if !seq.single_picture_header_flag {
         w.write_bits(tx.long_term_id_plus_1, seq.long_term_frame_id_bits)?;
-        w.write_flag(true)?; // immediate_output_frame
+        w.write_flag(show_frame)?; // immediate_output_frame
+        if !show_frame && !seq.monotonic_output_order_flag {
+            w.write_flag(false)?; // implicit_output_frame
+        }
         w.write_flag(false)?; // frame_size_override_flag
     }
     w.write_bits(order_hint & order_hint_mask, seq.order_hint_bits)?;
@@ -1135,7 +1195,7 @@ fn key_frame_header_bits(
             w.write_bits(1, seq.num_ref_frames)?;
         }
     }
-    write_intra_frame_tail(&mut w, seq, (base_q_idx, tiles, true), filters, tx)?;
+    write_intra_frame_tail(&mut w, seq, (base_q_idx, tiles, show_frame), filters, tx)?;
     Ok(w.into_bytes())
 }
 
@@ -1692,25 +1752,34 @@ fn write_frame_tile_params(
 }
 
 /// Serializes one Annex B temporal unit: a temporal delimiter, then
-/// `pre_seq_obus` (LCR and OPS OBUs, § 7.3.6), then `seq` when
-/// `with_sequence_header`, then `key_obus`, then the key frame OBUs of `core`
-/// (closed- or open-loop) that carry the `tiles` of the frame in tile order in
-/// `tile_groups` tile groups (see
-/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)).
+/// `pre_seq_obus` (global atlas and local LCR/OPS OBUs, § 7.3.6, § 7.3.7),
+/// then `seq` when `with_sequence_header`, then `key_obus`, then the key frame
+/// OBUs of `core` (closed- or open-loop) that carry the `tiles` of the frame
+/// in tile order in `tile_groups` tile groups (see
+/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)). The
+/// sequence header and key-frame OBUs carry `obu_xlayer_id = xlayer`
+/// (§ 5.2.2); the temporal delimiter stays global (`31`).
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `seq` has no complete view, a tile is empty or
-/// too long for `TileSizeBytes`, the tile count differs from the header, or an OBU
-/// does not serialize. The OBUs `key_obus` (empty for none) follow the sequence
-/// header: a content interpretation OBU, then metadata and film grain OBUs
-/// (§ 7.3.3).
+/// Returns [`EncoderHeaderError`] if `seq` has no complete view, `xlayer` is
+/// outside `0..=30`, a tile is empty or too long for `TileSizeBytes`, the tile
+/// count differs from the header, or an OBU does not serialize. The OBUs
+/// `key_obus` (empty for none) follow the sequence header: a content
+/// interpretation OBU, then metadata and film grain OBUs (§ 7.3.3).
 pub fn encode_key_frame_temporal_unit(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     with_sequence_header: bool,
     (tiles, tile_groups): (&[&[u8]], u32),
     (pre_seq_obus, key_obus): (&[u8], &[u8]),
+    xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "extended layer id outside 0..=30",
+        }
+        .into());
+    }
     let view = CoreSeqView::from_sequence(seq).ok_or(EncoderHeaderError::Incomplete)?;
     if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
         return Err(EncoderHeaderError::Incomplete);
@@ -1728,7 +1797,12 @@ pub fn encode_key_frame_temporal_unit(
         )?;
         write_annexb_obu(
             &mut w,
-            &obu_header(ObuType::SequenceHeader, TemporalLayerId::BASE),
+            &obu_header_in_layers(
+                ObuType::SequenceHeader,
+                xlayer,
+                EmbeddedLayerId::BASE,
+                TemporalLayerId::BASE,
+            ),
             &payload.into_bytes(),
         )?;
     }
@@ -1736,7 +1810,12 @@ pub fn encode_key_frame_temporal_unit(
     unit.extend_from_slice(key_obus);
     let groups = crate::headers::frame::encoder_inter_stream::write_tile_groups(
         core,
-        obu_header(core.obu_type, TemporalLayerId::BASE),
+        obu_header_in_layers(
+            core.obu_type,
+            xlayer,
+            EmbeddedLayerId::BASE,
+            TemporalLayerId::BASE,
+        ),
         (tiles, tile_groups),
         |structure, tiles| {
             let mut payload = BitWriter::new();
@@ -1769,22 +1848,23 @@ pub(super) fn tile_framing(core: &FrameHeaderCore, tiles: &[&[u8]]) -> TileGroup
     TileGroupFraming::tiles(&sizes, size_bytes)
 }
 
-pub(super) const fn obu_header(obu_type: ObuType, tlayer: TemporalLayerId) -> ObuHeader {
-    obu_header_in_layer(obu_type, EmbeddedLayerId::BASE, tlayer)
-}
-
-pub(super) const fn obu_header_in_layer(
+pub(super) const fn obu_header_in_layers(
     obu_type: ObuType,
+    xlayer: ExtendedLayerId,
     mlayer: EmbeddedLayerId,
     tlayer: TemporalLayerId,
 ) -> ObuHeader {
-    let has_header_extension = mlayer.get() > 0;
+    let has_header_extension = if obu_type.requires_global_xlayer() {
+        mlayer.get() > 0 || !xlayer.is_global()
+    } else {
+        xlayer.get() > 0 || mlayer.get() > 0
+    };
     ObuHeader {
         has_header_extension,
         obu_type,
         temporal_layer_id: tlayer,
         embedded_layer_id: mlayer,
-        extended_layer_id: ExtendedLayerId::from_bits(0),
+        extended_layer_id: xlayer,
         header_size_bytes: if has_header_extension { 2 } else { 1 },
     }
 }
