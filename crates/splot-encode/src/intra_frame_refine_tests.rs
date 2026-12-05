@@ -251,3 +251,149 @@ fn closed_form_average_matches_the_decoder_average() {
         }
     }
 }
+
+/// Switchable optical flow (`REFINE_SWITCHABLE`) with compound types 2 and
+/// `optflow_typed_rank` set to `on`.
+fn with_switchable_optflow_rank(on: bool) -> &'static PresetParams {
+    Box::leak(Box::new(PresetParams {
+        opfl: true,
+        opfl_refine_all: false,
+        optflow_typed_rank: on,
+        compound_types: 2,
+        ..fast_p6()
+    }))
+}
+
+/// Under `REFINE_SWITCHABLE`, `optflow_typed_rank` uses the winning
+/// `use_optflow = 1` prediction as the compound-type reference so types that
+/// beat only the unrefined average are dropped; with `optflow_typed_rank` off
+/// (or `opfl` off) both counters stay 0, and `opfl_refine_all` is unchanged.
+#[test]
+fn switchable_optflow_typed_rank_uses_refined_average() {
+    let [refined, dropped] = typed_counts(with_switchable_optflow_rank(true));
+    assert!(refined > 0 && dropped > 0, "{refined} {dropped}");
+    assert_eq!(typed_counts(with_switchable_optflow_rank(false)), [0, 0]);
+
+    let no_opfl = Box::leak(Box::new(PresetParams {
+        opfl: false,
+        opfl_refine_all: false,
+        tip_refinemv: false,
+        optflow_typed_rank: true,
+        compound_types: 2,
+        ..fast_p6()
+    }));
+    assert_eq!(typed_counts(no_opfl), [0, 0]);
+
+    let both = Box::leak(Box::new(PresetParams {
+        opfl: true,
+        opfl_refine_all: true,
+        optflow_typed_rank: true,
+        compound_types: 2,
+        ..fast_p6()
+    }));
+    let refine_all_only = with_typed(true);
+    let mut cfg = config(72, 40, BitDepth::Eight, 6, 200);
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    let a = super::carry::planned_stream_of(
+        &cfg,
+        IntraFrameCoder::with_preset(&cfg, both).unwrap(),
+        panning_frame,
+        200,
+    )
+    .0;
+    let b = super::carry::planned_stream_of(
+        &cfg,
+        IntraFrameCoder::with_preset(&cfg, refine_all_only).unwrap(),
+        panning_frame,
+        200,
+    )
+    .0;
+    assert_eq!(a, b);
+}
+
+/// With `optflow_typed_rank` on, `REFINE_SWITCHABLE` panning streams (including
+/// leaves past the 72x40 frame edge) decode to the encoder recon in 8-bit and
+/// 10-bit across 4:2:0, 4:2:2 and 4:4:4, and a tiled stream writes the same
+/// bytes on 1, 2 and 8 threads.
+#[test]
+fn switchable_optflow_typed_rank_decodes_recon_and_matches_threads() {
+    let preset = with_switchable_optflow_rank(true);
+    for (chroma, bit_depth) in [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv420, BitDepth::Ten),
+        (PixelFormat::Yuv422, BitDepth::Eight),
+        (PixelFormat::Yuv444, BitDepth::Ten),
+    ] {
+        let mut cfg = config(72, 40, bit_depth, 6, 200);
+        cfg.chroma = chroma;
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        let (units, expected, cores, _) =
+            super::carry::planned_stream_of(&cfg, coder, panning_frame, 200);
+        let switchable = cores
+            .iter()
+            .filter_map(|core| core.inter.as_ref())
+            .filter(|inter| inter.opfl_refine_type == Some(1))
+            .count();
+        assert!(switchable > 0, "{chroma:?} {bit_depth:?}");
+        assert_same_samples(
+            &decode(&units),
+            &expected,
+            &format!("{chroma:?} {bit_depth:?}"),
+        );
+    }
+
+    let stream = |threads: usize| {
+        let mut cfg = config(136, 72, BitDepth::Eight, 6, 200);
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        super::carry::planned_stream_of(&cfg, coder, panning_frame, 200)
+    };
+    let (one, expected, ..) = stream(1);
+    assert_same_samples(&decode(&one), &expected, "tiled");
+    for threads in [2, 8] {
+        assert!(stream(threads).0 == one, "{threads} threads");
+    }
+}
+
+/// AVM decodes `REFINE_SWITCHABLE` streams built with `optflow_typed_rank` like
+/// splot in 8-bit and 10-bit, leaves past the frame edge included.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_switchable_optflow_typed_rank_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let preset = with_switchable_optflow_rank(true);
+    for (chroma, bit_depth) in [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv422, BitDepth::Eight),
+        (PixelFormat::Yuv420, BitDepth::Ten),
+        (PixelFormat::Yuv444, BitDepth::Ten),
+    ] {
+        let mut cfg = config(72, 40, bit_depth, 6, 200);
+        cfg.chroma = chroma;
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        let (units, expected, ..) =
+            super::carry::planned_stream_of(&cfg, coder, panning_frame, 200);
+        assert_same_samples(
+            &decode(&units),
+            &expected,
+            &format!("splot {chroma:?} {bit_depth:?}"),
+        );
+        let avm = avm_decode(
+            &avmdec,
+            &[units],
+            (cfg.width, cfg.height),
+            cfg.bit_depth,
+            &format!("optflow-typed-rank-{chroma:?}-{bit_depth:?}"),
+        );
+        assert!(
+            avm == expected,
+            "{chroma:?} {bit_depth:?}: AVM output differs"
+        );
+    }
+}

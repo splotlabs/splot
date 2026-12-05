@@ -736,6 +736,10 @@ pub struct PresetParams {
     /// refines with optical flow and codes no `use_optflow` (§ 5.18.3.2).
     /// The compound shortlist ranks those blocks by the refined prediction.
     pub opfl_refine_all: bool,
+    /// With `opfl` on `REFINE_SWITCHABLE` frames, score `use_optflow` in the
+    /// compound shortlist and compare compound types against the refined
+    /// prediction when it beats the plain average.
+    pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at p0
     /// (p0 batch 1, see [`Self::warp`]); alone p0 measured paris -0.31%,
@@ -1871,6 +1875,8 @@ preset_table! {
         opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Refine all eligible compound predictions. Requires opfl."
         opfl_refine_all:       [false, false, false, false, false, false, false, false, false, false, false],
+        "Score use_optflow in the compound shortlist and compare compound types against it. Requires opfl."
+        optflow_typed_rank:    [false, false, false, false, false, false, false, false, false, false, false],
         "Allow decoder-side motion vector refinement."
         refinemv:              [ true, false, false, false, false, false, false, false, false, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."

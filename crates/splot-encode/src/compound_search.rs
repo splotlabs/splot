@@ -15,7 +15,7 @@ use splot_decode::encoder_syntax::TransformBlock;
 use super::*;
 
 /// The luma transform blocks of a decoder prediction with their samples.
-type LumaBlocks = Vec<(TransformBlock, Vec<u16>)>;
+pub(super) type LumaBlocks = Vec<(TransformBlock, Vec<u16>)>;
 
 #[cfg(test)]
 thread_local! {
@@ -93,12 +93,16 @@ impl TrialCoder<'_, '_> {
     /// without optical flow or vector refinement, with `4096` times their
     /// squared error; and that of the average. With `opfl_refine_all` the
     /// average of a candidate the decoder refines (`REFINE_ALL`, § 5.18.3.2)
-    /// is its refined prediction, so a type must beat that.
+    /// is its refined prediction, so a type must beat that. Under
+    /// `REFINE_SWITCHABLE` with `optflow_typed_rank`, `switchable_optflow`
+    /// supplies the winning `use_optflow = 1` prediction so a type must beat
+    /// the better of it and the plain average.
     pub(super) fn typed_variants(
         &mut self,
         leaf: &LeafBlock,
         motion: &MotionSearch,
         trial: CompoundModes,
+        switchable_optflow: Option<&[(TransformBlock, Vec<u16>)]>,
     ) -> Result<(i64, Vec<(i64, CompoundModes)>)> {
         let none = || Ok((0, Vec::new()));
         if self.preset.compound_types == 0 {
@@ -144,17 +148,23 @@ impl TrialCoder<'_, '_> {
         ee.resize(s.len(), 0);
         let [dd, sde, see] = kernels().compound_terms(s, (p0, p1), de, ee);
         let closed = blend_cost(dd, 32 * sde, 1024 * see);
-        let average = match &refined {
-            Some(blocks) => {
+        let average = match (refined.as_deref(), switchable_optflow) {
+            (Some(blocks), _) => {
                 let visible = self.coder.source.visible_luma()?;
                 decoded_average_cost((s, p0, p1), rect, visible, blocks)?
             }
-            None => closed,
+            (None, Some(blocks)) => {
+                let visible = self.coder.source.visible_luma()?;
+                closed.min(decoded_average_cost((s, p0, p1), rect, visible, blocks)?)
+            }
+            (None, None) => closed,
         };
         #[cfg(test)]
-        TYPED_REFINED.set(TYPED_REFINED.get() + usize::from(refined.is_some()));
+        let has_refined = refined.is_some() || switchable_optflow.is_some();
         #[cfg(test)]
-        if refined.is_none() && TYPED_UNITS.with_borrow(Option::is_some) {
+        TYPED_REFINED.set(TYPED_REFINED.get() + usize::from(has_refined));
+        #[cfg(test)]
+        if !has_refined && TYPED_UNITS.with_borrow(Option::is_some) {
             let plain = self
                 .syntax
                 .luma_prediction(leaf, prediction)
@@ -291,6 +301,44 @@ impl TrialCoder<'_, '_> {
                 .luma_prediction(leaf, prediction)
                 .map_err(Into::into),
         )
+    }
+
+    /// For `trial` on a `REFINE_SWITCHABLE` leaf that reads `use_optflow`, the
+    /// shortlist cost (luma SATD plus mode rate) and decoder luma prediction of
+    /// `use_optflow = 1`; `None` otherwise or when not codable.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn switchable_optflow(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        trial: CompoundModes,
+    ) -> Result<Option<(u64, LumaBlocks)>> {
+        let refinements = self.syntax.compound_refinements(leaf, trial);
+        if !codable(refinements.map_err(Into::into))?
+            .is_some_and(|(reads_optflow, ..)| reads_optflow)
+        {
+            return Ok(None);
+        }
+        let prediction = InterPrediction::Compound(CompoundModes {
+            optflow: true,
+            ..trial
+        });
+        let Some(blocks) = codable(
+            self.syntax
+                .luma_prediction(leaf, prediction)
+                .map_err(Into::into),
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut satd = 0;
+        for (tx, samples) in &blocks {
+            satd += self.coder.source.satd(tx, samples)?;
+        }
+        let mut sink = RateSink::adapting();
+        self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
+        Ok(Some((satd + motion.bits_cost(sink.bits), blocks)))
     }
 
     /// The list-1 vector of a same-reference `NEW_NEWMV` whose list 0 is
