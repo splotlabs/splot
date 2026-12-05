@@ -129,9 +129,20 @@ impl EncoderReferences {
                 .as_ref()
                 .is_some_and(|inter| inter.enable_ref_frame_mvs);
         let motion = if stores_motion {
+            let partition = self
+                .sequence
+                .partition
+                .ok_or(EncoderSyntaxError::Unsupported(
+                    "missing sequence partition config",
+                ))?;
+            let frame_is_intra = core
+                .frame_is_intra
+                .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;
+            let sb_h4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
             let single_hint = [Some(reference_order_hint)];
             let field = bridge::motion_field(
                 frame_size,
+                sb_h4,
                 current_order_hint,
                 reference_order_hint,
                 &single_hint,
