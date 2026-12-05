@@ -199,6 +199,7 @@ pub struct Encoder {
     resized: Option<Config>,
     coder: Box<dyn FrameCoder + Send>,
     rate_control: Box<dyn RateController + Send>,
+    custom_rate_control: bool,
     stats_sink: Option<StatsSink>,
     pending: VecDeque<SourceFrame>,
     /// Pre-denoise source frames matching `pending` when
@@ -245,6 +246,8 @@ pub struct Encoder {
     packets: u64,
     /// The active `seq_header_id` (`0..MAX_SEQ_NUM`, § 5.4.1).
     seq_header_id: u8,
+    /// First display index of the active coded video sequence.
+    seq_display_base: u64,
     /// The decision capture in progress.
     trace: Option<Capture>,
 }
@@ -270,7 +273,7 @@ impl Encoder {
     pub fn new(config: Config) -> Result<Self> {
         let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
-        Self::open(config, &presets, rate_control)
+        Self::open(config, &presets, rate_control, false)
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead
@@ -286,13 +289,14 @@ impl Encoder {
         rate_control: Box<dyn RateController + Send>,
     ) -> Result<Self> {
         let presets = config.validated_presets(|_, _| {})?;
-        Self::open(config, &presets, rate_control)
+        Self::open(config, &presets, rate_control, true)
     }
 
     fn open(
         config: Config,
         [normal, screen]: &[PresetParams; 2],
         rate_control: Box<dyn RateController + Send>,
+        custom_rate_control: bool,
     ) -> Result<Self> {
         let resized = config.resized();
         let coder = IntraFrameCoder::from_presets(
@@ -307,7 +311,7 @@ impl Encoder {
             resized,
             normal,
             Box::new(coder),
-            rate_control,
+            (rate_control, custom_rate_control),
             handles,
         )
     }
@@ -318,7 +322,14 @@ impl Encoder {
         let params = config.override_preset(config.preset.params())?;
         let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
-        Self::with_parts(config, resized, &params, coder, rate_control, handles)
+        Self::with_parts(
+            config,
+            resized,
+            &params,
+            coder,
+            (rate_control, false),
+            handles,
+        )
     }
 
     fn with_parts(
@@ -326,7 +337,7 @@ impl Encoder {
         resized: Option<Config>,
         params: &PresetParams,
         coder: Box<dyn FrameCoder + Send>,
-        rate_control: Box<dyn RateController + Send>,
+        (rate_control, custom_rate_control): (Box<dyn RateController + Send>, bool),
         (cancel, progress): (CancelToken, Progress),
     ) -> Result<Self> {
         let coded = resized.as_ref().unwrap_or(&config);
@@ -340,6 +351,7 @@ impl Encoder {
         let planner = gop_planner(&config, params)?;
         Ok(Self {
             rate_control,
+            custom_rate_control,
             stats_sink: None,
             pending: VecDeque::new(),
             pending_originals: VecDeque::new(),
@@ -372,6 +384,7 @@ impl Encoder {
             frames_coded: 0,
             packets: 0,
             seq_header_id: 0,
+            seq_display_base: 0,
             trace: None,
         })
     }
@@ -509,7 +522,9 @@ impl Encoder {
     /// calls open a new sequence at a `ClosedLoopKey` with the next
     /// `seq_header_id` modulo `MAX_SEQ_NUM` (16), a fresh reference buffer and
     /// `OrderHint` 0, while preserving [`Self::cancel_token`],
-    /// [`Self::progress`], the stats sink, and packet counters.
+    /// [`Self::progress`], the stats sink, continuous `frame_index` and
+    /// decision-trace display indices, any caller-supplied [`RateController`]
+    /// from [`Self::with_rate_controller`], and packet counters.
     ///
     /// # Errors
     /// Returns [`Error::Cancelled`] after [`CancelToken::cancel`],
@@ -518,7 +533,9 @@ impl Encoder {
     /// [`Error::SinglePictureWith`] when the current or new configuration sets
     /// [`Config::single_picture`], a configuration error from
     /// [`Config::validate`], or a coding error while flushing the current
-    /// sequence.
+    /// sequence. If a coding error or cancellation occurs mid-flush, the
+    /// encoder stays in the failed state and packets drained during that flush
+    /// are not returned.
     #[cold]
     #[inline(never)]
     pub fn reconfigure(&mut self, config: Config) -> Result<Vec<Packet>> {
@@ -534,10 +551,14 @@ impl Encoder {
             });
         }
         let [normal, screen] = config.validated_presets(|_, _| {})?;
-        let rate_control = rate_controller(&config)?;
+        let new_rate_control = if self.custom_rate_control {
+            None
+        } else {
+            Some(rate_controller(&config)?)
+        };
         let resized = config.resized();
         let coded = resized.as_ref().unwrap_or(&config);
-        let has_frames = self.planner.next_display() > 0
+        let has_frames = self.planner.next_display() > self.seq_display_base
             || !self.pending.is_empty()
             || self.coding.is_some()
             || !self.ready.is_empty();
@@ -556,7 +577,7 @@ impl Encoder {
         coder.progress = self.progress.clone();
         let mut lookahead = Lookahead::new(coded, &normal, coder.pool());
         lookahead.cancel = self.cancel.clone();
-        let planner = gop_planner(&config, &normal)?;
+        let base_planner = gop_planner(&config, &normal)?;
         let key = PresetContext {
             frame: FrameKind::Key,
             resolution: ResolutionClass::of(coded.width, coded.height),
@@ -577,11 +598,17 @@ impl Encoder {
             }
             self.state = State::Accepting;
         }
+        let next_frame = self.planner.next_frame();
+        let next_display = self.planner.next_display();
+        let planner = base_planner.with_start(next_frame, next_display);
+        coder.set_presentation_start(next_display);
 
         self.config = config;
         self.resized = resized;
         self.coder = Box::new(coder);
-        self.rate_control = rate_control;
+        if let Some(rate_control) = new_rate_control {
+            self.rate_control = rate_control;
+        }
         self.pending.clear();
         self.pending_originals.clear();
         self.last_coded = None;
@@ -602,6 +629,7 @@ impl Encoder {
         self.pending_outputs.clear();
         self.ready.clear();
         self.seq_header_id = next_seq_id;
+        self.seq_display_base = next_display;
         Ok(flushed)
     }
 
@@ -718,7 +746,8 @@ impl Encoder {
             remaining -= len;
             first_step.get_or_insert(plan.len());
         }
-        let coded_before = self.planner.next_display().checked_sub(1);
+        let next = self.planner.next_display();
+        let coded_before = (next > self.seq_display_base).then(|| next - 1);
         let blocks = (self.tpl_delta_q > 0).then(|| tpl::BlockModel {
             frames: first_step.unwrap_or(0) + 1,
             noise: tpl::recon_noise(
@@ -727,7 +756,6 @@ impl Encoder {
                 self.lookahead.block_luma(),
             ),
         });
-        let next = self.planner.next_display();
         let (pending, last_coded) = (&self.pending, &self.last_coded);
         let sources = |display: u64| match display.checked_sub(next) {
             Some(index) => pending.get(usize::try_from(index).ok()?),
@@ -803,7 +831,7 @@ impl Encoder {
             Vec::new()
         };
         let first = self.planner.next_display();
-        if first == 0
+        if first == self.seq_display_base
             && let Some(frame) = frames.first()
         {
             self.coder

@@ -1936,6 +1936,69 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
     let val_ivf = splot(&["validate", "--strict", ivf_same_s]);
     assert!(val_ivf.status.success(), "strict validate ivf: {val_ivf:?}");
 
+    let ivf_bytes = std::fs::read(&ivf_same).unwrap();
+    let mut cursor = 32usize;
+    let mut seq_ids = Vec::new();
+    while cursor + 12 <= ivf_bytes.len() {
+        let len = u32::from_le_bytes(ivf_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let payload = &ivf_bytes[cursor + 12..cursor + 12 + len];
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(payload);
+        assert!(parsed.error.is_none());
+        for obu in parsed.obus {
+            if obu.header.obu_type == splot_core::types::ObuType::SequenceHeader {
+                let mut reader = splot_core::bitio::BitReader::new(
+                    obu.payload,
+                    splot_core::span::ByteOffset::new(0),
+                );
+                let seq =
+                    splot_core::headers::sequence::parse_sequence_header(&mut reader).unwrap();
+                seq_ids.push(seq.general.seq_header_id.get());
+            }
+        }
+        cursor += 12 + len;
+    }
+    assert_eq!(seq_ids, vec![0, 1]);
+
+    let unreached = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--output-format",
+        "annexb",
+        "--preset",
+        "10",
+        "--sequence-change",
+        "20:48x24",
+    ]);
+    assert!(!unreached.status.success(), "{unreached:?}");
+    assert!(
+        String::from_utf8_lossy(&unreached.stderr).contains("was not reached"),
+        "{unreached:?}"
+    );
+
+    let bad_crop_out = temp_output("obu");
+    let _ = std::fs::remove_file(&bad_crop_out);
+    let bad_crop = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        bad_crop_out.to_str().unwrap(),
+        "--output-format",
+        "annexb",
+        "--preset",
+        "10",
+        "--crop",
+        "0,20,0,0",
+        "--sequence-change",
+        "4:16x24",
+    ]);
+    assert!(!bad_crop.status.success(), "{bad_crop:?}");
+    assert!(
+        !bad_crop_out.exists(),
+        "preflight validation must fail before creating output"
+    );
+
     let encode = splot(&[
         "encode",
         input_s,

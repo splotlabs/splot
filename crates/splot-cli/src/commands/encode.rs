@@ -16,8 +16,7 @@ use splot_encode::y4m::Y4mReader;
 use splot_encode::{
     BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
     FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
-    Packet, PlaneSize, Preset, ProfileIdc, RateControlMode, SourceFrame, ThreadCount, Tier,
-    TileLayout, Tune,
+    Packet, Preset, ProfileIdc, RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// Arguments for `splot encode`.
@@ -301,11 +300,13 @@ fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
     Ok((frame, width, height))
 }
 
-/// Validates `--sequence-change` schedule and container compatibility.
+/// Validates `--sequence-change` schedule, container compatibility, and
+/// every scheduled replacement configuration before opening output.
 #[cold]
 #[inline(never)]
 fn validate_sequence_changes(
     args: &EncodeArgs,
+    base_config: &Config,
     header: &splot_encode::y4m::Y4mHeader,
     ivf: bool,
 ) -> Result<()> {
@@ -321,6 +322,14 @@ fn validate_sequence_changes(
             bail!("--sequence-change frame indices must be strictly increasing");
         }
         prev = frame;
+        if let Some(limit) = args.limit
+            && frame >= limit.get()
+        {
+            bail!(
+                "--sequence-change frame {frame} is not reached before --limit {}",
+                limit.get()
+            );
+        }
         if ivf && (width != header.width || height != header.height) {
             bail!(
                 "--sequence-change with changed dimensions ({width}x{height} != {}x{}) requires --output-format annexb",
@@ -328,52 +337,14 @@ fn validate_sequence_changes(
                 header.height
             );
         }
+        let mut next_config = base_config.clone();
+        next_config.width = width;
+        next_config.height = height;
+        next_config
+            .validate()
+            .with_context(|| format!("invalid --sequence-change {frame}:{width}x{height}"))?;
     }
     Ok(())
-}
-
-/// Resamples packed Y/U/V planes from `from` sizes to `to` sizes using
-/// centre-aligned bilinear interpolation.
-#[cold]
-#[inline(never)]
-fn resample_planes(planes: [Vec<u16>; 3], from: &[PlaneSize], to: &[PlaneSize]) -> [Vec<u16>; 3] {
-    let mut out: [Vec<u16>; 3] = Default::default();
-    for (idx, samples) in planes.into_iter().enumerate() {
-        let (Some(&src), Some(&dst)) = (from.get(idx), to.get(idx)) else {
-            continue;
-        };
-        let (sw, sh) = (src.width(), src.height());
-        let (dw, dh) = (dst.width(), dst.height());
-        if (sw, sh) == (dw, dh) {
-            out[idx] = samples;
-            continue;
-        }
-        let mut dst_plane = Vec::with_capacity(dw * dh);
-        let max_x = ((sw - 1) as u64) << 16;
-        let max_y = ((sh - 1) as u64) << 16;
-        let pos = |i: usize, s: usize, d: usize, limit: u64| -> (usize, usize, u64) {
-            let raw = (((2 * i + 1) as u64 * s as u64) << 16) / (2 * d as u64);
-            let clamped = raw.saturating_sub(1 << 15).min(limit);
-            let i0 = (clamped >> 16) as usize;
-            let i1 = (i0 + 1).min(s - 1);
-            (i0, i1, clamped & 0xFFFF)
-        };
-        for y in 0..dh {
-            let (y0, y1, wy) = pos(y, sh, dh, max_y);
-            let row0 = &samples[y0 * sw..(y0 + 1) * sw];
-            let row1 = &samples[y1 * sw..(y1 + 1) * sw];
-            let inv_wy = 65536 - wy;
-            for x in 0..dw {
-                let (x0, x1, wx) = pos(x, sw, dw, max_x);
-                let inv_wx = 65536 - wx;
-                let top = (u64::from(row0[x0]) * inv_wx + u64::from(row0[x1]) * wx + 32768) >> 16;
-                let bot = (u64::from(row1[x0]) * inv_wx + u64::from(row1[x1]) * wx + 32768) >> 16;
-                dst_plane.push(((top * inv_wy + bot * wy + 32768) >> 16) as u16);
-            }
-        }
-        out[idx] = dst_plane;
-    }
-    out
 }
 
 /// Applies a scheduled `--sequence-change` at `(width, height)`, flushing the
@@ -798,7 +769,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         bail!("IVF output supports at most 65535 samples per side");
     }
     if !args.sequence_change.is_empty() {
-        validate_sequence_changes(args, &header, ivf)?;
+        validate_sequence_changes(args, &config, &header, ivf)?;
     }
     if args.two_pass {
         config.validate().context("failed to create the encoder")?;
@@ -847,16 +818,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         args.limit.map_or(u64::MAX, NonZeroU64::get)
     };
     let mut current_config = config.clone();
-    let input_sizes = if args.sequence_change.is_empty() {
-        Vec::new()
-    } else {
-        config.plane_sizes()?
-    };
     let mut next_change = 0usize;
+    let mut frames_read = 0u64;
     for pts in 0..limit {
         let Some(planes) = reader.read_frame().context("failed to read Y4M input")? else {
             break;
         };
+        frames_read += 1;
         if let Some(&(_, width, height)) = args
             .sequence_change
             .get(next_change)
@@ -867,17 +835,22 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
             }
             next_change += 1;
         }
-        let planes =
+        let frame = SourceFrame::new(&config, pts, planes)?;
+        let frame =
             if current_config.width == header.width && current_config.height == header.height {
-                planes
+                frame
             } else {
-                let target_sizes = current_config.plane_sizes()?;
-                resample_planes(planes, &input_sizes, &target_sizes)
+                frame.resized(&current_config)?
             };
-        encoder.send_frame(SourceFrame::new(&current_config, pts, planes)?)?;
+        encoder.send_frame(frame)?;
         while let Some(packet) = encoder.receive_packet()? {
             emit_packet(&packet)?;
         }
+    }
+    if let Some(&(frame, _, _)) = args.sequence_change.get(next_change) {
+        bail!(
+            "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
+        );
     }
     encoder.flush()?;
     while let Some(packet) = encoder.receive_packet()? {

@@ -325,6 +325,11 @@ fn reconfigure_dimension_change_decodes_exact_and_is_thread_deterministic() {
     assert_eq!(packets_1.len(), 12);
     let pts: Vec<u64> = packets_1.iter().map(|p| p.pts).collect();
     assert_eq!(pts, (0..12).collect::<Vec<_>>());
+    let frame_indices: Vec<u64> = packets_1
+        .iter()
+        .flat_map(|p| p.stats.iter().map(|s| s.frame_index))
+        .collect();
+    assert_eq!(frame_indices, (0..12).collect::<Vec<_>>());
     assert_eq!(stats_pts.len(), 12);
 
     let mut expected_recon = Vec::new();
@@ -517,6 +522,60 @@ fn reconfigure_seq_header_id_wraps_modulo_max_seq_num() {
     assert_eq!(ids, expected);
     let decoded = decode(&annexb);
     assert_eq!(decoded.len(), (MAX_SEQ_NUM + 1) as usize * 32 * 32 * 3 / 2);
+}
+
+#[test]
+fn reconfigure_preserves_custom_rate_controller_and_decision_trace() {
+    struct FixedQp(u16);
+    impl RateController for FixedQp {
+        fn frame_qp(&mut self, _info: &FramePlanInfo) -> u16 {
+            self.0
+        }
+        fn update(&mut self, _stats: &FrameStats) {}
+    }
+
+    let cfg1 = segment_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, false, 1);
+    let mut cfg2 = segment_config(48, 48, PixelFormat::Yuv420, BitDepth::Eight, false, 1);
+    cfg2.rate_control = RateControlMode::ConstantQp { qp: 40 };
+
+    let mut enc = Encoder::with_rate_controller(cfg1.clone(), Box::new(FixedQp(137))).unwrap();
+    enc.start_decision_trace(DecisionTraceRequest::new(0..4, usize::MAX, usize::MAX));
+    let mut packets = Vec::new();
+    for pts in 0..2 {
+        enc.send_frame(synthetic_frame(&cfg1, pts)).unwrap();
+        while let Some(pkt) = enc.receive_packet().unwrap() {
+            packets.push(pkt);
+        }
+    }
+    packets.extend(enc.reconfigure(cfg2.clone()).unwrap());
+    for pts in 2..4 {
+        enc.send_frame(synthetic_frame(&cfg2, pts)).unwrap();
+        while let Some(pkt) = enc.receive_packet().unwrap() {
+            packets.push(pkt);
+        }
+    }
+    enc.flush().unwrap();
+    while let Some(pkt) = enc.receive_packet().unwrap() {
+        packets.push(pkt);
+    }
+
+    let stats: Vec<&FrameStats> = packets.iter().flat_map(|p| p.stats.iter()).collect();
+    assert_eq!(stats.len(), 4);
+    assert!(stats.iter().all(|s| s.qp == 137));
+    let frame_indices: Vec<u64> = stats.iter().map(|s| s.frame_index).collect();
+    assert_eq!(frame_indices, vec![0, 1, 2, 3]);
+
+    let trace = enc.take_decision_trace().unwrap();
+    assert_eq!(trace.status, crate::trace::DecisionTraceStatus::Complete);
+    let traced_displays: Vec<u64> = trace
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            crate::trace::DecisionEvent::Frame(attempt) => Some(attempt.plan.display_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(traced_displays, vec![0, 1, 2, 3]);
 }
 
 #[test]

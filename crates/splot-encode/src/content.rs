@@ -594,6 +594,14 @@ pub(crate) struct PresentationClock {
 }
 
 impl PresentationClock {
+    /// Initializes the clock at the starting display index of a sequence.
+    pub(crate) const fn at(display_index: u64) -> Self {
+        Self {
+            current_key: display_index,
+            previous_key: display_index,
+        }
+    }
+
     /// Records the key frame `display_index` once it is committed.
     pub(crate) fn key(&mut self, display_index: u64) {
         self.previous_key = core::mem::replace(&mut self.current_key, display_index);

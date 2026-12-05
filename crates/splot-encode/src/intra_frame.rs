@@ -748,6 +748,10 @@ fn sequence_state(
 }
 
 impl IntraFrameCoder {
+    pub(crate) fn set_presentation_start(&mut self, display_index: u64) {
+        self.presentation = crate::content::PresentationClock::at(display_index);
+    }
+
     /// Rebuilds the sequence with `tools`; call it before the first frame.
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {

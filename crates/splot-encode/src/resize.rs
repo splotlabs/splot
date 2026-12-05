@@ -19,10 +19,27 @@ const TILE: usize = 64;
 const ONE: i64 = 1 << 10;
 
 impl SourceFrame {
-    /// The frame resampled to the plane sizes of `config`, at most 2x smaller
-    /// per axis.
-    pub(crate) fn resized(&self, config: &Config) -> Result<Self> {
+    /// Returns the frame resampled to the plane sizes of `config`, using the
+    /// SIMD-backed § 7.13.3.18 `EIGHTTAP_SMOOTH` resampler (in multi-step
+    /// stages when a side scales by more than 2x down or 16x up).
+    ///
+    /// # Errors
+    /// Returns [`Error::BitDepthMismatch`] when `config.bit_depth` differs
+    /// from the frame's bit depth, [`Error::FrameConfigMismatch`] when the
+    /// chroma plane count differs, a configuration error from
+    /// [`Config::plane_sizes`], or a coding error if resampling or buffer
+    /// allocation fails.
+    pub fn resized(&self, config: &Config) -> Result<Self> {
+        if config.bit_depth != self.bit_depth() {
+            return Err(Error::BitDepthMismatch {
+                expected: config.bit_depth,
+                actual: self.bit_depth(),
+            });
+        }
         let sizes = config.plane_sizes()?;
+        if sizes.len() != self.plane_sizes().len() {
+            return Err(Error::FrameConfigMismatch);
+        }
         let mut planes: [Vec<u16>; 3] = Default::default();
         for (plane, (out, &size)) in planes.iter_mut().zip(&sizes).enumerate() {
             let (Some(samples), Some(&from)) =
@@ -36,8 +53,65 @@ impl SourceFrame {
     }
 }
 
+/// The § 7.13.3.18 step for scaling `from` samples to `to` samples.
+const fn scale_step(from: usize, to: usize) -> i64 {
+    ((from as i64 * ONE) + to as i64 / 2) / to as i64
+}
+
 /// The `from`-sized `samples` resampled to `to`, sample centres aligned.
+/// Runs multiple SIMD stages when an axis exceeds the single-pass 2x downscale
+/// or 16x upscale step limit.
 fn resample(
+    samples: &[u16],
+    from: PlaneSize,
+    to: PlaneSize,
+    bit_depth: BitDepth,
+) -> Result<Vec<u16>> {
+    let step_x = scale_step(from.width(), to.width());
+    let step_y = scale_step(from.height(), to.height());
+    if (ONE / 16..=2 * ONE).contains(&step_x) && (ONE / 16..=2 * ONE).contains(&step_y) {
+        return resample_step(samples, from, to, bit_depth);
+    }
+    resample_multi_step(samples, from, to, bit_depth)
+}
+
+#[cold]
+#[inline(never)]
+fn resample_multi_step(
+    samples: &[u16],
+    from: PlaneSize,
+    to: PlaneSize,
+    bit_depth: BitDepth,
+) -> Result<Vec<u16>> {
+    let next_axis = |cur: usize, dst: usize| -> usize {
+        let step = scale_step(cur, dst);
+        if step > 2 * ONE {
+            cur.div_ceil(2).max(dst)
+        } else if step < ONE / 16 {
+            cur.saturating_mul(15).min(dst)
+        } else {
+            dst
+        }
+    };
+    let mut cur_size = from;
+    let mut owned = Vec::new();
+    let mut cur: &[u16] = samples;
+    while cur_size != to {
+        let next_w = next_axis(cur_size.width(), to.width());
+        let next_h = next_axis(cur_size.height(), to.height());
+        let next_size = PlaneSize::new(next_w, next_h).map_err(|source| Error::Coding {
+            stage: "resize",
+            source: Box::new(source),
+        })?;
+        owned = resample_step(cur, cur_size, next_size, bit_depth)?;
+        cur = &owned;
+        cur_size = next_size;
+    }
+    Ok(owned)
+}
+
+/// Single-stage SIMD resample of `from`-sized `samples` to `to`.
+fn resample_step(
     samples: &[u16],
     from: PlaneSize,
     to: PlaneSize,
@@ -50,7 +124,7 @@ fn resample(
     let reference =
         ReferencePlaneView::new(samples, from.width(), from.height()).map_err(failed)?;
     let axis = |from: usize, to: usize| {
-        let step = ((from as i64 * ONE) + to as i64 / 2) / to as i64;
+        let step = scale_step(from, to);
         (step, (step - ONE) / 2)
     };
     let (step_x, offset_x) = axis(from.width(), to.width());
@@ -64,7 +138,18 @@ fn resample(
     let backend = crate::simd_backend().ok_or(Error::Unsupported {
         what: "SIMD backend",
     })?;
-    let mut out = vec![0; to.width() * to.height()];
+    let len = to
+        .width()
+        .checked_mul(to.height())
+        .ok_or(Error::Unsupported {
+            what: "resize buffer size",
+        })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|source| Error::Coding {
+        stage: "resize allocation",
+        source: Box::new(source),
+    })?;
+    out.resize(len, 0);
     for y in (0..to.height()).step_by(TILE) {
         for x in (0..to.width()).step_by(TILE) {
             let params = SubpelPredictParams {
@@ -142,6 +227,39 @@ mod tests {
                 "{x}: {sample} vs {expected}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_step_downscale_and_upscale_preserve_flat_planes() -> Result<()> {
+        let flat = vec![142u16; 352 * 288];
+        let small = resample(&flat, size(352, 288), size(48, 32), BitDepth::Eight)?;
+        assert_eq!(small.len(), 48 * 32);
+        assert!(small.iter().all(|&s| s == 142));
+
+        let tiny = vec![512u16; 4 * 4];
+        let big = resample(&tiny, size(4, 4), size(80, 72), BitDepth::Ten)?;
+        assert_eq!(big.len(), 80 * 72);
+        assert!(big.iter().all(|&s| s == 512));
+
+        let src_cfg = Config::new(64, 64);
+        let src = SourceFrame::new(
+            &src_cfg,
+            7,
+            [vec![80; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+        )?;
+        let mut bad_bd = Config::new(32, 32);
+        bad_bd.bit_depth = BitDepth::Ten;
+        assert!(matches!(
+            src.resized(&bad_bd),
+            Err(Error::BitDepthMismatch { .. })
+        ));
+        let mut bad_chroma = Config::new(32, 32);
+        bad_chroma.chroma = splot_recon::PixelFormat::Monochrome;
+        assert!(matches!(
+            src.resized(&bad_chroma),
+            Err(Error::FrameConfigMismatch)
+        ));
         Ok(())
     }
 }
