@@ -120,17 +120,17 @@ pub(crate) fn estimate(
             &[2, 3, 4, 5, 0, 1]
         };
         if let Some(initial) = cost(&start) {
-            let candidate = descend_from((initial, start), terms, rotzoom, cost);
-            if best.is_none_or(|(least, _)| candidate.0 < least) {
-                best = Some(candidate);
+            let (total, params) = descend_from((initial, start), terms, rotzoom, cost);
+            if corner_motion(&params, frames.width, frames.height) >= MIN_CORNER_SAMPLES
+                && u128::from(total) * MAX_ERROR_RATIO_DEN
+                    <= u128::from(baseline) * MAX_ERROR_RATIO_NUM
+                && best.is_none_or(|(least, _)| total < least)
+            {
+                best = Some((total, params));
             }
         }
     }
-    best.filter(|&(total, params)| {
-        corner_motion(&params, frames.width, frames.height) >= MIN_CORNER_SAMPLES
-            && u128::from(total) * MAX_ERROR_RATIO_DEN <= u128::from(baseline) * MAX_ERROR_RATIO_NUM
-    })
-    .map(|(_, params)| params)
+    best.map(|(_, params)| params)
 }
 
 /// The vector of the block `(x, y, side)` in 1/8 samples from `start`: a
@@ -564,6 +564,11 @@ mod tests {
         )
         .unwrap();
         assert!(corner_motion(&found, w, h) >= MIN_CORNER_SAMPLES);
+        assert_eq!(
+            (found[4], found[5]),
+            (-found[3], found[2]),
+            "{found:?} must keep ROTZOOM parameter ties"
+        );
         let want = quantize(params, true).unwrap();
         for term in 2..6 {
             assert!(
@@ -618,6 +623,36 @@ mod tests {
             ),
             None,
             "33% inlier zoom must be rejected"
+        );
+
+        let build_pairs = |inlier_count: u32| -> Vec<Pair> {
+            (0u32..40)
+                .map(|i| {
+                    let (x, y) = (f64::from((i % 8) * 32 + 16), f64::from((i / 8) * 32 + 16));
+                    if i < inlier_count {
+                        [
+                            x,
+                            y,
+                            x * (1.0 + 1.0 / 32.0) - 4.0,
+                            y * (1.0 + 1.0 / 32.0) - 3.0,
+                        ]
+                    } else {
+                        let dx = f64::from((i * 19) % 29) - 14.0;
+                        let dy = f64::from((i * 13) % 27) - 13.0;
+                        [x, y, x + dx, y + dy]
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(
+            ransac(build_pairs(19), 5),
+            None,
+            "19/40 (47.5%) inliers must fail the 50% coverage gate"
+        );
+        assert_eq!(
+            ransac(build_pairs(20), 5).map(|v| v.len()),
+            Some(20),
+            "20/40 (50%) inliers must pass the 50% coverage gate"
         );
 
         let (pan_bg, _) = warped(w, h, [1.0, 0.0, 0.0, 1.0, 3.0, 0.0]);
