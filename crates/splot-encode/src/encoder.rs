@@ -120,9 +120,23 @@ pub(crate) trait FrameCoder {
     fn start_sequence(&mut self, _first: &SourceFrame) -> Result<()> {
         Ok(())
     }
-    /// Fits the film grain model of an unfiltered key frame before its wave
-    /// codes, so temporal filtering does not smooth the modelled noise.
-    fn prepare_key_grain(&mut self, _source: &SourceFrame) -> Result<()> {
+    /// Clears any per-wave prepared film grain state before preparing the next
+    /// wave's frames and show-existing outputs in bitstream order.
+    fn start_grain_wave(&mut self) {}
+    /// Fits film grain state for an unfiltered coded frame before its wave
+    /// runs, so temporal filtering does not smooth the modelled noise and
+    /// slot updates remain deterministic across thread counts.
+    fn prepare_frame_grain(&mut self, _source: &SourceFrame, _plan: &GopFrame) -> Result<()> {
+        Ok(())
+    }
+    /// Fits film grain state for an unfiltered show-existing frame before its
+    /// wave runs, in bitstream order relative to the wave's coded frames.
+    fn prepare_sef_grain(
+        &mut self,
+        _source: &SourceFrame,
+        _slot: u32,
+        _leading: bool,
+    ) -> Result<()> {
         Ok(())
     }
     /// Receives the block importances of the next frames to code, which
@@ -652,12 +666,29 @@ impl Encoder {
         }
         let filtered = self.temporal_filter(&planned, frames, first);
         self.cancel.check()?;
+        if self.config.film_grain {
+            self.coder.start_grain_wave();
+            for step in wave {
+                match *step {
+                    GopStep::Code(plan) => {
+                        self.coder
+                            .prepare_frame_grain(source(plan.display_index)?, &plan)?;
+                    }
+                    GopStep::ShowExisting {
+                        slot,
+                        display_index,
+                        leading,
+                        ..
+                    } => {
+                        self.coder
+                            .prepare_sef_grain(source(display_index)?, slot, leading)?;
+                    }
+                }
+            }
+        }
         let mut jobs = Vec::new();
         for (&(plan, qp), filtered) in planned.iter().zip(&filtered) {
             let raw = source(plan.display_index)?;
-            if self.config.film_grain && plan.frame_type == FrameType::Key {
-                self.coder.prepare_key_grain(raw)?;
-            }
             let frame = filtered.as_ref().unwrap_or(raw);
             jobs.push((frame, plan, qp));
         }

@@ -106,7 +106,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         delta_q_res: [None, Some(0), Some(3)][index],
                         allow_intrabc: index == 1,
                         allow_local_intrabc: index == 1 && sb == SuperblockSize::Block64x64,
-                        grain_seed: None,
+                        film_grain: None,
                         disable_cdf_update: index == 2,
                         disable_cross_frame_cdf_init: false,
                         choose_primary_ref_frame: false,
@@ -1708,4 +1708,171 @@ fn local_lcr_and_ops_round_trip_negative_and_eof() {
     let seq_single = build_encoder_sequence_header(&bad).unwrap();
     assert!(encode_local_lcr_obu(&seq_single).is_err());
     assert!(encode_local_ops_obu(&seq_single).is_err());
+}
+
+/// `OBU_FILM_GRAIN` slot updates (`0..=7`) across temporal layers `0..=3` and
+/// `fgm_id` (`0..=7`) in key, inter, intra-only and SEF headers round-trip,
+/// out-of-range slots/ids (`>= 8`) are rejected, and truncated payloads fail
+/// parsing cleanly.
+#[test]
+fn film_grain_slots_and_fgm_ids_round_trip() {
+    use crate::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint, parse_film_grain};
+    use crate::headers::frame::{
+        FrameHeaderParseInput, InterFrameParams, build_inter_frame_header,
+        build_intra_only_frame_header, encode_film_grain_slot_obu, encode_show_existing_frame_obu,
+        parse_frame_header_core,
+    };
+
+    let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    p.tools.film_grain = true;
+    let seq = build_encoder_sequence_header(&p).unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+
+    let model = FilmGrainModel {
+        num_y_points: 2,
+        point_y: vec![
+            FilmGrainScalingPoint::new(16, 32),
+            FilmGrainScalingPoint::new(240, 48),
+        ],
+        ..FilmGrainModel::default()
+    };
+    for slot in 0..8u8 {
+        let tlayer = TemporalLayerId::from_bits(slot % 4);
+        let obu =
+            encode_film_grain_slot_obu(ChromaFormatIdc::Yuv420, slot, tlayer, &model).unwrap();
+        let parsed = parse_annex_b_obus_partial(&obu);
+        assert!(parsed.error.is_none());
+        assert_eq!(parsed.obus[0].header.temporal_layer_id, tlayer);
+        let fg = parse_film_grain(&mut BitReader::new(
+            parsed.obus[0].payload,
+            ByteOffset::new(0),
+        ))
+        .unwrap();
+        assert_eq!(
+            (fg.update_flags, fg.models[0].slot, &fg.models[0].model),
+            (1u8 << slot, slot, &model)
+        );
+        assert!(
+            parse_film_grain(&mut BitReader::new(
+                &parsed.obus[0].payload[..parsed.obus[0].payload.len() - 1],
+                ByteOffset::new(0),
+            ))
+            .is_err()
+        );
+
+        let seed = 0x2000u16 + u16::from(slot);
+        let fg_cfg = FrameFilmGrain::new(slot, seed);
+        let key_core = build_key_frame_header(
+            &view,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                film_grain: Some(fg_cfg),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .unwrap();
+        let kg = key_core.intra_tail.unwrap().film_grain;
+        assert_eq!(
+            (kg.apply_grain, kg.fgm_id, kg.grain_seed),
+            (true, Some(slot), Some(seed))
+        );
+
+        let sef =
+            encode_show_existing_frame_obu(&view, 2, None, Some(fg_cfg), (false, false, tlayer))
+                .unwrap();
+        let parsed_sef = parse_annex_b_obus_partial(&sef);
+        assert!(parsed_sef.error.is_none());
+        assert_eq!(parsed_sef.obus[0].header.temporal_layer_id, tlayer);
+        let sef_core = parse_frame_header_core(
+            &mut BitReader::new(parsed_sef.obus[0].payload, ByteOffset::new(0)),
+            &FrameHeaderParseInput {
+                obu_type: ObuType::RegularSef,
+                obu_mlayer_id: EmbeddedLayerId::BASE,
+                obu_tlayer_id: tlayer,
+                first_picture_in_tu: true,
+                active_sequence: Some(&seq),
+                mfh_record: None,
+                reference_state: FrameReferenceStateView::unknown(),
+            },
+        )
+        .unwrap();
+        let sg = sef_core.sef_film_grain.unwrap();
+        assert_eq!(
+            (sg.apply_grain, sg.fgm_id, sg.grain_seed),
+            (true, Some(slot), Some(seed))
+        );
+    }
+
+    assert!(
+        encode_film_grain_slot_obu(ChromaFormatIdc::Yuv420, 8, TemporalLayerId::BASE, &model)
+            .is_err()
+    );
+    let bad_fg = FrameFilmGrain::new(8, 0x1234);
+    assert!(
+        build_key_frame_header(
+            &view,
+            90,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                film_grain: Some(bad_fg),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        encode_show_existing_frame_obu(
+            &view,
+            2,
+            None,
+            Some(bad_fg),
+            (false, false, TemporalLayerId::BASE),
+        )
+        .is_err()
+    );
+
+    let (valid, hints, widths, heights, base_q, shown, hidden, counters) = (
+        [true, false, false, false, false, false, false, false],
+        [0u32; 8],
+        [64u32; 8],
+        [64u32; 8],
+        [60u32; 8],
+        [true; 8],
+        [false; 8],
+        [0u32; 8],
+    );
+    let refs = FrameReferenceStateView::from_slots_with_base_q_idx(
+        &valid, &hints, &widths, &heights, &base_q,
+    )
+    .with_single_layer_order_hint_state(&hints, &hidden, &shown)
+    .with_primary_reference_state(&counters, &hidden);
+    let inter_params = InterFrameParams {
+        base_q_idx: 90,
+        order_hint: 1,
+        refresh_frame_flags: 2,
+        show_frame: true,
+        primary_slot: Some(0),
+        tx: KeyFrameTxParams {
+            film_grain: Some(FrameFilmGrain::new(7, 0x7777)),
+            ..KeyFrameTxParams::default()
+        },
+        ..InterFrameParams::default()
+    };
+    let inter = build_inter_frame_header(&view, &refs, &inter_params).unwrap();
+    let ig = inter.core.inter_tail.unwrap().film_grain;
+    assert_eq!(
+        (ig.apply_grain, ig.fgm_id, ig.grain_seed),
+        (true, Some(7), Some(0x7777))
+    );
+    let intra_only = build_intra_only_frame_header(&view, &refs, &inter_params).unwrap();
+    let iog = intra_only.core.intra_tail.unwrap().film_grain;
+    assert_eq!(
+        (iog.apply_grain, iog.fgm_id, iog.grain_seed),
+        (true, Some(7), Some(0x7777))
+    );
 }

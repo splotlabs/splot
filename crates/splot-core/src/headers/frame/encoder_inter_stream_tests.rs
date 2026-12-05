@@ -559,7 +559,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
     let view = CoreSeqView::from_sequence(&seq).unwrap();
     assert_eq!(view.film_grain_params_present, Some(true));
     let tx = KeyFrameTxParams {
-        grain_seed: Some(0xa5c3),
+        film_grain: Some(FrameFilmGrain::new(0, 0xa5c3)),
         ..KeyFrameTxParams::default()
     };
     let core = crate::headers::frame::build_key_frame_header(
@@ -580,7 +580,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         &view,
         2,
         None,
-        Some(0x0f0f),
+        Some(FrameFilmGrain::new(0, 0x0f0f)),
         (false, false, TemporalLayerId::BASE),
     )
     .unwrap();
@@ -593,7 +593,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
             &plain,
             2,
             None,
-            Some(1),
+            Some(FrameFilmGrain::new(0, 1)),
             (false, false, TemporalLayerId::BASE)
         )
         .is_err()
@@ -959,7 +959,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     assert!(build_tip_output_frame_header(&view, &slots.view(), &params, &[0]).is_err());
     let seeded = InterFrameParams {
         tx: KeyFrameTxParams {
-            grain_seed: Some(0x5a3c),
+            film_grain: Some(FrameFilmGrain::new(5, 0x5a3c)),
             ..KeyFrameTxParams::default()
         },
         ..params
@@ -969,7 +969,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     let grain_view =
         CoreSeqView::from_sequence(&build_encoder_sequence_header(&stream).unwrap()).unwrap();
     for (params, expected) in [
-        (seeded, (true, Some(0), Some(0x5a3c))),
+        (seeded, (true, Some(5), Some(0x5a3c))),
         (params, (false, None, None)),
     ] {
         let header =
@@ -2162,7 +2162,7 @@ fn hidden_frames_code_implicit_output() {
     assert!(!seqs[1].general.monotonic_output_order_flag);
     let [monotonic, free] = [0, 1].map(|i| CoreSeqView::from_sequence(&seqs[i]).unwrap());
     let slots = Slots::after_key(64, 64, 0);
-    let params = |show_frame, implicit_output, grain_seed| InterFrameParams {
+    let params = |show_frame, implicit_output, film_grain| InterFrameParams {
         base_q_idx: 90,
         order_hint: 4,
         refresh_frame_flags: 2,
@@ -2170,14 +2170,19 @@ fn hidden_frames_code_implicit_output() {
         primary_slot: Some(0),
         implicit_output,
         tx: KeyFrameTxParams {
-            grain_seed,
+            film_grain,
             ..KeyFrameTxParams::default()
         },
         ..InterFrameParams::default()
     };
-    for (implicit, seed) in [(false, None), (true, None), (true, Some(0x1234))] {
+    for (implicit, grain) in [
+        (false, None),
+        (true, None),
+        (true, Some(FrameFilmGrain::new(3, 0x1234))),
+    ] {
         let header =
-            build_inter_frame_header(&free, &slots.view(), &params(false, implicit, seed)).unwrap();
+            build_inter_frame_header(&free, &slots.view(), &params(false, implicit, grain))
+                .unwrap();
         assert_eq!(header.core.implicit_output_frame, Some(implicit));
         assert_eq!(
             header.core.consumed_bits,
@@ -2186,7 +2191,12 @@ fn hidden_frames_code_implicit_output() {
         assert_cut_header_fails(&seqs[1], &header, &slots.view());
     }
     assert!(
-        build_inter_frame_header(&free, &slots.view(), &params(false, false, Some(7))).is_err()
+        build_inter_frame_header(
+            &free,
+            &slots.view(),
+            &params(false, false, Some(FrameFilmGrain::new(0, 7)))
+        )
+        .is_err()
     );
     assert!(build_inter_frame_header(&free, &slots.view(), &params(true, true, None)).is_err());
     assert!(

@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// The largest `ar_coeff_lag`.
 const MAX_LAG: usize = 3;
 /// Causal neighbours of a lag-3 filter.
-const TAPS: usize = 2 * MAX_LAG * (MAX_LAG + 1);
+pub(super) const TAPS: usize = 2 * MAX_LAG * (MAX_LAG + 1);
 /// Normal-equation terms: the taps, the luma tap and the predicted sample.
 const TERMS: usize = TAPS + 2;
 /// Prediction error, as a fraction of the noise variance, that an outer
@@ -68,7 +68,7 @@ fn offsets() -> impl Iterator<Item = (usize, usize)> {
 }
 
 /// The tap indices of lag `lag`, and the luma tap when `luma`.
-fn tap_set(lag: usize, luma: bool) -> Vec<usize> {
+pub(super) fn tap_set(lag: usize, luma: bool) -> Vec<usize> {
     offsets()
         .enumerate()
         .filter(|&(_, (row, col))| row + lag >= MAX_LAG && col.abs_diff(MAX_LAG) <= lag)

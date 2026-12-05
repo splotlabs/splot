@@ -14,12 +14,12 @@ use crate::bitio::BitReader;
 use crate::headers::buffer_removal_timing::BufferRemovalTiming;
 use crate::headers::content_interpretation::ContentInterpretation;
 use crate::headers::film_grain::{
-    FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, FilmGrainSlotUpdate,
+    FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, FilmGrainSlotUpdate, MAX_FILM_GRAIN,
 };
 use crate::headers::frame::encoder_stream::{
-    FrameTiles, check_tx_params, encoder_mfh_view, obu_header, plane_quantization, tile_framing,
-    write_encoder_tile_info, write_film_grain_config, write_intra_frame_tail, write_mfh_reference,
-    write_quant_and_filters,
+    FrameFilmGrain, FrameTiles, check_tx_params, encoder_mfh_view, obu_header, plane_quantization,
+    tile_framing, write_encoder_tile_info, write_film_grain_config, write_intra_frame_tail,
+    write_mfh_reference, write_quant_and_filters,
 };
 use crate::headers::frame::get_ref_frames::get_relative_dist;
 use crate::headers::frame::global_motion::{DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction};
@@ -598,7 +598,7 @@ fn inter_frame_header_bits(
     w.write_bits(u32::from(tx.reduced_tx_set), 2)?;
     write_global_motion(&mut w, seq, params, (num_total_refs, gm))?;
     let output = params.show_frame || params.implicit_output;
-    write_film_grain_config(&mut w, seq, output, tx.grain_seed)?;
+    write_film_grain_config(&mut w, seq, output, tx.film_grain)?;
     let bit_len = w.bit_len();
     Ok((w.into_bytes(), bit_len))
 }
@@ -963,7 +963,7 @@ fn write_group_tiles(
 /// `params`, `quantization_params()` at `base_q_idx` with
 /// `enable_tip_explicit_qp`, TIP deblocking with a one-tile `tile_info()`
 /// when `tip_deblocking`, and the `film_grain_config()` of
-/// `params.tx.grain_seed`.
+/// `params.tx.film_grain`.
 ///
 /// # Errors
 /// Returns [`EncoderHeaderError`] for a sequence without TIP output, the
@@ -1066,7 +1066,7 @@ pub fn build_tip_output_frame_header(
         }
     }
     let output = params.show_frame || params.implicit_output;
-    write_film_grain_config(&mut w, seq, output, params.tx.grain_seed)?;
+    write_film_grain_config(&mut w, seq, output, params.tx.film_grain)?;
     let bit_len = w.bit_len();
     w.write_trailing_bits(8 - bit_len % 8)?;
     let bytes = w.into_bytes();
@@ -1114,21 +1114,22 @@ pub fn encode_tip_output_frame_obu(
 /// Serializes an `OBU_REGULAR_SEF` OBU, or an `OBU_LEADING_SEF` when
 /// `leading`, that shows reference slot
 /// `frame_to_show_map_idx` (§ 5.18.2) with the `film_grain_config()` of
-/// `grain_seed` (see [`KeyFrameTxParams::grain_seed`]): with
+/// `film_grain` (see [`KeyFrameTxParams::film_grain`]): with
 /// `derive_sef_order_hint = 1`, or with `sef_order_hint` = the low
 /// `OrderHintBits` of `order_hint` when it is given, in temporal layer
 /// `tlayer`.
 ///
 /// # Errors
 /// Returns [`EncoderHeaderError`] for a slot outside the sequence's reference
-/// slots, a sequence without a known `film_grain_params_present`, a seed
-/// without film grain, or bits that do not parse to a complete show-existing
-/// frame. With `multi_frame_header` the frame codes `cur_mfh_id = 1`.
+/// slots, a sequence without a known `film_grain_params_present`, grain
+/// parameters without film grain or with `fgm_id >= 8`, or bits that do not
+/// parse to a complete show-existing frame. With `multi_frame_header` the
+/// frame codes `cur_mfh_id = 1`.
 pub fn encode_show_existing_frame_obu(
     seq: &CoreSeqView,
     frame_to_show_map_idx: u32,
     order_hint: Option<u32>,
-    grain_seed: Option<u16>,
+    film_grain: Option<FrameFilmGrain>,
     (multi_frame_header, leading, tlayer): (bool, bool, TemporalLayerId),
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     let obu_type = if leading {
@@ -1151,7 +1152,7 @@ pub fn encode_show_existing_frame_obu(
             seq.order_hint_bits,
         )?; // sef_order_hint
     }
-    write_film_grain_config(&mut w, seq, true, grain_seed)?;
+    write_film_grain_config(&mut w, seq, true, film_grain)?;
     w.write_trailing_bits(8 - w.bit_len() % 8)?;
     let payload = w.into_bytes();
     let mut reader = BitReader::new(&payload, ByteOffset::new(0));
@@ -1187,19 +1188,38 @@ fn write_tip_weight(w: &mut BitWriter, weight: u8, coded: bool) -> Result<(), En
 /// The largest `num_*_points` of a scaling function (§ 6.17.10.2).
 pub const MAX_FILM_GRAIN_POINTS: usize = 14;
 
-/// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in slot 0 for
-/// `chroma`. The § 6.17.10.2 conformance rules of an encoder model are checked
-/// here: at most [`MAX_FILM_GRAIN_POINTS`] points per scaling function with
-/// strictly increasing values under 256, and 4:2:0 chroma points in both or
-/// neither of Cb and Cr; the writer checks the syntax gates.
+/// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in slot 0 of
+/// temporal layer 0 for `chroma`; see [`encode_film_grain_slot_obu`].
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a model that breaks those rules or that
-/// the OBU cannot code.
+/// Returns [`EncoderHeaderError`] for a model that breaks the § 6.17.10.2
+/// rules or that the OBU cannot code.
 pub fn encode_film_grain_obu(
     chroma: ChromaFormatIdc,
     model: &FilmGrainModel,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    encode_film_grain_slot_obu(chroma, 0, TemporalLayerId::BASE, model)
+}
+
+/// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in `slot`
+/// (`0..MAX_FILM_GRAIN`) in temporal layer `tlayer` for `chroma`. The
+/// § 6.17.10.2 conformance rules of an encoder model are checked here: at most
+/// [`MAX_FILM_GRAIN_POINTS`] points per scaling function with strictly
+/// increasing values under 256, and 4:2:0 chroma points in both or neither of
+/// Cb and Cr; the writer checks the syntax gates.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] for a `slot` outside `0..MAX_FILM_GRAIN`, a
+/// model that breaks those rules, or one that the OBU cannot code.
+pub fn encode_film_grain_slot_obu(
+    chroma: ChromaFormatIdc,
+    slot: u8,
+    tlayer: TemporalLayerId,
+    model: &FilmGrainModel,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    if usize::from(slot) >= MAX_FILM_GRAIN {
+        return Err(unsupported("fgm_id"));
+    }
     let conforms = |points: &[FilmGrainScalingPoint]| {
         points.len() <= MAX_FILM_GRAIN_POINTS
             && points.last().is_none_or(|point| point.value < 256)
@@ -1219,18 +1239,18 @@ pub fn encode_film_grain_obu(
     }
     let (sub_x, sub_y) = chroma.subsampling();
     let obu = FilmGrainObu {
-        update_flags: 1,
+        update_flags: 1u8 << slot,
         chroma_idc: chroma.get().into(),
         sub_x,
         sub_y,
         monochrome: chroma.is_monochrome(),
         models: vec![FilmGrainSlotUpdate {
-            slot: 0,
+            slot,
             model: model.clone(),
         }],
     };
     annexb_obu(
-        (ObuType::FilmGrain, TemporalLayerId::BASE),
+        (ObuType::FilmGrain, tlayer),
         &crate::obu::ParsedObu::FilmGrain(Box::new(obu)),
         &[],
     )
