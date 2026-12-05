@@ -429,10 +429,20 @@ fn bru_inactive_and_partial_active_roundtrip_and_validate() {
         &decoded[..frame_bytes],
         "f1==f0",
     );
+    assert_ne!(
+        &decoded[2 * frame_bytes..2 * frame_bytes + 48 * 200],
+        &decoded[..48 * 200],
+        "partial active frame 2 must update its changed top-left region"
+    );
     assert_same_samples(
         &decoded[3 * frame_bytes..4 * frame_bytes],
         &decoded[2 * frame_bytes..3 * frame_bytes],
         "f3==f2",
+    );
+    assert_ne!(
+        &decoded[5 * frame_bytes + 80 * 200..5 * frame_bytes + 144 * 200],
+        &decoded[4 * frame_bytes + 80 * 200..4 * frame_bytes + 144 * 200],
+        "partial active frame 5 must update its changed bottom-right region"
     );
 }
 
@@ -533,6 +543,43 @@ fn bru_10bit_and_444_with_all_loop_filters_and_lossless() {
     let annexb_ll: Vec<u8> = units_ll.iter().flatten().copied().collect();
     let dec_ll = decode(&annexb_ll);
     assert_same_samples(&dec_ll, &expected, "lossless-bru");
+}
+
+#[test]
+fn bru_single_ref_and_4px_border_and_segmentation_roundtrip() {
+    let mut cfg = low_delay_bru_config(132, 132, 6);
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    cfg.preset_overrides
+        .push(("max_block_log2".into(), "6".into()));
+    let f0 = make_frame(&cfg, 0, 11);
+    let f1 = patch_luma_rect(&cfg, &f0, 1, (124, 124, 8, 8), 90);
+    let f2 = patch_luma_rect(&cfg, &f1, 2, (0, 0, 32, 32), 85);
+    let units = encode_frames(&cfg, [f0, f1, f2]);
+    let (enable_bru, parsed) = inspect_bru_stream(&units);
+    assert!(enable_bru);
+    assert_eq!(parsed[1].use_bru, Some(false));
+    assert_eq!(parsed[2].use_bru, Some(true));
+    assert_eq!(parsed[2].bru_inactive, Some(false));
+    let annexb: Vec<u8> = units.iter().flatten().copied().collect();
+    let _ = decode(&annexb);
+
+    let mut seg = low_delay_bru_config(128, 128, 4);
+    seg.rate_control = RateControlMode::ConstantQp { qp: 110 };
+    seg.preset_overrides
+        .push(("segmentation".into(), "1".into()));
+    seg.preset_overrides
+        .push(("max_block_log2".into(), "6".into()));
+    let s0 = make_frame(&seg, 0, 17);
+    let s1 = patch_luma_rect(&seg, &s0, 1, (0, 0, 48, 48), 95);
+    let s2 = patch_luma_rect(&seg, &s1, 2, (64, 64, 48, 48), 80);
+    let seg_units = encode_frames(&seg, [s0, s1, s2]);
+    let (_, seg_parsed) = inspect_bru_stream(&seg_units);
+    assert_eq!(seg_parsed[1].use_bru, Some(true));
+    assert_eq!(seg_parsed[1].bru_inactive, Some(false));
+    assert_eq!(seg_parsed[2].use_bru, Some(true));
+    assert_eq!(seg_parsed[2].bru_inactive, Some(false));
+    let seg_annexb: Vec<u8> = seg_units.iter().flatten().copied().collect();
+    let _ = decode(&seg_annexb);
 }
 
 #[test]

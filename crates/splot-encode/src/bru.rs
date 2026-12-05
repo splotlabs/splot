@@ -65,7 +65,14 @@ pub(crate) fn prepare_bru_frame(
             (key_obus, coder.xlayer),
         )?))),
         BruFramePlan::Active { sb_modes, sb_cols } => {
-            let params = resolve_bru_active(&coder.view, &coder.references, plan, qindex, tools)?;
+            let params = resolve_bru_active(
+                &coder.view,
+                &coder.references,
+                plan,
+                (qindex, source.plane_sizes()[0], coder.chroma),
+                (&sb_modes, sb_cols),
+                tools,
+            )?;
             let modes = params.is_some().then_some((sb_modes, sb_cols));
             Ok(BruPrepared::Code { params, modes })
         }
@@ -87,13 +94,12 @@ pub(crate) fn apply_bru_tile_actives(
     actives
 }
 
-/// Commits a whole-frame inactive BRU frame into `refs` and updates
-/// `slot_hash` for refreshed slots.
+/// Commits a whole-frame inactive BRU frame into `coder`'s references and
+/// updates `slot_intra` and `slot_hash` for refreshed slots.
 #[cold]
 #[inline(never)]
 pub(crate) fn commit_bru_inactive(
-    refs: &mut EncoderReferences,
-    slot_hash: &mut [Vec<u8>; 16],
+    coder: &mut crate::intra_frame::IntraFrameCoder,
     (core, recon, layers): (
         splot_core::headers::frame::FrameHeaderCore,
         splot_recon::SharedFrame<u16>,
@@ -105,13 +111,21 @@ pub(crate) fn commit_bru_inactive(
     hash: &[u8],
 ) -> Result<()> {
     let refreshed = core.refresh_frame_flags.unwrap_or(0);
-    for (slot, entry) in slot_hash.iter_mut().enumerate() {
+    for (slot, (intra, entry)) in coder
+        .slot_intra
+        .iter_mut()
+        .zip(coder.slot_hash.iter_mut())
+        .enumerate()
+    {
         if refreshed >> slot & 1 == 1 {
+            *intra = None;
             entry.clear();
             entry.extend_from_slice(hash);
         }
     }
-    refs.update_bru_inactive(&core, recon, layers)
+    coder
+        .references
+        .update_bru_inactive(&core, recon, layers)
         .map_err(coding("BRU inactive update"))
 }
 
@@ -180,9 +194,7 @@ pub(crate) fn plan_bru_frame(
     let lossless = qindex == 0;
     let prev_src = slot0_source
         .filter(|(prev, prev_qp)| {
-            !lossless
-                && prev.plane_sizes() == source.plane_sizes()
-                && qindex.saturating_add(8) >= *prev_qp
+            !lossless && prev.plane_sizes() == source.plane_sizes() && qindex >= *prev_qp
         })
         .map(|(prev, _)| prev.as_ref());
 
@@ -516,7 +528,8 @@ pub(crate) fn resolve_bru_active(
     view: &CoreSeqView,
     refs: &EncoderReferences,
     plan: &GopFrame,
-    qindex: u32,
+    (qindex, luma_size, chroma): (u32, splot_recon::PlaneSize, PixelFormat),
+    (sb_modes, sb_cols): (&[BruMode], usize),
     tools: &mut FrameTools,
 ) -> Result<Option<BruFrameParams>> {
     let mut probe_tools = *tools;
@@ -544,9 +557,26 @@ pub(crate) fn resolve_bru_active(
         return Ok(None);
     };
     if let Some(limit) = tools.2.9.as_mut() {
-        *limit = (*limit).max(bru_ref as u8 + 1);
+        let min_refs = (bru_ref as u8 + 1).max((num_total_refs.min(2)) as u8);
+        *limit = (*limit).max(min_refs);
     }
-    if num_total_refs <= 2 {
+    let effective_refs = tools.2.9.map_or(num_total_refs, |limit| {
+        num_total_refs.min(usize::from(limit))
+    });
+    if effective_refs <= 1 && sb_cols > 0 {
+        let bad_col = matches!(chroma, PixelFormat::Yuv420 | PixelFormat::Yuv422)
+            && !luma_size.width().is_multiple_of(8);
+        let bad_row = chroma == PixelFormat::Yuv420 && !luma_size.height().is_multiple_of(8);
+        let sb_rows = sb_modes.len() / sb_cols;
+        let active_on_sub8_edge = (bad_col
+            && (0..sb_rows).any(|r| sb_modes[r * sb_cols + sb_cols - 1] == BruMode::Active))
+            || (bad_row
+                && (0..sb_cols).any(|c| sb_modes[(sb_rows - 1) * sb_cols + c] == BruMode::Active));
+        if active_on_sub8_edge {
+            return Ok(None);
+        }
+    }
+    if effective_refs <= 2 {
         tools.1 = false;
     }
     tools.2.3 = None;

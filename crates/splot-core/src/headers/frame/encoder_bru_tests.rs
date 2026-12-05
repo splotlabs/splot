@@ -111,10 +111,11 @@ fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
 
     for (ref_count, bru_ref) in [(1usize, 0u32), (2, 0), (2, 1), (3, 2)] {
         let slots = RefSlots::with_count(256, 128, ref_count);
+        let bru_slot = ref_count - 1 - bru_ref as usize;
         let base_params = InterFrameParams {
             base_q_idx: 90,
             order_hint: ref_count as u32 + 1,
-            refresh_frame_flags: 1 << bru_ref,
+            refresh_frame_flags: 1 << bru_slot,
             show_frame: true,
             primary_slot: Some(0),
             use_ref_frame_mvs: true,
@@ -201,7 +202,7 @@ fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
         let params = InterFrameParams {
             base_q_idx: 90,
             order_hint: 3,
-            refresh_frame_flags: 1,
+            refresh_frame_flags: 1 << 1,
             show_frame: true,
             primary_slot: Some(0),
             use_ref_frame_mvs: false,
@@ -250,7 +251,7 @@ fn inter_header_bru_rejects_invalid_combinations() {
     let base = InterFrameParams {
         base_q_idx: 90,
         order_hint: 3,
-        refresh_frame_flags: 1,
+        refresh_frame_flags: 1 << 1,
         show_frame: true,
         bru: Some(BruFrameParams {
             bru_ref: 0,
@@ -306,6 +307,17 @@ fn inter_header_bru_rejects_invalid_combinations() {
             &slots.view(),
             &InterFrameParams {
                 switch: Some(SwitchFrameParams::Switch),
+                ..base
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        build_inter_frame_header(
+            &view_bru,
+            &slots.view(),
+            &InterFrameParams {
+                refresh_frame_flags: 1,
                 ..base
             }
         )

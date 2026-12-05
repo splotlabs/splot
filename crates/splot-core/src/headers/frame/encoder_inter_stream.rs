@@ -313,6 +313,16 @@ pub fn build_inter_frame_header(
     }
     let ref_frame_idx =
         &inter.ref_frame_idx[..inter.ref_frame_idx.len().min(num_total_refs as usize)];
+    if let Some(bru) = params.bru {
+        let Some(&slot) = ref_frame_idx.get(bru.bru_ref as usize) else {
+            return Err(unsupported("bru_ref out of range"));
+        };
+        if slot >= 32 || (params.refresh_frame_flags >> slot) & 1 == 0 {
+            return Err(unsupported(
+                "bru_ref slot not refreshed by refresh_frame_flags",
+            ));
+        }
+    }
     let position = params.primary_slot.and_then(|slot| {
         let position = ref_frame_idx
             .iter()

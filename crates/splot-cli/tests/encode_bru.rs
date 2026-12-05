@@ -98,6 +98,16 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
     let frame_bytes = w * h + 2 * cw * ch;
     assert_eq!(bytes.len(), 4 * frame_bytes);
     assert_eq!(&bytes[frame_bytes..2 * frame_bytes], &bytes[..frame_bytes]);
+    assert_ne!(
+        &bytes[2 * frame_bytes..2 * frame_bytes + 48 * w],
+        &bytes[..48 * w],
+        "partial active frame 2 must differ from frame 0 in its patched region"
+    );
+    assert_eq!(
+        &bytes[2 * frame_bytes + 128 * w..2 * frame_bytes + h * w],
+        &bytes[128 * w..h * w],
+        "inactive bottom rows of frame 2 must copy frame 0"
+    );
     assert_eq!(
         &bytes[3 * frame_bytes..4 * frame_bytes],
         &bytes[2 * frame_bytes..3 * frame_bytes]

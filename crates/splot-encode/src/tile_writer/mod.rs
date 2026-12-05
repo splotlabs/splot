@@ -314,8 +314,7 @@ impl KeyFrameTileWriter {
             self.filters
                 .write_bru_leaf_syntax(&mut self.syntax, &mut self.symbols, &leaf)?;
         }
-        self.syntax.code_bru_leaf(&leaf)?;
-        self.filters.record_bru_leaf(&self.syntax, &leaf)?;
+        self.filters.code_bru_leaf(&mut self.syntax, &leaf)?;
         Ok(())
     }
 

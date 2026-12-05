@@ -127,10 +127,10 @@ pub(crate) struct IntraFrameCoder {
     /// Which temporal layers code warped motion, from the committed frames.
     warp_gate: crate::warp::WarpGate,
     /// The intra superblocks of the frame in each reference slot.
-    slot_intra: [Option<Arc<IntraCells>>; 16],
+    pub(crate) slot_intra: [Option<Arc<IntraCells>>; 16],
     /// The decoded frame hash OBU of the frame in each slot, which a
     /// show-existing frame of the slot repeats.
-    slot_hash: [Vec<u8>; 16],
+    pub(crate) slot_hash: [Vec<u8>; 16],
     /// Source frame and base qindex cached for reference slot 0 when BRU is on.
     pub(crate) slot0_source: Option<(Arc<SourceFrame>, u32)>,
     /// Stops the frames of a cancelled encoder.
@@ -582,12 +582,7 @@ impl FrameCoder for IntraFrameCoder {
         }
         if let Some(inactive) = frame.bru_inactive.take() {
             let hash = self.frame_hash_obu(&frame.recon, inactive.2)?;
-            return bru::commit_bru_inactive(
-                &mut self.references,
-                &mut self.slot_hash,
-                inactive,
-                &hash,
-            );
+            return bru::commit_bru_inactive(self, inactive, &hash);
         }
         let (core, recon, initial, cdfs, ccso_blocks, layers) =
             frame.reference.take().ok_or(Error::Unsupported {

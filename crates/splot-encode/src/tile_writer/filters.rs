@@ -269,15 +269,15 @@ impl TileFilters {
         self.write_ccso_blocks(syntax, symbols, leaf)
     }
 
-    /// Records a § 5.20.5.2 `bru_mode_info()` leaf after [`IntraTileSyntax::code_bru_leaf`].
+    /// Codes and records a § 5.20.5.2 `bru_mode_info()` leaf.
     #[cold]
     #[inline(never)]
-    pub(crate) fn record_bru_leaf(
+    pub(crate) fn code_bru_leaf(
         &mut self,
-        syntax: &IntraTileSyntax,
+        syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
     ) -> Result<()> {
-        Ok(self.recorder.record_bru_leaf(syntax, leaf)?)
+        Ok(syntax.code_bru_leaf(leaf, &mut self.recorder)?)
     }
 
     /// The records and the coded choices.
