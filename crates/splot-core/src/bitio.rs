@@ -22,6 +22,12 @@ pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
     {
         return u64::from_be_bytes(bytes);
     }
+    be_window_tail(data, byte_index)
+}
+
+#[cold]
+#[inline(never)]
+fn be_window_tail(data: &[u8], byte_index: usize) -> u64 {
     let mut window = 0u64;
     let tail = data.get(byte_index..).unwrap_or_default();
     for (offset, &byte) in tail.iter().take(8).enumerate() {
@@ -149,7 +155,19 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         let bit_pos = u32::from(self.bit_pos);
-        let window = be_window(self.data, self.byte_pos);
+        if let Some(bytes) = self
+            .byte_pos
+            .checked_add(8)
+            .and_then(|end| self.data.get(self.byte_pos..end))
+            && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
+        {
+            let window = u64::from_be_bytes(bytes);
+            let total_bit = bit_pos + n;
+            self.byte_pos += (total_bit / 8) as usize;
+            self.bit_pos = (total_bit % 8) as u8;
+            return Ok((window >> (64 - total_bit)) as u32 & (u32::MAX >> (32 - n)));
+        }
+        let window = be_window_tail(self.data, self.byte_pos);
         self.advance_checked(n)?;
         Ok((window >> (64 - bit_pos - n)) as u32 & (u32::MAX >> (32 - n)))
     }
@@ -225,6 +243,29 @@ impl<'a> BitReader<'a> {
     /// Returns [`Error::UnexpectedEof`] if the code is truncated, or
     /// [`Error::InvalidUvlc`] if the code has 32 or more leading zero bits.
     pub fn read_uvlc(&mut self) -> Result<u32> {
+        if let Some(bytes) = self
+            .byte_pos
+            .checked_add(8)
+            .and_then(|end| self.data.get(self.byte_pos..end))
+            && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
+        {
+            let bit_pos = u32::from(self.bit_pos);
+            let shifted = u64::from_be_bytes(bytes) << bit_pos;
+            let lz = shifted.leading_zeros();
+            let total_bits = 2 * lz + 1;
+            if lz < 32 && bit_pos + total_bits <= 64 {
+                let suffix = if lz == 0 {
+                    0
+                } else {
+                    ((shifted << (lz + 1)) >> (64 - lz)) as u32
+                };
+                let advance = bit_pos + total_bits;
+                self.byte_pos += (advance / 8) as usize;
+                self.bit_pos = (advance % 8) as u8;
+                return Ok(suffix + (1u32 << lz) - 1);
+            }
+        }
+
         let mut leading_zeros = 0u32;
 
         loop {
@@ -351,6 +392,38 @@ impl<'a> BitReader<'a> {
             });
         }
 
+        if let Some(bytes) = self
+            .byte_pos
+            .checked_add(8)
+            .and_then(|end| self.data.get(self.byte_pos..end))
+            && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
+        {
+            let bit_pos = u32::from(self.bit_pos);
+            let shifted = u64::from_be_bytes(bytes) << bit_pos;
+            let q = (!shifted).leading_zeros();
+            let total_bits = q + 1 + n;
+            if q < 32 && bit_pos + total_bits <= 64 {
+                let remainder = if n == 0 {
+                    0
+                } else {
+                    ((shifted << (q + 1)) >> (64 - n)) as u32
+                };
+                let base = if q == 0 {
+                    Some(0u32)
+                } else if n == u32::BITS {
+                    None
+                } else {
+                    q.checked_mul(1u32 << n)
+                };
+                if let Some(value) = base.and_then(|b| b.checked_add(remainder)) {
+                    let advance = bit_pos + total_bits;
+                    self.byte_pos += (advance / 8) as usize;
+                    self.bit_pos = (advance % 8) as u8;
+                    return Ok(value);
+                }
+            }
+        }
+
         let start_offset = self.byte_offset();
         let start_bit_offset = self.bit_offset();
         for q in 0u32..32 {
@@ -445,6 +518,16 @@ impl<'a> BitReader<'a> {
     /// Returns [`Error::InvalidByteAlignment`] if an alignment bit is non-zero,
     /// or [`Error::UnexpectedEof`] if the reader cannot reach a byte boundary.
     pub fn byte_align_zero(&mut self) -> Result<()> {
+        if self.bit_pos == 0 {
+            return Ok(());
+        }
+        if let Some(&byte) = self.data.get(self.byte_pos)
+            && (byte & ((1u8 << (8 - self.bit_pos)) - 1)) == 0
+        {
+            self.byte_pos += 1;
+            self.bit_pos = 0;
+            return Ok(());
+        }
         while !self.is_byte_aligned() {
             let offset = self.byte_offset();
             let bit_offset = self.bit_offset();
@@ -457,6 +540,29 @@ impl<'a> BitReader<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Consumes a valid `trailing_bits(nb_bits)` tail to end-of-slice in O(bytes),
+    /// returning `true` on success. Returns `false` without mutating the reader on
+    /// any malformed or partial-slice input so callers can run exact bit-offset errors.
+    pub(crate) fn try_consume_valid_trailing_bits(&mut self, nb_bits: u64) -> bool {
+        if nb_bits == 0 || nb_bits != self.remaining_bits() {
+            return false;
+        }
+        let Some(&first_byte) = self.data.get(self.byte_pos) else {
+            return false;
+        };
+        let mask = 0xFFu8 >> self.bit_pos;
+        let expected = 1u8 << (7 - self.bit_pos);
+        if (first_byte & mask) != expected {
+            return false;
+        }
+        if self.data[self.byte_pos + 1..].iter().any(|&b| b != 0) {
+            return false;
+        }
+        self.byte_pos = self.data.len();
+        self.bit_pos = 0;
+        true
     }
 }
 

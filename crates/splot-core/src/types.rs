@@ -172,34 +172,38 @@ impl ObuType {
     /// Maps a raw 5-bit `obu_type` value to an [`ObuType`], preserving reserved values.
     #[must_use]
     pub const fn from_raw(value: u8) -> Self {
-        match value {
-            0 => Self::Reserved0,
-            1 => Self::SequenceHeader,
-            2 => Self::TemporalDelimiter,
-            3 => Self::MultiFrameHeader,
-            4 => Self::ClosedLoopKey,
-            5 => Self::OpenLoopKey,
-            6 => Self::LeadingTileGroup,
-            7 => Self::RegularTileGroup,
-            8 => Self::MetadataShort,
-            9 => Self::MetadataGroup,
-            10 => Self::Switch,
-            11 => Self::LeadingSef,
-            12 => Self::RegularSef,
-            13 => Self::LeadingTip,
-            14 => Self::RegularTip,
-            15 => Self::BufferRemovalTiming,
-            16 => Self::LayerConfigurationRecord,
-            17 => Self::AtlasSegment,
-            18 => Self::OperatingPointSet,
-            19 => Self::BridgeFrame,
-            20 => Self::Msdo,
-            21 => Self::RasFrame,
-            22 => Self::QuantizationMatrix,
-            23 => Self::FilmGrain,
-            24 => Self::ContentInterpretation,
-            25 => Self::Padding,
-            other => Self::Reserved(other),
+        const KNOWN: [ObuType; 26] = [
+            ObuType::Reserved0,
+            ObuType::SequenceHeader,
+            ObuType::TemporalDelimiter,
+            ObuType::MultiFrameHeader,
+            ObuType::ClosedLoopKey,
+            ObuType::OpenLoopKey,
+            ObuType::LeadingTileGroup,
+            ObuType::RegularTileGroup,
+            ObuType::MetadataShort,
+            ObuType::MetadataGroup,
+            ObuType::Switch,
+            ObuType::LeadingSef,
+            ObuType::RegularSef,
+            ObuType::LeadingTip,
+            ObuType::RegularTip,
+            ObuType::BufferRemovalTiming,
+            ObuType::LayerConfigurationRecord,
+            ObuType::AtlasSegment,
+            ObuType::OperatingPointSet,
+            ObuType::BridgeFrame,
+            ObuType::Msdo,
+            ObuType::RasFrame,
+            ObuType::QuantizationMatrix,
+            ObuType::FilmGrain,
+            ObuType::ContentInterpretation,
+            ObuType::Padding,
+        ];
+        if (value as usize) < KNOWN.len() {
+            KNOWN[value as usize]
+        } else {
+            Self::Reserved(value)
         }
     }
 

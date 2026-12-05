@@ -126,6 +126,9 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         spec_section: Option<&'static str>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        if self.observer.is_noop() {
+            return f(self);
+        }
         self.observer
             .enter_scope(ScopeKind::Structure { name, spec_section });
         let result = f(self);
@@ -142,6 +145,9 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         index: usize,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        if self.observer.is_noop() {
+            return f(self);
+        }
         self.observer
             .enter_scope(ScopeKind::LoopItem { name, index });
         let result = f(self);
@@ -235,6 +241,9 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         descriptor: SyntaxDescriptor,
         read: impl FnOnce(&mut BitReader<'a>) -> Result<T>,
     ) -> Result<T> {
+        if self.observer.is_noop() {
+            return read(self.reader);
+        }
         let start = self.rel_bit();
         match read(self.reader) {
             Ok(value) => {
@@ -333,6 +342,9 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
 
     /// Parses AV2 `byte_alignment()` (§ 5.2.4) and observes each `zero_bit`.
     pub(crate) fn byte_align_zero(&mut self) -> Result<()> {
+        if self.observer.is_noop() {
+            return self.reader.byte_align_zero();
+        }
         if self.is_byte_aligned() {
             return Ok(());
         }

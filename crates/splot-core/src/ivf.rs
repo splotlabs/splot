@@ -455,20 +455,27 @@ pub fn write_ivf_header<W: io::Write + ?Sized>(
         ));
     }
 
-    writer.write_all(&IVF_SIGNATURE)?;
-    writer.write_all(&header.version.to_le_bytes())?;
-    writer.write_all(&header.header_len.to_le_bytes())?;
-    writer.write_all(&header.fourcc)?;
-    writer.write_all(&header.width.to_le_bytes())?;
-    writer.write_all(&header.height.to_le_bytes())?;
-    writer.write_all(&header.timebase_denominator.to_le_bytes())?;
-    writer.write_all(&header.timebase_numerator.to_le_bytes())?;
-    writer.write_all(&header.frame_count.to_le_bytes())?;
-    writer.write_all(&header.unused.to_le_bytes())?;
+    let mut wire = [0u8; IVF_HEADER_SIZE_BYTES];
+    wire[0..4].copy_from_slice(&IVF_SIGNATURE);
+    wire[4..6].copy_from_slice(&header.version.to_le_bytes());
+    wire[6..8].copy_from_slice(&header.header_len.to_le_bytes());
+    wire[8..12].copy_from_slice(&header.fourcc);
+    wire[12..14].copy_from_slice(&header.width.to_le_bytes());
+    wire[14..16].copy_from_slice(&header.height.to_le_bytes());
+    wire[16..20].copy_from_slice(&header.timebase_denominator.to_le_bytes());
+    wire[20..24].copy_from_slice(&header.timebase_numerator.to_le_bytes());
+    wire[24..28].copy_from_slice(&header.frame_count.to_le_bytes());
+    wire[28..32].copy_from_slice(&header.unused.to_le_bytes());
+    writer.write_all(&wire)?;
 
-    let extra = usize::from(header.header_len.saturating_sub(IVF_HEADER_SIZE));
+    let mut extra = usize::from(header.header_len.saturating_sub(IVF_HEADER_SIZE));
     if extra > 0 {
-        writer.write_all(&vec![0; extra])?;
+        let zeros = [0u8; 64];
+        while extra > 0 {
+            let chunk = extra.min(zeros.len());
+            writer.write_all(&zeros[..chunk])?;
+            extra -= chunk;
+        }
     }
     Ok(())
 }
@@ -489,8 +496,10 @@ pub fn write_ivf_frame<W: io::Write + ?Sized>(
             "IVF frame payload length exceeds u32::MAX",
         )
     })?;
-    writer.write_all(&size.to_le_bytes())?;
-    writer.write_all(&pts.to_le_bytes())?;
+    let mut header = [0u8; IVF_FRAME_HEADER_SIZE];
+    header[0..4].copy_from_slice(&size.to_le_bytes());
+    header[4..12].copy_from_slice(&pts.to_le_bytes());
+    writer.write_all(&header)?;
     writer.write_all(payload)?;
     Ok(())
 }
