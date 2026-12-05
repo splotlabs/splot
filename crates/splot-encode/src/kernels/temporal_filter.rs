@@ -85,19 +85,13 @@ pub(crate) fn accumulate_scalar(pred: &[u16], weight: u32, accum: &mut [u32]) {
     }
 }
 
-/// [`accumulate_scalar`] in eight `u32` lanes. A final group, dispatched on
-/// its own so that it leaves the loop as it is, adds nothing to the lanes an
-/// earlier group took: their samples are cleared.
+/// [`accumulate_scalar`] in eight `u32` lanes. The final group, dispatched
+/// on its own so that it leaves the loop as it is, runs first: it adds
+/// nothing to the lanes the whole groups take (their samples are cleared),
+/// and it reads no lane the loop has just stored.
 pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
     let len = pred.len().min(accum.len());
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
-    let mut chunks = accum.chunks_exact_mut(LANES);
-    dispatch!(Level::baseline(), simd => {
-        for (acc, samples) in (&mut chunks).zip(pred.chunks_exact(LANES)) {
-            let sum = u32x8::from_slice(simd, acc) + load_u16_as_u32(simd, samples) * weight;
-            sum.store_slice(acc);
-        }
-    });
     let fresh = len % LANES;
     if fresh != 0 {
         dispatch!(Level::baseline(), simd => {
@@ -107,6 +101,13 @@ pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
             store_last(accum, &(acc + samples * weight).into());
         });
     }
+    let mut chunks = accum.chunks_exact_mut(LANES);
+    dispatch!(Level::baseline(), simd => {
+        for (acc, samples) in (&mut chunks).zip(pred.chunks_exact(LANES)) {
+            let sum = u32x8::from_slice(simd, acc) + load_u16_as_u32(simd, samples) * weight;
+            sum.store_slice(acc);
+        }
+    });
 }
 
 /// `out[i] = (accum[i] + count / 2) / count`, with `count` at least 1,

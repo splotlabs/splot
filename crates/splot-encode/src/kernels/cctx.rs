@@ -129,14 +129,15 @@ pub(crate) fn rotate_scalar(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     }
 }
 
-/// [`rotate_scalar`] in eight lanes.
+/// [`rotate_scalar`] in eight lanes. The final group runs first, so that it
+/// reads no lane the loop has just stored.
 pub(crate) fn rotate_simd(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     let len = u.len().min(v.len());
     let (u, v) = (&mut u[..len], &mut v[..len]);
-    dispatch!(Level::baseline(), simd => rotate_kernel(simd, u, v, rotation));
     if !len.is_multiple_of(LANES) {
         dispatch!(Level::baseline(), simd => rotate_last(simd, u, v, rotation));
     }
+    dispatch!(Level::baseline(), simd => rotate_kernel(simd, u, v, rotation));
 }
 
 #[inline]
@@ -155,8 +156,8 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     }
 }
 
-/// The final group of [`rotate_kernel`], whose lanes an earlier group took
-/// keep their rotated values.
+/// The final group of [`rotate_simd`], whose lanes the whole groups take
+/// keep their values for [`rotate_kernel`] to rotate.
 #[inline]
 fn rotate_last<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     let fresh = u.len() % LANES;
