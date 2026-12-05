@@ -584,6 +584,24 @@ fn inter_frame_header_bits(
         None => write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?,
     }
     write_explicit_ref_map(&mut w, seq, explicit, params.switch.is_none())?;
+    if params.switch.is_some() {
+        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?; // frame_width_minus_1
+        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+    } else if override_size {
+        if let Some(slots) = explicit {
+            write_frame_size_with_refs(&mut w, seq, refs, slots, frame_size)?;
+        } else {
+            let pre_size = derive_pre_size_implicit_refs(
+                &build_inter_seq_view(seq),
+                refs,
+                params.order_hint,
+                params.mlayer,
+                params.tlayer,
+            )
+            .ok_or(EncoderHeaderError::Incomplete)?;
+            write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
+        }
+    }
     if params.bru.is_some() && !seq.inter.enable_bru {
         return Err(unsupported("use_bru without enable_bru"));
     }
@@ -605,24 +623,6 @@ fn inter_frame_header_bits(
     } else {
         false
     };
-    if params.switch.is_some() {
-        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?; // frame_width_minus_1
-        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?; // frame_height_minus_1
-    } else if override_size {
-        if let Some(slots) = explicit {
-            write_frame_size_with_refs(&mut w, seq, refs, slots, frame_size)?;
-        } else {
-            let pre_size = derive_pre_size_implicit_refs(
-                &build_inter_seq_view(seq),
-                refs,
-                params.order_hint,
-                params.mlayer,
-                params.tlayer,
-            )
-            .ok_or(EncoderHeaderError::Incomplete)?;
-            write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
-        }
-    }
     if bru_inactive {
         if params.use_ref_frame_mvs {
             return Err(unsupported("use_ref_frame_mvs with bru_inactive"));

@@ -432,3 +432,38 @@ fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
         size_bits
     );
 }
+
+#[test]
+fn inter_frame_size_override_precedes_bru_syntax() {
+    let seq = build_encoder_sequence_header(&seq_params(
+        160,
+        160,
+        EncoderToolFlags {
+            bru: true,
+            ..EncoderToolFlags::default()
+        },
+    ))
+    .unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let mut slots = TestSlots::new();
+    slots.set(0, 0, 160, 160, 0);
+    let refs = slots.view();
+    let hdr = build_inter_frame_header(
+        &view,
+        &refs,
+        &InterFrameParams {
+            base_q_idx: 80,
+            order_hint: 1,
+            refresh_frame_flags: 2,
+            show_frame: true,
+            tx: KeyFrameTxParams {
+                frame_size: Some(FrameSize::new(80, 80)),
+                ..KeyFrameTxParams::default()
+            },
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hdr.core.frame_size, Some(FrameSize::new(80, 80)));
+    assert_eq!(hdr.core.inter.as_ref().and_then(|i| i.use_bru), Some(false));
+}

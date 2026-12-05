@@ -1468,6 +1468,15 @@ impl IntraFrameCoder {
                 .tip_output(&core)
                 .map_err(coding("TIP output"))?;
             let recon = visible_planes(&frame)?;
+            if recon
+                .iter()
+                .zip(source.planes())
+                .any(|(recon, source)| recon.len() != source.len())
+            {
+                return Err(Error::Unsupported {
+                    what: "a TIP output frame whose size differs from the source",
+                });
+            }
             let tip = cost(&recon, temporal_unit.len());
             Ok::<_, Error>((tip, (mv, filter, deblocking), (core, temporal_unit, recon)))
         };
