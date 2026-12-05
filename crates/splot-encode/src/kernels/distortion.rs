@@ -16,7 +16,7 @@ use fearless_simd::{
     u16x8, u16x16, u32x8, u64x4,
 };
 
-use super::{BlockDims, fresh_lanes, last_group};
+use super::{BlockDims, fresh_lanes, load_last_u16x16};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
@@ -145,16 +145,28 @@ fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
     let len = a.len().min(b.len());
     let (a, b) = (&a[..len], &b[..len]);
     let mut acc = u64x4::splat(simd, 0);
-    for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
-        row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
+    let mut x = 0;
+    while x + 16 <= len {
+        let va = u16x16::from_slice(simd, &a[x..x + 16]);
+        let vb = u16x16::from_slice(simd, &b[x..x + 16]);
+        let (lo, hi) = (va.max(vb) - va.min(vb)).widen();
+        add_squares(&mut acc, lo);
+        add_squares(&mut acc, hi);
+        x += 16;
     }
     let fresh = len % 16;
     if fresh != 0 {
-        let (mut a_pad, mut b_pad) = ([0; 16], [0; 16]);
-        let a = u16x16::load_array_ref(simd, last_group(a, &mut a_pad));
-        let b = u16x16::load_array_ref(simd, last_group(b, &mut b_pad));
+        let (va, vb) = if len >= 16 {
+            let at = len - 16;
+            (
+                u16x16::from_slice(simd, &a[at..len]),
+                u16x16::from_slice(simd, &b[at..len]),
+            )
+        } else {
+            (load_last_u16x16(simd, a), load_last_u16x16(simd, b))
+        };
         let mask = u16x16::load_array(simd, fresh_lanes(fresh));
-        let (lo, hi) = ((a.max(b) - a.min(b)) & mask).widen();
+        let (lo, hi) = ((va.max(vb) - va.min(vb)) & mask).widen();
         add_squares(&mut acc, lo);
         add_squares(&mut acc, hi);
     }

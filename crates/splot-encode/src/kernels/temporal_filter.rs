@@ -10,7 +10,7 @@ use fearless_simd::{
     SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, f64x4, u16x8, u32x8, u32x16, u64x4,
 };
 
-use super::{last_group, load_u16_as_u32, store_last};
+use super::{load_last_u16_as_u32, load_last_u32x8, load_u16_as_u32, store_last};
 
 /// The 16x16 quadrants of a 64x64 block.
 pub(crate) const QUADRANTS: usize = 16;
@@ -94,8 +94,8 @@ pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
     dispatch!(Level::baseline(), simd => {
         let last = (!len.is_multiple_of(LANES)).then(|| {
-            let samples = load_u16_as_u32(simd, last_group(pred, &mut [0; LANES]));
-            let acc = u32x8::load_array_ref(simd, last_group(accum, &mut [0; LANES]));
+            let samples = load_last_u16_as_u32(simd, pred);
+            let acc = load_last_u32x8(simd, accum);
             <[u32; LANES]>::from(acc + samples * weight)
         });
         let mut chunks = accum.chunks_exact_mut(LANES);
@@ -138,7 +138,7 @@ pub(crate) fn normalize_simd(accum: &[u32], count: u32, out: &mut [u16]) {
             quotients(u32x8::from_slice(simd, sums), half, divisor).store_slice(out);
         }
         if !len.is_multiple_of(LANES) {
-            let sums = u32x8::load_array_ref(simd, last_group(accum, &mut [0; LANES]));
+            let sums = load_last_u32x8(simd, accum);
             store_last(out, &quotients(sums, half, divisor).into());
         }
     });

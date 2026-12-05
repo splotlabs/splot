@@ -14,7 +14,7 @@ use fearless_simd::{
 };
 
 use super::distortion::add_squares;
-use super::{fresh_lanes, last_group, load_u16_as_i32};
+use super::{fresh_lanes, load_last_i16x8, load_last_u16_as_i32, load_u16_as_i32};
 
 const LANES: usize = 8;
 
@@ -114,9 +114,12 @@ fn scale_sse_last<S: Simd>(
 ) {
     let mut acc = [u64x4::splat(simd, 0); 5];
     let keep = i32x8::load_array(simd, fresh_lanes(lr.len() % LANES));
-    let group = |row: &[u16]| load_u16_as_i32(simd, last_group(row, &mut [0; LANES]));
-    let e = i16x8::load_array_ref(simd, last_group(err, &mut [0; LANES]));
-    let lanes = (group(lr) & keep, widen(e) & keep, group(src) & keep);
+    let e = load_last_i16x8(simd, err);
+    let lanes = (
+        load_last_u16_as_i32(simd, lr) & keep,
+        widen(e) & keep,
+        load_last_u16_as_i32(simd, src) & keep,
+    );
     add_scales(&mut acc, lanes, (shift, max));
     for (sum, acc) in sums.iter_mut().zip(acc) {
         *sum += acc.reduce_sum();

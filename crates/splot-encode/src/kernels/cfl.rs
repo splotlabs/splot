@@ -4,15 +4,13 @@
 //! One chroma row of luma down-sampled by a § 7.13.5 CfL filter.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase as _, SimdCombine as _, SimdWiden as _, dispatch, i32x8,
-    u16x8,
+    Bytes as _, Level, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
+    dispatch, i32x8, u16x8, u64x2,
 };
 
-use super::{copy_short, store_last};
+use super::{copy_short, low_lanes, pack_low_u16_8, store_last};
 
 const LANES: usize = 8;
-/// The columns `2i − 1 .. 2i + 16` that the eight outputs from `i` read.
-const WINDOW: usize = 2 * LANES + 1;
 
 /// `Σ weights[r][k] · rows[r][2i + k − 1]` with each column clamped into its row.
 #[cfg(test)]
@@ -51,86 +49,86 @@ fn downsample_kernel<S: Simd>(
     rows: [&[u16]; 3],
     out: &mut [i32],
 ) {
-    let len = rows.iter().map(|row| row.len()).min().unwrap_or(0);
     let n = out.len();
     let mut i = 0;
     while i + LANES <= n {
-        group_at(simd, weights, rows, len, i).store_slice(&mut out[i..i + LANES]);
+        group_at(simd, weights, rows, i).store_slice(&mut out[i..i + LANES]);
         i += LANES;
     }
     if n.is_multiple_of(LANES) {
         return;
     }
     if n > LANES {
-        store_last(out, &group_at(simd, weights, rows, len, n - LANES).into());
+        store_last(out, &group_at(simd, weights, rows, n - LANES).into());
     } else {
-        let lanes: [i32; LANES] = group_at(simd, weights, rows, len, 0).into();
+        let lanes: [i32; LANES] = group_at(simd, weights, rows, 0).into();
         copy_short(out, &lanes[..n]);
     }
 }
 
-/// The eight outputs from `i`: read from the rows where their columns lie
-/// inside every row (`len` is the shortest), else from clamped copies.
+/// The eight outputs from `i`: each row loads 16 luma samples from `2i`,
+/// clamping any columns past its end in registers, deinterleaves once into
+/// `even`/`odd`, and shifts `odd` up by one lane with column `max(2i - 1, 0)`
+/// to form `prev`.
 #[expect(
     clippy::inline_always,
     reason = "the loop and the final group call it; out of line it loses the target features"
 )]
 #[inline(always)]
-fn group_at<S: Simd>(
-    simd: S,
-    weights: &[[i32; 3]; 3],
-    rows: [&[u16]; 3],
-    len: usize,
-    i: usize,
-) -> i32x8<S> {
-    if i > 0 && 2 * i + WINDOW - 1 <= len {
-        return group(simd, weights, rows, 2 * i - 1);
-    }
-    let [a, b, c] = rows.map(|row| clamped_window(row, i));
-    group(simd, weights, [&a, &b, &c], 0)
-}
-
-/// The eight outputs whose columns `2i − 1 ..` start at `at` in each of
-/// `rows`.
-#[expect(
-    clippy::inline_always,
-    reason = "the loop and the final group call it; out of line it loses the target features"
-)]
-#[inline(always)]
-fn group<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], at: usize) -> i32x8<S> {
+fn group_at<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usize) -> i32x8<S> {
+    let base = 2 * i;
+    let wide = |v: u16x8<S>| {
+        let (lo, hi) = v.widen();
+        lo.combine(hi).bitcast::<i32x8<S>>()
+    };
     let mut sum = i32x8::splat(simd, 0);
-    for (row, &[left, centre, right]) in rows.iter().zip(weights) {
-        let load = |at: usize| {
-            let lo = u16x8::from_slice(simd, &row[at..at + LANES]);
-            let hi = u16x8::from_slice(simd, &row[at + LANES..at + 2 * LANES]);
-            let wide = |v: u16x8<S>| {
-                let (lo, hi) = v.widen();
-                lo.combine(hi).bitcast::<i32x8<S>>()
-            };
-            let (even, odd) = lo.deinterleave(hi);
-            (wide(even), wide(odd))
+    for (&row, &[left, centre, right]) in rows.iter().zip(weights) {
+        if [left, centre, right] == [0, 0, 0] {
+            continue;
+        }
+        let last_idx = row.len().saturating_sub(1);
+        let left0 = row
+            .get(base.saturating_sub(1).min(last_idx))
+            .copied()
+            .unwrap_or(0);
+        let (lo, hi) = if base + 2 * LANES <= row.len() {
+            (
+                u16x8::from_slice(simd, &row[base..base + LANES]),
+                u16x8::from_slice(simd, &row[base + LANES..base + 2 * LANES]),
+            )
+        } else {
+            let fill = u16x8::splat(simd, row.last().copied().unwrap_or(0));
+            let rem = row.len().saturating_sub(base);
+            if rem >= LANES {
+                let lo = u16x8::from_slice(simd, &row[base..base + LANES]);
+                let hi_rem = rem - LANES;
+                let hi = if hi_rem == 0 {
+                    fill
+                } else {
+                    let keep = u16x8::load_array(simd, low_lanes(hi_rem));
+                    let raw: u16x8<S> =
+                        u64x2::simd_from(simd, pack_low_u16_8(&row[base + LANES..])).bitcast();
+                    (raw & keep) | (fill & !keep)
+                };
+                (lo, hi)
+            } else if rem > 0 {
+                let keep = u16x8::load_array(simd, low_lanes(rem));
+                let raw: u16x8<S> = u64x2::simd_from(simd, pack_low_u16_8(&row[base..])).bitcast();
+                ((raw & keep) | (fill & !keep), fill)
+            } else {
+                (fill, fill)
+            }
         };
-        let (prev, _) = load(at);
-        let (even, odd) = load(at + 1);
-        sum += prev * left + even * centre + odd * right;
+        let (even, odd) = lo.deinterleave(hi);
+        let [q0, q1]: [u64; 2] = odd.bitcast::<u64x2<S>>().into();
+        let prev: u16x8<S> = u64x2::simd_from(
+            simd,
+            [(q0 << 16) | u64::from(left0), (q1 << 16) | (q0 >> 48)],
+        )
+        .bitcast();
+        sum += wide(prev) * left + wide(even) * centre + wide(odd) * right;
     }
     sum
-}
-
-/// The [`WINDOW`] columns of `row` from `2i − 1`, each clamped into the row;
-/// zero for an empty row.
-#[inline]
-fn clamped_window(row: &[u16], i: usize) -> [u16; WINDOW] {
-    let mut window = [row.last().copied().unwrap_or(0); WINDOW];
-    let start = (2 * i).saturating_sub(1).min(row.len());
-    let end = (2 * i + WINDOW - 1).min(row.len()).max(start);
-    let at = usize::from(i == 0);
-    let samples = &row[start..end];
-    copy_short(&mut window[at..at + samples.len()], samples);
-    if let (0, Some(&first)) = (i, row.first()) {
-        window[0] = first;
-    }
-    window
 }
 
 #[cfg(test)]

@@ -13,7 +13,10 @@ use fearless_simd::{
     SimdSplit as _, SimdWiden as _, dispatch, i32x8, i64x4, u8x16, u16x8, u16x16,
 };
 
-use super::{fresh_lanes, last_group, load_u16_as_i32, store_last};
+use super::{
+    fresh_lanes, load_last_i32x8, load_last_u8x16, load_last_u16_as_i32, load_u16_as_i32,
+    pack_top_u8_8, store_last,
+};
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
 
@@ -76,10 +79,9 @@ fn terms_kernel<S: Simd>(
     let (s, p0, p1) = (&s[..len], &p0[..len], &p1[..len]);
     let (de, ee) = (&mut de[..len], &mut ee[..len]);
     let mut acc = [i64x4::splat(simd, 0); 3];
-    let terms = |s: &[u16], p0: &[u16], p1: &[u16]| {
-        let pred1 = load_u16_as_i32(simd, p1);
-        let diff = load_u16_as_i32(simd, s) - pred1;
-        let gap = load_u16_as_i32(simd, p0) - pred1;
+    let terms = |s: i32x8<S>, p0: i32x8<S>, p1: i32x8<S>| {
+        let diff = s - p1;
+        let gap = p0 - p1;
         [diff * diff, diff * gap, gap * gap]
     };
     let add = |acc: &mut [i64x4<S>; 3], terms: [i32x8<S>; 3]| {
@@ -97,15 +99,22 @@ fn terms_kernel<S: Simd>(
     let outs = de.as_chunks_mut::<LANES>().0.iter_mut();
     let outs = outs.zip(ee.as_chunks_mut::<LANES>().0);
     for ((s, (p0, p1)), (de, ee)) in samples.zip(preds).zip(outs) {
-        let [dd, dev, eev] = terms(s, p0, p1);
+        let [dd, dev, eev] = terms(
+            load_u16_as_i32(simd, s),
+            load_u16_as_i32(simd, p0),
+            load_u16_as_i32(simd, p1),
+        );
         dev.store_slice(de);
         eev.store_slice(ee);
         add(&mut acc, [dd, dev, eev]);
     }
     let fresh = len % LANES;
     if fresh != 0 {
-        let [s, p0, p1] = [s, p0, p1].map(|row| *last_group(row, &mut [0; LANES]));
-        let [dd, dev, eev] = terms(&s, &p0, &p1);
+        let [dd, dev, eev] = terms(
+            load_last_u16_as_i32(simd, s),
+            load_last_u16_as_i32(simd, p0),
+            load_last_u16_as_i32(simd, p1),
+        );
         store_last(de, &dev.into());
         store_last(ee, &eev.into());
         let mask = i32x8::load_array(simd, fresh_lanes(fresh));
@@ -167,18 +176,26 @@ fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) ->
     }
     let fresh = len - i;
     if fresh != 0 {
-        let (lo, hi) = u8x16::load_array_ref(simd, last_group(mask, &mut [0; 2 * LANES])).widen();
-        let (mut d_pad, mut e_pad) = ([0; 2 * LANES], [0; 2 * LANES]);
-        let d = last_group(de, &mut d_pad).as_chunks::<LANES>().0;
-        let e = last_group(ee, &mut e_pad).as_chunks::<LANES>().0;
-        let fresh = [fresh.saturating_sub(LANES), fresh.min(LANES)];
-        for (half, m) in [lo, hi].into_iter().enumerate() {
-            let load = |lanes: &[[i32; LANES]]| i32x8::load_array_ref(simd, &lanes[half]);
+        let (lo, hi) = load_last_u8x16(simd, mask).widen();
+        if fresh > LANES {
             add(
-                m,
-                load(d),
-                load(e),
-                i32x8::load_array(simd, fresh_lanes(fresh[half])),
+                lo,
+                load_last_i32x8(simd, &de[..len - LANES]),
+                load_last_i32x8(simd, &ee[..len - LANES]),
+                i32x8::load_array(simd, fresh_lanes(fresh - LANES)),
+            );
+            add(
+                hi,
+                i32x8::from_slice(simd, &de[len - LANES..]),
+                i32x8::from_slice(simd, &ee[len - LANES..]),
+                all,
+            );
+        } else {
+            add(
+                hi,
+                load_last_i32x8(simd, de),
+                load_last_i32x8(simd, ee),
+                i32x8::load_array(simd, fresh_lanes(fresh)),
             );
         }
     }
@@ -197,8 +214,8 @@ fearless_simd::kernel!(
             _mm256_mullo_epi32, _mm256_setzero_si256,
         };
         let mut sums = [_mm256_setzero_si256(); 3];
-        let mut add = |m: &[u8; LANES], d: __m256i, e: __m256i, keep: Option<__m256i>| {
-            let m = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(*m)));
+        let mut add = |m: i64, d: __m256i, e: __m256i, keep: Option<__m256i>| {
+            let m = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(m));
             let m = keep.map_or(m, |keep| _mm256_and_si256(m, keep));
             let terms = [(m, d), (m, e), (_mm256_mullo_epi32(m, m), e)];
             for (sum, (x, y)) in sums.iter_mut().zip(terms) {
@@ -213,15 +230,17 @@ fearless_simd::kernel!(
             .zip(ee.as_chunks::<LANES>().0);
         let load = |lanes: &[i32; LANES]| -> __m256i { i32x8::load_array_ref(t, lanes).into() };
         for ((m, d), e) in groups {
-            add(m, load(d), load(e), None);
+            add(i64::from_le_bytes(*m), load(d), load(e), None);
         }
         let fresh = mask.len() % LANES;
         if fresh != 0 {
             let keep = i32x8::load_array(t, fresh_lanes(fresh)).into();
-            let d = load(last_group(de, &mut [0; LANES]));
-            let e = load(last_group(ee, &mut [0; LANES]));
-            let mut pad = [0; LANES];
-            add(last_group(mask, &mut pad), d, e, Some(keep));
+            let d = load_last_i32x8(t, de).into();
+            let e = load_last_i32x8(t, ee).into();
+            let m = mask
+                .last_chunk::<LANES>()
+                .map_or_else(|| pack_top_u8_8(mask), |chunk| u64::from_le_bytes(*chunk));
+            add(m as i64, d, e, Some(keep));
         }
         sums.map(|sum| {
             let lanes: i64x4<Avx2> = sum.simd_into(t);

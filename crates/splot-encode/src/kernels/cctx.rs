@@ -12,7 +12,7 @@ use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32
 #[cfg(test)]
 use splot_recon::math::round2_signed_i32;
 
-use super::{fresh_lanes, last_group, store_last};
+use super::{fresh_lanes, load_last_i32x8, store_last};
 
 const LANES: usize = 8;
 /// `CCTX_PREC_BITS` (§ 3).
@@ -51,8 +51,10 @@ fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
         return sums;
     }
     let keep = i32x8::load_array(simd, fresh_lanes(fresh));
-    let group = |row: &[i32]| i32x8::load_array_ref(simd, last_group(row, &mut [0; LANES])) & keep;
-    let (a, b) = (group(u), group(v));
+    let (a, b) = (
+        load_last_i32x8(simd, u) & keep,
+        load_last_i32x8(simd, v) & keep,
+    );
     let products = [a.widening_mul(a), b.widening_mul(b), a.widening_mul(b)];
     let mut sums = sums;
     for (sum, (lo, hi)) in sums.iter_mut().zip(products) {
@@ -140,8 +142,7 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     let len = u.len().min(v.len());
     let (u, v) = (&mut u[..len], &mut v[..len]);
     let last = (!len.is_multiple_of(LANES)).then(|| {
-        let group = |row: &[i32]| i32x8::load_array_ref(simd, last_group(row, &mut [0; LANES]));
-        let (ru, rv) = rotate(group(u), group(v), rotation);
+        let (ru, rv) = rotate(load_last_i32x8(simd, u), load_last_i32x8(simd, v), rotation);
         (<[i32; LANES]>::from(ru), <[i32; LANES]>::from(rv))
     });
     let (mut u_chunks, mut v_chunks) = (u.chunks_exact_mut(LANES), v.chunks_exact_mut(LANES));

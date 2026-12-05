@@ -10,9 +10,9 @@
 //! The SIMD form classifies 16 samples at a time in `u16` lanes, as the
 //! decoder does, and adds the lanes to their classes in lane order.
 
-use fearless_simd::{Level, Select as _, Simd, SimdBase as _, SimdInt as _, dispatch, u16x16};
+use fearless_simd::{Bytes as _, Level, Select, Simd, SimdBase as _, dispatch, u16x16, u64x2};
 
-use super::last_group;
+use super::{load_last_u16x8, load_last_u16x16};
 
 /// Edge classes of one tap (`CCSO_INPUT_INTERVAL`).
 pub(crate) const EDGE_CLASSES: usize = 3;
@@ -146,30 +146,77 @@ fn accumulate_kernel<S: Simd, const N: usize>(
     stats: &mut CcsoStats<N>,
 ) {
     let len = row.len();
-    let load = |samples: &[u16], x: usize| u16x16::from_slice(simd, &samples[x..x + LANES]);
     let mut x = 0;
     while x + LANES <= len {
-        let taps = [load(row.tap0, x), load(row.tap1, x)];
-        let class = classes::<S, N>(simd, load(row.center, x), taps, quant_step, band_shift);
-        let (source, filtered) = (load(row.source, x), load(row.filtered, x));
-        for ((&class, &source), &filtered) in class.iter().zip(source.iter()).zip(filtered.iter()) {
+        let taps = [
+            u16x16::from_slice(simd, &row.tap0[x..x + LANES]),
+            u16x16::from_slice(simd, &row.tap1[x..x + LANES]),
+        ];
+        let class = classes::<S, _, N>(
+            simd,
+            u16x16::from_slice(simd, &row.center[x..x + LANES]),
+            taps,
+            quant_step,
+            band_shift,
+        );
+        let source = &row.source[x..x + LANES];
+        let filtered = &row.filtered[x..x + LANES];
+        for ((&class, &source), &filtered) in class.iter().zip(source).zip(filtered) {
             stats.sum[usize::from(class)] += i64::from(source) - i64::from(filtered);
             stats.count[usize::from(class)] += 1;
         }
         x += LANES;
     }
-    if len.is_multiple_of(LANES) {
+    let fresh = len % LANES;
+    if fresh == 0 {
         return;
     }
-    let group = |samples: &[u16]| {
-        u16x16::load_array_ref(simd, last_group(&samples[..len], &mut [0; LANES]))
+    if len <= 8 {
+        let center = load_last_u16x8(simd, &row.center[..len]);
+        let taps = [
+            load_last_u16x8(simd, &row.tap0[..len]),
+            load_last_u16x8(simd, &row.tap1[..len]),
+        ];
+        let words: [u64; 2] = classes::<S, _, N>(simd, center, taps, quant_step, band_shift)
+            .bitcast::<u64x2<S>>()
+            .into();
+        let start = 8 - len;
+        for (i, (&source, &filtered)) in row.source[..len]
+            .iter()
+            .zip(&row.filtered[..len])
+            .enumerate()
+        {
+            let lane = start + i;
+            let word = if lane < 4 { words[0] } else { words[1] };
+            let class = usize::from((word >> ((lane & 3) * 16)) as u16);
+            stats.sum[class] += i64::from(source) - i64::from(filtered);
+            stats.count[class] += 1;
+        }
+        return;
+    }
+    let (center, tap0, tap1) = if len >= LANES {
+        let at = len - LANES;
+        (
+            u16x16::from_slice(simd, &row.center[at..len]),
+            u16x16::from_slice(simd, &row.tap0[at..len]),
+            u16x16::from_slice(simd, &row.tap1[at..len]),
+        )
+    } else {
+        (
+            load_last_u16x16(simd, &row.center[..len]),
+            load_last_u16x16(simd, &row.tap0[..len]),
+            load_last_u16x16(simd, &row.tap1[..len]),
+        )
     };
-    let taps = [group(row.tap0), group(row.tap1)];
-    let class = classes::<S, N>(simd, group(row.center), taps, quant_step, band_shift);
-    let (source, filtered) = (group(row.source), group(row.filtered));
-    for lane in LANES - len % LANES..LANES {
-        let class = usize::from(class[lane]);
-        stats.sum[class] += i64::from(source[lane]) - i64::from(filtered[lane]);
+    let class = classes::<S, _, N>(simd, center, [tap0, tap1], quant_step, band_shift);
+    let tail = len - fresh;
+    for ((&class, &source), &filtered) in class.as_array()[LANES - fresh..]
+        .iter()
+        .zip(&row.source[tail..len])
+        .zip(&row.filtered[tail..len])
+    {
+        let class = usize::from(class);
+        stats.sum[class] += i64::from(source) - i64::from(filtered);
         stats.count[class] += 1;
     }
 }
@@ -180,16 +227,24 @@ fn accumulate_kernel<S: Simd, const N: usize>(
     reason = "the loop and the final group call it; out of line it loses the target features"
 )]
 #[inline(always)]
-fn classes<S: Simd, const N: usize>(
+fn classes<S, V, const N: usize>(
     simd: S,
-    center: u16x16<S>,
-    taps: [u16x16<S>; 2],
+    center: V,
+    taps: [V; 2],
     quant_step: u16,
     band_shift: u32,
-) -> u16x16<S> {
-    let q = u16x16::splat(simd, quant_step);
-    let (one, zero) = (u16x16::splat(simd, 1), u16x16::splat(simd, 0));
-    let classify = |tap: u16x16<S>| {
+) -> V
+where
+    S: Simd,
+    V: fearless_simd::SimdInt<S, Element = u16>
+        + core::ops::Shr<u32, Output = V>
+        + core::ops::BitAnd<u16, Output = V>
+        + core::ops::Mul<u16, Output = V>,
+    V::Mask: Select<V>,
+{
+    let q = V::splat(simd, quant_step);
+    let (one, zero) = (V::splat(simd, 1), V::splat(simd, 0));
+    let classify = |tap: V| {
         tap.saturating_add(q).simd_ge(center).select(one, zero)
             + tap.simd_gt(center.saturating_add(q)).select(one, zero)
     };

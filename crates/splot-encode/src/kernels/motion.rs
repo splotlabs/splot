@@ -14,7 +14,7 @@ use fearless_simd::{
     SimdWiden as _, dispatch, u8x16, u16x8, u16x16, u32x4,
 };
 
-use super::{last_group, store_last};
+use super::{load_last_u8x32, store_last};
 
 /// The positions one SAD call scores, one sample apart horizontally.
 pub(crate) const WAYS: usize = 4;
@@ -223,24 +223,29 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
     let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
     dispatch!(Level::baseline(), simd => {
-        let pairs = |row: &[u8]| {
-            let half = |at: usize| u8x16::from_slice(simd, &row[at..at + 16]);
-            let (even, odd) = half(0).deinterleave(half(16));
+        let pairs = |lo: u8x16<_>, hi: u8x16<_>| {
+            let (even, odd) = lo.deinterleave(hi);
             let ((even_lo, even_hi), (odd_lo, odd_hi)) = (even.widen(), odd.widen());
             (even_lo + odd_lo, even_hi + odd_hi)
         };
-        let means = |top: &[u8], bottom: &[u8]| {
-            let ((top_lo, top_hi), (bottom_lo, bottom_hi)) = (pairs(top), pairs(bottom));
+        let means = |(top_lo, top_hi), (bot_lo, bot_hi)| {
+            let ((top_lo, top_hi), (bottom_lo, bottom_hi)) =
+                (pairs(top_lo, top_hi), pairs(bot_lo, bot_hi));
             ((top_lo + bottom_lo) >> 2).narrow((top_hi + bottom_hi) >> 2)
         };
         let mut i = 0;
         while i + 16 <= len {
-            means(&top[2 * i..], &bottom[2 * i..]).store_slice(&mut out[i..i + 16]);
+            let load = |row: &[u8]| {
+                (
+                    u8x16::from_slice(simd, &row[2 * i..2 * i + 16]),
+                    u8x16::from_slice(simd, &row[2 * i + 16..2 * i + 32]),
+                )
+            };
+            means(load(top), load(bottom)).store_slice(&mut out[i..i + 16]);
             i += 16;
         }
         if !len.is_multiple_of(16) {
-            let (mut top_pad, mut bottom_pad) = ([0; 32], [0; 32]);
-            let lanes = means(last_group(top, &mut top_pad), last_group(bottom, &mut bottom_pad));
+            let lanes = means(load_last_u8x32(simd, top), load_last_u8x32(simd, bottom));
             store_last(out, &lanes.into());
         }
     });

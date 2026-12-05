@@ -11,7 +11,10 @@
 
 use fearless_simd::{Level, Simd, SimdBase, dispatch, i32x4, i32x8};
 
-use super::{fresh_lanes, last_group, load_u16_as_i32};
+use super::{
+    fresh_lanes, load_last_i32x4, load_last_i32x8, load_last_u16_as_i32, load_u16_as_i32,
+    store_last,
+};
 
 const LANES: usize = 8;
 
@@ -135,9 +138,37 @@ where
     (f, V::from_slice(simd, &target[x..x + L]))
 }
 
-/// The final group ([`last_group`]) of the first `len` samples of the rows,
-/// with the features of the lanes an earlier group took cleared, so they add
-/// nothing.
+/// Loads the final `L` `i32` lanes of a row in registers.
+trait LastI32<S: Simd, const L: usize>:
+    SimdBase<S, Element = i32, Array = [i32; L]> + core::ops::BitAnd<Output = Self>
+{
+    fn load_last(simd: S, row: &[i32]) -> Self;
+}
+
+impl<S: Simd> LastI32<S, 8> for i32x8<S> {
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps the load in the caller's target-feature scope"
+    )]
+    #[inline(always)]
+    fn load_last(simd: S, row: &[i32]) -> Self {
+        load_last_i32x8(simd, row)
+    }
+}
+
+impl<S: Simd> LastI32<S, 4> for i32x4<S> {
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps the load in the caller's target-feature scope"
+    )]
+    #[inline(always)]
+    fn load_last(simd: S, row: &[i32]) -> Self {
+        load_last_i32x4(simd, row)
+    }
+}
+
+/// The final group of the first `len` samples of the rows, with the features
+/// of the lanes an earlier group took cleared, so they add nothing.
 #[expect(
     clippy::inline_always,
     reason = "its vectors stay in registers only inlined"
@@ -151,15 +182,14 @@ fn last_samples<S, V, const L: usize, const N: usize>(
 ) -> ([V; N], V)
 where
     S: Simd,
-    V: SimdBase<S, Element = i32, Array = [i32; L]> + core::ops::BitAnd<Output = V>,
+    V: LastI32<S, L>,
 {
     let keep = V::load_array(simd, fresh_lanes(len % L));
-    let group = |row: &[i32]| V::load_array_ref(simd, last_group(&row[..len], &mut [0; L]));
     let mut f = [keep; N];
     for k in 0..N {
-        f[k] = group(features[k]) & keep;
+        f[k] = V::load_last(simd, &features[k][..len]) & keep;
     }
-    (f, group(target))
+    (f, V::load_last(simd, &target[..len]))
 }
 
 /// The `i64` sum of `lanes`, which it zeroes.
@@ -356,65 +386,79 @@ impl<const N: usize> WienerClassAccumulator<N> {
 /// shortest input: the symmetric tap pair feature of the Wiener-NS fit.
 pub(crate) fn pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut Vec<i32>) {
     let n = plus.len().min(minus.len()).min(centre.len());
-    let rows = [&plus[..n], &minus[..n], &centre[..n]];
-    let [p, m, c] = rows.map(|row| row.as_chunks::<WIDE>().0);
-    let groups = p.iter().zip(m).zip(c).map(|((p, m), c)| [&p[..], m, c]);
-    weighted_rows(rows, groups, [1, 1, -2], out);
+    feature_rows::<PairFeature, 3>([&plus[..n], &minus[..n], &centre[..n]], out);
 }
 
-/// Feature rows take 16 samples a step.
-const WIDE: usize = 2 * LANES;
+/// A Wiener-NS fit feature of `K` sample rows.
+trait Feature<const K: usize> {
+    /// The feature of the `i32` lanes of each row.
+    fn of<S: Simd>(rows: [i32x8<S>; K]) -> i32x8<S>;
+}
 
-/// `Σ weights[k] · rows[k][x]` of each sample `x` of the equal `rows` into
-/// `out`: the whole `groups` of 16 samples, then a final group
-/// ([`last_group`]) that replaces the values it overlaps with equal ones.
+/// [`pair_features`]: `plus + minus - 2 * centre`.
+struct PairFeature;
+
+impl Feature<3> for PairFeature {
+    #[expect(
+        clippy::inline_always,
+        reason = "one vector operation inside a kernel loop"
+    )]
+    #[inline(always)]
+    fn of<S: Simd>([plus, minus, centre]: [i32x8<S>; 3]) -> i32x8<S> {
+        plus + minus - centre * 2
+    }
+}
+
+/// [`differences`]: `a - b`.
+struct Difference;
+
+impl Feature<2> for Difference {
+    #[expect(
+        clippy::inline_always,
+        reason = "one vector operation inside a kernel loop"
+    )]
+    #[inline(always)]
+    fn of<S: Simd>([a, b]: [i32x8<S>; 2]) -> i32x8<S> {
+        a - b
+    }
+}
+
+/// The feature `F` of each sample of the equal `rows` into `out`, sized to
+/// them: whole groups of 8 samples, then a final overlapping or register-packed
+/// group via [`store_last`].
 #[inline]
-fn weighted_rows<'a, const K: usize>(
-    rows: [&[u16]; K],
-    groups: impl Iterator<Item = [&'a [u16]; K]>,
-    weights: [i32; K],
-    out: &mut Vec<i32>,
-) {
+fn feature_rows<F: Feature<K>, const K: usize>(rows: [&[u16]; K], out: &mut Vec<i32>) {
     let n = rows[0].len();
-    out.clear();
-    out.reserve(n);
+    if out.len() != n {
+        out.resize(n, 0);
+    }
     dispatch!(Level::baseline(), simd => {
-        for groups in groups {
-            out.extend_from_slice(&weighted_group(simd, groups, 0, weights));
+        let out = &mut out[..n];
+        let mut x = 0;
+        while x + LANES <= n {
+            let mut vecs = [i32x8::splat(simd, 0); K];
+            for k in 0..K {
+                vecs[k] = load_u16_as_i32(simd, &rows[k][x..x + LANES]);
+            }
+            F::of(vecs).store_slice(&mut out[x..x + LANES]);
+            x += LANES;
         }
-        if n > WIDE && !n.is_multiple_of(WIDE) {
-            let lanes = weighted_group(simd, rows, n - WIDE, weights);
-            out.truncate(n - WIDE);
-            out.extend_from_slice(&lanes);
-        } else if n < WIDE {
-            let pads = rows.map(|row| *last_group(row, &mut [0; WIDE]));
-            let lanes = weighted_group(simd, pads.each_ref().map(|pad| &pad[..]), 0, weights);
-            out.extend_from_slice(&lanes[WIDE - n..]);
+        if !n.is_multiple_of(LANES) {
+            let mut vecs = [i32x8::splat(simd, 0); K];
+            if n > LANES {
+                let at = n - LANES;
+                for k in 0..K {
+                    vecs[k] = load_u16_as_i32(simd, &rows[k][at..n]);
+                }
+                F::of(vecs).store_slice(&mut out[at..n]);
+            } else {
+                for k in 0..K {
+                    vecs[k] = load_last_u16_as_i32(simd, rows[k]);
+                }
+                store_last(out, &F::of(vecs).into());
+            }
         }
     });
-}
-
-/// [`weighted_rows`] of the 16 samples from `at` of `groups`.
-#[expect(
-    clippy::inline_always,
-    reason = "the loop and the final group call it; out of line it loses the target features"
-)]
-#[inline(always)]
-fn weighted_group<S: Simd, const K: usize>(
-    simd: S,
-    groups: [&[u16]; K],
-    at: usize,
-    weights: [i32; K],
-) -> [i32; WIDE] {
-    let mut lanes = [0; WIDE];
-    for half in [0, LANES] {
-        let mut sum = i32x8::splat(simd, 0);
-        for k in 0..K {
-            sum += load_u16_as_i32(simd, &groups[k][at + half..]) * weights[k];
-        }
-        sum.store_slice(&mut lanes[half..half + LANES]);
-    }
-    lanes
 }
 
 #[cfg(test)]
@@ -431,10 +475,7 @@ fn pair_features_scalar(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut V
 /// `a - b` per sample into `out`, the length of the shorter input.
 pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
     let n = a.len().min(b.len());
-    let rows = [&a[..n], &b[..n]];
-    let [a, b] = rows.map(|row| row.as_chunks::<WIDE>().0);
-    let groups = a.iter().zip(b).map(|(a, b)| [&a[..], b]);
-    weighted_rows(rows, groups, [1, -1], out);
+    feature_rows::<Difference, 2>([&a[..n], &b[..n]], out);
 }
 
 #[cfg(test)]
@@ -627,6 +668,12 @@ mod tests {
         let mut lanes = WienerClassAccumulator::<16>::new(2, 1 << 20);
         lanes.add(&features, &target, &[0, 1], &mut stats);
         assert_eq!(lanes.flush(&mut stats), [0, 1]);
-        assert_eq!((stats[0].samples, stats[1].samples), (4, 2));
+        let (mut whole, mut partial) = (WienerStats::new(16), WienerStats::new(16));
+        let cell = |x: core::ops::Range<usize>| -> [&[i32]; 16] {
+            core::array::from_fn(|k| &features[k][x.clone()])
+        };
+        accumulate_scalar(&cell(0..4), &target[..4], &mut whole);
+        accumulate_scalar(&cell(4..6), &target[4..], &mut partial);
+        assert_eq!(stats, [whole, partial]);
     }
 }

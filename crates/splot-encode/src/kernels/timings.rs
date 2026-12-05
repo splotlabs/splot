@@ -83,7 +83,7 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             kernels.sad_row(&src, stride, &pred, stride + 16, dims, &mut words[..16])
         );
     }
-    for (name, width) in [("sse_row", 256), ("sse_row/136", 136)] {
+    for (name, width) in [("sse_row", 256), ("sse_row/136", 136), ("sse_row/9", 9)] {
         time!(
             name,
             kernels.sse_row(&source_row[..width], &prediction_row[..width])
@@ -238,6 +238,7 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
     for (columns, row_case, column_case) in [
         (256, "row_hashes", "column_hashes"),
         (57, "row_hashes/57", "column_hashes/57"),
+        (5, "row_hashes/5", "column_hashes/5"),
     ] {
         let hash_rows = std::array::from_fn(|i| &rows[i * columns..][..columns]);
         time!(
@@ -254,6 +255,11 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         (
             "cfl_downsample/31",
             31,
+            &splot_decode::encoder_syntax::CFL_FILTERS_420[1],
+        ),
+        (
+            "cfl_downsample/4",
+            4,
             &splot_decode::encoder_syntax::CFL_FILTERS_420[1],
         ),
     ] {
@@ -298,7 +304,11 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             best.fill(motion::Motion::NONE);
             kernels.keep_best(&sads, [7, -2], &mut best);
         });
-        for (name, len) in [("downscale_row", 256), ("downscale_row/100", 100)] {
+        for (name, len) in [
+            ("downscale_row", 256),
+            ("downscale_row/100", 100),
+            ("downscale_row/9", 9),
+        ] {
             time!(
                 name,
                 kernels.downscale_row(&plane[..2 * len], &reference[..2 * len], &mut bytes)
@@ -312,7 +322,11 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "tf_weights",
         kernels.tf_weights(&errors, &distances, 240, &mut weights)
     );
-    for (name, len) in [("tf_accumulate", 256), ("tf_accumulate/68", 68)] {
+    for (name, len) in [
+        ("tf_accumulate", 256),
+        ("tf_accumulate/68", 68),
+        ("tf_accumulate/4", 4),
+    ] {
         time!(
             name,
             kernels.tf_accumulate(&source_row[..len], 231, &mut words[..len])
@@ -400,7 +414,7 @@ fn standalone(depth: BitDepth) {
         );
     }
     let mut sums = [0; 5];
-    for (name, width) in [("gdf", 256), ("gdf/13", 13)] {
+    for (name, width) in [("gdf", 256), ("gdf/13", 13), ("gdf/5", 5)] {
         let pixel_rows = (&source[..width], &err[..width], &reference[..width]);
         time!(
             name,
@@ -431,6 +445,7 @@ fn standalone(depth: BitDepth) {
     for (width, pair_case, difference_case) in [
         (256, "wiener_pair_features", "wiener_differences"),
         (36, "wiener_pair_features/36", "wiener_differences/36"),
+        (9, "wiener_pair_features/9", "wiener_differences/9"),
     ] {
         let (plus, minus, middle) = (&source[..width], &reference[..width], &center[..width]);
         time!(
@@ -496,7 +511,11 @@ fn standalone(depth: BitDepth) {
     }
     let mut accumulator = wiener::WienerAccumulator::<18>::new(bound);
     let mut wiener_stats = wiener::WienerStats::new(18);
-    for (name, width) in [("wiener_chroma", 256), ("wiener_chroma/36", 36)] {
+    for (name, width) in [
+        ("wiener_chroma", 256),
+        ("wiener_chroma/36", 36),
+        ("wiener_chroma/4", 4),
+    ] {
         let features = std::array::from_fn(|i| &rows[i][..width]);
         time!(
             name,

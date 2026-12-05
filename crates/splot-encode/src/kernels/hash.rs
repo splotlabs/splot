@@ -6,7 +6,7 @@
 
 use fearless_simd::{Level, Simd, SimdBase as _, dispatch, u32x8};
 
-use super::{last_group, load_u16_as_u32, store_last};
+use super::{last_group, load_last_u32x8, load_u16_as_u32, store_last};
 
 /// The block side the hashes cover.
 pub(crate) const HASH_SIDE: usize = 8;
@@ -125,32 +125,33 @@ fn column_hashes_kernel<S: Simd>(simd: S, rows: [&[u32]; HASH_SIDE], out: &mut [
     let out = &mut out[..count];
     let mut x = 0;
     while x + LANES <= count {
-        let group = |row: &[u32]| u32x8::from_slice(simd, &row[x..x + LANES]);
-        column_group(simd, &rows, group).store_slice(&mut out[x..x + LANES]);
+        column_group_at(simd, &rows, x).store_slice(&mut out[x..x + LANES]);
         x += LANES;
     }
     if !count.is_multiple_of(LANES) {
-        let group =
-            |row: &[u32]| u32x8::load_array_ref(simd, last_group(&row[..count], &mut [0; LANES]));
-        store_last(out, &column_group(simd, &rows, group).into());
+        let hashes = if count >= LANES {
+            column_group_at(simd, &rows, count - LANES)
+        } else {
+            let mut hash = u32x8::splat(simd, 0);
+            for (row, power) in rows.iter().zip(COLUMN_POWERS) {
+                hash += load_last_u32x8(simd, &row[..count]) * power;
+            }
+            hash
+        };
+        store_last(out, &hashes.into());
     }
 }
 
-/// The block hashes of one group of positions, whose lanes of each row
-/// `group` loads.
+/// The block hashes of one full group of positions starting at `x`.
 #[expect(
     clippy::inline_always,
     reason = "the loop and the final group call it; out of line it loses the target features"
 )]
 #[inline(always)]
-fn column_group<S: Simd>(
-    simd: S,
-    rows: &[&[u32]; HASH_SIDE],
-    group: impl Fn(&[u32]) -> u32x8<S>,
-) -> u32x8<S> {
+fn column_group_at<S: Simd>(simd: S, rows: &[&[u32]; HASH_SIDE], x: usize) -> u32x8<S> {
     let mut hash = u32x8::splat(simd, 0);
     for (row, power) in rows.iter().zip(COLUMN_POWERS) {
-        hash += group(row) * power;
+        hash += u32x8::from_slice(simd, &row[x..x + LANES]) * power;
     }
     hash
 }

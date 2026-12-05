@@ -31,8 +31,10 @@ pub(crate) mod temporal_filter;
 pub(crate) mod tpl;
 pub(crate) mod wiener;
 
-use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdWiden as _};
-use fearless_simd::{i32x8, u16x8, u32x8};
+use fearless_simd::{
+    Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
+};
+use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use quantize::Quantizer;
 use splot_recon::SecondaryTransformLayout;
@@ -56,6 +58,324 @@ fn load_u16_as_u32<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
 #[inline(always)]
 fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
     load_u16_as_u32(simd, samples).bitcast()
+}
+
+/// Packs fewer than 16 bytes into the top bytes of two little-endian `u64` words.
+#[expect(
+    clippy::inline_always,
+    reason = "register-only short-row load inside a kernel tail"
+)]
+#[inline(always)]
+fn pack_top_u8_16(b: &[u8]) -> [u64; 2] {
+    let n = b.len();
+    if let (Some(head), Some(tail)) = (b.first_chunk::<8>(), b.last_chunk::<8>()) {
+        let head = u64::from_le_bytes(*head);
+        let tail = u64::from_le_bytes(*tail);
+        let lo = if n == 8 { 0 } else { head << ((16 - n) * 8) };
+        [lo, tail]
+    } else {
+        [0, pack_top_u8_8(b)]
+    }
+}
+
+/// Packs fewer than 8 bytes into the top bytes of a little-endian `u64` word.
+#[expect(
+    clippy::inline_always,
+    reason = "register-only short-row load inside a kernel tail"
+)]
+#[inline(always)]
+fn pack_top_u8_8(b: &[u8]) -> u64 {
+    let n = b.len();
+    if let (Some(head), Some(tail)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+        let head = u64::from(u32::from_le_bytes(*head));
+        let tail = u64::from(u32::from_le_bytes(*tail));
+        (head | (tail << ((n - 4) * 8))) << ((8 - n) * 8)
+    } else if let (Some(head), Some(tail)) = (b.first_chunk::<2>(), b.last_chunk::<2>()) {
+        let head = u64::from(u16::from_le_bytes(*head));
+        let tail = u64::from(u16::from_le_bytes(*tail));
+        (head | (tail << ((n - 2) * 8))) << ((8 - n) * 8)
+    } else if let [byte] = b {
+        u64::from(*byte) << 56
+    } else {
+        0
+    }
+}
+
+/// Packs fewer than 8 16-bit lanes into the top lanes of two little-endian `u64` words.
+#[expect(
+    clippy::inline_always,
+    reason = "register-only short-row load inside a kernel tail"
+)]
+#[inline(always)]
+fn pack_top_16<T: Copy>(s: &[T], to_u16: impl Fn(T) -> u16) -> [u64; 2] {
+    let pack4 = |c: &[T; 4]| {
+        u64::from(to_u16(c[0]))
+            | (u64::from(to_u16(c[1])) << 16)
+            | (u64::from(to_u16(c[2])) << 32)
+            | (u64::from(to_u16(c[3])) << 48)
+    };
+    let pack2 = |c: &[T; 2]| u64::from(to_u16(c[0])) | (u64::from(to_u16(c[1])) << 16);
+    let n = s.len();
+    if let (Some(head), Some(tail)) = (s.first_chunk::<4>(), s.last_chunk::<4>()) {
+        let lo = if n == 4 {
+            0
+        } else {
+            pack4(head) << ((8 - n) * 16)
+        };
+        [lo, pack4(tail)]
+    } else if let (Some(head), Some(tail)) = (s.first_chunk::<2>(), s.last_chunk::<2>()) {
+        [
+            0,
+            (pack2(head) | (pack2(tail) << ((n - 2) * 16))) << ((4 - n) * 16),
+        ]
+    } else if let [one] = s {
+        [0, u64::from(to_u16(*one)) << 48]
+    } else {
+        [0, 0]
+    }
+}
+
+/// Packs fewer than 8 `u16` values into the low lanes of two little-endian `u64` words.
+#[expect(
+    clippy::inline_always,
+    reason = "register-only short-row load inside a kernel tail"
+)]
+#[inline(always)]
+fn pack_low_u16_8(s: &[u16]) -> [u64; 2] {
+    let pack4 = |c: &[u16; 4]| {
+        u64::from(c[0])
+            | (u64::from(c[1]) << 16)
+            | (u64::from(c[2]) << 32)
+            | (u64::from(c[3]) << 48)
+    };
+    let pack2 = |c: &[u16; 2]| u64::from(c[0]) | (u64::from(c[1]) << 16);
+    let n = s.len();
+    if let (Some(head), Some(tail)) = (s.first_chunk::<4>(), s.last_chunk::<4>()) {
+        let hi = if n == 4 {
+            0
+        } else {
+            pack4(tail) >> ((8 - n) * 16)
+        };
+        [pack4(head), hi]
+    } else if let (Some(head), Some(tail)) = (s.first_chunk::<2>(), s.last_chunk::<2>()) {
+        [pack2(head) | (pack2(tail) << ((n - 2) * 16)), 0]
+    } else if let [one] = s {
+        [u64::from(*one), 0]
+    } else {
+        [0, 0]
+    }
+}
+
+/// Packs fewer than 4 32-bit lanes into the top lanes of two little-endian `u64` words.
+#[expect(
+    clippy::inline_always,
+    reason = "register-only short-row load inside a kernel tail"
+)]
+#[inline(always)]
+fn pack_top_32<T: Copy>(s: &[T], to_u32: impl Fn(T) -> u32) -> [u64; 2] {
+    let pack2 = |c: &[T; 2]| u64::from(to_u32(c[0])) | (u64::from(to_u32(c[1])) << 32);
+    if let (Some(head), Some(tail)) = (s.first_chunk::<2>(), s.last_chunk::<2>()) {
+        let lo = if s.len() == 2 { 0 } else { pack2(head) << 32 };
+        [lo, pack2(tail)]
+    } else if let [one] = s {
+        [0, u64::from(to_u32(*one)) << 32]
+    } else {
+        [0, 0]
+    }
+}
+
+/// Loads the final `N` lanes of a 128-bit vector in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_128<S: Simd, V, T, const N: usize>(
+    simd: S,
+    row: &[T],
+    pack: impl FnOnce(&[T]) -> [u64; 2],
+) -> V
+where
+    V: fearless_simd::SimdBase<S, Element = T, Array = [T; N], ByteVector = u8x16<S>>,
+{
+    if let Some(chunk) = row.last_chunk::<N>() {
+        V::load_array_ref(simd, chunk)
+    } else {
+        u64x2::simd_from(simd, pack(row)).bitcast()
+    }
+}
+
+/// Loads the final `FULL = 2 * HALF` lanes of a 256-bit vector in registers.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_256<S: Simd, H, W, T, const HALF: usize, const FULL: usize>(
+    simd: S,
+    row: &[T],
+    pack: impl FnOnce(&[T]) -> [u64; 2],
+) -> W
+where
+    H: fearless_simd::SimdBase<S, Element = T, Array = [T; HALF], ByteVector = u8x16<S>>
+        + fearless_simd::SimdCombine<S, Combined = W>,
+    W: fearless_simd::SimdBase<S, Element = T, Array = [T; FULL]>,
+    T: Default,
+{
+    if let Some(chunk) = row.last_chunk::<FULL>() {
+        W::load_array_ref(simd, chunk)
+    } else if let Some(hi) = row.last_chunk::<HALF>() {
+        let lo: H = u64x2::simd_from(simd, pack(&row[..row.len() - HALF])).bitcast();
+        lo.combine(H::load_array_ref(simd, hi))
+    } else {
+        let hi: H = u64x2::simd_from(simd, pack(row)).bitcast();
+        H::splat(simd, T::default()).combine(hi)
+    }
+}
+
+/// Loads the final 16 bytes of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u8x16<S: Simd>(simd: S, row: &[u8]) -> u8x16<S> {
+    load_last_128(simd, row, pack_top_u8_16)
+}
+
+/// Loads the final 32 bytes of `row` as two 16-byte vectors in registers.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u8x32<S: Simd>(simd: S, row: &[u8]) -> (u8x16<S>, u8x16<S>) {
+    if let Some(chunk) = row.last_chunk::<32>() {
+        let (lo, hi) = chunk.split_at(16);
+        (u8x16::from_slice(simd, lo), u8x16::from_slice(simd, hi))
+    } else if let Some(hi) = row.last_chunk::<16>() {
+        (
+            u64x2::simd_from(simd, pack_top_u8_16(&row[..row.len() - 16])).bitcast(),
+            u8x16::load_array_ref(simd, hi),
+        )
+    } else {
+        (
+            u8x16::splat(simd, 0),
+            u64x2::simd_from(simd, pack_top_u8_16(row)).bitcast(),
+        )
+    }
+}
+
+/// Loads the final 8 `u16` values of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u16x8<S: Simd>(simd: S, row: &[u16]) -> u16x8<S> {
+    load_last_128(simd, row, |s| pack_top_16(s, |v| v))
+}
+
+/// Loads the final 8 `i16` values of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_i16x8<S: Simd>(simd: S, row: &[i16]) -> i16x8<S> {
+    load_last_128(simd, row, |s| pack_top_16(s, |v| v as u16))
+}
+
+/// Loads the final 16 `u16` values of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u16x16<S: Simd>(simd: S, row: &[u16]) -> u16x16<S> {
+    load_last_256::<_, u16x8<_>, _, _, 8, 16>(simd, row, |s| pack_top_16(s, |v| v))
+}
+
+/// Loads the final 8 `u16` values of `row` widened into `u32x8`.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u16_as_u32<S: Simd>(simd: S, row: &[u16]) -> u32x8<S> {
+    let (lo, hi) = load_last_u16x8(simd, row).widen();
+    lo.combine(hi)
+}
+
+/// Loads the final 8 `u16` values of `row` widened into `i32x8`.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u16_as_i32<S: Simd>(simd: S, row: &[u16]) -> i32x8<S> {
+    load_last_u16_as_u32(simd, row).bitcast()
+}
+
+/// Loads the final 8 `u32` values of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_u32x8<S: Simd>(simd: S, row: &[u32]) -> u32x8<S> {
+    load_last_256::<_, u32x4<_>, _, _, 4, 8>(simd, row, |s| pack_top_32(s, |v| v))
+}
+
+/// Loads the final 4 `i32` values of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_i32x4<S: Simd>(simd: S, row: &[i32]) -> i32x4<S> {
+    load_last_128(simd, row, |s| pack_top_32(s, |v| v as u32))
+}
+
+/// Loads the final 8 `i32` values of `row` in registers (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last_i32x8<S: Simd>(simd: S, row: &[i32]) -> i32x8<S> {
+    load_last_256::<_, i32x4<_>, _, _, 4, 8>(simd, row, |s| pack_top_32(s, |v| v as u32))
+}
+
+/// Integer lane types that have all-zero and all-ones mask constants.
+trait LaneMask: Copy {
+    const ZERO: Self;
+    const ALL: Self;
+}
+
+impl LaneMask for u16 {
+    const ZERO: Self = 0;
+    const ALL: Self = !0;
+}
+
+impl LaneMask for i32 {
+    const ZERO: Self = 0;
+    const ALL: Self = !0;
+}
+
+/// All bits set in the low `valid` of `N` lanes and clear above.
+#[expect(
+    clippy::inline_always,
+    reason = "single table load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn low_lanes<T: LaneMask, const N: usize>(valid: usize) -> [T; N] {
+    let table = const { [[T::ALL; N], [T::ZERO; N]] };
+    let flat = table.as_flattened();
+    let start = N - valid.min(N);
+    let mut out = [T::ZERO; N];
+    out.copy_from_slice(&flat[start..start + N]);
+    out
 }
 
 /// The final group of `N` values of a row that the whole groups before it do
@@ -91,17 +411,18 @@ fn store_last<T: Copy, const N: usize>(out: &mut [T], lanes: &[T; N]) {
 
 /// All bits set in the top `fresh` of `N` lanes and clear below: the lanes
 /// of a final group ([`last_group`]) that no earlier group took.
-#[inline]
-fn fresh_lanes<T: Copy + Default + core::ops::Not<Output = T>, const N: usize>(
-    fresh: usize,
-) -> [T; N] {
-    core::array::from_fn(|lane| {
-        if lane + fresh >= N {
-            !T::default()
-        } else {
-            T::default()
-        }
-    })
+#[expect(
+    clippy::inline_always,
+    reason = "single table load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn fresh_lanes<T: LaneMask, const N: usize>(fresh: usize) -> [T; N] {
+    let table = const { [[T::ZERO; N], [T::ALL; N]] };
+    let flat = table.as_flattened();
+    let start = fresh.min(N);
+    let mut out = [T::ZERO; N];
+    out.copy_from_slice(&flat[start..start + N]);
+    out
 }
 
 /// Copies `src` into `dst` of the same length; below 32 values with two
@@ -909,3 +1230,56 @@ fn test_samples(len: usize, bits: u32, seed: u32) -> Vec<u16> {
 
 #[cfg(test)]
 mod timings;
+
+#[cfg(test)]
+mod tail_tests {
+    use fearless_simd::{Level, dispatch};
+
+    use super::*;
+
+    fn expected<T: Copy + Default, const N: usize>(row: &[T]) -> [T; N] {
+        let mut out = [T::default(); N];
+        if row.len() >= N {
+            out.copy_from_slice(&row[row.len() - N..]);
+        } else {
+            out[N - row.len()..].copy_from_slice(row);
+        }
+        out
+    }
+
+    #[test]
+    fn register_last_group_loaders_match_reference() {
+        let u8s: Vec<u8> = (1..=64).collect();
+        let u16s: Vec<u16> = (0..32).map(|i| 0x1200 + i * 73).collect();
+        let i16s: Vec<i16> = (0..16).map(|i| -500 + i * 91).collect();
+        let u32s: Vec<u32> = (0..16).map(|i| 0x1020_3000 + i * 97).collect();
+        let i32s: Vec<i32> = (0..16).map(|i| -100_000 + i * 17_321).collect();
+        dispatch!(Level::baseline(), simd => {
+            for len in 0..=32 {
+                assert_eq!(<[u8; 16]>::from(load_last_u8x16(simd, &u8s[..len])), expected(&u8s[..len]));
+                let (lo, hi) = load_last_u8x32(simd, &u8s[..len]);
+                let mut got32 = [0u8; 32];
+                got32[..16].copy_from_slice(&<[u8; 16]>::from(lo));
+                got32[16..].copy_from_slice(&<[u8; 16]>::from(hi));
+                assert_eq!(got32, expected(&u8s[..len]));
+                assert_eq!(<[u16; 16]>::from(load_last_u16x16(simd, &u16s[..len])), expected(&u16s[..len]));
+            }
+            for len in 0..=16 {
+                assert_eq!(<[u16; 8]>::from(load_last_u16x8(simd, &u16s[..len])), expected(&u16s[..len]));
+                assert_eq!(<[i16; 8]>::from(load_last_i16x8(simd, &i16s[..len])), expected(&i16s[..len]));
+                assert_eq!(<[u32; 8]>::from(load_last_u32x8(simd, &u32s[..len])), expected(&u32s[..len]));
+                assert_eq!(<[i32; 8]>::from(load_last_i32x8(simd, &i32s[..len])), expected(&i32s[..len]));
+                assert_eq!(<[i32; 4]>::from(load_last_i32x4(simd, &i32s[..len])), expected(&i32s[..len]));
+            }
+            for len in 0..8 {
+                let mut want = [0u16; 8];
+                want[..len].copy_from_slice(&u16s[..len]);
+                let got: [u16; 8] = u64x2::simd_from(simd, pack_low_u16_8(&u16s[..len])).bitcast::<u16x8<_>>().into();
+                assert_eq!(got, want);
+                let mut want_bytes = [0u8; 8];
+                want_bytes[8 - len..].copy_from_slice(&u8s[..len]);
+                assert_eq!(pack_top_u8_8(&u8s[..len]).to_le_bytes(), want_bytes);
+            }
+        });
+    }
+}

@@ -10,7 +10,7 @@ use fearless_simd::{
     SimdSplit as _, dispatch, u8x16, u16x8, u16x16,
 };
 
-use super::{last_group, store_last};
+use super::{fresh_lanes, load_last_u16x8, load_last_u16x16, store_last};
 
 /// The most distinct values [`colours_simd`] tracks.
 pub(crate) const MAX_COLOURS: usize = 16;
@@ -53,7 +53,12 @@ fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16)
         high = high.max(v);
     }
     if !block.len().is_multiple_of(LANES) {
-        let v = u16x8::load_array_ref(simd, last_group(block, &mut [first; LANES]));
+        let v = if let Some(chunk) = block.last_chunk::<LANES>() {
+            u16x8::load_array_ref(simd, chunk)
+        } else {
+            let keep = u16x8::load_array(simd, fresh_lanes(block.len()));
+            (load_last_u16x8(simd, block) & keep) | (u16x8::splat(simd, first) & !keep)
+        };
         low = low.min(v);
         high = high.max(v);
     }
@@ -132,7 +137,7 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         nearest_group(simd, u16x16::from_slice(simd, chunk), first, rest).store_slice(out);
     }
     if !len.is_multiple_of(16) {
-        let v = u16x16::load_array_ref(simd, last_group(samples, &mut [0; 16]));
+        let v = load_last_u16x16(simd, samples);
         store_last(out, &nearest_group(simd, v, first, rest).into());
     }
 }
@@ -166,8 +171,7 @@ fn map_sorted_palette<S: Simd>(
     out: &mut [u8],
     midpoints: impl AsRef<[u16]>,
 ) {
-    let indices = |chunk: &[u16; 16]| {
-        let v = u16x16::load_array_ref(simd, chunk);
+    let indices = |v: u16x16<S>| {
         let mut index = u16x16::splat(simd, 0);
         for &mid in midpoints.as_ref() {
             index -= v.simd_gt(mid).to_vector().bitcast::<u16x16<S>>();
@@ -176,24 +180,16 @@ fn map_sorted_palette<S: Simd>(
         *lo.narrow(hi)
     };
     let len = samples.len();
-    if len < 16 {
-        let mut padded = [0; 16];
-        padded[..len].copy_from_slice(samples); // splot-copy-ok: load a short palette row without reading past it
-        out.copy_from_slice(&indices(&padded)[..len]); // splot-copy-ok: publish the valid lanes
-        return;
-    }
     for (input, output) in samples
         .as_chunks::<16>()
         .0
         .iter()
         .zip(out.as_chunks_mut::<16>().0)
     {
-        *output = indices(input);
+        *output = indices(u16x16::load_array_ref(simd, input));
     }
-    if !len.is_multiple_of(16)
-        && let (Some(input), Some(output)) = (samples.last_chunk(), out.last_chunk_mut())
-    {
-        *output = indices(input);
+    if !len.is_multiple_of(16) {
+        store_last(out, &indices(load_last_u16x16(simd, samples)));
     }
 }
 
