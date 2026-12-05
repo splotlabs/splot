@@ -1739,7 +1739,7 @@ fn inter_stream_of(
             (qindex, &filters, tools),
             &core,
             (&[&tile], 1),
-            (&[], &[]),
+            (&[], &[], ExtendedLayerId::BASE),
         )
         .unwrap();
     let planes = visible_planes(&recon).unwrap();
@@ -2250,6 +2250,8 @@ mod delta_q;
 mod embedded_layers;
 #[path = "intra_frame_ext_sdp_tests.rs"]
 mod ext_sdp;
+#[path = "intra_frame_extended_layer_atlas_tests.rs"]
+mod extended_layer_atlas;
 #[path = "intra_frame_filter_tiles_tests.rs"]
 mod filter_tiles;
 #[path = "intra_frame_gdf_tests.rs"]

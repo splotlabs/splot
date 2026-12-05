@@ -11,13 +11,16 @@
 
 use super::RESTRICTED_ORDER_HINT;
 use crate::bitio::BitReader;
+use crate::headers::atlas_segment::{
+    AtlasLabelSegmentInfo, AtlasModeInfo, AtlasSegment, AtlasSegmentMode, AtlasSingleInfo,
+};
 use crate::headers::buffer_removal_timing::BufferRemovalTiming;
 use crate::headers::content_interpretation::ContentInterpretation;
 use crate::headers::film_grain::{
     FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, FilmGrainSlotUpdate, MAX_FILM_GRAIN,
 };
 use crate::headers::frame::encoder_stream::{
-    FrameFilmGrain, FrameTiles, check_tx_params, encoder_mfh_view, obu_header_in_layer,
+    FrameFilmGrain, FrameTiles, check_tx_params, encoder_mfh_view, obu_header_in_layers,
     plane_quantization, tile_framing, write_encoder_tile_info, write_film_grain_config,
     write_intra_frame_tail, write_mfh_reference, write_quant_and_filters,
 };
@@ -50,7 +53,7 @@ use crate::headers::tile_group::{RecordedFrameHeaderBits, TileGroupLayout, TileG
 use crate::hls::MultiFrameHeader;
 use crate::obu::ObuHeader;
 use crate::span::ByteOffset;
-use crate::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
+use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId};
 use crate::write::write_quantization_params;
 use crate::write::{
     BitWriter, LrReferenceFilters, WriteError, global_motion::write_global_param, write_annexb_obu,
@@ -156,6 +159,9 @@ pub struct InterFrameParams {
     /// `obu_mlayer_id` of the frame's OBUs (§ 5.2.2): non-zero values code the
     /// OBU header extension byte and gate references via `MLayerDependencyMap`.
     pub mlayer: EmbeddedLayerId,
+    /// `obu_xlayer_id` of the frame's OBUs (§ 5.2.2, `0..=30`): non-zero values
+    /// code the OBU header extension byte.
+    pub xlayer: ExtendedLayerId,
     /// A `SWITCH_FRAME` (§ 5.18.2): `OBU_SWITCH`, or `OBU_RAS_FRAME`
     /// (§ 7.4.5), with `PRIMARY_REF_NONE`, an explicit reference map and
     /// `use_ref_frame_mvs = 0`.
@@ -212,6 +218,8 @@ pub struct EncodedFrameHeader {
     pub tlayer: TemporalLayerId,
     /// `obu_mlayer_id` of the OBUs that carry the header (§ 5.2.2).
     pub mlayer: EmbeddedLayerId,
+    /// `obu_xlayer_id` of the OBUs that carry the header (§ 5.2.2).
+    pub xlayer: ExtendedLayerId,
 }
 
 /// Builds an `OBU_REGULAR_TILE_GROUP` inter frame header for `seq` and the § 7.23
@@ -421,6 +429,9 @@ fn parse_encoded_header(
     bytes: Vec<u8>,
     complete: impl FnOnce(&FrameHeaderCore) -> bool,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
+    if params.xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
     let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(true))?;
     let mut core = init_core_from_prefix(&prefix, obu_type, true);
@@ -444,6 +455,7 @@ fn parse_encoded_header(
         bits,
         tlayer: params.tlayer,
         mlayer: params.mlayer,
+        xlayer: params.xlayer,
     })
 }
 
@@ -866,9 +878,17 @@ pub fn encode_inter_frame_obu(
     tiles: &[&[u8]],
     tile_groups: u32,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if header.xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     write_tile_groups(
         &header.core,
-        obu_header_in_layer(header.core.obu_type, header.mlayer, header.tlayer),
+        obu_header_in_layers(
+            header.core.obu_type,
+            header.xlayer,
+            header.mlayer,
+            header.tlayer,
+        ),
         (tiles, tile_groups),
         |structure, tiles| {
             let mut payload = BitWriter::new();
@@ -1102,6 +1122,9 @@ pub fn build_tip_output_frame_header(
 pub fn encode_tip_output_frame_obu(
     header: &EncodedFrameHeader,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if header.xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     let mut payload = BitWriter::new();
     for index in 0..header.bits.num_frame_header_bits() {
         let bit = header
@@ -1114,14 +1137,60 @@ pub fn encode_tip_output_frame_obu(
     let mut w = BitWriter::new();
     write_annexb_obu(
         &mut w,
-        &obu_header_in_layer(header.core.obu_type, header.mlayer, header.tlayer),
+        &obu_header_in_layers(
+            header.core.obu_type,
+            header.xlayer,
+            header.mlayer,
+            header.tlayer,
+        ),
         &payload.into_bytes(),
     )?;
     Ok(w.into_bytes())
 }
 
+/// Layer placement `(obu_xlayer_id, obu_mlayer_id, obu_tlayer_id)` of a coded
+/// OBU (§ 5.2.2, § 6.2.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObuLayerScope {
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`).
+    pub xlayer: ExtendedLayerId,
+    /// Embedded layer id (`obu_mlayer_id`, `0..=7`).
+    pub mlayer: EmbeddedLayerId,
+    /// Temporal layer id (`obu_tlayer_id`, `0..=3`).
+    pub tlayer: TemporalLayerId,
+}
+
+/// Layer and framing options for [`encode_show_existing_frame_obu_in_xlayer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShowExistingFrameOptions {
+    /// Whether the frame references `cur_mfh_id = 1` (§ 5.18.2).
+    pub multi_frame_header: bool,
+    /// Whether to emit `OBU_LEADING_SEF` instead of `OBU_REGULAR_SEF`.
+    pub leading: bool,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`, § 5.2.2).
+    pub xlayer: ExtendedLayerId,
+    /// Temporal layer id (`obu_tlayer_id`, § 5.2.2).
+    pub tlayer: TemporalLayerId,
+}
+
+/// Persistence, suffix flag, and layer placement of an `OBU_METADATA_SHORT`
+/// (§ 5.17.2, § 6.16.3, § 7.3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetadataObuScope {
+    /// `muh_persistence_idc` (§ 6.16.3): `0` global, `2` current frame.
+    pub persistence_idc: u8,
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`, § 5.2.2).
+    pub xlayer: ExtendedLayerId,
+    /// Embedded layer id (`obu_mlayer_id`, `0..=7`).
+    pub mlayer: EmbeddedLayerId,
+    /// Temporal layer id (`obu_tlayer_id`, `0..=3`).
+    pub tlayer: TemporalLayerId,
+    /// Whether the OBU is a suffix metadata unit (`metadata_is_suffix`).
+    pub is_suffix: bool,
+}
+
 /// Serializes an `OBU_REGULAR_SEF` OBU, or an `OBU_LEADING_SEF` when
-/// `leading`, that shows reference slot
+/// `leading`, on extended layer 0 that shows reference slot
 /// `frame_to_show_map_idx` (§ 5.18.2) with the `film_grain_config()` of
 /// `film_grain` (see [`KeyFrameTxParams::film_grain`]): with
 /// `derive_sef_order_hint = 1`, or with `sef_order_hint` = the low
@@ -1141,6 +1210,42 @@ pub fn encode_show_existing_frame_obu(
     film_grain: Option<FrameFilmGrain>,
     (multi_frame_header, leading, tlayer): (bool, bool, TemporalLayerId),
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    encode_show_existing_frame_obu_in_xlayer(
+        seq,
+        frame_to_show_map_idx,
+        order_hint,
+        film_grain,
+        ShowExistingFrameOptions {
+            multi_frame_header,
+            leading,
+            xlayer: ExtendedLayerId::BASE,
+            tlayer,
+        },
+    )
+}
+
+/// Like [`encode_show_existing_frame_obu`], taking named framing and layer
+/// options (`options.xlayer` in `0..=30`, § 5.2.2).
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] if `options.xlayer` is outside `0..=30`, or
+/// for any error of [`encode_show_existing_frame_obu`].
+pub fn encode_show_existing_frame_obu_in_xlayer(
+    seq: &CoreSeqView,
+    frame_to_show_map_idx: u32,
+    order_hint: Option<u32>,
+    film_grain: Option<FrameFilmGrain>,
+    options: ShowExistingFrameOptions,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    let ShowExistingFrameOptions {
+        multi_frame_header,
+        leading,
+        xlayer,
+        tlayer,
+    } = options;
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     let obu_type = if leading {
         ObuType::LeadingSef
     } else {
@@ -1182,7 +1287,7 @@ pub fn encode_show_existing_frame_obu(
     let mut obu = BitWriter::new();
     write_annexb_obu(
         &mut obu,
-        &obu_header_in_layer(obu_type, EmbeddedLayerId::BASE, tlayer),
+        &obu_header_in_layers(obu_type, xlayer, EmbeddedLayerId::BASE, tlayer),
         &payload,
     )?;
     Ok(obu.into_bytes())
@@ -1210,31 +1315,44 @@ pub const MAX_FILM_GRAIN_POINTS: usize = 14;
 pub fn encode_film_grain_obu(
     chroma: ChromaFormatIdc,
     model: &FilmGrainModel,
+    xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     encode_film_grain_slot_obu(
         chroma,
         0,
-        (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+        ObuLayerScope {
+            xlayer,
+            ..ObuLayerScope::default()
+        },
         model,
     )
 }
 
 /// Serializes an `OBU_FILM_GRAIN` (§ 5.14) that saves `model` in `slot`
-/// (`0..MAX_FILM_GRAIN`) in layer `(mlayer, tlayer)` for `chroma`. The
-/// § 6.17.10.2 conformance rules of an encoder model are checked here: at most
+/// (`0..MAX_FILM_GRAIN`) in `scope` for `chroma`. The § 6.17.10.2 conformance
+/// rules of an encoder model are checked here: at most
 /// [`MAX_FILM_GRAIN_POINTS`] points per scaling function with strictly
 /// increasing values under 256, and 4:2:0 chroma points in both or neither of
 /// Cb and Cr; the writer checks the syntax gates.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a `slot` outside `0..MAX_FILM_GRAIN`, a
-/// model that breaks those rules, or one that the OBU cannot code.
+/// Returns [`EncoderHeaderError`] for `scope.xlayer` outside `0..=30`, a
+/// `slot` outside `0..MAX_FILM_GRAIN`, a model that breaks those rules, or one
+/// that the OBU cannot code.
 pub fn encode_film_grain_slot_obu(
     chroma: ChromaFormatIdc,
     slot: u8,
-    (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
+    scope: ObuLayerScope,
     model: &FilmGrainModel,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let ObuLayerScope {
+        xlayer,
+        mlayer,
+        tlayer,
+    } = scope;
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     if usize::from(slot) >= MAX_FILM_GRAIN {
         return Err(unsupported("fgm_id"));
     }
@@ -1268,46 +1386,63 @@ pub fn encode_film_grain_slot_obu(
         }],
     };
     annexb_obu(
-        (ObuType::FilmGrain, mlayer, tlayer),
+        (ObuType::FilmGrain, xlayer, mlayer, tlayer),
         &crate::obu::ParsedObu::FilmGrain(Box::new(obu)),
         &[],
     )
 }
 
 /// Serializes the `OBU_BUFFER_REMOVAL_TIMING` (§ 5.12) of the frame unit
-/// in temporal layer `tlayer` with `br_ops_dependent_flag = 0` and `br_time`.
+/// in `(xlayer, tlayer)` with `br_ops_dependent_flag = 0` and `br_time`.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a `br_time` above 511, which `rg(4)`
-/// cannot code (§ 4.11.10).
+/// Returns [`EncoderHeaderError`] for `xlayer` outside `0..=30` or a `br_time`
+/// above 511, which `rg(4)` cannot code (§ 4.11.10).
 pub fn encode_buffer_removal_timing_obu(
     br_time: u32,
+    xlayer: ExtendedLayerId,
     tlayer: TemporalLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     annexb_obu(
-        (ObuType::BufferRemovalTiming, EmbeddedLayerId::BASE, tlayer),
+        (
+            ObuType::BufferRemovalTiming,
+            xlayer,
+            EmbeddedLayerId::BASE,
+            tlayer,
+        ),
         &crate::obu::ParsedObu::BufferRemovalTiming(BufferRemovalTiming::ExtendedLayer { br_time }),
         &[],
     )
 }
 
-/// Serializes an `OBU_QUANTIZATION_MATRIX` (§ 5.13, § 5.4.11) in layer
-/// `(mlayer, tlayer)` for `chroma`, enforcing the § 6.12 / § 6.17.6.2
-/// plane-count and range rules and emitting the § 5.4.11 copy, symmetry, and
-/// transpose flags when the matrices permit them.
+/// Serializes an `OBU_QUANTIZATION_MATRIX` (§ 5.13, § 5.4.11) in `scope` for
+/// `chroma`, enforcing the § 6.12 / § 6.17.6.2 plane-count and range rules and
+/// emitting the § 5.4.11 copy, symmetry, and transpose flags when the matrices
+/// permit them.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `qm` disagrees with `chroma`
-/// (`qm_chroma_info_present_flag != !monochrome`), has a `qm_bit_map` outside
-/// `f(15)`, violates the § 5.13 / § 5.4.11 layout, or contains a zero
-/// coefficient.
+/// Returns [`EncoderHeaderError`] if `scope.xlayer` is outside `0..=30`, `qm`
+/// disagrees with `chroma` (`qm_chroma_info_present_flag != !monochrome`), has
+/// a `qm_bit_map` outside `f(15)`, violates the § 5.13 / § 5.4.11 layout, or
+/// contains a zero coefficient.
 #[cold]
 #[inline(never)]
 pub fn encode_quantizer_matrix_obu(
     chroma: ChromaFormatIdc,
-    (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
+    scope: ObuLayerScope,
     qm: &QuantizerMatrixObu,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let ObuLayerScope {
+        xlayer,
+        mlayer,
+        tlayer,
+    } = scope;
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     let want_chroma = !chroma.is_monochrome();
     let want_planes: u8 = if want_chroma { 3 } else { 1 };
     if qm.chroma_info_present != want_chroma || qm.num_planes != want_planes {
@@ -1330,22 +1465,29 @@ pub fn encode_quantizer_matrix_obu(
     let mut w = BitWriter::new();
     write_annexb_obu(
         &mut w,
-        &obu_header_in_layer(ObuType::QuantizationMatrix, mlayer, tlayer),
+        &obu_header_in_layers(ObuType::QuantizationMatrix, xlayer, mlayer, tlayer),
         &payload.into_bytes(),
     )?;
     Ok(w.into_bytes())
 }
 
-/// Serializes the `OBU_CONTENT_INTERPRETATION` (§ 5.15) of `content`.
+/// Serializes the `OBU_CONTENT_INTERPRETATION` (§ 5.15) of `content` in
+/// `xlayer`.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for content the OBU cannot code.
+/// Returns [`EncoderHeaderError`] for `xlayer` outside `0..=30` or content
+/// the OBU cannot code.
 pub fn encode_content_interpretation_obu(
     content: &ContentInterpretation,
+    xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     annexb_obu(
         (
             ObuType::ContentInterpretation,
+            xlayer,
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
@@ -1355,22 +1497,33 @@ pub fn encode_content_interpretation_obu(
 }
 
 /// Serializes a local `OBU_LAYER_CONFIGURATION_RECORD` (§ 5.8.2, § 5.8.4,
-/// § 5.8.8) on extended layer 0 for `seq`: `lcr_global_id = 0`,
-/// `lcr_local_id = seq_lcr_id`, `lcr_seq_profile_tier_level_info(0)` taken
-/// directly from `seq.general`, no atlas id, and `lcr_xlayer_info(0, 0)` with
+/// § 5.8.8) on extended layer `xlayer` (`0..=30`) for `seq`:
+/// `lcr_global_id = 0`, `lcr_local_id = seq_lcr_id`,
+/// `lcr_seq_profile_tier_level_info(xlayer)` taken directly from
+/// `seq.general`, no atlas id, and `lcr_xlayer_info(0, 0)` with
 /// `lcr_embedded_layer_info` when `max_mlayer_id > 0` (same resolution as the
 /// sequence header, `TEXTURE_LAYER`, `VIEW_UNSPECIFIED`, default dependency
 /// map).
 ///
 /// # Errors
 /// Returns [`EncoderHeaderError`] if `seq` is a single-picture header, has
-/// `seq_lcr_id == 0`, or does not serialize.
+/// `seq_lcr_id == 0`, `xlayer` is global or outside `0..=30`, or the OBU does
+/// not serialize.
 #[cold]
 #[inline(never)]
-pub fn encode_local_lcr_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHeaderError> {
+pub fn encode_local_lcr_obu(
+    seq: &SequenceHeader,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>, EncoderHeaderError> {
     let general = &seq.general;
     if general.single_picture_header_flag || general.seq_lcr_id.get() == 0 {
         return Err(WriteError::NonCanonicalLayerConfigRecord { what: "local_id" }.into());
+    }
+    if xlayer.get() > 30 {
+        return Err(WriteError::NonCanonicalLayerConfigRecord {
+            what: "xlayer_scope",
+        }
+        .into());
     }
     let max_m = general.max_mlayer_id.get();
     let embedded_layer_info = (max_m > 0).then(|| {
@@ -1396,13 +1549,13 @@ pub fn encode_local_lcr_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHead
         LcrEmbeddedLayerInfo { mlayer_map, layers }
     });
     let record = LayerConfigurationRecord::Local(LcrLocalInfo {
-        xlayer_id: 0,
+        xlayer_id: xlayer.get(),
         global_id: 0,
         local_id: general.seq_lcr_id.get(),
         profile_tier_level_info_present: true,
         local_atlas_id_present: false,
         seq_ptl_info: Some(LcrSeqProfileTierLevelInfo {
-            xlayer_id: 0,
+            xlayer_id: xlayer.get(),
             seq_profile_idc: general.seq_profile_idc,
             max_level_idx: general.seq_level_idx.get(),
             tier_flag: matches!(general.seq_tier, Tier::High),
@@ -1423,6 +1576,7 @@ pub fn encode_local_lcr_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHead
     annexb_obu(
         (
             ObuType::LayerConfigurationRecord,
+            xlayer,
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
@@ -1432,17 +1586,21 @@ pub fn encode_local_lcr_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHead
 }
 
 /// Serializes a local `OBU_OPERATING_POINT_SET` (§ 5.10, § 5.11) on extended
-/// layer 0 for `seq`: `ops_reset_flag = 1`, `ops_id = 0`,
+/// layer `xlayer` (`0..=30`) for `seq`: `ops_reset_flag = 1`, `ops_id = 0`,
 /// `ops_cnt = (max_mlayer_id + 1) * (max_tlayer_id + 1)`, with PTL from
 /// `seq.general` and operating points covering embedded layers `0..=m` and
 /// temporal layers `0..=t`, with no intent, colour info, or decoder model.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `seq` is a single-picture header, has
-/// more than 7 operating points, or does not serialize.
+/// Returns [`EncoderHeaderError`] if `seq` is a single-picture header,
+/// `xlayer` is global or outside `0..=30`, `seq` has more than 7 operating
+/// points, or the OBU does not serialize.
 #[cold]
 #[inline(never)]
-pub fn encode_local_ops_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHeaderError> {
+pub fn encode_local_ops_obu(
+    seq: &SequenceHeader,
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>, EncoderHeaderError> {
     let general = &seq.general;
     if general.single_picture_header_flag {
         return Err(WriteError::NonCanonicalOperatingPointSet {
@@ -1450,13 +1608,15 @@ pub fn encode_local_ops_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHead
         }
         .into());
     }
+    if xlayer.get() > 30 {
+        return Err(WriteError::NonCanonicalOperatingPointSet { what: "xlayer_id" }.into());
+    }
     let max_m = general.max_mlayer_id.get();
     let max_t = general.max_tlayer_id.get();
     let ops_cnt = (max_m + 1).saturating_mul(max_t + 1);
     if ops_cnt > 7 {
         return Err(WriteError::NonCanonicalOperatingPointSet { what: "ops_cnt" }.into());
     }
-    let xlayer = ExtendedLayerId::from_bits(0);
     let mut payloads = Vec::with_capacity(usize::from(ops_cnt));
     for m in 0..=max_m {
         let ptl = OpsSeqProfileTierLevelInfo {
@@ -1510,6 +1670,7 @@ pub fn encode_local_ops_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHead
     annexb_obu(
         (
             ObuType::OperatingPointSet,
+            xlayer,
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
@@ -1518,17 +1679,68 @@ pub fn encode_local_ops_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHead
     )
 }
 
-/// Serializes the `OBU_MULTI_FRAME_HEADER` (§ 5.7) that frames with
-/// [`KeyFrameTxParams::multi_frame_header`] refer to: `mfh_id_minus_1 = 0`
-/// for sequence header 0, with no frame size, deblocking update or
-/// segmentation information.
+/// Serializes a global (`obu_xlayer_id = GLOBAL_XLAYER_ID`) `SINGLE_ATLAS`
+/// (`ats_atlas_segment_mode_idc = 2`, § 5.9, Table 6.11) `OBU_ATLAS_SEGMENT`
+/// for `seq`: `atlas_segment_id = 0`, nominal canvas dimensions taken from
+/// `seq.general.max_frame_width` and `max_frame_height`, and inferred segment
+/// label id `0` (`ats_signaled_atlas_segment_ids_flag = 0`).
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if the OBU does not serialize.
-pub fn encode_multi_frame_header_obu() -> Result<Vec<u8>, EncoderHeaderError> {
+/// Returns [`EncoderHeaderError`] if `seq` is a single-picture header or the
+/// OBU does not serialize.
+#[cold]
+#[inline(never)]
+pub fn encode_single_atlas_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderHeaderError> {
+    let general = &seq.general;
+    if general.single_picture_header_flag {
+        return Err(WriteError::NonCanonicalAtlasSegment {
+            what: "single_picture_header_flag",
+        }
+        .into());
+    }
+    let atlas = AtlasSegment {
+        atlas_segment_id: 0,
+        mode: AtlasSegmentMode::Single,
+        num_segments: 1,
+        mode_info: AtlasModeInfo::Single(AtlasSingleInfo {
+            nominal_width_minus_1: general.max_frame_width.minus_1(),
+            nominal_height_minus_1: general.max_frame_height.minus_1(),
+        }),
+        label: AtlasLabelSegmentInfo {
+            signaled_atlas_segment_ids: false,
+            segment_ids: vec![0],
+        },
+    };
+    annexb_obu(
+        (
+            ObuType::AtlasSegment,
+            GLOBAL_XLAYER_ID,
+            EmbeddedLayerId::BASE,
+            TemporalLayerId::BASE,
+        ),
+        &crate::obu::ParsedObu::AtlasSegment(Box::new(atlas)),
+        &[],
+    )
+}
+
+/// Serializes the `OBU_MULTI_FRAME_HEADER` (§ 5.7) in `xlayer` that frames
+/// with [`KeyFrameTxParams::multi_frame_header`] refer to:
+/// `mfh_id_minus_1 = 0` for sequence header 0, with no frame size, deblocking
+/// update or segmentation information.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] if `xlayer` is outside `0..=30` or the OBU
+/// does not serialize.
+pub fn encode_multi_frame_header_obu(
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     annexb_obu(
         (
             ObuType::MultiFrameHeader,
+            xlayer,
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
@@ -1547,25 +1759,33 @@ pub fn encode_multi_frame_header_obu() -> Result<Vec<u8>, EncoderHeaderError> {
     )
 }
 
-/// Serializes an `OBU_METADATA_SHORT` (§ 5.17.2) of `metadata_type`, a
-/// suffix one when `metadata_is_suffix`, with `muh_layer_idc = 1`
-/// (`LAYER_GLOBAL`) on layer 0 and `2` (`LAYER_CURRENT`) on embedded layers
-/// above 0, the `muh_persistence_idc` of § 6.16.3 (0 `GLOBAL_PERSISTENCE` for
-/// the whole sequence, 2 `NO_PERSISTENCE` for the current frame), in the
-/// `(mlayer, tlayer)` of the frame unit it joins (§ 7.3.3). `passthrough`
-/// holds the bytes of a T.35, ICC profile or user data payload (§ 5.17.4,
-/// § 5.17.9, § 5.17.13); the unit is the payload rounded up to whole bytes.
+/// Serializes an `OBU_METADATA_SHORT` (§ 5.17.2) of `metadata_type` with
+/// `muh_layer_idc = 1` (`LAYER_GLOBAL`) on layer 0 and `2` (`LAYER_CURRENT`)
+/// on embedded layers above 0, using the persistence, suffix flag, and layer
+/// placement in `scope` (§ 6.16.3, § 7.3.3). `passthrough` holds the bytes of
+/// a T.35, ICC profile or user data payload (§ 5.17.4, § 5.17.9, § 5.17.13);
+/// the unit is the payload rounded up to whole bytes.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `metadata_type` does not select
-/// `payload`, `passthrough` does not match it, or the OBU does not serialize.
+/// Returns [`EncoderHeaderError`] if `scope.xlayer` is outside `0..=30`,
+/// `metadata_type` does not select `payload`, `passthrough` does not match
+/// it, or the OBU does not serialize.
 pub fn encode_metadata_obu(
     metadata_type: MetadataType,
     payload: MetadataPayload,
     passthrough: &[u8],
-    (muh_persistence_idc, mlayer, tlayer): (u8, EmbeddedLayerId, TemporalLayerId),
-    metadata_is_suffix: bool,
+    scope: MetadataObuScope,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    let MetadataObuScope {
+        persistence_idc: muh_persistence_idc,
+        xlayer,
+        mlayer,
+        tlayer,
+        is_suffix: metadata_is_suffix,
+    } = scope;
+    if xlayer.get() > 30 {
+        return Err(unsupported("extended layer id outside 0..=30"));
+    }
     let mut sized = BitWriter::new();
     crate::write::write_metadata_payload(&mut sized, &payload, passthrough)?;
     let obu = MetadataShortObu {
@@ -1582,27 +1802,34 @@ pub fn encode_metadata_obu(
         }),
     };
     annexb_obu(
-        (ObuType::MetadataShort, mlayer, tlayer),
+        (ObuType::MetadataShort, xlayer, mlayer, tlayer),
         &crate::obu::ParsedObu::MetadataShort(Box::new(obu)),
         passthrough,
     )
 }
 
 /// `obu` with the payload bytes `passthrough` as an Annex B OBU of
-/// `obu_type` in `(mlayer, tlayer)`.
+/// `obu_type` in `(xlayer, mlayer, tlayer)`.
 fn annexb_obu(
-    (obu_type, mlayer, tlayer): (ObuType, EmbeddedLayerId, TemporalLayerId),
+    (obu_type, xlayer, mlayer, tlayer): (
+        ObuType,
+        ExtendedLayerId,
+        EmbeddedLayerId,
+        TemporalLayerId,
+    ),
     obu: &crate::obu::ParsedObu,
     passthrough: &[u8],
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    let mut payload = BitWriter::new();
-    crate::write::write_obu_payload(&mut payload, obu, obu_type.is_extensible_obu(), passthrough)?;
+    let header = obu_header_in_layers(obu_type, xlayer, mlayer, tlayer);
+    let mut full = BitWriter::new();
+    crate::write::write_complete_obu(&mut full, &header, obu, passthrough)?;
+    let bytes = full.into_bytes();
+    let total = u32::try_from(bytes.len()).map_err(|_| WriteError::ObuTooLarge {
+        total: bytes.len() as u64,
+    })?;
     let mut w = BitWriter::new();
-    write_annexb_obu(
-        &mut w,
-        &obu_header_in_layer(obu_type, mlayer, tlayer),
-        &payload.into_bytes(),
-    )?;
+    w.write_leb128(total)?;
+    w.write_le(&bytes)?;
     Ok(w.into_bytes())
 }
 
@@ -1694,3 +1921,7 @@ fn unsupported(what: &'static str) -> EncoderHeaderError {
 #[cfg(test)]
 #[path = "encoder_inter_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "encoder_extended_layer_tests.rs"]
+mod extended_layer_tests;

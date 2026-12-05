@@ -331,7 +331,7 @@ fn builtin_as_user_pair(
         PixelFormat::Monochrome => ChromaFormatIdc::Monochrome,
     };
     let obu = crate::user_qm::builtin_as_user_obu(level, chroma_idc);
-    user_coder.set_user_qm(level, obu).unwrap();
+    user_coder.user_qm = Some(crate::user_qm::UserQmConfig::from_obu(level, obu).unwrap());
     let (user_units, user_recon, _, _) =
         super::carry::planned_stream_of(&cfg, user_coder, panning_frame, qp);
     assert_eq!(parsed_qm_obus(&user_units).len(), 1);

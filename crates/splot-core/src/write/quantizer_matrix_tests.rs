@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
         use crate::annexb::parse_annex_b_obus_partial;
-        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
         use crate::headers::quantizer_matrix::parse_quantizer_matrix_observed;
         use crate::headers::sequence::ChromaFormatIdc;
         use crate::obu::finish_obu_payload;
@@ -396,12 +396,9 @@ mod tests {
         use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
         let model = symmetric_3plane_obu(8);
-        let obu = encode_quantizer_matrix_obu(
-            ChromaFormatIdc::Yuv420,
-            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-            &model,
-        )
-        .unwrap();
+        let obu =
+            encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, ObuLayerScope::default(), &model)
+                .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
         assert!(parsed.error.is_none());
         let [env] = &parsed.obus[..] else {
@@ -442,7 +439,7 @@ mod tests {
         let mono = monochrome_obu(4);
         let mono_obu = encode_quantizer_matrix_obu(
             ChromaFormatIdc::Monochrome,
-            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            ObuLayerScope::default(),
             &mono,
         )
         .unwrap();
@@ -456,10 +453,9 @@ mod tests {
     #[test]
     fn encode_quantizer_matrix_obu_round_trips_asymmetric_extreme_values() {
         use crate::annexb::parse_annex_b_obus_partial;
-        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
         use crate::headers::sequence::ChromaFormatIdc;
         use crate::obu::finish_obu_payload;
-        use crate::types::{EmbeddedLayerId, TemporalLayerId};
 
         let make_plane = |w: usize, h: usize, seed: usize| {
             let values = (0..w * h)
@@ -489,12 +485,9 @@ mod tests {
             true,
             vec![QuantizerMatrixLevel::user_defined(14, transforms)],
         );
-        let obu = encode_quantizer_matrix_obu(
-            ChromaFormatIdc::Yuv444,
-            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-            &model,
-        )
-        .unwrap();
+        let obu =
+            encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv444, ObuLayerScope::default(), &model)
+                .unwrap();
         let env = &parse_annex_b_obus_partial(&obu).obus[0];
         let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
         let decoded = parse_quantizer_matrix(&mut reader).unwrap();
@@ -504,11 +497,10 @@ mod tests {
 
     #[test]
     fn encode_quantizer_matrix_obu_rejects_invalid_models() {
-        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
         use crate::headers::sequence::ChromaFormatIdc;
-        use crate::types::{EmbeddedLayerId, TemporalLayerId};
 
-        let base = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+        let base = ObuLayerScope::default();
         let model = symmetric_3plane_obu(8);
 
         assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Monochrome, base, &model).is_err());
@@ -538,14 +530,13 @@ mod tests {
     #[test]
     fn encode_quantizer_matrix_obu_truncations_error_without_panic() {
         use crate::annexb::parse_annex_b_obus_partial;
-        use crate::headers::frame::encode_quantizer_matrix_obu;
+        use crate::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
         use crate::headers::sequence::ChromaFormatIdc;
         use crate::obu::finish_obu_payload;
-        use crate::types::{EmbeddedLayerId, TemporalLayerId};
 
         let obu = encode_quantizer_matrix_obu(
             ChromaFormatIdc::Yuv420,
-            (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
+            ObuLayerScope::default(),
             &symmetric_3plane_obu(8),
         )
         .unwrap();

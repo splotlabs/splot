@@ -1752,25 +1752,34 @@ fn write_frame_tile_params(
 }
 
 /// Serializes one Annex B temporal unit: a temporal delimiter, then
-/// `pre_seq_obus` (LCR and OPS OBUs, § 7.3.6), then `seq` when
-/// `with_sequence_header`, then `key_obus`, then the key frame OBUs of `core`
-/// (closed- or open-loop) that carry the `tiles` of the frame in tile order in
-/// `tile_groups` tile groups (see
-/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)).
+/// `pre_seq_obus` (global atlas and local LCR/OPS OBUs, § 7.3.6, § 7.3.7),
+/// then `seq` when `with_sequence_header`, then `key_obus`, then the key frame
+/// OBUs of `core` (closed- or open-loop) that carry the `tiles` of the frame
+/// in tile order in `tile_groups` tile groups (see
+/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)). The
+/// sequence header and key-frame OBUs carry `obu_xlayer_id = xlayer`
+/// (§ 5.2.2); the temporal delimiter stays global (`31`).
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] if `seq` has no complete view, a tile is empty or
-/// too long for `TileSizeBytes`, the tile count differs from the header, or an OBU
-/// does not serialize. The OBUs `key_obus` (empty for none) follow the sequence
-/// header: a content interpretation OBU, then metadata and film grain OBUs
-/// (§ 7.3.3).
+/// Returns [`EncoderHeaderError`] if `seq` has no complete view, `xlayer` is
+/// outside `0..=30`, a tile is empty or too long for `TileSizeBytes`, the tile
+/// count differs from the header, or an OBU does not serialize. The OBUs
+/// `key_obus` (empty for none) follow the sequence header: a content
+/// interpretation OBU, then metadata and film grain OBUs (§ 7.3.3).
 pub fn encode_key_frame_temporal_unit(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     with_sequence_header: bool,
     (tiles, tile_groups): (&[&[u8]], u32),
     (pre_seq_obus, key_obus): (&[u8], &[u8]),
+    xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "extended layer id outside 0..=30",
+        }
+        .into());
+    }
     let view = CoreSeqView::from_sequence(seq).ok_or(EncoderHeaderError::Incomplete)?;
     if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
         return Err(EncoderHeaderError::Incomplete);
@@ -1788,7 +1797,12 @@ pub fn encode_key_frame_temporal_unit(
         )?;
         write_annexb_obu(
             &mut w,
-            &obu_header(ObuType::SequenceHeader, TemporalLayerId::BASE),
+            &obu_header_in_layers(
+                ObuType::SequenceHeader,
+                xlayer,
+                EmbeddedLayerId::BASE,
+                TemporalLayerId::BASE,
+            ),
             &payload.into_bytes(),
         )?;
     }
@@ -1796,7 +1810,12 @@ pub fn encode_key_frame_temporal_unit(
     unit.extend_from_slice(key_obus);
     let groups = crate::headers::frame::encoder_inter_stream::write_tile_groups(
         core,
-        obu_header(core.obu_type, TemporalLayerId::BASE),
+        obu_header_in_layers(
+            core.obu_type,
+            xlayer,
+            EmbeddedLayerId::BASE,
+            TemporalLayerId::BASE,
+        ),
         (tiles, tile_groups),
         |structure, tiles| {
             let mut payload = BitWriter::new();
@@ -1829,22 +1848,23 @@ pub(super) fn tile_framing(core: &FrameHeaderCore, tiles: &[&[u8]]) -> TileGroup
     TileGroupFraming::tiles(&sizes, size_bytes)
 }
 
-pub(super) const fn obu_header(obu_type: ObuType, tlayer: TemporalLayerId) -> ObuHeader {
-    obu_header_in_layer(obu_type, EmbeddedLayerId::BASE, tlayer)
-}
-
-pub(super) const fn obu_header_in_layer(
+pub(super) const fn obu_header_in_layers(
     obu_type: ObuType,
+    xlayer: ExtendedLayerId,
     mlayer: EmbeddedLayerId,
     tlayer: TemporalLayerId,
 ) -> ObuHeader {
-    let has_header_extension = mlayer.get() > 0;
+    let has_header_extension = if obu_type.requires_global_xlayer() {
+        mlayer.get() > 0 || !xlayer.is_global()
+    } else {
+        xlayer.get() > 0 || mlayer.get() > 0
+    };
     ObuHeader {
         has_header_extension,
         obu_type,
         temporal_layer_id: tlayer,
         embedded_layer_id: mlayer,
-        extended_layer_id: ExtendedLayerId::from_bits(0),
+        extended_layer_id: xlayer,
         header_size_bytes: if has_header_extension { 2 } else { 1 },
     }
 }

@@ -9,14 +9,14 @@
 //! § 5.18.2 / § 6.12). Blocks larger than 8x8 use the built-in AV2 matrix at
 //! [`USER_QM_LEVEL`] (§ 7.14.4 `useUserQm`).
 
-use splot_core::headers::frame::encode_quantizer_matrix_obu;
+use splot_core::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
 use splot_core::headers::quantizer_matrix::{
     FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmPlane,
     UserDefinedQmTransform,
 };
 use splot_core::headers::sequence::ChromaFormatIdc;
-use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
-use splot_decode::encoder_syntax::EncoderUserQm;
+use splot_core::types::ExtendedLayerId;
+use splot_decode::encoder_syntax::{EncoderUserQm, FrameStart};
 use splot_recon::{DequantBlockParams, QmUserPlane};
 
 use crate::error::{Error, Result};
@@ -119,27 +119,73 @@ impl UserQmConfig {
     pub(crate) fn obu_for_frame(
         &self,
         chroma: ChromaFormatIdc,
+        xlayer: ExtendedLayerId,
         plan: &GopFrame,
     ) -> Result<Vec<u8>> {
         if plan.frame_type == FrameType::Key
             || matches!(plan.switch, Some(SwitchKind::Ras | SwitchKind::Restricted))
         {
-            self.encode_obu(chroma, (plan.mlayer, plan.tlayer))
+            self.encode_obu(
+                chroma,
+                ObuLayerScope {
+                    xlayer,
+                    mlayer: plan.mlayer,
+                    tlayer: plan.tlayer,
+                },
+            )
         } else {
             Ok(Vec::new())
         }
     }
 
-    /// Encodes the `OBU_QUANTIZATION_MATRIX` for `chroma` in `layers`.
+    /// Encodes the `OBU_QUANTIZATION_MATRIX` for `chroma` in `scope`.
     #[cold]
     #[inline(never)]
     pub(crate) fn encode_obu(
         &self,
         chroma: ChromaFormatIdc,
-        layers: (EmbeddedLayerId, TemporalLayerId),
+        scope: ObuLayerScope,
     ) -> Result<Vec<u8>> {
-        encode_quantizer_matrix_obu(chroma, layers, &self.obu)
+        encode_quantizer_matrix_obu(chroma, scope, &self.obu)
             .map_err(coding("user quantizer matrix OBU"))
+    }
+}
+
+/// Resolves the frame-header `qm_level`, preferring active user QM over
+/// `tx_choice::qm_level`.
+pub(crate) fn frame_qm_level(
+    user_qm: Option<&UserQmConfig>,
+    preset: &PresetParams,
+    qindex: u32,
+    bit_depth: splot_recon::BitDepth,
+) -> Option<u8> {
+    user_qm.map_or_else(
+        || crate::tx_choice::qm_level(preset, qindex, bit_depth),
+        |qm| Some(qm.level),
+    )
+}
+
+/// Encodes the user QM OBU for `plan` when `user_qm` is active.
+pub(crate) fn obu_for_frame(
+    user_qm: Option<&UserQmConfig>,
+    chroma: ChromaFormatIdc,
+    xlayer: ExtendedLayerId,
+    plan: &GopFrame,
+) -> Result<Vec<u8>> {
+    user_qm
+        .map(|qm| qm.obu_for_frame(chroma, xlayer, plan))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// Attaches active user QM planes to `initial`, or returns `initial` untouched.
+pub(crate) fn attach_frame_start(
+    user_qm: Option<&UserQmConfig>,
+    initial: FrameStart,
+) -> FrameStart {
+    match user_qm {
+        Some(qm) => initial.with_user_qm(Some(qm.facade.clone())),
+        None => initial,
     }
 }
 
