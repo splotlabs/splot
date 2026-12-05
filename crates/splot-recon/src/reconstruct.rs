@@ -100,16 +100,55 @@ pub(crate) fn add_block_residual_into_rows_with<T: ReconSample>(
     )?;
     validate_prediction_range(backend, prediction, max_sample)?;
     let max = i32::from(max_sample);
+    if let (Some(prediction), Some(out)) = (T::u16_slice(prediction), T::u16_slice_mut(out)) {
+        splot_core::with_simd!(backend, simd => {
+            for row in 0..height {
+                let source = row * width;
+                let target = row * out_stride;
+                add_residual_u16_lanes(
+                    simd,
+                    &prediction[source..source + width],
+                    &residual[source..source + width],
+                    max,
+                    &mut out[target..target + width],
+                );
+            }
+        });
+        return Ok(());
+    }
+    if max <= i32::from(u8::MAX)
+        && let (Some(prediction), Some(out)) = (T::u8_slice(prediction), T::u8_slice_mut(out))
+    {
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = backend.avx2_token();
+        splot_core::with_simd!(backend, simd => {
+            for row in 0..height {
+                let source = row * width;
+                let target = row * out_stride;
+                add_residual_u8_lanes(
+                    simd,
+                    #[cfg(target_arch = "x86_64")]
+                    avx2,
+                    Some(&prediction[source..source + width]),
+                    &residual[source..source + width],
+                    max,
+                    &mut out[target..target + width],
+                );
+            }
+        });
+        return Ok(());
+    }
     for row in 0..height {
         let source = row * width;
         let target = row * out_stride;
-        add_residual_row(
-            backend,
-            &prediction[source..source + width],
-            &residual[source..source + width],
-            max,
-            &mut out[target..target + width],
-        )?;
+        for ((slot, &pred), &res) in out[target..target + width]
+            .iter_mut()
+            .zip(&prediction[source..source + width])
+            .zip(&residual[source..source + width])
+        {
+            let reconstructed = i32::from(pred.to_u16()).saturating_add(res).clamp(0, max);
+            *slot = T::try_from_u16(reconstructed as u16)?;
+        }
     }
     Ok(())
 }
@@ -179,9 +218,7 @@ fn validate_prediction_range<T: ReconSample>(
     prediction: &[T],
     max_sample: u16,
 ) -> Result<()> {
-    if let Some(samples) = T::u16_slice(prediction)
-        && !crate::sample_range::u16_samples_exceed_with(backend, samples, max_sample)
-    {
+    if !crate::sample_range::samples_exceed_with(backend, prediction, max_sample) {
         return Ok(());
     }
     find_out_of_range_prediction(prediction, max_sample)
