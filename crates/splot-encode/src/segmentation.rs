@@ -238,6 +238,10 @@ fn assign_static_segments(
     let skip_thresh = u64::from((q8 / 12).max(2));
     let globalmv_thresh = u64::from((q8 / 6).max(4));
 
+    let chroma_planes = [(PlaneId::U, 1usize), (PlaneId::V, 2usize)];
+    let src_sizes = source.plane_sizes();
+    let src_planes = source.planes();
+
     for sb_row in 0..sb_rows {
         let y0 = sb_row * sb_size;
         let y1 = (y0 + sb_size).min(height);
@@ -260,10 +264,58 @@ fn assign_static_segments(
                 }
             }
             let sad_8 = sad >> shift;
+            let mut allow_skip =
+                sad == 0 || sad_8.saturating_mul(2) <= pixels.saturating_mul(skip_thresh);
+            let mut allow_globalmv = allow_skip || sad_8 <= pixels.saturating_mul(globalmv_thresh);
+            if allow_globalmv && src_planes.len() >= 3 {
+                for (plane_id, plane_idx) in chroma_planes {
+                    let Some(ref_c) = frame_ref.plane(plane_id) else {
+                        continue;
+                    };
+                    let c_size = src_sizes[plane_idx];
+                    let (cw, ch) = (c_size.width(), c_size.height());
+                    if cw == 0 || ch == 0 {
+                        continue;
+                    }
+                    let c_vis = ref_c.visible_size();
+                    if c_vis.width() < cw || c_vis.height() < ch {
+                        return;
+                    }
+                    let sub_x = usize::from(cw * 2 <= width);
+                    let sub_y = usize::from(ch * 2 <= height);
+                    let cx0 = x0 >> sub_x;
+                    let cx1 = x1.div_ceil(1 << sub_x).min(cw);
+                    let cy0 = y0 >> sub_y;
+                    let cy1 = y1.div_ceil(1 << sub_y).min(ch);
+                    let c_pixels = ((cy1 - cy0) * (cx1 - cx0)) as u64;
+                    if c_pixels == 0 {
+                        continue;
+                    }
+                    let c_rect = ref_c.visible_rect();
+                    let c_stride = ref_c.stride_samples();
+                    let c_ref = ref_c.samples();
+                    let c_src = &src_planes[plane_idx];
+                    let mut c_sad = 0u64;
+                    for y in cy0..cy1 {
+                        let ref_start = (c_rect.y() + y) * c_stride + c_rect.x() + cx0;
+                        let Some(ref_slice) = c_ref.get(ref_start..ref_start + (cx1 - cx0)) else {
+                            return;
+                        };
+                        let src_row = &c_src[y * cw + cx0..y * cw + cx1];
+                        for (&s, &r) in src_row.iter().zip(ref_slice) {
+                            c_sad += u64::from(s.abs_diff(r));
+                        }
+                    }
+                    let c_sad_8 = c_sad >> shift;
+                    allow_skip &= c_sad == 0
+                        || c_sad_8.saturating_mul(2) <= c_pixels.saturating_mul(skip_thresh);
+                    allow_globalmv &= c_sad_8 <= c_pixels.saturating_mul(globalmv_thresh);
+                }
+            }
             let idx = sb_row * sb_cols + sb_col;
-            if sad == 0 || sad_8.saturating_mul(2) <= pixels.saturating_mul(skip_thresh) {
+            if allow_skip {
                 map[idx] = SKIP_SEGMENT;
-            } else if sad_8 <= pixels.saturating_mul(globalmv_thresh) {
+            } else if allow_globalmv {
                 map[idx] = GLOBALMV_SEGMENT;
             }
         }
@@ -285,8 +337,6 @@ pub(crate) fn segment_qm_levels(base_level: u8) -> SegmentQmLevels {
             next += 1;
         }
     }
-    // Map activity segments across all 4 QM sets; segments 2..=3 and 8..=15
-    // take set 0 (`base_level`, including `USER_QM_LEVEL` for quant_matrices 4).
     let mut seg_indices = [0u8; MAX_SEGMENTS];
     seg_indices[0] = 3;
     seg_indices[1] = 3;
@@ -304,10 +354,19 @@ pub(crate) fn segment_qm_levels(base_level: u8) -> SegmentQmLevels {
 }
 
 /// Lambda move in Q8 octaves for `segment` under `preset.segmentation`.
+/// Segments without `SEG_LVL_ALT_Q` (including reserved `SEG_LVL_GLOBALMV` /
+/// `SEG_LVL_SKIP` segments on inter frames) keep a neutral lambda (`0`).
 #[cold]
 #[inline(never)]
-pub(crate) fn segment_lambda_log2(preset: &PresetParams, segment: u8) -> i32 {
+pub(crate) fn segment_lambda_log2(
+    preset: &PresetParams,
+    header: Option<&EncoderSegmentation>,
+    segment: u8,
+) -> i32 {
     let idx = usize::from(segment);
+    if header.is_some_and(|seg| seg.alt_q.get(idx).copied().flatten().is_none()) {
+        return 0;
+    }
     if preset.segmentation == 1 {
         tpl::SEGMENT_LAMBDA_LOG2.get(idx).copied().unwrap_or(0)
     } else if preset.segmentation >= 2 {

@@ -1194,8 +1194,11 @@ impl IntraFrameCoder {
                             .syntax_mut()
                             .set_superblock_segment(segment)
                             .map_err(coding("segment"))?;
-                        lambda_log2 +=
-                            crate::segmentation::segment_lambda_log2(&self.preset, segment);
+                        lambda_log2 += crate::segmentation::segment_lambda_log2(
+                            &self.preset,
+                            tools.0.segmentation.as_ref(),
+                            segment,
+                        );
                     }
                     let applied = 2 * (block_qindex as i32 - qindex as i32);
                     let clip_slack = (1 << self.preset.delta_q_res) + 1;

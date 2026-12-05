@@ -1525,13 +1525,33 @@ pub(super) fn write_quant_and_filters(
             limit: 1 << q_bits,
         });
     }
-    let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra, frame_size)?;
     let quant_params = plane_quantization(seq, base_q_idx, tx);
-    write_quantization_params(w, &quant_params, &seq.quant, false)?;
     let seg_params = segmentation_params(tx.segmentation, seq.seg.max_segments)?;
+    let max_segments = usize::from(seq.seg.max_segments).min(MAX_SEGMENTS);
+    let deltas_non_positive = [
+        (quant_params.delta_q_y_dc, seq.quant.base_y_dc_delta_q),
+        (quant_params.delta_q_u_dc, seq.quant.base_uv_dc_delta_q),
+        (quant_params.delta_q_v_dc, seq.quant.base_uv_dc_delta_q),
+        (quant_params.delta_q_u_ac, seq.quant.base_uv_ac_delta_q),
+        (quant_params.delta_q_v_ac, seq.quant.base_uv_ac_delta_q),
+    ]
+    .into_iter()
+    .all(|(delta, base)| i64::from(delta) + i64::from(base) <= 0);
+    if !lossless
+        && seg_params.segmentation_enabled
+        && deltas_non_positive
+        && (0..max_segments).all(|seg_id| {
+            get_qindex_ignore_delta_q(&seq.quant, base_q_idx, &seg_params, seg_id) == 0
+        })
+    {
+        return Err(EncoderHeaderError::LosslessWith {
+            what: "segmentation",
+        });
+    }
+    let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra, frame_size)?;
+    write_quantization_params(w, &quant_params, &seq.quant, false)?;
     write_inter_segmentation_params(w, &seg_params, (&seq.seg, None), coded_map)?;
     let chroma = |level| if seq.quant.num_planes > 1 { level } else { 0 };
-    let max_segments = usize::from(seq.seg.max_segments).min(MAX_SEGMENTS);
     let qm = match (tx.qm_level, tx.segment_qm) {
         (None, Some(seg_qm)) => {
             let count = usize::from(seg_qm.count);
@@ -1601,15 +1621,6 @@ pub(super) fn write_quant_and_filters(
     }
     if qm.using_qmatrix && qm.pic_qm_num_minus_1 > 0 {
         let qm_index_bits = ceil_log2(u32::from(qm.pic_qm_num_minus_1) + 1);
-        let deltas_non_positive = [
-            (quant_params.delta_q_y_dc, seq.quant.base_y_dc_delta_q),
-            (quant_params.delta_q_u_dc, seq.quant.base_uv_dc_delta_q),
-            (quant_params.delta_q_v_dc, seq.quant.base_uv_dc_delta_q),
-            (quant_params.delta_q_u_ac, seq.quant.base_uv_ac_delta_q),
-            (quant_params.delta_q_v_ac, seq.quant.base_uv_ac_delta_q),
-        ]
-        .into_iter()
-        .all(|(delta, base)| i64::from(delta) + i64::from(base) <= 0);
         let indices = tx.segment_qm.map_or([0; MAX_SEGMENTS], |s| s.seg_indices);
         for (seg_id, &qm_index) in indices.iter().enumerate().take(max_segments) {
             let seg_q = get_qindex_ignore_delta_q(&seq.quant, base_q_idx, &seg_params, seg_id);
