@@ -1810,7 +1810,7 @@ pub fn encode_metadata_obu(
 
 /// `obu` with the payload bytes `passthrough` as an Annex B OBU of
 /// `obu_type` in `(xlayer, mlayer, tlayer)`.
-fn annexb_obu(
+pub(super) fn annexb_obu(
     (obu_type, xlayer, mlayer, tlayer): (
         ObuType,
         ExtendedLayerId,

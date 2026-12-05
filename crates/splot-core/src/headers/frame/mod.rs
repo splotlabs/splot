@@ -15,6 +15,7 @@ use crate::types::ObuType;
 mod config;
 mod encoder_input;
 mod encoder_inter_stream;
+mod encoder_multistream;
 mod encoder_stream;
 mod filtering;
 mod get_ref_frames;
@@ -50,6 +51,10 @@ pub use encoder_inter_stream::{
     encode_metadata_obu, encode_multi_frame_header_obu, encode_quantizer_matrix_obu,
     encode_show_existing_frame_obu, encode_show_existing_frame_obu_in_xlayer,
     encode_single_atlas_obu, encode_tip_output_frame_obu, tile_group_ranges,
+};
+pub use encoder_multistream::{
+    MultistreamDescriptor, MultistreamSubStreamInfo, build_msdo, encode_global_lcr_obu,
+    encode_global_ops_obus, encode_msdo_obu, encode_multistream_atlas_obu,
 };
 pub use encoder_stream::{
     EncoderHeaderError, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
