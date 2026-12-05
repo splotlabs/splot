@@ -112,8 +112,9 @@ mod filters;
 mod gdf;
 pub use filters::{
     CcsoBlockMap, CcsoGrid, CdefIndexMap, CdefSlot, FilterRecorder, LrLayout, LrSourceBlock,
-    LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, apply_loop_filters, ccso_offset, ccso_taps,
-    cdef_unit_grid, merge_tiles, pc_wiener_cell_classes,
+    LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, RestorationSources, apply_loop_filters,
+    apply_loop_restoration, ccso_offset, ccso_taps, cdef_unit_grid, merge_tiles,
+    pc_wiener_cell_classes,
 };
 pub use gdf::{GdfBlockMap, GdfFlags, GdfGrid, gdf_errors, gdf_errors_with_recorder};
 /// The first tap `(dy, dx, coeff_index)` of each § 7.20.3 luma pair; the partner is `(-dy, -dx)`.

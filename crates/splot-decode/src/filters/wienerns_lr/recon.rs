@@ -108,6 +108,8 @@ type WindowPlanes<'a, T> = (
     [Option<crate::filters::source::FramePlane<'a, T>>; 3],
 );
 
+type ExternalDeblocked<'a, T> = [Option<crate::filters::source::FramePlane<'a, T>>; 3];
+
 type LrBlockRanges = [core::ops::Range<usize>; 3];
 
 struct StripePlan {
@@ -509,6 +511,65 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         let (frame, _shell) = frontier.run_inline(backend)?.finish(writer);
         frame
     }
+
+    /// Runs loop restoration alone over a workspace that already holds the
+    /// post-CDEF/CCSO frame while reading § 7.20.2
+    /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) rows past each stripe
+    /// (and lossless samples) from `deblocked`.
+    pub(crate) fn into_restored_frame(
+        self,
+        backend: splot_core::simd::SimdBackend,
+        mut core: splot_core::headers::frame::FrameHeaderCore,
+        disable_loopfilters_across_tiles: bool,
+        deblocked: &DecodedFrame<T>,
+    ) -> FrozenFrame<T> {
+        let (a, b) = (deblocked.info(), self.info);
+        if a.bit_depth() != b.bit_depth()
+            || a.pixel_format() != b.pixel_format()
+            || a.coded_luma_size() != b.coded_luma_size()
+            || a.storage_luma_size() != b.storage_luma_size()
+        {
+            return Err(lr_pipeline_state_error());
+        }
+        let mut external_deblocked = [None; 3];
+        for (index, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+            match (deblocked.plane(id), self.plane_sizes[index]) {
+                (Some(plane), Some(expected)) if plane.storage_size() == expected => {
+                    let size = plane.storage_size();
+                    external_deblocked[index] = Some(
+                        crate::filters::source::FramePlane::strided(
+                            plane.samples(),
+                            (size.width(), size.height()),
+                            plane.stride_samples(),
+                            0,
+                            size.height(),
+                        )
+                        .ok_or_else(lr_pipeline_state_error)?,
+                    );
+                }
+                (None, None) => {}
+                _ => return Err(lr_pipeline_state_error()),
+            }
+        }
+        if external_deblocked[0].is_none() {
+            return Err(lr_pipeline_state_error());
+        }
+        core.deblocking_filter_params = None;
+        core.cdef_params = None;
+        core.ccso_params = None;
+        core.gdf_params = None;
+        let setup =
+            self.into_owned_filter_setup(Arc::new(core), disable_loopfilters_across_tiles, None)?;
+        let frontier = OwnedFilterFrontier::start(
+            setup,
+            crate::filters::deblock::DeblockQuantDeltas::default(),
+            None,
+        )?;
+        let (frame, _shell) = frontier
+            .run_inline_with(backend, Some(external_deblocked))?
+            .finish(None);
+        frame
+    }
 }
 
 /// Deblocks a reconstructed frame stripe by stripe and hands each stripe's
@@ -651,8 +712,16 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
     }
 
     pub(crate) fn run_inline(
+        self,
+        backend: splot_core::simd::SimdBackend,
+    ) -> Result<OwnedFilterFinish<T>> {
+        self.run_inline_with(backend, None)
+    }
+
+    fn run_inline_with(
         mut self,
         backend: splot_core::simd::SimdBackend,
+        external_deblocked: Option<ExternalDeblocked<'_, T>>,
     ) -> Result<OwnedFilterFinish<T>> {
         while let Some(stripe) = self.deblock_next_stripe(backend)? {
             let setup = self
@@ -660,7 +729,13 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
                 .as_ref()
                 .as_ref()
                 .ok_or_else(lr_pipeline_state_error)?;
-            setup.run_inline_stripe(backend, stripe, &mut self.rows, &mut self.carry)?;
+            setup.run_inline_stripe(
+                backend,
+                stripe,
+                &mut self.rows,
+                &mut self.carry,
+                external_deblocked,
+            )?;
         }
         self.finish()
     }
@@ -922,7 +997,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         backend: splot_core::simd::SimdBackend,
         stripe: usize,
         range: &(usize, usize),
-        window: &crate::filters::source::DeblockedWindow<T>,
+        (window, external_deblocked): (
+            &crate::filters::source::DeblockedWindow<T>,
+            Option<ExternalDeblocked<'_, T>>,
+        ),
         (target, direct): (
             crate::pipeline::frame_progress::DirectStripeTarget<T>,
             crate::pipeline::frame_progress::DirectStripeLease<T>,
@@ -931,7 +1009,14 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
     ) -> Result<()> {
         let planes = window.planes().ok_or_else(lr_pipeline_state_error)?;
         let lower = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| window.lower(plane));
-        let frame = self.run_planes(backend, range, &(planes, lower), target, blocks, in_place)?;
+        let frame = self.run_planes(
+            backend,
+            range,
+            (&(planes, lower), external_deblocked),
+            target,
+            blocks,
+            in_place,
+        )?;
         self.publish(stripe, frame, direct)
     }
 
@@ -944,6 +1029,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         stripe: usize,
         frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
         window: &mut crate::filters::source::DeblockedWindow<T>,
+        external_deblocked: Option<ExternalDeblocked<'_, T>>,
     ) -> Result<()> {
         let range = self
             .ready_stripe(stripe, frame.final_luma_rows())?
@@ -965,7 +1051,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             backend,
             stripe,
             range,
-            window,
+            (window, external_deblocked),
             (target, direct),
             (plan.blocks, plan.in_place),
         )
@@ -1007,7 +1093,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 backend,
                 stripe,
                 range,
-                window,
+                (window, None),
                 (target, direct),
                 (plan.blocks, plan.in_place),
             )
@@ -1317,7 +1403,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         &self,
         backend: splot_core::simd::SimdBackend,
         &(start, end): &(usize, usize),
-        &(deblocked, lower): &WindowPlanes<'_, T>,
+        (&(deblocked, lower), external_deblocked): (
+            &WindowPlanes<'_, T>,
+            Option<ExternalDeblocked<'_, T>>,
+        ),
         mut target: crate::pipeline::frame_progress::DirectStripeTarget<T>,
         blocks: LrBlockRanges,
         [all_in_place, chroma_in_place, luma_in_place]: [bool; 3],
@@ -1468,9 +1557,15 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             true,
         )?;
         let cdef = crate::filters::cdef::CdefFrame {
-            deblocked_y: edged[0].or(planes[0]).ok_or_else(lr_pipeline_state_error)?,
-            deblocked_u: edged[1].or(planes[1]),
-            deblocked_v: edged[2].or(planes[2]),
+            deblocked_y: external_deblocked
+                .and_then(|planes| planes[0])
+                .or(edged[0])
+                .or(planes[0])
+                .ok_or_else(lr_pipeline_state_error)?,
+            deblocked_u: external_deblocked
+                .map_or_else(|| edged[1].or(planes[1]), |planes| planes[1]),
+            deblocked_v: external_deblocked
+                .map_or_else(|| edged[2].or(planes[2]), |planes| planes[2]),
             filtered_y: cdef.filtered_y,
             filtered_u: cdef.filtered_u,
             filtered_v: cdef.filtered_v,

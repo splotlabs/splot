@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
 use splot_core::headers::frame::{
-    CdefStrengthSets, FrameFilterParams, FrameHeaderCore, FrameRestorationType, FrameWienerNs,
+    FrameFilterParams, FrameHeaderCore, FrameRestorationType, FrameWienerNs,
     WienerNsFrameFilterBank,
 };
 use splot_core::headers::sequence::SequenceHeader;
@@ -27,8 +27,8 @@ use splot_core::simd::SimdBackend;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_decode::encoder_syntax::{
-    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, WIENER_NS_CONFIG_UV,
-    WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, pc_wiener_cell_classes,
+    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, RestorationSources, WIENER_NS_CONFIG_UV,
+    WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, apply_loop_restoration, pc_wiener_cell_classes,
 };
 use splot_parallel::WorkerPool;
 use splot_recon::{
@@ -233,10 +233,9 @@ impl Search<'_> {
     /// Wiener-NS plane, whichever costs least, then the Wiener-NS filter of
     /// each chroma plane, with the CDEF and CCSO choices of `syntax`;
     /// restoration off returns no units. The deblocking, CDEF and CCSO
-    /// output is filtered once; each candidate then runs the decoder's
-    /// restoration alone on it, so its score reads that output also for the
-    /// two rows past each stripe that the decoder and the normal equations
-    /// take from the deblocked frame (§ 7.20.2).
+    /// output is filtered once; each candidate runs the decoder's restoration
+    /// alone on it while reading the two rows past each stripe from `pre_cdef`
+    /// (§ 7.20.2, `docs/spec/av2/1.0.0/07-decoding-process.md`).
     pub(super) fn restoration_rd(
         &self,
         pc: &FrameFilterParams,
@@ -278,7 +277,7 @@ impl Search<'_> {
             })?
             .consumed_bits;
         let deltas = |params: &FrameFilterParams, units: &Units, plane, kind| -> Result<Vec<i64>> {
-            let frame = self.restored(params, &off, &units.all(plane, kind))?;
+            let frame = self.restored(params, input.sources, &units.all(plane, kind))?;
             let sse = self.unit_sse(&frame, units);
             let off = self.unit_sse(&off, units);
             Ok(sse
@@ -522,7 +521,11 @@ impl Search<'_> {
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
                 let core = self.header(&params)?;
                 let units = Units::new(self.seq, &core, off.info())?;
-                let frame = self.restored(&params, off, &units.all(plane, LrUnitType::WienerNs))?;
+                let frame = self.restored(
+                    &params,
+                    input.sources,
+                    &units.all(plane, LrUnitType::WienerNs),
+                )?;
                 let on = self.unit_sse(&frame, &units);
                 let before = self.unit_sse(off, &units);
                 let mut options = forced(&units, &current.lr_on, plane);
@@ -570,23 +573,28 @@ impl Search<'_> {
         Ok(current)
     }
 
-    /// `off` restored alone by the decoder with the restoration of `params`
-    /// on the units of `lr_on`.
+    /// `sources.cdef` restored alone by the decoder with the restoration of
+    /// `params` on the units of `lr_on`, reading § 7.20.2
+    /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) stripe borders from
+    /// `sources.curr`.
     fn restored(
         &self,
         params: &FrameFilterParams,
-        off: &DecodedFrame<u16>,
+        sources: Sources<'_>,
         lr_on: &[(LrUnit, LrUnitType)],
     ) -> Result<DecodedFrame<u16>> {
-        let core = self.header(&FrameFilterParams {
-            deblocking: [false; 4],
-            deblocking_delta_q: [0; 4],
-            cdef_strengths: CdefStrengthSets::empty(),
-            ccso: Default::default(),
-            ..*params
-        })?;
-        apply_loop_filters(self.seq, &core, self.recorder, off, (&[], &[], None), lr_on)
-            .map_err(coding("loop filters"))
+        let core = self.header(params)?;
+        apply_loop_restoration(
+            self.seq,
+            &core,
+            self.recorder,
+            RestorationSources {
+                deblocked: sources.curr,
+                filtered: sources.cdef,
+            },
+            lr_on,
+        )
+        .map_err(coding("loop restoration"))
     }
 
     /// `rst_ref_pic_idx` of the primary reference when it holds frame

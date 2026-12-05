@@ -13,6 +13,7 @@ use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 use crate::types::ObuType;
 
 mod config;
+mod encoder_bridge;
 mod encoder_input;
 mod encoder_inter_stream;
 mod encoder_multistream;
@@ -33,6 +34,7 @@ mod tiling;
 pub use config::IntrabcParams;
 #[cfg(test)]
 pub(crate) use config::{parse_intrabc_params_full, parse_screen_content_params_full};
+pub use encoder_bridge::{BridgeFrameParams, build_bridge_frame_header, encode_bridge_frame_obu};
 pub use encoder_input::{
     MinimalIntraCoreError, MinimalIntraIvfError, MinimalIntraSequenceHeaderError,
     MinimalIntraTileGroupError, build_minimal_intra_clk_core, build_minimal_intra_sequence_header,

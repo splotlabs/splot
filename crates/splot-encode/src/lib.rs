@@ -29,6 +29,7 @@ pub(crate) fn test_simd_backend() -> splot_core::simd::SimdBackend {
     simd_backend().expect("supported host SIMD backend")
 }
 
+mod bridge;
 mod bru;
 pub mod cancel;
 mod cfl_filter;
@@ -66,6 +67,7 @@ mod temporal_filter;
 #[cfg(test)]
 mod test_support;
 mod tile_writer;
+mod tip_frame;
 mod tpl;
 pub mod trace;
 mod tx_choice;

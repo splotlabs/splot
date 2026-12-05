@@ -378,3 +378,133 @@ fn resize_schedule_validates_bounds_and_incompatibilities() {
         })
     ));
 }
+
+#[test]
+fn bridge_frames_validates_bounds_and_incompatibilities() {
+    let mut config = Config::new(320, 200);
+    config.resize_schedule = vec![8, 20, 24, 32, 16, 8];
+    config.bridge_frames = true;
+    assert!(config.validate().is_ok());
+
+    let first = config.first_pass_config().unwrap();
+    assert!(!first.bridge_frames);
+    assert!(first.resize_schedule.is_empty());
+
+    for bad in [0, 7, 33] {
+        let mut c = config.clone();
+        c.resize_schedule = vec![8, bad];
+        assert!(matches!(
+            c.validate(),
+            Err(Error::InvalidResizeSchedule { denominator }) if denominator == bad
+        ));
+    }
+
+    let mut empty = Config::new(320, 200);
+    empty.bridge_frames = true;
+    assert!(matches!(
+        empty.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "an empty resize_schedule"
+        })
+    ));
+
+    let mut still = config.clone();
+    still.single_picture = true;
+    assert!(matches!(
+        still.validate(),
+        Err(Error::SinglePictureWith { .. })
+    ));
+
+    let mut lossless = config.clone();
+    lossless.rate_control = RateControlMode::ConstantQp { qp: 0 };
+    assert!(matches!(
+        lossless.validate(),
+        Err(Error::LosslessWith { .. })
+    ));
+
+    let mut with_denom = config.clone();
+    with_denom.resize_denominator = Some(12);
+    assert!(matches!(
+        with_denom.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "resize_denominator"
+        })
+    ));
+
+    let mut with_crop = config.clone();
+    with_crop.crop = Some(CroppingWindow {
+        left: 2,
+        right: 2,
+        top: 2,
+        bottom: 2,
+    });
+    assert!(matches!(
+        with_crop.validate(),
+        Err(Error::BridgeFramesWith { what: "crop" })
+    ));
+
+    let mut with_explicit_tiles = config.clone();
+    with_explicit_tiles.tiles = TileLayout::Explicit {
+        widths: vec![1],
+        heights: vec![],
+    };
+    assert!(matches!(
+        with_explicit_tiles.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "explicit tile layout"
+        })
+    ));
+
+    let mut with_embedded = config.clone();
+    with_embedded.embedded_layers = 2;
+    assert!(matches!(
+        with_embedded.validate(),
+        Err(Error::EmbeddedLayersWith { .. })
+    ));
+
+    let mut with_olk = config.clone();
+    with_olk.preset_overrides = vec![("open_loop_key".to_owned(), "1".to_owned())];
+    assert!(matches!(
+        with_olk.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "open_loop_key"
+        })
+    ));
+
+    let mut with_switch = config.clone();
+    with_switch.preset_overrides = vec![("switch_frames".to_owned(), "1".to_owned())];
+    assert!(matches!(
+        with_switch.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "switch_frames"
+        })
+    ));
+
+    let mut with_bru = config.clone();
+    with_bru.bru = true;
+    with_bru.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "1".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+        ("max_tlayer_id".to_owned(), "0".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+        ("sef_repeat".to_owned(), "false".to_owned()),
+    ];
+    assert!(matches!(with_bru.validate(), Err(Error::BruWith { .. })));
+
+    let mut with_one_lt_ref = config.clone();
+    with_one_lt_ref.preset_overrides = vec![
+        ("num_ref_frames".to_owned(), "1".to_owned()),
+        ("long_term_id_bits".to_owned(), "1".to_owned()),
+        ("mini_gop_size".to_owned(), "1".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+        ("max_tlayer_id".to_owned(), "0".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+        ("sef_repeat".to_owned(), "false".to_owned()),
+    ];
+    assert!(matches!(
+        with_one_lt_ref.validate(),
+        Err(Error::BridgeFramesWith {
+            what: "num_ref_frames=1 with long_term_id_bits above 0"
+        })
+    ));
+}

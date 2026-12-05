@@ -427,6 +427,11 @@ impl GopPlanner {
         Self { sef_repeat, ..self }
     }
 
+    /// Deferred show-existing slot waiting to be flushed at the next emit point.
+    pub(crate) fn pending_sef_slot(&self) -> Option<u32> {
+        self.pending_sef.map(|sef| sef.slot)
+    }
+
     /// Whether the planner takes repeats.
     pub(crate) fn sef_repeat(&self) -> bool {
         self.sef_repeat
@@ -1020,8 +1025,8 @@ pub(crate) fn plan(frame_index: u64, keyint: NonZeroU32) -> GopFrame {
 mod header;
 mod repack;
 pub(crate) use header::{
-    FrameTools, REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE, coded_grain_seed, frame_tiles,
-    frame_tools, show_existing_unit, shown_grain_seed,
+    FrameTools, REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE, TipFrameChoice, coded_grain_seed,
+    frame_tiles, frame_tools, show_existing_unit, shown_grain_seed,
 };
 use repack::PendingSef;
 

@@ -245,11 +245,17 @@ pub struct Config {
     /// input size per axis, `9..=16`; `None` codes the input size. AV2 has no
     /// superres, so the stream decodes to the coded size.
     pub resize_denominator: Option<u8>,
-    /// Per-frame resize schedule: denominators in `8..=16` cycling by display
-    /// frame index (`8` = full sequence maximum size, `9..=16` = `8 / D` per
-    /// axis via `frame_size_override_flag` and scaled references, § 5.18.4,
+    /// Per-frame resize schedule: denominators in `8..=16` (or `8..=32` when
+    /// [`Self::bridge_frames`] is enabled) cycling by display frame index
+    /// (`8` = full sequence maximum size, `9..=D` = `8 / D` per axis via
+    /// `frame_size_override_flag` and scaled references, § 5.18.4,
     /// § 7.13.3.17). Empty (the default) disables per-frame resize.
     pub resize_schedule: Vec<u8>,
+    /// Emit `OBU_BRIDGE_FRAME`s before down-scaled inter frames under
+    /// [`Self::resize_schedule`] (§ 5.18.2, § 5.18.4.2, § 6.17.2), chaining
+    /// `<= 2x` steps when needed and unlocking denominators `8..=32`. Off by
+    /// default.
+    pub bridge_frames: bool,
     /// Cropping window, in luma samples of the coded frame (after
     /// [`Self::resize_denominator`]): the stream codes it in the sequence
     /// header (§ 5.4.1) and decodes to the window (§ 5.18.4.4). `None`, the
@@ -388,10 +394,16 @@ impl Config {
     /// of the § 7.13.3.18 resampler.
     pub const RESIZE_DENOMINATORS: core::ops::RangeInclusive<u8> = 9..=16;
 
-    /// The `resize_schedule` denominator range: `8` keeps the sequence maximum
-    /// size and `9..=16` scales each axis to `8 / D`, keeping every pair of
-    /// frames within the AV2 § 6.17.2 2x reference-scaling bound.
+    /// The `resize_schedule` denominator range without bridge frames: `8` keeps
+    /// the sequence maximum size and `9..=16` scales each axis to `8 / D`,
+    /// keeping every pair of frames within the AV2 § 6.17.2 2x
+    /// reference-scaling bound.
     pub const RESIZE_SCHEDULE_DENOMINATORS: core::ops::RangeInclusive<u8> = 8..=16;
+
+    /// The `resize_schedule` denominator range when [`Self::bridge_frames`] is
+    /// enabled: `8..=32` (down to quarter size per axis via chained `<= 2x`
+    /// `OBU_BRIDGE_FRAME` steps, § 6.17.2).
+    pub const RESIZE_SCHEDULE_BRIDGE_DENOMINATORS: core::ops::RangeInclusive<u8> = 8..=32;
 
     /// The preset overrides of [`Self::fast_decode`]: 64x64 superblocks, no
     /// Wiener-NS or GDF, and at most two CDEF strength sets.
@@ -427,6 +439,7 @@ impl Config {
             keyint: Self::DEFAULT_KEYINT,
             resize_denominator: None,
             resize_schedule: Vec::new(),
+            bridge_frames: false,
             crop: None,
             profile: None,
             level: Some(LevelIdx::from_bits(31)),
@@ -493,6 +506,7 @@ impl Config {
             (self.denoise_noise_level > 0, "denoise_noise_level"),
             (self.resize_denominator.is_some(), "resize"),
             (!self.resize_schedule.is_empty(), "resize_schedule"),
+            (self.bridge_frames, "bridge_frames"),
         ];
         if let Some(&(_, what)) = lossless_refused
             .iter()
@@ -556,6 +570,14 @@ impl Config {
         if let Some(what) = self.bru_refusal(&rows) {
             return Err(Error::BruWith { what });
         }
+        if self.bridge_frames && self.single_picture {
+            return Err(Error::SinglePictureWith {
+                what: "bridge_frames".to_owned(),
+            });
+        }
+        if let Some(what) = self.bridge_frames_refusal(&rows) {
+            return Err(Error::BridgeFramesWith { what });
+        }
         if self.keyint.get() > MAX_TEMPORAL_LAYER_KEYINT
             && rows.iter().any(|row| row.max_tlayer_id > 0)
         {
@@ -577,11 +599,12 @@ impl Config {
             return Err(Error::InvalidResize { denominator });
         }
         if !self.resize_schedule.is_empty() {
-            if let Some(&denominator) = self
-                .resize_schedule
-                .iter()
-                .find(|d| !Self::RESIZE_SCHEDULE_DENOMINATORS.contains(d))
-            {
+            let allowed = if self.bridge_frames {
+                Self::RESIZE_SCHEDULE_BRIDGE_DENOMINATORS
+            } else {
+                Self::RESIZE_SCHEDULE_DENOMINATORS
+            };
+            if let Some(&denominator) = self.resize_schedule.iter().find(|d| !allowed.contains(d)) {
                 return Err(Error::InvalidResizeSchedule { denominator });
             }
             if self.single_picture {
@@ -852,6 +875,40 @@ impl Config {
             "sef_repeat"
         } else if !self.resize_schedule.is_empty() {
             "resize_schedule"
+        } else if self.bridge_frames {
+            "bridge_frames"
+        } else {
+            return None;
+        })
+    }
+
+    /// Why [`Self::bridge_frames`] cannot code this configuration with `rows`
+    /// (§ 5.18.2, § 6.17.2).
+    fn bridge_frames_refusal(&self, rows: &[PresetParams; 2]) -> Option<&'static str> {
+        if !self.bridge_frames {
+            return None;
+        }
+        Some(if self.resize_schedule.is_empty() {
+            "an empty resize_schedule"
+        } else if self.resize_denominator.is_some() {
+            "resize_denominator"
+        } else if self.crop.is_some() {
+            "crop"
+        } else if matches!(self.tiles, TileLayout::Explicit { .. }) {
+            "explicit tile layout"
+        } else if self.embedded_layers > 1 {
+            "embedded_layers above 1"
+        } else if self.decoder_model {
+            "decoder_model"
+        } else if rows.iter().any(|row| row.open_loop_key > 0) {
+            "open_loop_key"
+        } else if rows.iter().any(|row| row.switch_frames > 0) {
+            "switch_frames"
+        } else if rows
+            .iter()
+            .any(|row| row.num_ref_frames == 1 && row.long_term_id_bits > 0)
+        {
+            "num_ref_frames=1 with long_term_id_bits above 0"
         } else {
             return None;
         })
@@ -873,6 +930,7 @@ impl Config {
             height,
             resize_denominator: None,
             resize_schedule: Vec::new(),
+            bridge_frames: false,
             ..self.clone()
         })
     }
@@ -915,6 +973,7 @@ impl Config {
         let mut first = self.clone();
         first.resize_denominator = Some(16);
         first.resize_schedule.clear();
+        first.bridge_frames = false;
         first.rate_control = RateControlMode::ConstantQp {
             qp: Self::FIRST_PASS_QP,
         };
