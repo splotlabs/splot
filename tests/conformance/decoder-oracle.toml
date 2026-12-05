@@ -3012,3 +3012,9 @@ id = "syn-17frame-restricted-switch-lr-reference-filters-176x144"
 features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "frame.show_existing", "frame.switch", "inter.compound", "inter.single_ref", "loop.loop_restoration", "loop.wienerns", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "partition.square", "quant.base_q", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single"]
 ivf_sha256 = "a029a5fb21d4177c530fc2c4800993b0e8c3cc869173bfe0e8ccf4cc4d178050"
 avm_raw_sha256 = "f542a8fcac6da2a1fb97caceaaaedb23a6119ee7552713b7cdb831aa65988ec8"
+
+[[fixture]]
+id = "syn-lossless-fsc-palette-64x64"
+features = ["coeff.lossless_nonzero", "container.ivf", "frame.key_closed_loop", "intra.palette", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "partition.recursive", "partition.square", "quant.base_q", "quant.lossless_segment", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single", "transform.idtx_fsc", "transform.idtx_intra"]
+ivf_sha256 = "8662860a8058eb6d62bbdca9168985707f3dbed23b3c20d427d0fd63aff59de3"
+avm_raw_sha256 = "f4bdff99de4a459564974b6a63a57490cac3d79fbaa48d36a1389075080d76cf"
