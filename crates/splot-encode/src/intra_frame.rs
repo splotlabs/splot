@@ -395,7 +395,12 @@ impl IntraFrameCoder {
                 long_term_frame_id_bits: preset.long_term_id_bits,
                 implicit_output: preset.implicit_output,
                 max_tlayer_id: splot_core::types::TemporalLayerId::from_bits(preset.max_tlayer_id),
-                seq_lcr_id: LcrId::from_bits(u8::from(preset.layer_records > 0)),
+                max_mlayer_id: splot_core::types::EmbeddedLayerId::from_bits(
+                    config.embedded_layers - 1,
+                ),
+                seq_lcr_id: LcrId::from_bits(u8::from(
+                    preset.layer_records > 0 || config.embedded_layers > 1,
+                )),
                 profile: config.profile,
                 num_ref_frames: (preset.num_ref_frames > 0).then_some(preset.num_ref_frames),
                 explicit_ref_frame_map: preset.explicit_refs > 0,
@@ -422,6 +427,7 @@ impl IntraFrameCoder {
             let tools = &mut params.tools;
             tools.single_picture = true;
             tools.max_tlayer_id = splot_core::types::TemporalLayerId::from_bits(0);
+            tools.max_mlayer_id = splot_core::types::EmbeddedLayerId::BASE;
             tools.seq_lcr_id = LcrId::from_bits(0);
             tools.implicit_output = false;
             tools.extended_sdp = false;
@@ -447,8 +453,11 @@ impl IntraFrameCoder {
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset)?;
         let (sequence, view, references) = sequence_state(&params)?;
-        let pre_seq_obus = if preset.layer_records > 0 {
-            layer_record_obus(preset.layer_records, &sequence)?
+        let lcr_mode = preset
+            .layer_records
+            .max(u8::from(config.embedded_layers > 1));
+        let pre_seq_obus = if lcr_mode > 0 {
+            layer_record_obus(lcr_mode, &sequence)?
         } else {
             Vec::new()
         };
@@ -501,7 +510,7 @@ impl FrameCoder for IntraFrameCoder {
             let mut coded =
                 self.code_frame(source, &plan, qp, &self.superblock_quant(&plan, source))?;
             if plan.show_frame || plan.implicit_output {
-                let hash = self.frame_hash_obu(&coded.recon, plan.tlayer)?;
+                let hash = self.frame_hash_obu(&coded.recon, (plan.mlayer, plan.tlayer))?;
                 coded.temporal_unit.extend(hash);
             }
             Ok(coded)
@@ -544,7 +553,7 @@ impl FrameCoder for IntraFrameCoder {
                 .update_tip_output(&core)
                 .map_err(coding("TIP output update"));
         }
-        let (core, recon, initial, cdfs, ccso_blocks, tlayer) =
+        let (core, recon, initial, cdfs, ccso_blocks, layers) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
@@ -557,7 +566,7 @@ impl FrameCoder for IntraFrameCoder {
         ) {
             self.random_access = index;
         }
-        let hash = self.frame_hash_obu(&frame.recon, tlayer)?;
+        let hash = self.frame_hash_obu(&frame.recon, layers)?;
         let slots = self.slot_intra.iter_mut().zip(&mut self.slot_hash);
         for (slot, (intra, slot_hash)) in slots.enumerate() {
             if refreshed >> slot & 1 == 1 {
@@ -572,7 +581,7 @@ impl FrameCoder for IntraFrameCoder {
             self.prepared_key_grain = None;
         }
         self.references
-            .update(&core, recon, &initial, &cdfs, &ccso_blocks, tlayer)
+            .update(&core, recon, &initial, &cdfs, &ccso_blocks, layers)
             .map_err(coding("reference update"))
     }
 
@@ -607,7 +616,10 @@ impl FrameCoder for IntraFrameCoder {
             .ok_or(Error::Unsupported {
                 what: "a show-existing frame of a slot outside the sequence",
             })?;
-        let metadata = self.output_frame_obus(display_index, tlayer)?;
+        let metadata = self.output_frame_obus(
+            display_index,
+            (splot_core::types::EmbeddedLayerId::BASE, tlayer),
+        )?;
         let mut unit = gop::show_existing_unit(
             &self.view,
             slot,
@@ -687,8 +699,11 @@ fn layer_record_obus(mode: u8, sequence: &SequenceHeader) -> Result<Vec<u8>> {
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
     let params = IntraFrameCoder::stream_params(config, preset)?;
     let (sequence, view) = sequence_view(&params)?;
-    if preset.layer_records > 0 {
-        layer_record_obus(preset.layer_records, &sequence)?;
+    let lcr_mode = preset
+        .layer_records
+        .max(u8::from(config.embedded_layers > 1));
+    if lcr_mode > 0 {
+        layer_record_obus(lcr_mode, &sequence)?;
     }
     frame_tiles(config, preset, (&params, &view))?;
     content_obus(config)?;
@@ -718,8 +733,12 @@ impl IntraFrameCoder {
         if tools != self.params.tools {
             self.params.tools = tools;
             (self.sequence, self.view, self.references) = sequence_state(&self.params)?;
-            if self.preset.layer_records > 0 {
-                self.pre_seq_obus = layer_record_obus(self.preset.layer_records, &self.sequence)?;
+            let lcr_mode = self
+                .preset
+                .layer_records
+                .max(u8::from(self.params.tools.max_mlayer_id.get() > 0));
+            if lcr_mode > 0 {
+                self.pre_seq_obus = layer_record_obus(lcr_mode, &self.sequence)?;
             }
         }
         Ok(())
@@ -883,7 +902,7 @@ impl IntraFrameCoder {
         if !(plan.show_frame || plan.implicit_output) {
             return Ok(Vec::new());
         }
-        self.output_frame_obus(plan.display_index, plan.tlayer)
+        self.output_frame_obus(plan.display_index, (plan.mlayer, plan.tlayer))
     }
 
     /// The suffix decoded frame hash OBU of the visible `recon`; nothing
@@ -891,25 +910,35 @@ impl IntraFrameCoder {
     fn frame_hash_obu(
         &self,
         recon: &[Vec<u16>; 3],
-        tlayer: splot_core::types::TemporalLayerId,
+        layers: (
+            splot_core::types::EmbeddedLayerId,
+            splot_core::types::TemporalLayerId,
+        ),
     ) -> Result<Vec<u8>> {
         self.frame_metadata
             .0
             .decoded_frame_hash
             .map_or(Ok(Vec::new()), |hash| {
-                hash.obu(recon, self.bit_depth, self.chroma.is_monochrome(), tlayer)
+                hash.obu(recon, self.bit_depth, self.chroma.is_monochrome(), layers)
             })
     }
 
     /// The per-frame metadata OBUs of the output frame `display_index` in
-    /// temporal layer `tlayer`.
+    /// `(mlayer, tlayer)`.
     fn output_frame_obus(
         &self,
         display_index: u64,
-        tlayer: splot_core::types::TemporalLayerId,
+        (mlayer, tlayer): (
+            splot_core::types::EmbeddedLayerId,
+            splot_core::types::TemporalLayerId,
+        ),
     ) -> Result<Vec<u8>> {
         let (metadata, frame_rate) = &self.frame_metadata;
-        metadata.obus(display_index, self.presentation, (*frame_rate, tlayer))
+        metadata.obus(
+            display_index,
+            self.presentation,
+            (*frame_rate, mlayer, tlayer),
+        )
     }
 
     /// The `grain_seed` of `plan` and, for a key frame whose `source` has
@@ -1280,7 +1309,14 @@ impl IntraFrameCoder {
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             film_grain_model: !grain_obu_empty,
-            reference: Some((core, recon, initial, cdfs, ccso_blocks, plan.tlayer)),
+            reference: Some((
+                core,
+                recon,
+                initial,
+                cdfs,
+                ccso_blocks,
+                (plan.mlayer, plan.tlayer),
+            )),
             tip_output: None,
             intra_cells,
             trace: trace.map(crate::trace::FrameCollector::finish),

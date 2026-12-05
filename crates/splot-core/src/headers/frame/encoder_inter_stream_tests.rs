@@ -160,6 +160,7 @@ fn inter_headers_parse_with_the_reference_state() {
                         implicit_output: false,
                         leading: false,
                         tlayer: TemporalLayerId::BASE,
+                        mlayer: EmbeddedLayerId::BASE,
                     };
                     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
                     let core = &header.core;
@@ -256,6 +257,7 @@ fn order_hints_unwrap_against_the_reference_slots() {
         implicit_output: false,
         leading: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
     };
     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
     let inter = header.core.inter.as_ref().unwrap();
@@ -365,6 +367,7 @@ fn inter_obu_carries_the_recorded_header_and_tile() {
             implicit_output: false,
             leading: false,
             tlayer: TemporalLayerId::BASE,
+            mlayer: EmbeddedLayerId::BASE,
         },
     )
     .unwrap();
@@ -766,7 +769,11 @@ fn metadata_obus_parse_back() {
             metadata_type,
             payload.clone(),
             passthrough,
-            (persistence, TemporalLayerId::from_bits(persistence)),
+            (
+                persistence,
+                EmbeddedLayerId::BASE,
+                TemporalLayerId::from_bits(persistence),
+            ),
             suffix,
         )
         .unwrap();
@@ -815,7 +822,7 @@ fn metadata_obus_parse_back() {
             metadata_type,
             payload,
             passthrough,
-            (0, TemporalLayerId::BASE),
+            (0, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
             false,
         )
         .unwrap();
@@ -828,7 +835,7 @@ fn metadata_obus_parse_back() {
             MetadataType::HdrCll,
             MetadataPayload::HdrMdcv(display),
             &[],
-            (0, TemporalLayerId::BASE),
+            (0, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
             false
         )
         .is_err()
@@ -838,11 +845,29 @@ fn metadata_obus_parse_back() {
             MetadataType::IccProfile,
             MetadataPayload::IccProfile(icc),
             &[1],
-            (0, TemporalLayerId::BASE),
+            (0, EmbeddedLayerId::BASE, TemporalLayerId::BASE),
             false
         )
         .is_err()
     );
+
+    let ml1_meta = encode_metadata_obu(
+        MetadataType::HdrMdcv,
+        MetadataPayload::HdrMdcv(display),
+        &[],
+        (2, EmbeddedLayerId::from_bits(1), TemporalLayerId::BASE),
+        false,
+    )
+    .unwrap();
+    let parsed_ml1 = parse_annex_b_obus_partial(&ml1_meta);
+    assert!(parsed_ml1.error.is_none());
+    let env = &parsed_ml1.obus[0];
+    assert!(env.header.has_header_extension);
+    assert_eq!(env.header.header_size_bytes, 2);
+    assert_eq!(env.header.embedded_layer_id, EmbeddedLayerId::from_bits(1));
+    assert_eq!(env.header.extended_layer_id.get(), 0);
+    let short_ml1 = parse(env.payload).unwrap();
+    assert_eq!(short_ml1.muh_layer_idc, 2);
 }
 
 #[test]
@@ -879,6 +904,7 @@ fn rejects_out_of_range_inter_inputs() {
         implicit_output: false,
         leading: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
     };
     assert!(matches!(
         build_inter_frame_header(&view, &slots.view(), &params),
@@ -1417,6 +1443,7 @@ fn cdf_controls_parse_back_and_cut_headers_fail() {
         tip_filter: None,
         tip_deblocking: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
     };
     let with = |tx: KeyFrameTxParams| {
         build_inter_frame_header(&view, &slots.view(), &InterFrameParams { tx, ..params }).unwrap()
@@ -1522,6 +1549,7 @@ fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
             tip_deblocking: false,
             leading: false,
             tlayer: TemporalLayerId::BASE,
+            mlayer: EmbeddedLayerId::BASE,
         };
         let with = |allow_intrabc, allow_local_intrabc| {
             let tx = KeyFrameTxParams {
@@ -1626,6 +1654,7 @@ fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
         implicit_output: false,
         leading: false,
         tlayer: TemporalLayerId::BASE,
+        mlayer: EmbeddedLayerId::BASE,
     };
     let build = |filters| build_inter_frame_header(&view, &slots.view(), &params(filters));
     let fresh = build(coded).unwrap();
@@ -2403,4 +2432,64 @@ fn switch_and_ras_headers_parse_back() {
     let no_ids = build_encoder_sequence_header(&stream(0)).unwrap();
     let no_ids = CoreSeqView::from_sequence(&no_ids).unwrap();
     assert!(build_inter_frame_header(&no_ids, &refs, &ras).is_err());
+}
+
+#[test]
+fn inter_frame_mlayer_extension_and_dependency_gating() {
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            max_mlayer_id: EmbeddedLayerId::from_bits(1),
+            seq_lcr_id: crate::headers::sequence::LcrId::from_bits(1),
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let mut slots = Slots::after_key(64, 64, 0);
+    slots.valid[4] = true;
+    slots.hints[4] = 0;
+    slots.widths[4] = 64;
+    slots.heights[4] = 64;
+    slots.base_q[4] = 40;
+    slots.counters[4] = 2;
+    let mlayers = [0u8, 0, 0, 0, 1, 0, 0, 0];
+    let refs = slots.view().with_mlayer_id_state(&mlayers);
+    let ml0 = build_inter_frame_header(
+        &view,
+        &refs,
+        &InterFrameParams {
+            base_q_idx: 80,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 1,
+            show_frame: true,
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ml0.core.inter.as_ref().unwrap().ref_frame_idx[..], [0]);
+    let ml1 = build_inter_frame_header(
+        &view,
+        &refs,
+        &InterFrameParams {
+            base_q_idx: 60,
+            order_hint: 1,
+            refresh_frame_flags: 1 << 5,
+            show_frame: true,
+            mlayer: EmbeddedLayerId::from_bits(1),
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ml1.core.inter.as_ref().unwrap().ref_frame_idx[..], [4, 0]);
+    let obu = encode_inter_frame_obu(&ml1, &[&[0x5a; 3]], 1).unwrap();
+    let env = &parse_annex_b_obus_partial(&obu).obus[0];
+    assert!(env.header.has_header_extension);
+    assert_eq!(env.header.header_size_bytes, 2);
+    assert_eq!(env.header.embedded_layer_id, EmbeddedLayerId::from_bits(1));
+    assert_eq!(env.header.extended_layer_id.get(), 0);
 }

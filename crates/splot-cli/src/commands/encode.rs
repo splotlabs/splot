@@ -98,6 +98,10 @@ pub(crate) struct EncodeArgs {
     /// and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms.
     #[arg(long)]
     decoder_model: bool,
+    /// Embedded quality layers per temporal unit: `1` (default, single layer)
+    /// or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+).
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    embedded_layers: u8,
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
@@ -598,6 +602,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.resize_denominator = args.resize_denominator;
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
+    config.embedded_layers = args.embedded_layers;
     config.level = args.level.0;
     config.tier = match args.tier {
         TierArg::Auto => None,

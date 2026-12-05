@@ -22777,3 +22777,35 @@ tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::every_too
 commands = ["cargo test -p splot-core restriction_switches --locked", "cargo test -p splot-encode restriction --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib avm_decodes_restricted -- --ignored", "cargo test -p splot-encode --lib --locked -- cdef_on_skip_modes disabled_restoration_tools", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib -- --ignored avm_decodes_cdef_on_skip_modes avm_decodes_wiener_ns"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-EMBEDDED-LAYERS"
+name = "Encoder two-layer embedded quality scalability"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["5.2.2", "5.4.1", "5.8.8", "5.10", "5.11", "5.18.2", "7.3.3", "7.3.6", "A.2"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/gop.rs"
+change_id = "feat-encode-embedded-layers"
+owner = "encoder"
+risk = "medium"
+notes = "Config::embedded_layers (1..=2, 1 by default; CLI --embedded-layers): mode 2 codes two same-resolution quality layers (ML0 base + ML1 enhancement) per temporal unit in ascending mlayer order (§ 7.3.6) using disjoint DPB slot pools (0..slots/2 for ML0, slots/2..slots for ML1) and cross-layer prediction from ML0 of the same TU plus prior ML1 references. The sequence header sets max_mlayer_id = 1, seq_max_mlayer_cnt_minus_1 = 1, seq_lcr_id = 1, and auto-selects an IOP 1+ profile (Profile 1 for 4:2:0/mono when profile is None; Profile 0 is refused). Local LCR emits lcr_embedded_layer_info (§ 5.8.8), local OPS emits operating points for ML0-only (0b01) and ML0+ML1 (0b11), and ML1 frame/metadata/hash OBUs carry the 2-byte OBU header extension with obu_mlayer_id = 1. Incompatible options (single_picture, lossless, decoder_model, profile 0, open_loop_key, switch_frames, sef_repeat, max_tlayer_id, num_ref_frames=1) are refused in Config::validate. Spatial embedded layers and >2 layers remain future work."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "done"
+encode = "partial"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof", "crates/splot-core/src/headers/frame/encoder_inter_stream_tests.rs::inter_frame_mlayer_extension_and_dependency_gating", "crates/splot-encode/src/intra_frame_embedded_layers_tests.rs::embedded_layers_config_validation", "crates/splot-encode/src/intra_frame_embedded_layers_tests.rs::embedded_layers_gop_uses_disjoint_slot_pools", "crates/splot-encode/src/intra_frame_embedded_layers_tests.rs::embedded_layers_streams_decode_and_improve_quality", "crates/splot-encode/src/intra_frame_embedded_layers_tests.rs::embedded_layers_metadata_and_frame_hash_tag_mlayer", "crates/splot-encode/src/intra_frame_embedded_layers_tests.rs::avm_decodes_embedded_layers_annexb_and_stripped_ml0", "crates/splot-cli/tests/encode_decode_roundtrip.rs::embedded_layers_streams_validate_strict_and_select_layers"]
+commands = ["cargo test -p splot-core embedded_layers --locked", "cargo test -p splot-encode embedded_layers --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_embedded_layers_annexb_and_stripped_ml0", "cargo test -p splot-cli --test encode_decode_roundtrip embedded_layers --locked"]
+fixtures = []
+diagnostics = []
