@@ -359,6 +359,10 @@ pub enum Error {
     #[error("send_frame was called after flush")]
     SendAfterFlush,
 
+    /// `reconfigure` was called after `flush`.
+    #[error("reconfigure was called after flush")]
+    ReconfigureAfterFlush,
+
     /// An earlier coding error stopped the encoder.
     #[error("the encoder stopped after an earlier error")]
     Failed,

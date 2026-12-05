@@ -36,6 +36,9 @@ pub const MAX_SEQ_NUM: u32 = 16;
 pub struct SequenceHeaderId(u8);
 
 impl SequenceHeaderId {
+    /// Sequence header id `0`.
+    pub const ZERO: Self = Self(0);
+
     /// Creates a sequence-header id if `value < MAX_SEQ_NUM`.
     #[must_use]
     pub const fn try_new(value: u32) -> Option<Self> {

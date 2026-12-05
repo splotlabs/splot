@@ -83,14 +83,14 @@ fn extended_layer_tags_all_inter_and_auxiliary_obus() {
         .is_err()
     );
 
-    let mfh = encode_multi_frame_header_obu(xlayer).unwrap();
+    let mfh = encode_multi_frame_header_obu(xlayer, 0).unwrap();
     assert_eq!(
         parse_annex_b_obus_partial(&mfh).obus[0]
             .header
             .extended_layer_id,
         xlayer
     );
-    assert!(encode_multi_frame_header_obu(GLOBAL_XLAYER_ID).is_err());
+    assert!(encode_multi_frame_header_obu(GLOBAL_XLAYER_ID, 0).is_err());
 
     let ci =
         encode_content_interpretation_obu(&ContentInterpretation::progressive(), xlayer).unwrap();

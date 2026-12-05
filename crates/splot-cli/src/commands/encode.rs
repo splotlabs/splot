@@ -15,8 +15,8 @@ use splot_encode::ivf::IvfWriter;
 use splot_encode::y4m::Y4mReader;
 use splot_encode::{
     BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
-    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MasteringDisplay, Preset, ProfileIdc,
-    RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
+    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
+    Packet, Preset, ProfileIdc, RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// Arguments for `splot encode`.
@@ -269,9 +269,102 @@ pub(crate) struct EncodeArgs {
     /// Distance between key frames, in frames.
     #[arg(long, default_value_t = Config::DEFAULT_KEYINT)]
     keyint: NonZeroU32,
+    /// Start a new coded video sequence at input frame FRAME with dimensions WxH;
+    /// repeat with strictly increasing frame indices > 0. Dimension changes require
+    /// `--output-format annexb`.
+    #[arg(long, value_name = "FRAME:WxH", value_parser = parse_sequence_change)]
+    sequence_change: Vec<(u64, u32, u32)>,
     /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout.
     #[arg(long)]
     stats: bool,
+}
+
+/// Parses `--sequence-change FRAME:WxH`.
+#[cold]
+#[inline(never)]
+fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
+    let invalid = || format!("`{value}` is not FRAME:WxH");
+    let (frame, dims) = value.split_once(':').ok_or_else(invalid)?;
+    let (width, height) = dims.split_once('x').ok_or_else(invalid)?;
+    let frame: u64 = frame.parse().map_err(|_| invalid())?;
+    if frame == 0 {
+        return Err("`--sequence-change` frame index must be > 0".to_owned());
+    }
+    let width: u32 = width.parse().map_err(|_| invalid())?;
+    let height: u32 = height.parse().map_err(|_| invalid())?;
+    if !(1..=MAX_FRAME_DIMENSION).contains(&width) || !(1..=MAX_FRAME_DIMENSION).contains(&height) {
+        return Err(format!(
+            "`--sequence-change` size {width}x{height} is outside 1..={MAX_FRAME_DIMENSION}"
+        ));
+    }
+    Ok((frame, width, height))
+}
+
+/// Validates `--sequence-change` schedule, container compatibility, and
+/// every scheduled replacement configuration before opening output.
+#[cold]
+#[inline(never)]
+fn validate_sequence_changes(
+    args: &EncodeArgs,
+    base_config: &Config,
+    header: &splot_encode::y4m::Y4mHeader,
+    ivf: bool,
+) -> Result<()> {
+    if args.still {
+        bail!("--sequence-change cannot be used with --still");
+    }
+    if args.two_pass {
+        bail!("--sequence-change cannot be used with --two-pass");
+    }
+    let mut prev = 0u64;
+    for &(frame, width, height) in &args.sequence_change {
+        if frame <= prev {
+            bail!("--sequence-change frame indices must be strictly increasing");
+        }
+        prev = frame;
+        if let Some(limit) = args.limit
+            && frame >= limit.get()
+        {
+            bail!(
+                "--sequence-change frame {frame} is not reached before --limit {}",
+                limit.get()
+            );
+        }
+        if ivf && (width != header.width || height != header.height) {
+            bail!(
+                "--sequence-change with changed dimensions ({width}x{height} != {}x{}) requires --output-format annexb",
+                header.width,
+                header.height
+            );
+        }
+        let mut next_config = base_config.clone();
+        next_config.width = width;
+        next_config.height = height;
+        next_config
+            .validate()
+            .with_context(|| format!("invalid --sequence-change {frame}:{width}x{height}"))?;
+    }
+    Ok(())
+}
+
+/// Applies a scheduled `--sequence-change` at `(width, height)`, flushing the
+/// previous coded video sequence.
+#[cold]
+#[inline(never)]
+fn apply_sequence_change(
+    encoder: &mut Encoder,
+    current_config: &mut Config,
+    width: u32,
+    height: u32,
+) -> Result<Vec<Packet>> {
+    let mut next_config = current_config.clone();
+    next_config.width = width;
+    next_config.height = height;
+    let flushed = encoder
+        .reconfigure(next_config.clone())
+        .context("failed to reconfigure the encoder for --sequence-change")?;
+    *current_config = next_config;
+    Ok(flushed)
 }
 
 /// Parses `--tiles COLSxROWS`.
@@ -675,6 +768,9 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     if ivf && (u16::try_from(header.width).is_err() || u16::try_from(header.height).is_err()) {
         bail!("IVF output supports at most 65535 samples per side");
     }
+    if !args.sequence_change.is_empty() {
+        validate_sequence_changes(args, &config, &header, ivf)?;
+    }
     if args.two_pass {
         config.validate().context("failed to create the encoder")?;
         config.first_pass = first_pass(args, &config)?;
@@ -687,32 +783,30 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     if args.stats {
         writeln!(stdout, "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v")?;
     }
-    let mut drain = |encoder: &mut Encoder| -> Result<()> {
-        while let Some(packet) = encoder.receive_packet()? {
-            if writer.is_none() {
-                let output = File::create(&args.output).with_context(|| {
-                    format!("failed to create output file: {}", args.output.display())
-                })?;
-                let output = BufWriter::new(output);
-                writer = Some(if ivf {
-                    Output::Ivf(IvfWriter::new(output, &config)?)
-                } else {
-                    Output::AnnexB(output)
-                });
-            }
-            match &mut writer {
-                Some(Output::Ivf(writer)) => writer.write_packet(&packet)?,
-                Some(Output::AnnexB(writer)) => writer.write_all(&packet.data)?,
-                None => {}
-            }
-            if args.stats {
-                for s in &packet.stats {
-                    writeln!(
-                        stdout,
-                        "{},{},{},{},{:.4},{:.4},{:.4}",
-                        s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
-                    )?;
-                }
+    let mut emit_packet = |packet: &Packet| -> Result<()> {
+        if writer.is_none() {
+            let output = File::create(&args.output).with_context(|| {
+                format!("failed to create output file: {}", args.output.display())
+            })?;
+            let output = BufWriter::new(output);
+            writer = Some(if ivf {
+                Output::Ivf(IvfWriter::new(output, &config)?)
+            } else {
+                Output::AnnexB(output)
+            });
+        }
+        match &mut writer {
+            Some(Output::Ivf(writer)) => writer.write_packet(packet)?,
+            Some(Output::AnnexB(writer)) => writer.write_all(&packet.data)?,
+            None => {}
+        }
+        if args.stats {
+            for s in &packet.stats {
+                writeln!(
+                    stdout,
+                    "{},{},{},{},{:.4},{:.4},{:.4}",
+                    s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
+                )?;
             }
         }
         Ok(())
@@ -723,15 +817,48 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     } else {
         args.limit.map_or(u64::MAX, NonZeroU64::get)
     };
+    let mut current_config = config.clone();
+    let mut next_change = 0usize;
+    let mut frames_read = 0u64;
     for pts in 0..limit {
         let Some(planes) = reader.read_frame().context("failed to read Y4M input")? else {
             break;
         };
-        encoder.send_frame(SourceFrame::new(&config, pts, planes)?)?;
-        drain(&mut encoder)?;
+        frames_read += 1;
+        if let Some(&(_, width, height)) = args
+            .sequence_change
+            .get(next_change)
+            .filter(|&&(at, _, _)| at == pts)
+        {
+            for packet in apply_sequence_change(&mut encoder, &mut current_config, width, height)? {
+                emit_packet(&packet)?;
+            }
+            next_change += 1;
+        }
+        let frame = SourceFrame::new(&config, pts, planes)?;
+        let frame =
+            if current_config.width == header.width && current_config.height == header.height {
+                frame
+            } else {
+                frame.resized(&current_config)?
+            };
+        encoder.send_frame(frame)?;
+        while let Some(packet) = encoder.receive_packet()? {
+            emit_packet(&packet)?;
+        }
+    }
+    if let Some(&(frame, _, _)) = args.sequence_change.get(next_change) {
+        if writer.take().is_some() {
+            let _ = std::fs::remove_file(&args.output);
+        }
+        bail!(
+            "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
+        );
     }
     encoder.flush()?;
-    drain(&mut encoder)?;
+    while let Some(packet) = encoder.receive_packet()? {
+        emit_packet(&packet)?;
+    }
     match writer {
         Some(Output::Ivf(writer)) => {
             writer.finish()?;

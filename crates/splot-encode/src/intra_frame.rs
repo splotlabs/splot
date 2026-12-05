@@ -10,8 +10,7 @@ use std::sync::Arc;
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
     FrameHeaderCore, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
-    build_encoder_sequence_header, encode_local_lcr_obu, encode_local_ops_obu,
-    encode_multi_frame_header_obu, encode_single_atlas_obu,
+    build_encoder_sequence_header,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
@@ -304,14 +303,18 @@ impl IntraFrameCoder {
     #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Result<Self> {
         let [normal, screen] = config.validated_presets(|_, _| {})?;
-        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen))
+        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
     /// temporal layers, implicit output or extended SDP, and no GDF in a frame
     /// inside one GDF block (`GDF_MIN_SIZE` 128): § 5.18.7.9 infers
     /// `gdf_frame_enable = 1` and codes no `gdf_per_block` there.
-    fn stream_params(config: &Config, preset: &PresetParams) -> Result<EncoderStreamParams> {
+    fn stream_params(
+        config: &Config,
+        preset: &PresetParams,
+        seq_id: u8,
+    ) -> Result<EncoderStreamParams> {
         let mut params = EncoderStreamParams {
             width: config.width,
             height: config.height,
@@ -431,6 +434,7 @@ impl IntraFrameCoder {
                 plane_delta_q: preset.plane_delta_q(),
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
+                seq_header_id: seq_id,
                 ..EncoderToolFlags::default()
             },
         };
@@ -455,22 +459,23 @@ impl IntraFrameCoder {
     fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
         let screen = (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
             .then(|| config.preset.screen_params());
-        Self::from_presets(config, preset, screen)
+        Self::from_presets(config, preset, screen, 0)
     }
 
     pub(crate) fn from_presets(
         config: &Config,
         preset: &PresetParams,
         screen: Option<&PresetParams>,
+        seq_header_id: u8,
     ) -> Result<Self> {
-        let params = Self::stream_params(config, preset)?;
+        let params = Self::stream_params(config, preset, seq_header_id)?;
         let (sequence, view, references) = sequence_state(&params)?;
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let lcr_mode = preset
             .layer_records
             .max(u8::from(config.embedded_layers > 1));
         let pre_seq_obus = if config.atlas || lcr_mode > 0 {
-            pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
+            crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
         } else {
             Vec::new()
         };
@@ -483,7 +488,7 @@ impl IntraFrameCoder {
             pre_seq_obus,
             xlayer,
             atlas: config.atlas,
-            content_obus: content_obus(config, xlayer)?,
+            content_obus: crate::content::content_obus(config, xlayer, seq_header_id)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
@@ -709,60 +714,19 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-fn content_obus(config: &Config, xlayer: ExtendedLayerId) -> Result<Vec<u8>> {
-    let mfh_obu = if config.multi_frame_header {
-        encode_multi_frame_header_obu(xlayer).map_err(coding("multi-frame header"))?
-    } else {
-        Vec::new()
-    };
-    let mut obus = config.content.obus(
-        config.frame_rate,
-        &mfh_obu,
-        config.frame_metadata.scan_type,
-        xlayer,
-    )?;
-    obus.extend(config.key_frame_metadata.obus(xlayer)?);
-    Ok(obus)
-}
-
-#[cold]
-#[inline(never)]
-fn pre_sequence_obus(
-    atlas: bool,
-    lcr_mode: u8,
-    sequence: &SequenceHeader,
-    xlayer: ExtendedLayerId,
-) -> Result<Vec<u8>> {
-    let mut obus = Vec::new();
-    if atlas {
-        obus.extend(encode_single_atlas_obu(sequence).map_err(coding("atlas segment"))?);
-    }
-    if lcr_mode > 0 {
-        obus.extend(
-            encode_local_lcr_obu(sequence, xlayer).map_err(coding("layer configuration record"))?,
-        );
-        if lcr_mode >= 2 {
-            obus.extend(
-                encode_local_ops_obu(sequence, xlayer).map_err(coding("operating point set"))?,
-            );
-        }
-    }
-    Ok(obus)
-}
-
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
-    let params = IntraFrameCoder::stream_params(config, preset)?;
+    let params = IntraFrameCoder::stream_params(config, preset, 0)?;
     let (sequence, view) = sequence_view(&params)?;
     let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
     let lcr_mode = preset
         .layer_records
         .max(u8::from(config.embedded_layers > 1));
     if config.atlas || lcr_mode > 0 {
-        pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
+        crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
     }
     frame_tiles(config, preset, (&params, &view))?;
-    content_obus(config, xlayer)?;
+    crate::content::content_obus(config, xlayer, 0)?;
     Ok(())
 }
 
@@ -784,6 +748,12 @@ fn sequence_state(
 }
 
 impl IntraFrameCoder {
+    pub(crate) fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
+        self.decoded_frames = next_frame;
+        self.random_access = next_frame;
+        self.presentation = crate::content::PresentationClock::at(display_index);
+    }
+
     /// Rebuilds the sequence with `tools`; call it before the first frame.
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {
@@ -794,8 +764,12 @@ impl IntraFrameCoder {
                 .layer_records
                 .max(u8::from(self.params.tools.max_mlayer_id.get() > 0));
             if self.atlas || lcr_mode > 0 {
-                self.pre_seq_obus =
-                    pre_sequence_obus(self.atlas, lcr_mode, &self.sequence, self.xlayer)?;
+                self.pre_seq_obus = crate::content::pre_sequence_obus(
+                    self.atlas,
+                    lcr_mode,
+                    &self.sequence,
+                    self.xlayer,
+                )?;
             }
         }
         Ok(())

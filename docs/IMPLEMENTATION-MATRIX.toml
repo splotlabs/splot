@@ -22841,3 +22841,35 @@ tests = ["crates/splot-core/src/headers/frame/encoder_stream_tests.rs::extended_
 commands = ["cargo test -p splot-core extended_layer --locked", "cargo test -p splot-core multistream --locked", "cargo test -p splot-encode extended_layer_atlas --locked", "cargo test -p splot-encode mux::tests --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_extended_layer_and_single_atlas_streams", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_multistream_mux_all_layers_and_select_ops", "cargo test -p splot-cli --test encode_decode_roundtrip extended_layer --locked", "cargo test -p splot-cli --test encode_decode_roundtrip single_atlas --locked", "cargo test -p splot-cli --test encode_decode_roundtrip multistream_mux --locked"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-SEQUENCE-CHANGE"
+name = "Encoder mid-stream sequence change and seq_header_id plumbing"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["5.4.1", "5.7", "5.18.2", "6.4.1", "7.3.6"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/encoder.rs"
+change_id = "feat-encode-sequence-change"
+owner = "encoder"
+risk = "low"
+notes = "EncoderToolFlags::seq_header_id (0..MAX_SEQ_NUM, default 0), CoreSeqView::seq_header_id, write_mfh_reference, and encode_multi_frame_header_obu plumb non-zero seq_header_id through sequence headers, every frame header (CLK, inter, switch, intra-only, open-loop key, TIP output, SEF) when cur_mfh_id == 0, and OBU_MULTI_FRAME_HEADER (mfh_seq_header_id) when cur_mfh_id == 1. Encoder::reconfigure(Config) flushes pending frames of the active coded video sequence, validates the new Config, advances seq_header_id modulo MAX_SEQ_NUM (16) when frames were sent, and resets the frame coder, GOP planner, lookahead, rate controller and decoder buffer while preserving stats_sink, CancelToken, Progress and monotonic PTS. CLI --sequence-change FRAME:WxH resamples subsequent Y4M frames and reconfigures the encoder, refusing dimension changes under --output-format ivf in favor of --output-format annexb."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "done"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-core/src/headers/frame/encoder_seq_id_tests.rs::seq_header_id_round_trips_across_all_frame_and_mfh_builders", "crates/splot-core/src/headers/frame/encoder_seq_id_tests.rs::seq_header_id_negative_and_eof_cases_fail", "crates/splot-encode/src/encoder_sequence_change_tests.rs::reconfigure_rejects_invalid_states_and_keeps_encoder_usable", "crates/splot-encode/src/encoder_sequence_change_tests.rs::reconfigure_dimension_change_decodes_exact_and_is_thread_deterministic", "crates/splot-encode/src/encoder_sequence_change_tests.rs::reconfigure_bit_depth_chroma_and_mfh_change_decodes_exact", "crates/splot-encode/src/encoder_sequence_change_tests.rs::reconfigure_seq_header_id_wraps_modulo_max_seq_num", "crates/splot-encode/src/encoder_sequence_change_tests.rs::avm_decodes_sequence_change_segments", "crates/splot-cli/tests/encode_decode_roundtrip.rs::sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change"]
+commands = ["cargo test -p splot-core seq_header_id --locked", "cargo test -p splot-encode sequence_change_tests --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --locked -- --ignored avm_decodes_sequence_change_segments", "cargo test -p splot-cli --test encode_decode_roundtrip sequence_change_cli --locked"]
+fixtures = []
+diagnostics = []
