@@ -146,6 +146,14 @@ pub enum Error {
     #[error("CBR padding needs CBR rate control")]
     PaddingWithoutCbr,
 
+    /// A film-grain mode setting is non-default while
+    /// [`crate::Config::film_grain`] is off.
+    #[error("{what} needs film grain")]
+    FilmGrainOptionWithoutFilmGrain {
+        /// The film-grain setting that was enabled.
+        what: &'static str,
+    },
+
     /// A bitrate setting is zero or too large.
     #[error("{what} {value} is outside 1..={max}")]
     InvalidBitrate {

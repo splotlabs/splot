@@ -322,6 +322,10 @@ const TIERS: &[VariantDescription] = &[
     variant("main", &[], "Main tier."),
     variant("high", &[], "High tier."),
 ];
+const FILM_GRAIN_BLOCK_SIZES: &[VariantDescription] = &[
+    variant("16", &[], "16x16 luma blocks."),
+    variant("32", &[], "32x32 luma blocks."),
+];
 const THREADS: ValueShape = ValueShape::Choice(&[
     variant("auto", &[], "Use the host worker count."),
     variant(
@@ -363,6 +367,10 @@ config_options! {
         "The default is the main tier. The high tier needs level 4.0 or above. Absent tries the main tier first.";
     film_grain, Setting, ValueShape::Boolean, "Estimate a grain model from the source.",
         "Lossless coding does not support film grain.";
+    film_grain_block_size, Setting, ValueShape::Choice(FILM_GRAIN_BLOCK_SIZES),
+        "Set the luma block size for film grain synthesis.", "Requires film grain.";
+    film_grain_overlap, Setting, ValueShape::Boolean,
+        "Blend the edges of adjacent film grain blocks.", "Requires film grain.";
     cbr_padding, Setting, ValueShape::Boolean, "Add padding to maintain the target bitrate.", "Requires CBR.";
     tune, Setting, ValueShape::Choice(TUNES), "Select the quality metric.";
     fast_decode, Setting, ValueShape::Boolean, "Apply the fast-decode preset overrides.";

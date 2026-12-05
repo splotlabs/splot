@@ -590,6 +590,86 @@ fn cbr_padding_clips_validate_and_decode() {
     }
 }
 
+/// `--film-grain-block-size 32` and `--film-grain-overlap` with
+/// `--matrix-coefficients 0` validate under `--strict`, report the coded
+/// flags in `inspect --json`, and decode; without `--film-grain` they fail
+/// as usage errors.
+#[test]
+fn film_grain_modes_validate_and_decode() {
+    let mut y4m = b"YUV4MPEG2 W72 H40 F30:1 Ip C444\n".to_vec();
+    let mut state = 0x51a7_29c3u32;
+    for _ in 0..FRAMES {
+        y4m.extend_from_slice(b"FRAME\n");
+        for _ in 0..3 * 72 * 40 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let delta = (state % 15) as i32 - 7;
+            y4m.push((128 + delta) as u8);
+        }
+    }
+    let input = temp_input("y4m", &y4m);
+    let ivf = temp_output("ivf");
+    let raw = temp_output("yuv");
+    let (input_s, ivf_s, raw_s) = (
+        input.to_str().unwrap(),
+        ivf.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    );
+    let encode = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        ivf_s,
+        "--film-grain",
+        "--film-grain-block-size",
+        "32",
+        "--film-grain-overlap",
+        "--matrix-coefficients",
+        "0",
+    ]);
+    assert!(encode.status.success(), "{encode:?}");
+    let validate = splot(&["validate", "--strict", ivf_s]);
+    assert!(validate.status.success(), "{validate:?}");
+    let inspect = splot(&["inspect", "--json", ivf_s]);
+    assert!(inspect.status.success(), "{inspect:?}");
+    let json = String::from_utf8(inspect.stdout).unwrap();
+    assert!(json.contains("\"overlap_flag\": true"), "{json}");
+    assert!(
+        json.contains("\"clip_to_restricted_range\": true"),
+        "{json}"
+    );
+    assert!(json.contains("\"film_grain_block_size\": true"), "{json}");
+    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
+    assert!(decode.status.success(), "{decode:?}");
+    assert_eq!(std::fs::read(&raw).unwrap().len(), FRAMES * 3 * 72 * 40);
+    for bad_args in [
+        &["encode", input_s, "-o", ivf_s, "--film-grain-overlap"][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_s,
+            "--film-grain-block-size",
+            "16",
+        ][..],
+        &[
+            "encode",
+            input_s,
+            "-o",
+            ivf_s,
+            "--film-grain-block-size",
+            "32",
+        ][..],
+    ] {
+        let bad = splot(bad_args);
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    }
+    for path in [input, ivf, raw] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[test]
 fn crf_and_bitrate_clips_encode_validate_and_decode_to_the_encoder_stats() {
     round_trip(8, YUV420, &["--crf", "25"]);

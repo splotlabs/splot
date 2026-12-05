@@ -55,6 +55,26 @@ impl Tune {
     }
 }
 
+/// Luma block size of § 7.21.7 film-grain synthesis (`film_grain_block_size`,
+/// § 5.18.10.2, § 6.17.10.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FilmGrainBlockSize {
+    /// 16x16 luma blocks (`film_grain_block_size = 0`), the default.
+    #[default]
+    Size16,
+    /// 32x32 luma blocks (`film_grain_block_size = 1`).
+    Size32,
+}
+
+impl FilmGrainBlockSize {
+    /// The § 5.18.10.2 `film_grain_block_size` bit (`false` for 16x16, `true`
+    /// for 32x32).
+    #[must_use]
+    pub const fn is_32(self) -> bool {
+        matches!(self, Self::Size32)
+    }
+}
+
 /// How the encoder picks the quantizer of each frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -224,6 +244,14 @@ pub struct Config {
     /// its source (none under a threshold), and every output frame applies it
     /// (§ 5.14, § 5.18.10.1). Off by default; TIP output frames stay off.
     pub film_grain: bool,
+    /// Luma block size of § 7.21.7 film-grain synthesis
+    /// (`film_grain_block_size`, § 5.18.10.2). 16x16 by default; requires
+    /// [`Self::film_grain`].
+    pub film_grain_block_size: FilmGrainBlockSize,
+    /// Overlap blending between adjacent § 7.21.7 film-grain blocks
+    /// (`overlap_flag`, § 5.18.10.2). Off by default; requires
+    /// [`Self::film_grain`].
+    pub film_grain_overlap: bool,
     /// CBR filler: when a temporal unit leaves the decoder buffer of
     /// [`RateControlMode::Cbr`] fuller than its size, the unit ends with one
     /// `OBU_PADDING` (§ 5.16) of the overflow, so the stream keeps the
@@ -323,6 +351,8 @@ impl Config {
             level: Some(LevelIdx::from_bits(31)),
             tier: Some(Tier::Main),
             film_grain: false,
+            film_grain_block_size: FilmGrainBlockSize::default(),
+            film_grain_overlap: false,
             cbr_padding: false,
             tune: Tune::Psnr,
             first_pass: Vec::new(),
@@ -344,7 +374,9 @@ impl Config {
     /// [`Error::InvalidTiles`], [`Error::InvalidQp`],
     /// [`Error::InvalidCrf`], [`Error::InvalidBitrate`], [`Error::LosslessWith`],
     /// [`Error::SinglePictureWith`], [`Error::DecoderModelWith`],
-    /// [`Error::PaddingWithoutCbr`], [`Error::KeyintWithTemporalLayers`] or
+    /// [`Error::PaddingWithoutCbr`],
+    /// [`Error::FilmGrainOptionWithoutFilmGrain`],
+    /// [`Error::KeyintWithTemporalLayers`] or
     /// [`Error::Preset`].
     pub fn validate(&self) -> Result<()> {
         self.validated_presets(|_, _| {}).map(|_| ())
@@ -476,6 +508,18 @@ impl Config {
         }
         if self.cbr_padding && !matches!(self.rate_control, RateControlMode::Cbr { .. }) {
             return Err(Error::PaddingWithoutCbr);
+        }
+        if !self.film_grain {
+            if self.film_grain_block_size != FilmGrainBlockSize::default() {
+                return Err(Error::FilmGrainOptionWithoutFilmGrain {
+                    what: "film_grain_block_size",
+                });
+            }
+            if self.film_grain_overlap {
+                return Err(Error::FilmGrainOptionWithoutFilmGrain {
+                    what: "film_grain_overlap",
+                });
+            }
         }
         match self.rate_control {
             RateControlMode::ConstantQp { qp } if qp > max_qindex(self.bit_depth) => {
@@ -622,6 +666,8 @@ impl Config {
             qp: Self::FIRST_PASS_QP,
         };
         first.film_grain = false;
+        first.film_grain_block_size = FilmGrainBlockSize::default();
+        first.film_grain_overlap = false;
         first.cbr_padding = false;
         first.crop = None;
         first.first_pass = Vec::new();
