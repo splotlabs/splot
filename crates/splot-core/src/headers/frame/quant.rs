@@ -561,15 +561,8 @@ pub(crate) fn parse_lossless_info_with_reader<O: SyntaxObserver>(
     let mut lossless_array = [false; MAX_SEGMENTS];
     let mut seg_qm_levels = [[0u8; 3]; MAX_SEGMENTS];
     let count = usize::from(max_segments).min(MAX_SEGMENTS);
-    for (segment_id, (lossless, qm_levels)) in lossless_array
-        .iter_mut()
-        .zip(seg_qm_levels.iter_mut())
-        .enumerate()
-        .take(count)
-    {
-        let qindex =
-            get_qindex_ignore_delta_q(quant, quantization.base_q_idx, segmentation, segment_id);
-        let deltas_non_positive = [
+    let deltas_non_positive = !delta_q.delta_q_present
+        && [
             (quantization.delta_q_y_dc, quant.base_y_dc_delta_q),
             (quantization.delta_q_u_dc, quant.base_uv_dc_delta_q),
             (quantization.delta_q_v_dc, quant.base_uv_dc_delta_q),
@@ -578,7 +571,15 @@ pub(crate) fn parse_lossless_info_with_reader<O: SyntaxObserver>(
         ]
         .into_iter()
         .all(|(delta, base)| delta.saturating_add(base) <= 0);
-        *lossless = qindex == 0 && !delta_q.delta_q_present && deltas_non_positive;
+    for (segment_id, (lossless, qm_levels)) in lossless_array
+        .iter_mut()
+        .zip(seg_qm_levels.iter_mut())
+        .enumerate()
+        .take(count)
+    {
+        let qindex =
+            get_qindex_ignore_delta_q(quant, quantization.base_q_idx, segmentation, segment_id);
+        *lossless = qindex == 0 && deltas_non_positive;
         if *lossless {
             has_lossless_segment = true;
         } else {

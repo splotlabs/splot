@@ -838,6 +838,24 @@ impl RecordedFrameHeaderBits {
         let shift = 7 - (index % 8) as u32;
         self.bits.get(byte).map(|b| (b >> shift) & 1 != 0)
     }
+
+    /// Writes all recorded header bits MSB-first into `writer`.
+    pub(crate) fn write_to(
+        &self,
+        writer: &mut crate::write::BitWriter,
+    ) -> crate::write::WriteResult<()> {
+        let full_bytes = (self.num_frame_header_bits / 8) as usize;
+        let rem_bits = (self.num_frame_header_bits % 8) as u32;
+        if let Some(prefix) = self.bits.get(..full_bytes) {
+            writer.write_le(prefix)?;
+        }
+        if rem_bits != 0
+            && let Some(&last) = self.bits.get(full_bytes)
+        {
+            writer.write_bits(u32::from(last >> (8 - rem_bits)), rem_bits)?;
+        }
+        Ok(())
+    }
 }
 
 /// The outcome of parsing a non-first tile group's `frame_header_copy()` region against a

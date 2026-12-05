@@ -219,7 +219,7 @@ impl InterFrameParams {
 struct GmBase {
     our_ref: u32,
     their_ref: Option<(u32, u32)>,
-    predictions: Vec<Option<[i32; 6]>>,
+    predictions: crate::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME>,
 }
 
 /// A parsed frame header and the exact bits it was parsed from.
@@ -574,7 +574,7 @@ fn inter_frame_header_bits(
         return Err(EncoderHeaderError::SinglePictureView);
     }
     let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     match params.switch {
         Some(switch) => write_switch_head(&mut w, seq, switch)?,
@@ -781,12 +781,16 @@ fn cheapest_gm_base(
 ) -> Result<GmBase, EncoderHeaderError> {
     let slots = &ref_frame_idx[..ref_frame_idx.len().min(num_total_refs as usize)];
     let hint = |slot: u32| refs.ref_order_hint?.get(slot as usize).copied();
-    let predict = |base: ([i32; 6], i32)| -> Vec<Option<[i32; 6]>> {
-        slots
-            .iter()
-            .map(|&slot| base_prediction(params.order_hint, hint(slot)?, base))
-            .collect()
-    };
+    let predict =
+        |base: ([i32; 6], i32)| -> crate::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME> {
+            let mut out = crate::tile::InlineVec::empty(None);
+            out.extend_within(
+                slots
+                    .iter()
+                    .map(|&slot| base_prediction(params.order_hint, hint(slot)?, base)),
+            );
+            out
+        };
     let default = GmBase {
         our_ref: num_total_refs,
         their_ref: None,
@@ -920,7 +924,7 @@ pub fn build_intra_only_frame_header(
         return Err(EncoderHeaderError::SinglePictureView);
     }
     let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     w.write_flag(false)?; // frame_is_inter
     w.write_flag(params.show_frame)?; // immediate_output_frame
@@ -969,7 +973,7 @@ pub fn build_open_loop_key_frame_header(
         return Err(unsupported("long_term_id_plus_1"));
     }
     let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     w.write_bits(params.tx.long_term_id_plus_1, bits)?;
     if bits != 0 {
@@ -1094,15 +1098,11 @@ pub fn encode_inter_frame_obu_with_bru(
         obu,
         (tiles, tile_groups, bru_tile_active),
         |structure, tiles, group_actives| {
-            let mut payload = BitWriter::new();
+            let mut payload = BitWriter::with_capacity(
+                header.bits.num_frame_header_bits().div_ceil(8) as usize + 16,
+            );
             payload.write_flag(true)?; // is_first_tile_group
-            for index in 0..header.bits.num_frame_header_bits() {
-                let bit = header
-                    .bits
-                    .bit(index)
-                    .ok_or(EncoderHeaderError::Incomplete)?;
-                payload.write_flag(bit)?;
-            }
+            header.bits.write_to(&mut payload)?;
             write_group_tiles(&mut payload, &header.core, structure, tiles, group_actives)?;
             Ok(payload.into_bytes())
         },
@@ -1115,18 +1115,14 @@ fn encode_bru_inactive_tile_group_obu(
     header: &EncodedFrameHeader,
     obu: ObuHeader,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    let mut payload = BitWriter::new();
+    let mut payload =
+        BitWriter::with_capacity(header.bits.num_frame_header_bits().div_ceil(8) as usize + 2);
     payload.write_flag(true)?; // is_first_tile_group
-    for index in 0..header.bits.num_frame_header_bits() {
-        let bit = header
-            .bits
-            .bit(index)
-            .ok_or(EncoderHeaderError::Incomplete)?;
-        payload.write_flag(bit)?;
-    }
+    header.bits.write_to(&mut payload)?;
     payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
-    let mut w = BitWriter::new();
-    write_annexb_obu(&mut w, &obu, &payload.into_bytes())?;
+    let bytes = payload.into_bytes();
+    let mut w = BitWriter::with_capacity(bytes.len() + 7);
+    write_annexb_obu(&mut w, &obu, &bytes)?;
     Ok(w.into_bytes())
 }
 
@@ -1281,7 +1277,7 @@ pub fn build_tip_output_frame_header(
         .tip_weight
         .ok_or(unsupported("tip_global_wtd_index"))?;
     let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     write_mfh_reference(&mut w, seq, params.tx.multi_frame_header)?;
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
@@ -1376,16 +1372,12 @@ pub(super) fn encode_header_only_obu(
     if header.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
-    let mut payload = BitWriter::new();
-    for index in 0..header.bits.num_frame_header_bits() {
-        let bit = header
-            .bits
-            .bit(index)
-            .ok_or(EncoderHeaderError::Incomplete)?;
-        payload.write_flag(bit)?;
-    }
+    let mut payload =
+        BitWriter::with_capacity(header.bits.num_frame_header_bits().div_ceil(8) as usize + 2);
+    header.bits.write_to(&mut payload)?;
     payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
-    let mut w = BitWriter::new();
+    let bytes = payload.into_bytes();
+    let mut w = BitWriter::with_capacity(bytes.len() + 7);
     write_annexb_obu(
         &mut w,
         &obu_header_in_layers(
@@ -1394,7 +1386,7 @@ pub(super) fn encode_header_only_obu(
             header.mlayer,
             header.tlayer,
         ),
-        &payload.into_bytes(),
+        &bytes,
     )?;
     Ok(w.into_bytes())
 }
@@ -2096,7 +2088,7 @@ pub(super) fn annexb_obu(
     let total = u32::try_from(bytes.len()).map_err(|_| WriteError::ObuTooLarge {
         total: bytes.len() as u64,
     })?;
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(bytes.len() + 5);
     w.write_leb128(total)?;
     w.write_le(&bytes)?;
     Ok(w.into_bytes())
