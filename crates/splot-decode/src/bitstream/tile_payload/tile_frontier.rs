@@ -195,8 +195,11 @@ pub(crate) fn minimal_partition_frame_facts(
 
 /// Partition frame facts for an all-`BRU_INACTIVE` `OBU_BRIDGE_FRAME`
 /// (AV2 § 5.18.2, § 5.20.2.1, § 5.20.3.1).
+#[cold]
+#[inline(never)]
 pub(crate) fn bridge_partition_frame_facts(
     partition: SequencePartitionConfig,
+    frame_is_intra: bool,
     mi_rows: usize,
     mi_cols: usize,
     num_planes: usize,
@@ -206,11 +209,11 @@ pub(crate) fn bridge_partition_frame_facts(
     TilePartitionFrameFacts::new(
         mi_rows,
         mi_cols,
-        frame_sb_size_index(partition.seq_sb_size(), false),
+        frame_sb_size_index(partition.seq_sb_size(), frame_is_intra),
         num_planes,
         subsampling_x,
         subsampling_y,
-        false,
+        frame_is_intra,
         partition.enable_sdp,
         partition.enable_extended_sdp,
         false,

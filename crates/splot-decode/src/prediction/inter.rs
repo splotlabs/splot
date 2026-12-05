@@ -340,8 +340,20 @@ fn decode_bridge_frame<T: ReconSample>(
     let partition = sequence
         .partition
         .ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
+    let frame_is_intra = core
+        .frame_is_intra
+        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
     let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
-    let frame = bridge::reconstruct(backend, &source, partition, frame_size, visible, 0, offset)?;
+    let frame = bridge::reconstruct(
+        backend,
+        &source,
+        partition,
+        frame_is_intra,
+        frame_size,
+        visible,
+        0,
+        offset,
+    )?;
     products.frame_cdfs()?.reset_output_from(&frame_cdfs);
     let frame_cdfs = products.cdf_output()?;
     let (mi_rows, mi_cols) = segment_id_map_dimensions(&core)?;

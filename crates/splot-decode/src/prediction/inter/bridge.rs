@@ -8,19 +8,17 @@ use splot_core::headers::sequence::SequencePartitionConfig;
 use splot_core::span::ByteOffset;
 use splot_recon::{
     CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo,
-    InterpolationFilter, OutputIndex, PlaneRect, PlaneSize, ReconSample,
+    InterpolationFilter, OutputIndex, PixelFormat, PlaneRect, PlaneSize, ReconSample,
 };
 
-use crate::bitstream::tile_payload::{
-    GeneralIntraTreeWalkError, bridge_partition_frame_facts, visit_bridge_partition_leaves,
-};
+use crate::bitstream::tile_payload::{bridge_partition_frame_facts, visit_bridge_partition_leaves};
 use crate::error::{DecodeHeaderStateError, Result};
 
 use super::MotionVector;
 use super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
 use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
-use super::reference::{HeldFrameSamples, ReferenceSamples};
+use super::reference::HeldFrameSamples;
 
 /// Maximum luma tile side accepted by `splot-recon` subpel MC (AV2 max superblock side).
 const MAX_UNSCALED_TILE: usize = 256;
@@ -31,10 +29,14 @@ const MAX_UNSCALED_TILE: usize = 256;
 /// block to reference 0, zero motion vector, skip, and `EIGHTTAP_SHARP`. With bridge
 /// frame filters disabled by § 5.18.2, the resulting coded frame is a sharp-filtered,
 /// zero-motion prediction from the selected reference, including reference scaling.
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     held: &HeldFrameSamples<'_, T>,
     partition: SequencePartitionConfig,
+    frame_is_intra: bool,
     frame_size: FrameSize,
     visible: PlaneRect,
     output_index: u64,
@@ -77,108 +79,76 @@ pub(crate) fn reconstruct<T: ReconSample>(
     .with_storage_luma_size(PlaneSize::new(storage_width, storage_height)?)?;
     let mut workspace =
         CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?; // the § 7.23 copy below covers the whole frame rect
-    let has_chroma = !reference_info.pixel_format().is_monochrome();
-    if !scalings[0].is_scaled() {
-        reconstruct_unscaled(
-            backend,
-            &mut workspace,
-            reference,
-            storage_width,
-            storage_height,
-            has_chroma,
-            offset,
-        )?;
-    } else {
-        reconstruct_scaled(
-            backend,
-            &mut workspace,
-            reference,
-            partition,
-            storage_width,
-            storage_height,
-            has_chroma,
-            offset,
-        )?;
-    }
-    Ok(workspace.freeze()?)
-}
-
-/// Tiles an unscaled bridge or `bru_inactive = 1` frame into `<= 256x256` chunks
-/// (AV2 § 7.2 / § 7.13.3.17: unit scale with zero MV has zero fractional phase).
-fn reconstruct_unscaled<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    reference: ReferenceSamples<'_, T>,
-    storage_width: usize,
-    storage_height: usize,
-    has_chroma: bool,
-    offset: ByteOffset,
-) -> Result<()> {
-    for y in (0..storage_height).step_by(MAX_UNSCALED_TILE) {
-        let h = (storage_height - y).min(MAX_UNSCALED_TILE);
-        for x in (0..storage_width).step_by(MAX_UNSCALED_TILE) {
-            let w = (storage_width - x).min(MAX_UNSCALED_TILE);
+    let pixel_format = reference_info.pixel_format();
+    let has_chroma = !pixel_format.is_monochrome();
+    visit_bridge_rects(
+        scalings[0].is_scaled(),
+        partition,
+        frame_is_intra,
+        pixel_format,
+        storage_width,
+        storage_height,
+        &mut |rect| {
             motion_compensate_single_block_into(
                 backend,
-                &mut CurrentFrameSurface::Frame(workspace),
+                &mut CurrentFrameSurface::Frame(&mut workspace),
                 reference,
-                McBlockRect::from_luma_rect(x, y, w, h),
+                rect,
                 MotionVector::ZERO,
                 InterpolationFilter::EightTapSharp,
                 has_chroma,
                 offset,
-            )?;
-        }
-    }
-    Ok(())
+            )
+        },
+    )?;
+    Ok(workspace.freeze()?)
 }
 
-/// Reconstructs a scaled `OBU_BRIDGE_FRAME` over its normative AV2 § 5.20.2.1 /
-/// § 5.20.3.1 superblock and boundary-implied partition leaves so each block's
-/// § 7.13.3.17 scaled origin and § 7.13.3.18 tap selection match the specification.
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_scaled<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    reference: ReferenceSamples<'_, T>,
+/// Visits the luma MC rectangles for a bridge or `bru_inactive = 1` frame.
+///
+/// Unscaled frames (AV2 § 7.2 / § 7.13.3.17: unit scale, zero MV) tile into
+/// `<= 256x256` chunks; scaled frames walk the normative § 5.20.2.1 / § 5.20.3.1
+/// superblock and boundary-implied partition leaves so each block preserves its
+/// § 7.13.3.17 scaled origin and § 7.13.3.18 tap selection.
+#[cold]
+#[inline(never)]
+fn visit_bridge_rects(
+    is_scaled: bool,
     partition: SequencePartitionConfig,
+    frame_is_intra: bool,
+    pixel_format: PixelFormat,
     storage_width: usize,
     storage_height: usize,
-    has_chroma: bool,
-    offset: ByteOffset,
+    on_rect: &mut dyn FnMut(McBlockRect) -> Result<()>,
 ) -> Result<()> {
-    let pixel_format = workspace.info().pixel_format();
+    if !is_scaled {
+        for y in (0..storage_height).step_by(MAX_UNSCALED_TILE) {
+            let h = (storage_height - y).min(MAX_UNSCALED_TILE);
+            for x in (0..storage_width).step_by(MAX_UNSCALED_TILE) {
+                let w = (storage_width - x).min(MAX_UNSCALED_TILE);
+                on_rect(McBlockRect::from_luma_rect(x, y, w, h))?;
+            }
+        }
+        return Ok(());
+    }
+    let num_planes = if pixel_format.is_monochrome() { 1 } else { 3 };
     let frame = bridge_partition_frame_facts(
         partition,
+        frame_is_intra,
         storage_height / 4,
         storage_width / 4,
-        if has_chroma { 3 } else { 1 },
+        num_planes,
         pixel_format.subsampling_x() != 0,
         pixel_format.subsampling_y() != 0,
     )
     .map_err(|_| DecodeHeaderStateError::InvalidInterPartitionState)?;
-    visit_bridge_partition_leaves(&frame, |r, c, b_size| {
-        motion_compensate_single_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            reference,
-            McBlockRect::from_luma_rect(
-                c * 4,
-                r * 4,
-                b_size.width_samples(),
-                b_size.height_samples(),
-            ),
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-            has_chroma,
-            offset,
-        )
-    })
-    .map_err(|err| match err {
-        GeneralIntraTreeWalkError::Leaf(error) => error,
-        GeneralIntraTreeWalkError::Traversal(_) | GeneralIntraTreeWalkError::MiSize(_) => {
-            DecodeHeaderStateError::InvalidInterPartitionState.into()
-        }
+    visit_bridge_partition_leaves(&frame, &mut |r, c, b_size| {
+        on_rect(McBlockRect::from_luma_rect(
+            c * 4,
+            r * 4,
+            b_size.width_samples(),
+            b_size.height_samples(),
+        ))
     })
 }
 
@@ -262,6 +232,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source),
             partition,
+            false,
             FrameSize::new(10, 14),
             info.visible_luma_rect(),
             1,
@@ -278,6 +249,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source),
             partition,
+            false,
             FrameSize::new(8, 8),
             PlaneRect::new(0, 0, 8, 8)?,
             2,
@@ -287,6 +259,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&bridge),
             partition,
+            false,
             FrameSize::new(8, 8),
             PlaneRect::new(0, 0, 8, 8)?,
             2,
@@ -320,6 +293,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source),
             test_partition(false, false),
+            false,
             FrameSize::new(2, 3),
             PlaneRect::new(0, 0, 2, 3)?,
             11,
@@ -450,6 +424,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source_420),
             test_partition(true, false),
+            false,
             FrameSize::new(320, 280),
             source_420.info().visible_luma_rect(),
             1,
@@ -464,6 +439,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source_10bit_444),
             test_partition(false, true),
+            false,
             FrameSize::new(300, 268),
             source_10bit_444.info().visible_luma_rect(),
             2,
@@ -490,6 +466,7 @@ mod tests {
                 backend,
                 &HeldFrameSamples::Settled(&source_8bit),
                 partition,
+                false,
                 FrameSize::new(320, 280),
                 PlaneRect::new(0, 0, 320, 280)?,
                 3,
@@ -503,6 +480,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source_10bit),
             test_partition(true, false),
+            false,
             FrameSize::new(320, 200),
             PlaneRect::new(0, 0, 320, 200)?,
             4,
@@ -549,6 +527,7 @@ mod tests {
                 backend,
                 &held,
                 partition,
+                false,
                 FrameSize::new(160, 100),
                 target_visible,
                 5,
@@ -566,6 +545,7 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source),
             test_partition(false, false),
+            false,
             FrameSize::new(320, 200),
             PlaneRect::new(0, 0, 320, 200)?,
             6,
@@ -575,12 +555,24 @@ mod tests {
             backend,
             &HeldFrameSamples::Settled(&source),
             test_partition(true, false),
+            false,
+            FrameSize::new(320, 200),
+            PlaneRect::new(0, 0, 320, 200)?,
+            6,
+            ByteOffset::new(0),
+        ))?;
+        let single_pic_sb256 = crate::test_support::with_auto_backend!(backend => reconstruct(
+            backend,
+            &HeldFrameSamples::Settled(&source),
+            test_partition(false, true),
+            true,
             FrameSize::new(320, 200),
             PlaneRect::new(0, 0, 320, 200)?,
             6,
             ByteOffset::new(0),
         ))?;
         assert_ne!(sb64.y(), sb128.y());
+        assert_eq!(single_pic_sb256, sb128);
         Ok(())
     }
 }
