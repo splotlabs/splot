@@ -499,7 +499,7 @@ fn parse_encoded_header(
 
 /// AV2 § 6.17.2 reference scaling bounds: `2 * FrameWidth >= RefFrameWidth`,
 /// `FrameWidth <= 16 * RefFrameWidth`, and the same for height.
-const fn ref_scale_valid(frame: FrameSize, ref_w: u32, ref_h: u32) -> bool {
+pub(super) const fn ref_scale_valid(frame: FrameSize, ref_w: u32, ref_h: u32) -> bool {
     (frame.width as u64) * 2 >= ref_w as u64
         && (frame.height as u64) * 2 >= ref_h as u64
         && (frame.width as u64) <= (ref_w as u64) * 16
@@ -1351,12 +1351,9 @@ pub fn build_tip_output_frame_header(
     })
 }
 
-/// Serializes the TIP OBU of `header`, of its OBU type: the recorded header
-/// bits and `trailing_bits()`.
-///
-/// # Errors
-/// Returns [`EncoderHeaderError`] if the OBU does not serialize.
-pub fn encode_tip_output_frame_obu(
+/// Serializes a frame-header-only OBU (`OBU_REGULAR_TIP`, `OBU_LEADING_TIP`,
+/// or `OBU_BRIDGE_FRAME`): the recorded header bits and `trailing_bits()`.
+pub(super) fn encode_header_only_obu(
     header: &EncodedFrameHeader,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     if header.xlayer.get() > 30 {
@@ -1383,6 +1380,17 @@ pub fn encode_tip_output_frame_obu(
         &payload.into_bytes(),
     )?;
     Ok(w.into_bytes())
+}
+
+/// Serializes the TIP OBU of `header`, of its OBU type: the recorded header
+/// bits and `trailing_bits()`.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] if the OBU does not serialize.
+pub fn encode_tip_output_frame_obu(
+    header: &EncodedFrameHeader,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    encode_header_only_obu(header)
 }
 
 /// Layer placement `(obu_xlayer_id, obu_mlayer_id, obu_tlayer_id)` of a coded
@@ -2080,7 +2088,7 @@ pub(super) fn annexb_obu(
 /// The § 5.18.2 `refresh_frame_flags` of an inter frame: with
 /// `enable_short_refresh_frame_flags`, `has_refresh_frame_flags` and the
 /// `frame_to_refresh` of at most one slot.
-fn write_refresh_frame_flags(
+pub(super) fn write_refresh_frame_flags(
     w: &mut BitWriter,
     seq: &CoreSeqView,
     flags: u32,
