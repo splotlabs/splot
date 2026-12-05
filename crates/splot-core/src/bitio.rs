@@ -22,12 +22,6 @@ pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
     {
         return u64::from_be_bytes(bytes);
     }
-    be_window_tail(data, byte_index)
-}
-
-#[cold]
-#[inline(never)]
-fn be_window_tail(data: &[u8], byte_index: usize) -> u64 {
     let mut window = 0u64;
     let tail = data.get(byte_index..).unwrap_or_default();
     for (offset, &byte) in tail.iter().take(8).enumerate() {
@@ -167,7 +161,7 @@ impl<'a> BitReader<'a> {
             self.bit_pos = (total_bit % 8) as u8;
             return Ok((window >> (64 - total_bit)) as u32 & (u32::MAX >> (32 - n)));
         }
-        let window = be_window_tail(self.data, self.byte_pos);
+        let window = be_window(self.data, self.byte_pos);
         self.advance_checked(n)?;
         Ok((window >> (64 - bit_pos - n)) as u32 & (u32::MAX >> (32 - n)))
     }

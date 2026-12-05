@@ -11,10 +11,10 @@
 use crate::error::SymbolCdfErrorKind;
 use crate::symbol::{
     CDF_COUNT_SHIFT, CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, EC_PROB_SHIFT, MAX_LITERAL_BITS,
-    PROB_INC_U32, RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, floor_log2, trusted_rate,
-    update_cdf, validate_cdf_shape,
+    RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, floor_log2, trusted_rate, update_cdf,
+    validate_cdf_shape,
 };
-use crate::tables::conversion::PARA_ADJUSTMENT_LIST;
+use crate::tables::conversion::{PARA_ADJUSTMENT_LIST, PROB_INC};
 use crate::write::{WriteError, WriteResult};
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1 << 20;
@@ -68,11 +68,17 @@ macro_rules! write_symbol_to_cdf {
 #[must_use]
 #[inline]
 pub fn symbol_split_q12(cdf: &[u16], symbol: usize) -> Option<u32> {
-    let n = cdf.len().wrapping_sub(1);
-    if !(2..=8).contains(&n) || symbol >= n {
+    let n = cdf.len().checked_sub(1)?;
+    let row = PROB_INC.get(n.checked_sub(2)?)?;
+    if symbol >= n {
         return None;
     }
-    Some(split_q12(cdf, n, symbol))
+    let f = if symbol == n - 1 {
+        0
+    } else {
+        CDF_PROB_SCALE.saturating_sub(u32::from(cdf[symbol]))
+    };
+    Some(((f >> EC_PROB_SHIFT) << 4) + row[symbol] as u32)
 }
 
 /// `pp(symbol)` of a row of `n` symbols; `n` must be in `2..=8`.
@@ -83,7 +89,7 @@ fn split_q12<T: CdfStorage>(cdf: &[T], n: usize, symbol: usize) -> u32 {
     } else {
         CDF_PROB_SCALE.saturating_sub(cdf[symbol].to_u32())
     };
-    ((f >> EC_PROB_SHIFT) << 4) + PROB_INC_U32[n - 2][symbol]
+    ((f >> EC_PROB_SHIFT) << 4) + PROB_INC[n - 2][symbol] as u32
 }
 
 #[inline]

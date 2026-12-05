@@ -384,7 +384,14 @@ pub(crate) fn write_tile_params(
     writer.write_flag(params.uniform_spacing)?;
 
     if params.uniform_spacing {
-        let cols_target = uniform_cols_log2_target(input, &grid, sb_col_starts)?;
+        let cols_target = uniform_axis_log2_target(
+            grid.min_log2_tile_cols,
+            grid.max_log2_tile_cols,
+            grid.mi_cols,
+            input.uniform_sb_size,
+            sb_col_starts,
+            "seq_sb_col_starts",
+        )?;
         write_increment_run(
             writer,
             grid.min_log2_tile_cols,
@@ -395,8 +402,14 @@ pub(crate) fn write_tile_params(
         let tile_cols_log2 = tile_log2(1, cols.count);
 
         let min_log2_tile_rows = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
-        let rows_target =
-            uniform_rows_log2_target(input, &grid, min_log2_tile_rows, sb_row_starts)?;
+        let rows_target = uniform_axis_log2_target(
+            min_log2_tile_rows,
+            grid.max_log2_tile_rows,
+            grid.mi_rows,
+            input.uniform_sb_size,
+            sb_row_starts,
+            "seq_sb_row_starts",
+        )?;
         write_increment_run(
             writer,
             min_log2_tile_rows,
@@ -500,56 +513,30 @@ pub(crate) fn explicit_tile_layout(
 /// `1` bit per increment from `start` to `target`, then a terminating `0` when `target`
 /// is below `max` (the parser breaks on a `0` bit; at `max` the loop exits without a bit).
 fn write_increment_run(writer: &mut BitWriter, start: u8, target: u8, max: u8) -> WriteResult<()> {
-    let mut current = start;
-    while current < target {
-        writer.write_bit(1)?;
-        current += 1;
-    }
-    if current < max {
-        writer.write_bit(0)?;
-    }
-    Ok(())
+    writer.write_tu(
+        u32::from(target.saturating_sub(start)),
+        u32::from(max.saturating_sub(start)),
+    )
 }
 
-/// Recovers the column-increment loop target for the uniform branch: the smallest
-/// `tileColsLog2` in `[minLog2TileCols, maxLog2TileCols]` whose `uniform_spacing()` at the
-/// frame `miCols` reproduces the stored `sb_col_starts`. Picking the smallest is the
-/// canonical (shortest-bit) reachable encoding; the parser, reading any longer run that
-/// yielded the same starts, produces an identical model.
-fn uniform_cols_log2_target(
-    input: &TileParamsInput,
-    grid: &TileGrid,
-    sb_col_starts: &[u32],
+/// Recovers the increment-loop target for the uniform branch along one axis: the smallest
+/// `tile*Log2` in `[min_log2, max_log2]` whose `uniform_spacing()` at `mi_size` reproduces
+/// `expected_starts`.
+fn uniform_axis_log2_target(
+    min_log2: u8,
+    max_log2: u8,
+    mi_size: u32,
+    uniform_sb_size: SuperblockSize,
+    expected_starts: &[u32],
+    what: &'static str,
 ) -> WriteResult<u8> {
-    for target in grid.min_log2_tile_cols..=grid.max_log2_tile_cols {
-        let cols = uniform_spacing(target, grid.mi_cols, input.uniform_sb_size);
-        if cols.starts.as_ref() == sb_col_starts {
+    for target in min_log2..=max_log2 {
+        let spacing = uniform_spacing(target, mi_size, uniform_sb_size);
+        if spacing.starts.as_ref() == expected_starts {
             return Ok(target);
         }
     }
-    Err(WriteError::NonCanonicalSequenceValue {
-        what: "seq_sb_col_starts",
-    })
-}
-
-/// Recovers the row-increment loop target for the uniform branch: the smallest
-/// `tileRowsLog2` in `[minLog2TileRows, maxLog2TileRows]` whose `uniform_spacing()`
-/// reproduces the stored `sb_row_starts`.
-fn uniform_rows_log2_target(
-    input: &TileParamsInput,
-    grid: &TileGrid,
-    min_log2_tile_rows: u8,
-    sb_row_starts: &[u32],
-) -> WriteResult<u8> {
-    for target in min_log2_tile_rows..=grid.max_log2_tile_rows {
-        let rows = uniform_spacing(target, grid.mi_rows, input.uniform_sb_size);
-        if rows.starts.as_ref() == sb_row_starts {
-            return Ok(target);
-        }
-    }
-    Err(WriteError::NonCanonicalSequenceValue {
-        what: "seq_sb_row_starts",
-    })
+    Err(WriteError::NonCanonicalSequenceValue { what })
 }
 
 /// Writes the non-uniform column / row `ns()` runs (§ 5.18.7.3), the inverse of the two
@@ -614,11 +601,25 @@ fn check_tile_params_encodable(
     }
 
     if params.uniform_spacing {
-        let cols_target = uniform_cols_log2_target(input, grid, sb_col_starts)?;
+        let cols_target = uniform_axis_log2_target(
+            grid.min_log2_tile_cols,
+            grid.max_log2_tile_cols,
+            grid.mi_cols,
+            input.uniform_sb_size,
+            sb_col_starts,
+            "seq_sb_col_starts",
+        )?;
         let cols = uniform_spacing(cols_target, grid.mi_cols, input.uniform_sb_size);
         let tile_cols_log2 = tile_log2(1, cols.count);
         let min_log2_tile_rows = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
-        let rows_target = uniform_rows_log2_target(input, grid, min_log2_tile_rows, sb_row_starts)?;
+        let rows_target = uniform_axis_log2_target(
+            min_log2_tile_rows,
+            grid.max_log2_tile_rows,
+            grid.mi_rows,
+            input.uniform_sb_size,
+            sb_row_starts,
+            "seq_sb_row_starts",
+        )?;
         let rows = uniform_spacing(rows_target, grid.mi_rows, input.uniform_sb_size);
         if cols.count != params.tile_cols
             || rows.count != params.tile_rows

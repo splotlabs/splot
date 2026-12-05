@@ -362,7 +362,11 @@ impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
         (**self).on_error(event);
     }
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "allows static observer branches to fold away in hot parsers"
+    )]
+    #[inline(always)]
     fn is_noop(&self) -> bool {
         (**self).is_noop()
     }

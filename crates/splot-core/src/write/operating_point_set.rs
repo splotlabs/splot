@@ -60,16 +60,6 @@ const OPS_EMBEDDED_OP_INDEX_BITS: u32 = 3;
 const OPS_INITIAL_DISPLAY_DELAY_BITS: u32 = 4;
 /// `ops_color_description_idc` is `rg(2)`.
 const OPS_COLOR_DESCRIPTION_RG: u32 = 2;
-/// `ops_config_idc` is `f(6)`.
-const OPS_CONFIG_IDC_BITS: u32 = 6;
-/// `ops_aggregate_level_idx` is `f(5)`.
-const OPS_AGGREGATE_LEVEL_BITS: u32 = 5;
-/// `ops_max_interop` is `f(4)`.
-const OPS_MAX_INTEROP_BITS: u32 = 4;
-/// `ops_seq_profile_idc` / `ops_level_idx` are `f(5)`.
-const OPS_PTL_F5: u32 = 5;
-/// `ops_mlayer_count` is `f(3)`.
-const OPS_MLAYER_COUNT_BITS: u32 = 3;
 /// 8-bit color fields (`ops_color_primaries`, `ops_transfer_characteristics`,
 /// `ops_matrix_coefficients`).
 const OPS_COLOR_F8: u32 = 8;
@@ -440,10 +430,13 @@ fn write_global_mlayer_source(
 
 /// Writes `ops_aggregate_info()` (AV2 v1.0.0 § 5.11.1).
 fn write_ops_aggregate_info(body: &mut BitWriter, info: &OpsAggregateInfo) -> WriteResult<()> {
-    body.write_bits_u8(info.config_idc, OPS_CONFIG_IDC_BITS)?;
-    body.write_bits_u8(info.aggregate_level_idx, OPS_AGGREGATE_LEVEL_BITS)?;
-    body.write_flag(info.max_tier_flag)?;
-    body.write_bits_u8(info.max_interop, OPS_MAX_INTEROP_BITS)
+    crate::write::write_aggregate_info_fields(
+        body,
+        info.config_idc,
+        info.aggregate_level_idx,
+        info.max_tier_flag,
+        info.max_interop,
+    )
 }
 
 /// Writes `ops_seq_profile_tier_level_info()` (AV2 v1.0.0 § 5.11.2). `target_xlayer_id`
@@ -452,11 +445,14 @@ fn write_ops_seq_profile_tier_level_info(
     body: &mut BitWriter,
     ptl: &OpsSeqProfileTierLevelInfo,
 ) -> WriteResult<()> {
-    body.write_bits_u8(ptl.seq_profile_idc.get(), OPS_PTL_F5)?;
-    body.write_bits_u8(ptl.level_idx, OPS_PTL_F5)?;
-    body.write_flag(ptl.tier_flag)?;
-    body.write_bits_u8(ptl.mlayer_count, OPS_MLAYER_COUNT_BITS)?;
-    body.write_bits_u8(ptl.reserved_2bits, OPS_RESERVED_2BITS)
+    crate::write::write_seq_ptl_fields(
+        body,
+        ptl.seq_profile_idc.get(),
+        ptl.level_idx,
+        ptl.tier_flag,
+        ptl.mlayer_count,
+        ptl.reserved_2bits,
+    )
 }
 
 /// Writes `ops_decoder_model_info()` (AV2 v1.0.0 § 5.11.3).

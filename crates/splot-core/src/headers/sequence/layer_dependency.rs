@@ -45,6 +45,7 @@ impl MLayerDependencyMap {
     /// Returns `MLayerDependencyMap[curr][reference]`. Ids outside the 3-bit
     /// `obu_mlayer_id` range read as `false`.
     #[must_use]
+    #[inline]
     pub fn depends_on(&self, curr: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
         let r = reference.get();
         r < MAX_NUM_MLAYERS as u8
@@ -113,6 +114,7 @@ impl MLayerPresenceMap {
     /// Returns `MLayerPresenceMap[mlayer][reference]`. Ids outside the 3-bit `obu_mlayer_id`
     /// range read as `false` (no panic).
     #[must_use]
+    #[inline]
     pub fn is_present(&self, mlayer: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
         let r = reference.get();
         r < MAX_NUM_MLAYERS as u8
@@ -182,6 +184,7 @@ impl TLayerDependencyMap {
     /// Returns `TLayerDependencyMap[mlayer][curr][reference]`. Ids outside the
     /// 3-bit `obu_mlayer_id` / 2-bit `obu_tlayer_id` ranges read as `false`.
     #[must_use]
+    #[inline]
     pub fn depends_on(
         &self,
         mlayer: EmbeddedLayerId,

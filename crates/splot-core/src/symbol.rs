@@ -142,7 +142,7 @@ pub(crate) const MAX_LITERAL_BITS: u32 = 32;
 pub(crate) const MAX_CDF_COUNT: i32 = 32;
 /// A const copy of the static table, so per-arity reads fold to immediates
 /// in the crates that instantiate the generic decode.
-pub(crate) const PROB_INC_U32: [[u32; 8]; 7] = [
+const PROB_INC_U32: [[u32; 8]; 7] = [
     [8, 0, 0, 0, 0, 0, 0, 0],
     [10, 5, 0, 0, 0, 0, 0, 0],
     [12, 8, 4, 0, 0, 0, 0, 0],
@@ -1034,7 +1034,14 @@ impl<'a> SymbolDecoder<'a> {
     fn refill(&mut self) {
         let byte_index = usize::try_from(self.fed_bits / 8).unwrap_or(usize::MAX);
         let bit_offset = (self.fed_bits & 7) as u32;
-        let raw = be_window(self.data, byte_index);
+        let bytes = byte_index
+            .checked_add(8)
+            .and_then(|end| self.data.get(byte_index..end))
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok());
+        let raw = match bytes {
+            Some(bytes) => u64::from_be_bytes(bytes),
+            None => be_window(self.data, byte_index),
+        };
         let window = !(raw << bit_offset);
         let buffered = self.buffered.max(0) as u32;
         self.dif |= window >> (16 + buffered);
@@ -1263,8 +1270,9 @@ impl<'a> SymbolDecoder<'a> {
     ) -> Result<Symbol> {
         if self.config.cdf_validation == CdfValidationMode::Validated {
             validate_cdf_shape(cdf).map_err(|kind| self.cdf_error(kind))?;
+        } else {
+            trusted_cdf_shape(cdf).map_err(|kind| self.cdf_error(kind))?;
         }
-        trusted_cdf_shape(cdf).map_err(|kind| self.cdf_error(kind))?;
         let state = cdf[N - 1].to_u32() as u16;
         let rate = trusted_rate::<N>(state);
         self.ensure_buffered(15);
