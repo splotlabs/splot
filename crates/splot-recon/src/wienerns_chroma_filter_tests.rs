@@ -1335,26 +1335,55 @@ fn check_downsample_luma_oracle(backend: splot_core::simd::SimdBackend) {
                         &mut scratch,
                     )
                     .unwrap();
-                    let ctx = luma_context(&window10).unwrap();
-                    let mut luma_oracle = luma_at;
-                    let mut expected_ds = Vec::with_capacity(padded_w * padded_h);
+                    let ctx10 = luma_context(&window10).unwrap();
+                    let mut luma_oracle10 = luma_at;
+                    let mut expected_ds10 = Vec::with_capacity(padded_w * padded_h);
                     for row in 0..padded_h {
                         for col in 0..padded_w {
-                            expected_ds.push(
+                            expected_ds10.push(
                                 get_luma_sample::<u16, _>(
-                                    &ctx,
+                                    &ctx10,
                                     origin_cx + col as isize,
                                     origin_cy + row as isize,
                                     BitDepth::Ten.max_sample(),
-                                    &mut luma_oracle,
+                                    &mut luma_oracle10,
                                 )
                                 .unwrap(),
                             );
                         }
                     }
                     assert_eq!(
-                        ds10, expected_ds,
+                        ds10, expected_ds10,
                         "luma_window 10-bit sub=({sub_x},{sub_y}) w={width} x={x} start={luma_start_x} end={luma_end_x} f={filter_index}"
+                    );
+                    let window8 = params8.luma_window();
+                    let ds8 = wiener_ns_chroma_luma_window_with(
+                        backend,
+                        &window8,
+                        &luma_rows8,
+                        &mut scratch8,
+                    )
+                    .unwrap();
+                    let ctx8 = luma_context(&window8).unwrap();
+                    let mut luma_oracle8 = |lx: isize, ly: isize| luma_at(lx, ly) as u8;
+                    let mut expected_ds8 = Vec::with_capacity(padded_w * padded_h);
+                    for row in 0..padded_h {
+                        for col in 0..padded_w {
+                            expected_ds8.push(
+                                get_luma_sample::<u8, _>(
+                                    &ctx8,
+                                    origin_cx + col as isize,
+                                    origin_cy + row as isize,
+                                    BitDepth::Eight.max_sample(),
+                                    &mut luma_oracle8,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        ds8, expected_ds8,
+                        "luma_window 8-bit sub=({sub_x},{sub_y}) w={width} x={x} start={luma_start_x} end={luma_end_x} f={filter_index}"
                     );
                 }
             }
