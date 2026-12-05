@@ -639,7 +639,7 @@ fn repacked_tu_reserves_buffer_for_next_mini_gop_hidden_frames() -> Result<()> {
         .with_max_tlayer_id(2)
         .with_implicit_output(false);
     let key_steps = planner.plan(1)?;
-    assert_eq!(frames_later_in_unit(&key_steps), ((0, 0), true));
+    assert_eq!(frames_later_in_unit(&key_steps), ((0, 1), true));
     assert_eq!(planner.next_hidden_before_flush(8, false), 3);
     assert_eq!(planner.next_hidden_before_flush(4, true), 2);
     assert_eq!(planner.next_hidden_before_flush(1, true), 1);

@@ -583,6 +583,40 @@ fn explicit_output_temporal_layers_combine_with_switch_repeat_and_short_streams(
             &format!("short sub 0 count={count} mini_gop={mini_gop}"),
         );
     }
+
+    let mut grain_cfg = config(32, 32, BitDepth::Eight, 10, 150);
+    grain_cfg.film_grain = true;
+    grain_cfg.film_grain_update = true;
+    grain_cfg.preset_overrides = [
+        ("max_tlayer_id", "2"),
+        ("implicit_output", "false"),
+        ("mini_gop_size", "4"),
+    ]
+    .into_iter()
+    .map(|(f, v)| (f.to_owned(), v.to_owned()))
+    .collect();
+    let mut grain_enc = Encoder::new(grain_cfg.clone()).unwrap();
+    let mut grain_packets = Vec::new();
+    for i in 0..10u32 {
+        grain_enc.send_frame(panning_frame(&grain_cfg, i)).unwrap();
+        grain_packets.extend(core::iter::from_fn(|| grain_enc.receive_packet().unwrap()));
+    }
+    grain_enc.flush().unwrap();
+    grain_packets.extend(core::iter::from_fn(|| grain_enc.receive_packet().unwrap()));
+    assert_eq!(grain_packets.len(), 10);
+    assert_repacked_tus_conform(&grain_packets, 2);
+    let grain_units: Vec<u8> = grain_packets
+        .iter()
+        .flat_map(|packet| packet.data.clone())
+        .collect();
+    let frame_bytes = 32 * 32 * 3 / 2;
+    assert_eq!(decode(&grain_units).len(), 10 * frame_bytes);
+    let grain_tlayers = output_tlayers(&grain_packets);
+    for n in 0..2 {
+        let sub: Vec<u8> = sub_bitstream(&grain_packets, n).concat();
+        let expected_count = grain_tlayers.iter().filter(|&&l| l <= n).count();
+        assert_eq!(decode(&sub).len(), expected_count * frame_bytes);
+    }
 }
 
 /// Encodes 270 tiny `16x16` frames with `keyint = 300` (widening `OrderHintBits`

@@ -511,15 +511,25 @@ impl Encoder {
                             opens_temporal_unit,
                         }) = self.planner.finish()
                     {
-                        if let Err(error) = self.emit_show_existing(
-                            slot,
-                            order_hint,
-                            ShowExistingFlags {
-                                leading,
-                                opens_temporal_unit,
-                            },
-                            display_index,
-                        ) {
+                        let res = (|| -> Result<()> {
+                            if self.config.film_grain {
+                                let prev = self.last_coded.as_ref().ok_or(Error::Unsupported {
+                                    what: "a show-existing frame without its source frame",
+                                })?;
+                                self.coder.start_grain_wave();
+                                self.coder.prepare_sef_grain(prev, slot, leading)?;
+                            }
+                            self.emit_show_existing(
+                                slot,
+                                order_hint,
+                                ShowExistingFlags {
+                                    leading,
+                                    opens_temporal_unit,
+                                },
+                                display_index,
+                            )
+                        })();
+                        if let Err(error) = res {
                             self.state = State::Failed;
                             self.cancel.check()?;
                             return Err(error);
@@ -739,8 +749,9 @@ impl Encoder {
         } = &mut mini_gop;
         let (frames, first) = (frames.as_slice(), *first);
         let source = |display_index: u64| {
-            usize::try_from(display_index - first)
-                .ok()
+            display_index
+                .checked_sub(first)
+                .and_then(|delta| usize::try_from(delta).ok())
                 .and_then(|index| frames.get(index))
                 .ok_or(Error::Unsupported {
                     what: "a plan outside its mini-GOP",
@@ -771,8 +782,14 @@ impl Encoder {
                         leading,
                         ..
                     } => {
-                        self.coder
-                            .prepare_sef_grain(source(display_index)?, slot, leading)?;
+                        let sef_frame = if display_index + 1 == first
+                            && let Some(prev) = self.last_coded.as_ref()
+                        {
+                            prev
+                        } else {
+                            source(display_index)?
+                        };
+                        self.coder.prepare_sef_grain(sef_frame, slot, leading)?;
                     }
                 }
             }
@@ -1114,17 +1131,23 @@ fn frames_later_in_unit(steps: &[GopStep]) -> ((u64, u64), bool) {
         return (later, false);
     }
     for step in rest {
-        if let GopStep::Code(frame) = step {
-            if frame.show_frame {
+        match *step {
+            GopStep::Code(frame) => {
+                if frame.show_frame {
+                    later.1 += 1;
+                } else {
+                    later.0 += 1;
+                }
+            }
+            GopStep::ShowExisting { .. } => {
                 later.1 += 1;
-            } else {
-                later.0 += 1;
             }
         }
         if step.output().is_some() {
             return (later, false);
         }
     }
+    later.1 += 1;
     (later, true)
 }
 
