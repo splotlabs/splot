@@ -96,6 +96,9 @@ const LARGE_BRU_INACTIVE_FIXTURE: &[u8] = include_bytes!(
 const LOSSLESS_FSC_PALETTE_FIXTURE: &[u8] = include_bytes!(
     "../../../../tests/conformance/vectors/valid/syn-lossless-fsc-palette-64x64.ivf"
 );
+const TIP_SEG_SKIP_GLOBALMV_FIXTURE: &[u8] = include_bytes!(
+    "../../../../tests/conformance/vectors/valid/syn-tip-seg-skip-globalmv-64x64.ivf"
+);
 const EXPECTED_DIGEST: &str = "92c4477c8b50d5646c6ed5351cbb8f4fc04517ba39354a127c306e196fd059af";
 const MONO_EXPECTED_DIGEST: &str =
     "2caad75a3f9a729187deee66d839eacf3a4705e62221cbdd6ece96c022334b6b";
@@ -428,6 +431,30 @@ fn lossless_fsc_palette_matches_expected_output_hash() {
         assert_eq!(
             report.frames[0].hashes[0].digest_hex,
             "f4bdff99de4a459564974b6a63a57490cac3d79fbaa48d36a1389075080d76cf"
+        );
+    }
+}
+
+#[test]
+fn tip_seg_skip_globalmv_matches_expected_output_hashes_at_1_and_8_threads() {
+    let expected = [
+        "d75fb0dc176ee2015cf68eac7e2ad7521ea37dc49a2e0eb6d7bd09982db0ffa4",
+        "7f38da1c7b7915ead73521a22e8dc3549fc217ea9a61a410edee6d3e7ecd04b7",
+        "d077470f012bc5eb32d6762f1b4204e8dcf86ef56624a6c6102b14e878c4b38d",
+    ];
+    for threads in [1usize, 8usize] {
+        let report = context(ThreadCount::from(threads))
+            .decode_hash_report_bytes(TIP_SEG_SKIP_GLOBALMV_FIXTURE, DecodeOptions::default())
+            .unwrap();
+        assert_eq!(report.frames.len(), expected.len(), "threads={threads}");
+        assert_eq!(
+            report
+                .frames
+                .iter()
+                .map(|frame| frame.hashes[0].digest_hex.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "threads={threads}"
         );
     }
 }

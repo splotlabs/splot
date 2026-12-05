@@ -603,7 +603,8 @@ pub(super) fn resolve_inter_block(
         InterMotionSyntax::Single(single) => (
             None,
             [
-                single.mode == SINGLE_MODE_GLOBALMV
+                !single.tip_ref
+                    && single.mode == SINGLE_MODE_GLOBALMV
                     && is_global_mv_candidate(state.core, block.ref_frame0, block.bw4, block.bh4),
                 false,
             ],
@@ -720,12 +721,16 @@ pub(super) fn resolve_single(
     state: &MvResolutionState<'_>,
 ) -> ResolvedInterBlock {
     let mv = if single.mode == SINGLE_MODE_GLOBALMV {
-        global_motion_mv(
-            state.core,
-            block.ref_frame0,
-            block,
-            syntax.precision.mv_precision,
-        )
+        if single.tip_ref {
+            MotionVector::ZERO
+        } else {
+            global_motion_mv(
+                state.core,
+                block.ref_frame0,
+                block,
+                syntax.precision.mv_precision,
+            )
+        }
     } else {
         let stack = single_mv_stack(
             block,
@@ -804,7 +809,11 @@ pub(super) fn single_mode_mv(
     let pred_mv = stack.candidate(usize::from(single.ref_mv_idx));
     match single.mode {
         SINGLE_MODE_GLOBALMV => {
-            global_motion_mv(state.core, block.ref_frame0, block, precision.mv_precision)
+            if single.tip_ref {
+                MotionVector::ZERO
+            } else {
+                global_motion_mv(state.core, block.ref_frame0, block, precision.mv_precision)
+            }
         }
         SINGLE_MODE_NEARMV => pred_mv,
         _ => {

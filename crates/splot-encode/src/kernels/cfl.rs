@@ -4,13 +4,16 @@
 //! One chroma row of luma down-sampled by a § 7.13.5 CfL filter.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase as _, SimdCombine as _, SimdWiden as _, dispatch, i32x8,
-    u16x8,
+    Bytes as _, Level, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
+    dispatch, i32x8, u16x8, u64x2,
 };
+
+use super::{copy_short, low_lanes, pack_low_u16_8, store_last};
 
 const LANES: usize = 8;
 
 /// `Σ weights[r][k] · rows[r][2i + k − 1]` with each column clamped into its row.
+#[cfg(test)]
 fn tap(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usize) -> i32 {
     let mut sum = 0;
     for (row, taps) in rows.iter().zip(weights) {
@@ -32,7 +35,9 @@ pub(crate) fn downsample_scalar(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out:
     }
 }
 
-/// [`downsample_scalar`] in eight lanes where no column clamps.
+/// [`downsample_scalar`] in eight lanes. A group whose columns leave a row
+/// reads them clamped from a copy, and a final group overlaps the one before
+/// it.
 pub(crate) fn downsample_simd(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
     dispatch!(Level::baseline(), simd => downsample_kernel(simd, weights, rows, out));
 }
@@ -44,37 +49,91 @@ fn downsample_kernel<S: Simd>(
     rows: [&[u16]; 3],
     out: &mut [i32],
 ) {
-    let len = rows.iter().map(|row| row.len()).min().unwrap_or(0);
+    let n = out.len();
     let mut i = 0;
-    while i < out.len() {
-        if i == 0 || i + LANES > out.len() || 2 * (i + LANES) > len {
-            out[i] = tap(weights, rows, i);
-            i += 1;
-            continue;
-        }
-        let mut sum = i32x8::splat(simd, 0);
-        for (row, &[left, centre, right]) in rows.iter().zip(weights) {
-            let load = |at: usize| {
-                let lo = u16x8::from_slice(simd, &row[at..at + LANES]);
-                let hi = u16x8::from_slice(simd, &row[at + LANES..at + 2 * LANES]);
-                let wide = |v: u16x8<S>| {
-                    let (lo, hi) = v.widen();
-                    lo.combine(hi).bitcast::<i32x8<S>>()
-                };
-                let (even, odd) = lo.deinterleave(hi);
-                (wide(even), wide(odd))
-            };
-            let (prev, _) = load(2 * i - 1);
-            let (even, odd) = load(2 * i);
-            sum += prev * left + even * centre + odd * right;
-        }
-        sum.store_slice(&mut out[i..i + LANES]);
+    while i + LANES <= n {
+        group_at(simd, weights, rows, i).store_slice(&mut out[i..i + LANES]);
         i += LANES;
     }
+    if n.is_multiple_of(LANES) {
+        return;
+    }
+    if n > LANES {
+        store_last(out, &group_at(simd, weights, rows, n - LANES).into());
+    } else {
+        let lanes: [i32; LANES] = group_at(simd, weights, rows, 0).into();
+        copy_short(out, &lanes[..n]);
+    }
+}
+
+/// The eight outputs from `i`: each row loads 16 luma samples from `2i`,
+/// clamping any columns past its end in registers, deinterleaves once into
+/// `even`/`odd`, and shifts `odd` up by one lane with column `max(2i - 1, 0)`
+/// to form `prev`.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn group_at<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usize) -> i32x8<S> {
+    let base = 2 * i;
+    let wide = |v: u16x8<S>| {
+        let (lo, hi) = v.widen();
+        lo.combine(hi).bitcast::<i32x8<S>>()
+    };
+    let mut sum = i32x8::splat(simd, 0);
+    for (&row, &[left, centre, right]) in rows.iter().zip(weights) {
+        if [left, centre, right] == [0, 0, 0] {
+            continue;
+        }
+        let last_idx = row.len().saturating_sub(1);
+        let left0 = row
+            .get(base.saturating_sub(1).min(last_idx))
+            .copied()
+            .unwrap_or(0);
+        let (lo, hi) = if base + 2 * LANES <= row.len() {
+            (
+                u16x8::from_slice(simd, &row[base..base + LANES]),
+                u16x8::from_slice(simd, &row[base + LANES..base + 2 * LANES]),
+            )
+        } else {
+            let fill = u16x8::splat(simd, row.last().copied().unwrap_or(0));
+            let rem = row.len().saturating_sub(base);
+            if rem >= LANES {
+                let lo = u16x8::from_slice(simd, &row[base..base + LANES]);
+                let hi_rem = rem - LANES;
+                let hi = if hi_rem == 0 {
+                    fill
+                } else {
+                    let keep = u16x8::load_array(simd, low_lanes(hi_rem));
+                    let raw: u16x8<S> =
+                        u64x2::simd_from(simd, pack_low_u16_8(&row[base + LANES..])).bitcast();
+                    (raw & keep) | (fill & !keep)
+                };
+                (lo, hi)
+            } else if rem > 0 {
+                let keep = u16x8::load_array(simd, low_lanes(rem));
+                let raw: u16x8<S> = u64x2::simd_from(simd, pack_low_u16_8(&row[base..])).bitcast();
+                ((raw & keep) | (fill & !keep), fill)
+            } else {
+                (fill, fill)
+            }
+        };
+        let (even, odd) = lo.deinterleave(hi);
+        let [q0, q1]: [u64; 2] = odd.bitcast::<u64x2<S>>().into();
+        let prev: u16x8<S> = u64x2::simd_from(
+            simd,
+            [(q0 << 16) | u64::from(left0), (q1 << 16) | (q0 >> 48)],
+        )
+        .bitcast();
+        sum += wide(prev) * left + wide(even) * centre + wide(odd) * right;
+    }
+    sum
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::{GUARDS, tail_lengths, test_samples};
     use proptest::prelude::*;
     use splot_decode::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
 
@@ -112,5 +171,36 @@ mod tests {
         let mut out = [0; 2];
         downsample_simd(&CFL_FILTERS_420[1], [&[], &at, &below], &mut out);
         assert_eq!(out, [10 + 20 + 20 + 1 + 2 + 2, 20 + 60 + 40 + 2 + 6 + 4]);
+    }
+
+    /// Rows as wide as the chroma row needs, and shorter ones of unequal
+    /// lengths whose right columns clamp.
+    #[test]
+    fn simd_matches_scalar_at_every_tail_length() {
+        let filters = [
+            CFL_FILTERS_420[0],
+            CFL_FILTERS_420[1],
+            CFL_FILTERS_420[2],
+            [[0; 3], CFL_FILTERS_422[1], [0; 3]],
+        ];
+        for bits in [8, 10] {
+            for width in tail_lengths(LANES) {
+                for short in [0, 1, 3, 2 * width] {
+                    let luma = (2 * width).saturating_sub(short);
+                    let (above, at) =
+                        (test_samples(luma, bits, 1), test_samples(luma + 1, bits, 2));
+                    let below = test_samples(luma.saturating_sub(1), bits, 3);
+                    let rows = [above.as_slice(), at.as_slice(), below.as_slice()];
+                    for weights in &filters {
+                        let (mut scalar, mut simd) =
+                            (vec![5; width + GUARDS], vec![5; width + GUARDS]);
+                        downsample_scalar(weights, rows, &mut scalar[..width]);
+                        downsample_simd(weights, rows, &mut simd[..width]);
+                        assert_eq!(simd, scalar, "{bits}-bit, {width}, short {short}");
+                        assert!(simd[width..].iter().all(|&guard| guard == 5));
+                    }
+                }
+            }
+        }
     }
 }

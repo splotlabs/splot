@@ -187,3 +187,87 @@ fn local_intrabc_replays_chroma_partition_padding_in_leaf_order() {
     assert_eq!(ibc.buffers().cur(), (1, 0));
     assert_eq!(ibc.buffers().stored()[1], Some((0, 1)));
 }
+
+/// § 7.12.2.1: a `TIP_FRAME` block whose `YMode` is forced to `GLOBALMV` by
+/// `SEG_LVL_SKIP` or `SEG_LVL_GLOBALMV` (§ 5.20.5) resolves to a zero MV,
+/// carries no global warp model, and does not record `global_mv`. Comparing
+/// `tip_ref = false` against `tip_ref = true` on ref 0 (non-identity RotZoom)
+/// distinguishes the explicit TIP guards from `global_motion_model`'s identity
+/// fallback.
+#[test]
+fn tip_globalmv_resolves_to_zero_mv_without_global_warp() {
+    let core = rotzoom_core();
+    let resolve_case = |ref_frame0: i8, tip_ref: bool| {
+        let block = MvBlockContext {
+            mi_row: 8,
+            mi_col: 8,
+            bw4: 8,
+            bh4: 8,
+            sb_h4: 16,
+            ref_frame0,
+            ref_frame1: None,
+            mi_rows: MI_DIM,
+            mi_cols: MI_DIM,
+        };
+        let single = SingleMotionSyntax {
+            mode: SINGLE_MODE_GLOBALMV,
+            tip_ref,
+            ref_mv_idx: 0,
+            mvd: MotionVector::ZERO,
+            use_temporal_first: false,
+        };
+        let syntax = InterBlockSyntax {
+            motion: InterMotionSyntax::Single(single),
+            interp: ReconInterpolationFilter::EightTapSharp,
+            precision: BlockPrecisionRecord::most_probable(MV_PRECISION_QUARTER_PEL),
+            skip: true,
+            use_amvd: false,
+            tip_size_16x16: tip_ref,
+            blend: mc::CompoundBlend::default(),
+        };
+        let mut grid = NeighbourMvGrid::new_for_tile(0..MI_DIM, 0..MI_DIM).unwrap();
+        let leaf = grid.record_flags(8, 8, 8, 8, syntax.flag_syntax(ref_frame0));
+        let order_hints = [Some(0), Some(2)];
+        let mut state = MvResolutionState {
+            #[cfg(feature = "block-evidence")]
+            evidence: None,
+            grid: &mut grid,
+            ref_mv_bank: &mut None,
+            warp_param_bank: &mut WarpParamBank::new(),
+            ibc_local: None,
+            core: &core,
+            temporal: None,
+            order_hints: OrderHintMvContext::new(1, &order_hints, 0),
+            drl_reorder: DrlReorder::Disabled,
+            max_drl_bits_minus_1: 0,
+            frame_precision: MV_PRECISION_QUARTER_PEL,
+            tile_offset: ByteOffset::new(0),
+            sb_h4: block.sb_h4,
+            mi_rows: MI_DIM,
+            mi_cols: MI_DIM,
+        };
+
+        let resolved = resolve_inter_block(&block, &syntax, leaf, &mut state).unwrap();
+        let stack = single_mv_stack(&block, tip_ref, false, &state, 0);
+        let InterMotionSyntax::Single(ref single) = syntax.motion else {
+            unreachable!("syntax holds single motion");
+        };
+        let single_mv = single_mode_mv(single, &stack, (syntax.precision, false), &block, &state);
+        let (_, _, _, _, global_mv) = grid.published_leaves().next().unwrap();
+        (resolved, single_mv, global_mv)
+    };
+
+    let (regular, regular_single_mv, regular_global_mv) = resolve_case(0, false);
+    assert_ne!(regular.mv[0], MotionVector::ZERO);
+    assert!(regular.warp_params[0].is_some());
+    assert_eq!(regular_single_mv, regular.mv[0]);
+    assert_eq!(regular_global_mv, [true, false]);
+
+    for ref_frame0 in [0, TIP_REF_FRAME] {
+        let (tip, tip_single_mv, tip_global_mv) = resolve_case(ref_frame0, true);
+        assert_eq!(tip.mv, [MotionVector::ZERO, MotionVector::ZERO]);
+        assert_eq!(tip.warp_params, [None, None]);
+        assert_eq!(tip_single_mv, MotionVector::ZERO);
+        assert_eq!(tip_global_mv, [false, false]);
+    }
+}

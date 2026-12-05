@@ -10,7 +10,9 @@
 //! The SIMD form classifies 16 samples at a time in `u16` lanes, as the
 //! decoder does, and adds the lanes to their classes in lane order.
 
-use fearless_simd::{Level, Select as _, Simd, SimdBase as _, SimdInt as _, dispatch, u16x16};
+use fearless_simd::{Bytes as _, Level, Select, Simd, SimdBase as _, dispatch, u16x16, u64x2};
+
+use super::{load_last_u16x8, load_last_u16x16};
 
 /// Edge classes of one tap (`CCSO_INPUT_INTERVAL`).
 pub(crate) const EDGE_CLASSES: usize = 3;
@@ -69,6 +71,7 @@ impl CcsoRow<'_> {
 
 /// The class of `center` and its taps (§ 7.19.1 `ccso_score` with
 /// `edgeClassifier = 0`).
+#[cfg(test)]
 fn class_of<const N: usize>(
     center: u16,
     taps: [u16; 2],
@@ -88,6 +91,7 @@ fn class_of<const N: usize>(
 }
 
 /// Accumulates samples `range` of `row` one at a time.
+#[cfg(test)]
 fn accumulate_samples<const N: usize>(
     row: CcsoRow<'_>,
     range: core::ops::Range<usize>,
@@ -131,6 +135,8 @@ pub(crate) fn accumulate_simd<const N: usize>(
     });
 }
 
+/// [`accumulate_simd`] in groups of 16 samples. A final group adds only the
+/// lanes no earlier group took.
 #[inline]
 fn accumulate_kernel<S: Simd, const N: usize>(
     simd: S,
@@ -140,34 +146,116 @@ fn accumulate_kernel<S: Simd, const N: usize>(
     stats: &mut CcsoStats<N>,
 ) {
     let len = row.len();
-    let q = u16x16::splat(simd, quant_step);
-    let (one, zero) = (u16x16::splat(simd, 1), u16x16::splat(simd, 0));
-    let classify = |tap: u16x16<S>, center: u16x16<S>| {
-        tap.saturating_add(q).simd_ge(center).select(one, zero)
-            + tap.simd_gt(center.saturating_add(q)).select(one, zero)
-    };
-    let load = |samples: &[u16], x: usize| u16x16::from_slice(simd, &samples[x..x + LANES]);
     let mut x = 0;
     while x + LANES <= len {
-        let center = load(row.center, x);
-        let band = (center >> band_shift) & (bands(N) as u16 - 1);
-        let class = (classify(load(row.tap0, x), center) * EDGE_CLASSES as u16
-            + classify(load(row.tap1, x), center))
-            * bands(N) as u16
-            + band;
-        let (source, filtered) = (load(row.source, x), load(row.filtered, x));
-        for ((&class, &source), &filtered) in class.iter().zip(source.iter()).zip(filtered.iter()) {
+        let taps = [
+            u16x16::from_slice(simd, &row.tap0[x..x + LANES]),
+            u16x16::from_slice(simd, &row.tap1[x..x + LANES]),
+        ];
+        let class = classes::<S, _, N>(
+            simd,
+            u16x16::from_slice(simd, &row.center[x..x + LANES]),
+            taps,
+            quant_step,
+            band_shift,
+        );
+        let source = &row.source[x..x + LANES];
+        let filtered = &row.filtered[x..x + LANES];
+        for ((&class, &source), &filtered) in class.iter().zip(source).zip(filtered) {
             stats.sum[usize::from(class)] += i64::from(source) - i64::from(filtered);
             stats.count[usize::from(class)] += 1;
         }
         x += LANES;
     }
-    accumulate_samples(row, x..len, quant_step, band_shift, stats);
+    let fresh = len % LANES;
+    if fresh == 0 {
+        return;
+    }
+    if len <= 8 {
+        let center = load_last_u16x8(simd, &row.center[..len]);
+        let taps = [
+            load_last_u16x8(simd, &row.tap0[..len]),
+            load_last_u16x8(simd, &row.tap1[..len]),
+        ];
+        let words: [u64; 2] = classes::<S, _, N>(simd, center, taps, quant_step, band_shift)
+            .bitcast::<u64x2<S>>()
+            .into();
+        let start = 8 - len;
+        for (i, (&source, &filtered)) in row.source[..len]
+            .iter()
+            .zip(&row.filtered[..len])
+            .enumerate()
+        {
+            let lane = start + i;
+            let word = if lane < 4 { words[0] } else { words[1] };
+            let class = usize::from((word >> ((lane & 3) * 16)) as u16);
+            stats.sum[class] += i64::from(source) - i64::from(filtered);
+            stats.count[class] += 1;
+        }
+        return;
+    }
+    let (center, tap0, tap1) = if len >= LANES {
+        let at = len - LANES;
+        (
+            u16x16::from_slice(simd, &row.center[at..len]),
+            u16x16::from_slice(simd, &row.tap0[at..len]),
+            u16x16::from_slice(simd, &row.tap1[at..len]),
+        )
+    } else {
+        (
+            load_last_u16x16(simd, &row.center[..len]),
+            load_last_u16x16(simd, &row.tap0[..len]),
+            load_last_u16x16(simd, &row.tap1[..len]),
+        )
+    };
+    let class = classes::<S, _, N>(simd, center, [tap0, tap1], quant_step, band_shift);
+    let tail = len - fresh;
+    for ((&class, &source), &filtered) in class.as_array()[LANES - fresh..]
+        .iter()
+        .zip(&row.source[tail..len])
+        .zip(&row.filtered[tail..len])
+    {
+        let class = usize::from(class);
+        stats.sum[class] += i64::from(source) - i64::from(filtered);
+        stats.count[class] += 1;
+    }
+}
+
+/// The § 7.19.1 class of each lane of `center` and its taps.
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn classes<S, V, const N: usize>(
+    simd: S,
+    center: V,
+    taps: [V; 2],
+    quant_step: u16,
+    band_shift: u32,
+) -> V
+where
+    S: Simd,
+    V: fearless_simd::SimdInt<S, Element = u16>
+        + core::ops::Shr<u32, Output = V>
+        + core::ops::BitAnd<u16, Output = V>
+        + core::ops::Mul<u16, Output = V>,
+    V::Mask: Select<V>,
+{
+    let q = V::splat(simd, quant_step);
+    let (one, zero) = (V::splat(simd, 1), V::splat(simd, 0));
+    let classify = |tap: V| {
+        tap.saturating_add(q).simd_ge(center).select(one, zero)
+            + tap.simd_gt(center.saturating_add(q)).select(one, zero)
+    };
+    let band = (center >> band_shift) & (bands(N) as u16 - 1);
+    (classify(taps[0]) * EDGE_CLASSES as u16 + classify(taps[1])) * bands(N) as u16 + band
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{tail_lengths, test_samples};
     use proptest::prelude::*;
 
     fn case() -> impl Strategy<Value = (Vec<[u16; 5]>, u16, u32)> {
@@ -242,5 +330,27 @@ mod tests {
         assert_eq!(stats.sum[class(2, 1)], 6);
         assert_eq!(stats.sum[class(1, 0)], -5);
         assert_eq!(stats.count[class(0, 2)], 1);
+    }
+
+    #[test]
+    fn simd_matches_scalar_at_every_tail_length() {
+        for bits in [8, 10] {
+            for len in tail_lengths(LANES) {
+                let planes: Vec<Vec<u16>> = (0..5)
+                    .map(|seed| test_samples(len + seed as usize, bits, seed))
+                    .collect();
+                let row = CcsoRow {
+                    center: &planes[0],
+                    tap0: &planes[1],
+                    tap1: &planes[2],
+                    source: &planes[3],
+                    filtered: &planes[4],
+                };
+                for quant_step in [0, 16] {
+                    check::<CLASSES>(row, quant_step, bits).unwrap();
+                    check::<BO_CLASSES>(row, quant_step, bits).unwrap();
+                }
+            }
+        }
     }
 }
