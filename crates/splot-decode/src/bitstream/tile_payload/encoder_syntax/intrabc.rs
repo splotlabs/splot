@@ -213,6 +213,11 @@ impl IntraTileSyntax {
                 None => Ok(()),
             };
         };
+        if skip.is_some() && self.leaf_segment_forces_globalmv() {
+            return Err(EncoderSyntaxError::Unsupported(
+                "IntraBC in SEG_LVL_SKIP or SEG_LVL_GLOBALMV segment",
+            ));
+        }
         let ctx = contexts.use_intrabc;
         self.put(
             symbols,
@@ -220,14 +225,6 @@ impl IntraTileSyntax {
             usize::from(skip.is_some()),
         )?;
         match skip {
-            Some(skip) if self.leaf_segment_skip() => {
-                if !skip {
-                    return Err(EncoderSyntaxError::Unsupported(
-                        "non-skipped IntraBC leaf in SEG_LVL_SKIP segment",
-                    ));
-                }
-                Ok(())
-            }
             Some(skip) => {
                 let ctx = contexts.skip;
                 self.put(symbols, TileCdfSelector::Skip { ctx }, usize::from(skip))

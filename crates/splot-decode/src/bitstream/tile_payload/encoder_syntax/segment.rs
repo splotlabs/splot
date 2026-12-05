@@ -77,6 +77,15 @@ impl Segments {
                 "segmentation without segmentation_update_map",
             ));
         }
+        if core
+            .lossless_info
+            .as_ref()
+            .is_some_and(|info| info.has_lossless_segment)
+        {
+            return Err(EncoderSyntaxError::Unsupported(
+                "segmentation with lossless segment",
+            ));
+        }
         let enable_ext_seg = seq.segment.as_ref().is_some_and(|s| s.enable_ext_seg);
         let tq = seq
             .transform_quant_entropy
