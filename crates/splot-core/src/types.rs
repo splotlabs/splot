@@ -39,7 +39,9 @@ impl TemporalLayerId {
 }
 
 /// `obu_mlayer_id`: embedded layer id of an OBU (3 bits; AV2 § 6.2.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct EmbeddedLayerId(u8);
 
 impl EmbeddedLayerId {

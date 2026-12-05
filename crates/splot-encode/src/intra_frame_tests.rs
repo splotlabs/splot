@@ -2241,6 +2241,8 @@ mod crop;
 mod decoder_model;
 #[path = "intra_frame_delta_q_tests.rs"]
 mod delta_q;
+#[path = "intra_frame_embedded_layers_tests.rs"]
+mod embedded_layers;
 #[path = "intra_frame_ext_sdp_tests.rs"]
 mod ext_sdp;
 #[path = "intra_frame_filter_tiles_tests.rs"]

@@ -322,6 +322,10 @@ const TIERS: &[VariantDescription] = &[
     variant("main", &[], "Main tier."),
     variant("high", &[], "High tier."),
 ];
+const FILM_GRAIN_BLOCK_SIZES: &[VariantDescription] = &[
+    variant("16", &[], "16x16 luma blocks."),
+    variant("32", &[], "32x32 luma blocks."),
+];
 const THREADS: ValueShape = ValueShape::Choice(&[
     variant("auto", &[], "Use the host worker count."),
     variant(
@@ -363,6 +367,10 @@ config_options! {
         "The default is the main tier. The high tier needs level 4.0 or above. Absent tries the main tier first.";
     film_grain, Setting, ValueShape::Boolean, "Estimate a grain model from the source.",
         "Lossless coding does not support film grain.";
+    film_grain_block_size, Setting, ValueShape::Choice(FILM_GRAIN_BLOCK_SIZES),
+        "Set the luma block size for film grain synthesis.", "Requires film grain.";
+    film_grain_overlap, Setting, ValueShape::Boolean,
+        "Blend the edges of adjacent film grain blocks.", "Requires film grain.";
     cbr_padding, Setting, ValueShape::Boolean, "Add padding to maintain the target bitrate.", "Requires CBR.";
     tune, Setting, ValueShape::Choice(TUNES), "Select the quality metric.";
     fast_decode, Setting, ValueShape::Boolean, "Apply the fast-decode preset overrides.";
@@ -370,6 +378,8 @@ config_options! {
     single_picture, Setting, ValueShape::Boolean, "Code one key frame as a single-picture stream.";
     decoder_model, Setting, ValueShape::Boolean, "Signal the Annex E decoder model with removal times.",
         "Requires a level other than 31, timing info, CBR or capped CRF with an initial buffer of 1 to 1000 ms, and a keyint up to 511.";
+    embedded_layers, Setting, integer(1, 2, "layers"), "Code embedded quality layers in each temporal unit.",
+        "1 codes a single layer. 2 codes ML0 and an ML1 quality refinement layer with a local LCR and an IOP 1+ profile.";
     first_pass, FirstPass, ValueShape::List(&integer(0, u64::MAX, "bits per frame")),
         "Supply the coded frame sizes from the first pass.", "Only VBR uses these values. An empty list selects one pass.";
 }

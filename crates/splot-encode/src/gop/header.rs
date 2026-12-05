@@ -287,6 +287,7 @@ impl GopFrame {
             tip_hole_fill: true,
             leading: self.leading,
             tlayer: self.tlayer,
+            mlayer: self.mlayer,
             tx: KeyFrameTxParams {
                 grain_seed,
                 plane_delta_q,
@@ -377,6 +378,7 @@ impl GopFrame {
             leading: self.leading,
             switch,
             tlayer: self.tlayer,
+            mlayer: self.mlayer,
         })
     }
 }

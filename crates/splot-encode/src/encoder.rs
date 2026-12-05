@@ -56,7 +56,10 @@ pub(crate) type CodedReference = (
     FrameStart,
     Vec<TileEnd>,
     Vec<Vec<u8>>,
-    splot_core::types::TemporalLayerId,
+    (
+        splot_core::types::EmbeddedLayerId,
+        splot_core::types::TemporalLayerId,
+    ),
 );
 
 /// The output of a [`FrameCoder`] for one frame.
@@ -541,8 +544,12 @@ impl Encoder {
                     .plan(len)?
                     .into_iter()
                     .filter_map(|step| match step {
-                        GopStep::Code(frame) => Some(frame),
-                        GopStep::ShowExisting { .. } => None,
+                        GopStep::Code(frame)
+                            if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
+                        {
+                            Some(frame)
+                        }
+                        _ => None,
                     }),
             );
             remaining -= len;
@@ -782,7 +789,9 @@ impl Encoder {
                         capture.frame(info.map(attempt), coded.trace.take());
                     }
                     self.tu_stats.push(coded_stats);
-                    if let Some(entry) = self.pending_outputs.get_mut(&plan.display_index) {
+                    if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE
+                        && let Some(entry) = self.pending_outputs.get_mut(&plan.display_index)
+                    {
                         entry.1 = coded.frame_type;
                     }
                     self.tu_data.extend(coded.temporal_unit);
@@ -895,6 +904,9 @@ impl Encoder {
         planned
             .iter()
             .map(|(plan, qp)| {
+                if plan.mlayer.get() > 0 {
+                    return None;
+                }
                 crate::temporal_filter::filter_frame(
                     &self.lookahead,
                     &sources,
@@ -909,6 +921,11 @@ impl Encoder {
     }
 
     fn frame_qp(&mut self, gop_frame: &GopFrame) -> Result<u16> {
+        if gop_frame.mlayer.get() > 0 {
+            let base = self.last_qindex.unwrap_or(Config::DEFAULT_QP);
+            let delta = (base / 4).clamp(1, 24);
+            return Ok(base.saturating_sub(delta).max(1));
+        }
         let plan = plan_info(&self.window, gop_frame).ok_or(Error::Unsupported {
             what: "a frame outside its lookahead window",
         })?;
@@ -962,7 +979,11 @@ impl Encoder {
             psnr_v: psnr(source_v, recon_v, bit_depth),
             ssim_y: Some(ssim(source_y, recon_y, luma_width, bit_depth)),
         };
-        self.rate_control.update(&stats);
+        if gop_frame.mlayer == splot_core::types::EmbeddedLayerId::BASE {
+            self.rate_control.update(&stats);
+        } else {
+            self.rate_control.update_show_existing(stats.bits);
+        }
         if let Some(sink) = &mut self.stats_sink {
             sink(&stats);
         }
@@ -972,9 +993,15 @@ impl Encoder {
 
 /// The coding-order planner of `config` with the preset `params`.
 pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
-    let mini_gop_size = match config.rate_control {
-        RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => params.bitrate_mini_gop_size,
-        _ => params.mini_gop_size,
+    let mini_gop_size = if config.embedded_layers > 1 {
+        1
+    } else {
+        match config.rate_control {
+            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => {
+                params.bitrate_mini_gop_size
+            }
+            _ => params.mini_gop_size,
+        }
     };
     let slots = match params.num_ref_frames {
         0 => 8,
@@ -999,7 +1026,8 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
         .with_switch_frames(params.switch_frames, switch_kind)
         .with_implicit_output(params.implicit_output)
         .with_sef_repeat(params.sef_repeat)
-        .with_max_tlayer_id(max_tlayer_id))
+        .with_max_tlayer_id(max_tlayer_id)
+        .with_embedded_layers(config.embedded_layers))
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {

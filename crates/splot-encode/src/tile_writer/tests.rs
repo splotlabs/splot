@@ -118,6 +118,7 @@ impl Case {
                 num_units_in_decoding_tick: None,
                 decoder_model_info: None,
                 max_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+                max_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
                 seq_lcr_id: splot_core::headers::sequence::LcrId::from_bits(0),
             },
             max_level: 12,

@@ -125,6 +125,21 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// [`crate::Config::embedded_layers`] is outside `1..=2`.
+    #[error("embedded_layers {count} is outside 1..=2")]
+    InvalidEmbeddedLayers {
+        /// Requested embedded layer count.
+        count: u8,
+    },
+
+    /// A [`crate::Config::embedded_layers`] configuration asks for a form that
+    /// multi-layer coding does not cover.
+    #[error("embedded layers cannot use {what}")]
+    EmbeddedLayersWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
     /// The rate factor is outside `1..=63`.
     #[error("crf {crf} is outside 1..={max}", max = crate::rate_control::Crf::MAX)]
     InvalidCrf {
@@ -145,6 +160,14 @@ pub enum Error {
     /// [`crate::Config::cbr_padding`] is set without CBR rate control.
     #[error("CBR padding needs CBR rate control")]
     PaddingWithoutCbr,
+
+    /// A film-grain mode setting is non-default while
+    /// [`crate::Config::film_grain`] is off.
+    #[error("{what} needs film grain")]
+    FilmGrainOptionWithoutFilmGrain {
+        /// The film-grain setting that was enabled.
+        what: &'static str,
+    },
 
     /// A bitrate setting is zero or too large.
     #[error("{what} {value} is outside 1..={max}")]

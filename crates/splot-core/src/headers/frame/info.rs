@@ -804,24 +804,27 @@ pub(crate) fn parse_core_body(
     mfh: Option<&MfhFrameView>,
     reference_state: &FrameReferenceStateView<'_>,
 ) -> Result<()> {
-    parse_core_body_in_tlayer(
-        reader,
+    let mut noop = NoopObserver;
+    let mut sr = SyntaxReader::new(reader, &mut noop);
+    parse_core_body_with_reader(
+        &mut sr,
         core,
         seq,
         mfh,
         reference_state,
-        TemporalLayerId::BASE,
+        FrameLayerIds::BASE,
     )
 }
 
-/// [`parse_core_body`] of a frame whose OBU codes `obu_tlayer_id = tlayer` and
-/// `obu_mlayer_id = 0` (§ 5.2.2).
-pub(crate) fn parse_core_body_in_tlayer(
+/// [`parse_core_body`] of a frame whose OBU codes `obu_mlayer_id = mlayer` and
+/// `obu_tlayer_id = tlayer` (§ 5.2.2).
+pub(crate) fn parse_core_body_in_layers(
     reader: &mut BitReader<'_>,
     core: &mut FrameHeaderCore,
     seq: &CoreSeqView,
     mfh: Option<&MfhFrameView>,
     reference_state: &FrameReferenceStateView<'_>,
+    mlayer: EmbeddedLayerId,
     tlayer: TemporalLayerId,
 ) -> Result<()> {
     let mut noop = NoopObserver;
@@ -832,10 +835,7 @@ pub(crate) fn parse_core_body_in_tlayer(
         seq,
         mfh,
         reference_state,
-        FrameLayerIds {
-            tlayer,
-            ..FrameLayerIds::BASE
-        },
+        FrameLayerIds { mlayer, tlayer },
     )
 }
 
