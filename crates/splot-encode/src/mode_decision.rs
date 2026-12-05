@@ -1154,7 +1154,21 @@ impl TrialCoder<'_, '_> {
             self.syntax
                 .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
             cost += motion.bits_cost(sink.bits);
-            let (average, typed) = self.typed_variants(leaf, motion, trial)?;
+            let optflow_blocks = if self.preset.optflow_typed_rank
+                && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
+            {
+                match self.switchable_optflow(leaf, motion, trial)? {
+                    Some((optflow_cost, blocks)) if optflow_cost < cost => {
+                        cost = optflow_cost;
+                        Some(blocks)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (average, typed) =
+                self.typed_variants(leaf, motion, trial, optflow_blocks.as_deref())?;
             if let Some(best) = typed.iter().map(|&(sse, _)| sse).min() {
                 cost = scaled_cost(cost, best, average);
             }
