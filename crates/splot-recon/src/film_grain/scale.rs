@@ -13,7 +13,7 @@ use fearless_simd::{
 use crate::{ReconSample, Result};
 
 use super::{
-    GrainLanes, NoiseParams, PackedScaleLut, ScaleLut, add_noise_vector, last_group,
+    GrainLanes, NoiseParams, PackedScaleLut, ScaleLut, ScaleTable, add_noise_vector, last_group,
     store_last_group, validate_noise_max,
 };
 
@@ -304,40 +304,39 @@ pub(super) fn luma_scale_row<S: Simd, T: ReconSample>(
     lut: &ScaleLut,
 ) {
     splot_core::in_scope!(simd, {
-        if let Some(flat) = lut.flat {
-            let len = scale.len().min(row.len());
-            scale[..len].fill(i16::from(flat));
-            return;
-        }
         let extra_bits = lut.bit_depth - 8;
-        if let Some(packed) = lut.packed.as_ref()
-            && let Some(row) = T::u16_slice(row)
-        {
-            let tables = load_byte_tables(simd, &packed.bytes);
-            map_row_to_i16::<u16, 64>(scale, row, |src, dst| {
-                let idx = load_u16_64(simd, src);
-                store_i16_blocks(
-                    lookup_packed_u16_64(simd, &tables, packed, idx, extra_bits),
-                    dst,
-                );
-            });
-            return;
-        }
-        if let Some(table) = lut.bytes.as_ref() {
-            let tables = load_byte_tables(simd, table);
-            if let Some(row) = T::u8_slice(row) {
-                map_row_to_i16::<u8, 64>(scale, row, |src, dst| {
-                    let vals = lookup_256(simd, &tables, u8x64::load_array_ref(simd, src));
-                    store_i16_blocks(widen_u8_64(simd, vals), dst);
-                });
-                return;
+        match &lut.table {
+            ScaleTable::Flat(flat) => {
+                let len = scale.len().min(row.len());
+                scale[..len].fill(i16::from(*flat));
             }
-            if let Some(row) = T::u16_slice(row) {
-                map_row_to_i16::<u16, 64>(scale, row, |src, dst| {
-                    let idx = load_u16_64(simd, src);
-                    store_i16_blocks(lookup_u16_64(simd, &tables, idx, extra_bits), dst);
-                });
+            ScaleTable::Bytes { table, packed } => {
+                if let Some(row) = T::u8_slice(row) {
+                    let tables = load_byte_tables(simd, table);
+                    map_row_to_i16::<u8, 64>(scale, row, |src, dst| {
+                        let vals = lookup_256(simd, &tables, u8x64::load_array_ref(simd, src));
+                        store_i16_blocks(widen_u8_64(simd, vals), dst);
+                    });
+                } else if let Some(row) = T::u16_slice(row) {
+                    if let Some(packed) = packed.as_ref() {
+                        let tables = load_byte_tables(simd, &packed.bytes);
+                        map_row_to_i16::<u16, 64>(scale, row, |src, dst| {
+                            let idx = load_u16_64(simd, src);
+                            store_i16_blocks(
+                                lookup_packed_u16_64(simd, &tables, packed, idx, extra_bits),
+                                dst,
+                            );
+                        });
+                    } else {
+                        let tables = load_byte_tables(simd, table);
+                        map_row_to_i16::<u16, 64>(scale, row, |src, dst| {
+                            let idx = load_u16_64(simd, src);
+                            store_i16_blocks(lookup_u16_64(simd, &tables, idx, extra_bits), dst);
+                        });
+                    }
+                }
             }
+            ScaleTable::Wide { .. } => {}
         }
     });
 }
@@ -351,11 +350,6 @@ pub(super) fn luma_scale_row<S: Simd, T: ReconSample>(
 #[inline(always)]
 pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16], lut: &ScaleLut) {
     splot_core::in_scope!(simd, {
-        if let Some(flat) = lut.flat {
-            let len = scale.len().min(index.len());
-            scale[..len].fill(i16::from(flat));
-            return;
-        }
         let extra_bits = lut.bit_depth - 8;
         let zero = i16x16::splat(simd, 0);
         let load_clamped = |src: &[i16; 64]| {
@@ -368,23 +362,35 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
                 clamp(&parts[3]),
             ]
         };
-        if let Some(packed) = lut.packed.as_ref() {
-            let tables = load_byte_tables(simd, &packed.bytes);
-            map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
-                let idx = load_clamped(src);
-                store_i16_blocks(
-                    lookup_packed_u16_64(simd, &tables, packed, idx, extra_bits),
-                    dst,
-                );
-            });
-            return;
-        }
-        if let Some(table) = lut.bytes.as_ref() {
-            let tables = load_byte_tables(simd, table);
-            map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
-                let idx = load_clamped(src);
-                store_i16_blocks(lookup_u16_64(simd, &tables, idx, extra_bits), dst);
-            });
+        match &lut.table {
+            ScaleTable::Flat(flat) => {
+                let len = scale.len().min(index.len());
+                scale[..len].fill(i16::from(*flat));
+            }
+            ScaleTable::Bytes {
+                packed: Some(packed),
+                ..
+            } => {
+                let tables = load_byte_tables(simd, &packed.bytes);
+                map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
+                    let idx = load_clamped(src);
+                    store_i16_blocks(
+                        lookup_packed_u16_64(simd, &tables, packed, idx, extra_bits),
+                        dst,
+                    );
+                });
+            }
+            ScaleTable::Bytes {
+                table,
+                packed: None,
+            } => {
+                let tables = load_byte_tables(simd, table);
+                map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
+                    let idx = load_clamped(src);
+                    store_i16_blocks(lookup_u16_64(simd, &tables, idx, extra_bits), dst);
+                });
+            }
+            ScaleTable::Wide { .. } => {}
         }
     });
 }
@@ -426,40 +432,57 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     params: NoiseParams,
 ) -> Result<()> {
     splot_core::in_scope!(simd, {
-        if let Some(flat) = lut.flat {
-            validate_noise_max::<T>(params.max)?;
-            if let Some(row) = T::u8_slice_mut(row) {
-                let params = NoiseParams {
-                    extra_bits: 0,
-                    ..params
-                };
-                add_flat_noise_lanes(simd, row, flat, noise, params);
-            } else if let Some(row) = T::u16_slice_mut(row) {
-                add_flat_noise_lanes(simd, row, flat, noise, params);
+        match &lut.table {
+            ScaleTable::Flat(flat) => {
+                validate_noise_max::<T>(params.max)?;
+                if let Some(row) = T::u8_slice_mut(row) {
+                    let params = NoiseParams {
+                        extra_bits: 0,
+                        ..params
+                    };
+                    add_flat_noise_lanes(simd, row, *flat, noise, params);
+                } else if let Some(row) = T::u16_slice_mut(row) {
+                    add_flat_noise_lanes(simd, row, *flat, noise, params);
+                }
+                Ok(())
             }
-            return Ok(());
-        }
-        if let Some(packed) = lut.packed.as_ref()
-            && let Some(row) = T::u16_slice_mut(row)
-        {
-            validate_noise_max::<u16>(params.max)?;
-            let tables = load_byte_tables(simd, &packed.bytes);
-            map_row_in_place::<u16, 64>(row, noise, |samples, grain| {
-                let orig = load_u16_64(simd, samples);
-                let scale = lookup_packed_u16_64(simd, &tables, packed, orig, params.extra_bits);
-                apply_noise_u16_64(simd, orig, scale, grain, samples, params);
-            });
-            return Ok(());
-        }
-        if let Some(table) = lut.bytes.as_ref() {
-            if let Some(row) = T::u8_slice_mut(row) {
-                return add_luma_noise_u8::<_, false>(simd, row, table, noise, params);
+            ScaleTable::Bytes { table, packed } => {
+                if let Some(row) = T::u8_slice_mut(row) {
+                    add_luma_noise_u8::<_, false>(simd, row, table, noise, params)
+                } else if let Some(row) = T::u16_slice_mut(row) {
+                    if let Some(packed) = packed.as_ref() {
+                        validate_noise_max::<u16>(params.max)?;
+                        let tables = load_byte_tables(simd, &packed.bytes);
+                        map_row_in_place::<u16, 64>(row, noise, |samples, grain| {
+                            let orig = load_u16_64(simd, samples);
+                            let scale = lookup_packed_u16_64(
+                                simd,
+                                &tables,
+                                packed,
+                                orig,
+                                params.extra_bits,
+                            );
+                            apply_noise_u16_64(simd, orig, scale, grain, samples, params);
+                        });
+                        Ok(())
+                    } else {
+                        add_luma_noise_u16::<_, false>(simd, row, table, noise, params)
+                    }
+                } else {
+                    Ok(())
+                }
             }
-            if let Some(row) = T::u16_slice_mut(row) {
-                return add_luma_noise_u16::<_, false>(simd, row, table, noise, params);
-            }
+            ScaleTable::Wide { planes, tail } => add_wide_scale_noise_row(
+                simd,
+                row,
+                None,
+                noise,
+                planes,
+                *tail,
+                lut.bit_depth,
+                params,
+            ),
         }
-        add_wide_scale_noise_row(simd, row, None, noise, lut, params)
     })
 }
 
@@ -662,6 +685,7 @@ fn lookup_i32_64<S: Simd>(simd: S, planes: &[[u8x64<S>; 4]; 4], index: u8x64<S>)
 /// entries leave `0..=255` or whose bit depth exceeds 10.
 #[expect(
     clippy::inline_always,
+    clippy::too_many_arguments,
     reason = "keep 32-bit scaling row in the selected SIMD scope"
 )]
 #[inline(always)]
@@ -670,15 +694,21 @@ pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
     row: &mut [T],
     index: Option<&[i16]>,
     noise: &[i16],
-    lut: &ScaleLut,
+    raw_planes: &[[u8; 256]; 4],
+    tail: i32,
+    bit_depth: u8,
     params: NoiseParams,
 ) -> Result<()> {
     splot_core::in_scope!(simd, {
         validate_noise_max::<T>(params.max)?;
         if let Some(row) = T::u8_slice_mut(row) {
-            add_wide_scale_noise_lanes(simd, row, index, noise, lut, params);
+            add_wide_scale_noise_lanes(
+                simd, row, index, noise, raw_planes, tail, bit_depth, params,
+            );
         } else if let Some(row) = T::u16_slice_mut(row) {
-            add_wide_scale_noise_lanes(simd, row, index, noise, lut, params);
+            add_wide_scale_noise_lanes(
+                simd, row, index, noise, raw_planes, tail, bit_depth, params,
+            );
         }
         Ok(())
     })
@@ -686,6 +716,7 @@ pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
 
 #[expect(
     clippy::inline_always,
+    clippy::too_many_arguments,
     reason = "keep 32-bit scaling loop in the SIMD scope"
 )]
 #[inline(always)]
@@ -694,7 +725,9 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     row: &mut [L],
     index: Option<&[i16]>,
     noise: &[i16],
-    lut: &ScaleLut,
+    raw_planes: &[[u8; 256]; 4],
+    tail: i32,
+    bit_depth: u8,
     params: NoiseParams,
 ) {
     let mut len = row.len().min(noise.len());
@@ -704,14 +737,11 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     if len == 0 {
         return;
     }
-    let Some(raw) = lut.wide_planes.as_ref() else {
-        return;
-    };
     let planes = [
-        load_byte_tables(simd, &raw[0]),
-        load_byte_tables(simd, &raw[1]),
-        load_byte_tables(simd, &raw[2]),
-        load_byte_tables(simd, &raw[3]),
+        load_byte_tables(simd, &raw_planes[0]),
+        load_byte_tables(simd, &raw_planes[1]),
+        load_byte_tables(simd, &raw_planes[2]),
+        load_byte_tables(simd, &raw_planes[3]),
     ];
     let (row, noise) = (&mut row[..len], &noise[..len]);
     let index = index.map(|index| &index[..len]);
@@ -727,16 +757,7 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
         } else {
             tail_idx.as_ref()
         };
-        apply_wide_scale_block(
-            simd,
-            samples,
-            idx,
-            grain,
-            &planes,
-            lut.tail,
-            lut.bit_depth,
-            params,
-        );
+        apply_wide_scale_block(simd, samples, idx, grain, &planes, tail, bit_depth, params);
     });
 }
 

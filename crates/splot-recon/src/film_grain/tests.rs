@@ -503,7 +503,7 @@ fn wide_luma_lookup_matches_the_exact_table() {
                 let params10 = NoiseParams {
                     shift,
                     min: min << 2,
-                    max: max << 2,
+                    max: if max == 255 { 1023 } else { max << 2 },
                     extra_bits: 2,
                 };
                 let expected10: Vec<u16> = initial10
@@ -1076,6 +1076,42 @@ fn kernel_timing_grain() {
             .collect();
         let backward: Vec<_> = forward.iter().map(|&v| -v).collect();
         let noise_rows = [&forward, &backward];
+        let mut model_coarse = [0_i32; SCALING_LUT_LEN];
+        init_scaling_lut(scaling_points_for_plane(model, 0), &mut model_coarse);
+        let mut natural_coarse = [0_i32; SCALING_LUT_LEN];
+        init_scaling_lut(&natural_points, &mut natural_coarse);
+        let reversible_pair =
+            |coarse: &[i32; SCALING_LUT_LEN], samples: &[T]| -> (Vec<i16>, Vec<i16>) {
+                let limit = (max / 2) as i16;
+                let mut fwd = Vec::with_capacity(samples.len());
+                let mut bwd = Vec::with_capacity(samples.len());
+                for (&sample, &grain) in samples.iter().zip(&forward) {
+                    let s0 = i32::from(sample.to_u16());
+                    let sc0 = scale_lut(coarse, s0, depth);
+                    let d0 = round2(sc0 * i32::from(grain), params.shift);
+                    let s1 = (s0 + d0).clamp(params.min, params.max);
+                    let step = s1 - s0;
+                    let sc1 = scale_lut(coarse, s1, depth);
+                    let found = (step != 0 && sc1 > 0)
+                        .then(|| {
+                            let est = -((step << params.shift) / sc1);
+                            (est - 2..=est + 2)
+                                .filter(|&c| c >= i32::from(-limit) && c <= i32::from(limit))
+                                .find(|&c| round2(sc1 * c, params.shift) == -step)
+                        })
+                        .flatten();
+                    if let Some(back) = found {
+                        fwd.push(grain);
+                        bwd.push(back as i16);
+                    } else {
+                        fwd.push(0);
+                        bwd.push(0);
+                    }
+                }
+                (fwd, bwd)
+            };
+        let (fused_fwd, fused_bwd) = reversible_pair(&model_coarse, &row);
+        let (packed_fwd, packed_bwd) = reversible_pair(&natural_coarse, &row);
         let chroma_idx: Vec<i16> = (0..row.len())
             .map(|_| (rng.next() & max as u32) as i16)
             .collect();
@@ -1156,13 +1192,14 @@ fn kernel_timing_grain() {
                 phase ^= 1;
             });
             let mut fused_out = row[..width].to_vec(); // splot-copy-ok: isolated benchmark row
+            let fused_noise = [&fused_fwd[..width], &fused_bwd[..width]];
             let mut fused_phase = 0;
             kernel_timing::measure(&label("luma_fused"), || {
                 add_luma_noise_row(
                     simd,
                     black_box(&mut fused_out),
                     &lut,
-                    noise_rows[fused_phase],
+                    fused_noise[fused_phase],
                     params,
                 )
                 .unwrap();
@@ -1178,13 +1215,14 @@ fn kernel_timing_grain() {
                     );
                 });
                 let mut packed_out = row[..width].to_vec(); // splot-copy-ok: isolated benchmark row
+                let packed_noise = [&packed_fwd[..width], &packed_bwd[..width]];
                 let mut packed_phase = 0;
                 kernel_timing::measure(&label("luma_fused_packed"), || {
                     add_luma_noise_row(
                         simd,
                         black_box(&mut packed_out),
                         &packed_lut,
-                        noise_rows[packed_phase],
+                        packed_noise[packed_phase],
                         params,
                     )
                     .unwrap();

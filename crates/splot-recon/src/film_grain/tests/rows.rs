@@ -18,8 +18,8 @@ use crate::film_grain::scale::{
     luma_scale_row, scale_index_row,
 };
 use crate::film_grain::{
-    ChromaMix, NoiseParams, ScaleLut, add_noise_row, chroma_index_row, init_scaling_lut, round2,
-    scale_lut,
+    ChromaMix, NoiseParams, ScaleLut, ScaleTable, add_noise_row, chroma_index_row,
+    init_scaling_lut, round2, scale_lut,
 };
 
 const GUARD: i16 = 0x5a5a;
@@ -352,13 +352,24 @@ fn point_sets_match<S: Simd>(simd: S) {
         init_scaling_lut(points, &mut coarse);
         for depth in [8_u8, 10] {
             let lut = ScaleLut::from_points(points, depth);
-            assert!(lut.bytes.is_some());
-            assert_eq!(lut.flat.is_some(), set_id <= 1);
+            assert_eq!(matches!(lut.table, ScaleTable::Flat(_)), set_id <= 1);
             if depth > 8 && (set_id == 2 || set_id == 3) {
-                assert!(lut.packed.is_some(), "set {set_id} should pack into 8 bits");
+                assert!(
+                    matches!(
+                        lut.table,
+                        ScaleTable::Bytes {
+                            packed: Some(_),
+                            ..
+                        }
+                    ),
+                    "set {set_id} should pack into 8 bits"
+                );
             }
             if depth > 8 && (set_id == 4 || set_id == 5) {
-                assert!(lut.packed.is_none(), "set {set_id} exceeds 8-bit packing");
+                assert!(
+                    matches!(lut.table, ScaleTable::Bytes { packed: None, .. }),
+                    "set {set_id} exceeds 8-bit packing"
+                );
             }
             let limit = 1_i16 << (depth - 1);
             for len in [0, 1, 15, 16, 23, 31, 32, 33, 63, 64, 65, 100] {
@@ -529,7 +540,9 @@ fn wide_scale_matches<S: Simd>(simd: S) {
     coarse[256] = coarse[255] + 73;
     for depth in [8_u8, 10, 12] {
         let lut = ScaleLut::new(&coarse, depth);
-        assert!(lut.bytes.is_none());
+        let ScaleTable::Wide { planes, tail } = &lut.table else {
+            panic!("expected wide scale table for depth {depth}");
+        };
         let limit = 1_i16 << (depth - 1);
         for len in 0..=140 {
             let shift = 8 + (len as u8 % 4);
@@ -563,15 +576,34 @@ fn wide_scale_matches<S: Simd>(simd: S) {
                 }
                 let idx_opt = with_index.then_some(indices.as_slice());
                 let mut actual = samples.clone(); // splot-copy-ok: kernel row
-                add_wide_scale_noise_row(simd, &mut actual, idx_opt, &noise, &lut, params).unwrap();
+                add_wide_scale_noise_row(
+                    simd,
+                    &mut actual,
+                    idx_opt,
+                    &noise,
+                    planes,
+                    *tail,
+                    lut.bit_depth,
+                    params,
+                )
+                .unwrap();
                 assert_eq!(
                     actual, expected,
                     "wide_scale u16 d={depth} len={len} idx={with_index}"
                 );
                 if depth == 8 {
                     let mut actual8: Vec<u8> = samples.iter().map(|&v| v as u8).collect();
-                    add_wide_scale_noise_row(simd, &mut actual8, idx_opt, &noise, &lut, params)
-                        .unwrap();
+                    add_wide_scale_noise_row(
+                        simd,
+                        &mut actual8,
+                        idx_opt,
+                        &noise,
+                        planes,
+                        *tail,
+                        lut.bit_depth,
+                        params,
+                    )
+                    .unwrap();
                     assert!(
                         actual8
                             .iter()

@@ -100,8 +100,7 @@ pub fn apply_film_grain_into_with<T: ReconSample>(
         let add_luma_noise = |row: &mut [T], lut: &ScaleLut, noise: &[i16], params| {
             #[cfg(target_arch = "x86_64")]
             if let Some(wide) = wide
-                && lut.flat.is_none()
-                && let Some(table) = lut.bytes.as_ref()
+                && let ScaleTable::Bytes { table, .. } = &lut.table
             {
                 if let Some(row) = T::u8_slice_mut(row) {
                     return (wide.luma_grain_u8)(row, table, noise, params);
@@ -430,12 +429,24 @@ fn synthesize<S: Simd, T: ReconSample>(
                     plane_noise.mix,
                     bit_depth,
                 )?;
-                if lut.bytes.is_some() {
-                    let scale = &mut scratch.scale[..plane_width];
-                    scale_index_row(simd, scale, index, lut);
-                    add_noise(output, scale, noise_row, params)?;
-                } else {
-                    add_wide_scale_noise_row(simd, output, Some(index), noise_row, lut, params)?;
+                match &lut.table {
+                    ScaleTable::Flat(_) | ScaleTable::Bytes { .. } => {
+                        let scale = &mut scratch.scale[..plane_width];
+                        scale_index_row(simd, scale, index, lut);
+                        add_noise(output, scale, noise_row, params)?;
+                    }
+                    ScaleTable::Wide { planes, tail } => {
+                        add_wide_scale_noise_row(
+                            simd,
+                            output,
+                            Some(index),
+                            noise_row,
+                            planes,
+                            *tail,
+                            lut.bit_depth,
+                            params,
+                        )?;
+                    }
                 }
             }
         }
@@ -488,20 +499,32 @@ pub(super) struct PackedScaleLut {
     pub(super) s_bits: u8,
 }
 
+/// Exhaustive representation of a plane's `scale_lut` (§ 7.21.7.5).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Bytes is the common 8/10-bit variant and stays inline to avoid per-plane heap allocation"
+)]
+pub(super) enum ScaleTable {
+    /// Constant `0..=255` scale value across the entire plane.
+    Flat(u8),
+    /// Compact 256-byte table (`bit_depth <= 10`, `coarse[256] == coarse[255]`,
+    /// entries in `0..=255`), plus an optional single-lookup packed table for
+    /// 9/10-bit curves whose value and delta spans fit together in 8 bits.
+    Bytes {
+        table: [u8; 256],
+        packed: Option<PackedScaleLut>,
+    },
+    /// Four 256-byte native-endian planes of `coarse[..256]` and `coarse[256]`
+    /// cached once per frame for planes requiring 32-bit scaling.
+    Wide {
+        planes: Box<[[u8; 256]; 4]>,
+        tail: i32,
+    },
+}
+
 /// A plane's `scale_lut` (§ 7.21.7.5) ready for SIMD evaluation.
 struct ScaleLut {
-    /// Constant scale value when `bytes` is present and every entry matches.
-    flat: Option<u8>,
-    /// Single-lookup packed `(scale, delta)` table for 9/10-bit planes.
-    packed: Option<PackedScaleLut>,
-    /// Compact 256-byte table when `bit_depth <= 10`, `coarse[256] == coarse[255]`,
-    /// and every `coarse[0..256]` entry fits in `0..=255`.
-    bytes: Option<[u8; 256]>,
-    /// Four 256-byte native-endian planes of `coarse[..256]` cached once per
-    /// frame when the plane needs 32-bit scaling.
-    wide_planes: Option<[[u8; 256]; 4]>,
-    /// Final coarse entry (`coarse[256]`) for `x == 255` interpolation.
-    tail: i32,
+    table: ScaleTable,
     bit_depth: u8,
 }
 
@@ -525,48 +548,53 @@ impl ScaleLut {
                     Err(_) => false,
                 }
             });
-        let flat = (fits && bytes.iter().all(|&b| b == bytes[0])).then_some(bytes[0]);
-        let packed = (fits && bit_depth > 8 && flat.is_none())
-            .then(|| {
-                let (mut min_s, mut max_s) = (coarse[0], coarse[0]);
-                let (mut min_d, mut max_d) = (i32::MAX, i32::MIN);
-                for x in 0..256 {
-                    let s = coarse[x];
-                    let d = coarse[x + 1] - s;
-                    min_s = min_s.min(s);
-                    max_s = max_s.max(s);
-                    min_d = min_d.min(d);
-                    max_d = max_d.max(d);
-                }
-                let bits = |span: u32| (u32::BITS - span.leading_zeros()) as u8;
-                let s_bits = bits((max_s - min_s) as u32);
-                let d_bits = bits((max_d - min_d) as u32);
-                (s_bits < 8 && s_bits + d_bits <= 8).then(|| {
-                    let packed_bytes = core::array::from_fn(|x| {
-                        let s = (coarse[x] - min_s) as u8;
-                        let d = (coarse[x + 1] - coarse[x] - min_d) as u8;
-                        s | (d << s_bits)
-                    });
-                    PackedScaleLut {
-                        bytes: packed_bytes,
-                        min_s: min_s as i16,
-                        min_d: min_d as i16,
-                        s_bits,
+        let table = if !fits {
+            let planes = Box::new(core::array::from_fn(|byte| {
+                core::array::from_fn(|i| coarse[i].to_ne_bytes()[byte])
+            }));
+            ScaleTable::Wide {
+                planes,
+                tail: coarse[256],
+            }
+        } else if bytes.iter().all(|&b| b == bytes[0]) {
+            ScaleTable::Flat(bytes[0])
+        } else {
+            let packed = (bit_depth > 8)
+                .then(|| {
+                    let (mut min_s, mut max_s) = (coarse[0], coarse[0]);
+                    let (mut min_d, mut max_d) = (i32::MAX, i32::MIN);
+                    for x in 0..256 {
+                        let s = coarse[x];
+                        let d = coarse[x + 1] - s;
+                        min_s = min_s.min(s);
+                        max_s = max_s.max(s);
+                        min_d = min_d.min(d);
+                        max_d = max_d.max(d);
                     }
+                    let bits = |span: u32| (u32::BITS - span.leading_zeros()) as u8;
+                    let s_bits = bits((max_s - min_s) as u32);
+                    let d_bits = bits((max_d - min_d) as u32);
+                    (s_bits < 8 && s_bits + d_bits <= 8).then(|| {
+                        let packed_bytes = core::array::from_fn(|x| {
+                            let s = (coarse[x] - min_s) as u8;
+                            let d = (coarse[x + 1] - coarse[x] - min_d) as u8;
+                            s | (d << s_bits)
+                        });
+                        PackedScaleLut {
+                            bytes: packed_bytes,
+                            min_s: min_s as i16,
+                            min_d: min_d as i16,
+                            s_bits,
+                        }
+                    })
                 })
-            })
-            .flatten();
-        let wide_planes = (!fits).then(|| {
-            core::array::from_fn(|byte| core::array::from_fn(|i| coarse[i].to_ne_bytes()[byte]))
-        });
-        Self {
-            flat,
-            packed,
-            bytes: fits.then_some(bytes),
-            wide_planes,
-            tail: coarse[256],
-            bit_depth,
-        }
+                .flatten();
+            ScaleTable::Bytes {
+                table: bytes,
+                packed,
+            }
+        };
+        Self { table, bit_depth }
     }
 }
 
