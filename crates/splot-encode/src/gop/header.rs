@@ -118,7 +118,10 @@ pub(crate) fn frame_tools(
                 && qindex <= u32::from(preset.eighth_pel_max_qindex),
             preset.mv_prediction,
             preset.interp_filter_search > 0,
-            (preset.tip > 0 && preset.mv_prediction).then_some(TIP_EQUAL_WEIGHT),
+            (preset.tip > 0 && preset.mv_prediction).then_some(TipFrameChoice {
+                weight: TIP_EQUAL_WEIGHT,
+                hole_fill: preset.tip_hole_fill && !preset.tip_hole_fill_choose,
+            }),
             preset.integer_mv,
             match (preset.opfl, preset.opfl_refine_all) {
                 (false, _) => 0,
@@ -132,6 +135,14 @@ pub(crate) fn frame_tools(
         ),
         *tiles,
     )
+}
+
+/// Frame-level TIP parameters: `tip_global_wtd_index` and `allow_tip_hole_fill`
+/// (§ 5.18.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TipFrameChoice {
+    pub(crate) weight: u8,
+    pub(crate) hole_fill: bool,
 }
 
 /// `(qindex, TipGlobalMv, TipInterpFilter, TIP deblocking)` of a
@@ -151,7 +162,7 @@ const REFINE_ALL: u8 = 2;
 const TIP_EQUAL_WEIGHT: u8 = 0;
 
 /// `(tx, compound, (high_precision_mv, use_ref_frame_mvs,
-/// switchable_interp_filter, tip_weight, force_integer_mv,
+/// switchable_interp_filter, tip, force_integer_mv,
 /// opfl_refine_type, warp, global_motion, global_motion_predict,
 /// explicit_refs), tiles)` of [`frame_tools`].
 pub(crate) type FrameTools = (
@@ -161,7 +172,7 @@ pub(crate) type FrameTools = (
         bool,
         bool,
         bool,
-        Option<u8>,
+        Option<TipFrameChoice>,
         bool,
         u8,
         bool,
@@ -484,11 +495,11 @@ impl GopFrame {
     }
 
     /// The header and OBUs of the frame as a `TIP_FRAME_AS_OUTPUT` frame with
-    /// `tip_global_wtd_index` `weight`, the film grain of `film_grain` and the
-    /// chroma of the plane quantizer deltas `plane_delta_q` over
-    /// the reference map `ref_frame_idx` references, after a temporal
-    /// delimiter when the frame opens its temporal unit and the prefix
-    /// `metadata` OBUs; `tip` is its
+    /// `tip` (`tip_global_wtd_index` and `allow_tip_hole_fill`), the film grain
+    /// of `film_grain` and the chroma of the plane quantizer deltas
+    /// `plane_delta_q` over the reference map `ref_frame_idx` references,
+    /// after a temporal delimiter when the frame opens its temporal unit and
+    /// the prefix `metadata` OBUs; `tip_output` is its
     /// `(qindex, TipGlobalMv, TipInterpFilter, TIP deblocking)`, the qindex
     /// coded only with `enable_tip_explicit_qp`.
     pub(crate) fn tip_output_unit(
@@ -496,8 +507,8 @@ impl GopFrame {
         view: &CoreSeqView,
         refs: &EncoderReferences,
         ref_frame_idx: &[u32],
-        (weight, film_grain, plane_delta_q, frame_size): (
-            u8,
+        (tip, film_grain, plane_delta_q, frame_size): (
+            TipFrameChoice,
             Option<FrameFilmGrain>,
             [i8; 3],
             Option<FrameSize>,
@@ -513,8 +524,8 @@ impl GopFrame {
             order_hint: self.order_hint,
             refresh_frame_flags: self.refresh_frame_flags,
             show_frame: self.show_frame,
-            tip_weight: Some(weight),
-            tip_hole_fill: true,
+            tip_weight: Some(tip.weight),
+            tip_hole_fill: tip.hole_fill,
             leading: self.leading,
             tlayer: self.tlayer,
             mlayer: self.mlayer,
@@ -547,11 +558,10 @@ impl GopFrame {
         Ok((header.core, unit))
     }
 
-    /// The inter frame parameters; `tip_hole_fill` is always set here and
-    /// in [`Self::tip_output_unit`], because the sequence flag
-    /// `enable_tip_hole_fill` (`PresetParams::tip_hole_fill`) gates whether
-    /// `allow_tip_hole_fill` is coded. A RAS frame lists the long-term id
-    /// that `refs` holds in its key frame's slot.
+    /// The inter frame parameters; `tip_hole_fill` follows `tip` when the
+    /// sequence enables `enable_tip_hole_fill` (`PresetParams::tip_hole_fill`
+    /// or `PresetParams::tip_hole_fill_choose`). A RAS frame lists the
+    /// long-term id that `refs` holds in its key frame's slot.
     fn inter_params(
         &self,
         refs: &EncoderReferences,
@@ -564,7 +574,7 @@ impl GopFrame {
                 high_precision_mv,
                 use_ref_frame_mvs,
                 switchable_interp_filter,
-                tip_weight,
+                tip,
                 force_integer_mv,
                 opfl_refine_type,
                 warp,
@@ -597,11 +607,11 @@ impl GopFrame {
             use_ref_frame_mvs,
             switchable_interp_filter,
             primary_slot: self.primary_slot,
-            tip_weight,
+            tip_weight: tip.map(|choice| choice.weight),
             tip_global_mv: TipGlobalMv::default(),
             tip_filter: None,
             tip_deblocking: false,
-            tip_hole_fill: true,
+            tip_hole_fill: tip.is_some_and(|choice| choice.hole_fill),
             force_integer_mv,
             opfl_refine_type,
             warp,

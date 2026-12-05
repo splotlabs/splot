@@ -724,6 +724,13 @@ pub struct PresetParams {
     /// `allow_tip_hole_fill = 1`, so the TIP motion field fills its holes
     /// (§ 7.10.3).
     pub tip_hole_fill: bool,
+    /// With `tip`, `enable_tip_hole_fill`: each `TIP_FRAME_AS_REF` frame
+    /// compares TIP luma prediction SSE with `allow_tip_hole_fill` off versus
+    /// on, and each `TIP_FRAME_AS_OUTPUT` frame compares full-plane YUV RD
+    /// cost; sets `allow_tip_hole_fill = 1` only when hole fill strictly
+    /// lowers cost (ties keep off). Takes precedence over
+    /// [`Self::tip_hole_fill`].
+    pub tip_hole_fill_choose: bool,
     /// Optical-flow refinement (`enable_opfl_refine = REFINE_AUTO`): inter
     /// frames with a past and a future reference code `REFINE_SWITCHABLE`,
     /// so compound blocks may code `use_optflow`; others code `REFINE_NONE`.
@@ -1871,6 +1878,8 @@ preset_table! {
         tip_explicit_qp:       [false, false, false, false, false, false, false, false, false, false, false],
         "Allow TIP to fill gaps in projected motion. Requires tip."
         tip_hole_fill:         [false, false, false, false, false, false, false, false, false, false, false],
+        "Choose TIP hole fill per frame by luma SSE (ref) or RD cost (output). Requires tip."
+        tip_hole_fill_choose:  [false, false, false, false, false, false, false, false, false, false, false],
         "Enable optical flow refinement of compound predictions."
         opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Refine all eligible compound predictions. Requires opfl."
