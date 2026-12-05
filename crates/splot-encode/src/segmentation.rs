@@ -14,6 +14,7 @@
 //!   `PresetParams::quant_matrices > 0`.
 
 use splot_core::headers::frame::{EncoderSegmentation, FrameHeaderCore, SegmentQmLevels};
+use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
 use splot_decode::encoder_syntax::{
     EncoderReferences, InterMode, InterModes, InterPrediction, IntraTileSyntax, MotionVector,
@@ -65,7 +66,13 @@ pub(crate) fn configure_frame(
     plan: &GopFrame,
     source: &SourceFrame,
     grid: (usize, usize, usize),
-    (qindex, bit_depth, frame_qm, bru_enabled): (u32, BitDepth, Option<u8>, bool),
+    (qindex, bit_depth, chroma, frame_qm, bru_enabled): (
+        u32,
+        BitDepth,
+        ChromaFormatIdc,
+        Option<u8>,
+        bool,
+    ),
     tools: &mut crate::gop::FrameTools,
 ) -> crate::error::Result<Vec<u8>> {
     let probe = (preset.segmentation == 2
@@ -88,7 +95,7 @@ pub(crate) fn configure_frame(
         plan,
         source,
         grid,
-        (qindex, bit_depth),
+        (qindex, bit_depth, chroma),
         frame_qm,
         probe.as_ref(),
         refs,
@@ -118,7 +125,7 @@ pub(crate) fn plan_frame(
     plan: &GopFrame,
     source: &SourceFrame,
     grid: (usize, usize, usize),
-    (qindex, bit_depth): (u32, BitDepth),
+    (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
     frame_qm_level: Option<u8>,
     probe: Option<&FrameHeaderCore>,
     refs: &EncoderReferences,
@@ -173,7 +180,13 @@ pub(crate) fn plan_frame(
         .collect();
 
     let (skip_mask, globalmv_mask) = if let Some(ref_frame) = skip_ref {
-        assign_static_segments(&mut map, source, &ref_frame, grid, (qindex, bit_depth));
+        assign_static_segments(
+            &mut map,
+            source,
+            &ref_frame,
+            grid,
+            (qindex, bit_depth, chroma),
+        );
         (1u16 << SKIP_SEGMENT, 1u16 << GLOBALMV_SEGMENT)
     } else {
         (0, 0)
@@ -207,9 +220,41 @@ const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {
     if scaled >= bins { bins - 1 } else { scaled }
 }
 
+/// Computes block SAD using the shared SIMD kernel (`EncoderKernels::sad`).
+/// Returns `None` if the region is not a valid power-of-two `BlockDims` or
+/// falls outside `src`/`ref_plane`.
+#[cold]
+#[inline(never)]
+fn plane_sad(
+    src: &[u16],
+    src_stride: usize,
+    ref_plane: splot_recon::PlaneRef<'_, u16>,
+    (x0, y0, w, h): (usize, usize, usize, usize),
+) -> Option<u64> {
+    let dims = crate::kernels::BlockDims::new(w, h).ok()?;
+    let rect = ref_plane.visible_rect();
+    let ref_stride = ref_plane.stride_samples();
+    let src_start = y0.checked_mul(src_stride)?.checked_add(x0)?;
+    let src_need = (h - 1).checked_mul(src_stride)?.checked_add(w)?;
+    let src_slice = src.get(src_start..src_start.checked_add(src_need)?)?;
+    let ref_start = rect
+        .y()
+        .checked_add(y0)?
+        .checked_mul(ref_stride)?
+        .checked_add(rect.x().checked_add(x0)?)?;
+    let ref_need = (h - 1).checked_mul(ref_stride)?.checked_add(w)?;
+    let ref_slice = ref_plane
+        .samples()
+        .get(ref_start..ref_start.checked_add(ref_need)?)?;
+    Some(u64::from(
+        crate::kernels::kernels().sad(src_slice, src_stride, ref_slice, ref_stride, dims),
+    ))
+}
+
 /// Assigns static / low-SAD superblocks on an inter frame to
 /// [`SKIP_SEGMENT`] (`SEG_LVL_SKIP`) or [`GLOBALMV_SEGMENT`]
-/// (`SEG_LVL_GLOBALMV`) based on luma SAD against `skip_segment_ref`.
+/// (`SEG_LVL_GLOBALMV`) based on luma and chroma SAD against
+/// `skip_segment_ref`.
 #[cold]
 #[inline(never)]
 fn assign_static_segments(
@@ -217,30 +262,27 @@ fn assign_static_segments(
     source: &SourceFrame,
     ref_frame: &splot_recon::SharedFrame<u16>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
-    (qindex, bit_depth): (u32, BitDepth),
+    (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
 ) {
     let frame_ref = ref_frame.as_frame_ref();
     let Some(ref_y) = frame_ref.plane(PlaneId::Y) else {
         return;
     };
-    let src_size = source.plane_sizes()[0];
-    let (width, height) = (src_size.width(), src_size.height());
+    let src_sizes = source.plane_sizes();
+    let src_planes = source.planes();
+    let (width, height) = (src_sizes[0].width(), src_sizes[0].height());
     let vis = ref_y.visible_size();
     if vis.width() < width || vis.height() < height {
         return;
     }
-    let rect = ref_y.visible_rect();
-    let ref_stride = ref_y.stride_samples();
-    let ref_samples = ref_y.samples();
-    let src_y = &source.planes()[0];
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
     let q8 = (qindex >> shift).max(1);
     let skip_thresh = u64::from((q8 / 12).max(2));
     let globalmv_thresh = u64::from((q8 / 6).max(4));
-
+    let (sub_x_flag, sub_y_flag) = chroma.subsampling();
+    let (sub_x, sub_y) = (usize::from(sub_x_flag), usize::from(sub_y_flag));
+    let has_chroma = !chroma.is_monochrome() && src_planes.len() >= 3;
     let chroma_planes = [(PlaneId::U, 1usize), (PlaneId::V, 2usize)];
-    let src_sizes = source.plane_sizes();
-    let src_planes = source.planes();
 
     for sb_row in 0..sb_rows {
         let y0 = sb_row * sb_size;
@@ -248,26 +290,19 @@ fn assign_static_segments(
         for sb_col in 0..sb_cols {
             let x0 = sb_col * sb_size;
             let x1 = (x0 + sb_size).min(width);
-            let pixels = ((y1 - y0) * (x1 - x0)) as u64;
+            let (bw, bh) = (x1 - x0, y1 - y0);
+            let pixels = (bw * bh) as u64;
             if pixels == 0 {
                 continue;
             }
-            let mut sad = 0u64;
-            for y in y0..y1 {
-                let ref_start = (rect.y() + y) * ref_stride + rect.x() + x0;
-                let Some(ref_slice) = ref_samples.get(ref_start..ref_start + (x1 - x0)) else {
-                    return;
-                };
-                let src_row = &src_y[y * width + x0..y * width + x1];
-                for (&s, &r) in src_row.iter().zip(ref_slice) {
-                    sad += u64::from(s.abs_diff(r));
-                }
-            }
+            let Some(sad) = plane_sad(&src_planes[0], width, ref_y, (x0, y0, bw, bh)) else {
+                continue;
+            };
             let sad_8 = sad >> shift;
             let mut allow_skip =
                 sad == 0 || sad_8.saturating_mul(2) <= pixels.saturating_mul(skip_thresh);
             let mut allow_globalmv = allow_skip || sad_8 <= pixels.saturating_mul(globalmv_thresh);
-            if allow_globalmv && src_planes.len() >= 3 {
+            if allow_globalmv && has_chroma {
                 for (plane_id, plane_idx) in chroma_planes {
                     let Some(ref_c) = frame_ref.plane(plane_id) else {
                         continue;
@@ -281,31 +316,22 @@ fn assign_static_segments(
                     if c_vis.width() < cw || c_vis.height() < ch {
                         return;
                     }
-                    let sub_x = usize::from(cw * 2 <= width);
-                    let sub_y = usize::from(ch * 2 <= height);
                     let cx0 = x0 >> sub_x;
                     let cx1 = x1.div_ceil(1 << sub_x).min(cw);
                     let cy0 = y0 >> sub_y;
                     let cy1 = y1.div_ceil(1 << sub_y).min(ch);
-                    let c_pixels = ((cy1 - cy0) * (cx1 - cx0)) as u64;
+                    let (cbw, cbh) = (cx1.saturating_sub(cx0), cy1.saturating_sub(cy0));
+                    let c_pixels = (cbw * cbh) as u64;
                     if c_pixels == 0 {
                         continue;
                     }
-                    let c_rect = ref_c.visible_rect();
-                    let c_stride = ref_c.stride_samples();
-                    let c_ref = ref_c.samples();
-                    let c_src = &src_planes[plane_idx];
-                    let mut c_sad = 0u64;
-                    for y in cy0..cy1 {
-                        let ref_start = (c_rect.y() + y) * c_stride + c_rect.x() + cx0;
-                        let Some(ref_slice) = c_ref.get(ref_start..ref_start + (cx1 - cx0)) else {
-                            return;
-                        };
-                        let src_row = &c_src[y * cw + cx0..y * cw + cx1];
-                        for (&s, &r) in src_row.iter().zip(ref_slice) {
-                            c_sad += u64::from(s.abs_diff(r));
-                        }
-                    }
+                    let Some(c_sad) =
+                        plane_sad(&src_planes[plane_idx], cw, ref_c, (cx0, cy0, cbw, cbh))
+                    else {
+                        allow_skip = false;
+                        allow_globalmv = false;
+                        break;
+                    };
                     let c_sad_8 = c_sad >> shift;
                     allow_skip &= c_sad == 0
                         || c_sad_8.saturating_mul(2) <= c_pixels.saturating_mul(skip_thresh);

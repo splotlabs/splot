@@ -365,6 +365,21 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
             what: "segmentation"
         })
     ));
+    assert!(
+        build_key_frame_header(
+            &view16,
+            100,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                segmentation: Some(all_lossless_seg),
+                delta_q_res: Some(0),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .is_ok()
+    );
 
     let valid_qm = SegmentQmLevels {
         count: 2,

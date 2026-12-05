@@ -1540,6 +1540,7 @@ pub(super) fn write_quant_and_filters(
     if !lossless
         && seg_params.segmentation_enabled
         && deltas_non_positive
+        && tx.delta_q_res.is_none()
         && (0..max_segments).all(|seg_id| {
             get_qindex_ignore_delta_q(&seq.quant, base_q_idx, &seg_params, seg_id) == 0
         })

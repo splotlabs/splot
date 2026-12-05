@@ -1015,7 +1015,13 @@ impl IntraFrameCoder {
                 plan,
                 source,
                 self.superblock_grid(plan, source),
-                (qindex, self.bit_depth, frame_qm, self.params.tools.bru),
+                (
+                    qindex,
+                    self.bit_depth,
+                    self.sequence.general.chroma_format_idc,
+                    frame_qm,
+                    self.params.tools.bru,
+                ),
                 &mut tools,
             )?
         } else {

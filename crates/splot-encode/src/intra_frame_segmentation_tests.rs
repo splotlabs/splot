@@ -359,6 +359,7 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
     );
 
     let mut cfg = config(128, 128, BitDepth::Eight, 6, 120);
+    cfg.threads = splot_parallel::ThreadCount::from(1usize);
     cfg.preset_overrides
         .push(("segmentation".into(), "2".into()));
     let mut coder = IntraFrameCoder::new(&cfg).unwrap();
