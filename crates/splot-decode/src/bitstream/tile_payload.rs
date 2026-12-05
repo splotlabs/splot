@@ -126,7 +126,7 @@ pub(crate) use partition_traversal::tests::make_work_unit_at as make_test_work_u
 pub(crate) use partition_traversal::{
     ChromaRefGeometry, DecodeBlockFrontier, DecodeBlockPart, DecodedLeafPublication,
     GeneralIntraLeafMode, GeneralIntraPartitionTreeOutput, GeneralIntraTreeWalkError, LeafDecoder,
-    LeafNeighbours, TileTraversalStorage,
+    LeafNeighbours, TileTraversalStorage, visit_bridge_partition_leaves,
 };
 pub(crate) use partition_traversal::{
     TilePartitionTraversalError, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
@@ -135,6 +135,7 @@ pub(crate) use partition_traversal::{
 pub(crate) use test_support::encode_symbol_sequence;
 pub(crate) use tile_frontier::{
     GeneralIntraMultiblockCursor, GeneralIntraMultiblockError, TilePartitionFrontierError,
+    bridge_partition_frame_facts,
 };
 
 #[derive(Clone, Debug)]

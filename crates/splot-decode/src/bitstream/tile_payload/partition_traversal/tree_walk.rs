@@ -719,6 +719,72 @@ impl TreeWalker<SymbolDecoder<'_>> {
     }
 }
 
+/// Visits every leaf block `(r, c, b_size)` of an all-`BRU_INACTIVE` bridge
+/// frame (AV2 § 5.20.2.1, § 5.20.3.1, § 5.20.5.2), applying boundary-implied
+/// splits on frame edges and `PARTITION_NONE` inside the frame.
+pub(crate) fn visit_bridge_partition_leaves<E>(
+    frame: &TilePartitionFrameFacts,
+    mut on_leaf: impl FnMut(usize, usize, BlockSize) -> Result<(), E>,
+) -> Result<(), GeneralIntraTreeWalkError<E>> {
+    let sb_size = frame.sb_size;
+    let sb_size4 = sb_size.num_4x4_wide();
+    let mut memo = PartitionDecisionMemo::default();
+    for sb_r in (0..frame.mi_rows).step_by(sb_size4) {
+        for sb_c in (0..frame.mi_cols).step_by(sb_size4) {
+            if sb_r + sb_size4 <= frame.mi_rows && sb_c + sb_size4 <= frame.mi_cols {
+                on_leaf(sb_r, sb_c, sb_size).map_err(GeneralIntraTreeWalkError::Leaf)?;
+            } else {
+                let root = TilePartitionCall::root(sb_r, sb_c, sb_size, ROOT_HAS_CHROMA);
+                visit_bridge_partition_node(
+                    frame,
+                    &mut memo,
+                    root,
+                    root.own_chroma_ref(),
+                    &mut on_leaf,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn visit_bridge_partition_node<E>(
+    frame: &TilePartitionFrameFacts,
+    memo: &mut PartitionDecisionMemo,
+    call: TilePartitionCall,
+    chroma_ref: ChromaRefGeometry,
+    on_leaf: &mut impl FnMut(usize, usize, BlockSize) -> Result<(), E>,
+) -> Result<(), GeneralIntraTreeWalkError<E>> {
+    if !call_in_frame(frame, call) {
+        return Ok(());
+    }
+    let facts = memo.facts_at(
+        call.b_size,
+        call.tree_type,
+        usize::from(call.flags),
+        Some([frame.mi_rows - call.r(), frame.mi_cols - call.c()]),
+        || partition_allowed_input(call, frame, None),
+    )?;
+    let partition = facts.unread_partition().unwrap_or(PartitionType::None);
+    if partition == PartitionType::None {
+        return on_leaf(call.r(), call.c(), call.b_size).map_err(GeneralIntraTreeWalkError::Leaf);
+    }
+    let sub_size = valid_subsize(partition, call.b_size)?;
+    let chroma_offset = updated_chroma_offset(call, partition, sub_size, frame);
+    let mut sink = |child: TilePartitionCall, inherited: ChromaRefGeometry| {
+        visit_bridge_partition_node(frame, memo, child, inherited, on_leaf)
+    };
+    child_calls_into(
+        &mut sink,
+        call,
+        chroma_ref,
+        partition,
+        sub_size,
+        frame,
+        chroma_offset,
+    )
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GeneralIntraTreeWalkError<E = !> {
     #[error("partition tree walk traversal failed: {0}")]

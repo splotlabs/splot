@@ -4,21 +4,28 @@
 //! Deterministic bridge-frame reconstruction (AV2 § 5.20.5.2).
 
 use splot_core::headers::frame::FrameSize;
+use splot_core::headers::sequence::SequencePartitionConfig;
 use splot_core::span::ByteOffset;
 use splot_recon::{
     CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo,
     InterpolationFilter, OutputIndex, PlaneRect, PlaneSize, ReconSample,
 };
 
-use crate::error::Result;
+use crate::bitstream::tile_payload::{
+    GeneralIntraTreeWalkError, bridge_partition_frame_facts, visit_bridge_partition_leaves,
+};
+use crate::error::{DecodeHeaderStateError, Result};
 
 use super::MotionVector;
 use super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
 use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
-use super::reference::HeldFrameSamples;
+use super::reference::{HeldFrameSamples, ReferenceSamples};
 
-/// Reconstructs an `OBU_BRIDGE_FRAME` from its sole reference.
+/// Maximum luma tile side accepted by `splot-recon` subpel MC (AV2 max superblock side).
+const MAX_UNSCALED_TILE: usize = 256;
+
+/// Reconstructs an `OBU_BRIDGE_FRAME` or `bru_inactive = 1` frame from its sole reference.
 ///
 /// AV2 § 5.20.2.1 forces `bru_mode = BRU_INACTIVE`; § 5.20.5.2 then fixes every
 /// block to reference 0, zero motion vector, skip, and `EIGHTTAP_SHARP`. With bridge
@@ -27,6 +34,7 @@ use super::reference::HeldFrameSamples;
 pub(crate) fn reconstruct<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     held: &HeldFrameSamples<'_, T>,
+    partition: SequencePartitionConfig,
     frame_size: FrameSize,
     visible: PlaneRect,
     output_index: u64,
@@ -69,17 +77,109 @@ pub(crate) fn reconstruct<T: ReconSample>(
     .with_storage_luma_size(PlaneSize::new(storage_width, storage_height)?)?;
     let mut workspace =
         CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?; // the § 7.23 copy below covers the whole frame rect
-    motion_compensate_single_block_into(
-        backend,
-        &mut CurrentFrameSurface::Frame(&mut workspace),
-        reference,
-        McBlockRect::from_luma_rect(0, 0, storage_width, storage_height),
-        MotionVector::ZERO,
-        InterpolationFilter::EightTapSharp,
-        !reference_info.pixel_format().is_monochrome(),
-        offset,
-    )?;
+    let has_chroma = !reference_info.pixel_format().is_monochrome();
+    if !scalings[0].is_scaled() {
+        reconstruct_unscaled(
+            backend,
+            &mut workspace,
+            reference,
+            storage_width,
+            storage_height,
+            has_chroma,
+            offset,
+        )?;
+    } else {
+        reconstruct_scaled(
+            backend,
+            &mut workspace,
+            reference,
+            partition,
+            storage_width,
+            storage_height,
+            has_chroma,
+            offset,
+        )?;
+    }
     Ok(workspace.freeze()?)
+}
+
+/// Tiles an unscaled bridge or `bru_inactive = 1` frame into `<= 256x256` chunks
+/// (AV2 § 7.2 / § 7.13.3.17: unit scale with zero MV has zero fractional phase).
+fn reconstruct_unscaled<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    workspace: &mut CurrentFrameWorkspace<T>,
+    reference: ReferenceSamples<'_, T>,
+    storage_width: usize,
+    storage_height: usize,
+    has_chroma: bool,
+    offset: ByteOffset,
+) -> Result<()> {
+    for y in (0..storage_height).step_by(MAX_UNSCALED_TILE) {
+        let h = (storage_height - y).min(MAX_UNSCALED_TILE);
+        for x in (0..storage_width).step_by(MAX_UNSCALED_TILE) {
+            let w = (storage_width - x).min(MAX_UNSCALED_TILE);
+            motion_compensate_single_block_into(
+                backend,
+                &mut CurrentFrameSurface::Frame(workspace),
+                reference,
+                McBlockRect::from_luma_rect(x, y, w, h),
+                MotionVector::ZERO,
+                InterpolationFilter::EightTapSharp,
+                has_chroma,
+                offset,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Reconstructs a scaled `OBU_BRIDGE_FRAME` over its normative AV2 § 5.20.2.1 /
+/// § 5.20.3.1 superblock and boundary-implied partition leaves so each block's
+/// § 7.13.3.17 scaled origin and § 7.13.3.18 tap selection match the specification.
+#[expect(clippy::too_many_arguments)]
+fn reconstruct_scaled<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    workspace: &mut CurrentFrameWorkspace<T>,
+    reference: ReferenceSamples<'_, T>,
+    partition: SequencePartitionConfig,
+    storage_width: usize,
+    storage_height: usize,
+    has_chroma: bool,
+    offset: ByteOffset,
+) -> Result<()> {
+    let pixel_format = workspace.info().pixel_format();
+    let frame = bridge_partition_frame_facts(
+        partition,
+        storage_height / 4,
+        storage_width / 4,
+        if has_chroma { 3 } else { 1 },
+        pixel_format.subsampling_x() != 0,
+        pixel_format.subsampling_y() != 0,
+    )
+    .map_err(|_| DecodeHeaderStateError::InvalidInterPartitionState)?;
+    visit_bridge_partition_leaves(&frame, |r, c, b_size| {
+        motion_compensate_single_block_into(
+            backend,
+            &mut CurrentFrameSurface::Frame(workspace),
+            reference,
+            McBlockRect::from_luma_rect(
+                c * 4,
+                r * 4,
+                b_size.width_samples(),
+                b_size.height_samples(),
+            ),
+            MotionVector::ZERO,
+            InterpolationFilter::EightTapSharp,
+            has_chroma,
+            offset,
+        )
+    })
+    .map_err(|err| match err {
+        GeneralIntraTreeWalkError::Leaf(error) => error,
+        GeneralIntraTreeWalkError::Traversal(_) | GeneralIntraTreeWalkError::MiSize(_) => {
+            DecodeHeaderStateError::InvalidInterPartitionState.into()
+        }
+    })
 }
 
 /// Builds the § 7.2 / § 7.23 saved motion field for bridge and `bru_inactive`
@@ -122,6 +222,19 @@ mod tests {
     use super::*;
     use splot_recon::{BitDepth, FramePlanes, PixelFormat, Plane, PlaneId};
 
+    fn test_partition(sb128: bool, sb256: bool) -> SequencePartitionConfig {
+        SequencePartitionConfig {
+            use_256x256_superblock: sb256,
+            use_128x128_superblock: sb128 && !sb256,
+            enable_sdp: false,
+            enable_extended_sdp: false,
+            enable_ext_partitions: true,
+            enable_uneven_4way_partitions: false,
+            reduce_pb_aspect_ratio: false,
+            max_pb_aspect_ratio: 8,
+        }
+    }
+
     #[test]
     fn bridge_reconstruction_preserves_mi_padding_for_later_references() -> Result<()> {
         let info = DecodedFrameInfo::new(
@@ -144,9 +257,11 @@ mod tests {
             )?;
         }
         let source = source.freeze()?;
+        let partition = test_partition(true, false);
         let bridge = crate::test_support::with_auto_backend!(backend => reconstruct(
             backend,
             &HeldFrameSamples::Settled(&source),
+            partition,
             FrameSize::new(10, 14),
             info.visible_luma_rect(),
             1,
@@ -162,6 +277,7 @@ mod tests {
         let from_source = crate::test_support::with_auto_backend!(backend => reconstruct(
             backend,
             &HeldFrameSamples::Settled(&source),
+            partition,
             FrameSize::new(8, 8),
             PlaneRect::new(0, 0, 8, 8)?,
             2,
@@ -170,6 +286,7 @@ mod tests {
         let from_bridge = crate::test_support::with_auto_backend!(backend => reconstruct(
             backend,
             &HeldFrameSamples::Settled(&bridge),
+            partition,
             FrameSize::new(8, 8),
             PlaneRect::new(0, 0, 8, 8)?,
             2,
@@ -202,6 +319,7 @@ mod tests {
         let bridge = crate::test_support::with_auto_backend!(backend => reconstruct(
             backend,
             &HeldFrameSamples::Settled(&source),
+            test_partition(false, false),
             FrameSize::new(2, 3),
             PlaneRect::new(0, 0, 2, 3)?,
             11,
@@ -228,5 +346,241 @@ mod tests {
                 assert_eq!(field.stored_cell(y8, x8), Some([1, 0, 0, 1, 0, 0]));
             }
         }
+    }
+
+    fn patterned_frame_u8(
+        width: usize,
+        height: usize,
+        pixel_format: PixelFormat,
+    ) -> Result<DecodedFrame<u8>> {
+        let storage_w = width.next_multiple_of(8);
+        let storage_h = height.next_multiple_of(8);
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Eight,
+            pixel_format,
+            PlaneSize::new(width, height)?,
+            PlaneRect::new(0, 0, width, height)?,
+        )?
+        .with_storage_luma_size(PlaneSize::new(storage_w, storage_h)?)?;
+        let mut ws = CurrentFrameWorkspace::new(info, 0u8)?;
+        let sub_x = usize::from(pixel_format.subsampling_x());
+        let sub_y = usize::from(pixel_format.subsampling_y());
+        let planes: &[(PlaneId, usize, usize)] = if pixel_format.is_monochrome() {
+            &[(PlaneId::Y, storage_w, storage_h)]
+        } else {
+            &[
+                (PlaneId::Y, storage_w, storage_h),
+                (PlaneId::U, storage_w >> sub_x, storage_h >> sub_y),
+                (PlaneId::V, storage_w >> sub_x, storage_h >> sub_y),
+            ]
+        };
+        for &(plane, pw, ph) in planes {
+            let mut samples = Vec::with_capacity(pw * ph);
+            let bias = match plane {
+                PlaneId::Y => 13usize,
+                PlaneId::U => 71,
+                PlaneId::V => 157,
+            };
+            for y in 0..ph {
+                for x in 0..pw {
+                    samples.push(((x * 7 + y * 11 + bias) % 251) as u8);
+                }
+            }
+            ws.write_rect_with(
+                crate::test_support::test_backend(),
+                plane,
+                PlaneRect::new(0, 0, pw, ph)?,
+                &samples,
+                pw,
+            )?;
+        }
+        Ok(ws.freeze()?)
+    }
+
+    fn patterned_frame_u16(
+        width: usize,
+        height: usize,
+        pixel_format: PixelFormat,
+    ) -> Result<DecodedFrame<u16>> {
+        let storage_w = width.next_multiple_of(8);
+        let storage_h = height.next_multiple_of(8);
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            BitDepth::Ten,
+            pixel_format,
+            PlaneSize::new(width, height)?,
+            PlaneRect::new(0, 0, width, height)?,
+        )?
+        .with_storage_luma_size(PlaneSize::new(storage_w, storage_h)?)?;
+        let mut ws = CurrentFrameWorkspace::new(info, 0u16)?;
+        let sub_x = usize::from(pixel_format.subsampling_x());
+        let sub_y = usize::from(pixel_format.subsampling_y());
+        for (plane, pw, ph) in [
+            (PlaneId::Y, storage_w, storage_h),
+            (PlaneId::U, storage_w >> sub_x, storage_h >> sub_y),
+            (PlaneId::V, storage_w >> sub_x, storage_h >> sub_y),
+        ] {
+            let mut samples = Vec::with_capacity(pw * ph);
+            let bias = match plane {
+                PlaneId::Y => 29usize,
+                PlaneId::U => 311,
+                PlaneId::V => 641,
+            };
+            for y in 0..ph {
+                for x in 0..pw {
+                    samples.push(((x * 13 + y * 19 + bias) % 1021) as u16);
+                }
+            }
+            ws.write_rect_with(
+                crate::test_support::test_backend(),
+                plane,
+                PlaneRect::new(0, 0, pw, ph)?,
+                &samples,
+                pw,
+            )?;
+        }
+        Ok(ws.freeze()?)
+    }
+
+    #[test]
+    fn bridge_reconstruction_tiles_unscaled_frames_over_256_samples() -> Result<()> {
+        let source_420 = patterned_frame_u8(320, 280, PixelFormat::Yuv420)?;
+        let rebuilt_420 = crate::test_support::with_auto_backend!(backend => reconstruct(
+            backend,
+            &HeldFrameSamples::Settled(&source_420),
+            test_partition(true, false),
+            FrameSize::new(320, 280),
+            source_420.info().visible_luma_rect(),
+            1,
+            ByteOffset::new(0),
+        ))?;
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            assert_eq!(rebuilt_420.plane(plane), source_420.plane(plane));
+        }
+
+        let source_10bit_444 = patterned_frame_u16(300, 268, PixelFormat::Yuv444)?;
+        let rebuilt_10bit_444 = crate::test_support::with_auto_backend!(backend => reconstruct(
+            backend,
+            &HeldFrameSamples::Settled(&source_10bit_444),
+            test_partition(false, true),
+            FrameSize::new(300, 268),
+            source_10bit_444.info().visible_luma_rect(),
+            2,
+            ByteOffset::new(0),
+        ))?;
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            assert_eq!(
+                rebuilt_10bit_444.plane(plane),
+                source_10bit_444.plane(plane)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_reconstruction_tiles_scaled_frames_over_256_samples() -> Result<()> {
+        let source_8bit = patterned_frame_u8(400, 320, PixelFormat::Yuv420)?;
+        for partition in [
+            test_partition(false, false),
+            test_partition(true, false),
+            test_partition(false, true),
+        ] {
+            let scaled = crate::test_support::with_auto_backend!(backend => reconstruct(
+                backend,
+                &HeldFrameSamples::Settled(&source_8bit),
+                partition,
+                FrameSize::new(320, 280),
+                PlaneRect::new(0, 0, 320, 280)?,
+                3,
+                ByteOffset::new(0),
+            ))?;
+            assert_eq!(scaled.coded_luma_size(), PlaneSize::new(320, 280)?);
+        }
+
+        let source_10bit = patterned_frame_u16(352, 240, PixelFormat::Yuv420)?;
+        let scaled_10bit = crate::test_support::with_auto_backend!(backend => reconstruct(
+            backend,
+            &HeldFrameSamples::Settled(&source_10bit),
+            test_partition(true, false),
+            FrameSize::new(320, 200),
+            PlaneRect::new(0, 0, 320, 200)?,
+            4,
+            ByteOffset::new(0),
+        ))?;
+        assert_eq!(scaled_10bit.coded_luma_size(), PlaneSize::new(320, 200)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_reconstruction_tiled_matches_single_block_within_256_samples() -> Result<()> {
+        let source = patterned_frame_u8(320, 200, PixelFormat::Yuv420)?;
+        let target_size = PlaneSize::new(160, 100)?;
+        let target_visible = PlaneRect::new(0, 0, 160, 100)?;
+        let target_storage = PlaneSize::new(160, 104)?;
+
+        let held = HeldFrameSamples::Settled(&source);
+        let scalings = PlaneScaling::of_reference_planes(held.info(), target_size);
+        let reference = held.samples(&scalings);
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(5),
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            target_size,
+            target_visible,
+        )?
+        .with_storage_luma_size(target_storage)?;
+        let mut single_ws =
+            CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
+        crate::test_support::with_auto_backend!(backend => motion_compensate_single_block_into(
+            backend,
+            &mut CurrentFrameSurface::Frame(&mut single_ws),
+            reference,
+            McBlockRect::from_luma_rect(0, 0, 160, 104),
+            MotionVector::ZERO,
+            InterpolationFilter::EightTapSharp,
+            true,
+            ByteOffset::new(0),
+        ))?;
+        let single_frame = single_ws.freeze()?;
+
+        for partition in [test_partition(false, false), test_partition(true, false)] {
+            let tiled = crate::test_support::with_auto_backend!(backend => reconstruct(
+                backend,
+                &held,
+                partition,
+                FrameSize::new(160, 100),
+                target_visible,
+                5,
+                ByteOffset::new(0),
+            ))?;
+            assert_eq!(tiled, single_frame);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_reconstruction_scaled_honors_superblock_boundaries() -> Result<()> {
+        let source = patterned_frame_u8(352, 240, PixelFormat::Yuv420)?;
+        let sb64 = crate::test_support::with_auto_backend!(backend => reconstruct(
+            backend,
+            &HeldFrameSamples::Settled(&source),
+            test_partition(false, false),
+            FrameSize::new(320, 200),
+            PlaneRect::new(0, 0, 320, 200)?,
+            6,
+            ByteOffset::new(0),
+        ))?;
+        let sb128 = crate::test_support::with_auto_backend!(backend => reconstruct(
+            backend,
+            &HeldFrameSamples::Settled(&source),
+            test_partition(true, false),
+            FrameSize::new(320, 200),
+            PlaneRect::new(0, 0, 320, 200)?,
+            6,
+            ByteOffset::new(0),
+        ))?;
+        assert_ne!(sb64.y(), sb128.y());
+        Ok(())
     }
 }

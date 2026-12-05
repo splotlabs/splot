@@ -45,7 +45,7 @@ pub(crate) use tree_walk::{
     GeneralIntraPartitionTreeCursor, GeneralIntraPartitionTreeOutput, GeneralIntraTreeWalkError,
     LeafDecoder, LeafNeighbours, SdpPartitionState, TileTraversalStorage, decode_block_frontier,
     decode_block_part, is_intra_sdp_shared_root, partition_allowed_input, partition_context_inputs,
-    updated_chroma_offset,
+    updated_chroma_offset, visit_bridge_partition_leaves,
 };
 pub(crate) use tree_walk::{
     INTRA_REGION, MIXED_REGION, extended_sdp_chroma_call, intra_region_context,

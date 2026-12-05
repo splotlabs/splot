@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, LrParams};
-use splot_core::headers::sequence::{SequenceHeader, SuperblockSize};
+use splot_core::headers::sequence::{SequenceHeader, SequencePartitionConfig, SuperblockSize};
 use splot_core::symbol::{SymbolDecoder, SymbolDecoderState};
 
 use super::DecodeTileWorkUnit;
@@ -191,6 +191,36 @@ pub(crate) fn minimal_partition_frame_facts(
         ),
         partition.max_pb_aspect_ratio as usize,
     )?)
+}
+
+/// Partition frame facts for an all-`BRU_INACTIVE` `OBU_BRIDGE_FRAME`
+/// (AV2 § 5.18.2, § 5.20.2.1, § 5.20.3.1).
+pub(crate) fn bridge_partition_frame_facts(
+    partition: SequencePartitionConfig,
+    mi_rows: usize,
+    mi_cols: usize,
+    num_planes: usize,
+    subsampling_x: bool,
+    subsampling_y: bool,
+) -> Result<TilePartitionFrameFacts, TilePartitionTraversalError> {
+    TilePartitionFrameFacts::new(
+        mi_rows,
+        mi_cols,
+        frame_sb_size_index(partition.seq_sb_size(), false),
+        num_planes,
+        subsampling_x,
+        subsampling_y,
+        false,
+        partition.enable_sdp,
+        partition.enable_extended_sdp,
+        false,
+        TilePartitionLoopRestorationState::NoSyntax,
+        PartitionFeatureFlags::new(
+            partition.enable_ext_partitions,
+            partition.enable_uneven_4way_partitions,
+        ),
+        partition.max_pb_aspect_ratio as usize,
+    )
 }
 
 fn loop_restoration_state(lr: &LrParams, num_planes: usize) -> TilePartitionLoopRestorationState {
