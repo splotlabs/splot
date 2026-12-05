@@ -651,6 +651,63 @@ fn wide_order_hint_keyint_above_255_decodes_with_temporal_layers_and_ras() {
             }
         }
     }
+
+    let mut rep_cfg = config(16, 16, BitDepth::Eight, 10, 180);
+    rep_cfg.keyint = core::num::NonZeroU32::new(250).unwrap();
+    rep_cfg.preset_overrides = [
+        ("max_tlayer_id", "2"),
+        ("implicit_output", "false"),
+        ("sef_repeat", "true"),
+        ("mini_gop_size", "4"),
+    ]
+    .into_iter()
+    .map(|(f, v)| (f.to_owned(), v.to_owned()))
+    .collect();
+    let rep_recons: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>> =
+        std::sync::Arc::default();
+    let rep_coder = Recording {
+        coder: IntraFrameCoder::new(&rep_cfg).unwrap(),
+        bit_depth: rep_cfg.bit_depth,
+        recons: std::sync::Arc::clone(&rep_recons),
+    };
+    let mut rep_enc = Encoder::with_coder(rep_cfg.clone(), Box::new(rep_coder)).unwrap();
+    let mut rep_packets = Vec::new();
+    for i in 0..170u32 {
+        let idx = if i % 3 == 2 { i - 1 } else { i };
+        let planes = panning_frame(&rep_cfg, idx % 16).planes().clone();
+        let src = SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap();
+        rep_enc.send_frame(src).unwrap();
+        rep_packets.extend(core::iter::from_fn(|| rep_enc.receive_packet().unwrap()));
+    }
+    rep_enc.flush().unwrap();
+    rep_packets.extend(core::iter::from_fn(|| rep_enc.receive_packet().unwrap()));
+    assert_eq!(rep_packets.len(), 170);
+    assert_repacked_tus_conform(&rep_packets, 2);
+    let rep_map = rep_recons.lock().unwrap();
+    let mut rep_expected = Vec::new();
+    for i in 0..170u64 {
+        let (_, frame) = rep_map.range(..=i).next_back().unwrap();
+        rep_expected.extend_from_slice(frame);
+    }
+    let rep_tlayers = output_tlayers(&rep_packets);
+    assert!(
+        rep_tlayers[128..].contains(&1) && rep_tlayers[128..].contains(&2),
+        "temporal-layer planning must continue past display 128 under sef_repeat"
+    );
+    let rep_units: Vec<u8> = rep_packets
+        .iter()
+        .flat_map(|packet| packet.data.clone())
+        .collect();
+    assert_same_samples(&decode(&rep_units), &rep_expected, "sef_repeat past 128");
+    for n in 0..2 {
+        let sub: Vec<u8> = sub_bitstream(&rep_packets, n).concat();
+        let frames = frames_up_to(&rep_expected, &rep_tlayers, n);
+        assert_same_samples(
+            &decode(&sub),
+            &frames,
+            &format!("sef_repeat past 128 sub {n}"),
+        );
+    }
 }
 
 /// AVM decodes explicit-output temporal-layer streams (via both

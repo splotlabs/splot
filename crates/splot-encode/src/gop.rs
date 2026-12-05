@@ -518,7 +518,7 @@ impl GopPlanner {
         let key_at = self.next_key();
         if self.sef_repeat {
             self.repeats.retain(|&repeat| repeat >= first);
-            let oh_repeat_limit = self.max_disp_display() + self.half_order_hint_window();
+            let oh_repeat_limit = self.repeat_order_hint_limit();
             if first < oh_repeat_limit
                 && self.is_marked_repeat(first, key_at)
                 && !self.switch_barrier_next()

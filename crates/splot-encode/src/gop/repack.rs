@@ -109,7 +109,7 @@ impl GopPlanner {
     ) -> Option<usize> {
         let first = self.next_display;
         let next_key = self.next_key();
-        let oh_repeat_limit = self.max_disp_display() + self.half_order_hint_window();
+        let oh_repeat_limit = self.repeat_order_hint_limit();
         if first < oh_repeat_limit && self.is_marked_repeat(first, next_key) {
             return Some(1);
         }
@@ -135,6 +135,20 @@ impl GopPlanner {
             usize::try_from(last_coded - first + 1).ok()
         } else {
             None
+        }
+    }
+
+    /// Upper display-index bound for explicit-order-hint repeats (§ 5.18.2).
+    /// Under hidden-frame repacking, layer-0 anchors are coded hidden and shown
+    /// by SEF so `max_disp` stays at `hint_base` and every non-wrapping hint
+    /// under `1 << order_hint_bits` derives directly.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn repeat_order_hint_limit(&self) -> u64 {
+        if self.repack_hidden() {
+            self.hint_base + (1u64 << self.order_hint_bits) - 1
+        } else {
+            self.max_disp_display() + self.half_order_hint_window()
         }
     }
 
