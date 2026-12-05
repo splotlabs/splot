@@ -289,6 +289,9 @@ pub struct EncoderToolFlags {
     /// `num_units_in_decoding_tick` (§ 5.4.1), above 0; `None` codes
     /// `decoder_model_info_present_flag = 0`.
     pub num_units_in_decoding_tick: Option<u32>,
+    /// `enable_bru` (§ 5.4.6): regular inter frames code `use_bru` and, when
+    /// enabled, `bru_ref` and `bru_inactive` (§ 5.18.2).
+    pub bru: bool,
     /// `seq_decoder_model_info()` (§ 5.4.13); it needs
     /// [`Self::num_units_in_decoding_tick`].
     pub decoder_model_info: Option<SequenceDecoderModelInfo>,
@@ -1013,7 +1016,7 @@ fn write_inter_config(w: &mut BitWriter, tools: EncoderToolFlags) -> Result<(), 
     if tools.tip && (tools.opfl_refine || tools.refinemv) {
         w.write_flag(tools.tip_refinemv)?; // enable_tip_refinemv
     }
-    w.write_flag(false)?; // enable_bru
+    w.write_flag(tools.bru)?; // enable_bru
     for flag in tools.mvd_tools {
         w.write_flag(flag)?; // adaptive_mvd, mvd_sign_derive, flex_mvres
     }

@@ -489,3 +489,97 @@ mod payload_tests {
         assert_eq!(writer.bit_len(), 1);
     }
 }
+
+mod structure_with_bru {
+    use crate::bitio::BitReader;
+    use crate::headers::tile_group::{
+        TileGroupLayout, TileGroupStructure, TileGroupStructureOutcome,
+        parse_tile_group_structure_with_bru,
+    };
+    use crate::span::ByteOffset;
+    use crate::write::{BitWriter, WriteError, write_tile_group_structure_with_bru};
+
+    fn complete(flag: bool, tg_start: u32, tg_end: u32) -> TileGroupStructure {
+        TileGroupStructure {
+            outcome: TileGroupStructureOutcome::Complete,
+            tile_start_and_end_present_flag: flag,
+            tg_start,
+            tg_end,
+            header_bytes: Some(0),
+            payload_size: Some(0),
+        }
+    }
+
+    #[test]
+    fn round_trips_multi_tile_bru_tile_active_flags() {
+        let layout = TileGroupLayout::new(2, 2, 1, 1);
+        let s = complete(true, 1, 3);
+        let actives = [true, false, true];
+        let mut writer = BitWriter::new();
+        write_tile_group_structure_with_bru(&mut writer, &s, layout, Some(&actives)).unwrap();
+        let bytes = writer.into_bytes();
+        let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
+        let mut parsed_actives = Vec::new();
+        let parsed = parse_tile_group_structure_with_bru(
+            &mut reader,
+            layout,
+            bytes.len() as u64,
+            Some(&mut parsed_actives),
+        )
+        .unwrap();
+        assert_eq!(parsed.tg_start, 1);
+        assert_eq!(parsed.tg_end, 3);
+        assert_eq!(parsed_actives, actives);
+    }
+
+    #[test]
+    fn single_tile_bru_infers_active_without_writing_bits() {
+        let layout = TileGroupLayout::new(1, 1, 0, 0);
+        let s = complete(false, 0, 0);
+        let mut writer = BitWriter::new();
+        write_tile_group_structure_with_bru(&mut writer, &s, layout, Some(&[true])).unwrap();
+        assert_eq!(writer.bit_len(), 0);
+        let bytes = writer.into_bytes();
+        let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
+        let mut parsed_actives = Vec::new();
+        parse_tile_group_structure_with_bru(&mut reader, layout, 0, Some(&mut parsed_actives))
+            .unwrap();
+        assert_eq!(parsed_actives, vec![true]);
+    }
+
+    #[test]
+    fn rejects_invalid_bru_tile_active_without_writing_bits() {
+        let multi = TileGroupLayout::new(2, 2, 1, 1);
+        let mut writer = BitWriter::new();
+        let err = write_tile_group_structure_with_bru(
+            &mut writer,
+            &complete(false, 0, 3),
+            multi,
+            Some(&[true, false]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            WriteError::NonCanonicalTileGroup {
+                what: "bru_tile_active_len"
+            }
+        );
+        assert_eq!(writer.bit_len(), 0);
+
+        let single = TileGroupLayout::new(1, 1, 0, 0);
+        let err = write_tile_group_structure_with_bru(
+            &mut writer,
+            &complete(false, 0, 0),
+            single,
+            Some(&[false]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            WriteError::NonCanonicalTileGroup {
+                what: "bru_tile_active_single_tile"
+            }
+        );
+        assert_eq!(writer.bit_len(), 0);
+    }
+}

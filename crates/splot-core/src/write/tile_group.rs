@@ -86,7 +86,41 @@ pub fn write_tile_group_structure(
     structure: &TileGroupStructure,
     layout: TileGroupLayout,
 ) -> WriteResult<()> {
+    write_tile_group_structure_with_bru(writer, structure, layout, None)
+}
+
+/// Writes the § 5.19 `tile_group_obu()` structure, emitting per-tile
+/// `bru_tile_active` flags before `byte_alignment()` when `bru_tile_active`
+/// is `Some` (`use_bru == 1`).
+///
+/// For `layout.num_tiles > 1`, `bru_tile_active` must contain one flag per
+/// tile in `tg_start..=tg_end`. For a single-tile frame (`layout.num_tiles == 1`),
+/// § 5.19 infers `BruTileActives[0][0] = 1` without writing a bit, so
+/// `bru_tile_active` must be `&[true]`.
+///
+/// # Errors
+/// Returns [`WriteError::NonCanonicalTileGroup`] on any invalid structure or
+/// mismatched `bru_tile_active` slice before writing any bit.
+pub fn write_tile_group_structure_with_bru(
+    writer: &mut BitWriter,
+    structure: &TileGroupStructure,
+    layout: TileGroupLayout,
+    bru_tile_active: Option<&[bool]>,
+) -> WriteResult<()> {
     check_tile_group_structure_encodable(structure, layout)?;
+    if let Some(actives) = bru_tile_active {
+        let expected = (structure.tg_end - structure.tg_start + 1) as usize;
+        if actives.len() != expected {
+            return Err(WriteError::NonCanonicalTileGroup {
+                what: "bru_tile_active_len",
+            });
+        }
+        if layout.num_tiles == 1 && actives != [true] {
+            return Err(WriteError::NonCanonicalTileGroup {
+                what: "bru_tile_active_single_tile",
+            });
+        }
+    }
 
     if layout.num_tiles > 1 {
         writer.write_flag(structure.tile_start_and_end_present_flag)?;
@@ -96,6 +130,14 @@ pub fn write_tile_group_structure(
         let tile_bits = layout.tile_bits();
         writer.write_bits(structure.tg_start, tile_bits)?;
         writer.write_bits(structure.tg_end, tile_bits)?;
+    }
+
+    if layout.num_tiles > 1
+        && let Some(actives) = bru_tile_active
+    {
+        for &active in actives {
+            writer.write_flag(active)?;
+        }
     }
 
     writer.align_to_byte();

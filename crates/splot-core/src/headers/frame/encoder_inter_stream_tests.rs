@@ -167,6 +167,7 @@ fn inter_headers_parse_with_the_reference_state() {
                         tlayer: TemporalLayerId::BASE,
                         mlayer: EmbeddedLayerId::BASE,
                         xlayer: ExtendedLayerId::BASE,
+                        bru: None,
                     };
                     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
                     let core = &header.core;
@@ -265,6 +266,7 @@ fn order_hints_unwrap_against_the_reference_slots() {
         tlayer: TemporalLayerId::BASE,
         mlayer: EmbeddedLayerId::BASE,
         xlayer: ExtendedLayerId::BASE,
+        bru: None,
     };
     let header = build_inter_frame_header(&view, &slots.view(), &params).unwrap();
     let inter = header.core.inter.as_ref().unwrap();
@@ -376,6 +378,7 @@ fn inter_obu_carries_the_recorded_header_and_tile() {
             tlayer: TemporalLayerId::BASE,
             mlayer: EmbeddedLayerId::BASE,
             xlayer: ExtendedLayerId::BASE,
+            bru: None,
         },
     )
     .unwrap();
@@ -913,6 +916,7 @@ fn rejects_out_of_range_inter_inputs() {
         tlayer: TemporalLayerId::BASE,
         mlayer: EmbeddedLayerId::BASE,
         xlayer: ExtendedLayerId::BASE,
+        bru: None,
     };
     assert!(matches!(
         build_inter_frame_header(&view, &slots.view(), &params),
@@ -1453,6 +1457,7 @@ fn cdf_controls_parse_back_and_cut_headers_fail() {
         tlayer: TemporalLayerId::BASE,
         mlayer: EmbeddedLayerId::BASE,
         xlayer: ExtendedLayerId::BASE,
+        bru: None,
     };
     let with = |tx: KeyFrameTxParams| {
         build_inter_frame_header(&view, &slots.view(), &InterFrameParams { tx, ..params }).unwrap()
@@ -1560,6 +1565,7 @@ fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
             tlayer: TemporalLayerId::BASE,
             mlayer: EmbeddedLayerId::BASE,
             xlayer: ExtendedLayerId::BASE,
+            bru: None,
         };
         let with = |allow_intrabc, allow_local_intrabc| {
             let tx = KeyFrameTxParams {

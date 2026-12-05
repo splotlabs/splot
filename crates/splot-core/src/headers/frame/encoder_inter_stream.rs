@@ -57,7 +57,7 @@ use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, 
 use crate::write::write_quantization_params;
 use crate::write::{
     BitWriter, LrReferenceFilters, WriteError, global_motion::write_global_param, write_annexb_obu,
-    write_intrabc_params, write_tile_group_payload, write_tile_group_structure,
+    write_intrabc_params, write_tile_group_payload, write_tile_group_structure_with_bru,
 };
 
 /// `PRIMARY_REF_NONE` (§ 3).
@@ -166,6 +166,19 @@ pub struct InterFrameParams {
     /// (§ 7.4.5), with `PRIMARY_REF_NONE`, an explicit reference map and
     /// `use_ref_frame_mvs = 0`.
     pub switch: Option<SwitchFrameParams>,
+    /// Backward reference update parameters (§ 5.18.2); `None` codes
+    /// `use_bru = 0` when the sequence enables BRU.
+    pub bru: Option<BruFrameParams>,
+}
+
+/// Backward reference update parameters of an [`InterFrameParams`] (§ 5.18.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BruFrameParams {
+    /// Reference list index (`bru_ref < NumTotalRefs`) updated in place.
+    pub bru_ref: u32,
+    /// Whole-frame inactive copy (`bru_inactive = 1`): skips the filter and
+    /// quantizer tail and emits a trailing-bits-only tile group OBU.
+    pub inactive: bool,
 }
 
 /// The switch-frame mode of an [`InterFrameParams`] (§ 5.18.2).
@@ -253,6 +266,7 @@ pub fn build_inter_frame_header(
     }
     let plain = InterFrameParams {
         use_ref_frame_mvs: false,
+        bru: None,
         global_motion: [None; REFS_PER_FRAME],
         filters: FrameFilterParams {
             lr_luma_unit_size: params
@@ -306,6 +320,7 @@ pub fn build_inter_frame_header(
     });
     if position.is_none()
         && params.explicit_refs.is_none()
+        && params.bru.is_none()
         && !params.use_ref_frame_mvs
         && params.filters == plain.filters
         && params.global_motion == plain.global_motion
@@ -332,6 +347,9 @@ fn build_switch_frame_header(
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     if params.leading {
         return Err(unsupported("a leading switch frame"));
+    }
+    if params.bru.is_some() {
+        return Err(unsupported("use_bru on a switch frame"));
     }
     let ras_map: Vec<u32>;
     let implicit_map;
@@ -501,9 +519,39 @@ fn inter_frame_header_bits(
         None => write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?,
     }
     write_explicit_ref_map(&mut w, seq, explicit, params.switch.is_none())?;
+    if params.bru.is_some() && !seq.inter.enable_bru {
+        return Err(unsupported("use_bru without enable_bru"));
+    }
+    let bru_inactive = if seq.inter.enable_bru && params.switch.is_none() {
+        w.write_flag(params.bru.is_some())?; // use_bru
+        if let Some(bru) = params.bru {
+            if !params.show_frame {
+                return Err(unsupported("use_bru without immediate_output_frame"));
+            }
+            if bru.bru_ref >= num_total_refs {
+                return Err(unsupported("bru_ref out of range"));
+            }
+            w.write_bits(bru.bru_ref, ceil_log2(num_total_refs))?; // bru_ref
+            w.write_flag(bru.inactive)?; // bru_inactive
+            bru.inactive
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if params.switch.is_some() {
         w.write_bits(seq.max_frame_width - 1, seq.frame_width_bits)?; // frame_width_minus_1
         w.write_bits(seq.max_frame_height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+    }
+    if bru_inactive {
+        if params.use_ref_frame_mvs {
+            return Err(unsupported("use_ref_frame_mvs with bru_inactive"));
+        }
+        let output = params.show_frame || params.implicit_output;
+        write_film_grain_config(&mut w, seq, output, params.tx.film_grain)?;
+        let bit_len = w.bit_len();
+        return Ok((w.into_bytes(), bit_len));
     }
     if params.use_ref_frame_mvs && !seq.inter.enable_ref_frame_mvs {
         return Err(unsupported(
@@ -878,19 +926,68 @@ pub fn encode_inter_frame_obu(
     tiles: &[&[u8]],
     tile_groups: u32,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    encode_inter_frame_obu_with_bru(header, tiles, tile_groups, None)
+}
+
+/// Serializes the tile-group OBUs of `header`, supporting `use_bru == 1` frames
+/// (§ 5.19):
+/// - When `bru_inactive == 1`, `tiles` and `bru_tile_active` must be empty and
+///   a single trailing-bits-only tile group OBU is emitted.
+/// - When `use_bru == 1` and `bru_inactive == 0`, `bru_tile_active` must supply
+///   one flag per tile in raster order.
+/// - When `use_bru == 0`, `bru_tile_active` must be `None`.
+///
+/// # Errors
+/// Returns [`EncoderHeaderError`] on invalid layer id, mismatched BRU flags or
+/// tile counts, or OBU serialization failure.
+pub fn encode_inter_frame_obu_with_bru(
+    header: &EncodedFrameHeader,
+    tiles: &[&[u8]],
+    tile_groups: u32,
+    bru_tile_active: Option<&[bool]>,
+) -> Result<Vec<u8>, EncoderHeaderError> {
     if header.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
-    write_tile_groups(
+    let obu = obu_header_in_layers(
+        header.core.obu_type,
+        header.xlayer,
+        header.mlayer,
+        header.tlayer,
+    );
+    let bru_inactive = header
+        .core
+        .inter
+        .as_ref()
+        .is_some_and(|inter| inter.bru_inactive == Some(true));
+    if bru_inactive {
+        if !tiles.is_empty() || bru_tile_active.is_some_and(|flags| !flags.is_empty()) {
+            return Err(unsupported("tiles on a bru_inactive frame"));
+        }
+        return encode_bru_inactive_tile_group_obu(header, obu);
+    }
+    let use_bru = header
+        .core
+        .inter
+        .as_ref()
+        .is_some_and(|inter| inter.use_bru == Some(true));
+    if use_bru {
+        let Some(actives) = bru_tile_active else {
+            return Err(unsupported("missing bru_tile_active flags for BRU frame"));
+        };
+        if actives.len() != tiles.len() {
+            return Err(unsupported(
+                "bru_tile_active length differs from tile count",
+            ));
+        }
+    } else if bru_tile_active.is_some() {
+        return Err(unsupported("bru_tile_active flags without use_bru"));
+    }
+    write_tile_groups_with_bru(
         &header.core,
-        obu_header_in_layers(
-            header.core.obu_type,
-            header.xlayer,
-            header.mlayer,
-            header.tlayer,
-        ),
-        (tiles, tile_groups),
-        |structure, tiles| {
+        obu,
+        (tiles, tile_groups, bru_tile_active),
+        |structure, tiles, group_actives| {
             let mut payload = BitWriter::new();
             payload.write_flag(true)?; // is_first_tile_group
             for index in 0..header.bits.num_frame_header_bits() {
@@ -900,10 +997,31 @@ pub fn encode_inter_frame_obu(
                     .ok_or(EncoderHeaderError::Incomplete)?;
                 payload.write_flag(bit)?;
             }
-            write_group_tiles(&mut payload, &header.core, structure, tiles)?;
+            write_group_tiles(&mut payload, &header.core, structure, tiles, group_actives)?;
             Ok(payload.into_bytes())
         },
     )
+}
+
+#[cold]
+#[inline(never)]
+fn encode_bru_inactive_tile_group_obu(
+    header: &EncodedFrameHeader,
+    obu: ObuHeader,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    let mut payload = BitWriter::new();
+    payload.write_flag(true)?; // is_first_tile_group
+    for index in 0..header.bits.num_frame_header_bits() {
+        let bit = header
+            .bits
+            .bit(index)
+            .ok_or(EncoderHeaderError::Incomplete)?;
+        payload.write_flag(bit)?;
+    }
+    payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
+    let mut w = BitWriter::new();
+    write_annexb_obu(&mut w, &obu, &payload.into_bytes())?;
+    Ok(w.into_bytes())
 }
 
 /// The `(tg_start, tg_end)` of each tile group when `num_tiles` tiles in
@@ -932,6 +1050,19 @@ pub(super) fn write_tile_groups(
     (tiles, tile_groups): (&[&[u8]], u32),
     first: impl FnOnce(&TileGroupStructure, &[&[u8]]) -> Result<Vec<u8>, EncoderHeaderError>,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
+    write_tile_groups_with_bru(core, obu, (tiles, tile_groups, None), |s, t, _| first(s, t))
+}
+
+fn write_tile_groups_with_bru(
+    core: &FrameHeaderCore,
+    obu: ObuHeader,
+    (tiles, tile_groups, bru_tile_active): (&[&[u8]], u32, Option<&[bool]>),
+    first: impl FnOnce(
+        &TileGroupStructure,
+        &[&[u8]],
+        Option<&[bool]>,
+    ) -> Result<Vec<u8>, EncoderHeaderError>,
+) -> Result<Vec<u8>, EncoderHeaderError> {
     let num_tiles = tiles.len() as u32;
     let ranges = tile_group_ranges(num_tiles, tile_groups);
     let mut first = Some(first);
@@ -943,16 +1074,20 @@ pub(super) fn write_tile_groups(
             tg_end,
             ..TileGroupStructure::whole_frame(num_tiles)
         };
+        let range = tg_start as usize..=tg_end as usize;
         let group = tiles
-            .get(tg_start as usize..=tg_end as usize)
+            .get(range.clone())
             .ok_or(EncoderHeaderError::Incomplete)?;
+        let group_actives = bru_tile_active
+            .map(|actives| actives.get(range).ok_or(EncoderHeaderError::Incomplete))
+            .transpose()?;
         let payload = if let Some(first) = first.take() {
-            first(&structure, group)?
+            first(&structure, group, group_actives)?
         } else {
             let mut payload = BitWriter::new();
             payload.write_flag(false)?; // is_first_tile_group
             payload.write_flag(false)?; // frame_header_present_flag
-            write_group_tiles(&mut payload, core, &structure, group)?;
+            write_group_tiles(&mut payload, core, &structure, group, group_actives)?;
             payload.into_bytes()
         };
         write_annexb_obu(&mut w, &obu, &payload)?;
@@ -967,13 +1102,14 @@ fn write_group_tiles(
     core: &FrameHeaderCore,
     structure: &TileGroupStructure,
     tiles: &[&[u8]],
+    bru_tile_active: Option<&[bool]>,
 ) -> Result<(), EncoderHeaderError> {
     let tile_info = core
         .tile_info
         .as_ref()
         .ok_or(EncoderHeaderError::Incomplete)?;
     let layout = TileGroupLayout::from(tile_info);
-    write_tile_group_structure(payload, structure, layout)?;
+    write_tile_group_structure_with_bru(payload, structure, layout, bru_tile_active)?;
     write_tile_group_payload(
         payload,
         &tile_framing(core, tiles),
@@ -1925,3 +2061,7 @@ mod tests;
 #[cfg(test)]
 #[path = "encoder_extended_layer_tests.rs"]
 mod extended_layer_tests;
+
+#[cfg(test)]
+#[path = "encoder_bru_tests.rs"]
+mod bru_tests;

@@ -90,5 +90,5 @@ pub use seq_tile::{
 };
 pub use tile_group::{
     write_tile_group_continuation_obu, write_tile_group_obu, write_tile_group_payload,
-    write_tile_group_structure,
+    write_tile_group_structure, write_tile_group_structure_with_bru,
 };
