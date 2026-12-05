@@ -743,9 +743,13 @@ pub struct PresetParams {
     /// refines with optical flow and codes no `use_optflow` (§ 5.18.3.2).
     /// The compound shortlist ranks those blocks by the refined prediction.
     pub opfl_refine_all: bool,
-    /// With `opfl` on `REFINE_SWITCHABLE` frames, score `use_optflow` in the
-    /// compound shortlist and compare compound types against the refined
-    /// prediction when it beats the plain average.
+    /// Per-frame `opfl_refine_type` choice (§ 5.18.3.2): probes bidirectional
+    /// compound blocks on each eligible inter frame and picks `REFINE_NONE`,
+    /// `REFINE_SWITCHABLE`, or `REFINE_ALL` by rate-distortion cost.
+    pub opfl_refine_choose: bool,
+    /// On `REFINE_SWITCHABLE` frames (`opfl` or `opfl_refine_choose`), score
+    /// `use_optflow` in the compound shortlist and compare compound types
+    /// against the refined prediction when it beats the plain average.
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at p0
@@ -1393,8 +1397,11 @@ impl PresetParams {
         check(
             "tip_refinemv",
             u8::from(self.tip_refinemv),
-            PresetIntegerRange::new(0, i32::from(self.opfl || self.refinemv)),
-            " (1 needs opfl or refinemv)",
+            PresetIntegerRange::new(
+                0,
+                i32::from(self.opfl || self.opfl_refine_choose || self.refinemv),
+            ),
+            " (1 needs opfl, opfl_refine_choose, or refinemv)",
         )?;
         check!(warp)?;
         check!(compound_types)?;
@@ -1884,7 +1891,9 @@ preset_table! {
         opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Refine all eligible compound predictions. Requires opfl."
         opfl_refine_all:       [false, false, false, false, false, false, false, false, false, false, false],
-        "Score use_optflow in the compound shortlist and compare compound types against it. Requires opfl."
+        "Choose per-frame optical flow refinement type (none, switchable, or all)."
+        opfl_refine_choose:    [false, false, false, false, false, false, false, false, false, false, false],
+        "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
         optflow_typed_rank:    [false, false, false, false, false, false, false, false, false, false, false],
         "Allow decoder-side motion vector refinement."
         refinemv:              [ true, false, false, false, false, false, false, false, false, false, false],

@@ -300,7 +300,7 @@ impl IntraFrameCoder {
                 tip_hole_fill: preset.tip > 0
                     && preset.mv_prediction
                     && (preset.tip_hole_fill || preset.tip_hole_fill_choose),
-                opfl_refine: preset.opfl,
+                opfl_refine: preset.opfl || preset.opfl_refine_choose,
                 refinemv: preset.refinemv,
                 tip_refinemv: preset.tip > 0 && preset.mv_prediction && preset.tip_refinemv,
                 cctx: preset.cctx,
@@ -1010,7 +1010,10 @@ impl IntraFrameCoder {
                 tools,
             )?;
             if !self.references.tip_pair_available(&probe) {
-                (tools.2.3, tools.2.5) = (None, 0);
+                tools.2.3 = None;
+                if !self.preset.opfl_refine_choose {
+                    tools.2.5 = gop::REFINE_NONE;
+                }
             } else if crate::resize::any_ref_scaled(&probe, &self.references.header_view()) {
                 tools.2.3 = None;
             } else if let Some(mut tip) = tools.2.3 {
@@ -1023,6 +1026,23 @@ impl IntraFrameCoder {
                     )?;
                 }
                 tools.2.3 = Some(tip);
+            }
+            if self.preset.opfl_refine_choose && tools.2.5 != gop::REFINE_NONE {
+                let probe = plan.header(
+                    &self.view,
+                    &self.references,
+                    qindex,
+                    &FrameFilterParams::default(),
+                    tools,
+                )?;
+                tools.2.5 = crate::mode_decision::choose_opfl_refine_type(
+                    &self.sequence,
+                    &probe,
+                    &self.references,
+                    source,
+                    (self.chroma, self.bit_depth, qindex),
+                    (&self.preset, context, &self.cancel),
+                )?;
             }
         }
         let (bru_params, bru_modes) = if self.params.tools.bru {
@@ -1222,6 +1242,7 @@ impl IntraFrameCoder {
             let mut coder = SourceResidualCoder::new(padded, qindex, bit_depth, preset, lambda);
             coder.intrabc = bv_search;
             coder.context = context;
+            coder.opfl_refine_type = tools.2.5;
             coder.cancel = Some(&self.cancel);
             coder
         };
@@ -1639,6 +1660,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) intrabc: Option<&'a BvSearch>,
     /// The context of the frame's [`crate::preset::Levels`] fields.
     pub(crate) context: PresetContext,
+    /// Active frame `opfl_refine_type` (§ 5.18.3.2): `0` none, `1` switchable, `2` all.
+    pub(crate) opfl_refine_type: u8,
     /// Stops the block search of a cancelled encoder.
     pub(crate) cancel: Option<&'a crate::cancel::CancelToken>,
     /// The decision trace of the superblock in search.
@@ -1676,6 +1699,11 @@ impl<'a> SourceResidualCoder<'a> {
             palette: PaletteSearch::default(),
             intrabc: None,
             context: PresetContext::default(),
+            opfl_refine_type: match (preset.opfl, preset.opfl_refine_all) {
+                (false, _) => gop::REFINE_NONE,
+                (true, false) => gop::REFINE_SWITCHABLE,
+                (true, true) => gop::REFINE_ALL,
+            },
             cancel: None,
             trace: None,
         }

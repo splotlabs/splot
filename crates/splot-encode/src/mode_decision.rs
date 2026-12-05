@@ -1111,7 +1111,7 @@ impl TrialCoder<'_, '_> {
                 {
                     continue;
                 }
-                let refined = self.preset.opfl_refine_all
+                let refined = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
                     && codable(
                         self.syntax
                             .compound_refinements(leaf, trial)
@@ -1155,8 +1155,7 @@ impl TrialCoder<'_, '_> {
                 .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
             cost += motion.bits_cost(sink.bits);
             let optflow_blocks = if self.preset.optflow_typed_rank
-                && self.preset.opfl
-                && !self.preset.opfl_refine_all
+                && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
             {
                 match self.switchable_optflow(leaf, motion, trial)? {
                     Some((optflow_cost, blocks)) if optflow_cost < cost => {
@@ -1288,7 +1287,7 @@ impl TrialCoder<'_, '_> {
         typed: &[(i64, CompoundModes)],
     ) -> Result<CompoundModes> {
         let mut variants = vec![trial];
-        if self.preset.opfl || self.preset.refinemv {
+        if self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE || self.preset.refinemv {
             let (reads_optflow, ..) = self.syntax.compound_refinements(leaf, trial)?;
             if reads_optflow {
                 variants.push(CompoundModes {
@@ -2017,6 +2016,7 @@ impl TrialCoder<'_, '_> {
 
 #[path = "compound_search.rs"]
 mod compound_search;
+pub(crate) use compound_search::choose_opfl_refine_type;
 #[cfg(test)]
 pub(crate) use compound_search::{TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS};
 #[path = "interintra_search.rs"]
