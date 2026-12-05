@@ -257,9 +257,9 @@ fn the_encoder_estimates_and_codes_global_motion() {
     });
 }
 
-/// The FNV-1a hash of the first `global_motion = 1` stream, recorded from main
-/// 44b2ed044.
-const LEVEL_1_GOLDEN: u64 = 15_796_104_231_302_014_708;
+/// The FNV-1a hash of the first `global_motion = 1` stream, recorded with the
+/// Wiener-NS normal equations on the § 7.20.2 stripe sources.
+const LEVEL_1_GOLDEN: u64 = 6_551_408_151_227_556_917;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -294,7 +294,7 @@ fn the_quarter_sample_estimator_codes_global_motion_on_any_thread_count() {
 /// decode to that recon, and code the same bytes on 1, 2 and 8 threads.
 #[test]
 fn global_motion_predict_changes_only_the_parameter_bits() {
-    each_case([(160, 96, 6, 120), (192, 112, 9, 90)], |case| {
+    each_case([(160, 96, 6, 130), (192, 112, 9, 90)], |case| {
         let (plain, plain_recon, plain_counts) = estimated_stream(case, (2, false), 1);
         let (units, expected, counts) = estimated_stream(case, (2, true), 1);
         assert!(counts.2 > 0 && plain_counts.2 == 0, "{case:?}: {counts:?}");

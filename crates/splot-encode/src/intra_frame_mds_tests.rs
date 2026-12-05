@@ -81,8 +81,9 @@ fn staged_streams_decode_on_any_thread_count() {
 /// The length and FNV-1a hash of the p5 stream of [`staged_stream`] at qp
 /// 200, recorded from main e20662669 before the staged mode decision and
 /// again for the long-side-first partition order alone and for the snapshot
-/// of the chroma reference block samples.
-const P5_GOLDEN: (usize, u64) = (2732, 0x4a31_cb8f_bbb1_318a);
+/// of the chroma reference block samples, and for the Wiener-NS normal
+/// equations on the § 7.20.2 stripe sources.
+const P5_GOLDEN: (usize, u64) = (2739, 0xbf1a_6024_5583_66b4);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -160,8 +161,9 @@ fn mds1_streams_decode_on_any_thread_count() {
 /// The length and FNV-1a hash of the [`staged_stream`] at qp 200 of preset
 /// 6 with every candidate on a full trial, recorded from main 36451046e with
 /// `full_trials: true` and again for the long-side-first partition order
-/// alone.
-const FULL_GOLDEN: (usize, u64) = (2762, 0x42fa_37cf_68e7_498f);
+/// alone and for the Wiener-NS normal equations on the § 7.20.2 stripe
+/// sources.
+const FULL_GOLDEN: (usize, u64) = (2754, 0x4ef4_464c_59c9_0ef2);
 
 /// `full_trials` 255 gives every candidate a full trial: without the `NONE`
 /// breakout it codes the stream of the old `full_trials: true`, and MDS1
