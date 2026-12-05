@@ -39,7 +39,7 @@ pub use encoder_input::{
     encode_minimal_intra_clk_ivf_with_base_q_idx,
     encode_minimal_intra_clk_temporal_unit_with_base_q_idx,
     encode_minimal_intra_clk_tile_group_obu, encode_minimal_intra_sequence_header_obu,
-    encode_padding_obu, encode_temporal_delimiter_obu,
+    encode_padding_obu, encode_padding_obu_in_xlayer, encode_temporal_delimiter_obu,
 };
 pub use encoder_inter_stream::{
     EncodedFrameHeader, InterFrameParams, MAX_FILM_GRAIN_POINTS, SwitchFrameParams,
@@ -47,7 +47,8 @@ pub use encoder_inter_stream::{
     build_tip_output_frame_header, encode_buffer_removal_timing_obu,
     encode_content_interpretation_obu, encode_film_grain_obu, encode_inter_frame_obu,
     encode_local_lcr_obu, encode_local_ops_obu, encode_metadata_obu, encode_multi_frame_header_obu,
-    encode_show_existing_frame_obu, encode_tip_output_frame_obu, tile_group_ranges,
+    encode_show_existing_frame_obu, encode_show_existing_frame_obu_in_xlayer,
+    encode_single_atlas_obu, encode_tip_output_frame_obu, tile_group_ranges,
 };
 pub use encoder_stream::{
     EncoderHeaderError, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameGdf,
