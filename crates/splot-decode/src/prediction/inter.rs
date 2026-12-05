@@ -337,8 +337,23 @@ fn decode_bridge_frame<T: ReconSample>(
     .ok_or(inter_allocation!("bridge temporal motion field"))?;
     let frame_cdfs =
         resolve_initial_frame_cdfs(&core, sequence, reference, Some(candidate), offset)?;
+    let partition = sequence
+        .partition
+        .ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
+    let frame_is_intra = core
+        .frame_is_intra
+        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
     let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
-    let frame = bridge::reconstruct(backend, &source, frame_size, visible, 0, offset)?;
+    let frame = bridge::reconstruct(
+        backend,
+        &source,
+        partition,
+        frame_is_intra,
+        frame_size,
+        visible,
+        0,
+        offset,
+    )?;
     products.frame_cdfs()?.reset_output_from(&frame_cdfs);
     let frame_cdfs = products.cdf_output()?;
     let (mi_rows, mi_cols) = segment_id_map_dimensions(&core)?;
@@ -1487,7 +1502,7 @@ pub(crate) fn bru_inactive_frame(core: &FrameHeaderCore) -> bool {
 }
 
 /// The reference slot `ref_frame_idx[ bru_ref ]` of a `use_bru == 1` frame.
-fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
+pub(crate) fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
     let inter = core.inter.as_ref()?;
     let bru_ref = usize::try_from(inter.bru_ref?).ok()?;
     inter.ref_frame_idx.get(bru_ref).copied()
@@ -2409,7 +2424,7 @@ pub(crate) fn effective_quantizer_deltas(
 
 mod bawp;
 mod block;
-mod bridge;
+pub(crate) mod bridge;
 mod compound;
 pub(crate) mod cross_frame;
 mod find_mv_stack;
@@ -2440,6 +2455,7 @@ pub(crate) use block::{
 };
 pub use compound::CompoundMode;
 use cross_frame::{ResolvedCdfLoad, resolve_cdf_load};
+pub(crate) use find_mv_stack::reference_order_hints;
 pub(crate) use find_mv_stack::{
     FixedStack, MotionFieldLayout, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalMotionBlock, TemporalMotionField, TemporalMvContext,

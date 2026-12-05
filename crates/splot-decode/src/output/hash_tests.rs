@@ -88,6 +88,11 @@ const SCALED_BRIDGE_FIXTURE: &[u8] =
 const SINGLE_PICTURE_BRIDGE_FIXTURE: &[u8] = include_bytes!(
     "../../../../tests/conformance/vectors/valid/syn-bridge-single-picture-32x32.ivf"
 );
+const LARGE_BRIDGE_FIXTURE: &[u8] =
+    include_bytes!("../../../../tests/conformance/vectors/valid/syn-bridge-large-320x200.ivf");
+const LARGE_BRU_INACTIVE_FIXTURE: &[u8] = include_bytes!(
+    "../../../../tests/conformance/vectors/valid/syn-bru-inactive-large-320x200.ivf"
+);
 const EXPECTED_DIGEST: &str = "92c4477c8b50d5646c6ed5351cbb8f4fc04517ba39354a127c306e196fd059af";
 const MONO_EXPECTED_DIGEST: &str =
     "2caad75a3f9a729187deee66d839eacf3a4705e62221cbdd6ece96c022334b6b";
@@ -361,6 +366,50 @@ fn single_picture_bridge_matches_expected_output_hashes() {
         [
             "6305864e33464444002180e560bbdef88ecf5fe09561a208e9f25c4163bcdf88",
             "103a6bbd35c54def7f63a723a2a90f502763778f6e0d25603a02eac274bf8a3a",
+        ]
+    );
+}
+
+#[test]
+fn large_scaled_bridge_matches_expected_output_hashes() {
+    let report = context(ThreadCount::from(1usize))
+        .decode_hash_report_bytes(LARGE_BRIDGE_FIXTURE, DecodeOptions::default())
+        .unwrap();
+
+    assert_eq!(report.frames.len(), 2);
+    assert_eq!(
+        report
+            .frames
+            .iter()
+            .map(|frame| frame.hashes[0].digest_hex.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "43f8690b9f735de1c4fdd2051c93a66025d9b294f4baf675f253b354f3916957",
+            "a0d41713ce27d46c159257262f4fd19ae5937bbecb7a8a97ba70c1515b421ac0",
+        ]
+    );
+}
+
+#[test]
+fn large_bru_inactive_matches_expected_output_hashes() {
+    let report = context(ThreadCount::from(1usize))
+        .decode_hash_report_bytes(LARGE_BRU_INACTIVE_FIXTURE, DecodeOptions::default())
+        .unwrap();
+
+    assert_eq!(report.frames.len(), 6);
+    assert_eq!(
+        report
+            .frames
+            .iter()
+            .map(|frame| frame.hashes[0].digest_hex.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "fb4c380803957ec78eca747cbee7b4eff78d6b9121a420b40ab521c7a32e0eb2",
+            "e9b6e28090e18cc9f997c1789406127a2dbbe624d8a6753c050e9db7391f12f3",
+            "ee0772839c33f4c80e5de8e303fcb3946eb1fb1941c20343aa5425a780e22e32",
+            "e9b6e28090e18cc9f997c1789406127a2dbbe624d8a6753c050e9db7391f12f3",
+            "ee0772839c33f4c80e5de8e303fcb3946eb1fb1941c20343aa5425a780e22e32",
+            "e9b6e28090e18cc9f997c1789406127a2dbbe624d8a6753c050e9db7391f12f3",
         ]
     );
 }

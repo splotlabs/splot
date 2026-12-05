@@ -77,13 +77,13 @@ pub const INTERP_FILTERS: [InterpolationFilter; 3] = [
 /// The decoder's § 7.23 reference buffer, filled with the encoder's filtered
 /// reconstructions, saved CDFs and § 7.22 motion fields in coding order.
 pub struct EncoderReferences {
-    sequence: SequenceHeader,
-    buffer: RuntimeReferenceBuffer,
-    frames: Vec<Option<SettledFrame>>,
-    state: InterReferenceState<u16>,
+    pub(super) sequence: SequenceHeader,
+    pub(super) buffer: RuntimeReferenceBuffer,
+    pub(super) frames: Vec<Option<SettledFrame>>,
+    pub(super) state: InterReferenceState<u16>,
     /// An open-loop key frame was stored and no regular frame after it yet.
-    leading: bool,
-    backend: splot_core::simd::SimdBackend,
+    pub(super) leading: bool,
+    pub(super) backend: splot_core::simd::SimdBackend,
 }
 
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
@@ -198,7 +198,7 @@ impl EncoderReferences {
 
     /// Drops the frames no slot holds and derives the reference state of the
     /// next frame.
-    fn settle(&mut self) -> Result<()> {
+    pub(super) fn settle(&mut self) -> Result<()> {
         for (index, frame) in self.frames.iter_mut().enumerate() {
             if !self.buffer.retains(index) {
                 *frame = None;
@@ -669,7 +669,10 @@ impl IntraTileSyntax {
     /// Whether `leaf` may code a single-reference inter block.
     #[must_use]
     pub fn inter_allowed(&self, leaf: &LeafBlock) -> bool {
-        self.inter_frame() && !leaf.frontier.is_luma_part() && !leaf.frontier.is_chroma_part()
+        self.inter_frame()
+            && !leaf.frontier.is_luma_part()
+            && !leaf.frontier.is_chroma_part()
+            && (self.bru_ref().is_none() || self.reference_count() > 1)
     }
 
     /// Whether `leaf` may predict from the TIP frame (§ 7.10.6): an
@@ -1619,7 +1622,33 @@ impl IntraTileSyntax {
             .map_err(rule("filter records"))
     }
 
-    fn publish_non_intra_modes(&mut self, leaf: &LeafBlock) -> Result<()> {
+    /// Records deblocking and restoration facts of a § 5.20.5.2 BRU leaf.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_bru_filters(
+        &self,
+        leaf: &LeafBlock,
+        records: (
+            &mut Vec<crate::filters::deblock::DeblockBlock>,
+            &mut crate::filters::deblock::ChromaDeblockRecords,
+            &mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
+        ),
+    ) -> Result<()> {
+        let state = self.inter_ref()?;
+        let ref_frame = state.tile.bru_ref().ok_or(EncoderSyntaxError::Unsupported(
+            "bru_mode_info without use_bru",
+        ))?;
+        state
+            .tile
+            .record_filters(
+                &leaf.frontier,
+                (EncoderMotion::Bru { ref_frame }, None),
+                records,
+            )
+            .map_err(rule("BRU filter records"))
+    }
+
+    pub(super) fn publish_non_intra_modes(&mut self, leaf: &LeafBlock) -> Result<()> {
         self.publish_leaf_modes(leaf, GeneralIntraLeafMode::no_luma_mode())
     }
 

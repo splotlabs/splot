@@ -547,7 +547,12 @@ impl TrialCoder<'_, '_> {
             .map(|ref_frame| self.syntax.single_mvs(leaf, ref_frame))
             .collect::<core::result::Result<Vec<_>, _>>()?;
         let searches = self.newmv_references(leaf, &all_mvs)?;
+        let bru_ref = self.syntax.bru_ref();
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
+            if bru_ref == Some(ref_frame) {
+                searched.push(None);
+                continue;
+            }
             let mode = |mode, drl| InterModes {
                 ref_frame,
                 mode,
@@ -1000,8 +1005,11 @@ impl TrialCoder<'_, '_> {
             return Ok(Vec::new());
         }
         let mut ranked: Vec<(u64, [MotionVector; 2], CompoundModes)> = Vec::new();
+        let bru_ref = self.syntax.bru_ref();
         for refs in self.syntax.compound_pairs() {
-            if refs.1 >= usize::from(self.preset.compound_refs) {
+            if refs.1 >= usize::from(self.preset.compound_refs)
+                || bru_ref.is_some_and(|bru| refs.0 == bru || refs.1 == bru)
+            {
                 continue;
             }
             let modes = |mode, drl, mvs| CompoundModes {
