@@ -326,10 +326,18 @@ fn decode_bridge_frame<T: ReconSample>(
             })
         })
         .flatten();
+    let partition = sequence
+        .partition
+        .ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
+    let frame_is_intra = core
+        .frame_is_intra
+        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
+    let sb_h4 = block::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
     let single_hint = [Some(reference_order_hint)];
     let ref_order_hints = bru_ref_hints.as_deref().unwrap_or(&single_hint);
     let motion_field = bridge::motion_field(
         frame_size,
+        sb_h4,
         current_order_hint,
         reference_order_hint,
         ref_order_hints,
@@ -337,12 +345,6 @@ fn decode_bridge_frame<T: ReconSample>(
     .ok_or(inter_allocation!("bridge temporal motion field"))?;
     let frame_cdfs =
         resolve_initial_frame_cdfs(&core, sequence, reference, Some(candidate), offset)?;
-    let partition = sequence
-        .partition
-        .ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
-    let frame_is_intra = core
-        .frame_is_intra
-        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
     let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
     let frame = bridge::reconstruct(
         backend,

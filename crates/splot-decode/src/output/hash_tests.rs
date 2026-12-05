@@ -99,6 +99,9 @@ const LOSSLESS_FSC_PALETTE_FIXTURE: &[u8] = include_bytes!(
 const TIP_SEG_SKIP_GLOBALMV_FIXTURE: &[u8] = include_bytes!(
     "../../../../tests/conformance/vectors/valid/syn-tip-seg-skip-globalmv-64x64.ivf"
 );
+const BRIDGE_SB128_TEMPORAL_MV_FIXTURE: &[u8] = include_bytes!(
+    "../../../../tests/conformance/vectors/valid/syn-bridge-sb128-temporal-mv-128x128.ivf"
+);
 const EXPECTED_DIGEST: &str = "92c4477c8b50d5646c6ed5351cbb8f4fc04517ba39354a127c306e196fd059af";
 const MONO_EXPECTED_DIGEST: &str =
     "2caad75a3f9a729187deee66d839eacf3a4705e62221cbdd6ece96c022334b6b";
@@ -445,6 +448,32 @@ fn tip_seg_skip_globalmv_matches_expected_output_hashes_at_1_and_8_threads() {
     for threads in [1usize, 8usize] {
         let report = context(ThreadCount::from(threads))
             .decode_hash_report_bytes(TIP_SEG_SKIP_GLOBALMV_FIXTURE, DecodeOptions::default())
+            .unwrap();
+        assert_eq!(report.frames.len(), expected.len(), "threads={threads}");
+        assert_eq!(
+            report
+                .frames
+                .iter()
+                .map(|frame| frame.hashes[0].digest_hex.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "threads={threads}"
+        );
+    }
+}
+
+#[test]
+fn bridge_sb128_temporal_mv_matches_expected_output_hashes_across_thread_counts() {
+    let expected = [
+        "bc7e0c9933128a907f38f529f0076d7b574db8923fdcdf8e4fe5cd8d19a7b73a",
+        "faf3584b8d5183416a305a7fc4ea40cb3cd3e658ae212afea49d58ef25dc2da1",
+        "5709f49c1e89af75ce14279df21b8fe631a1e1c4e18567a8eeef316890747d12",
+        "faf3584b8d5183416a305a7fc4ea40cb3cd3e658ae212afea49d58ef25dc2da1",
+        "a40ae1d8e4b44350fd7495265730ac513f0f1768d9f6ee2a7fdf8ad6af578a44",
+    ];
+    for threads in [1usize, 2usize, 8usize] {
+        let report = context(ThreadCount::from(threads))
+            .decode_hash_report_bytes(BRIDGE_SB128_TEMPORAL_MV_FIXTURE, DecodeOptions::default())
             .unwrap();
         assert_eq!(report.frames.len(), expected.len(), "threads={threads}");
         assert_eq!(
