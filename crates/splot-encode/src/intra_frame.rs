@@ -17,21 +17,23 @@ use splot_core::headers::sequence::{
 };
 use splot_core::types::ExtendedLayerId;
 use splot_decode::encoder_syntax::{
-    EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
+    BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
     PartitionNode, TransformBlock, TxType, recon_params_with_user_qm, tile_count, tx_log2,
 };
 use splot_parallel::WorkerPool;
 use splot_parallel::prelude::*;
 use splot_recon::{
-    BitDepth, CCTX_MTX, DecodedFrame, DequantBlockParams, PixelFormat, PlaneId,
-    secondary_transform_layout,
+    BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
 
+use crate::bru::{self, BruPrepared};
 use crate::cfl_filter::cfl_ds_filter;
 use crate::config::{Config, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
+pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
+pub(crate) use crate::frame::visible_planes;
 use crate::gop::{self, GopFrame};
 use crate::grain;
 use crate::intrabc::BvSearch;
@@ -70,19 +72,19 @@ const DEADZONE_ROUNDING_Q8: u32 = 96;
 pub(crate) struct IntraFrameCoder {
     params: EncoderStreamParams,
     sequence: SequenceHeader,
-    view: CoreSeqView,
-    bit_depth: BitDepth,
-    chroma: PixelFormat,
+    pub(crate) view: CoreSeqView,
+    pub(crate) bit_depth: BitDepth,
+    pub(crate) chroma: PixelFormat,
     preset: PresetParams,
     /// The preset row a screen-content sequence switches to; `None` keeps
     /// [`Self::preset`].
     screen: Option<PresetParams>,
-    references: EncoderReferences,
+    pub(crate) references: EncoderReferences,
     /// The global atlas and local LCR/OPS OBUs placed before every key-frame
     /// sequence header (§ 7.3.6, § 7.3.7); empty when neither is enabled.
     pre_seq_obus: Vec<u8>,
     /// Extended layer id (`obu_xlayer_id`, `0..=30`) of this stream (§ 5.2.2).
-    xlayer: ExtendedLayerId,
+    pub(crate) xlayer: ExtendedLayerId,
     /// Whether each key-frame temporal unit emits a global `SINGLE_ATLAS` OBU.
     atlas: bool,
     /// The content interpretation and metadata OBUs of every key frame;
@@ -124,10 +126,12 @@ pub(crate) struct IntraFrameCoder {
     /// Which temporal layers code warped motion, from the committed frames.
     warp_gate: crate::warp::WarpGate,
     /// The intra superblocks of the frame in each reference slot.
-    slot_intra: [Option<Arc<IntraCells>>; 16],
+    pub(crate) slot_intra: [Option<Arc<IntraCells>>; 16],
     /// The decoded frame hash OBU of the frame in each slot, which a
     /// show-existing frame of the slot repeats.
-    slot_hash: [Vec<u8>; 16],
+    pub(crate) slot_hash: [Vec<u8>; 16],
+    /// Source frame and base qindex cached for reference slot 0 when BRU is on.
+    pub(crate) slot0_source: Option<(Arc<SourceFrame>, u32)>,
     /// Stops the frames of a cancelled encoder.
     pub(crate) cancel: crate::cancel::CancelToken,
     /// Counts the searched superblocks of the encoder's frames.
@@ -372,6 +376,7 @@ impl IntraFrameCoder {
                 plane_delta_q: preset.plane_delta_q(),
                 tcq: preset.tcq.values().contains(&true),
                 film_grain: config.film_grain_enabled(),
+                bru: config.bru,
                 seq_header_id: seq_id,
                 ..EncoderToolFlags::default()
             },
@@ -456,6 +461,7 @@ impl IntraFrameCoder {
             warp_gate: crate::warp::WarpGate::default(),
             slot_intra: Default::default(),
             slot_hash: Default::default(),
+            slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::progress::Progress::default(),
             trace: None,
@@ -512,11 +518,18 @@ impl FrameCoder for IntraFrameCoder {
                 .update_tip_output(&core)
                 .map_err(coding("TIP output update"));
         }
+        if let Some(inactive) = frame.bru_inactive.take() {
+            let hash = self.frame_hash_obu(&frame.recon, inactive.2)?;
+            return bru::commit_bru_inactive(self, inactive, &hash);
+        }
         let (core, recon, initial, cdfs, ccso_blocks, layers) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
+        if let Some(bru_source) = frame.bru_source.take().filter(|_| refreshed & 1 == 1) {
+            self.slot0_source = Some(bru_source);
+        }
         if matches!(
             core.obu_type,
             splot_core::types::ObuType::ClosedLoopKey
@@ -770,7 +783,11 @@ impl IntraFrameCoder {
     }
 
     /// The `(columns, rows, luma side)` of the superblocks of `plan` at `source`'s size.
-    fn superblock_grid(&self, plan: &GopFrame, source: &SourceFrame) -> (usize, usize, usize) {
+    pub(crate) fn superblock_grid(
+        &self,
+        plan: &GopFrame,
+        source: &SourceFrame,
+    ) -> (usize, usize, usize) {
         let sb = match self.view.frame_sb_size(plan.frame_type == FrameType::Key) {
             SuperblockSize::Block64x64 => 64,
             SuperblockSize::Block128x128 => 128,
@@ -1054,8 +1071,16 @@ impl IntraFrameCoder {
                 tools.2.3 = Some(self.tip_weight(source, &probe)?);
             }
         }
-        let header = |filters: &FrameFilterParams| {
-            plan.header(&self.view, &self.references, qindex, filters, tools)
+        let (bru_params, bru_modes) = if self.params.tools.bru {
+            match bru::prepare_bru_frame(self, source, plan, qindex, &mut tools, &key_obus)? {
+                BruPrepared::Inactive(coded) => return Ok(*coded),
+                BruPrepared::Code { params, modes } => (params, modes),
+            }
+        } else {
+            (None, None)
+        };
+        let header = |f: &FrameFilterParams| {
+            plan.header_with_bru(&self.view, &self.references, qindex, f, tools, bru_params)
         };
         let core = header(&FrameFilterParams::default())?;
         let start = self
@@ -1063,7 +1088,7 @@ impl IntraFrameCoder {
             .frame_start(&core)
             .map_err(coding("initial CDFs"))?;
         let initial = user_qm::attach_frame_start(user_qm, start);
-        let writers = (0..tile_count(&core))
+        let mut writers = (0..tile_count(&core))
             .map(|tile| {
                 KeyFrameTileWriter::with_start(
                     &self.sequence,
@@ -1075,6 +1100,9 @@ impl IntraFrameCoder {
             })
             .collect::<core::result::Result<Vec<_>, _>>()
             .map_err(coding("tile setup"))?;
+        let bru_tile_active = bru_modes
+            .as_ref()
+            .map(|(modes, cols)| bru::apply_bru_tile_actives(&mut writers, modes, *cols));
         let first = writers.first().ok_or(Error::Unsupported {
             what: "a frame without tiles",
         })?;
@@ -1137,13 +1165,23 @@ impl IntraFrameCoder {
         }
         let intra = std::sync::Mutex::new(Vec::new());
         let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
-        let wavefront = self.preset.wavefront && bv_search.is_none() && !self.preset.palette;
+        let wavefront = self.preset.wavefront
+            && bv_search.is_none()
+            && !self.preset.palette
+            && bru_params.is_none();
         let search = |writer: &mut KeyFrameTileWriter, coder: &mut SourceResidualCoder| {
             self.cancel.check()?;
             let root = writer.next_superblock_root().ok_or(Error::Unsupported {
                 what: "a search past its tile",
             })?;
             let index = root.row4() / (sb / 4) * sb_cols + root.col4() / (sb / 4);
+            let bru_mode = bru_modes
+                .as_ref()
+                .and_then(|(modes, _)| modes.get(index).copied());
+            if let Some(mode) = bru_mode.filter(|&mode| mode != BruMode::Active) {
+                self.progress.superblock(superblocks);
+                return Ok((bru::non_active_decision(mode), None));
+            }
             let segment = segments.get(index).copied();
             let (lambda, target, block_qindex) = match (sb_quant.get(index), segment) {
                 (None, None) => (lambda, None, qindex),
@@ -1215,7 +1253,14 @@ impl IntraFrameCoder {
                     .extend(leaves);
             }
             self.progress.superblock(superblocks);
-            Ok((SuperblockDecision { tree, segment }, target))
+            Ok((
+                SuperblockDecision {
+                    tree,
+                    segment,
+                    bru_mode,
+                },
+                target,
+            ))
         };
         let new_coder = || {
             let mut coder = SourceResidualCoder::new(padded, qindex, bit_depth, preset, lambda);
@@ -1290,16 +1335,18 @@ impl IntraFrameCoder {
                 core,
                 start: initial.clone(),
                 tiles,
+                bru_tile_active: bru_tile_active.clone(),
             },
         )?;
         let tiles: Vec<&[u8]> = tiles.iter().map(Vec::as_slice).collect();
-        let temporal_unit = plan.temporal_unit(
+        let temporal_unit = plan.temporal_unit_with_bru(
             (&self.sequence, &self.view),
             &self.references,
             (qindex, &filters, tools),
             &core,
             (&tiles, self.tile_groups),
             (&self.pre_seq_obus, &key_obus, self.xlayer),
+            bru_params.zip(bru_tile_active.as_deref()),
         )?;
         let coded = CodedFrame {
             temporal_unit,
@@ -1316,6 +1363,9 @@ impl IntraFrameCoder {
                 (plan.mlayer, plan.tlayer),
             )),
             tip_output: None,
+            bru_inactive: None,
+            bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
+                .then(|| (Arc::new(source.clone()), qindex)),
             intra_cells,
             trace: trace.map(crate::trace::FrameCollector::finish),
             warp: (plan.frame_type == crate::rate_control::FrameType::Inter).then_some(
@@ -1435,6 +1485,8 @@ impl IntraFrameCoder {
                     display_index: plan.display_index,
                     reference: None,
                     tip_output: Some(core),
+                    bru_inactive: None,
+                    bru_source: None,
                     warp: None,
                     intra_cells: None,
                     trace: None,
@@ -1493,6 +1545,8 @@ impl IntraFrameCoder {
                 display_index: plan.display_index,
                 reference: None,
                 tip_output: Some(core),
+                bru_inactive: None,
+                bru_source: None,
                 warp: None,
                 intra_cells: None,
                 trace: None,
@@ -1541,15 +1595,6 @@ pub(crate) fn map_tiles<T: Send, R: Send>(
             .into_iter()
             .collect(),
         None => items.into_iter().map(f).collect(),
-    }
-}
-
-pub(crate) fn coding<E: std::error::Error + Send + Sync + 'static>(
-    stage: &'static str,
-) -> impl FnOnce(E) -> Error {
-    move |source| Error::Coding {
-        stage,
-        source: Box::new(source),
     }
 }
 
@@ -2409,25 +2454,6 @@ fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
 
 fn kernel(error: crate::kernels::KernelError) -> TileWriterError {
     TileWriterError::Kernel(error)
-}
-
-/// The visible samples of each plane, packed like [`SourceFrame`] planes.
-pub(crate) fn visible_planes(recon: &DecodedFrame<u16>) -> Result<[Vec<u16>; 3]> {
-    let view = recon.as_frame_ref();
-    let mut planes: [Vec<u16>; 3] = Default::default();
-    let ids = [PlaneId::Y, PlaneId::U, PlaneId::V];
-    let count = if recon.info().pixel_format().is_monochrome() {
-        1
-    } else {
-        3
-    };
-    for (out, id) in planes.iter_mut().zip(ids).take(count) {
-        let plane = view.plane(id).ok_or(Error::ReconSizeMismatch)?;
-        for row in plane.visible_rows() {
-            out.extend_from_slice(row);
-        }
-    }
-    Ok(planes)
 }
 
 #[cfg(test)]

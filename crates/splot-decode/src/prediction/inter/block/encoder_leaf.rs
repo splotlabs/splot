@@ -50,6 +50,11 @@ pub(crate) enum EncoderMotion {
     Compound(EncoderCompoundMotion),
     /// A `WARPMV` or `WARP_NEWMV` block (§ 5.20.7.11).
     Warp(EncoderWarpMotion),
+    /// A § 5.20.5.2 `bru_mode_info()` leaf of a non-active BRU superblock.
+    Bru {
+        /// `bru_ref` list index.
+        ref_frame: i8,
+    },
 }
 
 impl EncoderMotion {
@@ -59,6 +64,7 @@ impl EncoderMotion {
             Self::Single(single) => (single.ref_frame, None),
             Self::Warp(warp) => (warp.ref_frame, None),
             Self::Compound(compound) => (compound.ref_frames.0, Some(compound.ref_frames.1)),
+            Self::Bru { ref_frame } => (ref_frame, None),
         }
     }
 
@@ -871,6 +877,16 @@ impl EncoderInterTile {
             .reset_for_leaf(&self.grid, block.mi_row, block.mi_col, self.sb_h4);
     }
 
+    /// The frame's `bru_ref` list index when `use_bru == 1`, else `None`.
+    pub(crate) fn bru_ref(&self) -> Option<i8> {
+        self.core
+            .inter
+            .as_ref()
+            .filter(|inter| inter.use_bru == Some(true))
+            .and_then(|inter| inter.bru_ref)
+            .and_then(|bru_ref| i8::try_from(bru_ref).ok())
+    }
+
     /// The § 7.22 motion records of the published leaves, in coding order,
     /// which the decoder stores into the frame's motion field. A
     /// single-reference block stores a warp model only as a warp block, and
@@ -966,17 +982,20 @@ impl EncoderInterTile {
                 )?;
                 (InterMotionSyntax::Compound(syntax), distances)
             }
+            EncoderMotion::Bru { .. } => (InterMotionSyntax::Bru, None),
         };
         let interp = self.interp_filter(frontier, motion)?.0;
         let parsed = InterBlock {
             bawp: match motion {
                 EncoderMotion::Single(single) => self.bawp_syntax(frontier, single)?,
-                EncoderMotion::Compound(_) | EncoderMotion::Warp(_) => BawpSyntax::default(),
+                EncoderMotion::Compound(_) | EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => {
+                    BawpSyntax::default()
+                }
             },
             interintra: match motion {
                 EncoderMotion::Single(single) => single.interintra,
                 EncoderMotion::Warp(warp) => warp.interintra,
-                EncoderMotion::Compound(_) => None,
+                EncoderMotion::Compound(_) | EncoderMotion::Bru { .. } => None,
             },
             optflow_distances,
             compound_blend: blend,
@@ -990,7 +1009,7 @@ impl EncoderInterTile {
             use_amvd: match motion {
                 EncoderMotion::Single(single) => single.use_amvd,
                 EncoderMotion::Compound(compound) => compound.use_amvd,
-                EncoderMotion::Warp(_) => false,
+                EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => false,
             },
             tip_size_16x16: matches!(motion, EncoderMotion::Single(single) if single.tip)
                 && super::tip::reference_uses_16x16_units(
@@ -1107,7 +1126,7 @@ impl EncoderInterTile {
                     if units16 { 16 } else { 8 },
                 ))
             }
-            EncoderMotion::Single(_) | EncoderMotion::Warp(_) => None,
+            EncoderMotion::Single(_) | EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => None,
             EncoderMotion::Compound(compound) => {
                 let refinement = self.compound_refinement(frontier, compound)?;
                 super::compound_path::compound_deblock_sub_pu_size(

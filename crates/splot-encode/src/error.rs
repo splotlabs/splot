@@ -171,6 +171,14 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// A [`crate::Config::bru`] configuration asks for a form that
+    /// backward reference update coding does not allow (§ 6.18.2).
+    #[error("BRU cannot use {what}")]
+    BruWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
     /// [`crate::mux_streams`] received fewer than 2 or more than 8 streams.
     #[error("mux requires 2..=8 streams, got {count}")]
     InvalidMuxStreamCount {
@@ -419,3 +427,12 @@ pub enum Error {
 
 /// A specialized [`Result`](core::result::Result) for encoder operations.
 pub type Result<T> = core::result::Result<T, Error>;
+
+pub(crate) fn coding<E: std::error::Error + Send + Sync + 'static>(
+    stage: &'static str,
+) -> impl FnOnce(E) -> Error {
+    move |source| Error::Coding {
+        stage,
+        source: Box::new(source),
+    }
+}

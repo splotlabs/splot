@@ -123,7 +123,19 @@ impl IntraTileSyntax {
     /// `skip_mode_present` frame that `is_comp_ref_allowed`.
     #[must_use]
     pub fn skip_mode_allowed(&self, leaf: &LeafBlock) -> bool {
-        self.compound_tool(leaf, |(_, skip_mode_present)| skip_mode_present)
+        if !self.compound_tool(leaf, |(_, skip_mode_present)| skip_mode_present) {
+            return false;
+        }
+        if let Some(inter) = &self.inter
+            && let Some(bru) = inter.tile.bru_ref()
+            && inter
+                .tile
+                .skip_mode_pair(&leaf.frontier)
+                .is_ok_and(|(r0, r1)| r0 == bru || r1 == bru)
+        {
+            return false;
+        }
+        true
     }
 
     /// The reference pairs a compound block can code (§ 5.20.7.11).

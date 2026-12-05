@@ -1605,6 +1605,12 @@ ivf_sha256 = "cd10af48f6e21903fe9ee83f03863e417777f69c2e779f0cf0a3b722f88fa017"
 avm_raw_sha256 = "908a47be9c1e679265d4a8efbf66702f705b06d5111aca57f7e05dcba23fcc58"
 
 [[fixture]]
+id = "syn-bridge-large-320x200"
+features = ["container.ivf", "frame.bridge", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "frame.show_existing", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single"]
+ivf_sha256 = "7aeecf4decdcc449b1eb51ea09995b33a6c53206d0d4df4eb307366f5509b80e"
+avm_raw_sha256 = "abeb0e0e87deac732725c5d802289f927b51c5d34ac584983fdd8cb5fe19b998"
+
+[[fixture]]
 id = "syn-tip-output-2tile-mono-128x64-q160"
 features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.key_open_loop", "frame.leading", "frame.multi_frame", "frame.reference_refresh", "inter.single_ref", "inter.tip", "loop.deblock", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "partition.recursive", "partition.square", "quant.base_q", "seq.bit_depth.8", "seq.chroma.monochrome", "seq.layers.single", "tile.multiple", "tile.multiple_groups"]
 ivf_sha256 = "e33ea0c4fb8b7323fa464e44f739fa49d8fc999804ff7d53614332ce47f78d74"
@@ -1813,6 +1819,12 @@ id = "syn-bru-inactive-frame-128x64-q220"
 features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "inter.bru", "inter.single_ref", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single"]
 ivf_sha256 = "48bb63a41d08b97eb96771f7ac5f166264c4ab2fe8927fed944c0d956f27e1cc"
 avm_raw_sha256 = "a894a9c40453e6c032e84bd0e2e1ca9d91cca050d90249da8150ef772214b4c2"
+
+[[fixture]]
+id = "syn-bru-inactive-large-320x200"
+features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "inter.bru", "inter.single_ref", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single"]
+ivf_sha256 = "bd3aece84c0da261fb4f7d82c540b6b91e0cdf6e587cbdde0e8c951d64cf7bbb"
+avm_raw_sha256 = "eadad2deffc85cf1aa6b40f98ea0c57cb9c69aeacfb8e16f5ea04c7df947eaee"
 
 [[fixture]]
 id = "syn-bru-inactive-refresh-8bit"

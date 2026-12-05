@@ -1333,6 +1333,11 @@ description = "As syn-bru-inter-128x64-q220 but the square stops after frame 2: 
 expect = "clean"
 
 [[vector]]
+path = "vectors/valid/syn-bru-inactive-large-320x200.ivf"
+description = "Six 8-bit 320x200 4:2:0 frames (--enable-bru=1 --qp=220) where frames 2-5 repeat frame 1 so frames 3-5 code bru_inactive == 1 above the 256-sample single-block MC limit (§ 7.2); avmdec and splot produce the same 576,000-byte raw I420 SHA-256 eadad2deffc85cf1aa6b40f98ea0c57cb9c69aeacfb8e16f5ea04c7df947eaee; validates clean."
+expect = "clean"
+
+[[vector]]
 path = "vectors/valid/syn-bru-inactive-refresh-8bit.ivf"
 description = "Eight 8-bit 128x64 frames with moving square then static repeat of frame 3 on frame 5 (use_bru == 1, bru_inactive == 1, bru_ref == 2 mapped to physical slot 1 with refresh) followed by moving frames 6 and 7 referencing the refreshed slot; validates clean."
 expect = "clean"
@@ -2005,6 +2010,11 @@ expect = "clean"
 [[vector]]
 path = "vectors/valid/syn-bridge-single-picture-32x32.ivf"
 description = "One-record AV02 IVF wrapper around a 37-byte patched-AVM fixture containing a 64x64 reference key and a 32x32 single-picture bridge. It exercises the internally inconsistent §5.18.2/§5.18.4.2 single-picture bridge corner; splot and the isolated decoder-only AVM repair produce the same 7,680-byte raw I420 SHA-256 908a47be9c1e679265d4a8efbf66702f705b06d5111aca57f7e05dcba23fcc58. Unmodified pinned and current AVM are recorded as oracle xfails because they crash in setup_frame_size; validates clean."
+expect = "clean"
+
+[[vector]]
+path = "vectors/valid/syn-bridge-large-320x200.ivf"
+description = "Two-record AV02 IVF stream with a non-flat 352x240 closed-loop key (128x128 superblocks), a 320x200 scaled OBU_BRIDGE_FRAME (width > 256, non-multiple-of-16 scale factors, non-SB-aligned bottom/right edges), and an OBU_REGULAR_SEF outputting the bridge frame (§ 5.20.2.1 / § 5.20.3.1 / § 5.20.5.2 / § 7.13.3.17-18); avmdec and splot produce the same 222,720-byte raw I420 SHA-256 abeb0e0e87deac732725c5d802289f927b51c5d34ac584983fdd8cb5fe19b998; validates clean."
 expect = "clean"
 
 [[vector]]

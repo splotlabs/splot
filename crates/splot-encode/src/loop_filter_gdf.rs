@@ -15,7 +15,8 @@ use splot_core::headers::frame::{FrameFilterParams, FrameGdf, FrameHeaderCore};
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_decode::encoder_syntax::{
-    GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, apply_loop_filters, gdf_errors, tile_count,
+    GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, apply_loop_filters,
+    gdf_errors_with_recorder, tile_count,
 };
 use splot_recon::{DecodedFrame, PlaneId};
 
@@ -135,8 +136,14 @@ impl Search<'_> {
         let shift = 12 - bit_depth;
         let max = self.recon.bit_depth().max_sample();
         let per_qc = map_tiles(self.pool, qc_cores, |(qc, core)| {
-            let (width, errors) =
-                gdf_errors(seq, &core, (&deblocked, &cdef), flags).map_err(coding("gdf"))?;
+            let (width, errors) = gdf_errors_with_recorder(
+                seq,
+                &core,
+                (&deblocked, &cdef),
+                flags,
+                Some(self.recorder),
+            )
+            .map_err(coding("gdf"))?;
             let sums = unit_scale_sums(
                 source,
                 (&core, grid, height),
