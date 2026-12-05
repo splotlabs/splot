@@ -34,8 +34,7 @@ use splot_parallel::WorkerPool;
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, LoopRestorationPlaneBounds, LoopRestorationSource,
     LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId,
-    WienerNsChromaLumaWindow, WienerNsChromaPaddedSource, WienerNsChromaScratch,
-    wiener_ns_chroma_luma_window_with,
+    WienerNsChromaLumaWindow, WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
 };
 
 use super::ccso::rd;
@@ -782,12 +781,7 @@ fn chroma_stats(input: StatsInput<'_>, units: &Units) -> Result<[Vec<WienerStats
                 Window::source(u_buffer, input.sources, (PlaneId::U, block), CHROMA_RADIUS)?,
                 Window::source(v_buffer, input.sources, (PlaneId::V, block), CHROMA_RADIUS)?,
             ];
-            let luma = chroma_luma(
-                (backend, input, format),
-                block,
-                &chroma[0],
-                (luma_buffer, &mut scratch),
-            )?;
+            let luma = chroma_luma((backend, input, format), block, (luma_buffer, &mut scratch))?;
             for (plane, window) in chroma.iter().enumerate() {
                 let size = sizes[plane + 1];
                 for (y, span) in block_rows(block, size) {
@@ -1018,13 +1012,12 @@ fn source_window(
     Ok(())
 }
 
-/// The § 7.20.3 `get_luma_sample` values around the chroma `block`, whose
-/// chroma source samples are `chroma`, as a [`Window`] of the same shape;
-/// the luma source rows go to `buffer` and the values stay in `scratch`.
+/// The § 7.20.3 `get_luma_sample` values around the chroma `block`, as a
+/// [`Window`] of the shape of its chroma source samples; the luma source rows
+/// go to `buffer` and the values stay in `scratch`.
 fn chroma_luma<'s>(
     (backend, input, format): (SimdBackend, StatsInput<'_>, PixelFormat),
     block: &LrSourceBlock,
-    chroma: &Window<'_>,
     (buffer, scratch): (&mut Vec<u16>, &'s mut WienerNsChromaScratch),
 ) -> Result<Window<'s>> {
     let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
@@ -1043,15 +1036,6 @@ fn chroma_luma<'s>(
         buffer,
     )?;
     let luma_rows: Vec<&[u16]> = buffer.chunks_exact(luma_width).collect();
-    let chroma_rows: Vec<&[u16]> = chroma.samples.chunks_exact(chroma.width).collect();
-    let source = WienerNsChromaPaddedSource::from_rows(
-        (&chroma_rows, 0),
-        (&luma_rows, 0),
-        rect.width(),
-        rect.height(),
-        (sub_x, sub_y),
-    )
-    .map_err(coding("restoration luma"))?;
     let cdef = input.sources.cdef;
     let window = WienerNsChromaLumaWindow {
         x: rect.x(),
@@ -1066,14 +1050,14 @@ fn chroma_luma<'s>(
         mi_rows: cdef.info().storage_luma_size().height().div_ceil(4),
         cfl_ds_filter_index: input.cfl,
     };
-    let samples = wiener_ns_chroma_luma_window_with(backend, &window, &source, scratch)
+    let samples = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, scratch)
         .map_err(coding("restoration luma"))?;
     Ok(Window {
         samples,
-        width: chroma.width,
+        width: rect.width() + 2 * CHROMA_RADIUS,
         radius: CHROMA_RADIUS,
-        x0: chroma.x0,
-        y0: chroma.y0,
+        x0: rect.x(),
+        y0: rect.y(),
     })
 }
 

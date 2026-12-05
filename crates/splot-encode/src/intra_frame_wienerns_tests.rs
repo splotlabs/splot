@@ -50,7 +50,17 @@ fn pan_stream(
     preset: &'static PresetParams,
     speed: u32,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<FrameLr>) {
-    let mut config = config(200, 96, BitDepth::Ten, 6, 190);
+    sized_pan_stream((200, 96), (threads, chroma), preset, speed)
+}
+
+/// [`pan_stream`] of a `width x height` frame.
+fn sized_pan_stream(
+    (width, height): (u32, u32),
+    (threads, chroma): (usize, PixelFormat),
+    preset: &'static PresetParams,
+    speed: u32,
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<FrameLr>) {
+    let mut config = config(width, height, BitDepth::Ten, 6, 190);
     config.chroma = chroma;
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -107,8 +117,10 @@ fn codes_wiener_ns(lr: &[FrameLr], planes: core::ops::Range<usize>) -> bool {
 }
 
 /// Key and inter frames code luma and chroma Wiener-NS banks, the stream
-/// decodes to the encoder recon, and 1, 2 and 8 threads write the same bytes.
-/// Without the tool no plane codes it; without the chroma fits only luma does.
+/// decodes to the encoder recon, and 1, 2 and 8 threads write the same bytes;
+/// so does a frame whose size is not a multiple of 8, whose restoration reads
+/// the decoded samples past it. Without the tool no plane codes it; without
+/// the chroma fits only luma does.
 #[test]
 fn wiener_ns_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     let on = full_split();
@@ -117,6 +129,9 @@ fn wiener_ns_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     assert!(codes_wiener_ns(&lr[1..], 0..1), "{lr:?}");
     assert!(codes_wiener_ns(&lr, 1..3), "{lr:?}");
     assert_same_samples(&decode(&one.concat()), &recon, "wiener-ns");
+    let (odd, odd_recon, odd_lr) = sized_pan_stream((202, 94), (1, PixelFormat::Yuv420), on, 1);
+    assert!(codes_wiener_ns(&odd_lr, 0..3), "{odd_lr:?}");
+    assert_same_samples(&decode(&odd.concat()), &odd_recon, "202x94 wiener-ns");
     each_case([2], |threads| {
         assert!(
             wiener_stream((threads, PixelFormat::Yuv420), on).0 == one,

@@ -479,14 +479,22 @@ fn prepare_chroma_padded<L: LrBackend, T: ReconSample>(
         scratch.luma_ds.clear();
         return Ok(context);
     }
-    prepare_luma_ds(backend, &params.luma_window(), source, &context, scratch)?;
+    prepare_luma_ds(
+        backend,
+        &params.luma_window(),
+        source.luma,
+        &context,
+        scratch,
+    )?;
     Ok(context)
 }
 
 /// The § 7.20.3 `get_luma_sample` value at every position of the padded
 /// chroma window of `window` (`width + 2 * WIENER_NS_CHROMA_TAP_RADIUS`
-/// samples a row, `height + 2 * WIENER_NS_CHROMA_TAP_RADIUS` rows), from the
-/// luma rows of `source`, as the chroma filter computes it.
+/// samples a row, `height + 2 * WIENER_NS_CHROMA_TAP_RADIUS` rows), from
+/// `luma_rows`, the luma window the chroma filter reads (see
+/// [`WienerNsChromaPaddedSource::from_rows`]), as the chroma filter computes
+/// it.
 ///
 /// # Errors
 /// Returns the luma parameter, source-range and allocation errors of
@@ -494,21 +502,27 @@ fn prepare_chroma_padded<L: LrBackend, T: ReconSample>(
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
     window: &WienerNsChromaLumaWindow,
-    source: &WienerNsChromaPaddedSource<'_, T>,
+    luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
 ) -> Result<&'s [u16]> {
     validate_sample_type::<T>(window.bit_depth)?;
     let context = luma_context(window)?;
-    prepare_luma_ds(backend, window, source, &context, scratch)?;
+    prepare_luma_ds(
+        backend,
+        window,
+        PaddedRows::table(luma_rows, 0),
+        &context,
+        scratch,
+    )?;
     Ok(&scratch.luma_ds)
 }
 
 /// Fills `scratch.luma_ds` with the downsampled luma of the padded chroma
-/// window of `params` from the luma rows of `source`.
+/// window of `params` from the luma rows `luma`.
 fn prepare_luma_ds<L: LrBackend, T: ReconSample>(
     backend: L,
     params: &WienerNsChromaLumaWindow,
-    source: &WienerNsChromaPaddedSource<'_, T>,
+    luma: PaddedRows<'_, T>,
     context: &ChromaFilterContext,
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
@@ -519,8 +533,8 @@ fn prepare_luma_ds<L: LrBackend, T: ReconSample>(
         params.subsampling_x,
         params.subsampling_y,
     )?;
-    validate_padded_window(source.luma, luma_shape)?;
-    validate_padded_samples(backend, source.luma, luma_shape, max_sample)?;
+    validate_padded_window(luma, luma_shape)?;
+    validate_padded_samples(backend, luma, luma_shape, max_sample)?;
 
     let ds_width = params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
     let ds_height = params.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
@@ -542,7 +556,7 @@ fn prepare_luma_ds<L: LrBackend, T: ReconSample>(
         backend,
         &mut scratch.luma_ds,
         ds_width,
-        (source.luma, luma_shape.0),
+        (luma, luma_shape.0),
         params,
         context,
     )

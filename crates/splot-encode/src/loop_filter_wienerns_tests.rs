@@ -14,6 +14,8 @@ use splot_recon::{
     PlaneSize,
 };
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::frame::SourceFrame;
 
@@ -304,36 +306,59 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         cfl: case.cfl,
     };
     let units = Units::new(&seq, &core, sources.cdef.info()).unwrap();
-    let mut expected: [Vec<WienerStats>; 3] = Default::default();
+    let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();
     let mut classes = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
     let tile_cols = info.mi_col_starts.len() - 1;
-    for (&(layout, unit), blocks) in units.coded.iter().zip(&units.blocks) {
-        let (col, row) = (layout % tile_cols, layout / tile_cols);
-        let tile = (
-            info.mi_col_starts[col] as usize * 4..info.mi_col_starts[col + 1] as usize * 4,
-            info.mi_row_starts[row] as usize * 4..info.mi_row_starts[row + 1] as usize * 4,
-        );
-        let (sub, size) = if unit.plane == 0 {
-            ((0, 0), (width, height))
+    let tile_of =
+        |starts: &[u32], mi: usize| starts.windows(2).position(|w| mi < w[1] as usize).unwrap();
+    for plane in 0..3 {
+        let (sub, size, unit_size) = if plane == 0 {
+            ((0, 0), (width, height), 64)
         } else {
-            ((sub_x, sub_y), chroma_size)
+            ((sub_x, sub_y), chroma_size, 64 >> sub_y)
         };
-        let plane = (&curr[unit.plane], &cdef[unit.plane]);
+        let source_plane = (&curr[plane], &cdef[plane]);
         let luma = (&curr[0], &cdef[0]);
-        let coeffs = if unit.plane == 0 {
+        let coeffs = if plane == 0 {
             LUMA_COEFFS
         } else {
             CHROMA_COEFFS
         };
-        let mut stats = WienerStats::new(coeffs);
-        for block in blocks {
-            let rect = block.rect;
-            for y in rect.y()..(rect.y() + rect.height()).min(size.1) {
-                let extent = extent((y, sub.1), tile.clone(), case.across, (width, height));
-                let s = |x: usize, (dy, dx): (isize, isize)| {
-                    source_sample(plane, sub, extent, (x as isize + dx, y as isize + dy))
+        for y in 0..size.1 {
+            let mi_row = (y << sub.1) / 4;
+            let tile_row = tile_of(&info.mi_row_starts, mi_row);
+            let rows =
+                info.mi_row_starts[tile_row] as usize..info.mi_row_starts[tile_row + 1] as usize;
+            for x in 0..size.0 {
+                let mi_col = (x << sub.0) / 4;
+                let tile_col = tile_of(&info.mi_col_starts, mi_col);
+                let cols = info.mi_col_starts[tile_col] as usize
+                    ..info.mi_col_starts[tile_col + 1] as usize;
+                let axis = |range: &Range<usize>, mi: usize, s: u8, bias: usize| {
+                    let samples = (range.len() * 4) >> s;
+                    let units = ((samples + unit_size / 2) / unit_size).max(1);
+                    ((range.start * 4) >> s) / unit_size
+                        + (((mi - range.start) * 4 + bias) >> s)
+                            .div_euclid(unit_size)
+                            .min(units - 1)
                 };
-                let l = |x: usize, (dy, dx): (isize, isize)| {
+                let key = (
+                    plane,
+                    tile_row * tile_cols + tile_col,
+                    axis(&rows, mi_row, sub.1, 8),
+                    axis(&cols, mi_col, sub.0, 0),
+                );
+                let tile = (cols.start * 4..cols.end * 4, rows.start * 4..rows.end * 4);
+                let extent = extent((y, sub.1), tile, case.across, (width, height));
+                let s = |(dy, dx): (isize, isize)| {
+                    source_sample(
+                        source_plane,
+                        sub,
+                        extent,
+                        (x as isize + dx, y as isize + dy),
+                    )
+                };
+                let l = |(dy, dx): (isize, isize)| {
                     luma_sample(
                         luma,
                         (sub_x, sub_y),
@@ -341,31 +366,44 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
                         (x as isize + dx, y as isize + dy),
                     )
                 };
-                for x in rect.x()..(rect.x() + rect.width()).min(size.0) {
-                    let m = s(x, (0, 0));
-                    let target = [i32::from(source.planes()[unit.plane][y * size.0 + x]) - m];
-                    let pair = |tap: (isize, isize)| s(x, tap) + s(x, (-tap.0, -tap.1)) - 2 * m;
-                    let mut features = vec![Vec::new(); coeffs];
-                    if unit.plane == 0 {
-                        for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_Y_PAIRS.iter().enumerate() {
-                            features[k].push(pair((dy, dx)));
-                        }
-                        let class = usize::from(class(x, y));
-                        accumulate(&features, &target, &mut classes[class]);
-                    } else {
-                        for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate() {
-                            if k % 2 == 0 {
-                                features[k / 2].push(pair((dy, dx)));
-                            }
-                            features[CHROMA_SHORT + k].push(l(x, (dy, dx)) - l(x, (0, 0)));
-                        }
+                let m = s((0, 0));
+                let target = [i32::from(source.planes()[plane][y * size.0 + x]) - m];
+                let pair = |tap: (isize, isize)| s(tap) + s((-tap.0, -tap.1)) - 2 * m;
+                let mut features = vec![Vec::new(); coeffs];
+                if plane == 0 {
+                    for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_Y_PAIRS.iter().enumerate() {
+                        features[k].push(pair((dy, dx)));
                     }
-                    accumulate(&features, &target, &mut stats);
+                    accumulate(&features, &target, &mut classes[usize::from(class(x, y))]);
+                } else {
+                    for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate() {
+                        if k % 2 == 0 {
+                            features[k / 2].push(pair((dy, dx)));
+                        }
+                        features[CHROMA_SHORT + k].push(l((dy, dx)) - l((0, 0)));
+                    }
                 }
+                let stats = by_unit
+                    .entry(key)
+                    .or_insert_with(|| WienerStats::new(coeffs));
+                accumulate(&features, &target, stats);
             }
         }
-        expected[unit.plane].push(stats);
     }
+    let mut expected: [Vec<WienerStats>; 3] = Default::default();
+    for &(_, unit) in &units.coded {
+        let key = (unit.plane, unit.tile, unit.row, unit.col);
+        expected[unit.plane].push(
+            by_unit
+                .remove(&key)
+                .unwrap_or_else(|| panic!("unit {key:?} has no visible sample")),
+        );
+    }
+    assert!(
+        by_unit.is_empty(),
+        "samples outside every unit: {:?}",
+        by_unit.keys()
+    );
     let context = format!(
         "{width}x{height} {:?} {:?} tiles {:?} across {} cfl {}",
         case.format, case.bit_depth, case.tiles, case.across, case.cfl
