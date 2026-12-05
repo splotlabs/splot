@@ -15,7 +15,7 @@ use crate::bitstream::tile_payload::{bridge_partition_frame_facts, visit_bridge_
 use crate::error::{DecodeHeaderStateError, Result};
 
 use super::MotionVector;
-use super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
+use super::find_mv_stack::{MotionFieldLayout, TemporalMotionBlock, TemporalMotionField};
 use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
 use super::reference::HeldFrameSamples;
@@ -155,8 +155,11 @@ fn visit_bridge_rects(
 /// Builds the § 7.2 / § 7.23 saved motion field for bridge and `bru_inactive`
 /// frames: every covered 8x8 cell references the selected source with a zero
 /// motion vector (§ 5.20.5.2, § 7.2).
+#[cold]
+#[inline(never)]
 pub(crate) fn motion_field(
     frame_size: FrameSize,
+    sb_h4: usize,
     current_order_hint: u32,
     reference_order_hint: u32,
     ref_order_hints: &[Option<u32>],
@@ -165,6 +168,7 @@ pub(crate) fn motion_field(
     let height = usize::try_from(frame_size.height).ok()?;
     let mi_cols = 2usize.checked_mul(width.checked_add(7)? >> 3)?;
     let mi_rows = 2usize.checked_mul(height.checked_add(7)? >> 3)?;
+    let layout = MotionFieldLayout::new(mi_rows, mi_cols, sb_h4)?;
     let mut field = TemporalMotionField::new_with_metadata(
         mi_rows,
         mi_cols,
@@ -172,6 +176,7 @@ pub(crate) fn motion_field(
         (width, height),
         ref_order_hints,
     )?;
+    field.set_band_rows8(layout.band_rows8());
     field.record_block(TemporalMotionBlock::new(
         0,
         0,
@@ -310,7 +315,7 @@ mod tests {
     #[test]
     fn bru_inactive_motion_field_preserves_full_ref_order_hints_and_nonzero_bru_ref() {
         let hints = [Some(10), Some(20), Some(30)];
-        let field = motion_field(FrameSize::new(16, 16), 25, 20, &hints).expect("motion field");
+        let field = motion_field(FrameSize::new(16, 16), 16, 25, 20, &hints).expect("motion field");
         let expected_meta = TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &hints)
             .expect("expected metadata")
             .metadata();
@@ -320,6 +325,23 @@ mod tests {
                 assert_eq!(field.stored_cell(y8, x8), Some([1, 0, 0, 1, 0, 0]));
             }
         }
+    }
+
+    #[test]
+    fn bridge_motion_field_sets_band_rows_from_superblock_height() {
+        let hints = [Some(10)];
+        for (partition, expected_band_rows8) in [
+            (test_partition(false, false), 8usize),
+            (test_partition(true, false), 16usize),
+            (test_partition(false, true), 32usize),
+        ] {
+            let sb_h4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), false);
+            let field = motion_field(FrameSize::new(128, 128), sb_h4, 20, 10, &hints)
+                .expect("bridge motion field");
+            assert_eq!(field.layout().band_rows8(), expected_band_rows8);
+        }
+        assert!(motion_field(FrameSize::new(128, 128), 0, 20, 10, &hints).is_none());
+        assert!(motion_field(FrameSize::new(128, 128), 8, 20, 10, &hints).is_none());
     }
 
     fn patterned_frame_u8(

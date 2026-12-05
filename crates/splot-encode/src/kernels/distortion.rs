@@ -16,7 +16,7 @@ use fearless_simd::{
     u16x8, u16x16, u32x8, u64x4,
 };
 
-use super::BlockDims;
+use super::{BlockDims, fresh_lanes, load_last_u16x16};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
@@ -135,7 +135,7 @@ pub(super) fn add_squares<S: Simd>(acc: &mut u64x4<S>, d: u32x8<S>) {
     *acc += lo + hi;
 }
 
-/// [`sse_row_scalar`] in 16 lanes plus a scalar tail.
+/// [`sse_row_scalar`] in 16 lanes; a final group adds only its fresh lanes.
 pub(super) fn sse_row_simd(a: &[u16], b: &[u16]) -> u64 {
     dispatch!(Level::baseline(), simd => sse_row_kernel(simd, a, b))
 }
@@ -143,18 +143,34 @@ pub(super) fn sse_row_simd(a: &[u16], b: &[u16]) -> u64 {
 #[inline]
 fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
     let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<16>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<16>();
+    let (a, b) = (&a[..len], &b[..len]);
     let mut acc = u64x4::splat(simd, 0);
-    for (a, b) in a_chunks.iter().zip(b_chunks) {
-        row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
+    let mut x = 0;
+    while x + 16 <= len {
+        let va = u16x16::from_slice(simd, &a[x..x + 16]);
+        let vb = u16x16::from_slice(simd, &b[x..x + 16]);
+        let (lo, hi) = (va.max(vb) - va.min(vb)).widen();
+        add_squares(&mut acc, lo);
+        add_squares(&mut acc, hi);
+        x += 16;
+    }
+    let fresh = len % 16;
+    if fresh != 0 {
+        let (va, vb) = if len >= 16 {
+            let at = len - 16;
+            (
+                u16x16::from_slice(simd, &a[at..len]),
+                u16x16::from_slice(simd, &b[at..len]),
+            )
+        } else {
+            (load_last_u16x16(simd, a), load_last_u16x16(simd, b))
+        };
+        let mask = u16x16::load_array(simd, fresh_lanes(fresh));
+        let (lo, hi) = ((va.max(vb) - va.min(vb)) & mask).widen();
+        add_squares(&mut acc, lo);
+        add_squares(&mut acc, hi);
     }
     acc.reduce_sum()
-        + a_tail
-            .iter()
-            .zip(b_tail)
-            .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
-            .sum::<u64>()
 }
 
 #[cfg(test)]
@@ -549,6 +565,8 @@ fn column_hadamard<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, con
 
 #[cfg(test)]
 mod tests {
+    use super::{sse_row_scalar, sse_row_simd};
+    use crate::kernels::{tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels, kernels};
@@ -702,5 +720,24 @@ mod tests {
         assert!(BlockDims::new(2, 4).is_err());
         assert!(BlockDims::new(12, 4).is_err());
         assert!(BlockDims::new(4, 512).is_err());
+    }
+
+    #[test]
+    fn row_sse_matches_scalar_at_every_tail_length() {
+        for bits in [8, 10, 16] {
+            for len in tail_lengths(16) {
+                let (a, b) = (test_samples(len, bits, 1), test_samples(len + 3, bits, 2));
+                assert_eq!(
+                    sse_row_simd(&a, &b),
+                    sse_row_scalar(&a, &b),
+                    "{bits}-bit, {len}"
+                );
+                assert_eq!(
+                    sse_row_simd(&b, &a),
+                    sse_row_scalar(&b, &a),
+                    "{bits}-bit, {len}"
+                );
+            }
+        }
     }
 }
