@@ -756,7 +756,7 @@ fn filter_padded_luma_rows_simd<'a, L: LrBackend, S, T: LumaSimdSource + 'a, O: 
         }
         let lanes_done = if let Some(eight_bit) = eight_bit.as_deref_mut() {
             let staged_first = if let Some(u8_window) = T::u8_table(window) {
-                if flat.all_chunks_flat(params.width / 32) {
+                if flat.all_chunks_flat(params.width.div_ceil(32)) {
                     Some(0)
                 } else {
                     eight_bit.stage_window(u8_window, first, padded_width)
