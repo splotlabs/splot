@@ -924,8 +924,10 @@ fn inject_ci_timing(annexb: &[u8], per_tu: &[Option<TimingInfo>]) -> Vec<u8> {
 
 #[test]
 fn mux_timing_and_truncated_frame_checks() {
-    let cfg = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, 1);
-    let (base, _) = encode_stream(&cfg, 2, 5);
+    let cfg_inter = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, 2);
+    let (base_inter, _) = encode_stream(&cfg_inter, 2, 5);
+    let cfg_key = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, 1);
+    let (base_key, _) = encode_stream(&cfg_key, 2, 7);
     let opts = MuxOptions::default();
 
     let ti_90k_30fps = TimingInfo {
@@ -953,10 +955,10 @@ fn mux_timing_and_truncated_frame_checks() {
         num_ticks_per_picture_minus_1: None,
     };
 
-    let s_90k = inject_ci_timing(&base, &[Some(ti_90k_30fps), None]);
-    let s_3k = inject_ci_timing(&base, &[Some(ti_3k_30fps), None]);
-    let s_60 = inject_ci_timing(&base, &[Some(ti_60fps), None]);
-    let s_var = inject_ci_timing(&base, &[Some(ti_var), None]);
+    let s_90k = inject_ci_timing(&base_inter, &[Some(ti_90k_30fps), None]);
+    let s_3k = inject_ci_timing(&base_inter, &[Some(ti_3k_30fps), None]);
+    let s_60 = inject_ci_timing(&base_inter, &[Some(ti_60fps), None]);
+    let s_var = inject_ci_timing(&base_inter, &[Some(ti_var), None]);
 
     let eq_mux = mux_streams(
         &[
@@ -1018,13 +1020,32 @@ fn mux_timing_and_truncated_frame_checks() {
         Err(Error::MuxInputInvalid { xlayer: 1, .. })
     ));
 
+    let s_key_both = inject_ci_timing(&base_key, &[Some(ti_90k_30fps), Some(ti_90k_30fps)]);
+    let s_key_reset = inject_ci_timing(&base_key, &[Some(ti_90k_30fps), None]);
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &s_key_both
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &s_key_reset
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
+
     let ti_fast = TimingInfo {
         num_units_in_display_tick: 1,
         time_scale: 5_000,
         equal_picture_interval: true,
         num_ticks_per_picture_minus_1: Some(0),
     };
-    let s_fast_then_slow = inject_ci_timing(&base, &[Some(ti_fast), Some(ti_90k_30fps)]);
+    let s_fast_then_slow = inject_ci_timing(&base_key, &[Some(ti_fast), Some(ti_90k_30fps)]);
     let fs_mux = mux_streams(
         &[
             MuxStream {
@@ -1051,40 +1072,148 @@ fn mux_timing_and_truncated_frame_checks() {
     };
     assert!(fs_msdo.multistream_level_idx > eq_msdo.multistream_level_idx);
 
-    let obus = parse_annex_b_obus(&base).unwrap();
-    let mut trunc_sef = BitWriter::new();
-    let mut td_count = 0usize;
-    for obu in obus {
+    let key_obus = parse_annex_b_obus(&base_key).unwrap();
+    let mut key_no_seq2 = BitWriter::new();
+    let mut key_tds = 0usize;
+    for obu in &key_obus {
         if obu.header.obu_type == ObuType::TemporalDelimiter {
-            td_count += 1;
-            write_annexb_obu(&mut trunc_sef, &obu.header, obu.payload).unwrap();
-            if td_count == 2 {
-                let sef_hdr = ObuHeader {
-                    obu_type: ObuType::RegularSef,
-                    has_header_extension: false,
-                    temporal_layer_id: TemporalLayerId::BASE,
-                    embedded_layer_id: EmbeddedLayerId::BASE,
-                    extended_layer_id: ExtendedLayerId::from_bits(0),
-                    header_size_bytes: 1,
-                };
-                write_annexb_obu(&mut trunc_sef, &sef_hdr, &[0x00]).unwrap();
-                break;
-            }
-        } else if td_count == 1 {
-            write_annexb_obu(&mut trunc_sef, &obu.header, obu.payload).unwrap();
+            key_tds += 1;
         }
+        if key_tds == 2 && obu.header.obu_type == ObuType::SequenceHeader {
+            continue;
+        }
+        write_annexb_obu(&mut key_no_seq2, &obu.header, obu.payload).unwrap();
     }
-    let trunc_sef_bytes = trunc_sef.into_bytes();
+    let key_no_seq2_bytes = key_no_seq2.into_bytes();
+    let rap_mux = mux_streams(
+        &[
+            MuxStream {
+                xlayer: 0,
+                data: &key_no_seq2_bytes,
+            },
+            MuxStream {
+                xlayer: 1,
+                data: &key_no_seq2_bytes,
+            },
+        ],
+        &opts,
+    )
+    .unwrap();
+    let rap_msdo_count = parse_annex_b_obus(&rap_mux)
+        .unwrap()
+        .iter()
+        .filter(|o| o.header.obu_type == ObuType::Msdo)
+        .count();
+    assert_eq!(rap_msdo_count, 2);
+
+    let build_sef_stream = |src: &[u8], payload: &[u8]| -> (SequenceHeader, Vec<u8>) {
+        let obus = parse_annex_b_obus(src).unwrap();
+        let PayloadStatus::Parsed(ParsedObu::SequenceHeader(seq)) = obus
+            .iter()
+            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
+            .unwrap()
+            .payload_status()
+            .unwrap()
+        else {
+            panic!("expected sequence header");
+        };
+        let mut out = BitWriter::new();
+        let mut td_count = 0usize;
+        for obu in obus {
+            if obu.header.obu_type == ObuType::TemporalDelimiter {
+                td_count += 1;
+                write_annexb_obu(&mut out, &obu.header, obu.payload).unwrap();
+                if td_count == 2 {
+                    let sef_hdr = ObuHeader {
+                        obu_type: ObuType::RegularSef,
+                        has_header_extension: false,
+                        temporal_layer_id: TemporalLayerId::BASE,
+                        embedded_layer_id: EmbeddedLayerId::BASE,
+                        extended_layer_id: ExtendedLayerId::from_bits(0),
+                        header_size_bytes: 1,
+                    };
+                    write_annexb_obu(&mut out, &sef_hdr, payload).unwrap();
+                    break;
+                }
+            } else if td_count == 1 {
+                write_annexb_obu(&mut out, &obu.header, obu.payload).unwrap();
+            }
+        }
+        (*seq, out.into_bytes())
+    };
+
+    let mut cfg_fg = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, 2);
+    cfg_fg.film_grain = true;
+    let (base_fg, _) = encode_stream(&cfg_fg, 2, 9);
+    let sef_fg_payload = [0xC6u8];
+    let (seq_fg, trunc_sef_bytes) = build_sef_stream(&base_fg, &sef_fg_payload);
+    let fg_core = parse_frame_header_core(
+        &mut BitReader::new(&sef_fg_payload, splot_core::span::ByteOffset::new(0)),
+        &FrameHeaderParseInput {
+            obu_type: ObuType::RegularSef,
+            obu_mlayer_id: EmbeddedLayerId::BASE,
+            obu_tlayer_id: TemporalLayerId::BASE,
+            first_picture_in_tu: true,
+            active_sequence: Some(&seq_fg),
+            mfh_record: None,
+            reference_state: FrameReferenceStateView::unknown(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fg_core.status,
+        FrameHeaderParseStatus::StoppedInsideShowExistingFrame
+    );
     assert!(matches!(
         mux_streams(
             &[
                 MuxStream {
                     xlayer: 0,
-                    data: &base
+                    data: &base_fg
                 },
                 MuxStream {
                     xlayer: 1,
                     data: &trunc_sef_bytes
+                },
+            ],
+            &opts
+        ),
+        Err(Error::MuxInputInvalid { xlayer: 1, .. })
+    ));
+
+    let bad_trail_payload = [0xC4u8];
+    let (seq_no_fg, bad_trail_bytes) = build_sef_stream(&base_inter, &bad_trail_payload);
+    let trail_core = parse_frame_header_core(
+        &mut BitReader::new(&bad_trail_payload, splot_core::span::ByteOffset::new(0)),
+        &FrameHeaderParseInput {
+            obu_type: ObuType::RegularSef,
+            obu_mlayer_id: EmbeddedLayerId::BASE,
+            obu_tlayer_id: TemporalLayerId::BASE,
+            first_picture_in_tu: true,
+            active_sequence: Some(&seq_no_fg),
+            mfh_record: None,
+            reference_state: FrameReferenceStateView::unknown(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        trail_core.status,
+        FrameHeaderParseStatus::ShowExistingFrameComplete
+    );
+    assert_eq!(
+        trail_core.sef_trailing_bits,
+        Some(SefTrailingBits::MissingOneBit)
+    );
+    assert!(matches!(
+        mux_streams(
+            &[
+                MuxStream {
+                    xlayer: 0,
+                    data: &base_inter
+                },
+                MuxStream {
+                    xlayer: 1,
+                    data: &bad_trail_bytes
                 },
             ],
             &opts

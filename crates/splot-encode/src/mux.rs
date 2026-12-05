@@ -17,10 +17,10 @@ use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
 use splot_core::headers::content_interpretation::{ColorPrimariesTriple, DerivedColorInfo};
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameReferenceStateView, MultistreamDescriptor,
-    MultistreamSubStreamInfo, build_msdo, encode_global_lcr_obu, encode_global_ops_obus,
-    encode_msdo_obu, encode_multistream_atlas_obu, encode_temporal_delimiter_obu,
-    parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView, MultistreamDescriptor,
+    MultistreamSubStreamInfo, SefTrailingBits, build_msdo, encode_global_lcr_obu,
+    encode_global_ops_obus, encode_msdo_obu, encode_multistream_atlas_obu,
+    encode_temporal_delimiter_obu, parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::sequence::{
@@ -104,7 +104,7 @@ struct ParsedSubStream<'a> {
     obus: Vec<ObuEnvelope<'a>>,
     tu_ranges: Vec<(usize, usize)>,
     all_sequences: Vec<SequenceHeader>,
-    per_tu_has_seq: Vec<bool>,
+    per_tu_has_rap: Vec<bool>,
     per_tu_dims: Vec<(u32, u32)>,
     per_tu_doh: Vec<TuDoh>,
     used_local_lcr_ids: u8,
@@ -265,7 +265,7 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
     let mut out = Vec::new();
     for tu_idx in 0..tu_count {
         out.extend_from_slice(&td_obu);
-        let is_key_tu = tu_idx == 0 || parsed.iter().any(|s| s.per_tu_has_seq[tu_idx]);
+        let is_key_tu = tu_idx == 0 || parsed.iter().any(|s| s.per_tu_has_rap[tu_idx]);
         if is_key_tu {
             out.extend_from_slice(&msdo_obu);
             if let Some(lcr) = &global_lcr_obu {
@@ -400,13 +400,13 @@ fn parse_sub_stream<'a>(
         Box::new(core::array::from_fn(|_| None));
     let mut active_seq_id: Option<usize> = None;
     let mut all_sequences = Vec::new();
-    let mut per_tu_has_seq = Vec::with_capacity(tu_ranges.len());
+    let mut per_tu_has_rap = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_dims = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_doh = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_timing = Vec::with_capacity(tu_ranges.len());
     let mut local_lcr_ids = 0u8;
     let mut needs_direct_global_lcr = false;
-    let mut active_timing: Option<TimingInfo> = None;
+    let mut active_timing: [Option<TimingInfo>; 8] = [None; 8];
     let mut max_display_rate: Option<u64> = None;
     let mut display_rate_unresolved = false;
     let mut max_profile = ProfileIdc::Main420Ip0;
@@ -423,9 +423,23 @@ fn parse_sub_stream<'a>(
 
     for (tu_idx, &(start, end)) in tu_ranges.iter().enumerate() {
         let mut has_seq = false;
+        let mut has_rap = false;
         let mut first_picture_in_tu = true;
         let mut tu_doh = TuDoh::default();
         let mut tu_frame_dims: Option<(u32, u32)> = None;
+        let mut tu_mlayer = 0usize;
+
+        for obu in &obus[start..end] {
+            if matches!(
+                obu.header.obu_type,
+                ObuType::ClosedLoopKey | ObuType::OpenLoopKey
+            ) {
+                active_timing[usize::from(obu.header.embedded_layer_id.get())] = None;
+                has_rap = true;
+            } else if obu.header.obu_type == ObuType::RasFrame {
+                has_rap = true;
+            }
+        }
 
         for obu in &obus[start..end] {
             match obu.header.obu_type {
@@ -532,9 +546,8 @@ fn parse_sub_stream<'a>(
                         what: format!("invalid content interpretation OBU: {err}"),
                     })?;
                     if let PayloadStatus::Parsed(ParsedObu::ContentInterpretation(ci)) = parsed {
-                        if let Some(ti) = ci.timing_info {
-                            active_timing = Some(ti);
-                        }
+                        active_timing[usize::from(obu.header.embedded_layer_id.get())] =
+                            ci.timing_info;
                         if options.atlas && !is_atlas_compatible_color(ci.derived_color()) {
                             return Err(mux_err(
                                 xlayer_u8,
@@ -594,6 +607,7 @@ fn parse_sub_stream<'a>(
                             &mut tu_frame_dims,
                             &mut tu_doh,
                         )?;
+                        tu_mlayer = tu_mlayer.max(usize::from(obu.header.embedded_layer_id.get()));
                         first_picture_in_tu = false;
                     }
                 }
@@ -616,18 +630,19 @@ fn parse_sub_stream<'a>(
         let active = active_seq_id
             .and_then(|id| sequences[id].as_ref())
             .ok_or_else(|| mux_err(xlayer_u8, "no active sequence header"))?;
-        if let Some(rate) = sequence_display_rate(active, active_timing) {
+        let tu_timing = (0..=tu_mlayer).rev().find_map(|l| active_timing[l]);
+        if let Some(rate) = sequence_display_rate(active, tu_timing) {
             max_display_rate = Some(max_display_rate.map_or(rate, |prev| prev.max(rate)));
         } else {
             display_rate_unresolved = true;
         }
-        per_tu_has_seq.push(has_seq);
+        per_tu_has_rap.push(has_rap || has_seq);
         per_tu_dims.push(tu_frame_dims.unwrap_or((
             active.general.max_frame_width.get(),
             active.general.max_frame_height.get(),
         )));
         per_tu_doh.push(tu_doh);
-        per_tu_timing.push(active_timing);
+        per_tu_timing.push(tu_timing);
     }
 
     Ok(ParsedSubStream {
@@ -635,7 +650,7 @@ fn parse_sub_stream<'a>(
         obus,
         tu_ranges,
         all_sequences,
-        per_tu_has_seq,
+        per_tu_has_rap,
         per_tu_dims,
         per_tu_doh,
         used_local_lcr_ids: local_lcr_ids,
@@ -779,6 +794,14 @@ fn inspect_frame_obu(
         })?;
     if core.status.is_truncated_in_modeled_region() {
         return Err(mux_err(xlayer_u8, "truncated frame header"));
+    }
+    if core.status == FrameHeaderParseStatus::ShowExistingFrameComplete
+        && !matches!(core.sef_trailing_bits, Some(SefTrailingBits::Valid))
+    {
+        return Err(mux_err(
+            xlayer_u8,
+            "invalid show-existing-frame trailing bits",
+        ));
     }
 
     if let Some(tile_info) = core.tile_info.as_ref() {
