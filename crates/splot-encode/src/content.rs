@@ -160,6 +160,24 @@ impl ContentDescription {
     /// `CP_UNSPECIFIED`, `TC_UNSPECIFIED` and `MC_UNSPECIFIED` (§ 6.14).
     pub const UNSPECIFIED: u8 = 2;
 
+    /// `MC_IDENTITY` (§ 6.10.2 Table 6.15, § 6.14).
+    pub const MATRIX_IDENTITY: u8 = 0;
+
+    /// `(clip_to_restricted_range, fg_mc_identity)` for a § 5.18.10.2 film
+    /// grain model: restricted range when colour code points are declared
+    /// without `full_range`, and identity matrix when `matrix_coefficients` is
+    /// [`Self::MATRIX_IDENTITY`] under restricted range.
+    pub(crate) const fn film_grain_clipping(&self) -> (bool, bool) {
+        let has_color = self.color_primaries != Self::UNSPECIFIED
+            || self.transfer_characteristics != Self::UNSPECIFIED
+            || self.matrix_coefficients != Self::UNSPECIFIED;
+        let clip = has_color && !self.full_range;
+        (
+            clip,
+            clip && self.matrix_coefficients == Self::MATRIX_IDENTITY,
+        )
+    }
+
     /// Checks the description against the chroma format `chroma` and the
     /// § 6.16.6 mastering display rules.
     pub(crate) fn validate(&self, chroma: PixelFormat) -> Result<()> {

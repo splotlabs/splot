@@ -109,6 +109,8 @@ pub(crate) struct IntraFrameCoder {
     /// The last committed key frame coded a film grain model, which the
     /// output frames after it apply.
     grain_active: bool,
+    /// Film-grain synthesis modes derived from [`Config`].
+    grain_modes: grain::GrainModes,
     /// Prepared `(grain_on, obu)` for the next key frame from its unfiltered source.
     prepared_key_grain: Option<(bool, Vec<u8>)>,
     /// Key frames committed so far; their long-term ids cycle over it.
@@ -487,6 +489,7 @@ impl IntraFrameCoder {
             open_loop: crate::lookahead::OpenLoopMotion::new(),
             shown_existing: 0,
             grain_active: false,
+            grain_modes: grain::GrainModes::from_config(config),
             prepared_key_grain: None,
             key_frames: 0,
             decoded_frames: 0,
@@ -650,7 +653,7 @@ impl FrameCoder for IntraFrameCoder {
             tools.cfl_ds_filter = cfl_ds_filter(first);
         }
         if tools.single_picture && tools.film_grain {
-            tools.film_grain = grain::estimate(first, self.chroma)?.is_some();
+            tools.film_grain = grain::estimate(first, self.chroma, self.grain_modes)?.is_some();
         }
         self.set_tools(tools)
     }
@@ -661,6 +664,7 @@ impl FrameCoder for IntraFrameCoder {
                 source,
                 self.chroma,
                 self.params.chroma,
+                self.grain_modes,
             )?);
         }
         Ok(())
@@ -946,7 +950,9 @@ impl IntraFrameCoder {
         let (grain_on, obu) = if plan.frame_type == FrameType::Key {
             match &self.prepared_key_grain {
                 Some(prepared) => prepared.clone(),
-                None => grain::estimate_obu(source, self.chroma, self.params.chroma)?,
+                None => {
+                    grain::estimate_obu(source, self.chroma, self.params.chroma, self.grain_modes)?
+                }
             }
         } else {
             (self.grain_active, Vec::new())

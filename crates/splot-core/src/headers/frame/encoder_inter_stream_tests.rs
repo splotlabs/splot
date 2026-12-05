@@ -663,6 +663,32 @@ fn film_grain_headers_code_the_seed_and_the_model() {
     for (name, bad) in [("equal", equal), ("15 points", many), ("256", wide)] {
         assert!(refused(ChromaFormatIdc::Yuv444, &bad), "{name}");
     }
+    let mut bad_identity = model.clone();
+    bad_identity.mc_identity = true;
+    assert!(refused(ChromaFormatIdc::Yuv444, &bad_identity));
+    for (overlap_flag, clip_to_restricted_range, mc_identity, film_grain_block_size) in [
+        (false, false, false, false),
+        (false, false, false, true),
+        (true, false, false, false),
+        (true, false, false, true),
+        (false, true, false, false),
+        (true, true, true, true),
+    ] {
+        let mut variant = model.clone();
+        variant.overlap_flag = overlap_flag;
+        variant.clip_to_restricted_range = clip_to_restricted_range;
+        variant.mc_identity = mc_identity;
+        variant.film_grain_block_size = film_grain_block_size;
+        let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv444, &variant).unwrap();
+        let parsed = parse_annex_b_obus_partial(&obu);
+        assert!(parsed.error.is_none());
+        let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
+            parsed.obus[0].payload,
+            ByteOffset::new(0),
+        ))
+        .unwrap();
+        assert_eq!(fg.models[0].model, variant);
+    }
     let obu = encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());

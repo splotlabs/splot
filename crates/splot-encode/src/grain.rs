@@ -18,6 +18,7 @@ use splot_core::headers::frame::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_recon::PixelFormat;
 
+use crate::config::{Config, FilmGrainBlockSize};
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 
@@ -127,6 +128,28 @@ impl PlaneNoise {
     }
 }
 
+/// Synthesis modes of a § 5.18.10.2 film grain model derived from [`Config`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GrainModes {
+    pub(crate) block_size: FilmGrainBlockSize,
+    pub(crate) overlap: bool,
+    pub(crate) clip_to_restricted_range: bool,
+    pub(crate) mc_identity: bool,
+}
+
+impl GrainModes {
+    /// Derives the film-grain synthesis modes from `config`.
+    pub(crate) const fn from_config(config: &Config) -> Self {
+        let (clip_to_restricted_range, mc_identity) = config.content.film_grain_clipping();
+        Self {
+            block_size: config.film_grain_block_size,
+            overlap: config.film_grain_overlap,
+            clip_to_restricted_range,
+            mc_identity,
+        }
+    }
+}
+
 /// Estimates and serializes the `OBU_FILM_GRAIN` of `frame`, or returns
 /// `(false, empty)` when the frame has no noise above [`MIN_SIGMA`].
 #[cold]
@@ -135,8 +158,9 @@ pub(crate) fn estimate_obu(
     frame: &SourceFrame,
     chroma: PixelFormat,
     chroma_idc: ChromaFormatIdc,
+    modes: GrainModes,
 ) -> Result<(bool, Vec<u8>)> {
-    let Some(model) = estimate(frame, chroma)? else {
+    let Some(model) = estimate(frame, chroma, modes)? else {
         return Ok((false, Vec::new()));
     };
     let obu = encode_film_grain_obu(chroma_idc, &model).map_err(|source| Error::Coding {
@@ -152,7 +176,11 @@ pub(crate) fn estimate_obu(
 /// then gets one point of scaling 0, which adds no noise (§ 7.21.7.5).
 #[cold]
 #[inline(never)]
-pub(crate) fn estimate(frame: &SourceFrame, chroma: PixelFormat) -> Result<Option<FilmGrainModel>> {
+pub(crate) fn estimate(
+    frame: &SourceFrame,
+    chroma: PixelFormat,
+    modes: GrainModes,
+) -> Result<Option<FilmGrainModel>> {
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
     let sizes = frame.plane_sizes();
@@ -188,7 +216,7 @@ pub(crate) fn estimate(frame: &SourceFrame, chroma: PixelFormat) -> Result<Optio
     }
     let pad = chroma == PixelFormat::Yuv420 && noisy[1] != noisy[2];
     let fit = ar::fit(&planes, noisy, sub);
-    let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad]);
+    let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad], modes);
     let gains = ar::calibrate(&mut model, &fit, chroma, bit_depth)?;
 
     let mut targets: [Vec<(u8, f64)>; 3] = Default::default();
@@ -298,10 +326,10 @@ pub(crate) fn estimate(frame: &SourceFrame, chroma: PixelFormat) -> Result<Optio
     Ok(Some(model))
 }
 
-/// A model of AR lag `lag` with the single point `(128, 0)` in each plane
-/// that `points` marks, the default chroma index, and every other field 0,
-/// empty or absent.
-fn model_shape(lag: u8, points: [bool; 3]) -> FilmGrainModel {
+/// A model of AR lag `lag` and synthesis `modes` with the single point
+/// `(128, 0)` in each plane that `points` marks, the default chroma index,
+/// and every other field 0, empty or absent.
+fn model_shape(lag: u8, points: [bool; 3], modes: GrainModes) -> FilmGrainModel {
     let point = |on: bool| {
         if on {
             vec![FilmGrainScalingPoint::new(128, 0)]
@@ -324,6 +352,10 @@ fn model_shape(lag: u8, points: [bool; 3]) -> FilmGrainModel {
     model.ar_coeff_lag = lag;
     (model.cb_mult, model.cb_luma_mult, model.cb_offset) = index(points[1]);
     (model.cr_mult, model.cr_luma_mult, model.cr_offset) = index(points[2]);
+    model.overlap_flag = modes.overlap;
+    model.clip_to_restricted_range = modes.clip_to_restricted_range;
+    model.mc_identity = modes.clip_to_restricted_range && modes.mc_identity;
+    model.film_grain_block_size = modes.block_size.is_32();
     model
 }
 

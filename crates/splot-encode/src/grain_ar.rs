@@ -281,7 +281,7 @@ pub(super) fn calibrate(
         let shift = choose_shift(&taps, &luma, ratio);
         model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
-        let planes = synthesize(model, format, bit_depth)?;
+        let planes = synthesize(model, format, bit_depth, true)?;
         let template = template_deviations(&planes, bit_depth);
         if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
             && model.grain_scale_shift < 3
@@ -312,7 +312,7 @@ pub(super) fn calibrate(
     let shift = choose_shift(&taps, &luma, ratio);
     model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
-    let planes = synthesize(model, format, bit_depth)?;
+    let planes = synthesize(model, format, bit_depth, false)?;
     Ok(measured_deviations(&planes, format, bit_depth))
 }
 
@@ -348,18 +348,29 @@ fn code_taps(
 }
 
 /// The planes of a § 7.21.7 synthesis of `model` on a flat mid-grey frame
-/// with one point of [`CALIBRATION_SCALING`] in each plane with grain and
-/// 32x32 grain blocks, which hold [`CALIBRATION_TILE`] luma samples.
+/// with one point of [`CALIBRATION_SCALING`] in each plane with grain.
+/// `for_template` synthesizes unblended 32x32 grain blocks so the AR tap
+/// fits stay inside one [`CALIBRATION_TILE`]; `false` keeps `model`'s
+/// overlap and its block size when overlap is on, so the measured gain
+/// reflects overlap blending without changing non-overlapped calibration.
 fn synthesize(
     model: &FilmGrainModel,
     format: PixelFormat,
     bit_depth: BitDepth,
+    for_template: bool,
 ) -> Result<[Vec<u16>; 3]> {
     let point = vec![FilmGrainScalingPoint::new(128, CALIBRATION_SCALING)];
     let mut flat_model = model.clone();
     flat_model.chroma_scaling_from_luma = false;
     flat_model.grain_scaling_minus_8 = 0;
-    flat_model.film_grain_block_size = true;
+    if for_template {
+        flat_model.overlap_flag = false;
+        flat_model.clip_to_restricted_range = false;
+        flat_model.mc_identity = false;
+        flat_model.film_grain_block_size = true;
+    } else if !flat_model.overlap_flag {
+        flat_model.film_grain_block_size = true;
+    }
     for (on, count, points) in [
         (
             model.num_y_points > 0,
