@@ -455,13 +455,14 @@ impl<'a, T: ReconSample> FrameMut<'a, T> {
         u: Option<PlaneMut<'a, T>>,
         v: Option<PlaneMut<'a, T>>,
     ) -> Result<Self> {
+        let frame = Self { info, y, u, v };
         validate_frame_planes(
-            info,
-            y.visible_size(),
-            u.as_ref().map(PlaneMut::visible_size),
-            v.as_ref().map(PlaneMut::visible_size),
+            frame.info,
+            frame.y.visible_size(),
+            frame.u.as_ref().map(PlaneMut::visible_size),
+            frame.v.as_ref().map(PlaneMut::visible_size),
         )?;
-        Ok(Self { info, y, u, v })
+        Ok(frame)
     }
 
     /// Builds an exclusive frame view from already-validated parts.
@@ -496,11 +497,7 @@ impl<'a, T: ReconSample> FrameMut<'a, T> {
 
     /// Returns a plane view by identifier.
     pub fn plane(&self, plane: PlaneId) -> Option<&PlaneMut<'a, T>> {
-        match plane {
-            PlaneId::Y => Some(&self.y),
-            PlaneId::U => self.u.as_ref(),
-            PlaneId::V => self.v.as_ref(),
-        }
+        plane.select(&self.y, self.u.as_ref(), self.v.as_ref())
     }
 
     /// Returns the luma plane view for exclusive access.
@@ -510,11 +507,7 @@ impl<'a, T: ReconSample> FrameMut<'a, T> {
 
     /// Returns a plane view by identifier for exclusive access.
     pub fn plane_mut(&mut self, plane: PlaneId) -> Option<&mut PlaneMut<'a, T>> {
-        match plane {
-            PlaneId::Y => Some(&mut self.y),
-            PlaneId::U => self.u.as_mut(),
-            PlaneId::V => self.v.as_mut(),
-        }
+        plane.select(&mut self.y, self.u.as_mut(), self.v.as_mut())
     }
 
     /// Splits the exclusive frame view into its disjoint per-plane views.

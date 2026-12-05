@@ -50,9 +50,9 @@ use block::Sink;
 #[cfg(test)]
 pub(crate) use cell::subpel_compound_cells;
 pub use cell::{CompoundCells, subpel_compound_cells_with};
+pub use copy::blend_compound_average_weighted_sample;
 #[cfg(test)]
-pub(crate) use copy::blend_compound_average_equal;
-pub use copy::{blend_compound_average_weighted, blend_compound_average_weighted_sample};
+pub(crate) use copy::{blend_compound_average_equal, blend_compound_average_weighted};
 #[cfg(test)]
 pub(crate) use fullpel_u8::subpel_predict_block_strided_into_u8;
 pub use fullpel_u8::{

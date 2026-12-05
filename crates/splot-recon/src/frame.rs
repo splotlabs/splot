@@ -209,6 +209,24 @@ pub enum RetiredFramePlanes {
     Ten(FramePlaneSamples<u16>),
 }
 
+impl RetiredFramePlanes {
+    pub(crate) fn take_eight(&mut self) -> FramePlaneSamples<u8> {
+        if let Self::Eight(samples) = core::mem::take(self) {
+            samples
+        } else {
+            FramePlaneSamples::default()
+        }
+    }
+
+    pub(crate) fn take_ten(&mut self) -> FramePlaneSamples<u16> {
+        if let Self::Ten(samples) = core::mem::take(self) {
+            samples
+        } else {
+            FramePlaneSamples::default()
+        }
+    }
+}
+
 /// Immutable decoded output frame made of owned planes.
 ///
 /// Does not implement `Clone`: it owns the frame's sample storage. Borrow it as a
