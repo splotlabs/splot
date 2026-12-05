@@ -202,9 +202,19 @@ fn check(
         rates.max_display_rate,
     )?;
     let high = u64::from(tier == Tier::High);
+    let headers_per_frame = if config.bridge_frames && config.keyint.get() > 1 {
+        layers
+            + u128::from(crate::bridge::max_bridges_per_frame(
+                config.width,
+                config.height,
+                &config.resize_schedule,
+            ))
+    } else {
+        layers
+    };
     exceeded(
         "NumFrameHeadersPerSec",
-        per_second(layers),
+        per_second(headers_per_frame),
         u64::from(frame.max_header_rate) * (1 + 2 * high),
     )?;
     let decode_twice = decodes_twice(preset);

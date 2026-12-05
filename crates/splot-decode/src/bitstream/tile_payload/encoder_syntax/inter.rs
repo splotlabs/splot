@@ -53,6 +53,8 @@ use crate::prediction::inter::{
 };
 use crate::reference::buffer::RuntimeReferenceBuffer;
 
+#[path = "bridge.rs"]
+mod bridge;
 #[path = "tip_output.rs"]
 mod tip_output;
 

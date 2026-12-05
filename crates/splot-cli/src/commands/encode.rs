@@ -149,11 +149,17 @@ pub(crate) struct EncodeArgs {
     /// `--stats` PSNR (against the resized source) are at the coded size.
     #[arg(long, value_name = "D")]
     resize_denominator: Option<u8>,
-    /// Per-frame resize schedule: comma-separated denominators in 8..=16,
-    /// cycling by display frame index (`8` = full sequence maximum size,
-    /// `9..=16` = 8/D per axis with scaled references); off by default.
+    /// Per-frame resize schedule: comma-separated denominators in 8..=16 (or
+    /// 8..=32 with `--bridge-frames`), cycling by display frame index (`8` =
+    /// full sequence maximum size, `9..=D` = 8/D per axis with scaled
+    /// references); off by default.
     #[arg(long, value_name = "D1,D2,..", value_delimiter = ',')]
     resize_schedule: Vec<u8>,
+    /// Bridge frames: emit `OBU_BRIDGE_FRAME`s before down-scaled inter frames
+    /// under `--resize-schedule`, chaining <= 2x steps and unlocking
+    /// denominators 8..=32; off by default.
+    #[arg(long)]
+    bridge_frames: bool,
     /// Cropping window: cut L, R, T and B luma samples off the left, right,
     /// top and bottom of the coded frame (after --resize-denominator); the
     /// stream decodes to the rest. L and T fall on a chroma sample (even for
@@ -747,6 +753,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.keyint = args.keyint;
     config.resize_denominator = args.resize_denominator;
     config.resize_schedule.clone_from(&args.resize_schedule);
+    config.bridge_frames = args.bridge_frames;
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
     config.embedded_layers = args.embedded_layers;

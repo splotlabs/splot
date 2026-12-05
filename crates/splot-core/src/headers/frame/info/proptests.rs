@@ -201,6 +201,7 @@ fn arbitrary_seq_view() -> impl Strategy<Value = CoreSeqView> {
                     monotonic_output_order_flag: flags[1],
                     single_picture_header_flag: flags[2],
                     max_mlayer_id,
+                    max_tlayer_id: 0,
                     mlayer_dependency_map:
                         crate::headers::sequence::MLayerDependencyMap::default_for(
                             crate::types::EmbeddedLayerId::from_bits(max_mlayer_id),

@@ -70,6 +70,7 @@ impl CoreSeqView {
             monotonic_output_order_flag: false,
             single_picture_header_flag: false,
             max_mlayer_id: 0,
+            max_tlayer_id: 0,
             mlayer_dependency_map: crate::headers::sequence::MLayerDependencyMap::default_for(
                 crate::types::EmbeddedLayerId::from_bits(0),
             ),
