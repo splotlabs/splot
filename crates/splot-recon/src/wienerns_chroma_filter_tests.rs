@@ -1163,3 +1163,32 @@ fn typed_chroma_padded_matches_oracle_across_backend_scratch_reuse() {
         }
     }
 }
+
+#[test]
+fn chroma_luma_window_saturates_extreme_luma_bounds() {
+    let backend = crate::auto_backend().expect("host SIMD backend");
+    let width = 4;
+    let height = 4;
+    let stride = width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
+    let rows_count = height + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
+    let luma = vec![42u16; stride * rows_count];
+    let luma_rows = rows(&luma, stride);
+    let window = WienerNsChromaLumaWindow {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        bit_depth: BitDepth::Ten,
+        subsampling_x: 0,
+        subsampling_y: 0,
+        luma_start_x: 0,
+        luma_end_x: isize::MAX as usize,
+        mi_rows: 4,
+        cfl_ds_filter_index: 0,
+    };
+    let mut scratch = WienerNsChromaScratch::default();
+    let out = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, &mut scratch)
+        .expect("extreme luma_end_x must saturate without overflowing");
+    assert_eq!(out.len(), stride * rows_count);
+    assert!(out.iter().all(|&sample| sample == 42));
+}

@@ -93,6 +93,9 @@ const LARGE_BRIDGE_FIXTURE: &[u8] =
 const LARGE_BRU_INACTIVE_FIXTURE: &[u8] = include_bytes!(
     "../../../../tests/conformance/vectors/valid/syn-bru-inactive-large-320x200.ivf"
 );
+const LOSSLESS_FSC_PALETTE_FIXTURE: &[u8] = include_bytes!(
+    "../../../../tests/conformance/vectors/valid/syn-lossless-fsc-palette-64x64.ivf"
+);
 const TIP_SEG_SKIP_GLOBALMV_FIXTURE: &[u8] = include_bytes!(
     "../../../../tests/conformance/vectors/valid/syn-tip-seg-skip-globalmv-64x64.ivf"
 );
@@ -415,6 +418,21 @@ fn large_bru_inactive_matches_expected_output_hashes() {
             "e9b6e28090e18cc9f997c1789406127a2dbbe624d8a6753c050e9db7391f12f3",
         ]
     );
+}
+
+#[test]
+fn lossless_fsc_palette_matches_expected_output_hash() {
+    for threads in [1usize, 8] {
+        let report = context(ThreadCount::from(threads))
+            .decode_hash_report_bytes(LOSSLESS_FSC_PALETTE_FIXTURE, DecodeOptions::default())
+            .unwrap();
+
+        assert_eq!(report.frames.len(), 1);
+        assert_eq!(
+            report.frames[0].hashes[0].digest_hex,
+            "f4bdff99de4a459564974b6a63a57490cac3d79fbaa48d36a1389075080d76cf"
+        );
+    }
 }
 
 #[test]

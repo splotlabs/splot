@@ -3332,6 +3332,13 @@ Seventeen-frame 176x144 8-bit 4:2:0 splot encoder stream of a project-owned sour
 expect = "clean"
 
 [[vector]]
+path = "vectors/valid/syn-lossless-fsc-palette-64x64.ivf"
+description = """
+One-frame 64x64 8-bit 4:2:0 lossless closed-loop key frame of a project-owned synthetic screen-content source (4-color 16x16 UI/checkerboard tiles with sparse impulse residuals, seeded Python generator, y4m SHA-256 849d84253c778f03af599b29ebb8b6318ba0b522bc1facd5b57d504b28797e21). Command: `splot encode --threads 1 --limit 1 --keyint 30 --preset 6 --lossless --preset-set lossless_fsc=2 --preset-set lossless_palette=true`. Intra leaves >= 8x8 code both luma palette (`has_palette_y = 1`, § 5.20.8.1) and `fsc_mode = 1` (§ 5.20.5.5). AV2 § 5.20.4 `decode_block` reads `palette_tokens()` (§ 5.20.8.4) before `read_block_tx_size()` (§ 5.20.6.1 `lossless_tx_size`). Oracle: avmdec of AVM a1ec4594d97028ebc34083ec8346616d697c2fc9 and splot decode produce the same 6,144-byte raw I420 SHA-256 f4bdff99de4a459564974b6a63a57490cac3d79fbaa48d36a1389075080d76cf (bit-exact to source); validates clean.
+"""
+expect = "clean"
+
+[[vector]]
 path = "vectors/valid/syn-tip-seg-skip-globalmv-64x64.ivf"
 description = "Synthetic 3-frame 64x64 8-bit 4:2:0 IVF stream (project-owned procedural source) whose order-hint 1 TIP_FRAME_AS_REF inter frame enables segmentation_enabled = 1 with segment 1 = SEG_LVL_SKIP and segment 2 = SEG_LVL_GLOBALMV across four 32x32 inter blocks exercising (SEG_LVL_SKIP, tip_mode=0), (SEG_LVL_SKIP, tip_mode=1), (SEG_LVL_GLOBALMV, tip_mode=0), and (SEG_LVL_GLOBALMV, tip_mode=1). Per AV2 v1.0.0 § 5.20.7.10 read_ref_frames() reads tip_mode and assigns RefFrame[0] = TIP_FRAME before checking SEG_LVL_SKIP || SEG_LVL_GLOBALMV, while § 5.20.5 inter_block_mode_info() forces YMode = GLOBALMV (Mv[0] = (0, 0) per § 7.12.2.1). Verified bit-exact against AVM a1ec4594d97028ebc34083ec8346616d697c2fc9 avmdec (18,432-byte raw I420 SHA-256 8ad760c2e76bbc4844619ac2ef1f08a7980326332a0a9621c7bbdabab5a60aed); validates clean."
 expect = "clean"

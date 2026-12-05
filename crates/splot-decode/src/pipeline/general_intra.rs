@@ -208,6 +208,7 @@ struct LeafResidualFacts<'a> {
     uv_mode: usize,
     luma_transform_type_context: LumaTransformTypeContext,
     luma_tx_partition_context: Option<LumaTransformPartitionContext>,
+    luma_palette_map: Option<core::num::NonZeroU32>,
 }
 
 #[inline(never)]
@@ -286,6 +287,7 @@ pub(crate) fn decode_one_general_intra_block(
                 uv_mode: chroma.coeff_uv_mode(),
                 luma_transform_type_context: LumaTransformTypeContext::new(y_mode, angle_delta_y),
                 luma_tx_partition_context: None,
+                luma_palette_map: None,
             },
         )?;
         #[cfg(feature = "block-evidence")]
@@ -327,6 +329,15 @@ pub(crate) fn decode_one_general_intra_block(
         u32::from(block_ctx.frame().bit_depth().bits()),
     )
     .map_err(|error| general_intra_block_mode_error(error, tile_offset))?;
+    let luma_palette_map = if let Some(palette) = modes.palette_y() {
+        Some(
+            leaf.arena
+                .read_palette_color_map(block_ctx.block(), palette, leaf.work_unit, leaf.symbols)
+                .map_err(|error| general_intra_residual_error(error, tile_offset))?,
+        )
+    } else {
+        None
+    };
     let luma_lossless_tx_size = if lossless && modes.uses_active_fsc() {
         Some(
             read_lossless_luma_tx_size(leaf.work_unit, leaf.symbols, frontier.b_size, true, true)
@@ -358,6 +369,7 @@ pub(crate) fn decode_one_general_intra_block(
                 frontier.b_size,
                 lossless,
             ),
+            luma_palette_map,
         },
     )?;
     #[cfg(feature = "block-evidence")]
@@ -733,6 +745,7 @@ fn parse_general_intra_residual_plan(
             facts.uv_mode,
             facts.luma_transform_type_context,
             facts.luma_tx_partition_context,
+            facts.luma_palette_map,
             leaf.policy,
             &mut deblock,
             leaf.coeffs_arena,
