@@ -62,6 +62,7 @@ impl CoreSeqView {
         let frame_width_bits = dim_bits(max_frame_width)?;
         let frame_height_bits = dim_bits(max_frame_height)?;
         Some(Self {
+            seq_header_id: crate::headers::sequence::SequenceHeaderId::ZERO,
             num_ref_frames: 8,
             order_hint_bits: 4,
             long_term_frame_id_bits: 0,

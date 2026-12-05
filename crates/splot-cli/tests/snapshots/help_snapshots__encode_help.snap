@@ -126,6 +126,8 @@ Options:
           Every output frame carries an MD5 decoded frame hash metadata OBU (AV2 § 6.16.13) of its samples before film grain, after its frame [possible values: frame, per-plane]
       --keyint <KEYINT>
           Distance between key frames, in frames [default: 120]
+      --sequence-change <FRAME:WxH>
+          Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`
       --stats
           Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout
   -h, --help

@@ -236,6 +236,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         max_tlayer_id: TemporalLayerId::BASE,
         max_mlayer_id: EmbeddedLayerId::BASE,
         seq_lcr_id: LcrId::from_bits(1),
+        seq_header_id: 0,
     };
     let mut p = params(640, 360, BitDepthIdc::Ten, SuperblockSize::Block64x64);
     p.tools = tools;

@@ -199,6 +199,7 @@ pub struct Encoder {
     resized: Option<Config>,
     coder: Box<dyn FrameCoder + Send>,
     rate_control: Box<dyn RateController + Send>,
+    custom_rate_control: bool,
     stats_sink: Option<StatsSink>,
     pending: VecDeque<SourceFrame>,
     /// Pre-denoise source frames matching `pending` when
@@ -243,6 +244,10 @@ pub struct Encoder {
     frames_coded: u64,
     /// The packets made so far.
     packets: u64,
+    /// The active `seq_header_id` (`0..MAX_SEQ_NUM`, § 5.4.1).
+    seq_header_id: u8,
+    /// First display index of the active coded video sequence.
+    seq_display_base: u64,
     /// The decision capture in progress.
     trace: Option<Capture>,
 }
@@ -268,7 +273,7 @@ impl Encoder {
     pub fn new(config: Config) -> Result<Self> {
         let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
-        Self::open(config, &presets, rate_control)
+        Self::open(config, &presets, rate_control, false)
     }
 
     /// Creates an encoder whose quantizers come from `rate_control` instead
@@ -284,19 +289,21 @@ impl Encoder {
         rate_control: Box<dyn RateController + Send>,
     ) -> Result<Self> {
         let presets = config.validated_presets(|_, _| {})?;
-        Self::open(config, &presets, rate_control)
+        Self::open(config, &presets, rate_control, true)
     }
 
     fn open(
         config: Config,
         [normal, screen]: &[PresetParams; 2],
         rate_control: Box<dyn RateController + Send>,
+        custom_rate_control: bool,
     ) -> Result<Self> {
         let resized = config.resized();
         let coder = IntraFrameCoder::from_presets(
             resized.as_ref().unwrap_or(&config),
             normal,
             normal.screen_detect.then_some(screen),
+            0,
         )?;
         let handles = (coder.cancel.clone(), coder.progress.clone());
         Self::with_parts(
@@ -304,7 +311,7 @@ impl Encoder {
             resized,
             normal,
             Box::new(coder),
-            rate_control,
+            (rate_control, custom_rate_control),
             handles,
         )
     }
@@ -315,7 +322,14 @@ impl Encoder {
         let params = config.override_preset(config.preset.params())?;
         let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
-        Self::with_parts(config, resized, &params, coder, rate_control, handles)
+        Self::with_parts(
+            config,
+            resized,
+            &params,
+            coder,
+            (rate_control, false),
+            handles,
+        )
     }
 
     fn with_parts(
@@ -323,7 +337,7 @@ impl Encoder {
         resized: Option<Config>,
         params: &PresetParams,
         coder: Box<dyn FrameCoder + Send>,
-        rate_control: Box<dyn RateController + Send>,
+        (rate_control, custom_rate_control): (Box<dyn RateController + Send>, bool),
         (cancel, progress): (CancelToken, Progress),
     ) -> Result<Self> {
         let coded = resized.as_ref().unwrap_or(&config);
@@ -337,6 +351,7 @@ impl Encoder {
         let planner = gop_planner(&config, params)?;
         Ok(Self {
             rate_control,
+            custom_rate_control,
             stats_sink: None,
             pending: VecDeque::new(),
             pending_originals: VecDeque::new(),
@@ -368,6 +383,8 @@ impl Encoder {
             progress,
             frames_coded: 0,
             packets: 0,
+            seq_header_id: 0,
+            seq_display_base: 0,
             trace: None,
         })
     }
@@ -501,6 +518,126 @@ impl Encoder {
         Ok(())
     }
 
+    /// Starts a new coded video sequence with `config` (AV2 § 7.3.6).
+    ///
+    /// Pending frames of the current sequence are flushed and returned as
+    /// completed temporal units; if no frame has been sent in the current
+    /// sequence, `config` replaces the current configuration without advancing
+    /// `seq_header_id` or emitting packets. Subsequent [`Self::send_frame`]
+    /// calls open a new sequence at a `ClosedLoopKey` with the next
+    /// `seq_header_id` modulo `MAX_SEQ_NUM` (16), a fresh reference buffer and
+    /// `OrderHint` 0, while preserving [`Self::cancel_token`],
+    /// [`Self::progress`], the stats sink, continuous `frame_index` and
+    /// decision-trace display indices, any caller-supplied [`RateController`]
+    /// from [`Self::with_rate_controller`], and packet counters.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] after [`CancelToken::cancel`],
+    /// [`Error::ReconfigureAfterFlush`] after [`Self::flush`],
+    /// [`Error::Failed`] after an earlier coding error,
+    /// [`Error::SinglePictureWith`] when the current or new configuration sets
+    /// [`Config::single_picture`], a configuration error from
+    /// [`Config::validate`], or a coding error while flushing the current
+    /// sequence. If a coding error or cancellation occurs mid-flush, the
+    /// encoder stays in the failed state and packets drained during that flush
+    /// are not returned.
+    #[cold]
+    #[inline(never)]
+    pub fn reconfigure(&mut self, config: Config) -> Result<Vec<Packet>> {
+        self.cancel.check()?;
+        match self.state {
+            State::Accepting => {}
+            State::Flushed => return Err(Error::ReconfigureAfterFlush),
+            State::Failed => return Err(Error::Failed),
+        }
+        if self.config.single_picture || config.single_picture {
+            return Err(Error::SinglePictureWith {
+                what: "sequence change".to_owned(),
+            });
+        }
+        let [normal, screen] = config.validated_presets(|_, _| {})?;
+        let new_rate_control = if self.custom_rate_control {
+            None
+        } else {
+            Some(rate_controller(&config)?)
+        };
+        let resized = config.resized();
+        let coded = resized.as_ref().unwrap_or(&config);
+        let has_frames = self.planner.next_display() > self.seq_display_base
+            || !self.pending.is_empty()
+            || self.coding.is_some()
+            || !self.ready.is_empty();
+        let next_seq_id = if has_frames {
+            (self.seq_header_id + 1) % (splot_core::headers::sequence::MAX_SEQ_NUM as u8)
+        } else {
+            self.seq_header_id
+        };
+        let mut coder = IntraFrameCoder::from_presets(
+            coded,
+            &normal,
+            normal.screen_detect.then_some(&screen),
+            next_seq_id,
+        )?;
+        coder.cancel = self.cancel.clone();
+        coder.progress = self.progress.clone();
+        let mut lookahead = Lookahead::new(coded, &normal, coder.pool());
+        lookahead.cancel = self.cancel.clone();
+        let base_planner = gop_planner(&config, &normal)?;
+        let key = PresetContext {
+            frame: FrameKind::Key,
+            resolution: ResolutionClass::of(coded.width, coded.height),
+            ..PresetContext::default()
+        };
+        let temporal_filter = [FrameKind::Key, FrameKind::Base].map(|frame| {
+            let context = PresetContext { frame, ..key };
+            (normal.tf_frames.at(context), normal.tf_strength.at(context))
+        });
+        let key_boost = i16::from(normal.key_qindex_boost.at(key));
+        let buffer = DecoderBuffer::new(&config);
+
+        let mut flushed = Vec::new();
+        if has_frames {
+            self.state = State::Flushed;
+            while let Some(packet) = self.receive_packet()? {
+                flushed.push(packet);
+            }
+            self.state = State::Accepting;
+        }
+        let next_frame = self.planner.next_frame();
+        let next_display = self.planner.next_display();
+        let planner = base_planner.with_start(next_frame, next_display);
+        coder.set_sequence_start(next_frame, next_display);
+
+        self.config = config;
+        self.resized = resized;
+        self.coder = Box::new(coder);
+        if let Some(rate_control) = new_rate_control {
+            self.rate_control = rate_control;
+        }
+        self.pending.clear();
+        self.pending_originals.clear();
+        self.last_coded = None;
+        self.last_coded_original = None;
+        self.planner = planner;
+        self.lookahead = lookahead;
+        self.lookahead_frames = usize::from(normal.lookahead_frames);
+        self.window.clear();
+        self.tpl_delta_q = normal.tpl_delta_q;
+        self.global_motion = normal.global_motion;
+        self.temporal_filter = temporal_filter;
+        self.key_boost = key_boost;
+        self.last_qindex = None;
+        self.buffer = buffer;
+        self.coding = None;
+        self.tu_data.clear();
+        self.tu_stats.clear();
+        self.pending_outputs.clear();
+        self.ready.clear();
+        self.seq_header_id = next_seq_id;
+        self.seq_display_base = next_display;
+        Ok(flushed)
+    }
+
     /// Returns the next temporal unit. A mini-GOP starts once at least
     /// `lookahead_frames` frames are queued and the planner has enough queued
     /// frames for its next step (under `sef_repeat`, a mini-GOP spanning
@@ -614,7 +751,8 @@ impl Encoder {
             remaining -= len;
             first_step.get_or_insert(plan.len());
         }
-        let coded_before = self.planner.next_display().checked_sub(1);
+        let next = self.planner.next_display();
+        let coded_before = (next > self.seq_display_base).then(|| next - 1);
         let blocks = (self.tpl_delta_q > 0).then(|| tpl::BlockModel {
             frames: first_step.unwrap_or(0) + 1,
             noise: tpl::recon_noise(
@@ -623,7 +761,6 @@ impl Encoder {
                 self.lookahead.block_luma(),
             ),
         });
-        let next = self.planner.next_display();
         let (pending, last_coded) = (&self.pending, &self.last_coded);
         let sources = |display: u64| match display.checked_sub(next) {
             Some(index) => pending.get(usize::try_from(index).ok()?),
@@ -699,7 +836,7 @@ impl Encoder {
             Vec::new()
         };
         let first = self.planner.next_display();
-        if first == 0
+        if first == self.seq_display_base
             && let Some(frame) = frames.first()
         {
             self.coder
@@ -1232,3 +1369,7 @@ fn frames_later_in_unit(steps: &[GopStep]) -> ((u64, u64), bool) {
 #[cfg(test)]
 #[path = "encoder_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "encoder_sequence_change_tests.rs"]
+mod sequence_change_tests;

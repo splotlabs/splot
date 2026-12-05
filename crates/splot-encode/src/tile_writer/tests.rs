@@ -120,6 +120,7 @@ impl Case {
                 max_tlayer_id: splot_core::types::TemporalLayerId::BASE,
                 max_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
                 seq_lcr_id: splot_core::headers::sequence::LcrId::from_bits(0),
+                seq_header_id: 0,
             },
             max_level: 12,
             chroma: ChromaFormatIdc::Yuv420,
