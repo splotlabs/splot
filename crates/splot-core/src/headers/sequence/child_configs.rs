@@ -1054,8 +1054,8 @@ pub(crate) fn parse_sequence_tile_config_with_reader<O: SyntaxObserver>(
                 seq_tile_info_present_flag: false,
                 allow_tile_info_change: None,
                 params: None,
-                seq_sb_col_starts: std::sync::Arc::from(Vec::new()),
-                seq_sb_row_starts: std::sync::Arc::from(Vec::new()),
+                seq_sb_col_starts: std::sync::Arc::from([]),
+                seq_sb_row_starts: std::sync::Arc::from([]),
             });
         }
 

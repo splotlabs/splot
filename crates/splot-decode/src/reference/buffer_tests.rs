@@ -566,7 +566,7 @@ fn restricted_switch_marks_dependency_layer_order_hints() {
     let current = splot_core::types::EmbeddedLayerId::from_bits(0);
     let presence =
         splot_core::headers::sequence::MLayerDependencyMap::default_for(current).presence_map();
-    let restricted = buf.restrict_references_for_switch(current, &presence);
+    let restricted = buf.restrict_references_for_switch(current, presence);
     assert_eq!(restricted, (0..8).collect::<Vec<_>>());
     assert!(buf.slots.iter().all(|slot| slot.order_hint == u32::MAX));
 }

@@ -409,7 +409,7 @@ impl ValidatorContext {
             };
 
             if let Some((curr, reference)) =
-                mlayer_closure_violation(entry.info.mlayer_map, &general.mlayer_dependency_map)
+                mlayer_closure_violation(entry.info.mlayer_map, general.mlayer_dependency_map)
             {
                 let key = DependencyFindingKey::Ops {
                     ops_offset,

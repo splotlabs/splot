@@ -248,7 +248,7 @@ impl EncoderReferences {
     pub fn restrict_for_switch(&mut self) -> Result<()> {
         let presence = self.sequence.general.mlayer_dependency_map.presence_map();
         self.buffer
-            .restrict_references_for_switch(EmbeddedLayerId::from_bits(0), &presence);
+            .restrict_references_for_switch(EmbeddedLayerId::from_bits(0), presence);
         self.settle()
     }
 

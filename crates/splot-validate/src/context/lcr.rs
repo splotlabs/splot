@@ -316,7 +316,7 @@ pub(super) struct LcrExpectedDimsFindingKey {
 /// violation under `MLayerDependencyMap`: a set bit `cMId` for which the map
 /// requires a dependency `rMId < cMId` (`MLayerDependencyMap[cMId][rMId] == 1`)
 /// whose bit is not set. Returns the violating `(cMId, rMId)` pair.
-pub(super) fn mlayer_closure_violation(mask: u8, m_map: &MLayerDependencyMap) -> Option<(u8, u8)> {
+pub(super) fn mlayer_closure_violation(mask: u8, m_map: MLayerDependencyMap) -> Option<(u8, u8)> {
     for curr in 0u8..8 {
         if mask & (1u8 << curr) == 0 {
             continue;

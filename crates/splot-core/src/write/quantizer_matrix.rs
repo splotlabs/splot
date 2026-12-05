@@ -196,7 +196,7 @@ fn write_user_defined_qm_plane(
 
     let scan = diagonal_scan_2d(w, h);
     let mut quant = INITIAL_QM_QUANT;
-    for pos in scan {
+    for &pos in scan {
         let row = pos / w;
         let col = pos % w;
         if t == 0 && symmetric && col > row {

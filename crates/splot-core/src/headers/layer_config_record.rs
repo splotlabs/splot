@@ -370,7 +370,7 @@ fn parse_lcr_global_info<O: SyntaxObserver>(
         let global_config_record_id = sr.read_bits_u8("lcr_global_config_record_id", 3)?;
         let xlayer_map = sr.read_bits("lcr_xlayer_map", 31)?;
 
-        let xlayer_ids = derive_xlayer_ids(xlayer_map);
+        let xlayer_count = (xlayer_map & 0x7FFF_FFFF).count_ones() as usize;
 
         let aggregate_info_present = sr.read_flag("lcr_aggregate_info_present_flag")?;
         let seq_ptl_info_present = sr.read_flag("lcr_seq_profile_tier_level_info_present_flag")?;
@@ -395,9 +395,16 @@ fn parse_lcr_global_info<O: SyntaxObserver>(
             None
         };
 
-        let mut seq_ptl_infos = Vec::new();
+        let mut seq_ptl_infos = if seq_ptl_info_present {
+            Vec::with_capacity(xlayer_count)
+        } else {
+            Vec::new()
+        };
         if seq_ptl_info_present {
-            for &xlayer in &xlayer_ids {
+            for xlayer in 0u8..31 {
+                if xlayer_map & (1u32 << u32::from(xlayer)) == 0 {
+                    continue;
+                }
                 let info = sr.in_loop_item("xlayer", usize::from(xlayer), |sr| {
                     parse_lcr_seq_profile_tier_level_info(sr, xlayer)
                 })?;
@@ -405,9 +412,16 @@ fn parse_lcr_global_info<O: SyntaxObserver>(
             }
         }
 
-        let mut payloads = Vec::new();
+        let mut payloads = if global_payload_present {
+            Vec::with_capacity(xlayer_count)
+        } else {
+            Vec::new()
+        };
         if global_payload_present {
-            for &xlayer in &xlayer_ids {
+            for xlayer in 0u8..31 {
+                if xlayer_map & (1u32 << u32::from(xlayer)) == 0 {
+                    continue;
+                }
                 let payload = sr.in_loop_item("xlayer", usize::from(xlayer), |sr| {
                     let data_size = sr.read_leb128("lcr_data_size")?;
                     parse_lcr_global_payload(
@@ -441,16 +455,6 @@ fn parse_lcr_global_info<O: SyntaxObserver>(
             payloads,
         })
     })
-}
-
-fn derive_xlayer_ids(xlayer_map: u32) -> Vec<u8> {
-    let mut ids = Vec::new();
-    for i in 0u8..31 {
-        if xlayer_map & (1u32 << u32::from(i)) != 0 {
-            ids.push(i);
-        }
-    }
-    ids
 }
 
 fn parse_lcr_local_info<O: SyntaxObserver>(
@@ -498,13 +502,23 @@ fn parse_lcr_local_info<O: SyntaxObserver>(
 fn parse_lcr_aggregate_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<LcrAggregateInfo> {
-    sr.in_struct("lcr_aggregate_info", Some("5.8.3"), |sr| {
-        Ok(LcrAggregateInfo {
-            config_idc: sr.read_bits_u8("lcr_config_idc", 6)?,
-            aggregate_level_idx: sr.read_bits_u8("lcr_aggregate_level_idx", 5)?,
-            max_tier_flag: sr.read_flag("lcr_max_tier_flag")?,
-            max_interop: sr.read_bits_u8("lcr_max_interop", 4)?,
-        })
+    let (config_idc, aggregate_level_idx, max_tier_flag, max_interop) =
+        crate::headers::parse_aggregate_info_fields(
+            sr,
+            "lcr_aggregate_info",
+            "5.8.3",
+            [
+                "lcr_config_idc",
+                "lcr_aggregate_level_idx",
+                "lcr_max_tier_flag",
+                "lcr_max_interop",
+            ],
+        )?;
+    Ok(LcrAggregateInfo {
+        config_idc,
+        aggregate_level_idx,
+        max_tier_flag,
+        max_interop,
     })
 }
 
@@ -512,15 +526,26 @@ fn parse_lcr_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     xlayer_id: u8,
 ) -> Result<LcrSeqProfileTierLevelInfo> {
-    sr.in_struct("lcr_seq_profile_tier_level_info", Some("5.8.4"), |sr| {
-        Ok(LcrSeqProfileTierLevelInfo {
-            xlayer_id,
-            seq_profile_idc: ProfileIdc::from_bits(sr.read_bits_u8("lcr_seq_profile_idc", 5)?),
-            max_level_idx: sr.read_bits_u8("lcr_max_level_idx", 5)?,
-            tier_flag: sr.read_flag("lcr_tier_flag")?,
-            max_mlayer_count: sr.read_bits_u8("lcr_max_mlayer_count", 3)?,
-            reserved_2bits: sr.read_bits_u8("lcr_ptl_reserved_2bits", 2)?,
-        })
+    let (seq_profile_idc, max_level_idx, tier_flag, max_mlayer_count, reserved_2bits) =
+        crate::headers::parse_seq_ptl_fields(
+            sr,
+            "lcr_seq_profile_tier_level_info",
+            "5.8.4",
+            [
+                "lcr_seq_profile_idc",
+                "lcr_max_level_idx",
+                "lcr_tier_flag",
+                "lcr_max_mlayer_count",
+                "lcr_ptl_reserved_2bits",
+            ],
+        )?;
+    Ok(LcrSeqProfileTierLevelInfo {
+        xlayer_id,
+        seq_profile_idc,
+        max_level_idx,
+        tier_flag,
+        max_mlayer_count,
+        reserved_2bits,
     })
 }
 
@@ -725,7 +750,7 @@ fn parse_lcr_embedded_layer_info<O: SyntaxObserver>(
     sr.in_struct("lcr_embedded_layer_info", Some("5.8.8"), |sr| {
         let mlayer_map = sr.read_bits_u8("lcr_mlayer_map", 8)?;
 
-        let mut layers = Vec::new();
+        let mut layers = Vec::with_capacity(mlayer_map.count_ones() as usize);
         for j in 0u8..8 {
             if mlayer_map & (1u8 << j) == 0 {
                 continue;

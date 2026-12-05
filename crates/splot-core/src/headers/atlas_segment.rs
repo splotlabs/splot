@@ -47,13 +47,17 @@ impl AtlasSegmentMode {
     /// out-of-range values (`> 4`) that have no defined syntax (AV2 § 6.9).
     #[must_use]
     pub const fn from_idc(idc: u32) -> Option<Self> {
-        match idc {
-            0 => Some(Self::Enhanced),
-            1 => Some(Self::Basic),
-            2 => Some(Self::Single),
-            3 => Some(Self::Multistream),
-            4 => Some(Self::MultistreamAlpha),
-            _ => None,
+        const MODES: [AtlasSegmentMode; 5] = [
+            AtlasSegmentMode::Enhanced,
+            AtlasSegmentMode::Basic,
+            AtlasSegmentMode::Single,
+            AtlasSegmentMode::Multistream,
+            AtlasSegmentMode::MultistreamAlpha,
+        ];
+        if (idc as usize) < MODES.len() {
+            Some(MODES[idc as usize])
+        } else {
+            None
         }
     }
 
@@ -387,7 +391,7 @@ fn parse_ats_label_segment_info<O: SyntaxObserver>(
 ) -> Result<AtlasLabelSegmentInfo> {
     sr.in_struct("ats_label_segment_info", Some("5.9.1"), |sr| {
         let signaled_atlas_segment_ids = sr.read_flag("ats_signaled_atlas_segment_ids")?;
-        let mut segment_ids = Vec::new();
+        let mut segment_ids = Vec::with_capacity(num_segments as usize);
         if signaled_atlas_segment_ids {
             for i in 0..num_segments {
                 let id =
@@ -457,12 +461,14 @@ fn parse_ats_region_info<O: SyntaxObserver>(
             region_width_minus_1 = Some(sr.read_uvlc("ats_region_width_minus_1")?);
             region_height_minus_1 = Some(sr.read_uvlc("ats_region_height_minus_1")?);
         } else {
+            column_widths_minus_1.reserve((num_region_columns_minus_1 + 1) as usize);
             for i in 0..=num_region_columns_minus_1 {
                 let w = sr.in_loop_item("col", i as usize, |sr| {
                     sr.read_uvlc("ats_column_width_minus_1")
                 })?;
                 column_widths_minus_1.push(w);
             }
+            row_heights_minus_1.reserve((num_region_rows_minus_1 + 1) as usize);
             for i in 0..=num_region_rows_minus_1 {
                 let h = sr.in_loop_item("row", i as usize, |sr| {
                     sr.read_uvlc("ats_row_height_minus_1")
@@ -527,6 +533,7 @@ fn parse_ats_region_to_segment_mapping<O: SyntaxObserver>(
                     },
                 );
             }
+            segments.reserve((minus_1 + 1) as usize);
             for i in 0..=minus_1 {
                 let seg = sr.in_loop_item("i", i as usize, |sr| {
                     Ok(AtlasSegmentRegion {
@@ -574,7 +581,7 @@ fn parse_ats_basic_info<O: SyntaxObserver>(
             );
         }
 
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity((num_atlas_segments_minus_1 + 1) as usize);
         let mut seen_stream_ids = 0;
         for i in 0..=num_atlas_segments_minus_1 {
             let seg = sr.in_loop_item("i", i as usize, |sr| {
@@ -670,7 +677,7 @@ fn parse_ats_multistream_info<O: SyntaxObserver>(
             None
         };
 
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity((num_atlas_segments_minus_1 + 1) as usize);
         let mut seen_stream_ids = 0;
         for i in 0..=num_atlas_segments_minus_1 {
             let seg = sr.in_loop_item("i", i as usize, |sr| {
