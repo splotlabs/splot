@@ -65,7 +65,10 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    let work = root.join("target").join("bd-rate").join(label);
+    let work = root
+        .join("target")
+        .join("bd-rate")
+        .join(format!("{label}-{}", std::process::id()));
     std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
     let clip = if let Some(clip) = &options.clip {
         clip.clone()
@@ -105,18 +108,15 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
                 );
             }
             let bytes = std::fs::metadata(&ivf)?.len();
-            let y4m = ivf.with_extension("y4m");
             let decoded = Command::new(&splot)
-                .args(["decode", "-o"])
-                .arg(&y4m)
+                .args(["decode", "-o", "-"])
                 .arg(&ivf)
                 .output()
                 .context("spawn splot decode")?;
             if !decoded.status.success() {
                 bail!("decode of {} failed", ivf.display());
             }
-            let decoded = std::fs::read(&y4m).with_context(|| format!("read {}", y4m.display()))?;
-            let psnr = luma_psnr(&source, &y4m_luma(&decoded, options.frames)?)?;
+            let psnr = luma_psnr(&source, &y4m_luma(&decoded.stdout, options.frames)?)?;
             let frames = source.planes.len();
             let kbits = bytes as f64 * 8.0 / 1000.0 / frames as f64;
             println!("{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}");
@@ -209,14 +209,30 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
     };
     let width: usize = field('W').context("Y4M W")?.parse()?;
     let height: usize = field('H').context("Y4M H")?.parse()?;
-    let bytes = match field('C') {
+    let colour = field('C')
+        .or_else(|| {
+            header
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("XYSCSS="))
+        })
+        .map(str::to_ascii_lowercase);
+    let bytes: usize = match colour.as_deref() {
         None => 1,
         Some("420p10") => 2,
         Some(c) if c.starts_with("420") && !c.starts_with("420p1") => 1,
-        Some(c) => bail!("bd-rate measures 8-bit and 10-bit 4:2:0 clips only, not C{c}"),
+        Some(c) => bail!("bd-rate measures 8-bit and 10-bit 4:2:0 clips only, not {c}"),
     };
-    let chroma = width.div_ceil(2) * height.div_ceil(2);
-    let frame = (width * height + 2 * chroma) * bytes;
+    let too_large = || anyhow::anyhow!("Y4M frame size {width}x{height} overflows");
+    let luma_bytes = width
+        .checked_mul(height)
+        .and_then(|samples| samples.checked_mul(bytes))
+        .ok_or_else(too_large)?;
+    let frame = width
+        .div_ceil(2)
+        .checked_mul(height.div_ceil(2))
+        .and_then(|chroma| chroma.checked_mul(2 * bytes))
+        .and_then(|chroma| chroma.checked_add(luma_bytes))
+        .ok_or_else(too_large)?;
     let mut pos = header_end + 1;
     let mut planes = Vec::new();
     while planes.len() < limit && pos < data.len() {
@@ -225,8 +241,9 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
             .position(|&b| b == b'\n')
             .context("Y4M frame header has no newline")?;
         pos += line + 1;
-        let luma = data
-            .get(pos..pos + width * height * bytes)
+        let luma = pos
+            .checked_add(luma_bytes)
+            .and_then(|end| data.get(pos..end))
             .context("Y4M frame is truncated")?;
         planes.push(match bytes {
             1 => luma.iter().map(|&b| u16::from(b)).collect(),
@@ -235,7 +252,7 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect(),
         });
-        pos += frame;
+        pos = pos.saturating_add(frame);
     }
     if planes.is_empty() {
         bail!("Y4M clip has no frames");
@@ -378,6 +395,20 @@ mod tests {
         assert!((psnr - expected).abs() < 1e-9, "{psnr} {expected}");
         assert!(y4m_luma(&y4m("420p12", (3, 3), 1, 2), 8).is_err());
         assert!(y4m_luma(&y4m("422", (3, 3), 1, 1), 8).is_err());
+        let mut cut = y4m("420p10", (3, 3), 1, 2);
+        cut.truncate(cut.iter().rposition(|&b| b == b'\n').unwrap() + 2);
+        assert!(
+            y4m_luma(&cut, 8).is_err(),
+            "a frame cut inside a luma sample"
+        );
+        let extension =
+            String::from_utf8(clip.clone())
+                .unwrap()
+                .replacen(" C420p10", " XYSCSS=420P10", 1);
+        assert_eq!(
+            y4m_luma(extension.as_bytes(), 8).unwrap().planes,
+            source.planes
+        );
         let paldv = y4m_luma(&y4m("420paldv", (3, 3), 2, 1), 8).unwrap();
         assert_eq!((paldv.max, paldv.planes.len()), (255, 2));
         assert_eq!(paldv.planes[1], (100..109).collect::<Vec<u16>>());
