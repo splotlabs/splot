@@ -324,8 +324,7 @@ fn the_quarter_sample_estimator_codes_global_motion_on_any_thread_count() {
             "{case:?}: {frames} {references}"
         );
         assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
-        {
-            let threads = 2;
+        for threads in [2, 8] {
             assert!(
                 estimated_stream(case, (2, false), threads).0 == units,
                 "{case:?} {threads}"
@@ -464,4 +463,88 @@ fn avm_decodes_estimated_global_motion_like_splot() {
     let (units, expected, _) = estimated_stream((160, 96, 6, 120), (2, true), 1);
     let avm = avm_decode(&avmdec, &[units], (160, 96), BitDepth::Eight, "gm-2");
     assert!(avm == expected, "AVM output differs");
+}
+
+/// Textured frame panning horizontally with vertical foreground strips moving
+/// faster than the background so no single global warp yields a profitable gain.
+fn parallax_pan_frame(config: &Config, index: u64) -> SourceFrame {
+    let (w, h) = (config.width as usize, config.height as usize);
+    let sample = |x: f64, y: f64| -> u16 {
+        let wave = |t: f64, p: f64| (t.rem_euclid(p) - p / 2.0).abs();
+        (32.0 + wave(x, 37.0) * 3.0 + wave(y, 29.0) * 4.0 + wave(x + y, 53.0) * 2.0) as u16
+    };
+    let mut y_plane = vec![0u16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let shift = if (x / 32) % 2 == 1 {
+                index as f64 * 4.0
+            } else {
+                index as f64 * 1.5
+            };
+            y_plane[y * w + x] = sample(x as f64 + shift, y as f64);
+        }
+    }
+    let uv_len = (w / 2) * (h / 2);
+    SourceFrame::new(
+        config,
+        index,
+        [y_plane, vec![128; uv_len], vec![128; uv_len]],
+    )
+    .unwrap()
+}
+
+/// With `global_motion = 2`, a panning stream with depth parallax rejects every
+/// unprofitable model back to `IDENTITY`, preserves the `global_motion = 0`
+/// reconstruction without lookahead motion-field pollution, decodes to the
+/// encoder recon, and emits identical bytes on 1, 2 and 8 threads.
+#[test]
+fn quarter_sample_estimator_rejects_unprofitable_pan_stream() {
+    let encode_pan = |level: u8, threads: usize| {
+        let mut cfg = config(160, 96, BitDepth::Eight, 6, 120);
+        cfg.preset_overrides = vec![
+            ("global_motion".to_owned(), level.to_string()),
+            ("global_motion_predict".to_owned(), (level > 0).to_string()),
+            ("short_refresh".to_owned(), "false".to_owned()),
+            ("tip_output".to_owned(), "0".to_owned()),
+        ];
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let (recons, global_frames, tip_outputs) = (Arc::default(), Arc::default(), Arc::default());
+        let coder = Counting {
+            coder: IntraFrameCoder::new(&cfg).unwrap(),
+            bit_depth: cfg.bit_depth,
+            recons: Arc::clone(&recons),
+            global_frames: Arc::clone(&global_frames),
+            tip_outputs: Arc::clone(&tip_outputs),
+        };
+        let mut encoder = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
+        let mut units = Vec::new();
+        for index in 0..=10 {
+            if index == 10 {
+                encoder.flush().unwrap();
+            } else {
+                encoder.send_frame(parallax_pan_frame(&cfg, index)).unwrap();
+            }
+            while let Some(packet) = encoder.receive_packet().unwrap() {
+                units.extend(packet.data);
+            }
+        }
+        let expected: Vec<u8> = recons.lock().unwrap().values().flatten().copied().collect();
+        let counts = *global_frames.lock().unwrap();
+        (units, expected, counts)
+    };
+    let (_, baseline_recon, _) = encode_pan(0, 1);
+    let (units, expected, counts) = encode_pan(2, 1);
+    assert_eq!(
+        counts,
+        (0, 0, 0),
+        "unprofitable pan models must be rejected"
+    );
+    assert!(
+        expected == baseline_recon,
+        "rejected global motion must not alter downstream motion search"
+    );
+    assert_same_samples(&decode(&units), &expected, "parallax pan gm=2");
+    for threads in [2, 8] {
+        assert!(encode_pan(2, threads).0 == units, "pan threads={threads}");
+    }
 }

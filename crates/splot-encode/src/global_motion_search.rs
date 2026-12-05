@@ -7,13 +7,16 @@
 //! source luma to a quarter sample with the decoder's 8-tap filter
 //! (§ 7.13.3.18), which gives one point pair. RANSAC over the pairs keeps the
 //! `ROTZOOM` or `AFFINE` model (the two non-identity `GmType` values AV2
-//! codes) with the most pairs within [`INLIER_SAMPLES`], and least squares
-//! refits both types to its inliers. Each fit then descends on the coded
-//! `gm_params` lattice: one term at a time moves by a shrinking number of
-//! steps while the luma SAD of the decoder's block warp (§ 7.13.3.19) over a
-//! grid of 8x8 blocks plus lambda times the exact parameter bits drops. A
-//! model is kept only where it beats both the zero model and the best
-//! translation, which blocks code as vectors without parameter bits.
+//! codes) with the most pairs within [`INLIER_SAMPLES`], requiring at least
+//! [`MIN_INLIER_PERCENT`] of the pairs to fit, and least squares refits both
+//! types to its inliers. Each fit then descends on the coded `gm_params`
+//! lattice: one term at a time moves by a shrinking number of steps while the
+//! luma SAD of the decoder's block warp (§ 7.13.3.19) over a grid of 8x8
+//! blocks plus lambda times the exact parameter bits drops. A model is kept
+//! only when its linear terms move a frame corner by at least
+//! [`MIN_CORNER_SAMPLES`] and its quantized pixel cost cuts the best
+//! pixel-descended translation (including identity) by at least
+//! `1 - MAX_ERROR_RATIO_NUM / MAX_ERROR_RATIO_DEN`.
 
 use splot_core::write::BitWriter;
 use splot_core::write::global_motion::write_global_param;
@@ -23,8 +26,8 @@ use splot_recon::{
 };
 
 use crate::global_motion::{
-    ALPHA_MAX, ALPHA_STEP, MIN_PAIRS, MIN_TEXTURE, PREC, Pair, TRANS_MAX, TRANS_STEP, sampler,
-    select_inliers,
+    ALPHA_MAX, ALPHA_STEP, MIN_CORNER_SAMPLES, MIN_INLIER_PERCENT, MIN_PAIRS, MIN_TEXTURE, PREC,
+    Pair, TRANS_MAX, TRANS_STEP, sampler, select_inliers,
 };
 use crate::lookahead::BlockMotion;
 
@@ -40,6 +43,11 @@ const DESCENT_START: i32 = 8;
 const COST_GRID: usize = 16;
 /// `REF_SCALE_SHIFT` (§ 3): an unscaled reference.
 const UNSCALED: i32 = 1 << 14;
+/// Numerator of the maximum quantized cost share (`85 / 100`) relative to the
+/// best pixel-descended translation baseline (`zero.min(translation)`).
+const MAX_ERROR_RATIO_NUM: u128 = 85;
+/// Denominator of [`MAX_ERROR_RATIO_NUM`].
+const MAX_ERROR_RATIO_DEN: u128 = 100;
 
 /// The luma of the current and the reference source frames.
 pub(crate) struct LumaPair<'a> {
@@ -58,6 +66,8 @@ type Model = [f64; 6];
 /// the textured blocks of side `block` (`(cols, rows)` of them, `intra` their
 /// intra SATDs); `sad_per_bit` (Q8) weighs the parameter bits; `seed` makes
 /// the sampling deterministic.
+#[cold]
+#[inline(never)]
 pub(crate) fn estimate(
     frames: &LumaPair<'_>,
     (motion, intra): (&[BlockMotion], &[u32]),
@@ -89,9 +99,14 @@ pub(crate) fn estimate(
     let zero = warp_sad(frames, &IDENTITY)?;
     let n = inliers.len() as f64;
     let shift = [2, 3].map(|k| inliers.iter().map(|p| p[k] - p[k - 2]).sum::<f64>() / n);
-    let translation = quantize([1.0, 0.0, 0.0, 1.0, shift[0], shift[1]], true)
-        .and_then(|params| warp_sad(frames, &params))
-        .unwrap_or(u64::MAX);
+    let trans_start = quantize([1.0, 0.0, 0.0, 1.0, shift[0], shift[1]], true)
+        .and_then(|params| Some((warp_sad(frames, &params)?, params)))
+        .filter(|&(sad, _)| sad < zero)
+        .unwrap_or((zero, IDENTITY));
+    let (translation, _) = descend_from(trans_start, &[0, 1], true, |params| {
+        warp_sad(frames, params)
+    });
+    let baseline = zero.min(translation);
     let mut best: Option<(u64, [i32; 6])> = None;
     for rotzoom in [true, false] {
         let Some(start) = least_squares(&inliers, rotzoom).and_then(|m| quantize(m, rotzoom))
@@ -99,14 +114,23 @@ pub(crate) fn estimate(
             continue;
         };
         let cost = |params: &[i32; 6]| Some(warp_sad(frames, params)? + bits(params)?);
-        if let Some((total, params)) = descend(start, rotzoom, cost)
-            && best.is_none_or(|(least, _)| total < least)
-        {
-            best = Some((total, params));
+        let terms: &[usize] = if rotzoom {
+            &[2, 3, 0, 1]
+        } else {
+            &[2, 3, 4, 5, 0, 1]
+        };
+        if let Some(initial) = cost(&start) {
+            let candidate = descend_from((initial, start), terms, rotzoom, cost);
+            if best.is_none_or(|(least, _)| candidate.0 < least) {
+                best = Some(candidate);
+            }
         }
     }
-    best.filter(|&(total, params)| total < zero.min(translation) && params != IDENTITY)
-        .map(|(_, params)| params)
+    best.filter(|&(total, params)| {
+        corner_motion(&params, frames.width, frames.height) >= MIN_CORNER_SAMPLES
+            && u128::from(total) * MAX_ERROR_RATIO_DEN <= u128::from(baseline) * MAX_ERROR_RATIO_NUM
+    })
+    .map(|(_, params)| params)
 }
 
 /// The vector of the block `(x, y, side)` in 1/8 samples from `start`: a
@@ -242,8 +266,10 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
 }
 
 /// The inliers of the `ROTZOOM` or `AFFINE` hypothesis that most pairs fit;
-/// `None` with too few pairs.
+/// `None` when fewer than [`MIN_PAIRS`] or [`MIN_INLIER_PERCENT`]% of `pairs`
+/// agree.
 fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
+    let total = pairs.len();
     let mut next = sampler(seed);
     let fits = |model: &Model, &[x, y, u, v]: &Pair| {
         let (eu, ev) = (
@@ -265,7 +291,20 @@ fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
         },
         fits,
     )
-    .filter(|inliers| inliers.len() >= MIN_PAIRS)
+    .filter(|inliers| {
+        inliers.len() >= MIN_PAIRS && inliers.len() * 100 >= total * MIN_INLIER_PERCENT
+    })
+}
+
+/// The largest frame-corner displacement, in luma samples, produced by the
+/// non-translational linear terms of `params` relative to a pure translation.
+fn corner_motion(params: &[i32; 6], width: usize, height: usize) -> f64 {
+    let (w, h) = (width as f64, height as f64);
+    let da = f64::from(params[2] - (1 << 16)).abs() / PREC;
+    let db = f64::from(params[3]).abs() / PREC;
+    let dc = f64::from(params[4]).abs() / PREC;
+    let dd = f64::from(params[5] - (1 << 16)).abs() / PREC;
+    (da * w + db * h).max(dc * w + dd * h) / 2.0
 }
 
 /// The least-squares `ROTZOOM` (with `rotzoom`) or `AFFINE` model of
@@ -327,19 +366,15 @@ fn quantize([m2, m3, m4, m5, tx, ty]: Model, rotzoom: bool) -> Option<[i32; 6]> 
     ])
 }
 
-/// The coordinate descent of `start` on the coded lattice under `cost`, and
-/// its cost; `ROTZOOM` moves its tied terms together.
-fn descend(
-    start: [i32; 6],
+/// The coordinate descent of `start` over `terms` on the coded lattice under
+/// `cost`, returning the lowest `(cost, params)`; `ROTZOOM` moves its tied
+/// linear terms together.
+fn descend_from(
+    mut best: (u64, [i32; 6]),
+    terms: &[usize],
     rotzoom: bool,
     cost: impl Fn(&[i32; 6]) -> Option<u64>,
-) -> Option<(u64, [i32; 6])> {
-    let mut best = (cost(&start)?, start);
-    let terms: &[usize] = if rotzoom {
-        &[2, 3, 0, 1]
-    } else {
-        &[2, 3, 4, 5, 0, 1]
-    };
+) -> (u64, [i32; 6]) {
     let mut multiple = DESCENT_START;
     while multiple >= 1 {
         let mut moved = true;
@@ -366,7 +401,7 @@ fn descend(
         }
         multiple /= 2;
     }
-    Some(best)
+    best
 }
 
 /// Whether every term of `params` lies within its coded range.
@@ -486,5 +521,137 @@ mod tests {
     #[test]
     fn a_translation_codes_no_model() {
         assert_eq!(run([1.0, 0.0, 0.0, 1.0, 3.25, -2.5]), None);
+    }
+
+    /// A rotation-zoom background with a 35% static foreground occlusion still
+    /// passes inlier and pixel-domain verification and recovers `ROTZOOM`.
+    #[test]
+    fn recovers_rotzoom_with_foreground_outliers() {
+        let (w, h, cols, rows) = (256, 192, 16, 12);
+        let params = [
+            1.0 + 1.0 / 64.0,
+            1.0 / 128.0,
+            -1.0 / 128.0,
+            1.0 + 1.0 / 64.0,
+            -2.0,
+            -1.5,
+        ];
+        let (mut current, reference) = warped(w, h, params);
+        for y in 40..152 {
+            for x in 64..192 {
+                current[y * w + x] = reference[y * w + x];
+            }
+        }
+        let frames = LumaPair {
+            current: &current,
+            reference: &reference,
+            width: w,
+            height: h,
+            bit_depth: BitDepth::Eight,
+        };
+        let mut motion = lookahead_vectors(params, (cols, rows));
+        for row in 3..9 {
+            for col in 4..12 {
+                motion[row * cols + col].mv = (0, 0);
+            }
+        }
+        let found = estimate(
+            &frames,
+            (&motion, &vec![1000; cols * rows]),
+            ((cols, rows), 16),
+            3045,
+            3,
+        )
+        .unwrap();
+        assert!(corner_motion(&found, w, h) >= MIN_CORNER_SAMPLES);
+        let want = quantize(params, true).unwrap();
+        for term in 2..6 {
+            assert!(
+                (found[term] - want[term]).abs() <= 4 * ALPHA_STEP,
+                "{found:?} {want:?}"
+            );
+        }
+    }
+
+    /// Sub-pixel warps below `MIN_CORNER_SAMPLES`, low-inlier (< 50%) partial
+    /// warps, and split-band panning parallax are rejected back to identity.
+    #[test]
+    fn rejects_subpixel_warps_low_inlier_coverage_and_parallax_pans() {
+        assert_eq!(
+            run([1.0 + 1.0 / 512.0, 0.0, 0.0, 1.0 + 1.0 / 512.0, 0.0, 0.0]),
+            None,
+            "sub-pixel corner motion must not emit a global model"
+        );
+
+        let (w, h, cols, rows) = (256, 192, 16, 12);
+        let zoom = [1.0 + 1.0 / 32.0, 0.0, 0.0, 1.0 + 1.0 / 32.0, -4.0, -3.0];
+        let (zoomed, reference) = warped(w, h, zoom);
+        let partial: Vec<u16> = zoomed[..w * 64]
+            .iter()
+            .chain(&reference[w * 64..])
+            .copied()
+            .collect();
+        let mut motion = lookahead_vectors([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], (cols, rows));
+        for row in 4..rows {
+            for col in 0..cols {
+                let dx = ((row * 7 + col * 5) % 15) as i32 - 7;
+                let dy = ((row * 3 + col * 11) % 13) as i32 - 6;
+                motion[row * cols + col].mv = (dx, dy);
+            }
+        }
+        let zoom_mv = lookahead_vectors(zoom, (cols, rows));
+        motion[..cols * 4].copy_from_slice(&zoom_mv[..cols * 4]);
+        let frames = LumaPair {
+            current: &partial,
+            reference: &reference,
+            width: w,
+            height: h,
+            bit_depth: BitDepth::Eight,
+        };
+        assert_eq!(
+            estimate(
+                &frames,
+                (&motion, &vec![1000; cols * rows]),
+                ((cols, rows), 16),
+                3045,
+                5,
+            ),
+            None,
+            "33% inlier zoom must be rejected"
+        );
+
+        let (pan_bg, _) = warped(w, h, [1.0, 0.0, 0.0, 1.0, 3.0, 0.0]);
+        let (pan_fg, _) = warped(w, h, [1.0, 0.0, 0.0, 1.0, 7.0, 0.0]);
+        let mut parallax = pan_bg;
+        for y in 0..h {
+            for x in (0..w).filter(|&x| (x / 32) % 2 == 1) {
+                parallax[y * w + x] = pan_fg[y * w + x];
+            }
+        }
+        let mut pan_mv = lookahead_vectors([1.0, 0.0, 0.0, 1.0, 3.0, 0.0], (cols, rows));
+        let fg_mv = lookahead_vectors([1.0, 0.0, 0.0, 1.0, 7.0, 0.0], (cols, rows));
+        for row in 0..rows {
+            for col in (0..cols).filter(|&c| (c / 2) % 2 == 1) {
+                pan_mv[row * cols + col] = fg_mv[row * cols + col];
+            }
+        }
+        let parallax_frames = LumaPair {
+            current: &parallax,
+            reference: &reference,
+            width: w,
+            height: h,
+            bit_depth: BitDepth::Eight,
+        };
+        assert_eq!(
+            estimate(
+                &parallax_frames,
+                (&pan_mv, &vec![1000; cols * rows]),
+                ((cols, rows), 16),
+                3045,
+                9,
+            ),
+            None,
+            "pan with foreground parallax must not beat descended translation by margin"
+        );
     }
 }
