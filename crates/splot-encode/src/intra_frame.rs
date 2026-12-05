@@ -58,6 +58,7 @@ use crate::tile_writer::{
 };
 use crate::tpl;
 use crate::tx_choice;
+use crate::user_qm;
 use crate::wavefront;
 
 /// The TCQ trellis multiplier in percent of the RDOQ one: measured best near
@@ -114,7 +115,7 @@ pub(crate) struct IntraFrameCoder {
     /// Film grain estimation, slot table, and prepared per-wave decisions.
     grain: grain::GrainSession,
     /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
-    user_qm: Option<crate::user_qm::UserQmConfig>,
+    user_qm: Option<user_qm::UserQmConfig>,
     /// Key frames committed so far; their long-term ids cycle over it.
     key_frames: u32,
     /// Frames committed so far: the coding index of the next one.
@@ -475,7 +476,7 @@ impl IntraFrameCoder {
         };
         let tiles = frame_tiles(config, preset, (&params, &view))?;
         let user_qm =
-            crate::user_qm::UserQmConfig::for_preset(preset, sequence.general.chroma_format_idc)?;
+            user_qm::UserQmConfig::for_preset(preset, sequence.general.chroma_format_idc)?;
         Ok(Self {
             params,
             references,
@@ -1060,12 +1061,8 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.qm_level = crate::user_qm::frame_qm_level(
-            self.user_qm.as_ref(),
-            &self.preset,
-            qindex,
-            self.bit_depth,
-        );
+        let user_qm = self.user_qm.as_ref();
+        tools.0.qm_level = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         if qindex == 0 {
             tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
         }
@@ -1106,14 +1103,16 @@ impl IntraFrameCoder {
         } else {
             &[]
         };
-        let qm_obu = crate::user_qm::obu_for_frame(
-            self.user_qm.as_ref(),
-            self.sequence.general.chroma_format_idc,
-            self.xlayer,
-            plan,
-        )?;
-        let frame_obus = self.frame_obus(plan)?;
-        let key_obus = [content, &removal, &qm_obu, &grain_obu, &frame_obus].concat();
+        let chroma = self.sequence.general.chroma_format_idc;
+        let qm_obu = user_qm::obu_for_frame(user_qm, chroma, self.xlayer, plan)?;
+        let key_obus = [
+            content,
+            &removal,
+            &qm_obu,
+            &grain_obu,
+            &self.frame_obus(plan)?,
+        ]
+        .concat();
         tools.0.film_grain = film_grain;
         if tools.2.3.is_some() || tools.2.5 != 0 {
             let probe = plan.header(
@@ -1134,12 +1133,11 @@ impl IntraFrameCoder {
             plan.header(&self.view, &self.references, qindex, filters, tools)
         };
         let core = header(&FrameFilterParams::default())?;
-        let initial = crate::user_qm::attach_frame_start(
-            self.user_qm.as_ref(),
-            self.references
-                .frame_start(&core)
-                .map_err(coding("initial CDFs"))?,
-        );
+        let start = self
+            .references
+            .frame_start(&core)
+            .map_err(coding("initial CDFs"))?;
+        let initial = user_qm::attach_frame_start(user_qm, start);
         let writers = (0..tile_count(&core))
             .map(|tile| {
                 KeyFrameTileWriter::with_start(
@@ -2184,7 +2182,7 @@ impl SourceResidualCoder<'_> {
             log2_height: forward.coeff_height().ilog2(),
             plane: tx.plane,
             tx_type: tx.tx_type,
-            qm: crate::user_qm::resolve_block_weights(params, user_4x4)?,
+            qm: user_qm::resolve_block_weights(params, user_4x4)?,
         };
         let lambda_q8 = self
             .lambda
