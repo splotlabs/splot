@@ -704,11 +704,15 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     if len == 0 {
         return;
     }
-    let load_plane = |byte: usize| {
-        let bytes: [u8; 256] = core::array::from_fn(|i| lut.coarse[i].to_ne_bytes()[byte]);
-        load_byte_tables(simd, &bytes)
+    let Some(raw) = lut.wide_planes.as_ref() else {
+        return;
     };
-    let planes = [load_plane(0), load_plane(1), load_plane(2), load_plane(3)];
+    let planes = [
+        load_byte_tables(simd, &raw[0]),
+        load_byte_tables(simd, &raw[1]),
+        load_byte_tables(simd, &raw[2]),
+        load_byte_tables(simd, &raw[3]),
+    ];
     let (row, noise) = (&mut row[..len], &noise[..len]);
     let index = index.map(|index| &index[..len]);
     let tail_idx = (!len.is_multiple_of(64))
@@ -723,12 +727,22 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
         } else {
             tail_idx.as_ref()
         };
-        apply_wide_scale_block(simd, samples, idx, grain, &planes, lut.bit_depth, params);
+        apply_wide_scale_block(
+            simd,
+            samples,
+            idx,
+            grain,
+            &planes,
+            lut.tail,
+            lut.bit_depth,
+            params,
+        );
     });
 }
 
 #[expect(
     clippy::inline_always,
+    clippy::too_many_arguments,
     reason = "keep 32-bit scaling block in the SIMD scope"
 )]
 #[inline(always)]
@@ -738,6 +752,7 @@ fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
     index: Option<&[i16; 64]>,
     noise: &[i16; 64],
     planes: &[[u8x64<S>; 4]; 4],
+    tail: i32,
     bit_depth: u8,
     params: NoiseParams,
 ) {
@@ -782,10 +797,12 @@ fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
     } else {
         let next_x = simd.saturating_add_u8x64(x_u8, u8x64::splat(simd, 1));
         let next = lookup_i32_64(simd, planes, next_x);
+        let c256 = i32x8::splat(simd, tail);
         let round = i32x8::splat(simd, 1 << (shift - 1));
         let interp = |k: usize| {
             let rem = idx_i32[k] - (x_i32[k] << shift);
-            start[k] + (((next[k] - start[k]) * rem + round) >> shift)
+            let hi = x_i32[k].simd_eq(max_x).select(c256, next[k]);
+            start[k] + (((hi - start[k]) * rem + round) >> shift)
         };
         [
             interp(0),

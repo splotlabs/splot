@@ -490,7 +490,6 @@ pub(super) struct PackedScaleLut {
 
 /// A plane's `scale_lut` (§ 7.21.7.5) ready for SIMD evaluation.
 struct ScaleLut {
-    coarse: [i32; SCALING_LUT_LEN],
     /// Constant scale value when `bytes` is present and every entry matches.
     flat: Option<u8>,
     /// Single-lookup packed `(scale, delta)` table for 9/10-bit planes.
@@ -498,6 +497,11 @@ struct ScaleLut {
     /// Compact 256-byte table when `bit_depth <= 10`, `coarse[256] == coarse[255]`,
     /// and every `coarse[0..256]` entry fits in `0..=255`.
     bytes: Option<[u8; 256]>,
+    /// Four 256-byte native-endian planes of `coarse[..256]` cached once per
+    /// frame when the plane needs 32-bit scaling.
+    wide_planes: Option<[[u8; 256]; 4]>,
+    /// Final coarse entry (`coarse[256]`) for `x == 255` interpolation.
+    tail: i32,
     bit_depth: u8,
 }
 
@@ -552,11 +556,15 @@ impl ScaleLut {
                 })
             })
             .flatten();
+        let wide_planes = (!fits).then(|| {
+            core::array::from_fn(|byte| core::array::from_fn(|i| coarse[i].to_ne_bytes()[byte]))
+        });
         Self {
-            coarse: *coarse,
             flat,
             packed,
             bytes: fits.then_some(bytes),
+            wide_planes,
+            tail: coarse[256],
             bit_depth,
         }
     }

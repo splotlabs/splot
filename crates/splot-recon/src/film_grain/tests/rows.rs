@@ -526,7 +526,7 @@ fn wide_scale_matches<S: Simd>(simd: S) {
             _ => (rng.next() % 1024) as i32 - 200,
         };
     }
-    coarse[256] = coarse[255];
+    coarse[256] = coarse[255] + 73;
     for depth in [8_u8, 10, 12] {
         let lut = ScaleLut::new(&coarse, depth);
         assert!(lut.bytes.is_none());
