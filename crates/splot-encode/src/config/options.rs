@@ -371,6 +371,9 @@ config_options! {
         "Set the luma block size for film grain synthesis.", "Requires film grain.";
     film_grain_overlap, Setting, ValueShape::Boolean,
         "Blend the edges of adjacent film grain blocks.", "Requires film grain.";
+    film_grain_update, Setting, ValueShape::Boolean,
+        "Update film grain model slots per frame across a GOP.",
+        "Requires film grain. Not allowed with single picture.";
     cbr_padding, Setting, ValueShape::Boolean, "Add padding to maintain the target bitrate.", "Requires CBR.";
     tune, Setting, ValueShape::Choice(TUNES), "Select the quality metric.";
     fast_decode, Setting, ValueShape::Boolean, "Apply the fast-decode preset overrides.";

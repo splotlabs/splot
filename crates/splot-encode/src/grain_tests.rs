@@ -553,7 +553,27 @@ fn config_validates_film_grain_mode_options() {
     assert!(!first_pass.film_grain);
     assert_eq!(first_pass.film_grain_block_size, FilmGrainBlockSize::Size16);
     assert!(!first_pass.film_grain_overlap);
+    assert!(!first_pass.film_grain_update);
     assert!(first_pass.validate().is_ok());
+
+    let mut grain_update = Config::new(64, 64);
+    grain_update.film_grain_update = true;
+    assert!(matches!(
+        grain_update.validate(),
+        Err(Error::FilmGrainOptionWithoutFilmGrain {
+            what: "film_grain_update"
+        })
+    ));
+    grain_update.film_grain = true;
+    assert!(grain_update.validate().is_ok());
+    let first_pass = grain_update.first_pass_config().unwrap();
+    assert!(!first_pass.film_grain_update);
+    assert!(first_pass.validate().is_ok());
+    grain_update.single_picture = true;
+    assert!(matches!(
+        grain_update.validate(),
+        Err(Error::SinglePictureWith { .. })
+    ));
 }
 
 /// [`ContentDescription::film_grain_clipping`] enables restricted-range
@@ -612,4 +632,135 @@ fn grain_modes_calibrate_block_size_overlap_and_clipping() {
             "{modes:?}: luma sigma {measured} vs 5.0"
         );
     }
+}
+
+/// Helper building a luma-only [`FilmGrainModel`] with constant scaling `scale`
+/// and lag-1 luma AR coefficients `ar`.
+fn test_slot_model(scale: u32, ar: [i32; 4]) -> FilmGrainModel {
+    let mut model = FilmGrainModel::default();
+    model.num_y_points = 2;
+    model.point_y = vec![
+        FilmGrainScalingPoint::new(16, scale),
+        FilmGrainScalingPoint::new(240, scale),
+    ];
+    if ar != [0; 4] {
+        model.ar_coeff_lag = 1;
+        model.ar_coeffs_y = ar.to_vec();
+    }
+    model
+}
+
+/// [`slots::model_distance`] normalizes scaling shifts and AR lags across
+/// models, accepts small perturbations under the thresholds, and rejects mode
+/// or plane mismatches and larger changes.
+#[test]
+fn slot_model_distance_handles_shifts_lags_and_thresholds() {
+    let base = test_slot_model(80, [16, 0, 8, 0]);
+    assert_eq!(slots::model_distance(&base, &base), Some(0.0));
+
+    let mut shifted = base.clone();
+    shifted.grain_scaling_minus_8 = 1;
+    shifted.point_y = vec![
+        FilmGrainScalingPoint::new(16, 160),
+        FilmGrainScalingPoint::new(240, 160),
+    ];
+    assert_eq!(slots::model_distance(&base, &shifted), Some(0.0));
+
+    let near_scale = test_slot_model(88, [16, 0, 8, 0]);
+    assert!(slots::model_distance(&base, &near_scale).is_some());
+    let far_scale = test_slot_model(100, [16, 0, 8, 0]);
+    assert!(slots::model_distance(&base, &far_scale).is_none());
+
+    let near_ar = test_slot_model(80, [18, 0, 8, 0]);
+    assert!(slots::model_distance(&base, &near_ar).is_some());
+    let far_ar = test_slot_model(80, [32, 0, 8, 0]);
+    assert!(slots::model_distance(&base, &far_ar).is_none());
+
+    let mut lag2 = base.clone();
+    lag2.ar_coeff_lag = 2;
+    lag2.ar_coeffs_y = vec![0; 12];
+    let set1 = ar::tap_set(1, false);
+    let set2 = ar::tap_set(2, false);
+    for (idx, &coeff) in set1.iter().zip(&base.ar_coeffs_y) {
+        let pos = set2.iter().position(|x| x == idx).unwrap();
+        lag2.ar_coeffs_y[pos] = coeff;
+    }
+    assert_eq!(slots::model_distance(&base, &lag2), Some(0.0));
+
+    let mut overlap = base.clone();
+    overlap.overlap_flag = true;
+    assert!(slots::model_distance(&base, &overlap).is_none());
+}
+
+/// [`slots::GrainSlotTable`] allocates slots `0..=7`, reuses matching slots
+/// with empty OBU output, evicts the least-recently-used eligible slot after 8
+/// distinct models, enforces temporal-layer and leading-frame availability, and
+/// clears on RAP reset.
+#[test]
+fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
+    use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+
+    let mut table = slots::GrainSlotTable::default();
+    let chroma = ChromaFormatIdc::Yuv420;
+    let base_l = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+    let t2 = (EmbeddedLayerId::BASE, TemporalLayerId::from_bits(2));
+
+    let scales = [16u32, 24, 34, 48, 66, 90, 124, 170];
+    for (expected, &scale) in scales.iter().enumerate() {
+        let (slot, obu) = table
+            .select(test_slot_model(scale, [0; 4]), chroma, base_l, false)
+            .unwrap();
+        assert_eq!(slot, expected as u8);
+        assert!(!obu.is_empty());
+    }
+    let (reused, obu) = table
+        .select(test_slot_model(scales[0], [0; 4]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(reused, 0);
+    assert!(obu.is_empty());
+
+    let (evicted, obu) = table
+        .select(test_slot_model(235, [0; 4]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(evicted, 1, "slot 0 was just used, so slot 1 is LRU");
+    assert!(!obu.is_empty());
+
+    table.reset();
+    let (s0, obu0) = table
+        .select(test_slot_model(20, [0; 4]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(s0, 0);
+    assert!(!obu0.is_empty());
+
+    let (s1, obu1) = table
+        .select(test_slot_model(80, [0; 4]), chroma, t2, false)
+        .unwrap();
+    assert_eq!(s1, 1);
+    assert!(!obu1.is_empty());
+
+    let (s2, obu2) = table
+        .select(test_slot_model(80, [0; 4]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(s2, 2, "tlayer 0 must not reuse a slot defined on tlayer 2");
+    assert!(!obu2.is_empty());
+
+    let (s0_reused, obu_empty) = table
+        .select(test_slot_model(20, [0; 4]), chroma, t2, false)
+        .unwrap();
+    assert_eq!(
+        s0_reused, 0,
+        "tlayer 2 can reuse a slot defined on tlayer 0"
+    );
+    assert!(obu_empty.is_empty());
+
+    let (s3, obu3) = table
+        .select(test_slot_model(160, [0; 4]), chroma, base_l, true)
+        .unwrap();
+    assert_eq!(s3, 3);
+    assert!(!obu3.is_empty());
+    let (s4, obu4) = table
+        .select(test_slot_model(160, [0; 4]), chroma, base_l, false)
+        .unwrap();
+    assert_eq!(s4, 4, "regular frame must not reuse a leading-frame slot");
+    assert!(!obu4.is_empty());
 }
