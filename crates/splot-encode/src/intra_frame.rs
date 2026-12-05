@@ -1005,19 +1005,13 @@ impl IntraFrameCoder {
             } else if crate::resize::any_ref_scaled(&probe, &self.references.header_view()) {
                 tools.2.3 = None;
             } else if let Some(mut tip) = tools.2.3 {
-                let search_weight = self.preset.tip >= 2 && !self.params.tools.tip_refinemv;
-                if self.preset.tip_hole_fill_choose {
-                    tip = crate::tip_frame::choose_tip_frame(
-                        self,
-                        source,
-                        plan,
-                        qindex,
-                        &tools,
-                        &probe,
-                        search_weight,
-                    )?;
-                } else if search_weight {
+                if self.preset.tip >= 2 && !self.params.tools.tip_refinemv {
                     tip.weight = crate::tip_frame::tip_weight(self, source, &probe)?;
+                }
+                if self.preset.tip_hole_fill_choose {
+                    tip.hole_fill = crate::tip_frame::choose_tip_hole_fill(
+                        self, source, plan, qindex, &tools, &probe, tip.weight,
+                    )?;
                 }
                 tools.2.3 = Some(tip);
             }

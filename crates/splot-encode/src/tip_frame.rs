@@ -9,7 +9,7 @@ use splot_decode::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, ti
 
 use crate::error::Result;
 use crate::frame::SourceFrame;
-use crate::gop::{FrameTools, GopFrame, TipFrameChoice};
+use crate::gop::{FrameTools, GopFrame};
 use crate::intra_frame::{IntraFrameCoder, coding};
 use crate::padded_source::PaddedSource;
 use crate::tile_writer::{KeyFrameTileWriter, TileWriterError};
@@ -17,30 +17,43 @@ use crate::tile_writer::{KeyFrameTileWriter, TileWriterError};
 /// Probe block side in 4x4 units (64 samples).
 const PROBE4: usize = 16;
 
-/// Chooses the frame's TIP weight and `allow_tip_hole_fill` for `plan` when
+/// Chooses `allow_tip_hole_fill` for `plan` at `weight` when
 /// `tip_hole_fill_choose` is enabled.
 ///
-/// Compares the full-frame TIP luma prediction SSE with `allow_tip_hole_fill`
-/// disabled versus enabled, over all eight weights when `search_weight` is
-/// set or the current weight otherwise. Ties keep `allow_tip_hole_fill = false`
-/// and the lower weight index.
+/// Compares TIP luma prediction SSE across all legal in-frame blocks with
+/// `allow_tip_hole_fill` disabled versus enabled and returns `true` only when
+/// hole fill strictly lowers SSE (ties keep `false`).
 #[cold]
 #[inline(never)]
-pub(crate) fn choose_tip_frame(
+pub(crate) fn choose_tip_hole_fill(
     coder: &IntraFrameCoder,
     source: &SourceFrame,
     plan: &GopFrame,
     qindex: u32,
     tools: &FrameTools,
     probe_no_fill: &FrameHeaderCore,
-    search_weight: bool,
-) -> Result<TipFrameChoice> {
-    let base_weight = tools.2.3.map_or(0, |tip| tip.weight.min(7));
-    let weights = if search_weight {
-        0..8
-    } else {
-        base_weight..base_weight + 1
-    };
+    weight: u8,
+) -> Result<bool> {
+    let (sse_off, sse_on) =
+        tip_hole_fill_sse(coder, source, plan, qindex, tools, probe_no_fill, weight)?;
+    Ok(sse_on < sse_off)
+}
+
+/// Computes `(sse_off, sse_on)` of TIP luma prediction at `weight` for `plan`
+/// with `allow_tip_hole_fill` disabled versus enabled.
+#[cold]
+#[inline(never)]
+pub(crate) fn tip_hole_fill_sse(
+    coder: &IntraFrameCoder,
+    source: &SourceFrame,
+    plan: &GopFrame,
+    qindex: u32,
+    tools: &FrameTools,
+    probe_no_fill: &FrameHeaderCore,
+    weight: u8,
+) -> Result<(u64, u64)> {
+    let weight = weight.min(7);
+    let weights = weight..weight + 1;
     let mut padded = None;
     let off = probe_tip_sse(
         coder,
@@ -52,6 +65,7 @@ pub(crate) fn choose_tip_frame(
     )?;
     let mut fill_tools = *tools;
     if let Some(tip) = fill_tools.2.3.as_mut() {
+        tip.weight = weight;
         tip.hole_fill = true;
     }
     let probe_fill = plan.header(
@@ -62,19 +76,7 @@ pub(crate) fn choose_tip_frame(
         fill_tools,
     )?;
     let on = probe_tip_sse(coder, source, &probe_fill, weights, false, &mut padded)?;
-    let (best_off_w, best_off_sse) = best_weight(base_weight, search_weight, &off);
-    let (best_on_w, best_on_sse) = best_weight(base_weight, search_weight, &on);
-    if best_on_sse < best_off_sse {
-        Ok(TipFrameChoice {
-            weight: best_on_w,
-            hole_fill: true,
-        })
-    } else {
-        Ok(TipFrameChoice {
-            weight: best_off_w,
-            hole_fill: false,
-        })
-    }
+    Ok((off[usize::from(weight)], on[usize::from(weight)]))
 }
 
 /// The `tip_global_wtd_index` whose TIP prediction of `source` has the least
@@ -89,7 +91,7 @@ pub(crate) fn tip_weight(
 ) -> Result<u8> {
     let mut padded = None;
     let totals = probe_tip_sse(coder, source, core, 0..8, true, &mut padded)?;
-    Ok(best_weight(0, true, &totals).0)
+    Ok(min_weight_index(&totals))
 }
 
 /// Sums TIP luma prediction SSE against `source` over each weight in `weights`.
@@ -200,13 +202,13 @@ fn collect_tip_blocks(
     Ok(())
 }
 
-/// Selects the weight of least SSE (ties keep the lower index).
-fn best_weight(base_weight: u8, search_weight: bool, totals: &[u64; 8]) -> (u8, u64) {
-    if !search_weight {
-        return (base_weight, totals[usize::from(base_weight)]);
+/// Index of the smallest entry in `totals` (ties keep the lower index).
+fn min_weight_index(totals: &[u64; 8]) -> u8 {
+    let mut best = (0u8, totals[0]);
+    for (weight, &total) in (1u8..).zip(&totals[1..]) {
+        if total < best.1 {
+            best = (weight, total);
+        }
     }
-    (0u8..)
-        .zip(*totals)
-        .min_by_key(|&(_, total)| total)
-        .unwrap_or((base_weight, 0))
+    best.0
 }

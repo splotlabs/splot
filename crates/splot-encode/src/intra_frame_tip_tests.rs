@@ -1086,6 +1086,20 @@ fn hole_fill_choose_stream(
     super::carry::planned_stream_frames(&config, coder, hole_fill_choice_frame, 180, 9)
 }
 
+/// `(tip_frame_mode, allow_tip_hole_fill)` of every TIP frame in `cores`.
+fn tip_hole_fill_decisions(cores: &[FrameHeaderCore]) -> Vec<(Option<TipFrameMode>, Option<bool>)> {
+    cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter(|inter| {
+            inter
+                .tip_frame_mode
+                .is_some_and(|m| m != TipFrameMode::Disabled)
+        })
+        .map(|inter| (inter.tip_frame_mode, inter.allow_tip_hole_fill))
+        .collect()
+}
+
 /// With `tip_hole_fill_choose`, the sequence enables `enable_tip_hole_fill`,
 /// frames choose both `allow_tip_hole_fill = 0` and `allow_tip_hole_fill = 1`
 /// across the stream, the stream decodes to the encoder recon, and 1, 2 and 8
@@ -1100,16 +1114,7 @@ fn tip_hole_fill_choose_selects_per_frame_and_decodes_on_any_thread_count() {
     let (one, expected, cores, coder) =
         hole_fill_choose_stream(1, PixelFormat::Yuv420, BitDepth::Eight, preset);
     assert!(coder.sequence.inter.unwrap().enable_tip_hole_fill);
-    let decisions: Vec<_> = cores
-        .iter()
-        .filter_map(|core| core.inter.as_ref())
-        .filter(|inter| {
-            inter
-                .tip_frame_mode
-                .is_some_and(|m| m != TipFrameMode::Disabled)
-        })
-        .map(|inter| (inter.tip_frame_mode, inter.allow_tip_hole_fill))
-        .collect();
+    let decisions = tip_hole_fill_decisions(&cores);
     assert!(
         decisions.iter().any(|&(_, fill)| fill == Some(false)),
         "expected at least one allow_tip_hole_fill = false: {decisions:?}"
@@ -1140,9 +1145,125 @@ fn tip_hole_fill_choose_selects_per_frame_and_decodes_on_any_thread_count() {
     }
 }
 
+/// Every `TIP_FRAME_AS_REF` frame's emitted `allow_tip_hole_fill` matches the
+/// lower TIP luma SSE option (`sse_on < sse_off`), exercising all three cases:
+/// `sse_on < sse_off` (`true`), `sse_on > sse_off` (`false`), and exact ties
+/// `sse_on == sse_off` (`false`).
+#[test]
+fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
+    let config = config(136, 72, BitDepth::Eight, 6, 180);
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        tip_hole_fill_choose: true,
+        ..*with_tip_output(1, 0)
+    }));
+    let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
+    let mut seen = [false; 3];
+    let mut queued = 9usize;
+    while let Some(len) = planner.next_len(queued, true) {
+        queued -= len;
+        for step in planner.plan(len).unwrap() {
+            let crate::gop::GopStep::Code(plan) = step else {
+                continue;
+            };
+            let source = hole_fill_choice_frame(&config, plan.display_index as u32);
+            let tools = crate::gop::frame_tools(
+                (&coder.preset, coder.preset_context(&plan, 180)),
+                &coder.tiles,
+                180,
+            );
+            let probe = plan
+                .header(
+                    &coder.view,
+                    &coder.references,
+                    180,
+                    &FrameFilterParams::default(),
+                    tools,
+                )
+                .unwrap();
+            let expected_fill = if coder.references.tip_pair_available(&probe) {
+                let (sse_off, sse_on) = crate::tip_frame::tip_hole_fill_sse(
+                    &coder, &source, &plan, 180, &tools, &probe, 0,
+                )
+                .unwrap();
+                if sse_on < sse_off {
+                    seen[0] = true;
+                } else if sse_on > sse_off {
+                    seen[1] = true;
+                }
+                Some(sse_on < sse_off)
+            } else {
+                None
+            };
+            let mut coded = coder.code_frame(&source, &plan, 180, &[]).unwrap();
+            if let Some(want) = expected_fill {
+                let inter = coded.reference.as_ref().unwrap().0.inter.as_ref().unwrap();
+                assert_eq!(inter.allow_tip_hole_fill, Some(want));
+            }
+            coder.commit(&mut coded).unwrap();
+        }
+    }
+    assert!(
+        seen[0] && seen[1],
+        "expected both < and > SSE cases: {seen:?}"
+    );
+
+    let mut tie_coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let mut tie_planner = crate::gop::GopPlanner::new(config.keyint, 4);
+    let mut tie_steps = tie_planner.plan(1).unwrap();
+    tie_steps.extend(tie_planner.plan(4).unwrap());
+    let mut tie_plans = tie_steps.into_iter().filter_map(|step| match step {
+        crate::gop::GopStep::Code(plan) => Some(plan),
+        crate::gop::GopStep::ShowExisting { .. } => None,
+    });
+    let static_frame = hole_fill_choice_frame(&config, 0);
+    for plan in tie_plans.by_ref().take(2) {
+        tie_coder.encode_frame(&static_frame, &plan, 180).unwrap();
+    }
+    let middle = tie_plans.next().unwrap();
+    let tools = crate::gop::frame_tools(
+        (&tie_coder.preset, tie_coder.preset_context(&middle, 180)),
+        &tie_coder.tiles,
+        180,
+    );
+    let probe = middle
+        .header(
+            &tie_coder.view,
+            &tie_coder.references,
+            180,
+            &FrameFilterParams::default(),
+            tools,
+        )
+        .unwrap();
+    assert!(tie_coder.references.tip_pair_available(&probe));
+    let (sse_off, sse_on) = crate::tip_frame::tip_hole_fill_sse(
+        &tie_coder,
+        &static_frame,
+        &middle,
+        180,
+        &tools,
+        &probe,
+        0,
+    )
+    .unwrap();
+    assert_eq!(sse_off, sse_on, "static frame should tie");
+    let chosen = crate::tip_frame::choose_tip_hole_fill(
+        &tie_coder,
+        &static_frame,
+        &middle,
+        180,
+        &tools,
+        &probe,
+        0,
+    )
+    .unwrap();
+    assert!(!chosen, "ties must keep allow_tip_hole_fill = false");
+}
+
 /// `tip_hole_fill_choose` works with `tip = 2` weight search (taking
-/// precedence over static `tip_hole_fill`), 4:4:4 10-bit chroma/bit depth, and
-/// `tip_output_search = 2`, decoding to the encoder recon in every case.
+/// precedence over static `tip_hole_fill` and preserving non-zero searched
+/// weights), 4:4:4 10-bit chroma/bit depth, and `tip_output_search = 2`,
+/// decoding to the encoder recon in every case.
 #[test]
 fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
     let weight_and_choose: &'static PresetParams = Box::leak(Box::new(PresetParams {
@@ -1153,7 +1274,7 @@ fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
     let (units, expected, cores, coder) =
         hole_fill_choose_stream(1, PixelFormat::Yuv420, BitDepth::Eight, weight_and_choose);
     assert!(coder.sequence.inter.unwrap().enable_tip_hole_fill);
-    let fills: Vec<_> = cores
+    let tip_inter: Vec<_> = cores
         .iter()
         .filter_map(|core| core.inter.as_ref())
         .filter(|inter| {
@@ -1161,9 +1282,25 @@ fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
                 .tip_frame_mode
                 .is_some_and(|m| m != TipFrameMode::Disabled)
         })
-        .map(|inter| inter.allow_tip_hole_fill)
         .collect();
-    assert!(fills.contains(&Some(false)), "{fills:?}");
+    assert!(
+        tip_inter
+            .iter()
+            .any(|inter| inter.allow_tip_hole_fill == Some(false)),
+        "{tip_inter:?}"
+    );
+    assert!(
+        tip_inter
+            .iter()
+            .any(|inter| inter.allow_tip_hole_fill == Some(true)),
+        "{tip_inter:?}"
+    );
+    assert!(
+        tip_inter
+            .iter()
+            .any(|inter| inter.tip_global_wtd_index.is_some_and(|w| w != 0)),
+        "expected tip = 2 weight search to choose a non-zero weight: {tip_inter:?}"
+    );
     assert_same_samples(&decode(&units), &expected, "tip=2 + hole_fill_choose");
 
     let search_444: &'static PresetParams = Box::leak(Box::new(PresetParams {
@@ -1172,9 +1309,15 @@ fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
         df_sub_pu: true,
         ..*with_tip_output(1, 200)
     }));
-    let (units_444, expected_444, _, coder_444) =
+    let (units_444, expected_444, cores_444, coder_444) =
         hole_fill_choose_stream(1, PixelFormat::Yuv444, BitDepth::Ten, search_444);
     assert!(coder_444.sequence.inter.unwrap().enable_tip_hole_fill);
+    let decisions_444 = tip_hole_fill_decisions(&cores_444);
+    assert!(
+        decisions_444.iter().any(|&(_, fill)| fill == Some(false))
+            && decisions_444.iter().any(|&(_, fill)| fill == Some(true)),
+        "expected both allow_tip_hole_fill values in 4:4:4 10-bit: {decisions_444:?}"
+    );
     assert_same_samples(&decode(&units_444), &expected_444, "4:4:4 10-bit choose");
 }
 
@@ -1195,7 +1338,13 @@ fn avm_decodes_tip_hole_fill_choose_streams_like_splot() {
         (PixelFormat::Yuv420, BitDepth::Eight, "hole-fill-choose-420"),
         (PixelFormat::Yuv444, BitDepth::Ten, "hole-fill-choose-444"),
     ] {
-        let (units, expected, ..) = hole_fill_choose_stream(2, chroma, bit_depth, preset);
+        let (units, expected, cores, ..) = hole_fill_choose_stream(2, chroma, bit_depth, preset);
+        let decisions = tip_hole_fill_decisions(&cores);
+        assert!(
+            decisions.iter().any(|&(_, fill)| fill == Some(false))
+                && decisions.iter().any(|&(_, fill)| fill == Some(true)),
+            "{label}: expected both allow_tip_hole_fill values: {decisions:?}"
+        );
         let decoded = decode(&units);
         assert_same_samples(&decoded, &expected, label);
         let avm = avm_decode(&avmdec, &[units], (136, 72), bit_depth, label);
