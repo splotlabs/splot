@@ -251,3 +251,254 @@ fn closed_form_average_matches_the_decoder_average() {
         }
     }
 }
+
+/// Preset 6 with per-frame `opfl_refine_type` choice (`opfl` toggled by caller).
+fn with_refine_choose(opfl: bool, compound_types: u8) -> &'static PresetParams {
+    Box::leak(Box::new(PresetParams {
+        opfl,
+        tip_refinemv: false,
+        tip_output: 0,
+        opfl_refine_choose: true,
+        compound_types,
+        ..fast_p6()
+    }))
+}
+
+/// Nine-frame sequence combining zooming/rotating motion (frames `0..=4`) and
+/// static frames (`5..=8`) so per-frame OPFL choice sees both motion where
+/// optical flow helps and static bidirectional frames where it does not.
+fn zoom_then_static_frame(config: &Config, index: u32) -> SourceFrame {
+    let source_index = index.min(4);
+    let frame = super::warp::zooming_frame(config, source_index);
+    SourceFrame::new(config, u64::from(index), frame.planes().clone()).unwrap()
+}
+
+/// Five-frame sequence whose left half zooms smoothly while its right half
+/// cross-fades linearly between opposite polarities (plain average is exact
+/// at frame 2 while optical flow shifts away from it), exercising
+/// `REFINE_SWITCHABLE` alongside `REFINE_NONE` and `REFINE_ALL`.
+fn mixed_zoom_flash_frame(config: &Config, index: u32) -> SourceFrame {
+    let base = super::warp::zooming_frame(config, index);
+    let max = i32::from(config.bit_depth.max_sample());
+    let mut planes = base.planes().clone();
+    let sizes = config.plane_sizes().unwrap();
+    let (w, h) = (sizes[0].width(), sizes[0].height());
+    for y in 0..h {
+        for x in (w / 2)..w {
+            let ramp = ((x as i32 * 13 + y as i32 * 7) % 64) * max / 64;
+            let opposite = max - ramp;
+            let t = i32::try_from(index.min(4)).unwrap();
+            planes[0][y * w + x] = ((ramp * (4 - t) + opposite * t) / 4) as u16;
+        }
+    }
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// With `opfl_refine_choose`, the sequence codes `enable_opfl_refine = REFINE_AUTO`
+/// even when `opfl` is off, inter frames emit both `REFINE_NONE` and `REFINE_ALL`
+/// across the same stream, `REFINE_ALL` frames exercise refined compound ranking,
+/// streams decode bit-exact to encoder recon in 4:2:0 10-bit, 4:2:2 8-bit and
+/// 4:4:4 10-bit with loop filters active, and tiled output is identical on 1, 2,
+/// and 8 threads.
+#[test]
+fn opfl_refine_choose_emits_mixed_frame_types_and_matches_recon() {
+    for (chroma, bit_depth, opfl) in [
+        (PixelFormat::Yuv420, BitDepth::Ten, true),
+        (PixelFormat::Yuv422, BitDepth::Eight, false),
+        (PixelFormat::Yuv444, BitDepth::Ten, true),
+    ] {
+        let mut config = config(72, 40, bit_depth, 6, 160);
+        config.chroma = chroma;
+        config.threads = splot_parallel::ThreadCount::from(1);
+        crate::mode_decision::RANKED_REFINED.set([0; 3]);
+        crate::mode_decision::TYPED_REFINED.set(0);
+        let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(opfl, 2)).unwrap();
+        let (units, expected, cores, coder) =
+            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9);
+        let inter = coder.sequence.inter.unwrap();
+        assert_eq!(inter.enable_opfl_refine, 3, "{chroma:?}");
+        let types: Vec<u32> = cores
+            .iter()
+            .filter_map(|core| core.inter.as_ref())
+            .filter_map(|inter| inter.opfl_refine_type)
+            .collect();
+        assert!(
+            types.contains(&0),
+            "{chroma:?}: expected REFINE_NONE in {types:?}"
+        );
+        assert!(
+            types.contains(&2),
+            "{chroma:?}: expected REFINE_ALL in {types:?}"
+        );
+        let [refined, _, refined_global] = crate::mode_decision::RANKED_REFINED.get();
+        assert!(
+            refined > 0,
+            "{chroma:?}: REFINE_ALL frames did not rank refined"
+        );
+        assert_eq!(refined_global, 0);
+        assert!(
+            crate::mode_decision::TYPED_REFINED.get() > 0,
+            "{chroma:?}: REFINE_ALL frames did not run refined typed variants"
+        );
+        assert!(
+            cores.iter().any(|core| core
+                .deblocking_filter_params
+                .as_ref()
+                .is_some_and(|params| params.apply_deblocking_filter.iter().any(|&on| on))),
+            "{chroma:?}: no deblocked frame"
+        );
+        assert_same_samples(&decode(&units), &expected, &format!("{chroma:?}"));
+    }
+
+    let stream = |threads: usize| {
+        let mut config = config(136, 72, BitDepth::Eight, 6, 160);
+        config.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        config.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(true, 1)).unwrap();
+        super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9)
+    };
+    let (one, expected, cores, _) = stream(1);
+    let types: Vec<u32> = cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter_map(|inter| inter.opfl_refine_type)
+        .collect();
+    assert!(types.contains(&0) && types.contains(&2), "{types:?}");
+    assert_same_samples(&decode(&one), &expected, "tiled");
+    for threads in [2, 8] {
+        assert!(stream(threads).0 == one, "{threads} threads");
+    }
+
+    let mixed_cfg = config(72, 40, BitDepth::Eight, 6, 80);
+    let mixed_coder =
+        IntraFrameCoder::with_preset(&mixed_cfg, with_refine_choose(true, 1)).unwrap();
+    let (mixed_units, mixed_expected, mixed_cores, _) =
+        super::carry::planned_stream_of(&mixed_cfg, mixed_coder, mixed_zoom_flash_frame, 80);
+    let mixed_types: Vec<u32> = mixed_cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter_map(|inter| inter.opfl_refine_type)
+        .collect();
+    assert!(
+        mixed_types.contains(&0) && mixed_types.contains(&1),
+        "expected REFINE_NONE and REFINE_SWITCHABLE in {mixed_types:?}"
+    );
+    assert_same_samples(&decode(&mixed_units), &mixed_expected, "mixed-switchable");
+}
+
+/// With `opfl_refine_choose` and `compound_candidates = 0`, every inter frame
+/// codes `REFINE_NONE` and decodes cleanly.
+#[test]
+fn opfl_refine_choose_without_compound_codes_refine_none() {
+    let config = config(72, 40, BitDepth::Eight, 6, 160);
+    let preset = Box::leak(Box::new(PresetParams {
+        opfl_refine_choose: true,
+        compound_candidates: 0,
+        tip_output: 0,
+        ..fast_p6()
+    }));
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let (units, expected, cores, _) =
+        super::carry::planned_stream_of(&config, coder, zoom_then_static_frame, 160);
+    let types: Vec<u32> = cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter_map(|inter| inter.opfl_refine_type)
+        .collect();
+    assert!(
+        !types.is_empty() && types.iter().all(|&t| t == 0),
+        "{types:?}"
+    );
+    assert_same_samples(&decode(&units), &expected, "no-compound");
+}
+
+/// With `opfl_refine_choose` and TIP enabled on a forward-only IPPP stream
+/// with multiple past references (`tip_pair_available == false`), the chooser
+/// rebuilds its probe after TIP is cleared, codes `REFINE_NONE` without error,
+/// and decodes bit-exact to encoder recon.
+#[test]
+fn opfl_refine_choose_handles_tip_disabled_multi_ref_frames() {
+    let config = config(72, 40, BitDepth::Eight, 6, 160);
+    let preset = Box::leak(Box::new(PresetParams {
+        opfl_refine_choose: true,
+        mini_gop_size: 1,
+        tip: 1,
+        tip_output: 0,
+        mv_prediction: true,
+        ..fast_p6()
+    }));
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let (units, expected, cores, _) =
+        super::carry::planned_stream_frames(&config, coder, panning_frame, 160, 4);
+    let types: Vec<u32> = cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter_map(|inter| inter.opfl_refine_type)
+        .collect();
+    assert_eq!(types.len(), 3);
+    assert!(types.iter().all(|&t| t == 0), "{types:?}");
+    assert_same_samples(&decode(&units), &expected, "ippp-tip-cleared");
+}
+
+/// AVM decodes `opfl_refine_choose` multi-frame streams bit-exact with splot
+/// across 4:2:0, 4:2:2, and 4:4:4.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_opfl_refine_choose_streams_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (chroma, bit_depth) in [
+        (PixelFormat::Yuv420, BitDepth::Ten),
+        (PixelFormat::Yuv422, BitDepth::Eight),
+        (PixelFormat::Yuv444, BitDepth::Ten),
+    ] {
+        let mut config = config(72, 40, bit_depth, 6, 160);
+        config.chroma = chroma;
+        let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(true, 2)).unwrap();
+        let (units, expected, cores, _) =
+            super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9);
+        let types: Vec<u32> = cores
+            .iter()
+            .filter_map(|core| core.inter.as_ref())
+            .filter_map(|inter| inter.opfl_refine_type)
+            .collect();
+        assert!(
+            types.contains(&0) && types.contains(&2),
+            "{chroma:?} {types:?}"
+        );
+        let avm = avm_decode(
+            &avmdec,
+            &[units],
+            (config.width, config.height),
+            config.bit_depth,
+            &format!("refine-choose-{chroma:?}"),
+        );
+        assert!(avm == expected, "{chroma:?}: AVM output differs");
+    }
+    let mixed_cfg = config(72, 40, BitDepth::Eight, 6, 80);
+    let mixed_coder =
+        IntraFrameCoder::with_preset(&mixed_cfg, with_refine_choose(true, 1)).unwrap();
+    let (mixed_units, mixed_expected, mixed_cores, _) =
+        super::carry::planned_stream_of(&mixed_cfg, mixed_coder, mixed_zoom_flash_frame, 80);
+    let mixed_types: Vec<u32> = mixed_cores
+        .iter()
+        .filter_map(|core| core.inter.as_ref())
+        .filter_map(|inter| inter.opfl_refine_type)
+        .collect();
+    assert!(
+        mixed_types.contains(&0) && mixed_types.contains(&1),
+        "mixed {mixed_types:?}"
+    );
+    let avm = avm_decode(
+        &avmdec,
+        &[mixed_units],
+        (mixed_cfg.width, mixed_cfg.height),
+        mixed_cfg.bit_depth,
+        "refine-choose-mixed",
+    );
+    assert!(avm == mixed_expected, "mixed: AVM output differs");
+}
