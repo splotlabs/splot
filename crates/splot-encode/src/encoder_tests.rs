@@ -70,6 +70,8 @@ impl FakeCoder {
             display_index: plan.display_index,
             reference: None,
             tip_output: None,
+            bru_inactive: None,
+            bru_source: None,
             warp: None,
             intra_cells: None,
             trace: None,

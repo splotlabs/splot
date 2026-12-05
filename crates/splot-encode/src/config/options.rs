@@ -357,6 +357,12 @@ config_options! {
     resize_denominator, Setting, ValueShape::Optional(&integer(
         *Config::RESIZE_DENOMINATORS.start() as u64, *Config::RESIZE_DENOMINATORS.end() as u64, "",
     )), "Encode each axis at eight divided by this value.", "Lossless coding requires the original size.";
+    resize_schedule, Setting, ValueShape::List(&integer(
+        *Config::RESIZE_SCHEDULE_DENOMINATORS.start() as u64,
+        *Config::RESIZE_SCHEDULE_DENOMINATORS.end() as u64,
+        "",
+    )), "Cycle per-frame resize denominators (8..=16) by display frame index.",
+        "Empty disables per-frame resize. 8 codes the sequence maximum size; 9..=16 scale each axis to 8/D. Refused with lossless, single picture, resize_denominator, crop, bru, embedded_layers > 1, or explicit tile layouts.";
     crop, Setting, ValueShape::Optional(&CROP), "Set the crop window after resize.",
         "The window must fit the coded frame. Its origin must align with the chroma grid.";
     profile, Setting, ValueShape::Optional(&ValueShape::Choice(PROFILES)), "Request a seq_profile_idc.",
@@ -390,6 +396,8 @@ config_options! {
         "Values 1..=30 tag every coded extended-layer OBU with the 2-byte extension header. Refused with single_picture or atlas.";
     atlas, Setting, ValueShape::Boolean, "Emit a global single-mode OBU_ATLAS_SEGMENT in each key-frame temporal unit.",
         "Refused with single_picture or extended_layer above 0.";
+    bru, Setting, ValueShape::Boolean, "Enable backward reference update (BRU) in low-delay IPPP coding.",
+        "Requires low-delay IPPP (mini_gop_size = 1) and keyint above 1; refused with single_picture, embedded_layers above 1, temporal layers, open_loop_key, switch_frames, implicit_output, or sef_repeat.";
     first_pass, FirstPass, ValueShape::List(&integer(0, u64::MAX, "bits per frame")),
         "Supply the coded frame sizes from the first pass.", "Only VBR uses these values. An empty list selects one pass.";
 }

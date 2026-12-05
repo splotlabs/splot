@@ -38,6 +38,8 @@ Options:
           Overrides one field of the preset, as FIELD=VALUE; repeat for more fields. It wins over the screen-content switch. Flags take 0, 1, false or true; a per-frame-kind field (`intra_modes`, `tcq`, `tf_frames`, `tf_strength`) takes one value or four comma-separated values for key, base, mid and leaf frames; `mvd_tools` takes three comma-separated flags. An unknown FIELD lists the valid names
       --low-delay
           Low delay: one packet per input frame, in display order. Sets `mini_gop_size=1` and `bitrate_mini_gop_size=1` (IPPP, every frame shown) and `lookahead_frames=1` before `--preset-set`; off by default
+      --bru
+          Backward Reference Update (BRU): enable `enable_bru = 1` and update the backward reference in place with whole-frame inactive copies and active/support/inactive superblock coding; requires `--low-delay` (IPPP); off by default
       --tune <TUNE>
           The metric the encoder tunes for: `psnr` (default), `ssim` (superblock lambda and qindex follow the luma variance) or `vq` (trials keep the AC energy of the source); before `--preset-set` [default: psnr] [possible values: psnr, ssim, vq]
       --fast-decode
@@ -70,6 +72,8 @@ Options:
           Stop after this many input frames
       --resize-denominator <D>
           Fixed-ratio resize: codes every frame at 8/D of the input size per axis, D in 9..=16; off by default. The IVF, its decode and the `--stats` PSNR (against the resized source) are at the coded size
+      --resize-schedule <D1,D2,..>
+          Per-frame resize schedule: comma-separated denominators in 8..=16, cycling by display frame index (`8` = full sequence maximum size, `9..=16` = 8/D per axis with scaled references); off by default
       --crop <L,R,T,B>
           Cropping window: cut L, R, T and B luma samples off the left, right, top and bottom of the coded frame (after --resize-denominator); the stream decodes to the rest. L and T fall on a chroma sample (even for 4:2:0, L even for 4:2:2). Off by default. The `--stats` PSNR covers the full coded frame
       --profile <PROFILE>

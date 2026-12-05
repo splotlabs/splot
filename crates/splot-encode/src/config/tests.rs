@@ -256,3 +256,125 @@ fn resize_scales_the_coded_size_by_8_over_the_denominator() {
         ));
     }
 }
+
+#[test]
+fn resize_schedule_validates_bounds_and_incompatibilities() {
+    let mut config = Config::new(160, 90);
+    config.resize_schedule = vec![8, 12, 16];
+    assert!(config.validate().is_ok());
+    assert_eq!(config.scheduled_dimensions(0), Some((160, 90)));
+    assert_eq!(config.scheduled_dimensions(1), Some((107, 60)));
+    assert_eq!(config.scheduled_dimensions(2), Some((80, 45)));
+    assert_eq!(config.scheduled_dimensions(3), Some((160, 90)));
+
+    let first = config.first_pass_config().unwrap();
+    assert!(first.resize_schedule.is_empty());
+    assert!(first.validate().is_ok());
+
+    for bad in [0, 7, 17] {
+        let mut c = Config::new(160, 90);
+        c.resize_schedule = vec![8, bad];
+        assert!(matches!(
+            c.validate(),
+            Err(Error::InvalidResizeSchedule { denominator }) if denominator == bad
+        ));
+    }
+
+    let mut with_denom = Config::new(160, 90);
+    with_denom.resize_denominator = Some(12);
+    with_denom.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        with_denom.validate(),
+        Err(Error::ResizeScheduleWith {
+            what: "resize_denominator"
+        })
+    ));
+
+    let mut lossless = Config::new(160, 90);
+    lossless.rate_control = RateControlMode::ConstantQp { qp: 0 };
+    lossless.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        lossless.validate(),
+        Err(Error::LosslessWith { .. })
+    ));
+
+    let mut still = Config::new(160, 90);
+    still.single_picture = true;
+    still.resize_schedule = vec![12];
+    assert!(matches!(
+        still.validate(),
+        Err(Error::SinglePictureWith { .. })
+    ));
+
+    let mut with_crop = Config::new(160, 90);
+    with_crop.crop = Some(CroppingWindow {
+        left: 2,
+        right: 2,
+        top: 2,
+        bottom: 2,
+    });
+    with_crop.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        with_crop.validate(),
+        Err(Error::ResizeScheduleWith { what: "crop" })
+    ));
+
+    let mut with_explicit_tiles = Config::new(160, 90);
+    with_explicit_tiles.tiles = TileLayout::Explicit {
+        widths: vec![1],
+        heights: vec![],
+    };
+    with_explicit_tiles.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        with_explicit_tiles.validate(),
+        Err(Error::ResizeScheduleWith {
+            what: "explicit tile layout"
+        })
+    ));
+
+    let mut with_embedded = Config::new(160, 90);
+    with_embedded.embedded_layers = 2;
+    with_embedded.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        with_embedded.validate(),
+        Err(Error::EmbeddedLayersWith {
+            what: "resize_schedule"
+        })
+    ));
+
+    let mut clamped_uniform_tiles = Config::new(128, 128);
+    clamped_uniform_tiles.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    clamped_uniform_tiles.resize_schedule = vec![8, 16];
+    assert!(crate::Encoder::new(clamped_uniform_tiles).is_ok());
+
+    let mut small_level = Config::new(24, 24);
+    small_level.level = Some(LevelIdx::from_bits(0));
+    assert!(crate::Encoder::new(small_level.clone()).is_ok());
+    small_level.resize_schedule = vec![8, 16];
+    assert!(matches!(
+        crate::Encoder::new(small_level.clone()),
+        Err(Error::InvalidLevel { .. })
+    ));
+    small_level.level = None;
+    assert!(crate::Encoder::new(small_level).is_ok());
+
+    let mut with_bru = Config::new(160, 144);
+    with_bru.bru = true;
+    with_bru.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "1".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+        ("max_tlayer_id".to_owned(), "0".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+        ("sef_repeat".to_owned(), "false".to_owned()),
+    ];
+    with_bru.resize_schedule = vec![8, 12];
+    assert!(matches!(
+        with_bru.validate(),
+        Err(Error::BruWith {
+            what: "resize_schedule"
+        })
+    ));
+}

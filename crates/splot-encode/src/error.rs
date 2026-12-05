@@ -33,6 +33,22 @@ pub enum Error {
         denominator: u8,
     },
 
+    /// A per-frame resize schedule denominator is outside
+    /// [`crate::Config::RESIZE_SCHEDULE_DENOMINATORS`].
+    #[error("resize schedule denominator {denominator} is outside 8..=16")]
+    InvalidResizeSchedule {
+        /// Requested denominator.
+        denominator: u8,
+    },
+
+    /// A [`crate::Config::resize_schedule`] configuration asks for a setting
+    /// that per-frame resize does not support.
+    #[error("resize_schedule cannot use {what}")]
+    ResizeScheduleWith {
+        /// The refused setting.
+        what: &'static str,
+    },
+
     /// The cropping window does not fit the coded frame
     /// ([`CroppingWindow::fits`]).
     #[error("cropping window {window:?} does not fit the {width}x{height} coded frame")]
@@ -151,6 +167,14 @@ pub enum Error {
     /// single-stream atlas coding does not cover.
     #[error("atlas cannot use {what}")]
     AtlasWith {
+        /// The refused setting and the reason.
+        what: &'static str,
+    },
+
+    /// A [`crate::Config::bru`] configuration asks for a form that
+    /// backward reference update coding does not allow (§ 6.18.2).
+    #[error("BRU cannot use {what}")]
+    BruWith {
         /// The refused setting and the reason.
         what: &'static str,
     },
@@ -403,3 +427,12 @@ pub enum Error {
 
 /// A specialized [`Result`](core::result::Result) for encoder operations.
 pub type Result<T> = core::result::Result<T, Error>;
+
+pub(crate) fn coding<E: std::error::Error + Send + Sync + 'static>(
+    stage: &'static str,
+) -> impl FnOnce(E) -> Error {
+    move |source| Error::Coding {
+        stage,
+        source: Box::new(source),
+    }
+}

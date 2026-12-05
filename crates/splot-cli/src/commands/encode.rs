@@ -76,6 +76,12 @@ pub(crate) struct EncodeArgs {
     /// shown) and `lookahead_frames=1` before `--preset-set`; off by default.
     #[arg(long)]
     low_delay: bool,
+    /// Backward Reference Update (BRU): enable `enable_bru = 1` and update the
+    /// backward reference in place with whole-frame inactive copies and
+    /// active/support/inactive superblock coding; requires `--low-delay`
+    /// (IPPP); off by default.
+    #[arg(long)]
+    bru: bool,
     /// The metric the encoder tunes for: `psnr` (default), `ssim`
     /// (superblock lambda and qindex follow the luma variance) or `vq`
     /// (trials keep the AC energy of the source); before `--preset-set`.
@@ -143,6 +149,11 @@ pub(crate) struct EncodeArgs {
     /// `--stats` PSNR (against the resized source) are at the coded size.
     #[arg(long, value_name = "D")]
     resize_denominator: Option<u8>,
+    /// Per-frame resize schedule: comma-separated denominators in 8..=16,
+    /// cycling by display frame index (`8` = full sequence maximum size,
+    /// `9..=16` = 8/D per axis with scaled references); off by default.
+    #[arg(long, value_name = "D1,D2,..", value_delimiter = ',')]
+    resize_schedule: Vec<u8>,
     /// Cropping window: cut L, R, T and B luma samples off the left, right,
     /// top and bottom of the coded frame (after --resize-denominator); the
     /// stream decodes to the rest. L and T fall on a chroma sample (even for
@@ -735,11 +746,13 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     config.disable_loopfilters_across_tiles = args.disable_loopfilters_across_tiles;
     config.keyint = args.keyint;
     config.resize_denominator = args.resize_denominator;
+    config.resize_schedule.clone_from(&args.resize_schedule);
     config.crop = args.crop;
     config.profile = args.profile.map(ProfileIdc::from_bits);
     config.embedded_layers = args.embedded_layers;
     config.extended_layer = args.extended_layer;
     config.atlas = args.atlas;
+    config.bru = args.bru;
     config.level = args.level.0;
     config.tier = match args.tier {
         TierArg::Auto => None,
