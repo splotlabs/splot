@@ -1638,6 +1638,9 @@ pub(crate) fn two_pass_partition(
     (motion, open_loop): (Option<&MotionSearch>, &[Option<Arc<FrameMotion>>]),
     (root, reference_intra): (PartitionNode, Option<&IntraCells>),
 ) -> Result<PartitionTree> {
+    if syntax.leaf_segment_forces_globalmv() {
+        return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
+    }
     let levels = motion
         .filter(|_| preset.pd_window.at(coder.context) != u8::MAX)
         .and_then(|_| {

@@ -1443,3 +1443,60 @@ fn refinemv_flags(motion: &InterMotionSyntax) -> (bool, bool, bool) {
         _ => (false, false, false),
     }
 }
+
+impl EncoderInterTile {
+    /// `skip_segment_ref` (§ 5.20.7.10): the reference list index inferred by a
+    /// `SEG_LVL_SKIP` or `SEG_LVL_GLOBALMV` block.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn skip_segment_ref(&self) -> usize {
+        usize::try_from(skip_segment_reference(
+            self.current_order_hint,
+            &self.ref_frame_idx,
+            &self.reference.ref_order_hint,
+        ))
+        .unwrap_or(0)
+    }
+
+    /// The `TipMode` CDF selector read by § 5.20.7.10 `read_ref_frames()` when
+    /// `tip_allowed(frontier)` holds on a non-`skip_mode` block (including
+    /// `SEG_LVL_SKIP` and `SEG_LVL_GLOBALMV` blocks).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn tip_mode_selector(
+        &self,
+        frontier: &DecodeBlockFrontier,
+    ) -> Option<TileCdfSelector> {
+        self.tip_allowed(frontier).then(|| {
+            let neighbour =
+                block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
+            TileCdfSelector::TipMode {
+                ctx: neighbour.tip_mode_ctx(),
+            }
+        })
+    }
+}
+
+/// `(list_ref_idx, slot)` of the `skip_segment_ref` (§ 5.20.7.10) of inter
+/// frame `core` against `state`, or `None` when `core` has no inter reference
+/// list.
+#[cold]
+#[inline(never)]
+pub(crate) fn encoder_skip_segment_ref(
+    core: &FrameHeaderCore,
+    state: &InterReferenceState<u16>,
+) -> Option<(usize, u32)> {
+    let inter = core.inter.as_ref()?;
+    if inter.ref_frame_idx.is_empty() {
+        return None;
+    }
+    let current = core.display_order_hint().unwrap_or(0);
+    let list_idx = usize::try_from(skip_segment_reference(
+        current,
+        &inter.ref_frame_idx,
+        &state.ref_order_hint,
+    ))
+    .ok()?;
+    let &slot = inter.ref_frame_idx.get(list_idx)?;
+    Some((list_idx, slot))
+}

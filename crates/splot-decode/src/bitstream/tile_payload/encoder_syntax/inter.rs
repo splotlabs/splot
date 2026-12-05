@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use splot_core::headers::frame::{FrameHeaderCore, FrameReferenceStateView};
+use splot_core::headers::frame::{FrameHeaderCore, FrameReferenceStateView, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_core::symbol_encoder::SymbolSink;
@@ -24,6 +24,7 @@ use splot_recon::{
     SubpelPredictParams,
 };
 
+use super::super::FrameSegmentIdMap;
 use super::super::cdf::{
     FrameCdfSubset, TileCdfPolicyInput, TileCdfSelector, tile_cdf_save_policy,
 };
@@ -45,9 +46,10 @@ pub use crate::prediction::inter::{Bawp, MotionVector};
 use crate::prediction::inter::{
     CcsoGridHandle, EncoderInterCheckpoint, EncoderInterResidual, EncoderInterTile, EncoderMotion,
     EncoderSingleMotion, FrameCdfHandle, InterIntraPrediction, InterReferenceState,
-    MotionFieldHandle, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, TIP_REF_FRAME,
-    TemporalMvContext, chroma_inter_tx_type, encoder_motion_field, encoder_temporal_context,
-    inter_residual_units, resolve_initial_frame_cdfs,
+    MotionFieldHandle, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV,
+    SegmentIdMapHandle, TIP_REF_FRAME, TemporalMvContext, chroma_inter_tx_type,
+    encoder_motion_field, encoder_skip_segment_ref, encoder_temporal_context, inter_residual_units,
+    resolve_initial_frame_cdfs,
 };
 use crate::reference::buffer::RuntimeReferenceBuffer;
 
@@ -87,14 +89,15 @@ pub struct EncoderReferences {
 }
 
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
-/// header and `CcsoBlks`, whose `ccso_params()` and `ccso_blk` flags a later
-/// frame may reuse (§ 7.23).
+/// header, `CcsoBlks`, and saved `SegmentIds`, whose `ccso_params()`,
+/// `ccso_blk` flags, and segment map a later frame may reuse (§ 7.21, § 7.23).
 type SettledFrame = (
     SharedFrame<u16>,
     Arc<FrameCdfSubset>,
     Option<MotionFieldHandle>,
     Arc<FrameHeaderCore>,
     Option<Arc<CcsoUnitGrid>>,
+    Option<Arc<FrameSegmentIdMap>>,
 );
 
 impl EncoderReferences {
@@ -170,6 +173,14 @@ impl EncoderReferences {
             })
             .transpose()
             .map_err(rule("motion field"))?;
+        let segment_ids = if core
+            .segmentation_params
+            .is_some_and(|seg| seg.segmentation_enabled)
+        {
+            merge_frame_segment_ids(core, tiles)?
+        } else {
+            None
+        };
         if core.obu_type == ObuType::ClosedLoopKey {
             self.buffer.invalidate_all();
         }
@@ -188,6 +199,7 @@ impl EncoderReferences {
             motion,
             Arc::new(core.clone()),
             ccso.map(Arc::new),
+            segment_ids,
         ));
         self.buffer.update(index, &update, is_key_or_switch(core));
         self.buffer.note_frame(core.obu_type, true, &update);
@@ -296,6 +308,14 @@ impl EncoderReferences {
     /// Returns [`EncoderSyntaxError::Rule`] when the primary reference holds
     /// no saved CDFs or a reference holds no motion field.
     pub fn frame_start(&self, core: &FrameHeaderCore) -> Result<FrameStart> {
+        let prev_segment_ids = if core
+            .segmentation_params
+            .is_some_and(|seg| seg.segmentation_enabled && seg.segmentation_temporal_update)
+        {
+            self.compatible_primary_segment_map(core)
+        } else {
+            None
+        };
         Ok(FrameStart {
             cdfs: resolve_initial_frame_cdfs(
                 core,
@@ -314,7 +334,58 @@ impl EncoderReferences {
             )
             .map_err(rule("temporal motion field"))?,
             user_qm: None,
+            prev_segment_ids,
         })
+    }
+
+    /// Whether `core` is an inter non-switch frame whose derived primary
+    /// reference holds a saved segment map with the same coded MI dimensions
+    /// (§ 5.18.7.1, § 7.21), so `segmentation_temporal_update = 1` predicts
+    /// from it.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn has_compatible_primary_segment_map(&self, core: &FrameHeaderCore) -> bool {
+        self.compatible_primary_segment_map(core).is_some()
+    }
+
+    /// `(list_ref_idx, slot)` of the `skip_segment_ref` (§ 5.20.7.10) of inter
+    /// frame `core` when that reference has the same coded dimensions as `core`.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn skip_segment_ref_slot(&self, core: &FrameHeaderCore) -> Option<(usize, u32)> {
+        let size = core.frame_size?;
+        let (list_idx, slot) = encoder_skip_segment_ref(core, &self.state)?;
+        let slot_usize = usize::try_from(slot).ok()?;
+        let same_size = self.state.ref_frame_width.get(slot_usize) == Some(&size.width)
+            && self.state.ref_frame_height.get(slot_usize) == Some(&size.height);
+        same_size.then_some((list_idx, slot))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compatible_primary_segment_map(
+        &self,
+        core: &FrameHeaderCore,
+    ) -> Option<Arc<FrameSegmentIdMap>> {
+        if core.frame_is_intra == Some(true) || core.frame_type == Some(FrameType::Switch) {
+            return None;
+        }
+        let size = core.frame_size?;
+        let mi_rows = 2 * (size.height as usize).div_ceil(8);
+        let mi_cols = 2 * (size.width as usize).div_ceil(8);
+        let inter = core.inter.as_ref()?;
+        let derived = self.primary_ref_frame(core)?;
+        let slot = usize::try_from(*inter.ref_frame_idx.get(usize::from(derived))?).ok()?;
+        let map = self
+            .state
+            .metadata
+            .ref_segment_ids
+            .get(slot)?
+            .as_ref()?
+            .product()?;
+        (map.dimensions() == (mi_rows, mi_cols)).then(|| Arc::clone(map))
     }
 
     /// The `primary_ref_frame` of the inter frame `core`: the coded value,
@@ -486,18 +557,44 @@ fn settled_state(
             motion.clone_from(field);
         }
     }
-    for (slot, (ccso, blocks)) in metadata
+    for (slot, ((ccso, blocks), seg_ids)) in metadata
         .ref_ccso_headers
         .iter_mut()
         .zip(metadata.ref_ccso_unit_grids.iter_mut())
+        .zip(metadata.ref_segment_ids.iter_mut())
         .enumerate()
     {
-        if let Some((.., header, grid)) = settled(slot) {
+        if let Some((_, _, _, header, grid, seg_map)) = settled(slot) {
             *ccso = Some(Arc::clone(header));
             *blocks = Some(CcsoGridHandle::settled(grid.clone()));
+            *seg_ids = seg_map
+                .as_ref()
+                .map(|map| SegmentIdMapHandle::settled(Arc::clone(map)));
         }
     }
     Ok(state)
+}
+
+#[cold]
+#[inline(never)]
+fn merge_frame_segment_ids(
+    core: &FrameHeaderCore,
+    tiles: &[TileEnd],
+) -> Result<Option<Arc<FrameSegmentIdMap>>> {
+    let size = core
+        .frame_size
+        .ok_or(EncoderSyntaxError::Unsupported("missing frame size"))?;
+    let mi_rows = 2 * (size.height as usize).div_ceil(8);
+    let mi_cols = 2 * (size.width as usize).div_ceil(8);
+    let mut map = FrameSegmentIdMap::default();
+    map.reset(mi_rows, mi_cols)
+        .map_err(rule("segment id map"))?;
+    for tile in tiles {
+        if let Some(ids) = tile.segment_ids.as_ref() {
+            map.merge_tile(ids);
+        }
+    }
+    Ok(Some(Arc::new(map)))
 }
 
 /// A single-reference `YMode` (§ 5.20.7.11).
@@ -1100,6 +1197,7 @@ impl IntraTileSyntax {
         for (tx, levels) in blocks.iter().zip(levels) {
             residual.push((self.decoder_quant(tx, levels)?, self.uses_tcq(tx)));
         }
+        let segment = usize::from(self.leaf_segment());
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         let planned = state.planned.as_mut().ok_or(NO_INTER_LEAF)?;
         planned.residual.clear();
@@ -1120,7 +1218,7 @@ impl IntraTileSyntax {
                 )
                 .map_err(rule("inter residual"))?;
         }
-        let _quant = self.tools.quant_scopes();
+        let _quant = self.tools.quant_scopes(segment);
         state
             .tile
             .add_residual(
@@ -1168,9 +1266,16 @@ impl IntraTileSyntax {
                 .planned
                 .as_ref()
                 .is_some_and(|planned| planned.motion.skip_mode());
+        let seg_skip = self.leaf_segment_skip();
+        let seg_globalmv = self.leaf_segment_globalmv();
+        if seg_globalmv && !is_inter {
+            return Err(EncoderSyntaxError::Unsupported(
+                "intra leaf in SEG_LVL_GLOBALMV segment",
+            ));
+        }
         let contexts = inter.tile.contexts(frontier, false);
         let (_, reads_skip_mode) = inter.tile.reads_compound_syntax(frontier);
-        if reads_skip_mode {
+        if reads_skip_mode && !(seg_skip || seg_globalmv) {
             let ctx = contexts.skip_mode;
             self.put(
                 symbols,
@@ -1180,7 +1285,7 @@ impl IntraTileSyntax {
         } else if skip_mode {
             return Err(EncoderSyntaxError::Unsupported("skip mode here"));
         }
-        if skip_mode || frontier.shared_mixed_chroma_ref_forces_inter() {
+        if skip_mode || seg_globalmv || frontier.shared_mixed_chroma_ref_forces_inter() {
             return Ok(());
         }
         let ctx = contexts.is_inter;
@@ -1202,6 +1307,14 @@ impl IntraTileSyntax {
         skip: bool,
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
+        if self.leaf_segment_skip() {
+            if !skip {
+                return Err(EncoderSyntaxError::Unsupported(
+                    "non-skipped leaf in SEG_LVL_SKIP segment",
+                ));
+            }
+            return Ok(());
+        }
         let state = self.inter_ref()?;
         let skip_mode = state
             .planned
@@ -1211,6 +1324,18 @@ impl IntraTileSyntax {
             .skip_mode();
         let ctx = state.tile.contexts(&leaf.frontier, skip_mode).skip;
         self.put(symbols, TileCdfSelector::Skip { ctx }, usize::from(skip))
+    }
+
+    /// `skip_segment_ref` (§ 5.20.7.10) of an inter frame; `None` on an intra
+    /// frame.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn skip_segment_ref(&self) -> Option<usize> {
+        self.inter
+            .as_ref()
+            .filter(|_| self.inter_frame())
+            .map(|inter| inter.tile.skip_segment_ref())
     }
 
     /// Writes the mode syntax of the planned inter leaf `leaf`: `comp_mode`,
@@ -1290,6 +1415,13 @@ impl IntraTileSyntax {
         motion: EncoderMotion,
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
+        if self.leaf_segment_forces_globalmv() {
+            self.check_segment_forced_globalmv(motion)?;
+            if let Some(selector) = self.inter_ref()?.tile.tip_mode_selector(&leaf.frontier) {
+                self.put(symbols, selector, 0)?;
+            }
+            return Ok(());
+        }
         let mut coded = core::mem::take(&mut self.mode_symbols);
         self.inter_ref()?
             .tile
@@ -1300,6 +1432,29 @@ impl IntraTileSyntax {
         }
         self.mode_symbols = coded;
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_segment_forced_globalmv(&self, motion: EncoderMotion) -> Result<()> {
+        let skip_ref = i8::try_from(self.inter_ref()?.tile.skip_segment_ref())
+            .map_err(|_| EncoderSyntaxError::Unsupported("skip_segment_ref"))?;
+        match motion {
+            EncoderMotion::Single(single)
+                if single.mode == SINGLE_MODE_GLOBALMV
+                    && single.ref_frame == skip_ref
+                    && !single.tip
+                    && single.bawp.is_none()
+                    && single.interintra.is_none()
+                    && !single.use_amvd
+                    && single.mvd == MotionVector::default() =>
+            {
+                Ok(())
+            }
+            _ => Err(EncoderSyntaxError::Unsupported(
+                "non-GLOBALMV mode in SEG_LVL_SKIP/SEG_LVL_GLOBALMV segment",
+            )),
+        }
     }
 
     fn write_motion_modes(

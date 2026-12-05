@@ -7,7 +7,7 @@
 
 use splot_core::headers::frame::{KeyFrameTxParams, TxMode};
 use splot_decode::encoder_syntax::{
-    IntraTileSyntax, TransformBlock, recon_params_with_user_qm, tx_log2,
+    IntraTileSyntax, TransformBlock, recon_params_for_segment, tx_log2,
 };
 use splot_recon::{
     BitDepth, KernelSelection, PlaneId,
@@ -99,7 +99,7 @@ pub(crate) fn reconstruct(
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     let (adj_w, adj_h) = adjusted_log2(tx.tx_size)?;
     let tcq = syntax.uses_tcq(tx);
-    let (params, transform) = recon_params_with_user_qm(
+    let (params, transform) = recon_params_for_segment(
         qindex,
         [PlaneId::Y, PlaneId::U, PlaneId::V][tx.plane.min(2)],
         (log2_w, log2_h),
@@ -110,6 +110,7 @@ pub(crate) fn reconstruct(
             syntax.quantizer_deltas(),
         ),
         syntax.user_quant_matrices(),
+        syntax.leaf_segment_id(),
     )?;
     dequant.clear();
     dequant.resize(1 << (adj_w + adj_h), 0);
