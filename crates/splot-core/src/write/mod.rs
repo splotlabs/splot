@@ -73,7 +73,7 @@ pub use msdo::write_msdo;
 pub use multi_frame_header::write_multi_frame_header;
 pub use obu::{write_annexb_obu, write_obu_header, write_obu_header_extension};
 pub use operating_point_set::write_operating_point_set;
-pub use quantizer_matrix::write_quantizer_matrix;
+pub use quantizer_matrix::{write_quantizer_matrix, write_quantizer_matrix_compact};
 pub use roundtrip::{RoundtripOutcome, recover_roundtrip_passthrough, roundtrip_obu};
 pub use segment::write_seg_info;
 pub use seq_config::{

@@ -67,6 +67,7 @@ mod tile_writer;
 mod tpl;
 pub mod trace;
 mod tx_choice;
+mod user_qm;
 mod warp;
 mod wavefront;
 pub mod y4m;

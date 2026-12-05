@@ -394,11 +394,12 @@ pub struct PresetParams {
     /// (paris f6, niklas f3, rush_hour_444 f4, CRF 32: the same decoded
     /// frames in 0 to 5 fewer bytes per stream).
     pub short_refresh: bool,
-    /// Quantizer matrices (`using_qmatrix`, § 5.18.6.2), `0..=3`: `0` off; each
-    /// other value fixes the level band `[min, max]` of `tx_choice::qm_level`
-    /// (`1` `[10, 14]`, `2` `[5, 9]`, `3` `[0, 14]`), and the frame level rises
-    /// linearly with `base_q_idx` over it: a higher level is a flatter matrix,
-    /// so a coarse quantizer keeps more of its high frequencies.
+    /// Quantizer matrices (`using_qmatrix`, § 5.18.6.2), `0..=4`: `0` off; `1`
+    /// (`[10, 14]`), `2` (`[5, 9]`) and `3` (`[0, 14]`) select built-in
+    /// matrices whose level rises linearly with `base_q_idx` over the band; `4`
+    /// emits user-defined radial frequency-tilted `8x8`/`8x4`/`4x8` matrices in
+    /// `OBU_QUANTIZATION_MATRIX` (§ 5.13, § 5.4.11) at level 8 before each key
+    /// frame and reset point.
     pub quant_matrices: u8,
     /// Inter frames predict motion vectors from the projected motion fields
     /// of their references and from the reference MV bank, and reorder the
@@ -1856,7 +1857,7 @@ preset_table! {
         seq_tile_info:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Allow shorter signaling of refreshed reference slots."
         short_refresh:         [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
-        "Quantization matrix search level. Lossless mode requires zero." [0, 3]
+        "Quantization matrix mode: 0 off, 1..=3 built-in level bands, 4 user-defined matrices in OBU_QUANTIZATION_MATRIX. Lossless mode requires zero." [0, 4]
         quant_matrices:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Temporal interpolated prediction level. Zero disables TIP." [0, 2]
         tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],

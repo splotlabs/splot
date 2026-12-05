@@ -313,6 +313,7 @@ impl EncoderReferences {
                 super::intra::sequence_bit_depth(&self.sequence),
             )
             .map_err(rule("temporal motion field"))?,
+            user_qm: None,
         })
     }
 
