@@ -631,12 +631,21 @@ fn parse_sub_stream<'a>(
             .and_then(|id| sequences[id].as_ref())
             .ok_or_else(|| mux_err(xlayer_u8, "no active sequence header"))?;
         let presence = active.general.mlayer_dependency_map.presence_map();
-        let target_ml = EmbeddedLayerId::from_bits(tu_mlayer as u8);
-        let tu_timing = (0..=tu_mlayer)
-            .rev()
-            .filter(|&l| presence.is_present(target_ml, EmbeddedLayerId::from_bits(l as u8)))
-            .find_map(|l| active_ci[l])
-            .flatten();
+        let declared = core::array::from_fn(|l| active_ci[l].is_some());
+        let sources = presence.content_interpretation_sources(declared);
+        let mut cur = tu_mlayer;
+        let tu_timing = loop {
+            if let Some(timing) = active_ci[cur] {
+                break timing;
+            }
+            let Some(next) = sources[cur].map(|id| usize::from(id.get())) else {
+                break None;
+            };
+            if next == cur {
+                break None;
+            }
+            cur = next;
+        };
         if let Some(rate) = sequence_display_rate(active, tu_timing) {
             max_display_rate = Some(max_display_rate.map_or(rate, |prev| prev.max(rate)));
         } else {
