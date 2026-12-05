@@ -225,9 +225,8 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
         })
         .map(str::to_ascii_lowercase);
     let bytes: usize = match colour.as_deref() {
-        None => 1,
+        None | Some("420" | "420jpeg" | "420mpeg2" | "420paldv") => 1,
         Some("420p10") => 2,
-        Some(c) if c.starts_with("420") && !c.starts_with("420p1") => 1,
         Some(c) => bail!("bd-rate measures 8-bit and 10-bit 4:2:0 clips only, not {c}"),
     };
     let too_large = || anyhow::anyhow!("Y4M frame size {width}x{height} overflows");
@@ -413,6 +412,7 @@ mod tests {
         assert!((psnr - expected).abs() < 1e-9, "{psnr} {expected}");
         assert!(y4m_luma(&y4m("420p12", (3, 3), 1, 2), 8).is_err());
         assert!(y4m_luma(&y4m("422", (3, 3), 1, 1), 8).is_err());
+        assert!(y4m_luma(&y4m("420p9", (3, 3), 1, 2), 8).is_err());
         let mut cut = y4m("420p10", (3, 3), 1, 2);
         cut.truncate(cut.iter().rposition(|&b| b == b'\n').unwrap() + 2);
         assert!(
