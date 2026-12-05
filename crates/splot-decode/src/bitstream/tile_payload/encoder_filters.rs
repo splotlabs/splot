@@ -599,24 +599,10 @@ impl LrLayout {
         Ok(units)
     }
 
-    /// The plane rectangles a unit of the tile filters, which can reach past
-    /// the visible frame.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a unit outside the tile.
-    pub fn unit_rects(&self, unit: LrUnit) -> Result<Vec<PlaneRect>> {
-        self.unit_blocks(unit)?
-            .into_iter()
-            .map(|block| {
-                PlaneRect::new(block.x, block.y, block.width, block.height)
-                    .map_err(rule("restoration unit"))
-            })
-            .collect()
-    }
-
     /// The blocks a unit of the tile filters in a frame `info`, clipped to its
-    /// coded size, each with the § 7.20.2 source bounds of its stripe, as the
-    /// decoder's restoration reads them.
+    /// storage size (the `MiCols * MI_SIZE` by `MiRows * MI_SIZE` samples the
+    /// decoder's restoration filters from), each with the § 7.20.2 source
+    /// bounds of its stripe, as the decoder's restoration reads them.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a unit outside the tile or a block
@@ -626,7 +612,7 @@ impl LrLayout {
         unit: LrUnit,
         info: splot_recon::DecodedFrameInfo,
     ) -> Result<Vec<LrSourceBlock>> {
-        let luma = info.coded_luma_size();
+        let luma = info.storage_luma_size();
         let format = info.pixel_format();
         let (sub_x, sub_y) = match unit.plane {
             0 => (0, 0),

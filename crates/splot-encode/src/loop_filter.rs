@@ -956,10 +956,11 @@ impl Search<'_> {
         let mut chosen = BTreeMap::new();
         for (layout, unit) in tile_units {
             let (mut sse_on, mut sse_off) = (0, 0);
-            for rect in layout
-                .unit_rects(unit)
+            for block in layout
+                .unit_sources(unit, on.info())
                 .map_err(coding("restoration unit"))?
             {
+                let rect = block.rect;
                 let rect = (rect.x(), rect.y(), rect.width(), rect.height());
                 sse_on += self.sse(&on, unit.plane, rect);
                 sse_off += self.sse(&off, unit.plane, rect);
