@@ -12,11 +12,11 @@
 //! below `64 * 65535`, so one tile's magnitudes also sum in `u32`.
 
 use fearless_simd::{
-    Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdWiden as _, dispatch, i32x4, i32x8,
-    u16x8, u16x16, u32x8, u64x4,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdWiden as _, dispatch, i32x4,
+    i32x8, u16x8, u16x16, u32x8, u64x4,
 };
 
-use super::{BlockDims, fresh_lanes, load_last_u16x16};
+use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
@@ -386,13 +386,127 @@ pub(super) fn residual_simd(
     dims: BlockDims,
     out: &mut [i32],
 ) {
-    let mut out = out.chunks_exact_mut(dims.width());
-    for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
-        let Some(out) = out.next() else { return };
-        for (slot, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)) {
-            *slot = i32::from(a) - i32::from(b);
-        }
+    dispatch!(Level::baseline(), simd => {
+        residual_kernel(simd, src, src_stride, pred, pred_stride, dims, out);
     });
+}
+
+#[inline]
+fn residual_kernel<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    out: &mut [i32],
+) {
+    let (width, height) = (dims.width(), dims.height());
+    let held = |len: usize, stride: usize| {
+        if stride < width {
+            return 0;
+        }
+        if let Some(end) = (height - 1)
+            .checked_mul(stride)
+            .and_then(|end| end.checked_add(width))
+            && len >= end
+        {
+            return height;
+        }
+        len.checked_sub(width).map_or(0, |spare| spare / stride + 1)
+    };
+    let out_rows = if out.len() >= width * height {
+        height
+    } else {
+        out.len() / width
+    };
+    let rows = held(src.len(), src_stride)
+        .min(held(pred.len(), pred_stride))
+        .min(out_rows);
+    if rows == 0 {
+        return;
+    }
+    let src = &src[..(rows - 1) * src_stride + width];
+    let pred = &pred[..(rows - 1) * pred_stride + width];
+    let out = &mut out[..rows * width];
+    match width {
+        4 => {
+            let mut src_at = 0;
+            let mut pred_at = 0;
+            let mut out_at = 0;
+            let mut row = 0;
+            while row + 2 <= rows {
+                let a0 = &src[src_at..src_at + 4];
+                let a1 = &src[src_at + src_stride..src_at + src_stride + 4];
+                let b0 = &pred[pred_at..pred_at + 4];
+                let b1 = &pred[pred_at + pred_stride..pred_at + pred_stride + 4];
+                let a = u16x8::load_array(
+                    simd,
+                    [a0[0], a0[1], a0[2], a0[3], a1[0], a1[1], a1[2], a1[3]],
+                );
+                let b = u16x8::load_array(
+                    simd,
+                    [b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3]],
+                );
+                let ((alo, ahi), (blo, bhi)) = (a.widen(), b.widen());
+                (alo.combine(ahi).bitcast::<i32x8<S>>() - blo.combine(bhi).bitcast::<i32x8<S>>())
+                    .store_slice(&mut out[out_at..out_at + 8]);
+                src_at += src_stride * 2;
+                pred_at += pred_stride * 2;
+                out_at += 8;
+                row += 2;
+            }
+            if row < rows {
+                let a = &src[src_at..src_at + 4];
+                let b = &pred[pred_at..pred_at + 4];
+                let a = u16x8::load_array(simd, [a[0], a[1], a[2], a[3], 0, 0, 0, 0])
+                    .widen()
+                    .0
+                    .bitcast::<i32x4<S>>();
+                let b = u16x8::load_array(simd, [b[0], b[1], b[2], b[3], 0, 0, 0, 0])
+                    .widen()
+                    .0
+                    .bitcast::<i32x4<S>>();
+                (a - b).store_slice(&mut out[out_at..out_at + 4]);
+            }
+        }
+        8 => {
+            let mut src_at = 0;
+            let mut pred_at = 0;
+            let mut out_at = 0;
+            for _ in 0..rows {
+                let a = load_u16_as_i32(simd, &src[src_at..src_at + 8]);
+                let b = load_u16_as_i32(simd, &pred[pred_at..pred_at + 8]);
+                (a - b).store_slice(&mut out[out_at..out_at + 8]);
+                src_at += src_stride;
+                pred_at += pred_stride;
+                out_at += 8;
+            }
+        }
+        _ => {
+            let mut src_at = 0;
+            let mut pred_at = 0;
+            let mut out_at = 0;
+            for _ in 0..rows {
+                let (a_chunks, _) = src[src_at..src_at + width].as_chunks::<16>();
+                let (b_chunks, _) = pred[pred_at..pred_at + width].as_chunks::<16>();
+                let (dst_chunks, _) = out[out_at..out_at + width].as_chunks_mut::<16>();
+                let groups = a_chunks.len().min(b_chunks.len()).min(dst_chunks.len());
+                for i in 0..groups {
+                    let a = &a_chunks[i];
+                    let b = &b_chunks[i];
+                    let dst = &mut dst_chunks[i];
+                    let lo = load_u16_as_i32(simd, &a[..8]) - load_u16_as_i32(simd, &b[..8]);
+                    let hi = load_u16_as_i32(simd, &a[8..]) - load_u16_as_i32(simd, &b[8..]);
+                    lo.store_slice(&mut dst[..8]);
+                    hi.store_slice(&mut dst[8..]);
+                }
+                src_at += src_stride;
+                pred_at += pred_stride;
+                out_at += width;
+            }
+        }
+    }
 }
 
 /// The SATD tile side for `dims`: 8 when both sides allow it, else 4.
@@ -677,6 +791,28 @@ mod tests {
                     SimdKernels.sse(a, 9, b, 11, dims),
                     ScalarKernels.sse(a, 9, b, 11, dims)
                 );
+                for out_len in [0, 3, 4, 12, 15, 16, 21] {
+                    let (mut simd, mut scalar) = (vec![-77; out_len], vec![-77; out_len]);
+                    SimdKernels.residual(a, 9, b, 11, dims, &mut simd);
+                    ScalarKernels.residual(a, 9, b, 11, dims, &mut scalar);
+                    assert_eq!(simd, scalar, "out_len={out_len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn residual_matches_scalar_across_widths_and_extremes() {
+        for (w, h) in [(4, 4), (4, 8), (8, 4), (8, 8), (16, 4), (32, 8), (64, 4)] {
+            let dims = BlockDims::new(w, h).unwrap();
+            let (sa, sb) = (w + 3, w + 5);
+            let a = test_samples(h * sa, 16, (w * 17 + h) as u32);
+            let b = test_samples(h * sb, 16, (w * 31 + h) as u32);
+            for out_len in [w * h + 5, w * h, w * (h - 1) + w - 1] {
+                let (mut simd, mut scalar) = (vec![123_456; out_len], vec![123_456; out_len]);
+                SimdKernels.residual(&a, sa, &b, sb, dims, &mut simd);
+                ScalarKernels.residual(&a, sa, &b, sb, dims, &mut scalar);
+                assert_eq!(simd, scalar, "{w}x{h} out_len={out_len}");
             }
         }
     }

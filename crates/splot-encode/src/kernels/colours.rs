@@ -7,14 +7,13 @@
 
 use fearless_simd::{
     Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _,
-    SimdSplit as _, dispatch, u8x16, u16x8, u16x16,
+    SimdSplit as _, dispatch, i8x32, mask8x32, mask16x16, u8x16, u16x16,
 };
 
-use super::{fresh_lanes, load_last_u16x8, load_last_u16x16, store_last};
+use super::{fresh_lanes, load_last_u16x16, store_last};
 
 /// The most distinct values [`colours_simd`] tracks.
 pub(crate) const MAX_COLOURS: usize = 16;
-const LANES: usize = 8;
 
 /// `(min(distinct values, limit + 1), max - min)` of `block`, with `limit`
 /// clamped to [`MAX_COLOURS`] - 1; `(0, 0)` for an empty block.
@@ -34,10 +33,63 @@ pub(crate) fn colours_scalar(block: &[u16], limit: usize) -> (usize, u16) {
     (seen.len(), range)
 }
 
-/// [`colours_scalar`] with the range in eight lanes and the distinct values
-/// in one vector compare per sample.
+/// [`colours_scalar`] in a single 16-lane pass for both range and distinct
+/// values.
 pub(crate) fn colours_simd(block: &[u16], limit: usize) -> (usize, u16) {
     dispatch!(Level::baseline(), simd => colours_kernel(simd, block, limit))
+}
+
+/// Bit `2 * i` and `2 * i + 1` mirror lane `i` of a 16-lane mask so a byte
+/// movemask extracts every lane in one vector instruction.
+#[expect(
+    clippy::inline_always,
+    reason = "single-instruction movemask helper inside the colour-discovery loop"
+)]
+#[inline(always)]
+fn lane_byte_mask<S: Simd>(mask: mask16x16<S>) -> u32 {
+    mask8x32::from_vector(mask.to_vector().bitcast::<i8x32<S>>()).to_bitmask() as u32
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn extract_missing<S: Simd>(
+    v: u16x16<S>,
+    lanes: &[u16; 16],
+    mut missing: u32,
+    palette: &mut [u16; MAX_COLOURS],
+    count: &mut usize,
+    limit: usize,
+) {
+    while missing != 0 && *count <= limit {
+        let next = lanes[(missing.trailing_zeros() >> 1) as usize];
+        palette[*count] = next;
+        *count += 1;
+        if *count <= limit {
+            missing &= !lane_byte_mask(v.simd_eq(next));
+        }
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "the loop and the final group call it; out of line it loses the target features"
+)]
+#[inline(always)]
+fn record_colours<S: Simd>(
+    v: u16x16<S>,
+    lanes: &[u16; 16],
+    palette: &mut [u16; MAX_COLOURS],
+    count: &mut usize,
+    limit: usize,
+) {
+    let mut known = v.simd_eq(palette[0]);
+    for &color in &palette[1..*count] {
+        known |= v.simd_eq(color);
+    }
+    extract_missing(v, lanes, !lane_byte_mask(known), palette, count, limit);
 }
 
 #[inline]
@@ -46,35 +98,62 @@ fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16)
         return (0, 0);
     };
     let limit = limit.min(MAX_COLOURS - 1);
-    let (mut low, mut high) = (u16x8::splat(simd, first), u16x8::splat(simd, first));
-    for chunk in block.as_chunks::<LANES>().0 {
-        let v = u16x8::load_array_ref(simd, chunk);
-        low = low.min(v);
-        high = high.max(v);
-    }
-    if !block.len().is_multiple_of(LANES) {
-        let v = if let Some(chunk) = block.last_chunk::<LANES>() {
-            u16x8::load_array_ref(simd, chunk)
-        } else {
-            let keep = u16x8::load_array(simd, fresh_lanes(block.len()));
-            (load_last_u16x8(simd, block) & keep) | (u16x8::splat(simd, first) & !keep)
-        };
-        low = low.min(v);
-        high = high.max(v);
-    }
-    let (low, high) = (low.reduce_min(), high.reduce_max());
-    let mut palette = u16x16::splat(simd, first);
+    let mut palette = [first; MAX_COLOURS];
     let mut count = 1;
-    for &sample in &block[1..] {
-        if count > limit {
-            break;
+    let (chunks, _) = block.as_chunks::<16>();
+    let Some((first_chunk, rest)) = chunks.split_first() else {
+        let keep = u16x16::load_array(simd, fresh_lanes(block.len()));
+        let v = (load_last_u16x16(simd, block) & keep) | (u16x16::splat(simd, first) & !keep);
+        if count <= limit {
+            let lanes: [u16; 16] = *v;
+            extract_missing(
+                v,
+                &lanes,
+                !lane_byte_mask(v.simd_eq(first)),
+                &mut palette,
+                &mut count,
+                limit,
+            );
         }
-        if !palette.simd_eq(sample).any_true() {
-            palette[count] = sample;
-            count += 1;
+        return (count, v.reduce_max() - v.reduce_min());
+    };
+    let v = u16x16::load_array_ref(simd, first_chunk);
+    let (mut low, mut high) = (v, v);
+    if count <= limit {
+        extract_missing(
+            v,
+            first_chunk,
+            !lane_byte_mask(v.simd_eq(first)),
+            &mut palette,
+            &mut count,
+            limit,
+        );
+    }
+    let mut idx = 0;
+    while idx < rest.len() && count <= limit {
+        let chunk = &rest[idx];
+        let v = u16x16::load_array_ref(simd, chunk);
+        low = low.min(v);
+        high = high.max(v);
+        record_colours(v, chunk, &mut palette, &mut count, limit);
+        idx += 1;
+    }
+    for chunk in &rest[idx..] {
+        let v = u16x16::load_array_ref(simd, chunk);
+        low = low.min(v);
+        high = high.max(v);
+    }
+    if !block.len().is_multiple_of(16)
+        && let Some(chunk) = block.last_chunk::<16>()
+    {
+        let v = u16x16::load_array_ref(simd, chunk);
+        low = low.min(v);
+        high = high.max(v);
+        if count <= limit {
+            record_colours(v, chunk, &mut palette, &mut count, limit);
         }
     }
-    (count, high - low)
+    (count, high.reduce_max() - low.reduce_min())
 }
 
 /// Writes the nearest color index over the common length of samples and output.
@@ -271,6 +350,46 @@ mod tests {
                     nearest_simd(&samples, colors, &mut simd);
                     assert_eq!(simd, scalar, "{bits}-bit, {len}, {colors:?}");
                     assert!(simd[len..].iter().all(|&guard| guard == 99));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handles_zero_and_u16_max_across_lanes_chunks_and_limits() {
+        for pos in 0..16 {
+            let mut one_chunk = [42u16; 16];
+            one_chunk[pos] = u16::MAX;
+            for limit in 0..=MAX_COLOURS {
+                assert_eq!(
+                    colours_simd(&one_chunk, limit),
+                    colours_scalar(&one_chunk, limit),
+                    "one_chunk pos={pos} limit={limit}"
+                );
+            }
+            let mut with_zero = one_chunk;
+            with_zero[(pos + 1) % 16] = 0;
+            for limit in 0..=MAX_COLOURS {
+                assert_eq!(
+                    colours_simd(&with_zero, limit),
+                    colours_scalar(&with_zero, limit),
+                    "with_zero pos={pos} limit={limit}"
+                );
+            }
+        }
+        let mut two_chunks = [10u16; 35];
+        two_chunks[5] = u16::MAX;
+        two_chunks[21] = u16::MAX;
+        two_chunks[33] = 0;
+        for first in [10u16, u16::MAX, 0] {
+            two_chunks[0] = first;
+            for len in 0..=two_chunks.len() {
+                for limit in 0..=MAX_COLOURS {
+                    assert_eq!(
+                        colours_simd(&two_chunks[..len], limit),
+                        colours_scalar(&two_chunks[..len], limit),
+                        "first={first} len={len} limit={limit}"
+                    );
                 }
             }
         }
