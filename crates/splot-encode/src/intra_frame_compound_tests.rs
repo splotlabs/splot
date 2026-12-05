@@ -230,14 +230,14 @@ fn interintra_streams_decode_on_any_thread_count() {
         ..*Preset::new(6).unwrap().params()
     }));
     let stream = |threads: usize| {
-        let mut config = config(136, 72, BitDepth::Ten, 6, 200);
+        let mut config = config(136, 72, BitDepth::Ten, 6, 220);
         config.tiles = TileLayout::Uniform {
             cols_log2: 1,
             rows_log2: 0,
         };
         config.threads = splot_parallel::ThreadCount::from(threads);
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 200, 9)
+        super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 220, 9)
     };
     crate::tile_writer::CODED_TYPES.set([0; 7]);
     crate::tile_writer::CODED_WEDGE_INTERINTRA.set(0);
