@@ -995,11 +995,11 @@ impl FrameCoder for Recording {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        leading: bool,
+        flags: (bool, bool),
         display_index: u64,
     ) -> Result<Vec<u8>> {
         self.coder
-            .show_existing_frame(slot, order_hint, leading, display_index)
+            .show_existing_frame(slot, order_hint, flags, display_index)
     }
 
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
@@ -1126,7 +1126,7 @@ fn order_hints_wrap_and_decode_to_the_encoder_recon() {
                     display_index,
                     ..
                 } => coder
-                    .show_existing_frame(slot, None, false, display_index)
+                    .show_existing_frame(slot, None, (false, true), display_index)
                     .unwrap(),
             };
             units.push(unit);

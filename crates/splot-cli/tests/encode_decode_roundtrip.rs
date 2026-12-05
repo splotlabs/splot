@@ -1077,3 +1077,116 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// Explicit-output temporal layers (`implicit_output=false`) with `keyint=300`
+/// and `layer_records=2` validate cleanly under `--strict` on both the full
+/// stream and every Annex F sub-bitstream, and decode each local operating
+/// point identically to `--temporal-layer`.
+#[test]
+fn explicit_output_temporal_layers_validate_strict_and_select_operating_points() {
+    let frames = 18usize;
+    let (y4m, _) = synthetic_y4m(8, YUV420, frames);
+    let input = temp_input("y4m", &y4m);
+    let obu = temp_output("obu");
+    let sub_obu = temp_output("obu");
+    let raw = temp_output("yuv");
+    let raw_ref = temp_output("yuv");
+    let [input_s, obu_s, sub_s, raw_s, raw_ref_s] =
+        [&input, &obu, &sub_obu, &raw, &raw_ref].map(|p| p.to_str().unwrap());
+
+    let encode = splot(&[
+        "encode",
+        input_s,
+        "-o",
+        obu_s,
+        "--output-format",
+        "annexb",
+        "--qp",
+        "90",
+        "--keyint",
+        "300",
+        "--preset-set",
+        "max_tlayer_id=2",
+        "--preset-set",
+        "implicit_output=false",
+        "--preset-set",
+        "layer_records=2",
+    ]);
+    assert!(encode.status.success(), "{encode:?}");
+
+    let validate = splot(&["validate", "--strict", obu_s]);
+    assert!(validate.status.success(), "strict validate: {validate:?}");
+
+    let bytes = std::fs::read(&obu).unwrap();
+    let parsed = splot_core::annexb::parse_annex_b_obus_partial(&bytes);
+    assert!(parsed.error.is_none());
+    let mut tus: Vec<Vec<_>> = Vec::new();
+    for item in &parsed.obus {
+        if item.header.obu_type == splot_core::types::ObuType::TemporalDelimiter {
+            tus.push(Vec::new());
+        }
+        tus.last_mut().unwrap().push(item);
+    }
+    let codes_frame =
+        |t: splot_core::types::ObuType| t.is_tile_group() || t.is_tip_frame() || t.is_sef();
+
+    let frame_bytes: usize = plane_sizes(YUV420).iter().map(|(w, h)| w * h).sum();
+    let mut sizes = Vec::new();
+    for n in 0u8..=2 {
+        let mut w = splot_core::write::BitWriter::new();
+        for tu in &tus {
+            let kept: Vec<_> = tu
+                .iter()
+                .copied()
+                .filter(|o| o.header.temporal_layer_id.get() <= n)
+                .collect();
+            if kept.iter().any(|o| codes_frame(o.header.obu_type)) {
+                for o in kept {
+                    splot_core::write::write_annexb_obu(&mut w, &o.header, o.payload).unwrap();
+                }
+            }
+        }
+        std::fs::write(&sub_obu, w.into_bytes()).unwrap();
+        let val_sub = splot(&["validate", "--strict", sub_s]);
+        assert!(
+            val_sub.status.success(),
+            "strict validate sub {n}: {val_sub:?}"
+        );
+
+        let op = format!("local:0:0:{n}");
+        let dec = splot(&[
+            "decode",
+            obu_s,
+            "--operating-point",
+            &op,
+            "--output",
+            raw_s,
+            "--output-format",
+            "raw",
+        ]);
+        assert!(dec.status.success(), "{op}: {dec:?}");
+        let op_bytes = std::fs::read(&raw).unwrap();
+
+        let sub_dec = splot(&[
+            "decode",
+            sub_s,
+            "--output",
+            raw_ref_s,
+            "--output-format",
+            "raw",
+        ]);
+        assert!(sub_dec.status.success(), "sub {n}: {sub_dec:?}");
+        let sub_bytes = std::fs::read(&raw_ref).unwrap();
+        assert_eq!(op_bytes, sub_bytes, "op {n} vs sub {n}");
+        sizes.push(op_bytes.len() / frame_bytes);
+    }
+    assert!(
+        sizes[0] > 0 && sizes[0] < sizes[1] && sizes[1] < sizes[2],
+        "{sizes:?}"
+    );
+    assert_eq!(sizes[2], frames);
+
+    for path in [input, obu, sub_obu, raw, raw_ref] {
+        let _ = std::fs::remove_file(path);
+    }
+}

@@ -95,6 +95,7 @@ impl Case {
                 global_motion: false,
                 long_term_frame_id_bits: 0,
                 num_ref_frames: None,
+                order_hint_bits: None,
                 explicit_ref_frame_map: false,
                 implicit_output: false,
                 profile: None,

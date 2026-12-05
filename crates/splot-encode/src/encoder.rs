@@ -6,7 +6,7 @@
 //! order, which outputs the frames in send order. A call codes only as far as
 //! its packet needs, and [`Encoder::progress`] reports how far a call has come.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use splot_core::headers::frame::{FrameHeaderCore, encode_padding_obu};
@@ -98,15 +98,15 @@ pub(crate) trait FrameCoder {
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>>;
     /// Stores a frame of [`Self::encode_wave`] in the references, in coding order.
     fn commit(&mut self, frame: &mut CodedFrame) -> Result<()>;
-    /// A temporal delimiter, the metadata OBUs of the output frame
-    /// `display_index` and the show-existing frame that outputs the frame in
-    /// `slot`, with the explicit `order_hint` when given, as an
-    /// `OBU_LEADING_SEF` when `leading`.
+    /// A temporal delimiter (when `opens_temporal_unit`), the metadata OBUs of
+    /// the output frame `display_index` and the show-existing frame that
+    /// outputs the frame in `slot`, with the explicit `order_hint` when given,
+    /// as an `OBU_LEADING_SEF` when `leading`.
     fn show_existing_frame(
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        leading: bool,
+        flags: (bool, bool),
         display_index: u64,
     ) -> Result<Vec<u8>>;
     /// Makes the reference changes the decoder makes at the header of
@@ -154,12 +154,6 @@ struct MiniGop {
     steps: Vec<GopStep>,
     /// The number of `steps` done.
     position: usize,
-    /// The coded frame type of each of `frames`.
-    frame_types: Vec<FrameType>,
-    /// The OBUs of the frames coded since the last packet.
-    data: Vec<u8>,
-    /// The statistics of the frames coded since the last packet.
-    stats: Vec<FrameStats>,
 }
 
 /// Callback that receives the statistics of every coded frame, in coding
@@ -207,6 +201,12 @@ pub struct Encoder {
     buffer: Option<DecoderBuffer>,
     /// The mini-GOP whose next wave [`Self::receive_packet`] codes.
     coding: Option<MiniGop>,
+    /// The OBUs of the frames coded since the last emitted packet.
+    tu_data: Vec<u8>,
+    /// The statistics of the frames coded since the last emitted packet.
+    tu_stats: Vec<FrameStats>,
+    /// `(pts, frame_type)` of planned frames not yet emitted, by display index.
+    pending_outputs: BTreeMap<u64, (u64, FrameType)>,
     ready: VecDeque<Packet>,
     state: State,
     cancel: CancelToken,
@@ -329,6 +329,9 @@ impl Encoder {
             config,
             coder,
             coding: None,
+            tu_data: Vec::new(),
+            tu_stats: Vec::new(),
+            pending_outputs: BTreeMap::new(),
             ready: VecDeque::new(),
             state: State::Accepting,
             cancel,
@@ -482,6 +485,27 @@ impl Encoder {
                     break;
                 }
                 let Some(len) = self.planner.next_len(queued, ended) else {
+                    if ended
+                        && let Some(GopStep::ShowExisting {
+                            slot,
+                            display_index,
+                            order_hint,
+                            leading,
+                            opens_temporal_unit,
+                        }) = self.planner.finish()
+                    {
+                        if let Err(error) = self.emit_show_existing(
+                            slot,
+                            order_hint,
+                            (leading, opens_temporal_unit),
+                            display_index,
+                        ) {
+                            self.state = State::Failed;
+                            self.cancel.check()?;
+                            return Err(error);
+                        }
+                        continue;
+                    }
                     break;
                 };
                 self.start_mini_gop(len).map(Some)
@@ -609,15 +633,75 @@ impl Encoder {
         {
             self.coder.start_sequence(frame)?;
         }
+        for (i, frame) in frames.iter().enumerate() {
+            self.pending_outputs
+                .insert(first + i as u64, (frame.pts(), FrameType::Inter));
+        }
         Ok(MiniGop {
-            frame_types: vec![FrameType::Inter; frames.len()],
             steps: self.planner.plan(frames.len())?,
             frames,
             first,
             position: 0,
-            data: Vec::new(),
-            stats: Vec::new(),
         })
+    }
+
+    /// Emits a show-existing frame step and finishes its temporal unit packet.
+    fn emit_show_existing(
+        &mut self,
+        slot: u32,
+        order_hint: Option<u32>,
+        flags: (bool, bool),
+        display_index: u64,
+    ) -> Result<()> {
+        let unit = self
+            .coder
+            .show_existing_frame(slot, order_hint, flags, display_index)?;
+        let bits = unit.len() as u64 * 8;
+        if let Some(buffer) = &mut self.buffer {
+            buffer.add(bits);
+        }
+        match order_hint {
+            Some(_) => self.rate_control.update_repeat(bits, display_index),
+            None => self.rate_control.update_show_existing(bits),
+        }
+        self.tu_data.extend(unit);
+        self.finish_temporal_unit(display_index)
+    }
+
+    /// Drains the decoder buffer, pads under CBR if needed, and pushes the
+    /// finished temporal unit for `display_index` into [`Self::ready`].
+    fn finish_temporal_unit(&mut self, display_index: u64) -> Result<()> {
+        if let Some(buffer) = &mut self.buffer {
+            let overflow = buffer.overflow();
+            if self.config.cbr_padding && overflow > 0 {
+                let padding =
+                    encode_padding_obu(overflow.div_ceil(8) as usize).map_err(|source| {
+                        Error::Coding {
+                            stage: "padding",
+                            source: Box::new(source),
+                        }
+                    })?;
+                let bits = padding.len() as u64 * 8;
+                buffer.add(bits);
+                self.rate_control.update_padding(bits);
+                self.tu_data.extend(padding);
+            }
+            buffer.drain();
+        }
+        let (pts, frame_type) =
+            self.pending_outputs
+                .remove(&display_index)
+                .ok_or(Error::Unsupported {
+                    what: "an output outside its planned frames",
+                })?;
+        self.packets += 1;
+        self.ready.push_back(Packet {
+            data: core::mem::take(&mut self.tu_data),
+            pts,
+            frame_type,
+            stats: core::mem::take(&mut self.tu_stats),
+        });
+        Ok(())
     }
 
     /// Codes the next wave of `mini_gop` into ready packets and returns the
@@ -628,9 +712,6 @@ impl Encoder {
             first,
             steps,
             position,
-            frame_types,
-            data,
-            stats,
         } = &mut mini_gop;
         let (frames, first) = (frames.as_slice(), *first);
         let source = |display_index: u64| {
@@ -683,7 +764,7 @@ impl Encoder {
                     let committed = FrameOutcome::Committed(CommittedFrame {
                         frame_type: coded.frame_type,
                         packet: self.packets,
-                        offset: data.len(),
+                        offset: self.tu_data.len(),
                         tip_output: coded.tip_output.is_some(),
                     });
                     let coded_stats = self.commit(frame, &plan, qp, &mut coded)?;
@@ -700,54 +781,29 @@ impl Encoder {
                         let info = plan_info(&self.window, &plan);
                         capture.frame(info.map(attempt), coded.trace.take());
                     }
-                    stats.push(coded_stats);
-                    frame_types[(plan.display_index - first) as usize] = coded.frame_type;
-                    data.extend(coded.temporal_unit);
+                    self.tu_stats.push(coded_stats);
+                    if let Some(entry) = self.pending_outputs.get_mut(&plan.display_index) {
+                        entry.1 = coded.frame_type;
+                    }
+                    self.tu_data.extend(coded.temporal_unit);
+                    if let Some(display_index) = step.output() {
+                        self.finish_temporal_unit(display_index)?;
+                    }
                 }
                 GopStep::ShowExisting {
                     slot,
                     display_index,
                     order_hint,
                     leading,
+                    opens_temporal_unit,
                 } => {
-                    let unit =
-                        self.coder
-                            .show_existing_frame(slot, order_hint, leading, display_index)?;
-                    let bits = unit.len() as u64 * 8;
-                    if let Some(buffer) = &mut self.buffer {
-                        buffer.add(bits);
-                    }
-                    match order_hint {
-                        Some(_) => self.rate_control.update_repeat(bits, display_index),
-                        None => self.rate_control.update_show_existing(bits),
-                    }
-                    data.extend(unit);
+                    self.emit_show_existing(
+                        slot,
+                        order_hint,
+                        (leading, opens_temporal_unit),
+                        display_index,
+                    )?;
                 }
-            }
-            if let Some(display_index) = step.output() {
-                if let Some(buffer) = &mut self.buffer {
-                    let overflow = buffer.overflow();
-                    if self.config.cbr_padding && overflow > 0 {
-                        let padding = encode_padding_obu(overflow.div_ceil(8) as usize).map_err(
-                            |source| Error::Coding {
-                                stage: "padding",
-                                source: Box::new(source),
-                            },
-                        )?;
-                        let bits = padding.len() as u64 * 8;
-                        buffer.add(bits);
-                        self.rate_control.update_padding(bits);
-                        data.extend(padding);
-                    }
-                    buffer.drain();
-                }
-                self.packets += 1;
-                self.ready.push_back(Packet {
-                    data: core::mem::take(data),
-                    pts: source(display_index)?.pts(),
-                    frame_type: frame_types[(display_index - first) as usize],
-                    stats: core::mem::take(stats),
-                });
             }
         }
         self.progress.set_frames(self.frames_coded);
@@ -925,14 +981,25 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
         slots => slots,
     };
     let switch_kind = crate::gop::SwitchKind::from_preset(params.switch_type)?;
+    let max_tlayer_id = if config.single_picture {
+        0
+    } else {
+        params.max_tlayer_id
+    };
+    let order_hint_bits = crate::config::required_order_hint_bits(
+        config.keyint.get(),
+        max_tlayer_id,
+        params.switch_type,
+    );
     Ok(GopPlanner::new(config.keyint, mini_gop_size)
         .with_ref_slots(slots)
+        .with_order_hint_bits(order_hint_bits)
         .with_intra_only(params.intra_only)
         .with_open_loop_key(params.open_loop_key)
         .with_switch_frames(params.switch_frames, switch_kind)
         .with_implicit_output(params.implicit_output)
         .with_sef_repeat(params.sef_repeat)
-        .with_max_tlayer_id(params.max_tlayer_id))
+        .with_max_tlayer_id(max_tlayer_id))
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {

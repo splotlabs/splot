@@ -396,6 +396,14 @@ impl IntraFrameCoder {
                 seq_lcr_id: LcrId::from_bits(u8::from(preset.layer_records > 0)),
                 profile: config.profile,
                 num_ref_frames: (preset.num_ref_frames > 0).then_some(preset.num_ref_frames),
+                order_hint_bits: {
+                    let bits = crate::config::required_order_hint_bits(
+                        config.keyint.get(),
+                        preset.max_tlayer_id,
+                        preset.switch_type,
+                    );
+                    (bits != 8).then_some(bits)
+                },
                 explicit_ref_frame_map: preset.explicit_refs > 0,
                 seq_tiles: match config.tiles {
                     TileLayout::Uniform {
@@ -420,6 +428,7 @@ impl IntraFrameCoder {
             let tools = &mut params.tools;
             tools.single_picture = true;
             tools.max_tlayer_id = splot_core::types::TemporalLayerId::from_bits(0);
+            tools.order_hint_bits = None;
             tools.seq_lcr_id = LcrId::from_bits(0);
             tools.implicit_output = false;
             tools.extended_sdp = false;
@@ -591,7 +600,7 @@ impl FrameCoder for IntraFrameCoder {
         &mut self,
         slot: u32,
         order_hint: Option<u32>,
-        leading: bool,
+        (leading, opens_temporal_unit): (bool, bool),
         display_index: u64,
     ) -> Result<Vec<u8>> {
         let seed = self.grain_active.then(|| {
@@ -609,7 +618,13 @@ impl FrameCoder for IntraFrameCoder {
             &self.view,
             slot,
             order_hint,
-            (seed, self.multi_frame_header, leading, &metadata),
+            (
+                seed,
+                self.multi_frame_header,
+                leading,
+                opens_temporal_unit,
+                &metadata,
+            ),
             tlayer,
         )?;
         unit.extend(self.slot_hash.get(slot as usize).into_iter().flatten());

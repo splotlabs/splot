@@ -409,7 +409,7 @@ fn facade_saves_the_ccso_parameters_of_each_slot() {
                     ..
                 } => {
                     coder
-                        .show_existing_frame(slot, None, false, display_index)
+                        .show_existing_frame(slot, None, (false, true), display_index)
                         .unwrap();
                     assert_eq!(saved(&coder), before, "show-existing slot {slot}");
                     cases[3] += 1;
