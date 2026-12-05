@@ -7,8 +7,7 @@
 
 use fearless_simd::{
     Level, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdIntWiden as _,
-    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, f64x4, f64x8, u16x8, u32x8, u32x16,
-    u64x4, u64x8,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, f64x4, u16x8, u32x8, u32x16, u64x4,
 };
 
 use super::{fresh_lanes, last_group, load_u16_as_u32, store_last};
@@ -51,31 +50,28 @@ pub(crate) fn weights_scalar(
     }
 }
 
-/// [`weights_scalar`] with the products in sixteen `u64` lanes and their
-/// quotients in `f64` lanes; the table lookups go one lane at a time.
-///
-/// A product below `2^53` converts exactly, and a larger one is far above
-/// `STEPS * decay` and still converts above it. The correctly rounded
-/// quotient of an integer below `2^53` by `decay < 2^32` truncates to the
-/// integer quotient whenever that is below 64: the quotient is at least
-/// `2^-32` below the next integer, far more than the half unit of `f64`
-/// below 64.
+/// [`weights_scalar`] with the products in sixteen `u64` lanes; the
+/// quotients and the table lookups go one lane at a time.
 pub(crate) fn weights_simd(
     errors: &[u32; QUADRANTS],
     distances: &[u32; QUADRANTS],
     decay: u32,
     out: &mut [u32; QUADRANTS],
 ) {
-    let decay = f64::from(decay.max(1));
+    let decay = u64::from(decay.max(1));
+    let last = STEPS * decay;
     dispatch!(Level::baseline(), simd => {
         let e = u32x16::load_array_ref(simd, errors);
         let d = u32x16::load_array_ref(simd, distances);
         let (lo, hi) = e.widening_mul(d);
-        let index = |products: u64x8<_>| {
-            u64x8::truncate_from((f64x8::float_from(products) / decay).min(STEPS as f64))
-        };
-        let indices = index(lo).narrow(index(hi));
-        for (out, &at) in out.iter_mut().zip(indices.as_slice()) {
+        let products = [*lo, *hi];
+        for (q, out) in out.iter_mut().enumerate() {
+            let product = products[q / LANES][q % LANES];
+            let at = if product >= last {
+                STEPS
+            } else {
+                product / decay
+            };
             *out = WEIGHTS[at as usize];
         }
     });
