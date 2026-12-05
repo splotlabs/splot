@@ -305,6 +305,7 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
     let payload = parse_annex_b_obus_partial(&obu).obus[0].payload;
     for cut in 1..payload.len().min(8) {
         let mut reader = BitReader::new(&payload[..cut], ByteOffset::new(0));
+        assert!(reader.read_flag().unwrap());
         if let Ok(prefix) =
             parse_frame_header_prefix(&mut reader, ObuType::RegularTileGroup, Some(true))
         {
@@ -366,5 +367,68 @@ fn inter_frame_drops_references_outside_scale_bounds() {
             },
         )
         .is_err()
+    );
+}
+
+#[test]
+fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
+    let seq = build_encoder_sequence_header(&seq_params(
+        160,
+        160,
+        EncoderToolFlags {
+            explicit_ref_frame_map: true,
+            ..EncoderToolFlags::default()
+        },
+    ))
+    .unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let mut slots = TestSlots::new();
+    slots.set(0, crate::headers::frame::RESTRICTED_ORDER_HINT, 80, 80, 0);
+    slots.set(1, 1, 160, 160, 1);
+    let refs = slots.view();
+    let restricted_hdr = build_inter_frame_header(
+        &view,
+        &refs,
+        &InterFrameParams {
+            base_q_idx: 80,
+            order_hint: 2,
+            refresh_frame_flags: 4,
+            show_frame: true,
+            explicit_refs: Some(2),
+            tx: KeyFrameTxParams {
+                frame_size: Some(FrameSize::new(80, 80)),
+                ..KeyFrameTxParams::default()
+            },
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(restricted_hdr.core.frame_size, Some(FrameSize::new(80, 80)));
+
+    let mut normal_slots = TestSlots::new();
+    normal_slots.set(0, 0, 80, 80, 0);
+    normal_slots.set(1, 1, 160, 160, 1);
+    let normal_refs = normal_slots.view();
+    let normal_hdr = build_inter_frame_header(
+        &view,
+        &normal_refs,
+        &InterFrameParams {
+            base_q_idx: 80,
+            order_hint: 2,
+            refresh_frame_flags: 4,
+            show_frame: true,
+            explicit_refs: Some(2),
+            tx: KeyFrameTxParams {
+                frame_size: Some(FrameSize::new(80, 80)),
+                ..KeyFrameTxParams::default()
+            },
+            ..InterFrameParams::default()
+        },
+    )
+    .unwrap();
+    let size_bits = u64::from(view.frame_width_bits + view.frame_height_bits);
+    assert_eq!(
+        restricted_hdr.bits.num_frame_header_bits() - normal_hdr.bits.num_frame_header_bits(),
+        size_bits
     );
 }

@@ -681,9 +681,27 @@ impl Encoder {
                                 let prev = self.last_coded.as_ref().ok_or(Error::Unsupported {
                                     what: "a show-existing frame without its source frame",
                                 })?;
+                                let (resized_prev, resized_orig) = if let Some((w, h)) = self
+                                    .config
+                                    .scheduled_dimensions(display_index)
+                                    .filter(|&dims| dims != (self.config.width, self.config.height))
+                                {
+                                    (
+                                        Some(prev.resized_to(w, h, &self.config)?),
+                                        self.last_coded_original
+                                            .as_ref()
+                                            .map(|orig| orig.resized_to(w, h, &self.config))
+                                            .transpose()?,
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                                let grain_prev = resized_prev.as_ref().unwrap_or(prev);
+                                let grain_orig =
+                                    resized_orig.as_ref().or(self.last_coded_original.as_ref());
                                 self.coder.start_grain_wave();
                                 self.coder.prepare_sef_grain(
-                                    GrainInput::new(prev, self.last_coded_original.as_ref()),
+                                    GrainInput::new(grain_prev, grain_orig),
                                     slot,
                                     leading,
                                 )?;
@@ -788,11 +806,16 @@ impl Encoder {
             self.cancel.check()?;
         }
         let mut costs = std::collections::BTreeMap::new();
+        let max_size = (self.config.width, self.config.height);
         self.window = plan
             .iter()
             .zip(model)
             .map(|(frame, model)| {
-                if !model.block_costs.is_empty() {
+                let scaled = self
+                    .config
+                    .scheduled_dimensions(frame.display_index)
+                    .is_some_and(|dims| dims != max_size);
+                if !scaled && !model.block_costs.is_empty() {
                     costs.insert(frame.display_index, model.block_costs);
                 }
                 FramePlanInfo {
@@ -802,7 +825,7 @@ impl Encoder {
                     layer: frame.layer,
                     complexity: model.complexity,
                     min_complexity: model.min_complexity,
-                    qindex_offset: model.qindex_offset
+                    qindex_offset: if scaled { 0 } else { model.qindex_offset }
                         - if frame.frame_type == FrameType::Key {
                             self.key_boost
                         } else {
@@ -939,8 +962,9 @@ impl Encoder {
             if originals.is_empty() {
                 return None;
             }
-            usize::try_from(display_index - first)
-                .ok()
+            display_index
+                .checked_sub(first)
+                .and_then(|delta| usize::try_from(delta).ok())
                 .and_then(|index| originals.get(index))
         };
         let wave = gop::waves(steps.get(*position..).unwrap_or(&[]))
@@ -957,13 +981,33 @@ impl Encoder {
         let wave_resized = if self.config.resize_schedule.is_empty() {
             crate::resize::WaveResized::default()
         } else {
+            let last_coded = self.last_coded.as_ref();
+            let last_coded_original = self.last_coded_original.as_ref();
+            let sef_source = |display_index: u64| {
+                source(display_index).or_else(|err| {
+                    if display_index + 1 == first
+                        && let Some(prev) = last_coded
+                    {
+                        Ok(prev)
+                    } else {
+                        Err(err)
+                    }
+                })
+            };
+            let sef_original = |display_index: u64| {
+                original(display_index).or_else(|| {
+                    (display_index + 1 == first)
+                        .then_some(last_coded_original)
+                        .flatten()
+                })
+            };
             crate::resize::WaveResized::build(
                 &self.config,
                 wave,
                 &planned,
                 &mut filtered,
-                source,
-                original,
+                sef_source,
+                sef_original,
             )?
         };
         let raw_source = |display_index: u64| -> Result<&SourceFrame> {

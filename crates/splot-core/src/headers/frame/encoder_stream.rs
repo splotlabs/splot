@@ -594,7 +594,22 @@ impl FrameTiles {
     /// # Errors
     /// Returns the [`WriteError`] of a layout that `tile_params()` does not code.
     pub fn check(&self, seq: &CoreSeqView) -> Result<(), WriteError> {
-        let frame_size = FrameSize::new(seq.max_frame_width, seq.max_frame_height);
+        self.check_for_size(
+            seq,
+            FrameSize::new(seq.max_frame_width, seq.max_frame_height),
+        )
+    }
+
+    /// Checks whether this tile layout can be written for `frame_size` in `seq`.
+    ///
+    /// # Errors
+    /// Returns [`WriteError`] if `tile_params()` cannot represent this tile
+    /// layout at `frame_size` for either intra or inter superblock sizes.
+    pub fn check_for_size(
+        &self,
+        seq: &CoreSeqView,
+        frame_size: FrameSize,
+    ) -> Result<(), WriteError> {
         for frame_is_intra in [true, false] {
             let sb_size = seq.tile.frame_sb_size(frame_is_intra);
             write_frame_tile_params(&mut BitWriter::new(), seq, self, sb_size, frame_size)?;

@@ -336,6 +336,26 @@ fn resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
 }
 
 #[test]
+fn resize_schedule_with_denoise_and_deferred_sef_grain_update_decodes_cleanly() {
+    let mut cfg = Config::new(160, 144);
+    cfg.preset = Preset::new(8).unwrap();
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    cfg.denoise_noise_level = 10;
+    cfg.film_grain_update = true;
+    cfg.resize_schedule = vec![16];
+    cfg.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "2".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "2".to_owned()),
+        ("max_tlayer_id".to_owned(), "1".to_owned()),
+        ("implicit_output".to_owned(), "false".to_owned()),
+    ];
+    let frames = moving_frames(&cfg, 3);
+    let annexb: Vec<u8> = encode_units(&cfg, frames).concat();
+    let decoded = decode(&annexb);
+    assert_eq!(decoded.len(), 3 * (80 * 72 + 2 * 40 * 36));
+}
+
+#[test]
 #[ignore = "requires SPLOT_AVM_DECODER"]
 fn resize_schedule_matches_avm_decoder_bit_for_bit() {
     let Some(avmdec) = avm_decoder() else {

@@ -348,7 +348,7 @@ fn build_switch_frame_header(
             .filter(|&slot| {
                 valid.get(slot as usize) == Some(&true)
                     && ids.and_then(|ids| ids.get(slot as usize)) == Some(&Some(id))
-                    && ref_dims(refs, slot).is_none_or(|(w, h)| ref_scale_valid(frame_size, w, h))
+                    && ref_dims(refs, slot).is_some_and(|(w, h)| ref_scale_valid(frame_size, w, h))
             })
             .collect();
         ras_map.as_slice()
@@ -492,7 +492,13 @@ fn write_frame_size_with_refs(
 ) -> Result<(), EncoderHeaderError> {
     let mut found = false;
     for &slot in size_refs {
-        let matches = ref_dims(refs, slot) == Some((frame_size.width, frame_size.height));
+        let restricted = refs
+            .ref_order_hint
+            .and_then(|hints| hints.get(slot as usize))
+            .copied()
+            == Some(RESTRICTED_ORDER_HINT);
+        let matches =
+            !restricted && ref_dims(refs, slot) == Some((frame_size.width, frame_size.height));
         w.write_flag(matches)?;
         if matches {
             found = true;

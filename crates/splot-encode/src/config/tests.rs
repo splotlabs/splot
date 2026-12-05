@@ -341,4 +341,23 @@ fn resize_schedule_validates_bounds_and_incompatibilities() {
             what: "resize_schedule"
         })
     ));
+
+    let mut clamped_uniform_tiles = Config::new(128, 128);
+    clamped_uniform_tiles.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    clamped_uniform_tiles.resize_schedule = vec![8, 16];
+    assert!(crate::Encoder::new(clamped_uniform_tiles).is_ok());
+
+    let mut small_level = Config::new(24, 24);
+    small_level.level = Some(LevelIdx::from_bits(0));
+    assert!(crate::Encoder::new(small_level.clone()).is_ok());
+    small_level.resize_schedule = vec![8, 16];
+    assert!(matches!(
+        crate::Encoder::new(small_level.clone()),
+        Err(Error::InvalidLevel { .. })
+    ));
+    small_level.level = None;
+    assert!(crate::Encoder::new(small_level).is_ok());
 }

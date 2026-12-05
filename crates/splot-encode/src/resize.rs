@@ -104,8 +104,8 @@ pub(crate) fn any_ref_scaled(
     let (Some(size), Some(inter)) = (core.frame_size, core.inter.as_ref()) else {
         return false;
     };
-    inter
-        .ref_frame_idx
+    let count = (inter.num_total_refs.unwrap_or(0) as usize).min(inter.ref_frame_idx.len());
+    inter.ref_frame_idx[..count]
         .iter()
         .any(|&slot| !ref_slot_matches_size(refs, slot, (size.width, size.height)))
 }

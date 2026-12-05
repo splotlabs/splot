@@ -85,6 +85,16 @@ pub(crate) fn frame_tiles(
     tiles
         .check(view)
         .map_err(|_| refused("a layout that tile_params() does not code (§ 5.18.7.3)"))?;
+    for &denominator in &config.resize_schedule {
+        if denominator != 8 {
+            let (w, h) = crate::config::scale_dimensions(config.width, config.height, denominator);
+            tiles
+                .check_for_size(view, FrameSize::new(w, h))
+                .map_err(|_| {
+                    refused("a layout that tile_params() does not code for a scheduled resize")
+                })?;
+        }
+    }
     Ok(tiles)
 }
 
