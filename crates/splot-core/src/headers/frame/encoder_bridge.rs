@@ -19,7 +19,7 @@ use crate::headers::frame::{
 use crate::headers::sequence::MAX_REF_FRAMES;
 use crate::headers::tile_group::RecordedFrameHeaderBits;
 use crate::span::ByteOffset;
-use crate::types::ObuType;
+use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use crate::write::{BitWriter, WriteError};
 
 /// Frame-level parameters of [`build_bridge_frame_header`] (AV2 § 5.18.2).
@@ -76,7 +76,9 @@ impl BridgeFrameParams {
 /// out-of-range `ref_idx`, zero/oversized/out-of-scale `frame_size` (§ 5.18.4.2,
 /// § 6.17.2), invalid `overwrite_refresh_flags` (zero or out of range, § 6.17.2),
 /// non-`None` `film_grain`, `xlayer > 30`, `mlayer > max_mlayer_id`,
-/// `tlayer > max_tlayer_id`, or missing reference quantizer state.
+/// `tlayer > max_tlayer_id`, reference-slot layer dependency violations
+/// (`MLayerDependencyMap` / `TLayerDependencyMap`), or missing reference
+/// quantizer state.
 #[cold]
 #[inline(never)]
 pub fn build_bridge_frame_header(
@@ -105,6 +107,27 @@ pub fn build_bridge_frame_header(
     let Some((ref_w, ref_h)) = ref_dims(refs, params.ref_idx) else {
         return Err(unsupported("invalid bridge reference slot"));
     };
+    let ref_slot = params.ref_idx as usize;
+    if let Some(&ref_mlayer) = refs.ref_mlayer_id.and_then(|layers| layers.get(ref_slot))
+        && !seq
+            .mlayer_dependency_map
+            .depends_on(params.layers.mlayer, EmbeddedLayerId::from_bits(ref_mlayer))
+    {
+        return Err(unsupported(
+            "bridge reference slot violates mlayer_dependency_map",
+        ));
+    }
+    if let Some(&ref_tlayer) = refs.ref_tlayer_id.and_then(|layers| layers.get(ref_slot))
+        && !seq.tlayer_dependency_map.depends_on(
+            params.layers.mlayer,
+            params.layers.tlayer,
+            TemporalLayerId::from_bits(ref_tlayer),
+        )
+    {
+        return Err(unsupported(
+            "bridge reference slot violates tlayer_dependency_map",
+        ));
+    }
     let size = params.frame_size;
     if size.width == 0
         || size.height == 0

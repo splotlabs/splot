@@ -408,6 +408,53 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
     let decoded2 = decode(&annexb2);
     let expected_len2 = frame_bytes(160, 128) + frame_bytes(80, 64) + frame_bytes(40, 32);
     assert_eq!(decoded2.len(), expected_len2);
+
+    let mut both_protected = two_slot_lt.clone();
+    both_protected.resize_schedule = vec![8, 32, 8];
+    let frames3 = moving_frames(&both_protected, 3);
+    let annexb3: Vec<u8> = encode_units(&both_protected, frames3).concat();
+    let decoded3 = decode(&annexb3);
+    let expected_len3 = frame_bytes(160, 128) + frame_bytes(40, 32) + frame_bytes(160, 128);
+    assert_eq!(decoded3.len(), expected_len3);
+
+    let mut tl_cfg = deferred;
+    tl_cfg.resize_schedule = vec![8, 24, 8];
+    let tl_frames = moving_frames(&tl_cfg, 4);
+    let tl_units = encode_units(&tl_cfg, tl_frames);
+    let tl_annexb: Vec<u8> = tl_units.concat();
+    let (tl_bridges, _) = parse_stream_headers(&tl_annexb);
+    assert!(!tl_bridges.is_empty());
+    let mut tl0_sub = Vec::new();
+    for unit in &tl_units {
+        let parsed = parse_annex_b_obus_partial(unit);
+        assert!(parsed.error.is_none());
+        let kept: Vec<_> = parsed
+            .obus
+            .iter()
+            .filter(|obu| obu.header.temporal_layer_id.get() == 0)
+            .collect();
+        let has_frame = kept.iter().any(|obu| {
+            let t = obu.header.obu_type;
+            t.is_tile_group() || t.is_tip_frame() || t.is_sef()
+        });
+        let has_bridge = kept
+            .iter()
+            .any(|obu| obu.header.obu_type == ObuType::BridgeFrame);
+        assert!(
+            !has_bridge || has_frame,
+            "TL0 sub-bitstream must not keep a bridge in a TU without an output frame"
+        );
+        if has_frame {
+            let mut w = splot_core::write::BitWriter::new();
+            for obu in kept {
+                splot_core::write::write_annexb_obu(&mut w, &obu.header, obu.payload).unwrap();
+            }
+            tl0_sub.extend_from_slice(&w.into_bytes());
+        }
+    }
+    assert!(!decode(&tl_annexb).is_empty());
+    let tl0_decoded = decode(&tl0_sub);
+    assert_eq!(tl0_decoded.len(), 3 * frame_bytes(160, 128));
 }
 
 #[test]
@@ -492,7 +539,7 @@ fn bridge_frames_count_against_level_frame_header_rate() {
     assert!(Encoder::new(cfg.clone()).is_ok());
 
     cfg.bridge_frames = true;
-    let err = Encoder::new(cfg).unwrap_err();
+    let err = Encoder::new(cfg.clone()).unwrap_err();
     assert!(
         matches!(
             err,
@@ -505,4 +552,24 @@ fn bridge_frames_count_against_level_frame_header_rate() {
         ),
         "unexpected error: {err:?}"
     );
+
+    let mut rounded = cfg.clone();
+    rounded.resize_schedule = vec![9, 18];
+    let err_rounded = Encoder::new(rounded).unwrap_err();
+    assert!(
+        matches!(
+            err_rounded,
+            crate::Error::LevelExceeded {
+                limit: "NumFrameHeadersPerSec",
+                value: 300,
+                max: 150,
+                ..
+            }
+        ),
+        "unexpected error: {err_rounded:?}"
+    );
+
+    let mut key_only = cfg;
+    key_only.keyint = core::num::NonZeroU32::new(1).unwrap();
+    assert!(Encoder::new(key_only).is_ok());
 }

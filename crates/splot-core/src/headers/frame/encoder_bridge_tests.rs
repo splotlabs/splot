@@ -342,6 +342,16 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
     bad_mlayer.layers.mlayer = EmbeddedLayerId::from_bits(1);
     assert!(build_bridge_frame_header(&view, &refs, &bad_mlayer).is_err());
 
+    let (_, tl_view) = test_seq_with_tlayer(320, 200, 8, false, 0, 1);
+    let mut tl_refs = slots.view();
+    let tl1_slots = [1u8; 8];
+    tl_refs.ref_tlayer_id = Some(&tl1_slots);
+    let tl0_on_tl1 = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
+    assert!(build_bridge_frame_header(&tl_view, &tl_refs, &tl0_on_tl1).is_err());
+    let mut tl1_on_tl1 = tl0_on_tl1;
+    tl1_on_tl1.layers.tlayer = TemporalLayerId::from_bits(1);
+    assert!(build_bridge_frame_header(&tl_view, &tl_refs, &tl1_on_tl1).is_ok());
+
     let sp_params = EncoderStreamParams {
         width: 320,
         height: 200,

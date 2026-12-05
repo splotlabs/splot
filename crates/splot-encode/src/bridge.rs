@@ -55,25 +55,43 @@ pub(crate) fn protected_sef_slots(
 }
 
 /// Upper bound on `OBU_BRIDGE_FRAME` headers emitted per coded frame for
-/// `schedule` under `Config::bridge_frames` (used by Annex A.4 header-rate
-/// admission).
+/// `schedule` at `(width, height)` under `Config::bridge_frames` (used by
+/// Annex A.4 header-rate admission).
 #[cold]
 #[inline(never)]
-pub(crate) fn max_bridges_per_frame(schedule: &[u8]) -> u32 {
-    let (Some(&min_d), Some(&max_d)) = (schedule.iter().min(), schedule.iter().max()) else {
-        return 0;
-    };
-    if min_d == 0 || max_d <= min_d {
+pub(crate) fn max_bridges_per_frame(width: u32, height: u32, schedule: &[u8]) -> u32 {
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    for &denominator in schedule {
+        if denominator == 0 {
+            continue;
+        }
+        let (w, h) = crate::config::scale_dimensions(width, height, denominator);
+        max_w = max_w.max(w);
+        max_h = max_h.max(h);
+    }
+    if max_w == 0 || max_h == 0 {
         return 0;
     }
-    let mut steps = 0u32;
-    let mut cur = u32::from(min_d);
-    let target = u32::from(max_d);
-    while cur < target {
-        cur = cur.saturating_mul(2);
-        steps += 1;
-    }
-    steps
+    schedule
+        .iter()
+        .filter(|&&denominator| denominator != 0)
+        .map(|&denominator| {
+            let (target_w, target_h) = crate::config::scale_dimensions(width, height, denominator);
+            let (mut cur_w, mut cur_h, mut steps) = (max_w, max_h, 0u32);
+            loop {
+                let next_w = cur_w.div_ceil(2).max(target_w).min(cur_w);
+                let next_h = cur_h.div_ceil(2).max(target_h).min(cur_h);
+                if next_w == cur_w && next_h == cur_h {
+                    break steps;
+                }
+                cur_w = next_w;
+                cur_h = next_h;
+                steps += 1;
+            }
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 struct BridgeSource {
@@ -81,6 +99,12 @@ struct BridgeSource {
     width: u32,
     height: u32,
     overwrite_dst: Option<u32>,
+}
+
+enum BridgeAction {
+    None,
+    Bridge(BridgeSource),
+    IntraOnlyFallback,
 }
 
 /// Emits zero or more chained `OBU_BRIDGE_FRAME`s (each shrinking at most 2x
@@ -104,21 +128,27 @@ pub(crate) fn emit_bridges_for_frame(
         return Ok(Vec::new());
     }
 
-    let Some(BridgeSource {
+    let BridgeSource {
         slot: mut cur_slot,
         width: mut cur_w,
         height: mut cur_h,
         mut overwrite_dst,
-    }) = select_bridge_source(
+    } = match select_bridge_source(
         &coder.references.header_view(),
         (plan.mlayer, plan.tlayer),
         target,
         protected_sef,
-    )?
-    else {
-        return Ok(Vec::new());
+    ) {
+        BridgeAction::None => return Ok(Vec::new()),
+        BridgeAction::IntraOnlyFallback => {
+            plan.intra_only = true;
+            plan.primary_slot = None;
+            return Ok(Vec::new());
+        }
+        BridgeAction::Bridge(source) => source,
     };
 
+    let bridge_tlayer = plan.tlayer;
     let mut out = Vec::new();
     while cur_w > target.width || cur_h > target.height {
         let next_w = cur_w.div_ceil(2).max(target.width).min(cur_w);
@@ -126,10 +156,6 @@ pub(crate) fn emit_bridges_for_frame(
         if next_w == cur_w && next_h == cur_h {
             break;
         }
-        let bridge_tlayer = coder
-            .references
-            .slot_tlayer_id(cur_slot)
-            .unwrap_or(TemporalLayerId::BASE);
         let params = BridgeFrameParams {
             ref_idx: cur_slot,
             overwrite_refresh_flags: overwrite_dst.map(|dst| 1u32 << dst),
@@ -188,9 +214,10 @@ pub(crate) fn emit_bridges_for_frame(
     Ok(out)
 }
 
-/// Chooses the reference slot and optional destination slot to bridge down
-/// toward `target`, or `None` when the newest eligible reference already fits
-/// within `target` (upscaling or same-size).
+/// Chooses the bridge action for `target`: no bridge when an eligible reference
+/// already fits, a bridge source (with optional overwrite destination), or an
+/// intra-only fallback when every reference slot is protected and none fits
+/// within the § 6.17.2 scaling bounds.
 #[cold]
 #[inline(never)]
 fn select_bridge_source(
@@ -198,7 +225,7 @@ fn select_bridge_source(
     (mlayer, max_tlayer): (EmbeddedLayerId, TemporalLayerId),
     target: FrameSize,
     protected_sef: u32,
-) -> Result<Option<BridgeSource>> {
+) -> BridgeAction {
     let (Some(valid), Some(widths), Some(heights), Some(hints), Some(counters)) = (
         refs.ref_valid,
         refs.ref_frame_width,
@@ -206,7 +233,7 @@ fn select_bridge_source(
         refs.ref_order_hint,
         refs.ref_counter,
     ) else {
-        return Ok(None);
+        return BridgeAction::None;
     };
     let count = valid.len();
 
@@ -234,11 +261,12 @@ fn select_bridge_source(
         {
             continue;
         }
-        if refs
+        let slot_tlayer = refs
             .ref_tlayer_id
             .and_then(|layers| layers.get(slot))
-            .is_some_and(|&t| t > max_tlayer.get())
-        {
+            .copied()
+            .unwrap_or(0);
+        if slot_tlayer > max_tlayer.get() {
             continue;
         }
         let (Some(&w), Some(&h)) = (widths.get(slot), heights.get(slot)) else {
@@ -261,7 +289,8 @@ fn select_bridge_source(
         if w <= target.width && h <= target.height {
             continue;
         }
-        let is_protected = (protected_sef >> slot) & 1 != 0
+        let is_protected = slot_tlayer < max_tlayer.get()
+            || (protected_sef >> slot) & 1 != 0
             || refs
                 .ref_implicit_output_frame
                 .and_then(|flags| flags.get(slot))
@@ -284,37 +313,35 @@ fn select_bridge_source(
         && w <= target.width
         && h <= target.height
     {
-        return Ok(None);
+        return BridgeAction::None;
     }
 
     if let Some((_, slot, width, height)) = newest_unprotected_larger {
-        return Ok(Some(BridgeSource {
+        return BridgeAction::Bridge(BridgeSource {
             slot,
             width,
             height,
             overwrite_dst: None,
-        }));
+        });
     }
 
     if !has_scale_valid_ref {
         if let (Some((_, slot, width, height)), Some(dst)) =
             (newest_protected_larger, first_free_slot)
         {
-            return Ok(Some(BridgeSource {
+            return BridgeAction::Bridge(BridgeSource {
                 slot,
                 width,
                 height,
                 overwrite_dst: Some(dst),
-            }));
+            });
         }
         if newest_protected_larger.is_some() {
-            return Err(Error::Unsupported {
-                what: "no unprotected or free reference slot available for bridge frame",
-            });
+            return BridgeAction::IntraOnlyFallback;
         }
     }
 
-    Ok(None)
+    BridgeAction::None
 }
 
 #[cfg(test)]
