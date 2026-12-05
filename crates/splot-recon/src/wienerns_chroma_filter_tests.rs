@@ -1327,103 +1327,39 @@ fn check_downsample_luma_oracle(backend: splot_core::simd::SimdBackend) {
                         actual8, expected8,
                         "8-bit sub=({sub_x},{sub_y}) w={width} x={x} start={luma_start_x} end={luma_end_x} f={filter_index}"
                     );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn wiener_ns_chroma_luma_plane_matches_scalar_get_luma_sample() {
-    let mut state = 0x243f_6a88_85a3_08d3u64;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    let max_sample = BitDepth::Ten.max_sample();
-    for (sub_x, sub_y) in [(0u8, 0u8), (1, 0), (0, 1), (1, 1)] {
-        for width in [0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33] {
-            for height in [0usize, 1, 3] {
-                let luma_w = (width.max(1) << sub_x) + 1;
-                let luma_h = (height.max(1) << sub_y) + 2;
-                let mi_rows_full = luma_h.div_ceil(MI_SIZE).max(1);
-                let luma_h = luma_h.max(mi_rows_full * MI_SIZE);
-                for extra_stride in [0usize, 5] {
-                    let stride = luma_w + extra_stride;
-                    let mut luma = vec![u16::MAX; stride * luma_h];
-                    for y in 0..luma_h {
-                        for x in 0..luma_w {
-                            luma[y * stride + x] = (next() % 1024) as u16;
-                        }
-                    }
-                    let clip_cases = [
-                        (luma_w - 1, mi_rows_full),
-                        ((luma_w / 2).max(usize::from(sub_x)), 1),
-                    ];
-                    for (luma_end_x, mi_rows) in clip_cases {
-                        for filter_index in 0..=3u8 {
-                            let actual = wiener_ns_chroma_luma_plane(
-                                (&luma, stride),
-                                (width, height),
-                                (sub_x, sub_y),
-                                filter_index,
-                                (luma_end_x, mi_rows),
-                                max_sample,
-                            )
-                            .unwrap();
-                            let context = ChromaFilterContext {
-                                sample_count: 0,
-                                luma_start_x: 0,
-                                luma_last_x: (luma_end_x - usize::from(sub_x)) as isize,
-                                luma_last_y: (mi_rows * MI_SIZE - 1 - usize::from(sub_y)) as isize,
-                                subsampling_x: sub_x,
-                                subsampling_y: sub_y,
-                                cfl_ds_filter_index: usize::from(filter_index % 3),
-                            };
-                            let mut source =
-                                |x: isize, y: isize| luma[y as usize * stride + x as usize];
-                            let mut expected = Vec::with_capacity(width * height);
-                            for y in 0..height {
-                                for x in 0..width {
-                                    expected.push(
-                                        get_luma_sample::<u16, _>(
-                                            &context,
-                                            x as isize,
-                                            y as isize,
-                                            max_sample,
-                                            &mut source,
-                                        )
-                                        .unwrap(),
-                                    );
-                                }
-                            }
-                            assert_eq!(
-                                actual, expected,
-                                "sub=({sub_x},{sub_y}) w={width} h={height} stride={stride} end={luma_end_x} mi={mi_rows} f={filter_index}"
+                    let window10 = params10.luma_window();
+                    let ds10 = wiener_ns_chroma_luma_window_with(
+                        backend,
+                        &window10,
+                        &luma_rows,
+                        &mut scratch,
+                    )
+                    .unwrap();
+                    let ctx = luma_context(&window10).unwrap();
+                    let mut luma_oracle = luma_at;
+                    let mut expected_ds = Vec::with_capacity(padded_w * padded_h);
+                    for row in 0..padded_h {
+                        for col in 0..padded_w {
+                            expected_ds.push(
+                                get_luma_sample::<u16, _>(
+                                    &ctx,
+                                    origin_cx + col as isize,
+                                    origin_cy + row as isize,
+                                    BitDepth::Ten.max_sample(),
+                                    &mut luma_oracle,
+                                )
+                                .unwrap(),
                             );
                         }
                     }
+                    assert_eq!(
+                        ds10, expected_ds,
+                        "luma_window 10-bit sub=({sub_x},{sub_y}) w={width} x={x} start={luma_start_x} end={luma_end_x} f={filter_index}"
+                    );
                 }
             }
         }
     }
-    let mut bad = vec![0u16; 16 * 8];
-    bad[5] = max_sample + 1;
-    assert_eq!(
-        wiener_ns_chroma_luma_plane((&bad, 16), (8, 4), (1, 1), 0, (15, 2), max_sample),
-        Err(ReconError::WienerNsFilterSourceSampleOutOfRange {
-            x: 5,
-            y: 0,
-            value: max_sample + 1,
-            max: max_sample,
-        })
-    );
-    assert!(matches!(
-        wiener_ns_chroma_luma_plane((&bad[..4], 4), (8, 4), (1, 1), 0, (15, 2), max_sample),
-        Err(ReconError::LoopRestorationSourceInvalidBounds { .. })
-    ));
 }
 
 #[test]
@@ -1434,11 +1370,8 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
         .expect("supported host baseline")
         .backend();
     let luma: Vec<u16> = (0..64).map(|i| (i * 13) % 1024).collect();
-    let rows = StridedSource {
-        samples: &luma,
-        stride: 16,
-        width: 16,
-    };
+    let luma_rows = rows(&luma, 16);
+    let source = (PaddedRows::table(&luma_rows, 0), 16);
     let reversed = ChromaFilterContext {
         sample_count: 0,
         luma_start_x: 6,
@@ -1450,7 +1383,7 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
     };
     let mut out = vec![0u16; 12];
     assert!(matches!(
-        downsample_luma_window(backend, &mut out, 6, rows, (0, 0), &reversed),
+        downsample_luma_window(backend, &mut out, 6, source, (0, 0), &reversed),
         Err(ReconError::LoopRestorationSourceInvalidBounds { .. })
     ));
     let right_of_window = ChromaFilterContext {
@@ -1458,7 +1391,7 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
         luma_last_x: 14,
         ..reversed
     };
-    downsample_luma_window(backend, &mut out, 6, rows, (0, 0), &right_of_window).unwrap();
+    downsample_luma_window(backend, &mut out, 6, source, (0, 0), &right_of_window).unwrap();
     assert_eq!(out[..6], [luma[12]; 6]);
     assert_eq!(out[6..], [luma[16 + 12]; 6]);
 
@@ -1468,7 +1401,7 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
         ..reversed
     };
     assert!(matches!(
-        downsample_luma_window(backend, &mut out, 6, rows, (4, 0), &left_of_window),
+        downsample_luma_window(backend, &mut out, 6, source, (4, 0), &left_of_window),
         Err(ReconError::ArithmeticOverflow { .. })
     ));
     let inside_left = ChromaFilterContext {
@@ -1476,7 +1409,7 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
         luma_last_x: 0,
         ..reversed
     };
-    downsample_luma_window(backend, &mut out, 6, rows, (0, 0), &inside_left).unwrap();
+    downsample_luma_window(backend, &mut out, 6, source, (0, 0), &inside_left).unwrap();
     assert_eq!(out[..6], [luma[0]; 6]);
     assert_eq!(out[6..], [luma[16]; 6]);
     let odd_single = ChromaFilterContext {
@@ -1484,7 +1417,7 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
         luma_last_x: 1,
         ..reversed
     };
-    downsample_luma_window(backend, &mut out, 6, rows, (0, 0), &odd_single).unwrap();
+    downsample_luma_window(backend, &mut out, 6, source, (0, 0), &odd_single).unwrap();
     assert_eq!(out[..6], [luma[1]; 6]);
     assert_eq!(out[6..], [luma[16 + 1]; 6]);
 
@@ -1498,9 +1431,38 @@ fn downsample_luma_window_rejects_reversed_bounds_and_handles_disjoint_clip_span
         cfl_ds_filter_index: 0,
     };
     let mut padded_out = vec![0u16; 25];
-    downsample_luma_window(backend, &mut padded_out, 5, rows, (-2, 0), &huge_right).unwrap();
+    downsample_luma_window(backend, &mut padded_out, 5, source, (-2, 0), &huge_right).unwrap();
     assert_eq!(
         padded_out[..5],
         [luma[2], luma[2], luma[2], luma[3], luma[4]]
     );
+}
+
+#[test]
+fn chroma_luma_window_saturates_extreme_luma_bounds() {
+    let backend = crate::auto_backend().expect("host SIMD backend");
+    let width = 4;
+    let height = 4;
+    let stride = width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
+    let rows_count = height + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
+    let luma = vec![42u16; stride * rows_count];
+    let luma_rows = rows(&luma, stride);
+    let window = WienerNsChromaLumaWindow {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        bit_depth: BitDepth::Ten,
+        subsampling_x: 0,
+        subsampling_y: 0,
+        luma_start_x: 0,
+        luma_end_x: isize::MAX as usize,
+        mi_rows: 4,
+        cfl_ds_filter_index: 0,
+    };
+    let mut scratch = WienerNsChromaScratch::default();
+    let out = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, &mut scratch)
+        .expect("extreme luma_end_x must saturate without overflowing");
+    assert_eq!(out.len(), stride * rows_count);
+    assert!(out.iter().all(|&sample| sample == 42));
 }
