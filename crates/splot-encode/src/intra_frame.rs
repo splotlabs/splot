@@ -7,10 +7,12 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::frame::{
     CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
-    FrameHeaderCore, FrameSize, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles,
-    TipGlobalMv, build_encoder_sequence_header,
+    FrameSize, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
+    build_encoder_sequence_header,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
@@ -34,7 +36,7 @@ pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 pub(crate) use crate::frame::visible_planes;
-use crate::gop::{self, GopFrame};
+use crate::gop::{self, GopFrame, TipFrameChoice};
 use crate::grain;
 use crate::intrabc::BvSearch;
 use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, parity_moves, rdoq};
@@ -71,7 +73,7 @@ const DEADZONE_ROUNDING_Q8: u32 = 96;
 /// Codes key frames and inter frames.
 pub(crate) struct IntraFrameCoder {
     params: EncoderStreamParams,
-    sequence: SequenceHeader,
+    pub(crate) sequence: SequenceHeader,
     pub(crate) view: CoreSeqView,
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
@@ -295,7 +297,9 @@ impl IntraFrameCoder {
                     && preset.tip_output > 0
                     && preset.df_sub_pu
                     && preset.tip_explicit_qp,
-                tip_hole_fill: preset.tip > 0 && preset.mv_prediction && preset.tip_hole_fill,
+                tip_hole_fill: preset.tip > 0
+                    && preset.mv_prediction
+                    && (preset.tip_hole_fill || preset.tip_hole_fill_choose),
                 opfl_refine: preset.opfl,
                 refinemv: preset.refinemv,
                 tip_refinemv: preset.tip > 0 && preset.mv_prediction && preset.tip_refinemv,
@@ -798,68 +802,9 @@ impl IntraFrameCoder {
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
     }
 
-    /// The `tip_global_wtd_index` whose TIP prediction of `source` has the
-    /// least luma SSE over every other in-frame 64x64 block (a checkerboard)
-    /// of the frame `core`, a `TIP_FRAME_AS_REF` frame; ties keep the lower
-    /// index.
+    #[cfg(test)]
     fn tip_weight(&self, source: &SourceFrame, core: &FrameHeaderCore) -> Result<u8> {
-        const PROBE4: usize = 16;
-        let initial = self
-            .references
-            .frame_start(core)
-            .map_err(coding("initial CDFs"))?;
-        let mut totals = [0u64; 8];
-        let mut padded = None;
-        for tile in 0..tile_count(core) {
-            let mut writer = KeyFrameTileWriter::with_start(
-                &self.sequence,
-                core,
-                &self.references,
-                &initial,
-                tile,
-            )
-            .map_err(coding("tile setup"))?;
-            let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-            let sb4 = writer.syntax().superblock_size4();
-            let padded = padded.get_or_insert_with(|| {
-                PaddedSource::new(
-                    source,
-                    self.chroma,
-                    mi_cols * 4 + sb4 * 4,
-                    mi_rows * 4 + sb4 * 4,
-                )
-            });
-            writer
-                .probe_superblocks(|syntax, root| {
-                    let nodes = if sb4 > PROBE4 {
-                        syntax.children(root, Partition::Split)?
-                    } else {
-                        vec![root]
-                    };
-                    for node in nodes {
-                        let (row4, col4) = (node.row4(), node.col4());
-                        let full = row4 + PROBE4 <= mi_rows && col4 + PROBE4 <= mi_cols;
-                        if !full || (row4 / PROBE4 + col4 / PROBE4) % 2 == 1 {
-                            continue;
-                        }
-                        let leaf = syntax.leaf(node)?;
-                        if !syntax.tip_allowed(&leaf)? {
-                            continue;
-                        }
-                        for (weight, total) in (0u8..).zip(totals.iter_mut()) {
-                            for (tx, prediction) in syntax.tip_prediction(&leaf, weight)? {
-                                *total += padded.sse(&tx, &prediction)?;
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-                .map_err(coding("TIP weight"))?;
-        }
-        Ok((0u8..)
-            .zip(totals)
-            .min_by_key(|&(_, total)| total)
-            .map_or(0, |(weight, _)| weight))
+        crate::tip_frame::tip_weight(self, source, core)
     }
 
     /// The per-frame metadata OBUs of `plan`; none unless it is an output
@@ -1059,9 +1004,22 @@ impl IntraFrameCoder {
                 (tools.2.3, tools.2.5) = (None, 0);
             } else if crate::resize::any_ref_scaled(&probe, &self.references.header_view()) {
                 tools.2.3 = None;
-            } else if tools.2.3.is_some() && self.preset.tip >= 2 && !self.params.tools.tip_refinemv
-            {
-                tools.2.3 = Some(self.tip_weight(source, &probe)?);
+            } else if let Some(mut tip) = tools.2.3 {
+                let search_weight = self.preset.tip >= 2 && !self.params.tools.tip_refinemv;
+                if self.preset.tip_hole_fill_choose {
+                    tip = crate::tip_frame::choose_tip_frame(
+                        self,
+                        source,
+                        plan,
+                        qindex,
+                        &tools,
+                        &probe,
+                        search_weight,
+                    )?;
+                } else if search_weight {
+                    tip.weight = crate::tip_frame::tip_weight(self, source, &probe)?;
+                }
+                tools.2.3 = Some(tip);
             }
         }
         let (bru_params, bru_modes) = if self.params.tools.bru {
@@ -1374,7 +1332,7 @@ impl IntraFrameCoder {
             global_leaves,
         };
         match tools.2.3 {
-            Some(weight)
+            Some(tip)
                 if self.params.tools.tip_output
                     && plan.refresh_frame_flags == 0
                     && plan.show_frame =>
@@ -1383,7 +1341,7 @@ impl IntraFrameCoder {
                     .tip_output_frame(
                         source,
                         plan,
-                        (qindex, weight, film_grain, tools.0.frame_size),
+                        (qindex, tip, film_grain, tools.0.frame_size),
                         &grain_obu,
                         &coded,
                     )
@@ -1395,21 +1353,21 @@ impl IntraFrameCoder {
         }
     }
 
-    /// The frame `plan`, coded normally at `qindex` with TIP weight `weight`
+    /// The frame `plan`, coded normally at `qindex` with TIP choice `tip`
     /// and film grain `film_grain` as `coded`, as a `TIP_FRAME_AS_OUTPUT`
     /// frame with the same film grain and prefix `grain_obu` when its RD cost
     /// times 100 is at most `PresetParams::tip_output` times that of `coded`;
     /// both distortions are the squared error of every plane. The TIP frame
     /// takes the candidate of least RD cost that
-    /// `PresetParams::tip_output_search` tries. The caller keeps `coded` when
-    /// this fails.
+    /// `PresetParams::tip_output_search` (and `PresetParams::tip_hole_fill_choose`)
+    /// tries. The caller keeps `coded` when this fails.
     fn tip_output_frame(
         &self,
         source: &SourceFrame,
         plan: &GopFrame,
-        (qindex, weight, film_grain, frame_size): (
+        (qindex, tip, film_grain, frame_size): (
             u32,
-            u8,
+            TipFrameChoice,
             Option<FrameFilmGrain>,
             Option<FrameSize>,
         ),
@@ -1435,12 +1393,21 @@ impl IntraFrameCoder {
             let rate = Bits((bytes as u64 * 8) << Bits::FRAC_BITS);
             RdCost { distortion, rate }.cost(lambda)
         };
-        let trial = |(mv, filter, deblocking): (TipGlobalMv, Option<InterpolationFilter>, bool)| {
+        let trial = |(mv, filter, deblocking, hole_fill): (
+            TipGlobalMv,
+            Option<InterpolationFilter>,
+            bool,
+            bool,
+        )| {
+            let choice = TipFrameChoice {
+                weight: tip.weight,
+                hole_fill,
+            };
             let (core, temporal_unit) = plan.tip_output_unit(
                 &self.view,
                 &self.references,
                 ref_frame_idx,
-                (weight, film_grain, self.preset.plane_delta_q(), frame_size),
+                (choice, film_grain, self.preset.plane_delta_q(), frame_size),
                 (
                     self.multi_frame_header,
                     &[
@@ -1472,44 +1439,56 @@ impl IntraFrameCoder {
                     what: "a TIP output frame whose size differs from the source",
                 });
             }
-            let tip = cost(&recon, temporal_unit.len());
-            Ok::<_, Error>((tip, (mv, filter, deblocking), (core, temporal_unit, recon)))
+            let tip_cost = cost(&recon, temporal_unit.len());
+            Ok::<_, Error>((
+                tip_cost,
+                (mv, filter, deblocking, hole_fill),
+                (core, temporal_unit, recon),
+            ))
         };
         let zero = TipGlobalMv::default();
         #[cfg(test)]
         if let Some(choice) = TIP_OUTPUT_FORCED.get() {
-            let (tip, _, (core, temporal_unit, recon)) = trial(choice)?;
+            let (tip_cost, _, (core, temporal_unit, recon)) =
+                trial((choice.0, choice.1, choice.2, tip.hole_fill))?;
             let normal = cost(&coded.recon, coded.temporal_unit.len());
             return Ok(
-                (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
-                    film_grain_model: false,
-                    temporal_unit,
-                    recon,
-                    frame_type: plan.frame_type,
-                    display_index: plan.display_index,
-                    reference: None,
-                    tip_output: Some(core),
-                    bru_inactive: None,
-                    bru_source: None,
-                    warp: None,
-                    intra_cells: None,
-                    trace: None,
-                    global_leaves: 0,
+                (tip_cost * 100 <= normal * u128::from(self.preset.tip_output)).then(|| {
+                    CodedFrame {
+                        film_grain_model: false,
+                        temporal_unit,
+                        recon,
+                        frame_type: plan.frame_type,
+                        display_index: plan.display_index,
+                        reference: None,
+                        tip_output: Some(core),
+                        bru_inactive: None,
+                        bru_source: None,
+                        warp: None,
+                        intra_cells: None,
+                        trace: None,
+                        global_leaves: 0,
+                    }
                 }),
             );
         }
-        let mut best = trial((zero, None, false))?;
+        let initial_hole_fill = !self.preset.tip_hole_fill_choose && tip.hole_fill;
+        let mut best = trial((zero, None, false, initial_hole_fill))?;
         let keep = |best: &mut (u128, _, _), candidate: (u128, _, _)| {
             if candidate.0 < best.0 {
                 *best = candidate;
             }
         };
+        if self.preset.tip_hole_fill_choose {
+            keep(&mut best, trial((zero, None, false, true))?);
+        }
+        let hole_fill = best.1.3;
         if self.preset.tip_output_search >= 1 {
             for filter in [
                 InterpolationFilter::Eighttap,
                 InterpolationFilter::EighttapSmooth,
             ] {
-                keep(&mut best, trial((zero, Some(filter), false))?);
+                keep(&mut best, trial((zero, Some(filter), false, hole_fill))?);
             }
         }
         if self.preset.tip_output_search >= 2 {
@@ -1517,7 +1496,7 @@ impl IntraFrameCoder {
             let mut axis = |mv: fn(i32) -> TipGlobalMv| -> Result<i32> {
                 let mut pick = (best.0, 0);
                 for step in [-2, -1, 1, 2] {
-                    let candidate = trial((mv(step), filter, false))?;
+                    let candidate = trial((mv(step), filter, false, hole_fill))?;
                     if candidate.0 < pick.0 {
                         pick = (candidate.0, step);
                     }
@@ -1530,12 +1509,12 @@ impl IntraFrameCoder {
             if row != 0 && col != 0 {
                 keep(
                     &mut best,
-                    trial((TipGlobalMv::new(row, col), filter, false))?,
+                    trial((TipGlobalMv::new(row, col), filter, false, hole_fill))?,
                 );
             }
             if self.params.tools.df_sub_pu {
-                let (mv, filter, _) = best.1;
-                keep(&mut best, trial((mv, filter, true))?);
+                let (mv, filter, _, hole_fill) = best.1;
+                keep(&mut best, trial((mv, filter, true, hole_fill))?);
             }
         }
         let (tip, _, (core, temporal_unit, recon)) = best;

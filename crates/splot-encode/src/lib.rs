@@ -66,6 +66,7 @@ mod temporal_filter;
 #[cfg(test)]
 mod test_support;
 mod tile_writer;
+mod tip_frame;
 mod tpl;
 pub mod trace;
 mod tx_choice;
