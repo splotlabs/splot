@@ -441,7 +441,8 @@ fn measure_wide_grain_noise_rows() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn wide_luma_lookup_matches_the_exact_table() {
-    use super::{NoiseParams, add_luma_noise, noisy_row_scalar};
+    use super::scale::{add_luma_noise_u8, add_luma_noise_u16};
+    use super::{NoiseParams, round2, scale_lut};
     use fearless_simd::Simd;
 
     let Some(simd) = crate::wide_kernels::test_support::native_avx512() else {
@@ -454,41 +455,83 @@ fn wide_luma_lookup_matches_the_exact_table() {
         _ => rng.next() as u8,
     });
     let coarse = core::array::from_fn(|i| i32::from(table[i.min(255)]));
-    let lut = super::ScaleLut::new(&coarse, 8);
-    for width in [1, 31, 32, 63, 64, 65, 127, 128, 255, 256, 257, 1920] {
-        let initial: Vec<u8> = (0..width).map(|i| i as u8).collect();
-        let noise: Vec<i16> = (0..width)
+    for width in [0, 1, 31, 32, 63, 64, 65, 127, 128, 255, 256, 257, 1920] {
+        let initial8: Vec<u8> = (0..width).map(|i| i as u8).collect();
+        let initial10: Vec<u16> = (0..width).map(|i| (i * 5) as u16 % 1024).collect();
+        let noise8: Vec<i16> = (0..width)
             .map(|i| match i % 4 {
                 0 => -128,
                 1 => 127,
                 _ => i16::from(rng.next() as u8) - 128,
             })
             .collect();
+        let noise10: Vec<i16> = (0..width)
+            .map(|i| match i % 4 {
+                0 => -512,
+                1 => 511,
+                _ => (rng.next() % 1024) as i16 - 512,
+            })
+            .collect();
         for (min, max) in [(0, 255), (16, 235)] {
             for shift in 8..=11 {
-                let params = NoiseParams {
+                let params8 = NoiseParams {
                     shift,
                     min,
                     max,
                     extra_bits: 0,
                 };
-                let mut expected = initial.clone();
-                noisy_row_scalar(
-                    &mut expected,
-                    &noise,
-                    &mut |_, sample| i32::from(sample),
-                    &lut,
-                    params,
-                )
-                .unwrap();
-                let mut actual = initial.clone();
+                let expected8: Vec<u8> = initial8
+                    .iter()
+                    .zip(&noise8)
+                    .map(|(&sample, &n)| {
+                        let s = scale_lut(&coarse, i32::from(sample), 8);
+                        let delta = round2(s * i32::from(n), shift);
+                        (i32::from(sample) + delta).clamp(min, max) as u8
+                    })
+                    .collect();
+                let mut actual8 = initial8.clone();
                 simd.vectorize(
                     #[inline(always)]
-                    || add_luma_noise(simd, &mut actual, &table, &noise, params),
-                );
+                    || add_luma_noise_u8::<_, true>(simd, &mut actual8, &table, &noise8, params8),
+                )
+                .unwrap();
                 assert_eq!(
-                    actual, expected,
-                    "width {width}, shift {shift}, range {min}..{max}"
+                    actual8, expected8,
+                    "u8 width {width}, shift {shift}, range {min}..{max}"
+                );
+
+                let params10 = NoiseParams {
+                    shift,
+                    min: min << 2,
+                    max: max << 2,
+                    extra_bits: 2,
+                };
+                let expected10: Vec<u16> = initial10
+                    .iter()
+                    .zip(&noise10)
+                    .map(|(&sample, &n)| {
+                        let s = scale_lut(&coarse, i32::from(sample), 10);
+                        let delta = round2(s * i32::from(n), shift);
+                        (i32::from(sample) + delta).clamp(params10.min, params10.max) as u16
+                    })
+                    .collect();
+                let mut actual10 = initial10.clone();
+                simd.vectorize(
+                    #[inline(always)]
+                    || {
+                        add_luma_noise_u16::<_, true>(
+                            simd,
+                            &mut actual10,
+                            &table,
+                            &noise10,
+                            params10,
+                        )
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    actual10, expected10,
+                    "u10 width {width}, shift {shift}, range {min}..{max}"
                 );
             }
         }
@@ -499,7 +542,8 @@ fn wide_luma_lookup_matches_the_exact_table() {
 #[test]
 #[ignore = "native AVX-512 timing"]
 fn measure_luma_grain_with_lookup() {
-    use super::{NoiseParams, add_luma_noise, add_noise_row, luma_scale_row};
+    use super::scale::{add_luma_noise_u8, luma_scale_row};
+    use super::{NoiseParams, add_noise_row};
     use fearless_simd::{Level, Simd};
     use std::{hint::black_box, time::Instant};
 
@@ -515,7 +559,8 @@ fn measure_luma_grain_with_lookup() {
     let mut rng = TestRng(0x69c7_1941_9f31_5afa);
     let initial: [u8; WIDTH] = core::array::from_fn(|_| rng.next() as u8);
     let table: [u8; 256] = core::array::from_fn(|_| rng.next() as u8);
-    let exact = core::array::from_fn(|i| i16::from(table[i.min(255)]));
+    let coarse = core::array::from_fn(|i| i32::from(table[i.min(255)]));
+    let lut = super::ScaleLut::new(&coarse, 8);
     let noise: [i16; WIDTH] = core::array::from_fn(|_| i16::from(rng.next() as u8) - 128);
     let measure = |fused: bool| {
         let mut row = initial;
@@ -524,14 +569,18 @@ fn measure_luma_grain_with_lookup() {
         for _ in 0..ROWS {
             let row = black_box(&mut row);
             let noise = black_box(&noise);
+            let table = black_box(&table);
             if fused {
-                let table = black_box(&table);
                 simd.vectorize(
                     #[inline(always)]
-                    || add_luma_noise(simd, row, table, noise, params),
-                );
+                    || add_luma_noise_u8::<_, true>(simd, row, table, noise, params),
+                )
+                .unwrap();
             } else {
-                luma_scale_row(&mut scale, row, black_box(&exact));
+                simd.vectorize(
+                    #[inline(always)]
+                    || luma_scale_row(simd, &mut scale, row, black_box(&lut)),
+                );
                 let scale = black_box(&scale);
                 simd.vectorize(
                     #[inline(always)]
@@ -908,17 +957,67 @@ use crate::kernel_timing;
 mod rows;
 
 #[test]
+fn out_of_range_scaling_matches_the_whole_noise_image_reference() {
+    let mut rng = TestRng(0x883a_71d2_04ce_b519);
+    for case in 0..24 {
+        let width = [1, 15, 63, 64, 65, 97][case % 6];
+        let height = [1, 17, 33, 65][case % 4];
+        let pixel_format = match case % 4 {
+            0 => PixelFormat::Yuv420,
+            1 => PixelFormat::Yuv422,
+            2 => PixelFormat::Yuv444,
+            _ => PixelFormat::Monochrome,
+        };
+        let mut model = film_grain_model();
+        model.overlap_flag = case & 1 != 0;
+        model.chroma_scaling_from_luma = case % 3 == 0;
+        for (i, point) in model
+            .point_y
+            .iter_mut()
+            .chain(&mut model.point_cb)
+            .chain(&mut model.point_cr)
+            .enumerate()
+        {
+            point.scaling = 256 + (rng.next() % 512) + (i as u32 * 37);
+        }
+        let seed = rng.next() as u16;
+        let count = sample_count(width, height, pixel_format);
+        let eight: Vec<u16> = (0..count).map(|_| (rng.next() % 256) as u16).collect();
+        let ten: Vec<u16> = (0..count).map(|_| (rng.next() % 1024) as u16).collect();
+        for (bit_depth, samples) in [(BitDepth::Eight, &eight), (BitDepth::Ten, &ten)] {
+            let wide = frame_at_depth::<u16>(width, height, pixel_format, bit_depth, samples);
+            let expected = reference_output(&wide, &model, seed);
+            assert_eq!(
+                output_samples(&apply_film_grain(&wide, &model, seed).unwrap()),
+                expected,
+                "out-of-range case {case} {bit_depth:?}"
+            );
+            if bit_depth == BitDepth::Eight {
+                let narrow = frame_at_depth::<u8>(width, height, pixel_format, bit_depth, samples);
+                assert_eq!(
+                    output_samples(&apply_film_grain(&narrow, &model, seed).unwrap()),
+                    expected,
+                    "out-of-range case {case} u8"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "isolated kernel timing"]
 /// Alternating noise deltas exclude half-way products so the two signs round symmetrically.
 fn kernel_timing_grain() {
+    use super::scale::{add_luma_noise_row, luma_scale_row, scale_index_row};
     use super::{
-        ChromaMix, NoiseParams, add_noise_row, blend_noise_row, chroma_index_row, generate_grain,
-        luma_scale_row,
+        ChromaMix, NoiseParams, ScaleLut, add_noise_row, blend_noise_row, chroma_index_row,
+        generate_grain,
     };
     use std::hint::black_box;
 
     fn run<S: fearless_simd::Simd, T: ReconSample>(simd: S, depth: u8, model: &FilmGrainModel) {
         let max = (1_i32 << depth) - 1;
+        let extra_bits = depth - 8;
         let grain = ActiveFilmGrain {
             model,
             grain_seed: 3001,
@@ -931,7 +1030,23 @@ fn kernel_timing_grain() {
         let noise: Vec<_> = (0..=row.len())
             .map(|_| (rng.next() & max as u32) as i16 - (1 << (depth - 1)))
             .collect();
-        let table = core::array::from_fn(|i| (i % 256) as i16);
+        let lut = ScaleLut::from_points(scaling_points_for_plane(model, 0), depth);
+        let natural_points = [
+            (0, 86),
+            (27, 86),
+            (54, 90),
+            (67, 98),
+            (81, 102),
+            (94, 105),
+            (121, 108),
+            (174, 106),
+            (188, 96),
+            (215, 73),
+            (242, 64),
+            (255, 64),
+        ]
+        .map(|(v, s)| splot_core::headers::film_grain::FilmGrainScalingPoint::new(v, s));
+        let packed_lut = ScaleLut::from_points(&natural_points, depth);
         let mut indices = vec![0; row.len()];
         let luma = row.repeat(2);
         let mix = Some(ChromaMix {
@@ -943,7 +1058,7 @@ fn kernel_timing_grain() {
             shift: 8,
             min: 0,
             max,
-            extra_bits: depth - 8,
+            extra_bits,
         };
         let range = (-(1 << (depth - 1)), (1 << (depth - 1)) - 1);
         let forward: Vec<_> = noise
@@ -961,6 +1076,9 @@ fn kernel_timing_grain() {
             .collect();
         let backward: Vec<_> = forward.iter().map(|&v| -v).collect();
         let noise_rows = [&forward, &backward];
+        let chroma_idx: Vec<i16> = (0..row.len())
+            .map(|_| (rng.next() & max as u32) as i16)
+            .collect();
         for width in [23_usize, 1919, 1920] {
             let label = |name| format!("recon/grain_{name}/{depth}bit/{width}");
             let chroma = width.div_ceil(2);
@@ -978,9 +1096,18 @@ fn kernel_timing_grain() {
             });
             kernel_timing::measure(&label("luma_scale"), || {
                 luma_scale_row(
+                    simd,
                     black_box(&mut indices[..width]),
                     black_box(&row[..width]),
-                    &table,
+                    &lut,
+                );
+            });
+            kernel_timing::measure(&label("chroma_scale"), || {
+                scale_index_row(
+                    simd,
+                    black_box(&mut indices[..chroma]),
+                    black_box(&chroma_idx[..chroma]),
+                    &lut,
                 );
             });
             kernel_timing::measure(&label("chroma_index"), || {
@@ -1028,6 +1155,42 @@ fn kernel_timing_grain() {
                 .unwrap();
                 phase ^= 1;
             });
+            let mut fused_out = row[..width].to_vec(); // splot-copy-ok: isolated benchmark row
+            let mut fused_phase = 0;
+            kernel_timing::measure(&label("luma_fused"), || {
+                add_luma_noise_row(
+                    simd,
+                    black_box(&mut fused_out),
+                    &lut,
+                    noise_rows[fused_phase],
+                    params,
+                )
+                .unwrap();
+                fused_phase ^= 1;
+            });
+            if depth > 8 {
+                kernel_timing::measure(&label("luma_scale_packed"), || {
+                    luma_scale_row(
+                        simd,
+                        black_box(&mut indices[..width]),
+                        black_box(&row[..width]),
+                        &packed_lut,
+                    );
+                });
+                let mut packed_out = row[..width].to_vec(); // splot-copy-ok: isolated benchmark row
+                let mut packed_phase = 0;
+                kernel_timing::measure(&label("luma_fused_packed"), || {
+                    add_luma_noise_row(
+                        simd,
+                        black_box(&mut packed_out),
+                        &packed_lut,
+                        noise_rows[packed_phase],
+                        params,
+                    )
+                    .unwrap();
+                    packed_phase ^= 1;
+                });
+            }
         }
         kernel_timing::measure(&format!("recon/grain_templates/{depth}bit/420"), || {
             black_box(generate_grain(simd, black_box(&grain), 1, 1, depth, range).unwrap());

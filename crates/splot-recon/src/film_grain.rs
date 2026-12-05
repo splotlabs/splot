@@ -9,10 +9,11 @@
 //! rows start as copies of the source rows and take their noise in place;
 //! chroma reads the untouched source luma, as § 7.21.7.5 adds luma noise last.
 //!
-//! Every plane resolves `scale_lut` once per frame into a table over all
-//! sample values, so a row's scaling is a table read per sample. At 8 bits
-//! the scaled noise fits `i16` lanes: a table value is at most 255 and the
-//! grain lies in `GrainMin..=GrainMax`, so `|scale * noise| <= 32640`.
+//! Every plane resolves its 256-entry `ScalingLut` once per frame so SIMD
+//! table lookups run directly over sample vectors (interpolating adjacent
+//! entries at 10 bits). At 8 and 10 bits the scaled noise fits `i16` lanes:
+//! a table value is at most 255 and the grain lies in `GrainMin..=GrainMax`,
+//! so `|scale * noise| <= 32640` at 8 bits.
 
 use fearless_simd::{Simd, i16x8, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32, u16x16};
 
@@ -23,12 +24,12 @@ use crate::{
     PlaneSize, ReconError, ReconSample, Result,
 };
 
+mod scale;
 mod template;
+use scale::{add_luma_noise_row, add_wide_scale_noise_row, scale_index_row};
 #[cfg(target_arch = "x86_64")]
-mod wide_luma;
+pub(crate) use scale::{add_luma_noise_u8, add_luma_noise_u16};
 use template::{GrainTemplates, generate_grain};
-#[cfg(target_arch = "x86_64")]
-pub(crate) use wide_luma::add_luma_noise;
 
 const LUMA_GRAIN_WIDTH: usize = 82;
 const LUMA_GRAIN_HEIGHT: usize = 73;
@@ -96,13 +97,30 @@ pub fn apply_film_grain_into_with<T: ReconSample>(
             }
             add_noise_row::<_, _, false>(simd, row, scale, noise, params)
         };
-        #[cfg(target_arch = "x86_64")]
-        let wide_luma = wide
-            .filter(|_| frame.bit_depth().bits() == 8)
-            .map(|wide| wide.luma_grain);
-        #[cfg(not(target_arch = "x86_64"))]
-        let wide_luma = None::<fn(&mut [u8], &[u8; 256], &[i16], NoiseParams)>;
-        apply_film_grain_simd(simd, frame, model, grain_seed, spare, add_noise, wide_luma)
+        let add_luma_noise = |row: &mut [T], lut: &ScaleLut, noise: &[i16], params| {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(wide) = wide
+                && lut.flat.is_none()
+                && let Some(table) = lut.bytes.as_ref()
+            {
+                if let Some(row) = T::u8_slice_mut(row) {
+                    return (wide.luma_grain_u8)(row, table, noise, params);
+                }
+                if let Some(row) = T::u16_slice_mut(row) {
+                    return (wide.luma_grain_u16)(row, table, noise, params);
+                }
+            }
+            add_luma_noise_row(simd, row, lut, noise, params)
+        };
+        apply_film_grain_simd(
+            simd,
+            frame,
+            model,
+            grain_seed,
+            spare,
+            add_noise,
+            add_luma_noise,
+        )
     })
 }
 
@@ -113,7 +131,7 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     grain_seed: u16,
     mut spare: FramePlaneSamples<T>,
     add_noise: impl Fn(&mut [T], &[i16], &[i16], NoiseParams) -> Result<()>,
-    wide_luma: Option<impl Fn(&mut [u8], &[u8; 256], &[i16], NoiseParams)>,
+    add_luma_noise: impl Fn(&mut [T], &ScaleLut, &[i16], NoiseParams) -> Result<()>,
 ) -> Result<DecodedFrame<T>> {
     let grain = ActiveFilmGrain { model, grain_seed };
     let visible = frame.visible_luma_rect();
@@ -153,7 +171,13 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
         }
     }
     let mut outputs = synthesize(
-        simd, &sources, &geometry, &grain, &mut spare, add_noise, wide_luma,
+        simd,
+        &sources,
+        &geometry,
+        &grain,
+        &mut spare,
+        add_noise,
+        add_luma_noise,
     )?
     .into_iter();
 
@@ -268,7 +292,7 @@ fn synthesize<S: Simd, T: ReconSample>(
     grain: &ActiveFilmGrain<'_>,
     spare: &mut FramePlaneSamples<T>,
     add_noise: impl Fn(&mut [T], &[i16], &[i16], NoiseParams) -> Result<()>,
-    wide_luma: Option<impl Fn(&mut [u8], &[u8; 256], &[i16], NoiseParams)>,
+    add_luma_noise: impl Fn(&mut [T], &ScaleLut, &[i16], NoiseParams) -> Result<()>,
 ) -> Result<Vec<GrainDestination<T>>> {
     let model = grain.model;
     let bit_depth = geometry.bit_depth;
@@ -314,10 +338,11 @@ fn synthesize<S: Simd, T: ReconSample>(
     )?;
     let luma_size = if model.film_grain_block_size { 32 } else { 16 };
     let width = geometry.widths[0];
-    let packed_luma = wide_luma.filter(|_| width >= 64).and_then(|apply| {
-        let table = noise.first()?.as_ref()?.lut.exact.as_deref()?;
-        Some((apply, core::array::from_fn(|index| table[index] as u8)))
-    });
+    let chroma_width = if num_planes > 1 {
+        geometry.widths[1]
+    } else {
+        0
+    };
     let widths = &geometry.widths[..num_planes];
     let mut stripes = [
         Stripe::new(widths, luma_size, geometry.sub_x, geometry.sub_y),
@@ -325,8 +350,8 @@ fn synthesize<S: Simd, T: ReconSample>(
     ];
     let mut scratch = RowScratch {
         noise: vec![0; width],
-        index: vec![0; width],
-        scale: vec![0; width],
+        index: vec![0; chroma_width],
+        scale: vec![0; chroma_width],
     };
     let active: [bool; 3] =
         core::array::from_fn(|plane| noise.get(plane).is_some_and(Option::is_some));
@@ -389,52 +414,29 @@ fn synthesize<S: Simd, T: ReconSample>(
                         fresh
                     };
                 let output = outputs[plane].push_row(sources[plane][row]);
-                if plane == 0
-                    && let Some((apply, table)) = &packed_luma
-                    && let Some(output) = T::u8_slice_mut(output)
-                {
-                    apply(output, table, noise_row, params);
-                    continue;
-                }
-                let luma = sources[0][row << if plane > 0 { geometry.sub_y } else { 0 }];
                 let lut = &plane_noise.lut;
-                let Some(table) = lut.exact.as_deref() else {
-                    let mut merged = |col: usize, sample: T| {
-                        if plane == 0 {
-                            i32::from(sample.to_u16())
-                        } else {
-                            merged_index(
-                                sample,
-                                luma,
-                                col,
-                                geometry.sub_x,
-                                plane_noise.mix,
-                                bit_depth,
-                            )
-                        }
-                    };
-                    noisy_row_scalar(output, noise_row, &mut merged, lut, params)?;
-                    continue;
-                };
-                let scale = &mut scratch.scale[..plane_width];
                 if plane == 0 {
-                    luma_scale_row(scale, output, table);
-                } else {
-                    let index = &mut scratch.index[..plane_width];
-                    chroma_index_row(
-                        simd,
-                        index,
-                        output,
-                        luma,
-                        geometry.sub_x,
-                        plane_noise.mix,
-                        bit_depth,
-                    )?;
-                    for (scale, &index) in scale.iter_mut().zip(index.iter()) {
-                        *scale = table[usize::from(index as u16).min(SCALE_TABLE_LEN - 1)];
-                    }
+                    add_luma_noise(output, lut, noise_row, params)?;
+                    continue;
                 }
-                add_noise(output, scale, noise_row, params)?;
+                let luma = sources[0][row << geometry.sub_y];
+                let index = &mut scratch.index[..plane_width];
+                chroma_index_row(
+                    simd,
+                    index,
+                    output,
+                    luma,
+                    geometry.sub_x,
+                    plane_noise.mix,
+                    bit_depth,
+                )?;
+                if lut.bytes.is_some() {
+                    let scale = &mut scratch.scale[..plane_width];
+                    scale_index_row(simd, scale, index, lut);
+                    add_noise(output, scale, noise_row, params)?;
+                } else {
+                    add_wide_scale_noise_row(simd, output, Some(index), noise_row, lut, params)?;
+                }
             }
         }
     }
@@ -456,8 +458,7 @@ fn plane_noise(
     if !active {
         return None;
     }
-    let mut coarse = [0; SCALING_LUT_LEN];
-    init_scaling_lut(scaling_points_for_plane(model, plane), &mut coarse);
+    let points = scaling_points_for_plane(model, plane);
     let mix = (plane > 0 && !model.chroma_scaling_from_luma).then(|| {
         let (luma_mult, mult, offset) = if plane == 1 {
             (model.cb_luma_mult, model.cb_mult, model.cb_offset)
@@ -471,103 +472,94 @@ fn plane_noise(
         }
     });
     Some(PlaneNoise {
-        lut: ScaleLut::new(&coarse, bit_depth),
+        lut: ScaleLut::from_points(points, bit_depth),
         max: if plane == 0 { max_luma } else { max_chroma },
         mix,
     })
 }
 
-/// Table entries of [`ScaleLut`]: every 10-bit sample value.
-const SCALE_TABLE_LEN: usize = 1024;
+/// Single-byte packed `(scale - min_s, delta - min_d)` table for 9/10-bit
+/// curves whose scale span and adjacent-entry delta span fit together in 8 bits.
+#[derive(Clone, Copy)]
+pub(super) struct PackedScaleLut {
+    pub(super) bytes: [u8; 256],
+    pub(super) min_s: i16,
+    pub(super) min_d: i16,
+    pub(super) s_bits: u8,
+}
 
-/// A plane's `scale_lut` resolved for every sample value.
+/// A plane's `scale_lut` (§ 7.21.7.5) ready for SIMD evaluation.
 struct ScaleLut {
     coarse: [i32; SCALING_LUT_LEN],
-    /// `scale_lut(index)` for every index of a bit depth up to 10, or `None`
-    /// when a value falls outside `0..=255`, which 8-bit `point_*_scaling`
-    /// syntax rules out; such planes take [`noisy_row_scalar`]. From
-    /// `255 << (BitDepth - 8)` on, `scale_lut` returns `ScalingLut[255]`, so
-    /// the entries past the bit depth hold that and a clamped index is exact.
-    exact: Option<Box<[i16; SCALE_TABLE_LEN]>>,
+    /// Constant scale value when `bytes` is present and every entry matches.
+    flat: Option<u8>,
+    /// Single-lookup packed `(scale, delta)` table for 9/10-bit planes.
+    packed: Option<PackedScaleLut>,
+    /// Compact 256-byte table when `bit_depth <= 10`, `coarse[256] == coarse[255]`,
+    /// and every `coarse[0..256]` entry fits in `0..=255`.
+    bytes: Option<[u8; 256]>,
     bit_depth: u8,
 }
 
 impl ScaleLut {
+    fn from_points(points: &[FilmGrainScalingPoint], bit_depth: u8) -> Self {
+        let mut coarse = [0; SCALING_LUT_LEN];
+        init_scaling_lut(points, &mut coarse);
+        Self::new(&coarse, bit_depth)
+    }
+
     fn new(coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8) -> Self {
-        let mut exact = Box::new([0; SCALE_TABLE_LEN]);
+        let mut bytes = [0u8; 256];
         let fits = bit_depth <= 10
-            && exact.iter_mut().enumerate().all(|(index, slot)| {
-                let index = (index as i32).min((1 << bit_depth) - 1);
-                i16::try_from(scale_lut(coarse, index, bit_depth))
-                    .ok()
-                    .filter(|value| (0..=255).contains(value))
-                    .map(|value| *slot = value)
-                    .is_some()
+            && coarse[256] == coarse[255]
+            && coarse[..256].iter().zip(&mut bytes).all(|(&value, slot)| {
+                match u8::try_from(value) {
+                    Ok(byte) => {
+                        *slot = byte;
+                        true
+                    }
+                    Err(_) => false,
+                }
             });
+        let flat = (fits && bytes.iter().all(|&b| b == bytes[0])).then_some(bytes[0]);
+        let packed = (fits && bit_depth > 8 && flat.is_none())
+            .then(|| {
+                let (mut min_s, mut max_s) = (coarse[0], coarse[0]);
+                let (mut min_d, mut max_d) = (i32::MAX, i32::MIN);
+                for x in 0..256 {
+                    let s = coarse[x];
+                    let d = coarse[x + 1] - s;
+                    min_s = min_s.min(s);
+                    max_s = max_s.max(s);
+                    min_d = min_d.min(d);
+                    max_d = max_d.max(d);
+                }
+                let bits = |span: u32| (u32::BITS - span.leading_zeros()) as u8;
+                let s_bits = bits((max_s - min_s) as u32);
+                let d_bits = bits((max_d - min_d) as u32);
+                (s_bits < 8 && s_bits + d_bits <= 8).then(|| {
+                    let packed_bytes = core::array::from_fn(|x| {
+                        let s = (coarse[x] - min_s) as u8;
+                        let d = (coarse[x + 1] - coarse[x] - min_d) as u8;
+                        s | (d << s_bits)
+                    });
+                    PackedScaleLut {
+                        bytes: packed_bytes,
+                        min_s: min_s as i16,
+                        min_d: min_d as i16,
+                        s_bits,
+                    }
+                })
+            })
+            .flatten();
         Self {
             coarse: *coarse,
-            exact: fits.then_some(exact),
+            flat,
+            packed,
+            bytes: fits.then_some(bytes),
             bit_depth,
         }
     }
-
-    fn scale(&self, index: i32) -> i32 {
-        scale_lut(&self.coarse, index, self.bit_depth)
-    }
-}
-
-fn luma_scale_row<T: ReconSample>(scale: &mut [i16], row: &[T], table: &[i16; SCALE_TABLE_LEN]) {
-    if let Some(row) = T::u8_slice(row) {
-        for (scale, &sample) in scale.iter_mut().zip(row) {
-            *scale = table[usize::from(sample)];
-        }
-        return;
-    }
-    for (scale, sample) in scale.iter_mut().zip(row) {
-        *scale = table[usize::from(sample.to_u16()).min(SCALE_TABLE_LEN - 1)];
-    }
-}
-
-/// § 7.21.7.5 noise for a plane whose scaling leaves `0..=255`, one sample at
-/// a time; `merged(col, orig)` is the sample's scaling index.
-fn noisy_row_scalar<T: ReconSample>(
-    row: &mut [T],
-    noise: &[i16],
-    merged: &mut impl FnMut(usize, T) -> i32,
-    lut: &ScaleLut,
-    params: NoiseParams,
-) -> Result<()> {
-    for (col, (sample, &noise)) in row.iter_mut().zip(noise).enumerate() {
-        let orig = i32::from(sample.to_u16());
-        let scale = lut.scale(merged(col, *sample));
-        let delta = round2(scale.wrapping_mul(i32::from(noise)), params.shift);
-        *sample = T::try_from_u16((orig + delta).clamp(params.min, params.max) as u16)?;
-    }
-    Ok(())
-}
-
-/// § 7.21.7.5 `merged` of chroma sample `orig` at column `col`.
-fn merged_index<T: ReconSample>(
-    orig: T,
-    luma: &[T],
-    col: usize,
-    sub_x: usize,
-    mix: Option<ChromaMix>,
-    bit_depth: u8,
-) -> i32 {
-    let luma_x = col << sub_x;
-    let sample = |x: usize| luma.get(x).map_or(0, |sample| i32::from(sample.to_u16()));
-    let average = if sub_x == 1 {
-        let next = (luma_x + 1).min(luma.len().saturating_sub(1));
-        round2(sample(luma_x) + sample(next), 1)
-    } else {
-        sample(luma_x)
-    };
-    mix.map_or(average, |mix| {
-        let combined =
-            average * i32::from(mix.luma_mult) + i32::from(orig.to_u16()) * i32::from(mix.mult);
-        ((combined >> 6) + mix.offset).clamp(0, (1_i32 << bit_depth) - 1)
-    })
 }
 
 /// § 7.21.7.5 `merged` scaling index of each chroma sample of a row.
@@ -696,66 +688,68 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
     mix: Option<ChromaMix>,
     max_index: i32,
 ) {
-    let weights = mix.map(|mix| {
-        let lanes = i16x16::from_fn(simd, |lane| {
-            if lane % 2 == 0 {
-                mix.luma_mult
-            } else {
-                mix.mult
-            }
+    splot_core::in_scope!(simd, {
+        let weights = mix.map(|mix| {
+            let lanes = i16x16::from_fn(simd, |lane| {
+                if lane % 2 == 0 {
+                    mix.luma_mult
+                } else {
+                    mix.mult
+                }
+            });
+            (lanes, mix.offset)
         });
-        (lanes, mix.offset)
+        let (zero, max) = (i32x8::splat(simd, 0), i32x8::splat(simd, max_index));
+        let pair_average = |pairs: &[L; 32]| {
+            let (low, high) = L::load32(simd, pairs);
+            let (even, odd) = low.deinterleave(high);
+            (even + odd + 1) >> 1
+        };
+        let merge = |average: i16x16<S>, orig: &[L; 16]| {
+            weights.map_or(average, |(weights, offset)| {
+                let (low, high) = average.interleave(L::load16(simd, orig));
+                let merge = |pairs: i16x16<S>| {
+                    ((pairs.pairwise_dot_product(weights) >> 6) + offset).clamp(zero, max)
+                };
+                merge(low).narrow(merge(high))
+            })
+        };
+        let len = index.len().min(chroma.len());
+        let (index, chroma) = (&mut index[..len], &chroma[..len]);
+        let groups = index.as_chunks_mut::<16>().0.iter_mut();
+        let groups = groups.zip(chroma.as_chunks::<16>().0);
+        let mut done = 0;
+        if sub_x == 1 {
+            for ((slot, orig), pairs) in groups.zip(luma.as_chunks::<32>().0) {
+                merge(pair_average(pairs), orig).store_array(slot);
+                done += 16;
+            }
+        } else {
+            for ((slot, orig), luma) in groups.zip(luma.as_chunks::<16>().0) {
+                merge(L::load16(simd, luma), orig).store_array(slot);
+                done += 16;
+            }
+        }
+        if done == len {
+            return;
+        }
+        let start = len.saturating_sub(16);
+        let luma_end = luma.len().min(len << sub_x);
+        let window = &luma[start << sub_x..luma_end];
+        let average = if sub_x == 1 {
+            let mut pairs: [L; 32] = last_group(window);
+            if window.len() % 2 == 1
+                && let Some(&last) = window.last()
+            {
+                pairs[window.len()] = last;
+            }
+            pair_average(&pairs)
+        } else {
+            L::load16(simd, &last_group(window))
+        };
+        let merged = merge(average, &last_group(chroma));
+        store_last_group(index, |slot| merged.store_array(slot));
     });
-    let (zero, max) = (i32x8::splat(simd, 0), i32x8::splat(simd, max_index));
-    let pair_average = |pairs: &[L; 32]| {
-        let (low, high) = L::load32(simd, pairs);
-        let (even, odd) = low.deinterleave(high);
-        (even + odd + 1) >> 1
-    };
-    let merge = |average: i16x16<S>, orig: &[L; 16]| {
-        weights.map_or(average, |(weights, offset)| {
-            let (low, high) = average.interleave(L::load16(simd, orig));
-            let merge = |pairs: i16x16<S>| {
-                ((pairs.pairwise_dot_product(weights) >> 6) + offset).clamp(zero, max)
-            };
-            merge(low).narrow(merge(high))
-        })
-    };
-    let len = index.len().min(chroma.len());
-    let (index, chroma) = (&mut index[..len], &chroma[..len]);
-    let groups = index.as_chunks_mut::<16>().0.iter_mut();
-    let groups = groups.zip(chroma.as_chunks::<16>().0);
-    let mut done = 0;
-    if sub_x == 1 {
-        for ((slot, orig), pairs) in groups.zip(luma.as_chunks::<32>().0) {
-            merge(pair_average(pairs), orig).store_array(slot);
-            done += 16;
-        }
-    } else {
-        for ((slot, orig), luma) in groups.zip(luma.as_chunks::<16>().0) {
-            merge(L::load16(simd, luma), orig).store_array(slot);
-            done += 16;
-        }
-    }
-    if done == len {
-        return;
-    }
-    let start = len.saturating_sub(16);
-    let luma_end = luma.len().min(len << sub_x);
-    let window = &luma[start << sub_x..luma_end];
-    let average = if sub_x == 1 {
-        let mut pairs: [L; 32] = last_group(window);
-        if window.len() % 2 == 1
-            && let Some(&last) = window.last()
-        {
-            pairs[window.len()] = last;
-        }
-        pair_average(&pairs)
-    } else {
-        L::load16(simd, &last_group(window))
-    };
-    let merged = merge(average, &last_group(chroma));
-    store_last_group(index, |slot| merged.store_array(slot));
 }
 
 #[derive(Clone, Copy)]
@@ -765,6 +759,21 @@ pub(crate) struct NoiseParams {
     max: i32,
     /// The bit depth less 8: the low noise bits [`add_noise_vector`] scales apart.
     extra_bits: u8,
+}
+
+/// Ensures `max` fits in the target sample storage `T`.
+fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
+    let value = u16::try_from(max).map_err(|_| ReconError::ArithmeticOverflow {
+        context: "film grain sample maximum",
+    })?;
+    if value > T::MAX_VALUE {
+        return Err(ReconError::SampleValueUnsupportedStorage {
+            sample_type: T::TYPE_NAME,
+            value,
+            max: T::MAX_VALUE,
+        });
+    }
+    Ok(())
 }
 
 /// Adds the scaled noise to one output row in place.
@@ -780,16 +789,7 @@ pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
     noise: &[i16],
     params: NoiseParams,
 ) -> Result<()> {
-    let value = u16::try_from(params.max).map_err(|_| ReconError::ArithmeticOverflow {
-        context: "film grain sample maximum",
-    })?;
-    if value > T::MAX_VALUE {
-        return Err(ReconError::SampleValueUnsupportedStorage {
-            sample_type: T::TYPE_NAME,
-            value,
-            max: T::MAX_VALUE,
-        });
-    }
+    validate_noise_max::<T>(params.max)?;
     if let Some(row) = T::u8_slice_mut(row) {
         add_noise_lanes::<_, _, WIDE>(simd, row, scale, noise, params);
     } else if let Some(row) = T::u16_slice_mut(row) {
@@ -841,42 +841,44 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
     noise: &[i16],
     params: NoiseParams,
 ) {
-    let group = |samples: &[L; 32], scale: &[i16; 32], noise: &[i16; 32]| {
-        let (orig_low, orig_high) = L::load32(simd, samples);
-        if WIDE {
-            let orig = simd.combine_i16x16(orig_low, orig_high);
-            let scale = i16x32::load_array_ref(simd, scale);
-            let noise = i16x32::load_array_ref(simd, noise);
-            simd.split_i16x32(add_noise_vector(simd, orig, scale, noise, params))
-        } else {
-            let split =
-                |values: &[i16; 32]| simd.split_i16x32(i16x32::load_array_ref(simd, values));
-            let (scale_low, scale_high) = split(scale);
-            let (noise_low, noise_high) = split(noise);
-            (
-                add_noise_vector(simd, orig_low, scale_low, noise_low, params),
-                add_noise_vector(simd, orig_high, scale_high, noise_high, params),
-            )
+    splot_core::in_scope!(simd, {
+        let group = |samples: &[L; 32], scale: &[i16; 32], noise: &[i16; 32]| {
+            let (orig_low, orig_high) = L::load32(simd, samples);
+            if WIDE {
+                let orig = simd.combine_i16x16(orig_low, orig_high);
+                let scale = i16x32::load_array_ref(simd, scale);
+                let noise = i16x32::load_array_ref(simd, noise);
+                simd.split_i16x32(add_noise_vector(simd, orig, scale, noise, params))
+            } else {
+                let split =
+                    |values: &[i16; 32]| simd.split_i16x32(i16x32::load_array_ref(simd, values));
+                let (scale_low, scale_high) = split(scale);
+                let (noise_low, noise_high) = split(noise);
+                (
+                    add_noise_vector(simd, orig_low, scale_low, noise_low, params),
+                    add_noise_vector(simd, orig_high, scale_high, noise_high, params),
+                )
+            }
+        };
+        let len = row.len().min(scale.len()).min(noise.len());
+        let (row, scale, noise) = (&mut row[..len], &scale[..len], &noise[..len]);
+        let tail = (!len.is_multiple_of(32))
+            .then(|| (last_group(row), last_group(scale), last_group(noise)));
+        for ((samples, scale), noise) in row
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(scale.as_chunks::<32>().0)
+            .zip(noise.as_chunks::<32>().0)
+        {
+            let (low, high) = group(samples, scale, noise);
+            L::store32(low, high, samples);
         }
-    };
-    let len = row.len().min(scale.len()).min(noise.len());
-    let (row, scale, noise) = (&mut row[..len], &scale[..len], &noise[..len]);
-    let tail =
-        (!len.is_multiple_of(32)).then(|| (last_group(row), last_group(scale), last_group(noise)));
-    for ((samples, scale), noise) in row
-        .as_chunks_mut::<32>()
-        .0
-        .iter_mut()
-        .zip(scale.as_chunks::<32>().0)
-        .zip(noise.as_chunks::<32>().0)
-    {
-        let (low, high) = group(samples, scale, noise);
-        L::store32(low, high, samples);
-    }
-    if let Some((samples, scale, noise)) = tail {
-        let (low, high) = group(&samples, &scale, &noise);
-        store_last_group(row, |slot| L::store32(low, high, slot));
-    }
+        if let Some((samples, scale, noise)) = tail {
+            let (low, high) = group(&samples, &scale, &noise);
+            store_last_group(row, |slot| L::store32(low, high, slot));
+        }
+    });
 }
 
 /// The § 7.21.7.5 vertical overlap of two noise rows, exact in `i16` lanes
@@ -889,52 +891,54 @@ fn blend_noise_row<S: Simd>(
     weights: [i16; 2],
     (grain_min, grain_max): (i32, i32),
 ) {
-    let len = output.len().min(old.len()).min(new.len());
-    let low = i16x16::splat(simd, grain_min as i16);
-    let high = i16x16::splat(simd, grain_max as i16);
-    let blend = |old: &[i16; 16], new: &[i16; 16]| {
-        let sum = i16x16::load_array_ref(simd, old) * weights[0]
-            + i16x16::load_array_ref(simd, new) * weights[1];
-        ((sum + 16) >> 5).clamp(low, high)
-    };
-    if len < 16 {
-        fn publish<const N: usize>(out: &mut [i16], filtered: &[i16; 16]) {
-            let end = out.len() - N;
-            out[..N].copy_from_slice(&filtered[..N]); // splot-copy-ok: publish the front of a short grain window
-            out[end..].copy_from_slice(&filtered[N..2 * N]); // splot-copy-ok: publish the end of a short grain window
+    splot_core::in_scope!(simd, {
+        let len = output.len().min(old.len()).min(new.len());
+        let low = i16x16::splat(simd, grain_min as i16);
+        let high = i16x16::splat(simd, grain_max as i16);
+        let blend = |old: &[i16; 16], new: &[i16; 16]| {
+            let sum = i16x16::load_array_ref(simd, old) * weights[0]
+                + i16x16::load_array_ref(simd, new) * weights[1];
+            ((sum + 16) >> 5).clamp(low, high)
+        };
+        if len < 16 {
+            fn publish<const N: usize>(out: &mut [i16], filtered: &[i16; 16]) {
+                let end = out.len() - N;
+                out[..N].copy_from_slice(&filtered[..N]); // splot-copy-ok: publish the front of a short grain window
+                out[end..].copy_from_slice(&filtered[N..2 * N]); // splot-copy-ok: publish the end of a short grain window
+            }
+            let filtered = blend(
+                &crate::sample_range::overlapped(&old[..len]),
+                &crate::sample_range::overlapped(&new[..len]),
+            );
+            let filtered = filtered.as_array();
+            match len {
+                0 => (),
+                1 => publish::<1>(&mut output[..len], filtered),
+                2..=3 => publish::<2>(&mut output[..len], filtered),
+                4..=7 => publish::<4>(&mut output[..len], filtered),
+                _ => publish::<8>(&mut output[..len], filtered),
+            }
+            return;
         }
-        let filtered = blend(
-            &crate::sample_range::overlapped(&old[..len]),
-            &crate::sample_range::overlapped(&new[..len]),
-        );
-        let filtered = filtered.as_array();
-        match len {
-            0 => (),
-            1 => publish::<1>(&mut output[..len], filtered),
-            2..=3 => publish::<2>(&mut output[..len], filtered),
-            4..=7 => publish::<4>(&mut output[..len], filtered),
-            _ => publish::<8>(&mut output[..len], filtered),
+        for ((slot, a), b) in output[..len]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(old[..len].as_chunks::<16>().0)
+            .zip(new[..len].as_chunks::<16>().0)
+        {
+            blend(a, b).store_array(slot);
         }
-        return;
-    }
-    for ((slot, a), b) in output[..len]
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip(old[..len].as_chunks::<16>().0)
-        .zip(new[..len].as_chunks::<16>().0)
-    {
-        blend(a, b).store_array(slot);
-    }
-    if !len.is_multiple_of(16)
-        && let (Some(a), Some(b), Some(out)) = (
-            old[..len].last_chunk::<16>(),
-            new[..len].last_chunk::<16>(),
-            output[..len].last_chunk_mut::<16>(),
-        )
-    {
-        blend(a, b).store_array(out);
-    }
+        if !len.is_multiple_of(16)
+            && let (Some(a), Some(b), Some(out)) = (
+                old[..len].last_chunk::<16>(),
+                new[..len].last_chunk::<16>(),
+                output[..len].last_chunk_mut::<16>(),
+            )
+        {
+            blend(a, b).store_array(out);
+        }
+    });
 }
 
 const SCALING_LUT_LEN: usize = 257;
@@ -1214,6 +1218,7 @@ fn plane_axis_lengths(length: usize, subsampling: usize) -> [usize; 3] {
     [length, chroma, chroma]
 }
 
+#[cfg(test)]
 fn scale_lut(lut: &[i32; SCALING_LUT_LEN], index: i32, bit_depth: u8) -> i32 {
     let shift = bit_depth - 8;
     let x = (index >> shift).clamp(0, 255) as usize;
@@ -1222,6 +1227,7 @@ fn scale_lut(lut: &[i32; SCALING_LUT_LEN], index: i32, bit_depth: u8) -> i32 {
     start + round2((lut[x + 1] - start) * rem, shift)
 }
 
+#[cfg(test)]
 fn round2(value: i32, shift: u8) -> i32 {
     if shift == 0 {
         value

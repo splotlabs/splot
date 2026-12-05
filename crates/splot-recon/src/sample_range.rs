@@ -98,6 +98,7 @@ pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -
             lanes[..W].copy_from_slice(head); // splot-copy-ok: the start of the padded group
         }
     }
+    debug_assert!(N <= 64);
     debug_assert!(tail.len() < N);
     let mut lanes = [T::default(); N];
     match tail.len() {
@@ -106,6 +107,7 @@ pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -
         4..=7 => cover::<T, 4, N>(&mut lanes, tail),
         8..=15 if N > 8 => cover::<T, 8, N>(&mut lanes, tail),
         16..=31 if N > 16 => cover::<T, 16, N>(&mut lanes, tail),
+        32..=63 if N > 32 => cover::<T, 32, N>(&mut lanes, tail),
         _ => {}
     }
     lanes
