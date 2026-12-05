@@ -698,36 +698,36 @@ fn slot_model_distance_handles_shifts_lags_and_thresholds() {
 /// clears on RAP reset.
 #[test]
 fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
-    use splot_core::types::TemporalLayerId;
+    use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
     let mut table = slots::GrainSlotTable::default();
     let chroma = ChromaFormatIdc::Yuv420;
-    let base_t = TemporalLayerId::BASE;
-    let t2 = TemporalLayerId::from_bits(2);
+    let base_l = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+    let t2 = (EmbeddedLayerId::BASE, TemporalLayerId::from_bits(2));
 
     let scales = [16u32, 24, 34, 48, 66, 90, 124, 170];
     for (expected, &scale) in scales.iter().enumerate() {
         let (slot, obu) = table
-            .select(test_slot_model(scale, [0; 4]), chroma, base_t, false)
+            .select(test_slot_model(scale, [0; 4]), chroma, base_l, false)
             .unwrap();
         assert_eq!(slot, expected as u8);
         assert!(!obu.is_empty());
     }
     let (reused, obu) = table
-        .select(test_slot_model(scales[0], [0; 4]), chroma, base_t, false)
+        .select(test_slot_model(scales[0], [0; 4]), chroma, base_l, false)
         .unwrap();
     assert_eq!(reused, 0);
     assert!(obu.is_empty());
 
     let (evicted, obu) = table
-        .select(test_slot_model(235, [0; 4]), chroma, base_t, false)
+        .select(test_slot_model(235, [0; 4]), chroma, base_l, false)
         .unwrap();
     assert_eq!(evicted, 1, "slot 0 was just used, so slot 1 is LRU");
     assert!(!obu.is_empty());
 
     table.reset();
     let (s0, obu0) = table
-        .select(test_slot_model(20, [0; 4]), chroma, base_t, false)
+        .select(test_slot_model(20, [0; 4]), chroma, base_l, false)
         .unwrap();
     assert_eq!(s0, 0);
     assert!(!obu0.is_empty());
@@ -739,7 +739,7 @@ fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
     assert!(!obu1.is_empty());
 
     let (s2, obu2) = table
-        .select(test_slot_model(80, [0; 4]), chroma, base_t, false)
+        .select(test_slot_model(80, [0; 4]), chroma, base_l, false)
         .unwrap();
     assert_eq!(s2, 2, "tlayer 0 must not reuse a slot defined on tlayer 2");
     assert!(!obu2.is_empty());
@@ -754,12 +754,12 @@ fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
     assert!(obu_empty.is_empty());
 
     let (s3, obu3) = table
-        .select(test_slot_model(160, [0; 4]), chroma, base_t, true)
+        .select(test_slot_model(160, [0; 4]), chroma, base_l, true)
         .unwrap();
     assert_eq!(s3, 3);
     assert!(!obu3.is_empty());
     let (s4, obu4) = table
-        .select(test_slot_model(160, [0; 4]), chroma, base_t, false)
+        .select(test_slot_model(160, [0; 4]), chroma, base_l, false)
         .unwrap();
     assert_eq!(s4, 4, "regular frame must not reuse a leading-frame slot");
     assert!(!obu4.is_empty());

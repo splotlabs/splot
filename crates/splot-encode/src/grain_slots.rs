@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN};
 use splot_core::headers::frame::{FrameFilmGrain, encode_film_grain_slot_obu};
 use splot_core::headers::sequence::ChromaFormatIdc;
-use splot_core::types::TemporalLayerId;
+use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;
 
 use super::{CHROMA_INDEX, GrainModes, ar, estimate, estimate_obu, merged, scaling_at};
@@ -52,6 +52,7 @@ const CHROMA_GRID: [f64; 8] = [16.0, 48.0, 80.0, 112.0, 144.0, 176.0, 208.0, 240
 #[derive(Debug, Clone)]
 struct SlotEntry {
     model: FilmGrainModel,
+    mlayer: EmbeddedLayerId,
     tlayer: TemporalLayerId,
     from_leading: bool,
     last_used: u64,
@@ -133,8 +134,13 @@ impl GrainSession {
         if !(plan.show_frame || plan.implicit_output) {
             return Ok(());
         }
-        let (fgm_id, obu) =
-            self.select_slot(source, chroma, chroma_idc, plan.tlayer, plan.leading)?;
+        let (fgm_id, obu) = self.select_slot(
+            source,
+            chroma,
+            chroma_idc,
+            (plan.mlayer, plan.tlayer),
+            plan.leading,
+        )?;
         self.wave_frames.push((plan.frame_index, fgm_id, obu));
         Ok(())
     }
@@ -154,7 +160,13 @@ impl GrainSession {
         if !self.update {
             return Ok(());
         }
-        let prepared = self.select_slot(source, chroma, chroma_idc, tlayer, leading)?;
+        let prepared = self.select_slot(
+            source,
+            chroma,
+            chroma_idc,
+            (EmbeddedLayerId::BASE, tlayer),
+            leading,
+        )?;
         self.wave_sefs.push_back(prepared);
         Ok(())
     }
@@ -229,13 +241,13 @@ impl GrainSession {
         source: &SourceFrame,
         chroma: PixelFormat,
         chroma_idc: ChromaFormatIdc,
-        tlayer: TemporalLayerId,
+        layers: (EmbeddedLayerId, TemporalLayerId),
         leading: bool,
     ) -> Result<(Option<u8>, Vec<u8>)> {
         let Some(model) = estimate(source, chroma, self.modes)? else {
             return Ok((None, Vec::new()));
         };
-        let (fgm_id, obu) = self.slots.select(model, chroma_idc, tlayer, leading)?;
+        let (fgm_id, obu) = self.slots.select(model, chroma_idc, layers, leading)?;
         Ok((Some(fgm_id), obu))
     }
 }
@@ -259,7 +271,7 @@ impl GrainSlotTable {
         &mut self,
         model: FilmGrainModel,
         chroma_idc: ChromaFormatIdc,
-        tlayer: TemporalLayerId,
+        (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
         leading: bool,
     ) -> Result<(u8, Vec<u8>)> {
         self.clock = self.clock.wrapping_add(1);
@@ -269,7 +281,10 @@ impl GrainSlotTable {
             .enumerate()
             .filter_map(|(slot, entry)| {
                 let entry = entry.as_ref()?;
-                if entry.tlayer.get() > tlayer.get() || (!leading && entry.from_leading) {
+                if entry.mlayer.get() > mlayer.get()
+                    || entry.tlayer.get() > tlayer.get()
+                    || (!leading && entry.from_leading)
+                {
                     return None;
                 }
                 let distance = model_distance(&model, &entry.model)?;
@@ -284,16 +299,15 @@ impl GrainSlotTable {
             }
             return Ok((slot as u8, Vec::new()));
         }
-        let target = self.pick_slot_to_write(tlayer, leading);
-        let obu =
-            encode_film_grain_slot_obu(chroma_idc, target, tlayer, &model).map_err(|source| {
-                Error::Coding {
-                    stage: "film grain",
-                    source: Box::new(source),
-                }
+        let target = self.pick_slot_to_write((mlayer, tlayer), leading);
+        let obu = encode_film_grain_slot_obu(chroma_idc, target, (mlayer, tlayer), &model)
+            .map_err(|source| Error::Coding {
+                stage: "film grain",
+                source: Box::new(source),
             })?;
         self.slots[usize::from(target)] = Some(SlotEntry {
             model,
+            mlayer,
             tlayer,
             from_leading: leading,
             last_used: self.clock,
@@ -301,13 +315,17 @@ impl GrainSlotTable {
         Ok((target, obu))
     }
 
-    /// Picks the target slot for a new `OBU_FILM_GRAIN` at `(tlayer, leading)`:
-    /// first an empty slot, then an unreachable leading-frame slot when coding a
-    /// regular frame, then the LRU slot at `>= tlayer` (preserving lower
-    /// temporal layers), and finally the overall LRU slot.
+    /// Picks the target slot for a new `OBU_FILM_GRAIN` at `(mlayer, tlayer,
+    /// leading)`: first an empty slot, then an unreachable leading-frame slot
+    /// when coding a regular frame, then the LRU slot at `>= (mlayer, tlayer)`
+    /// (preserving lower layers), and finally the overall LRU slot.
     #[cold]
     #[inline(never)]
-    fn pick_slot_to_write(&self, tlayer: TemporalLayerId, leading: bool) -> u8 {
+    fn pick_slot_to_write(
+        &self,
+        (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
+        leading: bool,
+    ) -> u8 {
         if let Some(empty) = self.slots.iter().position(Option::is_none) {
             return empty as u8;
         }
@@ -323,12 +341,17 @@ impl GrainSlotTable {
                 .map(|(slot, _)| slot as u8)
         };
         if !leading
-            && let Some(slot) =
-                lru(&|entry| entry.from_leading && entry.tlayer.get() >= tlayer.get())
+            && let Some(slot) = lru(&|entry| {
+                entry.from_leading
+                    && entry.mlayer.get() >= mlayer.get()
+                    && entry.tlayer.get() >= tlayer.get()
+            })
         {
             return slot;
         }
-        if let Some(slot) = lru(&|entry| entry.tlayer.get() >= tlayer.get()) {
+        if let Some(slot) =
+            lru(&|entry| entry.mlayer.get() >= mlayer.get() && entry.tlayer.get() >= tlayer.get())
+        {
             return slot;
         }
         lru(&|_| true).unwrap_or(0)
