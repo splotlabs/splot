@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameHeaderCore,
-    FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
+    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
+    FrameHeaderCore, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
     build_encoder_sequence_header, encode_local_lcr_obu, encode_local_ops_obu,
     encode_multi_frame_header_obu,
 };
@@ -106,13 +106,8 @@ pub(crate) struct IntraFrameCoder {
     importance: tpl::BlockImportance,
     /// Show-existing frames output so far, which seed their film grain.
     shown_existing: u64,
-    /// The last committed key frame coded a film grain model, which the
-    /// output frames after it apply.
-    grain_active: bool,
-    /// Film-grain synthesis modes derived from [`Config`].
-    grain_modes: grain::GrainModes,
-    /// Prepared `(grain_on, obu)` for the next key frame from its unfiltered source.
-    prepared_key_grain: Option<(bool, Vec<u8>)>,
+    /// Film grain estimation, slot table, and prepared per-wave decisions.
+    grain: grain::GrainSession,
     /// Key frames committed so far; their long-term ids cycle over it.
     key_frames: u32,
     /// Frames committed so far: the coding index of the next one.
@@ -488,9 +483,7 @@ impl IntraFrameCoder {
             global_models: crate::global_motion::GlobalModels::new(),
             open_loop: crate::lookahead::OpenLoopMotion::new(),
             shown_existing: 0,
-            grain_active: false,
-            grain_modes: grain::GrainModes::from_config(config),
-            prepared_key_grain: None,
+            grain: grain::GrainSession::new(config),
             key_frames: 0,
             decoded_frames: 0,
             random_access: 0,
@@ -577,8 +570,7 @@ impl FrameCoder for IntraFrameCoder {
         if frame.frame_type == FrameType::Key {
             self.key_frames = self.key_frames.wrapping_add(1);
             self.presentation.key(frame.display_index);
-            self.grain_active = frame.film_grain_model;
-            self.prepared_key_grain = None;
+            self.grain.commit_key(frame.film_grain_model);
         }
         self.references
             .update(&core, recon, &initial, &cdfs, &ccso_blocks, layers)
@@ -606,25 +598,28 @@ impl FrameCoder for IntraFrameCoder {
         leading: bool,
         display_index: u64,
     ) -> Result<Vec<u8>> {
-        let seed = self.grain_active.then(|| {
-            self.shown_existing += 1;
-            gop::shown_grain_seed(self.shown_existing)
-        });
+        let (film_grain, grain_obu) = self
+            .grain
+            .pop_sef_grain(self.params.tools.film_grain, &mut self.shown_existing)?;
         let tlayer = self
             .references
             .slot_tlayer_id(slot)
             .ok_or(Error::Unsupported {
                 what: "a show-existing frame of a slot outside the sequence",
             })?;
-        let metadata = self.output_frame_obus(
-            display_index,
-            (splot_core::types::EmbeddedLayerId::BASE, tlayer),
-        )?;
+        let metadata = [
+            grain_obu,
+            self.output_frame_obus(
+                display_index,
+                (splot_core::types::EmbeddedLayerId::BASE, tlayer),
+            )?,
+        ]
+        .concat();
         let mut unit = gop::show_existing_unit(
             &self.view,
             slot,
             order_hint,
-            (seed, self.multi_frame_header, leading, &metadata),
+            (film_grain, self.multi_frame_header, leading, &metadata),
             tlayer,
         )?;
         unit.extend(self.slot_hash.get(slot as usize).into_iter().flatten());
@@ -653,21 +648,35 @@ impl FrameCoder for IntraFrameCoder {
             tools.cfl_ds_filter = cfl_ds_filter(first);
         }
         if tools.single_picture && tools.film_grain {
-            tools.film_grain = grain::estimate(first, self.chroma, self.grain_modes)?.is_some();
+            tools.film_grain = grain::estimate(first, self.chroma, self.grain.modes())?.is_some();
         }
         self.set_tools(tools)
     }
 
-    fn prepare_key_grain(&mut self, source: &SourceFrame) -> Result<()> {
+    fn start_grain_wave(&mut self) {
+        self.grain.start_wave();
+    }
+
+    fn prepare_frame_grain(&mut self, source: &SourceFrame, plan: &GopFrame) -> Result<()> {
         if self.params.tools.film_grain {
-            self.prepared_key_grain = Some(grain::estimate_obu(
-                source,
-                self.chroma,
-                self.params.chroma,
-                self.grain_modes,
-            )?);
+            self.grain
+                .prepare_frame(source, plan, self.chroma, self.params.chroma)?;
         }
         Ok(())
+    }
+
+    fn prepare_sef_grain(&mut self, source: &SourceFrame, slot: u32, leading: bool) -> Result<()> {
+        if !self.params.tools.film_grain {
+            return Ok(());
+        }
+        let tlayer = self
+            .references
+            .slot_tlayer_id(slot)
+            .ok_or(Error::Unsupported {
+                what: "a show-existing frame of a slot outside the sequence",
+            })?;
+        self.grain
+            .prepare_sef(source, self.chroma, self.params.chroma, tlayer, leading)
     }
 }
 
@@ -941,25 +950,18 @@ impl IntraFrameCoder {
         )
     }
 
-    /// The `grain_seed` of `plan` and, for a key frame whose `source` has
-    /// noise, the `OBU_FILM_GRAIN` of its model; nothing without film grain.
-    fn film_grain(&self, source: &SourceFrame, plan: &GopFrame) -> Result<(Option<u16>, Vec<u8>)> {
+    /// The `film_grain_config()` slot/seed of `plan` and any `OBU_FILM_GRAIN`
+    /// written in its coded output frame unit; nothing without film grain.
+    fn film_grain(
+        &self,
+        source: &SourceFrame,
+        plan: &GopFrame,
+    ) -> Result<(Option<FrameFilmGrain>, Vec<u8>)> {
         if !self.params.tools.film_grain {
             return Ok((None, Vec::new()));
         }
-        let (grain_on, obu) = if plan.frame_type == FrameType::Key {
-            match &self.prepared_key_grain {
-                Some(prepared) => prepared.clone(),
-                None => {
-                    grain::estimate_obu(source, self.chroma, self.params.chroma, self.grain_modes)?
-                }
-            }
-        } else {
-            (self.grain_active, Vec::new())
-        };
-        let seed = (grain_on && (plan.show_frame || plan.implicit_output))
-            .then(|| gop::coded_grain_seed(plan.frame_index));
-        Ok((seed, obu))
+        self.grain
+            .frame_grain(source, plan, self.chroma, self.params.chroma)
     }
 
     /// Codes `source` as `plan` at quantizer `qp` against the committed
@@ -1038,7 +1040,7 @@ impl IntraFrameCoder {
         let segments = self.segment_map(plan, source, qindex);
         tools.0.segment_alt_q = segments.as_ref().map(|&(_, alt_q)| alt_q);
         let segments = segments.map_or(Vec::new(), |(map, _)| map);
-        let (grain_seed, grain_obu) = self.film_grain(source, plan)?;
+        let (film_grain, grain_obu) = self.film_grain(source, plan)?;
         let grain_obu_empty = grain_obu.is_empty();
         let removal = removal_timing_obu(&self.params.tools, plan, self.random_access)?;
         let content: &[u8] = if plan.frame_type == FrameType::Key {
@@ -1047,7 +1049,7 @@ impl IntraFrameCoder {
             &[]
         };
         let key_obus = [content, &removal, &grain_obu, &self.frame_obus(plan)?].concat();
-        tools.0.grain_seed = grain_seed;
+        tools.0.film_grain = film_grain;
         if tools.2.3.is_some() || tools.2.5 != 0 {
             let probe = plan.header(
                 &self.view,
@@ -1337,7 +1339,13 @@ impl IntraFrameCoder {
                     && plan.show_frame =>
             {
                 Ok(self
-                    .tip_output_frame(source, plan, (qindex, weight, grain_seed), &coded)
+                    .tip_output_frame(
+                        source,
+                        plan,
+                        (qindex, weight, film_grain),
+                        &grain_obu,
+                        &coded,
+                    )
                     .ok()
                     .flatten()
                     .unwrap_or(coded))
@@ -1347,17 +1355,19 @@ impl IntraFrameCoder {
     }
 
     /// The frame `plan`, coded normally at `qindex` with TIP weight `weight`
-    /// and film grain seed `grain_seed` as `coded`, as a `TIP_FRAME_AS_OUTPUT`
-    /// frame with the same seed when its RD cost times 100
-    /// is at most `PresetParams::tip_output` times that of `coded`; both
-    /// distortions are the squared error of every plane. The TIP frame takes
-    /// the candidate of least RD cost that `PresetParams::tip_output_search`
-    /// tries. The caller keeps `coded` when this fails.
+    /// and film grain `film_grain` as `coded`, as a `TIP_FRAME_AS_OUTPUT`
+    /// frame with the same film grain and prefix `grain_obu` when its RD cost
+    /// times 100 is at most `PresetParams::tip_output` times that of `coded`;
+    /// both distortions are the squared error of every plane. The TIP frame
+    /// takes the candidate of least RD cost that
+    /// `PresetParams::tip_output_search` tries. The caller keeps `coded` when
+    /// this fails.
     fn tip_output_frame(
         &self,
         source: &SourceFrame,
         plan: &GopFrame,
-        (qindex, weight, grain_seed): (u32, u8, Option<u16>),
+        (qindex, weight, film_grain): (u32, u8, Option<FrameFilmGrain>),
+        grain_obu: &[u8],
         coded: &CodedFrame,
     ) -> Result<Option<CodedFrame>> {
         let ref_frame_idx = coded
@@ -1384,11 +1394,12 @@ impl IntraFrameCoder {
                 &self.view,
                 &self.references,
                 ref_frame_idx,
-                (weight, grain_seed, self.preset.plane_delta_q()),
+                (weight, film_grain, self.preset.plane_delta_q()),
                 (
                     self.multi_frame_header,
                     &[
                         removal_timing_obu(&self.params.tools, plan, self.random_access)?,
+                        grain_obu.to_vec(),
                         self.frame_obus(plan)?,
                     ]
                     .concat(),

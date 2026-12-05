@@ -9,6 +9,7 @@
 //! tile in an Annex B temporal unit.
 
 use crate::bitio::BitReader;
+use crate::headers::film_grain::MAX_FILM_GRAIN;
 use crate::headers::frame::IntrabcParams;
 use crate::headers::frame::restoration::default_restoration_size;
 use crate::headers::frame::size::ceil_log2;
@@ -369,6 +370,24 @@ pub struct FrameWienerNs {
     pub bank: WienerNsFrameFilterBank,
 }
 
+/// § 5.18.10.1 `film_grain_config()` values for an output frame with
+/// `apply_grain = 1`: the model slot `fgm_id` (`0..=7`) and `grain_seed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFilmGrain {
+    /// Model slot `fgm_id` (`0..MAX_FILM_GRAIN`).
+    pub fgm_id: u8,
+    /// `grain_seed` (`f(16)`).
+    pub seed: u16,
+}
+
+impl FrameFilmGrain {
+    /// Creates a frame film grain selection for `fgm_id` (`0..=7`) and `seed`.
+    #[must_use]
+    pub const fn new(fgm_id: u8, seed: u16) -> Self {
+        Self { fgm_id, seed }
+    }
+}
+
 /// Transform choices of [`build_key_frame_header`].
 ///
 /// `Default` is `TX_MODE_LARGEST` with `reduced_tx_set = 2`, under which every
@@ -388,10 +407,10 @@ pub struct KeyFrameTxParams {
     pub allow_intrabc: bool,
     /// With `allow_intrabc`, `allow_local_intrabc` (else 0).
     pub allow_local_intrabc: bool,
-    /// `grain_seed` of an output frame of a sequence with
+    /// Film grain slot and seed of an output frame of a sequence with
     /// `film_grain_params_present`, which codes `apply_grain = 1` with
-    /// `fgm_id = 0` (§ 5.18.10.1); `None` codes `apply_grain = 0`.
-    pub grain_seed: Option<u16>,
+    /// `fgm_id` and `grain_seed` (§ 5.18.10.1); `None` codes `apply_grain = 0`.
+    pub film_grain: Option<FrameFilmGrain>,
     /// `disable_cdf_update` (§ 5.18.2): the frame codes every symbol with
     /// CDFs that do not adapt.
     pub disable_cdf_update: bool,
@@ -433,7 +452,7 @@ impl Default for KeyFrameTxParams {
             delta_q_res: None,
             allow_intrabc: false,
             allow_local_intrabc: false,
-            grain_seed: None,
+            film_grain: None,
             disable_cdf_update: false,
             disable_cross_frame_cdf_init: false,
             choose_primary_ref_frame: false,
@@ -1157,7 +1176,7 @@ pub(super) fn write_intra_frame_tail(
         w.write_flag(tx.tx_mode == TxMode::Select)?; // tx_mode_select
     }
     w.write_bits(u32::from(tx.reduced_tx_set), 2)?;
-    write_film_grain_config(w, seq, show, tx.grain_seed)?;
+    write_film_grain_config(w, seq, show, tx.film_grain)?;
     w.align_to_byte();
     Ok(())
 }
@@ -1180,35 +1199,39 @@ pub(super) fn check_tx_params(
 }
 
 /// § 5.18.10.1 `film_grain_config()` of a frame with `immediate_output_frame`
-/// `output`: `apply_grain`, then `fgm_id = 0` and `grain_seed` when `seed`.
+/// `output`: `apply_grain`, then `fgm_id` and `grain_seed` when `grain` is set.
 ///
 /// # Errors
-/// Returns [`EncoderHeaderError`] for a seed that the frame cannot code.
+/// Returns [`EncoderHeaderError`] for a grain config that the frame cannot code
+/// or an `fgm_id` outside `0..MAX_FILM_GRAIN`.
 pub(super) fn write_film_grain_config(
     w: &mut BitWriter,
     seq: &CoreSeqView,
     output: bool,
-    seed: Option<u16>,
+    grain: Option<FrameFilmGrain>,
 ) -> Result<(), EncoderHeaderError> {
     if seq.film_grain_params_present != Some(true) || !output {
-        return match seed {
+        return match grain {
             Some(_) => Err(WriteError::NonCanonicalFrameHeader { what: "grain_seed" }.into()),
             None => Ok(()),
         };
     }
     if seq.single_picture_header_flag {
-        if seed.is_none() {
+        if grain.is_none() {
             return Err(WriteError::NonCanonicalFrameHeader {
                 what: "apply_grain",
             }
             .into());
         }
     } else {
-        w.write_flag(seed.is_some())?; // apply_grain
+        w.write_flag(grain.is_some())?; // apply_grain
     }
-    if let Some(seed) = seed {
-        w.write_bits(0, 3)?; // fgm_id
-        w.write_bits(u32::from(seed), 16)?;
+    if let Some(grain) = grain {
+        if usize::from(grain.fgm_id) >= MAX_FILM_GRAIN {
+            return Err(WriteError::NonCanonicalFrameHeader { what: "fgm_id" }.into());
+        }
+        w.write_bits(u32::from(grain.fgm_id), 3)?; // fgm_id
+        w.write_bits(u32::from(grain.seed), 16)?;
     }
     Ok(())
 }

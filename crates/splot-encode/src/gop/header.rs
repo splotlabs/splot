@@ -4,12 +4,12 @@
 //! The frame-level tools, frame headers and OBUs of the planned frames.
 
 use splot_core::headers::frame::{
-    CoreSeqView, EncodedFrameHeader, EncoderHeaderError, FrameFilterParams, FrameHeaderCore,
-    FrameTiles, InterFrameParams, InterpolationFilter, KeyFrameTxParams, REFS_PER_FRAME,
-    SwitchFrameParams, TipGlobalMv, build_inter_frame_header, build_intra_only_frame_header,
-    build_key_frame_header, build_open_loop_key_frame_header, build_tip_output_frame_header,
-    encode_inter_frame_obu, encode_key_frame_temporal_unit, encode_show_existing_frame_obu,
-    encode_temporal_delimiter_obu, encode_tip_output_frame_obu,
+    CoreSeqView, EncodedFrameHeader, EncoderHeaderError, FrameFilmGrain, FrameFilterParams,
+    FrameHeaderCore, FrameTiles, InterFrameParams, InterpolationFilter, KeyFrameTxParams,
+    REFS_PER_FRAME, SwitchFrameParams, TipGlobalMv, build_inter_frame_header,
+    build_intra_only_frame_header, build_key_frame_header, build_open_loop_key_frame_header,
+    build_tip_output_frame_header, encode_inter_frame_obu, encode_key_frame_temporal_unit,
+    encode_show_existing_frame_obu, encode_temporal_delimiter_obu, encode_tip_output_frame_obu,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::types::TemporalLayerId;
@@ -98,20 +98,25 @@ pub(crate) type FrameTools = (
 /// A temporal delimiter, the prefix `metadata` OBUs and the
 /// `OBU_REGULAR_SEF`, or the `OBU_LEADING_SEF` when `leading`, that outputs
 /// `slot`, with the explicit `order_hint` when given, and the film grain of
-/// `grain_seed`, in the temporal layer `tlayer` of the frame it shows; with
+/// `film_grain`, in the temporal layer `tlayer` of the frame it shows; with
 /// `multi_frame_header` it codes `cur_mfh_id = 1`.
 pub(crate) fn show_existing_unit(
     view: &CoreSeqView,
     slot: u32,
     order_hint: Option<u32>,
-    (grain_seed, multi_frame_header, leading, metadata): (Option<u16>, bool, bool, &[u8]),
+    (film_grain, multi_frame_header, leading, metadata): (
+        Option<FrameFilmGrain>,
+        bool,
+        bool,
+        &[u8],
+    ),
     tlayer: TemporalLayerId,
 ) -> Result<Vec<u8>> {
     let mut unit = encode_temporal_delimiter_obu().map_err(header_error)?;
     unit.extend_from_slice(metadata);
     let flags = (multi_frame_header, leading, tlayer);
     unit.extend(
-        encode_show_existing_frame_obu(view, slot, order_hint, grain_seed, flags)
+        encode_show_existing_frame_obu(view, slot, order_hint, film_grain, flags)
             .map_err(header_error)?,
     );
     Ok(unit)
@@ -245,7 +250,7 @@ impl GopFrame {
     }
 
     /// The header and OBUs of the frame as a `TIP_FRAME_AS_OUTPUT` frame with
-    /// `tip_global_wtd_index` `weight`, the film grain of `grain_seed` and the
+    /// `tip_global_wtd_index` `weight`, the film grain of `film_grain` and the
     /// chroma of the plane quantizer deltas `plane_delta_q` over
     /// the reference map `ref_frame_idx` references, after a temporal
     /// delimiter when the frame opens its temporal unit and the prefix
@@ -257,7 +262,7 @@ impl GopFrame {
         view: &CoreSeqView,
         refs: &EncoderReferences,
         ref_frame_idx: &[u32],
-        (weight, grain_seed, plane_delta_q): (u8, Option<u16>, [i8; 3]),
+        (weight, film_grain, plane_delta_q): (u8, Option<FrameFilmGrain>, [i8; 3]),
         (multi_frame_header, metadata): (bool, &[u8]),
         (qindex, mv, filter, deblocking): TipOutputChoice,
     ) -> Result<(FrameHeaderCore, Vec<u8>)> {
@@ -275,7 +280,7 @@ impl GopFrame {
             tlayer: self.tlayer,
             mlayer: self.mlayer,
             tx: KeyFrameTxParams {
-                grain_seed,
+                film_grain,
                 plane_delta_q,
                 multi_frame_header,
                 ..KeyFrameTxParams::default()

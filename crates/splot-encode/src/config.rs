@@ -254,6 +254,11 @@ pub struct Config {
     /// (`overlap_flag`, § 5.18.10.2). Off by default; requires
     /// [`Self::film_grain`].
     pub film_grain_overlap: bool,
+    /// Per-frame film grain model updates through the 8 § 5.14 `fgm_id` slots
+    /// (`0..=7`), reusing matching slots and evicting least-recently-used slots
+    /// (§ 5.18.10.1, § 7.3.8.8). Off by default; requires [`Self::film_grain`]
+    /// and is refused with [`Self::single_picture`].
+    pub film_grain_update: bool,
     /// CBR filler: when a temporal unit leaves the decoder buffer of
     /// [`RateControlMode::Cbr`] fuller than its size, the unit ends with one
     /// `OBU_PADDING` (§ 5.16) of the overflow, so the stream keeps the
@@ -361,6 +366,7 @@ impl Config {
             film_grain: false,
             film_grain_block_size: FilmGrainBlockSize::default(),
             film_grain_overlap: false,
+            film_grain_update: false,
             cbr_padding: false,
             tune: Tune::Psnr,
             first_pass: Vec::new(),
@@ -421,6 +427,11 @@ impl Config {
         if self.single_picture && rows.iter().any(|row| row.layer_records > 0) {
             return Err(Error::SinglePictureWith {
                 what: "layer_records (seq_lcr_id is inferred 0, § 5.4.1)".to_owned(),
+            });
+        }
+        if self.single_picture && self.film_grain_update {
+            return Err(Error::SinglePictureWith {
+                what: "film_grain_update (a single picture codes only one frame)".to_owned(),
             });
         }
         if let Some(what) = self.decoder_model_refusal(&rows) {
@@ -536,6 +547,11 @@ impl Config {
             if self.film_grain_overlap {
                 return Err(Error::FilmGrainOptionWithoutFilmGrain {
                     what: "film_grain_overlap",
+                });
+            }
+            if self.film_grain_update {
+                return Err(Error::FilmGrainOptionWithoutFilmGrain {
+                    what: "film_grain_update",
                 });
             }
         }
@@ -715,6 +731,7 @@ impl Config {
         first.film_grain = false;
         first.film_grain_block_size = FilmGrainBlockSize::default();
         first.film_grain_overlap = false;
+        first.film_grain_update = false;
         first.cbr_padding = false;
         first.crop = None;
         first.embedded_layers = 1;
@@ -794,258 +811,4 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `preset_overrides` win over the tune and fast-decode overrides:
-    /// `--tune ssim` with `ssim_aq=0` codes the `--tune psnr` row, and
-    /// `max_block_log2=7` undoes the 64x64 superblocks of `--fast-decode`.
-    #[test]
-    fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
-        let mut config = Config::new(64, 64);
-        let psnr = config.override_preset(config.preset.params())?;
-        config.tune = Tune::Ssim;
-        config.fast_decode = true;
-        let tuned = config.override_preset(config.preset.params())?;
-        assert_eq!((tuned.ssim_aq, tuned.max_block_log2), (30, 6));
-        config.fast_decode = false;
-        config.preset_overrides = vec![("ssim_aq".into(), "0".into())];
-        assert_eq!(config.override_preset(config.preset.params())?, psnr);
-        config.fast_decode = true;
-        config
-            .preset_overrides
-            .push(("max_block_log2".into(), "7".into()));
-        let row = config.override_preset(config.preset.params())?;
-        assert_eq!(
-            (row.ssim_aq, row.max_block_log2, row.gdf_candidates),
-            (0, 7, 0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn default_config_is_valid() {
-        assert!(Config::new(64, 64).validate().is_ok());
-    }
-
-    #[test]
-    fn rejects_unsupported_settings() {
-        let mut config = Config::new(0, 64);
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidDimensions { .. })
-        ));
-        config.width = MAX_FRAME_DIMENSION + 1;
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidDimensions { .. })
-        ));
-        config = Config::new(64, 64);
-        config.tiles = TileLayout::Uniform {
-            cols_log2: 0,
-            rows_log2: TileLayout::MAX_LOG2 + 1,
-        };
-        assert!(matches!(config.validate(), Err(Error::InvalidTiles { .. })));
-        for (widths, preset_set, reason) in [
-            (vec![1, 0], None, "a tile of 0 superblocks"),
-            (
-                vec![1],
-                Some(1),
-                "seq_tile_info codes only a uniform layout",
-            ),
-        ] {
-            config = Config::new(64, 64);
-            config.tiles = TileLayout::Explicit {
-                widths,
-                heights: Vec::new(),
-            };
-            config.preset_overrides = preset_set
-                .map(|value: u8| vec![("seq_tile_info".to_owned(), value.to_string())])
-                .unwrap_or_default();
-            assert!(
-                matches!(config.validate(), Err(Error::InvalidTiles { reason: r, .. }) if r == reason)
-            );
-        }
-        config = Config::new(64, 64);
-        config.frame_rate = (30, 0);
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidFrameRate { .. })
-        ));
-        config = Config::new(64, 64);
-        config.rate_control = RateControlMode::ConstantQp { qp: 0 };
-        assert!(config.validate().is_ok() && config.is_lossless());
-        let refused = |config: &Config| match config.validate() {
-            Err(Error::LosslessWith { what }) => what,
-            _ => String::new(),
-        };
-        for (name, value) in [
-            ("segmentation", "1"),
-            ("quant_matrices", "2"),
-            ("y_dc_delta_q", "-3"),
-            ("u_delta_q", "4"),
-            ("v_delta_q", "1"),
-        ] {
-            let mut explicit = config.clone();
-            explicit
-                .preset_overrides
-                .push((name.to_owned(), value.to_owned()));
-            assert_eq!(refused(&explicit), name);
-        }
-        let mut grain = config.clone();
-        grain.film_grain = true;
-        assert_eq!(refused(&grain), "film grain");
-        let mut resized = config.clone();
-        resized.resize_denominator = Some(12);
-        assert_eq!(refused(&resized), "resize");
-        config
-            .preset_overrides
-            .push(("tcq".to_owned(), "1".to_owned()));
-        let row = config.override_preset(config.preset.params());
-        assert!(row.is_ok_and(|row| {
-            !row.tcq.at(crate::preset::PresetContext::default()) && row.tpl_delta_q == 0
-        }));
-        config.rate_control = RateControlMode::ConstantQp { qp: 256 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidQp { qp: 256, max: 255 })
-        ));
-        config.bit_depth = BitDepth::Ten;
-        assert!(config.validate().is_ok());
-        config.rate_control = RateControlMode::ConstantQp { qp: 304 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidQp { max: 303, .. })
-        ));
-        config.bit_depth = BitDepth::Eight;
-        config.rate_control = RateControlMode::Crf { crf: 64 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidCrf { crf: 64 })
-        ));
-        config.rate_control = RateControlMode::Cbr {
-            bitrate_kbps: 100,
-            buffer_ms: 0,
-            initial_ms: 0,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate {
-                what: "buffer_ms",
-                ..
-            })
-        ));
-        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 0 };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate { .. })
-        ));
-        config.rate_control = RateControlMode::Vbr {
-            bitrate_kbps: u32::MAX,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate {
-                what: "bitrate_kbps",
-                ..
-            })
-        ));
-        config.rate_control = RateControlMode::Cbr {
-            bitrate_kbps: 100,
-            buffer_ms: u32::MAX,
-            initial_ms: 0,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidBitrate {
-                what: "buffer_ms",
-                ..
-            })
-        ));
-        config.rate_control = RateControlMode::Cbr {
-            bitrate_kbps: 100,
-            buffer_ms: 500,
-            initial_ms: 501,
-        };
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidInitialBuffer {
-                initial_ms: 501,
-                buffer_ms: 500,
-            })
-        ));
-        let capped = |crf, max_bitrate_kbps, (buffer_ms, initial_ms)| RateControlMode::CappedCrf {
-            crf,
-            max_bitrate_kbps,
-            buffer_ms,
-            initial_ms,
-        };
-        for (mode, what) in [
-            (capped(30, 0, (500, 0)), "bitrate_kbps"),
-            (capped(30, 100, (0, 0)), "buffer_ms"),
-        ] {
-            config.rate_control = mode;
-            assert!(
-                matches!(config.validate(), Err(Error::InvalidBitrate { what: w, .. }) if w == what)
-            );
-        }
-        config.rate_control = capped(0, 100, (500, 250));
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidCrf { crf: 0 })
-        ));
-        config.rate_control = capped(30, 100, (500, 501));
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidInitialBuffer {
-                initial_ms: 501,
-                ..
-            })
-        ));
-        config.rate_control = capped(30, 100, (500, 500));
-        assert!(config.validate().is_ok());
-        config.rate_control = RateControlMode::Crf { crf: 63 };
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn odd_sizes_round_chroma_up() -> Result<()> {
-        let mut config = Config::new(5, 3);
-        let &[y, u, v] = config.plane_sizes()?.as_slice() else {
-            unreachable!("4:2:0 has three planes")
-        };
-        assert_eq!((y.width(), y.height()), (5, 3));
-        assert_eq!((u.width(), u.height()), (3, 2));
-        assert_eq!(u, v);
-        config.chroma = PixelFormat::Monochrome;
-        assert!(config.validate().is_ok());
-        assert_eq!(config.plane_sizes()?, [y]);
-        Ok(())
-    }
-
-    #[test]
-    fn resize_scales_the_coded_size_by_8_over_the_denominator() {
-        let mut config = Config::new(160, 90);
-        assert_eq!(config.coded(), config);
-        for (denominator, size) in [(9, (142, 80)), (12, (107, 60)), (16, (80, 45))] {
-            config.resize_denominator = Some(denominator);
-            assert!(config.validate().is_ok());
-            let coded = config.coded();
-            assert_eq!(
-                ((coded.width, coded.height), coded.resize_denominator),
-                (size, None)
-            );
-        }
-        config.width = 1;
-        assert_eq!(config.coded().width, 1);
-        config.width = 160;
-        for denominator in [0, 8, 17] {
-            config.resize_denominator = Some(denominator);
-            assert_eq!((config.coded().width, config.coded().height), (160, 90));
-            assert!(matches!(
-                config.validate(),
-                Err(Error::InvalidResize { denominator: d }) if d == denominator
-            ));
-        }
-    }
-}
+mod tests;
