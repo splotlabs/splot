@@ -111,9 +111,14 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         disable_cross_frame_cdf_init: false,
                         choose_primary_ref_frame: false,
                         qm_level: [None, Some(0), Some(14)][index],
+                        segment_qm: None,
                         plane_delta_q: [0; 3],
                         long_term_id_plus_1: 0,
-                        segment_alt_q: [None, Some([-9, -3, 3, 9]), None][index],
+                        segmentation: [
+                            None,
+                            Some(EncoderSegmentation::alt_q_4([-9, -3, 3, 9])),
+                            None,
+                        ][index],
                         multi_frame_header: false,
                     };
                     let core = build_key_frame_header(
@@ -148,7 +153,11 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                     assert_eq!(qm.using_qmatrix.then_some(qm.levels[0].qm_y), tx.qm_level);
                     let seg = core.segmentation_params.unwrap();
                     let alt_q: [i16; 4] = core::array::from_fn(|i| seg.features[i][0].data as i16);
-                    assert_eq!(seg.segmentation_enabled.then_some(alt_q), tx.segment_alt_q);
+                    assert_eq!(
+                        seg.segmentation_enabled
+                            .then_some(EncoderSegmentation::alt_q_4(alt_q)),
+                        tx.segmentation
+                    );
                     assert_eq!(reparse_core(&core, &view), core);
                 }
             }
@@ -169,6 +178,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         extended_sdp: true,
         ext_partitions: true,
         uneven_4way_partitions: true,
+        ext_seg: true,
         reduce_pb_aspect_ratio: Some(true),
         gdf_unit_matches_sb_size: true,
         ccso_unit_matches_sb_size: true,
@@ -245,6 +255,8 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert!(part.enable_sdp && part.enable_extended_sdp);
     assert!(part.enable_ext_partitions && part.enable_uneven_4way_partitions);
     assert!(part.reduce_pb_aspect_ratio && part.max_pb_aspect_ratio == 4);
+    let seg = seq.segment.unwrap();
+    assert!(seg.enable_ext_seg && seg.max_segments == 16);
     let intra = seq.intra.unwrap();
     assert!(intra.enable_dip && intra.enable_mrls && intra.enable_cfl_intra);
     assert!(intra.enable_mhccp && intra.enable_ibp && intra.enable_intra_edge_filter);
@@ -1306,7 +1318,7 @@ fn lossless_key_frame_parses_as_coded_lossless() {
             ),
             (
                 KeyFrameTxParams {
-                    segment_alt_q: Some([0; 4]),
+                    segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
                     ..lossless
                 },
                 "segmentation",

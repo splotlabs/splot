@@ -17,9 +17,10 @@ use crate::headers::frame::{
     CcsoPlaneParams, CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqView,
     DeblockingFilterParams, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
     FrameRestorationType, GdfGeometry, GdfParams, LrGeometry, LrParams, LrPlaneParams,
-    MfhDeblockingView, MfhFrameView, QmSetLevels, QuantizationParams, SegmentationParams,
-    SetupQmParams, TxMode, WienerNsFrameFilterBank, encode_temporal_delimiter_obu,
-    gdf_per_block_is_coded, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
+    MAX_PIC_QM_NUM, MfhDeblockingView, MfhFrameView, QmSetLevels, QuantizationParams,
+    SegmentationParams, SetupQmParams, TxMode, WienerNsFrameFilterBank,
+    encode_temporal_delimiter_obu, gdf_per_block_is_coded, get_qindex_ignore_delta_q,
+    init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
 };
 use crate::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, MAX_SEQ_NUM,
@@ -41,26 +42,104 @@ use crate::write::{
     write_obu_payload, write_quantization_params, write_setup_qm_params, write_tile_group_obu,
 };
 
-/// The [`SegmentationParams`] of [`KeyFrameTxParams::segment_alt_q`].
-fn segmentation_params(alt_q: Option<[i16; 4]>) -> SegmentationParams {
-    let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
-    if let Some(alt_q) = alt_q {
-        for (segment, data) in features.iter_mut().zip(alt_q) {
-            segment[0] = SegmentFeature {
-                enabled: true,
-                data: i32::from(data),
-            };
+/// Frame-level segmentation map (§ 5.18.7.1) for [`KeyFrameTxParams`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EncoderSegmentation {
+    /// `SEG_LVL_ALT_Q` data per segment when enabled (`Some`).
+    pub alt_q: [Option<i16>; MAX_SEGMENTS],
+    /// Bitmask of segments enabling `SEG_LVL_SKIP` (§ 5.18.7.1).
+    pub skip_mask: u16,
+    /// Bitmask of segments enabling `SEG_LVL_GLOBALMV` (§ 5.18.7.1).
+    pub globalmv_mask: u16,
+    /// `segmentation_temporal_update` (§ 5.18.7.1); requires an inter
+    /// non-switch frame with `primary_ref_frame != PRIMARY_REF_NONE`.
+    pub temporal_update: bool,
+}
+
+impl EncoderSegmentation {
+    /// Four-segment `SEG_LVL_ALT_Q` map without skip, global-MV or temporal update.
+    #[must_use]
+    pub const fn alt_q_4(alt_q: [i16; 4]) -> Self {
+        let mut table = [None; MAX_SEGMENTS];
+        table[0] = Some(alt_q[0]);
+        table[1] = Some(alt_q[1]);
+        table[2] = Some(alt_q[2]);
+        table[3] = Some(alt_q[3]);
+        Self {
+            alt_q: table,
+            skip_mask: 0,
+            globalmv_mask: 0,
+            temporal_update: false,
         }
     }
-    SegmentationParams {
-        segmentation_enabled: alt_q.is_some(),
+}
+
+/// Per-segment quantizer matrix levels (§ 5.18.6.2, § 5.18.2): up to
+/// [`MAX_PIC_QM_NUM`] (`4`) `qm_y = qm_u = qm_v` sets (`pic_qm_num_minus_1 = count - 1`)
+/// and the set index (`0..count`) assigned to each segment `0..MaxSegments`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SegmentQmLevels {
+    /// Number of signalled QM sets (`1..=4`).
+    pub count: u8,
+    /// `qm_y = qm_u = qm_v` (`0..=15`) of sets `0..count`; entries at `>= count` are `0`.
+    pub levels: [u8; MAX_PIC_QM_NUM],
+    /// Set index (`0..count`) of each segment `0..MaxSegments`.
+    pub seg_indices: [u8; MAX_SEGMENTS],
+}
+
+/// The [`SegmentationParams`] of [`KeyFrameTxParams::segmentation`].
+fn segmentation_params(
+    seg: Option<EncoderSegmentation>,
+    max_segments: u8,
+) -> Result<SegmentationParams, EncoderHeaderError> {
+    let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
+    let limit = usize::from(max_segments).min(MAX_SEGMENTS);
+    let mut seg_id_pre_skip = false;
+    let mut last_active_seg_id = 0u8;
+    if let Some(seg) = seg {
+        let out_of_range = seg.alt_q[limit..].iter().any(Option::is_some)
+            || (limit < 16 && ((seg.skip_mask | seg.globalmv_mask) >> limit) != 0);
+        if out_of_range {
+            return Err(WriteError::NonCanonicalFrameHeader {
+                what: "segmentation_max_segments",
+            }
+            .into());
+        }
+        for (i, segment) in features.iter_mut().enumerate().take(limit) {
+            if let Some(data) = seg.alt_q[i] {
+                segment[0] = SegmentFeature {
+                    enabled: true,
+                    data: i32::from(data),
+                };
+            }
+            if (seg.skip_mask >> i) & 1 != 0 {
+                segment[1] = SegmentFeature {
+                    enabled: true,
+                    data: 0,
+                };
+                seg_id_pre_skip = true;
+            }
+            if (seg.globalmv_mask >> i) & 1 != 0 {
+                segment[2] = SegmentFeature {
+                    enabled: true,
+                    data: 0,
+                };
+                seg_id_pre_skip = true;
+            }
+            if segment.iter().any(|f| f.enabled) {
+                last_active_seg_id = i as u8;
+            }
+        }
+    }
+    Ok(SegmentationParams {
+        segmentation_enabled: seg.is_some(),
         reuse_seg_info: false,
         features,
-        segmentation_update_map: alt_q.is_some(),
-        segmentation_temporal_update: false,
-        seg_id_pre_skip: false,
-        last_active_seg_id: if alt_q.is_some() { 3 } else { 0 },
-    }
+        segmentation_update_map: seg.is_some(),
+        segmentation_temporal_update: seg.is_some_and(|s| s.temporal_update),
+        seg_id_pre_skip,
+        last_active_seg_id,
+    })
 }
 
 /// `seq_level_idx == 31`: the maximum parameters level, without level
@@ -114,6 +193,8 @@ pub struct EncoderToolFlags {
     pub ext_partitions: bool,
     /// `enable_uneven_4way_partitions` (needs `ext_partitions`).
     pub uneven_4way_partitions: bool,
+    /// `enable_ext_seg` (§ 5.4.4): 16 segments (`MaxSegments = 16`) instead of 8.
+    pub ext_seg: bool,
     /// `reduce_pb_aspect_ratio` (§ 5.4.3): `Some(false)` codes
     /// `MaxPbAspectRatio = 2`, `Some(true)` 4; `None` keeps 8.
     pub reduce_pb_aspect_ratio: Option<bool>,
@@ -435,17 +516,20 @@ pub struct KeyFrameTxParams {
     /// `1 << long_term_frame_id_bits`; `0` gives it no long-term id.
     pub long_term_id_plus_1: u32,
     /// `using_qmatrix = 1` with this § 5.18.6.2 level, `0..=15`, in `qm_y`,
-    /// `qm_u` and `qm_v`; `None` codes `using_qmatrix = 0`.
+    /// `qm_u` and `qm_v` (`pic_qm_num_minus_1 = 0`); `None` codes
+    /// `using_qmatrix = 0` unless [`Self::segment_qm`] is set.
     pub qm_level: Option<u8>,
+    /// Per-segment quantizer matrix levels (§ 5.18.6.2, § 5.18.2); mutually
+    /// exclusive with [`Self::qm_level`]. Sets `count > 1` require
+    /// [`Self::segmentation`].
+    pub segment_qm: Option<SegmentQmLevels>,
     /// `[DeltaQYDc, DeltaQUDc = DeltaQUAc, DeltaQVDc = DeltaQVAc]` (§ 5.18.6.1),
     /// each in the `su(7)` range; the sequence [`EncoderToolFlags::plane_delta_q`]
     /// must enable each non-zero value.
     pub plane_delta_q: [i8; 3],
-    /// `segmentation_enabled` (§ 5.18.7.1) with segments 0..=3 enabling
-    /// `SEG_LVL_ALT_Q` at these data, an updated map and no temporal update;
-    /// `None` codes `segmentation_enabled = 0`. Every segment shares the
-    /// one `qm_level` (`pic_qm_num_minus_1 = 0`).
-    pub segment_alt_q: Option<[i16; 4]>,
+    /// `segmentation_enabled` (§ 5.18.7.1) with an updated map; `None` codes
+    /// `segmentation_enabled = 0`.
+    pub segmentation: Option<EncoderSegmentation>,
     /// `cur_mfh_id = 1` (§ 5.18.2): the frame loads its sequence header from
     /// the multi-frame header of
     /// [`encode_multi_frame_header_obu`](crate::headers::frame::encode_multi_frame_header_obu);
@@ -468,8 +552,9 @@ impl Default for KeyFrameTxParams {
             choose_primary_ref_frame: false,
             long_term_id_plus_1: 0,
             qm_level: None,
+            segment_qm: None,
             plane_delta_q: [0; 3],
-            segment_alt_q: None,
+            segmentation: None,
             multi_frame_header: false,
         }
     }
@@ -826,7 +911,7 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
         w.write_flag(four)?; // max_pb_aspect_ratio_log2_minus_1
     }
 
-    w.write_flag(false)?; // enable_ext_seg
+    w.write_flag(tools.ext_seg)?; // enable_ext_seg
     w.write_flag(false)?; // seq_seg_info_present_flag
 
     w.write_flag(tools.dip)?;
@@ -1359,12 +1444,21 @@ pub(super) fn write_quant_and_filters(
     let lossless = base_q_idx == 0;
     let refused = [
         (allow_tcq, "allow_tcq"),
-        (tx.segment_alt_q.is_some(), "segmentation"),
-        (tx.qm_level.is_some(), "quantizer matrices"),
+        (tx.segmentation.is_some(), "segmentation"),
+        (
+            tx.qm_level.is_some() || tx.segment_qm.is_some(),
+            "quantizer matrices",
+        ),
         (tx.plane_delta_q != [0; 3], "plane quantizer deltas"),
     ];
     if let Some(&(_, what)) = refused.iter().find(|&&(on, _)| on && lossless) {
         return Err(EncoderHeaderError::LosslessWith { what });
+    }
+    if tx.qm_level.is_some() && tx.segment_qm.is_some() {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "qm_level_and_segment_qm",
+        }
+        .into());
     }
     if base_q_idx >= 1 << q_bits {
         return Err(EncoderHeaderError::InvalidBaseQIdx {
@@ -1373,37 +1467,98 @@ pub(super) fn write_quant_and_filters(
         });
     }
     let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra)?;
-    write_quantization_params(
-        w,
-        &plane_quantization(seq, base_q_idx, tx),
-        &seq.quant,
-        false,
-    )?;
-    write_inter_segmentation_params(
-        w,
-        &segmentation_params(tx.segment_alt_q),
-        (&seq.seg, None),
-        coded_map,
-    )?;
+    let quant_params = plane_quantization(seq, base_q_idx, tx);
+    write_quantization_params(w, &quant_params, &seq.quant, false)?;
+    let seg_params = segmentation_params(tx.segmentation, seq.seg.max_segments)?;
+    write_inter_segmentation_params(w, &seg_params, (&seq.seg, None), coded_map)?;
     let chroma = |level| if seq.quant.num_planes > 1 { level } else { 0 };
-    let qm = SetupQmParams {
-        using_qmatrix: tx.qm_level.is_some(),
-        pic_qm_num_minus_1: 0,
-        levels: core::array::from_fn(|i| match tx.qm_level {
-            Some(level) if i == 0 => QmSetLevels {
-                qm_y: level,
-                qm_u: chroma(level),
-                qm_v: chroma(level),
-            },
-            _ => QmSetLevels::default(),
-        }),
+    let max_segments = usize::from(seq.seg.max_segments).min(MAX_SEGMENTS);
+    let qm = match (tx.qm_level, tx.segment_qm) {
+        (None, Some(seg_qm)) => {
+            let count = usize::from(seg_qm.count);
+            if count == 0 || count > MAX_PIC_QM_NUM {
+                return Err(WriteError::NonCanonicalFrameHeader {
+                    what: "pic_qm_num_minus_1",
+                }
+                .into());
+            }
+            if seg_qm.levels[count..].iter().any(|&l| l != 0)
+                || seg_qm.seg_indices[..max_segments]
+                    .iter()
+                    .any(|&idx| usize::from(idx) >= count)
+                || seg_qm.seg_indices[max_segments..]
+                    .iter()
+                    .any(|&idx| idx != 0)
+            {
+                return Err(WriteError::NonCanonicalFrameHeader {
+                    what: "seg_qm_index",
+                }
+                .into());
+            }
+            SetupQmParams {
+                using_qmatrix: true,
+                pic_qm_num_minus_1: seg_qm.count - 1,
+                levels: core::array::from_fn(|i| {
+                    if i < count {
+                        let level = seg_qm.levels[i];
+                        QmSetLevels {
+                            qm_y: level,
+                            qm_u: chroma(level),
+                            qm_v: chroma(level),
+                        }
+                    } else {
+                        QmSetLevels::default()
+                    }
+                }),
+            }
+        }
+        (Some(level), None) => SetupQmParams {
+            using_qmatrix: true,
+            pic_qm_num_minus_1: 0,
+            levels: core::array::from_fn(|i| {
+                if i == 0 {
+                    QmSetLevels {
+                        qm_y: level,
+                        qm_u: chroma(level),
+                        qm_v: chroma(level),
+                    }
+                } else {
+                    QmSetLevels::default()
+                }
+            }),
+        },
+        _ => SetupQmParams {
+            using_qmatrix: false,
+            pic_qm_num_minus_1: 0,
+            levels: [QmSetLevels::default(); MAX_PIC_QM_NUM],
+        },
     };
-    write_setup_qm_params(w, &qm, &seq.quant, tx.segment_alt_q.is_some())?;
+    write_setup_qm_params(w, &qm, &seq.quant, tx.segmentation.is_some())?;
     if base_q_idx > 0 {
         w.write_flag(tx.delta_q_res.is_some())?; // delta_q_present
     }
     if let Some(res) = tx.delta_q_res {
         w.write_bits(u32::from(res), 2)?; // delta_q_res
+    }
+    if qm.using_qmatrix && qm.pic_qm_num_minus_1 > 0 {
+        let qm_index_bits = ceil_log2(u32::from(qm.pic_qm_num_minus_1) + 1);
+        let deltas_non_positive = [
+            (quant_params.delta_q_y_dc, seq.quant.base_y_dc_delta_q),
+            (quant_params.delta_q_u_dc, seq.quant.base_uv_dc_delta_q),
+            (quant_params.delta_q_v_dc, seq.quant.base_uv_dc_delta_q),
+            (quant_params.delta_q_u_ac, seq.quant.base_uv_ac_delta_q),
+            (quant_params.delta_q_v_ac, seq.quant.base_uv_ac_delta_q),
+        ]
+        .into_iter()
+        .all(|(delta, base)| i64::from(delta) + i64::from(base) <= 0);
+        let indices = tx.segment_qm.map_or([0; MAX_SEGMENTS], |s| s.seg_indices);
+        for (seg_id, &qm_index) in indices.iter().enumerate().take(max_segments) {
+            let seg_q = get_qindex_ignore_delta_q(&seq.quant, base_q_idx, &seg_params, seg_id);
+            let seg_lossless = seg_q == 0 && tx.delta_q_res.is_none() && deltas_non_positive;
+            if !seg_lossless {
+                w.write_bits(u32::from(qm_index), qm_index_bits)?;
+            }
+        }
     }
     if seq.quant.choose_tcq_per_frame && !lossless {
         w.write_flag(allow_tcq)?;
@@ -1889,3 +2044,7 @@ mod tests;
 #[cfg(test)]
 #[path = "encoder_single_picture_tests.rs"]
 mod single_picture_tests;
+
+#[cfg(test)]
+#[path = "encoder_seg_qm_tests.rs"]
+mod seg_qm_tests;

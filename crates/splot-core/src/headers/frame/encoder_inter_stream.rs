@@ -270,6 +270,13 @@ pub fn build_inter_frame_header(
         use_ref_frame_mvs: false,
         bru: None,
         global_motion: [None; REFS_PER_FRAME],
+        tx: KeyFrameTxParams {
+            segmentation: params.tx.segmentation.map(|mut seg| {
+                seg.temporal_update = false;
+                seg
+            }),
+            ..params.tx
+        },
         filters: FrameFilterParams {
             lr_luma_unit_size: params
                 .filters
@@ -336,6 +343,7 @@ pub fn build_inter_frame_header(
         && !params.use_ref_frame_mvs
         && params.filters == plain.filters
         && params.global_motion == plain.global_motion
+        && params.tx.segmentation == plain.tx.segmentation
     {
         return Ok(header);
     }
@@ -660,7 +668,7 @@ fn inter_frame_header_bits(
             false,
             params.switch.is_some(),
             lr_refs,
-            primary_ref_frame.map(|_| false),
+            primary_ref_frame.map(|_| params.switch.is_some()),
         ),
     )?;
     if params.base_q_idx > 0 {

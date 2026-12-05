@@ -54,6 +54,7 @@ impl Case {
                 extended_sdp: false,
                 ext_partitions: false,
                 uneven_4way_partitions: false,
+                ext_seg: false,
                 reduce_pb_aspect_ratio: None,
                 gdf_unit_matches_sb_size: false,
                 ccso_unit_matches_sb_size: false,
@@ -137,9 +138,10 @@ impl Case {
                 disable_cross_frame_cdf_init: false,
                 choose_primary_ref_frame: false,
                 qm_level: None,
+                segment_qm: None,
                 plane_delta_q: [0; 3],
                 long_term_id_plus_1: 0,
-                segment_alt_q: None,
+                segmentation: None,
                 multi_frame_header: false,
             },
         }
@@ -750,10 +752,10 @@ fn encode_case(
                 "{before} {target}"
             );
         }
-        let segment = case.tx.segment_alt_q.map(|alt_q| {
+        let segment = case.tx.segmentation.map(|seg| {
             let segment = rng.below(4) as u8;
             let qindex = writer.syntax_mut().set_superblock_segment(segment).unwrap();
-            let data = i32::from(alt_q[usize::from(segment)]);
+            let data = i32::from(seg.alt_q[usize::from(segment)].unwrap_or(0));
             assert_eq!(
                 qindex as i32,
                 (current as i32 + data).clamp(0, max_q as i32)
@@ -776,7 +778,7 @@ fn encode_case(
             )
             .unwrap();
     }
-    if case.tx.segment_alt_q.is_some() {
+    if case.tx.segmentation.is_some() {
         assert!(writer.syntax().coded_segment_ids() > 0);
     }
     let (tile, recon) = writer.finish().unwrap();
@@ -860,7 +862,10 @@ fn superblock_segments_round_trip_over_delta_q() {
                 let mut case = Case::new(200, 136, bit_depth, SuperblockSize::Block64x64);
                 case.chroma = chroma;
                 case.tx.delta_q_res = delta_q_res;
-                case.tx.segment_alt_q = Some([-49, -3, 4, 40]);
+                case.tx.segmentation =
+                    Some(splot_core::headers::frame::EncoderSegmentation::alt_q_4([
+                        -49, -3, 4, 40,
+                    ]));
                 case.tx.qm_level = (chroma == ChromaFormatIdc::Yuv444).then_some(12);
                 assert_round_trip(case, 0x5e9 + seed as u64);
             }

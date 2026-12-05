@@ -1079,7 +1079,9 @@ impl IntraFrameCoder {
         tools.2.6 &= self.warp_gate.allows(plan.layer);
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = self.segment_map(plan, source, qindex);
-        tools.0.segment_alt_q = segments.as_ref().map(|&(_, alt_q)| alt_q);
+        tools.0.segmentation = segments
+            .as_ref()
+            .map(|&(_, alt_q)| splot_core::headers::frame::EncoderSegmentation::alt_q_4(alt_q));
         let segments = segments.map_or(Vec::new(), |(map, _)| map);
         let (film_grain, grain_obu) = self.film_grain(source, plan)?;
         let grain_obu_empty = grain_obu.is_empty();

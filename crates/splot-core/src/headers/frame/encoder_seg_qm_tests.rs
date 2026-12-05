@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Header tests for extended segmentation (`enable_ext_seg`), `SEG_LVL_SKIP`,
+//! `SEG_LVL_GLOBALMV`, `segmentation_temporal_update`, and per-segment
+//! quantizer matrices (`pic_qm_num_minus_1 > 0`).
+
+use super::*;
+use crate::headers::frame::{
+    FrameHeaderParseInput, InterFrameParams, SwitchFrameParams, build_inter_frame_header,
+    parse_frame_header_core,
+};
+use crate::headers::sequence::ChromaFormatIdc;
+
+fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, CoreSeqView) {
+    let params = EncoderStreamParams {
+        width: 136,
+        height: 72,
+        bit_depth: BitDepthIdc::Eight,
+        chroma,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            ext_seg,
+            ..EncoderToolFlags::default()
+        },
+    };
+    let seq = build_encoder_sequence_header(&params).unwrap();
+    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    (seq, view)
+}
+
+struct RefSlots {
+    valid: [bool; 8],
+    hints: [u32; 8],
+    widths: [u32; 8],
+    heights: [u32; 8],
+    base_q: [u32; 8],
+    shown: [bool; 8],
+    hidden: [bool; 8],
+    counters: [u32; 8],
+}
+
+impl RefSlots {
+    fn after_key() -> Self {
+        let mut valid = [false; 8];
+        valid[0] = true;
+        Self {
+            valid,
+            hints: [0; 8],
+            widths: [136; 8],
+            heights: [72; 8],
+            base_q: [120; 8],
+            shown: [true; 8],
+            hidden: [false; 8],
+            counters: [0; 8],
+        }
+    }
+
+    fn view(&self) -> FrameReferenceStateView<'_> {
+        FrameReferenceStateView::from_slots_with_base_q_idx(
+            &self.valid,
+            &self.hints,
+            &self.widths,
+            &self.heights,
+            &self.base_q,
+        )
+        .with_single_layer_order_hint_state(&self.hints, &self.hidden, &self.shown)
+        .with_primary_reference_state(&self.counters, &self.hidden)
+    }
+}
+
+fn header_bytes(bits: &crate::headers::tile_group::RecordedFrameHeaderBits) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    for i in 0..bits.num_frame_header_bits() {
+        w.write_flag(bits.bit(i).unwrap()).unwrap();
+    }
+    w.into_bytes()
+}
+
+fn reparse_inter(
+    encoded: &crate::headers::frame::EncodedFrameHeader,
+    seq: &SequenceHeader,
+    refs: FrameReferenceStateView<'_>,
+) -> FrameHeaderCore {
+    let bytes = header_bytes(&encoded.bits);
+    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
+    parse_frame_header_core(
+        &mut reader,
+        &FrameHeaderParseInput {
+            obu_type: encoded.core.obu_type,
+            obu_mlayer_id: encoded.mlayer,
+            obu_tlayer_id: encoded.tlayer,
+            first_picture_in_tu: true,
+            active_sequence: Some(seq),
+            mfh_record: None,
+            reference_state: refs,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
+    for chroma in [ChromaFormatIdc::Yuv420, ChromaFormatIdc::Monochrome] {
+        let (seq, view) = base_stream(true, chroma);
+        assert!(seq.segment.unwrap().enable_ext_seg);
+        assert_eq!(seq.segment.unwrap().max_segments, 16);
+
+        let mut alt_q = [None; MAX_SEGMENTS];
+        for (i, slot) in alt_q.iter_mut().enumerate().take(12) {
+            *slot = Some((i as i16 - 6) * 2);
+        }
+        let seg = EncoderSegmentation {
+            alt_q,
+            skip_mask: 1 << 13,
+            globalmv_mask: 1 << 14,
+            temporal_update: false,
+        };
+        let seg_indices: [u8; MAX_SEGMENTS] = core::array::from_fn(|i| (i % 4) as u8);
+        let seg_qm = SegmentQmLevels {
+            count: 4,
+            levels: [8, 6, 7, 9],
+            seg_indices,
+        };
+        let key_tx = KeyFrameTxParams {
+            segmentation: Some(seg),
+            segment_qm: Some(seg_qm),
+            ..KeyFrameTxParams::default()
+        };
+        let key = build_key_frame_header(
+            &view,
+            120,
+            0,
+            &FrameFilterParams::default(),
+            key_tx,
+            FrameTiles::default(),
+        )
+        .unwrap();
+        let parsed_seg = key.segmentation_params.unwrap();
+        assert!(parsed_seg.segmentation_enabled);
+        assert!(parsed_seg.seg_id_pre_skip);
+        assert_eq!(parsed_seg.last_active_seg_id, 14);
+        assert!(parsed_seg.features[13][1].enabled);
+        assert!(parsed_seg.features[14][2].enabled);
+        assert!(!parsed_seg.segmentation_temporal_update);
+        let parsed_qm = key.setup_qm_params.unwrap();
+        assert!(parsed_qm.using_qmatrix);
+        assert_eq!(parsed_qm.pic_qm_num_minus_1, 3);
+        let lossless = key.lossless_info.as_ref().unwrap();
+        let uv = |lvl| {
+            if chroma == ChromaFormatIdc::Monochrome {
+                0
+            } else {
+                lvl
+            }
+        };
+        for i in 0..16 {
+            let expected = seg_qm.levels[usize::from(seg_indices[i])];
+            assert_eq!(
+                lossless.seg_qm_levels[i],
+                [expected, uv(expected), uv(expected)]
+            );
+        }
+
+        // Inter frame with segmentation_temporal_update = 1, SEG_LVL_SKIP & SEG_LVL_GLOBALMV,
+        // and pic_qm_num_minus_1 = 2 (3 QM sets -> 2 index bits).
+        let slots = RefSlots::after_key();
+        let ref_state = slots.view();
+        let mut inter_seg = seg;
+        inter_seg.temporal_update = true;
+        let inter_qm = SegmentQmLevels {
+            count: 3,
+            levels: [10, 5, 12, 0],
+            seg_indices: core::array::from_fn(|i| (i % 3) as u8),
+        };
+        let inter = build_inter_frame_header(
+            &view,
+            &ref_state,
+            &InterFrameParams {
+                base_q_idx: 120,
+                order_hint: 1,
+                primary_slot: Some(0),
+                refresh_frame_flags: 1,
+                show_frame: true,
+                tx: KeyFrameTxParams {
+                    segmentation: Some(inter_seg),
+                    segment_qm: Some(inter_qm),
+                    ..KeyFrameTxParams::default()
+                },
+                ..InterFrameParams::default()
+            },
+        )
+        .unwrap();
+        let reparsed = reparse_inter(&inter, &seq, ref_state);
+        assert_eq!(reparsed, inter.core);
+        let iseg = reparsed.segmentation_params.unwrap();
+        assert!(iseg.segmentation_temporal_update);
+        assert!(iseg.seg_id_pre_skip);
+        assert_eq!(iseg.last_active_seg_id, 14);
+        assert_eq!(reparsed.setup_qm_params.unwrap().pic_qm_num_minus_1, 2);
+        let ilossless = reparsed.lossless_info.as_ref().unwrap();
+        for i in 0..16 {
+            let expected = inter_qm.levels[i % 3];
+            assert_eq!(
+                ilossless.seg_qm_levels[i],
+                [expected, uv(expected), uv(expected)]
+            );
+        }
+
+        // EOF / truncation check on the encoded inter frame header bytes.
+        let bytes = header_bytes(&inter.bits);
+        for trunc in 1..bytes.len() {
+            let mut reader = BitReader::new(&bytes[..trunc], ByteOffset::new(0));
+            let res = parse_frame_header_core(
+                &mut reader,
+                &FrameHeaderParseInput {
+                    obu_type: inter.core.obu_type,
+                    obu_mlayer_id: inter.mlayer,
+                    obu_tlayer_id: inter.tlayer,
+                    first_picture_in_tu: true,
+                    active_sequence: Some(&seq),
+                    mfh_record: None,
+                    reference_state: ref_state,
+                },
+            );
+            assert!(
+                res.is_err()
+                    || res.is_ok_and(|c| c.status != FrameHeaderParseStatus::InterHeaderComplete),
+                "truncated header at {trunc} bytes must not parse completely"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
+    let (_, view8) = base_stream(false, ChromaFormatIdc::Yuv420);
+    let (_, view16) = base_stream(true, ChromaFormatIdc::Yuv420);
+    let slots = RefSlots::after_key();
+    let ref_state = slots.view();
+
+    // Segment >= 8 rejected when enable_ext_seg == false.
+    let seg_over8 = EncoderSegmentation {
+        skip_mask: 1 << 8,
+        ..EncoderSegmentation::default()
+    };
+    assert!(
+        build_key_frame_header(
+            &view8,
+            100,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                segmentation: Some(seg_over8),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .is_err()
+    );
+
+    // temporal_update rejected on key frame, PRIMARY_REF_NONE, and switch frame.
+    let temporal = EncoderSegmentation {
+        temporal_update: true,
+        ..EncoderSegmentation::alt_q_4([-4, 0, 4, 8])
+    };
+    assert!(
+        build_key_frame_header(
+            &view16,
+            100,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                segmentation: Some(temporal),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        build_inter_frame_header(
+            &view16,
+            &ref_state,
+            &InterFrameParams {
+                base_q_idx: 100,
+                order_hint: 1,
+                primary_slot: None,
+                refresh_frame_flags: 1,
+                show_frame: true,
+                tx: KeyFrameTxParams {
+                    segmentation: Some(temporal),
+                    ..KeyFrameTxParams::default()
+                },
+                ..InterFrameParams::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        build_inter_frame_header(
+            &view16,
+            &ref_state,
+            &InterFrameParams {
+                base_q_idx: 100,
+                order_hint: 1,
+                primary_slot: None,
+                refresh_frame_flags: 1,
+                show_frame: true,
+                switch: Some(SwitchFrameParams::Switch),
+                tx: KeyFrameTxParams {
+                    segmentation: Some(temporal),
+                    ..KeyFrameTxParams::default()
+                },
+                ..InterFrameParams::default()
+            },
+        )
+        .is_err()
+    );
+
+    // Invalid segment_qm combinations: without segmentation (count > 1), both qm_level & segment_qm,
+    // count == 0, count == 5, level > 15, seg_index >= count, lossless.
+    let valid_qm = SegmentQmLevels {
+        count: 2,
+        levels: [6, 10, 0, 0],
+        seg_indices: [0; MAX_SEGMENTS],
+    };
+    for tx in [
+        KeyFrameTxParams {
+            segment_qm: Some(valid_qm),
+            ..KeyFrameTxParams::default()
+        },
+        KeyFrameTxParams {
+            qm_level: Some(8),
+            segment_qm: Some(valid_qm),
+            segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
+            ..KeyFrameTxParams::default()
+        },
+        KeyFrameTxParams {
+            segment_qm: Some(SegmentQmLevels {
+                count: 0,
+                levels: [0; 4],
+                seg_indices: [0; MAX_SEGMENTS],
+            }),
+            segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
+            ..KeyFrameTxParams::default()
+        },
+        KeyFrameTxParams {
+            segment_qm: Some(SegmentQmLevels {
+                count: 5,
+                levels: [1, 2, 3, 4],
+                seg_indices: [0; MAX_SEGMENTS],
+            }),
+            segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
+            ..KeyFrameTxParams::default()
+        },
+        KeyFrameTxParams {
+            segment_qm: Some(SegmentQmLevels {
+                count: 2,
+                levels: [8, 16, 0, 0],
+                seg_indices: [0; MAX_SEGMENTS],
+            }),
+            segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
+            ..KeyFrameTxParams::default()
+        },
+        KeyFrameTxParams {
+            segment_qm: Some(SegmentQmLevels {
+                count: 2,
+                levels: [8, 10, 0, 0],
+                seg_indices: {
+                    let mut idx = [0u8; MAX_SEGMENTS];
+                    idx[3] = 2;
+                    idx
+                },
+            }),
+            segmentation: Some(EncoderSegmentation::alt_q_4([0; 4])),
+            ..KeyFrameTxParams::default()
+        },
+    ] {
+        assert!(
+            build_key_frame_header(
+                &view8,
+                100,
+                0,
+                &FrameFilterParams::default(),
+                tx,
+                FrameTiles::default(),
+            )
+            .is_err(),
+            "expected error for {tx:?}"
+        );
+    }
+
+    // Lossless refuses segment_qm.
+    assert!(matches!(
+        build_key_frame_header(
+            &view8,
+            0,
+            0,
+            &FrameFilterParams::default(),
+            KeyFrameTxParams {
+                tx_mode: TxMode::Only4x4,
+                segment_qm: Some(SegmentQmLevels {
+                    count: 1,
+                    levels: [8, 0, 0, 0],
+                    seg_indices: [0; MAX_SEGMENTS],
+                }),
+                ..KeyFrameTxParams::default()
+            },
+            FrameTiles::default(),
+        ),
+        Err(EncoderHeaderError::LosslessWith {
+            what: "quantizer matrices"
+        })
+    ));
+}
