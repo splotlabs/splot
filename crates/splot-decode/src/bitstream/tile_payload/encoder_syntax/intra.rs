@@ -279,7 +279,11 @@ impl IntraTools {
     /// for a reconstruction.
     pub(super) fn quant_scopes(
         &self,
-    ) -> (FrameQmScope, FrameQuantizerDeltasScope, FrameUserQmScope) {
+    ) -> (
+        FrameQmScope,
+        FrameQuantizerDeltasScope,
+        Option<FrameUserQmScope>,
+    ) {
         (
             FrameQmScope::install(self.qm),
             FrameQuantizerDeltasScope::install(self.deltas),

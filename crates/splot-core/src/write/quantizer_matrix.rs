@@ -7,7 +7,7 @@
 //! [`crate::headers::quantizer_matrix::parse_quantizer_matrix`].
 //!
 //! **Canonicalizing writer (like § 5.14 film grain).** The parsed model is *lossy* versus the
-//! wire: [`UserDefinedQmPlane::values`] holds the fully *decoded* coefficients (each `1..=255`),
+//! wire: [`crate::headers::quantizer_matrix::UserDefinedQmPlane::values`] holds the fully *decoded* coefficients (each `1..=255`),
 //! not the wire `quant_delta`s, and the four optional compressions —
 //! `qm_8x8_is_symmetric`, `qm_4x8_is_transpose_of_8x4`, `qm_copy_from_previous_plane`, and the
 //! `quant2 == 0` coefficient-repeat — are collapsed away. Every one of those is *optional*, and

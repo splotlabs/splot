@@ -111,9 +111,16 @@ impl EncoderUserQm {
         Ok(any.then(|| Self(Arc::new(levels))))
     }
 
-    pub(super) fn install_scope(user_qm: Option<&Self>) -> FrameUserQmScope {
-        FrameUserQmScope::install(user_qm.map(|qm| Arc::clone(&qm.0)))
+    #[inline]
+    pub(super) fn install_scope(user_qm: Option<&Self>) -> Option<FrameUserQmScope> {
+        user_qm.map(install_scope_cold)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn install_scope_cold(user_qm: &EncoderUserQm) -> FrameUserQmScope {
+    FrameUserQmScope::install(Some(Arc::clone(&user_qm.0)))
 }
 
 #[cfg(test)]

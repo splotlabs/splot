@@ -2160,6 +2160,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The RDOQ view of `tx` and its coefficient lambda.
+    #[inline]
     fn rdoq_block<'a>(
         &self,
         tx: &TransformBlock,

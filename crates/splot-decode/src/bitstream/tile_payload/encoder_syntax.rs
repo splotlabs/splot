@@ -676,7 +676,37 @@ pub fn recon_params_with_user_qm(
     (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
     user_qm: Option<&EncoderUserQm>,
 ) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
-    let _user_qm = EncoderUserQm::install_scope(user_qm);
+    if let Some(user_qm) = user_qm {
+        return recon_params_with_user_qm_cold(
+            qindex,
+            plane,
+            (log2_width, log2_height),
+            (tx_type, use_tcq, use_ddt),
+            (bit_depth, qm, deltas),
+            user_qm,
+        );
+    }
+    block_recon_params(
+        qindex,
+        plane,
+        (log2_width, log2_height),
+        (tx_type as usize, use_tcq, use_ddt),
+        (bit_depth, qm, deltas),
+    )
+    .map_err(rule("recon parameters"))
+}
+
+#[cold]
+#[inline(never)]
+fn recon_params_with_user_qm_cold(
+    qindex: u32,
+    plane: PlaneId,
+    (log2_width, log2_height): (u32, u32),
+    (tx_type, use_tcq, use_ddt): (TxType, bool, bool),
+    (bit_depth, qm, deltas): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas),
+    user_qm: &EncoderUserQm,
+) -> Result<(DequantBlockParams, InverseTransform2dOuter)> {
+    let _user_qm = EncoderUserQm::install_scope(Some(user_qm));
     block_recon_params(
         qindex,
         plane,

@@ -17,7 +17,7 @@ use splot_core::headers::quantizer_matrix::{
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::ExtendedLayerId;
 use splot_decode::encoder_syntax::{EncoderUserQm, FrameStart};
-use splot_recon::{DequantBlockParams, QmUserPlane};
+use splot_recon::{DequantBlockParams, QmDequant, QmUserPlane};
 
 use crate::error::{Error, Result};
 use crate::gop::{GopFrame, SwitchKind};
@@ -210,20 +210,34 @@ fn radial_plane(w: usize, h: usize, slope: usize) -> UserDefinedQmPlane {
 /// Resolves the row-major raster quantization-matrix weights of `params`
 /// (built-in or user-defined), using `buf_4x4` when subsampling an 8x8 user
 /// matrix for a 4x4 block (§ 7.14.4).
+#[inline]
 pub(crate) fn resolve_block_weights<'a>(
     params: &'a DequantBlockParams,
     buf_4x4: &'a mut [u8; 16],
 ) -> core::result::Result<Option<&'a [u8]>, TileWriterError> {
-    let Some(qm) = &params.qm else {
-        return Ok(None);
-    };
-    let weights = match &qm.user {
-        Some(user) => block_user_weights(user, params.tx_width, params.tx_height, buf_4x4)?,
+    match &params.qm {
+        Some(qm) => Ok(Some(resolve_qm_weights(
+            qm,
+            (params.tx_width, params.tx_height),
+            buf_4x4,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_qm_weights<'a>(
+    qm: &'a QmDequant,
+    (tx_width, tx_height): (usize, usize),
+    buf_4x4: &'a mut [u8; 16],
+) -> core::result::Result<&'a [u8], TileWriterError> {
+    match &qm.user {
+        Some(user) => block_user_weights(user, tx_width, tx_height, buf_4x4),
         None => qm
-            .built_in_weights(params.tx_width * params.tx_height)
-            .ok_or(TileWriterError::Unsupported("quantizer matrix bounds"))?,
-    };
-    Ok(Some(weights))
+            .built_in_weights(tx_width * tx_height)
+            .ok_or(TileWriterError::Unsupported("quantizer matrix bounds")),
+    }
 }
 
 /// Resolves the row-major raster weights of a § 7.14.4 `useUserQm` block
