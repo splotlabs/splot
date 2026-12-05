@@ -13,9 +13,11 @@ use fearless_simd::{
     SimdSplit as _, SimdWiden as _, dispatch, i32x8, i64x4, u8x16, u16x8, u16x16,
 };
 
+#[cfg(target_arch = "x86_64")]
+use super::pack_top_u8_8;
 use super::{
     fresh_lanes, load_last_i32x8, load_last_u8x16, load_last_u16_as_i32, load_u16_as_i32,
-    pack_top_u8_8, store_last,
+    store_last,
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
