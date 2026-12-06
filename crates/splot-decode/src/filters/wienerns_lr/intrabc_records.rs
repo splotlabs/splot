@@ -43,13 +43,13 @@ pub(super) fn intrabc_invalid_block_vector_error(tile_offset: ByteOffset) -> Dec
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct IntrabcUseSkip {
-    pub(crate) use_intrabc: bool,
-    pub(crate) skip_flag: bool,
+pub struct IntrabcUseSkip {
+    pub use_intrabc: bool,
+    pub skip_flag: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntrabcBlockPrelude {
+pub struct IntrabcBlockPrelude {
     pub(crate) use_intrabc: bool,
     pub(crate) is_inter: bool,
     pub(crate) skip_flag: bool,
@@ -57,7 +57,7 @@ pub(crate) struct IntrabcBlockPrelude {
 }
 
 impl IntrabcBlockPrelude {
-    pub(crate) const fn from_use_skip(use_skip: IntrabcUseSkip) -> Self {
+    pub const fn from_use_skip(use_skip: IntrabcUseSkip) -> Self {
         Self {
             use_intrabc: use_skip.use_intrabc,
             is_inter: use_skip.use_intrabc,
@@ -71,7 +71,8 @@ impl IntrabcBlockPrelude {
         self
     }
 
-    pub(crate) const fn with_morph_pred(mut self, morph_pred: bool) -> Self {
+    #[must_use]
+    pub const fn with_morph_pred(mut self, morph_pred: bool) -> Self {
         self.morph_pred = morph_pred;
         self
     }
@@ -109,14 +110,14 @@ impl IntrabcBlockContext {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntrabcBlockGeometry {
+pub struct IntrabcBlockGeometry {
     block: IntrabcBlockContext,
     n4w: usize,
     n4h: usize,
 }
 
 impl IntrabcBlockGeometry {
-    pub(crate) fn from_frontier(frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize) -> Self {
+    pub fn from_frontier(frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize) -> Self {
         Self {
             block: IntrabcBlockContext::from_frontier(frontier),
             n4w,
@@ -134,9 +135,9 @@ impl IntrabcBlockGeometry {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntrabcInfo {
-    pub(crate) morph_pred: bool,
-    pub(crate) block_mv: MotionVector,
+pub struct IntrabcInfo {
+    pub morph_pred: bool,
+    pub block_mv: MotionVector,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,13 +157,13 @@ struct IntrabcInfoSyntax {
 
 /// Parser-bounded § 5.20.5.4 reference-BV selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntrabcRefSelection {
+pub struct IntrabcRefSelection {
     index: u8,
     max_bvp_drl_bits_minus_1: u8,
 }
 
 impl IntrabcRefSelection {
-    pub(crate) const fn new(max_bvp_drl_bits_minus_1: u32, index: usize) -> Option<Self> {
+    pub const fn new(max_bvp_drl_bits_minus_1: u32, index: usize) -> Option<Self> {
         if max_bvp_drl_bits_minus_1 > 2 || index > max_bvp_drl_bits_minus_1 as usize + 1 {
             return None;
         }
@@ -172,7 +173,7 @@ impl IntrabcRefSelection {
         })
     }
 
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         self.index as usize
     }
 
@@ -296,12 +297,8 @@ struct IntrabcNeighborScan {
     same_sb_row: bool,
 }
 
-/// Saved cells of a [`TileIntrabcPreludeState`].
-#[derive(Clone, Debug, Default)]
-pub(crate) struct IntrabcCheckpoint(Vec<(usize, IntrabcGridCell)>);
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct TileIntrabcPreludeState {
+pub struct TileIntrabcPreludeState {
     enabled: bool,
     mi_rows: usize,
     mi_cols: usize,
@@ -315,7 +312,7 @@ pub(crate) struct TileIntrabcPreludeState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct IntrabcBlockFacts {
+pub struct IntrabcBlockFacts {
     use_intrabc: bool,
     is_inter: bool,
     skip_flag: bool,
@@ -326,7 +323,8 @@ struct IntrabcBlockFacts {
 /// One 4x4 cell: its block's flags in the low byte and base column above
 /// them, so that a run of cells fills as one `u32` pattern.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct IntrabcGridCell(u32);
+#[doc(hidden)]
+pub struct IntrabcGridCell(u32);
 
 impl IntrabcGridCell {
     const CODED: u8 = 1 << 0;
@@ -335,7 +333,7 @@ impl IntrabcGridCell {
     const SKIP: u8 = 1 << 3;
     const MORPH_PRED: u8 = 1 << 4;
 
-    fn new(facts: IntrabcBlockFacts) -> Result<Self> {
+    pub fn new(facts: IntrabcBlockFacts) -> Result<Self> {
         let base_col = u32::try_from(facts.base_col)
             .ok()
             .filter(|&col| col < 1 << 24)
@@ -348,7 +346,7 @@ impl IntrabcGridCell {
         Ok(Self((base_col << 8) | u32::from(flags)))
     }
 
-    const fn contains(self, flag: u8) -> bool {
+    pub const fn contains(self, flag: u8) -> bool {
         self.0 & flag as u32 != 0
     }
 }
@@ -375,7 +373,7 @@ impl TileIntrabcPreludeState {
         Ok(state)
     }
 
-    pub(crate) fn reset_for_tile(
+    pub fn reset_for_tile(
         &mut self,
         frame_mi_size: (usize, usize),
         tile_rows: Range<usize>,
@@ -411,7 +409,7 @@ impl TileIntrabcPreludeState {
         Ok(())
     }
 
-    pub(crate) fn record_block(
+    pub fn record_block(
         &mut self,
         row: usize,
         col: usize,
@@ -455,27 +453,15 @@ impl TileIntrabcPreludeState {
         Ok(())
     }
 
-    pub(crate) fn intrabc_ctx(
-        &self,
-        row: usize,
-        col: usize,
-        n4w: usize,
-        n4h: usize,
-    ) -> Result<usize> {
+    pub fn intrabc_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
         self.neighbor_context(row, col, n4w, n4h, IntrabcNeighborContext::UseIntrabc)
     }
 
-    pub(crate) fn skip_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
+    pub fn skip_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
         self.neighbor_context(row, col, n4w, n4h, IntrabcNeighborContext::Skip)
     }
 
-    pub(crate) fn morph_pred_ctx(
-        &self,
-        row: usize,
-        col: usize,
-        n4w: usize,
-        n4h: usize,
-    ) -> Result<usize> {
+    pub fn morph_pred_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
         self.neighbor_context(row, col, n4w, n4h, IntrabcNeighborContext::MorphPred)
     }
 
@@ -583,7 +569,7 @@ impl TileIntrabcPreludeState {
     }
 
     /// Plane index of a tile position, `None` while its row is unpublished.
-    fn index(&self, row: usize, col: usize) -> Result<Option<usize>> {
+    pub fn index(&self, row: usize, col: usize) -> Result<Option<usize>> {
         if !self.is_inside(row, col) {
             return Err(selectable_state_error());
         }
@@ -603,7 +589,7 @@ impl TileIntrabcPreludeState {
 
     /// Moves the window to the superblock row holding `row` before its first
     /// leaf, so that [`Self::checkpoint`] sees the rows that leaf writes.
-    pub(crate) fn enter_sb_row(&mut self, row: usize) {
+    pub fn enter_sb_row(&mut self, row: usize) {
         if !self.enabled || row < self.origin_row {
             return;
         }
@@ -612,33 +598,28 @@ impl TileIntrabcPreludeState {
         }
     }
 
-    /// The cells of the 4x4 rows `rows` and columns `cols` the window holds.
-    pub(crate) fn checkpoint(&self, rows: Range<usize>, cols: Range<usize>) -> IntrabcCheckpoint {
-        let mut cells = Vec::new();
-        for row in rows {
-            for col in cols.clone() {
-                if let Some(index) = self
-                    .is_inside(row, col)
-                    .then(|| self.window.plane_row(row - self.origin_row))
-                    .flatten()
-                {
-                    let index = index * self.tile_cols + (col - self.origin_col);
-                    if let Some(&cell) = self.values.get(index) {
-                        cells.push((index, cell));
-                    }
-                }
-            }
-        }
-        IntrabcCheckpoint(cells)
+    /// Cell index for `(row, col)` if currently mapped inside the sliding window.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
+        self.is_inside(row, col)
+            .then(|| self.window.plane_row(row - self.origin_row))
+            .flatten()
+            .map(|plane_row| plane_row * self.tile_cols + (col - self.origin_col))
     }
 
-    /// Puts the cells of a [`Self::checkpoint`] back.
-    pub(crate) fn rollback(&mut self, checkpoint: &IntrabcCheckpoint) {
-        for &(index, cell) in &checkpoint.0 {
-            if let Some(value) = self.values.get_mut(index) {
-                *value = cell;
-            }
-        }
+    /// Raw cell storage of the active sliding window.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cells(&self) -> &[IntrabcGridCell] {
+        &self.values
+    }
+
+    /// Mutable raw cell storage of the active sliding window.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cells_mut(&mut self) -> &mut [IntrabcGridCell] {
+        &mut self.values
     }
 
     /// Whether a probe read a row the window had already reused.
@@ -646,7 +627,7 @@ impl TileIntrabcPreludeState {
         self.window.violated()
     }
 
-    pub(crate) fn capture_spatial_intrabc_probes(
+    pub fn capture_spatial_intrabc_probes(
         &self,
         geometry: IntrabcBlockGeometry,
     ) -> SpatialIntrabcProbes {
@@ -673,7 +654,7 @@ impl TileIntrabcPreludeState {
         self.facts_at(row, col).is_some()
     }
 
-    pub(crate) fn block_base_col_at(&self, row: usize, col: usize) -> Option<usize> {
+    pub fn block_base_col_at(&self, row: usize, col: usize) -> Option<usize> {
         self.facts_at(row, col).map(|facts| facts.base_col)
     }
 
@@ -1135,7 +1116,7 @@ fn intrabc_luma_source_envelope(
 }
 
 /// Whether the block at `frontier` codes `use_intrabc` (§ 5.20.5.3).
-pub(crate) fn intrabc_use_coded(
+pub fn intrabc_use_coded(
     core: &FrameHeaderCore,
     frontier: &DecodeBlockFrontier,
     n4w: usize,
@@ -1159,7 +1140,7 @@ fn intrabc_use_is_coded(
         && block.b_size != BLOCK_64X64
 }
 
-pub(crate) fn frame_allows_intrabc(core: &FrameHeaderCore) -> bool {
+pub fn frame_allows_intrabc(core: &FrameHeaderCore) -> bool {
     core.allow_intrabc == Some(true)
         || core
             .inter
@@ -1173,10 +1154,7 @@ pub(crate) fn frame_allows_local_intrabc(core: &FrameHeaderCore) -> bool {
         && core.intrabc.and_then(|params| params.allow_local_intrabc) != Some(false)
 }
 
-pub(crate) fn max_bvp_drl_bits_minus_1(
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-) -> Result<u32> {
+pub fn max_bvp_drl_bits_minus_1(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<u32> {
     let inter = sequence.inter.as_ref().ok_or_else(selectable_state_error)?;
     let seq_max = inter.seq_max_bvp_drl_bits_minus_1;
     let coded = core

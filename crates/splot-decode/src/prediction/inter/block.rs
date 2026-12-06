@@ -5,7 +5,7 @@ use crate::reference::buffer::RefSlots;
 use std::sync::Arc;
 pub(crate) use tile::TileWalkParams;
 pub(crate) use tile::publish_tile_geometry;
-pub(crate) use tile::{
+pub use tile::{
     InterReconScratchPool, ParseProgress, ReconRowBuffers, TileParseState,
     invalid_inter_tile_scheduling_state,
 };
@@ -29,9 +29,9 @@ use super::find_mv_stack::{
     BlockNeighbourContext, BlockPrecisionRecord, INTRABC_REF_FRAME, MotionMode, MvBlockContext,
     NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax, NeighbourGridMode, NeighbourMvGrid, TIP_REF_FRAME,
     TemporalMotionBlock, TemporalMotionField, TemporalMvContext, TemporalMvView,
-    TemporalProjectionConfig, TipReferencePair, ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx,
-    find_compound_mv_stack_upto, find_mode_ctx, find_mode_ctx_with_tip, find_mv_stack_upto,
-    new_mv_ctx_from_neighbours, ref_count_ctx, warp_ctx_from_neighbours, warp_predicted_mv,
+    TemporalProjectionConfig, TipReferencePair, block_neighbour_ctx, find_compound_mv_stack_upto,
+    find_mv_stack_upto, new_mv_ctx_from_neighbours, ref_count_ctx, warp_ctx_from_neighbours,
+    warp_predicted_mv,
 };
 use super::read_mv::{
     MV_PRECISION_EIGHTH_PEL, MV_PRECISION_QUARTER_PEL, MvReadConfig, apply_inter_mvd_signs,
@@ -68,15 +68,15 @@ use crate::{DecodeHeaderStateError, DecodeOptions, DecodeReferenceStateError, Re
 
 const INTERP_FILTER_CTX_NO_NEIGHBOUR_BASE: usize = 3;
 const INTERP_FILTER_CTX_SECOND_REF_INTER_OFFSET: usize = 4;
-const SINGLE_REF_FRAME0: i8 = 0;
+pub const SINGLE_REF_FRAME0: i8 = 0;
 const SEG_LVL_SKIP: usize = 1;
 const SEG_LVL_GLOBALMV: usize = 2;
-const MI_SIZE: usize = 4;
-const CHUNK_64_N4: usize = 16;
-pub(super) const BLOCK_8X8: usize = 3;
+pub const MI_SIZE: usize = 4;
+pub const CHUNK_64_N4: usize = 16;
+pub const BLOCK_8X8: usize = 3;
 const BLOCK_64X64: usize = 12;
-const MAX_WARP_REF_CANDIDATES: usize = 4;
-const WARP_DELTA_NUM_SYMBOLS_LOW: u8 = 8;
+pub const MAX_WARP_REF_CANDIDATES: usize = 4;
+pub const WARP_DELTA_NUM_SYMBOLS_LOW: u8 = 8;
 pub(crate) const WARPEDMODEL_PREC_BITS: u32 = 16;
 const MI_SIZE_LOG2: u32 = 2;
 
@@ -116,7 +116,7 @@ pub(super) fn is_global_mv_candidate(
     n4w >= 2 && n4h >= 2 && global_motion_model(core, logical_ref).gm_type != GmType::Identity
 }
 
-pub(super) fn global_motion_warp(
+pub fn global_motion_warp(
     core: &FrameHeaderCore,
     logical_ref: i8,
     force_integer_mv: bool,
@@ -132,32 +132,32 @@ const WARP_DELTA_STEP_BITS: u32 = 10;
 pub(crate) const WARPEDMODEL_TRANS_CLAMP: i32 =
     1 << (WARPEDMODEL_PREC_BITS + WARP_TRANS_INTEGER_BITS - 1);
 #[doc = "AV2 § 9.2 `Size_Group[BLOCK_SIZES]`."]
-const SIZE_GROUP_LOOKUP: [u8; 29] = [
+pub const SIZE_GROUP_LOOKUP: [u8; 29] = [
     0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2,
 ];
 #[doc = "AV2 § 9.2 `Wedge_Bits[BLOCK_SIZES] != 0`."]
-const WEDGE_USED_BY_BSIZE: [bool; 29] = [
+pub const WEDGE_USED_BY_BSIZE: [bool; 29] = [
     false, false, false, true, true, true, true, true, true, true, true, true, true, false, false,
     false, false, false, false, false, false, true, true, true, true, false, false, true, true,
 ];
-const QUAD_WEDGE_ANGLES: u8 = 5;
-const H_WEDGE_ANGLES: u8 = 10;
+pub const QUAD_WEDGE_ANGLES: u8 = 5;
+pub const H_WEDGE_ANGLES: u8 = 10;
 
 /// § 5.20.4 chroma subsampling as `(subsamplingX, subsamplingY)` in MI shifts.
-pub(super) fn block_chroma_subsampling(chroma: ChromaFormatIdc) -> (u32, u32) {
+pub fn block_chroma_subsampling(chroma: ChromaFormatIdc) -> (u32, u32) {
     let (sub_x, sub_y) = chroma.subsampling();
     (u32::from(sub_x), u32::from(sub_y))
 }
-const WEDGE_0: u8 = 0;
-const WEDGE_90: u8 = 5;
+pub const WEDGE_0: u8 = 0;
+pub const WEDGE_90: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WarpInterMode {
+pub enum WarpInterMode {
     Warpmv,
     WarpNewmv,
 }
 
-pub(crate) struct InterFilterInputs {
+pub struct InterFilterInputs {
     #[cfg(feature = "block-evidence")]
     pub(crate) stage_capture: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
     pub(crate) records: crate::filters::wienerns_lr::FrameFilterRecords,
@@ -167,7 +167,7 @@ pub(crate) struct InterFilterInputs {
     motion_field: TemporalMotionField,
 }
 
-pub(crate) struct InterBlockDecodeOutput<T: ReconSample> {
+pub struct InterBlockDecodeOutput<T: ReconSample> {
     pub(crate) workspace: CurrentFrameWorkspace<T>,
     pub(crate) frame_cdfs: Arc<FrameCdfSubset>,
     pub(crate) filter_inputs: InterFilterInputs,
@@ -185,7 +185,7 @@ impl InterFilterInputs {
 const MAX_SPARE_FILTER_RECORDS: usize = 16;
 
 #[derive(Default)]
-pub(crate) struct InterDecodeScratch<T: ReconSample> {
+pub struct InterDecodeScratch<T: ReconSample> {
     /// Held in an `Option` so taking it for a frame leaves nothing behind:
     /// `TileDecodeScratch`'s `Default` reserves a whole reconstruction scratch,
     /// which a placeholder would build and discard on every frame.
@@ -299,7 +299,7 @@ impl InterBlockSetup {
 }
 
 /// The half of the pre-parse derivation the § 8.2 pass consumes.
-pub(crate) struct InterParseSetup {
+pub struct InterParseSetup {
     pub(crate) params: TileWalkParams,
     pub(crate) filter_states: Option<(CdefState, GdfState, CcsoState)>,
     pub(crate) initial_frame_cdfs: Arc<FrameCdfSubset>,
@@ -323,7 +323,7 @@ pub(crate) struct InterBlockSetup {
 /// The per-frame inputs of the entropy pass that neither the header nor the
 /// sequence carries directly.
 #[derive(Clone, Copy)]
-pub(crate) struct InterBlockFacts {
+pub struct InterBlockFacts {
     pub(crate) geometry: super::FrameDecodeGeometry,
     pub(crate) frame_interpolation_filter: FrameInterpolationFilter,
     pub(crate) num_total_refs: usize,
@@ -547,7 +547,7 @@ fn finish_frame_cdfs(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn decode_inter_blocks<T: ReconSample>(
+pub fn decode_inter_blocks<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut InterDecodeScratch<T>,
     mut tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
@@ -744,7 +744,7 @@ pub(crate) fn segment_map_error(error: &TileSegmentIdStateError) -> crate::error
 }
 
 /// The § 7.9 projection settings of frame `core` of `sequence` with `geometry`.
-fn temporal_projection_config(
+pub fn temporal_projection_config(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
     geometry: super::FrameDecodeGeometry,
@@ -770,16 +770,16 @@ fn temporal_projection_config(
 /// The frame-level inputs of the AV2 § 7.9 temporal prelude, captured so the
 /// prelude can run after the entropy pass instead of before it.
 #[derive(Clone, Copy)]
-pub(crate) struct TemporalPrelude {
-    geometry: super::FrameDecodeGeometry,
-    motion_layout: MotionFieldLayout,
-    current_order_hint: u32,
-    config: TemporalProjectionConfig,
-    expected_tip_pair: Option<TipReferencePair>,
+pub struct TemporalPrelude {
+    pub geometry: super::FrameDecodeGeometry,
+    pub motion_layout: MotionFieldLayout,
+    pub current_order_hint: u32,
+    pub config: TemporalProjectionConfig,
+    pub expected_tip_pair: Option<TipReferencePair>,
 }
 
 impl TemporalPrelude {
-    fn run<'a>(
+    pub fn run<'a>(
         &self,
         backend: splot_core::simd::SimdBackend,
         temporal_context: &'a mut TemporalMvContext,
@@ -917,7 +917,7 @@ fn frame_temporal_context<'a>(
 /// when the frame enables TIP and the reference order hints admit a pair, and
 /// that derivation reads no motion field, so the driver can settle it before
 /// the temporal prelude runs.
-fn derived_tip_reference_pair(
+pub fn derived_tip_reference_pair(
     core: &FrameHeaderCore,
     ref_order_hints: &[Option<u32>],
 ) -> Option<super::find_mv_stack::TipReferencePair> {
@@ -931,7 +931,7 @@ fn derived_tip_reference_pair(
     )
 }
 
-pub(super) use crate::tile::frame_superblock_h4;
+pub use crate::tile::frame_superblock_h4;
 
 #[expect(clippy::too_many_arguments)]
 fn read_segment_id(
@@ -1137,7 +1137,7 @@ const fn segment_has(mask: u16, segment_id: u8) -> bool {
     }
 }
 
-fn skip_segment_reference(
+pub fn skip_segment_reference(
     current_order_hint: u32,
     ref_frame_idx: &[u32],
     ref_order_hint: &[u32],
@@ -1191,7 +1191,7 @@ struct SegmentIdOutOfRange {
 
 /// § 5.11.4 `AvailU` / `AvailL`: `is_inside` bounds the up and left neighbour
 /// to the current tile, and the block's own position keeps the far edges slack.
-pub(super) const fn tile_neighbour_availability(
+pub const fn tile_neighbour_availability(
     r: usize,
     c: usize,
     tile_mi_row_start: usize,
@@ -1221,7 +1221,7 @@ fn segment_block_qindex(
 }
 
 /// AV2 § 6.4 `drl_reorder` mode this sequence signals.
-pub(super) fn sequence_drl_reorder(sequence: &SequenceHeader) -> DrlReorder {
+pub fn sequence_drl_reorder(sequence: &SequenceHeader) -> DrlReorder {
     sequence
         .inter
         .as_ref()
@@ -1229,7 +1229,7 @@ pub(super) fn sequence_drl_reorder(sequence: &SequenceHeader) -> DrlReorder {
 }
 
 /// Whether AV2 § 6.8 `use_ref_frame_mvs` admits temporal § 7.12 candidates.
-pub(super) fn frame_uses_temporal_mvs(core: &FrameHeaderCore) -> bool {
+pub fn frame_uses_temporal_mvs(core: &FrameHeaderCore) -> bool {
     core.inter
         .as_ref()
         .and_then(|inter| inter.use_ref_frame_mvs)
@@ -1238,7 +1238,7 @@ pub(super) fn frame_uses_temporal_mvs(core: &FrameHeaderCore) -> bool {
 
 /// Whether the frame orders temporal candidates first: DRL reordering is not
 /// `Always`, temporal MVs are on and every reference lies on one side.
-fn frame_temporal_first(
+pub fn frame_temporal_first(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
     ref_frame_idx: &[u32],
@@ -2057,7 +2057,7 @@ fn decode_block(
 }
 
 /// An encoder candidate's block before § 7.12 resolution writes its motion.
-const fn parsed_inter_block(
+pub const fn parsed_inter_block(
     ref_frame0: i8,
     ref_frame1: Option<i8>,
     interp: ReconInterpolationFilter,
@@ -2214,11 +2214,11 @@ pub(super) fn non_inter_flag_syntax(
     syntax
 }
 
-const fn inter_skip_txfm_ctx(neighbour_skip_ctx: usize, skip_mode: bool) -> usize {
+pub const fn inter_skip_txfm_ctx(neighbour_skip_ctx: usize, skip_mode: bool) -> usize {
     neighbour_skip_ctx + if skip_mode { 3 } else { 0 }
 }
 
-pub(crate) fn is_comp_ref_allowed(n4w: usize, n4h: usize) -> bool {
+pub fn is_comp_ref_allowed(n4w: usize, n4h: usize) -> bool {
     n4w.min(n4h) >= 2 || (n4w == 1 && n4h >= 4) || (n4h == 1 && n4w >= 4)
 }
 
@@ -2237,38 +2237,37 @@ fn sequence_enables_ibp(sequence: &SequenceHeader) -> bool {
         .is_some_and(|intra| intra.enable_ibp)
 }
 
-mod bru;
-mod compound_path;
-pub(super) use compound_path::FrameRefFacts;
+pub mod bru;
+pub mod compound_path;
+pub use compound_path::FrameRefFacts;
 mod deferred_recon;
-pub(super) mod encoder_leaf;
-mod filter_records;
+pub mod filter_records;
 mod frame_parse;
-pub(crate) use frame_parse::{InterFrameParse, InterFrameParser, PendingFilterAttach};
+pub use frame_parse::{InterFrameParse, InterFrameParser, PendingFilterAttach};
 pub(in crate::prediction::inter) use frame_parse::{
     PausedTile, TileParseStep, prepare_scheduled_recon,
 };
-pub(crate) use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
-mod bawp_syntax;
-mod interintra;
-pub(super) use bawp_syntax::{
+pub use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
+pub mod bawp_syntax;
+pub mod interintra;
+pub use bawp_syntax::{
     BawpParseInput, bawp_signal_allowed, explicit_bawp_context, read_bawp_syntax,
 };
-mod intrabc;
+pub mod intrabc;
 pub(crate) use intrabc::global_intrabc_enabled;
 mod pixel_commit;
-mod prediction;
-mod residual;
-pub(crate) use residual::inter_residual_units;
-mod resolve;
+pub mod prediction;
+pub mod residual;
+pub use residual::inter_residual_units;
+pub mod resolve;
 mod row_gate;
-pub(crate) use row_gate::{RowReferenceBounds, bounds_satisfied};
-mod syntax;
-mod temporal;
-mod tile;
-pub(super) mod tip;
-pub(crate) use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_output};
-mod warp;
+pub use row_gate::{RowReferenceBounds, bounds_satisfied};
+pub mod syntax;
+pub mod temporal;
+pub mod tile;
+pub mod tip;
+pub use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_output};
+pub mod warp;
 
 use self::interintra::predict_interintra_planes;
 use self::prediction::placed_inter_block_at;
@@ -2283,10 +2282,10 @@ use self::syntax::{
     read_skip_mode_syntax, read_tip_drl_idx, read_use_amvd_syntax, resolve_interp_filter,
     use_per_block_mv_precision,
 };
-pub(crate) use self::syntax::{frame_mv_precision, interp_filter_no_neighbour_ctx};
+pub use self::syntax::{frame_mv_precision, interp_filter_no_neighbour_ctx};
 use self::tile::EntryState;
 #[cfg(test)]
-pub(super) use self::tip::tip_allowed_for_block_indices;
+pub use self::tip::tip_allowed_for_block_indices;
 use self::warp::{
     frame_mvd_sign_derivation_allowed, inter_mv_read_config, inter_mvd_sign_derivation_allowed,
     local_warp_estimation, mvd_sign_derivation_block_scope_allowed, read_warp_extend_syntax,
@@ -2346,7 +2345,7 @@ fn read_inter_intra_syntax_enabled(
     warp::read_active_inter_intra_tail(cdfs, symbols, bsize_group, b_size, tile_offset)
 }
 
-fn single_inter_needs_interp_filter(n4w: usize, n4h: usize, single_mode: u8) -> bool {
+pub fn single_inter_needs_interp_filter(n4w: usize, n4h: usize, single_mode: u8) -> bool {
     !(n4w >= 2 && n4h >= 2 && single_mode == SINGLE_MODE_GLOBALMV)
 }
 

@@ -18,7 +18,7 @@ use super::{
 /// that is already published borrows that field's cells instead, so publishing
 /// a settled field costs one shared handle per band rather than a copy of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TemporalMotionBand {
+pub struct TemporalMotionBand {
     pub(super) layout: MotionFieldLayout,
     pub(super) metadata: TemporalMotionFieldMetadata,
     pub(super) row_base8: usize,
@@ -144,7 +144,7 @@ impl TemporalMotionBand {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) -> crate::Result<()> {
+    pub fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) -> crate::Result<()> {
         if blocks.is_empty() {
             return Ok(());
         }

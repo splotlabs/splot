@@ -129,7 +129,7 @@ struct TargetTables<S: Simd> {
 }
 
 impl<S: Simd> TargetTables<S> {
-    fn new(simd: S, prepared: &TemporalProjectionSource, trajectory_refs: usize) -> Self {
+    pub fn new(simd: S, prepared: &TemporalProjectionSource, trajectory_refs: usize) -> Self {
         let entry = |index: usize| prepared.targets.get(index).copied().unwrap_or_default();
         let byte = |index: usize, shift: u32| (entry(index).divisor >> shift) as u8;
         let tracked = |target: ProjectionTarget| {
@@ -177,7 +177,7 @@ struct BandLanes {
 }
 
 impl BandLanes {
-    fn new(row_base: usize, width8: usize) -> Option<Self> {
+    pub fn new(row_base: usize, width8: usize) -> Option<Self> {
         Some(Self {
             row_base: i32::try_from(row_base).ok()?,
             width8: i32::try_from(width8).ok()?,
@@ -190,7 +190,7 @@ impl BandLanes {
         reason = "a lane step of its caller's SIMD loop"
     )]
     #[inline(always)]
-    fn index<S: Simd>(self, [y8, x8]: [Lanes<S>; 2]) -> Lanes<S> {
+    pub fn index<S: Simd>(self, [y8, x8]: [Lanes<S>; 2]) -> Lanes<S> {
         let row = y8 - self.row_base;
         (row * self.width8 + x8) | (row >> 31)
     }
@@ -210,7 +210,7 @@ struct TrackLanes {
 }
 
 impl TrackLanes {
-    fn new(geometry: BandGeometry) -> Option<Self> {
+    pub fn new(geometry: BandGeometry) -> Option<Self> {
         let unit = i32::try_from(geometry.unit_size8).ok()?;
         let col_offset8 = i32::try_from(geometry.col_offset8).ok()?;
         Some(Self {
@@ -244,7 +244,7 @@ struct LaneGeometry {
 
 impl LaneGeometry {
     /// `None` when a band cell of an in-frame position could overflow `i32`.
-    fn new(
+    pub fn new(
         step: usize,
         unit_size8: usize,
         output: &ProjectedFieldBand<'_>,
@@ -382,7 +382,7 @@ struct ChunkWalk<'a> {
 }
 
 impl<'a> ChunkWalk<'a> {
-    fn new(lanes: &'a ChunkLanes, walk: u64, y8: usize, x_base: usize, step: usize) -> Self {
+    pub fn new(lanes: &'a ChunkLanes, walk: u64, y8: usize, x_base: usize, step: usize) -> Self {
         Self {
             lanes,
             walk,

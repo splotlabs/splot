@@ -53,7 +53,7 @@ pub(super) struct MiGridStorage {
     pub(super) cells: Vec<MiCell>,
 }
 
-pub(super) struct MiGrid<'a> {
+pub struct MiGrid<'a> {
     pub(super) base: &'a MiGridStorage,
     pub(super) chroma: Option<&'a MiGridStorage>,
     pub(super) base_blocks: &'a [DeblockBlock],
@@ -64,7 +64,7 @@ pub(super) struct MiGrid<'a> {
 }
 
 impl MiGrid<'_> {
-    pub(super) const fn new<'a>(
+    pub const fn new<'a>(
         base: &'a MiGridStorage,
         chroma: Option<&'a MiGridStorage>,
         base_blocks: &'a [DeblockBlock],
@@ -132,7 +132,7 @@ impl MiGrid<'_> {
 /// They travel on the frame filter records, so the next frame lays its grids
 /// out over the ones the last frame left rather than sizing new ones.
 #[derive(Default)]
-pub(crate) struct DeblockGridStorage {
+pub struct DeblockGridStorage {
     pub(super) cells: Vec<MiCell>,
     pub(super) chroma: Vec<MiCell>,
     pub(super) facts: [PlaneFacts; 2],
@@ -172,7 +172,7 @@ pub(super) fn block_cells(
 }
 
 impl MiGridStorage {
-    pub(super) fn new(mi_cols: usize, storage: &mut DeblockGridStorage) -> Self {
+    pub fn new(mi_cols: usize, storage: &mut DeblockGridStorage) -> Self {
         Self::with_subsampling(mi_cols, (0, 0), splot_recon::PlaneId::Y, &mut storage.cells)
     }
 

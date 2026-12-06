@@ -20,13 +20,13 @@ use super::intra_joint_modes::{IntraNeighbours, LumaPalette, PALETTE_MAX_SIZE};
 use super::mi_size_state::TileMiSizeState;
 use super::{DecodeTileWorkUnit, partition_size::BlockSize};
 
-pub(crate) const CHROMA_MODE_COUNT: u8 = 8;
+pub const CHROMA_MODE_COUNT: u8 = 8;
 const UV_INTRA_MODES_CFL_NOT_ALLOWED: u8 = 13;
 const UV_CFL_PRED_MODE: u8 = 13;
-pub(crate) const UV_MODE_IDX_BITS: u32 = 3;
-pub(crate) const Y_SECOND_MODE_BITS: u32 = 4;
-pub(crate) const FIRST_MODE_COUNT: usize = 13;
-pub(crate) const SECOND_MODE_COUNT: usize = 16;
+pub const UV_MODE_IDX_BITS: u32 = 3;
+pub const Y_SECOND_MODE_BITS: u32 = 4;
+pub const FIRST_MODE_COUNT: usize = 13;
+pub const SECOND_MODE_COUNT: usize = 16;
 
 const Y_MODE_SET_REASON: &str = "intra_y_mode_set";
 const USE_DPCM_Y_REASON: &str = "intra_use_dpcm_y";
@@ -36,8 +36,8 @@ const DPCM_MODE_UV_REASON: &str = "intra_dpcm_mode_uv";
 // AV2 § 5.20.5.5 and § 5.20.5.6 syntax literals for parse-then-fail-closed DPCM.
 const DPCM_VERTICAL_UV_MODE: u8 = 1;
 const DPCM_HORIZONTAL_UV_MODE: u8 = 2;
-pub(crate) const DPCM_VERTICAL_JOINT_MODE: usize = 22;
-pub(crate) const DPCM_HORIZONTAL_JOINT_MODE: usize = 50;
+pub const DPCM_VERTICAL_JOINT_MODE: usize = 22;
+pub const DPCM_HORIZONTAL_JOINT_MODE: usize = 50;
 const Y_MODE_INDEX_REASON: &str = "intra_y_mode_index";
 const Y_MODE_OFFSET_REASON: &str = "intra_y_mode_offset";
 const Y_SECOND_MODE_REASON: &str = "intra_y_second_mode";
@@ -66,20 +66,20 @@ const LOSSLESS_TX_SIZE_REASON: &str = "lossless_tx_size";
 const FSC_MAX_SAMPLES: usize = 32;
 const PALETTE_MIN_BLOCK_SIZE_INDEX: usize = 3;
 const PALETTE_MAX_SAMPLES: usize = 64;
-pub(crate) const INTER_FSC_MODE_CONTEXT: usize = 3;
+pub const INTER_FSC_MODE_CONTEXT: usize = 3;
 const FSC_BSIZE_GROUPS: [usize; 29] = [
     0, 1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 3, 3, 4, 4, 6, 6, 4, 4, 6, 6,
 ];
-pub(crate) const CFL_EXPLICIT: u8 = 0;
+pub const CFL_EXPLICIT: u8 = 0;
 /// `cfl_index` value `CFL_DERIVED_ALPHA` (§ 6.19.7.25 Table 6.26).
-pub(crate) const CFL_DERIVED_ALPHA: u8 = 1;
+pub const CFL_DERIVED_ALPHA: u8 = 1;
 const CFL_MULTI: u8 = 2;
 const CFL_SIGN_ZERO: u8 = 0;
 const BLOCK_4X4: usize = 0;
 const TX_4X4: usize = 0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct GeneralIntraChromaToolConfig {
+pub struct GeneralIntraChromaToolConfig {
     enable_cfl_intra: bool,
     enable_mhccp: bool,
     chroma_subsampling_x: u32,
@@ -93,7 +93,7 @@ pub(crate) struct GeneralIntraChromaToolConfig {
 
 impl GeneralIntraChromaToolConfig {
     #[must_use]
-    pub(crate) const fn new(enable_cfl_intra: bool, enable_mhccp: bool) -> Self {
+    pub const fn new(enable_cfl_intra: bool, enable_mhccp: bool) -> Self {
         Self {
             enable_cfl_intra,
             enable_mhccp,
@@ -146,7 +146,7 @@ impl GeneralIntraChromaToolConfig {
     }
 
     #[must_use]
-    pub(crate) const fn with_lossless(mut self, lossless: bool) -> Self {
+    pub const fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
         self
     }
@@ -182,23 +182,23 @@ impl GeneralIntraChromaModeContext {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GeneralIntraBlockModes {
+pub struct GeneralIntraBlockModes {
     pub(crate) y_mode: IntraYMode,
     pub(crate) angle_delta_y: i8,
-    pub(crate) chroma: Option<GeneralIntraChromaBlockMode>,
-    pub(crate) intra_joint_mode: IntraJointMode,
+    pub chroma: Option<GeneralIntraChromaBlockMode>,
+    pub intra_joint_mode: IntraJointMode,
     pub(crate) mrl: MrlSelection,
     pub(crate) fsc_mode: u8,
     pub(crate) use_dip: u8,
     pub(crate) dip_transpose: u8,
     pub(crate) dip_mode: u8,
-    pub(crate) use_dpcm_y: u8,
-    pub(crate) dpcm_mode_y: u8,
+    pub use_dpcm_y: u8,
+    pub dpcm_mode_y: u8,
     pub(crate) palette_y: Option<LumaPalette>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GeneralIntraChromaBlockMode {
+pub enum GeneralIntraChromaBlockMode {
     Prediction {
         mode: SupportedChromaMode,
         coeff_uv_mode: u8,
@@ -209,14 +209,14 @@ pub(crate) enum GeneralIntraChromaBlockMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-pub(crate) enum CflMultiDirection {
+pub enum CflMultiDirection {
     Direct = 0,
     Above = 1,
     Left = 2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CflParams {
+pub enum CflParams {
     Explicit { alpha_u: i8, alpha_v: i8 },
     DerivedAlpha,
     Multi { direction: CflMultiDirection },
@@ -235,7 +235,7 @@ impl GeneralIntraChromaBlockMode {
         }
     }
 
-    pub(crate) const fn dpcm(dpcm_mode_uv: u8) -> Self {
+    pub const fn dpcm(dpcm_mode_uv: u8) -> Self {
         if dpcm_mode_uv == 0 {
             Self::prediction(
                 SupportedChromaMode::Vertical,
@@ -276,7 +276,7 @@ impl GeneralIntraChromaBlockMode {
 }
 
 impl CflMultiDirection {
-    pub(crate) const fn from_symbol(value: u8) -> Option<Self> {
+    pub const fn from_symbol(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Direct),
             1 => Some(Self::Above),
@@ -291,17 +291,17 @@ impl CflMultiDirection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GeneralIntraLumaBlockMode {
-    pub(crate) y_mode: IntraYMode,
-    pub(crate) angle_delta_y: i8,
-    pub(crate) intra_joint_mode: IntraJointMode,
-    pub(crate) mrl: MrlSelection,
-    pub(crate) fsc_mode: u8,
-    pub(crate) use_dip: u8,
-    pub(crate) dip_transpose: u8,
-    pub(crate) dip_mode: u8,
-    pub(crate) use_dpcm_y: u8,
-    pub(crate) dpcm_mode_y: u8,
+pub struct GeneralIntraLumaBlockMode {
+    pub y_mode: IntraYMode,
+    pub angle_delta_y: i8,
+    pub intra_joint_mode: IntraJointMode,
+    pub mrl: MrlSelection,
+    pub fsc_mode: u8,
+    pub use_dip: u8,
+    pub dip_transpose: u8,
+    pub dip_mode: u8,
+    pub use_dpcm_y: u8,
+    pub dpcm_mode_y: u8,
 }
 
 impl GeneralIntraLumaBlockMode {
@@ -351,7 +351,7 @@ impl DecodedLumaYMode {
 }
 
 impl GeneralIntraBlockModes {
-    pub(crate) const fn luma_only(luma: GeneralIntraLumaBlockMode) -> Self {
+    pub const fn luma_only(luma: GeneralIntraLumaBlockMode) -> Self {
         Self {
             y_mode: luma.y_mode,
             angle_delta_y: luma.angle_delta_y,
@@ -368,7 +368,7 @@ impl GeneralIntraBlockModes {
         }
     }
 
-    pub(crate) const fn from_luma_chroma_palette(
+    pub const fn from_luma_chroma_palette(
         luma: GeneralIntraLumaBlockMode,
         chroma: GeneralIntraChromaBlockMode,
         palette_y: Option<LumaPalette>,
@@ -380,7 +380,8 @@ impl GeneralIntraBlockModes {
         }
     }
 
-    pub(crate) const fn with_palette_y(mut self, palette_y: Option<LumaPalette>) -> Self {
+    #[must_use]
+    pub const fn with_palette_y(mut self, palette_y: Option<LumaPalette>) -> Self {
         self.palette_y = palette_y;
         self
     }
@@ -396,11 +397,11 @@ impl GeneralIntraBlockModes {
     }
 
     /// The `UVCfls` / `UVSmooth` bits of the chroma mode, 0 without one.
-    pub(crate) fn uv_bits(&self) -> u8 {
+    pub fn uv_bits(&self) -> u8 {
         self.chroma.map_or(0, GeneralIntraChromaBlockMode::uv_bits)
     }
 
-    pub(crate) const fn coeff_uv_mode(&self) -> usize {
+    pub const fn coeff_uv_mode(&self) -> usize {
         match self.chroma {
             Some(chroma) => chroma.coeff_uv_mode(),
             None => 0,
@@ -1037,7 +1038,7 @@ fn chroma_plane_dimensions(
     (width.max(4), height.max(4))
 }
 
-pub(crate) fn cfl_allowed_for_chroma_mode(
+pub fn cfl_allowed_for_chroma_mode(
     chroma_tools: GeneralIntraChromaToolConfig,
     block_n4w: usize,
     block_n4h: usize,
@@ -1049,7 +1050,7 @@ pub(crate) fn cfl_allowed_for_chroma_mode(
     cfl_allowed_for_non_lossless(chroma_tools, block_n4w, block_n4h)
 }
 
-pub(crate) fn mhccp_allowed_for_chroma_mode(
+pub fn mhccp_allowed_for_chroma_mode(
     chroma_tools: GeneralIntraChromaToolConfig,
     block_n4w: usize,
     block_n4h: usize,
@@ -1074,7 +1075,7 @@ fn lossless_chroma_plane_is_4x4(
     chroma_n4w == 1 && chroma_n4h == 1
 }
 
-pub(crate) fn allow_fsc_intra(
+pub fn allow_fsc_intra(
     chroma_tools: GeneralIntraChromaToolConfig,
     block_n4w: usize,
     block_n4h: usize,
@@ -1084,7 +1085,7 @@ pub(crate) fn allow_fsc_intra(
         && block_n4h.saturating_mul(4) <= FSC_MAX_SAMPLES
 }
 
-pub(crate) fn palette_y_mode_allowed(
+pub fn palette_y_mode_allowed(
     chroma_tools: GeneralIntraChromaToolConfig,
     y_mode: IntraYMode,
     block_size_index: usize,
@@ -1098,7 +1099,7 @@ pub(crate) fn palette_y_mode_allowed(
         && block_n4h.saturating_mul(4) <= PALETTE_MAX_SAMPLES
 }
 
-pub(crate) fn dip_mode_info_allowed(
+pub fn dip_mode_info_allowed(
     chroma_tools: GeneralIntraChromaToolConfig,
     y_mode: IntraYMode,
     palette_y: Option<LumaPalette>,
@@ -1113,28 +1114,28 @@ pub(crate) fn dip_mode_info_allowed(
         && block_n4w.saturating_mul(block_n4h) >= 8
 }
 
-pub(crate) fn fsc_bsize_group(block_size: BlockSize) -> usize {
+pub fn fsc_bsize_group(block_size: BlockSize) -> usize {
     FSC_BSIZE_GROUPS[block_size.index()]
 }
 
-pub(crate) fn lossless_tx_size_group(block_size: BlockSize) -> usize {
+pub fn lossless_tx_size_group(block_size: BlockSize) -> usize {
     SIZE_GROUP[block_size.index()] as usize
 }
 
-pub(crate) fn lossless_max_tx_size(block_size: BlockSize) -> usize {
+pub fn lossless_max_tx_size(block_size: BlockSize) -> usize {
     let max_tx_size = MAX_TX_SIZE_RECT[block_size.index()] as usize;
     ADJUSTED_TX_SIZE[max_tx_size] as usize
 }
 
-pub(crate) fn cfl_mh_dir_size_group(block_size: BlockSize) -> usize {
+pub fn cfl_mh_dir_size_group(block_size: BlockSize) -> usize {
     SIZE_GROUP[block_size.index()] as usize
 }
 
-pub(crate) const fn cfl_alpha_u_ctx(sign_u: u8, sign_v: u8) -> usize {
+pub const fn cfl_alpha_u_ctx(sign_u: u8, sign_v: u8) -> usize {
     ((sign_u - 1) * 3 + sign_v) as usize
 }
 
-pub(crate) const fn cfl_alpha_v_ctx(sign_u: u8, sign_v: u8) -> usize {
+pub const fn cfl_alpha_v_ctx(sign_u: u8, sign_v: u8) -> usize {
     ((sign_v - 1) * 3 + sign_u) as usize
 }
 

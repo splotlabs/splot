@@ -50,7 +50,7 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: Rec
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<T: ReconSample>(
+pub fn reconstruct_general_intra_chroma_cctx_pair_into_with<T: ReconSample>(
     backend: SimdBackend,
     u_block: CoeffBlock<'_>,
     u_prediction: &[T],
@@ -141,7 +141,7 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_into_with<T: ReconSampl
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
+pub fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,
     scratch: &mut super::ResidualScratch,

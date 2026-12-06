@@ -13,7 +13,7 @@ pub(super) const SB_H4_64: usize = 16;
 pub(super) const MI_DIM: usize = 16;
 
 impl NeighbourMvGrid {
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
+    pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         Self::new_for_tile(0..mi_rows, 0..mi_cols).ok()
     }
 

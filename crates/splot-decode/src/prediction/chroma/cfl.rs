@@ -164,7 +164,7 @@ pub(crate) fn reconstruct_general_intra_chroma_cfl_pair_into<T: ReconSample>(
 }
 
 impl CflBlock {
-    fn new(
+    pub fn new(
         x: usize,
         y: usize,
         log2_width: u32,
@@ -1073,7 +1073,7 @@ struct MhccpGeometry {
 }
 
 impl MhccpGeometry {
-    fn new<T: ReconSample>(
+    pub fn new<T: ReconSample>(
         workspace: &CurrentFrameWorkspace<T>,
         plane_id: PlaneId,
         block: CflBlock,
@@ -1453,7 +1453,7 @@ struct PlaneSamples<'a, T> {
 }
 
 impl<'a, T> PlaneSamples<'a, T> {
-    fn new<W: ReconSample>(
+    pub fn new<W: ReconSample>(
         workspace: &'a CurrentFrameWorkspace<W>,
         samples: &'a [T],
         plane_id: PlaneId,
@@ -1567,7 +1567,7 @@ struct CflLuma<'a, P, const F: usize> {
 }
 
 impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
-    fn new<T: ReconSample>(
+    pub fn new<T: ReconSample>(
         workspace: &'a CurrentFrameWorkspace<T>,
         samples: &'a [P],
         filter: usize,

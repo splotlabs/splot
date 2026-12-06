@@ -86,7 +86,7 @@ struct ListReach {
 /// have published before the row's reconstruction may run, and zero when the
 /// row reads nothing through that list.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RowReferenceBounds {
+pub struct RowReferenceBounds {
     needs: [u32; MAX_LISTS],
     settle: bool,
 }
@@ -114,7 +114,7 @@ pub(super) struct RowReferenceGate<'a, T: ReconSample> {
 impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
     /// Resolves the frame's reference lists, keeping the whole-frame gate the
     /// unbounded readers and the end-of-walk drain still need.
-    pub(super) fn new(
+    pub fn new(
         reference: &'a InterReferenceState<T>,
         core: &FrameHeaderCore,
         ref_frame_idx: &[u32],
@@ -336,7 +336,7 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
 
 /// Whether `bounds` hold now for a frame whose reference lists are
 /// `ref_frame_idx`, without the temporal state the gate itself carries.
-pub(crate) fn bounds_satisfied<T: ReconSample>(
+pub fn bounds_satisfied<T: ReconSample>(
     reference: &InterReferenceState<T>,
     core: &FrameHeaderCore,
     ref_frame_idx: &[u32],

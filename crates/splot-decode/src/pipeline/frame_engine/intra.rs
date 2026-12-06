@@ -170,7 +170,7 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
     ))
 }
 
-pub(crate) fn build_frame_qm_levels(core: &FrameHeaderCore) -> Option<QmFrameLevels> {
+pub fn build_frame_qm_levels(core: &FrameHeaderCore) -> Option<QmFrameLevels> {
     let qm = core.setup_qm_params.filter(|qm| qm.using_qmatrix)?;
     let levels_le8 = core
         .lossless_info

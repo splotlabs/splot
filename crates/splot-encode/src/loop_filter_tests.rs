@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::encoder_syntax::{
+    CcsoGrid, FilterRecorder, apply_loop_filters, ccso_offset, tile_count,
+};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
@@ -13,9 +16,6 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
-use splot_decode::encoder_syntax::{
-    CcsoGrid, FilterRecorder, apply_loop_filters, ccso_offset, tile_count,
-};
 use splot_recon::BitDepth;
 
 use super::ccso::{CcsoInput, class_sums};
@@ -217,14 +217,12 @@ fn gdf_skips_frames_with_a_lossless_segment() {
     }
     assert!(super::gdf::has_lossless_segment(&core));
     let (_, recon, ..) = coded.reference.unwrap();
-    let refs = splot_decode::encoder_syntax::EncoderReferences::new(&seq).unwrap();
-    let flags = splot_decode::encoder_syntax::GdfFlags {
+    let refs = crate::encoder_syntax::EncoderReferences::new(&seq).unwrap();
+    let flags = crate::encoder_syntax::GdfFlags {
         blocks: &[],
         refs: &refs,
     };
-    assert!(
-        splot_decode::encoder_syntax::gdf_errors(&seq, &core, (&recon, &recon), flags).is_err()
-    );
+    assert!(crate::encoder_syntax::gdf_errors(&seq, &core, (&recon, &recon), flags).is_err());
 }
 
 #[test]

@@ -19,14 +19,14 @@ use super::{
 const MAX_CHILD_CALLS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TilePartitionChildCalls {
+pub struct TilePartitionChildCalls {
     calls: [TilePartitionCall; MAX_CHILD_CALLS],
     chroma_refs: [ChromaRefGeometry; MAX_CHILD_CALLS],
     len: usize,
 }
 
 impl TilePartitionChildCalls {
-    fn new(fill: TilePartitionCall) -> Self {
+    pub fn new(fill: TilePartitionCall) -> Self {
         Self {
             calls: [fill; MAX_CHILD_CALLS],
             chroma_refs: [fill.own_chroma_ref(); MAX_CHILD_CALLS],
@@ -34,18 +34,18 @@ impl TilePartitionChildCalls {
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[TilePartitionCall] {
+    pub fn as_slice(&self) -> &[TilePartitionCall] {
         &self.calls[..self.len]
     }
 
     /// The inherited chroma reference block of each call in [`Self::as_slice`].
-    pub(crate) fn chroma_refs(&self) -> &[ChromaRefGeometry] {
+    pub fn chroma_refs(&self) -> &[ChromaRefGeometry] {
         &self.chroma_refs[..self.len]
     }
 }
 
 /// Where a partition's child calls go, in syntax order.
-pub(crate) trait ChildCallSink {
+pub trait ChildCallSink {
     type Error: From<TilePartitionTraversalError>;
 
     /// `chroma_ref` is the block `call` inherits as its chroma reference
@@ -107,7 +107,7 @@ struct ChildCallBuilder<'s, S: ChildCallSink> {
 
 impl<'s, S: ChildCallSink> ChildCallBuilder<'s, S> {
     #[inline(always)]
-    fn new(
+    pub fn new(
         calls: &'s mut S,
         call: TilePartitionCall,
         inherited_chroma_ref: ChromaRefGeometry,
@@ -296,7 +296,8 @@ fn push_four_way_children<S: ChildCallSink>(
 }
 
 /// `call`'s child calls; `chroma_ref` is `call`'s own chroma reference block.
-pub(crate) fn child_calls(
+#[inline]
+pub fn child_calls(
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,
     partition: PartitionType,
@@ -319,7 +320,7 @@ pub(crate) fn child_calls(
 
 /// Pushes `call`'s § 5.20.3.1 child calls onto `sink` in syntax order.
 #[inline(always)]
-pub(crate) fn child_calls_into<S: ChildCallSink>(
+pub fn child_calls_into<S: ChildCallSink>(
     sink: &mut S,
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,

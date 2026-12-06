@@ -14,7 +14,7 @@ use core::ops::Range;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     ChromaMode, Dip, Dpcm, EncoderSyntaxError, INTERP_FILTERS, IntraMode, IntraModes,
     IntraTileSyntax, JMVD_AMVD_SCALE_MODES, LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS,
     PartitionNode, SingleMvs, SyntaxSnapshot, TxPartition, WarpModel, tx_log2,

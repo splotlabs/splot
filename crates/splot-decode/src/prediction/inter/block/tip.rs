@@ -170,7 +170,7 @@ impl<'a, T: ReconSample> TipHeldReferences<'a, T> {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct TipReconstructScratch {
+pub struct TipReconstructScratch {
     unit_mvs: Vec<[MotionVector; 2]>,
     tip_units: mc::TipUnits,
 }
@@ -187,7 +187,7 @@ pub(crate) struct TipOutputScratch {
 /// The storage TIP output frames of one decode hand back when they finish,
 /// shared by every TIP work so the frames in flight bound it, not the slots.
 #[derive(Debug, Default)]
-pub(crate) struct TipSpares {
+pub struct TipSpares {
     temporal: parking_lot::Mutex<Vec<TemporalMvContext>>,
     output: parking_lot::Mutex<Vec<TipOutputScratch>>,
 }
@@ -299,11 +299,7 @@ const fn prediction_unit_size(width: usize, height: usize, enable_tip_refinemv: 
     }
 }
 
-pub(super) const fn reference_uses_16x16_units(
-    n4w: usize,
-    n4h: usize,
-    enable_tip_refinemv: bool,
-) -> bool {
+pub const fn reference_uses_16x16_units(n4w: usize, n4h: usize, enable_tip_refinemv: bool) -> bool {
     prediction_unit_size(n4w * 4, n4h * 4, enable_tip_refinemv) == 16
 }
 
@@ -405,7 +401,7 @@ pub(super) fn read_reference(
     read_row(symbols, row_at(rows, neighbour_ctx.tip_mode_ctx())) != 0
 }
 
-pub(super) fn tip_block_allowed(frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize) -> bool {
+pub fn tip_block_allowed(frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize) -> bool {
     tip_allowed_for_block_indices(
         frontier.chroma_offset,
         frontier.is_luma_part(),
@@ -417,7 +413,7 @@ pub(super) fn tip_block_allowed(frontier: &DecodeBlockFrontier, n4w: usize, n4h:
     )
 }
 
-pub(crate) fn tip_allowed_for_block_indices(
+pub fn tip_allowed_for_block_indices(
     chroma_offset: bool,
     is_luma_part: bool,
     is_chroma_part: bool,
@@ -436,7 +432,7 @@ pub(crate) fn tip_allowed_for_block_indices(
 
 /// The frame-constant § 7.13.3.2 settings every TIP block of a frame shares.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct TipFramePlan {
+pub struct TipFramePlan {
     plan: TipReferencePlan,
     output: bool,
     enable_tip_refinemv: bool,
@@ -509,7 +505,7 @@ impl TipBlockPlan {
 }
 
 impl TipFramePlan {
-    pub(super) fn new(
+    pub fn new(
         info: splot_recon::DecodedFrameInfo,
         temporal: &TemporalMvContext,
         sequence: &SequenceHeader,
@@ -704,7 +700,7 @@ fn batch_candidates(
 /// with. A compound block goes through the plane pass of [`mc::predict_tip_units`];
 /// a single-reference block (§ 7.13.3.1 weight 16) puts each unit.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn predict_block<T: ReconSample>(
+pub fn predict_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut TipReconstructScratch,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -905,7 +901,7 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
 /// into the frame's own rows and folds its records (a motion-field band
 /// publishes once all its bands folded), and [`finish`](Self::finish) ends
 /// the walk; [`deblock_output`] then runs before the freeze.
-pub(crate) struct TipOutputStages<T: ReconSample> {
+pub struct TipOutputStages<T: ReconSample> {
     temporal: TemporalMvContext,
     output: TipOutputScratch,
     info: splot_recon::DecodedFrameInfo,
@@ -1363,7 +1359,7 @@ impl<T: ReconSample> TipOutputStages<T> {
 ///
 /// # Errors
 /// Returns the deblock diagnostic.
-pub(crate) fn deblock_output<T: ReconSample>(
+pub fn deblock_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     sequence: &SequenceHeader,

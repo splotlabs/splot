@@ -29,7 +29,7 @@ struct MotionBandSlot {
 }
 
 impl MotionBandSlot {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             ready: CompletionCell::new(),
             building: Mutex::new(None),
@@ -44,7 +44,7 @@ impl MotionBandSlot {
 /// resolves it from the retained frame in `build_store`, and [`Self::field`]
 /// fails closed rather than reporting an absent field as no motion.
 #[derive(Clone, Debug)]
-pub(crate) struct MotionFieldHandle(Arc<MotionFieldPublication>);
+pub struct MotionFieldHandle(Arc<MotionFieldPublication>);
 
 impl MotionFieldHandle {
     #[cfg(test)]
@@ -53,7 +53,7 @@ impl MotionFieldHandle {
     }
 
     /// Names a field that is already derived.
-    pub(crate) fn settled(field: TemporalMotionField) -> Self {
+    pub fn settled(field: TemporalMotionField) -> Self {
         let layout = field.layout();
         let metadata = field.metadata();
         let field = Arc::new(field);

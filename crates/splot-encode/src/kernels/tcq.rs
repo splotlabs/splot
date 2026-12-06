@@ -20,10 +20,8 @@
 
 use fearless_simd::{Level, Select as _, Simd, SimdBase as _, SimdInt as _, dispatch, u64x8};
 
-use splot_decode::encoder_syntax::MAX_QUANT_MAGNITUDE;
-use splot_decode::encoder_syntax::{
-    CoeffLevels, TCQ_STATES, TxType, tcq_next_state, tcq_quantizer,
-};
+use crate::encoder_syntax::MAX_QUANT_MAGNITUDE;
+use crate::encoder_syntax::{CoeffLevels, TCQ_STATES, TxType, tcq_next_state, tcq_quantizer};
 use splot_recon::dequant_coefficient;
 
 use super::rdoq::{
@@ -220,7 +218,7 @@ impl TcqScratch {
         width: usize,
         height: usize,
         tx_type: TxType,
-    ) -> Result<&mut Self, splot_decode::encoder_syntax::EncoderSyntaxError> {
+    ) -> Result<&mut Self, crate::encoder_syntax::EncoderSyntaxError> {
         if self.shape == Some((width, height, tx_type)) {
             for grid in &mut self.grids[..TCQ_STATES] {
                 grid.copy_cells(None, 0..self.dirty);

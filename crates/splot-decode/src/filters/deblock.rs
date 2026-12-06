@@ -43,7 +43,7 @@ pub(crate) struct DeblockPredictionUnit {
 }
 
 impl DeblockPredictionUnit {
-    pub(crate) const fn new(base_r: usize, base_c: usize, default_sub_pu_tx: usize) -> Self {
+    pub const fn new(base_r: usize, base_c: usize, default_sub_pu_tx: usize) -> Self {
         Self {
             base_r: base_r as u16,
             base_c: base_c as u16,
@@ -53,20 +53,20 @@ impl DeblockPredictionUnit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DeblockSubPuSize {
+pub struct DeblockSubPuSize {
     pub(crate) width: u16,
     pub(crate) height: u16,
 }
 
 impl DeblockSubPuSize {
-    pub(crate) const fn new(width: usize, height: usize) -> Self {
+    pub const fn new(width: usize, height: usize) -> Self {
         Self {
             width: width as u16,
             height: height as u16,
         }
     }
 
-    pub(crate) const fn square(size: usize) -> Self {
+    pub const fn square(size: usize) -> Self {
         Self::new(size, size)
     }
 }
@@ -75,7 +75,7 @@ impl DeblockSubPuSize {
 /// § 7.17.2 `TxRowBase`/`TxColBase`, its extent in luma mode-info units, its
 /// transform size and the block facts its edges read.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DeblockBlock {
+pub struct DeblockBlock {
     pub(crate) r: u16,
     pub(crate) c: u16,
     pub(crate) n4w: u8,
@@ -85,17 +85,17 @@ pub(crate) struct DeblockBlock {
     pub(crate) lossless: bool,
     pub(crate) qindex: u16,
     pub(crate) prediction: DeblockPredictionUnit,
-    pub(crate) sub_pu_size: Option<DeblockSubPuSize>,
+    pub sub_pu_size: Option<DeblockSubPuSize>,
 }
 
 /// The chroma transform records of a frame, which U and V share: § 5.20.7.24
 /// `store_tx_info` writes both planes' transform sizes and bases from the same
 /// `transform_block` calls, and every other § 7.17.2 input of a chroma edge is
 /// indexed by `plane > 0`.
-pub(crate) type ChromaDeblockRecords = Vec<DeblockBlock>;
+pub type ChromaDeblockRecords = Vec<DeblockBlock>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DeblockQuantDeltas {
+pub struct DeblockQuantDeltas {
     u_ac: i32,
     v_ac: i32,
 }
@@ -899,7 +899,7 @@ impl<T> PlaneRows<'_, T> {
         self.samples.get(start..end)
     }
 
-    fn row_mut(&mut self, index: usize) -> Option<&mut [T]> {
+    pub fn row_mut(&mut self, index: usize) -> Option<&mut [T]> {
         let start = index.checked_mul(self.stride)?;
         let end = start.checked_add(self.stride)?;
         self.samples.get_mut(start..end)
@@ -953,7 +953,7 @@ impl<'rows, 'samples, T: ReconSample> PlaneCtx<'rows, 'samples, T> {
     ///
     /// Coordinates stay in plane space, so a band filters exactly the samples
     /// the whole-plane view does; a row outside the band is not addressable.
-    fn new(band: &'rows mut PlaneBand<'samples, T>) -> Result<Self, DeblockError> {
+    pub fn new(band: &'rows mut PlaneBand<'samples, T>) -> Result<Self, DeblockError> {
         let (stride, width, height) = (band.storage.stride, band.width, band.height);
         let (y_origin, rows) = (band.y_origin, band.row_count);
         if width > stride || stride == 0 || y_origin.checked_add(rows) > Some(height) {
@@ -1015,7 +1015,7 @@ struct StrengthCache {
 }
 
 impl StrengthCache {
-    fn new(quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> Self {
+    pub fn new(quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> Self {
         Self {
             values: [const { Cell::new((0, 0)) }; max_quantizer_index(BitDepth::Ten) as usize + 1],
             quant_delta,

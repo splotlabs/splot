@@ -282,8 +282,8 @@ pub(crate) fn avm_decode_segments(
 /// An empty reference buffer for the key frames of `seq`.
 pub(crate) fn refs_for(
     seq: &splot_core::headers::sequence::SequenceHeader,
-) -> splot_decode::encoder_syntax::EncoderReferences {
-    splot_decode::encoder_syntax::EncoderReferences::new(seq).unwrap()
+) -> crate::encoder_syntax::EncoderReferences {
+    crate::encoder_syntax::EncoderReferences::new(seq).unwrap()
 }
 
 /// A small deterministic generator (xorshift64*).

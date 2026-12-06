@@ -13,10 +13,10 @@ use super::cdf::block_context::{IntraJointMode, IntraYMode, MrlSelection};
 use crate::support::reusable_scratch::{recycle_pooled_vec, take_pooled_vec};
 use crate::tile::SbRowWindow;
 
-pub(crate) const PALETTE_MAX_SIZE: usize = 8;
+pub const PALETTE_MAX_SIZE: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MiGrid<T> {
+pub struct MiGrid<T> {
     origin_row: usize,
     origin_col: usize,
     rows: usize,
@@ -97,13 +97,15 @@ impl<T: Copy> MiGrid<T> {
     }
 
     /// Moves the window down to the superblock row holding tile row `row`.
-    pub(crate) fn enter_row(&mut self, row: usize) {
+    #[inline]
+    pub fn enter_row(&mut self, row: usize) {
         self.enter_block((row, self.origin_col));
     }
 
     /// Calls `visit` with the cells of each tile row in `rows` the window
     /// holds, over the tile columns `cols`.
-    pub(crate) fn visit_cells(
+    #[inline]
+    pub fn visit_cells(
         &mut self,
         rows: Range<usize>,
         cols: &Range<usize>,
@@ -215,21 +217,21 @@ macro_rules! mi_grid_new_for_tile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LumaPalette {
+pub struct LumaPalette {
     size: u8,
     colors: [u16; PALETTE_MAX_SIZE],
 }
 
 impl LumaPalette {
     /// Builds a 2 through 8 color palette from a `TilePaletteYSizeCdf` symbol.
-    pub(crate) fn from_size_symbol(size_symbol: Symbol, colors: [u16; PALETTE_MAX_SIZE]) -> Self {
+    pub fn from_size_symbol(size_symbol: Symbol, colors: [u16; PALETTE_MAX_SIZE]) -> Self {
         Self {
             size: size_symbol.get() + 2,
             colors,
         }
     }
 
-    pub(crate) const fn size(self) -> usize {
+    pub const fn size(self) -> usize {
         self.size as usize
     }
 
@@ -242,7 +244,7 @@ impl LumaPalette {
 /// angle, the joint mode, `FscModes`, `UseDip`, `UsesMrls`, the luma palette
 /// and the § 7.11.2 smoothness of `YModes`), so a leaf writes one cell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntraFacts {
+pub struct IntraFacts {
     pub(super) palette: Option<NonZeroU32>,
     joint_mode: IntraJointMode,
     y_mode: IntraYMode,
@@ -328,7 +330,7 @@ impl IntraFacts {
 /// `get_joint_mode` probes, the first two `NPos` positions, and the above
 /// and left positions of the § 7.11.2 smoothness.
 #[derive(Clone, Copy)]
-pub(crate) struct IntraNeighbours {
+pub struct IntraNeighbours {
     joint: [IntraJointMode; 2],
     /// The OR and the AND of the flag bits at the first two `NPos` positions.
     npos_any: u8,
@@ -365,11 +367,12 @@ impl IntraNeighbours {
         }
     }
 
-    pub(crate) const fn joint_modes(self) -> [IntraJointMode; 2] {
+    #[inline]
+    pub const fn joint_modes(self) -> [IntraJointMode; 2] {
         self.joint
     }
 
-    pub(crate) const fn y_mode_index_ctx(self) -> usize {
+    pub const fn y_mode_index_ctx(self) -> usize {
         self.joint[0].is_directional() as usize + self.joint[1].is_directional() as usize
     }
 
@@ -377,24 +380,26 @@ impl IntraNeighbours {
         (self.npos_any & bit != 0) as usize + (self.npos_both & bit != 0) as usize
     }
 
-    pub(crate) const fn fsc_mode_ctx(self) -> usize {
+    #[inline]
+    pub const fn fsc_mode_ctx(self) -> usize {
         self.npos_sum(IntraFacts::FSC)
     }
 
-    pub(crate) const fn use_dip_ctx(self) -> usize {
+    pub const fn use_dip_ctx(self) -> usize {
         self.npos_sum(IntraFacts::DIP)
     }
 
-    pub(crate) const fn mrl_index_ctx(self) -> usize {
+    #[inline]
+    pub const fn mrl_index_ctx(self) -> usize {
         self.npos_sum(IntraFacts::MRL)
     }
 
-    pub(crate) const fn mrl_sec_index_ctx(self) -> usize {
+    pub const fn mrl_sec_index_ctx(self) -> usize {
         self.npos_sum(IntraFacts::MRL_SECONDARY)
     }
 
     /// `(above, left)` smoothness of the luma neighbours.
-    pub(crate) const fn smoothness(self) -> (bool, bool) {
+    pub const fn smoothness(self) -> (bool, bool) {
         (
             self.above_left_bits[0] & IntraFacts::SMOOTH != 0,
             self.above_left_bits[1] & IntraFacts::SMOOTH != 0,
@@ -406,12 +411,12 @@ impl IntraNeighbours {
 /// of the same region reads at its own position (§ 5.20.5.3). Every other
 /// intra neighbour fact rides on the edge lines of `TileMiSizeState`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TileIntraFactsState {
+pub struct TileIntraFactsState {
     grid: MiGrid<IntraFacts>,
 }
 
 impl TileIntraFactsState {
-    pub(crate) fn new_for_tile(
+    pub fn new_for_tile(
         row_range: Range<usize>,
         col_range: Range<usize>,
         sb_size4: usize,
@@ -438,7 +443,7 @@ impl TileIntraFactsState {
         self.grid.cell(r, c).and_then(IntraFacts::y_mode_facts)
     }
 
-    pub(crate) fn uses_fsc_at(&self, r: usize, c: usize) -> bool {
+    pub fn uses_fsc_at(&self, r: usize, c: usize) -> bool {
         self.grid
             .cell(r, c)
             .is_some_and(|facts| facts.bits & IntraFacts::FSC != 0)
@@ -449,7 +454,7 @@ impl TileIntraFactsState {
         self.grid.window_violated()
     }
 
-    pub(crate) fn grid_mut(&mut self) -> &mut MiGrid<IntraFacts> {
+    pub fn grid_mut(&mut self) -> &mut MiGrid<IntraFacts> {
         &mut self.grid
     }
 
@@ -459,7 +464,7 @@ impl TileIntraFactsState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TileSegmentIdState {
+pub struct TileSegmentIdState {
     grid: MiGrid<u8>,
     predicted: MiGrid<u8>,
 }
@@ -475,7 +480,7 @@ impl Drop for TileSegmentIdState {
 }
 
 impl TileSegmentIdState {
-    pub(crate) fn new_for_tile(
+    pub fn new_for_tile(
         mi_rows: core::ops::Range<usize>,
         mi_cols: core::ops::Range<usize>,
     ) -> Result<Self, TileSegmentIdStateError> {
@@ -507,14 +512,15 @@ impl TileSegmentIdState {
         }
     }
 
-    pub(crate) fn cell(&self, r: usize, c: usize) -> Option<u8> {
+    pub fn cell(&self, r: usize, c: usize) -> Option<u8> {
         self.grid.cell(r, c)
     }
 
     /// [`MiGrid::visit_cells`] of the segment ids and temporal prediction
     /// flags, entered first so that a tile that has recorded no block yet
     /// visits the same cells, for the encoder facade.
-    pub(crate) fn visit_cells(
+    #[inline]
+    pub fn visit_cells(
         &mut self,
         rows: core::ops::Range<usize>,
         cols: &core::ops::Range<usize>,
@@ -526,20 +532,13 @@ impl TileSegmentIdState {
         self.predicted.visit_cells(rows, cols, visit);
     }
 
-    pub(crate) fn record_block(
-        &mut self,
-        r: usize,
-        c: usize,
-        n4w: usize,
-        n4h: usize,
-        segment_id: u8,
-    ) {
+    pub fn record_block(&mut self, r: usize, c: usize, n4w: usize, n4h: usize, segment_id: u8) {
         if self.grid.rows != 0 {
             self.grid.record_block((r, c), (n4w, n4h), segment_id);
         }
     }
 
-    pub(crate) fn predicted_context(&self, r: usize, c: usize) -> usize {
+    pub fn predicted_context(&self, r: usize, c: usize) -> usize {
         let above = r
             .checked_sub(1)
             .and_then(|r| self.predicted.cell(r, c))
@@ -551,7 +550,7 @@ impl TileSegmentIdState {
         usize::from(above) + usize::from(left)
     }
 
-    pub(crate) fn record_predicted(
+    pub fn record_predicted(
         &mut self,
         r: usize,
         c: usize,
@@ -563,7 +562,7 @@ impl TileSegmentIdState {
             .record_block((r, c), (n4w, n4h), u8::from(predicted));
     }
 
-    pub(crate) fn predictor_and_ctx(
+    pub fn predictor_and_ctx(
         &self,
         r: usize,
         c: usize,
@@ -611,7 +610,7 @@ impl TileSegmentIdState {
 /// segment ids, and an empty map loads as zeros (§ 6.17.2
 /// `load_previous_segment_ids`).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FrameSegmentIdMap {
+pub struct FrameSegmentIdMap {
     mi_rows: usize,
     mi_cols: usize,
     cells: Vec<u8>,
@@ -637,7 +636,7 @@ impl Drop for FrameSegmentIdMap {
 
 impl FrameSegmentIdMap {
     #[cfg(test)]
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
+    pub fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
         let mut map = Self::default();
         map.reset(mi_rows, mi_cols)?;
         Ok(map)
@@ -687,11 +686,7 @@ impl FrameSegmentIdMap {
         }
     }
 
-    pub(crate) fn reset(
-        &mut self,
-        mi_rows: usize,
-        mi_cols: usize,
-    ) -> Result<(), TileSegmentIdStateError> {
+    pub fn reset(&mut self, mi_rows: usize, mi_cols: usize) -> Result<(), TileSegmentIdStateError> {
         let cells =
             mi_rows
                 .checked_mul(mi_cols)
@@ -730,11 +725,11 @@ impl FrameSegmentIdMap {
         self.cells.fill(value);
     }
 
-    pub(crate) fn dimensions(&self) -> (usize, usize) {
+    pub fn dimensions(&self) -> (usize, usize) {
         (self.mi_rows, self.mi_cols)
     }
 
-    pub(crate) fn block_min(&self, r: usize, c: usize, n4w: usize, n4h: usize) -> u8 {
+    pub fn block_min(&self, r: usize, c: usize, n4w: usize, n4h: usize) -> u8 {
         if r >= self.mi_rows || c >= self.mi_cols {
             return 0;
         }
@@ -750,7 +745,7 @@ impl FrameSegmentIdMap {
             .unwrap_or(0)
     }
 
-    pub(crate) fn merge_tile(&mut self, tile: &TileSegmentIdState) {
+    pub fn merge_tile(&mut self, tile: &TileSegmentIdState) {
         let rows = tile
             .grid
             .rows
@@ -779,7 +774,7 @@ impl FrameSegmentIdMap {
     }
 }
 
-pub(crate) fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
+pub fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
     if reference == 0 {
         return diff;
     }
@@ -808,7 +803,7 @@ pub(crate) fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TileSegmentIdStateError {
+pub enum TileSegmentIdStateError {
     #[error("intra SegmentIds state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
     EmptyDimensions { mi_rows: usize, mi_cols: usize },
     #[error("intra SegmentIds state arithmetic overflow in {operation}: {left} * {right}")]
@@ -822,7 +817,7 @@ pub(crate) enum TileSegmentIdStateError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TileIntraFactsStateError {
+pub enum TileIntraFactsStateError {
     #[error("intra mode facts state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
     EmptyDimensions { mi_rows: usize, mi_cols: usize },
     #[error("intra mode facts state requires non-empty superblock size")]

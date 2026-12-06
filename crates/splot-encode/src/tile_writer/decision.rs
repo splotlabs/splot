@@ -3,11 +3,11 @@
 
 //! Coding decisions of one superblock, the input of the key-frame tile writer.
 
-pub(crate) use splot_decode::encoder_syntax::{
+pub(crate) use crate::encoder_syntax::{
     BruMode, CompoundMode, CompoundModes, CompoundType, InterMode, InterModes, InterPrediction,
     IntraMode, IntraModes, IntrabcModes, Ist, MotionVector, Partition, TxPartition, TxType,
 };
-use splot_decode::encoder_syntax::{Dpcm, IntraTileSyntax, LeafBlock, Palette, TransformBlock};
+use crate::encoder_syntax::{Dpcm, IntraTileSyntax, LeafBlock, Palette, TransformBlock};
 
 use super::{Result, TileWriterError};
 

@@ -11,7 +11,7 @@ const SUBPEL_BITS: u32 = 4;
 const SCALE_SUBPEL_BITS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlaneScaling {
+pub struct PlaneScaling {
     pub(crate) start_x: i32,
     pub(crate) start_y: i32,
     pub(crate) step_x: i32,

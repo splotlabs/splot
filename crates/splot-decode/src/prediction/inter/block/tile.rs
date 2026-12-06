@@ -18,7 +18,7 @@ pub(super) use admission::project_temporal_band;
 
 use admission::TileCommit;
 pub(super) use admission::prepare_scheduled_tile;
-pub(crate) use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
+pub use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
 
 use super::super::MotionFieldHandle;
 use super::temporal::MotionFieldUnits;
@@ -521,7 +521,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         tile: &mut DecodeTileWorkUnit,
         tile_bytes: &'payload [u8],
         context: &TileParseContext<'_>,
@@ -865,7 +865,7 @@ pub(super) enum LeafSlot {
 }
 
 impl ReconRowEntry {
-    pub(super) fn new(publication: DecodedLeafPublication, state: EntryState) -> Self {
+    pub fn new(publication: DecodedLeafPublication, state: EntryState) -> Self {
         Self { publication, state }
     }
 
@@ -965,7 +965,7 @@ pub(super) struct ReconSuperblock {
 }
 
 impl ReconSuperblock {
-    fn new(origin: [usize; 2], entries: Range<usize>) -> Option<Self> {
+    pub fn new(origin: [usize; 2], entries: Range<usize>) -> Option<Self> {
         (!entries.is_empty()).then_some(Self {
             origin,
             entries,
@@ -1153,7 +1153,7 @@ impl ReconRowFailure {
 }
 
 #[derive(Default)]
-pub(crate) struct ReconRowBuffers {
+pub struct ReconRowBuffers {
     pub(super) superblocks: Vec<ReconSuperblock>,
     /// The coefficients this row's transform blocks index into.
     pub(super) residual_coeffs: Vec<i32>,
@@ -1256,14 +1256,14 @@ struct ReadyReconRow<T: ReconSample> {
 
 /// One reconstruction scratch per scheduler worker, each used only by its
 /// worker, so a precompute never waits for another worker's scratch.
-pub(crate) struct InterReconScratchPool<T: ReconSample> {
+pub struct InterReconScratchPool<T: ReconSample> {
     workers: Vec<Mutex<deferred_recon::InterReconScratch<T>>>,
     surfaces: std::sync::OnceLock<std::sync::Arc<admission::SpareSurfaces<T>>>,
 }
 
 impl<T: ReconSample> InterReconScratchPool<T> {
     /// A pool for `workers` scheduler workers.
-    pub(crate) fn new(workers: usize) -> Self {
+    pub fn new(workers: usize) -> Self {
         Self {
             workers: (0..workers.max(1)).map(|_| Mutex::default()).collect(),
             surfaces: std::sync::OnceLock::new(),
@@ -1313,7 +1313,7 @@ impl<T: ReconSample> Default for InterReconScratchPool<T> {
 /// per frame. These are splot's tile-scoped equivalents: the decode holds one
 /// set per tile it parses at once, and each tile is laid out into one.
 #[derive(Default)]
-pub(crate) struct TileParseState {
+pub struct TileParseState {
     intrabc_state: TileIntrabcPreludeState,
     luma_tx_types: InterLumaTxTypeMap,
     mv_grid: NeighbourMvGrid,
@@ -1739,7 +1739,7 @@ struct ParsedRows {
 }
 
 #[derive(Default)]
-pub(crate) struct ParseProgress {
+pub struct ParseProgress {
     /// The decode's storage, which lends the units their row buffers.
     buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
     finished: splot_parallel::WatermarkCell,
@@ -2265,7 +2265,7 @@ fn no_decoded_block_error() -> crate::DecodeError {
     crate::DecodeHeaderStateError::InvalidInterTileTraversalState.into()
 }
 
-pub(crate) fn invalid_inter_tile_scheduling_state() -> crate::DecodeError {
+pub fn invalid_inter_tile_scheduling_state() -> crate::DecodeError {
     crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into()
 }
 

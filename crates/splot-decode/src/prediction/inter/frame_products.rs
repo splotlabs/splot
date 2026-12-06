@@ -11,10 +11,10 @@ use crate::bitstream::tile_payload::{FrameCdfSubset, FrameSegmentIdMap};
 use crate::filters::ccso::CcsoUnitGrid;
 
 #[derive(Clone, Debug)]
-pub(crate) struct EntropyProductHandle<T>(Arc<CompletionCell<Option<Arc<T>>>>);
+pub struct EntropyProductHandle<T>(Arc<CompletionCell<Option<Arc<T>>>>);
 
 impl<T> EntropyProductHandle<T> {
-    pub(crate) fn settled(product: Arc<T>) -> Self {
+    pub fn settled(product: Arc<T>) -> Self {
         Self(Arc::new(CompletionCell::completed(Some(product))))
     }
 
@@ -26,7 +26,7 @@ impl<T> EntropyProductHandle<T> {
         let _ = self.0.set(None);
     }
 
-    pub(crate) fn product(&self) -> Option<&Arc<T>> {
+    pub fn product(&self) -> Option<&Arc<T>> {
         self.0.get().and_then(Option::as_ref)
     }
 
@@ -50,8 +50,8 @@ impl<T> EntropyProductHandle<T> {
     }
 }
 
-pub(crate) type FrameCdfHandle = EntropyProductHandle<FrameCdfSubset>;
-pub(crate) type SegmentIdMapHandle = EntropyProductHandle<FrameSegmentIdMap>;
+pub type FrameCdfHandle = EntropyProductHandle<FrameCdfSubset>;
+pub type SegmentIdMapHandle = EntropyProductHandle<FrameSegmentIdMap>;
 
 #[derive(Debug)]
 struct PublishedCcso {
@@ -60,10 +60,10 @@ struct PublishedCcso {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CcsoGridHandle(Arc<CompletionCell<Option<PublishedCcso>>>);
+pub struct CcsoGridHandle(Arc<CompletionCell<Option<PublishedCcso>>>);
 
 impl CcsoGridHandle {
-    pub(crate) fn settled(product: Option<Arc<CcsoUnitGrid>>) -> Self {
+    pub fn settled(product: Option<Arc<CcsoUnitGrid>>) -> Self {
         let spare = product.is_none().then(|| Arc::new(CcsoUnitGrid::spare()));
         Self(Arc::new(CompletionCell::completed(Some(PublishedCcso {
             visible: product,
@@ -84,7 +84,7 @@ impl CcsoGridHandle {
         self.0.is_set()
     }
 
-    pub(crate) fn product(&self) -> Option<&Option<Arc<CcsoUnitGrid>>> {
+    pub fn product(&self) -> Option<&Option<Arc<CcsoUnitGrid>>> {
         self.0
             .get()
             .and_then(Option::as_ref)
@@ -104,13 +104,13 @@ impl CcsoGridHandle {
 }
 
 #[derive(Clone)]
-pub(crate) struct FrameProducts {
+pub struct FrameProducts {
     pub(crate) frame_cdfs: FrameCdfHandle,
     pub(crate) ccso_grid: CcsoGridHandle,
     pub(crate) segment_ids: SegmentIdMapHandle,
 }
 
-pub(crate) struct FrameProductWriters {
+pub struct FrameProductWriters {
     #[cfg(feature = "block-evidence")]
     pub(crate) block_evidence: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
     handles: FrameProducts,

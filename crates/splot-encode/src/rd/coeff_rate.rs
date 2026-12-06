@@ -4,10 +4,10 @@
 //! Rates of the § 5.20.7.27 `coeffs()` syntax, priced by running the writer's
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::{SymbolSink, adapt_cdf_u16};
 use splot_core::write::WriteResult;
-use splot_decode::encoder_syntax::{IntraTileSyntax, TransformBlock};
 
 use super::{Bits, row_costs, symbol_cost, unary_cost};
 use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};

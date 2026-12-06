@@ -7,6 +7,10 @@
 
 use std::sync::Arc;
 
+use crate::encoder_syntax::{
+    BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
+    PartitionNode, TransformBlock, TxType, recon_params_for_segment, tile_count, tx_log2,
+};
 #[cfg(test)]
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::frame::{
@@ -18,10 +22,6 @@ use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::types::ExtendedLayerId;
-use splot_decode::encoder_syntax::{
-    BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
-    PartitionNode, TransformBlock, TxType, recon_params_for_segment, tile_count, tx_log2,
-};
 use splot_parallel::WorkerPool;
 use splot_parallel::prelude::*;
 use splot_recon::{

@@ -60,7 +60,7 @@ impl<T: ReconSample> SlotValue<T> {
 }
 
 /// An owned handle to one decoded reference frame and its known geometry.
-pub(crate) struct RefFrameSlot<T: ReconSample> {
+pub struct RefFrameSlot<T: ReconSample> {
     cell: Arc<CompletionCell<SlotValue<T>>>,
     progress: Option<Arc<FrameProgress<T>>>,
     progressive: bool,
@@ -71,7 +71,7 @@ pub(crate) struct RefFrameSlot<T: ReconSample> {
 
 impl<T: ReconSample> RefFrameSlot<T> {
     /// Wraps an already reconstructed frame in a settled handle.
-    pub(crate) fn completed(frame: SharedFrame<T>) -> Self {
+    pub fn completed(frame: SharedFrame<T>) -> Self {
         let info = frame.get().info();
         Self {
             cell: Arc::new(CompletionCell::completed(SlotValue::Ready(frame))),
@@ -305,7 +305,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
 /// Both endings also publish a terminal row watermark, so a consumer that
 /// stated a row threshold against the frame's progress is released whichever
 /// way the phase ended instead of waiting for a row that will never land.
-pub(crate) struct FrameSlotWriter<T: ReconSample> {
+pub struct FrameSlotWriter<T: ReconSample> {
     cell: Arc<CompletionCell<SlotValue<T>>>,
     pub(super) progress: Arc<FrameProgress<T>>,
     info: DecodedFrameInfo,
@@ -557,7 +557,7 @@ impl SpareFramePlanes for u16 {
 
 impl InflightRing {
     /// Builds the in-flight ring for a resolved frame-delay depth.
-    pub(crate) fn new(
+    pub fn new(
         depth: NonZeroUsize,
         buffers: Arc<crate::support::decode_buffers::DecodeBuffers>,
         threads: usize,

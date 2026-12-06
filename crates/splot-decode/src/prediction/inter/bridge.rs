@@ -32,7 +32,7 @@ const MAX_UNSCALED_TILE: usize = 256;
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct<T: ReconSample>(
+pub fn reconstruct<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     held: &HeldFrameSamples<'_, T>,
     partition: SequencePartitionConfig,
@@ -157,7 +157,7 @@ fn visit_bridge_rects(
 /// motion vector (§ 5.20.5.2, § 7.2).
 #[cold]
 #[inline(never)]
-pub(crate) fn motion_field(
+pub fn motion_field(
     frame_size: FrameSize,
     sb_h4: usize,
     current_order_hint: u32,

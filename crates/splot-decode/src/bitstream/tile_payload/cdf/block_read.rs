@@ -13,7 +13,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
-pub(crate) enum BlockSymbolTraceReadError {
+pub enum BlockSymbolTraceReadError {
     #[error("block-symbol trace CDF selection failed: {0}")]
     Cdf(#[from] TileCdfError),
     #[error("block-symbol trace read failed: {0}")]
@@ -402,7 +402,7 @@ impl TileCdfSubset {
     }
 
     #[inline]
-    pub(crate) fn coeff_rows_mut(&mut self) -> &mut CoeffCdfRows {
+    pub fn coeff_rows_mut(&mut self) -> &mut CoeffCdfRows {
         &mut self.rows.block.coeff
     }
 }

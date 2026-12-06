@@ -60,7 +60,7 @@ impl ReconstructBlockSetup {
     }
 }
 
-pub(crate) fn resolve_secondary_inverse_transform(
+pub fn resolve_secondary_inverse_transform(
     block: CoeffBlock<'_>,
     log2_width: u32,
     log2_height: u32,
@@ -162,9 +162,7 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into<T:
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_with<
-    T: ReconSample,
->(
+pub fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_with<T: ReconSample>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
     block: CoeffBlock<'_>,
@@ -230,7 +228,7 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
 /// out-of-range samples only the buffered write can reject — leaving the caller
 /// to reconstruct it through the staging buffer.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: ReconSample>(
+pub fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
@@ -486,7 +484,7 @@ fn dq_denom(pels: usize, use_tcq: bool, plane_tx_type: usize) -> u32 {
 /// Adds an intra block's residual onto the prediction already written into
 /// the frame rows, the destination inter residuals are added into as well.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn add_general_intra_coeff_block_residual_in_place_with<T: ReconSample>(
+pub fn add_general_intra_coeff_block_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
@@ -735,7 +733,7 @@ pub(super) fn intra_residual<'s>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSample>(
+pub fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     scratch: &mut super::ResidualScratch,

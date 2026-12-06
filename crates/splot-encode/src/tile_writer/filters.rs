@@ -13,15 +13,15 @@
 
 use std::collections::BTreeMap;
 
-use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType};
-use splot_core::headers::sequence::SequenceHeader;
-use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     BruMode, CcsoBlockMap, CcsoGrid, CdefIndexMap, FilterRecorder, GdfBlockMap, GdfGrid,
     IntraTileSyntax, LeafBlock, LrLayout, LrSymbol, LrUnit, LrUnitType, PartitionNode,
     TransformBlock,
 };
+use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType};
+use splot_core::headers::sequence::SequenceHeader;
+use splot_core::symbol::Symbol;
+use splot_core::symbol_encoder::SymbolSink;
 
 use super::{Result, TileWriterError};
 

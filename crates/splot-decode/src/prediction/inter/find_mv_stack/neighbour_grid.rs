@@ -30,7 +30,7 @@ use crate::tile::SbRowWindow;
 /// ([`Self::NO_REF`] when absent), `interp_filter`, `motion_mode`, the two
 /// halves of the [`BlockPrecisionRecord`], and whether a leaf was published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct NeighbourFlags(u64);
+pub struct NeighbourFlags(u64);
 
 impl NeighbourFlags {
     const IS_INTER: u8 = 1 << 0;
@@ -205,33 +205,44 @@ enum NeighbourMotionModel {
 /// Publication writes one plane cell per mode-info position and reads perhaps
 /// ten positions per leaf, so everything constant over the leaf lives here and
 /// the plane cell is only the leaf's name.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-struct LeafRecord {
-    flags: NeighbourFlags,
-    mv: MotionVector,
-    mv1: MotionVector,
-    base_r: u32,
-    base_c: u32,
+pub struct LeafRecord {
+    pub flags: NeighbourFlags,
+    pub mv: MotionVector,
+    pub mv1: MotionVector,
+    pub base_r: u32,
+    pub base_c: u32,
     /// Index of the leaf's first warp model in the grid's model table.
-    models: u32,
-    cwp_weight: i16,
-    bw4: u8,
-    bh4: u8,
-    global_mv_lists: u8,
+    pub models: u32,
+    pub cwp_weight: i16,
+    pub bw4: u8,
+    pub bh4: u8,
+    pub global_mv_lists: u8,
     /// Which warp models the leaf has, in model-table order.
-    model_bits: u8,
-    resolved: bool,
+    pub model_bits: u8,
+    pub resolved: bool,
 }
 
 impl LeafRecord {
     /// List-0 § 7.12.2.2 sub-MV splat model.
-    const SPLAT0: u8 = 1 << 0;
+    pub const SPLAT0: u8 = 1 << 0;
     /// List-1 § 7.12.2.2 sub-MV splat model.
-    const SPLAT1: u8 = 1 << 1;
+    pub const SPLAT1: u8 = 1 << 1;
     /// Neighbour-facing model, the same as the list-0 splat model.
-    const STORED_IS_SPLAT0: u8 = 1 << 2;
+    pub const STORED_IS_SPLAT0: u8 = 1 << 2;
     /// Neighbour-facing model held in its own table entry.
-    const STORED_OWN: u8 = 1 << 3;
+    pub const STORED_OWN: u8 = 1 << 3;
+
+    #[doc(hidden)]
+    #[inline]
+    pub const fn inter_refs(&self) -> Option<(i8, Option<i8>)> {
+        if self.flags.is_inter() {
+            Some((self.flags.ref_frame0(), self.flags.ref_frame1()))
+        } else {
+            None
+        }
+    }
 }
 
 /// Footprint guard: a plane cell is four bytes and a leaf record forty-eight.
@@ -350,20 +361,20 @@ impl ProbedLeaf<'_> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlockPrecisionRecord {
-    pub(crate) use_most_probable_precision: bool,
-    pub(crate) mv_precision: u8,
+pub struct BlockPrecisionRecord {
+    pub use_most_probable_precision: bool,
+    pub mv_precision: u8,
 }
 
 impl BlockPrecisionRecord {
-    pub(crate) const fn most_probable(mv_precision: u8) -> Self {
+    pub const fn most_probable(mv_precision: u8) -> Self {
         Self {
             use_most_probable_precision: true,
             mv_precision,
         }
     }
 
-    pub(crate) const fn explicit(mv_precision: u8) -> Self {
+    pub const fn explicit(mv_precision: u8) -> Self {
         Self {
             use_most_probable_precision: false,
             mv_precision,
@@ -379,23 +390,23 @@ impl Default for BlockPrecisionRecord {
 
 /// Flag-plane inputs for one leaf, all of them syntax the entropy pass reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NeighbourFlagSyntax {
-    pub(crate) is_inter: bool,
-    pub(crate) ref_frame0: i8,
-    pub(crate) ref_frame1: Option<i8>,
-    pub(crate) newmv: [bool; 2],
-    pub(crate) skip: bool,
-    pub(crate) skip_mode: bool,
-    pub(crate) use_amvd: bool,
-    pub(crate) masked_compound: bool,
-    pub(crate) tip_size_16x16: bool,
-    pub(crate) interp_filter: u8,
-    pub(crate) motion_mode: MotionMode,
-    pub(crate) precision: BlockPrecisionRecord,
+pub struct NeighbourFlagSyntax {
+    pub is_inter: bool,
+    pub ref_frame0: i8,
+    pub ref_frame1: Option<i8>,
+    pub newmv: [bool; 2],
+    pub skip: bool,
+    pub skip_mode: bool,
+    pub use_amvd: bool,
+    pub masked_compound: bool,
+    pub tip_size_16x16: bool,
+    pub interp_filter: u8,
+    pub motion_mode: MotionMode,
+    pub precision: BlockPrecisionRecord,
 }
 
 /// AV2 § 5.20.7.14 compound motion mode implied by the local-warp syntax.
-pub(crate) const fn compound_motion_mode(local_warp: bool) -> MotionMode {
+pub const fn compound_motion_mode(local_warp: bool) -> MotionMode {
     if local_warp {
         MotionMode::LocalWarp
     } else {
@@ -406,7 +417,7 @@ pub(crate) const fn compound_motion_mode(local_warp: bool) -> MotionMode {
 /// § 5.20.7 flag record of a leaf that carries no motion of its own — intra
 /// and intra block copy. Call sites fill in `is_inter`, `skip`,
 /// `interp_filter` and `precision`; the rest of the record is fixed.
-pub(crate) const NON_INTER_FLAG_SYNTAX: NeighbourFlagSyntax = NeighbourFlagSyntax {
+pub const NON_INTER_FLAG_SYNTAX: NeighbourFlagSyntax = NeighbourFlagSyntax {
     is_inter: false,
     ref_frame0: -1,
     ref_frame1: None,
@@ -430,20 +441,20 @@ pub(crate) const NO_LEAF: u32 = u32::MAX;
 
 /// Motion-plane inputs for one leaf, all of them AV2 § 7.12 resolution output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NeighbourMotionValues {
-    pub(crate) mv: [MotionVector; 2],
-    pub(crate) cwp_weight: i16,
+pub struct NeighbourMotionValues {
+    pub mv: [MotionVector; 2],
+    pub cwp_weight: i16,
     /// Model the neighbour-facing derivations read (AVM `wm_params[0]`).
-    pub(crate) stored_warp: Option<[i32; 6]>,
+    pub stored_warp: Option<[i32; 6]>,
     /// Per-list GLOBALMV facts; the model is frame state, not leaf state.
-    pub(crate) global_mv: [bool; 2],
+    pub global_mv: [bool; 2],
     /// Per-list models driving the § 7.12.2.2 sub-MV splat.
-    pub(crate) splat_warp: [Option<[i32; 6]>; 2],
+    pub splat_warp: [Option<[i32; 6]>; 2],
 }
 
 /// § 7.12 motion record of a leaf that carries no motion of its own, which
 /// the resolve pass publishes in the leaf's turn.
-pub(crate) const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = NeighbourMotionValues {
+pub const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = NeighbourMotionValues {
     mv: [MotionVector::ZERO; 2],
     cwp_weight: CWP_EQUAL,
     stored_warp: None,
@@ -452,24 +463,14 @@ pub(crate) const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = Neighbour
 };
 
 /// Backing storage of the grid plane and its tables, recycled as one unit.
+#[doc(hidden)]
 #[derive(Default)]
-pub(super) struct GridPlanes {
+pub struct GridPlanes {
     /// Index+1 of the leaf covering each cell, `None` where none is published.
-    cells: Vec<Option<NonZeroU32>>,
-    leaves: Vec<LeafRecord>,
+    pub cells: Vec<Option<NonZeroU32>>,
+    pub leaves: Vec<LeafRecord>,
     /// Warp models of the resolved leaves that have any.
-    models: Vec<[i32; 6]>,
-}
-
-/// The cells of a grid rectangle and the leaf records and models they name,
-/// renumbered from 1 and 0.
-#[derive(Default)]
-pub(crate) struct GridEdge {
-    rows: Range<usize>,
-    cols: Range<usize>,
-    cells: Vec<Option<NonZeroU32>>,
-    leaves: Vec<LeafRecord>,
-    models: Vec<[i32; 6]>,
+    pub models: Vec<[i32; 6]>,
 }
 
 /// The flags at `at` of an edge line, absent unless `inside`.
@@ -521,29 +522,9 @@ impl Drop for NeighbourMvGrid {
     }
 }
 
-/// One published leaf: `(r, c, n4w, n4h)`, the references of an inter leaf,
-/// and its resolved motion vectors.
-pub(crate) type PublishedLeaf = (
-    (usize, usize, usize, usize),
-    Option<(i8, Option<i8>)>,
-    [MotionVector; 2],
-    [Option<[i32; 6]>; 2],
-    [bool; 2],
-);
-
-/// A [`NeighbourMvGrid::checkpoint`].
-pub(crate) struct GridCheckpoint {
-    leaves: usize,
-    models: usize,
-    /// Leaf and model records appended after `leaves` and `models`, which
-    /// a rollback puts back: a later rollback to an older checkpoint drops them.
-    appended: (Vec<LeafRecord>, Vec<[i32; 6]>),
-    footprint: Option<(Range<usize>, Range<usize>)>,
-    cells: Vec<Option<NonZeroU32>>,
-}
-
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct NeighbourMvGrid {
+pub struct NeighbourMvGrid {
     pub(super) origin_row: usize,
     pub(super) origin_col: usize,
     pub(super) mi_rows: usize,
@@ -557,9 +538,6 @@ pub(crate) struct NeighbourMvGrid {
     /// Whether only the edge lines are kept: a resolve pass rebuilds the
     /// plane on its own grid from the parsed leaves.
     edges_only: bool,
-    /// Whether every leaf stays retained across superblock rows for
-    /// [`Self::published_leaves`].
-    encoder_mode: bool,
     /// Start index in `planes.leaves` and `planes.models` of the current
     /// superblock row, used to drop older rows once tables exceed the budget.
     sb_start_leaves: usize,
@@ -571,12 +549,12 @@ pub(crate) struct NeighbourMvGrid {
     left: Vec<NeighbourFlags>,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum NeighbourGridMode {
+pub enum NeighbourGridMode {
     Motion,
     Edges,
     MotionAndEdges,
-    Encoder,
 }
 
 impl NeighbourMvGrid {
@@ -599,14 +577,14 @@ impl NeighbourMvGrid {
     ///
     /// The decoder holds one grid for the whole stream, so a steady-state tile
     /// reuses the planes the last one left instead of sizing new ones.
-    pub(crate) fn reset_for_tile(
+    pub fn reset_for_tile(
         &mut self,
         mi_rows: core::ops::Range<usize>,
         mi_cols: core::ops::Range<usize>,
         sb_h4: usize,
         mode: NeighbourGridMode,
     ) -> Result<(), TileGridConstructionError> {
-        let (rows, cols, tile_cells) = tile_grid_dimensions(&mi_rows, &mi_cols)?;
+        let (rows, cols, _tile_cells) = tile_grid_dimensions(&mi_rows, &mi_cols)?;
         self.origin_row = mi_rows.start;
         self.origin_col = mi_cols.start;
         self.mi_rows = rows;
@@ -617,22 +595,15 @@ impl NeighbourMvGrid {
         self.sb_start_leaves = 0;
         self.sb_start_models = 0;
         self.edges_only = mode == NeighbourGridMode::Edges;
-        self.encoder_mode = mode == NeighbourGridMode::Encoder;
         let cells = if self.edges_only {
             0
         } else {
             self.window.plane_rows() * cols
         };
-        let table_reserve = if self.edges_only {
-            0
-        } else if self.encoder_mode {
-            tile_cells
-        } else {
-            cells / 2
-        };
+        let table_reserve = if self.edges_only { 0 } else { cells / 2 };
         reset_grid_planes(&mut self.planes, cells, table_reserve)
             .map_err(|_| TileGridConstructionError::Allocation)?;
-        if matches!(mode, NeighbourGridMode::Motion | NeighbourGridMode::Encoder) {
+        if mode == NeighbourGridMode::Motion {
             self.above.clear();
             return Ok(());
         }
@@ -719,7 +690,7 @@ impl NeighbourMvGrid {
     /// Returns the leaf's record index for [`Self::record_leaf_motion`], or
     /// [`NO_LEAF`] when this grid keeps no record of it.
     #[inline]
-    pub(crate) fn record_flags(
+    pub fn record_flags(
         &mut self,
         r: usize,
         c: usize,
@@ -813,7 +784,8 @@ impl NeighbourMvGrid {
     /// The leaf is found through its own first cell. A cell that names another
     /// leaf is a publication-order defect, and the leaf then stays unresolved,
     /// which every reader treats as unpublished.
-    pub(crate) fn record_motion(
+    #[inline]
+    pub fn record_motion(
         &mut self,
         r: usize,
         c: usize,
@@ -834,6 +806,7 @@ impl NeighbourMvGrid {
 
     /// [`Self::record_motion`] of [`ZERO_NEIGHBOUR_MOTION_VALUES`], which a
     /// leaf's record holds from its publication.
+    #[inline]
     pub(crate) fn record_zero_motion(&mut self, r: usize, c: usize, n4w: usize, n4h: usize) {
         if let Some(slot) = self
             .index_at(r, c)
@@ -848,6 +821,7 @@ impl NeighbourMvGrid {
 
     /// [`Self::record_motion`] for the leaf whose [`Self::record_flags`]
     /// returned `leaf`; a record that is not that leaf's stays unresolved.
+    #[inline]
     pub(crate) fn record_leaf_motion(
         &mut self,
         leaf: u32,
@@ -1127,169 +1101,50 @@ impl NeighbourMvGrid {
         );
     }
 
-    /// The leaf and model counts and the cells of the leaf footprint
-    /// `(r, c, n4w, n4h)`, for [`Self::rollback`]. Publications after it must
-    /// stay inside the footprint and the current superblock row. With `since`,
-    /// an older live checkpoint, it also keeps the records published after
-    /// `since`, so it stays valid after a rollback to `since`.
-    pub(crate) fn checkpoint(
+    /// Raw planes storage for external tile-grid snapshots.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn planes(&self) -> &GridPlanes {
+        &self.planes
+    }
+
+    /// Mutable raw planes storage for external tile-grid snapshots.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn planes_mut(&mut self) -> &mut GridPlanes {
+        &mut self.planes
+    }
+
+    /// Tile origin column and column count.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn col_bounds(&self) -> (usize, usize) {
+        (self.origin_col, self.mi_cols)
+    }
+
+    /// Clamped footprint `(rows, cols)` of `(r, c, n4w, n4h)` inside this tile.
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_footprint(
         &self,
-        (r, c, n4w, n4h): (usize, usize, usize, usize),
-        since: Option<&GridCheckpoint>,
-    ) -> GridCheckpoint {
-        let mut cells = Vec::new();
-        let footprint = self.footprint(r, c, n4w, n4h);
-        if let Some((rows, cols)) = &footprint {
-            for row in rows.clone() {
-                if let Some(saved) = self
-                    .row_span(row, cols)
-                    .and_then(|span| self.planes.cells.get(span))
-                {
-                    cells.extend_from_slice(saved);
-                }
-            }
-        }
-        let (leaves, models) = since.map_or(
-            (self.planes.leaves.len(), self.planes.models.len()),
-            |since| (since.leaves, since.models),
-        );
-        GridCheckpoint {
-            leaves,
-            models,
-            appended: (
-                self.planes
-                    .leaves
-                    .get(leaves..)
-                    .unwrap_or_default()
-                    .to_vec(),
-                self.planes
-                    .models
-                    .get(models..)
-                    .unwrap_or_default()
-                    .to_vec(),
-            ),
-            footprint,
-            cells,
-        }
+        r: usize,
+        c: usize,
+        n4w: usize,
+        n4h: usize,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        self.footprint(r, c, n4w, n4h)
     }
 
-    /// Puts a [`Self::checkpoint`] back.
-    pub(crate) fn rollback(&mut self, checkpoint: &GridCheckpoint) {
-        self.planes.leaves.truncate(checkpoint.leaves);
-        self.planes.models.truncate(checkpoint.models);
-        self.planes.leaves.extend_from_slice(&checkpoint.appended.0);
-        self.planes.models.extend_from_slice(&checkpoint.appended.1);
-        let Some((rows, cols)) = &checkpoint.footprint else {
-            return;
-        };
-        let mut saved = checkpoint.cells.chunks(cols.len());
-        for row in rows.clone() {
-            if let Some(span) = self.row_span(row, cols)
-                && let (Some(cells), Some(saved)) = (self.planes.cells.get_mut(span), saved.next())
-            {
-                cells.copy_from_slice(saved);
-            }
-        }
-    }
-
-    /// The cells of tile rows `rows` x columns `cols` with the leaves and
-    /// models they name, for [`Self::import_edge`] on another grid of the
-    /// same tile; a row outside the window reads as unpublished.
-    pub(crate) fn edge(&self, rows: Range<usize>, cols: Range<usize>) -> GridEdge {
-        let end = self.origin_col + self.mi_cols;
-        let cols = cols.start.clamp(self.origin_col, end)..cols.end.clamp(self.origin_col, end);
-        let mut edge = GridEdge {
-            cols: cols.clone(),
-            ..GridEdge::default()
-        };
-        let mut names: Vec<(u32, NonZeroU32)> = Vec::new();
-        for row in rows.clone() {
-            let cells = self
-                .row_span(row, &cols)
-                .and_then(|span| self.planes.cells.get(span));
-            for index in 0..cols.len() {
-                let cell = cells.and_then(|cells| cells.get(index).copied().flatten());
-                edge.cells.push(cell.and_then(|slot| {
-                    if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot.get()) {
-                        return Some(name);
-                    }
-                    let mut leaf = *self.planes.leaves.get(slot.get() as usize - 1)?;
-                    let count = (leaf.model_bits
-                        & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
-                        .count_ones() as usize;
-                    let models = self.planes.models.get(leaf.models as usize..)?;
-                    leaf.models = u32::try_from(edge.models.len()).ok()?;
-                    edge.models.extend_from_slice(models.get(..count)?);
-                    edge.leaves.push(leaf);
-                    let name = NonZeroU32::new(u32::try_from(edge.leaves.len()).ok()?)?;
-                    names.push((slot.get(), name));
-                    Some(name)
-                }));
-            }
-        }
-        edge.rows = rows;
-        edge
-    }
-
-    /// Publishes an [`Self::edge`] of another grid over the same cells.
-    pub(crate) fn import_edge(&mut self, edge: &GridEdge) {
-        let (Ok(leaves), Ok(models)) = (
-            u32::try_from(self.planes.leaves.len()),
-            u32::try_from(self.planes.models.len()),
-        ) else {
-            return;
-        };
-        if self
-            .planes
-            .models
-            .len()
-            .checked_add(edge.models.len())
-            .and_then(|total| u32::try_from(total).ok())
-            .is_none()
-        {
-            return;
-        }
-        self.planes
-            .leaves
-            .extend(edge.leaves.iter().map(|leaf| LeafRecord {
-                models: leaf.models.saturating_add(models),
-                ..*leaf
-            }));
-        self.planes.models.extend_from_slice(&edge.models);
-        let mut saved = edge.cells.chunks(edge.cols.len().max(1));
-        for row in edge.rows.clone() {
-            if let (Some(span), Some(saved)) = (self.row_span(row, &edge.cols), saved.next())
-                && let Some(cells) = self.planes.cells.get_mut(span)
-            {
-                for (cell, name) in cells.iter_mut().zip(saved) {
-                    *cell = name.and_then(|name| name.checked_add(leaves));
-                }
-            }
-        }
-    }
-
-    /// The published leaves in publication order.
-    pub(crate) fn published_leaves(&self) -> impl Iterator<Item = PublishedLeaf> + '_ {
-        self.planes.leaves.iter().map(|leaf| {
-            (
-                (
-                    leaf.base_r as usize,
-                    leaf.base_c as usize,
-                    usize::from(leaf.bw4),
-                    usize::from(leaf.bh4),
-                ),
-                leaf.flags
-                    .is_inter()
-                    .then_some((leaf.flags.ref_frame0(), leaf.flags.ref_frame1())),
-                [leaf.mv, leaf.mv1],
-                self.splat_models(leaf),
-                [0, 1].map(|list| leaf.global_mv_lists & (1 << list) != 0),
-            )
-        })
+    /// Cell slice range for `row` and `cols` in `planes().cells`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_row_span(&self, row: usize, cols: &Range<usize>) -> Option<Range<usize>> {
+        self.row_span(row, cols)
     }
 
     /// The per-list splat warp models of `leaf`.
-    fn splat_models(&self, leaf: &LeafRecord) -> [Option<[i32; 6]>; 2] {
+    #[doc(hidden)]
+    pub fn splat_models(&self, leaf: &LeafRecord) -> [Option<[i32; 6]>; 2] {
         let models = self
             .planes
             .models
@@ -1305,7 +1160,7 @@ impl NeighbourMvGrid {
 
     /// Moves the window down to the superblock row holding tile row `row`.
     #[inline]
-    pub(crate) fn enter_sb_row(&mut self, row: usize) {
+    pub fn enter_sb_row(&mut self, row: usize) {
         if row >= self.sb_row_end {
             self.slide_to_sb_row(row);
         }
@@ -1324,22 +1179,20 @@ impl NeighbourMvGrid {
             && !self.edges_only
         {
             slide.apply(&mut self.planes.cells, self.mi_cols, None);
-            if !self.encoder_mode {
-                let keep_rows = slide.keep_rows();
-                if keep_rows == 0 {
-                    self.planes.leaves.clear();
-                    self.planes.models.clear();
-                    self.sb_start_leaves = 0;
-                    self.sb_start_models = 0;
-                } else {
-                    if self.sb_start_leaves > 0
-                        && self.planes.leaves.len() >= self.planes.cells.len() / 3
-                    {
-                        self.drop_stale_sb_rows(keep_rows);
-                    }
-                    self.sb_start_leaves = self.planes.leaves.len();
-                    self.sb_start_models = self.planes.models.len();
+            let keep_rows = slide.keep_rows();
+            if keep_rows == 0 {
+                self.planes.leaves.clear();
+                self.planes.models.clear();
+                self.sb_start_leaves = 0;
+                self.sb_start_models = 0;
+            } else {
+                if self.sb_start_leaves > 0
+                    && self.planes.leaves.len() >= self.planes.cells.len() / 3
+                {
+                    self.drop_stale_sb_rows(keep_rows);
                 }
+                self.sb_start_leaves = self.planes.leaves.len();
+                self.sb_start_models = self.planes.models.len();
             }
         }
         if !self.above.is_empty() {
@@ -1424,7 +1277,7 @@ impl NeighbourMvGrid {
 
     #[expect(clippy::inline_always, reason = "measured: every neighbour probe")]
     #[inline(always)]
-    fn index(&self, r: i32, c: i32) -> Option<usize> {
+    pub fn index(&self, r: i32, c: i32) -> Option<usize> {
         self.index_at(r as isize as usize, c as isize as usize)
     }
 
@@ -1585,13 +1438,13 @@ impl NeighbourMvGrid {
 
     /// `motion.base_c` of [`Self::get`]`(r, c)` without building the cell.
     #[inline]
-    pub(crate) fn base_c_at(&self, r: i32, c: i32) -> Option<u32> {
+    pub fn base_c_at(&self, r: i32, c: i32) -> Option<u32> {
         self.leaf_at(r, c)
             .filter(|leaf| leaf.resolved)
             .map(|leaf| leaf.base_c)
     }
 
-    pub(crate) fn intrabc_mv_at(&self, r: usize, c: usize) -> Option<MotionVector> {
+    pub fn intrabc_mv_at(&self, r: usize, c: usize) -> Option<MotionVector> {
         let cell = self.get(i32::try_from(r).ok()?, i32::try_from(c).ok()?)?;
         (cell.flags.ref_frame0() == INTRABC_REF_FRAME && cell.flags.ref_frame1().is_none())
             .then_some(cell.motion.mv)
@@ -1620,7 +1473,7 @@ impl NeighbourMvGrid {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn warp_model_at(&self, r: usize, c: usize) -> Option<[i32; 6]> {
+    pub fn warp_model_at(&self, r: usize, c: usize) -> Option<[i32; 6]> {
         self.get(i32::try_from(r).ok()?, i32::try_from(c).ok()?)?
             .motion
             .warp_params()

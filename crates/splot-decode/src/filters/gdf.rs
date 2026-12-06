@@ -65,7 +65,7 @@ fn gdf_stripe_end_for_tile(y: usize, tile_start: usize, tile_end: usize) -> Opti
     (end > y).then_some(end)
 }
 
-pub(crate) fn stripe_ranges(
+pub fn stripe_ranges(
     core: &FrameHeaderCore,
     luma_height: usize,
 ) -> impl Iterator<Item = Result<(usize, usize)>> + '_ {
@@ -125,13 +125,13 @@ std::thread_local! {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GdfReferenceContext {
+pub struct GdfReferenceContext {
     current_order_hint: u32,
     ref_order_hints: [Option<u32>; 2],
 }
 
 impl GdfReferenceContext {
-    pub(crate) fn from_reference_list(
+    pub fn from_reference_list(
         current_order_hint: u32,
         ref_frame_idx: &[u32],
         ref_order_hint: &[u32],
@@ -150,7 +150,7 @@ impl GdfReferenceContext {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct GdfBlockGrid {
+pub struct GdfBlockGrid {
     block_size: usize,
     rows: usize,
     cols: usize,
@@ -158,12 +158,7 @@ pub(crate) struct GdfBlockGrid {
 }
 
 impl GdfBlockGrid {
-    pub(crate) fn new(
-        block_size: usize,
-        rows: usize,
-        cols: usize,
-        values: Vec<u8>,
-    ) -> Option<Self> {
+    pub fn new(block_size: usize, rows: usize, cols: usize, values: Vec<u8>) -> Option<Self> {
         let expected = rows.checked_mul(cols)?;
         if block_size == 0
             || !block_size.is_multiple_of(MI_SIZE)
@@ -312,7 +307,7 @@ pub(crate) fn apply_stripe<T: ReconSample>(
 /// BitDepth)`, so the rounding keeps `err` exact, and a sample range wide
 /// enough that no `err` clips.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn error_stripe(
+pub fn error_stripe(
     backend: splot_core::simd::SimdBackend,
     core: &FrameHeaderCore,
     deblocked_luma: FramePlane<'_, u16>,
@@ -348,7 +343,7 @@ pub(crate) fn error_stripe(
 
 /// The base sample of [`error_stripe`]; every `err` table entry lies well
 /// inside `-GDF_ERROR_BASE..GDF_ERROR_BASE`.
-pub(crate) const GDF_ERROR_BASE: u16 = 1024;
+pub const GDF_ERROR_BASE: u16 = 1024;
 
 #[expect(clippy::too_many_arguments)]
 fn apply_stripe_config<T: ReconSample>(
@@ -667,11 +662,7 @@ fn lossless_spans(
     Ok(())
 }
 
-pub(crate) fn gdf_stripe_row(
-    core: &FrameHeaderCore,
-    y: usize,
-    luma_height: usize,
-) -> Result<usize> {
+pub fn gdf_stripe_row(core: &FrameHeaderCore, y: usize, luma_height: usize) -> Result<usize> {
     let frame_end_y = luma_height.checked_sub(1).ok_or_else(gdf_state_error)?;
     let tile_end_y = core.tile_info.as_ref().map_or(Ok(frame_end_y), |tile| {
         tile_axis_bounds(&tile.mi_row_starts, y, luma_height).map(|(_, end)| end)
@@ -1166,12 +1157,12 @@ struct GdfClass(i32);
 
 impl GdfClass {
     #[cfg(test)]
-    fn new(index: u8, gradient_bias: i32) -> Self {
+    pub fn new(index: u8, gradient_bias: i32) -> Self {
         Self((gradient_bias << 2) | i32::from(index))
     }
 
     #[cfg(test)]
-    fn index(self) -> u8 {
+    pub fn index(self) -> u8 {
         (self.0 & 3) as u8
     }
 

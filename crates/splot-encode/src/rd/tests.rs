@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::encoder_syntax::{
+    IntraModes, IntraTileSyntax, TransformBlock, TxType, dct_recon_params,
+};
 use crate::test_support::{Rng, refs_for};
 use proptest::prelude::*;
 use splot_core::headers::frame::{
@@ -10,9 +13,6 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::SymbolEncoder;
-use splot_decode::encoder_syntax::{
-    IntraModes, IntraTileSyntax, TransformBlock, TxType, dct_recon_params,
-};
 use splot_recon::{BitDepth, PlaneId, reconstruct_transform_block_residual_with};
 
 use super::coeff_rate::{RateSink, block_rate};
@@ -320,7 +320,7 @@ fn frozen_rates_leave_rows_unchanged_and_track_adapting_rates() {
 fn code_trial(
     syntax: &mut IntraTileSyntax,
     symbols: &mut SymbolEncoder,
-    root: splot_decode::encoder_syntax::PartitionNode,
+    root: crate::encoder_syntax::PartitionNode,
     seed: u64,
 ) {
     let leaf = syntax.leaf(root).unwrap();
@@ -412,7 +412,7 @@ fn lambda_scaling_follows_powers_of_two() {
 fn per_position_symbols(
     syntax: &mut IntraTileSyntax,
     tx: &TransformBlock,
-    grid: &mut splot_decode::encoder_syntax::CoeffLevels,
+    grid: &mut crate::encoder_syntax::CoeffLevels,
     (levels, width, eob): (&[i32], usize, usize),
 ) -> Vec<(Vec<u16>, usize)> {
     use splot_core::coefficient::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
@@ -450,7 +450,7 @@ fn per_position_symbols(
         }
         grid.set(row, col, level).unwrap();
         if let Some(state) = grid.tcq_state() {
-            grid.set_tcq_state(splot_decode::encoder_syntax::tcq_next_state(state, level));
+            grid.set_tcq_state(crate::encoder_syntax::tcq_next_state(state, level));
         }
     }
     out
@@ -461,7 +461,7 @@ fn per_position_symbols(
 /// several types and every plane, with and without hidden parity and TCQ.
 #[test]
 fn the_level_walk_matches_the_per_position_walk() {
-    use splot_decode::encoder_syntax::CoeffLevels;
+    use crate::encoder_syntax::CoeffLevels;
     let (seq, core) = headers(64, 64, BitDepthIdc::Ten, 120);
     let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
     let root = syntax.superblock_root(0, 0);
@@ -486,9 +486,9 @@ fn the_level_walk_matches_the_per_position_walk() {
         ] {
             for (hidden, tcq) in [(false, false), (true, false), (false, true)] {
                 let tx = TransformBlock {
-                    tx_size,
                     tx_type,
                     plane,
+                    tx_size,
                     ..planned
                 };
                 let Ok(mut walked) = CoeffLevels::for_block(&tx) else {
@@ -527,7 +527,7 @@ fn the_level_walk_matches_the_per_position_walk() {
                 syntax
                     .code_coeff_levels(&tx, &mut walked, (&levels, width, eob), |row, value| {
                         symbols.push((row.to_vec(), value));
-                        Ok::<(), splot_decode::encoder_syntax::EncoderSyntaxError>(())
+                        Ok::<(), crate::encoder_syntax::EncoderSyntaxError>(())
                     })
                     .unwrap();
                 let expected =
@@ -544,8 +544,7 @@ fn the_level_walk_matches_the_per_position_walk() {
     let mut grid = CoeffLevels::for_block(&planned).unwrap();
     let levels = vec![0i32; grid.scan().len()];
     let width = 1usize << adjusted_log2(planned.tx_size).unwrap().0;
-    let ignore =
-        |_: &mut [u16], _: usize| Ok::<(), splot_decode::encoder_syntax::EncoderSyntaxError>(());
+    let ignore = |_: &mut [u16], _: usize| Ok::<(), crate::encoder_syntax::EncoderSyntaxError>(());
     for (width, eob) in [(width, levels.len() + 1), (width, 1), (3, 1)] {
         assert!(
             syntax

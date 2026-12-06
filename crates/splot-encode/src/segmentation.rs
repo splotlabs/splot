@@ -13,13 +13,13 @@
 //!   quantizer matrices (`pic_qm_num_minus_1 = 3`, 4 distinct sets) when
 //!   `PresetParams::quant_matrices > 0`.
 
-use splot_core::headers::frame::{EncoderSegmentation, FrameHeaderCore, SegmentQmLevels};
-use splot_core::headers::sequence::ChromaFormatIdc;
-use splot_core::segment::MAX_SEGMENTS;
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     EncoderReferences, InterMode, InterModes, InterPrediction, IntraTileSyntax, MotionVector,
     Partition, PartitionNode,
 };
+use splot_core::headers::frame::{EncoderSegmentation, FrameHeaderCore, SegmentQmLevels};
+use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_core::segment::MAX_SEGMENTS;
 use splot_recon::{BitDepth, InterpolationFilter, PlaneId};
 
 use crate::frame::SourceFrame;

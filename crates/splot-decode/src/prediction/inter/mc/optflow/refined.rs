@@ -13,7 +13,7 @@ use crate::DecodeHeaderStateError;
 /// The cells of one refined block and the scratch that derives and predicts
 /// them, kept by the caller so that no block allocates or zeroes them.
 #[derive(Debug)]
-pub(crate) struct RefinedUnits {
+pub struct RefinedUnits {
     cells: Vec<MotionCell>,
     columns: usize,
     /// The luma size cells are indexed by: the optical-flow cell, or 16 for
@@ -116,7 +116,7 @@ impl RefinedUnits {
 /// in an 8x8 block, else 8x8). Optical flow and refine-MV need unscaled
 /// references (§ 5.20.7.6 `opfl_allowed_for_refs`, § 5.20.7.17
 /// `is_refinemv_allowed_reference`), so a scaled one is a state error.
-pub(crate) fn refine_block_units<T: ReconSample>(
+pub fn refine_block_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
@@ -314,7 +314,7 @@ fn grown(buffer: &mut Vec<u16>, len: usize) -> &mut [u16] {
 /// refine-MV for any other blend) without warp (§ 7.13.3.14 `useWarp = 0`),
 /// so any other block is a state error. A sub-8x8 chroma block (§ 7.13.3.1
 /// `sub8x8Inter`) predicts its chroma from list 0 alone, as AVM does.
-pub(crate) fn predict_refined_block<T: ReconSample>(
+pub fn predict_refined_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
@@ -822,7 +822,7 @@ mod tests {
 
     use super::*;
 
-    fn units(columns: usize, cells: Vec<MotionCell>) -> RefinedUnits {
+    pub fn units(columns: usize, cells: Vec<MotionCell>) -> RefinedUnits {
         RefinedUnits {
             cells,
             columns,

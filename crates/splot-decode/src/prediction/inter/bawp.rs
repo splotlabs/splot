@@ -20,7 +20,7 @@ const SHIFT: u32 = 8;
 /// [`bawp_template_counts`] caps the template side at 16 luma samples.
 const MAX_TEMPLATE_EXTENT: usize = 16;
 
-pub(super) const fn to_fullmv(mv: i32) -> i32 {
+pub const fn to_fullmv(mv: i32) -> i32 {
     (mv + 3 + if mv >= 0 { 1 } else { 0 }) >> 3
 }
 
@@ -177,7 +177,7 @@ struct CurrentTemplate<'a, T> {
 
 impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
     /// `None` when an arm the template uses lies outside the frame.
-    fn new(
+    pub fn new(
         plane: &'a CurrentFramePlane<T>,
         (x, y): (usize, usize),
         (width, height, num_up, num_left): (usize, usize, usize, usize),

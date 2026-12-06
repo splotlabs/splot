@@ -6,8 +6,8 @@ use splot_recon::{
 };
 
 pub use crate::bitstream::tile_payload::SupportedChromaMode as ChromaIntraMode;
-pub use crate::bitstream::tile_payload::encoder_syntax::{InterMode, IntraMode};
 use crate::bitstream::tile_payload::{CflMultiDirection, CflParams, GeneralIntraBlockModes};
+pub use crate::encoder_syntax::{InterMode, IntraMode};
 pub use crate::prediction::inter::{CompoundMode, MotionVector};
 use crate::residual::pipeline::{RectChromaPlan, RectLumaPlan};
 

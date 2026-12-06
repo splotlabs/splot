@@ -13,8 +13,8 @@ use super::{
 };
 use crate::support::decode_buffers::{BufferPool, DecodeBuffers, TemporalCellPool};
 use band::BandCells;
-pub(crate) use band::TemporalMotionBand;
-pub(crate) use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvView};
+pub use band::TemporalMotionBand;
+pub use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvView};
 use band_plan::{
     BandedTemporalContext, ScheduledTemporalProjection, TemporalBandSlot, TrajectoryView,
 };
@@ -24,7 +24,7 @@ use tip_field::prepare_tip_field;
 #[cfg(test)]
 use trajectory::TrajectoryMotionField;
 use trajectory::{OwnedTrajectoryBand, TrajectoryBand, TrajectoryState};
-pub(crate) use trajectory::{OwnedTrajectoryFields, OwnedTrajectoryScratch};
+pub use trajectory::{OwnedTrajectoryFields, OwnedTrajectoryScratch};
 
 mod band;
 mod band_plan;
@@ -72,7 +72,7 @@ impl Default for TemporalMotionCell {
 
 /// A [`TemporalMotionCell`] as a field stores it, one list after the other:
 /// `[ref0, row0, col0, ref1, row1, col1]`, so a row of cells reads as bytes.
-pub(crate) type StoredTemporalCell = [u8; 6];
+pub type StoredTemporalCell = [u8; 6];
 
 impl TemporalMotionCell {
     const STORED_EMPTY: StoredTemporalCell =
@@ -161,7 +161,7 @@ fn temporal_grid_index(width8: usize, height8: usize, y8: usize, x8: usize) -> O
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct TemporalMotionField {
+pub struct TemporalMotionField {
     width8: usize,
     height8: usize,
     band_rows8: usize,
@@ -217,14 +217,14 @@ impl Drop for TemporalMotionField {
 
 /// Fixed geometry of one frame's motion-field publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MotionFieldLayout {
+pub struct MotionFieldLayout {
     width8: usize,
     height8: usize,
     band_rows8: usize,
 }
 
 impl MotionFieldLayout {
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize, sb_h4: usize) -> Option<Self> {
+    pub fn new(mi_rows: usize, mi_cols: usize, sb_h4: usize) -> Option<Self> {
         let width8 = mi_cols.div_ceil(2);
         let height8 = mi_rows.div_ceil(2);
         let band_rows8 = sb_h4.checked_div(2)?;
@@ -259,7 +259,7 @@ impl MotionFieldLayout {
 
 /// Semantic metadata required to select and project a reference field.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TemporalMotionFieldMetadata {
+pub struct TemporalMotionFieldMetadata {
     is_inter: bool,
     is_switch: bool,
     frame_size: Option<(usize, usize)>,
@@ -283,7 +283,7 @@ impl TemporalMotionField {
     }
 
     #[cfg(test)]
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
+    pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
             allocate_temporal_grid(mi_rows, mi_cols, TemporalMotionCell::STORED_EMPTY, None)?;
         Some(Self {
@@ -545,7 +545,7 @@ impl TemporalMotionField {
         self.record_blocks(core::slice::from_ref(&block));
     }
 
-    pub(crate) fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) {
+    pub fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) {
         let (width8, height8) = (self.width8, self.height8);
         let cells = match &mut self.storage {
             TemporalMotionStorage::Contiguous(cells) => cells.as_mut_slice(),
@@ -737,7 +737,7 @@ struct BlockRefs {
 
 impl BlockRefs {
     #[inline(never)]
-    fn resolve(block: &TemporalMotionBlock, ref_order_hints: &[Option<u32>]) -> Self {
+    pub fn resolve(block: &TemporalMotionBlock, ref_order_hints: &[Option<u32>]) -> Self {
         Self {
             slots: block.ref_order_hints.map(|hint| {
                 hint.and_then(|hint| {
@@ -779,7 +779,7 @@ impl BlockRefs {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TemporalMotionBlock {
+pub struct TemporalMotionBlock {
     mi_row: usize,
     mi_col: usize,
     col8_end: usize,
@@ -791,7 +791,7 @@ pub(crate) struct TemporalMotionBlock {
 
 impl TemporalMotionBlock {
     /// The `(MiRow, MiCol)` of the record's top-left unit.
-    pub(crate) const fn origin(&self) -> (usize, usize) {
+    pub const fn origin(&self) -> (usize, usize) {
         (self.mi_row, self.mi_col)
     }
 
@@ -827,7 +827,7 @@ impl TemporalMotionBlock {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         mi_row: usize,
         mi_col: usize,
         n4w: usize,
@@ -866,7 +866,7 @@ enum TemporalBlockMotion {
 }
 
 impl TemporalBlockMotion {
-    fn new(mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self {
+    pub fn new(mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self {
         match warp_params {
             [None, None] => Self::Mvs(mvs),
             [Some(params), None] => Self::Warp0 {
@@ -908,7 +908,7 @@ struct ProjectedTemporalMotionCell {
 }
 
 impl ProjectedTemporalMotionCell {
-    fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self {
+    pub fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self {
         debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok());
         debug_assert!(i16::try_from(ref_offset).is_ok());
         Self {
@@ -946,7 +946,7 @@ impl Drop for ProjectedTemporalMotionField {
 
 impl ProjectedTemporalMotionField {
     #[cfg(test)]
-    fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
+    pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) = allocate_temporal_grid(
             mi_rows,
             mi_cols,
@@ -1008,9 +1008,9 @@ impl ProjectedTemporalMotionField {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TipReferencePair {
-    pub(crate) past_ref: i8,
-    pub(crate) future_ref: i8,
+pub struct TipReferencePair {
+    pub past_ref: i8,
+    pub future_ref: i8,
     pub(crate) past_offset: i32,
     pub(crate) future_offset: i32,
     pub(crate) ref_offset: i32,
@@ -1024,7 +1024,7 @@ fn tip_projection(references: TipReferencePair) -> (TipReferencePair, [i64; 2]) 
 }
 
 #[derive(Debug)]
-pub(crate) struct TemporalMvContext {
+pub struct TemporalMvContext {
     current_order_hint: u32,
     ref_order_hints: Vec<Option<u32>>,
     restricted_refs: u8,
@@ -1057,7 +1057,7 @@ fn list_ref_order_hint(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct OrderHintMvContext<'a> {
+pub struct OrderHintMvContext<'a> {
     current_order_hint: u32,
     ref_order_hints: &'a [Option<u32>],
     restricted_refs: u8,
@@ -1067,7 +1067,7 @@ impl<'a> OrderHintMvContext<'a> {
     /// The context of a frame at `current_order_hint` over the per-list
     /// `ref_order_hints`, with bit `i` of `restricted_refs` set for a
     /// restricted list reference `i`.
-    pub(crate) const fn new(
+    pub const fn new(
         current_order_hint: u32,
         ref_order_hints: &'a [Option<u32>],
         restricted_refs: u8,
@@ -1101,7 +1101,7 @@ impl<'a> OrderHintMvContext<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TemporalProjectionConfig {
+pub struct TemporalProjectionConfig {
     pub(crate) frame_size: (usize, usize),
     pub(crate) step: usize,
     pub(crate) unit_size8: usize,
@@ -1114,7 +1114,7 @@ pub(crate) struct TemporalProjectionConfig {
 }
 
 impl TemporalMvContext {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             current_order_hint: 0,
             ref_order_hints: Vec::new(),
@@ -1138,7 +1138,7 @@ impl TemporalMvContext {
         }
     }
 
-    pub(crate) fn view(&self) -> TemporalMvView<'_> {
+    pub fn view(&self) -> TemporalMvView<'_> {
         TemporalMvView {
             context: self,
             trajectories: match &self.trajectories {
@@ -1684,7 +1684,7 @@ fn reference_order_hint(slot: u32, ref_valid: &[bool], ref_order_hint: &[u32]) -
 
 /// Bit `i` set when list reference `i` names a valid restricted slot, which
 /// [`reference_order_hints`] reports as `None`.
-pub(crate) fn restricted_reference_mask(
+pub fn restricted_reference_mask(
     ref_frame_idx: &[u32],
     ref_valid: &[bool],
     ref_order_hint: &[u32],
@@ -1700,7 +1700,7 @@ pub(crate) fn restricted_reference_mask(
         .fold(0, |mask, (index, _)| mask | (1 << index))
 }
 
-pub(crate) fn reference_order_hints(
+pub fn reference_order_hints(
     ref_frame_idx: &[u32],
     ref_valid: &[bool],
     ref_order_hint: &[u32],
@@ -1714,7 +1714,7 @@ pub(crate) fn reference_order_hints(
     hints
 }
 
-pub(crate) fn tip_reference_pair_from_hints(
+pub fn tip_reference_pair_from_hints(
     current_order_hint: u32,
     ref_order_hints: &[Option<u32>],
 ) -> Option<TipReferencePair> {
@@ -1938,7 +1938,7 @@ struct TemporalProjectionSource {
 
 impl TemporalProjectionSource {
     #[expect(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         source: &TemporalMotionFieldMetadata,
         layout: MotionFieldLayout,
         source_order_hint: u32,

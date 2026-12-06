@@ -8,21 +8,21 @@
 use super::CoeffScanEntry;
 
 const TCQ_STATES: usize = 8;
-pub(crate) const MAX_CONFORMING_QUANT_MAGNITUDE: u32 = 1 << 20;
+pub const MAX_CONFORMING_QUANT_MAGNITUDE: u32 = 1 << 20;
 /// `Tcq_Next_State[ tcqState ][ parity & 1 ]` (§ 5.20.7.27) in bit form:
 /// the state shifts right by one and bit 2 becomes `s0 ^ s2 ^ parity`.
 #[inline]
-pub(crate) const fn next_tcq_state(tcq_state: usize, parity: u32) -> usize {
+pub const fn next_tcq_state(tcq_state: usize, parity: u32) -> usize {
     let state = tcq_state & (TCQ_STATES - 1);
     (state >> 1) | ((((state >> 2) ^ state ^ parity as usize) & 1) << 2)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffQuantStateConfig {
-    pub(crate) is_hidden: bool,
-    pub(crate) sum_abs1: u32,
-    pub(crate) use_tcq: bool,
-    pub(crate) lossless: bool,
+pub struct CoeffQuantStateConfig {
+    pub is_hidden: bool,
+    pub sum_abs1: u32,
+    pub use_tcq: bool,
+    pub lossless: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,7 +51,7 @@ impl NonZeroCoeffQuantState {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffQuantStateWriteError {
+pub enum CoeffQuantStateWriteError {
     #[error("coefficient quant input {index} overflowed during {operation}")]
     QuantOverflow {
         index: usize,
@@ -64,7 +64,7 @@ pub(crate) enum CoeffQuantStateWriteError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffQuantStateAccumulator {
+pub struct CoeffQuantStateAccumulator {
     is_hidden: bool,
     sum_abs1: u32,
     use_tcq: bool,
@@ -75,7 +75,7 @@ pub(crate) struct CoeffQuantStateAccumulator {
 }
 
 impl CoeffQuantStateAccumulator {
-    pub(crate) const fn new(config: CoeffQuantStateConfig) -> Self {
+    pub const fn new(config: CoeffQuantStateConfig) -> Self {
         Self {
             is_hidden: config.is_hidden,
             sum_abs1: config.sum_abs1,
@@ -120,7 +120,7 @@ impl CoeffQuantStateAccumulator {
     /// Return the checked reconstruction magnitude.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient quant step")]
     #[inline(always)]
-    pub(crate) fn quant_magnitude(
+    pub fn quant_magnitude(
         &self,
         index: usize,
         quant: u32,
@@ -140,7 +140,7 @@ impl CoeffQuantStateAccumulator {
     }
 
     #[inline]
-    pub(crate) fn apply_entry(
+    pub fn apply_entry(
         &mut self,
         index: usize,
         entry: CoeffScanEntry,

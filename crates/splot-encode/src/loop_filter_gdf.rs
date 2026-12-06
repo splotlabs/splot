@@ -11,13 +11,13 @@
 //! exact squared error of each unit at all four scales. The flags then
 //! follow by RD.
 
-use splot_core::headers::frame::{FrameFilterParams, FrameGdf, FrameHeaderCore};
-use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::adapt_cdf_u16;
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, apply_loop_filters,
     gdf_errors_with_recorder, tile_count,
 };
+use splot_core::headers::frame::{FrameFilterParams, FrameGdf, FrameHeaderCore};
+use splot_core::symbol::Symbol;
+use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_recon::{DecodedFrame, PlaneId};
 
 use super::ccso::rd;

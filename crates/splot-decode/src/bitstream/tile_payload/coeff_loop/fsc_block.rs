@@ -33,7 +33,7 @@ const POSITIVE_SHIFT: u32 = 26;
 const NEGATIVE_SHIFT: u32 = 29;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffFscBranchError {
+pub enum CoeffFscBranchError {
     #[error("coefficient FSC scan failed: {0}")]
     Scan(#[from] CoeffOrdinaryPassError),
     #[error("coefficient FSC state error: {0}")]

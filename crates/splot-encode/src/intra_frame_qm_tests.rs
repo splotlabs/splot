@@ -4,9 +4,9 @@
 //! Quantizer matrices (§ 5.18.6.2 `setup_qm_params`, § 7.14.4 `useQm`).
 
 use super::*;
+use crate::encoder_syntax::recon_params;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ObuType;
-use splot_decode::encoder_syntax::recon_params;
 use splot_recon::{QmFrameLevels, QuantizerDeltas};
 
 /// Preset 6 with `quant_matrices`.

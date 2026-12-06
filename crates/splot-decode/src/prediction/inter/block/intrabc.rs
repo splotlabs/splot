@@ -16,7 +16,7 @@ use crate::prediction::inter::mv_scaling::{PlaneScaling, derive_plane_scaling};
 use crate::prediction::inter::{InterResidual, InterResidualBlock, MotionVector, mc};
 use crate::{Result, prediction::inter::add_inter_residual_to_workspace};
 
-pub(super) struct IntrabcReconPrediction {
+pub struct IntrabcReconPrediction {
     luma_target: PlaneRect,
     luma_source: IntrabcLumaSource,
     chroma: Option<IntrabcChromaPrediction>,
@@ -38,7 +38,7 @@ struct IntrabcChromaPrediction {
 
 impl IntrabcReconPrediction {
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn derive(
+    pub fn derive(
         core: &FrameHeaderCore,
         frontier: &DecodeBlockFrontier,
         morph_avail: (bool, bool),
@@ -142,7 +142,7 @@ impl IntrabcReconPrediction {
     }
 }
 
-pub(super) struct IntrabcReconCommand {
+pub struct IntrabcReconCommand {
     prediction: IntrabcReconPrediction,
     residual: Option<InterResidual>,
     segment_id: u8,
@@ -152,7 +152,7 @@ pub(super) struct IntrabcReconCommand {
 }
 
 impl IntrabcReconCommand {
-    pub(super) fn new(
+    pub fn new(
         prediction: IntrabcReconPrediction,
         residual: Option<InterResidual>,
         segment_id: u8,
@@ -170,7 +170,7 @@ impl IntrabcReconCommand {
         }
     }
 
-    pub(super) fn reconstruct<T: ReconSample>(
+    pub fn reconstruct<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
         residual_blocks: &[InterResidualBlock],

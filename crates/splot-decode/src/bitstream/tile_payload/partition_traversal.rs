@@ -29,25 +29,26 @@ mod partition_children;
 mod state_publication;
 mod tree_walk;
 
-pub(crate) use lr_records::LrUnitRestorationType;
-pub(crate) use lr_records::{WienerNsLrSourceBlock, WienerNsLrUnitFilter};
+pub use lr_records::LrUnitRestorationType;
+pub use lr_records::{WienerNsLrSourceBlock, WienerNsLrUnitFilter};
 #[cfg(test)]
 use lr_syntax::{WienerNsUnitFilterState, read_wiener_ns_unit_filter};
-pub(crate) use lr_syntax::{pc_wiener_unit_source_blocks, superblock_lr_units};
-pub(crate) use partition_children::{ChildCallSink, child_calls, child_calls_into};
-pub(crate) use state_publication::DecodedLeafPublication;
-pub(crate) use state_publication::publish_intra_leaf_state;
+pub use lr_syntax::{pc_wiener_unit_source_blocks, superblock_lr_units};
+pub use partition_children::{ChildCallSink, child_calls, child_calls_into};
+pub use state_publication::DecodedLeafPublication;
+pub use state_publication::publish_intra_leaf_state;
 pub(crate) use tree_walk::BRU_ACTIVE;
 pub(crate) use tree_walk::BRU_INACTIVE;
+pub(crate) use tree_walk::LeafDecoder;
 use tree_walk::extended_sdp_allowed_for_child;
-pub(crate) use tree_walk::valid_subsize;
-pub(crate) use tree_walk::{
+pub use tree_walk::valid_subsize;
+pub use tree_walk::{
     GeneralIntraPartitionTreeCursor, GeneralIntraPartitionTreeOutput, GeneralIntraTreeWalkError,
-    LeafDecoder, LeafNeighbours, SdpPartitionState, TileTraversalStorage, decode_block_frontier,
+    LeafNeighbours, SdpPartitionState, TileTraversalStorage, decode_block_frontier,
     decode_block_part, is_intra_sdp_shared_root, partition_allowed_input, partition_context_inputs,
     updated_chroma_offset, visit_bridge_partition_leaves,
 };
-pub(crate) use tree_walk::{
+pub use tree_walk::{
     INTRA_REGION, MIXED_REGION, extended_sdp_chroma_call, intra_region_context,
     should_read_extended_sdp_region_type,
 };
@@ -60,14 +61,14 @@ pub(crate) const BLOCK_8X32: usize = 21;
 pub(crate) const BLOCK_32X8: usize = 22;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TilePartitionLoopRestorationState {
+pub enum TilePartitionLoopRestorationState {
     NoSyntax,
     Frame(TilePartitionLoopRestorationFrameState),
     UnsupportedReadLrSyntax,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TilePartitionLoopRestorationPlaneTool {
+pub enum TilePartitionLoopRestorationPlaneTool {
     None,
     WienerNs,
     PcWiener,
@@ -75,7 +76,7 @@ pub(crate) enum TilePartitionLoopRestorationPlaneTool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TilePartitionLoopRestorationFrameState {
+pub struct TilePartitionLoopRestorationFrameState {
     plane_tool: [TilePartitionLoopRestorationPlaneTool; 3],
     frame_filters_on: [bool; 3],
     unit_size: [usize; 3],
@@ -83,7 +84,7 @@ pub(crate) struct TilePartitionLoopRestorationFrameState {
 
 impl TilePartitionLoopRestorationFrameState {
     #[must_use]
-    pub(crate) const fn new(
+    pub const fn new(
         plane_tool: [TilePartitionLoopRestorationPlaneTool; 3],
         frame_filters_on: [bool; 3],
         unit_size: [usize; 3],
@@ -97,7 +98,7 @@ impl TilePartitionLoopRestorationFrameState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TilePartitionFrameFacts {
+pub struct TilePartitionFrameFacts {
     mi_rows: usize,
     mi_cols: usize,
     sb_size: BlockSize,
@@ -115,7 +116,7 @@ pub(crate) struct TilePartitionFrameFacts {
 
 impl TilePartitionFrameFacts {
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         mi_rows: usize,
         mi_cols: usize,
         sb_size: usize,
@@ -155,17 +156,17 @@ impl TilePartitionFrameFacts {
     }
 
     #[must_use]
-    pub(crate) const fn sb_size(&self) -> BlockSize {
+    pub const fn sb_size(&self) -> BlockSize {
         self.sb_size
     }
 
     #[must_use]
-    pub(crate) const fn mi_rows(&self) -> usize {
+    pub const fn mi_rows(&self) -> usize {
         self.mi_rows
     }
 
     #[must_use]
-    pub(crate) const fn mi_cols(&self) -> usize {
+    pub const fn mi_cols(&self) -> usize {
         self.mi_cols
     }
 }
@@ -173,14 +174,14 @@ impl TilePartitionFrameFacts {
 /// Aligned to 8 bytes so the walk moves it as one register.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, align(8))]
-pub(crate) struct ChromaRefGeometry {
+pub struct ChromaRefGeometry {
     row: u16,
     col: u16,
     size: BlockSize,
 }
 
 impl ChromaRefGeometry {
-    pub(crate) const fn new(row: usize, col: usize, size: BlockSize) -> Self {
+    pub const fn new(row: usize, col: usize, size: BlockSize) -> Self {
         Self {
             row: row as u16,
             col: col as u16,
@@ -188,15 +189,15 @@ impl ChromaRefGeometry {
         }
     }
 
-    pub(crate) const fn row(self) -> usize {
+    pub const fn row(self) -> usize {
         self.row as usize
     }
 
-    pub(crate) const fn col(self) -> usize {
+    pub const fn col(self) -> usize {
         self.col as usize
     }
 
-    pub(crate) const fn size(self) -> BlockSize {
+    pub const fn size(self) -> BlockSize {
         self.size
     }
 }
@@ -222,10 +223,10 @@ const MAX_MI_DIMENSION: usize = 1 << 14;
 /// block travels beside it, see [`TilePartitionCall::chroma_ref`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, align(8))]
-pub(crate) struct TilePartitionCall {
+pub struct TilePartitionCall {
     r: u16,
     c: u16,
-    pub(crate) b_size: BlockSize,
+    pub b_size: BlockSize,
     tree_type: PartitionTreeType,
     flags: u8,
 }
@@ -235,7 +236,7 @@ const fn call_flag(value: bool, flag: u8) -> u8 {
 }
 
 impl TilePartitionCall {
-    pub(crate) const fn root(r: usize, c: usize, b_size: BlockSize, has_chroma: bool) -> Self {
+    pub const fn root(r: usize, c: usize, b_size: BlockSize, has_chroma: bool) -> Self {
         Self {
             r: r as u16,
             c: c as u16,
@@ -279,11 +280,11 @@ impl TilePartitionCall {
         }
     }
 
-    pub(crate) const fn r(self) -> usize {
+    pub const fn r(self) -> usize {
         self.r as usize
     }
 
-    pub(crate) const fn c(self) -> usize {
+    pub const fn c(self) -> usize {
         self.c as usize
     }
 
@@ -320,7 +321,7 @@ impl TilePartitionCall {
         self.flag(CALL_EXTENDED_SDP_CHROMA_BLOCK)
     }
 
-    pub(crate) const fn tree_type(self) -> PartitionTreeType {
+    pub const fn tree_type(self) -> PartitionTreeType {
         self.tree_type
     }
 
@@ -328,7 +329,7 @@ impl TilePartitionCall {
         self.flag(CALL_CFL_ALLOWED_IN_SDP)
     }
 
-    pub(crate) const fn own_chroma_ref(self) -> ChromaRefGeometry {
+    pub const fn own_chroma_ref(self) -> ChromaRefGeometry {
         ChromaRefGeometry {
             row: self.r,
             col: self.c,
@@ -339,22 +340,25 @@ impl TilePartitionCall {
     /// The § 5.20.4.1 chroma reference block of this call: its own block
     /// unless it is chroma-offset or has no chroma, when it is the
     /// `inherited` block its parent passed down.
-    pub(crate) const fn chroma_ref(self, inherited: ChromaRefGeometry) -> ChromaRefGeometry {
+    pub const fn chroma_ref(self, inherited: ChromaRefGeometry) -> ChromaRefGeometry {
         if !self.chroma_offset() && self.has_chroma() {
             return self.own_chroma_ref();
         }
         inherited
     }
 
-    pub(crate) const fn with_tree_type(self, tree_type: PartitionTreeType) -> Self {
+    #[must_use]
+    pub const fn with_tree_type(self, tree_type: PartitionTreeType) -> Self {
         Self { tree_type, ..self }
     }
 
-    pub(crate) const fn with_cfl_allowed_in_sdp(self, cfl_allowed_in_sdp: bool) -> Self {
+    #[must_use]
+    pub const fn with_cfl_allowed_in_sdp(self, cfl_allowed_in_sdp: bool) -> Self {
         self.with_flag(CALL_CFL_ALLOWED_IN_SDP, cfl_allowed_in_sdp)
     }
 
-    pub(crate) const fn with_intra_region(self, intra_region: bool) -> Self {
+    #[must_use]
+    pub const fn with_intra_region(self, intra_region: bool) -> Self {
         self.with_flag(CALL_INTRA_REGION, intra_region)
     }
 
@@ -382,7 +386,7 @@ impl TilePartitionCall {
 
 #[expect(clippy::struct_field_names)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TilePartitionBounds {
+pub struct TilePartitionBounds {
     mi_row_start: usize,
     mi_row_end: usize,
     mi_col_start: usize,
@@ -399,7 +403,7 @@ impl TilePartitionBounds {
         )
     }
 
-    pub(crate) const fn new(rows: core::ops::Range<usize>, cols: core::ops::Range<usize>) -> Self {
+    pub const fn new(rows: core::ops::Range<usize>, cols: core::ops::Range<usize>) -> Self {
         Self {
             mi_row_start: rows.start,
             mi_row_end: rows.end,
@@ -421,11 +425,11 @@ impl TilePartitionBounds {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DecodeBlockFrontier {
-    pub(crate) r: usize,
-    pub(crate) c: usize,
-    pub(crate) b_size: BlockSize,
-    pub(crate) has_chroma: bool,
+pub struct DecodeBlockFrontier {
+    pub r: usize,
+    pub c: usize,
+    pub b_size: BlockSize,
+    pub has_chroma: bool,
     pub(crate) chroma_offset: bool,
     chroma_ref: ChromaRefGeometry,
     part: DecodeBlockPart,
@@ -436,7 +440,7 @@ pub(crate) struct DecodeBlockFrontier {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DecodeBlockPart {
+pub enum DecodeBlockPart {
     Shared,
     LumaPart,
     ChromaPart {
@@ -455,26 +459,26 @@ impl DecodeBlockFrontier {
         self.bru_active
     }
 
-    pub(crate) const fn is_luma_part(&self) -> bool {
+    pub const fn is_luma_part(&self) -> bool {
         matches!(self.part, DecodeBlockPart::LumaPart)
     }
 
-    pub(crate) const fn is_chroma_part(&self) -> bool {
+    pub const fn is_chroma_part(&self) -> bool {
         matches!(self.part, DecodeBlockPart::ChromaPart { .. })
     }
 
-    pub(crate) const fn is_mixed_region(&self) -> bool {
+    pub const fn is_mixed_region(&self) -> bool {
         !self.intra_region
     }
 
-    pub(crate) const fn shared_mixed_chroma_ref_forces_inter(&self) -> bool {
+    pub const fn shared_mixed_chroma_ref_forces_inter(&self) -> bool {
         !self.is_luma_part()
             && !self.is_chroma_part()
             && self.is_mixed_region()
             && self.b_size.index() != self.chroma_ref.size.index()
     }
 
-    pub(crate) const fn part(&self) -> DecodeBlockPart {
+    pub const fn part(&self) -> DecodeBlockPart {
         self.part
     }
 
@@ -486,11 +490,11 @@ impl DecodeBlockFrontier {
         }
     }
 
-    pub(crate) const fn cfl_allowed_in_sdp(&self) -> bool {
+    pub const fn cfl_allowed_in_sdp(&self) -> bool {
         self.cfl_allowed_in_sdp
     }
 
-    pub(crate) const fn chroma_ref_geometry(&self) -> ChromaRefGeometry {
+    pub const fn chroma_ref_geometry(&self) -> ChromaRefGeometry {
         self.chroma_ref
     }
 
@@ -513,7 +517,7 @@ impl DecodeBlockFrontier {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GeneralIntraLeafMode {
+pub struct GeneralIntraLeafMode {
     luma: Option<IntraFacts>,
     palette_y: Option<LumaPalette>,
     /// The `UVCfls` / `UVSmooth` bits of a leaf with chroma.
@@ -523,7 +527,7 @@ pub(crate) struct GeneralIntraLeafMode {
 
 impl GeneralIntraLeafMode {
     #[must_use]
-    pub(crate) fn luma(
+    pub fn luma(
         intra_joint_mode: IntraJointMode,
         y_mode: IntraYMode,
         angle_delta_y: i8,
@@ -545,7 +549,7 @@ impl GeneralIntraLeafMode {
     }
 
     #[must_use]
-    pub(crate) const fn no_luma_mode() -> Self {
+    pub const fn no_luma_mode() -> Self {
         Self {
             luma: None,
             palette_y: None,
@@ -555,7 +559,7 @@ impl GeneralIntraLeafMode {
     }
 
     #[must_use]
-    pub(crate) const fn mark_intrabc(mut self) -> Self {
+    pub const fn mark_intrabc(mut self) -> Self {
         self.intrabc = true;
         self
     }
@@ -571,13 +575,13 @@ impl GeneralIntraLeafMode {
     }
 
     #[must_use]
-    pub(crate) const fn with_palette_y(mut self, palette_y: Option<LumaPalette>) -> Self {
+    pub const fn with_palette_y(mut self, palette_y: Option<LumaPalette>) -> Self {
         self.palette_y = palette_y;
         self
     }
 
     #[must_use]
-    pub(crate) const fn with_use_dip(mut self, use_dip: u8) -> Self {
+    pub const fn with_use_dip(mut self, use_dip: u8) -> Self {
         if let Some(luma) = self.luma {
             self.luma = Some(luma.with_dip(use_dip != 0));
         }
@@ -585,14 +589,14 @@ impl GeneralIntraLeafMode {
     }
 
     #[must_use]
-    pub(crate) const fn with_uv(mut self, uv: u8) -> Self {
+    pub const fn with_uv(mut self, uv: u8) -> Self {
         self.uv = uv;
         self
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TilePartitionTraversalError {
+pub enum TilePartitionTraversalError {
     #[error("partition traversal allocation failed: {0}")]
     Allocation(#[from] std::collections::TryReserveError),
     #[error("partition traversal rejected by resource limit: {0}")]
@@ -651,7 +655,7 @@ pub(crate) enum TilePartitionTraversalError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TilePartitionTraversalUnsupported {
+pub enum TilePartitionTraversalUnsupported {
     ReadLoopRestoration,
 }
 
@@ -691,12 +695,9 @@ fn symbol_decoder_for_work_unit<'payload>(
 /// § 5.20.4 seeds `decode_partition`'s propagated `hasChroma` with 1. The
 /// `NumPlanes > 1` term belongs to `HasChroma` alone, so a monochrome sequence
 /// still derives `ChromaMiRow` / `ChromaMiCol` / `ChromaMiSize`.
-pub(super) const ROOT_HAS_CHROMA: bool = true;
+pub const ROOT_HAS_CHROMA: bool = true;
 
-pub(crate) const fn call_in_frame(
-    frame: &TilePartitionFrameFacts,
-    call: TilePartitionCall,
-) -> bool {
+pub const fn call_in_frame(frame: &TilePartitionFrameFacts, call: TilePartitionCall) -> bool {
     call.r() < frame.mi_rows && call.c() < frame.mi_cols
 }
 

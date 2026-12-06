@@ -24,7 +24,7 @@ fn is_thin_4xn_nx4_block(size: BlockSize) -> bool {
 
 /// `block` placed at its leaf in a tile that starts at 4x4 position `(row, col)`.
 #[inline]
-pub(super) fn placed_inter_block_at<B>(
+pub fn placed_inter_block_at<B>(
     frontier: &DecodeBlockFrontier,
     (tile_row_start, tile_col_start): (usize, usize),
     (n4w, n4h): (usize, usize),
@@ -72,7 +72,7 @@ pub(super) fn placed_inter_block_at<B>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
+pub fn reconstruct_placed_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
@@ -174,7 +174,7 @@ pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
 /// current-frame reads, no refined motion) into `sink`: motion compensation,
 /// then residual add.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
+pub fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     placed: &PlacedInterBlock,
@@ -219,7 +219,7 @@ pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
 /// unit into `units`, then `records` from it (§ 7.22), then with `predict`
 /// every plane from it into `sink`.
 #[expect(clippy::too_many_arguments)]
-pub(super) fn predict_refined_inter_block<T: ReconSample>(
+pub fn predict_refined_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     units: &mut mc::RefinedUnits,

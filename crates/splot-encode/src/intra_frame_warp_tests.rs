@@ -6,7 +6,7 @@
 //! `random_inter_leaves_decode_to_the_writer_recon`.
 
 use super::*;
-use splot_decode::encoder_syntax::{WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes};
+use crate::encoder_syntax::{WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes};
 
 /// A random warp prediction `leaf` can code, with a block vector near `mv`,
 /// of the warp kind the coverage counts least so far; `None` where it codes
@@ -573,7 +573,7 @@ fn snapping_drops_compound_local_warp_a_block_cannot_code() {
         if let (true, Some(refs), true) = (first, pair, syntax.compound_allowed(&leaf)) {
             let plain = CompoundModes {
                 refs,
-                mode: splot_decode::encoder_syntax::CompoundMode::NewNew,
+                mode: crate::encoder_syntax::CompoundMode::NewNew,
                 drl: [0; 2],
                 mvs: [MotionVector { row: 8, col: -8 }; 2],
                 jmvd_scale_mode: 0,

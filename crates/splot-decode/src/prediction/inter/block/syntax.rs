@@ -46,12 +46,12 @@ pub(super) fn resolve_interp_filter(
     }
 }
 
-pub(crate) fn interp_filter_no_neighbour_ctx(ref_frame1_is_inter: bool) -> usize {
+pub fn interp_filter_no_neighbour_ctx(ref_frame1_is_inter: bool) -> usize {
     INTERP_FILTER_CTX_NO_NEIGHBOUR_BASE
         + usize::from(ref_frame1_is_inter) * INTERP_FILTER_CTX_SECOND_REF_INTER_OFFSET
 }
 
-pub(super) fn interp_filter_symbol(filter: ReconInterpolationFilter) -> u8 {
+pub fn interp_filter_symbol(filter: ReconInterpolationFilter) -> u8 {
     match filter {
         ReconInterpolationFilter::EightTap => 0,
         ReconInterpolationFilter::EightTapSmooth => 1,
@@ -151,7 +151,7 @@ pub(super) fn read_use_amvd_syntax(
 
 /// The `use_amvd` selector of a single-reference block coding `single_mode`
 /// (§ 5.20.7.6); `None` where the decoder reads no `use_amvd`.
-pub(crate) fn single_use_amvd_selector(
+pub fn single_use_amvd_selector(
     enable_adaptive_mvd: bool,
     single_mode: u8,
     ctx: usize,
@@ -178,13 +178,13 @@ pub(super) fn read_skip_mode_syntax(
     read_row(symbols, row_at(cdfs.block_rows_mut().skip_mode(), ctx)) as u8
 }
 
-pub(super) fn effective_force_integer_mv(core: &FrameHeaderCore) -> bool {
+pub fn effective_force_integer_mv(core: &FrameHeaderCore) -> bool {
     core.force_integer_mv
         .or_else(|| core.inter.as_ref().and_then(|inter| inter.force_integer_mv))
         .unwrap_or(false)
 }
 
-pub(crate) fn frame_mv_precision(core: &FrameHeaderCore) -> Result<u8> {
+pub fn frame_mv_precision(core: &FrameHeaderCore) -> Result<u8> {
     if core.frame_is_intra == Some(true) {
         return Ok(0);
     }
@@ -192,10 +192,7 @@ pub(crate) fn frame_mv_precision(core: &FrameHeaderCore) -> Result<u8> {
 }
 
 /// Whether the frame codes a per-block MV precision (§ 5.20.7.6).
-pub(crate) fn use_per_block_mv_precision(
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-) -> bool {
+pub fn use_per_block_mv_precision(sequence: &SequenceHeader, core: &FrameHeaderCore) -> bool {
     sequence
         .inter
         .as_ref()
@@ -226,7 +223,7 @@ pub(super) fn read_block_mv_precision_syntax(
 /// frame whose [`use_per_block_mv_precision`] is `per_block_precision`;
 /// `symbols` gives each `use_most_probable_precision` and `pb_mv_precision`
 /// value, and the encoder facade answers it for a target.
-pub(crate) fn block_mv_precision_with(
+pub fn block_mv_precision_with(
     per_block_precision: bool,
     neighbour_ctx: &BlockNeighbourContext,
     frame_precision: u8,

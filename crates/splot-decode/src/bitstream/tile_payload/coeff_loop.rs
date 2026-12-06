@@ -27,7 +27,7 @@ const TX_SIZES: usize = 25;
 /// level transform-size context `(Tx_Size_Sqr + Tx_Size_Sqr_Up + 1) >> 1`
 /// and the EOB symbol size (§ 5.20.7.27).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TxGeometry {
+pub struct TxGeometry {
     pub(crate) scan_offset: u16,
     pub(crate) w4: u8,
     pub(crate) h4: u8,
@@ -36,11 +36,11 @@ pub(crate) struct TxGeometry {
     pub(crate) width_log2: u8,
     pub(crate) height_log2: u8,
     pub(crate) size_ctx: u8,
-    pub(crate) eob_size: EobPtSize,
+    pub eob_size: EobPtSize,
 }
 
 /// [`TxGeometry`] by `TxSize`.
-pub(crate) static TX_GEOMETRY: [TxGeometry; TX_SIZES] = {
+pub static TX_GEOMETRY: [TxGeometry; TX_SIZES] = {
     let mut out = [TxGeometry {
         scan_offset: 0,
         w4: 0,
@@ -76,22 +76,22 @@ pub(crate) static TX_GEOMETRY: [TxGeometry; TX_SIZES] = {
     }
     out
 };
-pub(crate) mod base_level_pass;
-pub(crate) mod fsc_block;
-pub(crate) mod ordinary_pass;
-pub(crate) mod quant_state;
-pub(crate) mod read_quant;
-pub(crate) mod sign_symbol;
-pub(crate) mod transform_block;
+pub mod base_level_pass;
+pub mod fsc_block;
+pub mod ordinary_pass;
+pub mod quant_state;
+pub mod read_quant;
+pub mod sign_symbol;
+pub mod transform_block;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffBaseSymbolReadError {
+pub enum CoeffBaseSymbolReadError {
     #[error("coefficient base symbol read failed: {0}")]
     SymbolRead(#[from] BlockSymbolTraceReadError),
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffQuantPassError {
+pub enum CoeffQuantPassError {
     #[error("coefficient quant pass read_quant failed: {0}")]
     ReadQuant(#[from] CoeffReadQuantError),
     #[error("coefficient quant pass write failed: {0}")]
@@ -99,7 +99,7 @@ pub(crate) enum CoeffQuantPassError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffScanEntry {
+pub struct CoeffScanEntry {
     scan_index: usize,
     pos: usize,
     row: usize,
@@ -107,7 +107,8 @@ pub(crate) struct CoeffScanEntry {
 }
 
 impl CoeffScanEntry {
-    pub(crate) const fn new(scan_index: usize, pos: usize, row: usize, col: usize) -> Self {
+    #[inline]
+    pub const fn new(scan_index: usize, pos: usize, row: usize, col: usize) -> Self {
         Self {
             scan_index,
             pos,
@@ -117,7 +118,8 @@ impl CoeffScanEntry {
     }
 
     #[must_use]
-    pub(crate) const fn scan_index(self) -> usize {
+    #[inline]
+    pub const fn scan_index(self) -> usize {
         self.scan_index
     }
 
@@ -179,14 +181,14 @@ pub(crate) fn read_nonzero_coeff_block_start(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffMaxLevelConfig {
-    pub(crate) plane: usize,
-    pub(crate) tx_class: TransformClass,
-    pub(crate) is_hidden: bool,
+pub struct CoeffMaxLevelConfig {
+    pub plane: usize,
+    pub tx_class: TransformClass,
+    pub is_hidden: bool,
 }
 
 #[inline]
-pub(crate) fn derive_coeff_max_level(entry: CoeffScanEntry, config: CoeffMaxLevelConfig) -> u32 {
+pub fn derive_coeff_max_level(entry: CoeffScanEntry, config: CoeffMaxLevelConfig) -> u32 {
     let is_low_frequency = coeff_is_low_frequency(entry, config.plane, config.tx_class);
     if config.is_hidden && entry.scan_index() == 0 {
         NUM_BASE_LEVELS + 1
@@ -197,7 +199,7 @@ pub(crate) fn derive_coeff_max_level(entry: CoeffScanEntry, config: CoeffMaxLeve
 
 /// `maxLevel` of a coefficient whose level parity is not hidden.
 #[inline]
-pub(crate) const fn visible_max_level(is_low_frequency: bool, plane: usize) -> u32 {
+pub const fn visible_max_level(is_low_frequency: bool, plane: usize) -> u32 {
     match (is_low_frequency, plane == 0) {
         (true, true) => LF_NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1,
         (true, false) => LF_NUM_BASE_LEVELS + 1,
@@ -206,7 +208,7 @@ pub(crate) const fn visible_max_level(is_low_frequency: bool, plane: usize) -> u
 }
 
 #[inline]
-pub(crate) fn coeff_is_low_frequency(
+pub fn coeff_is_low_frequency(
     entry: CoeffScanEntry,
     plane: usize,
     tx_class: TransformClass,
@@ -300,7 +302,7 @@ pub(crate) struct NonZeroCoeffEobSymbolInput {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffLoopContextError {
+pub enum CoeffLoopContextError {
     #[error("coefficient context state error: {0}")]
     State(#[from] TileCoeffStateError),
     #[error("coefficient EOB literal read failed for {syntax}: {source}")]
@@ -386,7 +388,8 @@ const fn eob_pt_size(eob_multisize: usize) -> EobPtSize {
     SIZES[if eob_multisize < 6 { eob_multisize } else { 6 }]
 }
 
-pub(crate) fn eob_context(plane: usize, is_inter: bool) -> usize {
+#[inline]
+pub fn eob_context(plane: usize, is_inter: bool) -> usize {
     if plane > 0 { 2 } else { usize::from(is_inter) }
 }
 

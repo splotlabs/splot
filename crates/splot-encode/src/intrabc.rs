@@ -5,7 +5,7 @@
 //! source finds earlier copies of a leaf, and a +-4 sample search refines
 //! the closest one.
 
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock, MotionVector,
 };
 

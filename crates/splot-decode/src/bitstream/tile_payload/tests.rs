@@ -63,7 +63,7 @@ fn input_with_grid<'a>(
     )
 }
 
-fn unsupported(error: &TilePayloadBoundaryError) -> TilePayloadUnsupported {
+pub fn unsupported(error: &TilePayloadBoundaryError) -> TilePayloadUnsupported {
     let TilePayloadBoundaryError::Unsupported(unsupported) = error else {
         panic!("expected unsupported tile payload boundary");
     };

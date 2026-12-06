@@ -3,6 +3,7 @@
 
 //! The frame-level tools, frame headers and OBUs of the planned frames.
 
+use crate::encoder_syntax::EncoderReferences;
 use splot_core::headers::frame::{
     BruFrameParams, CoreSeqView, EncodedFrameHeader, EncoderHeaderError, EncoderStreamParams,
     FrameFilmGrain, FrameFilterParams, FrameHeaderCore, FrameSize, FrameTiles, InterFrameParams,
@@ -16,7 +17,6 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
 use splot_core::types::{ExtendedLayerId, TemporalLayerId};
-use splot_decode::encoder_syntax::EncoderReferences;
 
 use crate::config::{Config, TileLayout};
 use crate::error::{Error, Result, coding};

@@ -307,7 +307,7 @@ struct TileRecon<T: ReconSample> {
 }
 
 /// Owned state shared by one admission job per parsed reconstruction unit.
-pub(crate) struct ScheduledTileRecon<T: ReconSample> {
+pub struct ScheduledTileRecon<T: ReconSample> {
     recon: TileRecon<T>,
     filter_count: usize,
     frontier: Mutex<ScheduledFrontier<T>>,
@@ -326,7 +326,7 @@ pub(crate) struct ScheduledTileRecon<T: ReconSample> {
 
 /// Producer-slot storage retained after every scheduled frame reader retires.
 #[derive(Default)]
-pub(crate) struct ScheduledTileWorkspace<T: ReconSample> {
+pub struct ScheduledTileWorkspace<T: ReconSample> {
     pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
     prepass_block_decoded: TileBlockDecodedState,
     grids: Vec<NeighbourMvGrid>,
@@ -425,7 +425,7 @@ pub(super) struct SpareSurfaces<T: ReconSample> {
 const WORKER_SPARE_SURFACES: usize = 2 * RECON_BATCH_UNITS;
 
 impl<T: ReconSample> SpareSurfaces<T> {
-    pub(super) fn new(workers: usize) -> Self {
+    pub fn new(workers: usize) -> Self {
         Self {
             workers: (0..workers).map(|_| Mutex::default()).collect(),
             shared: Mutex::default(),
@@ -438,7 +438,7 @@ impl<T: ReconSample> SpareSurfaces<T> {
 }
 
 impl<T: ReconSample> SurfaceSource<T> {
-    pub(super) fn new(
+    pub fn new(
         info: splot_recon::DecodedFrameInfo,
         kernels: splot_recon::KernelSelection,
         rects: Vec<splot_recon::PlaneRect>,
@@ -995,7 +995,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         )
     }
 
-    pub(crate) fn resolve(&self, index: usize) -> Result<(core::ops::Range<usize>, Option<usize>)> {
+    pub fn resolve(&self, index: usize) -> Result<(core::ops::Range<usize>, Option<usize>)> {
         let projected_rows = self.temporal_plan.rows8(index);
         let final_band = index.saturating_add(1) == self.temporal_plan.len();
         let context = self.recon.params.context(

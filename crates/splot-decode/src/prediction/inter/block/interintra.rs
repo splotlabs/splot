@@ -79,7 +79,7 @@ pub(super) struct InterIntraPlanePrediction {
 }
 
 #[derive(Debug)]
-pub(super) struct InterIntraScratch<T> {
+pub struct InterIntraScratch<T> {
     planes: [Option<InterIntraPlanePrediction>; 3],
     plane_count: usize,
     samples: Vec<T>,

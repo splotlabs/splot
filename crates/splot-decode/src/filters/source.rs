@@ -145,7 +145,7 @@ fn give_stripe_sample_buffer<T: ReconSample>(buffer: Vec<T>) {
 /// carries; accesses outside that logical range fail closed. A row the span
 /// does not carry comes from `lower`, when the view has one.
 #[derive(Clone, Copy)]
-pub(crate) struct FramePlane<'a, T> {
+pub struct FramePlane<'a, T> {
     width: u32,
     height: u32,
     stride: u32,
@@ -157,7 +157,7 @@ pub(crate) struct FramePlane<'a, T> {
 
 impl<'a, T: ReconSample> FramePlane<'a, T> {
     #[cfg(test)]
-    pub(crate) fn new(workspace: &'a CurrentFrameWorkspace<T>, plane: PlaneId) -> Option<Self> {
+    pub fn new(workspace: &'a CurrentFrameWorkspace<T>, plane: PlaneId) -> Option<Self> {
         let source = workspace.plane(plane).ok()?;
         let size = source.storage_size();
         let (width, height) = (size.width(), size.height());
@@ -172,7 +172,7 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
 
     /// Views `samples` as the plane rows `origin_y..origin_y + rows` of a plane
     /// `width` wide and `height` tall, packed at `width` samples per row.
-    pub(crate) fn window(
+    pub fn window(
         samples: &'a [T],
         width: usize,
         height: usize,
@@ -948,7 +948,7 @@ type DirectPlaneTarget<T> = crate::pipeline::frame_progress::DirectPlaneTarget<T
 
 /// One plane's rows of a filter stripe: a pooled private buffer, or the
 /// stripe's own region of the published frame.
-pub(crate) struct StripePlane<T: ReconSample> {
+pub struct StripePlane<T: ReconSample> {
     width: usize,
     stride: usize,
     frame_height: usize,
@@ -968,7 +968,7 @@ pub(crate) enum StripeInitialization {
 }
 
 impl<T: ReconSample> StripePlane<T> {
-    pub(crate) fn from_samples(
+    pub fn from_samples(
         width: usize,
         frame_height: usize,
         origin_y: usize,
@@ -1104,7 +1104,7 @@ impl<T: ReconSample> StripePlane<T> {
     }
 
     #[inline]
-    pub(crate) fn samples(&self) -> &[T] {
+    pub fn samples(&self) -> &[T] {
         self.samples.as_slice()
     }
 
@@ -1121,7 +1121,7 @@ impl<T: ReconSample> StripePlane<T> {
     }
 
     #[inline]
-    pub(crate) fn row_mut(&mut self, y: usize) -> Option<&mut [T]> {
+    pub fn row_mut(&mut self, y: usize) -> Option<&mut [T]> {
         let row = y.checked_sub(self.origin_y)?;
         let width = self.width;
         let start = row.checked_mul(self.stride)?;

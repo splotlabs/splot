@@ -31,7 +31,7 @@ const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), 
 const MAX_INTRA_BLOCK_SAMPLES: usize = 128 * 128;
 const MAX_INTRA_EDGE_SAMPLES: usize = 128 + 32;
 
-pub(crate) struct GeneralIntraReconScratch<T: ReconSample> {
+pub struct GeneralIntraReconScratch<T: ReconSample> {
     intra_prediction: IntraPredictionScratch<T>,
     pub(crate) cfl_luma_ac: Vec<i16>,
     pub(crate) cfl_prediction: Vec<T>,
@@ -118,7 +118,7 @@ impl GeneralIntraReconCommand {
     }
 }
 
-pub(crate) fn general_intra_chroma_tools(
+pub fn general_intra_chroma_tools(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> GeneralIntraChromaToolConfig {
@@ -142,7 +142,7 @@ pub(crate) fn general_intra_chroma_tools(
         .with_allow_screen_content_tools(effective_allow_screen_content_tools(core))
 }
 
-pub(crate) fn sequence_cfl_ds_filter_index(sequence: &SequenceHeader) -> u8 {
+pub fn sequence_cfl_ds_filter_index(sequence: &SequenceHeader) -> u8 {
     sequence
         .intra
         .as_ref()
@@ -162,7 +162,7 @@ pub(crate) struct GeneralIntraFrameTools {
 }
 
 impl GeneralIntraFrameTools {
-    pub(crate) fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Self {
+    pub fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Self {
         let frame_is_intra = core.frame_is_intra == Some(true);
         let intra = sequence.intra.as_ref();
         Self {
@@ -402,7 +402,7 @@ pub(crate) fn decode_one_general_intra_block(
 
 /// The block context of `frontier` and, with chroma, its chroma 4x4 extent.
 #[inline]
-pub(crate) fn general_intra_block_ctx(
+pub fn general_intra_block_ctx(
     frontier: &crate::bitstream::tile_payload::DecodeBlockFrontier,
     frame: FrameTileCtx,
 ) -> (BlockCtx, Option<(usize, usize)>) {
@@ -431,9 +431,7 @@ pub(crate) fn general_intra_block_ctx(
     (block_ctx, Some((chroma_n4w, chroma_n4h)))
 }
 
-pub(crate) fn luma_transform_type_context(
-    modes: &GeneralIntraBlockModes,
-) -> LumaTransformTypeContext {
+pub fn luma_transform_type_context(modes: &GeneralIntraBlockModes) -> LumaTransformTypeContext {
     LumaTransformTypeContext::with_mrl_indices(
         modes.y_mode,
         modes.angle_delta_y,
@@ -442,7 +440,7 @@ pub(crate) fn luma_transform_type_context(
     )
 }
 
-pub(crate) fn luma_tx_partition_context(
+pub fn luma_tx_partition_context(
     tx_mode: Option<TxMode>,
     block_size: BlockSize,
     lossless: bool,
@@ -461,7 +459,7 @@ fn frame_tx_mode(core: &FrameHeaderCore) -> Option<TxMode> {
 }
 
 #[inline]
-pub(crate) fn rect_luma_plan(
+pub fn rect_luma_plan(
     modes: &GeneralIntraBlockModes,
     block_ctx: &BlockCtx,
     use_tcq: bool,
@@ -629,7 +627,7 @@ fn directional_p_angle_for_luma(
         .map_err(|_| crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)
 }
 
-pub(crate) fn rect_chroma_plan(
+pub fn rect_chroma_plan(
     modes: &GeneralIntraBlockModes,
     cfl_ds_filter_index: u8,
     sb_mib: usize,
@@ -664,7 +662,7 @@ const fn chroma_uses_luma_angle_delta(uv_mode: usize, y_mode: IntraYMode) -> boo
     uv_mode == y_mode.value()
 }
 
-pub(crate) const fn inherited_chroma_angle_delta(
+pub const fn inherited_chroma_angle_delta(
     uv_mode: usize,
     y_mode: IntraYMode,
     angle_delta_y: i8,

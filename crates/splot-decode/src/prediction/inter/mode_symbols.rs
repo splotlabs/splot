@@ -10,7 +10,7 @@ use crate::bitstream::tile_payload::{TileCdfSubset, read_row, row_at};
 
 /// One method per syntax element of the shared walks, taking its contexts:
 /// the decoder reads the element and the encoder answers it for a target.
-pub(crate) trait InterModeSymbols {
+pub trait InterModeSymbols {
     fn comp_ref0(&mut self, ctx: usize, ref_idx: usize) -> u8;
     fn comp_ref1(&mut self, ctx: usize, bit_type: usize, ref_idx: usize) -> u8;
     fn is_joint(&mut self, ctx: usize) -> u8;

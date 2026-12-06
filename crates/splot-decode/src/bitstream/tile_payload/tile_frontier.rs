@@ -21,7 +21,7 @@ const BLOCK_128X128_INDEX: usize = 15;
 const BLOCK_256X256_INDEX: usize = 18;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TilePartitionFrontierError {
+pub enum TilePartitionFrontierError {
     #[error("partition frontier missing fact: {fact}")]
     MissingFact { fact: &'static str },
     #[error("partition traversal failed: {0}")]
@@ -68,7 +68,7 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
             mi_size_state: self.mi_size_state,
         }
     }
-    pub(crate) fn new(
+    pub fn new(
         work_unit: &DecodeTileWorkUnit,
         tile_bytes: &'payload [u8],
         sequence: &SequenceHeader,
@@ -142,7 +142,7 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
     }
 }
 
-pub(crate) fn minimal_partition_frame_facts(
+pub fn minimal_partition_frame_facts(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> Result<TilePartitionFrameFacts, TilePartitionFrontierError> {

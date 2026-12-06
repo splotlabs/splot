@@ -124,25 +124,25 @@ fn check_rmb_cand(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntrabcStackGeometry {
-    pub(crate) mi_row: usize,
-    pub(crate) mi_col: usize,
-    pub(crate) n4w: usize,
-    pub(crate) n4h: usize,
-    pub(crate) sb_samples: i32,
-    pub(crate) frame_w: i32,
-    pub(crate) frame_h: i32,
+pub struct IntrabcStackGeometry {
+    pub mi_row: usize,
+    pub mi_col: usize,
+    pub n4w: usize,
+    pub n4h: usize,
+    pub sb_samples: i32,
+    pub frame_w: i32,
+    pub frame_h: i32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SpatialScanGeometry {
-    pub(crate) mi_row: usize,
-    pub(crate) mi_col: usize,
-    pub(crate) n4w: usize,
-    pub(crate) n4h: usize,
-    pub(crate) mi_rows: usize,
-    pub(crate) mi_cols: usize,
-    pub(crate) sb_size4: usize,
+pub struct SpatialScanGeometry {
+    pub mi_row: usize,
+    pub mi_col: usize,
+    pub n4w: usize,
+    pub n4h: usize,
+    pub mi_rows: usize,
+    pub mi_cols: usize,
+    pub sb_size4: usize,
 }
 
 const ADJACENT_SMVP_WEIGHT: u16 = 1;
@@ -155,7 +155,7 @@ pub(crate) struct WeightedBv {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SpatialIntrabcScan {
+pub struct SpatialIntrabcScan {
     pub(crate) candidates: SpatialBvStack,
     pub(crate) nearest_len: usize,
     /// § 7.12.2 `PruneCount` after the spatial scan: every duplicate-check
@@ -170,13 +170,13 @@ pub(crate) struct SpatialIntrabcScan {
 /// Each probe carries its grid position in `WeightedBv::mv` under the
 /// `PROBE_SERIAL_SHIFT` encoding that `capture_spatial_intrabc_probes` applies.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SpatialIntrabcProbes {
+pub struct SpatialIntrabcProbes {
     probes: SpatialBvStack,
     nearest_len: usize,
 }
 
 impl SpatialIntrabcProbes {
-    pub(crate) fn resolve(
+    pub fn resolve(
         &self,
         lookup: impl Fn(usize, usize) -> Option<MotionVector>,
     ) -> SpatialIntrabcScan {
@@ -216,7 +216,7 @@ fn decode_probe_position(encoded: MotionVector) -> Option<(usize, usize)> {
     Some((row, col))
 }
 
-pub(crate) fn capture_spatial_intrabc_probes(
+pub fn capture_spatial_intrabc_probes(
     geometry: SpatialScanGeometry,
     is_coded: impl Fn(usize, usize) -> bool,
     block_base_col: impl Fn(usize, usize) -> Option<usize>,
@@ -356,7 +356,10 @@ struct AboveRowScan {
 }
 
 impl AboveRowScan {
-    fn resolve(geometry: &SpatialScanGeometry, is_coded: &impl Fn(usize, usize) -> bool) -> Self {
+    pub fn resolve(
+        geometry: &SpatialScanGeometry,
+        is_coded: &impl Fn(usize, usize) -> bool,
+    ) -> Self {
         let row = geometry.mi_row;
         let above_row = row.checked_sub(1);
         let is_sb_border = geometry.sb_size4 != 0 && row.is_multiple_of(geometry.sb_size4);
@@ -622,7 +625,7 @@ struct IntrabcRefMvStack {
 }
 
 impl IntrabcRefMvStack {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             entries: [MotionVector { row: 0, col: 0 }; REF_MV_BANK_SIZE],
             len: 0,
@@ -735,7 +738,7 @@ pub(crate) fn sort_nearest_max_weight_to_slot0(candidates: &mut [WeightedBv]) {
     }
 }
 
-pub(crate) fn select_intrabc_ref_mv_from_candidates(
+pub fn select_intrabc_ref_mv_from_candidates(
     bank_candidates: &[MotionVector],
     geometry: IntrabcStackGeometry,
     spatial: &SpatialIntrabcScan,

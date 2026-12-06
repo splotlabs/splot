@@ -10,13 +10,13 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use std::collections::HashSet;
 
-use splot_core::headers::frame::TxMode;
-use splot_core::tables::conversion::TX_WIDTH;
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     ChromaMode, Dip, EncoderSyntaxError, IST_SETS, IntraMode, IntraModes, IntraTileSyntax, Ist,
     LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS, Palette, PartitionNode, TX_PARTITIONS,
     TransformBlock, coefficient_scan,
 };
+use splot_core::headers::frame::TxMode;
+use splot_core::tables::conversion::TX_WIDTH;
 use splot_recon::{BitDepth, DecodedFrame, PlaneId};
 
 use super::*;
@@ -317,7 +317,7 @@ impl RandomLevels {
             tx_partition: partition,
             inter: None,
             intrabc: None,
-            dpcm: splot_decode::encoder_syntax::Dpcm::OFF,
+            dpcm: crate::encoder_syntax::Dpcm::OFF,
             lossless_tx_size: false,
         })
     }
@@ -1545,7 +1545,7 @@ fn facade_parity_rule_is_the_spec_rule() {
                     y: 0,
                     tx_size,
                     fills_block: true,
-                    ist: splot_decode::encoder_syntax::Ist::OFF,
+                    ist: crate::encoder_syntax::Ist::OFF,
                     cctx: 0,
                 };
                 let parity = syntax.parity_hiding(&tx);

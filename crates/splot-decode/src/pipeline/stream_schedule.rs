@@ -37,7 +37,7 @@ pub(super) struct RuntimeStream<'a> {
 }
 
 impl<'a> RuntimeStream<'a> {
-    pub(super) fn new(
+    pub fn new(
         source: &'a mut dyn UnitSource,
         buffers: &'a mut Vec<std::sync::Arc<Vec<u8>>>,
         options: &DecodeOptions,

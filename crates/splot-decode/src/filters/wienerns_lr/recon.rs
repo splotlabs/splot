@@ -23,7 +23,7 @@ use crate::block_evidence::{BlockEvidenceState, DecodeStage};
 
 const MI_SIZE: usize = 4;
 
-pub(crate) struct WienerNsLrReconSink<T: ReconSample> {
+pub struct WienerNsLrReconSink<T: ReconSample> {
     workspace: Option<CurrentFrameWorkspace<T>>,
     info: splot_recon::DecodedFrameInfo,
     plane_sizes: [Option<splot_recon::PlaneSize>; 3],
@@ -272,7 +272,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         }
     }
 
-    pub(crate) fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
+    pub fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
         self.filter_records = records;
     }
 
@@ -292,26 +292,26 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         self.stage_capture = capture;
     }
 
-    pub(crate) fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
+    pub fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
 
-    pub(crate) fn set_ccso_grid(
+    pub fn set_ccso_grid(
         &mut self,
         grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
     ) {
         self.ccso_grid = grid;
     }
 
-    pub(crate) fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
+    pub fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
         self.gdf_grid = grid;
     }
 
-    pub(crate) const fn set_cfl_ds_filter_index(&mut self, index: u8) {
+    pub const fn set_cfl_ds_filter_index(&mut self, index: u8) {
         self.cfl_ds_filter_index = index;
     }
 
-    pub(crate) const fn set_gdf_reference_context(
+    pub const fn set_gdf_reference_context(
         &mut self,
         context: Option<crate::filters::gdf::GdfReferenceContext>,
     ) {
@@ -496,7 +496,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         Ok(setup)
     }
 
-    pub(crate) fn into_filtered_frame(
+    pub fn into_filtered_frame(
         self,
         backend: splot_core::simd::SimdBackend,
         core: Arc<splot_core::headers::frame::FrameHeaderCore>,
@@ -516,7 +516,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     /// post-CDEF/CCSO frame while reading § 7.20.2
     /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) rows past each stripe
     /// (and lossless samples) from `deblocked`.
-    pub(crate) fn into_restored_frame(
+    pub fn into_restored_frame(
         self,
         backend: splot_core::simd::SimdBackend,
         mut core: splot_core::headers::frame::FrameHeaderCore,
@@ -1717,7 +1717,7 @@ impl<T: ReconSample> OwnedFilterJob<T> {
     }
 
     /// Claims and runs one stripe, then publishes it exactly once.
-    pub(crate) fn run(self, backend: splot_core::simd::SimdBackend) -> Result<()> {
+    pub fn run(self, backend: splot_core::simd::SimdBackend) -> Result<()> {
         self.setup
             .as_ref()
             .as_ref()
@@ -1905,7 +1905,7 @@ fn take_all_in_place<T: ReconSample>(
     })
 }
 
-pub(crate) fn lr_pipeline_state_error() -> crate::error::DecodeError {
+pub fn lr_pipeline_state_error() -> crate::error::DecodeError {
     crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState.into()
 }
 
@@ -2060,7 +2060,7 @@ fn mi_extent(log2_width: u32, log2_height: u32) -> (usize, usize) {
 }
 
 mod final_filters;
-pub(crate) use final_filters::clipped_lr_source_block;
+pub use final_filters::clipped_lr_source_block;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]

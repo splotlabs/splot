@@ -21,8 +21,8 @@ use super::{
 };
 
 const INTER_SDP_MAX_BLOCK_SIZE: usize = 64;
-pub(crate) const INTRA_REGION: u8 = 0;
-pub(crate) const MIXED_REGION: u8 = 1;
+pub const INTRA_REGION: u8 = 0;
+pub const MIXED_REGION: u8 = 1;
 /// § 6.19.2.1 Table 6.21 `bru_mode` values.
 pub(crate) const BRU_INACTIVE: u8 = 0;
 pub(crate) const BRU_ACTIVE: u8 = 2;
@@ -55,14 +55,15 @@ fn superblock_bru_mode(
 
 /// The neighbour state a leaf's mode syntax reads.
 #[derive(Clone, Copy)]
-pub(crate) struct LeafNeighbours<'a> {
+pub struct LeafNeighbours<'a> {
     /// The tile's edge lines.
     pub(crate) edges: &'a TileMiSizeState,
     /// The luma facts an SDP chroma part reads at its own position.
     pub(crate) collocated: &'a TileIntraFactsState,
 }
 
-pub(crate) fn decode_block_frontier(
+#[inline]
+pub fn decode_block_frontier(
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,
     frame: &TilePartitionFrameFacts,
@@ -88,7 +89,7 @@ pub(crate) fn decode_block_frontier(
 
 #[expect(clippy::inline_always, reason = "measured: once per leaf")]
 #[inline(always)]
-pub(crate) fn decode_block_part(
+pub fn decode_block_part(
     call: TilePartitionCall,
     intra_facts: &TileIntraFactsState,
 ) -> Result<DecodeBlockPart, TilePartitionTraversalError> {
@@ -110,13 +111,13 @@ pub(crate) fn decode_block_part(
     }
 }
 
-pub(crate) struct GeneralIntraPartitionTreeOutput<'payload> {
+pub struct GeneralIntraPartitionTreeOutput<'payload> {
     pub(crate) symbols: SymbolDecoder<'payload>,
     pub(crate) storage: TileTraversalStorage,
 }
 
 /// Parser-owned superblock-row boundary for `INFRA-DECODE-PARALLEL-STAGES`.
-pub(crate) struct GeneralIntraPartitionTreeCursor<S> {
+pub struct GeneralIntraPartitionTreeCursor<S> {
     frame: TilePartitionFrameFacts,
     walker: TreeWalker<S>,
     sb_size4: usize,
@@ -232,7 +233,7 @@ struct LeafHooks<'h, L, P> {
 
 /// Tile-slot storage lent to partition traversal and returned after record merging.
 #[derive(Default)]
-pub(crate) struct TileTraversalStorage {
+pub struct TileTraversalStorage {
     pub(crate) active_source_blocks: Vec<WienerNsLrSourceBlock>,
     pub(crate) unit_filters: Vec<WienerNsLrUnitFilter>,
 }
@@ -724,7 +725,7 @@ impl TreeWalker<SymbolDecoder<'_>> {
 /// splits on frame edges and `PARTITION_NONE` inside the frame.
 #[cold]
 #[inline(never)]
-pub(crate) fn visit_bridge_partition_leaves(
+pub fn visit_bridge_partition_leaves(
     frame: &TilePartitionFrameFacts,
     on_leaf: &mut dyn FnMut(usize, usize, BlockSize) -> crate::error::Result<()>,
 ) -> crate::error::Result<()> {
@@ -787,7 +788,7 @@ fn visit_bridge_partition_node(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GeneralIntraTreeWalkError<E = !> {
+pub enum GeneralIntraTreeWalkError<E = !> {
     #[error("partition tree walk traversal failed: {0}")]
     Traversal(#[from] TilePartitionTraversalError),
     #[error("partition tree walk MI-size update failed: {0}")]
@@ -827,7 +828,7 @@ const fn mixed_region(frame: &TilePartitionFrameFacts, call: TilePartitionCall) 
 
 /// The § 5.20.3.2 `is_partition_allowed` inputs of `call`.
 #[inline]
-pub(crate) fn partition_allowed_input(
+pub fn partition_allowed_input(
     call: TilePartitionCall,
     frame: &TilePartitionFrameFacts,
     forced_chroma_partition: Option<PartitionType>,
@@ -854,7 +855,7 @@ pub(crate) fn partition_allowed_input(
 
 /// The § 8.3.2 partition CDF context inputs of `call`.
 #[inline]
-pub(crate) fn partition_context_inputs(
+pub fn partition_context_inputs(
     call: TilePartitionCall,
     tile_bounds: TilePartitionBounds,
     mi_sizes: &TileMiSizeState,
@@ -892,10 +893,7 @@ pub(super) const fn partition_cdf_plane(tree_type: PartitionTreeType) -> usize {
     matches!(tree_type, PartitionTreeType::ChromaPart) as usize
 }
 
-pub(crate) fn is_intra_sdp_shared_root(
-    frame: &TilePartitionFrameFacts,
-    call: TilePartitionCall,
-) -> bool {
+pub fn is_intra_sdp_shared_root(frame: &TilePartitionFrameFacts, call: TilePartitionCall) -> bool {
     frame.enable_sdp
         && frame.frame_is_intra
         && call.tree_type == PartitionTreeType::Shared
@@ -1336,7 +1334,7 @@ fn read_region_type(
 
 #[expect(clippy::inline_always, reason = "measured: once per partition node")]
 #[inline(always)]
-pub(crate) fn should_read_extended_sdp_region_type(
+pub fn should_read_extended_sdp_region_type(
     frame: &TilePartitionFrameFacts,
     call: TilePartitionCall,
     partition: PartitionType,
@@ -1368,9 +1366,7 @@ const fn is_bsize_allowed_for_extended_sdp(b_size: BlockSize, partition: Partiti
         )
 }
 
-pub(crate) fn intra_region_context(
-    b_size: BlockSize,
-) -> Result<usize, TilePartitionTraversalError> {
+pub fn intra_region_context(b_size: BlockSize) -> Result<usize, TilePartitionTraversalError> {
     let samples = checked_mul(
         "region_type_area",
         b_size.width_samples(),
@@ -1386,7 +1382,7 @@ pub(crate) fn intra_region_context(
 
 /// The collocated chroma block of an extended-SDP luma tree: its own chroma
 /// reference, intra region, `CflAllowedInSdp`, and the parent of `call`.
-pub(crate) const fn extended_sdp_chroma_call(call: TilePartitionCall) -> TilePartitionCall {
+pub const fn extended_sdp_chroma_call(call: TilePartitionCall) -> TilePartitionCall {
     TilePartitionCall {
         tree_type: PartitionTreeType::ChromaPart,
         flags: call.flags & (CALL_HAS_PARENT | CALL_PARENT_64X64)
@@ -1399,7 +1395,7 @@ pub(crate) const fn extended_sdp_chroma_call(call: TilePartitionCall) -> TilePar
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct SdpPartitionState {
+pub struct SdpPartitionState {
     top_luma_horz: bool,
     top_luma_vert: bool,
     top_luma_uneven_horz: bool,
@@ -1411,7 +1407,7 @@ pub(crate) struct SdpPartitionState {
 impl SdpPartitionState {
     #[expect(clippy::inline_always, reason = "measured: once per partition node")]
     #[inline(always)]
-    pub(crate) fn record_partition(
+    pub fn record_partition(
         &mut self,
         frame: &TilePartitionFrameFacts,
         call: TilePartitionCall,
@@ -1475,7 +1471,7 @@ impl SdpPartitionState {
         cfl_allowed_in_sdp
     }
 
-    pub(crate) fn forced_chroma_partition(
+    pub fn forced_chroma_partition(
         self,
         frame: &TilePartitionFrameFacts,
         call: TilePartitionCall,
@@ -1496,7 +1492,7 @@ impl SdpPartitionState {
     reason = "measured: the decoder walk recurses through each push"
 )]
 #[inline(always)]
-pub(crate) fn updated_chroma_offset(
+pub fn updated_chroma_offset(
     call: TilePartitionCall,
     partition: PartitionType,
     sub_size: BlockSize,
@@ -1526,7 +1522,7 @@ fn is_chroma_offset_for_subsize(sub_size: BlockSize, frame: &TilePartitionFrameF
     (frame.subsampling_y && high == 1) || (frame.subsampling_x && wide == 1)
 }
 
-pub(crate) fn valid_subsize(
+pub fn valid_subsize(
     partition: PartitionType,
     b_size: BlockSize,
 ) -> Result<BlockSize, TilePartitionTraversalError> {

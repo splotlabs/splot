@@ -133,9 +133,9 @@ fn group_at<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usi
 
 #[cfg(test)]
 mod tests {
+    use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
     use crate::kernels::{GUARDS, tail_lengths, test_samples};
     use proptest::prelude::*;
-    use splot_decode::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
 
     use super::*;
 

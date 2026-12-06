@@ -14,15 +14,15 @@ pub(crate) mod filters;
 
 use core::ops::Range;
 
+use crate::encoder_syntax::{
+    AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
+    PartitionNode, TileEnd, TransformBlock, TxPartition, WarpModel,
+};
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::CdfUpdateMode;
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use splot_core::write::WriteError;
-use splot_decode::encoder_syntax::{
-    AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
-    PartitionNode, TileEnd, TransformBlock, TxPartition, WarpModel,
-};
 use splot_recon::{DecodedFrame, ReconError};
 
 pub(crate) use decision::{
@@ -409,7 +409,7 @@ thread_local! {
 
 /// A DIP prediction at a leaf position and size (tests only).
 #[cfg(test)]
-pub(crate) type DipLeaf = ((usize, usize, usize), splot_decode::encoder_syntax::Dip);
+pub(crate) type DipLeaf = ((usize, usize, usize), crate::encoder_syntax::Dip);
 
 #[cfg(test)]
 thread_local! {
@@ -583,10 +583,11 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
         if single.ref_frame < references && single.mode == InterMode::New {
             let mut mvd = CODED_MVD.get();
             mvd[0] += usize::from(single.precision.is_some());
-            mvd[1] +=
-                usize::from(single.precision.is_some_and(|p| {
-                    p < splot_decode::encoder_syntax::MV_PRECISION_EIGHTH_PEL - 2
-                }));
+            mvd[1] += usize::from(
+                single
+                    .precision
+                    .is_some_and(|p| p < crate::encoder_syntax::MV_PRECISION_EIGHTH_PEL - 2),
+            );
             mvd[2] += usize::from(single.amvd);
             CODED_MVD.set(mvd);
         }
@@ -788,7 +789,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         #[cfg(test)]
         if self.filters.is_some()
             && matches!(modes.uv_mode,
-                splot_decode::encoder_syntax::ChromaMode::Cfl { alpha_u, alpha_v }
+                crate::encoder_syntax::ChromaMode::Cfl { alpha_u, alpha_v }
                     if alpha_u == 0 || alpha_v == 0)
         {
             CFL_ZERO_CODED.set(CFL_ZERO_CODED.get() + 1);

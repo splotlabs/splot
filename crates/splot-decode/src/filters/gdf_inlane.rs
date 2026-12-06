@@ -48,7 +48,7 @@ const _: () = {
 };
 
 impl SlotParams {
-    pub(super) fn new(block: &GdfBlock, scale: i16) -> Self {
+    pub fn new(block: &GdfBlock, scale: i16) -> Self {
         let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
         let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];

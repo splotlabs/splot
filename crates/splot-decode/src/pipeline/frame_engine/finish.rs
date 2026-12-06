@@ -226,7 +226,7 @@ impl<T: ReconSample> WalkedFrame<T> {
     }
 
     /// Captures one frame's end-of-walk filter state.
-    pub(crate) const fn new(
+    pub const fn new(
         sink: WienerNsLrReconSink<T>,
         core: Arc<FrameHeaderCore>,
         disable_loopfilters_across_tiles: bool,

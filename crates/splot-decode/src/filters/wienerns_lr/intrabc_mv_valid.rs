@@ -79,7 +79,7 @@ impl IbcBuffers {
     }
 
     /// § 5.20.4.1 `ibc_buffer_index(row, col)`.
-    const fn index(&self, (row, col): (usize, usize)) -> usize {
+    pub const fn index(&self, (row, col): (usize, usize)) -> usize {
         if self.sb64 {
             col & 3
         } else {
@@ -151,7 +151,7 @@ impl TileLocalIbcState {
     /// aligned up to `sb_h4` for clipped rightmost superblocks, and retains the
     /// tile bounds for block-vector validation.
     #[cfg(test)]
-    pub(crate) fn new(
+    pub fn new(
         tile_rows: Range<usize>,
         tile_cols: Range<usize>,
         sb_h4: usize,

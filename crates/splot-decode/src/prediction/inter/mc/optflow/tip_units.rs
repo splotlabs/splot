@@ -13,7 +13,7 @@ use crate::DecodeHeaderStateError;
 /// The refined units of one TIP block and the scratch that predicts them,
 /// kept by the caller so that no block allocates or zeroes them.
 #[derive(Debug, Default)]
-pub(crate) struct TipUnits {
+pub struct TipUnits {
     pub(super) cells: Vec<MotionCell>,
     pub(super) fullpel_runs: bool,
     search: super::super::TipSearchScratch,
@@ -37,7 +37,7 @@ impl TipUnits {
 /// `columns` per row, each from its § 7.11.3 `candidates`: optical flow
 /// (8x8 units only), else the § 7.13.3.3 refine-MV search when the block
 /// searches, else the candidates.
-pub(crate) fn refine_tip_units<T: ReconSample>(
+pub fn refine_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
@@ -159,7 +159,7 @@ fn search_tip_units<T: ReconSample>(
 
 /// Predicts every plane of the TIP block `block` from the units
 /// [`refine_tip_units`] refined from `candidates`.
-pub(crate) fn predict_tip_units<T: ReconSample>(
+pub fn predict_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,

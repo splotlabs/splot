@@ -63,7 +63,7 @@ struct RefFact {
 /// once per frame. A block that names a reference whose lookup failed gets
 /// the error the per-block derivation returned.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::prediction::inter) struct FrameRefFacts {
+pub struct FrameRefFacts {
     current_order_hint: u32,
     current: CompoundOrderHint,
     frame_size: Option<(u32, u32)>,
@@ -81,7 +81,7 @@ pub(in crate::prediction::inter) struct FrameRefFacts {
 }
 
 impl FrameRefFacts {
-    pub(super) fn new(
+    pub fn new(
         core: &FrameHeaderCore,
         reference: &ReferenceMetadata,
         ref_frame_idx: &[u32],
@@ -242,28 +242,25 @@ impl FrameRefFacts {
     }
 
     /// § 5.20.7.14 `is_scaled( ref_frame, 1 )`: a restricted reference counts as scaled.
-    pub(super) fn scaled_or_restricted(&self, ref_frame: i8) -> Result<bool> {
+    pub fn scaled_or_restricted(&self, ref_frame: i8) -> Result<bool> {
         Ok(self.hint(ref_frame)?.is_restricted() || self.scaled(ref_frame)?)
     }
 
     /// The per-frame § 7.13.3.18 scalings of `ref_frame`, `None` when the
     /// frame has no size or the reference no frame.
-    pub(in crate::prediction::inter) fn scalings(
-        &self,
-        ref_frame: i8,
-    ) -> Option<&[PlaneScaling; 2]> {
+    pub fn scalings(&self, ref_frame: i8) -> Option<&[PlaneScaling; 2]> {
         self.fact(ref_frame).scalings.as_ref()
     }
 
     /// Whether `ref_frame` lies within the temporal-first distance.
-    pub(super) fn temporal_near(&self, ref_frame: i8) -> bool {
+    pub fn temporal_near(&self, ref_frame: i8) -> bool {
         self.fact(ref_frame).temporal_hint.is_some_and(|hint| {
             super::super::get_relative_dist(self.current_order_hint as i32, hint).abs() <= 2
         })
     }
 
     /// `bawp` with the § 7.13.3.25 `ref_dist_gt4` of `ref_frame0`.
-    pub(super) fn bawp_with_ref_distance(&self, bawp: BawpSyntax, ref_frame0: i8) -> BawpSyntax {
+    pub fn bawp_with_ref_distance(&self, bawp: BawpSyntax, ref_frame0: i8) -> BawpSyntax {
         if !bawp.enabled {
             return bawp;
         }
@@ -307,7 +304,7 @@ impl FrameRefFacts {
     }
 
     /// The § 5.20.7.4 per-reference distance signs.
-    pub(super) fn distance_signs(&self) -> Result<[bool; 7]> {
+    pub fn distance_signs(&self) -> Result<[bool; 7]> {
         self.distance_signs.map_err(|error| match error {
             RefFactError::List => DecodeHeaderStateError::InvalidInterReferenceMap.into(),
             error @ RefFactError::Slot { .. } => self.error(0, error),
@@ -315,7 +312,7 @@ impl FrameRefFacts {
     }
 
     /// The § 8.3.2 `compound_is_joint` context of a compound pair.
-    pub(super) fn is_joint_context(&self, (ref_frame0, ref_frame1): (i8, i8)) -> Result<usize> {
+    pub fn is_joint_context(&self, (ref_frame0, ref_frame1): (i8, i8)) -> Result<usize> {
         Ok(super::super::compound_is_joint_context_from_order_hints(
             self.hint(ref_frame0)?,
             self.hint(ref_frame1)?,
@@ -324,7 +321,7 @@ impl FrameRefFacts {
     }
 
     /// Per logical reference: whether it lies after the current frame.
-    pub(super) const fn backward(&self) -> &[bool; FACT_REFS] {
+    pub const fn backward(&self) -> &[bool; FACT_REFS] {
         &self.backward
     }
 
@@ -638,7 +635,7 @@ fn resolve_compound_interp_filter(
 /// The signed order-hint distances of an optical-flow compound block
 /// `motion` over `ref_frame0` to its two references; `None` without optical
 /// flow.
-pub(super) fn compound_optflow_distances(
+pub fn compound_optflow_distances(
     facts: &FrameRefFacts,
     ref_frame0: i8,
     motion: &CompoundMotionSyntax,
@@ -656,7 +653,7 @@ pub(super) fn compound_optflow_distances(
         }))
 }
 
-pub(super) fn compound_needs_interp_filter(
+pub fn compound_needs_interp_filter(
     n4w: usize,
     n4h: usize,
     y_mode: CompoundMode,
@@ -665,7 +662,7 @@ pub(super) fn compound_needs_interp_filter(
     !local_warp && (n4w < 2 || n4h < 2 || y_mode != CompoundMode::GlobalGlobal)
 }
 
-pub(super) fn compound_local_warp_signal_allowed(
+pub fn compound_local_warp_signal_allowed(
     compound: super::super::compound::CompoundBlockSyntax,
     n4w: usize,
     n4h: usize,
@@ -728,7 +725,7 @@ fn compound_ref_warp_model(
 /// `GLOBAL_GLOBALMV` disable the implicit-mask average branch, so
 /// COMPOUND_AVERAGE collapses to the plain weighted average; wedge and
 /// diff-weighted blends are unaffected.
-pub(super) fn compound_warp_blend(
+pub fn compound_warp_blend(
     blend: mc::CompoundBlend,
     local_warp: bool,
     y_mode: CompoundMode,
@@ -845,7 +842,7 @@ fn read_compound_mvd_magnitude(
     }
 }
 
-pub(super) const fn compound_deblock_sub_pu_size(
+pub const fn compound_deblock_sub_pu_size(
     use_optflow: bool,
     use_refinemv: bool,
     luma_width: usize,
@@ -865,7 +862,7 @@ pub(super) const fn compound_deblock_sub_pu_size(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn append_compound_temporal_motion(
+pub fn append_compound_temporal_motion(
     backend: splot_core::simd::SimdBackend,
     records: &mut Vec<TemporalMotionBlock>,
     reference: &ReferenceMetadata,
@@ -1086,7 +1083,7 @@ pub(super) fn decode_skip_mode_inter_block(
     reason = "keeps the parse path of the parent with the facade as second caller"
 )]
 #[inline(always)]
-pub(super) fn skip_mode_reference_pair(
+pub fn skip_mode_reference_pair(
     facts: &FrameRefFacts,
     num_total_refs: usize,
     neighbour_ctx: &BlockNeighbourContext,
@@ -1145,7 +1142,7 @@ fn checked_skip_mode_reference_pair(
     Ok(pair)
 }
 
-pub(super) fn compound_switchable_opfl_reachable(
+pub fn compound_switchable_opfl_reachable(
     opfl_refine_type: u32,
     facts: &FrameRefFacts,
     compound: super::super::compound::CompoundBlockSyntax,
@@ -1173,7 +1170,7 @@ fn read_compound_use_optflow_syntax(
 /// The § 8.3.2 `use_refinemv` context `1 + (YMode - NEAR_NEARMV) + 6 *
 /// use_optflow`, reduced by one for optical-flow modes past
 /// `GLOBAL_GLOBALMV`.
-pub(super) const fn use_refinemv_ctx(y_mode: CompoundMode, use_optflow: bool) -> usize {
+pub const fn use_refinemv_ctx(y_mode: CompoundMode, use_optflow: bool) -> usize {
     let mode_delta = match y_mode {
         CompoundMode::NearNear => 0usize,
         CompoundMode::NearNew => 1,
@@ -1191,7 +1188,7 @@ pub(super) const fn use_refinemv_ctx(y_mode: CompoundMode, use_optflow: bool) ->
 }
 
 /// The § 5.20.7.6 `use_optflow` context: `0` for `NEAR_NEARMV`.
-pub(super) fn use_optflow_ctx(y_mode: CompoundMode) -> usize {
+pub fn use_optflow_ctx(y_mode: CompoundMode) -> usize {
     usize::from(y_mode != CompoundMode::NearNear)
 }
 
@@ -1223,7 +1220,7 @@ pub(super) fn select_near_near_candidates(
     }
 }
 
-pub(super) fn compound_all_opfl_reachable(
+pub fn compound_all_opfl_reachable(
     opfl_refine_type: u32,
     facts: &FrameRefFacts,
     compound: super::super::compound::CompoundBlockSyntax,
@@ -1266,7 +1263,7 @@ fn compound_opfl_reference_allowed(
     Ok((d0 <= 0) ^ (d1 <= 0))
 }
 
-pub(super) fn compound_refinemv_reachable(
+pub fn compound_refinemv_reachable(
     enable_refinemv: bool,
     opfl_refine_type: u32,
     facts: &FrameRefFacts,
@@ -1297,7 +1294,7 @@ const fn compound_refinemv_mode_allowed(
             && !compound.use_optflow)
 }
 
-pub(super) fn compound_refinemv_is_switchable(
+pub fn compound_refinemv_is_switchable(
     compound: super::super::compound::CompoundBlockSyntax,
     opfl_refine_type: u32,
 ) -> bool {
@@ -1307,7 +1304,7 @@ pub(super) fn compound_refinemv_is_switchable(
             && opfl_refine_type == REFINE_SWITCHABLE)
 }
 
-pub(super) const fn compound_refinemv_active_after_blend(
+pub const fn compound_refinemv_active_after_blend(
     refinemv_default: bool,
     blend: mc::CompoundBlend,
 ) -> bool {
@@ -1326,7 +1323,7 @@ fn compound_refinemv_reference_allowed(
     Ok(d0 != 0 && d0 == -d1)
 }
 
-pub(super) fn compound_group_idx_context(
+pub fn compound_group_idx_context(
     neighbour_ctx: &BlockNeighbourContext,
     facts: &FrameRefFacts,
     ref_frame0: i8,
@@ -1338,7 +1335,7 @@ pub(super) fn compound_group_idx_context(
 }
 
 #[inline]
-pub(super) fn compound_joint_mv_projection(
+pub fn compound_joint_mv_projection(
     facts: &FrameRefFacts,
     ref_frame0: i8,
     ref_frame1: i8,
@@ -1450,7 +1447,7 @@ fn read_compound_use_amvd_syntax(
 
 /// The `use_amvd` selector of a compound block coding `y_mode` (§ 5.20.7.6);
 /// `None` where the decoder reads no `use_amvd`.
-pub(super) fn compound_use_amvd_selector(
+pub fn compound_use_amvd_selector(
     enable_adaptive_mvd: bool,
     y_mode: CompoundMode,
     use_optflow: bool,
@@ -1481,24 +1478,24 @@ fn read_compound_jmvd_scale_mode_syntax(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CompoundBlendInput {
-    pub(super) use_optflow: bool,
-    pub(super) joint_amvd: bool,
-    pub(super) switchable_refinemv_on: bool,
-    pub(super) n4w: usize,
-    pub(super) n4h: usize,
-    pub(super) block_size_index: usize,
-    pub(super) comp_group_idx_ctx: usize,
+pub struct CompoundBlendInput {
+    pub use_optflow: bool,
+    pub joint_amvd: bool,
+    pub switchable_refinemv_on: bool,
+    pub n4w: usize,
+    pub n4h: usize,
+    pub block_size_index: usize,
+    pub comp_group_idx_ctx: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CompoundBlendToolConfig {
+pub struct CompoundBlendToolConfig {
     pub(super) masked_enabled: bool,
     pub(super) implicit_mask: bool,
 }
 
 impl CompoundBlendToolConfig {
-    pub(super) fn from_sequence(sequence: &SequenceHeader) -> Self {
+    pub fn from_sequence(sequence: &SequenceHeader) -> Self {
         Self {
             masked_enabled: sequence
                 .inter
@@ -1513,15 +1510,15 @@ impl CompoundBlendToolConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CompoundCwpInput {
-    pub(super) y_mode: CompoundMode,
-    pub(super) jmvd_scale_mode: u8,
-    pub(super) use_optflow: bool,
-    pub(super) use_refinemv: bool,
-    pub(super) motion_simple: bool,
-    pub(super) ref_frame0: i8,
-    pub(super) ref_frame1: i8,
-    pub(super) blend: mc::CompoundBlend,
+pub struct CompoundCwpInput {
+    pub y_mode: CompoundMode,
+    pub jmvd_scale_mode: u8,
+    pub use_optflow: bool,
+    pub use_refinemv: bool,
+    pub motion_simple: bool,
+    pub ref_frame0: i8,
+    pub ref_frame1: i8,
+    pub blend: mc::CompoundBlend,
 }
 
 #[derive(Clone, Copy)]
@@ -1571,7 +1568,7 @@ fn read_compound_blend_syntax(
 }
 
 /// Whether `read_compound_type` (§ 5.20.7.16) reads `comp_group_idx`.
-pub(super) const fn compound_reads_group_idx(
+pub const fn compound_reads_group_idx(
     tools: CompoundBlendToolConfig,
     input: CompoundBlendInput,
 ) -> bool {
@@ -1592,14 +1589,14 @@ enum MaskedCompoundType {
     DiffWeighted,
 }
 
-pub(super) fn wedge_bits(block_size_index: usize) -> u8 {
+pub fn wedge_bits(block_size_index: usize) -> u8 {
     const WEDGE_BITS: [u8; 29] = [
         0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 4, 4,
     ];
     WEDGE_BITS.get(block_size_index).copied().unwrap_or(0)
 }
 
-pub(super) const CWP_WEIGHTING_FACTOR: [[i16; 5]; 2] = [[8, 12, 4, 10, 6], [8, 12, 4, 20, -4]];
+pub const CWP_WEIGHTING_FACTOR: [[i16; 5]; 2] = [[8, 12, 4, 10, 6], [8, 12, 4, 20, -4]];
 
 fn read_compound_cwp_syntax(
     cdfs: &mut TileCdfSubset,
@@ -1629,7 +1626,7 @@ fn read_compound_cwp_syntax(
         .average_with_cwp_weight(CWP_WEIGHTING_FACTOR[usize::from(same_side)][coding_idx]))
 }
 
-pub(super) fn compound_cwp_signal_allowed(cwp_enabled: bool, input: CompoundCwpInput) -> bool {
+pub fn compound_cwp_signal_allowed(cwp_enabled: bool, input: CompoundCwpInput) -> bool {
     cwp_enabled
         && !input.use_optflow
         && !input.use_refinemv
@@ -1643,7 +1640,7 @@ const fn compound_cwp_mode_allowed(y_mode: CompoundMode, jmvd_scale_mode: u8) ->
         || matches!(y_mode, CompoundMode::JointNew) && jmvd_scale_mode == 0
 }
 
-pub(super) fn compound_cwp_same_side(
+pub fn compound_cwp_same_side(
     facts: &FrameRefFacts,
     ref_frame0: i8,
     ref_frame1: i8,

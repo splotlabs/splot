@@ -62,7 +62,7 @@ const IDTX_SIGN_ROW_LEN: usize = 3;
 /// [`CoeffLevelRows::base_row`] and [`CoeffLevelRows::br_row`]; their selector
 /// variants only address rows in tests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoeffCdfSelector {
+pub enum CoeffCdfSelector {
     #[cfg(test)]
     Base {
         tx_size: usize,
@@ -135,7 +135,7 @@ cdf_rows! {
     /// The rows start from the `Default_*_Cdf` rows of coefficient CDF q
     /// context `q`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct CoeffCdfRows[CoeffCdfElement](q: CoeffCdfQContext) {
+    pub struct CoeffCdfRows[CoeffCdfElement](q: CoeffCdfQContext) {
         txb_skip[PLANE_TYPES][TX_SIZE_CONTEXTS][TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_TXB_SKIP_CDF[q.index()],
         v_txb_skip[V_TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_V_TXB_SKIP_CDF[q.index()],
         eob_extra: CDF_ROW_LEN = DEFAULT_EOB_EXTRA_CDF[q.index()],
@@ -168,14 +168,14 @@ cdf_rows! {
 }
 
 /// The CDF row of a derived non-EOB base context.
-pub(crate) enum CoeffBaseRow<'a> {
+pub enum CoeffBaseRow<'a> {
     Base(&'a mut [u16; COEFF_BASE_ROW_LEN]),
     Lf(&'a mut [u16; COEFF_BASE_LF_ROW_LEN]),
 }
 
 /// The coefficient rows and one checked transform-size context, borrowed
 /// once per block so the per-coefficient reads index them directly.
-pub(crate) struct CoeffLevelRows<'a> {
+pub struct CoeffLevelRows<'a> {
     pub(crate) cdf: &'a mut CoeffCdfRows,
     pub(crate) tx_size: usize,
 }
@@ -221,7 +221,7 @@ impl<'a> CoeffLevelRows<'a> {
     /// Typed row of a derived base selection, so hot reads skip the
     /// selector dispatch and the row-length dispatch.
     #[inline]
-    pub(crate) fn base_row(
+    pub fn base_row(
         self,
         selection: CoeffBaseSelection,
         tcq_ctx: usize,
@@ -251,7 +251,7 @@ impl<'a> CoeffLevelRows<'a> {
 
     /// Typed base-range row for `plane` and `is_lf`.
     #[inline]
-    pub(crate) fn br_row(
+    pub fn br_row(
         self,
         plane: usize,
         is_lf: bool,
@@ -271,7 +271,7 @@ impl<'a> CoeffLevelRows<'a> {
 impl CoeffCdfRows {
     /// [`CoeffLevelRows::base_row`] of transform-size context `tx_size`.
     #[inline]
-    pub(crate) fn base_row(
+    pub fn base_row(
         &mut self,
         selection: CoeffBaseSelection,
         tx_size: usize,
@@ -283,7 +283,7 @@ impl CoeffCdfRows {
     /// [`CoeffLevelRows::br_row`]; base-range rows do not depend on the
     /// transform size.
     #[inline]
-    pub(crate) fn br_row(
+    pub fn br_row(
         &mut self,
         plane: usize,
         is_lf: bool,
@@ -303,10 +303,7 @@ impl CoeffCdfRows {
     }
 
     #[inline]
-    pub(crate) fn row_mut(
-        &mut self,
-        selector: CoeffCdfSelector,
-    ) -> Result<&mut [u16], TileCdfError> {
+    pub fn row_mut(&mut self, selector: CoeffCdfSelector) -> Result<&mut [u16], TileCdfError> {
         match selector {
             #[cfg(test)]
             CoeffCdfSelector::Base {

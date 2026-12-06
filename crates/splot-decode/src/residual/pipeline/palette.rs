@@ -327,7 +327,7 @@ static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE]
     contexts
 };
 
-pub(crate) fn palette_color_index_context(
+pub fn palette_color_index_context(
     color_map: &[u8],
     stride: usize,
     row: usize,

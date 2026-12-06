@@ -6,10 +6,10 @@
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) mod block_context;
+pub mod block_context;
 
 /// The frame `SbSize` in 4x4 units (§ 5.18.2): intra frames cap 256x256 at 128x128.
-pub(crate) const fn frame_superblock_h4(
+pub const fn frame_superblock_h4(
     seq_sb_size: splot_core::headers::sequence::SuperblockSize,
     frame_is_intra: bool,
 ) -> usize {
@@ -61,7 +61,7 @@ pub(crate) fn local_grid_index(
 /// later superblock row reads as unpublished. A row older than the window is a
 /// decoder defect: the access fails and [`SbRowWindow::violated`] stays set.
 #[derive(Debug, Default)]
-pub(crate) struct SbRowWindow {
+pub struct SbRowWindow {
     rows: usize,
     sb_h4_log2: u32,
     windowed: bool,
@@ -70,7 +70,7 @@ pub(crate) struct SbRowWindow {
 }
 
 /// Mode-info rows above the current superblock row that [`SbRowWindow`] keeps.
-pub(crate) const SB_ROW_WINDOW_ABOVE_ROWS: usize = 4;
+pub const SB_ROW_WINDOW_ABOVE_ROWS: usize = 4;
 
 /// An access to a row the window has already reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,9 +133,9 @@ impl Eq for SbRowWindow {}
 
 impl SbRowWindow {
     /// A superblock height that spans any tile, so no row is ever reused.
-    pub(crate) const WHOLE_TILE_SB_H4: usize = 1 << (usize::BITS - 2);
+    pub const WHOLE_TILE_SB_H4: usize = 1 << (usize::BITS - 2);
 
-    pub(crate) fn new(rows: usize, sb_h4: usize) -> Self {
+    pub fn new(rows: usize, sb_h4: usize) -> Self {
         let sb_h4 = sb_h4.max(1).next_power_of_two();
         Self {
             rows,

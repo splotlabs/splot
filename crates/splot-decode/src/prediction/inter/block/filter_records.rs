@@ -13,7 +13,7 @@ use crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
 
 /// One inter leaf's deblock and tx-skip geometry, which the parse queues and
 /// the in-order resolve expands, so the record building leaves the parse.
-pub(super) struct InterDeblockLeaf {
+pub struct InterDeblockLeaf {
     row: u16,
     col: u16,
     size: BlockSize,
@@ -26,7 +26,7 @@ pub(super) struct InterDeblockLeaf {
 }
 
 impl InterDeblockLeaf {
-    pub(super) fn new(
+    pub fn new(
         frontier: &DecodeBlockFrontier,
         residual: Option<&InterResidual>,
         sub_pu_size: Option<crate::filters::deblock::DeblockSubPuSize>,
@@ -187,7 +187,7 @@ impl TileFilterRecords {
 }
 
 impl InterDeblockLeaf {
-    pub(super) fn record_into(
+    pub fn record_into(
         &self,
         deblock_blocks: &mut Vec<crate::filters::deblock::DeblockBlock>,
         chroma_deblock_blocks: &mut crate::filters::deblock::ChromaDeblockRecords,

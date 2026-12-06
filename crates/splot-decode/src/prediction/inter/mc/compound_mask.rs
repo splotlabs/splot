@@ -296,7 +296,7 @@ fn blend_plane<T: ReconSample>(
     Ok(())
 }
 
-const fn unsupported<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
+pub const fn unsupported<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
     ReconError::SampleTypeUnsupportedBitDepth {
         sample_type: T::TYPE_NAME,
         bit_depth,

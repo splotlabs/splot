@@ -13,15 +13,15 @@ const MI_SIZE: usize = 4;
 /// `u8::from(bool)`, so this cannot collide with a written 0 or 1.
 const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
 
-pub(crate) mod intrabc_mv_valid;
-pub(crate) mod intrabc_records;
-pub(crate) mod intrabc_ref_mv_stack;
-pub(crate) mod recon;
-pub(crate) mod tx_records;
+pub mod intrabc_mv_valid;
+pub mod intrabc_records;
+pub mod intrabc_ref_mv_stack;
+pub mod recon;
+pub mod tx_records;
 
 pub(crate) use self::recon::chroma_transform_deblock_block;
 
-pub(crate) fn recon_final_filter_sink<T: splot_recon::ReconSample>(
+pub fn recon_final_filter_sink<T: splot_recon::ReconSample>(
     workspace: splot_recon::CurrentFrameWorkspace<T>,
     luma_width: usize,
     luma_height: usize,
@@ -29,16 +29,16 @@ pub(crate) fn recon_final_filter_sink<T: splot_recon::ReconSample>(
 ) -> recon::WienerNsLrReconSink<T> {
     recon::WienerNsLrReconSink::for_final_filtering(workspace, luma_width, luma_height, bit_depth)
 }
-pub(crate) use self::tx_records::WienerNsLrTxSkipTransformRecord;
+pub use self::tx_records::WienerNsLrTxSkipTransformRecord;
 
 #[derive(Clone, Copy)]
-pub(crate) struct FilterRecordNeeds {
+pub struct FilterRecordNeeds {
     pub(crate) deblock: bool,
     pub(crate) tx_skip: bool,
 }
 
 impl FilterRecordNeeds {
-    pub(crate) const ALL: Self = Self {
+    pub const ALL: Self = Self {
         deblock: true,
         tx_skip: true,
     };
@@ -105,30 +105,30 @@ fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct FrameFilterRecords {
-    pub(crate) deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
-    pub(crate) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
+pub struct FrameFilterRecords {
+    pub deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
+    pub chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
     /// Whether any luma / chroma deblock block carries `sub_pu_size.is_some()`.
-    pub(crate) has_deblock_sub_pu: [bool; 2],
-    pub(crate) tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
-    pub(crate) lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
-    pub(crate) lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
+    pub has_deblock_sub_pu: [bool; 2],
+    pub tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
+    pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
+    pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
     /// The per-stripe lists the filter phase borrows and hands back.
-    pub(crate) stripes: FilterStripeLists,
+    pub stripes: FilterStripeLists,
     /// The deblock grid vectors, borrowed and handed back the same way.
-    pub(crate) deblock_grids: crate::filters::deblock::DeblockGridStorage,
+    pub deblock_grids: crate::filters::deblock::DeblockGridStorage,
     /// The decode's reusable storage, which the next frame's workspace is taken
     /// from and returns to.
-    pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
-    pub(crate) cdef_grid_values: Vec<u8>,
-    pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
-    pub(crate) tx_skip_grid_values: Vec<u8>,
-    pub(crate) cdef_skip_grid_values: Vec<u8>,
-    pub(crate) lossless_cells: [Vec<bool>; 2],
+    pub buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
+    pub cdef_grid_values: Vec<u8>,
+    pub cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
+    pub tx_skip_grid_values: Vec<u8>,
+    pub cdef_skip_grid_values: Vec<u8>,
+    pub lossless_cells: [Vec<bool>; 2],
     /// Spent stripe input windows, for the next filter phase to fill.
-    pub(crate) filter_windows: Vec<splot_recon::RetiredFramePlanes>,
+    pub filter_windows: Vec<splot_recon::RetiredFramePlanes>,
     /// The frame's `BruModes`, `None` when `use_bru == 0`.
-    pub(crate) bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
+    pub bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
 }
 
 /// The per-stripe lists one frame's filter phase works through.
@@ -137,7 +137,7 @@ pub(crate) struct FrameFilterRecords {
 /// finishes, so they ride the same channel to the decoder's scratch and a
 /// steady-state frame opens its filter setup without allocating.
 #[derive(Default)]
-pub(crate) struct FilterStripeLists {
+pub struct FilterStripeLists {
     pub(crate) ranges: Vec<(usize, usize)>,
     pub(crate) lifecycles: Vec<recon::StripeLifecycle>,
 }
@@ -255,14 +255,14 @@ pub(crate) struct WienerNsLrTxSkipLookup {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WienerNsLrTxSkipGrid {
+pub struct WienerNsLrTxSkipGrid {
     rows: usize,
     cols: usize,
     values: Vec<u8>,
 }
 
 impl WienerNsLrTxSkipGrid {
-    pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> {
+    pub fn new(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> {
         let expected = wienerns_lr_tx_skip_grid_len(rows, cols)?;
         if values.len() != expected {
             return Err(ReconError::BufferLengthMismatch {
@@ -291,7 +291,7 @@ impl WienerNsLrTxSkipGrid {
     }
 
     /// Row `row` from column `col` to its end, checked to hold `len` values.
-    pub(crate) fn run(&self, row: usize, col: usize, len: usize) -> ReconResult<&[u8]> {
+    pub fn run(&self, row: usize, col: usize, len: usize) -> ReconResult<&[u8]> {
         col.checked_add(len)
             .filter(|&end| row < self.rows && end <= self.cols)
             .and_then(|_| {
@@ -303,7 +303,7 @@ impl WienerNsLrTxSkipGrid {
             })
     }
 
-    pub(crate) fn into_values(self) -> Vec<u8> {
+    pub fn into_values(self) -> Vec<u8> {
         self.values
     }
 }
@@ -356,7 +356,7 @@ pub(crate) fn derive_cdef_skip_grid(
     })
 }
 
-pub(crate) fn derive_wienerns_lr_tx_skip_grid_reusing(
+pub fn derive_wienerns_lr_tx_skip_grid_reusing(
     rows: usize,
     cols: usize,
     records: &[WienerNsLrTxSkipTransformRecord],
@@ -535,7 +535,7 @@ fn wienerns_lr_tx_skip_record_span(
     Ok((start, end_row, width))
 }
 
-pub(crate) fn wienerns_lr_source_block_bounds(
+pub fn wienerns_lr_source_block_bounds(
     block: &crate::bitstream::tile_payload::WienerNsLrSourceBlock,
     subsampling_x: u8,
     subsampling_y: u8,

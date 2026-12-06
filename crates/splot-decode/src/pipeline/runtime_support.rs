@@ -74,7 +74,7 @@ fn malformed_tile_boundary_reason(malformed: FrameCandidateTileMalformed) -> &'s
     }
 }
 
-pub(crate) fn ensure_runtime_limits(
+pub fn ensure_runtime_limits(
     limits: crate::DecodeLimits,
     width: u32,
     height: u32,
@@ -101,7 +101,7 @@ pub(crate) fn ensure_runtime_limits(
     Ok(())
 }
 
-pub(crate) fn unsupported_with_spec(
+pub fn unsupported_with_spec(
     reason: &'static str,
     byte_offset: Option<ByteOffset>,
     message: &'static str,
@@ -117,7 +117,7 @@ pub(crate) fn unsupported_with_spec(
     }
 }
 
-pub(crate) fn unsupported(
+pub fn unsupported(
     reason: &'static str,
     byte_offset: Option<ByteOffset>,
     message: &'static str,
@@ -125,7 +125,7 @@ pub(crate) fn unsupported(
     unsupported_with_spec(reason, byte_offset, message, SPEC_SECTION)
 }
 
-pub(crate) fn unsupported_at(
+pub fn unsupported_at(
     reason: &'static str,
     byte_offset: ByteOffset,
     message: &'static str,
@@ -133,7 +133,7 @@ pub(crate) fn unsupported_at(
     unsupported(reason, Some(byte_offset), message)
 }
 
-pub(crate) fn unsupported_feature_at(
+pub fn unsupported_feature_at(
     reason: &'static str,
     byte_offset: ByteOffset,
     message: &'static str,
@@ -142,7 +142,7 @@ pub(crate) fn unsupported_feature_at(
     unsupported_with_spec(reason, Some(byte_offset), message, spec_section)
 }
 
-pub(crate) fn malformed_tile_payload(
+pub fn malformed_tile_payload(
     byte_offset: ByteOffset,
     spec_section: &'static str,
     error: impl core::fmt::Display,

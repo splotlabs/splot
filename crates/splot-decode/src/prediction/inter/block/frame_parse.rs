@@ -22,7 +22,7 @@ mod scheduled_frame;
 
 /// One inter frame after its entropy pass, owned so its reconstruction can run
 /// after the driver has moved on to the next frame's parse.
-pub(crate) struct InterFrameParse {
+pub struct InterFrameParse {
     unit_count: usize,
     records: crate::filters::wienerns_lr::FrameFilterRecords,
     /// The end-of-walk CDF subset published to the canonical `PipelineFrame`.
@@ -37,7 +37,7 @@ pub(crate) struct InterFrameParse {
 }
 
 /// Resumable entropy state; input bytes are passed per parse step.
-pub(crate) struct InterFrameParser {
+pub struct InterFrameParser {
     parser: Option<Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>>,
     single_parsed: Option<tile::ParsedTile>,
     setup: super::InterParseSetup,
@@ -53,7 +53,7 @@ pub(crate) struct InterFrameParser {
 }
 
 impl InterFrameParser {
-    pub(crate) const fn new(setup: super::InterParseSetup, tiles: usize) -> Self {
+    pub const fn new(setup: super::InterParseSetup, tiles: usize) -> Self {
         Self {
             parser: None,
             single_parsed: None,
@@ -479,7 +479,7 @@ impl InterFrameParse {
 
 /// The frame-level filter inputs a scheduled walk keeps until its § 8.2 pass
 /// has settled the grids they are built from.
-pub(crate) struct PendingFilterAttach<T: ReconSample> {
+pub struct PendingFilterAttach<T: ReconSample> {
     info: splot_recon::DecodedFrameInfo,
     plane_sizes: [Option<splot_recon::PlaneSize>; 3],
     filter_sink_setup: crate::pipeline::frame_engine::finish::FilterSinkSetup,

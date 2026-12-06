@@ -42,7 +42,7 @@ impl FrameCdfSubset {
     /// Sets `self` to the saved CDFs at the end of a frame that started from
     /// `frame`: each tile's final CDFs folded under its save policy in tile
     /// order, then the frame-end count scaling (§ 7.23).
-    pub(crate) fn fold_frame_end<'a>(
+    pub fn fold_frame_end<'a>(
         &mut self,
         frame: &Self,
         tiles: impl IntoIterator<Item = (u32, &'a TileCdfSubset, TileCdfSavePolicy)>,

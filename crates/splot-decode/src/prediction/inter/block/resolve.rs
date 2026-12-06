@@ -226,7 +226,7 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
     Ok(())
 }
 
-pub(super) fn effective_intrabc_sb_h4(sb_h4: usize, frame_is_intra: bool) -> usize {
+pub fn effective_intrabc_sb_h4(sb_h4: usize, frame_is_intra: bool) -> usize {
     if frame_is_intra { sb_h4.min(32) } else { sb_h4 }
 }
 
@@ -385,7 +385,7 @@ fn resolve_pending_intrabc(
 /// Drops the warp model a warp block of a `force_integer_mv` frame predicts
 /// with: it keeps the stored model but predicts by translation (`useWarp = 0`,
 /// § 7.13.3.14). The encoder facade predicts through it too.
-pub(super) fn predict_by_translation_under_integer_mv(
+pub fn predict_by_translation_under_integer_mv(
     syntax: &InterBlockSyntax,
     core: &FrameHeaderCore,
     resolved: &mut ResolvedInterBlock,
@@ -397,18 +397,18 @@ pub(super) fn predict_by_translation_under_integer_mv(
 
 /// Per-leaf § 5.20.7 inter syntax that § 7.12 resolution and the neighbour
 /// flags read; the leaf's [`InterBlock`] holds the rest.
-pub(super) struct InterBlockSyntax {
-    pub(super) motion: InterMotionSyntax,
-    pub(super) interp: ReconInterpolationFilter,
-    pub(super) precision: BlockPrecisionRecord,
-    pub(super) skip: bool,
-    pub(super) use_amvd: bool,
-    pub(super) tip_size_16x16: bool,
-    pub(super) blend: mc::CompoundBlend,
+pub struct InterBlockSyntax {
+    pub motion: InterMotionSyntax,
+    pub interp: ReconInterpolationFilter,
+    pub precision: BlockPrecisionRecord,
+    pub skip: bool,
+    pub use_amvd: bool,
+    pub tip_size_16x16: bool,
+    pub blend: mc::CompoundBlend,
 }
 
 /// Mode-dependent half of [`InterBlockSyntax`].
-pub(super) enum InterMotionSyntax {
+pub enum InterMotionSyntax {
     Single(SingleMotionSyntax),
     Warp(WarpMotionSyntax),
     Compound(CompoundMotionSyntax),
@@ -418,27 +418,27 @@ pub(super) enum InterMotionSyntax {
 }
 
 /// § 5.20.7.11 single-reference and § 5.20.7.16 TIP syntax.
-pub(super) struct SingleMotionSyntax {
-    pub(super) mode: u8,
-    pub(super) tip_ref: bool,
-    pub(super) ref_mv_idx: u8,
-    pub(super) mvd: MotionVector,
-    pub(super) use_temporal_first: bool,
+pub struct SingleMotionSyntax {
+    pub mode: u8,
+    pub tip_ref: bool,
+    pub ref_mv_idx: u8,
+    pub mvd: MotionVector,
+    pub use_temporal_first: bool,
 }
 
 /// § 5.20.7.13 warp-mode syntax.
-pub(super) struct WarpMotionSyntax {
-    pub(super) source: WarpModelSource,
-    pub(super) ref_mv_idx: u8,
-    pub(super) ref_warp_idx: u8,
-    pub(super) mvd: Option<MotionVector>,
-    pub(super) extend_delta: (i32, i32),
-    pub(super) derive_wrl: bool,
-    pub(super) use_temporal_first: bool,
+pub struct WarpMotionSyntax {
+    pub source: WarpModelSource,
+    pub ref_mv_idx: u8,
+    pub ref_warp_idx: u8,
+    pub mvd: Option<MotionVector>,
+    pub extend_delta: (i32, i32),
+    pub derive_wrl: bool,
+    pub use_temporal_first: bool,
 }
 
 /// Which § 7.13.3 derivation builds the block's warp model.
-pub(super) enum WarpModelSource {
+pub enum WarpModelSource {
     /// § 7.13.3.23 least squares over the § 7.12.3 warp samples.
     LocalSamples,
     /// § 7.13.3.24 extension of the DRL candidate's neighbour model.
@@ -461,55 +461,55 @@ impl WarpModelSource {
 
 /// § 5.20.7.13 `warp_delta` parameter deltas for model indices 2 through 5.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct WarpDeltaSyntax {
-    pub(super) deltas: Option<[i32; 4]>,
-    pub(super) six_param: bool,
+pub struct WarpDeltaSyntax {
+    pub deltas: Option<[i32; 4]>,
+    pub six_param: bool,
 }
 
 /// § 7.12.2.4 joint-MVD projection distances and base list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CompoundJointMvProjection {
-    pub(super) base_list: u8,
+pub struct CompoundJointMvProjection {
+    pub base_list: u8,
     pub(super) first_dist: i32,
     pub(super) second_dist: i32,
 }
 
 /// § 5.20.7.6 compound and § 5.20.7.10 skip-mode syntax.
 #[derive(Clone, Copy)]
-pub(super) struct CompoundMotionSyntax {
-    pub(super) y_mode: CompoundMode,
-    pub(super) ref_frame1: i8,
-    pub(super) skip_mode: bool,
-    pub(super) use_optflow: bool,
-    pub(super) local_warp: bool,
-    pub(super) ref_mv_idx: u8,
-    pub(super) independent_idx: Option<[u8; 2]>,
-    pub(super) mvd: [MotionVector; 2],
-    pub(super) joint: Option<CompoundJointMvProjection>,
-    pub(super) jmvd_scale_mode: u8,
+pub struct CompoundMotionSyntax {
+    pub y_mode: CompoundMode,
+    pub ref_frame1: i8,
+    pub skip_mode: bool,
+    pub use_optflow: bool,
+    pub local_warp: bool,
+    pub ref_mv_idx: u8,
+    pub independent_idx: Option<[u8; 2]>,
+    pub mvd: [MotionVector; 2],
+    pub joint: Option<CompoundJointMvProjection>,
+    pub jmvd_scale_mode: u8,
     /// Whether the paired stack admits a temporal candidate: § 7.12.2 allows one
     /// when the two references differ **or** the block is skip mode. Skip mode is
     /// the reason this is not simply `ref_frame0 != ref_frame1`.
-    pub(super) temporal_allowed: bool,
+    pub temporal_allowed: bool,
     /// Per-list temporal-first priority for the second-DRL stacks. Those are two
     /// independent single-reference stacks, so each takes the single-reference
     /// condition on its own reference; `temporal_allowed` is a question about a
     /// compound pair and does not apply here.
-    pub(super) temporal_first: [bool; 2],
-    pub(super) use_refinemv: bool,
-    pub(super) refinemv_switchable: bool,
+    pub temporal_first: [bool; 2],
+    pub use_refinemv: bool,
+    pub refinemv_switchable: bool,
 }
 
 /// § 7.12 resolution output consumed by the reconstruction command.
-pub(super) struct ResolvedInterBlock {
-    pub(super) mv: [MotionVector; 2],
-    pub(super) warp_params: [Option<[i32; 6]>; 2],
-    pub(super) blend: mc::CompoundBlend,
+pub struct ResolvedInterBlock {
+    pub mv: [MotionVector; 2],
+    pub warp_params: [Option<[i32; 6]>; 2],
+    pub blend: mc::CompoundBlend,
 }
 
 /// Mutable state the § 7.12 resolution chain owns, plus the frame-level facts
 /// its derivations read.
-pub(super) struct MvResolutionState<'a> {
+pub struct MvResolutionState<'a> {
     #[cfg(feature = "block-evidence")]
     pub(super) evidence: Option<BlockEvidenceTile<'a>>,
     pub(super) grid: &'a mut NeighbourMvGrid,
@@ -529,7 +529,44 @@ pub(super) struct MvResolutionState<'a> {
     pub(super) mi_cols: usize,
 }
 
-impl MvResolutionState<'_> {
+impl<'a> MvResolutionState<'a> {
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    pub fn new(
+        grid: &'a mut NeighbourMvGrid,
+        ref_mv_bank: &'a mut Option<RefMvBank>,
+        warp_param_bank: &'a mut WarpParamBank,
+        core: &'a FrameHeaderCore,
+        temporal: Option<&'a TemporalMvView<'a>>,
+        order_hints: OrderHintMvContext<'a>,
+        drl_reorder: DrlReorder,
+        max_drl_bits_minus_1: u32,
+        frame_precision: u8,
+        tile_offset: ByteOffset,
+        sb_h4: usize,
+        mi_rows: usize,
+        mi_cols: usize,
+    ) -> Self {
+        Self {
+            #[cfg(feature = "block-evidence")]
+            evidence: None,
+            grid,
+            ref_mv_bank,
+            warp_param_bank,
+            ibc_local: None,
+            core,
+            temporal,
+            order_hints,
+            drl_reorder,
+            max_drl_bits_minus_1,
+            frame_precision,
+            tile_offset,
+            sb_h4,
+            mi_rows,
+            mi_cols,
+        }
+    }
+
     fn bank(&self) -> Option<(&RefMvBank, usize)> {
         self.ref_mv_bank
             .as_ref()
@@ -540,7 +577,7 @@ impl MvResolutionState<'_> {
 impl InterBlockSyntax {
     /// Flag-plane record for this leaf. Symbol decode of later leaves reads
     /// only this half, so the parse side publishes it before resolution runs.
-    pub(super) fn flag_syntax(&self, ref_frame0: i8) -> NeighbourFlagSyntax {
+    pub fn flag_syntax(&self, ref_frame0: i8) -> NeighbourFlagSyntax {
         let (ref_frame1, newmv, skip_mode, motion_mode) = match &self.motion {
             InterMotionSyntax::Single(single) => (
                 None,
@@ -587,7 +624,7 @@ impl CompoundMotionSyntax {
 
 /// Resolves one parsed inter leaf: § 7.12 stack, warp models, motion-plane
 /// publication and bank maintenance, in the fused walk's order.
-pub(super) fn resolve_inter_block(
+pub fn resolve_inter_block(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
     leaf: u32,
@@ -700,7 +737,7 @@ fn resolve_bru(
 
 impl ResolvedInterBlock {
     /// Writes this motion into the leaf's parsed `block`.
-    pub(super) const fn apply(&self, block: &mut InterBlock) {
+    pub const fn apply(&self, block: &mut InterBlock) {
         [block.mv, block.mv1] = self.mv;
         block.warp_params = self.warp_params;
         block.compound_blend = self.blend;
@@ -714,7 +751,7 @@ impl ResolvedInterBlock {
     reason = "keeps the resolve path of the parent with the facade as second caller"
 )]
 #[inline(always)]
-pub(super) fn resolve_single(
+pub fn resolve_single(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
     single: &SingleMotionSyntax,
@@ -769,7 +806,7 @@ pub(super) fn resolve_single(
 
 /// The § 7.12 stack of a single-reference block.
 #[inline]
-pub(super) fn single_mv_stack(
+pub fn single_mv_stack(
     block: &MvBlockContext,
     tip_ref: bool,
     use_temporal_first: bool,
@@ -799,7 +836,7 @@ pub(super) fn single_mv_stack(
 
 /// The motion vector `single` codes over `stack`.
 #[inline]
-pub(super) fn single_mode_mv(
+pub fn single_mode_mv(
     single: &SingleMotionSyntax,
     stack: &MvStack,
     (precision, use_amvd): (BlockPrecisionRecord, bool),
@@ -842,7 +879,8 @@ fn resolve_warp(
 
 /// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank
 /// update; the encoder facade calls it too.
-pub(super) fn warp_motion(
+#[inline]
+pub fn warp_motion(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
     warp: &WarpMotionSyntax,
@@ -983,7 +1021,7 @@ fn resolve_compound(
     reason = "keeps the resolve path of the parent with the facade as second caller"
 )]
 #[inline(always)]
-pub(super) fn compound_motion(
+pub fn compound_motion(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
     compound: &CompoundMotionSyntax,
@@ -1111,7 +1149,7 @@ fn single_list_stack(
 /// `syntaxes`, compound blocks at one position with one reference pair
 /// that differ in DRL indices, from one paired stack and one stack per list
 /// instead of one per block; `None` for any other block.
-pub(super) fn near_near_mvs(
+pub fn near_near_mvs(
     block: &MvBlockContext,
     syntaxes: &[([usize; 2], InterBlockSyntax)],
     state: &MvResolutionState<'_>,

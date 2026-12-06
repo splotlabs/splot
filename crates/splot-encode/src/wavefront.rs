@@ -17,7 +17,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use splot_decode::encoder_syntax::SuperblockEdge;
+use crate::encoder_syntax::SuperblockEdge;
 use splot_parallel::WorkerPool;
 use splot_parallel::prelude::Scope;
 

@@ -39,7 +39,7 @@ pub(crate) mod frame_tasks;
 pub(crate) use frame_tasks::DecoderRowScheduler;
 use frame_tasks::SplitSample;
 pub(crate) mod atlas;
-pub(crate) mod inflight;
+pub mod inflight;
 pub(crate) mod output_effects;
 mod output_schedule;
 mod runtime_support;
@@ -48,14 +48,14 @@ mod tile_plan;
 mod xlayer_state;
 
 use frame_lifecycle::*;
-pub(crate) use frame_lifecycle::{
+pub use frame_lifecycle::{
     ActiveFilmGrain, PipelineDecodedFrame, PipelineFrame, PipelineFrameRate, deblock_quant_deltas,
     derive_visible_luma_rect, effective_allow_screen_content_tools, frame_ref_update_from_core,
     is_key_or_switch, parse_frame_core, parse_frame_core_with_reference, parse_sequence,
 };
 use output_effects::{FrameOutputEffects, OutputEffectState};
 use output_schedule::*;
-pub(crate) use runtime_support::{
+pub use runtime_support::{
     ensure_runtime_limits, malformed_tile_payload, unsupported, unsupported_at,
     unsupported_feature_at, unsupported_with_spec,
 };
@@ -2455,9 +2455,9 @@ fn decode_frames_in_order(
     Ok(())
 }
 
-pub(crate) mod frame_engine;
-pub(crate) mod general_intra;
-pub(crate) mod reconstruct;
+pub mod frame_engine;
+pub mod general_intra;
+pub mod reconstruct;
 
 #[cfg(test)]
 mod general_intra_d135_tests;

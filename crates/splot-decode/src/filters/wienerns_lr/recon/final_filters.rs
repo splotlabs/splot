@@ -370,7 +370,7 @@ pub(crate) fn lr_source_blocks_by_plane(
     (blocks, [y_end, u_end])
 }
 
-pub(crate) fn clipped_lr_source_block(
+pub fn clipped_lr_source_block(
     block: &WienerNsLrSourceBlock,
     plane_width: usize,
     plane_height: usize,
@@ -417,7 +417,7 @@ struct ChromaLrPlane<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> ChromaLrPlane<'a, T> {
-    fn new(
+    pub fn new(
         plane_id: PlaneId,
         active: bool,
         plane: Option<&LrPlaneParams>,
@@ -711,7 +711,7 @@ struct LrWindowGeometry {
 
 impl LrWindowGeometry {
     #[expect(clippy::too_many_arguments)]
-    fn new<T: ReconSample>(
+    pub fn new<T: ReconSample>(
         plane: PlaneId,
         curr_plane: FramePlane<'_, T>,
         cdef_plane: &StripePlane<T>,
@@ -870,7 +870,7 @@ struct LrSourceRows<'a, T> {
 
 impl<'a, T: ReconSample> LrSourceRows<'a, T> {
     #[expect(clippy::too_many_arguments)]
-    fn resolve(
+    pub fn resolve(
         scratch: &'a mut Vec<T>,
         plane: PlaneId,
         curr_plane: FramePlane<'a, T>,

@@ -435,12 +435,12 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
 /// post-CDEF frame as its own stripe border.
 #[test]
 fn candidates_restore_like_the_full_chain() {
-    use splot_core::headers::frame::{
-        CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs, WienerNsFrameFilterClass,
-    };
-    use splot_decode::encoder_syntax::{
+    use crate::encoder_syntax::{
         EncoderReferences, FilterRecorder, IntraTileSyntax, Ist, TransformBlock, TxType,
         cdef_unit_grid,
+    };
+    use splot_core::headers::frame::{
+        CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs, WienerNsFrameFilterClass,
     };
 
     let (width, height) = (128usize, 128usize);

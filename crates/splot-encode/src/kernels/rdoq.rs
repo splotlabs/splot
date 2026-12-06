@@ -26,10 +26,10 @@
 //! delta plus the rate delta of the level's own symbols in the writer's
 //! contexts, among the moves after which the facade rule holds.
 
-use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, TxType, type_scan,
 };
+use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_recon::{BitDepth, dequant_coefficient, qm_weighted_quantizer};
 
 use super::{EncoderKernels, KernelBuffer, KernelError, Quantizer};

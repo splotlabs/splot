@@ -22,7 +22,7 @@ use crate::prediction::inter::{self, InterReferenceState};
 use crate::{DecodeOptions, DecodePlannedObu, Result};
 
 pub(crate) mod finish;
-pub(crate) mod intra;
+pub mod intra;
 
 use self::finish::FrameWalk;
 

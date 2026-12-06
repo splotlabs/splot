@@ -43,7 +43,7 @@ pub(crate) fn tile_span(starts: Option<&[u32]>, pos: usize, frame_end: usize) ->
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CdefFrameParams {
+pub struct CdefFrameParams {
     pub(crate) y_pri: i32,
     pub(crate) y_sec: i32,
     pub(crate) uv_pri: i32,
@@ -74,22 +74,22 @@ pub(crate) fn cdef_frame_strengths(
     Some(())
 }
 
-pub(crate) const CDEF_UNIT_UNSET: u8 = u8::MAX;
+pub const CDEF_UNIT_UNSET: u8 = u8::MAX;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CdefUnitGrid {
+pub struct CdefUnitGrid {
     rows: usize,
     cols: usize,
     values: Vec<u8>,
 }
 
 impl CdefUnitGrid {
-    pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> {
+    pub fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         Ok(Self { rows, cols, values })
     }
 
-    pub(crate) fn into_values(self) -> Vec<u8> {
+    pub fn into_values(self) -> Vec<u8> {
         self.values
     }
 
@@ -119,7 +119,7 @@ pub(crate) struct CdefSkipGrid {
 impl CdefSkipGrid {
     /// Reduces the MI cells `values` (1 for skipped) in place. Each block
     /// lands at or before its own first cell, so no unread cell is lost.
-    pub(crate) fn new(rows: usize, cols: usize, mut values: Vec<u8>) -> Result<Self, CdefError> {
+    pub fn new(rows: usize, cols: usize, mut values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         let blocks = cols.div_ceil(STEP4);
         for row in (0..rows).step_by(STEP4) {
@@ -146,7 +146,7 @@ impl CdefSkipGrid {
         })
     }
 
-    pub(crate) fn into_values(self) -> Vec<u8> {
+    pub fn into_values(self) -> Vec<u8> {
         self.skipped_8x8
     }
 
@@ -1792,7 +1792,7 @@ fn filter_pad_into<T: ReconSample>(
 const CDEF_TAP_REACH: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CdefError {
+pub enum CdefError {
     #[error("CDEF geometry computation went out of range")]
     Geometry,
     #[error("CDEF workspace sample access went out of bounds")]

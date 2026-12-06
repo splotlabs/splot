@@ -668,7 +668,7 @@ pub(super) struct XLayerState {
 
 impl XLayerState {
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub fn new(
         xlayer_id: ExtendedLayerId,
         sequence: SequenceHeader,
         sequence_location: crate::ObuLocation,
@@ -755,7 +755,7 @@ pub(super) struct XLayerTable {
 }
 
 impl XLayerTable {
-    pub(super) fn new(
+    pub fn new(
         mut external_atlases: crate::ExternalAtlases,
         extended_layers_filtered: bool,
     ) -> Self {
@@ -800,7 +800,7 @@ impl XLayerTable {
         usize::from(self.first.is_some()) + self.rest.len()
     }
 
-    pub(super) fn contains(&self, xlayer: ExtendedLayerId) -> bool {
+    pub fn contains(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer).is_some()
     }
 

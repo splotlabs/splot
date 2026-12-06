@@ -10,9 +10,9 @@
 
 use std::sync::OnceLock;
 
+use crate::encoder_syntax::{EncoderReferences, TransformBlock, tile_count};
 use splot_core::headers::frame::{FrameHeaderCore, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
-use splot_decode::encoder_syntax::{EncoderReferences, TransformBlock, tile_count};
 use splot_recon::{BitDepth, PixelFormat};
 
 use super::*;

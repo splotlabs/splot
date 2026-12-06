@@ -386,7 +386,7 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 
     #[cfg(test)]
-    pub(crate) fn new(info: DecodedFrameInfo) -> Result<Self> {
+    pub fn new(info: DecodedFrameInfo) -> Result<Self> {
         Self::from_workspace(
             CurrentFrameWorkspace::new_recycled_from(
                 info,
@@ -799,7 +799,7 @@ impl<T: ReconSample> FrontierRows<T> {
         self.final_luma_rows
     }
 
-    fn shift(&self, plane: PlaneId) -> usize {
+    pub fn shift(&self, plane: PlaneId) -> usize {
         usize::from(plane != PlaneId::Y) * self.progress.subsampling_y
     }
 
@@ -1032,7 +1032,7 @@ fn complete_stripe(layout: &mut ProgressLayout, stripe: usize) -> usize {
 
 /// A shared borrow of one frame's published filtered prefix.
 #[derive(Clone, Copy)]
-pub(crate) struct PublishedFrame<'a, T: ReconSample> {
+pub struct PublishedFrame<'a, T: ReconSample> {
     progress: &'a FrameProgress<T>,
     luma_rows: NonZeroUsize,
     chroma_rows: usize,

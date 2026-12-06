@@ -403,7 +403,7 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
     /// its first full-pel unit (`rect`, `mvs`), or `None`. Each view is
     /// published down to the last row that unit's fast path reads; every
     /// later read is bounded by the published rows.
-    pub(super) fn new(
+    pub fn new(
         sink: &CurrentFrameSurface<'_, '_, T>,
         batch: &CompoundMcBlock<'a, T>,
         (rect, mvs): (McBlockRect, [MotionVector; 2]),

@@ -61,7 +61,7 @@ impl IntraYMode {
         }
     }
 
-    pub(crate) const fn is_paeth(self) -> bool {
+    pub const fn is_paeth(self) -> bool {
         matches!(self, Self::Paeth)
     }
 
@@ -201,7 +201,7 @@ const CHROMA_EXPLICIT_BY_MODE: [Option<SupportedChromaMode>; 13] = [
 const DEFAULT_MODE_LIST_UV: [u8; 13] = [0, 9, 10, 11, 12, 1, 2, 3, 4, 8, 5, 6, 7];
 const UV_DIR_MODE_POS: [u8; 9] = [0, 5, 6, 7, 8, 10, 11, 12, 9];
 
-pub(crate) fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u8> {
+pub fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u8> {
     let idx = usize::from(uv_mode);
     if idx >= DEFAULT_MODE_LIST_UV.len() {
         return None;
@@ -218,10 +218,7 @@ pub(crate) fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u
     Some(DEFAULT_MODE_LIST_UV[idx])
 }
 
-pub(crate) fn resolve_chroma_mode(
-    y_mode: IntraYMode,
-    uv_mode: u8,
-) -> Option<(u8, SupportedChromaMode)> {
+pub fn resolve_chroma_mode(y_mode: IntraYMode, uv_mode: u8) -> Option<(u8, SupportedChromaMode)> {
     let uv_mode_value = get_intra_uv_mode_set(y_mode, uv_mode)?;
     let table = if uv_mode == 0 && y_mode.is_directional() {
         &CHROMA_FOLLOW_BY_Y_MODE
@@ -232,7 +229,7 @@ pub(crate) fn resolve_chroma_mode(
     Some((uv_mode_value, mode))
 }
 
-pub(crate) const MODE_INDEX_COUNT: u8 = 8;
+pub const MODE_INDEX_COUNT: u8 = 8;
 
 #[cfg(test)]
 const MODE_OFFSET_COUNT: u8 = 6;
@@ -245,7 +242,7 @@ const MAX_ANGLE_DELTA: i8 = 3;
 const INTRA_JOINT_MODE_COUNT: usize = NON_DIRECTIONAL_MODES_COUNT + DIRECTIONAL_MODES_COUNT;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum IntraModeStateError {
+pub enum IntraModeStateError {
     #[error("general intra mode index {value} exceeds the 0..=60 domain")]
     InvalidModeIndex { value: usize },
     #[error("general intra joint mode {value} exceeds the 0..=60 domain")]
@@ -261,10 +258,10 @@ pub(crate) enum IntraModeStateError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ModeIndex(u8);
+pub struct ModeIndex(u8);
 
 impl ModeIndex {
-    pub(crate) fn try_new(value: usize) -> Result<Self, IntraModeStateError> {
+    pub fn try_new(value: usize) -> Result<Self, IntraModeStateError> {
         if value < INTRA_JOINT_MODE_COUNT {
             Ok(Self(value as u8))
         } else {
@@ -272,18 +269,18 @@ impl ModeIndex {
         }
     }
 
-    pub(crate) const fn value(self) -> usize {
+    pub const fn value(self) -> usize {
         self.0 as usize
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntraJointMode(u8);
+pub struct IntraJointMode(u8);
 
 impl IntraJointMode {
     pub(crate) const DC: Self = Self(0);
 
-    pub(crate) fn try_new(value: usize) -> Result<Self, IntraModeStateError> {
+    pub fn try_new(value: usize) -> Result<Self, IntraModeStateError> {
         if value < INTRA_JOINT_MODE_COUNT {
             Ok(Self(value as u8))
         } else {
@@ -306,24 +303,21 @@ impl IntraJointMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-pub(crate) enum MrlIndex {
+pub enum MrlIndex {
     One = 1,
     Two = 2,
     Three = 3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MrlSelection {
+pub enum MrlSelection {
     Disabled,
     Primary(MrlIndex),
     Secondary(MrlIndex),
 }
 
 impl MrlSelection {
-    pub(crate) fn from_symbols(
-        index: u8,
-        secondary: Option<u8>,
-    ) -> Result<Self, IntraModeStateError> {
+    pub fn from_symbols(index: u8, secondary: Option<u8>) -> Result<Self, IntraModeStateError> {
         if index == 0 {
             return Ok(Self::Disabled);
         }
@@ -340,7 +334,7 @@ impl MrlSelection {
         }
     }
 
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Self::Disabled => 0,
             Self::Primary(index) | Self::Secondary(index) => index as usize,
@@ -382,14 +376,14 @@ const REORDERED_Y_MODE: [IntraYMode; 13] = [
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct YModeEscapeResult {
-    pub(crate) y_mode: IntraYMode,
-    pub(crate) angle_delta_y: i8,
-    pub(crate) intra_joint_mode: IntraJointMode,
+pub struct YModeEscapeResult {
+    pub y_mode: IntraYMode,
+    pub angle_delta_y: i8,
+    pub intra_joint_mode: IntraJointMode,
 }
 
 #[inline]
-pub(crate) fn reconstruct_y_mode_with_neighbours(
+pub fn reconstruct_y_mode_with_neighbours(
     mode_idx: ModeIndex,
     neighbour_joint_modes: [IntraJointMode; 2],
     block_n4w: usize,
@@ -399,7 +393,7 @@ pub(crate) fn reconstruct_y_mode_with_neighbours(
     resolve_y_mode_delta(mode_delta)
 }
 
-pub(crate) fn reconstruct_y_mode_top_left(
+pub fn reconstruct_y_mode_top_left(
     mode_idx: ModeIndex,
 ) -> Result<YModeEscapeResult, IntraModeStateError> {
     let mode_delta = get_intra_y_mode_set(mode_idx, [IntraJointMode::DC; 2], 0, 0)?;
@@ -541,7 +535,8 @@ const fn wrap_directional_mode_add(base_mode: usize, distance: usize) -> usize {
     }
 }
 
-pub(crate) const fn uv_mode_ctx(y_mode: IntraYMode) -> usize {
+#[inline]
+pub const fn uv_mode_ctx(y_mode: IntraYMode) -> usize {
     y_mode.is_directional() as usize
 }
 

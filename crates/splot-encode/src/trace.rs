@@ -45,11 +45,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Mutex;
 
-pub use splot_decode::encoder_syntax::{
+pub use crate::encoder_syntax::{
     BlockEvidenceId, BlockEvidenceTree, Dpcm, InterPrediction, IntraModes, IntrabcModes, Partition,
     TxPartition,
 };
-use splot_decode::encoder_syntax::{IntraTileSyntax, LeafBlock, PartitionNode};
+use crate::encoder_syntax::{IntraTileSyntax, LeafBlock, PartitionNode};
 use splot_recon::PlaneRect;
 
 use crate::rate_control::{FramePlanInfo, FrameType};

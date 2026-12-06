@@ -23,7 +23,7 @@ impl GeneralIntraResidualPlan {
     /// `quant` and `eob`, through the decoder's own kernel dispatch; a palette
     /// luma block predicts from its row-major `palette_map`.
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_unit<T: ReconSample>(
+    pub fn reconstruct_unit<T: ReconSample>(
         &self,
         backend: SimdBackend,
         index: usize,
@@ -64,7 +64,7 @@ impl GeneralIntraResidualPlan {
     /// their row-major adjusted `quant` and `eob`, with cross-chroma transform
     /// `cctx_type`, through the decoder's paired reconstruction.
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_cctx_pair<T: ReconSample>(
+    pub fn reconstruct_cctx_pair<T: ReconSample>(
         &self,
         backend: SimdBackend,
         [u, v]: [(usize, &[i32], usize); 2],
@@ -104,7 +104,7 @@ impl GeneralIntraResidualPlan {
     /// Replaces the first plan, the luma plane of a block of at most 64x64, with
     /// the in-frame units of the § 5.20.6.3 `partition` of its `tx_size`, planned
     /// as the decoder plans parsed partition units.
-    pub(crate) fn partition_luma(
+    pub fn partition_luma(
         &mut self,
         tx_size: usize,
         partition: LumaTxPartition,
@@ -169,9 +169,7 @@ impl GeneralIntraResidualPlan {
     /// Replaces each plane block of a lossless leaf with the 4x4 units that
     /// start in the frame, in the raster order of the decoder's lossless
     /// parse (§ 5.20.6.1 `TxSize = TX_4X4`), none of which fills the block.
-    pub(crate) fn split_lossless_units(
-        &mut self,
-    ) -> core::result::Result<(), GeneralIntraResidualError> {
+    pub fn split_lossless_units(&mut self) -> core::result::Result<(), GeneralIntraResidualError> {
         let mut units = Vec::with_capacity(self.planes.len());
         for plane in &self.planes {
             if plane.lossless_transform_unit_tx_size(Some(true)) != Some(TX_4X4) {
@@ -200,7 +198,7 @@ impl GeneralIntraResidualPlan {
 
     /// Marks the reconstructed lossless unit `index` of any plane as decoded,
     /// as the decoder's lossless reconstruction does after each unit.
-    pub(crate) fn publish_lossless_unit(
+    pub fn publish_lossless_unit(
         &self,
         index: usize,
         block_decoded: &mut TileBlockDecodedState,
@@ -218,7 +216,7 @@ impl GeneralIntraResidualPlan {
     }
 
     /// Marks a reconstructed luma transform block `index` as decoded.
-    pub(crate) fn publish_unit(
+    pub fn publish_unit(
         &self,
         index: usize,
         block_decoded: &mut TileBlockDecodedState,

@@ -103,7 +103,7 @@ impl<T> Default for PoolState<T> {
 
 /// Byte-capped LIFO pool shared by one decode context.
 #[derive(Debug)]
-pub(crate) struct BufferPool<T>(Mutex<PoolState<T>>);
+pub struct BufferPool<T>(Mutex<PoolState<T>>);
 
 impl<T> Default for BufferPool<T> {
     fn default() -> Self {
@@ -141,7 +141,7 @@ pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
 
 /// The storage one decode's finished work leaves for the work behind it.
 #[derive(Default)]
-pub(crate) struct DecodeBuffers {
+pub struct DecodeBuffers {
     /// The kernels this decode selected at its start; its workspaces carry
     /// them to the kernels that have a wider form.
     kernels: splot_recon::KernelSelection,
@@ -176,7 +176,7 @@ impl core::fmt::Debug for DecodeBuffers {
 impl DecodeBuffers {
     /// Opens the storage for one decode that selected no kernels.
     #[cfg(test)]
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 

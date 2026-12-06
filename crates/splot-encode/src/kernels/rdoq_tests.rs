@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, TxType, dct_recon_params};
 use crate::test_support::refs_for;
 use proptest::prelude::*;
 use splot_core::headers::frame::{
@@ -8,7 +9,6 @@ use splot_core::headers::frame::{
     KeyFrameTxParams, build_encoder_sequence_header, build_key_frame_header,
 };
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
-use splot_decode::encoder_syntax::{IntraTileSyntax, TransformBlock, TxType, dct_recon_params};
 use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, quantizer_value};
 
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
@@ -239,7 +239,7 @@ fn facade_rows_back_the_rate_model() {
             y: 0,
             tx_size,
             fills_block: true,
-            ist: splot_decode::encoder_syntax::Ist::OFF,
+            ist: crate::encoder_syntax::Ist::OFF,
             cctx: 0,
         };
         let mut rates = FacadeRates {

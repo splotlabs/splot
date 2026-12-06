@@ -5,10 +5,8 @@
 //! mode a preset codes, and the reconstruction a transform-type trial measures.
 //! The RD search prices each choice with the writer's own syntax.
 
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, recon_params_for_segment, tx_log2};
 use splot_core::headers::frame::{KeyFrameTxParams, TxMode};
-use splot_decode::encoder_syntax::{
-    IntraTileSyntax, TransformBlock, recon_params_for_segment, tx_log2,
-};
 use splot_recon::{
     BitDepth, KernelSelection, PlaneId,
     reconstruct_transform_block_residual_with_secondary_and_backend,

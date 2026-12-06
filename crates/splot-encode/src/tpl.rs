@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use splot_decode::encoder_syntax::dct_recon_params;
+use crate::encoder_syntax::dct_recon_params;
 use splot_recon::{BitDepth, PlaneId};
 
 use crate::gop::GopFrame;

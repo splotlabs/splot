@@ -3,11 +3,11 @@
 
 //! Loop-filter and restoration orchestration.
 
-pub(crate) mod bru;
-pub(crate) mod ccso;
-pub(crate) mod cdef;
-pub(crate) mod deblock;
-pub(crate) mod gdf;
-pub(crate) mod lossless;
-pub(crate) mod source;
-pub(crate) mod wienerns_lr;
+pub mod bru;
+pub mod ccso;
+pub mod cdef;
+pub mod deblock;
+pub mod gdf;
+pub mod lossless;
+pub mod source;
+pub mod wienerns_lr;

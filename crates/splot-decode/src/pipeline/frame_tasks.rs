@@ -276,7 +276,7 @@ impl<T: SplitSample> Drop for SplitFrame<T> {
 }
 
 impl<T: SplitSample> SplitFrame<T> {
-    fn new(
+    pub fn new(
         wake: RowWake,
         options: &DecodeOptions,
         workers: Arc<inter::InterReconScratchPool<T>>,
@@ -651,7 +651,7 @@ impl<T: SplitSample> SplitFrame<T> {
 
     /// Resolves one temporal band; `false` when the parse has not reached
     /// every unit the band owes, so the row is claimed again later.
-    fn resolve(&self, band: usize) -> Result<bool> {
+    pub fn resolve(&self, band: usize) -> Result<bool> {
         let recon = self.recon_state()?;
         let (batches, awaiting) = recon.resolve(band)?;
         self.resolved_batches
@@ -954,7 +954,7 @@ pub(crate) struct SplitFrames<T: SplitSample> {
 }
 
 impl<T: SplitSample> SplitFrames<T> {
-    pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         let threads = threads.max(1);
         let workers = Arc::new(inter::InterReconScratchPool::new(threads));
         Self {
@@ -1099,7 +1099,7 @@ pub(crate) struct TipFrame<T: SplitSample> {
 }
 
 impl<T: SplitSample> TipFrame<T> {
-    fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self {
+    pub fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self {
         Self {
             wake,
             options: *options,
@@ -1481,7 +1481,7 @@ pub(crate) struct FinishFrame<T: SplitSample> {
 }
 
 impl<T: SplitSample> FinishFrame<T> {
-    fn new(wake: RowWake) -> Self {
+    pub fn new(wake: RowWake) -> Self {
         Self {
             wake,
             stages: core::array::from_fn(|_| Stage::new(0)),
@@ -1689,7 +1689,7 @@ pub(crate) struct SamplePools<T: SplitSample> {
 }
 
 impl<T: SplitSample> SamplePools<T> {
-    fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         let mut scratch = inter::InterDecodeScratch::default();
         scratch.set_decode_buffers(buffers);
         Self {
@@ -1731,7 +1731,7 @@ pub(crate) struct RowPools {
 }
 
 impl RowPools {
-    pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         Self {
             depth,
             threads,

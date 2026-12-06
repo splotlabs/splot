@@ -545,7 +545,7 @@ pub(super) struct ImplicitMaskBlend {
 }
 
 impl ImplicitMaskBlend {
-    pub(super) fn new(bit_depth: splot_recon::BitDepth, frame_w: usize, frame_h: usize) -> Self {
+    pub fn new(bit_depth: splot_recon::BitDepth, frame_w: usize, frame_h: usize) -> Self {
         Self {
             last: (frame_w as i32 - 1, frame_h as i32 - 1),
             max_sample: i32::from(bit_depth.max_sample()),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-pub(crate) use block::{ParseProgress, ReconRowBuffers, TileParseState};
+pub use block::{ParseProgress, ReconRowBuffers, TileParseState};
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use std::sync::Arc;
@@ -47,15 +47,15 @@ const SPEC_HEADER: &str = "5.18.2";
 const SPEC_HEADER_SEMANTICS: &str = "6.17";
 const SPEC_FRAME_HEADER_INFO_SEMANTICS: &str = "6.17.2";
 const SPEC_TILE_GROUP: &str = "5.19";
-const SPEC_MODE_INFO: &str = "5.20.7.6";
+pub const SPEC_MODE_INFO: &str = "5.20.7.6";
 const SPEC_MV: &str = "7.11";
 const SPEC_MC: &str = "7.13.3.18";
 
 const _: () = assert!(ReferenceSlot::MAX_SLOTS <= u16::BITS as usize);
 const SPEC_TIP_TEMPORAL_SCALE: &str = "7.10.1";
-pub(crate) const SINGLE_MODE_NEARMV: u8 = 0;
-pub(crate) const SINGLE_MODE_GLOBALMV: u8 = 1;
-pub(crate) const SINGLE_MODE_NEWMV: u8 = 2;
+pub const SINGLE_MODE_NEARMV: u8 = 0;
+pub const SINGLE_MODE_GLOBALMV: u8 = 1;
+pub const SINGLE_MODE_NEWMV: u8 = 2;
 /// A motion vector in `1/8` luma samples (§ 7.12).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct MotionVector {
@@ -66,7 +66,7 @@ pub struct MotionVector {
 }
 
 impl MotionVector {
-    const ZERO: Self = Self { row: 0, col: 0 };
+    pub const ZERO: Self = Self { row: 0, col: 0 };
 }
 fn completed_walk<T: ReconSample>(output: InterDecodeOutput<T>) -> FrameWalk<T> {
     let (frame, core, frame_cdfs, ccso_grid, motion_field, segment_ids) = output;
@@ -258,7 +258,7 @@ pub(crate) fn tip_output_products(
 
 /// Predicts a TIP output frame's samples and its stored motion field.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_tip_output<T: ReconSample>(
+pub fn reconstruct_tip_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut InterDecodeScratch<T>,
     planes: splot_recon::FramePlaneSamples<T>,
@@ -426,7 +426,7 @@ fn frame_cdf_load(
 /// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`):
 /// the defaults, or the saved CDFs of the primary reference blended with the
 /// secondary one. The encoder facade calls it with no `candidate`.
-pub(crate) fn resolve_initial_frame_cdfs(
+pub fn resolve_initial_frame_cdfs(
     core: &FrameHeaderCore,
     sequence: &SequenceHeader,
     reference: &ReferenceMetadata,
@@ -910,7 +910,7 @@ fn block_reference_out_of_range(index: i8, list_len: usize) -> DecodeError {
     DecodeReferenceStateError::ReferenceListIndexOutOfRange { index, list_len }.into()
 }
 
-pub(crate) fn hold_reference_slot<T: ReconSample>(
+pub fn hold_reference_slot<T: ReconSample>(
     reference: &InterReferenceState<T>,
     slot: u32,
 ) -> Result<reference::HeldFrameSamples<'_, T>> {
@@ -1005,7 +1005,7 @@ fn compound_is_joint_context_from_order_hints(
     usize::from(same_side || first_dist != second_dist || one_restricted)
 }
 #[expect(clippy::too_many_arguments)]
-pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSample>(
+pub fn add_inter_residual_to_workspace<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     residual: &InterResidual,
@@ -1176,23 +1176,23 @@ fn inter_residual_log2(
     Ok((shape.width_log2(), shape.height_log2()))
 }
 #[derive(Clone, Debug)]
-pub(crate) struct InterBlock {
-    pub(crate) ref_frame0: i8,
-    pub(crate) ref_frame1: Option<i8>,
-    pub(crate) mv: MotionVector,
-    pub(crate) mv1: MotionVector,
-    pub(crate) interp: ReconInterpolationFilter,
+pub struct InterBlock {
+    pub ref_frame0: i8,
+    pub ref_frame1: Option<i8>,
+    pub mv: MotionVector,
+    pub mv1: MotionVector,
+    pub interp: ReconInterpolationFilter,
     /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a
     /// `None` slot uses translational motion compensation.
-    pub(crate) warp_params: [Option<[i32; 6]>; 2],
-    pub(crate) bawp: BawpSyntax,
-    pub(crate) interintra: Option<InterIntraPrediction>,
-    pub(crate) compound_blend: mc::CompoundBlend,
-    pub(crate) optflow_distances: Option<[i32; 2]>,
-    pub(crate) residual: Option<InterResidual>,
+    pub warp_params: [Option<[i32; 6]>; 2],
+    pub bawp: BawpSyntax,
+    pub interintra: Option<InterIntraPrediction>,
+    pub compound_blend: mc::CompoundBlend,
+    pub optflow_distances: Option<[i32; 2]>,
+    pub residual: Option<InterResidual>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InterIntraPrediction {
+pub enum InterIntraPrediction {
     SmoothMask {
         mode: splot_recon::InterIntraMode,
     },
@@ -1203,24 +1203,24 @@ pub(crate) enum InterIntraPrediction {
 }
 
 impl InterIntraPrediction {
-    pub(crate) const fn mode(self) -> splot_recon::InterIntraMode {
+    pub const fn mode(self) -> splot_recon::InterIntraMode {
         match self {
             Self::SmoothMask { mode } | Self::WedgeMask { mode, .. } => mode,
         }
     }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BawpSyntax {
-    pub(crate) enabled: bool,
-    pub(crate) explicit: bool,
-    pub(crate) explicit_scale_positive: bool,
-    pub(crate) list_index: u8,
-    pub(crate) ref_dist_gt4: bool,
-    pub(crate) chroma: bool,
+pub struct BawpSyntax {
+    pub enabled: bool,
+    pub explicit: bool,
+    pub explicit_scale_positive: bool,
+    pub list_index: u8,
+    pub ref_dist_gt4: bool,
+    pub chroma: bool,
     /// § 7.13.3.25 `AvailU`, which `is_inside` scopes to the current tile.
-    pub(crate) avail_up: bool,
+    pub avail_up: bool,
     /// § 7.13.3.25 `AvailL`, which `is_inside` scopes to the current tile.
-    pub(crate) avail_left: bool,
+    pub avail_left: bool,
 }
 
 pub(crate) type InterDecodeOutput<T> = (
@@ -1233,14 +1233,14 @@ pub(crate) type InterDecodeOutput<T> = (
 );
 
 #[derive(Clone, Debug)]
-pub(crate) struct PlacedInterBlock<B = InterBlock> {
+pub struct PlacedInterBlock<B = InterBlock> {
     pub(crate) luma: [u32; 4],
     pub(crate) chroma_luma: [u32; 4],
     pub(crate) predict_chroma: bool,
     pub(crate) sub8x8_chroma: bool,
-    pub(crate) interintra_chroma: bool,
+    pub interintra_chroma: bool,
     pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
-    pub(crate) block: B,
+    pub block: B,
 }
 
 impl<B> PlacedInterBlock<B> {
@@ -1293,13 +1293,13 @@ impl<B> PlacedInterBlock<B> {
     }
 }
 #[derive(Clone, Debug)]
-pub(crate) struct InterResidual {
+pub struct InterResidual {
     pub(crate) block_range: core::ops::Range<u32>,
 }
 
 impl InterResidual {
     /// The arena blocks `range`; a row holds far fewer than `u32::MAX`.
-    pub(crate) fn new(range: core::ops::Range<usize>) -> Self {
+    pub fn new(range: core::ops::Range<usize>) -> Self {
         Self {
             block_range: range.start as u32..range.end as u32,
         }
@@ -1314,7 +1314,7 @@ impl InterResidual {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct InterResidualBlock {
+pub struct InterResidualBlock {
     pub(crate) plane: ReconPlaneId,
     pub(crate) x: u16,
     pub(crate) y: u16,
@@ -1324,9 +1324,9 @@ pub(crate) struct InterResidualBlock {
 }
 /// The reference frames one frame's decode reads: their samples in `store`,
 /// and everything else in [`ReferenceMetadata`], which it dereferences to.
-pub(crate) struct InterReferenceState<T: ReconSample> {
+pub struct InterReferenceState<T: ReconSample> {
     store: ReferenceFrameStore<RefFrameSlot<T>>,
-    pub(crate) metadata: ReferenceMetadata,
+    pub metadata: ReferenceMetadata,
 }
 
 impl<T: ReconSample> core::ops::Deref for InterReferenceState<T> {
@@ -1347,18 +1347,18 @@ impl<T: ReconSample> core::ops::DerefMut for InterReferenceState<T> {
 /// samples. It names no sample type, so its readers compile once for every
 /// bit depth.
 #[derive(Default)]
-pub(crate) struct ReferenceMetadata {
-    pub(crate) ref_valid: RefSlots<bool>,
-    pub(crate) ref_order_hint: RefSlots<u32>,
+pub struct ReferenceMetadata {
+    pub ref_valid: RefSlots<bool>,
+    pub ref_order_hint: RefSlots<u32>,
     pub(crate) ref_order_hint_lsbs: RefSlots<u32>,
     pub(crate) ref_implicit_output_frame: RefSlots<bool>,
     pub(crate) ref_immediate_output_frame: RefSlots<bool>,
-    pub(crate) ref_frame_width: RefSlots<u32>,
-    pub(crate) ref_frame_height: RefSlots<u32>,
-    pub(crate) ref_base_q_idx: RefSlots<u32>,
-    pub(crate) ref_counter: RefSlots<u32>,
+    pub ref_frame_width: RefSlots<u32>,
+    pub ref_frame_height: RefSlots<u32>,
+    pub ref_base_q_idx: RefSlots<u32>,
+    pub ref_counter: RefSlots<u32>,
     pub(crate) ref_chroma_ac_deltas: RefSlots<[i32; 2]>,
-    pub(crate) ref_is_inter: RefSlots<bool>,
+    pub ref_is_inter: RefSlots<bool>,
     /// The § 7.9 `RefFrameType` is `KEY_FRAME` or `INTRA_ONLY_FRAME`.
     pub(crate) ref_is_intra_frame: RefSlots<bool>,
     pub(crate) ref_long_term_id: RefSlots<Option<u32>>,
@@ -1372,11 +1372,11 @@ pub(crate) struct ReferenceMetadata {
     pub(crate) lr_frame_filter_class_counts: RefSlots<[u8; 3]>,
     pub(crate) lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
     pub(crate) allowed_frames: Option<u32>,
-    pub(crate) ref_frame_cdfs: RefSlots<Option<FrameCdfHandle>>,
-    pub(crate) ref_ccso_headers: RefSlots<Option<Arc<FrameHeaderCore>>>,
-    pub(crate) ref_ccso_unit_grids: RefSlots<Option<CcsoGridHandle>>,
-    pub(crate) ref_segment_ids: RefSlots<Option<SegmentIdMapHandle>>,
-    pub(crate) ref_motion_fields: RefSlots<Option<MotionFieldHandle>>,
+    pub ref_frame_cdfs: RefSlots<Option<FrameCdfHandle>>,
+    pub ref_ccso_headers: RefSlots<Option<Arc<FrameHeaderCore>>>,
+    pub ref_ccso_unit_grids: RefSlots<Option<CcsoGridHandle>>,
+    pub ref_segment_ids: RefSlots<Option<SegmentIdMapHandle>>,
+    pub ref_motion_fields: RefSlots<Option<MotionFieldHandle>>,
     /// The geometry of each stored frame, which [`InterReferenceState::put`]
     /// records.
     ref_frame_info: [Option<DecodedFrameInfo>; ReferenceSlot::MAX_SLOTS],
@@ -1504,7 +1504,7 @@ pub(crate) fn bru_inactive_frame(core: &FrameHeaderCore) -> bool {
 }
 
 /// The reference slot `ref_frame_idx[ bru_ref ]` of a `use_bru == 1` frame.
-pub(crate) fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
+pub fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
     let inter = core.inter.as_ref()?;
     let bru_ref = usize::try_from(inter.bru_ref?).ok()?;
     inter.ref_frame_idx.get(bru_ref).copied()
@@ -1860,7 +1860,7 @@ fn validate_sef_frame_core(
 /// Whether frame `core` over `reference` has the past/future reference pair
 /// TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9):
 /// the rule the decoder checks.
-pub(crate) fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool {
+pub fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool {
     required_tip_reference_pair(core, reference, ByteOffset::new(0), None).is_ok()
 }
 
@@ -1909,7 +1909,7 @@ fn required_tip_reference_pair(
 }
 
 /// Validates the parsed TIP output frame `core` and infers its quantizer.
-pub(crate) fn resolve_tip_output_core(
+pub fn resolve_tip_output_core(
     core: &mut FrameHeaderCore,
     sequence: &SequenceHeader,
     reference: &ReferenceMetadata,
@@ -2011,7 +2011,7 @@ fn validate_tip_output_frame_parse(
     Ok(())
 }
 
-pub(crate) fn resolve_ccso_reference_reuse(
+pub fn resolve_ccso_reference_reuse(
     core: &mut FrameHeaderCore,
     reference: &ReferenceMetadata,
     offset: ByteOffset,
@@ -2351,7 +2351,7 @@ fn validate_ras_reference_ids(
     Ok(())
 }
 
-pub(crate) fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
+pub fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
     if core.status != FrameHeaderParseStatus::InterHeaderComplete
         || core.frame_is_intra.is_none()
         || core.show_existing_frame != Some(false)
@@ -2392,7 +2392,7 @@ pub(crate) fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn effective_quantizer_deltas(
+pub fn effective_quantizer_deltas(
     sequence: &SequenceHeader,
     quantization: &QuantizationParams,
 ) -> Option<QuantizerDeltas> {
@@ -2424,31 +2424,24 @@ pub(crate) fn effective_quantizer_deltas(
     })
 }
 
-mod bawp;
-mod block;
-pub(crate) mod bridge;
-mod compound;
-pub(crate) mod cross_frame;
-mod find_mv_stack;
+pub mod bawp;
+pub mod block;
+pub mod bridge;
+pub mod compound;
+pub mod cross_frame;
+pub mod find_mv_stack;
 mod frame_products;
 mod frame_walk;
 mod layer_dependencies;
-pub(crate) mod mc;
-mod mode_symbols;
-mod motion_field;
-pub(crate) mod mv_scaling;
-pub(crate) mod read_mv;
-pub(crate) mod reference;
+pub mod mc;
+pub mod mode_symbols;
+pub mod motion_field;
+pub mod mv_scaling;
+pub mod read_mv;
+pub mod reference;
 
-pub use block::encoder_leaf::{Bawp, CompoundType};
-pub(crate) use block::encoder_leaf::{
-    EncoderCompoundMotion, EncoderInterCheckpoint, EncoderInterResidual, EncoderInterTile,
-    EncoderMotion, EncoderSingleMotion, EncoderWarpMotion, EncoderWarpSource,
-    JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES, MAX_CWP_NUM, MvdCoding, chroma_inter_tx_type,
-    encoder_motion_field, encoder_skip_segment_ref, encoder_temporal_context,
-};
-pub(crate) use block::inter_residual_units;
-pub(crate) use block::{
+pub use block::inter_residual_units;
+pub use block::{
     InterBlockDecodeOutput, InterBlockFacts, InterDecodeScratch, InterFilterInputs,
     InterFrameParse, InterFrameParser, InterReconScratchPool, PendingFilterAttach,
     RowReferenceBounds, ScheduledTileRecon, ScheduledTileWorkspace, TipOutputStages, TipSpares,
@@ -2456,25 +2449,25 @@ pub(crate) use block::{
 };
 pub use compound::CompoundMode;
 use cross_frame::{ResolvedCdfLoad, resolve_cdf_load};
-pub(crate) use find_mv_stack::reference_order_hints;
-pub(crate) use find_mv_stack::{
+pub use find_mv_stack::TIP_REF_FRAME;
+pub use find_mv_stack::reference_order_hints;
+pub use find_mv_stack::{
     FixedStack, MotionFieldLayout, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalMotionBlock, TemporalMotionField, TemporalMvContext,
 };
-pub(crate) use find_mv_stack::{GridEdge, TIP_REF_FRAME};
 #[cfg(debug_assertions)]
-pub(crate) use find_mv_stack::{RefMvBank, WarpParamBank};
-pub(crate) use frame_products::{
+pub use find_mv_stack::{RefMvBank, WarpParamBank};
+pub use frame_products::{
     CcsoGridHandle, FrameCdfHandle, FrameProductWriters, FrameProducts, SegmentIdMapHandle,
 };
-pub(crate) use frame_walk::{
+pub use frame_walk::{
     DeferredInterWalk, FrameDecodeGeometry, InterFrameStart, InterWalkEarly, PendingInterWalk,
     TileParseJobs, TileParseOutcome, splittable_inter_frame,
 };
 use layer_dependencies::{
     validate_inter_layer_dependencies, validate_obu_layer_ids, validate_sef_layer_dependency,
 };
-pub(crate) use motion_field::MotionFieldHandle;
+pub use motion_field::MotionFieldHandle;
 
 #[cfg(test)]
 #[path = "inter/test_support_tests.rs"]
@@ -2486,7 +2479,7 @@ mod global_motion_tests;
 #[cfg(test)]
 mod tests;
 
-fn unsupported_at(
+pub fn unsupported_at(
     reason: &'static str,
     byte_offset: ByteOffset,
     message: &'static str,

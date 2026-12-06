@@ -119,7 +119,7 @@ impl Slot {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FrameRefUpdate<'a> {
+pub struct FrameRefUpdate<'a> {
     pub(crate) refresh_frame_flags: u32,
     pub(crate) order_hint: u32,
     pub(crate) order_hint_lsb: u32,
@@ -149,7 +149,7 @@ struct OpenLoopState {
     co_vcl_refresh_frame_flags: u32,
 }
 
-pub(crate) struct RuntimeReferenceBuffer {
+pub struct RuntimeReferenceBuffer {
     slots: Vec<Slot>,
     /// Shared with every frame's metadata snapshot, and copied only when a
     /// refresh changes a slot while a snapshot is held: the table is tens of
@@ -166,7 +166,7 @@ pub(crate) struct RuntimeReferenceBuffer {
 }
 
 impl RuntimeReferenceBuffer {
-    pub(crate) fn new(num_ref_frames: usize) -> Result<Self> {
+    pub fn new(num_ref_frames: usize) -> Result<Self> {
         ReferenceFrameStore::<()>::with_capacity(num_ref_frames)?;
         Ok(Self {
             slots: vec![Slot::EMPTY; num_ref_frames],
@@ -210,7 +210,7 @@ impl RuntimeReferenceBuffer {
         self.slots.len()
     }
 
-    pub(crate) fn prepare_for_frame(&mut self, obu_type: ObuType, first_picture_in_tu: bool) {
+    pub fn prepare_for_frame(&mut self, obu_type: ObuType, first_picture_in_tu: bool) {
         if obu_type == ObuType::ClosedLoopKey {
             self.open_loop = None;
         } else if first_picture_in_tu && obu_type.is_regular_frame() {
@@ -223,7 +223,7 @@ impl RuntimeReferenceBuffer {
             .map(|open_loop| open_loop.refresh_frame_flags | open_loop.co_vcl_refresh_frame_flags);
     }
 
-    pub(crate) fn note_frame(
+    pub fn note_frame(
         &mut self,
         obu_type: ObuType,
         first_picture_in_tu: bool,
@@ -255,7 +255,7 @@ impl RuntimeReferenceBuffer {
         }
     }
 
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         frame_index: usize,
         update: &FrameRefUpdate<'_>,
@@ -297,11 +297,11 @@ impl RuntimeReferenceBuffer {
         }
     }
 
-    pub(crate) fn note_show_existing(&mut self) {
+    pub fn note_show_existing(&mut self) {
         self.advance_frame_counter();
     }
 
-    pub(crate) fn invalidate_all(&mut self) {
+    pub fn invalidate_all(&mut self) {
         for slot in &mut self.slots {
             slot.valid = false;
             slot.long_term_id = None;
@@ -317,7 +317,7 @@ impl RuntimeReferenceBuffer {
         self.started = true;
     }
 
-    pub(crate) fn restrict_references_for_switch(
+    pub fn restrict_references_for_switch(
         &mut self,
         current_layer: EmbeddedLayerId,
         presence: splot_core::headers::sequence::MLayerPresenceMap,
@@ -369,7 +369,7 @@ impl RuntimeReferenceBuffer {
     }
 
     /// [`Self::state`] over frames that `lookup(slot, frame_index)` returns.
-    pub(crate) fn state_from<'a, T: ReconSample>(
+    pub fn state_from<'a, T: ReconSample>(
         &self,
         mut lookup: impl FnMut(usize, usize) -> Result<(RefFrameSlot<T>, Option<&'a PipelineFrame>)>,
     ) -> Result<InterReferenceState<T>> {
@@ -396,13 +396,13 @@ impl RuntimeReferenceBuffer {
         Ok(state)
     }
 
-    pub(crate) fn retains(&self, frame_index: usize) -> bool {
+    pub fn retains(&self, frame_index: usize) -> bool {
         self.slots
             .iter()
             .any(|slot| slot.valid && slot.frame_index == Some(frame_index))
     }
 
-    pub(crate) fn frame_index_for_slot(&self, slot: u32) -> Result<usize> {
+    pub fn frame_index_for_slot(&self, slot: u32) -> Result<usize> {
         let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
         if slot_index >= self.slots.len() {
             return Err(DecodeReferenceStateError::SlotOutOfRange {
@@ -419,11 +419,7 @@ impl RuntimeReferenceBuffer {
             .ok_or_else(|| DecodeReferenceStateError::MissingFrame { slot: slot_index }.into())
     }
 
-    pub(crate) fn mark_sef_derive_output(
-        &mut self,
-        slot: u32,
-        source_already_output: bool,
-    ) -> Result<()> {
+    pub fn mark_sef_derive_output(&mut self, slot: u32, source_already_output: bool) -> Result<()> {
         let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
         let slot_count = self.slots.len();
         let stored =

@@ -13,14 +13,14 @@ use super::{
 
 /// Leaf position in the superblock, measured in 4×4 cells.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DecodedLeafPublication {
+pub struct DecodedLeafPublication {
     sub_block_origin: [u8; 2],
     block_size: BlockSize,
     tree_type: PartitionTreeType,
 }
 
 impl DecodedLeafPublication {
-    pub(crate) fn new(call: TilePartitionCall, sub_size: BlockSize, sb_mask: usize) -> Self {
+    pub fn new(call: TilePartitionCall, sub_size: BlockSize, sb_mask: usize) -> Self {
         Self::at(call.r(), call.c(), sb_mask, sub_size, call.tree_type)
     }
 
@@ -81,7 +81,7 @@ impl DecodedLeafPublication {
         )
     }
 
-    pub(crate) fn publish_block_decoded(self, block_decoded: &mut TileBlockDecodedState) {
+    pub fn publish_block_decoded(self, block_decoded: &mut TileBlockDecodedState) {
         let (plane_start, plane_end) =
             plane_range_for_tree_type(self.tree_type, block_decoded.num_planes());
         block_decoded.set_leaf(
@@ -96,7 +96,7 @@ impl DecodedLeafPublication {
 
 #[expect(clippy::inline_always, reason = "measured: one call per decoded leaf")]
 #[inline(always)]
-pub(crate) fn publish_intra_leaf_state<E>(
+pub fn publish_intra_leaf_state<E>(
     frame: &TilePartitionFrameFacts,
     call: &TilePartitionCall,
     frontier: &DecodeBlockFrontier,

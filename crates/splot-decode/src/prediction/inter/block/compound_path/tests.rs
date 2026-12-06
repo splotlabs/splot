@@ -8,6 +8,7 @@ use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use super::*;
 use crate::bitstream::tile_payload::FrameCdfSubset;
 use crate::prediction::inter::compound::CompoundBlockSyntax;
+use crate::prediction::inter::find_mv_stack::find_mode_ctx;
 
 const TILE_OFFSET: ByteOffset = ByteOffset::new(0);
 

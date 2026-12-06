@@ -4,7 +4,7 @@
 //! The sequence's `cfl_ds_filter_index` (§ 6.4.5): the luma down-sampling of
 //! CfL prediction (§ 7.13.5) and of the chroma Wiener-NS luma taps (§ 7.20.3).
 
-use splot_decode::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
+use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
 
 use crate::frame::SourceFrame;
 use crate::kernels::kernels;

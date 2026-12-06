@@ -12,8 +12,8 @@ pub(crate) mod stages;
 
 use core::ops::{Add, AddAssign};
 
+use crate::encoder_syntax::dct_recon_params;
 use splot_core::symbol_encoder::symbol_split_q12;
-use splot_decode::encoder_syntax::dct_recon_params;
 use splot_recon::{BitDepth, PlaneId};
 
 use crate::tile_writer::Result;

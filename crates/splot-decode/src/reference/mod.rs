@@ -3,5 +3,5 @@
 
 //! Reference-frame state used by decode orchestration.
 
-pub(crate) mod buffer;
-pub(crate) mod observation;
+pub mod buffer;
+pub mod observation;

@@ -90,8 +90,8 @@ const REFS_PER_FRAME_MINUS_1: usize = 6;
 const COMP_MODE_CONTEXTS: usize = 5;
 const IS_JOINT_CONTEXTS: usize = 2;
 const COMPOUND_MODE_CONTEXTS: usize = 5;
-pub(crate) const COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN: usize = 6;
-pub(crate) const COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN: usize = 5;
+pub const COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN: usize = 6;
+pub const COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN: usize = 5;
 const JMVD_SCALE_MODE_CDF_ROW_LEN: usize = 6;
 const JMVD_ADAPTIVE_SCALE_MODE_CDF_ROW_LEN: usize = 4;
 const COMP_GROUP_IDX_CONTEXTS: usize = 12;
@@ -107,7 +107,7 @@ const USE_EXTEND_WARP_CONTEXTS: usize = 3;
 const USE_LOCAL_WARP_CONTEXTS: usize = 4;
 const PB_MV_PRECISION_CONTEXTS: usize = 2;
 const PB_MV_PRECISION_FRAME_CONTEXTS: usize = 3;
-pub(crate) const PB_MV_PRECISION_CDF_ROW_LEN: usize = 4;
+pub const PB_MV_PRECISION_CDF_ROW_LEN: usize = 4;
 const BAWP_SCALES_CONTEXTS: usize = 3;
 const WIENER_NS_LENGTH_CONTEXTS: usize = 2;
 const WIENER_NS_BASE_CDF_ROW_LEN: usize = 5;
@@ -140,7 +140,7 @@ const PALETTE_ROW_FLAG_CONTEXTS: usize = 4;
 const PALETTE_COLOR_CONTEXTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EobPtSize {
+pub enum EobPtSize {
     Pt16,
     Pt32,
     Pt64,
@@ -281,10 +281,7 @@ impl BlockCdfRows {
         reason = "constant selectors fold into a direct row read"
     )]
     #[inline(always)]
-    pub(crate) fn row_mut(
-        &mut self,
-        selector: TileCdfSelector,
-    ) -> Result<&mut [u16], TileCdfError> {
+    pub fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
         match selector {
             TileCdfSelector::UseDpcmY => Ok(self.use_dpcm_y().as_mut_slice()),
             TileCdfSelector::DpcmModeY => Ok(self.dpcm_mode_y().as_mut_slice()),

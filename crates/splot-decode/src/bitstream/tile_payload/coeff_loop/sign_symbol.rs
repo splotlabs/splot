@@ -16,14 +16,15 @@ use super::CoeffScanEntry;
 use splot_recon::TransformClass;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffDcSignSelector {
+pub struct CoeffDcSignSelector {
     pub(crate) plane_type: usize,
     pub(crate) group: usize,
     pub(crate) ctx: usize,
 }
 
 impl CoeffDcSignSelector {
-    pub(crate) fn tile_selector(self) -> TileCdfSelector {
+    #[inline]
+    pub fn tile_selector(self) -> TileCdfSelector {
         TileCdfSelector::DcSign {
             plane_type: self.plane_type,
             group: self.group,
@@ -33,25 +34,25 @@ impl CoeffDcSignSelector {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoeffSignReadSource {
+pub enum CoeffSignReadSource {
     None,
     Cdf(CoeffDcSignSelector),
     SignBit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffSignSourceDeriveConfig<'a> {
-    pub(crate) plane: usize,
-    pub(crate) plane_type: usize,
-    pub(crate) tx_class: TransformClass,
-    pub(crate) is_hidden: bool,
-    pub(crate) sum_abs1: u32,
-    pub(crate) above_dc: &'a [u8],
-    pub(crate) left_dc: &'a [u8],
-    pub(crate) x4: usize,
-    pub(crate) y4: usize,
-    pub(crate) w4: usize,
-    pub(crate) h4: usize,
+pub struct CoeffSignSourceDeriveConfig<'a> {
+    pub plane: usize,
+    pub plane_type: usize,
+    pub tx_class: TransformClass,
+    pub is_hidden: bool,
+    pub sum_abs1: u32,
+    pub above_dc: &'a [u8],
+    pub left_dc: &'a [u8],
+    pub x4: usize,
+    pub y4: usize,
+    pub w4: usize,
+    pub h4: usize,
 }
 
 impl CoeffSignSourceDeriveConfig<'_> {
@@ -65,7 +66,7 @@ impl CoeffSignSourceDeriveConfig<'_> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffSignReadError {
+pub enum CoeffSignReadError {
     #[error("coefficient sign literal read failed: {source}")]
     LiteralRead {
         #[source]
@@ -78,7 +79,7 @@ pub(crate) enum CoeffSignReadError {
     reason = "per-coefficient decode helper; the encoder facade is a second caller"
 )]
 #[inline(always)]
-pub(crate) fn derive_coeff_sign_source(
+pub fn derive_coeff_sign_source(
     entry: CoeffScanEntry,
     level: u32,
     config: CoeffSignSourceDeriveConfig<'_>,

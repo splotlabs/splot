@@ -34,7 +34,7 @@ pub(crate) struct IdifEdge<T: ReconSample, const N: usize> {
 pub(crate) type OneSidedIdifEdge<T> = IdifEdge<T, ONE_SIDED_IDIF_EDGE_CAPACITY>;
 
 impl<T: ReconSample, const N: usize> IdifEdge<T, N> {
-    pub(crate) fn new(len: usize) -> core::result::Result<Self, GeneralIntraResidualError> {
+    pub fn new(len: usize) -> core::result::Result<Self, GeneralIntraResidualError> {
         if len > N {
             return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
         }

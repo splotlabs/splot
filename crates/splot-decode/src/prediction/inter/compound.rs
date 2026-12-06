@@ -24,11 +24,11 @@ const _COMPOUND_MODE_MATCH_CDF_ROW_LEN_CHECK: () = {
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CompoundParseInput {
-    pub(crate) num_total_refs: usize,
-    pub(crate) num_same_ref_compound: u8,
-    pub(crate) ref_counts: u32,
-    pub(crate) ref_distance_nonnegative: [bool; MAX_REFS_PER_FRAME],
+pub struct CompoundParseInput {
+    pub num_total_refs: usize,
+    pub num_same_ref_compound: u8,
+    pub ref_counts: u32,
+    pub ref_distance_nonnegative: [bool; MAX_REFS_PER_FRAME],
 }
 
 /// A compound `YMode` (§ 5.20.7.6).
@@ -49,7 +49,7 @@ pub enum CompoundMode {
 }
 
 impl CompoundMode {
-    pub(crate) const fn has_newmv(self) -> bool {
+    pub const fn has_newmv(self) -> bool {
         match self {
             Self::NearNear | Self::GlobalGlobal => false,
             Self::NearNew | Self::NewNear | Self::JointNew | Self::NewNew => true,
@@ -63,18 +63,18 @@ impl CompoundMode {
         }
     }
 
-    pub(crate) const fn reads_drl_idx(self) -> bool {
+    pub const fn reads_drl_idx(self) -> bool {
         self.has_newmv() || self.has_nearmv()
     }
 
-    pub(crate) const fn has_second_drl(self) -> bool {
+    pub const fn has_second_drl(self) -> bool {
         match self {
             Self::NearNear | Self::NearNew => true,
             Self::NewNear | Self::GlobalGlobal | Self::JointNew | Self::NewNew => false,
         }
     }
 
-    pub(crate) const fn mvd_sign_derivation_threshold(self) -> usize {
+    pub const fn mvd_sign_derivation_threshold(self) -> usize {
         match self {
             Self::NearNear
             | Self::NearNew
@@ -115,13 +115,13 @@ impl CompoundMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CompoundBlockSyntax {
-    pub(crate) y_mode: CompoundMode,
-    pub(crate) use_optflow: bool,
-    pub(crate) ref_frame0: i8,
-    pub(crate) ref_frame1: i8,
-    pub(crate) mv0: MotionVector,
-    pub(crate) mv1: MotionVector,
+pub struct CompoundBlockSyntax {
+    pub y_mode: CompoundMode,
+    pub use_optflow: bool,
+    pub ref_frame0: i8,
+    pub ref_frame1: i8,
+    pub mv0: MotionVector,
+    pub mv1: MotionVector,
 }
 
 pub(crate) fn read_compound_reference_pair(
@@ -136,7 +136,7 @@ pub(crate) fn read_compound_reference_pair(
 /// symbol, so a writer that answers for a target pair codes exactly the
 /// symbols the decoder reads.
 #[inline]
-pub(crate) fn compound_reference_pair(
+pub fn compound_reference_pair(
     input: CompoundParseInput,
     symbols: &mut impl InterModeSymbols,
 ) -> Result<(i8, i8)> {
@@ -226,7 +226,7 @@ pub(crate) fn read_compound_mode_syntax(
 /// § 5.20.7.6 compound `YMode` of the reference `pair` with the
 /// `(NewMvContext, is_joint)` contexts; `symbols` answers each symbol.
 #[inline]
-pub(crate) fn compound_y_mode(
+pub fn compound_y_mode(
     pair: (i8, i8),
     (new_mv_context, is_joint_ctx): (usize, usize),
     symbols: &mut impl InterModeSymbols,
@@ -241,7 +241,7 @@ pub(crate) fn compound_y_mode(
 }
 
 /// The `YMode` of `compound_mode` over the same-reference alphabet.
-pub(crate) const fn same_refs_compound_mode(compound_mode: u8) -> CompoundMode {
+pub const fn same_refs_compound_mode(compound_mode: u8) -> CompoundMode {
     match compound_mode {
         COMPOUND_MODE_NEAR_NEARMV => CompoundMode::NearNear,
         1 => CompoundMode::NearNew,
@@ -252,7 +252,7 @@ pub(crate) const fn same_refs_compound_mode(compound_mode: u8) -> CompoundMode {
 }
 
 /// The `YMode` of `compound_mode` over the non-joint alphabet.
-pub(crate) const fn non_joint_compound_mode(compound_mode: u8) -> CompoundMode {
+pub const fn non_joint_compound_mode(compound_mode: u8) -> CompoundMode {
     match compound_mode {
         COMPOUND_MODE_NEAR_NEARMV => CompoundMode::NearNear,
         COMPOUND_MODE_NEAR_NEWMV => CompoundMode::NearNew,

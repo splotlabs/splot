@@ -11,7 +11,7 @@ use splot_core::symbol::SymbolDecoder;
 const MIN_M: u32 = 1;
 const MAX_M: u32 = 6;
 const MAX_COEFF_REM_BITS: u32 = 32;
-pub(crate) const MAX_EXP_GOLOMB_PREFIX_BITS: u32 = 21;
+pub const MAX_EXP_GOLOMB_PREFIX_BITS: u32 = 21;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CoeffReadQuantConfig {
@@ -21,7 +21,7 @@ pub(crate) struct CoeffReadQuantConfig {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffReadQuantError {
+pub enum CoeffReadQuantError {
     #[error("coefficient read_quant input {index} has invalid maxLevel {max_level}")]
     InvalidMaxLevel {
         index: usize,
@@ -52,7 +52,7 @@ pub(crate) struct CoeffReadQuantState {
 }
 
 impl CoeffReadQuantState {
-    pub(crate) const fn new(config: CoeffReadQuantConfig) -> Self {
+    pub const fn new(config: CoeffReadQuantConfig) -> Self {
         Self {
             is_hidden: config.is_hidden,
             allow_tcq: config.allow_tcq,
