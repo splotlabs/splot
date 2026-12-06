@@ -187,11 +187,21 @@ impl Search<'_> {
                 Ok((gdf, core, deltas))
             })
             .collect::<Result<Vec<_>>>()?;
+        let start = if grid.is_some() {
+            Some(self.start.use_gdf_cdf().map_err(coding("use_gdf CDF"))?)
+        } else {
+            None
+        };
+        let mut row = start
+            .as_ref()
+            .map_or_else(Vec::new, |cdf| vec![0u16; cdf.len()]);
         let mut best: Option<(i128, FrameGdf, Vec<u8>)> = None;
         for (gdf, core, deltas) in tried {
-            let (flags, cost) = match grid {
-                Some(grid) => self.gdf_flags(&core, grid, &deltas)?,
-                None => (
+            let (flags, cost) = match (grid, start.as_deref()) {
+                (Some(grid), Some(start)) => {
+                    self.gdf_flags(&core, grid, &deltas, start, &mut row)?
+                }
+                _ => (
                     Vec::new(),
                     rd(deltas.iter().sum(), Bits::default(), self.lambda),
                 ),
@@ -213,25 +223,25 @@ impl Search<'_> {
         core: &FrameHeaderCore,
         grid: GdfGrid,
         deltas: &[i64],
+        start: &[u16],
+        row: &mut [u16],
     ) -> Result<(Vec<u8>, i128)> {
-        let start = self.start.use_gdf_cdf().map_err(coding("use_gdf CDF"))?;
         let mut flags = vec![0u8; deltas.len()];
         let mut cost = 0;
         for tile in 0..tile_count(core) {
             let map = GdfBlockMap::new(self.seq, core, tile).map_err(coding("gdf map"))?;
-            let mut row = start.clone();
+            row.copy_from_slice(start);
             for (unit_row, unit_col) in map.units() {
                 let index = unit_row * grid.cols + unit_col;
                 let delta = *deltas.get(index).ok_or(Error::Unsupported {
                     what: "a GDF unit outside the grid",
                 })?;
                 let (off, on) = (
-                    rd(0, symbol_cost(&row, 0), self.lambda),
-                    rd(delta, symbol_cost(&row, 1), self.lambda),
+                    rd(0, symbol_cost(row, 0), self.lambda),
+                    rd(delta, symbol_cost(row, 1), self.lambda),
                 );
                 let take = on < off;
-                adapt_cdf_u16(&mut row, Symbol::new(u8::from(take)))
-                    .map_err(coding("use_gdf CDF"))?;
+                adapt_cdf_u16(row, Symbol::new(u8::from(take))).map_err(coding("use_gdf CDF"))?;
                 flags[index] = u8::from(take);
                 cost += on.min(off);
             }

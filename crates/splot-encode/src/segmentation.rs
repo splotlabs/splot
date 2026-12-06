@@ -442,28 +442,16 @@ fn build_forced_node(
         return Ok(PartitionTree::Leaf(LeafChoice::DC));
     }
     let options = syntax.partition_options(node)?;
-    if let Some(partition) = options.unread()
-        && partition != Partition::None
-    {
-        let children = syntax
-            .children(node, partition)?
-            .into_iter()
-            .map(|child| build_forced_node(syntax, child, choice, large_inter))
-            .collect::<core::result::Result<Vec<_>, _>>()?;
-        return Ok(PartitionTree::Split {
-            kind: partition,
-            children,
-        });
-    }
-    let (w, h) = node.dimensions()?;
-    let split_kind = if !options.allows(Partition::None) {
+    let split_kind = if let Some(partition) = options.unread().filter(|&p| p != Partition::None) {
+        Some(partition)
+    } else if !options.allows(Partition::None) {
         [Partition::Split, Partition::Horz, Partition::Vert]
             .into_iter()
             .find(|&p| options.allows(p))
-    } else if !large_inter && w.max(h) > 64 && options.allows(Partition::Split) {
-        Some(Partition::Split)
     } else {
-        None
+        let (w, h) = node.dimensions()?;
+        (!large_inter && w.max(h) > 64 && options.allows(Partition::Split))
+            .then_some(Partition::Split)
     };
     if let Some(kind) = split_kind {
         let children = syntax

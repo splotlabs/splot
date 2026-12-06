@@ -151,24 +151,33 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
     CodedTile::finish(writer, kept).map_err(coding("tile finish"))
 }
 
+use splot_core::tile::InlineVec;
+
 /// The predecessors of each node of a `rows x cols` superblock wavefront:
 /// node `2 * i` searches superblock `i` in raster order after its left and
 /// top-right (or, in the last column, top) neighbours; node `2 * i + 1`
 /// writes it after the superblocks before it. Every predecessor has a
 /// smaller index, so index order runs one superblock row at a time.
-fn predecessors(rows: usize, cols: usize) -> Vec<Vec<usize>> {
-    (0..rows * cols)
-        .flat_map(|i| {
-            let (r, c) = (i / cols, i % cols);
-            let left = (c > 0).then(|| 2 * (i - 1));
-            let above = (r > 0).then(|| 2 * ((r - 1) * cols + (c + 1).min(cols - 1)));
-            let previous = i.checked_sub(1).map(|w| 2 * w + 1);
-            [
-                left.into_iter().chain(above).collect(),
-                core::iter::once(2 * i).chain(previous).collect(),
-            ]
-        })
-        .collect()
+fn predecessors(rows: usize, cols: usize) -> Vec<InlineVec<usize, 2>> {
+    let mut out = Vec::with_capacity(2 * rows * cols);
+    for i in 0..rows * cols {
+        let (r, c) = (i / cols, i % cols);
+        let mut search = InlineVec::default();
+        if c > 0 {
+            search.push(2 * (i - 1));
+        }
+        if r > 0 {
+            search.push(2 * ((r - 1) * cols + (c + 1).min(cols - 1)));
+        }
+        let mut write = InlineVec::default();
+        write.push(2 * i);
+        if let Some(prev) = i.checked_sub(1) {
+            write.push(2 * prev + 1);
+        }
+        out.push(search);
+        out.push(write);
+    }
+    out
 }
 
 /// Runs `node` on every node of the graph whose predecessors are `preds`,
@@ -177,20 +186,9 @@ fn predecessors(rows: usize, cols: usize) -> Vec<Vec<usize>> {
 /// the first error.
 fn run_graph(
     pool: Option<&WorkerPool>,
-    preds: &[Vec<usize>],
+    preds: &[InlineVec<usize, 2>],
     node: impl Fn(usize) -> Result<()> + Sync,
 ) -> Result<()> {
-    let mut succs = vec![Vec::new(); preds.len()];
-    for (index, preds) in preds.iter().enumerate() {
-        for &pred in preds {
-            succs[pred].push(index);
-        }
-    }
-    let roots = preds
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.is_empty())
-        .map(|(i, _)| i);
     let Some(pool) = pool else {
         for (index, preds) in preds.iter().enumerate() {
             if preds.iter().any(|&pred| pred >= index) {
@@ -202,6 +200,17 @@ fn run_graph(
         }
         return Ok(());
     };
+    let mut succs: Vec<InlineVec<usize, 3>> = vec![InlineVec::default(); preds.len()];
+    for (index, preds) in preds.iter().enumerate() {
+        for &pred in preds {
+            succs[pred].push(index);
+        }
+    }
+    let roots = preds
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_empty())
+        .map(|(i, _)| i);
     let graph = Graph {
         waiting: preds.iter().map(|p| AtomicUsize::new(p.len())).collect(),
         succs,
@@ -222,7 +231,7 @@ fn run_graph(
 
 struct Graph<F> {
     waiting: Vec<AtomicUsize>,
-    succs: Vec<Vec<usize>>,
+    succs: Vec<InlineVec<usize, 3>>,
     node: F,
     failed: Mutex<Option<Error>>,
 }
@@ -270,9 +279,9 @@ mod tests {
     #[test]
     fn graph_runs_each_node_after_its_predecessors_on_any_pool() {
         let preds = predecessors(3, 4);
-        assert_eq!(preds[10], vec![8, 4]);
-        assert_eq!(preds[14], vec![12, 6]);
-        assert_eq!(preds[11], vec![10, 9]);
+        assert_eq!(&*preds[10], &[8, 4]);
+        assert_eq!(&*preds[14], &[12, 6]);
+        assert_eq!(&*preds[11], &[10, 9]);
         for threads in [None, Some(1), Some(3)] {
             let pool = threads.map(|n: usize| WorkerPool::new(n.into()).unwrap());
             let done: Vec<AtomicUsize> = (0..preds.len()).map(|_| AtomicUsize::new(0)).collect();

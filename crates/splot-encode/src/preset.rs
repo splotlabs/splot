@@ -1500,9 +1500,7 @@ impl FieldValue for [u8; 3] {
 
     const EXPECTED: &'static str = "three comma-separated integers in 0..=255, such as 6,2,4";
     fn parse(value: &str) -> Option<Self> {
-        let mut values = value.split(',').map(u8::parse);
-        let parsed = [values.next()??, values.next()??, values.next()??];
-        values.next().is_none().then_some(parsed)
+        parse_triple(value)
     }
 }
 
@@ -1520,14 +1518,14 @@ impl<T: FieldValue + Copy> FieldValue for Levels<T> {
             return Some(Self::all(all));
         }
         let separator = if value.contains('/') { '/' } else { ',' };
-        let values: Vec<T> = value
-            .split(separator)
-            .map(T::parse)
-            .collect::<Option<_>>()?;
-        match values[..] {
-            [key, base, mid, leaf] => Some(Self::by_frame([key, base, mid, leaf])),
-            _ => None,
-        }
+        let mut values = value.split(separator).map(T::parse);
+        let parsed = [
+            values.next()??,
+            values.next()??,
+            values.next()??,
+            values.next()??,
+        ];
+        values.next().is_none().then_some(Self::by_frame(parsed))
     }
 }
 
@@ -1540,10 +1538,14 @@ impl FieldValue for [bool; 3] {
 
     const EXPECTED: &'static str = "three comma-separated flags, such as 1,0,1";
     fn parse(value: &str) -> Option<Self> {
-        let mut flags = value.split(',').map(bool::parse);
-        let parsed = [flags.next()??, flags.next()??, flags.next()??];
-        flags.next().is_none().then_some(parsed)
+        parse_triple(value)
     }
+}
+
+fn parse_triple<T: FieldValue>(value: &str) -> Option<[T; 3]> {
+    let mut values = value.split(',').map(T::parse);
+    let parsed = [values.next()??, values.next()??, values.next()??];
+    values.next().is_none().then_some(parsed)
 }
 
 fn parse_field<T: FieldValue>(
@@ -1620,11 +1622,21 @@ macro_rules! preset_table {
             /// name, or [`PresetError::InvalidValue`] when `value` does not fit
             /// the field.
             pub fn set(&mut self, name: &str, value: &str) -> core::result::Result<(), PresetError> {
+                self.set_field(name, value).map(|_| ())
+            }
+
+            pub(crate) fn set_field(
+                &mut self,
+                name: &str,
+                value: &str,
+            ) -> core::result::Result<&'static str, PresetError> {
                 match name {
-                    $($(stringify!($field) => self.$field = parse_field(stringify!($field), value)?,)*)*
-                    _ => return Err(PresetError::UnknownField { name: name.to_owned() }),
+                    $($(stringify!($field) => {
+                        self.$field = parse_field(stringify!($field), value)?;
+                        Ok(stringify!($field))
+                    })*)*
+                    _ => Err(PresetError::UnknownField { name: name.to_owned() }),
                 }
-                Ok(())
             }
         }
     };

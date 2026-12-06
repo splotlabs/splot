@@ -20,7 +20,9 @@ use splot_core::types::ExtendedLayerId;
 use splot_recon::PixelFormat;
 
 use crate::config::{Config, FilmGrainBlockSize};
-use crate::error::{Error, Result};
+#[cfg(test)]
+use crate::error::Error;
+use crate::error::{Result, coding};
 use crate::frame::SourceFrame;
 
 #[path = "grain_ar.rs"]
@@ -213,11 +215,7 @@ pub(crate) fn estimate_obu_with_original(
     let Some(model) = estimate_with_original(input, chroma, modes)? else {
         return Ok((false, Vec::new()));
     };
-    let obu =
-        encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(|source| Error::Coding {
-            stage: "film grain",
-            source: Box::new(source),
-        })?;
+    let obu = encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(coding("film grain"))?;
     Ok((true, obu))
 }
 
