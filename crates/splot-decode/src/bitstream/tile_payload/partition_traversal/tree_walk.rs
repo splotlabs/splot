@@ -24,8 +24,8 @@ const INTER_SDP_MAX_BLOCK_SIZE: usize = 64;
 pub const INTRA_REGION: u8 = 0;
 pub const MIXED_REGION: u8 = 1;
 /// § 6.19.2.1 Table 6.21 `bru_mode` values.
-pub(crate) const BRU_INACTIVE: u8 = 0;
-pub(crate) const BRU_ACTIVE: u8 = 2;
+pub const BRU_INACTIVE: u8 = 0;
+pub const BRU_ACTIVE: u8 = 2;
 
 impl From<super::cdf::block_read::BlockSymbolTraceReadError> for TilePartitionTraversalError {
     fn from(error: super::cdf::block_read::BlockSymbolTraceReadError) -> Self {

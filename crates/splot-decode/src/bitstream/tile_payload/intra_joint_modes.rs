@@ -636,7 +636,7 @@ impl Drop for FrameSegmentIdMap {
 
 impl FrameSegmentIdMap {
     #[cfg(test)]
-    pub fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
+    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
         let mut map = Self::default();
         map.reset(mi_rows, mi_cols)?;
         Ok(map)

@@ -110,7 +110,7 @@ pub(super) struct ReconShared<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> ReconShared<'a, T> {
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         tile_offset: ByteOffset,
         temporal_context: &'a TemporalMvContext,
         reference: &'a InterReferenceState<T>,
@@ -253,7 +253,7 @@ impl PendingInterCommand {
     /// Resolves the leaf's § 7.12 motion. A warp block of a
     /// `force_integer_mv` frame keeps its stored warp model but predicts by
     /// translation (`useWarp = 0`, § 7.13.3.14).
-    pub fn resolve(&self, state: &mut MvResolutionState<'_>) -> Result<InterReconCommand> {
+    pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>) -> Result<InterReconCommand> {
         let placed = &self.placed;
         let parsed = &placed.block;
         let (ref_frame1, kind) = match self.syntax.motion {

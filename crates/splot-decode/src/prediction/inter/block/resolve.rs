@@ -10,7 +10,7 @@
 //! motion plane and updates the reference MV and warp parameter banks.
 //!
 //! The parse pass publishes only the flag plane and stores one
-//! [`EntryState`] on each reconstruction entry. [`resolve_parsed_leaves`]
+//! `EntryState` on each reconstruction entry. `resolve_parsed_leaves`
 //! then replays those entries in leaf order, so every bank reseed, bank hit and
 //! motion publication lands in the fused walk's order even though symbol
 //! decode has already run ahead to the end of the unit.
@@ -531,7 +531,6 @@ pub struct MvResolutionState<'a> {
 
 impl<'a> MvResolutionState<'a> {
     #[expect(clippy::too_many_arguments)]
-    #[inline]
     pub fn new(
         grid: &'a mut NeighbourMvGrid,
         ref_mv_bank: &'a mut Option<RefMvBank>,
@@ -879,7 +878,6 @@ fn resolve_warp(
 
 /// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank
 /// update; the encoder facade calls it too.
-#[inline]
 pub fn warp_motion(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
@@ -1118,6 +1116,7 @@ fn single_list_candidate(
 
 /// The single-reference stack of list reference `ref_frame` that
 /// [`single_list_candidate`] indexes.
+#[inline]
 fn single_list_stack(
     state: &MvResolutionState<'_>,
     block: &MvBlockContext,
@@ -1149,6 +1148,7 @@ fn single_list_stack(
 /// `syntaxes`, compound blocks at one position with one reference pair
 /// that differ in DRL indices, from one paired stack and one stack per list
 /// instead of one per block; `None` for any other block.
+#[inline]
 pub fn near_near_mvs(
     block: &MvBlockContext,
     syntaxes: &[([usize; 2], InterBlockSyntax)],

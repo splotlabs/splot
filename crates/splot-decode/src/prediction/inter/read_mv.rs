@@ -20,7 +20,7 @@ pub(crate) const MV_PRECISION_TWO_PEL: u8 = 2;
 pub const MV_PRECISION_ONE_PEL: u8 = 3;
 pub const MV_PRECISION_HALF_PEL: u8 = 4;
 pub const MV_PRECISION_QUARTER_PEL: u8 = 5;
-pub const MV_PRECISION_EIGHTH_PEL: u8 = 6;
+pub(crate) const MV_PRECISION_EIGHTH_PEL: u8 = 6;
 
 pub(crate) const MV_INTRABC_CONTEXT: usize = 1;
 const INTER_MV_CONTEXT: usize = 0;
@@ -111,7 +111,7 @@ pub const fn shell_set0_classes(precision: u8) -> i32 {
     ((11 + precision) >> 1) as i32
 }
 
-pub const fn mv_clamp_to_integer(v: i32) -> i32 {
+pub(crate) const fn mv_clamp_to_integer(v: i32) -> i32 {
     if v < MV_LOW + 1 {
         MV_LOW + 8
     } else if v > MV_UPP - 1 {
@@ -121,6 +121,7 @@ pub const fn mv_clamp_to_integer(v: i32) -> i32 {
     }
 }
 
+#[inline]
 pub fn lower_mv_precision(precision: u8, mv: MotionVector) -> MotionVector {
     if precision >= MV_PRECISION_EIGHTH_PEL {
         return mv;

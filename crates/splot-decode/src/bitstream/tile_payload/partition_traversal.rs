@@ -25,7 +25,7 @@ use crate::{DecodeLimitError, DecodeLimitName, DecodeLimits};
 
 mod lr_records;
 mod lr_syntax;
-mod partition_children;
+pub mod partition_children;
 mod state_publication;
 mod tree_walk;
 
@@ -37,8 +37,8 @@ pub use lr_syntax::{pc_wiener_unit_source_blocks, superblock_lr_units};
 pub use partition_children::{ChildCallSink, child_calls, child_calls_into};
 pub use state_publication::DecodedLeafPublication;
 pub use state_publication::publish_intra_leaf_state;
-pub(crate) use tree_walk::BRU_ACTIVE;
-pub(crate) use tree_walk::BRU_INACTIVE;
+pub use tree_walk::BRU_ACTIVE;
+pub use tree_walk::BRU_INACTIVE;
 pub(crate) use tree_walk::LeafDecoder;
 use tree_walk::extended_sdp_allowed_for_child;
 pub use tree_walk::valid_subsize;
@@ -61,7 +61,7 @@ pub(crate) const BLOCK_8X32: usize = 21;
 pub(crate) const BLOCK_32X8: usize = 22;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TilePartitionLoopRestorationState {
+pub(crate) enum TilePartitionLoopRestorationState {
     NoSyntax,
     Frame(TilePartitionLoopRestorationFrameState),
     UnsupportedReadLrSyntax,
@@ -76,7 +76,7 @@ pub enum TilePartitionLoopRestorationPlaneTool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TilePartitionLoopRestorationFrameState {
+pub(crate) struct TilePartitionLoopRestorationFrameState {
     plane_tool: [TilePartitionLoopRestorationPlaneTool; 3],
     frame_filters_on: [bool; 3],
     unit_size: [usize; 3],
@@ -84,7 +84,7 @@ pub struct TilePartitionLoopRestorationFrameState {
 
 impl TilePartitionLoopRestorationFrameState {
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         plane_tool: [TilePartitionLoopRestorationPlaneTool; 3],
         frame_filters_on: [bool; 3],
         unit_size: [usize; 3],
@@ -116,7 +116,7 @@ pub struct TilePartitionFrameFacts {
 
 impl TilePartitionFrameFacts {
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         mi_rows: usize,
         mi_cols: usize,
         sb_size: usize,
@@ -181,7 +181,7 @@ pub struct ChromaRefGeometry {
 }
 
 impl ChromaRefGeometry {
-    pub const fn new(row: usize, col: usize, size: BlockSize) -> Self {
+    pub(crate) const fn new(row: usize, col: usize, size: BlockSize) -> Self {
         Self {
             row: row as u16,
             col: col as u16,

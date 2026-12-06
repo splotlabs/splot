@@ -20,7 +20,7 @@ pub struct LumaTransformPartitionContext {
 
 impl LumaTransformPartitionContext {
     #[must_use]
-    pub const fn new(block_size: BlockSize) -> Self {
+    pub(crate) const fn new(block_size: BlockSize) -> Self {
         Self { block_size }
     }
 
@@ -123,7 +123,7 @@ pub struct LumaTransformPartitionUnits {
 }
 
 impl LumaTransformPartitionUnits {
-    pub fn new(
+    pub(super) fn new(
         x: usize,
         y: usize,
         tx: usize,

@@ -413,7 +413,7 @@ pub fn tip_block_allowed(frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize)
     )
 }
 
-pub fn tip_allowed_for_block_indices(
+pub(crate) fn tip_allowed_for_block_indices(
     chroma_offset: bool,
     is_luma_part: bool,
     is_chroma_part: bool,
@@ -697,7 +697,7 @@ fn batch_candidates(
 /// An optical-flow unit stores its refined motion vectors, a refine-MV unit
 /// its own § 7.13.3.3 refinement (the § 5.20.4 `store_refined_mvs`
 /// `RefineMvs`), and every other unit the § 7.11.3 candidate it was built
-/// with. A compound block goes through the plane pass of [`mc::predict_tip_units`];
+/// with. A compound block goes through the plane pass of `mc::predict_tip_units`;
 /// a single-reference block (§ 7.13.3.1 weight 16) puts each unit.
 #[expect(clippy::too_many_arguments)]
 pub fn predict_block<T: ReconSample>(
@@ -901,7 +901,7 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
 /// into the frame's own rows and folds its records (a motion-field band
 /// publishes once all its bands folded), and [`finish`](Self::finish) ends
 /// the walk; [`deblock_output`] then runs before the freeze.
-pub struct TipOutputStages<T: ReconSample> {
+pub(crate) struct TipOutputStages<T: ReconSample> {
     temporal: TemporalMvContext,
     output: TipOutputScratch,
     info: splot_recon::DecodedFrameInfo,

@@ -62,8 +62,7 @@ macro_rules! baseline_simd {
 #[cfg(test)]
 pub(crate) use baseline_simd;
 
-#[doc(hidden)]
-pub mod bitstream;
+mod bitstream;
 #[cfg(feature = "block-evidence")]
 pub mod block_evidence;
 #[doc(hidden)]
@@ -74,28 +73,27 @@ pub mod diagnostic;
 pub mod encoder_syntax;
 pub mod error;
 #[doc(hidden)]
-pub mod filters;
+mod filters;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 #[path = "../../../fuzz/decode_tile_payload_harness.rs"]
 pub mod fuzzing;
 pub mod hash_report;
 mod output;
+mod pipeline;
 #[doc(hidden)]
-pub mod pipeline;
+mod prediction;
+mod reference;
 #[doc(hidden)]
-pub mod prediction;
-#[doc(hidden)]
-pub mod reference;
-#[doc(hidden)]
-pub mod residual;
+mod residual;
 pub mod runtime;
+#[doc(hidden)]
 mod support;
 #[cfg(test)]
 #[path = "test_support_tests.rs"]
 mod test_support;
 #[doc(hidden)]
-pub mod tile;
+mod tile;
 
 pub use bitstream::stream_plan;
 pub use context::DecodeContext;

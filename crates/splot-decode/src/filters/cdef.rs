@@ -43,7 +43,7 @@ pub(crate) fn tile_span(starts: Option<&[u32]>, pos: usize, frame_end: usize) ->
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct CdefFrameParams {
+pub(crate) struct CdefFrameParams {
     pub(crate) y_pri: i32,
     pub(crate) y_sec: i32,
     pub(crate) uv_pri: i32,
@@ -119,7 +119,7 @@ pub(crate) struct CdefSkipGrid {
 impl CdefSkipGrid {
     /// Reduces the MI cells `values` (1 for skipped) in place. Each block
     /// lands at or before its own first cell, so no unread cell is lost.
-    pub fn new(rows: usize, cols: usize, mut values: Vec<u8>) -> Result<Self, CdefError> {
+    pub(crate) fn new(rows: usize, cols: usize, mut values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         let blocks = cols.div_ceil(STEP4);
         for row in (0..rows).step_by(STEP4) {
@@ -146,7 +146,7 @@ impl CdefSkipGrid {
         })
     }
 
-    pub fn into_values(self) -> Vec<u8> {
+    pub(crate) fn into_values(self) -> Vec<u8> {
         self.skipped_8x8
     }
 
@@ -1273,6 +1273,7 @@ fn plane_rows<T: ReconSample>(
 
 /// The § 7.18.1 luma and chroma filters of the block at `ctx`, given its
 /// § 7.18.2 direction and variance.
+#[inline]
 fn block_filters(ctx: &CdefBlockCtx, y_dir: usize, var: i32) -> [CdefBlockFilter; 2] {
     cdef_strengths(ctx.params, ctx.coeff_shift, (ctx.sub_x, ctx.sub_y)).filters(y_dir, var)
 }

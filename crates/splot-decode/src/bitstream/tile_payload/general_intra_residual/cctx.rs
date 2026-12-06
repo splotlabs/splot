@@ -15,7 +15,7 @@ use super::{CoeffBlock, GeneralIntraResidualError, with_residual_scratch};
 
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSample>(
+pub fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSample>(
     u_block: CoeffBlock<'_>,
     u_prediction: &[T],
     v_block: CoeffBlock<'_>,

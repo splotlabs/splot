@@ -93,7 +93,7 @@ struct Strengths<'a> {
 
 impl<'a> Strengths<'a> {
     /// Strengths that have met no `qindex`: `u16::MAX` is above every `MaxQ`.
-    pub fn new(cache: &'a StrengthCache) -> Self {
+    fn new(cache: &'a StrengthCache) -> Self {
         Self {
             cache,
             last: (u16::MAX, [0; 2]),

@@ -37,7 +37,7 @@ impl TipUnits {
 /// `columns` per row, each from its § 7.11.3 `candidates`: optical flow
 /// (8x8 units only), else the § 7.13.3.3 refine-MV search when the block
 /// searches, else the candidates.
-pub fn refine_tip_units<T: ReconSample>(
+pub(crate) fn refine_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,
@@ -159,7 +159,7 @@ fn search_tip_units<T: ReconSample>(
 
 /// Predicts every plane of the TIP block `block` from the units
 /// [`refine_tip_units`] refined from `candidates`.
-pub fn predict_tip_units<T: ReconSample>(
+pub(crate) fn predict_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     block: &CompoundMcBlock<'_, T>,

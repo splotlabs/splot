@@ -121,6 +121,7 @@ fn subblock_reference_area_size(
 }
 
 #[expect(clippy::too_many_arguments)]
+#[inline]
 pub(super) fn tip_optflow_motion_cell_strided(
     backend: splot_core::simd::SimdBackend,
     pred0: &[u16],
@@ -223,7 +224,7 @@ pub(super) struct LumaReference<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> LumaReference<'a, T> {
-    pub fn new(
+    pub(super) fn new(
         info: DecodedFrameInfo,
         samples: ReferenceSamples<'a, T>,
         offset: ByteOffset,
@@ -732,8 +733,9 @@ mod refined;
 mod tip_units;
 
 use fullpel_runs::{predict_fullpel_runs, uniform_fullpel_params};
-pub use refined::{RefinedUnits, predict_refined_block, refine_block_units};
-pub use tip_units::{TipUnits, predict_tip_units, refine_tip_units};
+pub use refined::RefinedUnits;
+pub(crate) use refined::{predict_refined_block, refine_block_units};
+pub(crate) use tip_units::{TipUnits, predict_tip_units, refine_tip_units};
 
 #[cfg(test)]
 #[path = "optflow_run_tests.rs"]

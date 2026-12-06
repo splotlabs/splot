@@ -549,7 +549,7 @@ struct Geometry {
 
 impl Geometry {
     #[cfg(test)]
-    pub fn new(
+    fn new(
         size: [u32; 2],
         format: PixelFormat,
         depth: BitDepth,

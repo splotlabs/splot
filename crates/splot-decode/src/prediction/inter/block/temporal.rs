@@ -20,6 +20,7 @@ fn temporal_ref_order_hint(
 }
 
 #[expect(clippy::too_many_arguments)]
+#[inline]
 pub fn temporal_motion_block(
     reference: &ReferenceMetadata,
     ref_frame_idx: &[u32],
@@ -84,7 +85,7 @@ struct MotionBandUnits {
 
 impl MotionFieldUnits {
     /// Collects one frame's units and leaves the field for the caller to take.
-    pub fn new(field: TemporalMotionField) -> Self {
+    pub(super) fn new(field: TemporalMotionField) -> Self {
         Self {
             field: Mutex::new(Some(field)),
             owed: AtomicUsize::new(0),

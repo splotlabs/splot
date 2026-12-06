@@ -141,7 +141,7 @@ pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
 
 /// The storage one decode's finished work leaves for the work behind it.
 #[derive(Default)]
-pub struct DecodeBuffers {
+pub(crate) struct DecodeBuffers {
     /// The kernels this decode selected at its start; its workspaces carry
     /// them to the kernels that have a wider form.
     kernels: splot_recon::KernelSelection,
@@ -176,7 +176,7 @@ impl core::fmt::Debug for DecodeBuffers {
 impl DecodeBuffers {
     /// Opens the storage for one decode that selected no kernels.
     #[cfg(test)]
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 

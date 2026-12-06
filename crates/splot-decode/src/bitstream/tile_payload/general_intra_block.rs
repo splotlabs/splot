@@ -93,7 +93,7 @@ pub struct GeneralIntraChromaToolConfig {
 
 impl GeneralIntraChromaToolConfig {
     #[must_use]
-    pub const fn new(enable_cfl_intra: bool, enable_mhccp: bool) -> Self {
+    pub(crate) const fn new(enable_cfl_intra: bool, enable_mhccp: bool) -> Self {
         Self {
             enable_cfl_intra,
             enable_mhccp,

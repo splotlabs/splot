@@ -33,7 +33,7 @@ pub(crate) struct SourceBytes<'a> {
 }
 
 impl<'a> SourceBytes<'a> {
-    pub const fn new(bytes: &'a [u8], base: u64) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8], base: u64) -> Self {
         Self { bytes, base }
     }
 
@@ -65,13 +65,13 @@ impl<'a> From<&'a [u8]> for SourceBytes<'a> {
 
 /// One temporal unit's bytes, owned and shared with the tasks that parse it.
 #[derive(Clone, Debug)]
-pub struct UnitBytes {
+pub(crate) struct UnitBytes {
     bytes: Arc<Vec<u8>>,
     base: u64,
 }
 
 impl UnitBytes {
-    pub const fn new(bytes: Arc<Vec<u8>>, base: u64) -> Self {
+    pub(crate) const fn new(bytes: Arc<Vec<u8>>, base: u64) -> Self {
         Self { bytes, base }
     }
 
@@ -279,7 +279,7 @@ pub(crate) struct ReaderUnits<R: Read> {
 }
 
 impl<R: Read> ReaderUnits<R> {
-    pub fn new(reader: R, limits: DecodeLimits) -> Self {
+    pub(crate) fn new(reader: R, limits: DecodeLimits) -> Self {
         let cap = input_cap(limits);
         Self {
             units: TemporalUnitReader::with_max_unit_bytes(reader.take(cap), usize::MAX),

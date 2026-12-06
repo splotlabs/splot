@@ -138,7 +138,7 @@ pub(crate) struct CaptureReferences {
 }
 
 impl CaptureReferences {
-    pub fn new(publish: impl Fn(ReferenceFrameEvent) + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(publish: impl Fn(ReferenceFrameEvent) + Send + Sync + 'static) -> Self {
         Self {
             publish: Box::new(publish),
             before: Mutex::new(None),

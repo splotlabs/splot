@@ -6,7 +6,7 @@
 //!
 //! Parses reference selection, frame size, BRU/TIP, motion controls, and CDF flags.
 //! [`InterStop`] identifies the selected terminal/shared tail or missing state.
-//! [`parse_inter_control_into`] updates caller-owned state so modeled fields survive EOF.
+//! `parse_inter_control_with_reader_into` updates caller-owned state so modeled fields survive EOF.
 //! A missing reference fact stops parsing before any read whose presence or width
 //! depends on that fact.
 

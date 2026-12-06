@@ -29,7 +29,7 @@ struct MotionBandSlot {
 }
 
 impl MotionBandSlot {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             ready: CompletionCell::new(),
             building: Mutex::new(None),
@@ -41,7 +41,7 @@ impl MotionBandSlot {
 ///
 /// The canonical `PipelineFrame` owns this handle before reconstruction derives
 /// the field. Reconstruction fills it exactly once; `RuntimeReferenceBuffer`
-/// resolves it from the retained frame in `build_store`, and [`Self::field`]
+/// resolves it from the retained frame in `build_store`, and `Self::field`
 /// fails closed rather than reporting an absent field as no motion.
 #[derive(Clone, Debug)]
 pub struct MotionFieldHandle(Arc<MotionFieldPublication>);

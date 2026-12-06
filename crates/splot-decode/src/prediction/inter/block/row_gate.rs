@@ -114,7 +114,7 @@ pub(super) struct RowReferenceGate<'a, T: ReconSample> {
 impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
     /// Resolves the frame's reference lists, keeping the whole-frame gate the
     /// unbounded readers and the end-of-walk drain still need.
-    pub fn new(
+    pub(super) fn new(
         reference: &'a InterReferenceState<T>,
         core: &FrameHeaderCore,
         ref_frame_idx: &[u32],

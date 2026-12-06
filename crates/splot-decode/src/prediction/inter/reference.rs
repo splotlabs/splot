@@ -63,7 +63,7 @@ struct PublishedRows {
 
 impl PublishedRows {
     /// Saturates at `u32::MAX`, past every AV2 plane height.
-    pub fn new(luma: usize, chroma: usize) -> Self {
+    fn new(luma: usize, chroma: usize) -> Self {
         let rows = |rows: usize| u32::try_from(rows).unwrap_or(u32::MAX);
         Self {
             luma: rows(luma),

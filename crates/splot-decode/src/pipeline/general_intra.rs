@@ -118,6 +118,7 @@ impl GeneralIntraReconCommand {
     }
 }
 
+#[inline]
 pub fn general_intra_chroma_tools(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -162,7 +163,7 @@ pub(crate) struct GeneralIntraFrameTools {
 }
 
 impl GeneralIntraFrameTools {
-    pub fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Self {
+    pub(crate) fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Self {
         let frame_is_intra = core.frame_is_intra == Some(true);
         let intra = sequence.intra.as_ref();
         Self {
@@ -492,6 +493,7 @@ pub fn rect_luma_plan(
     )
 }
 
+#[inline]
 fn rect_luma_mrl_plan_for_parts(
     y_mode: IntraYMode,
     angle_delta_y: i8,
@@ -602,6 +604,7 @@ fn rect_luma_plan_for_mode(
     Err(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)
 }
 
+#[inline]
 fn directional_p_angle_for_luma(
     y_mode: IntraYMode,
     angle_delta_y: i8,

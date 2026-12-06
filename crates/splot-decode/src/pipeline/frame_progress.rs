@@ -386,7 +386,7 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 
     #[cfg(test)]
-    pub fn new(info: DecodedFrameInfo) -> Result<Self> {
+    pub(crate) fn new(info: DecodedFrameInfo) -> Result<Self> {
         Self::from_workspace(
             CurrentFrameWorkspace::new_recycled_from(
                 info,
@@ -799,7 +799,7 @@ impl<T: ReconSample> FrontierRows<T> {
         self.final_luma_rows
     }
 
-    pub fn shift(&self, plane: PlaneId) -> usize {
+    fn shift(&self, plane: PlaneId) -> usize {
         usize::from(plane != PlaneId::Y) * self.progress.subsampling_y
     }
 
@@ -1126,6 +1126,7 @@ impl<'a, T: ReconSample> PublishedStorage<'a, T> {
     }
 }
 
+#[inline]
 fn taken_workspace() -> DecodeError {
     unsupported(
         "decoded_frame_progress_taken",
@@ -1134,6 +1135,7 @@ fn taken_workspace() -> DecodeError {
     )
 }
 
+#[inline]
 fn live_direct_lease() -> DecodeError {
     unsupported(
         "decoded_frame_progress_live_direct_lease",

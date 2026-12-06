@@ -71,7 +71,7 @@ impl BruModeMap {
         })
     }
 
-    pub fn index(&self, mi_row: usize, mi_col: usize) -> usize {
+    fn index(&self, mi_row: usize, mi_col: usize) -> usize {
         (mi_row >> self.sb_shift) * self.sb_cols + (mi_col >> self.sb_shift)
     }
 

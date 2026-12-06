@@ -175,7 +175,7 @@ pub(super) struct OutputScheduler {
 }
 
 impl OutputScheduler {
-    pub fn new(num_slots: usize) -> Self {
+    pub(super) fn new(num_slots: usize) -> Self {
         Self {
             pending: vec![None; num_slots],
             emitted: Vec::new(),

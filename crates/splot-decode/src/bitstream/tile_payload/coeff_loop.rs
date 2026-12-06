@@ -15,7 +15,7 @@ use splot_recon::TransformClass;
 use super::cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
 use super::cdf::{EobPtSize, TileCdfSubset};
 use super::coeff_state::TileCoeffStateError;
-use quant_state::CoeffQuantStateWriteError;
+pub use quant_state::CoeffQuantStateWriteError;
 use read_quant::CoeffReadQuantError;
 
 const EOB_MULTISIZE_OFFSET: usize = 4;
@@ -77,12 +77,12 @@ pub static TX_GEOMETRY: [TxGeometry; TX_SIZES] = {
     out
 };
 pub mod base_level_pass;
-pub mod fsc_block;
-pub mod ordinary_pass;
+pub(crate) mod fsc_block;
+pub(crate) mod ordinary_pass;
 pub mod quant_state;
 pub mod read_quant;
 pub mod sign_symbol;
-pub mod transform_block;
+pub(crate) mod transform_block;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoeffBaseSymbolReadError {
@@ -228,14 +228,14 @@ pub fn coeff_is_low_frequency(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoeffParseErrorClass {
+pub enum CoeffParseErrorClass {
     Allocation,
     Malformed { spec_section: &'static str },
     EntropyState,
     CoefficientState,
 }
 
-pub(crate) fn classify_coeff_parse_error(
+pub fn classify_coeff_parse_error(
     error: &(dyn std::error::Error + 'static),
     syntax_spec_section: &'static str,
 ) -> CoeffParseErrorClass {

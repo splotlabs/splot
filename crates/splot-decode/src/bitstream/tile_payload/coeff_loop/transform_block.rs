@@ -257,7 +257,7 @@ pub(crate) const fn lf_scan_end<const CLASS: usize, const LUMA: bool>(
 }
 
 #[derive(Clone, Copy)]
-pub struct CoeffTransformBlockInput<'l> {
+pub(crate) struct CoeffTransformBlockInput<'l> {
     pub(crate) start: NonZeroCoeffBlockStart,
     pub(crate) plane: usize,
     pub(crate) tx_class: TransformClass,
@@ -269,13 +269,13 @@ pub struct CoeffTransformBlockInput<'l> {
 }
 
 #[cfg(feature = "block-evidence")]
-pub struct OrdinaryTransformCoefficients {
+pub(crate) struct OrdinaryTransformCoefficients {
     pub(crate) quant_end: usize,
     pub(crate) dc_parity_hidden: bool,
 }
 
 #[cfg(not(feature = "block-evidence"))]
-pub type OrdinaryTransformCoefficients = usize;
+pub(crate) type OrdinaryTransformCoefficients = usize;
 
 /// Writes decoded coefficients into the zeroed output slice in raster or
 /// scan order and returns one past its last written nonzero coefficient.
@@ -371,7 +371,7 @@ struct BlockSummary {
 /// One specialised block body per class, plane type and tool set, kept out
 /// of line so its loops own the registers.
 #[inline(never)]
-pub fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,

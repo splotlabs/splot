@@ -61,7 +61,7 @@ pub(super) struct CompoundScanState {
 }
 
 impl CompoundScanState {
-    pub fn new(global_mvs: [MotionVector; 2]) -> Self {
+    pub(super) fn new(global_mvs: [MotionVector; 2]) -> Self {
         Self {
             entries: FixedStack::new(),
             prune_count: 0,
@@ -72,7 +72,7 @@ impl CompoundScanState {
 }
 
 impl CompoundDerivedMvState {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entries: FixedStack::new(),
             singles: FixedStack::new(),
@@ -249,7 +249,7 @@ pub(super) struct DerivedMvState<'a> {
 }
 
 impl<'a> DerivedMvState<'a> {
-    pub fn new(
+    pub(super) fn new(
         temporal: Option<&'a TemporalMvView<'a>>,
         order_hints: Option<OrderHintMvContext<'a>>,
         global_mv: MotionVector,

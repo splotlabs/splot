@@ -57,7 +57,7 @@ impl Default for ResidualPlaneArena {
 }
 
 impl ResidualPlaneArena {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             planes: Vec::new(),
             units: Vec::new(),

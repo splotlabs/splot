@@ -403,7 +403,7 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
     /// its first full-pel unit (`rect`, `mvs`), or `None`. Each view is
     /// published down to the last row that unit's fast path reads; every
     /// later read is bounded by the published rows.
-    pub fn new(
+    pub(super) fn new(
         sink: &CurrentFrameSurface<'_, '_, T>,
         batch: &CompoundMcBlock<'a, T>,
         (rect, mvs): (McBlockRect, [MotionVector; 2]),
@@ -870,6 +870,7 @@ fn tip_refinemv_sad<S: Simd, const N: usize>(
     })
 }
 
+#[inline]
 fn search_range_allowed(candidates: [MotionVector; 2]) -> bool {
     candidates.into_iter().all(|mv| {
         [mv.row, mv.col].into_iter().all(|component| {

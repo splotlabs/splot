@@ -141,7 +141,7 @@ pub(super) struct PerpLine {
 }
 
 impl PerpLine {
-    pub const fn new(x: usize, y: usize, dx: usize, dy: usize) -> Self {
+    pub(super) const fn new(x: usize, y: usize, dx: usize, dy: usize) -> Self {
         Self { x, y, dx, dy }
     }
 

@@ -13,7 +13,7 @@ const MI_SIZE: usize = 4;
 /// `u8::from(bool)`, so this cannot collide with a written 0 or 1.
 const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
 
-pub mod intrabc_mv_valid;
+pub(crate) mod intrabc_mv_valid;
 pub mod intrabc_records;
 pub mod intrabc_ref_mv_stack;
 pub mod recon;
@@ -114,14 +114,14 @@ pub struct FrameFilterRecords {
     pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
     pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
     /// The per-stripe lists the filter phase borrows and hands back.
-    pub stripes: FilterStripeLists,
+    pub(crate) stripes: FilterStripeLists,
     /// The deblock grid vectors, borrowed and handed back the same way.
-    pub deblock_grids: crate::filters::deblock::DeblockGridStorage,
+    pub(crate) deblock_grids: crate::filters::deblock::DeblockGridStorage,
     /// The decode's reusable storage, which the next frame's workspace is taken
     /// from and returns to.
-    pub buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
+    pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
     pub cdef_grid_values: Vec<u8>,
-    pub cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
+    pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
     pub tx_skip_grid_values: Vec<u8>,
     pub cdef_skip_grid_values: Vec<u8>,
     pub lossless_cells: [Vec<bool>; 2],
@@ -137,7 +137,7 @@ pub struct FrameFilterRecords {
 /// finishes, so they ride the same channel to the decoder's scratch and a
 /// steady-state frame opens its filter setup without allocating.
 #[derive(Default)]
-pub struct FilterStripeLists {
+pub(crate) struct FilterStripeLists {
     pub(crate) ranges: Vec<(usize, usize)>,
     pub(crate) lifecycles: Vec<recon::StripeLifecycle>,
 }
@@ -262,7 +262,7 @@ pub struct WienerNsLrTxSkipGrid {
 }
 
 impl WienerNsLrTxSkipGrid {
-    pub fn new(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> {
+    pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> {
         let expected = wienerns_lr_tx_skip_grid_len(rows, cols)?;
         if values.len() != expected {
             return Err(ReconError::BufferLengthMismatch {
@@ -303,7 +303,7 @@ impl WienerNsLrTxSkipGrid {
             })
     }
 
-    pub fn into_values(self) -> Vec<u8> {
+    pub(crate) fn into_values(self) -> Vec<u8> {
         self.values
     }
 }

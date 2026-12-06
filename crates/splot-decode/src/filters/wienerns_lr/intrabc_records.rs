@@ -173,7 +173,7 @@ impl IntrabcRefSelection {
         })
     }
 
-    pub const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self.index as usize
     }
 
@@ -312,7 +312,7 @@ pub struct TileIntrabcPreludeState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntrabcBlockFacts {
+struct IntrabcBlockFacts {
     use_intrabc: bool,
     is_inter: bool,
     skip_flag: bool,
@@ -323,7 +323,6 @@ pub struct IntrabcBlockFacts {
 /// One 4x4 cell: its block's flags in the low byte and base column above
 /// them, so that a run of cells fills as one `u32` pattern.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[doc(hidden)]
 pub struct IntrabcGridCell(u32);
 
 impl IntrabcGridCell {
@@ -333,7 +332,7 @@ impl IntrabcGridCell {
     const SKIP: u8 = 1 << 3;
     const MORPH_PRED: u8 = 1 << 4;
 
-    pub fn new(facts: IntrabcBlockFacts) -> Result<Self> {
+    fn new(facts: IntrabcBlockFacts) -> Result<Self> {
         let base_col = u32::try_from(facts.base_col)
             .ok()
             .filter(|&col| col < 1 << 24)
@@ -346,7 +345,7 @@ impl IntrabcGridCell {
         Ok(Self((base_col << 8) | u32::from(flags)))
     }
 
-    pub const fn contains(self, flag: u8) -> bool {
+    const fn contains(self, flag: u8) -> bool {
         self.0 & flag as u32 != 0
     }
 }
@@ -569,7 +568,7 @@ impl TileIntrabcPreludeState {
     }
 
     /// Plane index of a tile position, `None` while its row is unpublished.
-    pub fn index(&self, row: usize, col: usize) -> Result<Option<usize>> {
+    fn index(&self, row: usize, col: usize) -> Result<Option<usize>> {
         if !self.is_inside(row, col) {
             return Err(selectable_state_error());
         }
@@ -599,7 +598,6 @@ impl TileIntrabcPreludeState {
     }
 
     /// Cell index for `(row, col)` if currently mapped inside the sliding window.
-    #[doc(hidden)]
     #[inline]
     pub fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
         self.is_inside(row, col)
@@ -609,14 +607,12 @@ impl TileIntrabcPreludeState {
     }
 
     /// Raw cell storage of the active sliding window.
-    #[doc(hidden)]
     #[inline]
     pub fn cells(&self) -> &[IntrabcGridCell] {
         &self.values
     }
 
     /// Mutable raw cell storage of the active sliding window.
-    #[doc(hidden)]
     #[inline]
     pub fn cells_mut(&mut self) -> &mut [IntrabcGridCell] {
         &mut self.values

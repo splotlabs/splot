@@ -30,7 +30,7 @@ use crate::tile::SbRowWindow;
 /// ([`Self::NO_REF`] when absent), `interp_filter`, `motion_mode`, the two
 /// halves of the [`BlockPrecisionRecord`], and whether a leaf was published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NeighbourFlags(u64);
+pub(super) struct NeighbourFlags(u64);
 
 impl NeighbourFlags {
     const IS_INTER: u8 = 1 << 0;
@@ -205,10 +205,9 @@ enum NeighbourMotionModel {
 /// Publication writes one plane cell per mode-info position and reads perhaps
 /// ten positions per leaf, so everything constant over the leaf lives here and
 /// the plane cell is only the leaf's name.
-#[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct LeafRecord {
-    pub flags: NeighbourFlags,
+    pub(super) flags: NeighbourFlags,
     pub mv: MotionVector,
     pub mv1: MotionVector,
     pub base_r: u32,
@@ -230,11 +229,10 @@ impl LeafRecord {
     /// List-1 § 7.12.2.2 sub-MV splat model.
     pub const SPLAT1: u8 = 1 << 1;
     /// Neighbour-facing model, the same as the list-0 splat model.
-    pub const STORED_IS_SPLAT0: u8 = 1 << 2;
+    const STORED_IS_SPLAT0: u8 = 1 << 2;
     /// Neighbour-facing model held in its own table entry.
     pub const STORED_OWN: u8 = 1 << 3;
 
-    #[doc(hidden)]
     #[inline]
     pub const fn inter_refs(&self) -> Option<(i8, Option<i8>)> {
         if self.flags.is_inter() {
@@ -463,7 +461,6 @@ pub const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = NeighbourMotionV
 };
 
 /// Backing storage of the grid plane and its tables, recycled as one unit.
-#[doc(hidden)]
 #[derive(Default)]
 pub struct GridPlanes {
     /// Index+1 of the leaf covering each cell, `None` where none is published.
@@ -522,7 +519,6 @@ impl Drop for NeighbourMvGrid {
     }
 }
 
-#[doc(hidden)]
 #[derive(Default)]
 pub struct NeighbourMvGrid {
     pub(super) origin_row: usize,
@@ -549,7 +545,6 @@ pub struct NeighbourMvGrid {
     left: Vec<NeighbourFlags>,
 }
 
-#[doc(hidden)]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum NeighbourGridMode {
     Motion,
@@ -1102,29 +1097,24 @@ impl NeighbourMvGrid {
     }
 
     /// Raw planes storage for external tile-grid snapshots.
-    #[doc(hidden)]
     #[inline]
     pub const fn planes(&self) -> &GridPlanes {
         &self.planes
     }
 
     /// Mutable raw planes storage for external tile-grid snapshots.
-    #[doc(hidden)]
     #[inline]
     pub const fn planes_mut(&mut self) -> &mut GridPlanes {
         &mut self.planes
     }
 
     /// Tile origin column and column count.
-    #[doc(hidden)]
     #[inline]
     pub const fn col_bounds(&self) -> (usize, usize) {
         (self.origin_col, self.mi_cols)
     }
 
     /// Clamped footprint `(rows, cols)` of `(r, c, n4w, n4h)` inside this tile.
-    #[doc(hidden)]
-    #[inline]
     pub fn raw_footprint(
         &self,
         r: usize,
@@ -1136,14 +1126,11 @@ impl NeighbourMvGrid {
     }
 
     /// Cell slice range for `row` and `cols` in `planes().cells`.
-    #[doc(hidden)]
-    #[inline]
     pub fn raw_row_span(&self, row: usize, cols: &Range<usize>) -> Option<Range<usize>> {
         self.row_span(row, cols)
     }
 
     /// The per-list splat warp models of `leaf`.
-    #[doc(hidden)]
     pub fn splat_models(&self, leaf: &LeafRecord) -> [Option<[i32; 6]>; 2] {
         let models = self
             .planes
@@ -1277,7 +1264,7 @@ impl NeighbourMvGrid {
 
     #[expect(clippy::inline_always, reason = "measured: every neighbour probe")]
     #[inline(always)]
-    pub fn index(&self, r: i32, c: i32) -> Option<usize> {
+    fn index(&self, r: i32, c: i32) -> Option<usize> {
         self.index_at(r as isize as usize, c as isize as usize)
     }
 

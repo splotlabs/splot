@@ -177,7 +177,7 @@ struct CurrentTemplate<'a, T> {
 
 impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
     /// `None` when an arm the template uses lies outside the frame.
-    pub fn new(
+    fn new(
         plane: &'a CurrentFramePlane<T>,
         (x, y): (usize, usize),
         (width, height, num_up, num_left): (usize, usize, usize, usize),

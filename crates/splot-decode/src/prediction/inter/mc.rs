@@ -35,10 +35,10 @@ mod compound_mask;
 mod optflow;
 mod refinemv;
 use blend::{blend_compound_average, clip_samples_into};
+pub use optflow::RefinedUnits;
 use optflow::{CompoundMotionGrid, MotionCell};
-pub use optflow::{
-    RefinedUnits, TipUnits, predict_refined_block, predict_tip_units, refine_block_units,
-    refine_tip_units,
+pub(crate) use optflow::{
+    TipUnits, predict_refined_block, predict_tip_units, refine_block_units, refine_tip_units,
 };
 use refinemv::TipSearchScratch;
 
@@ -353,7 +353,7 @@ enum InterPrediction<'a, T: ReconSample> {
     },
 }
 #[derive(Clone, Copy, Debug)]
-pub struct CompoundMcBlock<'a, T: ReconSample> {
+pub(crate) struct CompoundMcBlock<'a, T: ReconSample> {
     reference0: ReferenceSamples<'a, T>,
     reference1: ReferenceSamples<'a, T>,
     rect: McBlockRect,

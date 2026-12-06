@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Configuration, errors and parity summary of the ordinary non-FSC
-//! coefficient base/level pass (see [`super::transform_block`]).
+//! coefficient base/level pass (see `super::transform_block`).
 //!
 //! Feature tracking: `DECODE-COEFF-BASE-DERIVED-LEVEL-PASS`.
 

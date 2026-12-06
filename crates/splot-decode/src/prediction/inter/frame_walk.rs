@@ -385,7 +385,7 @@ pub struct InterFrameStart<'payload, T: ReconSample> {
 }
 
 impl<T: ReconSample> InterFrameStart<'_, T> {
-    pub fn run(
+    pub(crate) fn run(
         self,
         unit: UnitBytes,
         reusable: &mut block::ScheduledTileWorkspace<T>,

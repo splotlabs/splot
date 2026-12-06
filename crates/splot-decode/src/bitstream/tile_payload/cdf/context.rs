@@ -67,7 +67,7 @@ impl PartitionContextInput {
     }
 
     #[cfg(test)]
-    pub fn new(
+    pub(crate) fn new(
         b_size: usize,
         plane_start: usize,
         r: usize,

@@ -33,7 +33,7 @@ pub(crate) struct IntraEdgeAvailability {
 }
 
 impl IntraEdgeAvailability {
-    pub const fn new(above: bool, left: bool) -> Self {
+    pub(crate) const fn new(above: bool, left: bool) -> Self {
         Self { above, left }
     }
 

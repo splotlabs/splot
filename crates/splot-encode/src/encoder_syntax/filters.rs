@@ -897,24 +897,25 @@ fn prepare_filter_sink(
     } else {
         None
     };
-    sink.set_filter_records(FrameFilterRecords {
-        has_deblock_sub_pu: [
-            recorder
-                .deblock_blocks
-                .iter()
-                .any(|block| block.sub_pu_size.is_some()),
-            recorder
-                .chroma_blocks
-                .iter()
-                .any(|block| block.sub_pu_size.is_some()),
-        ],
-        deblock_blocks: recorder.deblock_blocks.clone(),
-        chroma_deblock_blocks: recorder.chroma_blocks.clone(),
-        tx_skip_records: recorder.tx_skip.clone(),
-        lr_source_blocks,
-        bru_modes,
-        ..FrameFilterRecords::default()
-    });
+    let mut records = FrameFilterRecords::default();
+    records.has_deblock_sub_pu = [
+        recorder
+            .deblock_blocks
+            .iter()
+            .any(|block| block.sub_pu_size.is_some()),
+        recorder
+            .chroma_blocks
+            .iter()
+            .any(|block| block.sub_pu_size.is_some()),
+    ];
+    records.deblock_blocks.clone_from(&recorder.deblock_blocks);
+    records
+        .chroma_deblock_blocks
+        .clone_from(&recorder.chroma_blocks);
+    records.tx_skip_records.clone_from(&recorder.tx_skip);
+    records.lr_source_blocks = lr_source_blocks;
+    records.bru_modes = bru_modes;
+    sink.set_filter_records(records);
     sink.set_cdef_grid(Some(cdef_grid));
     sink.set_ccso_grid(ccso_unit_grid(seq, core, ccso_blocks)?.map(Arc::new));
     sink.set_cfl_ds_filter_index(seq.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index));

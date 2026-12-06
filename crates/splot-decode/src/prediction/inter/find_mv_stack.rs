@@ -12,7 +12,7 @@ use crate::tile::superblock_of;
 pub(crate) const MAX_REF_MV_STACK_SIZE: usize = 6;
 
 pub(crate) const MAX_WARP_REF_CANDIDATES: usize = 4;
-/// `need` of [`find_mv_stack_upto`] that builds the whole stack.
+/// `need` of `find_mv_stack_upto` that builds the whole stack.
 pub const ALL_CANDIDATES: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +22,7 @@ pub struct FixedStack<T, const N: usize> {
 }
 
 impl<T: Default, const N: usize> FixedStack<T, N> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: core::array::from_fn(|_| T::default()),
             len: 0,
@@ -95,11 +95,11 @@ const GM_TRANS_ONLY_PREC_DIFF: u32 = WARPEDMODEL_PREC_BITS - 3;
 const MV_BORDER: i32 = 128;
 
 const MI_SIZE: i32 = 4;
-pub mod derived;
+mod derived;
 mod extra_search;
-pub mod neighbour_grid;
-pub mod temporal;
-pub mod warp_bank;
+mod neighbour_grid;
+mod temporal;
+mod warp_bank;
 use derived::{CompoundScanState, DerivedMvState};
 use extra_search::{compound_extra_search, extra_search};
 use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourCell, NeighbourFlags, ProbedLeaf};
@@ -108,11 +108,12 @@ pub use neighbour_grid::{
     NeighbourGridMode, NeighbourMotionValues, NeighbourMvGrid, ZERO_NEIGHBOUR_MOTION_VALUES,
     compound_motion_mode,
 };
+pub use temporal::reference_order_hints;
 pub use temporal::{
     MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
     TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext, TemporalMvView,
-    TemporalProjectionConfig, TipReferencePair, reference_order_hints, restricted_reference_mask,
+    TemporalProjectionConfig, TipReferencePair, restricted_reference_mask,
     tip_reference_pair_from_hints,
 };
 pub use warp_bank::{WarpParamBank, WarpParamStack};
@@ -155,7 +156,7 @@ struct RelativeProbe {
 }
 
 impl RelativeProbe {
-    pub const fn new(delta_row: i32, delta_col: i32) -> Self {
+    const fn new(delta_row: i32, delta_col: i32) -> Self {
         Self {
             delta_row,
             delta_col,
@@ -303,7 +304,7 @@ pub(crate) fn mode_ctx_from_neighbours(
 /// The § 7.11.2 `NewMvContext` of [`mode_ctx_from_neighbours`].
 #[expect(clippy::inline_always, reason = "measured: per-leaf mode context")]
 #[inline(always)]
-pub fn new_mv_ctx_from_neighbours(
+pub(crate) fn new_mv_ctx_from_neighbours(
     block: &MvBlockContext,
     tip_ref_pair: Option<(i8, i8)>,
     neighbours: &BlockNeighbourContext,
@@ -323,7 +324,7 @@ pub fn new_mv_ctx_from_neighbours(
 /// `new_mv_context` is left 0.
 #[expect(clippy::inline_always, reason = "measured: per-leaf mode context")]
 #[inline(always)]
-pub fn warp_ctx_from_neighbours(
+pub(crate) fn warp_ctx_from_neighbours(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     neighbours: &BlockNeighbourContext,
@@ -727,7 +728,7 @@ impl Default for CompoundMvCandidate {
     }
 }
 
-pub struct CompoundMvStack {
+pub(crate) struct CompoundMvStack {
     stack: FixedStack<CompoundMvCandidate, MAX_REF_MV_STACK_SIZE>,
 }
 
@@ -1371,7 +1372,7 @@ pub(crate) fn find_mv_stack_with_temporal(
 /// bank, derived and extra candidates only append after the sort, so they are
 /// skipped once the spatial and temporal scans alone reach `need`.
 #[expect(clippy::too_many_arguments)]
-pub fn find_mv_stack_upto(
+pub(crate) fn find_mv_stack_upto(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     global_mv: MotionVector,
@@ -1515,7 +1516,7 @@ pub(crate) fn find_compound_mv_stack_with_temporal(
 }
 
 /// [`find_mv_stack_upto`] for a compound reference pair.
-pub fn find_compound_mv_stack_upto(
+pub(crate) fn find_compound_mv_stack_upto(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     global_mvs: [MotionVector; 2],
@@ -2160,7 +2161,7 @@ pub(super) struct WarpSubMvWalk {
 
 impl WarpSubMvWalk {
     /// The walk over cell row `i8` of a block at `(block_r, block_c)`.
-    pub fn new(params: [i32; 6], block_r: usize, block_c: usize, i8: usize) -> Self {
+    pub(super) fn new(params: [i32; 6], block_r: usize, block_c: usize, i8: usize) -> Self {
         let src_x = (block_c * 4 + 4) as i32;
         let src_y = (block_r * 4 + i8 * 8 + 4) as i32;
         let (row, col) = projected_warp_mv(params, src_x, src_y);

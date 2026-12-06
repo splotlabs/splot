@@ -41,7 +41,15 @@ use splot_decode::codec_shared::prediction::inter::block::resolve::{
 use splot_decode::codec_shared::prediction::inter::block::syntax::effective_force_integer_mv;
 use splot_decode::codec_shared::prediction::inter::block::temporal::temporal_motion_block;
 use splot_decode::codec_shared::prediction::inter::block::{
-    compound_path, interintra, intrabc as decode_intrabc, prediction, residual, resolve, tip, *,
+    BLOCK_8X8, BawpParseInput, CHUNK_64_N4, H_WEDGE_ANGLES, MAX_WARP_REF_CANDIDATES, MI_SIZE,
+    QUAD_WEDGE_ANGLES, SINGLE_REF_FRAME0, SIZE_GROUP_LOOKUP, TemporalPrelude,
+    WARP_DELTA_NUM_SYMBOLS_LOW, WEDGE_0, WEDGE_90, WEDGE_USED_BY_BSIZE, bawp_signal_allowed,
+    block_chroma_subsampling, compound_path, derived_tip_reference_pair, explicit_bawp_context,
+    frame_mv_precision, frame_temporal_first, frame_uses_temporal_mvs, global_motion_warp,
+    inter_skip_txfm_ctx, interintra, interp_filter_no_neighbour_ctx, intrabc as decode_intrabc,
+    is_comp_ref_allowed, parsed_inter_block, prediction, residual, resolve, sequence_drl_reorder,
+    single_inter_needs_interp_filter, skip_segment_reference, temporal_projection_config,
+    tile_neighbour_availability, tip,
 };
 use splot_decode::codec_shared::prediction::inter::compound::CompoundMode;
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
@@ -210,12 +218,11 @@ fn grid_import_edge(grid: &mut NeighbourMvGrid, edge: &GridEdge) {
     {
         return;
     }
-    planes
-        .leaves
-        .extend(edge.leaves.iter().map(|leaf| LeafRecord {
-            models: leaf.models.saturating_add(models),
-            ..*leaf
-        }));
+    planes.leaves.extend(edge.leaves.iter().map(|leaf| {
+        let mut updated = *leaf;
+        updated.models = leaf.models.saturating_add(models);
+        updated
+    }));
     planes.models.extend_from_slice(&edge.models);
     let mut saved = edge.cells.chunks(edge.cols.len().max(1));
     for row in edge.rows.clone() {

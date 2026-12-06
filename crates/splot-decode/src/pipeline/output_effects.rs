@@ -205,7 +205,7 @@ pub(crate) struct OutputEffectState {
 
 impl OutputEffectState {
     #[cfg(test)]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::new_for_xlayer(ExtendedLayerId::from_bits(0))
     }
 

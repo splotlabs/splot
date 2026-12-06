@@ -276,7 +276,7 @@ impl<T: SplitSample> Drop for SplitFrame<T> {
 }
 
 impl<T: SplitSample> SplitFrame<T> {
-    pub fn new(
+    fn new(
         wake: RowWake,
         options: &DecodeOptions,
         workers: Arc<inter::InterReconScratchPool<T>>,
@@ -651,7 +651,7 @@ impl<T: SplitSample> SplitFrame<T> {
 
     /// Resolves one temporal band; `false` when the parse has not reached
     /// every unit the band owes, so the row is claimed again later.
-    pub fn resolve(&self, band: usize) -> Result<bool> {
+    fn resolve(&self, band: usize) -> Result<bool> {
         let recon = self.recon_state()?;
         let (batches, awaiting) = recon.resolve(band)?;
         self.resolved_batches
@@ -1099,7 +1099,7 @@ pub(crate) struct TipFrame<T: SplitSample> {
 }
 
 impl<T: SplitSample> TipFrame<T> {
-    pub fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self {
+    fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self {
         Self {
             wake,
             options: *options,
@@ -1481,7 +1481,7 @@ pub(crate) struct FinishFrame<T: SplitSample> {
 }
 
 impl<T: SplitSample> FinishFrame<T> {
-    pub fn new(wake: RowWake) -> Self {
+    fn new(wake: RowWake) -> Self {
         Self {
             wake,
             stages: core::array::from_fn(|_| Stage::new(0)),

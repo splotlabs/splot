@@ -26,7 +26,7 @@ pub struct TilePartitionChildCalls {
 }
 
 impl TilePartitionChildCalls {
-    pub fn new(fill: TilePartitionCall) -> Self {
+    fn new(fill: TilePartitionCall) -> Self {
         Self {
             calls: [fill; MAX_CHILD_CALLS],
             chroma_refs: [fill.own_chroma_ref(); MAX_CHILD_CALLS],
@@ -107,7 +107,7 @@ struct ChildCallBuilder<'s, S: ChildCallSink> {
 
 impl<'s, S: ChildCallSink> ChildCallBuilder<'s, S> {
     #[inline(always)]
-    pub fn new(
+    fn new(
         calls: &'s mut S,
         call: TilePartitionCall,
         inherited_chroma_ref: ChromaRefGeometry,
@@ -296,7 +296,6 @@ fn push_four_way_children<S: ChildCallSink>(
 }
 
 /// `call`'s child calls; `chroma_ref` is `call`'s own chroma reference block.
-#[inline]
 pub fn child_calls(
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,

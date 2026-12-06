@@ -82,7 +82,7 @@ const _: () = {
 pub struct BlockSize(u8);
 
 impl BlockSize {
-    pub fn new(index: usize) -> Result<Self, PartitionSizeError> {
+    pub(crate) fn new(index: usize) -> Result<Self, PartitionSizeError> {
         if index >= BLOCK_SIZES {
             return Err(block_size_out_of_range("bSize", index));
         }

@@ -152,7 +152,7 @@ pub enum EobPtSize {
 
 cdf_rows! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct BlockCdfRows[BlockCdfElement]() {
+    pub struct BlockCdfRows[BlockCdfElement]() {
         use_dpcm_y: CDF_ROW_LEN = DEFAULT_USE_DPCM_Y_CDF,
         dpcm_mode_y: CDF_ROW_LEN = DEFAULT_DPCM_MODE_Y_CDF,
         use_dpcm_uv: CDF_ROW_LEN = DEFAULT_USE_DPCM_UV_CDF,

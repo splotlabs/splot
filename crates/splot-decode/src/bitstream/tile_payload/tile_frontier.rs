@@ -33,14 +33,14 @@ pub enum TilePartitionFrontierError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GeneralIntraMultiblockError<E> {
+pub enum GeneralIntraMultiblockError<E> {
     #[error("general intra multi-block setup failed: {0}")]
     Setup(#[from] TilePartitionFrontierError),
     #[error("general intra multi-block tree walk failed: {0}")]
     Walk(GeneralIntraTreeWalkError<E>),
 }
 
-pub(crate) struct GeneralIntraMultiblockCursor<S> {
+pub struct GeneralIntraMultiblockCursor<S> {
     tree: GeneralIntraPartitionTreeCursor<S>,
     mi_size_state: TileMiSizeState,
 }
@@ -68,7 +68,7 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
             mi_size_state: self.mi_size_state,
         }
     }
-    pub fn new(
+    pub(crate) fn new(
         work_unit: &DecodeTileWorkUnit,
         tile_bytes: &'payload [u8],
         sequence: &SequenceHeader,
@@ -197,7 +197,7 @@ pub fn minimal_partition_frame_facts(
 /// (AV2 § 5.18.2, § 5.20.2.1, § 5.20.3.1).
 #[cold]
 #[inline(never)]
-pub(crate) fn bridge_partition_frame_facts(
+pub fn bridge_partition_frame_facts(
     partition: SequencePartitionConfig,
     frame_is_intra: bool,
     mi_rows: usize,

@@ -63,7 +63,7 @@ impl Default for TileBlockDecodedState {
 
 impl TileBlockDecodedState {
     #[cfg(test)]
-    pub fn new(
+    pub(crate) fn new(
         num_planes: usize,
         subsampling_x: usize,
         subsampling_y: usize,
@@ -265,31 +265,26 @@ impl TileBlockDecodedState {
             .count()
     }
 
-    #[doc(hidden)]
     #[inline]
     pub const fn sb_size4(&self) -> usize {
         self.sb_size4
     }
 
-    #[doc(hidden)]
     #[inline]
     pub const fn sub_y(&self, plane: usize) -> usize {
         self.subsampling(plane).1
     }
 
-    #[doc(hidden)]
     #[inline]
     pub const fn plane_rows(&self, plane: usize) -> usize {
         self.plane_rows[plane]
     }
 
-    #[doc(hidden)]
     #[inline]
     pub fn raw_rows(&self, plane: usize) -> &[u64] {
         &self.rows[plane]
     }
 
-    #[doc(hidden)]
     #[inline]
     pub fn raw_rows_mut(&mut self, plane: usize) -> &mut [u64] {
         &mut self.rows[plane]

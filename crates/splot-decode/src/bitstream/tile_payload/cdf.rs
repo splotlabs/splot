@@ -7,13 +7,13 @@
 mod layout;
 
 pub mod block_context;
-pub mod block_read;
-mod block_rows;
+pub(crate) mod block_read;
+pub mod block_rows;
 pub mod coeff_context;
 mod coeff_rows;
 pub mod context;
 mod lifecycle;
-pub mod partition_read;
+pub(crate) mod partition_read;
 mod util;
 
 use core::fmt;
@@ -38,11 +38,11 @@ use splot_core::tables::cdf::{
     DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF, DEFAULT_USE_GDF_CDF,
 };
 
-pub(crate) use self::block_rows::BlockCdfRows;
+pub use self::block_rows::BlockCdfRows;
 pub use self::block_rows::MvCdfSelector;
+pub use self::block_rows::PB_MV_PRECISION_CDF_ROW_LEN;
 pub use self::block_rows::{
     COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN, EobPtSize,
-    PB_MV_PRECISION_CDF_ROW_LEN,
 };
 pub use self::coeff_rows::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector, CoeffLevelRows};
 #[cfg(any(debug_assertions, fuzzing, test))]
@@ -110,7 +110,7 @@ impl CoeffCdfQContext {
         }
     }
 
-    pub const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Q0 => 0,
             Self::Q1 => 1,
@@ -280,7 +280,7 @@ impl SavedCdfSubset {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TileCdfWorkUnitBoundary {
+pub struct TileCdfWorkUnitBoundary {
     update_mode: CdfUpdateMode,
     save_policy: TileCdfSavePolicy,
     frame_cdfs: Arc<FrameCdfSubset>,
@@ -290,7 +290,7 @@ pub(crate) struct TileCdfWorkUnitBoundary {
 impl TileCdfWorkUnitBoundary {
     #[cfg(test)]
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         update_mode: CdfUpdateMode,
         save_policy: TileCdfSavePolicy,
         frame_cdfs: Arc<FrameCdfSubset>,
@@ -1057,7 +1057,7 @@ impl TileCdfRows {
         reason = "constant selectors fold into a direct row read"
     )]
     #[inline(always)]
-    pub fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
+    fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
         match selector {
             TileCdfSelector::DoSplit { plane_start, ctx } => {
                 partition_cdf_row!(

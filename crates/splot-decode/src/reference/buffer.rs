@@ -4,7 +4,7 @@
 //! Minimal-tier AV2 § 7.23 reference-frame buffer state.
 //!
 //! The buffer tracks decoded-frame indices plus the per-slot metadata consumed by
-//! the next inter frame's [`super::inter::InterReferenceState`].
+//! the next inter frame's `InterReferenceState`.
 //!
 //! Feature tracking: `DECODE-INTER-MULTIREF-RUNTIME`.
 
@@ -518,7 +518,7 @@ fn ensure_slot_matches_frame(
 /// A sequence header signals at most [`MAX_REF_FRAMES`] slots, so every one of
 /// these lists is fixed and the reference metadata a frame reads costs no
 /// allocation of its own.
-pub(crate) type RefSlots<T> = splot_core::tile::InlineVec<T, MAX_REF_FRAMES>;
+pub type RefSlots<T> = splot_core::tile::InlineVec<T, MAX_REF_FRAMES>;
 
 impl ReferenceMetadata {
     fn push_slot(&mut self, slot: &Slot, frame: Option<&PipelineFrame>) {

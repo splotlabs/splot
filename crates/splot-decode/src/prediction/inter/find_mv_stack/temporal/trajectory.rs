@@ -32,7 +32,7 @@ impl PackedTrajectoryMv {
         col: 0,
     };
 
-    pub fn new(mv: MotionVector) -> Self {
+    fn new(mv: MotionVector) -> Self {
         let mv = clamp_mv(mv);
         Self {
             row: mv.row as i16,
@@ -61,7 +61,7 @@ impl PackedPosition {
         x: u16::MAX,
     };
 
-    pub fn new(position: Position) -> Option<Self> {
+    fn new(position: Position) -> Option<Self> {
         Some(Self {
             y: u16::try_from(position.0).ok()?,
             x: u16::try_from(position.1).ok()?,
@@ -102,7 +102,7 @@ pub(super) struct TrajectoryMotionField {
 
 #[cfg(test)]
 impl TrajectoryMotionField {
-    pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
+    pub(super) fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
             allocate_temporal_grid(mi_rows, mi_cols, PackedTrajectoryMv::INVALID, None)?;
         Some(Self {
@@ -151,7 +151,7 @@ pub(super) struct TrajectoryState {
 }
 
 impl TrajectoryState {
-    pub fn new(
+    pub(super) fn new(
         mi_dimensions: (usize, usize),
         reference_count: usize,
         step: usize,
@@ -563,7 +563,7 @@ impl GridRows {
 
 impl<'s> OwnedTrajectoryBand<'s> {
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         width8: usize,
         height8: usize,
         row_base: usize,

@@ -1347,6 +1347,7 @@ pub fn compound_joint_mv_projection(
     ))
 }
 
+#[inline]
 fn compound_joint_mv_projection_from_order_hints(
     current: CompoundOrderHint,
     ref0_order_hint: CompoundOrderHint,

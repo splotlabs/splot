@@ -53,7 +53,7 @@ pub struct InterFrameParser {
 }
 
 impl InterFrameParser {
-    pub const fn new(setup: super::InterParseSetup, tiles: usize) -> Self {
+    pub(crate) const fn new(setup: super::InterParseSetup, tiles: usize) -> Self {
         Self {
             parser: None,
             single_parsed: None,

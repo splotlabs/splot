@@ -62,14 +62,14 @@ pub mod reconstruct;
 
 pub use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
-pub(crate) use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
+pub use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
 #[cfg(test)]
 use luma_transform_partition::MAX_LUMA_TRANSFORM_PARTITION_UNITS;
 pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
 use reconstruct::reconstruct_block_setup;
 #[cfg(test)]
-pub(crate) use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
-pub use reconstruct::{
+pub use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
+pub(crate) use reconstruct::{
     add_general_intra_coeff_block_residual_in_place_with,
     reconstruct_general_intra_coeff_block_rect_into_frame_with,
     reconstruct_general_intra_coeff_block_rect_with_prediction_into_with,
@@ -133,7 +133,7 @@ struct FrameQuantizerTls {
 }
 
 impl FrameQuantizerTls {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             deltas: core::cell::Cell::new(ZERO_QUANTIZER_DELTAS),
             qm: core::cell::Cell::new(None),
@@ -194,6 +194,7 @@ impl Drop for FrameQuantizerDeltasScope {
 
 /// The § 7.14.2 `(get_dc_quant, get_ac_quant)` of `plane` at `qindex` under
 /// the installed frame deltas, cached per plane.
+#[inline]
 pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
     let key = qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24;
     let index = match plane {
@@ -239,7 +240,7 @@ pub(crate) fn current_frame_qm_segment_id() -> usize {
 
 /// The § 5.9.12 `LosslessArray` entry of the current block's segment, `None`
 /// for a segment outside it.
-pub fn current_segment_lossless(work_unit: &DecodeTileWorkUnit) -> Option<bool> {
+pub(crate) fn current_segment_lossless(work_unit: &DecodeTileWorkUnit) -> Option<bool> {
     work_unit
         .coeff_frame_facts()
         .lossless_for_segment(current_frame_qm_segment_id())
@@ -305,6 +306,7 @@ fn block_qm_level(
     })
 }
 
+#[inline]
 fn resolve_block_qm(
     plane_id: PlaneId,
     plane_tx_type: usize,
@@ -338,7 +340,7 @@ fn resolve_block_qm(
 }
 
 #[cfg(feature = "block-evidence")]
-pub(crate) fn evidence_dequant_params(
+pub fn evidence_dequant_params(
     qindex: u32,
     plane: PlaneId,
     (width, height): (usize, usize),
@@ -518,7 +520,7 @@ pub struct LumaTransformTypeContext {
 
 impl LumaTransformTypeContext {
     #[must_use]
-    pub const fn new(y_mode: IntraYMode, angle_delta_y: i8) -> Self {
+    pub(crate) const fn new(y_mode: IntraYMode, angle_delta_y: i8) -> Self {
         Self::with_mrl_indices(y_mode, angle_delta_y, 0, None)
     }
 
@@ -732,7 +734,7 @@ pub struct PositionedLumaCoeffBlock {
 }
 
 impl PositionedLumaCoeffBlock {
-    pub fn new(
+    pub(crate) fn new(
         x: usize,
         y: usize,
         tx_size: usize,
@@ -812,7 +814,7 @@ fn coeff_ctx_err(source: TileCoeffStateError) -> GeneralIntraResidualError {
     GeneralIntraResidualError::CoeffContextState { source }
 }
 
-pub fn luma_partition_record_fills_block(
+pub(crate) fn luma_partition_record_fills_block(
     block_fills_residual: bool,
     record_count: usize,
     record: LumaTransformPartitionRecord,
@@ -822,7 +824,7 @@ pub fn luma_partition_record_fills_block(
     block_fills_residual && record_count == 1 && record.x == start_x && record.y == start_y
 }
 
-pub fn luma_transform_record_starts_in_frame(
+pub(crate) fn luma_transform_record_starts_in_frame(
     record: &LumaTransformPartitionRecord,
     frame_width: usize,
     frame_height: usize,
@@ -838,7 +840,7 @@ pub struct LumaTransformPartitionRecord {
     pub(crate) middle: bool,
 }
 
-pub fn read_intra_luma_tx_partition(
+pub(crate) fn read_intra_luma_tx_partition(
     work_unit: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
     context: LumaTransformPartitionContext,
@@ -884,7 +886,7 @@ pub fn luma_tx_partition_allows(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn read_luma_tx_partition_type(
+pub(crate) fn read_luma_tx_partition_type(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     mi_size: usize,
@@ -972,6 +974,7 @@ pub fn read_luma_tx_partition_type(
     })
 }
 
+#[inline]
 pub fn luma_transform_records_for_partition(
     start_x: usize,
     start_y: usize,
@@ -1908,6 +1911,7 @@ fn transform_set(
     )
 }
 
+#[inline]
 pub fn transform_set_from_flags(
     reduced_tx_set: usize,
     enable_chroma_dctonly: bool,
@@ -1989,7 +1993,7 @@ fn tx_size_dimensions(tx_size: usize) -> Result<(usize, usize), GeneralIntraResi
 }
 
 #[cfg(test)]
-pub(crate) fn tx_size_from_dimensions(width: usize, height: usize) -> Option<usize> {
+pub fn tx_size_from_dimensions(width: usize, height: usize) -> Option<usize> {
     if !width.is_power_of_two() || !height.is_power_of_two() {
         return None;
     }
@@ -2078,7 +2082,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-pub fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
+pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
     RESIDUAL_SCRATCH.with(|cell| {
         let mut scratch = cell.take().unwrap_or_else(|| {
             Box::new(ResidualScratch {
@@ -2143,7 +2147,6 @@ fn intra_secondary_transform_kernel(
 /// The § 7.14.4 dequantization and § 7.15.4 inverse-transform parameters the
 /// decoder uses for a `plane_tx_type` block of `segment_id` without secondary
 /// transforms, in a frame with the quantizer matrices `qm` and plane `deltas`.
-#[inline]
 pub fn block_recon_params(
     qindex: u32,
     plane_id: PlaneId,
@@ -2176,6 +2179,7 @@ pub fn block_recon_params(
 
 /// The § 5.20.7.29 transform type of a lossy intra chroma block, which codes no
 /// transform-type symbol: `Mode_To_Txfm` of `uv_mode`, or `DCT_DCT` outside the set.
+#[inline]
 pub fn intra_chroma_plane_tx_type(
     plane: usize,
     tx_size: usize,
@@ -2225,7 +2229,7 @@ pub fn inter_chroma_plane_tx_type(
     )
 }
 
-/// Sends every type [`read_active_inter_transform_type`] returns for luma
+/// Sends every type `read_active_inter_transform_type` returns for luma
 /// block `tx_size` of set `tx_set` with `eob`, and the `(CDF row, value)`
 /// symbols that select it, to `emit` in symbol order; `arity` gives the symbol
 /// count of a row.

@@ -3,5 +3,6 @@
 
 //! Reference-frame state used by decode orchestration.
 
+#[doc(hidden)]
 pub mod buffer;
-pub mod observation;
+pub(crate) mod observation;

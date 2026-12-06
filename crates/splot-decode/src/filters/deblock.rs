@@ -43,7 +43,7 @@ pub(crate) struct DeblockPredictionUnit {
 }
 
 impl DeblockPredictionUnit {
-    pub const fn new(base_r: usize, base_c: usize, default_sub_pu_tx: usize) -> Self {
+    pub(crate) const fn new(base_r: usize, base_c: usize, default_sub_pu_tx: usize) -> Self {
         Self {
             base_r: base_r as u16,
             base_c: base_c as u16,
@@ -59,7 +59,7 @@ pub struct DeblockSubPuSize {
 }
 
 impl DeblockSubPuSize {
-    pub const fn new(width: usize, height: usize) -> Self {
+    pub(crate) const fn new(width: usize, height: usize) -> Self {
         Self {
             width: width as u16,
             height: height as u16,
@@ -899,7 +899,7 @@ impl<T> PlaneRows<'_, T> {
         self.samples.get(start..end)
     }
 
-    pub fn row_mut(&mut self, index: usize) -> Option<&mut [T]> {
+    fn row_mut(&mut self, index: usize) -> Option<&mut [T]> {
         let start = index.checked_mul(self.stride)?;
         let end = start.checked_add(self.stride)?;
         self.samples.get_mut(start..end)
@@ -953,7 +953,7 @@ impl<'rows, 'samples, T: ReconSample> PlaneCtx<'rows, 'samples, T> {
     ///
     /// Coordinates stay in plane space, so a band filters exactly the samples
     /// the whole-plane view does; a row outside the band is not addressable.
-    pub fn new(band: &'rows mut PlaneBand<'samples, T>) -> Result<Self, DeblockError> {
+    fn new(band: &'rows mut PlaneBand<'samples, T>) -> Result<Self, DeblockError> {
         let (stride, width, height) = (band.storage.stride, band.width, band.height);
         let (y_origin, rows) = (band.y_origin, band.row_count);
         if width > stride || stride == 0 || y_origin.checked_add(rows) > Some(height) {
@@ -1015,7 +1015,7 @@ struct StrengthCache {
 }
 
 impl StrengthCache {
-    pub fn new(quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> Self {
+    fn new(quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> Self {
         Self {
             values: [const { Cell::new((0, 0)) }; max_quantizer_index(BitDepth::Ten) as usize + 1],
             quant_delta,
@@ -1064,6 +1064,7 @@ struct PlanePass {
     allow_df_sub_pu: bool,
 }
 
+#[inline]
 fn deblock_plane_row_bounds(
     passes: [Option<PlanePass>; 2],
     height: usize,
@@ -1505,6 +1506,7 @@ fn q_clamped(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
     adjusted.clamp(1, max_quantizer_index(bit_depth))
 }
 
+#[inline]
 fn adaptive_strength(lvl: u32, bit_depth: BitDepth) -> (i32, i32) {
     let q_ind = deblock_side_threshold_index(lvl, bit_depth);
     let side_threshold = SIDE_THRESHOLDS[q_ind];

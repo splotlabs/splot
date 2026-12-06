@@ -34,7 +34,7 @@ use crate::prediction::inter;
 use crate::reference::buffer as reference_buffer;
 use crate::support::missing_capability_message;
 
-pub fn effective_allow_screen_content_tools(core: &FrameHeaderCore) -> bool {
+pub(crate) fn effective_allow_screen_content_tools(core: &FrameHeaderCore) -> bool {
     core.allow_screen_content_tools
         .or_else(|| {
             core.inter
@@ -44,17 +44,18 @@ pub fn effective_allow_screen_content_tools(core: &FrameHeaderCore) -> bool {
         .unwrap_or(false)
 }
 
-pub enum PipelineDecodedFrame {
+pub(crate) enum PipelineDecodedFrame {
     Eight(SharedFrame<u8>),
     Ten(SharedFrame<u16>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActiveFilmGrain {
+pub(crate) struct ActiveFilmGrain {
     pub(crate) model: std::sync::Arc<FilmGrainModel>,
     pub(crate) grain_seed: u16,
 }
 
+#[doc(hidden)]
 pub fn deblock_quant_deltas(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -69,6 +70,7 @@ pub fn deblock_quant_deltas(
     deblock::DeblockQuantDeltas::from_frame_quant(quant, seq_quant.base_uv_ac_delta_q)
 }
 
+#[doc(hidden)]
 pub struct PipelineFrame {
     pub(crate) frame: PipelineFrameSlot,
     pub(crate) display_grain: Option<ActiveFilmGrain>,
@@ -93,7 +95,7 @@ pub struct PipelineFrame {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PipelineFrameRate {
+pub(crate) struct PipelineFrameRate {
     pub(crate) numerator: u32,
     pub(crate) denominator: u32,
 }
@@ -192,7 +194,7 @@ pub(super) struct FilmGrainSlots {
 }
 
 impl FilmGrainSlots {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             models: std::array::from_fn(|_| None),
         }
@@ -361,7 +363,7 @@ fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig>
     None
 }
 
-pub fn parse_sequence(envelope: ObuEnvelope<'_>) -> Result<SequenceHeader> {
+pub(crate) fn parse_sequence(envelope: ObuEnvelope<'_>) -> Result<SequenceHeader> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     parse_sequence_header(&mut reader).map_err(|error| DecodeError::MalformedSource {
         issue: DecodeSourceIssue::sequence_header_parse(
@@ -403,6 +405,7 @@ pub(super) fn validate_sequence(sequence: &SequenceHeader, offset: ByteOffset) -
     Ok(())
 }
 
+#[doc(hidden)]
 pub fn derive_visible_luma_rect(
     sequence: &SequenceHeader,
     frame_width: u32,
@@ -511,7 +514,7 @@ fn validate_profile_chroma(
     }
 }
 
-pub fn parse_frame_core(
+pub(crate) fn parse_frame_core(
     envelope: ObuEnvelope<'_>,
     sequence: &SequenceHeader,
 ) -> Result<FrameHeaderCore> {
@@ -532,7 +535,7 @@ pub(crate) fn parse_frame_core_with_mfh(
     )
 }
 
-pub fn parse_frame_core_with_reference(
+pub(crate) fn parse_frame_core_with_reference(
     envelope: ObuEnvelope<'_>,
     sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
@@ -602,10 +605,12 @@ pub fn parse_frame_core_with_reference(
 
 /// AV2 § 5.18.2 `keyFrame` (from the OBU type, not `FrameType`) or `FrameType == SWITCH_FRAME`;
 /// consumed by the § 7.23 `RefValid` update (mirror `07-decoding-process.md` line 14100).
+#[doc(hidden)]
 pub fn is_key_or_switch(core: &FrameHeaderCore) -> bool {
     core.is_key_frame || core.frame_type == Some(FrameType::Switch)
 }
 
+#[doc(hidden)]
 pub fn frame_ref_update_from_core(
     core: &FrameHeaderCore,
     offset: ByteOffset,

@@ -150,7 +150,7 @@ impl UnitWindow {
 
     #[expect(clippy::inline_always, reason = "measured: per-leaf guards read it")]
     #[inline(always)]
-    pub fn index(self, row: usize, col: usize) -> Option<usize> {
+    fn index(self, row: usize, col: usize) -> Option<usize> {
         crate::tile::local_grid_index(
             row,
             col,
@@ -240,7 +240,7 @@ pub(super) fn selectable_state_error() -> crate::error::DecodeError {
 }
 
 impl DeltaQState {
-    pub fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<Self> {
+    pub(crate) fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<Self> {
         let delta_q = core.delta_q_params.as_ref();
         let present = delta_q.is_some_and(|params| params.delta_q_present);
         let delta_q_res = delta_q.map_or(0, |params| params.delta_q_res);
@@ -338,7 +338,7 @@ impl DeltaQState {
 impl CdefState {
     /// Lays out one tile's state, on the grid a spent tile state left when
     /// `spare` carries one.
-    pub fn try_for_tile(
+    pub(crate) fn try_for_tile(
         &self,
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
@@ -560,7 +560,7 @@ impl CdefState {
         reason = "measured: the read_for_block guard reads it"
     )]
     #[inline(always)]
-    pub fn index(&self, row: usize, col: usize) -> Result<usize> {
+    fn index(&self, row: usize, col: usize) -> Result<usize> {
         self.window
             .index(row, col)
             .ok_or_else(selectable_state_error)

@@ -640,7 +640,7 @@ pub struct DecodeLimitCheck {
 impl DecodeLimitCheck {
     /// Creates a resource limit check result.
     #[must_use]
-    pub const fn new(name: DecodeLimitName, threshold: DecodeLimitThreshold, actual: u64) -> Self {
+    const fn new(name: DecodeLimitName, threshold: DecodeLimitThreshold, actual: u64) -> Self {
         Self {
             name,
             threshold,

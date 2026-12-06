@@ -52,7 +52,7 @@ pub(crate) struct CoeffReadQuantState {
 }
 
 impl CoeffReadQuantState {
-    pub const fn new(config: CoeffReadQuantConfig) -> Self {
+    pub(crate) const fn new(config: CoeffReadQuantConfig) -> Self {
         Self {
             is_hidden: config.is_hidden,
             allow_tcq: config.allow_tcq,

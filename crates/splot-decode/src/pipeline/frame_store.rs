@@ -138,7 +138,7 @@ impl core::fmt::Debug for DecodeSession {
 }
 
 impl DecodeSession {
-    pub fn new(
+    pub(crate) fn new(
         frame_delay: NonZeroUsize,
         rows: Option<Arc<DecoderRowScheduler>>,
         backend: splot_core::simd::ResolvedBackend,
@@ -255,7 +255,7 @@ pub(super) struct RetainedDecode {
 }
 
 impl RetainedDecode {
-    pub fn new(depth: NonZeroUsize, width: usize, kernels: splot_recon::KernelSelection) -> Self {
+    fn new(depth: NonZeroUsize, width: usize, kernels: splot_recon::KernelSelection) -> Self {
         let buffers = DecodeBuffers::with_kernels(kernels);
         Self {
             width,
@@ -296,7 +296,7 @@ pub(crate) struct FrameStore {
 }
 
 impl FrameStore {
-    pub fn new(depth: usize) -> Self {
+    pub(super) fn new(depth: usize) -> Self {
         Self {
             entries: (0..=2 * MAX_REF_FRAMES + depth)
                 .map(|_| FrameEntry {

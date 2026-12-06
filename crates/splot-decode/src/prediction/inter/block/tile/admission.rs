@@ -425,7 +425,7 @@ pub(super) struct SpareSurfaces<T: ReconSample> {
 const WORKER_SPARE_SURFACES: usize = 2 * RECON_BATCH_UNITS;
 
 impl<T: ReconSample> SpareSurfaces<T> {
-    pub fn new(workers: usize) -> Self {
+    pub(super) fn new(workers: usize) -> Self {
         Self {
             workers: (0..workers).map(|_| Mutex::default()).collect(),
             shared: Mutex::default(),
@@ -438,7 +438,7 @@ impl<T: ReconSample> SpareSurfaces<T> {
 }
 
 impl<T: ReconSample> SurfaceSource<T> {
-    pub fn new(
+    pub(super) fn new(
         info: splot_recon::DecodedFrameInfo,
         kernels: splot_recon::KernelSelection,
         rects: Vec<splot_recon::PlaneRect>,
@@ -995,7 +995,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         )
     }
 
-    pub fn resolve(&self, index: usize) -> Result<(core::ops::Range<usize>, Option<usize>)> {
+    pub(crate) fn resolve(&self, index: usize) -> Result<(core::ops::Range<usize>, Option<usize>)> {
         let projected_rows = self.temporal_plan.rows8(index);
         let final_band = index.saturating_add(1) == self.temporal_plan.len();
         let context = self.recon.params.context(

@@ -35,7 +35,7 @@ struct BlockGeometry {
 }
 
 impl BlockGeometry {
-    pub const fn new(block_size: BlockSize) -> Self {
+    const fn new(block_size: BlockSize) -> Self {
         Self {
             wide_4x4: block_size.num_4x4_wide(),
             high_4x4: block_size.num_4x4_high(),
@@ -50,11 +50,11 @@ impl BlockGeometry {
         self.high_4x4 >> 1
     }
 
-    pub const fn width_samples(self) -> usize {
+    const fn width_samples(self) -> usize {
         self.wide_4x4 * 4
     }
 
-    pub const fn height_samples(self) -> usize {
+    const fn height_samples(self) -> usize {
         self.high_4x4 * 4
     }
 }
@@ -77,7 +77,7 @@ impl PartitionTreeType {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PartitionFeatureFlags {
+pub(crate) struct PartitionFeatureFlags {
     enable_ext_partitions: bool,
     enable_uneven_4way_partitions: bool,
 }
@@ -114,7 +114,7 @@ pub struct PartitionAllowedInput {
 
 impl PartitionAllowedInput {
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         r: usize,
         c: usize,
         mi_rows: usize,
@@ -163,7 +163,7 @@ const UNREAD_SHIFT: u16 = 10;
 const RECT_SHIFT: u16 = 14;
 
 impl PartitionDecisionFacts {
-    pub fn new(
+    pub(crate) fn new(
         implied_partition: Option<PartitionType>,
         allowed: AllowedPartitions,
         rect_type: Option<RectPartitionType>,
@@ -233,7 +233,6 @@ pub enum PartitionAllowedError {
     },
 }
 
-#[inline]
 pub fn partition_decision_facts(
     input: PartitionAllowedInput,
 ) -> Result<(PartitionDecisionFacts, Option<PartitionType>), PartitionAllowedError> {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-pub use block::{ParseProgress, ReconRowBuffers, TileParseState};
+pub(crate) use block::{ParseProgress, ReconRowBuffers, TileParseState};
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use crate::error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateErro
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk, WalkStage};
 use crate::pipeline::inflight::RefFrameSlot;
 use crate::pipeline::{derive_visible_luma_rect, ensure_runtime_limits};
-use crate::reference::buffer::RefSlots;
+pub use crate::reference::buffer::RefSlots;
 use crate::{DecodeIvfFrameContext, DecodeOptions, DecodePlannedObu, DecodeSourceIssue, Result};
 
 macro_rules! inter_allocation {
@@ -47,7 +47,7 @@ const SPEC_HEADER: &str = "5.18.2";
 const SPEC_HEADER_SEMANTICS: &str = "6.17";
 const SPEC_FRAME_HEADER_INFO_SEMANTICS: &str = "6.17.2";
 const SPEC_TILE_GROUP: &str = "5.19";
-pub const SPEC_MODE_INFO: &str = "5.20.7.6";
+const SPEC_MODE_INFO: &str = "5.20.7.6";
 const SPEC_MV: &str = "7.11";
 const SPEC_MC: &str = "7.13.3.18";
 
@@ -960,7 +960,7 @@ impl CompoundOrderHint {
         Self::Value(value as i64)
     }
 
-    const fn reference(value: u32) -> Self {
+    pub const fn reference(value: u32) -> Self {
         if value == RESTRICTED_ORDER_HINT {
             Self::Restricted
         } else {
@@ -1860,6 +1860,7 @@ fn validate_sef_frame_core(
 /// Whether frame `core` over `reference` has the past/future reference pair
 /// TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9):
 /// the rule the decoder checks.
+#[inline]
 pub fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool {
     required_tip_reference_pair(core, reference, ByteOffset::new(0), None).is_ok()
 }
@@ -2392,6 +2393,7 @@ pub fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
     Ok(())
 }
 
+#[inline]
 pub fn effective_quantizer_deltas(
     sequence: &SequenceHeader,
     quantization: &QuantizationParams,
@@ -2430,23 +2432,23 @@ pub mod bridge;
 pub mod compound;
 pub mod cross_frame;
 pub mod find_mv_stack;
-mod frame_products;
+pub mod frame_products;
 mod frame_walk;
 mod layer_dependencies;
 pub mod mc;
 pub mod mode_symbols;
-pub mod motion_field;
+mod motion_field;
 pub mod mv_scaling;
 pub mod read_mv;
 pub mod reference;
 
-pub use block::inter_residual_units;
-pub use block::{
-    InterBlockDecodeOutput, InterBlockFacts, InterDecodeScratch, InterFilterInputs,
-    InterFrameParse, InterFrameParser, InterReconScratchPool, PendingFilterAttach,
-    RowReferenceBounds, ScheduledTileRecon, ScheduledTileWorkspace, TipOutputStages, TipSpares,
-    bounds_satisfied, deblock_tip_output, decode_inter_blocks, invalid_inter_tile_scheduling_state,
+pub(crate) use block::{
+    InterBlockDecodeOutput, InterBlockFacts, InterFilterInputs, InterFrameParse, InterFrameParser,
+    InterReconScratchPool, PendingFilterAttach, RowReferenceBounds, ScheduledTileRecon,
+    ScheduledTileWorkspace, TipOutputStages, TipSpares, bounds_satisfied, deblock_tip_output,
+    decode_inter_blocks, invalid_inter_tile_scheduling_state,
 };
+pub use block::{InterDecodeScratch, inter_residual_units};
 pub use compound::CompoundMode;
 use cross_frame::{ResolvedCdfLoad, resolve_cdf_load};
 pub use find_mv_stack::TIP_REF_FRAME;
@@ -2460,9 +2462,10 @@ pub use find_mv_stack::{RefMvBank, WarpParamBank};
 pub use frame_products::{
     CcsoGridHandle, FrameCdfHandle, FrameProductWriters, FrameProducts, SegmentIdMapHandle,
 };
-pub use frame_walk::{
-    DeferredInterWalk, FrameDecodeGeometry, InterFrameStart, InterWalkEarly, PendingInterWalk,
-    TileParseJobs, TileParseOutcome, splittable_inter_frame,
+pub use frame_walk::FrameDecodeGeometry;
+pub(crate) use frame_walk::{
+    DeferredInterWalk, InterFrameStart, InterWalkEarly, PendingInterWalk, TileParseJobs,
+    TileParseOutcome, splittable_inter_frame,
 };
 use layer_dependencies::{
     validate_inter_layer_dependencies, validate_obu_layer_ids, validate_sef_layer_dependency,
@@ -2479,7 +2482,7 @@ mod global_motion_tests;
 #[cfg(test)]
 mod tests;
 
-pub fn unsupported_at(
+fn unsupported_at(
     reason: &'static str,
     byte_offset: ByteOffset,
     message: &'static str,

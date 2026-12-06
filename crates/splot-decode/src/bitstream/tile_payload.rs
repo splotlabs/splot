@@ -26,7 +26,7 @@ pub mod tile_frontier;
 use core::fmt;
 use std::sync::Arc;
 
-use cdf::{TileCdfError, TileCdfPolicyInput, TileCdfWorkUnitBoundary, tile_cdf_save_policy};
+pub use cdf::{TileCdfError, TileCdfPolicyInput, TileCdfWorkUnitBoundary, tile_cdf_save_policy};
 use splot_core::headers::tile_group::{TileFramingDefect, TileGroupFraming};
 use splot_core::segment::MAX_SEGMENTS;
 use splot_core::span::{ByteOffset, ByteSpan};
@@ -37,14 +37,14 @@ use crate::{DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits};
 
 pub use block_decoded_state::{TileBlockDecodedState, TileBlockDecodedStateError};
 #[cfg(test)]
-pub(crate) use cdf::block_context::IntraJointMode;
+pub use cdf::block_context::IntraJointMode;
 pub use cdf::block_context::IntraYMode;
 pub use cdf::block_context::SupportedChromaMode;
 pub(crate) use cdf::block_context::{IntraYModeClass, MrlSelection, SupportedDirectionalLumaMode};
-pub(crate) use cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
+pub use cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
+pub(crate) use cdf::{COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN};
 pub use cdf::{
-    COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN, FrameCdfSubset,
-    MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN, TileCdfSelector, TileCdfSubset,
+    FrameCdfSubset, MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN, TileCdfSelector, TileCdfSubset,
 };
 #[cfg(test)]
 pub(crate) use coeff_loop::{
@@ -71,9 +71,13 @@ pub(crate) use general_intra_residual::decode_general_intra_plane_coeffs_observe
 #[cfg(test)]
 pub(crate) use general_intra_residual::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
 pub use general_intra_residual::{
-    CoeffBlock, FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope,
-    FrameQuantizerSnapshot, FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope,
-    GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock, LumaTransformPartitionContext,
+    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
+};
+#[cfg(feature = "block-evidence")]
+pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_params};
+pub(crate) use general_intra_residual::{
+    FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope, FrameQuantizerSnapshot,
+    FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope, LumaTransformPartitionContext,
     LumaTransformTypeContext, PlaneCoeffBlock, PositionedLumaCoeffBlock, ResidualScratch,
     TransformToolResidualPolicy, add_cctx_pair_residual_in_place_with,
     add_general_intra_coeff_block_residual_in_place_with, current_segment_lossless,
@@ -84,8 +88,6 @@ pub use general_intra_residual::{
     reconstruct_general_intra_coeff_block_rect_with_prediction_into_with,
     reconstruct_inter_coeff_block_residual_rect_into_with, with_residual_scratch,
 };
-#[cfg(feature = "block-evidence")]
-pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_params};
 #[cfg(test)]
 pub(crate) use general_intra_residual::{
     reconstruct_general_intra_coeff_block_rect_with_prediction_into, tx_size_from_dimensions,
@@ -98,27 +100,26 @@ pub(crate) use input::{
     TileFactsKind, TileGroupPositionFacts, plan_derived_tile_payload_boundary_with_scratch,
 };
 #[cfg(test)]
-pub(crate) use intra_joint_modes::IntraNeighbours;
+pub use intra_joint_modes::IntraNeighbours;
 pub use intra_joint_modes::{
     FrameSegmentIdMap, LumaPalette, PALETTE_MAX_SIZE, TileSegmentIdState, TileSegmentIdStateError,
     neg_deinterleave,
 };
 #[cfg(test)]
-pub(crate) use mi_size_state::{PartitionNeighbours, UvEdges};
+pub use mi_size_state::{PartitionNeighbours, UvEdges};
 #[cfg(test)]
-pub(crate) use partition::PartitionDecisionError;
+pub use partition::PartitionDecisionError;
 pub use partition::PartitionType;
 #[doc(hidden)]
 pub use partition_allowed::PartitionTreeType;
 pub use partition_allowed::get_plane_residual_size;
-pub(crate) use partition_size::BlockSize;
-pub(crate) use partition_traversal::BRU_ACTIVE;
-pub(crate) use partition_traversal::BRU_INACTIVE;
+pub use partition_size::BlockSize;
+pub use partition_traversal::BRU_ACTIVE;
+pub use partition_traversal::BRU_INACTIVE;
 pub(crate) use partition_traversal::LeafDecoder;
-pub(crate) use partition_traversal::LrUnitRestorationType;
-#[doc(hidden)]
+pub use partition_traversal::LrUnitRestorationType;
 pub use partition_traversal::TilePartitionCall;
-pub(crate) use partition_traversal::TilePartitionTraversalUnsupported;
+pub use partition_traversal::TilePartitionTraversalUnsupported;
 #[cfg(test)]
 pub(crate) use partition_traversal::tests::make_work_unit as make_test_work_unit;
 #[cfg(test)]
@@ -133,7 +134,7 @@ pub use partition_traversal::{
 };
 #[cfg(test)]
 pub(crate) use test_support::encode_symbol_sequence;
-pub(crate) use tile_frontier::{
+pub use tile_frontier::{
     GeneralIntraMultiblockCursor, GeneralIntraMultiblockError, TilePartitionFrontierError,
     bridge_partition_frame_facts,
 };
@@ -150,7 +151,7 @@ pub(crate) struct TilePayloadBoundaryInput<'payload, 'facts> {
 
 impl<'payload, 'facts> TilePayloadBoundaryInput<'payload, 'facts> {
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         payload: &'payload [u8],
         payload_base: ByteOffset,
         framing: &'facts TileGroupFraming,
@@ -179,7 +180,7 @@ pub(crate) struct TileGridFacts<'a> {
 
 impl<'a> TileGridFacts<'a> {
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         tile_cols: u32,
         tile_rows: u32,
         mi_col_starts: &'a [u32],
@@ -207,7 +208,7 @@ pub(crate) struct TileFrameFacts {
 
 impl TileFrameFacts {
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         obu_type: ObuType,
         is_frame_intra: bool,
         is_last_tile_group: bool,
@@ -291,7 +292,7 @@ impl TileCoeffFrameFacts {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DecodeTilePayloadPlan<'a> {
+pub(crate) struct DecodeTilePayloadPlan<'a> {
     payload: &'a [u8],
     extra_payloads: Vec<&'a [u8]>,
     work_units: Vec<DecodeTileWorkUnit>,
@@ -442,7 +443,7 @@ pub(crate) fn retire_work_units(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DecodeTileWorkUnit {
+pub(crate) struct DecodeTileWorkUnit {
     tile_num: u32,
     mi_row_range: core::ops::Range<u32>,
     mi_col_range: core::ops::Range<u32>,
@@ -516,7 +517,7 @@ impl DecodeTileWorkUnit {
     }
 
     #[must_use]
-    pub(crate) const fn cdf(&self) -> &TileCdfWorkUnitBoundary {
+    pub const fn cdf(&self) -> &TileCdfWorkUnitBoundary {
         &self.cdf
     }
 
@@ -550,7 +551,7 @@ pub(crate) struct TilePayloadUnsupported {
 }
 
 impl TilePayloadUnsupported {
-    pub fn new(
+    fn new(
         reason: TilePayloadUnsupportedReason,
         byte_offset: ByteOffset,
         message: &'static str,

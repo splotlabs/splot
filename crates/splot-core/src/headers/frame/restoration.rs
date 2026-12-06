@@ -6,7 +6,7 @@
 //!
 //! Intra and inter wrappers share parsing, with optional retained reference state for
 //! temporal Wiener banks and CCSO reuse. Frame-level Wiener NS coefficients are parsed
-//! by [`wienerns`]; entropy-coded restoration-unit filters and reconstruction live elsewhere.
+//! by `wienerns`; entropy-coded restoration-unit filters and reconstruction live elsewhere.
 
 use crate::bitio::BitReader;
 use crate::error::Result;

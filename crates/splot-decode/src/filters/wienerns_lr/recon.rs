@@ -1717,7 +1717,7 @@ impl<T: ReconSample> OwnedFilterJob<T> {
     }
 
     /// Claims and runs one stripe, then publishes it exactly once.
-    pub fn run(self, backend: splot_core::simd::SimdBackend) -> Result<()> {
+    pub(crate) fn run(self, backend: splot_core::simd::SimdBackend) -> Result<()> {
         self.setup
             .as_ref()
             .as_ref()

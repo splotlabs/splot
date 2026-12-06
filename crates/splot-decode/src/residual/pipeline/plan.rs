@@ -208,7 +208,7 @@ fn chroma_reconstruction(
 
 impl ResidualPlanePlan {
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    fn new(
         block_ctx: BlockCtx,
         plane_id: PlaneId,
         reconstruction: ResidualReconstructionPlan,

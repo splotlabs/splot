@@ -5,7 +5,7 @@ use crate::reference::buffer::RefSlots;
 use std::sync::Arc;
 pub(crate) use tile::TileWalkParams;
 pub(crate) use tile::publish_tile_geometry;
-pub use tile::{
+pub(crate) use tile::{
     InterReconScratchPool, ParseProgress, ReconRowBuffers, TileParseState,
     invalid_inter_tile_scheduling_state,
 };
@@ -94,6 +94,7 @@ fn global_motion_model(core: &FrameHeaderCore, logical_ref: i8) -> GlobalMotionR
         .unwrap_or_else(GlobalMotionRef::identity)
 }
 
+#[inline]
 fn global_motion_mv(
     core: &FrameHeaderCore,
     logical_ref: i8,
@@ -152,7 +153,7 @@ pub const WEDGE_0: u8 = 0;
 pub const WEDGE_90: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WarpInterMode {
+enum WarpInterMode {
     Warpmv,
     WarpNewmv,
 }
@@ -299,7 +300,7 @@ impl InterBlockSetup {
 }
 
 /// The half of the pre-parse derivation the § 8.2 pass consumes.
-pub struct InterParseSetup {
+pub(crate) struct InterParseSetup {
     pub(crate) params: TileWalkParams,
     pub(crate) filter_states: Option<(CdefState, GdfState, CcsoState)>,
     pub(crate) initial_frame_cdfs: Arc<FrameCdfSubset>,
@@ -547,7 +548,7 @@ fn finish_frame_cdfs(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn decode_inter_blocks<T: ReconSample>(
+pub(crate) fn decode_inter_blocks<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut InterDecodeScratch<T>,
     mut tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
@@ -913,7 +914,7 @@ fn frame_temporal_context<'a>(
 }
 /// AV2 § 7.12.2 TIP reference pair as the entropy pass sees it.
 ///
-/// [`tip::prepare_motion_field`] leaves the projected field's pair set exactly
+/// `tip::prepare_motion_field` leaves the projected field's pair set exactly
 /// when the frame enables TIP and the reference order hints admit a pair, and
 /// that derivation reads no motion field, so the driver can settle it before
 /// the temporal prelude runs.
@@ -931,7 +932,7 @@ pub fn derived_tip_reference_pair(
     )
 }
 
-pub use crate::tile::frame_superblock_h4;
+pub(super) use crate::tile::frame_superblock_h4;
 
 #[expect(clippy::too_many_arguments)]
 fn read_segment_id(
@@ -2237,9 +2238,9 @@ fn sequence_enables_ibp(sequence: &SequenceHeader) -> bool {
         .is_some_and(|intra| intra.enable_ibp)
 }
 
-pub mod bru;
+mod bru;
 pub mod compound_path;
-pub use compound_path::FrameRefFacts;
+pub(super) use compound_path::FrameRefFacts;
 mod deferred_recon;
 pub mod filter_records;
 mod frame_parse;
@@ -2248,7 +2249,7 @@ pub(in crate::prediction::inter) use frame_parse::{
     PausedTile, TileParseStep, prepare_scheduled_recon,
 };
 pub use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
-pub mod bawp_syntax;
+mod bawp_syntax;
 pub mod interintra;
 pub use bawp_syntax::{
     BawpParseInput, bawp_signal_allowed, explicit_bawp_context, read_bawp_syntax,
@@ -2264,9 +2265,9 @@ mod row_gate;
 pub use row_gate::{RowReferenceBounds, bounds_satisfied};
 pub mod syntax;
 pub mod temporal;
-pub mod tile;
+mod tile;
 pub mod tip;
-pub use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_output};
+pub(crate) use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_output};
 pub mod warp;
 
 use self::interintra::predict_interintra_planes;
@@ -2285,7 +2286,7 @@ use self::syntax::{
 pub use self::syntax::{frame_mv_precision, interp_filter_no_neighbour_ctx};
 use self::tile::EntryState;
 #[cfg(test)]
-pub use self::tip::tip_allowed_for_block_indices;
+pub(super) use self::tip::tip_allowed_for_block_indices;
 use self::warp::{
     frame_mvd_sign_derivation_allowed, inter_mv_read_config, inter_mvd_sign_derivation_allowed,
     local_warp_estimation, mvd_sign_derivation_block_scope_allowed, read_warp_extend_syntax,

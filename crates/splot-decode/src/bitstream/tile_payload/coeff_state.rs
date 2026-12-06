@@ -232,7 +232,7 @@ impl TransformCoeffBlockState {
     }
 
     #[inline]
-    pub fn index(&self, row: usize, col: usize) -> Result<usize, TileCoeffStateError> {
+    fn index(&self, row: usize, col: usize) -> Result<usize, TileCoeffStateError> {
         let width = self.width();
         if row >= self.height || col >= width {
             return Err(TileCoeffStateError::TransformCoordinateOutOfBounds {

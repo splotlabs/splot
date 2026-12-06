@@ -458,7 +458,7 @@ impl TileMiSizeState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PartitionNeighbours {
+pub struct PartitionNeighbours {
     pub(crate) left: [u8; 2],
     pub(crate) above: [u8; 2],
     pub(crate) luma_left: u8,

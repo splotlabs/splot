@@ -34,7 +34,7 @@ pub struct InterLumaTxTypeMap {
 
 impl InterLumaTxTypeMap {
     #[cfg(test)]
-    pub fn new(row: usize, col: usize, rows: usize, cols: usize) -> Result<Self> {
+    fn new(row: usize, col: usize, rows: usize, cols: usize) -> Result<Self> {
         let mut map = Self::default();
         map.reset(row, col, rows, cols)?;
         Ok(map)
@@ -100,7 +100,7 @@ impl InterLumaTxTypeMap {
             .map_or(DCT_DCT, |index| usize::from(self.values[index]))
     }
 
-    pub fn index(&self, row: usize, col: usize) -> Option<usize> {
+    fn index(&self, row: usize, col: usize) -> Option<usize> {
         crate::tile::local_grid_index(row, col, self.row, self.col, self.rows, self.cols)
     }
 }
@@ -471,7 +471,7 @@ pub(super) struct InterChromaGroup {
 }
 
 impl InterChromaGroup {
-    pub fn new(
+    fn new(
         frontier: &DecodeBlockFrontier,
         mi_size_chunk: BlockSize,
         (subsampling_x, subsampling_y): (bool, bool),
@@ -540,7 +540,7 @@ impl InterChromaGroup {
 
     /// The 4x4 offsets `(x4, y4)` from `base` of the group's transform
     /// blocks, in raster order.
-    pub fn units(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    fn units(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         use crate::support::step_range;
         let ((x0, y0), (w4, h4), (step_x, step_y)) = (self.start, self.extent, self.step);
         step_range(y0..y0 + h4, step_y)
@@ -553,10 +553,11 @@ impl InterChromaGroup {
 pub(crate) type ResidualUnit = (usize, usize, usize, usize, bool);
 
 /// The transform blocks of an inter leaf with its largest luma transforms,
-/// in the § 5.20.7.23 order [`read_inter_residual`] reads them: the luma
+/// in the § 5.20.7.23 order `read_inter_residual` reads them: the luma
 /// blocks of each 64x64 chunk, each followed at the first chunk of a chroma
 /// group by the U blocks, then the V blocks, of the group; a `lossless` leaf
 /// groups no chunks and codes 4x4 chroma blocks.
+#[inline]
 pub fn inter_residual_units(
     frontier: &DecodeBlockFrontier,
     chroma: ChromaFormatIdc,

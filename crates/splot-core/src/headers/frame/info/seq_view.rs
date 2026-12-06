@@ -34,39 +34,27 @@ const MOTION_MODES: usize = 5;
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct CoreSeqInterView {
-    #[doc(hidden)]
     pub enable_ref_frame_mvs: bool,
-    #[doc(hidden)]
     pub explicit_ref_frame_map: bool,
-    #[doc(hidden)]
     pub enable_bru: bool,
-    #[doc(hidden)]
     pub enable_tip: bool,
-    #[doc(hidden)]
     pub enable_tip_output: bool,
-    #[doc(hidden)]
     pub enable_tip_hole_fill: bool,
     /// `enable_tip_explicit_qp` (AV2 § 5.4.6): gates the TIP-as-output
     /// `quantization_params()` call in § 5.18.2.
-    #[doc(hidden)]
     pub enable_tip_explicit_qp: bool,
     pub(crate) enable_refinemv: bool,
     pub(crate) enable_tip_refinemv: bool,
     pub(crate) seq_max_drl_bits_minus_1: u32,
     pub(crate) allow_frame_max_drl_bits: bool,
-    #[doc(hidden)]
     pub seq_frame_motion_modes_present_flag: bool,
-    #[doc(hidden)]
     pub seq_enabled_motion_modes: [bool; MOTION_MODES],
-    #[doc(hidden)]
     pub enable_opfl_refine: u8,
     /// `enable_bawp` (AV2 § 5.4.6): gates the § 5.18.2 inter-tail `allow_bawp` `f(1)`
     /// read (`!FrameIsIntra && enable_bawp`, mirror :5313).
-    #[doc(hidden)]
     pub enable_bawp: bool,
     /// `enable_global_motion` (AV2 § 5.4.6): gates `global_motion_params()`'s inter arm
     /// (`!FrameIsIntra && enable_global_motion`, § 5.18.9.1 mirror :7792).
-    #[doc(hidden)]
     pub enable_global_motion: bool,
 }
 
@@ -85,67 +73,41 @@ pub struct CoreSeqInterView {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct CoreSeqView {
-    #[doc(hidden)]
     pub seq_header_id: SequenceHeaderId,
-    #[doc(hidden)]
     pub num_ref_frames: u32,
-    #[doc(hidden)]
     pub order_hint_bits: u32,
-    #[doc(hidden)]
     pub long_term_frame_id_bits: u32,
-    #[doc(hidden)]
     pub enable_short_refresh_frame_flags: bool,
-    #[doc(hidden)]
     pub monotonic_output_order_flag: bool,
-    #[doc(hidden)]
     pub single_picture_header_flag: bool,
-    #[doc(hidden)]
     pub max_mlayer_id: u8,
-    #[doc(hidden)]
     pub max_tlayer_id: u8,
-    #[doc(hidden)]
     pub mlayer_dependency_map: MLayerDependencyMap,
-    #[doc(hidden)]
     pub tlayer_dependency_map: TLayerDependencyMap,
-    #[doc(hidden)]
     pub frame_width_bits: u32,
-    #[doc(hidden)]
     pub frame_height_bits: u32,
-    #[doc(hidden)]
     pub max_frame_width: u32,
-    #[doc(hidden)]
     pub max_frame_height: u32,
-    #[doc(hidden)]
     pub seq_force_screen_content_tools: u8,
-    #[doc(hidden)]
     pub seq_force_integer_mv: u8,
-    #[doc(hidden)]
     pub allow_frame_max_bvp_drl_bits: bool,
     /// § 5.4.6 inter-config inputs consumed by the § 5.18.2 non-intra control region
     /// ([`crate::headers::frame::inter`]).
-    #[doc(hidden)]
     pub inter: CoreSeqInterView,
     /// § 5.18.6 / § 5.18.7.8 / § 5.18.2-lossless-tail inputs (AV2 § 5.4.8).
-    #[doc(hidden)]
     pub quant: CoreSeqQuantView,
     /// § 5.18.7.1 segmentation inputs (AV2 § 5.4.4).
-    #[doc(hidden)]
     pub seg: CoreSeqSegView,
     /// § 5.18.7.2 tile-info inputs (AV2 § 5.4.2 / § 5.4.3 / § 5.4.8).
-    #[doc(hidden)]
     pub tile: CoreSeqTileView,
     /// § 5.18.5.2 / § 5.18.7.9 / § 5.18.7.10 loop-filter inputs (AV2 § 5.4.10).
-    #[doc(hidden)]
     pub filter: CoreSeqFilterView,
     /// § 5.18.7.11 loop-restoration tool flags (AV2 § 5.4.10).
-    #[doc(hidden)]
     pub restoration: CoreSeqRestorationView,
     /// § 5.18.7.12 CCSO inputs (AV2 § 5.4.10 / § 5.4.1).
-    #[doc(hidden)]
     pub ccso: CoreSeqCcsoView,
     /// `chroma_format_idc` (AV2 § 5.4.1): the § 6.4.1 SubsamplingX/Y for `lr_params()`'s
     /// chroma `LoopRestorationSize` derivation.
-    #[doc(hidden)]
     pub chroma_format_idc: ChromaFormatIdc,
     /// `film_grain_params_present` (AV2 § 5.4.1): gates the § 5.18.10.1
     /// `film_grain_config()` `apply_grain` derivation. `Some(false)` when the sequence
@@ -156,7 +118,6 @@ pub struct CoreSeqView {
     /// The control region (frame size, output flags, order hint, tile/quant/segmentation)
     /// does not consume this flag, so the parser still reaches and reports those facts; it
     /// stops only when `film_grain_config()` itself needs the unknown flag.
-    #[doc(hidden)]
     pub film_grain_params_present: Option<bool>,
 }
 
@@ -271,16 +232,13 @@ pub struct MfhFrameView {
     /// path: `mfh_frame_width/height_minus_1[ cur_mfh_id ] + 1`, with the § 5.18.2
     /// omitted-size inference (:4101) already applied — when the MFH carried no
     /// frame-size payload, these equal the sequence `max_frame_width/height`.
-    #[doc(hidden)]
     pub default_dims: (u32, u32),
     /// The § 5.18.7.1 MFH-gated segmentation inputs, `Some` only when
     /// `mfh_seg_info_present_flag` is set (the gate selecting the MFH branch).
-    #[doc(hidden)]
     pub seg: Option<MfhSegView>,
     /// The § 5.18.5.2 MFH deblocking-update inputs: `mfh_deblocking_filter_update`
     /// and `mfh_apply_deblocking_filter[0..4]` (AV2 § 5.7), consulted by the
     /// `cur_mfh_id > 0` deblocking arm (mirror :5949).
-    #[doc(hidden)]
     pub deblocking: MfhDeblockingView,
 }
 

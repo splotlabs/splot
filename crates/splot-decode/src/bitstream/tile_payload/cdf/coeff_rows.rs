@@ -59,7 +59,7 @@ pub(crate) const COEFF_BR_ROW_LEN: usize = 5;
 const IDTX_SIGN_ROW_LEN: usize = 3;
 
 /// Decode reads the base and base-range rows through the typed
-/// [`CoeffLevelRows::base_row`] and [`CoeffLevelRows::br_row`]; their selector
+/// `CoeffLevelRows::base_row` and `CoeffLevelRows::br_row`; their selector
 /// variants only address rows in tests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoeffCdfSelector {
@@ -221,7 +221,7 @@ impl<'a> CoeffLevelRows<'a> {
     /// Typed row of a derived base selection, so hot reads skip the
     /// selector dispatch and the row-length dispatch.
     #[inline]
-    pub fn base_row(
+    pub(crate) fn base_row(
         self,
         selection: CoeffBaseSelection,
         tcq_ctx: usize,
@@ -251,7 +251,7 @@ impl<'a> CoeffLevelRows<'a> {
 
     /// Typed base-range row for `plane` and `is_lf`.
     #[inline]
-    pub fn br_row(
+    pub(crate) fn br_row(
         self,
         plane: usize,
         is_lf: bool,

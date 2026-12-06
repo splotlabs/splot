@@ -70,7 +70,7 @@ impl Default for TemporalMotionCell {
     }
 }
 
-/// A [`TemporalMotionCell`] as a field stores it, one list after the other:
+/// A `TemporalMotionCell` as a field stores it, one list after the other:
 /// `[ref0, row0, col0, ref1, row1, col1]`, so a row of cells reads as bytes.
 pub type StoredTemporalCell = [u8; 6];
 
@@ -737,7 +737,7 @@ struct BlockRefs {
 
 impl BlockRefs {
     #[inline(never)]
-    pub fn resolve(block: &TemporalMotionBlock, ref_order_hints: &[Option<u32>]) -> Self {
+    fn resolve(block: &TemporalMotionBlock, ref_order_hints: &[Option<u32>]) -> Self {
         Self {
             slots: block.ref_order_hints.map(|hint| {
                 hint.and_then(|hint| {
@@ -866,7 +866,7 @@ enum TemporalBlockMotion {
 }
 
 impl TemporalBlockMotion {
-    pub fn new(mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self {
+    fn new(mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self {
         match warp_params {
             [None, None] => Self::Mvs(mvs),
             [Some(params), None] => Self::Warp0 {
@@ -908,7 +908,7 @@ struct ProjectedTemporalMotionCell {
 }
 
 impl ProjectedTemporalMotionCell {
-    pub fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self {
+    fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self {
         debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok());
         debug_assert!(i16::try_from(ref_offset).is_ok());
         Self {

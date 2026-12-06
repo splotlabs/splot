@@ -8,6 +8,6 @@ pub mod ccso;
 pub mod cdef;
 pub mod deblock;
 pub mod gdf;
-pub mod lossless;
+pub(crate) mod lossless;
 pub mod source;
 pub mod wienerns_lr;

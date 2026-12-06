@@ -257,6 +257,7 @@ struct LrUnitGeometry {
     mi_cols: usize,
 }
 
+#[inline]
 fn lr_unit_geometry(
     input: LrSourceBlockDerivation,
 ) -> Result<LrUnitGeometry, TilePartitionTraversalError> {
@@ -296,6 +297,7 @@ fn lr_unit_geometry(
     })
 }
 
+#[inline]
 fn lr_source_block_for(
     input: LrSourceBlockDerivation,
     row: usize,

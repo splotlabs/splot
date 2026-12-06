@@ -144,7 +144,7 @@ impl TemporalMotionBand {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    pub fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) -> crate::Result<()> {
+    pub(crate) fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) -> crate::Result<()> {
         if blocks.is_empty() {
             return Ok(());
         }

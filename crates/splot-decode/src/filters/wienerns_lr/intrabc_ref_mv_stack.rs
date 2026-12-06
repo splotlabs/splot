@@ -67,6 +67,7 @@ const MAX_SPATIAL_INTRABC_CANDIDATES: usize = 12;
 
 pub(crate) type SpatialBvStack = FixedStack<WeightedBv, MAX_SPATIAL_INTRABC_CANDIDATES>;
 
+#[inline]
 fn merge_or_push_weighted(
     candidates: &mut SpatialBvStack,
     mv: MotionVector,
@@ -356,7 +357,7 @@ struct AboveRowScan {
 }
 
 impl AboveRowScan {
-    pub fn resolve(
+    pub(crate) fn resolve(
         geometry: &SpatialScanGeometry,
         is_coded: &impl Fn(usize, usize) -> bool,
     ) -> Self {
@@ -625,7 +626,7 @@ struct IntrabcRefMvStack {
 }
 
 impl IntrabcRefMvStack {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             entries: [MotionVector { row: 0, col: 0 }; REF_MV_BANK_SIZE],
             len: 0,

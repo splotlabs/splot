@@ -157,7 +157,7 @@ pub struct FramePlane<'a, T> {
 
 impl<'a, T: ReconSample> FramePlane<'a, T> {
     #[cfg(test)]
-    pub fn new(workspace: &'a CurrentFrameWorkspace<T>, plane: PlaneId) -> Option<Self> {
+    pub(crate) fn new(workspace: &'a CurrentFrameWorkspace<T>, plane: PlaneId) -> Option<Self> {
         let source = workspace.plane(plane).ok()?;
         let size = source.storage_size();
         let (width, height) = (size.width(), size.height());
@@ -1121,7 +1121,7 @@ impl<T: ReconSample> StripePlane<T> {
     }
 
     #[inline]
-    pub fn row_mut(&mut self, y: usize) -> Option<&mut [T]> {
+    pub(crate) fn row_mut(&mut self, y: usize) -> Option<&mut [T]> {
         let row = y.checked_sub(self.origin_y)?;
         let width = self.width;
         let start = row.checked_mul(self.stride)?;

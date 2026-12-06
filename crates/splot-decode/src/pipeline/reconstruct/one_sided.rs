@@ -34,7 +34,7 @@ pub(crate) struct IdifEdge<T: ReconSample, const N: usize> {
 pub(crate) type OneSidedIdifEdge<T> = IdifEdge<T, ONE_SIDED_IDIF_EDGE_CAPACITY>;
 
 impl<T: ReconSample, const N: usize> IdifEdge<T, N> {
-    pub fn new(len: usize) -> core::result::Result<Self, GeneralIntraResidualError> {
+    pub(crate) fn new(len: usize) -> core::result::Result<Self, GeneralIntraResidualError> {
         if len > N {
             return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
         }
@@ -68,8 +68,8 @@ pub(crate) struct OneSidedEdgeFilter {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OneSidedAboveMrl {
-    pub mrl_index: usize,
-    pub above_mrl_index: usize,
+    pub(crate) mrl_index: usize,
+    pub(crate) above_mrl_index: usize,
 }
 
 #[expect(clippy::too_many_arguments)]

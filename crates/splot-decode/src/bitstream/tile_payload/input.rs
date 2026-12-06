@@ -39,7 +39,7 @@ pub(crate) struct FrameCandidateCdfFacts {
 
 impl FrameCandidateCdfFacts {
     #[must_use]
-    pub const fn new(enable_avg_cdf: bool, avg_cdf_type: bool) -> Self {
+    pub(crate) const fn new(enable_avg_cdf: bool, avg_cdf_type: bool) -> Self {
         Self {
             enable_avg_cdf,
             avg_cdf_type,
@@ -238,7 +238,7 @@ pub(crate) struct TileGroupPositionFacts {
 
 impl TileGroupPositionFacts {
     #[must_use]
-    pub const fn new(is_first_tile_group: bool, is_last_tile_group: bool) -> Self {
+    pub(crate) const fn new(is_first_tile_group: bool, is_last_tile_group: bool) -> Self {
         Self {
             is_first_tile_group,
             is_last_tile_group,
@@ -260,7 +260,7 @@ pub(crate) struct FrameCandidateTileBoundaryInput<'payload, 'facts> {
 
 impl<'payload, 'facts> FrameCandidateTileBoundaryInput<'payload, 'facts> {
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         candidate: &'facts DecodePlannedObu,
         input_bytes: SourceBytes<'payload>,
         envelope: ObuEnvelope<'payload>,

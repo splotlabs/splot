@@ -447,10 +447,7 @@ fn annotate_symbol(symbols: &SymbolDecoder<'_>, selector: TileCdfSelector) {
 /// A trusted read of a decoder-owned row in the tile's update mode.
 #[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
 #[inline(always)]
-pub(crate) fn read_row<const L: usize>(
-    symbols: &mut SymbolDecoder<'_>,
-    row: &mut [u16; L],
-) -> usize {
+pub fn read_row<const L: usize>(symbols: &mut SymbolDecoder<'_>, row: &mut [u16; L]) -> usize {
     symbols.read_trusted(row) as usize
 }
 
@@ -475,7 +472,7 @@ fn checked_row<T>(
 /// decoder derives is in range, so the clamp only keeps the read panic-free.
 #[expect(clippy::inline_always, reason = "measured: per-symbol row")]
 #[inline(always)]
-pub(crate) fn row_at<T, const C: usize>(rows: &mut [T; C], ctx: usize) -> &mut T {
+pub fn row_at<T, const C: usize>(rows: &mut [T; C], ctx: usize) -> &mut T {
     &mut rows[ctx.min(C - 1)]
 }
 

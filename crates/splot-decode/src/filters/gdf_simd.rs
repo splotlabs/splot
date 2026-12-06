@@ -278,7 +278,7 @@ pub(super) struct GdfSymParams {
 }
 
 impl GdfSymParams {
-    pub fn new(block: &GdfBlock) -> Self {
+    pub(super) fn new(block: &GdfBlock) -> Self {
         let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
         let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
         let scale: i16 = if block.ref_dst_idx == GDF_INTRA_REF_DST {
@@ -1167,7 +1167,7 @@ pub(super) struct RunParams {
 }
 
 impl RunParams {
-    pub fn new(block: &GdfBlock) -> Self {
+    pub(super) fn new(block: &GdfBlock) -> Self {
         Self {
             sym: GdfSymParams::new(block),
             classes: class_tables(block),

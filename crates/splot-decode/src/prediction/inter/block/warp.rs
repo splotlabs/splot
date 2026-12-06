@@ -9,7 +9,7 @@
 use super::super::find_mv_stack::reduce_warp_model;
 use super::*;
 
-pub(crate) fn read_warp_inter_mode_syntax(
+pub(super) fn read_warp_inter_mode_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     force_integer_mv: bool,
@@ -246,7 +246,7 @@ pub(super) fn extend_warp_base_position(
 
 /// § 5.20.7.13 warp syntax for one leaf: the model source plus the indices,
 /// precision and MVD the § 7.13.3 derivations consume.
-pub struct ParsedWarpSyntax {
+pub(super) struct ParsedWarpSyntax {
     pub(super) source: WarpModelSource,
     pub(super) ref_mv_idx: usize,
     pub(super) ref_warp_idx: usize,
@@ -346,7 +346,7 @@ pub fn mvd_sign_derivation_block_scope_allowed(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn read_warp_extend_syntax(
+pub(super) fn read_warp_extend_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     sequence: &SequenceHeader,
@@ -383,7 +383,7 @@ pub(crate) fn read_warp_extend_syntax(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn read_warp_newmv_delta_syntax(
+pub(super) fn read_warp_newmv_delta_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     sequence: &SequenceHeader,
@@ -417,7 +417,7 @@ pub(crate) fn read_warp_newmv_delta_syntax(
     })
 }
 
-pub(crate) fn read_warpmv_delta_syntax(
+pub(super) fn read_warpmv_delta_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     mv_config: MvReadConfig,

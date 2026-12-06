@@ -55,7 +55,7 @@ impl PartitionType {
         Self::Split,
     ];
 
-    pub const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self as usize
     }
 }
@@ -68,7 +68,7 @@ pub struct AllowedPartitions {
 
 impl AllowedPartitions {
     #[must_use]
-    pub fn new(flags: [bool; EXT_PARTITION_TYPES]) -> Self {
+    pub(crate) fn new(flags: [bool; EXT_PARTITION_TYPES]) -> Self {
         Self::from_bits(flags.iter().enumerate().fold(0, |bits, (index, &allowed)| {
             bits | u16::from(allowed) << index
         }))

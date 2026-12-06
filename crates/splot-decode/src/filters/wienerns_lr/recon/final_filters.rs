@@ -417,7 +417,7 @@ struct ChromaLrPlane<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> ChromaLrPlane<'a, T> {
-    pub fn new(
+    fn new(
         plane_id: PlaneId,
         active: bool,
         plane: Option<&LrPlaneParams>,
@@ -711,7 +711,7 @@ struct LrWindowGeometry {
 
 impl LrWindowGeometry {
     #[expect(clippy::too_many_arguments)]
-    pub fn new<T: ReconSample>(
+    fn new<T: ReconSample>(
         plane: PlaneId,
         curr_plane: FramePlane<'_, T>,
         cdef_plane: &StripePlane<T>,
@@ -870,7 +870,7 @@ struct LrSourceRows<'a, T> {
 
 impl<'a, T: ReconSample> LrSourceRows<'a, T> {
     #[expect(clippy::too_many_arguments)]
-    pub fn resolve(
+    fn resolve(
         scratch: &'a mut Vec<T>,
         plane: PlaneId,
         curr_plane: FramePlane<'a, T>,

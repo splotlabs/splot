@@ -40,7 +40,7 @@ pub enum IntraYMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum IntraYModeClass {
+pub enum IntraYModeClass {
     Dc,
     Directional { base_angle: u16 },
     Smooth(IntraSmoothMode),
@@ -93,7 +93,7 @@ impl IntraYMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SupportedDirectionalLumaMode {
+pub enum SupportedDirectionalLumaMode {
     D113,
     D135,
     D157,
@@ -218,6 +218,7 @@ pub fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u8> {
     Some(DEFAULT_MODE_LIST_UV[idx])
 }
 
+#[inline]
 pub fn resolve_chroma_mode(y_mode: IntraYMode, uv_mode: u8) -> Option<(u8, SupportedChromaMode)> {
     let uv_mode_value = get_intra_uv_mode_set(y_mode, uv_mode)?;
     let table = if uv_mode == 0 && y_mode.is_directional() {
@@ -334,7 +335,7 @@ impl MrlSelection {
         }
     }
 
-    pub const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Disabled => 0,
             Self::Primary(index) | Self::Secondary(index) => index as usize,
@@ -424,6 +425,7 @@ fn resolve_y_mode_delta(
     })
 }
 
+#[inline]
 fn get_intra_y_mode_set(
     mode_idx: ModeIndex,
     neighbour_joint_modes: [IntraJointMode; 2],

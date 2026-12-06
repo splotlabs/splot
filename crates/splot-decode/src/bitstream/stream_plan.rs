@@ -235,7 +235,7 @@ impl LayerDependencyFilter {
         masks
     }
 
-    pub fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
+    fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
         let max_mlayer_id = EmbeddedLayerId::from_bits(7);
         let max_tlayer_id = TemporalLayerId::from_bits(3);
         let mlayer_dependency_map = MLayerDependencyMap::default_for(max_mlayer_id);
@@ -351,7 +351,7 @@ pub(crate) struct ActiveLayerFilter {
 
 impl ActiveLayerFilter {
     #[cfg(test)]
-    pub fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
+    pub(crate) fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
         Self::new_with_selections(
             temporal,
             embedded,
@@ -767,7 +767,7 @@ pub struct DecodeIvfFrameContext {
 }
 
 impl DecodeIvfFrameContext {
-    pub const fn new(
+    pub(crate) const fn new(
         frame_index: usize,
         frame_payload_offset: ByteOffset,
         frame_payload_size: u32,
@@ -856,7 +856,7 @@ pub struct DecodePlannedObu {
 }
 
 impl DecodePlannedObu {
-    pub const fn new(
+    const fn new(
         index: u64,
         source_kind: DecodeObuSourceKind,
         ivf_frame: Option<DecodeIvfFrameContext>,
@@ -1324,7 +1324,7 @@ pub(super) struct PlanBuilder {
 }
 
 impl PlanBuilder {
-    pub fn new(
+    pub(super) fn new(
         format: BitstreamFormat,
         input_len_bytes: u64,
         options: &DecodeOptions,
@@ -1615,7 +1615,7 @@ pub(crate) struct CandidateScan {
 }
 
 impl CandidateScan {
-    pub fn new(options: &DecodeOptions) -> Self {
+    pub(crate) fn new(options: &DecodeOptions) -> Self {
         Self {
             resume: 0,
             index: 0,
@@ -1730,7 +1730,7 @@ pub(crate) fn is_tile_group_continuation(envelope: &ObuEnvelope<'_>) -> bool {
             .is_some_and(|first| first & 0x80 == 0)
 }
 
-pub fn unsupported(
+fn unsupported(
     reason: DecodeUnsupportedReason,
     envelope: ObuEnvelope<'_>,
     spec_section: &'static str,

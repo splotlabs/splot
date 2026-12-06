@@ -28,7 +28,7 @@ pub(crate) struct BlockRect {
 }
 
 impl BlockRect {
-    pub const fn new(row4: usize, col4: usize, width4: usize, height4: usize) -> Self {
+    pub(crate) const fn new(row4: usize, col4: usize, width4: usize, height4: usize) -> Self {
         Self {
             row4: row4 as u16,
             col4: col4 as u16,
@@ -45,11 +45,11 @@ impl BlockRect {
         self.col4 as usize
     }
 
-    pub const fn width4(self) -> usize {
+    pub(crate) const fn width4(self) -> usize {
         self.width4 as usize
     }
 
-    pub const fn height4(self) -> usize {
+    pub(crate) const fn height4(self) -> usize {
         self.height4 as usize
     }
 }
@@ -107,11 +107,11 @@ impl TxShape {
         self.height_log2 as u32
     }
 
-    pub const fn width4(self) -> usize {
+    pub(crate) const fn width4(self) -> usize {
         1usize << (self.width_log2 - 2)
     }
 
-    pub const fn height4(self) -> usize {
+    pub(crate) const fn height4(self) -> usize {
         1usize << (self.height_log2 - 2)
     }
 
@@ -173,7 +173,7 @@ impl NeighbourAvailability {
         }
     }
 
-    pub const fn new(
+    pub(crate) const fn new(
         has_above: bool,
         has_left: bool,
         num_above_right: usize,
