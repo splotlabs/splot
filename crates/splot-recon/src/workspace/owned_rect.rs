@@ -338,18 +338,21 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     ) -> Result<()> {
         let (y, u, v) = Self::regions(info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        let prev = self.samples.len();
-        if prev < total {
-            self.samples.try_reserve_exact(total - prev).map_err(|_| {
-                ReconError::WorkspaceAllocationFailed {
+        let prev_active = self.active_len();
+        let prev_len = self.samples.len();
+        if prev_len < total {
+            self.samples
+                .try_reserve_exact(total - prev_len)
+                .map_err(|_| ReconError::WorkspaceAllocationFailed {
                     plane: PlaneId::Y,
                     context: "owned rectangle samples",
-                }
-            })?;
+                })?;
             self.samples.resize(total, fill);
-            self.samples[..prev].fill(fill);
-        } else {
-            self.samples[..total].fill(fill);
+            if prev_active < prev_len {
+                self.samples[prev_active..prev_len].fill(fill);
+            }
+        } else if prev_active < total {
+            self.samples[prev_active..total].fill(fill);
         }
         self.info = info;
         self.kernels = kernels;

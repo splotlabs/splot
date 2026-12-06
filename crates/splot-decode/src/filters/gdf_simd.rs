@@ -93,7 +93,7 @@ impl WindowRows for Window<'_> {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn row(&self, index: usize) -> &[u16; 28] {
-        self[index.min(WINDOW_ROWS - 1)]
+        self.get(index).copied().unwrap_or(&[0; 28])
     }
 }
 
@@ -104,8 +104,10 @@ impl WindowRows for TiledWindow<'_> {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn row(&self, index: usize) -> &[u16; 28] {
-        let start = index.min(WINDOW_ROWS - 1) * TILE_STRIDE;
-        self.0[start..].first_chunk::<28>().unwrap_or(&[0; 28])
+        self.0
+            .get(index * TILE_STRIDE..)
+            .and_then(<[u16]>::first_chunk)
+            .unwrap_or(&[0; 28])
     }
 }
 
@@ -1026,13 +1028,13 @@ fn padded_gradients<S: Simd>(
 /// For the final gradient chunk only the lanes within the staged tap
 /// halo are used. The fixed stride leaves room to load the whole chunk.
 #[inline(always)]
-fn tiled_gradient_sources(rows: &[[u16; TILE_STRIDE]; 4]) -> impl Iterator<Item = [&[u16; 18]; 4]> {
-    const START: usize = TAP_REACH - 2;
-    const _: () = assert!(START + TILE_COLS + 18 <= TILE_STRIDE);
-    let [a, b, c, d] = rows
-        .each_ref()
-        .map(|row| row[START..].array_windows::<18>().step_by(16));
-    a.zip(b.zip(c.zip(d))).map(|(a, (b, (c, d)))| [a, b, c, d])
+fn tiled_gradient_window(rows: &[[u16; TILE_STRIDE]; 4], start: usize) -> [&[u16; 18]; 4] {
+    const _: () = assert!(TAP_REACH - 2 + TILE_COLS + 18 <= TILE_STRIDE);
+    rows.each_ref().map(|row| {
+        row.get(start..)
+            .and_then(<[u16]>::first_chunk::<18>)
+            .unwrap_or(&[0; 18])
+    })
 }
 
 #[expect(clippy::inline_always)]
@@ -1070,10 +1072,14 @@ fn classify_tiled_gradient_row<S: Simd>(
     classes: &mut [[i32; 8]],
     tables: &[[i16; 16]; 4],
 ) -> Option<()> {
+    if classes.len() > TILE_COLS / 16 {
+        return None;
+    }
     splot_core::in_scope!(simd, {
         let scan = {
             #[inline(always)]
-            |src: [&[u16; 18]; 4], out: &mut GradChunk, previous: &GradChunk| {
+            |chunk: usize, out: &mut GradChunk, previous: &GradChunk| {
+                let src = tiled_gradient_window(rows, TAP_REACH - 2 + 16 * chunk);
                 let grad = pair_gradients(simd, src);
                 store_gradients(grad, out);
                 splot_core::simd::lanes_from_fn(
@@ -1082,14 +1088,13 @@ fn classify_tiled_gradient_row<S: Simd>(
                 )
             }
         };
-        let mut sources = tiled_gradient_sources(rows);
         let (first, current) = current.split_first_mut()?;
         let (prior, previous) = previous.split_first()?;
-        let mut sum = scan(sources.next()?, first, prior);
-        for (((classes, current), previous), src) in
-            classes.iter_mut().zip(current).zip(previous).zip(sources)
+        let mut sum = scan(0, first, prior);
+        for (i, ((classes, current), previous)) in
+            classes.iter_mut().zip(current).zip(previous).enumerate()
         {
-            let next = scan(src, current, previous);
+            let next = scan(i + 1, current, previous);
             *classes = classify_chunk(simd, sum, next, tables).to_array();
             sum = next;
         }
@@ -1250,8 +1255,9 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
     }
     let table = scratch.table.first_chunk()?;
     let rows = source.get(TAP_REACH - 2..)?.first_chunk()?;
-    for (source, out) in tiled_gradient_sources(rows).zip(&mut *buffers[0]) {
-        store_gradients(pair_gradients(simd, source), out);
+    for (chunk, out) in buffers[0].iter_mut().enumerate() {
+        let src = tiled_gradient_window(rows, TAP_REACH - 2 + 16 * chunk);
+        store_gradients(pair_gradients(simd, src), out);
     }
     let mut chunk_classes = [[0; 8]; TILE_COLS / 16];
     let chunk_classes = chunk_classes.get_mut(..run.div_ceil(16))?;
