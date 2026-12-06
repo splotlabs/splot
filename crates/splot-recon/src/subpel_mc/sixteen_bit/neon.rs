@@ -399,14 +399,32 @@ type Placed = (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
 /// The samples of a reference of a register cell and its [`Placed`] reads.
 type CellReads<'a> = (&'a [u16], &'a Placed);
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn placed_weights(
+    t: Neon,
+    placed: &Placed,
+) -> (
+    bool,
+    Option<&'static Taps>,
+    Option<&'static Taps>,
+    (int16x8_t, int16x8_t),
+) {
+    let (_, clamped, horizontal, vertical) = *placed;
+    (
+        clamped,
+        horizontal,
+        vertical,
+        (pass_weights(t, horizontal), pass_weights(t, vertical)),
+    )
+}
+
 /// [`cell`] of a 4x4 cell, whose passes have at most two tap pairs.
 #[inline]
 #[target_feature(enable = "neon")]
 fn cell_of4(t: Neon, (source, placed): CellReads<'_>) -> [Sums; 4] {
-    let (reads, clamped, horizontal, vertical) = placed;
-    let (clamped, horizontal, vertical) = (*clamped, *horizontal, *vertical);
-    let weights = (pass_weights(t, horizontal), pass_weights(t, vertical));
-    by_pairs!(pairs(horizontal), pairs(vertical), clamped, cell::<4>(t, source, reads, weights),
+    let (clamped, horizontal, vertical, weights) = placed_weights(t, placed);
+    by_pairs!(pairs(horizontal), pairs(vertical), clamped, cell::<4>(t, source, &placed.0, weights),
         [0 0, 0 1, 0 2, 1 0, 1 1, 1 2, 2 0, 2 1, 2 2])
 }
 
@@ -414,10 +432,8 @@ fn cell_of4(t: Neon, (source, placed): CellReads<'_>) -> [Sums; 4] {
 #[inline]
 #[target_feature(enable = "neon")]
 fn cell_of8(t: Neon, (source, placed): CellReads<'_>) -> [Sums; 8] {
-    let (reads, clamped, horizontal, vertical) = placed;
-    let (clamped, horizontal, vertical) = (*clamped, *horizontal, *vertical);
-    let weights = (pass_weights(t, horizontal), pass_weights(t, vertical));
-    by_pairs!(pairs(horizontal), pairs(vertical), clamped, cell::<8>(t, source, reads, weights),
+    let (clamped, horizontal, vertical, weights) = placed_weights(t, placed);
+    by_pairs!(pairs(horizontal), pairs(vertical), clamped, cell::<8>(t, source, &placed.0, weights),
         [0 0, 0 1, 0 2, 0 3, 0 4, 1 0, 1 1, 1 2, 1 3, 1 4, 2 0, 2 1, 2 2, 2 3, 2 4,
          3 0, 3 1, 3 2, 3 3, 3 4, 4 0, 4 1, 4 2, 4 3, 4 4])
 }
