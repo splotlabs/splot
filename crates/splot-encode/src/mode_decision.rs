@@ -1055,24 +1055,66 @@ impl TrialCoder<'_, '_> {
         self.best(leaf, vec![choice, large], ALL, start)
     }
 
+    /// Luma SATD of compound candidate `trial` with derived vectors `mvs`
+    /// (the decoder's prediction with `preset.implicit_mask` or `REFINE_ALL`
+    /// optical flow; the plain average otherwise).
+    fn compound_candidate_satd(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        trial: CompoundModes,
+        mvs: [MotionVector; 2],
+    ) -> Result<Option<u64>> {
+        let refined = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
+            && codable(
+                self.syntax
+                    .compound_refinements(leaf, trial)
+                    .map_err(Into::into),
+            )?
+            .is_some_and(|(.., refined)| refined);
+        #[cfg(test)]
+        RANKED_REFINED.set({
+            let global = trial.mode == CompoundMode::GlobalGlobal;
+            let [yes, no, global_yes] = RANKED_REFINED.get();
+            [
+                yes + usize::from(refined),
+                no + usize::from(!refined),
+                global_yes + usize::from(refined && global),
+            ]
+        });
+        if self.preset.implicit_mask || refined {
+            let prediction = InterPrediction::Compound(trial);
+            Ok(self.luma_score(leaf, prediction)?.map(|(satd, _)| satd))
+        } else {
+            Ok(Some(motion.prediction_satd(
+                self.syntax,
+                &[(trial.refs.0, mvs[0]), (trial.refs.1, mvs[1])],
+                InterpolationFilter::EightTap,
+                leaf_rect(leaf)?,
+            )?))
+        }
+    }
+
     /// The `preset.compound_candidates` compound predictions of `leaf` with
     /// the lowest luma SATD (of the decoder's prediction with
     /// `preset.implicit_mask`, whose `COMPOUND_AVERAGE` blends with the
     /// implicit mask, § 7.13.3.14; of the plain average otherwise) plus the
     /// exact rate of their mode and difference
     /// syntax, DRL indices included (priced for the [`PRICED_COMPOUND_SHARE`]
-    /// times as many lowest-SATD ones; a candidate with the references and
-    /// vectors of an earlier one is dropped, which measured better than
-    /// keeping the cheapest), over the reference pairs of the first
-    /// `preset.compound_refs` references (the § 7.7 map ranks the closest
-    /// first). Each pair tries `NEAR_NEARMV` over the DRL indices, and a pair
-    /// of distinct references also `GLOBAL_GLOBALMV` and the `NEWMV` modes,
-    /// `JOINT_NEWMV` with each of the first `preset.jmvd_scales`
-    /// `jmvd_scale_mode` values, whose lists take the single-reference search
-    /// results `searched` (one per reference, `None` where the reference
-    /// searched no `NEWMV`). With `preset.same_ref_modes` a same-reference
-    /// pair also tries `NEAR_NEWMV` over the list-0 DRL indices and
-    /// `NEW_NEWMV` with [`Self::same_ref_partner`] (§ 5.20.7.6
+    /// times as many lowest-SATD ones; when `jmvd_scales > 1` or
+    /// `same_ref_modes` is enabled, deduplication and shortlist ranking use
+    /// exact mode rate so cheaper codings replace pricier ones at identical
+    /// vectors and high-rate modes cannot evict low-rate modes), over the
+    /// reference pairs of the first `preset.compound_refs` references (the
+    /// § 7.7 map ranks the closest first). Each pair tries `NEAR_NEARMV` over
+    /// the DRL indices, and a pair of distinct references also
+    /// `GLOBAL_GLOBALMV` and the `NEWMV` modes, `JOINT_NEWMV` with each of
+    /// the first `preset.jmvd_scales` `jmvd_scale_mode` values (locally
+    /// refined when `jmvd_scales > 1`), whose lists take the single-reference
+    /// search results `searched` (one per reference, `None` where the
+    /// reference searched no `NEWMV`). With `preset.same_ref_modes` a
+    /// same-reference pair also tries `NEAR_NEWMV` over the list-0 DRL
+    /// indices and `NEW_NEWMV` with [`Self::same_ref_partner`] (§ 5.20.7.6
     /// `compound_mode_same_refs`); its `GLOBAL_GLOBALMV` predicts the samples
     /// of `GLOBALMV` at a higher rate, so it is not tried. With
     /// `preset.compound_local_warp` each kept `NEW_NEWMV` also enters with
@@ -1090,7 +1132,9 @@ impl TrialCoder<'_, '_> {
         {
             return Ok(Vec::new());
         }
+        let rate_aware = self.preset.jmvd_scales > 1 || self.preset.same_ref_modes;
         let mut ranked: Vec<(u64, [MotionVector; 2], CompoundModes)> = Vec::new();
+        let mut ranked_rates: Vec<(u64, Bits)> = Vec::new();
         let bru_ref = self.syntax.bru_ref();
         for refs in self.syntax.compound_pairs() {
             if refs.1 >= usize::from(self.preset.compound_refs)
@@ -1132,11 +1176,21 @@ impl TrialCoder<'_, '_> {
                     ] {
                         trials.push(modes(mode, [0; 2], [first, second]));
                     }
-                    for jmvd_scale_mode in 0..self.preset.jmvd_scales {
-                        trials.push(CompoundModes {
-                            jmvd_scale_mode,
-                            ..modes(CompoundMode::JointNew, [0; 2], [first, second])
-                        });
+                    if self.preset.jmvd_scales > 1 {
+                        self.push_refined_joint_new(
+                            leaf,
+                            motion,
+                            refs,
+                            [first, second],
+                            &mut trials,
+                        )?;
+                    } else {
+                        for jmvd_scale_mode in 0..self.preset.jmvd_scales {
+                            trials.push(CompoundModes {
+                                jmvd_scale_mode,
+                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
+                            });
+                        }
                     }
                 }
             } else if let (true, Some(&Some(first))) = (self.preset.same_ref_modes, found.0) {
@@ -1148,7 +1202,23 @@ impl TrialCoder<'_, '_> {
                 }
             }
             if self.preset.compound_amvd && self.syntax.adaptive_mvd() {
-                let amvd = self.compound_amvd_trials(leaf, &trials)?;
+                let mut amvd_input = trials.clone();
+                if refs.0 != refs.1
+                    && self.preset.jmvd_scales > 1
+                    && let (Some(&Some(first)), Some(&Some(second))) = found
+                {
+                    for jmvd_scale_mode in 0..self.preset.jmvd_scales.min(JMVD_AMVD_SCALE_MODES) {
+                        if !amvd_input.iter().any(|t| {
+                            t.mode == CompoundMode::JointNew && t.jmvd_scale_mode == jmvd_scale_mode
+                        }) {
+                            amvd_input.push(CompoundModes {
+                                jmvd_scale_mode,
+                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
+                            });
+                        }
+                    }
+                }
+                let amvd = self.compound_amvd_trials(leaf, &amvd_input)?;
                 trials.extend(amvd);
             }
             derived.extend(trials.into_iter().map(|trial| (trial, None)));
@@ -1182,54 +1252,39 @@ impl TrialCoder<'_, '_> {
                 if trial.mode == CompoundMode::GlobalGlobal && FORCE_GLOBAL_GLOBAL.get() {
                     return Ok(vec![LeafChoice::inter(InterPrediction::Compound(trial))]);
                 }
+                if rate_aware {
+                    self.rank_compound_rate_aware(
+                        leaf,
+                        motion,
+                        trial,
+                        mvs,
+                        &mut ranked,
+                        &mut ranked_rates,
+                    )?;
+                    continue;
+                }
                 if ranked.iter().any(|(_, seen, other)| {
                     *seen == mvs && other.refs == refs && other.amvd == trial.amvd
                 }) {
                     continue;
                 }
-                let refined = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
-                    && codable(
-                        self.syntax
-                            .compound_refinements(leaf, trial)
-                            .map_err(Into::into),
-                    )?
-                    .is_some_and(|(.., refined)| refined);
-                #[cfg(test)]
-                RANKED_REFINED.set({
-                    let global = trial.mode == CompoundMode::GlobalGlobal;
-                    let [yes, no, global_yes] = RANKED_REFINED.get();
-                    [
-                        yes + usize::from(refined),
-                        no + usize::from(!refined),
-                        global_yes + usize::from(refined && global),
-                    ]
-                });
-                let satd = if self.preset.implicit_mask || refined {
-                    let prediction = InterPrediction::Compound(trial);
-                    let Some((satd, _)) = self.luma_score(leaf, prediction)? else {
-                        continue;
-                    };
-                    satd
-                } else {
-                    motion.prediction_satd(
-                        self.syntax,
-                        &[(refs.0, mvs[0]), (refs.1, mvs[1])],
-                        InterpolationFilter::EightTap,
-                        leaf_rect(leaf)?,
-                    )?
+                let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
+                    continue;
                 };
                 ranked.push((satd, mvs, trial));
             }
         }
         let keep = usize::from(self.preset.compound_candidates);
-        ranked.sort_by_key(|&(satd, ..)| satd);
+        ranked.sort_by_key(|&(cost, ..)| cost);
         ranked.truncate(keep * PRICED_COMPOUND_SHARE);
         let mut priced = Vec::with_capacity(ranked.len());
         for (mut cost, _, trial) in ranked {
-            let mut sink = RateSink::adapting();
-            self.syntax
-                .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
-            cost += motion.bits_cost(sink.bits);
+            if !rate_aware {
+                let mut sink = RateSink::adapting();
+                self.syntax
+                    .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
+                cost += motion.bits_cost(sink.bits);
+            }
             let optflow_blocks = if self.preset.optflow_typed_rank
                 && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
             {
@@ -2152,7 +2207,9 @@ impl TrialCoder<'_, '_> {
 mod compound_search;
 pub(crate) use compound_search::choose_opfl_refine_type;
 #[cfg(test)]
-pub(crate) use compound_search::{TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS};
+pub(crate) use compound_search::{
+    COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
+};
 #[path = "interintra_search.rs"]
 mod interintra_search;
 #[path = "tip_search.rs"]
