@@ -185,6 +185,11 @@ impl MotionSearch {
         leaf_view(self.open_loop.get(ref_frame)?.as_ref()?, block)
     }
 
+    /// The lookahead open-loop motion fields stored for each list reference.
+    pub(crate) fn open_loop(&self) -> &[Option<Arc<FrameMotion>>] {
+        &self.open_loop
+    }
+
     /// Whether `block` skips the compound search: one reference with
     /// lookahead motion predicts its square with a mean open-loop SAD per
     /// sample of at most [`PresetParams::compound_skip_sad`] / 16.
@@ -239,7 +244,7 @@ impl MotionSearch {
                 *best = (cost, mv);
             }
         };
-        let mut sads = Vec::new();
+        let mut sads = [0u32; 65];
         let mut consider_row = |best: &mut (u64, (i32, i32)), level: usize, (cx, y), radius| {
             let Ok(dims) = BlockDims::new(width >> level, height >> level) else {
                 return;
@@ -261,10 +266,9 @@ impl MotionSearch {
             let Some(pred) = candidate.block(sx + first, sy + y, w, h) else {
                 return;
             };
-            sads.clear();
-            sads.resize((last - first + 1) as usize, 0);
-            kernels().sad_row(src, source.stride, pred, candidate.stride, dims, &mut sads);
-            for (x, &sad) in (first..).zip(&sads) {
+            let row_sads = &mut sads[..(last - first + 1) as usize];
+            kernels().sad_row(src, source.stride, pred, candidate.stride, dims, row_sads);
+            for (x, &sad) in (first..).zip(row_sads.iter()) {
                 let mv = MotionVector {
                     row: (y * FULL) << level,
                     col: (x * FULL) << level,

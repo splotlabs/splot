@@ -32,10 +32,11 @@ pub(super) struct TimecodeObservation {
     /// association unspecified, so no CI's rate binds this timecode — see
     /// [`timecode_ci_in_scope`]).
     pub(super) targeting: Option<HdrAssociation>,
-    /// CI identities already emitted against eagerly in this observation's own TU.
+    /// Bitmask of `obu_mlayer_id` (`0..8`) per `obu_xlayer_id` (`0..32`) for CI
+    /// identities already emitted against eagerly in this observation's own TU.
     /// RAP repair skips these pairs only, allowing other CIs whose stale pre-RAP
     /// comparison was deferred and dropped to be re-paired.
-    pub(super) eagerly_emitted: BTreeSet<ContentInterpretationKey>,
+    pub(super) eagerly_emitted: [u8; 32],
 }
 
 impl TimecodeObservation {
@@ -304,7 +305,7 @@ impl ValidatorContext {
                 presence: this,
                 prev_tu: tu_index,
                 scope_xlayer,
-                targeting: targeting.clone(),
+                targeting,
             },
         );
         for (index, field) in TIMECODE_FIELDS.into_iter().enumerate() {
@@ -330,13 +331,13 @@ impl ValidatorContext {
                     .pending_inference
                     .push(PendingTimecodeInference {
                         xlayer: scope_xlayer,
-                        targeting: targeting.clone(),
+                        targeting,
                         diagnostic,
                     }),
             }
         }
 
-        let mut eagerly_emitted = BTreeSet::new();
+        let mut eagerly_emitted = [0u8; 32];
         for ((ci_xlayer, ci_mlayer), record) in &self.content_interpretations {
             if !timecode_ci_in_scope(targeting.as_ref(), *ci_xlayer, *ci_mlayer) {
                 continue;
@@ -358,7 +359,7 @@ impl ValidatorContext {
                     obu.offset,
                 );
                 if record.tu_index == tu_index {
-                    eagerly_emitted.insert((*ci_xlayer, *ci_mlayer));
+                    eagerly_emitted[usize::from(ci_xlayer.get())] |= 1u8 << ci_mlayer.get();
                 }
                 self.cvs
                     .defer_or_emit(*ci_xlayer, record.tu_index, diagnostic, report);
@@ -397,9 +398,9 @@ impl ValidatorContext {
         for observation in self.timecode.observations.iter().filter(|observation| {
             observation.tu_index >= epoch
                 && !(repair
-                    && observation
-                        .eagerly_emitted
-                        .contains(&(ci_xlayer, ci_mlayer)))
+                    && (observation.eagerly_emitted[usize::from(ci_xlayer.get())]
+                        & (1u8 << ci_mlayer.get()))
+                        != 0)
                 && u64::from(observation.n_frames) >= max_pic
                 && timecode_ci_in_scope(observation.targeting.as_ref(), ci_xlayer, ci_mlayer)
         }) {

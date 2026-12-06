@@ -276,13 +276,13 @@ impl Search<'_> {
                 ..*pc
             })?
             .consumed_bits;
+        let off_sse = self.unit_sse(&off, &units, None);
         let deltas = |params: &FrameFilterParams, units: &Units, plane, kind| -> Result<Vec<i64>> {
             let frame = self.restored(params, input.sources, &units.all(plane, kind))?;
-            let sse = self.unit_sse(&frame, units);
-            let off = self.unit_sse(&off, units);
+            let sse = self.unit_sse(&frame, units, Some(plane));
             Ok(sse
                 .iter()
-                .zip(&off)
+                .zip(&off_sse)
                 .map(|(&a, &b)| a as i64 - b as i64)
                 .collect())
         };
@@ -315,12 +315,14 @@ impl Search<'_> {
                 best = choice;
             }
         };
+        let mut cdf_cache = LrCdfCache::default();
         if !pc_off {
             let (cost, lr_on) = self.decide(
                 &core,
                 &units,
                 &luma_options(&[(LrUnitType::PcWiener, &pc_delta)]),
                 off_bits,
+                &mut cdf_cache,
             )?;
             consider(Choice {
                 cost,
@@ -352,8 +354,13 @@ impl Search<'_> {
                     (LrUnitType::PcWiener, &pc_delta),
                     (LrUnitType::WienerNs, &wns_delta),
                 ]);
-                let (cost, lr_on) =
-                    self.decide(&self.header(&params)?, &units, &options, off_bits)?;
+                let (cost, lr_on) = self.decide(
+                    &self.header(&params)?,
+                    &units,
+                    &options,
+                    off_bits,
+                    &mut cdf_cache,
+                )?;
                 taken = Some(taken_by(&lr_on));
                 consider(Choice {
                     cost,
@@ -363,7 +370,13 @@ impl Search<'_> {
             }
             let params = wiener(rst_ref_pic_idx, bank, false);
             let options = luma_options(&[(LrUnitType::WienerNs, &wns_delta)]);
-            let (cost, lr_on) = self.decide(&self.header(&params)?, &units, &options, off_bits)?;
+            let (cost, lr_on) = self.decide(
+                &self.header(&params)?,
+                &units,
+                &options,
+                off_bits,
+                &mut cdf_cache,
+            )?;
             let taken = taken.unwrap_or_else(|| taken_by(&lr_on));
             consider(Choice {
                 cost,
@@ -502,11 +515,13 @@ impl Search<'_> {
             ..best.params
         };
         let base_units = Units::new(self.seq, &self.header(&base_params)?, off.info())?;
+        let mut cdf_cache = LrCdfCache::default();
         let (mut cost, _) = self.decide(
             &self.header(&base_params)?,
             &base_units,
             &forced(&base_units, &best.lr_on, usize::MAX),
             off_bits,
+            &mut cdf_cache,
         )?;
         let mut current = Choice {
             cost,
@@ -516,6 +531,7 @@ impl Search<'_> {
         let chroma_stats = chroma_stats(input, &probe_units)?;
         for plane in 1..3 {
             let stats = &chroma_stats[plane - 1];
+            let mut before: Option<Vec<u64>> = None;
             let mut try_bank = |rst_ref_pic_idx, bank| -> Result<Vec<bool>> {
                 let mut params = current.params;
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
@@ -526,8 +542,8 @@ impl Search<'_> {
                     input.sources,
                     &units.all(plane, LrUnitType::WienerNs),
                 )?;
-                let on = self.unit_sse(&frame, &units);
-                let before = self.unit_sse(off, &units);
+                let on = self.unit_sse(&frame, &units, Some(plane));
+                let before = before.get_or_insert_with(|| self.unit_sse(off, &units, Some(plane)));
                 let mut options = forced(&units, &current.lr_on, plane);
                 for (index, (_, unit)) in units.coded.iter().enumerate() {
                     if unit.plane == plane {
@@ -535,7 +551,8 @@ impl Search<'_> {
                         options[index].push((Some(LrUnitType::WienerNs), delta));
                     }
                 }
-                let (value, lr_on) = self.decide(&core, &units, &options, off_bits)?;
+                let (value, lr_on) =
+                    self.decide(&core, &units, &options, off_bits, &mut cdf_cache)?;
                 let taken = units
                     .coded
                     .iter()
@@ -616,13 +633,22 @@ impl Search<'_> {
         held.then_some(position)
     }
 
-    /// The units' squared error in `frame`, in [`Units`] order.
-    fn unit_sse(&self, frame: &DecodedFrame<u16>, units: &Units) -> Vec<u64> {
+    /// The units' squared error in `frame`, in [`Units`] order (only units on
+    /// `plane_only` when given, `0` for others).
+    fn unit_sse(
+        &self,
+        frame: &DecodedFrame<u16>,
+        units: &Units,
+        plane_only: Option<usize>,
+    ) -> Vec<u64> {
         units
             .coded
             .iter()
             .zip(&units.blocks)
             .map(|(&(_, unit), blocks)| {
+                if plane_only.is_some_and(|plane| unit.plane != plane) {
+                    return 0;
+                }
                 blocks
                     .iter()
                     .map(|block| {
@@ -657,6 +683,7 @@ impl Search<'_> {
         units: &Units,
         options: &Options,
         off_bits: u64,
+        cdfs: &mut LrCdfCache,
     ) -> Result<(i128, BTreeMap<LrUnit, LrUnitType>)> {
         let tools: [FrameRestorationType; 3] = core::array::from_fn(|plane| {
             core.lr_params
@@ -667,16 +694,16 @@ impl Search<'_> {
         let header = core.consumed_bits.saturating_sub(off_bits);
         let mut cost = rd(0, Bits::whole(header as u32), self.lambda);
         let mut lr_on = BTreeMap::new();
-        let mut cdfs: BTreeMap<(usize, LrSymbol), Vec<u16>> = BTreeMap::new();
+        cdfs.reset();
         for (&(layout, unit), candidates) in units.coded.iter().zip(options) {
             let tool = tools[unit.plane];
             let mut pick: Option<(i128, Option<LrUnitType>)> = None;
             for &(kind, delta) in candidates {
                 let mut bits = Bits::default();
-                for (symbol, value) in
-                    lr_unit_symbols(tool, unit.plane, kind).map_err(coding("lr unit"))?
+                for &(symbol, value) in
+                    &lr_unit_symbols(tool, unit.plane, kind).map_err(coding("lr unit"))?
                 {
-                    bits += symbol_cost(self.cdf(&mut cdfs, layout, symbol)?, usize::from(value));
+                    bits += symbol_cost(self.cdf(cdfs, layout, symbol)?, usize::from(value));
                 }
                 let value = rd(delta, bits, self.lambda);
                 if pick.is_none_or(|(best, _)| value < best) {
@@ -686,14 +713,11 @@ impl Search<'_> {
             let Some((value, kind)) = pick else {
                 continue;
             };
-            for (symbol, on) in
-                lr_unit_symbols(tool, unit.plane, kind).map_err(coding("lr unit"))?
+            for &(symbol, on) in
+                &lr_unit_symbols(tool, unit.plane, kind).map_err(coding("lr unit"))?
             {
-                adapt_cdf_u16(
-                    self.cdf(&mut cdfs, layout, symbol)?,
-                    Symbol::new(u8::from(on)),
-                )
-                .map_err(coding("lr CDF"))?;
+                adapt_cdf_u16(self.cdf(cdfs, layout, symbol)?, Symbol::new(u8::from(on)))
+                    .map_err(coding("lr CDF"))?;
             }
             cost += value;
             if let Some(kind) = kind {
@@ -706,16 +730,56 @@ impl Search<'_> {
     /// The CDF row of `symbol` in tile `tile`, starting from the frame's CDFs.
     fn cdf<'c>(
         &self,
-        cdfs: &'c mut BTreeMap<(usize, LrSymbol), Vec<u16>>,
+        cdfs: &'c mut LrCdfCache,
         tile: usize,
         symbol: LrSymbol,
     ) -> Result<&'c mut [u16]> {
-        if let std::collections::btree_map::Entry::Vacant(entry) = cdfs.entry((tile, symbol)) {
-            entry.insert(self.start.lr_symbol_cdf(symbol).map_err(coding("lr CDF"))?);
+        let slot = lr_symbol_slot(symbol);
+        if cdfs.initial[slot].is_none() {
+            cdfs.initial[slot] = Some(self.start.lr_symbol_cdf(symbol).map_err(coding("lr CDF"))?);
         }
-        cdfs.get_mut(&(tile, symbol))
-            .map(Vec::as_mut_slice)
-            .ok_or(Error::Unsupported { what: "an lr CDF" })
+        let init = cdfs.initial[slot]
+            .as_deref()
+            .ok_or(Error::Unsupported { what: "an lr CDF" })?;
+        if cdfs.tiles.len() <= tile {
+            cdfs.tiles.resize_with(tile + 1, Default::default);
+            cdfs.ready.resize(tile + 1, 0);
+        }
+        let bit = 1u8 << slot;
+        let row = &mut cdfs.tiles[tile][slot];
+        if (cdfs.ready[tile] & bit) == 0 {
+            if row.len() == init.len() {
+                row.copy_from_slice(init);
+            } else {
+                row.clear();
+                row.extend_from_slice(init);
+            }
+            cdfs.ready[tile] |= bit;
+        }
+        Ok(row.as_mut_slice())
+    }
+}
+
+const LR_SYMBOL_SLOTS: usize = 8;
+
+const fn lr_symbol_slot(symbol: LrSymbol) -> usize {
+    match symbol {
+        LrSymbol::UsePcWiener => 0,
+        LrSymbol::UseWienerNs => 1,
+        LrSymbol::Flex { tool, plane } => 2 + (tool & 1) * 3 + if plane < 3 { plane } else { 2 },
+    }
+}
+
+#[derive(Default)]
+struct LrCdfCache {
+    initial: [Option<Vec<u16>>; LR_SYMBOL_SLOTS],
+    tiles: Vec<[Vec<u16>; LR_SYMBOL_SLOTS]>,
+    ready: Vec<u8>,
+}
+
+impl LrCdfCache {
+    fn reset(&mut self) {
+        self.ready.fill(0);
     }
 }
 

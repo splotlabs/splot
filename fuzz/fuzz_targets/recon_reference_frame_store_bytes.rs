@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
+#[path = "../support/recon.rs"]
+mod recon_support;
+use recon_support::FuzzInput;
+
 use libfuzzer_sys::fuzz_target;
 use splot_recon::{ReconError, ReferenceFrameStore, ReferenceSlot};
 
@@ -329,21 +333,5 @@ impl Payload {
 
     fn into_meta(self) -> PayloadMeta {
         self.meta
-    }
-}
-
-struct FuzzInput<'a> {
-    bytes: std::slice::Iter<'a, u8>,
-}
-
-impl<'a> FuzzInput<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes: bytes.iter(),
-        }
-    }
-
-    fn byte(&mut self) -> u8 {
-        self.bytes.next().copied().unwrap_or(0)
     }
 }

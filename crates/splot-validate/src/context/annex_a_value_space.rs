@@ -119,7 +119,7 @@ impl ValidatorContext {
         xlayer: ExtendedLayerId,
         report: &mut ValidationReport,
     ) {
-        if !self.frame_confirmed_xlayers.contains(&xlayer) {
+        if !self.frame_confirmed_xlayers.contains(xlayer) {
             return;
         }
         let Some((seq_header_id, general)) = self.active_general_for(xlayer) else {

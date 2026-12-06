@@ -150,7 +150,7 @@ pub(super) struct RapPendingReference {
     pub(super) promoted_events: Vec<RapResendEvent>,
     /// Layers that resent this object before the reference in this TU. Any sender
     /// visible under the governing RAP satisfies it; visibility resolves at TU end.
-    pub(super) this_tu_resend_xlayers: BTreeSet<ExtendedLayerId>,
+    pub(super) this_tu_resend_xlayers: XLayerSet,
     /// Byte offset of the referencing OBU, where the diagnostic is anchored.
     pub(super) offset: ByteOffset,
 }
@@ -167,23 +167,23 @@ pub(super) struct RapReplayTracker {
     pub(super) resend_events: BTreeMap<RapHlsKey, Vec<RapResendEvent>>,
     /// Current-TU senders per object, snapshotted before each reference. Keep every
     /// sender: one visible send suffices. Completion promotes events and clears this.
-    pub(super) resent_this_tu: BTreeMap<RapHlsKey, BTreeSet<ExtendedLayerId>>,
+    pub(super) resent_this_tu: BTreeMap<RapHlsKey, XLayerSet>,
     /// References buffered in the temporal unit currently being observed, resolved at
     /// completion (see [`Self::complete_temporal_unit`]).
     pub(super) pending_this_tu: Vec<RapPendingReference>,
     /// Extended layers for which the temporal unit currently being observed is a § 7.4.1
     /// random access point (a CLK / OLK / RAS OBU in that layer's coded extended layer
     /// unit). Resolved at completion.
-    pub(super) current_tu_rap_xlayers: BTreeSet<ExtendedLayerId>,
+    pub(super) current_tu_rap_xlayers: XLayerSet,
     /// Extended layers whose coded extended layer unit in the temporal unit currently
     /// being observed contains a LEADING_* frame OBU (§ 7.3.8.1: such units drop under
     /// random access, so their resends do not qualify — unless the unit is itself that
     /// layer's random access point).
-    pub(super) current_tu_leading_xlayers: BTreeSet<ExtendedLayerId>,
+    pub(super) current_tu_leading_xlayers: XLayerSet,
     /// All RAP TUs per layer, mapped to whether any layer carried a leading frame.
     /// Provides every governing anchor and sender-decodability range queries.
     /// A later leading TU drops under an earlier start and cannot enable its layer.
-    pub(super) rap_history: BTreeMap<ExtendedLayerId, BTreeMap<u64, bool>>,
+    pub(super) rap_history: [Option<BTreeMap<u64, bool>>; 32],
     /// Union of per-layer RAP TUs, used for global references and the anchor floor.
     /// Values share the per-layer history type; global anchor queries need only keys.
     /// Histories only grow, so none of their entries can precede this union's minimum.
@@ -233,7 +233,7 @@ impl RapReplayTracker {
         offset: ByteOffset,
     ) {
         let promoted_events = self.resend_events.get(&key).cloned().unwrap_or_default();
-        let this_tu_resend_xlayers = self.resent_this_tu.get(&key).cloned().unwrap_or_default();
+        let this_tu_resend_xlayers = self.resent_this_tu.get(&key).copied().unwrap_or_default();
         self.pending_this_tu.push(RapPendingReference {
             key,
             governing_xlayer,
@@ -254,7 +254,7 @@ impl RapReplayTracker {
         let history = if governing_xlayer.is_global() {
             Some(&self.rap_history_any)
         } else {
-            self.rap_history.get(&governing_xlayer)
+            self.rap_history[usize::from(governing_xlayer.get())].as_ref()
         };
         history
             .into_iter()
@@ -273,8 +273,8 @@ impl RapReplayTracker {
         if sending_xlayer.is_global() {
             return true;
         }
-        self.rap_history
-            .get(&sending_xlayer)
+        self.rap_history[usize::from(sending_xlayer.get())]
+            .as_ref()
             .is_some_and(|history| {
                 history
                     .range(rap_tu..=send_tu)
@@ -311,7 +311,7 @@ impl RapReplayTracker {
         let tu_has_any_leading = !self.current_tu_leading_xlayers.is_empty();
         for (key, xlayers) in std::mem::take(&mut self.resent_this_tu) {
             let events = self.resend_events.entry(key).or_default();
-            for sending_xlayer in xlayers {
+            for sending_xlayer in xlayers.iter() {
                 events.push(RapResendEvent {
                     tu: tu_index,
                     sending_xlayer,
@@ -321,10 +321,9 @@ impl RapReplayTracker {
         }
         if !self.current_tu_rap_xlayers.is_empty() {
             self.rap_history_any.insert(tu_index, tu_has_any_leading);
-            for &xlayer in &self.current_tu_rap_xlayers {
-                self.rap_history
-                    .entry(xlayer)
-                    .or_default()
+            for xlayer in self.current_tu_rap_xlayers.iter() {
+                self.rap_history[usize::from(xlayer.get())]
+                    .get_or_insert_default()
                     .insert(tu_index, tu_has_any_leading);
             }
         }
@@ -343,19 +342,16 @@ impl RapReplayTracker {
                     .promoted_events
                     .iter()
                     .any(|&event| self.event_visible_at(event, rap_tu))
-                    || pending
-                        .this_tu_resend_xlayers
-                        .iter()
-                        .any(|&sending_xlayer| {
-                            self.event_visible_at(
-                                RapResendEvent {
-                                    tu: tu_index,
-                                    sending_xlayer,
-                                    tu_has_any_leading,
-                                },
-                                rap_tu,
-                            )
-                        });
+                    || pending.this_tu_resend_xlayers.iter().any(|sending_xlayer| {
+                        self.event_visible_at(
+                            RapResendEvent {
+                                tu: tu_index,
+                                sending_xlayer,
+                                tu_has_any_leading,
+                            },
+                            rap_tu,
+                        )
+                    });
                 if satisfied {
                     continue;
                 }

@@ -45,19 +45,21 @@ impl SourceFrame {
                 actual: self.bit_depth(),
             });
         }
-        let sizes = config.plane_sizes()?;
-        if sizes.len() != self.plane_sizes().len() {
-            return Err(Error::FrameConfigMismatch);
-        }
-        let mut planes: [Vec<u16>; 3] = Default::default();
-        for (plane, (out, &size)) in planes.iter_mut().zip(&sizes).enumerate() {
-            let (Some(samples), Some(&from)) =
-                (self.planes().get(plane), self.plane_sizes().get(plane))
-            else {
-                continue;
-            };
-            *out = resample(samples, from, size, self.bit_depth())?;
-        }
+        let planes = config.with_plane_sizes(|sizes| {
+            if sizes.len() != self.plane_sizes().len() {
+                return Err(Error::FrameConfigMismatch);
+            }
+            let mut planes: [Vec<u16>; 3] = Default::default();
+            for (plane, (out, &size)) in planes.iter_mut().zip(sizes).enumerate() {
+                let (Some(samples), Some(&from)) =
+                    (self.planes().get(plane), self.plane_sizes().get(plane))
+                else {
+                    continue;
+                };
+                *out = resample(samples, from, size, self.bit_depth())?;
+            }
+            Ok(planes)
+        })??;
         Self::new(config, self.pts(), planes)
     }
 

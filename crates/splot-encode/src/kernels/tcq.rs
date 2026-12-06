@@ -291,6 +291,9 @@ pub(crate) fn tcq<R: CoeffRates + ?Sized>(
         .iter()
         .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
         .map_or(0, |last| last + 1);
+    if end == 0 {
+        return Ok(0);
+    }
     zero_suffix.clear();
     zero_suffix.resize(end + 1, 0);
     for c in (0..end).rev() {
@@ -298,9 +301,6 @@ pub(crate) fn tcq<R: CoeffRates + ?Sized>(
         zero_suffix[c] = zero_suffix[c + 1].saturating_add(d.min(MAX_DIST - 1) << 16);
     }
     let all_zero = zero_suffix[0].saturating_add(lambda * u64::from(rates.eob(block, 0)));
-    if end == 0 {
-        return Ok(0);
-    }
 
     let reach = empty.context_reach();
     *dirty = end;

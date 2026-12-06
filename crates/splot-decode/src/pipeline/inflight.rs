@@ -448,22 +448,31 @@ impl PipelineFrameSlot {
         }
     }
 
+    fn finish(&self, wait: bool) -> Result<PipelineDecodedFrame> {
+        Ok(match self {
+            Self::Eight(slot) => PipelineDecodedFrame::Eight(if wait {
+                slot.wait_ready()?
+            } else {
+                slot.ready()?
+            }),
+            Self::Ten(slot) => PipelineDecodedFrame::Ten(if wait {
+                slot.wait_ready()?
+            } else {
+                slot.ready()?
+            }),
+        })
+    }
+
     /// Shares the published frame storage, failing closed when the samples have
     /// not landed.
     pub(crate) fn ready(&self) -> Result<PipelineDecodedFrame> {
-        Ok(match self {
-            Self::Eight(slot) => PipelineDecodedFrame::Eight(slot.ready()?),
-            Self::Ten(slot) => PipelineDecodedFrame::Ten(slot.ready()?),
-        })
+        self.finish(false)
     }
 
     /// Blocks the driver thread until the slot settles, then shares the
     /// published frame storage.
     pub(crate) fn wait_ready(&self) -> Result<PipelineDecodedFrame> {
-        Ok(match self {
-            Self::Eight(slot) => PipelineDecodedFrame::Eight(slot.wait_ready()?),
-            Self::Ten(slot) => PipelineDecodedFrame::Ten(slot.wait_ready()?),
-        })
+        self.finish(true)
     }
 
     /// Blocks the driver thread until the slot settles.

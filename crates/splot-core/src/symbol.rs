@@ -354,12 +354,12 @@ const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
 
 /// The rate bits of an [`adaptation_rates`] entry; a 64-bit shift by the
 /// whole entry shifts by its rate.
-const RATE_BITS: u32 = 63;
+pub(crate) const RATE_BITS: u32 = 63;
 
 /// The state after a § 8.2.6 use of a row with rate entry `rate`.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-const fn counted(state: u16, rate: u32) -> u16 {
+pub(crate) const fn counted(state: u16, rate: u32) -> u16 {
     state.wrapping_add((rate & !RATE_BITS) as u16)
 }
 
@@ -561,7 +561,7 @@ fn adapt_lanes<const N: usize>(
 /// (§ 8.2.6), masked into the table.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-fn trusted_rate<const N: usize>(state: u16) -> u32 {
+pub(crate) fn trusted_rate<const N: usize>(state: u16) -> u32 {
     u32::from(arity_rates::<N>()[usize::from(state) & (RATE_STATES - 1)])
 }
 
@@ -1270,8 +1270,9 @@ impl<'a> SymbolDecoder<'a> {
     ) -> Result<Symbol> {
         if self.config.cdf_validation == CdfValidationMode::Validated {
             validate_cdf_shape(cdf).map_err(|kind| self.cdf_error(kind))?;
+        } else {
+            trusted_cdf_shape(cdf).map_err(|kind| self.cdf_error(kind))?;
         }
-        trusted_cdf_shape(cdf).map_err(|kind| self.cdf_error(kind))?;
         let state = cdf[N - 1].to_u32() as u16;
         let rate = trusted_rate::<N>(state);
         self.ensure_buffered(15);
@@ -1860,14 +1861,30 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
         }
     }
 
-    let shape = trusted_cdf_shape(cdf)?;
-    if !(0..=MAX_CDF_COUNT).contains(&shape.count) {
-        return Err(SymbolCdfErrorKind::CountOutOfRange {
+    let state = cdf[n - 1].to_i32();
+    let rate_index = if state < 0 {
+        state
+    } else {
+        state & RATE_INDEX_MASK
+    };
+    if !(0..PARA_ADJUSTMENT_LIST.len() as i32).contains(&rate_index) {
+        return Err(SymbolCdfErrorKind::AdaptationRateOutOfRange {
             index: n - 1,
-            value: shape.count,
+            value: rate_index,
         });
     }
-    Ok(shape)
+    let count = state >> CDF_COUNT_SHIFT;
+    if !(0..=MAX_CDF_COUNT).contains(&count) {
+        return Err(SymbolCdfErrorKind::CountOutOfRange {
+            index: n - 1,
+            value: count,
+        });
+    }
+    Ok(CdfShape {
+        n,
+        rate_index: rate_index as usize,
+        count,
+    })
 }
 
 fn symbol_max_bits_for_len(len: usize, base: ByteOffset) -> Result<i64> {

@@ -8,11 +8,13 @@
 //! It deliberately stops before § 8.3 syntax-element CDF selection, tile CDF
 //! lifecycle, coefficient syntax, and coded tile traversal.
 
+use crate::error::SymbolCdfErrorKind;
 use crate::symbol::{
-    CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, EC_PROB_SHIFT, MAX_LITERAL_BITS, SYMBOL_RANGE_INIT,
-    Symbol, floor_log2, trusted_cdf_shape, update_cdf, validate_cdf_shape,
+    CDF_COUNT_SHIFT, CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, EC_PROB_SHIFT, MAX_LITERAL_BITS,
+    RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, floor_log2, trusted_rate, update_cdf,
+    validate_cdf_shape,
 };
-use crate::tables::conversion::PROB_INC;
+use crate::tables::conversion::{PARA_ADJUSTMENT_LIST, PROB_INC};
 use crate::write::{WriteError, WriteResult};
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1 << 20;
@@ -67,19 +69,53 @@ macro_rules! write_symbol_to_cdf {
 #[inline]
 pub fn symbol_split_q12(cdf: &[u16], symbol: usize) -> Option<u32> {
     let n = cdf.len().checked_sub(1)?;
-    PROB_INC.get(n.checked_sub(2)?)?;
-    (symbol < n).then(|| split_q12(cdf, n, symbol))
+    let row = PROB_INC.get(n.checked_sub(2)?)?;
+    if symbol >= n {
+        return None;
+    }
+    let f = if symbol == n - 1 {
+        0
+    } else {
+        CDF_PROB_SCALE.saturating_sub(u32::from(cdf[symbol]))
+    };
+    Some(((f >> EC_PROB_SHIFT) << 4) + row[symbol] as u32)
 }
 
-/// `pp(symbol)` of a row of `n` symbols; `n` must be in `2..=PROB_INC.len() + 1`.
+/// `pp(symbol)` of a row of `n` symbols; `n` must be in `2..=8`.
 #[inline]
 fn split_q12<T: CdfStorage>(cdf: &[T], n: usize, symbol: usize) -> u32 {
     let f = if symbol == n - 1 {
         0
     } else {
-        CDF_PROB_SCALE.saturating_sub(cdf[symbol].to_i32() as u32)
+        CDF_PROB_SCALE.saturating_sub(cdf[symbol].to_u32())
     };
     ((f >> EC_PROB_SHIFT) << 4) + PROB_INC[n - 2][symbol] as u32
+}
+
+#[inline]
+fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
+    let state = cdf[N - 1];
+    let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
+    if rate_index >= PARA_ADJUSTMENT_LIST.len() {
+        return Err(WriteError::InvalidSymbolCdf {
+            kind: SymbolCdfErrorKind::AdaptationRateOutOfRange {
+                index: N - 1,
+                value: rate_index as i32,
+            },
+        });
+    }
+    let index = usize::from(symbol.get());
+    if index >= N {
+        return Err(WriteError::SymbolOutOfRange {
+            symbol: symbol.get(),
+            symbols: N,
+        });
+    }
+    let clamped = state.min((32u16 << CDF_COUNT_SHIFT) | (state & ((1u16 << CDF_COUNT_SHIFT) - 1)));
+    let rate = trusted_rate::<N>(clamped);
+    u16::adapt_probabilities(cdf, N, rate & RATE_BITS, index);
+    cdf[N - 1] = counted(state, rate);
+    Ok(())
 }
 
 /// Adapts `cdf` after `symbol` exactly as [`SymbolEncoder::write_symbol_u16`]
@@ -95,16 +131,18 @@ fn split_q12<T: CdfStorage>(cdf: &[T], n: usize, symbol: usize) -> u32 {
 /// outside it.
 #[inline]
 pub fn adapt_cdf_u16(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
-    let shape = trusted_cdf_shape(cdf).map_err(|kind| WriteError::InvalidSymbolCdf { kind })?;
-    let index = usize::from(symbol.get());
-    if index >= shape.n {
-        return Err(WriteError::SymbolOutOfRange {
-            symbol: symbol.get(),
-            symbols: shape.n,
-        });
+    match cdf.len() {
+        3 => adapt_cdf_u16_arity::<2>(cdf, symbol),
+        4 => adapt_cdf_u16_arity::<3>(cdf, symbol),
+        5 => adapt_cdf_u16_arity::<4>(cdf, symbol),
+        6 => adapt_cdf_u16_arity::<5>(cdf, symbol),
+        7 => adapt_cdf_u16_arity::<6>(cdf, symbol),
+        8 => adapt_cdf_u16_arity::<7>(cdf, symbol),
+        9 => adapt_cdf_u16_arity::<8>(cdf, symbol),
+        len => Err(WriteError::InvalidSymbolCdf {
+            kind: SymbolCdfErrorKind::UnsupportedLength { len },
+        }),
     }
-    update_cdf(cdf, shape, index);
-    Ok(())
 }
 
 /// Configuration for [`SymbolEncoder`].
@@ -470,13 +508,17 @@ impl SymbolEncoder {
         n: usize,
         target: usize,
     ) -> WriteResult<(u32, u32)> {
-        let mut prev = self.range;
-        let mut cur = self.range;
-        for symbol in 0..=target {
-            let pp = split_q12(cdf, n, symbol);
-            prev = cur;
-            cur = (((self.range >> 8) * pp) >> 7) << 3;
-        }
+        let r8 = self.range >> 8;
+        let prev = if target == 0 {
+            self.range
+        } else {
+            ((r8 * split_q12(cdf, n, target - 1)) >> 7) << 3
+        };
+        let cur = if target == n - 1 {
+            0
+        } else {
+            ((r8 * split_q12(cdf, n, target)) >> 7) << 3
+        };
         let width = prev
             .checked_sub(cur)
             .filter(|width| *width != 0)
@@ -514,9 +556,11 @@ impl SymbolEncoder {
         if requested > limit {
             return Err(WriteError::SymbolOutputTooLarge { requested, limit });
         }
-        self.settled
-            .try_reserve(requested.saturating_sub(self.settled.len()))
-            .map_err(|_| WriteError::SymbolOutputTooLarge { requested, limit })?;
+        if requested > self.settled.capacity() {
+            self.settled
+                .try_reserve(requested - self.settled.len())
+                .map_err(|_| WriteError::SymbolOutputTooLarge { requested, limit })?;
+        }
         self.operation_count = operations;
         Ok(())
     }

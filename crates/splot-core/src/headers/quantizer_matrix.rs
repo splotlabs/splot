@@ -239,7 +239,7 @@ pub(crate) fn parse_quantizer_matrix_with_reader<O: SyntaxObserver>(
         let chroma_info_present = sr.read_flag("qm_chroma_info_present_flag")?;
         let num_planes: u8 = if chroma_info_present { 3 } else { 1 };
 
-        let mut levels = Vec::new();
+        let mut levels = Vec::with_capacity(qm_bit_map.count_ones() as usize);
         if qm_bit_map != 0 {
             for level in 0..NUM_CUSTOM_QMS {
                 if qm_bit_map & (1 << level) == 0 {
@@ -347,7 +347,7 @@ fn user_defined_qm<O: SyntaxObserver>(
         let mut values = vec![0u8; w * h];
         let mut quant = INITIAL_QM_QUANT;
         let mut coef_repeat = false;
-        for pos in scan {
+        for &pos in scan {
             let row = pos / w;
             let col = pos % w;
             if t == 0 && symmetric && col > row {
@@ -392,29 +392,42 @@ fn user_defined_qm<O: SyntaxObserver>(
     })
 }
 
-/// Builds the AV2 2D (up-right diagonal) coefficient scan for a `width`-by-`height`
-/// matrix: `get_scan(txSz, TX_CLASS_2D)` (AV2 v1.0.0 § 5.20.7.30).
-///
-/// Returns the raster positions `row * width + col` in scan order. The fundamental
-/// quantizer-matrix transforms are at most 8x8, so the spec's `Min(.., 32)` width/
-/// height clamps never apply.
 #[expect(clippy::many_single_char_names)]
-pub(crate) fn diagonal_scan_2d(width: usize, height: usize) -> Vec<usize> {
-    let mut out = vec![0usize; width * height];
+const fn build_diagonal_scan_2d<const N: usize>(width: usize, height: usize) -> [usize; N] {
+    let mut out = [0usize; N];
     let (w, h) = (width as i32, height as i32);
     let (mut x, mut y) = (0i32, 0i32);
-    for slot in &mut out {
-        *slot = (y as usize) * width + (x as usize);
+    let mut idx = 0;
+    while idx < N {
+        out[idx] = (y as usize) * width + (x as usize);
         x += 1;
         y -= 1;
         if y < 0 || x >= w {
             x += 1;
-            let s = x.min(h - 1 - y);
+            let limit = h - 1 - y;
+            let s = if x < limit { x } else { limit };
             x -= s;
             y += s;
         }
+        idx += 1;
     }
     out
+}
+
+const DIAGONAL_SCAN_8X8: [usize; 64] = build_diagonal_scan_2d(8, 8);
+const DIAGONAL_SCAN_8X4: [usize; 32] = build_diagonal_scan_2d(8, 4);
+const DIAGONAL_SCAN_4X8: [usize; 32] = build_diagonal_scan_2d(4, 8);
+
+/// Returns the AV2 2D (up-right diagonal) coefficient scan for a fundamental
+/// `width`-by-`height` matrix (`8x8`, `8x4`, `4x8`): `get_scan(txSz, TX_CLASS_2D)`
+/// (AV2 v1.0.0 § 5.20.7.30).
+pub(crate) const fn diagonal_scan_2d(width: usize, height: usize) -> &'static [usize] {
+    match (width, height) {
+        (8, 8) => &DIAGONAL_SCAN_8X8,
+        (8, 4) => &DIAGONAL_SCAN_8X4,
+        (4, 8) => &DIAGONAL_SCAN_4X8,
+        _ => &[],
+    }
 }
 
 #[cfg(test)]
@@ -453,7 +466,7 @@ mod tests {
             let scan = diagonal_scan_2d(w, h);
             assert_eq!(scan.len(), w * h);
             let mut seen = vec![false; w * h];
-            for &pos in &scan {
+            for &pos in scan {
                 assert!(pos < w * h, "scan position {pos} out of range for {w}x{h}");
                 assert!(!seen[pos], "scan position {pos} repeated for {w}x{h}");
                 seen[pos] = true;

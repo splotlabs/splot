@@ -346,7 +346,7 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
             let fps = clip.frames as f64 / best.as_secs_f64();
             let ivf =
                 std::fs::read(&output).with_context(|| format!("read {}", output.display()))?;
-            let sha = crate::git_util::sha256_hex(&ivf);
+            let sha = crate::util::sha256_hex(&ivf);
             let row = baseline
                 .row
                 .iter_mut()

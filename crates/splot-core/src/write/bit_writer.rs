@@ -137,9 +137,17 @@ impl BitWriter {
                 width_bits: n,
             });
         }
-        for i in (0..n).rev() {
-            self.write_bit(((value >> i) & 1) as u8)?;
+        if n == 0 {
+            return Ok(());
         }
+        let acc = (u64::from(self.current) << n) | u64::from(value);
+        let mut total = u32::from(self.nbits) + n;
+        while total >= 8 {
+            total -= 8;
+            self.bytes.push((acc >> total) as u8);
+        }
+        self.nbits = total as u8;
+        self.current = (acc & ((1u64 << total) - 1)) as u8;
         Ok(())
     }
 
@@ -213,10 +221,14 @@ impl BitWriter {
         }
         let m = m as u32;
         let leading_zeros = m.ilog2();
-        self.write_bits(0, leading_zeros)?;
-        self.write_bit(1)?;
-        let suffix = m - (1u32 << leading_zeros);
-        self.write_bits(suffix, leading_zeros)
+        if leading_zeros == 0 {
+            self.write_bit(1)
+        } else if leading_zeros <= 15 {
+            self.write_bits(m, 2 * leading_zeros + 1)
+        } else {
+            self.write_bits(0, leading_zeros)?;
+            self.write_bits(m, leading_zeros + 1)
+        }
     }
 
     /// Writes an AV2 `svlc()` signed variable-length descriptor (AV2 v1.0.0
@@ -294,6 +306,19 @@ impl BitWriter {
     /// Never fails; returns [`WriteResult`] for symmetry with the other primitives.
     pub fn write_leb128(&mut self, value: u32) -> WriteResult<()> {
         let mut remaining = value;
+        if self.is_byte_aligned() {
+            loop {
+                let mut byte = (remaining & 0x7f) as u8;
+                remaining >>= 7;
+                if remaining != 0 {
+                    byte |= 0x80;
+                }
+                self.bytes.push(byte);
+                if remaining == 0 {
+                    return Ok(());
+                }
+            }
+        }
         loop {
             let mut byte = (remaining & 0x7f) as u8;
             remaining >>= 7;
@@ -356,13 +381,19 @@ impl BitWriter {
                 value: i64::from(value),
             });
         }
-        for _ in 0..value {
-            self.write_bit(1)?;
+        let mut rem = value;
+        while rem >= 32 {
+            self.write_bits(u32::MAX, 32)?;
+            rem -= 32;
         }
         if value < mx {
-            self.write_bit(0)?;
+            let pattern = (((1u64 << rem) - 1) << 1) as u32;
+            self.write_bits(pattern, rem + 1)
+        } else if rem > 0 {
+            self.write_bits(((1u64 << rem) - 1) as u32, rem)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
     /// Writes an AV2 `rg(n)` Rice-Golomb descriptor (AV2 v1.0.0 § 4.11.10,
@@ -392,10 +423,8 @@ impl BitWriter {
                 value: i64::from(value),
             });
         }
-        for _ in 0..quotient {
-            self.write_bit(1)?;
-        }
-        self.write_bit(0)?;
+        let prefix = (((1u64 << quotient) - 1) << 1) as u32;
+        self.write_bits(prefix, quotient + 1)?;
         self.write_bits(remainder, n)
     }
 
@@ -410,6 +439,29 @@ impl BitWriter {
             self.bytes.push(self.current << pad);
             self.current = 0;
             self.nbits = 0;
+        }
+    }
+
+    /// Writes `n` zero bits, bulk-filling full zero bytes once byte-aligned.
+    pub(crate) fn write_zero_bits(&mut self, mut n: u64) {
+        if self.nbits != 0 {
+            let pad = u64::from(8 - self.nbits);
+            if n < pad {
+                self.current <<= n as u32;
+                self.nbits += n as u8;
+                return;
+            }
+            self.align_to_byte();
+            n -= pad;
+        }
+        let full_bytes = (n / 8) as usize;
+        if full_bytes != 0 {
+            self.bytes.resize(self.bytes.len() + full_bytes, 0);
+        }
+        let rem = (n % 8) as u8;
+        if rem != 0 {
+            self.current = 0;
+            self.nbits = rem;
         }
     }
 
@@ -430,9 +482,7 @@ impl BitWriter {
             return Err(WriteError::EmptyTrailingBits);
         }
         self.write_bit(1)?;
-        for _ in 1..nb_bits {
-            self.write_bit(0)?;
-        }
+        self.write_zero_bits(nb_bits - 1);
         Ok(())
     }
 
@@ -451,8 +501,8 @@ impl BitWriter {
     /// for a `0`/`1` bit, so this returns `Ok` for any well-formed `other`).
     pub fn append(&mut self, other: &BitWriter) -> WriteResult<()> {
         self.write_le(&other.bytes)?;
-        for i in (0..other.nbits).rev() {
-            self.write_bit((other.current >> i) & 1)?;
+        if other.nbits != 0 {
+            self.write_bits(u32::from(other.current), u32::from(other.nbits))?;
         }
         Ok(())
     }

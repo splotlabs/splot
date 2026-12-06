@@ -202,14 +202,8 @@ impl IntraTileSyntax {
                 coded.push((drl, motion));
             }
         }
-        let motions: Vec<_> = coded.iter().map(|&(_, motion)| motion).collect();
         let tile = &mut self.inter_state()?.tile;
-        let mvs = tile.near_near_vectors(&leaf.frontier, &motions);
-        Ok(coded
-            .into_iter()
-            .zip(mvs)
-            .filter_map(|((drl, _), mvs)| Some((drl, mvs?)))
-            .collect())
+        Ok(tile.near_near_vectors(&leaf.frontier, &coded))
     }
 
     /// The base vector of each list of `modes` that codes a difference at

@@ -54,14 +54,18 @@ impl StageLimits {
             };
         }
         if self.light_margin != u8::MAX {
-            let kept: Vec<(usize, u64)> = order
-                .iter()
-                .filter_map(|&i| scored[i].filter(|_| out[i]).map(|(_, cost)| (i, cost)))
-                .collect();
-            if let Some(&(_, first)) = kept.first() {
-                let bound = u128::from(first) * (16 + u128::from(self.light_margin));
-                for (rank, &(i, cost)) in kept.iter().enumerate().skip(1) {
-                    out[i] = rank == 1 && u128::from(cost) * 16 <= bound;
+            let mut bound: Option<u128> = None;
+            let mut second = true;
+            for &i in &order {
+                let Some((_, cost)) = scored[i].filter(|_| out[i]) else {
+                    continue;
+                };
+                match bound {
+                    None => bound = Some(u128::from(cost) * (16 + u128::from(self.light_margin))),
+                    Some(b) => {
+                        out[i] = second && u128::from(cost) * 16 <= b;
+                        second = false;
+                    }
                 }
             }
         }

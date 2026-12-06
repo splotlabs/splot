@@ -3,6 +3,7 @@
 
 //! Multistream AV2 Annex B muxing (`splot mux`).
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -36,7 +37,7 @@ pub(crate) struct MuxArgs {
 #[cold]
 #[inline(never)]
 pub(crate) fn run(args: &MuxArgs) -> Result<ExitCode> {
-    let xlayers: Vec<u8> = if let Some(list) = &args.xlayers {
+    let xlayers: Cow<'_, [u8]> = if let Some(list) = &args.xlayers {
         if list.len() != args.inputs.len() {
             bail!(
                 "--xlayers count ({}) must match input count ({}).",
@@ -44,12 +45,12 @@ pub(crate) fn run(args: &MuxArgs) -> Result<ExitCode> {
                 args.inputs.len()
             );
         }
-        list.clone()
+        Cow::Borrowed(list)
     } else {
         if args.inputs.len() > 31 {
             bail!("Too many inputs for default extended layer IDs (max 8).");
         }
-        (0..args.inputs.len() as u8).collect()
+        Cow::Owned((0..args.inputs.len() as u8).collect())
     };
 
     let mut buffers = Vec::with_capacity(args.inputs.len());

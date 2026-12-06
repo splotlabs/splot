@@ -53,7 +53,7 @@ pub(super) struct ContentInterpretationRecord {
 /// at the call site (an external CI in the first CELU cannot be enumerated by
 /// [`crate::options::ExternalHlsSet`], which expresses only sequence headers and operating
 /// point sets), consistent with the partial-declaration suppression policy.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CiFirstCeluState {
     /// The temporal-unit index of the CVS's first temporal unit — the temporal unit whose
     /// CELU is the "first coded extended layer unit of the sequence" for this layer. `None`
@@ -63,11 +63,11 @@ pub(super) struct CiFirstCeluState {
     /// The embedded layers (`obu_mlayer_id`) whose CI was observed in the first CELU of the
     /// CVS. A CI in a later CELU for an embedded layer absent from this set fires
     /// `celu/content-interpretation-not-in-first-celu`.
-    pub(super) first_celu_ci_mlayers: BTreeSet<EmbeddedLayerId>,
+    pub(super) first_celu_ci_mlayers: MLayerSet,
     /// The embedded layers already reported, so the diagnostic dedups per
     /// `(xlayer, mlayer, CVS epoch)` — a repeated later CI for the same missing embedded
     /// layer fires once per coded video sequence.
-    pub(super) reported: BTreeSet<EmbeddedLayerId>,
+    pub(super) reported: MLayerSet,
 }
 
 /// Compares two present `timing_info()` values from different embedded layers of
@@ -171,7 +171,7 @@ impl ValidatorContext {
     /// dropped; every other pending diagnostic (§ 6.14 repeated-CI identity,
     /// § 6.4.12 timing, group consistency) is CVS-scoped and survives an OLK.
     pub(super) fn observe_ci_rap(&mut self, xlayer: ExtendedLayerId) {
-        self.ci_rap_started_in_tu.insert(xlayer, self.cvs.tu_index);
+        self.ci_rap_started_in_tu[usize::from(xlayer.get())] = Some(self.cvs.tu_index);
         self.cvs.drop_pending_for_rules(
             xlayer,
             &[
@@ -186,7 +186,7 @@ impl ValidatorContext {
     /// content-interpretation-parameter epoch started (its most recent CLK / OLK
     /// random access point), or 0 when none has been observed.
     pub(super) fn ci_rap_epoch(&self, xlayer: ExtendedLayerId) -> u64 {
-        self.ci_rap_started_in_tu.get(&xlayer).copied().unwrap_or(0)
+        self.ci_rap_started_in_tu[usize::from(xlayer.get())].unwrap_or(0)
     }
 
     /// Rechecks identical CI resends whose CI-time checks were suppressed before the RAP
@@ -199,10 +199,11 @@ impl ValidatorContext {
     ) {
         let epoch = self.ci_rap_epoch(clk_xlayer);
         let tu_index = self.cvs.tu_index;
-        if self.repaired_post_rap_in_tu.get(&clk_xlayer) == Some(&tu_index) {
+        let clk_idx = usize::from(clk_xlayer.get());
+        if self.repaired_post_rap_in_tu[clk_idx] == Some(tu_index) {
             return;
         }
-        self.repaired_post_rap_in_tu.insert(clk_xlayer, tu_index);
+        self.repaired_post_rap_in_tu[clk_idx] = Some(tu_index);
         let resent: Vec<(
             ExtendedLayerId,
             EmbeddedLayerId,
@@ -260,21 +261,17 @@ impl ValidatorContext {
     pub(super) fn observe_content_interpretation(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        content_interpretation: ContentInterpretation,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(content_interpretation) = parse_content_interpretation(&mut reader) else {
-            return;
-        };
-
         let xlayer = obu.header.extended_layer_id;
         let mlayer = obu.header.embedded_layer_id;
         let tu_index = self.cvs.tu_index;
 
         if !xlayer.is_global() {
-            self.ci_observed_in_tu
-                .entry((xlayer, mlayer))
-                .or_insert(obu.offset);
+            self.ci_observed_xlayers.insert(xlayer);
+            self.ci_observed_in_tu[usize::from(xlayer.get())][usize::from(mlayer.get())]
+                .get_or_insert(obu.offset);
         }
 
         if let Some(new_timing) = content_interpretation.timing_info
@@ -378,38 +375,54 @@ impl ValidatorContext {
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let observed = std::mem::take(&mut self.ci_observed_in_tu);
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if self.ci_observed_xlayers.is_empty() {
             return;
         }
-        for ((xlayer, mlayer), offset) in observed {
-            let state = self.ci_first_celu.entry(xlayer).or_default();
-            let Some(first_celu_tu) = state.first_celu_tu else {
+        let observed_xlayers = self.ci_observed_xlayers;
+        self.ci_observed_xlayers.clear();
+        let external_provided = matches!(options.external_hls, ExternalHlsMode::Provided(_));
+        for xlayer in observed_xlayers.iter() {
+            let x = usize::from(xlayer.get());
+            let row = std::mem::take(&mut self.ci_observed_in_tu[x]);
+            if external_provided {
                 continue;
-            };
-            if completed_tu_index == first_celu_tu {
-                state.first_celu_ci_mlayers.insert(mlayer);
-            } else if !state.first_celu_ci_mlayers.contains(&mlayer)
-                && state.reported.insert(mlayer)
-            {
-                report.push(
-                    Diagnostic::error(
-                        "celu/content-interpretation-not-in-first-celu",
-                        format!(
-                            "OBU_CONTENT_INTERPRETATION is present for obu_xlayer_id {} / \
-                             obu_mlayer_id {} in a coded extended layer unit that is not the \
-                             first coded extended layer unit of the coded video sequence, but \
-                             the first coded extended layer unit of the sequence carried no \
-                             content interpretation for that embedded layer; § 7.3.6 requires a \
-                             CI present in any coded extended layer unit to also be present in \
-                             the first coded extended layer unit of the sequence",
-                            xlayer.get(),
-                            mlayer.get()
-                        ),
-                    )
-                    .with_spec_section("7.3.6")
-                    .with_byte_offset(offset),
-                );
+            }
+            for (m, offset) in row.into_iter().enumerate() {
+                let Some(offset) = offset else {
+                    continue;
+                };
+                let Ok(m_u8) = u8::try_from(m) else {
+                    continue;
+                };
+                let mlayer = EmbeddedLayerId::from_bits(m_u8);
+                let state = self.ci_first_celu[x].get_or_insert_default();
+                let Some(first_celu_tu) = state.first_celu_tu else {
+                    continue;
+                };
+                if completed_tu_index == first_celu_tu {
+                    state.first_celu_ci_mlayers.insert(mlayer);
+                } else if !state.first_celu_ci_mlayers.contains(mlayer)
+                    && state.reported.insert(mlayer)
+                {
+                    report.push(
+                        Diagnostic::error(
+                            "celu/content-interpretation-not-in-first-celu",
+                            format!(
+                                "OBU_CONTENT_INTERPRETATION is present for obu_xlayer_id {} / \
+                                 obu_mlayer_id {} in a coded extended layer unit that is not the \
+                                 first coded extended layer unit of the coded video sequence, but \
+                                 the first coded extended layer unit of the sequence carried no \
+                                 content interpretation for that embedded layer; § 7.3.6 requires a \
+                                 CI present in any coded extended layer unit to also be present in \
+                                 the first coded extended layer unit of the sequence",
+                                xlayer.get(),
+                                mlayer.get()
+                            ),
+                        )
+                        .with_spec_section("7.3.6")
+                        .with_byte_offset(offset),
+                    );
+                }
             }
         }
     }

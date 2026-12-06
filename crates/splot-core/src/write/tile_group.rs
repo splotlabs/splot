@@ -538,16 +538,8 @@ pub fn write_tile_group_continuation_obu(
     // 2. frame_header_present_flag f(1) (explicit for a non-first group).
     scratch.write_flag(frame_header_present_flag)?;
 
-    // 3. frame_header_copy(): the recorded first header's NumFrameHeaderBits bits verbatim (§ 5.18.1).
-    //    The bit count is bounded by the recorded header (already bounded by its source payload), and
-    //    `recorded.bit(i)` returns Some for every i < num_frame_header_bits, so the loop never panics.
     if let Some(recorded) = recorded {
-        for i in 0..recorded.num_frame_header_bits() {
-            let bit = recorded.bit(i).ok_or(WriteError::NonCanonicalTileGroup {
-                what: "frame_header_copy_gate",
-            })?;
-            scratch.write_flag(bit)?;
-        }
+        recorded.write_to(&mut scratch)?;
     }
 
     write_tile_group_structure(&mut scratch, structure, layout)?;

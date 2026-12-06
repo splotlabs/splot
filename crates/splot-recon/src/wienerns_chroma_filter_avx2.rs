@@ -9,7 +9,7 @@ use fearless_simd::{Avx2, SimdBase, SimdInto, u8x16, u16x8, u16x16};
 
 use super::{
     WIENER_NS_CHROMA_COEFF_SLOTS, WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS,
-    WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS,
+    WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS, five_rows,
 };
 
 const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
@@ -39,8 +39,7 @@ const NO_LUMA: Window<'static, u16> = [&[0; REACH]; 2 * R + 1];
 /// The [`Window`] from column `c` of `rows`.
 #[inline]
 fn group<'a, S>(rows: &[&'a [S]; 5], c: usize) -> Option<Window<'a, S>> {
-    let row = |k: usize| rows[k].get(c..)?.first_chunk::<REACH>();
-    Some([row(0)?, row(1)?, row(2)?, row(3)?, row(4)?])
+    five_rows(rows, c)
 }
 
 /// `filter_chroma_rows` over a block at least 16 samples wide, the last
@@ -193,8 +192,7 @@ pub(super) const NO_HALF_LUMA: HalfWindow<'static, u16> = [&[0; HALF_REACH]; 2 *
 /// The [`HalfWindow`] from column `c` of `rows`.
 #[inline]
 pub(super) fn half_window<'a, S>(rows: &[&'a [S]], c: usize) -> Option<HalfWindow<'a, S>> {
-    let row = |dy: usize| rows.get(dy)?.get(c..)?.first_chunk::<HALF_REACH>();
-    Some([row(0)?, row(1)?, row(2)?, row(3)?, row(4)?])
+    five_rows(rows, c)
 }
 
 #[inline]

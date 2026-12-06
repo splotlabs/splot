@@ -68,3 +68,36 @@ pub use tile_group::{
     TileGroupHeaderPrefix, parse_tile_group_prefix, parse_tile_group_prefix_observed,
     parse_tile_group_structure_observed, parse_tile_group_structure_with_bru_observed,
 };
+
+pub(crate) fn parse_aggregate_info_fields<O: crate::syntax::SyntaxObserver>(
+    sr: &mut crate::syntax::SyntaxReader<'_, '_, O>,
+    struct_name: &'static str,
+    section: &'static str,
+    fields: [&'static str; 4],
+) -> crate::error::Result<(u8, u8, bool, u8)> {
+    sr.in_struct(struct_name, Some(section), |sr| {
+        Ok((
+            sr.read_bits_u8(fields[0], 6)?,
+            sr.read_bits_u8(fields[1], 5)?,
+            sr.read_flag(fields[2])?,
+            sr.read_bits_u8(fields[3], 4)?,
+        ))
+    })
+}
+
+pub(crate) fn parse_seq_ptl_fields<O: crate::syntax::SyntaxObserver>(
+    sr: &mut crate::syntax::SyntaxReader<'_, '_, O>,
+    struct_name: &'static str,
+    section: &'static str,
+    fields: [&'static str; 5],
+) -> crate::error::Result<(sequence::ProfileIdc, u8, bool, u8, u8)> {
+    sr.in_struct(struct_name, Some(section), |sr| {
+        Ok((
+            sequence::ProfileIdc::from_bits(sr.read_bits_u8(fields[0], 5)?),
+            sr.read_bits_u8(fields[1], 5)?,
+            sr.read_flag(fields[2])?,
+            sr.read_bits_u8(fields[3], 3)?,
+            sr.read_bits_u8(fields[4], 2)?,
+        ))
+    })
+}

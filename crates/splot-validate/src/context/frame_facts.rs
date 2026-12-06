@@ -91,53 +91,39 @@ pub(super) fn parse_frame_core(
     parse_frame_header_core(reader, &input).map(Some)
 }
 
+/// Derives the output class (`immediate_output_frame || implicit_output_frame`) from a
+/// parsed frame-header core.
+fn core_output_class(core: Option<&FrameHeaderCore>) -> Option<bool> {
+    let core = core?;
+    match (core.immediate_output_frame, core.implicit_output_frame) {
+        (Some(immediate), Some(implicit)) => Some(immediate || implicit),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
 impl ValidatorContext {
-    pub(super) fn frame_core_against_resolved_header(
-        &self,
-        obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
-        seq_id: SequenceHeaderId,
-    ) -> Option<FrameHeaderCore> {
-        let active_sequence = self
-            .hls
-            .sequence_header(obu.header.extended_layer_id, seq_id)?;
-
-        let mfh_record = parse_frame_prefix(obu, first_picture_in_tu).and_then(|prefix| {
-            self.hls
-                .frame_mfh_record(obu.header.extended_layer_id, prefix.cur_mfh_id, seq_id)
-        });
-
-        let mut reference_scratch = ReferenceStateScratch::default();
-        let reference_state = self
-            .reference_state
-            .view_into(obu.header.extended_layer_id, &mut reference_scratch)
-            .unwrap_or_else(FrameReferenceStateView::unknown);
-
-        let core = parse_frame_core(
-            &mut BitReader::new(obu.payload, obu.payload_offset()),
-            obu.header,
-            first_picture_in_tu,
-            active_sequence,
-            mfh_record,
-            &reference_state,
-        )
-        .ok()
-        .flatten()?;
-
-        let referenced = if core.cur_mfh_id.is_zero() {
-            core.referenced_sequence_header_id
-        } else {
-            mfh_record.map(|record| record.mfh_seq_header_id)
-        };
-        (referenced == Some(seq_id)).then_some(core)
+    /// Preliminary [`SegRole`] for a frame-bearing OBU used only for
+    /// [`FrameUnitSegmenter::commits_pending_ref_update`], which never reads `output`.
+    pub(super) fn prelim_seg_role_for_frame(
+        obu_type: ObuType,
+        is_first_tile_group: Option<bool>,
+    ) -> SegRole {
+        match obu_type {
+            ObuType::LeadingSef | ObuType::RegularSef => SegRole::SefFrame,
+            ObuType::BridgeFrame => SegRole::BridgeFrame { output: None },
+            ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame { output: None },
+            _ if obu_type.is_tile_group() => SegRole::TileFrame {
+                is_first_tile_group,
+                output: None,
+            },
+            _ => SegRole::Padding,
+        }
     }
 
-    /// Classifies `obu` into its coded-frame-unit [`SegRole`] (AV2 § 7.3.3 /
-    /// § 7.3.4). The frame-header-derived facts come from the same best-effort
-    /// parse the activation path uses; any field the parse cannot reach is left
-    /// `None`, which the segmenter treats as undecidable (routing the unit to
-    /// Unknown for the output class, or skipping a first-tile-group check).
-    pub(super) fn seg_role_for(&self, obu: &ObuEnvelope<'_>, first_picture_in_tu: bool) -> SegRole {
+    /// Classifies `obu` into its coded-frame-unit [`SegRole`] (AV2 § 7.3.3 / § 7.3.4)
+    /// using the already-parsed frame facts.
+    pub(super) fn seg_role_for(&self, obu: &ObuEnvelope<'_>, frame: &ObservedFrame) -> SegRole {
         let obu_type = obu.header.obu_type;
         if obu_type == ObuType::Padding {
             return SegRole::Padding;
@@ -156,11 +142,11 @@ impl ValidatorContext {
                 output: self.bridge_output_class(obu),
             },
             ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame {
-                output: self.frame_output_class(obu, first_picture_in_tu),
+                output: core_output_class(frame.core.as_ref()),
             },
             _ if obu_type.is_tile_group() => SegRole::TileFrame {
-                is_first_tile_group: Self::frame_is_first_tile_group(obu),
-                output: self.frame_output_class(obu, first_picture_in_tu),
+                is_first_tile_group: frame.is_first_tile_group,
+                output: core_output_class(frame.core.as_ref()),
             },
             _ => SegRole::Padding,
         }
@@ -170,12 +156,11 @@ impl ValidatorContext {
     /// AV2 § 5.18.2 makes every single-picture frame an immediate output frame; a bridge in
     /// a video sequence remains the § 7.3.4 non-output bridge form.
     fn bridge_output_class(&self, obu: &ObuEnvelope<'_>) -> Option<bool> {
-        let seq_id = self
-            .active_sequence_by_xlayer
-            .get(&obu.header.extended_layer_id)?;
+        let seq_id =
+            self.active_sequence_by_xlayer[usize::from(obu.header.extended_layer_id.get())]?;
         let seq = self
             .hls
-            .sequence_header(obu.header.extended_layer_id, *seq_id)?;
+            .sequence_header(obu.header.extended_layer_id, seq_id)?;
         Some(seq.general.single_picture_header_flag)
     }
 
@@ -185,39 +170,7 @@ impl ValidatorContext {
         if !obu.header.obu_type.is_tile_group() {
             return None;
         }
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        reader.read_bit().ok().map(|bit| bit != 0)
-    }
-
-    pub(super) fn frame_core_against_referenced_header(
-        &self,
-        obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
-    ) -> Option<FrameHeaderCore> {
-        let seq_id = *self
-            .active_sequence_by_xlayer
-            .get(&obu.header.extended_layer_id)?;
-        self.frame_core_against_resolved_header(obu, first_picture_in_tu, seq_id)
-    }
-
-    /// Derives a frame-bearing OBU's output class (`immediate_output_frame == 1 ||
-    /// implicit_output_frame == 1`, AV2 § 7.3.3 / § 6.17.2) from a best-effort core
-    /// parse against its active sequence header. `None` (undecidable) when the
-    /// active sequence is unavailable, the frame's referenced sequence header is not the
-    /// active header parsed against ([`Self::frame_core_against_referenced_header`]), or the
-    /// core parse stops before the output flags — which routes the unit to Unknown rather
-    /// than guessing.
-    pub(super) fn frame_output_class(
-        &self,
-        obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
-    ) -> Option<bool> {
-        let core = self.frame_core_against_referenced_header(obu, first_picture_in_tu)?;
-        match (core.immediate_output_frame, core.implicit_output_frame) {
-            (Some(immediate), Some(implicit)) => Some(immediate || implicit),
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            _ => None,
-        }
+        obu.payload.first().map(|&byte| (byte & 0x80) != 0)
     }
 
     /// Classifies a **non-frame-bearing** `obu` into its coded-extended-layer-unit
@@ -261,7 +214,7 @@ impl ValidatorContext {
     pub(super) fn frame_celu_facts(
         &self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
         boundary: Option<FrameBoundary>,
     ) -> (FrameFacts, Option<u32>) {
         let obu_type = obu.header.obu_type;
@@ -273,23 +226,17 @@ impl ValidatorContext {
             type_decided_output(obu_type)
         };
 
-        let core = self.frame_core_against_referenced_header(obu, first_picture_in_tu);
-        let (flag_output, order_hint, bits) = match &core {
+        let (flag_output, order_hint, bits) = match core {
             Some(core) => {
-                let flag_output = match (core.immediate_output_frame, core.implicit_output_frame) {
-                    (Some(immediate), Some(implicit)) => Some(immediate || implicit),
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    _ => None,
-                };
-                let bits = self
-                    .active_sequence_by_xlayer
-                    .get(&obu.header.extended_layer_id)
-                    .and_then(|seq_id| {
-                        self.hls
-                            .sequence_header(obu.header.extended_layer_id, *seq_id)
-                    })
-                    .and_then(|seq| seq.inter.as_ref())
-                    .map(|inter| u32::from(inter.order_hint_bits));
+                let flag_output = core_output_class(Some(core));
+                let bits = self.active_sequence_by_xlayer
+                    [usize::from(obu.header.extended_layer_id.get())]
+                .and_then(|seq_id| {
+                    self.hls
+                        .sequence_header(obu.header.extended_layer_id, seq_id)
+                })
+                .and_then(|seq| seq.inter.as_ref())
+                .map(|inter| u32::from(inter.order_hint_bits));
                 (flag_output, core.order_hint_lsb, bits)
             }
             None => (None, None, None),

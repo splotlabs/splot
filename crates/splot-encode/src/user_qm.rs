@@ -136,32 +136,6 @@ impl UserQmConfig {
         Ok(Self { level, obu, facade })
     }
 
-    /// Encodes the `OBU_QUANTIZATION_MATRIX` when `plan` triggers `reset_qm()`
-    /// (key frame, RAS frame, or restricted SWITCH frame per § 5.18.2 / § 6.12).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn obu_for_frame(
-        &self,
-        chroma: ChromaFormatIdc,
-        xlayer: ExtendedLayerId,
-        plan: &GopFrame,
-    ) -> Result<Vec<u8>> {
-        if plan.frame_type == FrameType::Key
-            || matches!(plan.switch, Some(SwitchKind::Ras | SwitchKind::Restricted))
-        {
-            self.encode_obu(
-                chroma,
-                ObuLayerScope {
-                    xlayer,
-                    mlayer: plan.mlayer,
-                    tlayer: plan.tlayer,
-                },
-            )
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
     /// Encodes the `OBU_QUANTIZATION_MATRIX` for `chroma` in `scope`.
     #[cold]
     #[inline(never)]
@@ -190,7 +164,8 @@ pub(crate) fn frame_qm_level(
 }
 
 /// Encodes the QM OBU for `plan` when user QM or extended per-segment QM is
-/// active (§ 5.13, § 7.3.8.9).
+/// active (§ 5.13, § 7.3.8.9) and `plan` triggers `reset_qm()` (key frame,
+/// RAS frame, or restricted SWITCH frame per § 5.18.2 / § 6.12).
 pub(crate) fn obu_for_frame(
     user_qm: Option<&UserQmConfig>,
     preset: &PresetParams,
@@ -198,39 +173,22 @@ pub(crate) fn obu_for_frame(
     xlayer: ExtendedLayerId,
     plan: &GopFrame,
 ) -> Result<Vec<u8>> {
-    if let Some(qm) = user_qm {
-        qm.obu_for_frame(chroma, xlayer, plan)
-    } else if preset.segmentation == 2 && preset.quant_matrices > 0 {
-        default_reset_obu_for_frame(chroma, xlayer, plan)
-    } else {
-        Ok(Vec::new())
+    let resets_qm = plan.frame_type == FrameType::Key
+        || matches!(plan.switch, Some(SwitchKind::Ras | SwitchKind::Restricted));
+    if !resets_qm {
+        return Ok(Vec::new());
     }
-}
-
-/// Emits the 2-byte reset-to-defaults `OBU_QUANTIZATION_MATRIX`
-/// (`qm_bit_map = 0`, § 5.13) before key / RAS / restricted SWITCH frames so
-/// built-in per-segment QM levels satisfy § 7.3.8.9 availability.
-#[cold]
-#[inline(never)]
-fn default_reset_obu_for_frame(
-    chroma: ChromaFormatIdc,
-    xlayer: ExtendedLayerId,
-    plan: &GopFrame,
-) -> Result<Vec<u8>> {
-    if plan.frame_type == FrameType::Key
-        || matches!(plan.switch, Some(SwitchKind::Ras | SwitchKind::Restricted))
-    {
+    let scope = ObuLayerScope {
+        xlayer,
+        mlayer: plan.mlayer,
+        tlayer: plan.tlayer,
+    };
+    if let Some(qm) = user_qm {
+        qm.encode_obu(chroma, scope)
+    } else if preset.segmentation == 2 && preset.quant_matrices > 0 {
         let obu = QuantizerMatrixObu::new(0, !chroma.is_monochrome(), Vec::new());
-        encode_quantizer_matrix_obu(
-            chroma,
-            ObuLayerScope {
-                xlayer,
-                mlayer: plan.mlayer,
-                tlayer: plan.tlayer,
-            },
-            &obu,
-        )
-        .map_err(coding("default quantizer matrix OBU"))
+        encode_quantizer_matrix_obu(chroma, scope, &obu)
+            .map_err(coding("default quantizer matrix OBU"))
     } else {
         Ok(Vec::new())
     }

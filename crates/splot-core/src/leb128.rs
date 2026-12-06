@@ -30,20 +30,24 @@ pub fn read_leb128(input: &[u8], start: ByteOffset) -> Result<Leb128> {
         offset: start,
         message: "start offset overflows usize".to_owned(),
     })?;
+    read_leb128_slice(input.get(start_idx..).unwrap_or_default(), start)
+}
 
+/// Reads a LEB128 value from the start of `slice`, reporting offsets relative to
+/// `base_offset` (AV2 v1.0.0 § 4.11.6).
+pub(crate) fn read_leb128_slice(slice: &[u8], base_offset: ByteOffset) -> Result<Leb128> {
     let mut value: u64 = 0;
     for i in 0..8u8 {
-        let idx = start_idx.saturating_add(usize::from(i));
-        let Some(&byte) = input.get(idx) else {
+        let Some(&byte) = slice.get(usize::from(i)) else {
             return Err(Error::UnexpectedEof {
-                offset: start.saturating_add(u64::from(i)),
+                offset: base_offset.saturating_add(u64::from(i)),
                 needed: 1,
             });
         };
         value |= u64::from(byte & 0x7f) << (u32::from(i) * 7);
         if byte & 0x80 == 0 {
             let value = u32::try_from(value).map_err(|_| Error::InvalidLeb128 {
-                offset: start,
+                offset: base_offset,
                 message: "value exceeds (1 << 32) - 1".to_owned(),
             })?;
             return Ok(Leb128 {
@@ -54,7 +58,7 @@ pub fn read_leb128(input: &[u8], start: ByteOffset) -> Result<Leb128> {
     }
 
     Err(Error::InvalidLeb128 {
-        offset: start.saturating_add(7),
+        offset: base_offset.saturating_add(7),
         message: "LEB128 uses more than 8 bytes (MSB of byte 7 is set)".to_owned(),
     })
 }

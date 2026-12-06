@@ -7,8 +7,8 @@
 
 use crate::intra::{IntraDcEdge, IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
-    DcEdgeSum, approx_divide, clip1, dc_midpoint, fill_validated_output_shape,
-    validate_dc_edge_sampled_sum, validate_output_shape, validate_sample_type,
+    DcEdgeSum, approx_divide, clip1, dc_midpoint, fill_dc_rect_into, validate_dc_edge_sampled_sum,
+    validate_sample_type,
 };
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
@@ -119,16 +119,9 @@ pub fn predict_intra_dc_subsampled_rect_into<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let required = validate_output_shape(
-        size,
-        output.len(),
-        stride_samples,
-        "intra prediction output buffer length",
-    )?;
-    let sample = predict_intra_dc_subsampled_rect_value(bit_depth, size, edges)?;
-
-    fill_validated_output_shape(size, output, stride_samples, required, sample);
-    Ok(())
+    fill_dc_rect_into(size, output, stride_samples, || {
+        predict_intra_dc_subsampled_rect_value(bit_depth, size, edges)
+    })
 }
 
 pub(crate) const fn subsampled_step(dimension: usize) -> usize {

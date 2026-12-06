@@ -132,6 +132,19 @@ impl Quantizer {
         })
     }
 
+    /// This quantizer with deadzone `rounding_q8` in `0..=128`, reusing the
+    /// precomputed steps and optional quantization-matrix weights.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::InvalidRounding`] if `rounding_q8 > 128`.
+    pub(crate) fn with_rounding(mut self, rounding_q8: u32) -> Result<Self, KernelError> {
+        if rounding_q8 > 128 {
+            return Err(KernelError::InvalidRounding { rounding_q8 });
+        }
+        self.rounding_q8 = rounding_q8;
+        Ok(self)
+    }
+
     /// This quantizer with the § 7.14.4 matrix weight `m` of each raster
     /// coefficient in `weights`, whose step is `q2 = Round2(q * m, 5)`.
     ///
@@ -271,6 +284,17 @@ impl<S: Simd> StepLanes<S> {
         }
     }
 
+    fn splat(simd: S, step: Step, rounding_q8: u32) -> Self {
+        Self {
+            q2: u32x8::splat(simd, step.q2),
+            denom_shift: u32x8::splat(simd, step.denom_shift),
+            max_level: u32x8::splat(simd, step.max_level),
+            limit: u32x8::splat(simd, step.limit),
+            zero_below: u32x8::splat(simd, ((256 - rounding_q8) * step.recon(1)).div_ceil(256)),
+            reciprocal: f32x8::splat(simd, step.reciprocal),
+        }
+    }
+
     fn raw(&self, level: u32x8<S>) -> u32x8<S> {
         ((level * self.q2 + 4) >> 3) >> self.denom_shift
     }
@@ -327,8 +351,12 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
     let (l_chunks, l_tail) = levels.as_chunks_mut::<LANES>();
     let (d_chunks, d_tail) = dequant.as_chunks_mut::<LANES>();
     let rounding = quantizer.rounding_q8;
-    let first = StepLanes::new(simd, |i| quantizer.step(i), rounding);
-    let rest = StepLanes::new(simd, |_| quantizer.ac, rounding);
+    let unweighted = quantizer.weighted.is_none().then(|| {
+        (
+            StepLanes::new(simd, |i| quantizer.step(i), rounding),
+            StepLanes::splat(simd, quantizer.ac, rounding),
+        )
+    });
     let weighted =
         |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
     let mut lanes;
@@ -336,13 +364,13 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
     let zero = i32x8::splat(simd, 0);
     let mut error = u64x4::splat(simd, 0);
     for (i, ((c, l), d)) in c_chunks.iter().zip(l_chunks).zip(d_chunks).enumerate() {
-        let steps = if quantizer.weighted.is_some() {
-            lanes = weighted(i);
-            &lanes
-        } else if i == 0 {
-            &first
-        } else {
-            &rest
+        let steps = match &unweighted {
+            Some((first, _)) if i == 0 => first,
+            Some((_, rest)) => rest,
+            None => {
+                lanes = weighted(i);
+                &lanes
+            }
         };
         let c = i32x8::load_array_ref(simd, c);
         if c.unsigned_abs().simd_lt(steps.zero_below).all_true() {
@@ -362,13 +390,13 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
     }
     let n = c_tail.len();
     if n > 0 {
-        let steps = if quantizer.weighted.is_some() {
-            lanes = weighted(c_chunks.len());
-            &lanes
-        } else if c_chunks.is_empty() {
-            &first
-        } else {
-            &rest
+        let steps = match &unweighted {
+            Some((first, _)) if c_chunks.is_empty() => first,
+            Some((_, rest)) => rest,
+            None => {
+                lanes = weighted(c_chunks.len());
+                &lanes
+            }
         };
         let mut c = [0; LANES];
         c[..n].copy_from_slice(c_tail);

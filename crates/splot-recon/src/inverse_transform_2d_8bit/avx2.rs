@@ -129,19 +129,19 @@ fn bytes(t: Avx2, order: &[u8; 32]) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load8(t: Avx2, s: &[i32], at: usize) -> __m256i {
-    match s.get(at..).and_then(<[i32]>::first_chunk::<8>) {
-        Some(chunk) => i32x8::load_array_ref(t, chunk).into(),
-        None => _mm256_setzero_si256(),
-    }
+    let zero = _mm256_setzero_si256();
+    s.get(at..)
+        .and_then(<[i32]>::first_chunk::<8>)
+        .map_or(zero, |c| i32x8::load_array_ref(t, c).into())
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load4(t: Avx2, s: &[i32], at: usize) -> __m128i {
-    match s.get(at..).and_then(<[i32]>::first_chunk::<4>) {
-        Some(chunk) => i32x4::load_array_ref(t, chunk).into(),
-        None => _mm_setzero_si128(),
-    }
+    let zero = _mm_setzero_si128();
+    s.get(at..)
+        .and_then(<[i32]>::first_chunk::<4>)
+        .map_or(zero, |c| i32x4::load_array_ref(t, c).into())
 }
 
 #[inline]
@@ -954,25 +954,29 @@ fn dct4(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 4] {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dct8(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 8] {
-    let odd = products(
-        v.get(2..).unwrap_or_default(),
-        mask >> 2,
-        &ODD8,
-        _mm256_setzero_si256(),
-    );
-    butterfly::<4, 8>(&dct4(v, mask, rnd), &odd)
+    butterfly::<4, 8>(
+        &dct4(v, mask, rnd),
+        &products(
+            v.get(2..).unwrap_or_default(),
+            mask >> 2,
+            &ODD8,
+            _mm256_setzero_si256(),
+        ),
+    )
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dct16(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 16] {
-    let odd = products(
-        v.get(4..).unwrap_or_default(),
-        mask >> 4,
-        &ODD16,
-        _mm256_setzero_si256(),
-    );
-    butterfly::<8, 16>(&dct8(v, mask, rnd), &odd)
+    butterfly::<8, 16>(
+        &dct8(v, mask, rnd),
+        &products(
+            v.get(4..).unwrap_or_default(),
+            mask >> 4,
+            &ODD16,
+            _mm256_setzero_si256(),
+        ),
+    )
 }
 
 /// Column outputs as `i16` rows of a tile, added after the pass.

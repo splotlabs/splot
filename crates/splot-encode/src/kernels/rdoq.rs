@@ -235,6 +235,10 @@ pub(crate) fn rdoq<R: CoeffRates + ?Sized>(
 /// The per-block buffers of [`rdoq`].
 #[derive(Default)]
 struct RdoqScratch {
+    shape: Option<(usize, usize, TxType)>,
+    walk_levels: Option<CoeffLevels>,
+    empty_levels: Option<CoeffLevels>,
+    dirty: usize,
     probe: Vec<i32>,
     lower: Vec<i32>,
     lower_dq: Vec<i32>,
@@ -242,6 +246,34 @@ struct RdoqScratch {
     kept: Vec<u128>,
     as_last: Vec<Option<u128>>,
     zeroed: Vec<u128>,
+}
+
+impl RdoqScratch {
+    fn reset_grids(
+        &mut self,
+        width: usize,
+        height: usize,
+        tx_type: TxType,
+        block: &RdoqBlock<'_>,
+    ) -> Result<CoeffLevels, KernelError> {
+        let shape = (width, height, tx_type);
+        if self.shape == Some(shape)
+            && self.empty_levels.is_some()
+            && let Some(mut walk) = self.walk_levels.take()
+        {
+            walk.copy_cells(None, 0..self.dirty);
+            walk.set_hidden(false);
+            return Ok(walk);
+        }
+        self.walk_levels = None;
+        let walk = CoeffLevels::new(width, height, tx_type).map_err(|_| shape_error(block))?;
+        self.empty_levels = None;
+        let empty = CoeffLevels::new(width, height, tx_type).map_err(|_| shape_error(block))?;
+        self.shape = Some(shape);
+        self.empty_levels = Some(empty);
+        self.dirty = 0;
+        Ok(walk)
+    }
 }
 
 std::thread_local! {
@@ -266,8 +298,12 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> Result<usize, KernelError> {
-    let mut walk = Walk::new(block)?;
-    let n = walk.width * walk.height;
+    if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
+        return Err(shape_error(block));
+    }
+    let (width, height) = (1usize << block.log2_width, 1usize << block.log2_height);
+    let scan = type_scan(width, height, block.tx_type).map_err(|_| shape_error(block))?;
+    let n = width * height;
     if coeffs.len() != n {
         return Err(KernelError::BufferLength {
             buffer: "coeffs",
@@ -275,72 +311,95 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
             actual: coeffs.len(),
         });
     }
-    let quantizer = |rounding_q8| block.quantizer(rounding_q8);
-    kernels.quantize(&quantizer(128)?, coeffs, levels, dequant)?;
-    let scan = walk.scan;
+    let quantizer = block.quantizer(128)?;
+    let nonzero = kernels.quantize(&quantizer, coeffs, levels, dequant)?;
+    if nonzero == 0 {
+        return Ok(0);
+    }
     let eob = scan
         .iter()
         .rposition(|&pos| levels[usize::from(pos)] != 0)
         .map_or(0, |last| last + 1);
+    let active_len = scan[..eob]
+        .iter()
+        .map(|&pos| usize::from(pos) + 1)
+        .max()
+        .unwrap_or(0);
 
     // A floor quantizer maps `recon(L) - 1` to `L - 1`: recon rises by at least one per level.
     let limit = (1u32 << (7 + u32::from(block.bit_depth.bits()))) - 1;
     let probe = &mut scratch.probe;
     probe.clear();
     probe.extend(
-        levels
+        levels[..active_len]
             .iter()
-            .zip(&*dequant)
+            .zip(&dequant[..active_len])
             .map(|(&l, &dq)| l.signum() * (dq.unsigned_abs().min(limit) as i32 - 1)),
     );
-    let lower = refill(&mut scratch.lower, n, 0);
-    let lower_dq = refill(&mut scratch.lower_dq, n, 0);
-    kernels.quantize(&quantizer(0)?, probe, lower, lower_dq)?;
+    {
+        let lower = refill(&mut scratch.lower, active_len, 0);
+        let lower_dq = refill(&mut scratch.lower_dq, active_len, 0);
+        let floor_quantizer = quantizer.with_rounding(0)?;
+        kernels.quantize(&floor_quantizer, probe, lower, lower_dq)?;
+    }
 
     let lambda = u128::from(lambda_q8);
     let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
-    let empty = walk.grid()?;
+    let walk_levels = scratch.reset_grids(width, height, block.tx_type, block)?;
+    let mut walk = Walk::with_levels(block, width, height, walk_levels);
+    scratch.dirty = eob;
+    let lower = scratch.lower.as_slice();
+    let lower_dq = scratch.lower_dq.as_slice();
+    let empty = scratch
+        .empty_levels
+        .as_ref()
+        .ok_or_else(|| shape_error(block))?;
     let pick = refill(&mut scratch.pick, eob, 0);
     let kept = refill(&mut scratch.kept, eob, 0);
     let as_last = refill(&mut scratch.as_last, eob, None);
     let zeroed = refill(&mut scratch.zeroed, eob, 0);
-    for c in (0..eob).rev() {
-        let pos = usize::from(scan[c]);
-        let is_last = c + 1 == eob;
-        let candidates = [
-            (levels[pos].unsigned_abs(), dequant[pos]),
-            (lower[pos].unsigned_abs(), lower_dq[pos]),
-            (0, 0),
-        ];
-        let distortion = |dq: i32| {
-            (i64::from(coeffs[pos]) - i64::from(dq))
-                .unsigned_abs()
-                .pow(2)
-        };
-        zeroed[c] = cost(distortion(0), 0);
-        let costs = walk.costs(rates, c, is_last, candidates[0].0, None);
-        let mut best: Option<(u128, usize, u32)> = None;
-        for (k, &(level, dq)) in candidates.iter().enumerate() {
-            if (k > 0 && level == candidates[k - 1].0) || (is_last && level == 0) {
-                continue;
+    let loop_result = (|| -> Result<(), KernelError> {
+        for c in (0..eob).rev() {
+            let pos = usize::from(scan[c]);
+            let is_last = c + 1 == eob;
+            let candidates = [
+                (levels[pos].unsigned_abs(), dequant[pos]),
+                (lower[pos].unsigned_abs(), lower_dq[pos]),
+                (0, 0),
+            ];
+            let distortion = |dq: i32| {
+                (i64::from(coeffs[pos]) - i64::from(dq))
+                    .unsigned_abs()
+                    .pow(2)
+            };
+            zeroed[c] = cost(distortion(0), 0);
+            let costs = walk.costs(rates, c, is_last, candidates[0].0, None);
+            let mut best: Option<(u128, usize, u32)> = None;
+            for (k, &(level, dq)) in candidates.iter().enumerate() {
+                if (k > 0 && level == candidates[k - 1].0) || (is_last && level == 0) {
+                    continue;
+                }
+                let j = cost(distortion(dq), costs.rate(level, walk.hr_level_avg).0);
+                if best.is_none_or(|(best_j, ..)| j < best_j) {
+                    best = Some((j, k, level));
+                }
             }
-            let j = cost(distortion(dq), costs.rate(level, walk.hr_level_avg).0);
-            if best.is_none_or(|(best_j, ..)| j < best_j) {
-                best = Some((j, k, level));
+            let Some((j, k, level)) = best else { continue };
+            (pick[c], kept[c]) = (k as u8, j);
+            if level != 0 {
+                as_last[c] = Some(if is_last {
+                    j
+                } else {
+                    let last = walk.costs(rates, c, true, level, Some(empty));
+                    cost(distortion(candidates[k].1), last.rate(level, 0).0)
+                });
             }
+            walk.commit(c, level, &costs)?;
         }
-        let Some((j, k, level)) = best else { continue };
-        (pick[c], kept[c]) = (k as u8, j);
-        if level != 0 {
-            as_last[c] = Some(if is_last {
-                j
-            } else {
-                let last = walk.costs(rates, c, true, level, Some(&empty));
-                cost(distortion(candidates[k].1), last.rate(level, 0).0)
-            });
-        }
-        walk.commit(c, level, &costs)?;
-    }
+        Ok(())
+    })();
+    scratch.walk_levels = Some(walk.levels);
+    loop_result?;
 
     let mut suffix: u128 = zeroed.iter().sum();
     let mut best = (0, suffix + cost(0, rates.eob(block, 0)));
@@ -494,10 +553,12 @@ pub(crate) fn hide_parity<E: From<KernelError>>(
 struct Walk<'b> {
     block: &'b RdoqBlock<'b>,
     width: usize,
+    #[cfg(test)]
     height: usize,
     scan: &'static [u16],
     levels: CoeffLevels,
     /// The chosen levels by position, capped at `maxLevel`.
+    #[cfg(test)]
     chosen: Vec<u8>,
     hr_level_avg: u32,
 }
@@ -523,20 +584,28 @@ impl<'b> Walk<'b> {
         }
         let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
         let levels = CoeffLevels::new(width, height, block.tx_type).map_err(|_| invalid())?;
-        Ok(Self {
+        Ok(Self::with_levels(block, width, height, levels))
+    }
+
+    fn with_levels(
+        block: &'b RdoqBlock<'b>,
+        width: usize,
+        height: usize,
+        levels: CoeffLevels,
+    ) -> Self {
+        #[cfg(not(test))]
+        let _ = height;
+        Self {
             block,
             width,
+            #[cfg(test)]
             height,
             scan: levels.scan(),
             levels,
+            #[cfg(test)]
             chosen: vec![0; width * height],
             hr_level_avg: 0,
-        })
-    }
-
-    fn grid(&self) -> Result<CoeffLevels, KernelError> {
-        CoeffLevels::new(self.width, self.height, self.block.tx_type)
-            .map_err(|_| shape_error(self.block))
+        }
     }
 
     /// The costs at scan index `c` for levels up to `max_candidate`; `empty`
@@ -622,7 +691,10 @@ impl<'b> Walk<'b> {
         let pos = usize::from(self.scan[c]);
         let capped = (level >> costs.shift).min(costs.max);
         self.hr_level_avg = costs.rate(level, self.hr_level_avg).1;
-        self.chosen[pos] = capped as u8;
+        #[cfg(test)]
+        {
+            self.chosen[pos] = capped as u8;
+        }
         self.levels
             .set(pos >> self.block.log2_width, pos & (self.width - 1), capped)
             .map_err(|_| shape_error(self.block))

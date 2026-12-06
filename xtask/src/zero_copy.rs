@@ -24,7 +24,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 
 use crate::concurrency_policy::{CrateManifestInfo, collect_crate_manifest_info};
 
@@ -524,16 +524,7 @@ pub(crate) fn check_zero_copy_policy(root: &Path) -> Result<()> {
     let crates = collect_crate_manifest_info(root)?;
     let sources = collect_source_lines(root)?;
     let violations = evaluate_zero_copy_policy(&crates, &sources);
-
-    if violations.is_empty() {
-        eprintln!("check-zero-copy-policy: ok");
-        Ok(())
-    } else {
-        for violation in &violations {
-            eprintln!("{violation}");
-        }
-        bail!("check-zero-copy-policy: {} violation(s)", violations.len())
-    }
+    crate::util::report_policy_violations("check-zero-copy-policy", &violations)
 }
 
 /// Walks the scanned crate `src` trees and returns every line, sorted by

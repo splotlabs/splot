@@ -183,6 +183,16 @@ impl PlaneId {
             Self::V => "V",
         }
     }
+
+    /// Selects the plane entry matching `self` from `(y, u, v)`.
+    #[inline]
+    pub(crate) fn select<P>(self, y: P, u: Option<P>, v: Option<P>) -> Option<P> {
+        match self {
+            Self::Y => Some(y),
+            Self::U => u,
+            Self::V => v,
+        }
+    }
 }
 
 mod private {
@@ -253,12 +263,7 @@ impl ReconSample for u8 {
     }
 
     fn reclaim_planes(retired: &mut crate::RetiredFramePlanes) -> crate::FramePlaneSamples<Self> {
-        match core::mem::take(retired) {
-            crate::RetiredFramePlanes::Eight(samples) => samples,
-            crate::RetiredFramePlanes::None | crate::RetiredFramePlanes::Ten(_) => {
-                crate::FramePlaneSamples::default()
-            }
-        }
+        retired.take_eight()
     }
 
     fn to_u16(self) -> u16 {
@@ -302,12 +307,7 @@ impl ReconSample for u16 {
     }
 
     fn reclaim_planes(retired: &mut crate::RetiredFramePlanes) -> crate::FramePlaneSamples<Self> {
-        match core::mem::take(retired) {
-            crate::RetiredFramePlanes::Ten(samples) => samples,
-            crate::RetiredFramePlanes::None | crate::RetiredFramePlanes::Eight(_) => {
-                crate::FramePlaneSamples::default()
-            }
-        }
+        retired.take_ten()
     }
 
     fn to_u16(self) -> u16 {

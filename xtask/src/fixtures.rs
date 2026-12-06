@@ -20,7 +20,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
-use crate::git_util::{run_git, sha256_hex};
+use crate::util::{run_git, sha256_hex};
 
 /// The canonical parse-error rule id: the sole `diagnostics` entry a
 /// `parse-error` fixture's `expect` arm must contain.

@@ -172,17 +172,8 @@ pub(crate) fn derive_key_frame(obu_type: ObuType) -> bool {
 
 /// Returns `IsRegular` per AV2 § 5.18.2.
 #[must_use]
-pub(crate) fn derive_is_regular(obu_type: ObuType) -> bool {
-    matches!(
-        obu_type,
-        ObuType::OpenLoopKey
-            | ObuType::RegularTileGroup
-            | ObuType::RegularTip
-            | ObuType::RegularSef
-            | ObuType::Switch
-            | ObuType::RasFrame
-            | ObuType::BridgeFrame
-    )
+pub(crate) const fn derive_is_regular(obu_type: ObuType) -> bool {
+    obu_type.is_regular_frame()
 }
 
 /// Parses the `frame_header_info()` activation prefix (AV2 v1.0.0 § 5.18.2).

@@ -945,23 +945,7 @@ pub(super) fn validate_directional_edge<T: ReconSample>(
     expected_len: usize,
     bit_depth: BitDepth,
 ) -> Result<()> {
-    validate_edge_samples(
-        edge,
-        samples,
-        expected_len,
-        bit_depth,
-        |edge, expected, actual| ReconError::IntraDirectionalAngleEdgeLengthMismatch {
-            edge,
-            expected,
-            actual,
-        },
-        |edge, sample_index, value, max| ReconError::IntraDirectionalAngleSampleOutOfRange {
-            edge,
-            sample_index,
-            value,
-            max,
-        },
-    )
+    validate_angle_edge::<T, false>(edge, samples, expected_len, bit_depth)
 }
 
 fn validate_middle_edge<T: ReconSample>(
@@ -970,40 +954,29 @@ fn validate_middle_edge<T: ReconSample>(
     expected_len: usize,
     bit_depth: BitDepth,
 ) -> Result<()> {
-    validate_edge_samples(
-        edge,
-        samples,
-        expected_len,
-        bit_depth,
-        |edge, expected, actual| ReconError::IntraMiddleDirectionalAngleEdgeLengthMismatch {
-            edge,
-            expected,
-            actual,
-        },
-        |edge, sample_index, value, max| ReconError::IntraMiddleDirectionalAngleSampleOutOfRange {
-            edge,
-            sample_index,
-            value,
-            max,
-        },
-    )
+    validate_angle_edge::<T, true>(edge, samples, expected_len, bit_depth)
 }
 
-fn validate_edge_samples<T, LengthError, RangeError>(
+fn validate_angle_edge<T: ReconSample, const MIDDLE: bool>(
     edge: IntraDirectionalAngleEdge,
     samples: &[T],
     expected_len: usize,
     bit_depth: BitDepth,
-    length_error: LengthError,
-    range_error: RangeError,
-) -> Result<()>
-where
-    T: ReconSample,
-    LengthError: Fn(IntraDirectionalAngleEdge, usize, usize) -> ReconError,
-    RangeError: Fn(IntraDirectionalAngleEdge, usize, u16, u16) -> ReconError,
-{
+) -> Result<()> {
     if samples.len() != expected_len {
-        return Err(length_error(edge, expected_len, samples.len()));
+        return Err(if MIDDLE {
+            ReconError::IntraMiddleDirectionalAngleEdgeLengthMismatch {
+                edge,
+                expected: expected_len,
+                actual: samples.len(),
+            }
+        } else {
+            ReconError::IntraDirectionalAngleEdgeLengthMismatch {
+                edge,
+                expected: expected_len,
+                actual: samples.len(),
+            }
+        });
     }
 
     let max = bit_depth.max_sample();
@@ -1013,7 +986,21 @@ where
     for (sample_index, sample) in samples.iter().copied().enumerate() {
         let value = sample.to_u16();
         if value > max {
-            return Err(range_error(edge, sample_index, value, max));
+            return Err(if MIDDLE {
+                ReconError::IntraMiddleDirectionalAngleSampleOutOfRange {
+                    edge,
+                    sample_index,
+                    value,
+                    max,
+                }
+            } else {
+                ReconError::IntraDirectionalAngleSampleOutOfRange {
+                    edge,
+                    sample_index,
+                    value,
+                    max,
+                }
+            });
         }
     }
 

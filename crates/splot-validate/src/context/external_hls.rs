@@ -4,10 +4,9 @@
 //! Validation and installation of an initial external HLS snapshot.
 
 use splot_core::annexb::AnnexBObuCursor;
-use splot_core::obu::{ParsedObu, PayloadStatus};
 
 use super::*;
-use crate::checks::default_checks;
+use crate::checks::{ParsedObuPayload, run_obu_checks};
 use crate::options::{ExternalHlsError, ExternalHlsObjects, ExternalSequenceHeader};
 
 pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, ExternalHlsError> {
@@ -30,12 +29,15 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
             });
         }
         let mut report = ValidationReport::new();
-        for check in default_checks() {
-            check.run(&obu, &mut report);
-        }
+        let parsed = ParsedObuPayload::parse(&obu);
+        run_obu_checks(&obu, &parsed, &mut report);
         let xlayer = obu.header.extended_layer_id;
-        match obu.payload_status()? {
-            PayloadStatus::Parsed(ParsedObu::SequenceHeader(sequence)) => {
+        match parsed {
+            ParsedObuPayload::SequenceHeader(Ok(crate::checks::ParsedSequenceHeader {
+                header: Some(sequence),
+                tail: Some(Ok(())),
+                ..
+            })) => {
                 if sequence.general.seq_lcr_id.get() != 0 {
                     return Err(ExternalHlsError::Unsupported {
                         offset,
@@ -53,7 +55,7 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
                     return Err(ExternalHlsError::Duplicate { offset });
                 }
             }
-            PayloadStatus::Parsed(ParsedObu::OperatingPointSet(ops)) => {
+            ParsedObuPayload::OperatingPointSet(Ok((ops, Ok(())))) => {
                 if ops.reset_flag || ops.ops_cnt == 0 {
                     return Err(ExternalHlsError::Unsupported {
                         offset,
@@ -77,6 +79,16 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
                 if operating_points.insert((xlayer, ops.ops_id), ops).is_some() {
                     return Err(ExternalHlsError::Duplicate { offset });
                 }
+            }
+            ParsedObuPayload::SequenceHeader(
+                Ok(crate::checks::ParsedSequenceHeader {
+                    tail: Some(Err(error)),
+                    ..
+                })
+                | Err(error),
+            )
+            | ParsedObuPayload::OperatingPointSet(Ok((_, Err(error))) | Err(error)) => {
+                return Err(ExternalHlsError::from(error));
             }
             _ => {
                 return Err(ExternalHlsError::Unsupported {

@@ -15,7 +15,7 @@
 use std::fmt;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::concurrency_policy::{SourceLine, collect_source_lines};
 
@@ -127,15 +127,7 @@ pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation>
 pub(crate) fn check_simd_policy(root: &Path) -> Result<()> {
     let sources = collect_source_lines(root)?;
     let violations = evaluate_simd_policy(&sources);
-    if violations.is_empty() {
-        eprintln!("check-simd-policy: ok");
-        Ok(())
-    } else {
-        for violation in &violations {
-            eprintln!("{violation}");
-        }
-        bail!("check-simd-policy: {} violation(s)", violations.len())
-    }
+    crate::util::report_policy_violations("check-simd-policy", &violations)
 }
 
 #[cfg(test)]

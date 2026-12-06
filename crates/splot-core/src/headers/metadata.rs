@@ -61,18 +61,22 @@ impl MetadataType {
     /// Classifies a raw `metadata_type` value (AV2 § 6.16, Table 6.17).
     #[must_use]
     pub const fn from_value(value: u32) -> Self {
-        match value {
-            1 => Self::HdrCll,
-            2 => Self::HdrMdcv,
-            3 => Self::ItutT35,
-            4 => Self::Timecode,
-            5 => Self::DecodedFrameHash,
-            6 => Self::BandingHints,
-            7 => Self::IccProfile,
-            8 => Self::ScanType,
-            9 => Self::TemporalPointInfo,
-            10 => Self::UserDataUnregistered,
-            other => Self::Reserved(other),
+        const KNOWN: [MetadataType; 10] = [
+            MetadataType::HdrCll,
+            MetadataType::HdrMdcv,
+            MetadataType::ItutT35,
+            MetadataType::Timecode,
+            MetadataType::DecodedFrameHash,
+            MetadataType::BandingHints,
+            MetadataType::IccProfile,
+            MetadataType::ScanType,
+            MetadataType::TemporalPointInfo,
+            MetadataType::UserDataUnregistered,
+        ];
+        if value >= 1 && (value as usize) <= KNOWN.len() {
+            KNOWN[(value - 1) as usize]
+        } else {
+            Self::Reserved(value)
         }
     }
 
@@ -689,19 +693,7 @@ fn parse_metadata_payload<O: SyntaxObserver>(
         MetadataType::Timecode => MetadataPayload::Timecode(parse_timecode(sr)?),
         MetadataType::BandingHints => MetadataPayload::BandingHints(parse_banding_hints(sr)?),
         MetadataType::IccProfile => {
-            if payload_size > 0 {
-                let start = sr.rel_bit();
-                sr.observer_mut()
-                    .on_field_read(crate::syntax::SyntaxFieldRead {
-                        name: "icc_profile_byte",
-                        descriptor: SyntaxDescriptor::Bytes(payload_size),
-                        value: SyntaxValue::Bytes { len: payload_size },
-                        span: crate::span::BitSpan::new(
-                            start,
-                            (payload_size as u64).saturating_mul(8),
-                        ),
-                    });
-            }
+            emit_opaque_bytes(sr, "icc_profile_byte", payload_size);
             MetadataPayload::IccProfile(MetadataIccProfile {
                 payload_len: payload_size,
             })
@@ -719,24 +711,30 @@ fn parse_metadata_payload<O: SyntaxObserver>(
             MetadataPayload::UserDataUnregistered(parse_user_data_unregistered(sr, payload_size)?)
         }
         MetadataType::Reserved(_) => {
-            if payload_size > 0 {
-                let start = sr.rel_bit();
-                sr.observer_mut()
-                    .on_field_read(crate::syntax::SyntaxFieldRead {
-                        name: "metadata_unknown_payload",
-                        descriptor: SyntaxDescriptor::Bytes(payload_size),
-                        value: SyntaxValue::Bytes { len: payload_size },
-                        span: crate::span::BitSpan::new(
-                            start,
-                            (payload_size as u64).saturating_mul(8),
-                        ),
-                    });
-            }
+            emit_opaque_bytes(sr, "metadata_unknown_payload", payload_size);
             MetadataPayload::UnknownRaw(MetadataUnknownRaw {
                 raw_len: payload_size,
             })
         }
     })
+}
+
+fn emit_opaque_bytes<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    name: &'static str,
+    len: usize,
+) {
+    if len == 0 || sr.observer_mut().is_noop() {
+        return;
+    }
+    let start = sr.rel_bit();
+    sr.observer_mut()
+        .on_field_read(crate::syntax::SyntaxFieldRead {
+            name,
+            descriptor: SyntaxDescriptor::Bytes(len),
+            value: SyntaxValue::Bytes { len },
+            span: crate::span::BitSpan::new(start, (len as u64).saturating_mul(8)),
+        });
 }
 
 fn parse_hdr_cll<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<MetadataHdrCll> {
@@ -789,16 +787,7 @@ fn parse_itut_t35<O: SyntaxObserver>(
             None
         };
         let payload_len = payload_size.saturating_sub(consumed);
-        if payload_len > 0 {
-            let start = sr.rel_bit();
-            sr.observer_mut()
-                .on_field_read(crate::syntax::SyntaxFieldRead {
-                    name: "itu_t_t35_payload_bytes",
-                    descriptor: SyntaxDescriptor::Bytes(payload_len),
-                    value: SyntaxValue::Bytes { len: payload_len },
-                    span: crate::span::BitSpan::new(start, (payload_len as u64).saturating_mul(8)),
-                });
-        }
+        emit_opaque_bytes(sr, "itu_t_t35_payload_bytes", payload_len);
         Ok(MetadataItutT35 {
             itu_t_t35_country_code,
             itu_t_t35_country_code_extension_byte,
@@ -922,16 +911,7 @@ fn parse_user_data_unregistered<O: SyntaxObserver>(
     sr.in_struct("metadata_user_data_unregistered", Some("5.17.1"), |sr| {
         let uuid_iso_iec_11578 = read_hash16(sr, "uuid_iso_iec_11578")?;
         let payload_len = payload_size.saturating_sub(16);
-        if payload_len > 0 {
-            let start = sr.rel_bit();
-            sr.observer_mut()
-                .on_field_read(crate::syntax::SyntaxFieldRead {
-                    name: "user_data_payload_byte",
-                    descriptor: SyntaxDescriptor::Bytes(payload_len),
-                    value: SyntaxValue::Bytes { len: payload_len },
-                    span: crate::span::BitSpan::new(start, (payload_len as u64).saturating_mul(8)),
-                });
-        }
+        emit_opaque_bytes(sr, "user_data_payload_byte", payload_len);
         Ok(MetadataUserDataUnregistered {
             uuid_iso_iec_11578,
             payload_len,
@@ -1031,14 +1011,16 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
 
     let varying_size = if varying_size_band_units_flag {
         let band_block_in_luma_samples = sr.read_bits_u8("band_block_in_luma_samples", 3)?;
-        let mut vert_size_in_band_blocks_minus_1 = Vec::new();
+        let mut vert_size_in_band_blocks_minus_1 =
+            Vec::with_capacity(usize::from(num_band_units_rows_minus_1) + 1);
         for r in 0..=num_band_units_rows_minus_1 {
             let v = sr.in_loop_item("row", usize::from(r), |sr| {
                 sr.read_bits_u8("vert_size_in_band_blocks_minus_1", 5)
             })?;
             vert_size_in_band_blocks_minus_1.push(v);
         }
-        let mut horz_size_in_band_blocks_minus_1 = Vec::new();
+        let mut horz_size_in_band_blocks_minus_1 =
+            Vec::with_capacity(usize::from(num_band_units_cols_minus_1) + 1);
         for c in 0..=num_band_units_cols_minus_1 {
             let h = sr.in_loop_item("col", usize::from(c), |sr| {
                 sr.read_bits_u8("horz_size_in_band_blocks_minus_1", 5)

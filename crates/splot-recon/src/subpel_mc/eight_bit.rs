@@ -400,10 +400,7 @@ mod generic {
     use splot_core::simd::SimdBackend;
 
     pub(super) fn predict(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
-        let len = block::stage_needed(block);
-        block::with_stage(len, None, |stage| {
-            super::super::portable::predict(backend, block, sink, stage);
-        });
+        super::super::portable::predict_staged(backend, block, sink);
     }
 
     pub(super) fn put(

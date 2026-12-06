@@ -199,10 +199,15 @@ pub fn write_tile_info(
 /// `mi_*_starts`: drop the trailing `MiCols` / `MiRows` sentinel and undo the `<< sbShift2`
 /// (AV2 v1.0.0 § 5.18.7.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`:
 /// `MiColStarts[i] = sbColStarts[i] << sbShift2`).
-fn explicit_sb_starts(info: &TileInfo, sb_shift2: u32) -> (Vec<u32>, Vec<u32>) {
-    let drop_last = |starts: &[u32]| -> Vec<u32> {
+fn explicit_sb_starts(
+    info: &TileInfo,
+    sb_shift2: u32,
+) -> (crate::tile::TileStarts, crate::tile::TileStarts) {
+    let drop_last = |starts: &[u32]| -> crate::tile::TileStarts {
         let body = starts.split_last().map_or(&[][..], |(_, body)| body);
-        body.iter().map(|&mi| mi >> sb_shift2).collect()
+        let mut out = crate::tile::TileStarts::default();
+        out.extend_within(body.iter().map(|&mi| mi >> sb_shift2));
+        out
     };
     (
         drop_last(&info.mi_col_starts),

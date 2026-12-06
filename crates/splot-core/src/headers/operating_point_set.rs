@@ -323,7 +323,7 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
         let mut color_info_present = false;
         let mut mlayer_info_idc = None;
         let mut local_reserved_2bits = None;
-        let mut payloads = Vec::new();
+        let mut payloads = Vec::with_capacity(usize::from(ops_cnt));
 
         if ops_cnt > 0 {
             priority = Some(sr.read_bits_u8("ops_priority", OPS_PRIORITY_BITS)?);
@@ -445,6 +445,7 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
         if is_global {
             let map = sr.read_bits("ops_xlayer_map", OPS_XLAYER_MAP_BITS)?;
             xlayer_map = Some(map);
+            xlayer_entries.reserve((map & 0x7FFF_FFFF).count_ones() as usize);
             for j in 0u8..31 {
                 if map & (1u32 << u32::from(j)) == 0 {
                     continue;
@@ -521,13 +522,23 @@ fn parse_global_mlayer_source<O: SyntaxObserver>(
 fn parse_ops_aggregate_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<OpsAggregateInfo> {
-    sr.in_struct("ops_aggregate_info", Some("5.11.1"), |sr| {
-        Ok(OpsAggregateInfo {
-            config_idc: sr.read_bits_u8("ops_config_idc", 6)?,
-            aggregate_level_idx: sr.read_bits_u8("ops_aggregate_level_idx", 5)?,
-            max_tier_flag: sr.read_flag("ops_max_tier_flag")?,
-            max_interop: sr.read_bits_u8("ops_max_interop", 4)?,
-        })
+    let (config_idc, aggregate_level_idx, max_tier_flag, max_interop) =
+        crate::headers::parse_aggregate_info_fields(
+            sr,
+            "ops_aggregate_info",
+            "5.11.1",
+            [
+                "ops_config_idc",
+                "ops_aggregate_level_idx",
+                "ops_max_tier_flag",
+                "ops_max_interop",
+            ],
+        )?;
+    Ok(OpsAggregateInfo {
+        config_idc,
+        aggregate_level_idx,
+        max_tier_flag,
+        max_interop,
     })
 }
 
@@ -535,15 +546,26 @@ fn parse_ops_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     target_xlayer_id: ExtendedLayerId,
 ) -> Result<OpsSeqProfileTierLevelInfo> {
-    sr.in_struct("ops_seq_profile_tier_level_info", Some("5.11.2"), |sr| {
-        Ok(OpsSeqProfileTierLevelInfo {
-            target_xlayer_id,
-            seq_profile_idc: ProfileIdc::from_bits(sr.read_bits_u8("ops_seq_profile_idc", 5)?),
-            level_idx: sr.read_bits_u8("ops_level_idx", 5)?,
-            tier_flag: sr.read_flag("ops_tier_flag")?,
-            mlayer_count: sr.read_bits_u8("ops_mlayer_count", 3)?,
-            reserved_2bits: sr.read_bits_u8("ops_ptl_reserved_2bits", OPS_RESERVED_2BITS)?,
-        })
+    let (seq_profile_idc, level_idx, tier_flag, mlayer_count, reserved_2bits) =
+        crate::headers::parse_seq_ptl_fields(
+            sr,
+            "ops_seq_profile_tier_level_info",
+            "5.11.2",
+            [
+                "ops_seq_profile_idc",
+                "ops_level_idx",
+                "ops_tier_flag",
+                "ops_mlayer_count",
+                "ops_ptl_reserved_2bits",
+            ],
+        )?;
+    Ok(OpsSeqProfileTierLevelInfo {
+        target_xlayer_id,
+        seq_profile_idc,
+        level_idx,
+        tier_flag,
+        mlayer_count,
+        reserved_2bits,
     })
 }
 
@@ -596,7 +618,7 @@ fn parse_ops_mlayer_info<O: SyntaxObserver>(
 ) -> Result<OpsMlayerInfo> {
     sr.in_struct("ops_mlayer_info", Some("5.11.5"), |sr| {
         let mlayer_map = sr.read_bits_u8("ops_mlayer_map", OPS_MLAYER_MAP_BITS)?;
-        let mut tlayer_maps = Vec::new();
+        let mut tlayer_maps = Vec::with_capacity(mlayer_map.count_ones() as usize);
         for j in 0u8..8 {
             if mlayer_map & (1u8 << j) == 0 {
                 continue;

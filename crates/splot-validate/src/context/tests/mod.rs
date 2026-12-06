@@ -246,15 +246,15 @@ fn cmvs_unknown_is_conservative_and_persists() {
 #[test]
 fn mlayer_closure_violation_reports_missing_required_dependency() {
     let m_map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
-    assert_eq!(mlayer_closure_violation(0b10, &m_map), Some((1, 0)));
+    assert_eq!(mlayer_closure_violation(0b10, m_map), Some((1, 0)));
 }
 
 #[test]
 fn mlayer_closure_violation_accepts_closed_and_independent_masks() {
     let m_map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
-    assert_eq!(mlayer_closure_violation(0b11, &m_map), None);
-    assert_eq!(mlayer_closure_violation(0b01, &m_map), None);
-    assert_eq!(mlayer_closure_violation(0b1000_0000, &m_map), None);
+    assert_eq!(mlayer_closure_violation(0b11, m_map), None);
+    assert_eq!(mlayer_closure_violation(0b01, m_map), None);
+    assert_eq!(mlayer_closure_violation(0b1000_0000, m_map), None);
 }
 
 /// § 5.4.1 default fill for `max_tlayer_id == 1`: within embedded layer 0,
@@ -296,7 +296,8 @@ fn repeated_headers_replace_the_same_id_only_in_their_layer()
     let opts = ValidationOptions::default();
     for _ in 0..4 {
         for obu in &obus {
-            ctx.observe_obu(obu, &opts, &mut report);
+            let mut parsed = crate::checks::ParsedObuPayload::parse(obu);
+            ctx.observe_obu(obu, &mut parsed, &opts, &mut report);
         }
     }
     assert_eq!(ctx.hls.layers.iter().flatten().count(), 2);

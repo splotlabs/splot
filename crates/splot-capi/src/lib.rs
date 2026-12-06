@@ -82,7 +82,6 @@ mod atlas;
 pub use atlas::*;
 
 use core::ffi::{c_char, c_int, c_void};
-use core::num::NonZeroUsize;
 use core::ptr;
 use std::sync::Arc;
 
@@ -843,13 +842,11 @@ fn open_decoder(
     } else {
         ExtendedLayerSelection::All
     };
-    let count = |value: u32| NonZeroUsize::new(value as usize);
     let settings = DecoderSettings::default()
-        .with_threads(count(settings.n_threads).map_or(ThreadCount::Auto, ThreadCount::Fixed))
-        .with_frame_delay(
-            count(settings.max_frames_in_flight)
-                .map_or(FrameDelay::Auto, |depth| FrameDelay::from(depth.get())),
-        )
+        .with_threads(ThreadCount::from_count_or_auto(settings.n_threads as usize))
+        .with_frame_delay(FrameDelay::from_count_or_auto(
+            settings.max_frames_in_flight as usize,
+        ))
         .with_skip_film_grain(settings.skip_film_grain == 1)
         .with_temporal_layer_selection(temporal_selection)
         .with_embedded_layer_selection(embedded_selection)

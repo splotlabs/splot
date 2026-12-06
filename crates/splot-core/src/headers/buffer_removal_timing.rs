@@ -141,7 +141,7 @@ pub(crate) fn parse_buffer_removal_timing_with_reader<O: SyntaxObserver>(
         if ops_dependent {
             let br_ops_id = sr.read_bits_u8("br_ops_id", BR_OPS_ID_BITS)?;
             let br_ops_cnt = sr.read_bits_u8("br_ops_cnt", BR_OPS_COUNT_BITS)?;
-            let mut op_times = Vec::new();
+            let mut op_times = Vec::with_capacity(usize::from(br_ops_cnt));
             for index in 0..br_ops_cnt {
                 let op = sr.in_loop_item("op", usize::from(index), |sr| {
                     let decoder_model_present = sr.read_flag("br_decoder_model_present_flag")?;

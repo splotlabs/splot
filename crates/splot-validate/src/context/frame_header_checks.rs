@@ -12,11 +12,6 @@ pub(super) struct FrameCheckState<'a> {
     pub(super) qm: &'a QuantizerMatrixState,
     /// Per-slot film-grain model availability (AV2 § 6.17.10.1 / § 7.3.8.8).
     pub(super) film_grain: &'a FilmGrainState,
-    /// The modeled §7.23 per-extended-layer reference-frame buffer view (AV2 § 7.23),
-    /// threaded into the core parse so the §6.17.2 inter `ref_frame_idx` validity check
-    /// sees the same `RefValid[]` the celu/output decisions do. `unknown()` when the
-    /// extended layer has no modeled buffer yet (no false positives).
-    pub(super) reference_buffer: FrameReferenceStateView<'a>,
 }
 
 /// The frame's linearly-available § 7.3.8.1 random-access-point HLS references, surfaced by
@@ -29,23 +24,18 @@ pub(super) struct FrameCheckState<'a> {
 pub(super) struct FrameRapReferences {
     /// The referenced film-grain model slot (`fgm_id`), when linearly available.
     pub(super) film_grain_slot: Option<u8>,
-    /// The referenced custom quantizer-matrix levels that were linearly available.
-    pub(super) qm_levels: Vec<u8>,
+    /// Bitmask of referenced custom quantizer-matrix levels (`0..NUM_CUSTOM_QMS`) that were
+    /// linearly available.
+    pub(super) qm_levels_mask: u16,
 }
 
 /// Emits the locally decidable frame-header-info / frame-size diagnostics for a frame
 /// whose active sequence header is available (AV2 § 6.17.2 / § 6.17.4 / § 6.4.6).
-///
-/// Checks decidable from the parsed core and the active sequence alone are emitted here —
-/// including the § 6.17.2 `primary_ref_frame < NumTotalRefs` range bound, which needs only
-/// the two recorded scalars (`signal_primary_ref_frame` / `primary_ref_frame` and the
-/// explicit-map `num_total_refs`) and no reference-frame buffer state. Checks that need the
-/// modeled § 7.23 reference-frame buffer (show-existing-frame slot validity, explicit
-/// `ref_frame_idx` slot validity) run from the buffer view rather than being guessed; a path
-/// whose bound needs unmodeled state (the implicit reference map's `NumTotalRefs`) under-reports.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn frame_header_core_checks(
     obu: &ObuEnvelope<'_>,
-    first_picture_in_tu: bool,
+    parsed: Result<Option<&FrameHeaderCore>, &Error>,
+    reader: &mut BitReader<'_>,
     active_sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
     state: FrameCheckState<'_>,
@@ -57,7 +47,6 @@ pub(super) fn frame_header_core_checks(
         allocations,
         qm: qm_state,
         film_grain: film_grain_state,
-        reference_buffer,
     } = state;
     if obu.header.obu_type == ObuType::RasFrame
         && let Some(inter) = active_sequence.inter.as_ref()
@@ -138,21 +127,7 @@ pub(super) fn frame_header_core_checks(
         None
     };
 
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    let parsed = parse_frame_core(
-        &mut reader,
-        obu.header,
-        first_picture_in_tu,
-        active_sequence,
-        mfh_record,
-        &reference_buffer,
-    );
-    allocations.check_frame(
-        parsed.as_ref().ok().and_then(Option::as_ref),
-        active_sequence,
-        obu,
-        report,
-    );
+    allocations.check_frame(parsed.ok().flatten(), active_sequence, obu, report);
     let core = match parsed {
         Ok(Some(core)) => core,
         Err(Error::InvalidTileParams { kind, .. }) => {
@@ -363,7 +338,7 @@ pub(super) fn frame_header_core_checks(
         {
             tile_group_structure_checks(
                 obu,
-                &mut reader,
+                reader,
                 TileGroupLayout::from(tile_info),
                 tile_info.tile_size_bytes,
                 true,
@@ -372,10 +347,10 @@ pub(super) fn frame_header_core_checks(
         }
     }
 
-    let qm_rap_levels = if let Some(setup_qm) = core.setup_qm_params.as_ref() {
+    let qm_levels_mask = if let Some(setup_qm) = core.setup_qm_params.as_ref() {
         frame_qm_reference_checks(setup_qm, active_sequence, qm_state, options, obu, report)
     } else {
-        Vec::new()
+        0
     };
 
     if let Some(ccso) = core.ccso_params.as_ref() {
@@ -401,7 +376,7 @@ pub(super) fn frame_header_core_checks(
 
     let rap_refs = FrameRapReferences {
         film_grain_slot: film_grain_rap_slot,
-        qm_levels: qm_rap_levels,
+        qm_levels_mask,
     };
 
     let Some(num_ref_frames) = active_sequence

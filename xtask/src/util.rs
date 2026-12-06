@@ -3,16 +3,93 @@
 
 //! Small helpers shared across `xtask` modules.
 
+use std::collections::BTreeMap;
+use std::fmt::{Display, Write as _};
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+
+/// Runs `git -C <root> <args...>` and returns stdout as UTF-8.
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
+    let display = format!("git -C {} {}", root.display(), args.join(" "));
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to spawn `{display}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "`{display}` failed with {}; stderr:\n{}",
+            output.status,
+            stderr.trim_end()
+        );
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("`{display}` emitted non-UTF-8"))
+}
+
+/// Lowercase hex SHA-256 of `bytes` (via the `sha2` crate), as used in the
+/// spec-mirror `CHECKSUMS` manifest.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 /// Reads and parses a TOML file at `path` into `T`, with read/parse context.
 pub(crate) fn load_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+/// Escapes pipe delimiters for a Markdown table cell.
+pub(crate) fn md_escape(cell: &str) -> String {
+    cell.replace('|', "\\|")
+}
+
+/// Formats a Markdown table cell containing `<br>`-separated values, or `none`.
+pub(crate) fn md_list_cell<S: AsRef<str>>(values: &[S]) -> String {
+    if values.is_empty() {
+        return "none".to_owned();
+    }
+    values
+        .iter()
+        .map(|value| md_escape(value.as_ref()))
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+/// Counts `items` grouped by a derived key in sorted order.
+pub(crate) fn count_by<'a, T, K: Ord>(
+    items: &'a [T],
+    mut key: impl FnMut(&'a T) -> K,
+) -> BTreeMap<K, usize> {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        *counts.entry(key(item)).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Reports the outcome of a policy gate, failing with a summary when non-empty.
+pub(crate) fn report_policy_violations<V: Display>(gate: &str, violations: &[V]) -> Result<()> {
+    if violations.is_empty() {
+        eprintln!("{gate}: ok");
+        Ok(())
+    } else {
+        for violation in violations {
+            eprintln!("{violation}");
+        }
+        bail!("{gate}: {} violation(s)", violations.len())
+    }
 }
 
 /// Returns `true` if `s` matches `^[A-Z0-9]+(-[A-Z0-9.]+)+$`.

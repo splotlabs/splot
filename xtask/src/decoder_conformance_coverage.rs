@@ -9,6 +9,8 @@ use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use serde::Deserialize;
 
+use crate::util::{count_by, md_escape, md_list_cell as list_cell};
+
 const COVERAGE_DOC_PATH: &str = "docs/DECODER-SPEC-COVERAGE.md";
 const SPEC_INDEX_PATH: &str = "docs/spec/av2/1.0.0/index.md";
 const SUPPORT_MATRIX_PATH: &str = "docs/DECODER-SUPPORT-MATRIX.toml";
@@ -1076,7 +1078,7 @@ fn render_markdown(rows: &[CoverageRow]) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Status | Rows |");
     let _ = writeln!(out, "|---|---:|");
-    let counts = counts_by_status(rows);
+    let counts = count_by(rows, |row| row.status);
     for status in ROW_STATUSES {
         let _ = writeln!(out, "| `{status}` | {} |", counts.get(status).unwrap_or(&0));
     }
@@ -1111,25 +1113,6 @@ fn render_markdown(rows: &[CoverageRow]) -> String {
     out
 }
 
-fn counts_by_status(rows: &[CoverageRow]) -> BTreeMap<&'static str, usize> {
-    let mut counts = BTreeMap::new();
-    for row in rows {
-        *counts.entry(row.status).or_insert(0) += 1;
-    }
-    counts
-}
-
-fn list_cell(values: &[&str]) -> String {
-    if values.is_empty() {
-        return "none".to_owned();
-    }
-    values
-        .iter()
-        .map(|value| md_escape(value))
-        .collect::<Vec<_>>()
-        .join("<br>")
-}
-
 fn code_list_cell(values: &[&str]) -> String {
     if values.is_empty() {
         return "none".to_owned();
@@ -1139,10 +1122,6 @@ fn code_list_cell(values: &[&str]) -> String {
         .map(|value| format!("`{}`", md_escape(value)))
         .collect::<Vec<_>>()
         .join("<br>")
-}
-
-fn md_escape(cell: &str) -> String {
-    cell.replace('|', "\\|")
 }
 
 #[cfg(test)]

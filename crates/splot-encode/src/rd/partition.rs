@@ -182,6 +182,7 @@ pub(crate) fn search_partition<S: PartitionSearch>(
 ///
 /// # Errors
 /// Returns the coder's errors.
+#[cfg(test)]
 pub(crate) fn search_guided<S: PartitionSearch>(
     coder: &mut S,
     node: S::Node,
@@ -189,14 +190,30 @@ pub(crate) fn search_guided<S: PartitionSearch>(
     lambda: Lambda,
     levels: Option<&Levels>,
 ) -> Result<(PartitionTree, RdCost), S::Error> {
-    let mut memo = Memo::new();
+    let mut memo = PartitionMemo::default();
+    search_guided_with_memo(coder, node, preset, lambda, levels, &mut memo)
+}
+
+/// [`search_guided`] reusing `memo` across superblocks (cleared before search).
+///
+/// # Errors
+/// Returns the coder's errors.
+pub(crate) fn search_guided_with_memo<S: PartitionSearch>(
+    coder: &mut S,
+    node: S::Node,
+    preset: &PresetParams,
+    lambda: Lambda,
+    levels: Option<&Levels>,
+    memo: &mut PartitionMemo<S::Node>,
+) -> Result<(PartitionTree, RdCost), S::Error> {
+    memo.clear();
     let found = search(
         coder,
         node,
         preset,
         lambda,
-        (&mut memo, levels),
-        (true, None),
+        (&mut memo.0, levels),
+        (true, None, false),
     )?;
     Ok(found.unwrap_or((PartitionTree::Leaf(LeafChoice::DC), RdCost::default())))
 }
@@ -223,7 +240,7 @@ pub(crate) fn search_visits<S: PartitionSearch>(
             preset,
             lambda,
             (&mut memo, None),
-            (true, budget),
+            (true, budget, true),
         )?;
         out.push(found.map(|(_, cost)| cost));
     }
@@ -300,6 +317,21 @@ enum Seen {
 /// What each searched node found, by node key and extended-shape mode.
 type Memo<N> = HashMap<(u64, bool), Vec<(N, Seen)>>;
 
+/// Reusable memo table for [`search_guided_with_memo`].
+pub(crate) struct PartitionMemo<N>(Memo<N>);
+
+impl<N> Default for PartitionMemo<N> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<N> PartitionMemo<N> {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// The tree of a search and its cost; `None` when no tree costs less than
 /// the search's budget.
 type Found = Option<(PartitionTree, RdCost)>;
@@ -327,7 +359,7 @@ fn search<S: PartitionSearch>(
     preset: &PresetParams,
     lambda: Lambda,
     (memo, levels): (&mut Memo<S::Node>, Option<&Levels>),
-    (extended, budget): (bool, Option<u128>),
+    (extended, budget, remember_tree): (bool, Option<u128>, bool),
 ) -> Result<Found, S::Error> {
     if !coder.in_frame(node) {
         return Ok(Some((
@@ -364,7 +396,7 @@ fn search<S: PartitionSearch>(
             preset,
             lambda,
             (memo, levels),
-            (extended, budget),
+            (extended, budget, true),
         )?;
         let Some((luma, luma_cost)) = lumas else {
             return Ok(None);
@@ -381,7 +413,7 @@ fn search<S: PartitionSearch>(
             preset,
             lambda,
             (memo, levels),
-            (extended, rest),
+            (extended, rest, true),
         );
         coder.follow_luma(None)?;
         let Some((chroma, chroma_cost)) = chroma? else {
@@ -391,32 +423,40 @@ fn search<S: PartitionSearch>(
             luma: Box::new(luma),
             chroma: Box::new(chroma),
         };
-        remember(memo, key, node, Seen::Tree(tree.clone()));
+        if remember_tree {
+            remember(memo, key, node, Seen::Tree(tree.clone()));
+        }
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
     if let Some(levels) = levels {
         let (origin, size) = (coder.origin(node), coder.block_log2(node)?);
-        let mut allowed = Vec::with_capacity(candidates.len());
-        for (partition, children) in &candidates {
+        let mut allowed_mask = 0u32;
+        for (i, (partition, children)) in candidates.iter().enumerate() {
             let mut largest = None;
             for &child in children {
                 let (w, h) = coder.block_log2(child)?;
                 largest = largest.max(Some((w + h) as u8));
             }
-            allowed.push(levels.allows(
+            if levels.allows(
                 origin,
                 size,
                 largest.filter(|_| *partition != Partition::None),
-            ));
+            ) {
+                allowed_mask |= 1u32 << i;
+            }
         }
-        let none_only = !allowed.contains(&true);
-        let mut allowed = allowed.into_iter();
-        candidates.retain(|&(partition, _)| {
-            allowed.next().unwrap_or(false) || none_only && partition == Partition::None
-        });
-        if candidates.is_empty() {
-            candidates = self::candidates(coder, node, preset, extended)?;
+        if allowed_mask == 0 {
+            if candidates.iter().any(|&(p, _)| p == Partition::None) {
+                candidates.retain(|&(p, _)| p == Partition::None);
+            }
+        } else if allowed_mask != (1u32 << candidates.len()) - 1 {
+            let mut idx = 0usize;
+            candidates.retain(|_| {
+                let keep = (allowed_mask & (1u32 << idx)) != 0;
+                idx += 1;
+                keep
+            });
         }
     }
     let start = if candidates.len() > 1 || preset.extended_sdp > 0 {
@@ -493,7 +533,14 @@ fn search<S: PartitionSearch>(
                     break;
                 }
                 let rest = bound.map(|bound| bound - spent);
-                let found = search(coder, child, preset, lambda, (memo, levels), (nested, rest))?;
+                let found = search(
+                    coder,
+                    child,
+                    preset,
+                    lambda,
+                    (memo, levels),
+                    (nested, rest, true),
+                )?;
                 let Some((tree, child_cost)) = found else {
                     break;
                 };
@@ -586,7 +633,9 @@ fn search<S: PartitionSearch>(
     if let Some(trial) = best_trial {
         coder.trace_selected(trial);
     }
-    remember(memo, key, node, Seen::Tree(tree.clone()));
+    if remember_tree {
+        remember(memo, key, node, Seen::Tree(tree.clone()));
+    }
     Ok(Some((tree, cost)))
 }
 
@@ -622,7 +671,14 @@ fn better_region<S: PartitionSearch>(
             break;
         }
         let rest = bound.map(|bound| bound - spent);
-        let found = search(coder, child, preset, lambda, (memo, levels), (nested, rest))?;
+        let found = search(
+            coder,
+            child,
+            preset,
+            lambda,
+            (memo, levels),
+            (nested, rest, true),
+        )?;
         let Some((tree, child_cost)) = found else {
             break;
         };
@@ -726,8 +782,7 @@ pub(crate) fn first_pass_levels(
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
 ) -> Option<Levels> {
-    let fields: Vec<&FrameMotion> = fields.iter().flatten().map(AsRef::as_ref).collect();
-    if fields.is_empty() {
+    if fields.iter().all(Option::is_none) {
         return None;
     }
     let leaf_cost = lambda.qp_scaled(u64::from(preset.pd0_leaf_bits)) >> (8 + depth);
@@ -741,7 +796,7 @@ pub(crate) fn first_pass_levels(
     let quarter = side.min(64);
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            first_pass_square(&fields, (x, y, quarter), leaf_cost, &mut levels)?;
+            first_pass_square(fields, (x, y, quarter), leaf_cost, &mut levels)?;
         }
     }
     Some(levels)
@@ -752,14 +807,14 @@ pub(crate) fn first_pass_levels(
 /// overwrites what its quadrants wrote); `None` when a reference lacks
 /// motion for a square.
 fn first_pass_square(
-    fields: &[&FrameMotion],
+    fields: &[Option<Arc<FrameMotion>>],
     (x, y, s): (usize, usize, usize),
     leaf_cost: u64,
     levels: &mut Levels,
 ) -> Option<u64> {
     let size = s.ilog2() as usize - 3;
     let mut sad = u64::MAX;
-    for field in fields {
+    for field in fields.iter().flatten() {
         let (stride, blocks) = field.blocks(size);
         let found = blocks
             .get((y / s) * stride + x / s)
@@ -830,24 +885,33 @@ fn candidates<S: PartitionSearch>(
     if !extended {
         all.retain(|(partition, _)| extended_shape(*partition).is_none());
     }
-    let mut within = Vec::new();
-    for (partition, children) in &all {
+    let min_log2 = u32::from(preset.min_block_log2.at(coder.context()));
+    let max_log2 = u32::from(preset.max_block_log2);
+    let mut fit_mask = 0u32;
+    for (i, (partition, children)) in all.iter().enumerate() {
         let fits = if *partition == Partition::None {
-            let (w, h) = coder.block_log2(node)?;
-            w.max(h) <= u32::from(preset.max_block_log2)
+            w.max(h) <= max_log2
         } else {
             let mut fits = true;
             for &child in children.iter().filter(|&&child| coder.in_frame(child)) {
-                let (w, h) = coder.block_log2(child)?;
-                fits &= w.min(h) >= u32::from(preset.min_block_log2.at(coder.context()));
+                let (cw, ch) = coder.block_log2(child)?;
+                fits &= cw.min(ch) >= min_log2;
             }
             fits
         };
         if fits {
-            within.push((*partition, children.clone()));
+            fit_mask |= 1u32 << i;
         }
     }
-    Ok(if within.is_empty() { all } else { within })
+    if fit_mask != 0 && fit_mask != (1u32 << all.len()) - 1 {
+        let mut idx = 0usize;
+        all.retain(|_| {
+            let keep = (fit_mask & (1u32 << idx)) != 0;
+            idx += 1;
+            keep
+        });
+    }
+    Ok(all)
 }
 
 /// The axis (`0` rows, `1` columns) of an extended shape, and whether it is

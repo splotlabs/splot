@@ -43,16 +43,20 @@ pub(crate) struct CodedCoeffs {
     dc_category: u8,
 }
 
-/// The `eob` of the row-major adjusted `levels` in the scan of `tx.tx_type`.
-pub(crate) fn eob(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
-    Ok(coefficient_scan(tx)?
-        .iter()
+/// The `eob` of the row-major adjusted `levels` in `scan`.
+fn scan_eob(scan: &[u16], levels: &[i32]) -> usize {
+    scan.iter()
         .rposition(|&pos| {
             levels
                 .get(usize::from(pos))
                 .is_some_and(|&level| level != 0)
         })
-        .map_or(0, |last| last + 1))
+        .map_or(0, |last| last + 1)
+}
+
+/// The `eob` of the row-major adjusted `levels` in the scan of `tx.tx_type`.
+pub(crate) fn eob(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
+    Ok(scan_eob(coefficient_scan(tx)?, levels))
 }
 
 /// Sends the coefficient syntax of `tx` with row-major adjusted `levels`, coded
@@ -72,17 +76,24 @@ pub(crate) fn code_coeffs(
             actual: levels.len(),
         });
     }
-    if let Some(&bad) = levels
-        .iter()
-        .find(|q| q.unsigned_abs() >= MAX_QUANT_MAGNITUDE)
-    {
-        return Err(TileWriterError::LevelOutOfRange(bad));
-    }
     if syntax.uses_fsc(tx) {
+        if let Some(&bad) = levels
+            .iter()
+            .find(|q| q.unsigned_abs() >= MAX_QUANT_MAGNITUDE)
+        {
+            return Err(TileWriterError::LevelOutOfRange(bad));
+        }
         return code_fsc_coeffs(syntax, symbols, tx, levels, eob_u_nonzero);
     }
     let scan = coefficient_scan(tx)?;
-    let eob = eob(tx, levels)?;
+    let eob = scan_eob(scan, levels);
+    if eob > 0
+        && let Some(&bad) = levels
+            .iter()
+            .find(|q| q.unsigned_abs() >= MAX_QUANT_MAGNITUDE)
+    {
+        return Err(TileWriterError::LevelOutOfRange(bad));
+    }
     let mut hidden = false;
     if eob > 0
         && let Some(parity) = syntax.parity_hiding(tx)

@@ -15,8 +15,18 @@ use crate::error::{Error, Result};
 pub struct SourceFrame {
     pts: u64,
     bit_depth: BitDepth,
-    sizes: Vec<PlaneSize>,
+    sizes: [PlaneSize; 3],
+    plane_count: u8,
     planes: [Vec<u16>; 3],
+}
+
+fn pack_plane_sizes(sizes: &[PlaneSize]) -> ([PlaneSize; 3], u8) {
+    let luma = sizes[0];
+    let packed = match sizes {
+        [y, u, v] => [*y, *u, *v],
+        _ => [luma, luma, luma],
+    };
+    (packed, sizes.len() as u8)
 }
 
 impl SourceFrame {
@@ -29,10 +39,11 @@ impl SourceFrame {
     /// exceeds the bit depth, or a configuration error from
     /// [`Config::plane_sizes`].
     pub fn new(config: &Config, pts: u64, planes: [Vec<u16>; 3]) -> Result<Self> {
-        let sizes = config.plane_sizes()?;
+        let (sizes, plane_count) = config.with_plane_sizes(pack_plane_sizes)?;
+        let active = &sizes[..usize::from(plane_count)];
         let max = config.bit_depth.max_sample();
         for (plane, samples) in planes.iter().enumerate() {
-            let expected = sizes
+            let expected = active
                 .get(plane)
                 .map_or(0, |size| size.width() * size.height());
             if samples.len() != expected {
@@ -48,6 +59,7 @@ impl SourceFrame {
             pts,
             bit_depth: config.bit_depth,
             sizes,
+            plane_count,
             planes,
         })
     }
@@ -85,9 +97,11 @@ impl SourceFrame {
         pts: u64,
         planes: [(&[T], usize); 3],
     ) -> Result<Self> {
-        let sizes = config.plane_sizes()?;
+        let (sizes, plane_count) = config.with_plane_sizes(pack_plane_sizes)?;
+        let active = &sizes[..usize::from(plane_count)];
         let mut owned: [Vec<u16>; 3] = Default::default();
-        for (plane, ((samples, stride), size)) in planes.into_iter().zip(sizes.iter()).enumerate() {
+        for (plane, ((samples, stride), size)) in planes.into_iter().zip(active.iter()).enumerate()
+        {
             let (width, height) = (size.width(), size.height());
             if stride < width {
                 return Err(Error::InvalidStride {
@@ -120,6 +134,7 @@ impl SourceFrame {
             pts,
             bit_depth: config.bit_depth,
             sizes,
+            plane_count,
             planes: owned,
         })
     }
@@ -139,7 +154,7 @@ impl SourceFrame {
     /// Sizes of the Y, U and V planes; Y alone for monochrome.
     #[must_use]
     pub fn plane_sizes(&self) -> &[PlaneSize] {
-        &self.sizes
+        &self.sizes[..usize::from(self.plane_count)]
     }
 
     /// The Y, U and V planes, each packed with stride equal to its width.
@@ -154,7 +169,8 @@ impl SourceFrame {
         Self {
             pts: self.pts,
             bit_depth: self.bit_depth,
-            sizes: self.sizes.clone(),
+            sizes: self.sizes,
+            plane_count: self.plane_count,
             planes,
         }
     }
@@ -179,6 +195,8 @@ pub(crate) fn visible_planes(recon: &DecodedFrame<u16>) -> Result<[Vec<u16>; 3]>
     };
     for (out, id) in planes.iter_mut().zip(ids).take(count) {
         let plane = view.plane(id).ok_or(Error::ReconSizeMismatch)?;
+        let vis = plane.visible_size();
+        out.reserve_exact(vis.width() * vis.height());
         for row in plane.visible_rows() {
             out.extend_from_slice(row);
         }

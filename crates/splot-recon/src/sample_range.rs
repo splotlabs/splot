@@ -152,6 +152,25 @@ pub fn sum_samples_with<T: SummedSample>(
     splot_core::with_simd!(backend, simd => sum_lanes(simd, samples, every_second))
 }
 
+const EVEN_LANE_MASK: [u16; 16] = [
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+];
+
 #[inline]
 pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
     simd: S,
@@ -160,36 +179,26 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
 ) -> u32 {
     splot_core::in_scope!(simd, {
         let (chunks, rest) = samples.as_chunks::<16>();
-        let mask = u16x16::from_slice(
-            simd,
-            &core::array::from_fn::<u16, 16, _>(|lane| {
-                if every_second && lane % 2 == 1 {
-                    0
-                } else {
-                    u16::MAX
-                }
-            }),
-        );
-        let add = {
+        let mask = every_second.then(|| u16x16::from_slice(simd, &EVEN_LANE_MASK));
+        let pair_sum = {
             #[inline(always)]
-            |sum: fearless_simd::u32x8<S>, group: &[T; 16]| {
-                let (low, high) = simd.widen_u16x16(T::lanes(simd, group) & mask);
-                sum + low + high
+            |group: &[T; 16]| {
+                let lanes = match mask {
+                    Some(mask) => T::lanes(simd, group) & mask,
+                    None => T::lanes(simd, group),
+                };
+                let (low, high) = simd.widen_u16x16(lanes);
+                low + high
             }
         };
         let mut sum = chunks
             .iter()
-            .fold(fearless_simd::u32x8::splat(simd, 0), add);
+            .fold(fearless_simd::u32x8::splat(simd, 0), |acc, group| {
+                acc + pair_sum(group)
+            });
         if !rest.is_empty() {
-            let mut padded = [T::default(); 16];
-            let mut at = 0;
-            for width in [8, 4, 2, 1] {
-                if rest.len() - at >= width {
-                    padded[at..at + width].copy_from_slice(&rest[at..at + width]); // splot-copy-ok: zero-pad the last sample group
-                    at += width;
-                }
-            }
-            sum = add(sum, &padded);
+            let tail = pair_sum(&zero_padded_group::<T, 16>(rest));
+            sum = if chunks.is_empty() { tail } else { sum + tail };
         }
         simd.reduce_sum_u32x8(sum)
     })
@@ -275,6 +284,48 @@ mod tests {
                 assert!(!u16_samples_exceed(&samples, 1000));
                 samples[hot] = 1001;
                 assert!(u16_samples_exceed(&samples, 1000), "len {len} hot {hot}");
+            }
+        }
+    }
+
+    #[test]
+    fn sums_match_scalar_oracle_on_random_and_extreme_inputs() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u16 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+        let backend = crate::test_backend();
+        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
+            let cases: [Vec<u16>; 5] = [
+                vec![0; len],
+                vec![u16::MAX; len],
+                (0..len)
+                    .map(|i| if i & 1 == 0 { 0 } else { u16::MAX })
+                    .collect(),
+                (0..len)
+                    .map(|i| if i & 1 == 0 { u16::MAX } else { 0 })
+                    .collect(),
+                (0..len).map(|_| next_u16()).collect(),
+            ];
+            for wide in cases {
+                let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 8) as u8).collect();
+                let signed: Vec<i16> = wide.iter().map(|&v| (v >> 1) as i16).collect();
+                for every_second in [false, true] {
+                    let step = if every_second { 2 } else { 1 };
+                    let want_u16: u32 = wide.iter().step_by(step).map(|&v| u32::from(v)).sum();
+                    let want_u8: u32 = narrow.iter().step_by(step).map(|&v| u32::from(v)).sum();
+                    let want_i16: u32 = signed
+                        .iter()
+                        .step_by(step)
+                        .map(|&v| u32::from(v as u16))
+                        .sum();
+                    assert_eq!(sum_samples_with(backend, &wide, every_second), want_u16);
+                    assert_eq!(sum_samples_with(backend, &narrow, every_second), want_u8);
+                    assert_eq!(sum_samples_with(backend, &signed, every_second), want_i16);
+                }
             }
         }
     }

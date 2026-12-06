@@ -11,7 +11,8 @@ use super::*;
 ///
 /// Returns [`ReconError::CompoundBlendLengthMismatch`] when `pred0` and `pred1`
 /// have different lengths.
-pub fn blend_compound_average_weighted(
+#[cfg(test)]
+pub(crate) fn blend_compound_average_weighted(
     pred0: &[i32],
     pred1: &[i32],
     bit_depth: BitDepth,

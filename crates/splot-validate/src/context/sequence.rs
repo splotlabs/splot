@@ -16,18 +16,20 @@ pub(super) struct DistinctMlayerTracker {
     /// For each extended layer, the distinct `obu_mlayer_id` values counted in its
     /// current coded video sequence, and whether the § 6.4.1 exceedance has already
     /// been reported for that coded video sequence (emit once per CVS).
-    pub(super) per_xlayer: BTreeMap<ExtendedLayerId, DistinctMlayerState>,
+    pub(super) per_xlayer: [Option<DistinctMlayerState>; 32],
     /// Ids observed in the current TU. A CLK starts the new CVS at that TU
     /// (§ 7.3.6), so reset_cvs reattributes even ids observed before the CLK.
-    pub(super) per_xlayer_tu: BTreeMap<ExtendedLayerId, BTreeSet<EmbeddedLayerId>>,
+    pub(super) per_xlayer_tu: [MLayerSet; 32],
+    /// Extended layers with non-empty `per_xlayer_tu` entries in this TU.
+    pub(super) tu_xlayers: XLayerSet,
 }
 
 /// One extended layer's distinct-`obu_mlayer_id` count state within its current coded
 /// video sequence; see [`DistinctMlayerTracker`].
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct DistinctMlayerState {
     /// The distinct `obu_mlayer_id` values seen so far in this coded video sequence.
-    pub(super) seen: BTreeSet<EmbeddedLayerId>,
+    pub(super) seen: MLayerSet,
     /// First counted TU, used as the CvsTracker deferral baseline. A count confined
     /// to this TU emits eagerly; one spanning earlier TUs may cross a later CLK.
     pub(super) first_tu: Option<u64>,
@@ -43,27 +45,30 @@ impl DistinctMlayerTracker {
     /// reseeded count after the CLK resolves the correct sequence header; observe
     /// cannot re-yield ids already in the set.
     pub(super) fn reset_cvs(&mut self, xlayer: ExtendedLayerId, tu_index: u64) {
-        let prior_first_tu = self.per_xlayer.get(&xlayer).and_then(|s| s.first_tu);
-        let prior_reported = self.per_xlayer.get(&xlayer).is_some_and(|s| s.reported);
-        let tu_seen = self.per_xlayer_tu.get(&xlayer).cloned().unwrap_or_default();
+        let idx = usize::from(xlayer.get());
+        let prior_first_tu = self.per_xlayer[idx].and_then(|s| s.first_tu);
+        let prior_reported = self.per_xlayer[idx].is_some_and(|s| s.reported);
+        let tu_seen = self.per_xlayer_tu[idx];
         if tu_seen.is_empty() {
-            self.per_xlayer.remove(&xlayer);
+            self.per_xlayer[idx] = None;
             return;
         }
         let reported = prior_reported && prior_first_tu == Some(tu_index);
-        let state = DistinctMlayerState {
+        self.per_xlayer[idx] = Some(DistinctMlayerState {
             seen: tu_seen,
             first_tu: Some(tu_index),
             reported,
-        };
-        self.per_xlayer.insert(xlayer, state);
+        });
     }
 
     /// Clears the per-temporal-unit seen sets at a global `OBU_TEMPORAL_DELIMITER`
     /// (AV2 § 7.3.7), so the next temporal unit's re-attribution at a CLK
     /// ([`Self::reset_cvs`]) starts from an empty per-temporal-unit set.
     pub(super) fn advance_temporal_unit(&mut self) {
-        self.per_xlayer_tu.clear();
+        for xlayer in self.tu_xlayers.iter() {
+            self.per_xlayer_tu[usize::from(xlayer.get())] = MLayerSet::default();
+        }
+        self.tu_xlayers.clear();
     }
 
     /// Records an id in both TU and CVS sets. Returns (new count, first TU) only
@@ -75,8 +80,10 @@ impl DistinctMlayerTracker {
         mlayer: EmbeddedLayerId,
         tu_index: u64,
     ) -> Option<(usize, u64)> {
-        self.per_xlayer_tu.entry(xlayer).or_default().insert(mlayer);
-        let state = self.per_xlayer.entry(xlayer).or_default();
+        let idx = usize::from(xlayer.get());
+        self.tu_xlayers.insert(xlayer);
+        self.per_xlayer_tu[idx].insert(mlayer);
+        let state = self.per_xlayer[idx].get_or_insert_default();
         if state.reported {
             return None;
         }
@@ -91,13 +98,15 @@ impl DistinctMlayerTracker {
     /// Marks `xlayer`'s current coded video sequence as having reported the § 6.4.1
     /// exceedance, suppressing further reports until the next CVS reset.
     pub(super) fn mark_reported(&mut self, xlayer: ExtendedLayerId) {
-        self.per_xlayer.entry(xlayer).or_default().reported = true;
+        self.per_xlayer[usize::from(xlayer.get())]
+            .get_or_insert_default()
+            .reported = true;
     }
 
     /// Unreported count and first TU for activation-time checking. Unlike observe,
     /// this surfaces ids accumulated before a sequence header became active.
     pub(super) fn current_count(&self, xlayer: ExtendedLayerId) -> Option<(usize, u64)> {
-        let state = self.per_xlayer.get(&xlayer)?;
+        let state = self.per_xlayer[usize::from(xlayer.get())].as_ref()?;
         if state.reported {
             return None;
         }
@@ -116,7 +125,7 @@ impl ValidatorContext {
         &self,
         xlayer: ExtendedLayerId,
     ) -> Option<(SequenceHeaderId, SequenceHeaderGeneral)> {
-        let id = *self.active_sequence_by_xlayer.get(&xlayer)?;
+        let id = self.active_sequence_by_xlayer[usize::from(xlayer.get())]?;
         let header = self.hls.sequence_header(xlayer, id)?;
         Some((id, header.general))
     }
@@ -124,19 +133,19 @@ impl ValidatorContext {
     /// Confirmed layers activated at or after the current CMVS start, or empty
     /// outside a CMVS. Old active non-monotonic headers must not constrain a later
     /// CMVS's MSDO/global LCR (§ 6.6 / § 6.8.2).
-    pub(super) fn frame_confirmed_xlayers_in_current_cmvs(&self) -> Vec<ExtendedLayerId> {
+    pub(super) fn frame_confirmed_xlayers_in_current_cmvs(&self) -> XLayerSet {
         let Some(cmvs_start) = self.cmvs.current_cmvs_start_tu_index() else {
-            return Vec::new();
+            return XLayerSet::default();
         };
-        self.frame_confirmed_xlayers
-            .iter()
-            .copied()
-            .filter(|xlayer| {
-                self.frame_confirmed_activation_tu
-                    .get(xlayer)
-                    .is_some_and(|&tu| tu >= cmvs_start)
-            })
-            .collect()
+        let mut result = XLayerSet::default();
+        for xlayer in self.frame_confirmed_xlayers.iter() {
+            if self.frame_confirmed_activation_tu[usize::from(xlayer.get())]
+                .is_some_and(|tu| tu >= cmvs_start)
+            {
+                result.insert(xlayer);
+            }
+        }
+        result
     }
 
     /// The activated sequence header usable for the § 6.10.7 / § 6.8.9 agreement
@@ -153,7 +162,7 @@ impl ValidatorContext {
         xlayer: ExtendedLayerId,
     ) -> Option<(SequenceHeaderId, SequenceHeaderGeneral)> {
         let resolved = self.active_general_for(xlayer)?;
-        if self.frame_confirmed_xlayers.contains(&xlayer)
+        if self.frame_confirmed_xlayers.contains(xlayer)
             || self
                 .hls
                 .layer(xlayer)
@@ -172,7 +181,7 @@ impl ValidatorContext {
         &self,
         xlayer: ExtendedLayerId,
     ) -> Option<(SequenceHeaderId, SequenceHeaderGeneral)> {
-        if !self.frame_confirmed_xlayers.contains(&xlayer) {
+        if !self.frame_confirmed_xlayers.contains(xlayer) {
             return None;
         }
         self.active_general_for(xlayer)
@@ -227,23 +236,10 @@ impl ValidatorContext {
     pub(super) fn observe_sequence_header(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        sequence_header: SequenceHeader,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let Ok(sequence_header) = parse_sequence_header(&mut reader) else {
-            return;
-        };
-        if sequence_header.is_fully_parsed()
-            && finish_obu_payload(
-                &mut reader,
-                obu.payload,
-                obu.header.obu_type.is_extensible_obu(),
-            )
-            .is_err()
-        {
-            return;
-        }
         let general = sequence_header.general;
 
         if !sequence_header_can_activate(obu) {
@@ -299,9 +295,7 @@ impl ValidatorContext {
             offset: Some(obu.offset),
             fingerprint,
         }));
-        self.active_sequence_by_xlayer
-            .entry(xlayer)
-            .or_insert(seq_header_id);
+        self.active_sequence_by_xlayer[usize::from(xlayer.get())].get_or_insert(seq_header_id);
 
         self.snapshot_lcr_association(xlayer, seq_header_id, new_general.seq_lcr_id.get());
 
@@ -316,7 +310,7 @@ impl ValidatorContext {
                 .retain(|key| key.sequence() != (xlayer, seq_header_id));
         }
         let external_hls_suppresses = external_declares_sequence_header(options);
-        if self.active_sequence_by_xlayer.get(&xlayer) == Some(&seq_header_id) {
+        if self.active_sequence_by_xlayer[usize::from(xlayer.get())] == Some(seq_header_id) {
             self.on_sequence_activation(xlayer, obu.offset, options, report);
             self.check_monotonic_output_order_agreement(xlayer, obu.offset, options, report);
             if !external_hls_suppresses {
@@ -340,9 +334,8 @@ impl ValidatorContext {
             return;
         }
 
-        let Some(seq_header_id) = self
-            .active_sequence_by_xlayer
-            .get(&obu.header.extended_layer_id)
+        let Some(seq_header_id) =
+            self.active_sequence_by_xlayer[usize::from(obu.header.extended_layer_id.get())]
         else {
             report.push(sequence_state_error(
                 "sequence-state/no-active-sequence-header",
@@ -360,7 +353,7 @@ impl ValidatorContext {
 
         let Some(sequence_header) = self
             .hls
-            .sequence_header(obu.header.extended_layer_id, *seq_header_id)
+            .sequence_header(obu.header.extended_layer_id, seq_header_id)
         else {
             report.push(sequence_state_error(
                 "sequence-state/unknown-sequence-header-id",
@@ -376,14 +369,12 @@ impl ValidatorContext {
             return;
         };
 
-        let (max_tlayer_id, max_mlayer_id) = self
-            .frame_confirmed_activated_limits
-            .get(&obu.header.extended_layer_id)
-            .copied()
-            .unwrap_or((
-                sequence_header.general.max_tlayer_id,
-                sequence_header.general.max_mlayer_id,
-            ));
+        let (max_tlayer_id, max_mlayer_id) = self.frame_confirmed_activated_limits
+            [usize::from(obu.header.extended_layer_id.get())]
+        .unwrap_or((
+            sequence_header.general.max_tlayer_id,
+            sequence_header.general.max_mlayer_id,
+        ));
 
         if obu.header.temporal_layer_id > max_tlayer_id {
             report.push(sequence_state_error(

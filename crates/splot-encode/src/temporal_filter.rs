@@ -230,13 +230,13 @@ fn filter(
 type PlaneRef<'a> = (&'a [u16], usize, usize);
 
 /// The planes of `frame` with their sizes.
-fn planes(frame: &SourceFrame) -> Vec<PlaneRef<'_>> {
-    frame
-        .plane_sizes()
-        .iter()
-        .zip(frame.planes())
-        .map(|(size, samples)| (samples.as_slice(), size.width(), size.height()))
-        .collect()
+fn plane_ref(frame: &SourceFrame, plane: usize) -> PlaneRef<'_> {
+    let size = frame.plane_sizes()[plane];
+    (
+        frame.planes()[plane].as_slice(),
+        size.width(),
+        size.height(),
+    )
 }
 
 /// Writes the filtered rows of block row `by` of each plane into `out`;
@@ -249,19 +249,19 @@ fn filter_row(
     by: usize,
     out: &mut [&mut [u16]; 3],
 ) -> u64 {
-    let centre_planes = planes(centre);
-    let neighbour_planes: Vec<_> = neighbours.iter().map(|n| planes(n.frame)).collect();
+    let plane_count = centre.plane_sizes().len();
     let shift = 2 * u32::from(centre.bit_depth().bits() - 8);
-    let cols = centre_planes[0].1.div_ceil(SB);
+    let cols = centre.plane_sizes()[0].width().div_ceil(SB);
     let (mut own, mut pred) = (vec![0u16; SB * SB], vec![0u16; SB * SB]);
     let mut accum = vec![0u32; SB * SB];
     let mut weights = vec![[0u32; QUADRANTS]; neighbours.len()];
+    let mut vectors = vec![[None; QUADRANTS]; neighbours.len()];
     for bx in 0..cols {
-        let vectors: Vec<_> = neighbours
-            .iter()
-            .map(|n| quadrant_vectors(&n.motion, (bx, by)))
-            .collect();
-        for (p, &(samples, width, height)) in centre_planes.iter().enumerate() {
+        for (slot, neighbour) in vectors.iter_mut().zip(neighbours) {
+            *slot = quadrant_vectors(&neighbour.motion, (bx, by));
+        }
+        for p in 0..plane_count {
+            let (samples, width, height) = plane_ref(centre, p);
             let (sx, sy) = if p == 0 {
                 (0, 0)
             } else {
@@ -275,6 +275,7 @@ fn filter_row(
             kernels().tf_accumulate(&own[..bw * bh], MAX_WEIGHT, &mut accum);
             let mut counts = [MAX_WEIGHT; QUADRANTS];
             for (n, vectors) in vectors.iter().enumerate() {
+                let neighbour_plane = plane_ref(neighbours[n].frame, p);
                 for (q, vector) in vectors.iter().enumerate() {
                     let mv = vector.map_or([0, 0], |(mv, _)| mv);
                     let round = |v: i16, s: u8| (isize::from(v) + isize::from(s)) >> s;
@@ -284,13 +285,7 @@ fn filter_row(
                         at.1 + (qy as isize) + round(mv[1], sy),
                     );
                     let start = qy * bw + qx;
-                    fetch_rows(
-                        neighbour_planes[n][p],
-                        origin,
-                        (qw, qh),
-                        bw,
-                        &mut pred[start..],
-                    );
+                    fetch_rows(neighbour_plane, origin, (qw, qh), bw, &mut pred[start..]);
                 }
                 if p == 0 {
                     weights[n] = quadrant_weights(&own, &pred, vectors, decay, shift);
@@ -318,7 +313,7 @@ fn filter_row(
             }
         }
     }
-    let (luma, width, _) = centre_planes[0];
+    let (luma, width, _) = plane_ref(centre, 0);
     let sse = out[0]
         .chunks(width)
         .enumerate()

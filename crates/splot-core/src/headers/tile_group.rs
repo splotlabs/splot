@@ -805,14 +805,14 @@ impl RecordedFrameHeaderBits {
         }
         let byte_len = num_frame_header_bits.div_ceil(8);
         let byte_len = usize::try_from(byte_len).unwrap_or(usize::MAX);
-        let mut bits = vec![0u8; byte_len];
-        for i in 0..num_frame_header_bits {
-            let bit = reader.read_bit()?;
-            if bit != 0 {
-                let byte = (i / 8) as usize;
-                let shift = 7 - (i % 8) as u32;
-                bits[byte] |= 1u8 << shift;
-            }
+        let mut bits = Vec::with_capacity(byte_len);
+        let full_bytes = num_frame_header_bits / 8;
+        for _ in 0..full_bytes {
+            bits.push(reader.read_bits(8)? as u8);
+        }
+        let rem = (num_frame_header_bits % 8) as u32;
+        if rem != 0 {
+            bits.push((reader.read_bits(rem)? << (8 - rem)) as u8);
         }
         Ok(Self {
             num_frame_header_bits,
@@ -837,6 +837,24 @@ impl RecordedFrameHeaderBits {
         let byte = (index / 8) as usize;
         let shift = 7 - (index % 8) as u32;
         self.bits.get(byte).map(|b| (b >> shift) & 1 != 0)
+    }
+
+    /// Writes all recorded header bits MSB-first into `writer`.
+    pub(crate) fn write_to(
+        &self,
+        writer: &mut crate::write::BitWriter,
+    ) -> crate::write::WriteResult<()> {
+        let full_bytes = (self.num_frame_header_bits / 8) as usize;
+        let rem_bits = (self.num_frame_header_bits % 8) as u32;
+        if let Some(prefix) = self.bits.get(..full_bytes) {
+            writer.write_le(prefix)?;
+        }
+        if rem_bits != 0
+            && let Some(&last) = self.bits.get(full_bytes)
+        {
+            writer.write_bits(u32::from(last >> (8 - rem_bits)), rem_bits)?;
+        }
+        Ok(())
     }
 }
 
@@ -904,6 +922,22 @@ pub fn parse_frame_header_copy(
 ) -> FrameHeaderCopyOutcome {
     let total = recorded.num_frame_header_bits();
     let mut index = 0u64;
+    let full_bytes = (total / 8) as usize;
+    for &expected_byte in recorded.bits.iter().take(full_bytes) {
+        if reader.remaining_bits() < 8 {
+            break;
+        }
+        let Ok(actual_byte) = reader.read_bits(8) else {
+            break;
+        };
+        let diff = (actual_byte as u8) ^ expected_byte;
+        if diff != 0 {
+            return FrameHeaderCopyOutcome::Mismatch {
+                mismatch_bit: index + u64::from(diff.leading_zeros()),
+            };
+        }
+        index += 8;
+    }
     while index < total {
         let Ok(actual) = reader.read_bit() else {
             return FrameHeaderCopyOutcome::Truncated {

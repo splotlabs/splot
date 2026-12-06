@@ -270,29 +270,31 @@ fn write_scaling_points(
         return Ok(());
     }
 
-    let mut increments: Vec<u32> = Vec::with_capacity(points.len());
     let mut prev = 0u32;
+    let mut max_increment = 0u32;
+    let mut max_scaling = 0u32;
     for point in points {
         let increment = point
             .value
             .checked_sub(prev)
             .ok_or_else(|| non_canonical("non_monotonic_points"))?;
-        increments.push(increment);
+        max_increment = max_increment.max(increment);
+        max_scaling = max_scaling.max(point.scaling);
         prev = point.value;
     }
 
-    let max_increment = increments.iter().copied().max().unwrap_or(0);
     let bits_incr = minimal_width(max_increment, INCR_WIDTH_MIN, INCR_WIDTH_MAX)
         .ok_or_else(|| non_canonical("point_increment_width"))?;
-    let max_scaling = points.iter().map(|p| p.scaling).max().unwrap_or(0);
     let bits_scal = minimal_width(max_scaling, SCAL_WIDTH_MIN, SCAL_WIDTH_MAX)
         .ok_or_else(|| non_canonical("point_scaling_width"))?;
 
     scratch.write_bits(bits_incr - 1, POINT_INCR_BITS_MINUS_1_BITS)?;
     scratch.write_bits(bits_scal - 5, F2)?;
-    for (increment, point) in increments.iter().zip(points) {
-        scratch.write_bits(*increment, bits_incr)?;
+    let mut prev = 0u32;
+    for point in points {
+        scratch.write_bits(point.value - prev, bits_incr)?;
         scratch.write_bits(point.scaling, bits_scal)?;
+        prev = point.value;
     }
     Ok(())
 }

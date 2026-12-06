@@ -38,26 +38,26 @@ impl GopPlanner {
     /// Emits any deferred show-existing output, closing an open temporal unit
     /// or opening a standalone one.
     pub(super) fn flush_pending_sef(&mut self, steps: &mut Vec<GopStep>) {
-        if let Some(sef) = self.pending_sef.take() {
-            if let Some(held) = self.slots[sef.slot as usize].as_mut() {
-                held.awaiting_show = false;
-            }
-            steps.push(GopStep::ShowExisting {
-                slot: sef.slot,
-                display_index: sef.display_index,
-                order_hint: sef.order_hint,
-                leading: sef.leading,
-                opens_temporal_unit: self.after_output,
-            });
-            self.after_output = true;
+        if let Some(step) = self.finish() {
+            steps.push(step);
         }
     }
 
     /// Flushes any deferred show-existing output at the end of the stream.
     pub(crate) fn finish(&mut self) -> Option<GopStep> {
-        let mut steps = Vec::new();
-        self.flush_pending_sef(&mut steps);
-        steps.pop()
+        let sef = self.pending_sef.take()?;
+        if let Some(held) = self.slots[sef.slot as usize].as_mut() {
+            held.awaiting_show = false;
+        }
+        let opens_temporal_unit = self.after_output;
+        self.after_output = true;
+        Some(GopStep::ShowExisting {
+            slot: sef.slot,
+            display_index: sef.display_index,
+            order_hint: sef.order_hint,
+            leading: sef.leading,
+            opens_temporal_unit,
+        })
     }
 
     /// Hidden frames the next mini-GOP will code before flushing an active

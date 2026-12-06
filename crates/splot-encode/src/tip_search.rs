@@ -64,13 +64,12 @@ impl TrialCoder<'_, '_> {
         for step in STEPS.into_iter().filter(|&step| step >= step_min) {
             for _ in 0..MOVES {
                 let mut moved = false;
-                let candidates = core::iter::once((0, 0))
-                    .chain(crate::motion_search::NEIGHBOURS)
-                    .map(|(dr, dc)| MotionVector {
-                        row: center.row + dr * step,
-                        col: center.col + dc * step,
-                    });
-                for mv in candidates.collect::<Vec<_>>() {
+                let step_center = center;
+                for (dr, dc) in core::iter::once((0, 0)).chain(crate::motion_search::NEIGHBOURS) {
+                    let mv = MotionVector {
+                        row: step_center.row + dr * step,
+                        col: step_center.col + dc * step,
+                    };
                     let new = InterPrediction::Single(modes(InterMode::New, 0, mv));
                     let Some(InterPrediction::Single(coded)) =
                         codable(snap_prediction(self.syntax, leaf, new))?

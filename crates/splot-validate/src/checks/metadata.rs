@@ -7,50 +7,24 @@
 //! context. Metadata persistence, cancellation, and applicability are decoder state.
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::bitio::BitReader;
+use splot_core::error::Error;
 use splot_core::headers::metadata::{
-    MetadataGroupUnit, MetadataPayload, MetadataType, MetadataUnit, parse_metadata_group,
-    parse_metadata_short,
+    MetadataGroupObu, MetadataGroupUnit, MetadataPayload, MetadataShortObu, MetadataType,
+    MetadataUnit,
 };
-use splot_core::types::ObuType;
 
-use super::{
-    Check, finish_payload_or_emit, payload_parse_error_diagnostic, syntax_error_diagnostic,
-};
+use super::{emit_tail_error, payload_parse_error_diagnostic, syntax_error_diagnostic};
 use crate::diagnostic::{Diagnostic, ValidationReport};
-
-/// Metadata OBU syntax: full `metadata_short_obu()` / `metadata_group_obu()` parse and
-/// the locally-decidable § 6.16 conformance diagnostics (AV2 § 5.17 / § 6.16). The
-/// stateful HDR, scan-type, and timecode consistency checks live in the validator
-/// context. § 6.16.3 persistence, cancellation, and layer applicability are owned by
-/// the decoder's output-effects state. Decoded-frame-hash verification (§ 6.16.13)
-/// remains decoder-output dependent.
-pub(super) struct MetadataSyntax;
-
-impl Check for MetadataSyntax {
-    fn id(&self) -> &'static str {
-        "metadata/syntax"
-    }
-
-    fn spec_section(&self) -> Option<&'static str> {
-        Some("5.17")
-    }
-
-    fn run(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        match obu.header.obu_type {
-            ObuType::MetadataShort => check_metadata_short(obu, report),
-            ObuType::MetadataGroup => check_metadata_group(obu, report),
-            _ => {}
-        }
-    }
-}
 
 /// Validates `metadata_short_obu()` (AV2 § 5.17.2 / § 6.16.2) and emits the local
 /// diagnostics, then the payload tail.
-fn check_metadata_short(obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    match parse_metadata_short(&mut reader, obu.payload.len()) {
-        Ok(metadata) => {
+pub(super) fn check_metadata_short(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<(Box<MetadataShortObu>, Result<(), Error>), Error>,
+    report: &mut ValidationReport,
+) {
+    match result {
+        Ok((metadata, tail)) => {
             if metadata.muh_layer_idc >= 3 {
                 report.push(
                     Diagnostic::error(
@@ -81,29 +55,32 @@ fn check_metadata_short(obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
             if let Some(unit) = &metadata.unit {
                 check_metadata_unit_payload(unit, obu, report);
             }
-            finish_payload_or_emit(&mut reader, obu.payload, false, report);
+            emit_tail_error(tail, report);
         }
         Err(error) => report.push(
-            syntax_error_diagnostic(&error)
-                .unwrap_or_else(|| payload_parse_error_diagnostic(&error, "5.17.2")),
+            syntax_error_diagnostic(error)
+                .unwrap_or_else(|| payload_parse_error_diagnostic(error, "5.17.2")),
         ),
     }
 }
 
 /// Validates `metadata_group_obu()` (AV2 § 5.17.3 / § 6.16.3) and emits the local
 /// per-unit diagnostics, then the payload tail.
-fn check_metadata_group(obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    match parse_metadata_group(&mut reader, obu.header.extended_layer_id) {
-        Ok(group) => {
+pub(super) fn check_metadata_group(
+    obu: &ObuEnvelope<'_>,
+    result: &Result<(Box<MetadataGroupObu>, Result<(), Error>), Error>,
+    report: &mut ValidationReport,
+) {
+    match result {
+        Ok((group, tail)) => {
             for unit in &group.units {
                 check_metadata_group_unit(unit, obu, report);
             }
-            finish_payload_or_emit(&mut reader, obu.payload, false, report);
+            emit_tail_error(tail, report);
         }
         Err(error) => report.push(
-            syntax_error_diagnostic(&error)
-                .unwrap_or_else(|| payload_parse_error_diagnostic(&error, "5.17.3")),
+            syntax_error_diagnostic(error)
+                .unwrap_or_else(|| payload_parse_error_diagnostic(error, "5.17.3")),
         ),
     }
 }
