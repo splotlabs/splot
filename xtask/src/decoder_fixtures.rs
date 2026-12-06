@@ -15,8 +15,8 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::git_util::sha256_hex;
 use crate::util::load_toml;
+use crate::util::sha256_hex;
 
 const MANIFEST: &str = "tests/conformance/decoder-oracle.toml";
 const TAXONOMY: &str = "tests/conformance/decoder-oracle-coverage.toml";

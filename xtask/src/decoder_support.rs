@@ -9,7 +9,7 @@
 //! The matrix records local reference evidence as portable metadata only. This
 //! module never probes for, locates, or invokes AVM, dav2d, or any other decoder.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,10 @@ use serde::Deserialize;
 
 #[cfg(test)]
 use crate::util::temp_root;
-use crate::util::{is_valid_feature_id, is_windows_absolute_path, tokenized};
+use crate::util::{
+    count_by, is_valid_feature_id, is_windows_absolute_path, load_toml, md_escape,
+    md_list_cell as list_cell, tokenized,
+};
 
 /// Repo-relative path of the canonical decoder support matrix.
 const MATRIX_PATH: &str = "docs/DECODER-SUPPORT-MATRIX.toml";
@@ -147,12 +150,10 @@ struct CheckedRow {
 }
 
 fn load_matrix(root: &Path) -> Result<Matrix> {
-    let path = root.join(MATRIX_PATH);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    parse_matrix(&text)
+    load_toml(&root.join(MATRIX_PATH))
 }
 
+#[cfg(test)]
 fn parse_matrix(text: &str) -> Result<Matrix> {
     toml::from_str::<Matrix>(text).context("failed to parse the decoder support matrix")
 }
@@ -536,7 +537,7 @@ fn render_markdown(matrix: &CheckedMatrix) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Status | Rows |");
     let _ = writeln!(out, "|---|---:|");
-    let counts = counts_by_status(&matrix.rows);
+    let counts = count_by(&matrix.rows, |row| row.status.as_str());
     for status in STATUSES {
         let _ = writeln!(out, "| `{status}` | {} |", counts.get(status).unwrap_or(&0));
     }
@@ -546,8 +547,8 @@ fn render_markdown(matrix: &CheckedMatrix) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Tier | Rows |");
     let _ = writeln!(out, "|---|---:|");
-    for (tier, count) in counts_by_tier(&matrix.rows) {
-        let _ = writeln!(out, "| `{}` | {count} |", md_escape(&tier));
+    for (tier, count) in count_by(&matrix.rows, |row| row.tier.as_str()) {
+        let _ = writeln!(out, "| `{}` | {count} |", md_escape(tier));
     }
     let _ = writeln!(out);
 
@@ -578,22 +579,6 @@ fn render_markdown(matrix: &CheckedMatrix) -> String {
     out
 }
 
-fn counts_by_status(rows: &[CheckedRow]) -> BTreeMap<&str, usize> {
-    let mut counts = BTreeMap::new();
-    for row in rows {
-        *counts.entry(row.status.as_str()).or_insert(0) += 1;
-    }
-    counts
-}
-
-fn counts_by_tier(rows: &[CheckedRow]) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    for row in rows {
-        *counts.entry(row.tier.clone()).or_insert(0) += 1;
-    }
-    counts
-}
-
 fn tests_and_fixtures(row: &CheckedRow) -> Vec<String> {
     row.tests
         .iter()
@@ -606,27 +591,12 @@ fn tests_and_fixtures(row: &CheckedRow) -> Vec<String> {
         .collect()
 }
 
-fn list_cell(values: &[String]) -> String {
-    if values.is_empty() {
-        return "none".to_owned();
-    }
-    values
-        .iter()
-        .map(|value| md_escape(value))
-        .collect::<Vec<_>>()
-        .join("<br>")
-}
-
 fn optional_code_cell(value: &str) -> String {
     if value.is_empty() {
         "none".to_owned()
     } else {
         format!("`{}`", md_escape(value))
     }
-}
-
-fn md_escape(cell: &str) -> String {
-    cell.replace('|', "\\|")
 }
 
 fn mentions_external_decoder(value: &str) -> bool {

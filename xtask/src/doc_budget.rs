@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::feature_status::display_path;
-use crate::git_util::run_git;
+use crate::util::run_git;
 
 const BUDGET_PATH: &str = "tools/docs/budget.toml";
 

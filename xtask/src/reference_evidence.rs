@@ -14,8 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::git_util::{run_git, sha256_hex};
 use crate::util::{is_windows_absolute_path, tokenized};
+use crate::util::{run_git, sha256_hex};
 
 pub(crate) const MANIFEST_PATH: &str = "docs/LOCAL-REFERENCE-EVIDENCE.toml";
 pub(crate) const MANIFEST_POINTER_PREFIX: &str = "docs/LOCAL-REFERENCE-EVIDENCE.toml::";
