@@ -85,12 +85,12 @@ impl PartitionContextInput {
             b_size,
             plane_start: plane_start as u8,
             left: [
-                neighbour("LeftMiSizes", left, plane_start, r)?,
-                neighbour("LeftMiSizes", left, plane_start, r + half_h)?,
+                neighbour(false, left, plane_start, r)?,
+                neighbour(false, left, plane_start, r + half_h)?,
             ],
             above: [
-                neighbour("AboveMiSizes", above, plane_start, c)?,
-                neighbour("AboveMiSizes", above, plane_start, c + half_w)?,
+                neighbour(true, above, plane_start, c)?,
+                neighbour(true, above, plane_start, c + half_w)?,
             ],
         })
     }
@@ -220,15 +220,14 @@ impl SquareSplitContextInput {
 #[cfg(test)]
 fn checked_block_size(b_size: usize) -> Result<BlockSize, TileCdfError> {
     BlockSize::new(b_size).map_err(|_| TileCdfError::BlockSizeOutOfRange {
-        table: "bSize",
-        b_size,
-        max_exclusive: BLOCK_SIZES,
+        b_size: u32::try_from(b_size).unwrap_or(u32::MAX),
+        max_exclusive: BLOCK_SIZES as u32,
     })
 }
 
 #[cfg(test)]
 fn neighbour(
-    array: &'static str,
+    is_above: bool,
     line: &[u8],
     plane_start: usize,
     index: usize,
@@ -236,10 +235,10 @@ fn neighbour(
     line.get(index)
         .copied()
         .ok_or(TileCdfError::PartitionNeighborOutOfRange {
-            array,
-            plane_start,
-            index,
-            len: line.len(),
+            is_above,
+            plane_start: u8::try_from(plane_start).unwrap_or(u8::MAX),
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+            len: u32::try_from(line.len()).unwrap_or(u32::MAX),
         })
 }
 

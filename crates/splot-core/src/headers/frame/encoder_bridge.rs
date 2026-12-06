@@ -4,21 +4,17 @@
 //! Parse-backed `OBU_BRIDGE_FRAME` header builder and OBU serializer
 //! (AV2 § 5.18.2, § 5.18.4.2, § 5.18.7.3, § 6.17.2).
 
-use crate::bitio::BitReader;
 use crate::headers::frame::encoder_inter_stream::{
-    EncodedFrameHeader, ObuLayerScope, encode_header_only_obu, ref_scale_valid,
-    write_refresh_frame_flags,
+    EncodedFrameHeader, ObuLayerScope, encode_recorded_header_obu, parse_encoded_header_in_layers,
+    ref_scale_valid, write_refresh_frame_flags,
 };
 use crate::headers::frame::encoder_stream::{FrameFilmGrain, write_film_grain_config};
 use crate::headers::frame::inter::ref_dims;
 use crate::headers::frame::size::ceil_log2;
 use crate::headers::frame::{
     CoreSeqView, EncoderHeaderError, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
-    init_core_from_prefix, parse_core_body_in_layers, parse_frame_header_prefix,
 };
 use crate::headers::sequence::MAX_REF_FRAMES;
-use crate::headers::tile_group::RecordedFrameHeaderBits;
-use crate::span::ByteOffset;
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use crate::write::{BitWriter, WriteError};
 
@@ -171,42 +167,26 @@ pub fn build_bridge_frame_header(
     w.write_trailing_bits(8 - bit_len % 8)?;
     let bytes = w.into_bytes();
 
-    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-    let prefix = parse_frame_header_prefix(&mut reader, ObuType::BridgeFrame, Some(true))?;
-    let mut core = init_core_from_prefix(&prefix, ObuType::BridgeFrame, true);
-    parse_core_body_in_layers(
-        &mut reader,
-        &mut core,
+    parse_encoded_header_in_layers(
         seq,
-        None,
         refs,
-        params.layers.mlayer,
-        params.layers.tlayer,
-    )?;
-    core.consumed_bits = reader.consumed_bits();
-
-    let complete = core.status == FrameHeaderParseStatus::InterHeaderComplete
-        && core.is_bridge
-        && core.consumed_bits == bit_len
-        && core.frame_size == Some(size)
-        && core.refresh_frame_flags == Some(expected_refresh)
-        && core.tile_info.as_ref().is_some_and(|info| {
-            info.tile_params
-                .as_ref()
-                .is_some_and(|params| params.uniform_spacing)
-        });
-    if !complete {
-        return Err(EncoderHeaderError::Incomplete);
-    }
-
-    let bits = RecordedFrameHeaderBits::from_parsed_prefix(bytes, core.consumed_bits);
-    Ok(EncodedFrameHeader {
-        core,
-        bits,
-        tlayer: params.layers.tlayer,
-        mlayer: params.layers.mlayer,
-        xlayer: params.layers.xlayer,
-    })
+        params.layers,
+        false,
+        ObuType::BridgeFrame,
+        bytes,
+        |core| {
+            core.status == FrameHeaderParseStatus::InterHeaderComplete
+                && core.is_bridge
+                && core.consumed_bits == bit_len
+                && core.frame_size == Some(size)
+                && core.refresh_frame_flags == Some(expected_refresh)
+                && core.tile_info.as_ref().is_some_and(|info| {
+                    info.tile_params
+                        .as_ref()
+                        .is_some_and(|params| params.uniform_spacing)
+                })
+        },
+    )
 }
 
 /// Serializes an `OBU_BRIDGE_FRAME` from `header`: the recorded header bits and
@@ -221,7 +201,7 @@ pub fn encode_bridge_frame_obu(header: &EncodedFrameHeader) -> Result<Vec<u8>, E
     if header.core.obu_type != ObuType::BridgeFrame || !header.core.is_bridge {
         return Err(unsupported("header is not an OBU_BRIDGE_FRAME"));
     }
-    encode_header_only_obu(header)
+    encode_recorded_header_obu(header, false)
 }
 
 fn unsupported(what: &'static str) -> EncoderHeaderError {

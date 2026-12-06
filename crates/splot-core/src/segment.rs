@@ -92,23 +92,6 @@ pub fn parse_seg_info(reader: &mut BitReader<'_>, num_segments: u8) -> Result<Se
     parse_seg_info_with_reader(&mut sr, num_segments)
 }
 
-/// Parses `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9) while reporting syntax
-/// fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns descriptor errors or
-/// [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// mid-field.
-pub fn parse_seg_info_observed(
-    reader: &mut BitReader<'_>,
-    num_segments: u8,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<SegmentInfo> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_seg_info_with_reader(&mut sr, num_segments)
-}
-
 pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     num_segments: u8,

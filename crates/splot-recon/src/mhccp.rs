@@ -622,13 +622,9 @@ impl PredictedSample for u16 {
 #[inline]
 fn lanes8<L: WideLanes>(samples: &[L], start: usize) -> [L; 8] {
     let rest = samples.get(start..).unwrap_or_default();
-    rest.first_chunk::<8>().copied().unwrap_or_else(|| {
-        let mut lanes = [L::default(); 8];
-        for (lane, &sample) in lanes.iter_mut().zip(rest) {
-            *lane = sample;
-        }
-        lanes
-    })
+    rest.first_chunk::<8>()
+        .copied()
+        .unwrap_or_else(|| crate::sample_range::zero_padded_group::<L, 8>(rest))
 }
 
 /// A 16-bit lane type the MHCCP sums widen to `i32` lanes.

@@ -23,7 +23,8 @@ use super::super::block_read::{read_row, row_at};
 use super::super::cdf_store_valid;
 use super::super::util::checked_context;
 use super::super::{
-    CDF_ROW_LEN, TileCdfArray, TileCdfError, avg_cdf_store, blend_cdf_store, scale_cdf_store,
+    CDF_ROW_LEN, CdfSelectorAxis, TileCdfArray, TileCdfError, avg_cdf_store, blend_cdf_store,
+    scale_cdf_store,
 };
 
 const MV_CONTEXTS: usize = 2;
@@ -135,7 +136,7 @@ impl MvCdfRows {
             MvCdfSelector::JointShellSet { mv_ctx } => checked_cdf_row_mut(
                 self.joint_shell_set(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 TileCdfArray::JointShell6Class,
             ),
             MvCdfSelector::JointShellClass {
@@ -146,7 +147,7 @@ impl MvCdfRows {
             MvCdfSelector::JointShellLastTwo { mv_ctx } => checked_cdf_row_mut(
                 self.joint_shell_last_two(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 TileCdfArray::JointShell6Class,
             ),
             MvCdfSelector::ShellOffsetLowClass {
@@ -155,45 +156,48 @@ impl MvCdfRows {
             } => checked_cdf_bank_row_mut(
                 self.shell_offset_low_class(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 shell_class,
-                "shell_class",
+                CdfSelectorAxis::ShellClass,
                 TileCdfArray::ShellOffsetLowClass,
             ),
             MvCdfSelector::ShellOffsetClass2 { mv_ctx } => checked_cdf_row_mut(
                 self.shell_offset_class2(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 TileCdfArray::ShellOffsetLowClass,
             ),
             MvCdfSelector::ShellOffsetOtherClass { mv_ctx, i } => checked_cdf_bank_row_mut(
                 self.shell_offset_other_class(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 i,
-                "i",
+                CdfSelectorAxis::I,
                 TileCdfArray::ShellOffsetOtherClass,
             ),
             MvCdfSelector::ColMvGreater { mv_ctx, i } => checked_cdf_bank_row_mut(
                 self.col_mv_greater(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 i,
-                "i",
+                CdfSelectorAxis::I,
                 TileCdfArray::ColMvGreater,
             ),
             MvCdfSelector::ColMvIndex { mv_ctx, ctx } => checked_cdf_bank_row_mut(
                 self.col_mv_index(),
                 mv_ctx,
-                "mv_ctx",
+                CdfSelectorAxis::MvCtx,
                 ctx,
-                "ctx",
+                CdfSelectorAxis::Ctx,
                 TileCdfArray::ColMvIndex,
             ),
             MvCdfSelector::AmvdJoint => Ok(self.amvd_joint()[0].as_mut_slice()),
-            MvCdfSelector::AmvdIndex { comp } => {
-                checked_cdf_row_mut(self.amvd_index(), comp, "comp", TileCdfArray::AmvdIndex)
-            }
+            MvCdfSelector::AmvdIndex { comp } => checked_cdf_row_mut(
+                self.amvd_index(),
+                comp,
+                CdfSelectorAxis::Comp,
+                TileCdfArray::AmvdIndex,
+            ),
         }
     }
 
@@ -314,10 +318,15 @@ fn checked_shell_class_axes(
     shell_set: usize,
     mv_ctx: usize,
 ) -> Result<(), TileCdfError> {
-    checked_context(TileCdfArray::JointShell6Class, "shell_set", shell_set, 2)?;
     checked_context(
         TileCdfArray::JointShell6Class,
-        "mv_ctx",
+        CdfSelectorAxis::ShellSet,
+        shell_set,
+        2,
+    )?;
+    checked_context(
+        TileCdfArray::JointShell6Class,
+        CdfSelectorAxis::MvCtx,
         mv_ctx,
         MV_CONTEXTS,
     )?;
@@ -328,46 +337,46 @@ fn checked_shell_class_axes(
     }
 }
 
-fn checked_row_mut<'a, T, const N: usize>(
-    rows: &'a mut [T; N],
+fn checked_row_mut<T, const N: usize>(
+    rows: &mut [T; N],
     index: usize,
-    index_name: &'static str,
+    index_name: CdfSelectorAxis,
     array: TileCdfArray,
-) -> Result<&'a mut T, TileCdfError> {
-    rows.get_mut(index).ok_or(TileCdfError::SelectorOutOfRange {
-        array,
-        index_name,
-        actual: index,
-        max_exclusive: N,
-    })
+) -> Result<&mut T, TileCdfError> {
+    let Some(row) = rows.get_mut(index) else {
+        return Err(TileCdfError::selector_out_of_range(
+            array, index_name, index, N,
+        ));
+    };
+    Ok(row)
 }
 
-fn checked_cdf_row_mut<'a, const ROW_LEN: usize, const N: usize>(
-    rows: &'a mut [[u16; ROW_LEN]; N],
+fn checked_cdf_row_mut<const ROW_LEN: usize, const N: usize>(
+    rows: &mut [[u16; ROW_LEN]; N],
     index: usize,
-    index_name: &'static str,
+    index_name: CdfSelectorAxis,
     array: TileCdfArray,
-) -> Result<&'a mut [u16], TileCdfError> {
+) -> Result<&mut [u16], TileCdfError> {
     Ok(checked_row_mut(rows, index, index_name, array)?.as_mut_slice())
 }
 
-fn checked_cdf_bank_row_mut<'a, const ROW_LEN: usize, const OUTER: usize, const INNER: usize>(
-    rows: &'a mut [[[u16; ROW_LEN]; INNER]; OUTER],
+fn checked_cdf_bank_row_mut<const ROW_LEN: usize, const OUTER: usize, const INNER: usize>(
+    rows: &mut [[[u16; ROW_LEN]; INNER]; OUTER],
     outer: usize,
-    outer_name: &'static str,
+    outer_name: CdfSelectorAxis,
     inner: usize,
-    inner_name: &'static str,
+    inner_name: CdfSelectorAxis,
     array: TileCdfArray,
-) -> Result<&'a mut [u16], TileCdfError> {
+) -> Result<&mut [u16], TileCdfError> {
     let bank = checked_row_mut(rows, outer, outer_name, array)?;
     checked_cdf_row_mut(bank, inner, inner_name, array)
 }
 
 fn precision_error(precision: usize) -> TileCdfError {
-    TileCdfError::SelectorOutOfRange {
-        array: TileCdfArray::JointShell6Class,
-        index_name: "precision",
-        actual: precision,
-        max_exclusive: 7,
-    }
+    TileCdfError::selector_out_of_range(
+        TileCdfArray::JointShell6Class,
+        CdfSelectorAxis::Precision,
+        precision,
+        7,
+    )
 }

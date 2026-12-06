@@ -10,8 +10,8 @@
 //! of SADs wrap in `u32` on both paths.
 
 use fearless_simd::{
-    Level, Simd, SimdBase, SimdCombine as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    SimdWiden as _, dispatch, u8x16, u16x8, u16x16, u32x4,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdMask as _, SimdNarrow as _,
+    SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -100,7 +100,15 @@ pub(super) fn sad8x8_x4_simd(
             let (lo, hi) = u8x16::from_slice(simd, &row[..16]).widen();
             lo.combine(hi)
         };
-        let narrow = |row: &[u8]| u16x8::from_fn(simd, |i| u16::from(row[i]));
+        let narrow = |row: &[u8]| {
+            u64x2::load_array(
+                simd,
+                [u64::from_le_bytes(*row.first_chunk::<8>().unwrap_or(&[0; 8])), 0],
+            )
+            .bitcast::<u8x16<_>>()
+            .widen()
+            .0
+        };
         for block_row in 0..rows {
             let y = block_row * 8;
             let mut col = 0;
@@ -260,14 +268,20 @@ pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
                 let lanes = if row.len() == 16 {
                     u16x16::from_slice(simd, row)
                 } else {
-                    u16x16::from_fn(simd, |i| row[i.min(row.len() - 1)])
+                    let mut buf = [row[row.len() - 1]; 16];
+                    buf[..row.len()].copy_from_slice(row);
+                    u16x16::load_array_ref(simd, &buf)
                 };
                 let (lo, hi) = lanes.split();
                 let (even, odd) = lo.deinterleave(hi);
                 even + odd
             };
             let means = (pairs(a) + pairs(b) + 2) >> 2;
-            dst.copy_from_slice(&means.as_slice()[..dst.len()]);
+            if dst.len() == 8 {
+                means.store_slice(dst);
+            } else {
+                dst.copy_from_slice(&means.as_slice()[..dst.len()]);
+            }
         }
     });
 }
@@ -402,6 +416,42 @@ mod tests {
             downscale_row_simd(&top, &bottom, &mut simd);
             assert_eq!(simd, scalar, "{len}");
             assert!(simd[len..].iter().all(|&guard| guard == 9));
+        }
+    }
+
+    #[test]
+    fn rounded_half_matches_scalar_at_lane_boundaries() {
+        for len in 1..=49 {
+            let cases: [(&str, Vec<u16>, Vec<u16>); 4] = [
+                ("zero", vec![0; len], vec![0; len]),
+                ("max", vec![1023; len], vec![1023; len]),
+                (
+                    "alt",
+                    (0..len)
+                        .map(|i| if i % 2 == 0 { 0 } else { 1023 })
+                        .collect(),
+                    (0..len)
+                        .map(|i| if i % 2 == 0 { 1023 } else { 0 })
+                        .collect(),
+                ),
+                (
+                    "rand",
+                    test_samples(len, 10, 11 + len as u32),
+                    test_samples(len, 10, 29 + len as u32),
+                ),
+            ];
+            for (name, top, bottom) in cases {
+                let mut out = vec![77; len.div_ceil(2)];
+                rounded_half_row(&top, &bottom, &mut out);
+                let expected: Vec<u16> = (0..out.len())
+                    .map(|x| {
+                        let i0 = 2 * x;
+                        let i1 = (i0 + 1).min(len - 1);
+                        (top[i0] + bottom[i0] + top[i1] + bottom[i1] + 2) / 4
+                    })
+                    .collect();
+                assert_eq!(out, expected, "{name} len={len}");
+            }
         }
     }
 }

@@ -74,7 +74,7 @@ pub(crate) fn run(args: &ValidateArgs) -> Result<ExitCode> {
             .context("failed to serialize report")?;
         writeln!(out)?;
     } else {
-        write!(out, "{}", report.render_text(&render))?;
+        report.write_text(&mut out, &render)?;
     }
     out.flush()?;
 

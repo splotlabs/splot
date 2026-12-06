@@ -149,37 +149,38 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         scratch: IntraPredictionScratch<T>,
     ) -> Result<Self> {
         crate::intra_dc_math::validate_sample_type::<T>(info.bit_depth())?;
-        let lent = |plane, storage_size: PlaneSize, visible_rect, rows: Option<(_, usize)>| {
-            let Some((samples, origin_y)) = rows else {
-                return Err(ReconError::MissingChromaPlane { plane });
-            };
-            let samples: crate::LentRows<T> = samples;
-            let stride = crate::plane_buf::plane_stride::<T>(storage_size.width()).ok_or(
-                ReconError::ArithmeticOverflow {
-                    context: "lent band stride",
-                },
-            )?;
-            let end = origin_y.checked_add(samples.len() / stride);
-            if samples.is_empty()
-                || !samples.len().is_multiple_of(stride)
-                || end.is_none_or(|end| end > storage_size.height())
-            {
-                return Err(ReconError::WorkspaceRectOutOfBounds {
+        let lent =
+            |plane, storage_size: PlaneSize, visible_rect: PlaneRect, rows: Option<(_, usize)>| {
+                let Some((samples, origin_y)) = rows else {
+                    return Err(ReconError::MissingChromaPlane { plane });
+                };
+                let samples: crate::LentRows<T> = samples;
+                let stride = crate::plane_buf::plane_stride::<T>(storage_size.width()).ok_or(
+                    ReconError::ArithmeticOverflow {
+                        context: "lent band stride",
+                    },
+                )?;
+                let end = origin_y.checked_add(samples.len() / stride);
+                if samples.is_empty()
+                    || !samples.len().is_multiple_of(stride)
+                    || end.is_none_or(|end| end > storage_size.height())
+                {
+                    return Err(ReconError::WorkspaceRectOutOfBounds {
+                        plane,
+                        storage: storage_size.into(),
+                        rect: visible_rect.into(),
+                    });
+                }
+                Ok(CurrentFramePlane {
                     plane,
-                    storage: storage_size,
-                    rect: visible_rect,
-                });
-            }
-            Ok(CurrentFramePlane {
-                plane,
-                storage_size,
-                visible_rect,
-                origin_y,
-                stride,
-                samples: super::PlaneSamples::lent(samples),
-                pool: None,
-            })
-        };
+                    storage_size,
+                    visible_rect,
+                    origin_y,
+                    stride,
+                    samples: super::PlaneSamples::lent(samples),
+                    pool: None,
+                })
+            };
         let luma_size = info.storage_luma_size();
         let y = lent(PlaneId::Y, luma_size, info.visible_luma_rect(), y)?;
         let (u, v) = match chroma_plane_geometry(
@@ -257,15 +258,15 @@ impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
                 })
                 .ok_or(ReconError::WorkspaceRectSurfaceNotABand {
                     plane,
-                    storage: storage_size,
-                    rect,
-                    settled_rows: rect.y(),
+                    storage: storage_size.into(),
+                    rect: rect.into(),
+                    settled_rows: crate::error::sat_u32(rect.y()),
                 })
             };
         let missing = |plane| ReconError::WorkspaceRectOutOfBounds {
             plane,
-            storage: luma,
-            rect: luma_rect,
+            storage: luma.into(),
+            rect: luma_rect.into(),
         };
         let y = band(
             PlaneId::Y,

@@ -254,6 +254,18 @@ type Tokens = fearless_simd::Fallback;
 pub struct SimdBackend(Tokens);
 
 impl SimdBackend {
+    /// Resolves and caches the active host SIMD backend under [`SimdPolicy::Auto`].
+    #[inline]
+    #[must_use]
+    pub fn auto() -> Option<Self> {
+        static BACKEND: std::sync::OnceLock<Option<SimdBackend>> = std::sync::OnceLock::new();
+        *BACKEND.get_or_init(|| {
+            resolve_backend(SimdPolicy::Auto)
+                .ok()
+                .map(ResolvedBackend::backend)
+        })
+    }
+
     /// Observation tag of the level this backend runs.
     #[must_use]
     pub const fn kind(self) -> SelectedBackend {

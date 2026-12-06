@@ -238,7 +238,7 @@ pub(crate) struct ReferenceStateTracker {
     layers: [Option<Box<LayerReferenceState>>; 32],
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ReferenceStateScratch {
     valid: [bool; NUM_REF_FRAMES],
     order_hint: [u32; NUM_REF_FRAMES],

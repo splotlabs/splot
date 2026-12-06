@@ -127,29 +127,46 @@ pub(crate) struct FrameUserQmLevel {
 
 pub(crate) type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 
+struct FrameQuantizerTls {
+    deltas: core::cell::Cell<QuantizerDeltas>,
+    qm: core::cell::Cell<Option<QmFrameLevels>>,
+    segment_id: core::cell::Cell<usize>,
+    cache: [core::cell::Cell<[u32; 3]>; 3],
+}
+
+impl FrameQuantizerTls {
+    const fn new() -> Self {
+        Self {
+            deltas: core::cell::Cell::new(ZERO_QUANTIZER_DELTAS),
+            qm: core::cell::Cell::new(None),
+            segment_id: core::cell::Cell::new(0),
+            cache: [const { core::cell::Cell::new([0; 3]) }; 3],
+        }
+    }
+
+    fn clear_cache(&self) {
+        self.cache.iter().for_each(|slot| slot.set([0; 3]));
+    }
+}
+
 thread_local! {
-    static FRAME_QUANTIZER_DELTAS: core::cell::Cell<QuantizerDeltas> =
-        const { core::cell::Cell::new(ZERO_QUANTIZER_DELTAS) };
-    static FRAME_QM: core::cell::Cell<Option<QmFrameLevels>> = const { core::cell::Cell::new(None) };
+    static FRAME_QUANTIZER_TLS: FrameQuantizerTls = const { FrameQuantizerTls::new() };
     static FRAME_USER_QM: RefCell<Option<FrameUserQmLevels>> = const { RefCell::new(None) };
-    static FRAME_QM_SEGMENT_ID: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    static QUANTIZER_CACHE: [core::cell::Cell<[u32; 3]>; 3] =
-        const { [const { core::cell::Cell::new([0; 3]) }; 3] };
 }
 
 macro_rules! frame_cell_scope {
-    ($name:ident, $cell:ident, $value:ty) => {
+    ($name:ident, $field:ident, $value:ty) => {
         pub(crate) struct $name($value);
 
         impl $name {
             pub(crate) fn install(value: $value) -> Self {
-                Self($cell.with(|cell| cell.replace(value)))
+                Self(FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)))
             }
         }
 
         impl Drop for $name {
             fn drop(&mut self) {
-                $cell.with(|cell| cell.set(self.0));
+                FRAME_QUANTIZER_TLS.with(|tls| tls.$field.set(self.0));
             }
         }
     };
@@ -161,20 +178,20 @@ pub(crate) struct FrameQuantizerDeltasScope(QuantizerDeltas);
 
 impl FrameQuantizerDeltasScope {
     pub(crate) fn install(value: QuantizerDeltas) -> Self {
-        clear_quantizer_cache();
-        Self(FRAME_QUANTIZER_DELTAS.with(|cell| cell.replace(value)))
+        FRAME_QUANTIZER_TLS.with(|tls| {
+            tls.clear_cache();
+            Self(tls.deltas.replace(value))
+        })
     }
 }
 
 impl Drop for FrameQuantizerDeltasScope {
     fn drop(&mut self) {
-        clear_quantizer_cache();
-        FRAME_QUANTIZER_DELTAS.with(|cell| cell.set(self.0));
+        FRAME_QUANTIZER_TLS.with(|tls| {
+            tls.clear_cache();
+            tls.deltas.set(self.0);
+        });
     }
-}
-
-fn clear_quantizer_cache() {
-    QUANTIZER_CACHE.with(|cache| cache.iter().for_each(|slot| slot.set([0; 3])));
 }
 
 /// The § 7.14.2 `(get_dc_quant, get_ac_quant)` of `plane` at `qindex` under
@@ -186,13 +203,13 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
         PlaneId::U => 1,
         PlaneId::V => 2,
     };
-    QUANTIZER_CACHE.with(|cache| {
-        let slot = &cache[index];
+    FRAME_QUANTIZER_TLS.with(|tls| {
+        let slot = &tls.cache[index];
         let [cached, dc, ac] = slot.get();
         if cached == key && qindex < 0xFF_FFFF {
             return (dc, ac);
         }
-        let deltas = current_quantizer_deltas();
+        let deltas = tls.deltas.get();
         let (dc, ac) = (
             dc_quantizer(plane, qindex, deltas, bit_depth),
             ac_quantizer(plane, qindex, deltas, bit_depth),
@@ -201,8 +218,8 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
         (dc, ac)
     })
 }
-frame_cell_scope!(FrameQmScope, FRAME_QM, Option<QmFrameLevels>);
-frame_cell_scope!(FrameQmSegmentScope, FRAME_QM_SEGMENT_ID, usize);
+frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
+frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
 
 pub(crate) struct FrameUserQmScope(Option<FrameUserQmLevels>);
 
@@ -219,7 +236,7 @@ impl Drop for FrameUserQmScope {
 }
 
 pub(crate) fn current_frame_qm_segment_id() -> usize {
-    FRAME_QM_SEGMENT_ID.with(core::cell::Cell::get)
+    FRAME_QUANTIZER_TLS.with(|tls| tls.segment_id.get())
 }
 
 /// The § 5.9.12 `LosslessArray` entry of the current block's segment, `None`
@@ -239,9 +256,10 @@ pub(crate) struct FrameQuantizerSnapshot {
 
 impl FrameQuantizerSnapshot {
     pub(crate) fn capture() -> Self {
+        let (deltas, qm) = FRAME_QUANTIZER_TLS.with(|tls| (tls.deltas.get(), tls.qm.get()));
         Self {
-            deltas: FRAME_QUANTIZER_DELTAS.with(core::cell::Cell::get),
-            qm: FRAME_QM.with(core::cell::Cell::get),
+            deltas,
+            qm,
             user_qm: FRAME_USER_QM.with(|cell| cell.borrow().clone()),
         }
     }
@@ -257,10 +275,6 @@ impl FrameQuantizerSnapshot {
     }
 }
 
-fn current_quantizer_deltas() -> QuantizerDeltas {
-    FRAME_QUANTIZER_DELTAS.with(core::cell::Cell::get)
-}
-
 /// The § 7.14.4 `segLvl` of a `tw x th` block of `plane_id` and its plane
 /// index, `None` when the block takes the flat dequantization (`useQm == 0`).
 #[inline]
@@ -270,25 +284,27 @@ fn block_qm_level(
     tw: usize,
     th: usize,
 ) -> Option<(usize, usize)> {
-    let levels = FRAME_QM.with(core::cell::Cell::get)?;
-    if plane_tx_type >= IDTX {
-        return None;
-    }
-    let plane_idx = match plane_id {
-        PlaneId::Y => 0,
-        PlaneId::U => 1,
-        PlaneId::V => 2,
-    };
-    let seg_level = usize::from(if tw > 8 || th > 8 {
-        levels.levels_gt8[plane_idx]
-    } else {
-        let segment_id = current_frame_qm_segment_id();
-        levels
-            .levels_le8
-            .get(segment_id)
-            .map_or(NUM_CUSTOM_QMS as u8, |level| level[plane_idx])
-    });
-    (seg_level < NUM_CUSTOM_QMS).then_some((seg_level, plane_idx))
+    FRAME_QUANTIZER_TLS.with(|tls| {
+        let levels = tls.qm.get()?;
+        if plane_tx_type >= IDTX {
+            return None;
+        }
+        let plane_idx = match plane_id {
+            PlaneId::Y => 0,
+            PlaneId::U => 1,
+            PlaneId::V => 2,
+        };
+        let seg_level = usize::from(if tw > 8 || th > 8 {
+            levels.levels_gt8[plane_idx]
+        } else {
+            let segment_id = tls.segment_id.get();
+            levels
+                .levels_le8
+                .get(segment_id)
+                .map_or(NUM_CUSTOM_QMS as u8, |level| level[plane_idx])
+        });
+        (seg_level < NUM_CUSTOM_QMS).then_some((seg_level, plane_idx))
+    })
 }
 
 fn resolve_block_qm(
@@ -888,7 +904,7 @@ pub(crate) fn read_luma_tx_partition_type(
     let fsc_mode = usize::from(fsc_mode);
     let is_inter = usize::from(is_inter);
     let do_partition = cdfs
-        .read_block_symbol_trace(
+        .read_block_symbol(
             TileCdfSelector::TxDoPartition {
                 fsc_mode,
                 is_inter,
@@ -897,7 +913,6 @@ pub(crate) fn read_luma_tx_partition_type(
             symbols,
         )
         .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-        .get()
         != 0;
     if !do_partition {
         return Ok(LumaTxPartition::None);
@@ -909,7 +924,7 @@ pub(crate) fn read_luma_tx_partition_type(
             mi_size,
         )?;
         let symbol = cdfs
-            .read_block_symbol_trace(
+            .read_block_symbol(
                 TileCdfSelector::TxPartitionType {
                     fsc_mode,
                     is_inter,
@@ -918,8 +933,7 @@ pub(crate) fn read_luma_tx_partition_type(
                 },
                 symbols,
             )
-            .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-            .get();
+            .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?;
         return Ok(LumaTxPartition::from_partition_type_symbol(symbol));
     }
     let vert_or_horz_group = block_size_table_usize(
@@ -931,7 +945,7 @@ pub(crate) fn read_luma_tx_partition_type(
         let tx_2or3 = if reduced_tx_part_set {
             0
         } else {
-            cdfs.read_block_symbol_trace(
+            cdfs.read_block_symbol(
                 TileCdfSelector::Tx2Or3PartitionType {
                     fsc_mode,
                     is_inter,
@@ -940,7 +954,6 @@ pub(crate) fn read_luma_tx_partition_type(
                 symbols,
             )
             .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-            .get()
         };
         return Ok(if allow_horz {
             if tx_2or3 != 0 {

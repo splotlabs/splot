@@ -149,17 +149,7 @@ impl LcrLocalInfo {
 }
 
 /// `lcr_aggregate_info()` (AV2 v1.0.0 § 5.8.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LcrAggregateInfo {
-    /// `lcr_config_idc` (`f(6)`).
-    pub config_idc: u8,
-    /// `lcr_aggregate_level_idx` (`f(5)`).
-    pub aggregate_level_idx: u8,
-    /// `lcr_max_tier_flag` (`f(1)`).
-    pub max_tier_flag: bool,
-    /// `lcr_max_interop` (`f(4)`).
-    pub max_interop: u8,
-}
+pub type LcrAggregateInfo = crate::headers::AggregateInfo;
 
 /// `lcr_seq_profile_tier_level_info(i)` (AV2 v1.0.0 § 5.8.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,53 +489,44 @@ fn parse_lcr_local_info<O: SyntaxObserver>(
     })
 }
 
+const LCR_AGG_FIELDS: [&str; 4] = [
+    "lcr_config_idc",
+    "lcr_aggregate_level_idx",
+    "lcr_max_tier_flag",
+    "lcr_max_interop",
+];
+
+const LCR_PTL_FIELDS: [&str; 5] = [
+    "lcr_seq_profile_idc",
+    "lcr_max_level_idx",
+    "lcr_tier_flag",
+    "lcr_max_mlayer_count",
+    "lcr_ptl_reserved_2bits",
+];
+
 fn parse_lcr_aggregate_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<LcrAggregateInfo> {
-    let (config_idc, aggregate_level_idx, max_tier_flag, max_interop) =
-        crate::headers::parse_aggregate_info_fields(
-            sr,
-            "lcr_aggregate_info",
-            "5.8.3",
-            [
-                "lcr_config_idc",
-                "lcr_aggregate_level_idx",
-                "lcr_max_tier_flag",
-                "lcr_max_interop",
-            ],
-        )?;
-    Ok(LcrAggregateInfo {
-        config_idc,
-        aggregate_level_idx,
-        max_tier_flag,
-        max_interop,
-    })
+    crate::headers::parse_aggregate_info_fields(sr, "lcr_aggregate_info", "5.8.3", LCR_AGG_FIELDS)
 }
 
 fn parse_lcr_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     xlayer_id: u8,
 ) -> Result<LcrSeqProfileTierLevelInfo> {
-    let (seq_profile_idc, max_level_idx, tier_flag, max_mlayer_count, reserved_2bits) =
-        crate::headers::parse_seq_ptl_fields(
-            sr,
-            "lcr_seq_profile_tier_level_info",
-            "5.8.4",
-            [
-                "lcr_seq_profile_idc",
-                "lcr_max_level_idx",
-                "lcr_tier_flag",
-                "lcr_max_mlayer_count",
-                "lcr_ptl_reserved_2bits",
-            ],
-        )?;
+    let ptl = crate::headers::parse_seq_ptl_fields(
+        sr,
+        "lcr_seq_profile_tier_level_info",
+        "5.8.4",
+        LCR_PTL_FIELDS,
+    )?;
     Ok(LcrSeqProfileTierLevelInfo {
         xlayer_id,
-        seq_profile_idc,
-        max_level_idx,
-        tier_flag,
-        max_mlayer_count,
-        reserved_2bits,
+        seq_profile_idc: ptl.seq_profile_idc,
+        max_level_idx: ptl.level_idx,
+        tier_flag: ptl.tier_flag,
+        max_mlayer_count: ptl.mlayer_count,
+        reserved_2bits: ptl.reserved_2bits,
     })
 }
 

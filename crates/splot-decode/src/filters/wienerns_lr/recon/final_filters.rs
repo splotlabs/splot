@@ -1354,7 +1354,6 @@ impl StripeChain<'_> {
                         output_stride,
                         bit_depth: self.bit_depth,
                         filter_set_index,
-                        subclass_block_size: MI_SIZE,
                         subclasses: subclass_map,
                     };
                     let padded_source =

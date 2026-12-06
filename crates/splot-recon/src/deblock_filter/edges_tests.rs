@@ -277,7 +277,7 @@ fn check_portable(
                 max_sample,
                 portable::ramp_step,
             );
-            u16::chunk::<true>(
+            dispatch_u16_chunk::<true>(
                 crate::test_backend(),
                 &mut dispatched,
                 stride,
@@ -295,7 +295,7 @@ fn check_portable(
                 max_sample,
                 portable::ramp_step,
             );
-            u16::chunk::<false>(
+            dispatch_u16_chunk::<false>(
                 crate::test_backend(),
                 &mut dispatched,
                 stride,

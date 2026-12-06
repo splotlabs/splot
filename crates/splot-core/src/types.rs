@@ -168,110 +168,75 @@ pub enum ObuType {
     Reserved(u8),
 }
 
+macro_rules! impl_obu_type_table {
+    ($(($val:literal, $variant:ident, $name:literal)),+ $(,)?) => {
+        impl ObuType {
+            /// Maps a raw 5-bit `obu_type` value to an [`ObuType`], preserving reserved values.
+            #[must_use]
+            #[inline]
+            pub const fn from_raw(value: u8) -> Self {
+                match value {
+                    $($val => Self::$variant,)+
+                    other => Self::Reserved(other),
+                }
+            }
+
+            /// Returns the raw `obu_type` value.
+            #[must_use]
+            #[inline]
+            pub const fn raw(self) -> u8 {
+                match self {
+                    $(Self::$variant => $val,)+
+                    Self::Reserved(value) => value,
+                }
+            }
+
+            /// Returns the AV2 spec name (e.g. `"OBU_SEQUENCE_HEADER"`; AV2 Table 6.1).
+            #[must_use]
+            pub const fn spec_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                    Self::Reserved(_) => "Reserved",
+                }
+            }
+        }
+    };
+}
+
+impl_obu_type_table!(
+    (0, Reserved0, "Reserved"),
+    (1, SequenceHeader, "OBU_SEQUENCE_HEADER"),
+    (2, TemporalDelimiter, "OBU_TEMPORAL_DELIMITER"),
+    (3, MultiFrameHeader, "OBU_MULTI_FRAME_HEADER"),
+    (4, ClosedLoopKey, "OBU_CLOSED_LOOP_KEY"),
+    (5, OpenLoopKey, "OBU_OPEN_LOOP_KEY"),
+    (6, LeadingTileGroup, "OBU_LEADING_TILE_GROUP"),
+    (7, RegularTileGroup, "OBU_REGULAR_TILE_GROUP"),
+    (8, MetadataShort, "OBU_METADATA_SHORT"),
+    (9, MetadataGroup, "OBU_METADATA_GROUP"),
+    (10, Switch, "OBU_SWITCH"),
+    (11, LeadingSef, "OBU_LEADING_SEF"),
+    (12, RegularSef, "OBU_REGULAR_SEF"),
+    (13, LeadingTip, "OBU_LEADING_TIP"),
+    (14, RegularTip, "OBU_REGULAR_TIP"),
+    (15, BufferRemovalTiming, "OBU_BUFFER_REMOVAL_TIMING"),
+    (
+        16,
+        LayerConfigurationRecord,
+        "OBU_LAYER_CONFIGURATION_RECORD"
+    ),
+    (17, AtlasSegment, "OBU_ATLAS_SEGMENT"),
+    (18, OperatingPointSet, "OBU_OPERATING_POINT_SET"),
+    (19, BridgeFrame, "OBU_BRIDGE_FRAME"),
+    (20, Msdo, "OBU_MSDO"),
+    (21, RasFrame, "OBU_RAS_FRAME"),
+    (22, QuantizationMatrix, "OBU_QUANTIZATION_MATRIX"),
+    (23, FilmGrain, "OBU_FILM_GRAIN"),
+    (24, ContentInterpretation, "OBU_CONTENT_INTERPRETATION"),
+    (25, Padding, "OBU_PADDING"),
+);
+
 impl ObuType {
-    /// Maps a raw 5-bit `obu_type` value to an [`ObuType`], preserving reserved values.
-    #[must_use]
-    #[inline]
-    pub const fn from_raw(value: u8) -> Self {
-        match value {
-            0 => Self::Reserved0,
-            1 => Self::SequenceHeader,
-            2 => Self::TemporalDelimiter,
-            3 => Self::MultiFrameHeader,
-            4 => Self::ClosedLoopKey,
-            5 => Self::OpenLoopKey,
-            6 => Self::LeadingTileGroup,
-            7 => Self::RegularTileGroup,
-            8 => Self::MetadataShort,
-            9 => Self::MetadataGroup,
-            10 => Self::Switch,
-            11 => Self::LeadingSef,
-            12 => Self::RegularSef,
-            13 => Self::LeadingTip,
-            14 => Self::RegularTip,
-            15 => Self::BufferRemovalTiming,
-            16 => Self::LayerConfigurationRecord,
-            17 => Self::AtlasSegment,
-            18 => Self::OperatingPointSet,
-            19 => Self::BridgeFrame,
-            20 => Self::Msdo,
-            21 => Self::RasFrame,
-            22 => Self::QuantizationMatrix,
-            23 => Self::FilmGrain,
-            24 => Self::ContentInterpretation,
-            25 => Self::Padding,
-            other => Self::Reserved(other),
-        }
-    }
-
-    /// Returns the raw `obu_type` value.
-    #[must_use]
-    #[inline]
-    pub const fn raw(self) -> u8 {
-        match self {
-            Self::Reserved0 => 0,
-            Self::SequenceHeader => 1,
-            Self::TemporalDelimiter => 2,
-            Self::MultiFrameHeader => 3,
-            Self::ClosedLoopKey => 4,
-            Self::OpenLoopKey => 5,
-            Self::LeadingTileGroup => 6,
-            Self::RegularTileGroup => 7,
-            Self::MetadataShort => 8,
-            Self::MetadataGroup => 9,
-            Self::Switch => 10,
-            Self::LeadingSef => 11,
-            Self::RegularSef => 12,
-            Self::LeadingTip => 13,
-            Self::RegularTip => 14,
-            Self::BufferRemovalTiming => 15,
-            Self::LayerConfigurationRecord => 16,
-            Self::AtlasSegment => 17,
-            Self::OperatingPointSet => 18,
-            Self::BridgeFrame => 19,
-            Self::Msdo => 20,
-            Self::RasFrame => 21,
-            Self::QuantizationMatrix => 22,
-            Self::FilmGrain => 23,
-            Self::ContentInterpretation => 24,
-            Self::Padding => 25,
-            Self::Reserved(value) => value,
-        }
-    }
-
-    /// Returns the AV2 spec name (e.g. `"OBU_SEQUENCE_HEADER"`; AV2 Table 6.1).
-    #[must_use]
-    pub const fn spec_name(self) -> &'static str {
-        match self {
-            Self::Reserved0 | Self::Reserved(_) => "Reserved",
-            Self::SequenceHeader => "OBU_SEQUENCE_HEADER",
-            Self::TemporalDelimiter => "OBU_TEMPORAL_DELIMITER",
-            Self::MultiFrameHeader => "OBU_MULTI_FRAME_HEADER",
-            Self::ClosedLoopKey => "OBU_CLOSED_LOOP_KEY",
-            Self::OpenLoopKey => "OBU_OPEN_LOOP_KEY",
-            Self::LeadingTileGroup => "OBU_LEADING_TILE_GROUP",
-            Self::RegularTileGroup => "OBU_REGULAR_TILE_GROUP",
-            Self::MetadataShort => "OBU_METADATA_SHORT",
-            Self::MetadataGroup => "OBU_METADATA_GROUP",
-            Self::Switch => "OBU_SWITCH",
-            Self::LeadingSef => "OBU_LEADING_SEF",
-            Self::RegularSef => "OBU_REGULAR_SEF",
-            Self::LeadingTip => "OBU_LEADING_TIP",
-            Self::RegularTip => "OBU_REGULAR_TIP",
-            Self::BufferRemovalTiming => "OBU_BUFFER_REMOVAL_TIMING",
-            Self::LayerConfigurationRecord => "OBU_LAYER_CONFIGURATION_RECORD",
-            Self::AtlasSegment => "OBU_ATLAS_SEGMENT",
-            Self::OperatingPointSet => "OBU_OPERATING_POINT_SET",
-            Self::BridgeFrame => "OBU_BRIDGE_FRAME",
-            Self::Msdo => "OBU_MSDO",
-            Self::RasFrame => "OBU_RAS_FRAME",
-            Self::QuantizationMatrix => "OBU_QUANTIZATION_MATRIX",
-            Self::FilmGrain => "OBU_FILM_GRAIN",
-            Self::ContentInterpretation => "OBU_CONTENT_INTERPRETATION",
-            Self::Padding => "OBU_PADDING",
-        }
-    }
-
     /// `true` for reserved OBU types (`0` or `26..=31`); conformant decoders ignore
     /// them (AV2 Table 6.1).
     #[must_use]

@@ -40,8 +40,8 @@ fn all_variants() -> Vec<ReconError> {
             actual: 13,
         },
         ReconError::VisibleRectOutOfBounds {
-            storage: sz(20, 30),
-            rect: rc(1, 2, 3, 4),
+            storage: sz(20, 30).into(),
+            rect: rc(1, 2, 3, 4).into(),
         },
         ReconError::CropOriginNotAligned {
             x: 5,
@@ -53,8 +53,8 @@ fn all_variants() -> Vec<ReconError> {
         ReconError::UnexpectedChromaPlane { plane: PlaneId::V },
         ReconError::PlaneSizeMismatch {
             plane: PlaneId::U,
-            expected: sz(8, 16),
-            actual: sz(9, 17),
+            expected: sz(8, 16).into(),
+            actual: sz(9, 17).into(),
         },
         ReconError::SampleTypeUnsupportedBitDepth {
             sample_type: "u8",
@@ -78,13 +78,13 @@ fn all_variants() -> Vec<ReconError> {
         ReconError::MissingWorkspacePlane { plane: PlaneId::V },
         ReconError::WorkspaceRectOutOfBounds {
             plane: PlaneId::U,
-            storage: sz(64, 48),
-            rect: rc(1, 2, 3, 4),
+            storage: sz(64, 48).into(),
+            rect: rc(1, 2, 3, 4).into(),
         },
         ReconError::WorkspaceRowBandRectOutOfBounds {
             plane: PlaneId::Y,
-            band: rc(0, 64, 128, 32),
-            rect: rc(4, 60, 8, 16),
+            band: rc(0, 64, 128, 32).into(),
+            rect: rc(4, 60, 8, 16).into(),
         },
         ReconError::WorkspaceWriteStrideTooSmall {
             plane: PlaneId::U,
@@ -98,8 +98,8 @@ fn all_variants() -> Vec<ReconError> {
         },
         ReconError::WorkspaceCopyShapeMismatch {
             plane: PlaneId::U,
-            source_rect: rc(0, 0, 4, 8),
-            target_rect: rc(0, 0, 5, 9),
+            source_rect: sz(4, 8).into(),
+            target_rect: sz(5, 9).into(),
         },
         ReconError::InvalidIntraSquareBlockLog2 {
             log2_size: 7,
@@ -457,4 +457,48 @@ fn display_matches_pre_migration_messages() {
     for (error, expected) in variants.iter().zip(EXPECTED) {
         assert_eq!(error.to_string(), expected);
     }
+}
+
+#[test]
+fn recon_error_stays_compact() {
+    assert!(
+        core::mem::size_of::<ReconError>() <= 40,
+        "ReconError grew to {} bytes",
+        core::mem::size_of::<ReconError>()
+    );
+    assert!(
+        core::mem::size_of::<crate::Y4mError>() <= 24,
+        "Y4mError grew to {} bytes",
+        core::mem::size_of::<crate::Y4mError>()
+    );
+}
+
+#[test]
+fn row_band_error_preserves_nonzero_x_origin() {
+    let info = crate::DecodedFrameInfo::new(
+        crate::OutputIndex::new(0),
+        BitDepth::Eight,
+        crate::PixelFormat::Yuv420,
+        sz(32, 32),
+        rc(0, 0, 32, 32),
+    )
+    .unwrap();
+    let owned_rect = rc(16, 8, 8, 8);
+    let mut owned =
+        crate::OwnedFrameRect::new(info, crate::KernelSelection::default(), owned_rect, 0u8)
+            .unwrap();
+    let surface = crate::CurrentFrameSurface::OwnedRect(&mut owned);
+    let err = surface.rect_rows(PlaneId::Y, rc(4, 8, 4, 4)).unwrap_err();
+    assert_eq!(
+        err,
+        ReconError::WorkspaceRowBandRectOutOfBounds {
+            plane: PlaneId::Y,
+            band: owned_rect.into(),
+            rect: rc(4, 8, 4, 4).into(),
+        }
+    );
+    assert!(
+        err.to_string()
+            .contains("row band x=16 y=8 width=8 height=8")
+    );
 }

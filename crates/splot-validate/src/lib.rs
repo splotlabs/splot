@@ -78,18 +78,22 @@ impl XLayerSet {
     }
 }
 
+fn pop_lowest_bit(mask: &mut u32) -> Option<u8> {
+    if *mask == 0 {
+        return None;
+    }
+    let bit = u8::try_from(mask.trailing_zeros()).ok()?;
+    *mask &= *mask - 1;
+    Some(bit)
+}
+
 pub(crate) struct XLayerIter(u32);
 
 impl Iterator for XLayerIter {
     type Item = splot_core::types::ExtendedLayerId;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.0 == 0 {
-            return None;
-        }
-        let bit = u8::try_from(self.0.trailing_zeros()).ok()?;
-        self.0 &= self.0 - 1;
-        Some(splot_core::types::ExtendedLayerId::from_bits(bit))
+        pop_lowest_bit(&mut self.0).map(splot_core::types::ExtendedLayerId::from_bits)
     }
 }
 
@@ -122,21 +126,16 @@ impl MLayerSet {
     }
 
     pub(crate) const fn iter(self) -> MLayerIter {
-        MLayerIter(self.0)
+        MLayerIter(self.0 as u32)
     }
 }
 
-pub(crate) struct MLayerIter(u8);
+pub(crate) struct MLayerIter(u32);
 
 impl Iterator for MLayerIter {
     type Item = splot_core::types::EmbeddedLayerId;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.0 == 0 {
-            return None;
-        }
-        let bit = u8::try_from(self.0.trailing_zeros()).ok()?;
-        self.0 &= self.0 - 1;
-        Some(splot_core::types::EmbeddedLayerId::from_bits(bit))
+        pop_lowest_bit(&mut self.0).map(splot_core::types::EmbeddedLayerId::from_bits)
     }
 }

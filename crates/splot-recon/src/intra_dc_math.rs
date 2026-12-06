@@ -292,13 +292,15 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     }
 
     let max = bit_depth.max_sample();
-    if step == 1
-        && let Some(sum) = dense_dc_edge_sum(samples, max)
+    if (step == 1 || step == 2)
+        && let Some(sum) = dense_dc_edge_sum(samples, max, step == 2)
     {
-        return Ok(Some(DcEdgeSum {
-            sum,
-            count: samples.len() as u32,
-        }));
+        let count = if step == 1 {
+            samples.len()
+        } else {
+            samples.len().div_ceil(2)
+        } as u32;
+        return Ok(Some(DcEdgeSum { sum, count }));
     }
     let mut sum = 0u32;
     let mut count = 0u32;
@@ -326,21 +328,22 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     Ok(Some(DcEdgeSum { sum, count }))
 }
 
-/// The sum of every edge sample when all of them are at most `max` and the
-/// edge has at most `2^16` samples, so the `u32` sum and count cannot
-/// overflow; `None` hands the edge to the checked per-sample loop.
-fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16) -> Option<u32> {
+/// The sum of every edge sample (or every even-indexed sample when
+/// `every_second`) when all samples are at most `max` and the edge has at most
+/// `2^16` samples, so the `u32` sum and count cannot overflow; `None` hands
+/// the edge to the checked per-sample loop.
+fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16, every_second: bool) -> Option<u32> {
     if samples.len() > 1 << 16 {
         return None;
     }
     let backend = crate::auto_backend()?;
     if let Some(wide) = T::u16_slice(samples) {
         return (!crate::sample_range::u16_samples_exceed_with(backend, wide, max))
-            .then(|| crate::sample_range::sum_samples_with(backend, wide, false));
+            .then(|| crate::sample_range::sum_samples_with(backend, wide, every_second));
     }
     T::u8_slice(samples)
         .filter(|_| max >= u16::from(u8::MAX))
-        .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, false))
+        .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, every_second))
 }
 
 /// Validates intra prediction output buffer geometry, returning the required
@@ -588,5 +591,64 @@ mod tests {
             validate_dc_edge_sampled_sum(edge, Some(&wide), len, 1, BitDepth::Ten),
             Err(ReconError::ArithmeticOverflow { .. })
         ));
+    }
+
+    #[test]
+    fn step_two_dc_edge_sum_matches_scalar_oracle_and_checks_all_samples() {
+        let edge = IntraDcEdge::Left;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) % bound) as u16
+        };
+        for len in [1usize, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 67] {
+            for pattern in 0..4u8 {
+                let wide: Vec<u16> = (0..len)
+                    .map(|i| match pattern {
+                        0 => 0,
+                        1 => 1023,
+                        2 => {
+                            if i % 2 == 0 {
+                                0
+                            } else {
+                                1023
+                            }
+                        }
+                        _ => next(1024),
+                    })
+                    .collect();
+                let expected = Some(DcEdgeSum {
+                    sum: wide.iter().step_by(2).map(|&v| u32::from(v)).sum(),
+                    count: len.div_ceil(2) as u32,
+                });
+                let got =
+                    validate_dc_edge_sampled_sum(edge, Some(&wide), len, 2, BitDepth::Ten).unwrap();
+                assert_eq!(got, expected, "u16 len={len} pattern={pattern}");
+
+                let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
+                let expected_u8 = Some(DcEdgeSum {
+                    sum: narrow.iter().step_by(2).map(|&v| u32::from(v)).sum(),
+                    count: len.div_ceil(2) as u32,
+                });
+                let got_u8 =
+                    validate_dc_edge_sampled_sum(edge, Some(&narrow), len, 2, BitDepth::Eight)
+                        .unwrap();
+                assert_eq!(got_u8, expected_u8, "u8 len={len} pattern={pattern}");
+            }
+        }
+        for bad_idx in [0usize, 1, 16, 17, 19] {
+            let mut wide = vec![7u16; 20];
+            wide[bad_idx] = 1024;
+            assert!(matches!(
+                validate_dc_edge_sampled_sum(edge, Some(&wide), 20, 2, BitDepth::Ten),
+                Err(ReconError::IntraPredictionSampleOutOfRange {
+                    sample_index,
+                    value: 1024,
+                    ..
+                }) if sample_index == bad_idx
+            ));
+        }
     }
 }

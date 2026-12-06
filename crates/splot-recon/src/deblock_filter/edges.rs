@@ -317,8 +317,8 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
 }
 
 /// [`deblock_vertical_edge_band_with`] through [`run`], one live column at a
-/// time.
-fn band<E: Chunk>(
+/// time, sharing a single SIMD dispatch across the whole band.
+fn band<E: EdgeSample>(
     backend: SimdBackend,
     samples: &mut [E],
     stride: usize,
@@ -327,12 +327,14 @@ fn band<E: Chunk>(
     live: &[bool],
     max_sample: i16,
 ) {
-    for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
-        let column_edges = edges.get(column..).unwrap_or_default();
-        let first = first + LINES * column;
-        let runs = (column_edges, segments, edge_stride);
-        run::<E, true>(backend, samples, stride, first, runs, max_sample);
-    }
+    splot_core::with_simd!(backend, simd => {
+        for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
+            let column_edges = edges.get(column..).unwrap_or_default();
+            let first = first + LINES * column;
+            let runs = (column_edges, segments, edge_stride);
+            run_with_simd::<_, E, true>(simd, samples, stride, first, runs, max_sample, ramp_step);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -389,9 +391,26 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
             avx2_u8::horizontal_run(token, samples, stride, first, edges);
             return Ok(());
         }
-        run::<u8, false>(backend, samples, stride, first, runs, max_sample);
+        splot_core::with_simd!(backend, simd => {
+            run_with_simd::<_, u8, false>(simd, samples, stride, first, runs, max_sample, ramp_step);
+        });
     } else if let Some(samples) = T::u16_slice_mut(samples) {
-        run::<u16, false>(backend, samples, stride, first, runs, max_sample);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = backend.avx2_token() {
+            run_chunks::<u16, false>(
+                samples,
+                stride,
+                first,
+                runs,
+                |samples, stride, at, chunk| {
+                    horizontal_u16_avx2(token, samples, stride, at, chunk, max_sample);
+                },
+            );
+            return Ok(());
+        }
+        splot_core::with_simd!(backend, simd => {
+            run_with_simd::<_, u16, false>(simd, samples, stride, first, runs, max_sample, ramp_step);
+        });
     } else {
         return Err(too_short(first, samples.len()));
     }
@@ -401,10 +420,10 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
 #[cold]
 fn too_short(boundary: usize, len: usize) -> ReconError {
     ReconError::DeblockFilterLineTooShort {
-        boundary,
-        max_width_neg: REACH,
-        width: REACH,
-        len,
+        boundary: crate::error::sat_u32(boundary),
+        max_width_neg: REACH as u32,
+        width: REACH as u32,
+        len: crate::error::sat_u32(len),
     }
 }
 
@@ -567,15 +586,79 @@ impl EdgeSample for u16 {
 }
 
 /// Runs the `count` validated segments `edges[k * edge_stride]`, `k <
+/// count`, in chunks of [`SEGMENTS`] under an already-active SIMD token.
+#[inline]
+fn run_with_simd<S: Simd, E: EdgeSample, const VERTICAL: bool>(
+    simd: S,
+    samples: &mut [E],
+    stride: usize,
+    first: usize,
+    runs: (&[DeblockEdge], usize, usize),
+    max_sample: i16,
+    step: impl portable::Step<S>,
+) {
+    run_chunks::<E, VERTICAL>(
+        samples,
+        stride,
+        first,
+        runs,
+        |samples, stride, at, chunk| {
+            portable_chunk::<S, E, VERTICAL>(simd, samples, stride, at, chunk, max_sample, step);
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn horizontal_u16_avx2(
+    token: fearless_simd::Avx2,
+    samples: &mut [u16],
+    stride: usize,
+    at: usize,
+    chunk: &[DeblockEdge; SEGMENTS],
+    max_sample: i16,
+) {
+    let packed = chunk.map(|edge| edge.0 as i64);
+    avx2::horizontal_u16(
+        token,
+        samples,
+        stride,
+        at,
+        packed,
+        chunk_reach(chunk),
+        max_sample,
+    );
+}
+
+#[cfg(test)]
+fn dispatch_u16_chunk<const VERTICAL: bool>(
+    backend: SimdBackend,
+    samples: &mut [u16],
+    stride: usize,
+    first: usize,
+    edges: &[DeblockEdge; SEGMENTS],
+    max_sample: i16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if !VERTICAL && let Some(token) = backend.avx2_token() {
+        horizontal_u16_avx2(token, samples, stride, first, edges, max_sample);
+        return;
+    }
+    splot_core::with_simd!(backend, simd => {
+        portable_chunk::<_, u16, VERTICAL>(simd, samples, stride, first, edges, max_sample, ramp_step);
+    });
+}
+
+/// Runs the `count` validated segments `edges[k * edge_stride]`, `k <
 /// count`, in chunks of [`SEGMENTS`]. A last partial chunk filters a copy of
 /// its window, so no load or store leaves the run.
-fn run<E: Chunk, const VERTICAL: bool>(
-    backend: SimdBackend,
+#[inline]
+fn run_chunks<E: EdgeSample, const VERTICAL: bool>(
     samples: &mut [E],
     stride: usize,
     first: usize,
     (edges, count, edge_stride): (&[DeblockEdge], usize, usize),
-    max_sample: i16,
+    mut filter_chunk: impl FnMut(&mut [E], usize, usize, &[DeblockEdge; SEGMENTS]),
 ) {
     let edge = |k: usize| edges.get(k * edge_stride).copied().unwrap_or_default();
     let step = if VERTICAL { LANES * stride } else { LANES };
@@ -592,7 +675,7 @@ fn run<E: Chunk, const VERTICAL: bool>(
             [edge(k), edge(k + 1), edge(k + 2), edge(k + 3)]
         };
         if chunk.iter().fold(0, |any, edge| any | edge.0) != 0 {
-            E::chunk::<VERTICAL>(backend, samples, stride, at, &chunk, max_sample);
+            filter_chunk(samples, stride, at, &chunk);
         }
         at += step;
     }
@@ -619,14 +702,7 @@ fn run<E: Chunk, const VERTICAL: bool>(
     } else {
         (REACH * ROWS, ROWS)
     };
-    E::chunk::<VERTICAL>(
-        backend,
-        &mut window,
-        window_stride,
-        window_first,
-        &padded,
-        max_sample,
-    );
+    filter_chunk(&mut window, window_stride, window_first, &padded);
     for (line, copy) in window.chunks_exact(ROWS).enumerate() {
         let (start, len) = window_line::<VERTICAL>(origin, stride, line, lines);
         samples[start..start + len].copy_from_slice(&copy[..len]); // splot-copy-ok: publish a partial chunk's window
@@ -650,64 +726,6 @@ const fn window_line<const VERTICAL: bool>(
         }
     } else {
         (origin - REACH * stride + line * stride, lines)
-    }
-}
-
-/// One chunk's filter for a sample storage type.
-trait Chunk: EdgeSample {
-    /// Filters the [`SEGMENTS`] edges at `first`, which need not lie in a
-    /// run: the window is `first ± 8` across the edge and 16 lines along it.
-    fn chunk<const VERTICAL: bool>(
-        backend: SimdBackend,
-        samples: &mut [Self],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    );
-}
-
-impl Chunk for u8 {
-    fn chunk<const VERTICAL: bool>(
-        backend: SimdBackend,
-        samples: &mut [Self],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    ) {
-        splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample, ramp_step,
-        ));
-    }
-}
-
-impl Chunk for u16 {
-    fn chunk<const VERTICAL: bool>(
-        backend: SimdBackend,
-        samples: &mut [Self],
-        stride: usize,
-        first: usize,
-        edges: &[DeblockEdge; SEGMENTS],
-        max_sample: i16,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if !VERTICAL && let Some(token) = backend.avx2_token() {
-            let packed = edges.map(|edge| edge.0 as i64);
-            avx2::horizontal_u16(
-                token,
-                samples,
-                stride,
-                first,
-                packed,
-                chunk_reach(edges),
-                max_sample,
-            );
-            return;
-        }
-        splot_core::with_simd!(backend, simd => portable_chunk::<_, Self, VERTICAL>(
-            simd, samples, stride, first, edges, max_sample, ramp_step,
-        ));
     }
 }
 

@@ -228,11 +228,11 @@ fn preset_overrides_change_the_stream() -> Result<()> {
     assert_ne!(stream_with(&ippp)?, plain);
     assert!(matches!(
         stream_with(&[("mini_gop", "1")]),
-        Err(Error::Preset(PresetError::UnknownField { .. }))
+        Err(Error::Preset(error)) if matches!(*error, PresetError::UnknownField { .. })
     ));
     assert!(matches!(
         stream_with(&[("mini_gop_size", "x")]),
-        Err(Error::Preset(PresetError::InvalidValue { .. }))
+        Err(Error::Preset(error)) if matches!(*error, PresetError::InvalidValue { .. })
     ));
     Ok(())
 }

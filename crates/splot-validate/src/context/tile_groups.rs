@@ -157,15 +157,13 @@ pub(super) fn tile_group_framing_checks(
         return;
     };
 
-    let framing = parse_tile_group_framing(
+    let Some(defect) = check_tile_group_framing(
         region,
         structure.tg_start,
         structure.tg_end,
         tile_size_bytes,
         false,
-    );
-
-    let Some(defect) = framing.defect else {
+    ) else {
         return;
     };
 

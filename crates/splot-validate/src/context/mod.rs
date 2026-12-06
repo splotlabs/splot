@@ -30,7 +30,7 @@ use splot_core::headers::sequence::{
 };
 use splot_core::headers::tile_group::{
     FrameHeaderCopyOutcome, RecordedFrameHeaderBits, TileFramingDefect, TileGroupLayout,
-    TileGroupStructureOutcome, parse_frame_header_copy, parse_tile_group_framing,
+    TileGroupStructureOutcome, check_tile_group_framing, parse_frame_header_copy,
     parse_tile_group_prefix, parse_tile_group_structure,
 };
 use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, MultistreamDecoderOperation};
@@ -465,6 +465,7 @@ pub(crate) struct ValidatorContext {
     /// buffers are written only in-band by the § 7.23 process, so the tracker never
     /// consults external HLS.
     reference_state: ReferenceStateTracker,
+    reference_scratch: Box<ReferenceStateScratch>,
     /// The just-completed frame's pending § 7.23 update, deferred until the frame's
     /// coded-frame unit closes. § 7.23 runs at `decode_frame_wrapup` after the frame is
     /// decoded, so the update must land before any *later* frame's reference checks read

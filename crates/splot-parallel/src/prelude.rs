@@ -36,6 +36,6 @@
 pub use rayon::Scope;
 pub use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
-    IntoParallelRefMutIterator, ParallelBridge, ParallelIterator,
+    IntoParallelRefMutIterator, ParallelIterator,
 };
 pub use rayon::slice::{ParallelSlice, ParallelSliceMut};

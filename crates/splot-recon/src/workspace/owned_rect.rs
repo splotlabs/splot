@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `RECON-CURRENT-FRAME-WORKSPACE`.
 
-use core::slice;
+use core::{fmt, slice};
 
 use super::*;
 
@@ -146,8 +146,8 @@ fn publish_plane_into<T: ReconSample>(
     if target.storage_size != region.storage_size {
         return Err(ReconError::WorkspaceRectOutOfBounds {
             plane: region.plane,
-            storage: target.storage_size,
-            rect: region.rect,
+            storage: target.storage_size.into(),
+            rect: region.rect.into(),
         });
     }
     target.ensure_rect(region.rect)?;
@@ -170,7 +170,6 @@ fn publish_plane_into<T: ReconSample>(
 /// The three planes share **one** allocation, laid out Y then U then V, so a
 /// band costs the allocator a single block rather than three. dav2d packs a
 /// whole picture the same way.
-#[derive(Debug, Eq, PartialEq)]
 pub struct OwnedFrameRect<T: ReconSample> {
     info: DecodedFrameInfo,
     kernels: crate::KernelSelection,
@@ -179,6 +178,32 @@ pub struct OwnedFrameRect<T: ReconSample> {
     u: Option<OwnedFramePlaneRect>,
     v: Option<OwnedFramePlaneRect>,
 }
+
+impl<T: ReconSample + fmt::Debug> fmt::Debug for OwnedFrameRect<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedFrameRect")
+            .field("info", &self.info)
+            .field("kernels", &self.kernels)
+            .field("samples", &&self.samples[..self.active_len()])
+            .field("y", &self.y)
+            .field("u", &self.u)
+            .field("v", &self.v)
+            .finish()
+    }
+}
+
+impl<T: ReconSample + PartialEq> PartialEq for OwnedFrameRect<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.info == other.info
+            && self.kernels == other.kernels
+            && self.y == other.y
+            && self.u == other.u
+            && self.v == other.v
+            && self.samples[..self.active_len()] == other.samples[..other.active_len()]
+    }
+}
+
+impl<T: ReconSample + Eq> Eq for OwnedFrameRect<T> {}
 
 impl<T: ReconSample> OwnedFrameRect<T> {
     /// Allocates one tightly packed rectangular reconstruction target.
@@ -275,11 +300,11 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     pub fn retarget(&mut self, luma_rect: PlaneRect) -> Result<()> {
         let (y, u, v) = Self::regions(self.info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        if total != self.samples.len() {
+        if total != self.active_len() {
             return Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: PlaneId::Y,
-                storage: y.storage_size,
-                rect: luma_rect,
+                storage: y.storage_size.into(),
+                rect: luma_rect.into(),
             });
         }
         self.y = y;
@@ -288,11 +313,21 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         Ok(())
     }
 
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.v
+            .or(self.u)
+            .map_or_else(|| self.y.end(), |last| last.end())
+    }
+
     /// Lays this rectangle out over another one, keeping the sample storage.
     ///
     /// [`Self::retarget`] only moves a rectangle of the same size; this also
     /// resizes it, so a surface a frame has finished with serves the next
-    /// rectangle of any shape rather than being replaced.
+    /// rectangle of any shape rather than being replaced. Existing storage is
+    /// retained untouched (matching [`Self::retarget`]); any newly grown tail
+    /// is zero-initialized with [`Default::default`]. Call [`Self::fill`] if
+    /// uniform samples are required.
     ///
     /// # Errors
     /// Returns [`ReconError`] when the rectangle exceeds the frame or the
@@ -302,22 +337,19 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
         luma_rect: PlaneRect,
-        fill: T,
     ) -> Result<()> {
         let (y, u, v) = Self::regions(info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        // Only the samples this rectangle gains are initialized. The ones it
-        // keeps are stale, exactly as they are on the same-size
-        // [`Self::retarget`] path, because reconstruction writes every sample
-        // of a surface before reading it.
-        self.samples.truncate(total);
-        self.samples
-            .try_reserve_exact(total.saturating_sub(self.samples.len()))
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "owned rectangle samples",
-            })?;
-        self.samples.resize(total, fill);
+        let prev_len = self.samples.len();
+        if prev_len < total {
+            self.samples
+                .try_reserve_exact(total - prev_len)
+                .map_err(|_| ReconError::WorkspaceAllocationFailed {
+                    plane: PlaneId::Y,
+                    context: "owned rectangle samples",
+                })?;
+            self.samples.resize(total, T::default());
+        }
         self.info = info;
         self.kernels = kernels;
         self.y = y;
@@ -331,9 +363,10 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         self.y.rect
     }
 
-    /// Resets every sample while retaining the rectangle's allocation.
+    /// Resets every active sample while retaining the rectangle's allocation.
     pub fn fill(&mut self, sample: T) {
-        self.samples.fill(sample);
+        let active = self.active_len();
+        self.samples[..active].fill(sample);
     }
 
     pub(super) fn plane(&self, plane: PlaneId) -> Result<OwnedPlaneRef<'_, T>> {

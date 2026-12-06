@@ -316,17 +316,13 @@ pub(super) struct LcrExpectedDimsFindingKey {
 /// violation under `MLayerDependencyMap`: a set bit `cMId` for which the map
 /// requires a dependency `rMId < cMId` (`MLayerDependencyMap[cMId][rMId] == 1`)
 /// whose bit is not set. Returns the violating `(cMId, rMId)` pair.
-pub(super) fn mlayer_closure_violation(mask: u8, m_map: MLayerDependencyMap) -> Option<(u8, u8)> {
-    for curr in 0u8..8 {
+fn closure_violation(limit: u8, mask: u8, depends_on: impl Fn(u8, u8) -> bool) -> Option<(u8, u8)> {
+    for curr in 0u8..limit {
         if mask & (1u8 << curr) == 0 {
             continue;
         }
         for reference in 0..curr {
-            if m_map.depends_on(
-                EmbeddedLayerId::from_bits(curr),
-                EmbeddedLayerId::from_bits(reference),
-            ) && mask & (1u8 << reference) == 0
-            {
+            if depends_on(curr, reference) && mask & (1u8 << reference) == 0 {
                 return Some((curr, reference));
             }
         }
@@ -334,31 +330,28 @@ pub(super) fn mlayer_closure_violation(mask: u8, m_map: MLayerDependencyMap) -> 
     None
 }
 
-/// Scans one embedded layer's 4-bit temporal-layer bitmask for the first § 6.10.7
-/// / § 6.8.9 closure violation under `TLayerDependencyMap[mlayer]` — the same
-/// shape as [`mlayer_closure_violation`]. Returns the violating `(cTId, rTId)`
-/// pair.
+pub(super) fn mlayer_closure_violation(mask: u8, m_map: MLayerDependencyMap) -> Option<(u8, u8)> {
+    closure_violation(8, mask, |curr, reference| {
+        m_map.depends_on(
+            EmbeddedLayerId::from_bits(curr),
+            EmbeddedLayerId::from_bits(reference),
+        )
+    })
+}
+
 pub(super) fn tlayer_closure_violation(
     mlayer: u8,
     mask: u8,
     t_map: &TLayerDependencyMap,
 ) -> Option<(u8, u8)> {
-    for curr in 0u8..4 {
-        if mask & (1u8 << curr) == 0 {
-            continue;
-        }
-        for reference in 0..curr {
-            if t_map.depends_on(
-                EmbeddedLayerId::from_bits(mlayer),
-                TemporalLayerId::from_bits(curr),
-                TemporalLayerId::from_bits(reference),
-            ) && mask & (1u8 << reference) == 0
-            {
-                return Some((curr, reference));
-            }
-        }
-    }
-    None
+    let mlayer = EmbeddedLayerId::from_bits(mlayer);
+    closure_violation(4, mask, |curr, reference| {
+        t_map.depends_on(
+            mlayer,
+            TemporalLayerId::from_bits(curr),
+            TemporalLayerId::from_bits(reference),
+        )
+    })
 }
 
 /// Builds an [`LcrRepInfoSnapshot`] from a parsed `lcr_rep_info()` and the defining LCR

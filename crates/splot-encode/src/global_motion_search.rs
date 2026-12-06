@@ -29,6 +29,7 @@ use crate::global_motion::{
     ALPHA_MAX, ALPHA_STEP, MIN_CORNER_SAMPLES, MIN_INLIER_PERCENT, MIN_PAIRS, MIN_TEXTURE, PREC,
     Pair, TRANS_MAX, TRANS_STEP, sampler, select_inliers,
 };
+use crate::kernels::{BlockDims, kernels};
 use crate::lookahead::BlockMotion;
 
 /// RANSAC hypotheses per pair of frames.
@@ -206,18 +207,15 @@ fn block_sad(
         bit_depth: frames.bit_depth,
     };
     subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
-    let rows = frames.current[y * frames.width..].chunks(frames.width);
-    let sad = rows
-        .zip(predicted.chunks_exact(side))
-        .map(|(row, pred)| {
-            let row = &row[x..x + side];
-            row.iter()
-                .zip(pred)
-                .map(|(&a, &b)| u64::from(a.abs_diff(b)))
-                .sum::<u64>()
-        })
-        .sum();
-    Some(sad)
+    let dims = BlockDims::new(side, side).ok()?;
+    let src = frames.current.get(y * frames.width + x..)?;
+    Some(u64::from(kernels().sad(
+        src,
+        frames.width,
+        predicted,
+        side,
+        dims,
+    )))
 }
 
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
@@ -226,6 +224,7 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
     if !warp_shear_is_valid(*params) {
         return None;
     }
+    let backend = crate::simd_backend()?;
     let view = ReferencePlaneView::new(frames.reference, frames.width, frames.height).ok()?;
     let max = i32::from(frames.bit_depth.max_sample());
     let mut predicted = [0; 64];
@@ -246,14 +245,7 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
                 last_y: frames.height as i32 - 1,
                 bit_depth: frames.bit_depth,
             };
-            warp_predict_block_into_with(
-                crate::simd_backend()?,
-                &view,
-                &block,
-                false,
-                &mut predicted,
-            )
-            .ok()?;
+            warp_predict_block_into_with(backend, &view, &block, false, &mut predicted).ok()?;
             for (r, pred) in predicted.chunks_exact(8).enumerate() {
                 let row = &frames.current[(y + r) * frames.width + x..][..8];
                 for (&a, &b) in row.iter().zip(pred) {

@@ -162,7 +162,7 @@ fn selector_error_does_not_advance_symbol_or_mutate_rows() {
                 err,
                 PartitionEntrySymbolReadError::Cdf(TileCdfError::SelectorOutOfRange {
                     array: TileCdfArray::DoSplit,
-                    index_name: "ctx",
+                    index_name: super::super::CdfSelectorAxis::Ctx,
                     actual: 64,
                     max_exclusive: 64,
                 })
@@ -187,7 +187,7 @@ fn square_split_invalid_plane_fails_before_symbol_read() {
                 err,
                 PartitionEntrySymbolReadError::Cdf(TileCdfError::SelectorOutOfRange {
                     array: TileCdfArray::DoSquareSplit,
-                    index_name: "plane_start",
+                    index_name: super::super::CdfSelectorAxis::PlaneStart,
                     actual: 1,
                     max_exclusive: 1,
                 })

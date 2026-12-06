@@ -143,11 +143,12 @@ pub(super) struct RapPendingReference {
     /// Referencing layer: every prior RAP in this layer governs the reference.
     /// Global references use every layer's RAPs, since any layer can decode global HLS.
     pub(super) governing_xlayer: ExtendedLayerId,
-    /// The object's (re)send events recorded in the *completed* prior temporal units
-    /// for this object's scope, snapshotted at reference time so a later resend
-    /// cannot retroactively satisfy the reference. Their per-anchor visibility is resolved
-    /// at completion.
-    pub(super) promoted_events: Vec<RapResendEvent>,
+    /// Number of prior-TU resend events present for `key` at reference time.
+    /// `complete_temporal_unit` appends this TU's resends after this prefix and
+    /// prunes only after resolving all pending references, so slicing
+    /// `&events[..promoted_len]` gives the exact before-reference snapshot without
+    /// cloning a `Vec` per reference.
+    pub(super) promoted_len: usize,
     /// Layers that resent this object before the reference in this TU. Any sender
     /// visible under the governing RAP satisfies it; visibility resolves at TU end.
     pub(super) this_tu_resend_xlayers: XLayerSet,
@@ -192,6 +193,7 @@ pub(super) struct RapReplayTracker {
     /// dangling object reports once per random access point even across several
     /// referencing frames in or after it (proposal dedup requirement).
     pub(super) emitted: BTreeSet<(RapHlsKey, u64)>,
+    governing_anchors_scratch: Vec<u64>,
 }
 
 impl RapReplayTracker {
@@ -232,12 +234,12 @@ impl RapReplayTracker {
         governing_xlayer: ExtendedLayerId,
         offset: ByteOffset,
     ) {
-        let promoted_events = self.resend_events.get(&key).cloned().unwrap_or_default();
+        let promoted_len = self.resend_events.get(&key).map_or(0, Vec::len);
         let this_tu_resend_xlayers = self.resent_this_tu.get(&key).copied().unwrap_or_default();
         self.pending_this_tu.push(RapPendingReference {
             key,
             governing_xlayer,
-            promoted_events,
+            promoted_len,
             this_tu_resend_xlayers,
             offset,
         });
@@ -329,19 +331,23 @@ impl RapReplayTracker {
         }
 
         let mut diagnostics = Vec::new();
-        for pending in std::mem::take(&mut self.pending_this_tu) {
-            let governing_anchors: Vec<u64> = self
-                .governing_rap_tus(pending.governing_xlayer, tu_index)
-                .collect();
-            for rap_tu in governing_anchors {
+        let mut pending_list = std::mem::take(&mut self.pending_this_tu);
+        for pending in pending_list.drain(..) {
+            self.governing_anchors_scratch.clear();
+            let mut anchors = std::mem::take(&mut self.governing_anchors_scratch);
+            anchors.extend(self.governing_rap_tus(pending.governing_xlayer, tu_index));
+            for &rap_tu in &anchors {
                 let reference_unit_drops = tu_index > rap_tu && tu_has_any_leading;
                 if reference_unit_drops {
                     continue;
                 }
-                let satisfied = pending
-                    .promoted_events
-                    .iter()
-                    .any(|&event| self.event_visible_at(event, rap_tu))
+                let promoted_satisfied =
+                    self.resend_events.get(&pending.key).is_some_and(|events| {
+                        events[..pending.promoted_len]
+                            .iter()
+                            .any(|&event| self.event_visible_at(event, rap_tu))
+                    });
+                let satisfied = promoted_satisfied
                     || pending.this_tu_resend_xlayers.iter().any(|sending_xlayer| {
                         self.event_visible_at(
                             RapResendEvent {
@@ -363,7 +369,9 @@ impl RapReplayTracker {
                     rap_replay_unavailable(pending.key, rap_tu, pending.offset),
                 ));
             }
+            self.governing_anchors_scratch = anchors;
         }
+        self.pending_this_tu = pending_list;
         if let Some(floor) = self.anchor_floor() {
             for events in self.resend_events.values_mut() {
                 events.retain(|event| event.tu >= floor);

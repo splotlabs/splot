@@ -800,14 +800,75 @@ tile_cdf_arrays! {
     IdentityRowY => "TileIdentityRowYCdf",
     PaletteYColorIndex => "TilePaletteYColorIndexCdf",
 }
+macro_rules! cdf_selector_axes {
+    ($($(#[$meta:meta])* $variant:ident => $name:literal,)*) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[repr(u8)]
+        pub(crate) enum CdfSelectorAxis {
+            $($(#[$meta])* $variant,)*
+        }
+
+        impl CdfSelectorAxis {
+            pub(crate) const fn as_str(self) -> &'static str {
+                match self {
+                    $($(#[$meta])* Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+cdf_selector_axes! {
+    BitType => "bit_type",
+    BlockSize => "block_size",
+    BsizeGroup => "bsize_group",
+    Comp => "comp",
+    Ctx => "ctx",
+    EobCtx => "eob_ctx",
+    FrameCtx => "frame_ctx",
+    FscMode => "fsc_mode",
+    Group => "group",
+    I => "i",
+    Idx => "idx",
+    Index => "index",
+    IndexType => "index_type",
+    IsInter => "is_inter",
+    MvCtx => "mv_ctx",
+    PaletteSize => "palette_size",
+    Plane => "plane",
+    PlaneCtx => "plane_ctx",
+    PlaneStart => "plane_start",
+    PlaneType => "plane_type",
+    Precision => "precision",
+    Quad => "quad",
+    Ref => "ref",
+    ShellClass => "shell_class",
+    ShellSet => "shell_set",
+    SizeGroup => "size_group",
+    Strengths => "strengths",
+    #[cfg(test)]
+    TcqCtx => "tcq_ctx",
+    Tool => "tool",
+    TxSize => "tx_size",
+    TxSizeCtx => "tx_size_ctx",
+    TxSizeSqr => "tx_size_sqr",
+    TxfmSplitGroup => "txfm_split_group",
+}
+
+impl fmt::Display for CdfSelectorAxis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum TileCdfError {
     #[error("{array} selector {index_name}={actual} is outside 0..{max_exclusive}")]
     SelectorOutOfRange {
         array: TileCdfArray,
-        index_name: &'static str,
-        actual: usize,
-        max_exclusive: usize,
+        index_name: CdfSelectorAxis,
+        actual: u32,
+        max_exclusive: u32,
     },
     #[error("tile count overflow for TileCols={tile_cols}, TileRows={tile_rows}")]
     TileCountOverflow { tile_cols: u32, tile_rows: u32 },
@@ -821,22 +882,35 @@ pub(crate) enum TileCdfError {
         tile_count: u32,
     },
     #[cfg(test)]
-    #[error("{table} bSize={b_size} is outside 0..{max_exclusive}")]
-    BlockSizeOutOfRange {
-        table: &'static str,
-        b_size: usize,
-        max_exclusive: usize,
-    },
+    #[error("bSize bSize={b_size} is outside 0..{max_exclusive}")]
+    BlockSizeOutOfRange { b_size: u32, max_exclusive: u32 },
     #[cfg(test)]
-    #[error("{array}[{plane_start}][{index}] is unavailable; length {len}")]
+    #[error("{}[{plane_start}][{index}] is unavailable; length {len}", if *is_above { "AboveMiSizes" } else { "LeftMiSizes" })]
     PartitionNeighborOutOfRange {
-        array: &'static str,
-        plane_start: usize,
-        index: usize,
-        len: usize,
+        is_above: bool,
+        plane_start: u8,
+        index: u32,
+        len: u32,
     },
     #[error("tile CDF selector did not map to a tile-local or block selector")]
     UnexpectedSelector,
+}
+
+impl TileCdfError {
+    #[inline]
+    pub(crate) fn selector_out_of_range(
+        array: TileCdfArray,
+        index_name: CdfSelectorAxis,
+        actual: usize,
+        max_exclusive: usize,
+    ) -> Self {
+        Self::SelectorOutOfRange {
+            array,
+            index_name,
+            actual: u32::try_from(actual).unwrap_or(u32::MAX),
+            max_exclusive: u32::try_from(max_exclusive).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 impl fmt::Display for TileCdfArray {
@@ -936,16 +1010,16 @@ cdf_rows! {
 }
 
 macro_rules! selected_cdf_row {
-    ($rows:expr, $index:expr, $array:expr, $index_name:literal) => {{
+    ($rows:expr, $index:expr, $array:expr, $index_name:expr) => {{
         let max_exclusive = $rows.len();
-        let row = $rows
-            .get_mut($index)
-            .ok_or(TileCdfError::SelectorOutOfRange {
-                array: $array,
-                index_name: $index_name,
-                actual: $index,
+        let Some(row) = $rows.get_mut($index) else {
+            return Err(TileCdfError::selector_out_of_range(
+                $array,
+                $index_name,
+                $index,
                 max_exclusive,
-            })?;
+            ));
+        };
         Ok(row.as_mut_slice())
     }};
 }
@@ -953,7 +1027,7 @@ macro_rules! selected_cdf_row {
 macro_rules! partition_cdf_row {
     ($self:expr, $field:ident, $array:expr, $plane:expr, $ctx:expr) => {{
         let plane = $plane;
-        selected_cdf_row!($self.$field()[plane], $ctx, $array, "ctx")
+        selected_cdf_row!($self.$field()[plane], $ctx, $array, CdfSelectorAxis::Ctx)
     }};
 }
 
@@ -1036,13 +1110,13 @@ impl TileCdfRows {
             } => {
                 let fsc_mode = checked_context(
                     TileCdfArray::TxDoPartition,
-                    "fsc_mode",
+                    CdfSelectorAxis::FscMode,
                     fsc_mode,
                     TX_FSC_CONTEXTS,
                 )?;
                 let is_inter = checked_context(
                     TileCdfArray::TxDoPartition,
-                    "is_inter",
+                    CdfSelectorAxis::IsInter,
                     is_inter,
                     TX_IS_INTER_CONTEXTS,
                 )?;
@@ -1050,7 +1124,7 @@ impl TileCdfRows {
                     self.tx_do_partition()[fsc_mode][is_inter],
                     txfm_split_group,
                     TileCdfArray::TxDoPartition,
-                    "txfm_split_group"
+                    CdfSelectorAxis::TxfmSplitGroup
                 )
             }
             TileCdfSelector::Tx2Or3PartitionType {
@@ -1060,13 +1134,13 @@ impl TileCdfRows {
             } => {
                 let fsc_mode = checked_context(
                     TileCdfArray::Tx2Or3PartitionType,
-                    "fsc_mode",
+                    CdfSelectorAxis::FscMode,
                     fsc_mode,
                     TX_FSC_CONTEXTS,
                 )?;
                 let is_inter = checked_context(
                     TileCdfArray::Tx2Or3PartitionType,
-                    "is_inter",
+                    CdfSelectorAxis::IsInter,
                     is_inter,
                     TX_IS_INTER_CONTEXTS,
                 )?;
@@ -1074,7 +1148,7 @@ impl TileCdfRows {
                     self.tx_2or3_partition_type()[fsc_mode][is_inter],
                     ctx,
                     TileCdfArray::Tx2Or3PartitionType,
-                    "ctx"
+                    CdfSelectorAxis::Ctx
                 )
             }
             TileCdfSelector::TxPartitionType {
@@ -1084,34 +1158,33 @@ impl TileCdfRows {
                 reduced,
             } => {
                 let array = tx_partition_type_array(reduced);
-                let fsc_mode = checked_context(array, "fsc_mode", fsc_mode, TX_FSC_CONTEXTS)?;
-                let is_inter = checked_context(array, "is_inter", is_inter, TX_IS_INTER_CONTEXTS)?;
+                let fsc_mode =
+                    checked_context(array, CdfSelectorAxis::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
+                let is_inter = checked_context(
+                    array,
+                    CdfSelectorAxis::IsInter,
+                    is_inter,
+                    TX_IS_INTER_CONTEXTS,
+                )?;
                 let rows = tx_partition_rows_mut(self, reduced);
-                selected_cdf_row!(rows[fsc_mode][is_inter], ctx, array, "ctx")
+                selected_cdf_row!(rows[fsc_mode][is_inter], ctx, array, CdfSelectorAxis::Ctx)
             }
             TileCdfSelector::LosslessTxSize {
                 size_group,
                 is_inter,
             } => {
-                let max_exclusive = self.lossless_tx_size().len();
-                let group = self.lossless_tx_size().get_mut(size_group).ok_or(
-                    TileCdfError::SelectorOutOfRange {
-                        array: TileCdfArray::LosslessTxSize,
-                        index_name: "size_group",
-                        actual: size_group,
-                        max_exclusive,
-                    },
+                let size_group = checked_context(
+                    TileCdfArray::LosslessTxSize,
+                    CdfSelectorAxis::SizeGroup,
+                    size_group,
+                    LOSSLESS_TX_SIZE_GROUPS,
                 )?;
-                let max_exclusive = group.len();
-                let row = group
-                    .get_mut(is_inter)
-                    .ok_or(TileCdfError::SelectorOutOfRange {
-                        array: TileCdfArray::LosslessTxSize,
-                        index_name: "is_inter",
-                        actual: is_inter,
-                        max_exclusive,
-                    })?;
-                Ok(row.as_mut_slice())
+                selected_cdf_row!(
+                    self.lossless_tx_size()[size_group],
+                    is_inter,
+                    TileCdfArray::LosslessTxSize,
+                    CdfSelectorAxis::IsInter
+                )
             }
             TileCdfSelector::LosslessInterTxType => {
                 Ok(self.lossless_inter_tx_type().as_mut_slice())
@@ -1119,86 +1192,95 @@ impl TileCdfRows {
             TileCdfSelector::DeltaQ => Ok(self.delta_q().as_mut_slice()),
             TileCdfSelector::UseGdf => Ok(self.use_gdf().as_mut_slice()),
             TileCdfSelector::BruMode => Ok(self.bru_mode().as_mut_slice()),
-            TileCdfSelector::CdefIndex0 { ctx } => {
-                selected_cdf_row!(self.cdef_index0(), ctx, TileCdfArray::CdefIndex0, "ctx")
-            }
+            TileCdfSelector::CdefIndex0 { ctx } => selected_cdf_row!(
+                self.cdef_index0(),
+                ctx,
+                TileCdfArray::CdefIndex0,
+                CdfSelectorAxis::Ctx
+            ),
             TileCdfSelector::CcsoBlk { plane, ctx } => {
-                let max_exclusive = self.ccso_blk().len();
-                let plane_rows =
-                    self.ccso_blk()
-                        .get_mut(plane)
-                        .ok_or(TileCdfError::SelectorOutOfRange {
-                            array: TileCdfArray::CcsoBlk,
-                            index_name: "plane",
-                            actual: plane,
-                            max_exclusive,
-                        })?;
-                let max_exclusive = plane_rows.len();
-                let row = plane_rows
-                    .get_mut(ctx)
-                    .ok_or(TileCdfError::SelectorOutOfRange {
-                        array: TileCdfArray::CcsoBlk,
-                        index_name: "ctx",
-                        actual: ctx,
-                        max_exclusive,
-                    })?;
-                Ok(row.as_mut_slice())
+                let plane = checked_context(
+                    TileCdfArray::CcsoBlk,
+                    CdfSelectorAxis::Plane,
+                    plane,
+                    CCSO_PLANES,
+                )?;
+                selected_cdf_row!(
+                    self.ccso_blk()[plane],
+                    ctx,
+                    TileCdfArray::CcsoBlk,
+                    CdfSelectorAxis::Ctx
+                )
             }
             TileCdfSelector::CdefIndexMinus1 { strengths } => {
                 cdef_index_minus1_row_mut(self, strengths)
             }
-            TileCdfSelector::Intrabc { ctx } => {
-                selected_cdf_row!(self.intrabc(), ctx, TileCdfArray::Intrabc, "ctx")
-            }
+            TileCdfSelector::Intrabc { ctx } => selected_cdf_row!(
+                self.intrabc(),
+                ctx,
+                TileCdfArray::Intrabc,
+                CdfSelectorAxis::Ctx
+            ),
             TileCdfSelector::IntrabcMode => Ok(self.intrabc_mode().as_mut_slice()),
             TileCdfSelector::IntrabcPrecision => Ok(self.intrabc_precision().as_mut_slice()),
-            TileCdfSelector::MorphPred { ctx } => {
-                selected_cdf_row!(self.morph_pred(), ctx, TileCdfArray::MorphPred, "ctx")
-            }
+            TileCdfSelector::MorphPred { ctx } => selected_cdf_row!(
+                self.morph_pred(),
+                ctx,
+                TileCdfArray::MorphPred,
+                CdfSelectorAxis::Ctx
+            ),
             TileCdfSelector::FscMode { ctx, bsize_group } => {
-                let ctx = checked_context(TileCdfArray::FscMode, "ctx", ctx, FSC_MODE_CONTEXTS)?;
+                let ctx = checked_context(
+                    TileCdfArray::FscMode,
+                    CdfSelectorAxis::Ctx,
+                    ctx,
+                    FSC_MODE_CONTEXTS,
+                )?;
                 selected_cdf_row!(
                     self.fsc_mode()[ctx],
                     bsize_group,
                     TileCdfArray::FscMode,
-                    "bsize_group"
+                    CdfSelectorAxis::BsizeGroup
                 )
             }
-            TileCdfSelector::MrlIndex { ctx } => {
-                let ctx = checked_context(TileCdfArray::MrlIndex, "ctx", ctx, MRL_INDEX_CONTEXTS)?;
-                Ok(self.mrl_index()[ctx].as_mut_slice())
-            }
-            TileCdfSelector::MrlSecIndex { ctx } => {
-                let ctx =
-                    checked_context(TileCdfArray::MrlSecIndex, "ctx", ctx, MRL_INDEX_CONTEXTS)?;
-                Ok(self.mrl_sec_index()[ctx].as_mut_slice())
-            }
-            TileCdfSelector::SegIdExtFlag { ctx } => {
-                let ctx =
-                    checked_context(TileCdfArray::SegIdExtFlag, "ctx", ctx, SEGMENT_ID_CONTEXTS)?;
-                Ok(self.seg_id_ext_flag()[ctx].as_mut_slice())
-            }
+            TileCdfSelector::MrlIndex { ctx } => selected_cdf_row!(
+                self.mrl_index(),
+                ctx,
+                TileCdfArray::MrlIndex,
+                CdfSelectorAxis::Ctx
+            ),
+            TileCdfSelector::MrlSecIndex { ctx } => selected_cdf_row!(
+                self.mrl_sec_index(),
+                ctx,
+                TileCdfArray::MrlSecIndex,
+                CdfSelectorAxis::Ctx
+            ),
+            TileCdfSelector::SegIdExtFlag { ctx } => selected_cdf_row!(
+                self.seg_id_ext_flag(),
+                ctx,
+                TileCdfArray::SegIdExtFlag,
+                CdfSelectorAxis::Ctx
+            ),
             TileCdfSelector::SegmentId { ctx, ext } => {
-                let ctx =
-                    checked_context(TileCdfArray::SegmentId, "ctx", ctx, SEGMENT_ID_CONTEXTS)?;
-                if ext {
-                    Ok(self.segment_id_ext()[ctx].as_mut_slice())
+                let rows = if ext {
+                    self.segment_id_ext()
                 } else {
-                    Ok(self.segment_id()[ctx].as_mut_slice())
-                }
+                    self.segment_id()
+                };
+                selected_cdf_row!(rows, ctx, TileCdfArray::SegmentId, CdfSelectorAxis::Ctx)
             }
-            TileCdfSelector::SegmentIdPredicted { ctx } => {
-                let ctx = checked_context(
-                    TileCdfArray::SegmentIdPredicted,
-                    "ctx",
-                    ctx,
-                    SEGMENT_ID_CONTEXTS,
-                )?;
-                Ok(self.segment_id_predicted()[ctx].as_mut_slice())
-            }
-            TileCdfSelector::RegionType { ctx } => {
-                selected_cdf_row!(self.region_type(), ctx, TileCdfArray::RegionType, "ctx")
-            }
+            TileCdfSelector::SegmentIdPredicted { ctx } => selected_cdf_row!(
+                self.segment_id_predicted(),
+                ctx,
+                TileCdfArray::SegmentIdPredicted,
+                CdfSelectorAxis::Ctx
+            ),
+            TileCdfSelector::RegionType { ctx } => selected_cdf_row!(
+                self.region_type(),
+                ctx,
+                TileCdfArray::RegionType,
+                CdfSelectorAxis::Ctx
+            ),
             selector => self.block.row_mut(selector),
         }
     }
@@ -1241,12 +1323,12 @@ fn cdef_index_minus1_row_mut(
         6 => Ok(rows.cdef_index_minus1_with6().as_mut_slice()),
         7 => Ok(rows.cdef_index_minus1_with7().as_mut_slice()),
         MAX_CDEF_STRENGTH_SETS => Ok(rows.cdef_index_minus1_with8().as_mut_slice()),
-        actual => Err(TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::CdefIndexMinus1,
-            index_name: "strengths",
+        actual => Err(TileCdfError::selector_out_of_range(
+            TileCdfArray::CdefIndexMinus1,
+            CdfSelectorAxis::Strengths,
             actual,
-            max_exclusive: MAX_CDEF_STRENGTH_SETS + 1,
-        }),
+            MAX_CDEF_STRENGTH_SETS + 1,
+        )),
     }
 }
 

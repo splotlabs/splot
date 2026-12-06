@@ -107,14 +107,9 @@ impl IntraTileSyntax {
     }
 
     fn coeff_row(&mut self, selector: CoeffCdfSelector) -> Result<&mut [u16]> {
-        let (base, _) = self.cdfs.rows_span();
-        let row = self
-            .cdfs
-            .coeff_rows_mut()
-            .row_mut(selector)
-            .map_err(rule("FSC coefficient row"))?;
-        self.journal.log(base, CdfRow::Coeff(selector), row);
-        Ok(row)
+        self.logged_row(CdfRow::Coeff(selector), "FSC coefficient row", |cdfs| {
+            cdfs.coeff_rows_mut().row_mut(selector)
+        })
     }
 }
 

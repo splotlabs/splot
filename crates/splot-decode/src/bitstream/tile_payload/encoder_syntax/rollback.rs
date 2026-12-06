@@ -18,6 +18,8 @@ use core::ops::Range;
 
 use splot_recon::{PlaneId, PlaneRect};
 
+use super::super::block_decoded_state::BlockDecodedSnapshot;
+#[cfg(debug_assertions)]
 use super::super::block_decoded_state::TileBlockDecodedState;
 use super::super::cdf::coeff_context::CoeffBaseSelection;
 use super::super::cdf::{CoeffBaseRow, CoeffCdfSelector, TileCdfSelector, TileCdfSubset};
@@ -264,8 +266,8 @@ pub struct SyntaxSnapshot {
     rows: Range<usize>,
     cols: Range<usize>,
     cells: Cells,
-    palettes: Vec<LumaPalette>,
-    block_decoded: TileBlockDecodedState,
+    palettes: (usize, Vec<LumaPalette>),
+    block_decoded: BlockDecodedSnapshot,
     sdp: super::SdpPartitionState,
     samples: Vec<(PlaneId, PlaneRect, Vec<u16>)>,
     inter: super::inter::InterSnapshot,
@@ -284,6 +286,7 @@ struct WholeState {
     cdfs: TileCdfSubset,
     coeff: super::TileCoeffContextState,
     mi_sizes: super::TileMiSizeState,
+    block_decoded: TileBlockDecodedState,
     intra_facts: super::TileIntraFactsState,
     ref_mv_bank: Option<crate::prediction::inter::RefMvBank>,
     tip_records: Vec<crate::prediction::inter::TemporalMotionBlock>,
@@ -306,7 +309,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError::Rule`] for a node outside the frame.
     pub fn snapshot(&mut self, node: PartitionNode) -> Result<SyntaxSnapshot> {
         let mark = self.journal.mark();
-        self.save(node, mark, (Vec::new(), Vec::new()), None)
+        self.save(node, mark, (Vec::new(), Vec::new()), None, None)
     }
 
     /// [`Self::snapshot`] of the state a trial reached from `start`, a live
@@ -321,7 +324,13 @@ impl IntraTileSyntax {
     ) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
         let forward = self.journal.rows_since(&mut self.cdfs, start.mark)?;
-        self.save(node, start.mark, forward, Some(&start.inter))
+        self.save(
+            node,
+            start.mark,
+            forward,
+            Some(&start.inter),
+            Some(start.palettes.0),
+        )
     }
 
     /// Puts a [`Self::snapshot`] back.
@@ -336,8 +345,12 @@ impl IntraTileSyntax {
         if !self.visit_cells(&snapshot.rows, &snapshot.cols, None, &snapshot.cells) {
             return Err(STALE);
         }
-        self.mi_sizes.palettes_mut().clone_from(&snapshot.palettes);
-        self.recon.block_decoded.clone_from(&snapshot.block_decoded);
+        let palettes = self.mi_sizes.palettes_mut();
+        palettes.truncate(snapshot.palettes.0);
+        palettes.extend_from_slice(&snapshot.palettes.1);
+        self.recon
+            .block_decoded
+            .restore_rows(&snapshot.block_decoded);
         self.sdp = snapshot.sdp;
         self.recon
             .restore_samples(self.backend, &snapshot.samples)?;
@@ -376,6 +389,7 @@ impl IntraTileSyntax {
         mark: usize,
         forward: (Vec<CdfRow>, Vec<u16>),
         since: Option<&super::inter::InterSnapshot>,
+        palettes_since: Option<usize>,
     ) -> Result<SyntaxSnapshot> {
         let (w, h) = node.dimensions()?;
         let (x, y) = (node.col4() * 4, node.row4() * 4);
@@ -398,6 +412,14 @@ impl IntraTileSyntax {
             .journal
             .sample()
             .then(|| Box::new(self.whole_state(&rows, &cols)));
+        let palettes = {
+            let all = self.mi_sizes.palettes_mut();
+            match palettes_since {
+                Some(kept) if kept <= all.len() => (kept, all[kept..].to_vec()),
+                _ => (all.len(), Vec::new()),
+            }
+        };
+        let block_decoded = self.recon.block_decoded.snapshot_rows(&rows);
         Ok(SyntaxSnapshot {
             generation: self.journal.generation,
             mark,
@@ -405,8 +427,8 @@ impl IntraTileSyntax {
             rows,
             cols,
             cells,
-            palettes: self.mi_sizes.palettes_mut().clone(),
-            block_decoded: self.recon.block_decoded.clone(),
+            palettes,
+            block_decoded,
             sdp: self.sdp,
             samples,
             inter: self.inter_snapshot((x, y, w, h), since),
@@ -463,6 +485,7 @@ impl IntraTileSyntax {
             cdfs: self.cdfs.clone(),
             coeff: self.coeff.clone(),
             mi_sizes: self.mi_sizes.clone(),
+            block_decoded: self.recon.block_decoded.clone(),
             intra_facts: self.intra_facts.clone(),
             ref_mv_bank: self
                 .inter

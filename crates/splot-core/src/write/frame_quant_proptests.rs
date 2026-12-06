@@ -41,13 +41,7 @@ mod proptests {
     }
 
     fn pack(bits: &[bool]) -> Vec<u8> {
-        let mut out = crate::test_bits::Bits::default();
-        for &bit in bits {
-            out.bit(u8::from(bit));
-        }
-        let mut bytes = out.into_bytes();
-        bytes.extend_from_slice(&[0u8; 8]);
-        bytes
+        crate::test_bits::Bits::pack_padded(bits, 8)
     }
 
     fn reader(bytes: &[u8]) -> BitReader<'_> {

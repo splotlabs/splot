@@ -750,7 +750,7 @@ impl Config {
         };
         if let Some(reason) = tiles_refused {
             return Err(Error::InvalidTiles {
-                tiles: self.tiles.clone(),
+                tiles: Box::new(self.tiles.clone()),
                 reason,
             });
         }

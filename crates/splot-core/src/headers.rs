@@ -69,19 +69,40 @@ pub use tile_group::{
     parse_tile_group_structure_observed, parse_tile_group_structure_with_bru_observed,
 };
 
+/// Aggregate profile/level/tier/interop metadata shared by LCR (§ 5.8.3) and OPS (§ 5.11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregateInfo {
+    /// `*_config_idc` (`f(6)`).
+    pub config_idc: u8,
+    /// `*_aggregate_level_idx` (`f(5)`).
+    pub aggregate_level_idx: u8,
+    /// `*_max_tier_flag` (`f(1)`).
+    pub max_tier_flag: bool,
+    /// `*_max_interop` (`f(4)`).
+    pub max_interop: u8,
+}
+
+pub(crate) struct RawSeqPtl {
+    pub(crate) seq_profile_idc: sequence::ProfileIdc,
+    pub(crate) level_idx: u8,
+    pub(crate) tier_flag: bool,
+    pub(crate) mlayer_count: u8,
+    pub(crate) reserved_2bits: u8,
+}
+
 pub(crate) fn parse_aggregate_info_fields<O: crate::syntax::SyntaxObserver>(
     sr: &mut crate::syntax::SyntaxReader<'_, '_, O>,
     struct_name: &'static str,
     section: &'static str,
     fields: [&'static str; 4],
-) -> crate::error::Result<(u8, u8, bool, u8)> {
+) -> crate::error::Result<AggregateInfo> {
     sr.in_struct(struct_name, Some(section), |sr| {
-        Ok((
-            sr.read_bits_u8(fields[0], 6)?,
-            sr.read_bits_u8(fields[1], 5)?,
-            sr.read_flag(fields[2])?,
-            sr.read_bits_u8(fields[3], 4)?,
-        ))
+        Ok(AggregateInfo {
+            config_idc: sr.read_bits_u8(fields[0], 6)?,
+            aggregate_level_idx: sr.read_bits_u8(fields[1], 5)?,
+            max_tier_flag: sr.read_flag(fields[2])?,
+            max_interop: sr.read_bits_u8(fields[3], 4)?,
+        })
     })
 }
 
@@ -90,14 +111,14 @@ pub(crate) fn parse_seq_ptl_fields<O: crate::syntax::SyntaxObserver>(
     struct_name: &'static str,
     section: &'static str,
     fields: [&'static str; 5],
-) -> crate::error::Result<(sequence::ProfileIdc, u8, bool, u8, u8)> {
+) -> crate::error::Result<RawSeqPtl> {
     sr.in_struct(struct_name, Some(section), |sr| {
-        Ok((
-            sequence::ProfileIdc::from_bits(sr.read_bits_u8(fields[0], 5)?),
-            sr.read_bits_u8(fields[1], 5)?,
-            sr.read_flag(fields[2])?,
-            sr.read_bits_u8(fields[3], 3)?,
-            sr.read_bits_u8(fields[4], 2)?,
-        ))
+        Ok(RawSeqPtl {
+            seq_profile_idc: sequence::ProfileIdc::from_bits(sr.read_bits_u8(fields[0], 5)?),
+            level_idx: sr.read_bits_u8(fields[1], 5)?,
+            tier_flag: sr.read_flag(fields[2])?,
+            mlayer_count: sr.read_bits_u8(fields[3], 3)?,
+            reserved_2bits: sr.read_bits_u8(fields[4], 2)?,
+        })
     })
 }

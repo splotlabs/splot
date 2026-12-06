@@ -23,7 +23,7 @@
 //!
 //! **Header-derived ids.** A record carries `obu_xlayer_id`-derived ids that have no bit
 //! representation in the § 5.8 body: [`LcrLocalInfo::xlayer_id`] and the `xlayer_id` of each
-//! [`LcrSeqProfileTierLevelInfo`] (the `i` / `xId` argument). For a *global* record the PTL /
+//! [`LcrSeqProfileTierLevelInfo`](crate::headers::layer_config_record::LcrSeqProfileTierLevelInfo) (the `i` / `xId` argument). For a *global* record the PTL /
 //! payload ids are the `lcr_xlayer_map` set-bit ids and are checked against the map (a length /
 //! id disagreement is rejected, since the map is a written field). For a *local* record both
 //! are the OBU header's `obu_xlayer_id`, which the dispatch threads in: the writer rejects a
@@ -47,9 +47,8 @@
 //! `trailing_bits()`); this writer emits the body, not the tail.
 
 use crate::headers::layer_config_record::{
-    LayerConfigurationRecord, LcrAggregateInfo, LcrEmbeddedLayerInfo, LcrGlobalInfo,
-    LcrGlobalPayload, LcrLocalInfo, LcrRepInfo, LcrSeqProfileTierLevelInfo, LcrXlayerColorInfo,
-    LcrXlayerInfo,
+    LayerConfigurationRecord, LcrEmbeddedLayerInfo, LcrGlobalInfo, LcrGlobalPayload, LcrLocalInfo,
+    LcrRepInfo, LcrXlayerColorInfo, LcrXlayerInfo,
 };
 use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
@@ -167,7 +166,13 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
     scratch.write_bits_u8(info.reserved_zero_5bits, 5)?;
 
     match (info.aggregate_info_present, &info.aggregate_info) {
-        (true, Some(agg)) => write_lcr_aggregate_info(scratch, agg)?,
+        (true, Some(agg)) => crate::write::write_aggregate_info_fields(
+            scratch,
+            agg.config_idc,
+            agg.aggregate_level_idx,
+            agg.max_tier_flag,
+            agg.max_interop,
+        )?,
         (false, None) => {}
         _ => return Err(non_canonical("aggregate_info_gate")),
     }
@@ -180,7 +185,14 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
             if ptl.xlayer_id != xid {
                 return Err(non_canonical("seq_ptl_xlayer_id"));
             }
-            write_lcr_seq_profile_tier_level_info(scratch, *ptl)?;
+            crate::write::write_seq_ptl_fields(
+                scratch,
+                ptl.seq_profile_idc.get(),
+                ptl.max_level_idx,
+                ptl.tier_flag,
+                ptl.max_mlayer_count,
+                ptl.reserved_2bits,
+            )?;
         }
     } else if !info.seq_ptl_infos.is_empty() {
         return Err(non_canonical("seq_ptl_info_count"));
@@ -233,7 +245,14 @@ fn write_lcr_local_info(
             if ptl.xlayer_id != info.xlayer_id {
                 return Err(non_canonical("local_ptl_xlayer_id"));
             }
-            write_lcr_seq_profile_tier_level_info(scratch, *ptl)?;
+            crate::write::write_seq_ptl_fields(
+                scratch,
+                ptl.seq_profile_idc.get(),
+                ptl.max_level_idx,
+                ptl.tier_flag,
+                ptl.max_mlayer_count,
+                ptl.reserved_2bits,
+            )?;
         }
         (false, None) => {}
         _ => return Err(non_canonical("local_ptl_gate")),
@@ -277,35 +296,6 @@ fn write_atlas_or_reserved_3bits(
         }
         scratch.write_bits_u8(reserved_zero_3bits, 3)
     }
-}
-
-/// Writes `lcr_aggregate_info()` (AV2 v1.0.0 § 5.8.3).
-#[expect(clippy::trivially_copy_pass_by_ref)]
-fn write_lcr_aggregate_info(scratch: &mut BitWriter, agg: &LcrAggregateInfo) -> WriteResult<()> {
-    crate::write::write_aggregate_info_fields(
-        scratch,
-        agg.config_idc,
-        agg.aggregate_level_idx,
-        agg.max_tier_flag,
-        agg.max_interop,
-    )
-}
-
-/// Writes `lcr_seq_profile_tier_level_info(i)` (AV2 v1.0.0 § 5.8.4). The `i` / `xId`
-/// argument ([`LcrSeqProfileTierLevelInfo::xlayer_id`]) is parse-context, not a bit field.
-/// `lsptli_reserved_2bits` is reproduced verbatim within `f(2)`.
-fn write_lcr_seq_profile_tier_level_info(
-    scratch: &mut BitWriter,
-    ptl: LcrSeqProfileTierLevelInfo,
-) -> WriteResult<()> {
-    crate::write::write_seq_ptl_fields(
-        scratch,
-        ptl.seq_profile_idc.get(),
-        ptl.max_level_idx,
-        ptl.tier_flag,
-        ptl.max_mlayer_count,
-        ptl.reserved_2bits,
-    )
 }
 
 /// Writes `lcr_global_payload(n, sz)` (AV2 v1.0.0 § 5.8.5): the `lcr_data_size[i]` `leb128()`

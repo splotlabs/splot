@@ -310,8 +310,8 @@ impl<T: ReconSample> DecodedFrame<T> {
             {
                 return Err(ReconError::PlaneStorageSizeMismatch {
                     plane,
-                    expected,
-                    actual: actual.storage_size(),
+                    expected: expected.into(),
+                    actual: actual.storage_size().into(),
                 });
             }
         }
@@ -533,8 +533,8 @@ fn validate_plane_size(plane: PlaneId, expected: PlaneSize, actual: PlaneSize) -
     } else {
         Err(ReconError::PlaneSizeMismatch {
             plane,
-            expected,
-            actual,
+            expected: expected.into(),
+            actual: actual.into(),
         })
     }
 }
@@ -740,7 +740,7 @@ mod tests {
                 plane: PlaneId::Y,
                 expected,
                 actual
-            }) if expected == size(4, 4) && actual == size(4, 3)
+            }) if expected == size(4, 4).into() && actual == size(4, 3).into()
         ));
     }
 
@@ -764,7 +764,7 @@ mod tests {
                 plane: PlaneId::U,
                 expected,
                 actual
-            }) if expected == size(3, 3) && actual == size(2, 3)
+            }) if expected == size(3, 3).into() && actual == size(2, 3).into()
         ));
     }
 

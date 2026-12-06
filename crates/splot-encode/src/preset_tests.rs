@@ -347,10 +347,8 @@ fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() 
     let explicit_conflict = config_with(&[("intrabc_local", "0"), ("intrabc_inter", "1")]);
     assert!(matches!(
         explicit_conflict.validate(),
-        Err(crate::Error::Preset(PresetError::OutOfRange {
-            field: "intrabc_inter",
-            ..
-        }))
+        Err(crate::Error::Preset(err))
+            if matches!(*err, PresetError::OutOfRange { field: "intrabc_inter", .. })
     ));
 }
 

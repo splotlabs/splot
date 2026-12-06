@@ -5,12 +5,21 @@
 
 use crate::{ReconError, Result};
 
-const fn check_positive(value: usize, field: &'static str) -> Result<usize> {
-    if value == 0 {
-        Err(ReconError::ZeroDimension { field })
-    } else {
-        Ok(value)
+const fn check_dimensions(
+    width: usize,
+    height: usize,
+    width_field: &'static str,
+    height_field: &'static str,
+) -> Result<(usize, usize)> {
+    if width == 0 {
+        return Err(ReconError::ZeroDimension { field: width_field });
     }
+    if height == 0 {
+        return Err(ReconError::ZeroDimension {
+            field: height_field,
+        });
+    }
+    Ok((width, height))
 }
 
 /// Positive two-dimensional plane size in samples.
@@ -33,15 +42,10 @@ impl PlaneSize {
     /// # Errors
     /// Returns [`ReconError::ZeroDimension`] if either dimension is zero.
     pub const fn new(width: usize, height: usize) -> Result<Self> {
-        let width = match check_positive(width, "plane width") {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        let height = match check_positive(height, "plane height") {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        Ok(Self { width, height })
+        match check_dimensions(width, height, "plane width", "plane height") {
+            Ok((width, height)) => Ok(Self { width, height }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Creates a positive plane size without rechecking invariants.
@@ -83,20 +87,15 @@ impl PlaneRect {
     /// # Errors
     /// Returns [`ReconError::ZeroDimension`] if width or height is zero.
     pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Result<Self> {
-        let width = match check_positive(width, "visible width") {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        let height = match check_positive(height, "visible height") {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        Ok(Self {
-            x,
-            y,
-            width,
-            height,
-        })
+        match check_dimensions(width, height, "visible width", "visible height") {
+            Ok((width, height)) => Ok(Self {
+                x,
+                y,
+                width,
+                height,
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Returns the x origin in samples.
@@ -146,8 +145,8 @@ impl PlaneRect {
             Ok(())
         } else {
             Err(ReconError::VisibleRectOutOfBounds {
-                storage,
-                rect: self,
+                storage: storage.into(),
+                rect: self.into(),
             })
         }
     }

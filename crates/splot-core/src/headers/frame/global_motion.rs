@@ -772,7 +772,7 @@ fn invalid_subexp_value(reader: &BitReader<'_>) -> crate::error::Error {
     crate::error::Error::InvalidNs {
         offset: reader.byte_offset(),
         bit_offset: reader.bit_offset(),
-        message: "decoded subexp value does not fit in i64".to_owned(),
+        kind: crate::error::NsErrorKind::SubexpOverflow,
     }
 }
 

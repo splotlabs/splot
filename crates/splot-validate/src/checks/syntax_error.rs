@@ -69,8 +69,12 @@ pub(crate) fn syntax_error_diagnostic(error: &Error) -> Option<Diagnostic> {
         Error::InvalidQuantizerMatrix {
             offset,
             bit_offset,
-            message,
-        } => Some(quantizer_matrix_diagnostic(message, *offset, *bit_offset)),
+            quant_delta,
+        } => Some(quantizer_matrix_diagnostic(
+            *quant_delta,
+            *offset,
+            *bit_offset,
+        )),
         Error::InvalidPadding {
             offset,
             bit_offset,
@@ -226,13 +230,16 @@ fn atlas_segment_diagnostic(
 }
 
 fn quantizer_matrix_diagnostic(
-    message: &str,
+    quant_delta: i32,
     offset: ByteOffset,
     bit_offset: BitOffset,
 ) -> Diagnostic {
     located(
-        Diagnostic::error("qm/quant-delta-out-of-range", message.to_owned())
-            .with_spec_section("6.4.11"),
+        Diagnostic::error(
+            "qm/quant-delta-out-of-range",
+            format!("quant_delta {quant_delta} must be in -128..=127"),
+        )
+        .with_spec_section("6.4.11"),
         offset,
         bit_offset,
     )
@@ -273,52 +280,13 @@ pub(crate) fn payload_parse_error_diagnostic(
 ) -> Diagnostic {
     let mut diagnostic = Diagnostic::error("bitstream/parse-error", error.to_string())
         .with_spec_section(spec_section);
-    if let Some(offset) = error_offset(error) {
+    if let Some(offset) = error.byte_offset() {
         diagnostic = diagnostic.with_byte_offset(offset);
     }
-    if let Some(bit_offset) = error_bit_offset(error) {
+    if let Some(bit_offset) = error.bit_offset() {
         diagnostic = diagnostic.with_bit_offset(bit_offset);
     }
     diagnostic
-}
-
-fn error_offset(error: &Error) -> Option<ByteOffset> {
-    match error {
-        Error::UnexpectedEof { offset, .. }
-        | Error::InvalidLeb128 { offset, .. }
-        | Error::InvalidUvlc { offset, .. }
-        | Error::InvalidNs { offset, .. }
-        | Error::InvalidRg { offset, .. }
-        | Error::InvalidQuantizerMatrix { offset, .. }
-        | Error::InvalidObuHeader { offset, .. }
-        | Error::InvalidTrailingBits { offset, .. }
-        | Error::InvalidByteAlignment { offset, .. }
-        | Error::InvalidSequenceHeader { offset, .. }
-        | Error::InvalidLayerConfigRecord { offset, .. }
-        | Error::InvalidAtlasSegment { offset, .. }
-        | Error::InvalidPadding { offset, .. }
-        | Error::InvalidMetadata { offset, .. }
-        | Error::ObuSizeOutOfRange { offset, .. }
-        | Error::ObuPayloadOutOfRange { offset, .. } => Some(*offset),
-        _ => None,
-    }
-}
-
-fn error_bit_offset(error: &Error) -> Option<BitOffset> {
-    match error {
-        Error::InvalidUvlc { bit_offset, .. }
-        | Error::InvalidNs { bit_offset, .. }
-        | Error::InvalidRg { bit_offset, .. }
-        | Error::InvalidQuantizerMatrix { bit_offset, .. }
-        | Error::InvalidTrailingBits { bit_offset, .. }
-        | Error::InvalidByteAlignment { bit_offset, .. }
-        | Error::InvalidSequenceHeader { bit_offset, .. }
-        | Error::InvalidLayerConfigRecord { bit_offset, .. }
-        | Error::InvalidAtlasSegment { bit_offset, .. }
-        | Error::InvalidPadding { bit_offset, .. }
-        | Error::InvalidMetadata { bit_offset, .. } => Some(*bit_offset),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

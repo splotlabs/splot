@@ -304,7 +304,11 @@ fn ensure_surface_rect(plane: PlaneId, band: PlaneRect, rect: PlaneRect) -> Resu
     if rect_is_within(rect, band) {
         Ok(())
     } else {
-        Err(ReconError::WorkspaceRowBandRectOutOfBounds { plane, band, rect })
+        Err(ReconError::WorkspaceRowBandRectOutOfBounds {
+            plane,
+            band: band.into(),
+            rect: rect.into(),
+        })
     }
 }
 
@@ -1223,8 +1227,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         if source.size() != target.size() {
             return Err(ReconError::WorkspaceCopyShapeMismatch {
                 plane,
-                source_rect: source,
-                target_rect: target,
+                source_rect: source.size().into(),
+                target_rect: target.size().into(),
             });
         }
 
@@ -1424,8 +1428,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         visible_rect.ensure_within(storage_size).map_err(|_| {
             ReconError::WorkspaceRectOutOfBounds {
                 plane,
-                storage: storage_size,
-                rect: visible_rect,
+                storage: storage_size.into(),
+                rect: visible_rect.into(),
             }
         })?;
 
@@ -1529,8 +1533,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         if x >= self.storage_size.width() || y >= self.storage_size.height() {
             return Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: self.plane,
-                storage: self.storage_size,
-                rect: PlaneRect::new(x, y, 1, 1)?,
+                storage: self.storage_size.into(),
+                rect: PlaneRect::new(x, y, 1, 1)?.into(),
             });
         }
         let index = self.sample_index(x, y)?;
@@ -1573,8 +1577,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         }
         Err(ReconError::WorkspaceRectOutOfBounds {
             plane: self.plane,
-            storage: self.storage_size,
-            rect: PlaneRect::new(0, 0, stride, self.storage_size.height())?,
+            storage: self.storage_size.into(),
+            rect: PlaneRect::new(0, 0, stride, self.storage_size.height())?.into(),
         })
     }
 
@@ -1681,8 +1685,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             }
             _ => Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: self.plane,
-                storage: self.storage_size,
-                rect: PlaneRect::new(0, y, self.storage_size.width(), rows.max(1))?,
+                storage: self.storage_size.into(),
+                rect: PlaneRect::new(0, y, self.storage_size.width(), rows.max(1))?.into(),
             }),
         }
     }
@@ -1705,8 +1709,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         } else {
             Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: self.plane,
-                storage: self.storage_size,
-                rect: PlaneRect::new(x, y, 1, 1)?,
+                storage: self.storage_size.into(),
+                rect: PlaneRect::new(x, y, 1, 1)?.into(),
             })
         }
     }
@@ -1723,8 +1727,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         } else {
             Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: self.plane,
-                storage: self.storage_size,
-                rect: PlaneRect::new(x, row, width, 1)?,
+                storage: self.storage_size.into(),
+                rect: PlaneRect::new(x, row, width, 1)?.into(),
             })
         }
     }
@@ -1831,8 +1835,8 @@ fn clamp_rect_to_storage(plane: PlaneId, storage: PlaneSize, rect: PlaneRect) ->
     if rect.x() >= storage.width() || rect.y() >= storage.height() {
         return Err(ReconError::WorkspaceRectOutOfBounds {
             plane,
-            storage,
-            rect,
+            storage: storage.into(),
+            rect: rect.into(),
         });
     }
     let width = rect.width().min(storage.width() - rect.x());
@@ -1850,8 +1854,8 @@ fn ensure_rect_in_storage(plane: PlaneId, storage: PlaneSize, rect: PlaneRect) -
     } else {
         Err(ReconError::WorkspaceRectOutOfBounds {
             plane,
-            storage,
-            rect,
+            storage: storage.into(),
+            rect: rect.into(),
         })
     }
 }

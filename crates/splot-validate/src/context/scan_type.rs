@@ -144,19 +144,20 @@ pub(super) fn scan_type_decisive_content(content: &ContentInterpretation) -> (u8
 
 /// Builds the § 6.16.10 Table 6.18 `ci_scan_type_idc` mismatch diagnostic
 /// (`metadata/scan-type-ci-scan-type-mismatch`).
-pub(super) fn scan_type_ci_mismatch_error(
+fn scan_type_ci_diagnostic(
+    rule_id: &'static str,
     pic_struct: u8,
-    required: u8,
-    established: u8,
+    requirement: &str,
+    subject: &str,
     pair: &ScanTypeCiPair,
+    observed: &str,
 ) -> Diagnostic {
     Diagnostic::error(
-        "metadata/scan-type-ci-scan-type-mismatch",
+        rule_id,
         format!(
             "mps_pic_struct_type {pic_struct} (scan-type metadata at byte {}) requires \
-             ci_scan_type_idc equal to {required} per Table 6.18, but the content \
-             interpretation for obu_xlayer_id {} / obu_mlayer_id {} (at byte {}) establishes \
-             ci_scan_type_idc {established} within the coded video sequence",
+             {requirement} per Table 6.18, but the {subject} for obu_xlayer_id {} / \
+             obu_mlayer_id {} (at byte {}) {observed}",
             pair.metadata_offset,
             pair.ci_xlayer.get(),
             pair.ci_mlayer.get(),
@@ -167,28 +168,34 @@ pub(super) fn scan_type_ci_mismatch_error(
     .with_byte_offset(pair.at)
 }
 
-/// Builds the § 6.16.10 Table 6.18 equal-picture-interval diagnostic
-/// (`metadata/scan-type-equal-picture-interval-required`) for `mps_pic_struct_type`
-/// 7 / 8 ("equal_picture_interval shall be equal to 1").
+pub(super) fn scan_type_ci_mismatch_error(
+    pic_struct: u8,
+    required: u8,
+    established: u8,
+    pair: &ScanTypeCiPair,
+) -> Diagnostic {
+    scan_type_ci_diagnostic(
+        "metadata/scan-type-ci-scan-type-mismatch",
+        pic_struct,
+        &format!("ci_scan_type_idc equal to {required}"),
+        "content interpretation",
+        pair,
+        &format!("establishes ci_scan_type_idc {established} within the coded video sequence"),
+    )
+}
+
 pub(super) fn scan_type_equal_picture_interval_error(
     pic_struct: u8,
     pair: &ScanTypeCiPair,
 ) -> Diagnostic {
-    Diagnostic::error(
+    scan_type_ci_diagnostic(
         "metadata/scan-type-equal-picture-interval-required",
-        format!(
-            "mps_pic_struct_type {pic_struct} (scan-type metadata at byte {}) requires \
-             equal_picture_interval equal to 1 per Table 6.18, but the content interpretation \
-             timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {}) signals \
-             equal_picture_interval 0",
-            pair.metadata_offset,
-            pair.ci_xlayer.get(),
-            pair.ci_mlayer.get(),
-            pair.ci_offset,
-        ),
+        pic_struct,
+        "equal_picture_interval equal to 1",
+        "content interpretation timing_info()",
+        pair,
+        "signals equal_picture_interval 0",
     )
-    .with_spec_section("6.16.10")
-    .with_byte_offset(pair.at)
 }
 
 impl ValidatorContext {

@@ -2029,7 +2029,7 @@ fn intra_only_headers_keep_the_other_slots() {
                             Ok(cut_core.status)
                         });
                 let complete = FrameHeaderParseStatus::IntraHeaderComplete;
-                assert!(parsed.map_or(true, |s| s != complete), "cut at {len}");
+                assert!(parsed != Ok(complete), "cut at {len}");
             }
         }
         let bad = |params: InterFrameParams| {
@@ -2124,7 +2124,7 @@ fn open_loop_key_headers_keep_the_other_slots() {
                 Ok(cut_core.status)
             });
         let complete = FrameHeaderParseStatus::IntraHeaderComplete;
-        assert!(parsed.map_or(true, |s| s != complete), "cut at {len}");
+        assert!(parsed != Ok(complete), "cut at {len}");
     }
     let bad = |params: InterFrameParams| {
         build_open_loop_key_frame_header(&view, &slots.view(), &params).is_err()
@@ -2405,10 +2405,7 @@ fn switch_and_ras_headers_parse_back() {
                     Ok(cut_core.status)
                 });
             let complete = FrameHeaderParseStatus::InterHeaderComplete;
-            assert!(
-                parsed.map_or(true, |s| s != complete),
-                "{obu_type:?} cut at {len}"
-            );
+            assert!(parsed != Ok(complete), "{obu_type:?} cut at {len}");
         }
     }
     let bad = |params: InterFrameParams| build_inter_frame_header(&view, &refs, &params).is_err();

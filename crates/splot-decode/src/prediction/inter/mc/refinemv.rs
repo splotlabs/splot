@@ -495,7 +495,7 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         }
         let Some(center) = self
             .spans(xs.map(|x| x - 2), center_rows, 12)
-            .and_then(|spans| self.sad(backend, &spans))
+            .and_then(|spans| self.center_sad(backend, &spans))
         else {
             return Ok(None);
         };
@@ -600,64 +600,53 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         Some([first?, second?])
     }
 
-    /// `Σ |ref0 - ref1|` over pairs of 8- or 12-sample spans.
-    fn sad<const N: usize>(
+    /// `Σ |ref0 - ref1|` over the six 12-sample centre SAD rows.
+    fn center_sad(
         &self,
         backend: splot_core::simd::SimdBackend,
-        spans: &[[&[T]; N]; 2],
+        spans: &[[&[T]; 6]; 2],
     ) -> Option<u32> {
-        let mut sad = 0;
-        for (&left, &right) in spans[0].iter().zip(&spans[1]) {
-            let width = if left.len() > 8 { 12 } else { 8 };
-            if let (Some(left), Some(right)) = (T::u8_slice(left), T::u8_slice(right)) {
-                sad += if width == 8 {
-                    byte_sad::<8>(backend, left, right)?
-                } else {
-                    byte_sad::<12>(backend, left, right)?
-                };
-                continue;
-            }
-            let (left, right) = (T::u16_slice(left)?, T::u16_slice(right)?);
-            let rows = core::iter::once((left, right));
-            sad += if width == 8 {
-                sad_rows::<8>(backend, rows, self.max_sample)
-            } else {
-                sad_rows::<12>(backend, rows, self.max_sample)
+        if T::u8_slice(&[]).is_some() {
+            let pack = |samples: &[T]| -> Option<[u64; 2]> {
+                let bytes = T::u8_slice(samples)?;
+                let low = u64::from_le_bytes(*bytes.first_chunk::<8>()?);
+                let high = bytes.get(8..)?.first_chunk::<4>()?;
+                Some([low, u64::from(u32::from_le_bytes(*high))])
             };
+            let mut rows = [([0u64; 2], [0u64; 2]); 6];
+            for (slot, (&left, &right)) in rows.iter_mut().zip(spans[0].iter().zip(&spans[1])) {
+                *slot = (pack(left)?, pack(right)?);
+            }
+            return Some(splot_core::with_simd!(backend, simd => byte_sad_12x6(simd, &rows)));
         }
-        Some(sad)
+        let mut left = [&[][..]; 6];
+        let mut right = [&[][..]; 6];
+        for i in 0..6 {
+            left[i] = T::u16_slice(spans[0][i])?;
+            right[i] = T::u16_slice(spans[1][i])?;
+        }
+        Some(sad_rows::<12>(
+            backend,
+            left.into_iter().zip(right),
+            self.max_sample,
+        ))
     }
 }
 
-/// `Σ |left - right|` over the first `W` eight-bit samples, 8 or 12, which
-/// need no clip to the maximum.
-fn byte_sad<const W: usize>(
-    backend: splot_core::simd::SimdBackend,
-    left: &[u8],
-    right: &[u8],
-) -> Option<u32> {
-    let words = |samples: &[u8]| -> Option<[u64; 2]> {
-        let low = u64::from_le_bytes(*samples.first_chunk::<8>()?);
-        if W == 8 {
-            return Some([low, 0]);
-        }
-        let high = samples.get(8..)?.first_chunk::<4>()?;
-        Some([low, u64::from(u32::from_le_bytes(*high))])
-    };
-    let (left, right) = (words(left)?, words(right)?);
-    Some(splot_core::with_simd!(backend, simd => byte_sad_lanes(simd, left, right)))
-}
-
-/// `Σ |left - right|` over the bytes of two pairs of words.
+/// `Σ |left - right|` over six 12-byte rows packed into `[u64; 2]` pairs.
 #[inline]
-fn byte_sad_lanes<S: Simd>(simd: S, left: [u64; 2], right: [u64; 2]) -> u32 {
-    let (left, right): (u8x16<S>, u8x16<S>) = (
-        u64x2::from_slice(simd, &left).bitcast(),
-        u64x2::from_slice(simd, &right).bitcast(),
-    );
-    let (low, high) =
-        simd.widening_add_u8x16(left.max(right) - left.min(right), u8x16::splat(simd, 0));
-    let (low, high) = (low + high).widen();
+fn byte_sad_12x6<S: Simd>(simd: S, rows: &[([u64; 2], [u64; 2]); 6]) -> u32 {
+    let zero_u8 = u8x16::splat(simd, 0);
+    let mut sum = u16x8::splat(simd, 0);
+    for &(left, right) in rows {
+        let (left, right): (u8x16<S>, u8x16<S>) = (
+            u64x2::from_slice(simd, &left).bitcast(),
+            u64x2::from_slice(simd, &right).bitcast(),
+        );
+        let (low, high) = simd.widening_add_u8x16(left.max(right) - left.min(right), zero_u8);
+        sum += low + high;
+    }
+    let (low, high) = sum.widen();
     (low + high).reduce_sum()
 }
 

@@ -323,7 +323,8 @@ impl ResidualPlanePlan {
         x: usize,
         y: usize,
     ) -> bool {
-        let (sub_x, sub_y) = frame.chroma().subsampling(self.plane_id);
+        let (sub_x, sub_y) =
+            crate::tile::block_context::plane_subsampling(frame.chroma(), self.plane_id);
         let max_x = (frame.frame_mi_cols() * 4) >> sub_x;
         let max_y = (frame.frame_mi_rows() * 4) >> sub_y;
         x < max_x && y < max_y
@@ -339,7 +340,8 @@ impl ResidualPlanePlan {
             .for_luma_transform_row(block.y == self.y);
         let tx = transform_shape(usize::from(block.tx_size))?;
         let (width4, height4) = (tx.width4(), tx.height4());
-        let (sub_x, sub_y) = frame.chroma().subsampling(self.plane_id);
+        let (sub_x, sub_y) =
+            crate::tile::block_context::plane_subsampling(frame.chroma(), self.plane_id);
         let rect = BlockRect::new(
             (block.y as usize >> 2) << sub_y,
             (block.x as usize >> 2) << sub_x,

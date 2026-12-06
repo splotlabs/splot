@@ -124,49 +124,34 @@ pub(super) trait ResampleSample: CanvasSample {
     fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]>;
 }
 
-impl ResampleSample for u8 {
-    const DEPTH: BitDepth = BitDepth::Eight;
+macro_rules! impl_resample_sample {
+    ($ty:ty, $depth:expr, $variant:ident, $scratch_fn:ident) => {
+        impl ResampleSample for $ty {
+            const DEPTH: BitDepth = $depth;
 
-    fn execute_plan(
-        cached: &CachedPlan,
-        source: &ImageStore<'_, Self, 1>,
-        dest: &mut ImageStoreMut<'_, Self, 1>,
-        scratch: &mut Storage,
-    ) -> Result<()> {
-        let PlanePlan::Eight(plan) = &cached.plan else {
-            return Err(AtlasCompositionError::IncompatibleFormat);
-        };
-        let work = scratch.eight(cached.scratch_samples)?;
-        plan.resample_with_scratch(source, dest, work)
-            .map_err(|error| map_pic_scale_error(&error))
-    }
+            fn execute_plan(
+                cached: &CachedPlan,
+                source: &ImageStore<'_, Self, 1>,
+                dest: &mut ImageStoreMut<'_, Self, 1>,
+                scratch: &mut Storage,
+            ) -> Result<()> {
+                let PlanePlan::$variant(plan) = &cached.plan else {
+                    return Err(AtlasCompositionError::IncompatibleFormat);
+                };
+                let work = scratch.$scratch_fn(cached.scratch_samples)?;
+                plan.resample_with_scratch(source, dest, work)
+                    .map_err(|error| map_pic_scale_error(&error))
+            }
 
-    fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
-        storage.eight(len)
-    }
+            fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
+                storage.$scratch_fn(len)
+            }
+        }
+    };
 }
 
-impl ResampleSample for u16 {
-    const DEPTH: BitDepth = BitDepth::Ten;
-
-    fn execute_plan(
-        cached: &CachedPlan,
-        source: &ImageStore<'_, Self, 1>,
-        dest: &mut ImageStoreMut<'_, Self, 1>,
-        scratch: &mut Storage,
-    ) -> Result<()> {
-        let PlanePlan::Ten(plan) = &cached.plan else {
-            return Err(AtlasCompositionError::IncompatibleFormat);
-        };
-        let work = scratch.ten(cached.scratch_samples)?;
-        plan.resample_with_scratch(source, dest, work)
-            .map_err(|error| map_pic_scale_error(&error))
-    }
-
-    fn storage_slice(storage: &mut Storage, len: usize) -> Result<&mut [Self]> {
-        storage.ten(len)
-    }
-}
+impl_resample_sample!(u8, BitDepth::Eight, Eight, eight);
+impl_resample_sample!(u16, BitDepth::Ten, Ten, ten);
 
 fn map_pic_scale_error(error: &PicScaleError) -> AtlasCompositionError {
     match error {

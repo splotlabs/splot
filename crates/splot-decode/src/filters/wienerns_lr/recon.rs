@@ -978,6 +978,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         Ok((range, direct, target))
     }
 
+    #[cfg_attr(not(feature = "block-evidence"), expect(clippy::unused_self))]
     fn capture_active(&self) -> bool {
         #[cfg(feature = "block-evidence")]
         {

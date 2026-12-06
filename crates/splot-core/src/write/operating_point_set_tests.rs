@@ -5,7 +5,9 @@
 mod tests {
     use super::*;
     use crate::bitio::BitReader;
-    use crate::headers::operating_point_set::parse_operating_point_set;
+    use crate::headers::operating_point_set::{
+        OpsAggregateInfo, OpsSeqProfileTierLevelInfo, parse_operating_point_set,
+    };
     use crate::headers::sequence::ProfileIdc;
     use crate::span::ByteOffset;
     use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
@@ -67,12 +69,24 @@ mod tests {
         }
         if is_global {
             if let Some(agg) = &payload.aggregate_info {
-                write_ops_aggregate_info(&mut body, agg).unwrap();
+                crate::write::write_aggregate_info_fields(
+                    &mut body,
+                    agg.config_idc,
+                    agg.aggregate_level_idx,
+                    agg.max_tier_flag,
+                    agg.max_interop,
+                )
+                .unwrap();
             }
         } else if ops.ptl_present {
-            write_ops_seq_profile_tier_level_info(
+            let ptl = payload.xlayer_entries[0].ptl_info.as_ref().unwrap();
+            crate::write::write_seq_ptl_fields(
                 &mut body,
-                payload.xlayer_entries[0].ptl_info.as_ref().unwrap(),
+                ptl.seq_profile_idc.get(),
+                ptl.level_idx,
+                ptl.tier_flag,
+                ptl.mlayer_count,
+                ptl.reserved_2bits,
             )
             .unwrap();
         }
@@ -94,9 +108,14 @@ mod tests {
             body.write_bits(map, 31).unwrap();
             for entry in &payload.xlayer_entries {
                 if ops.ptl_present {
-                    write_ops_seq_profile_tier_level_info(
+                    let ptl = entry.ptl_info.as_ref().unwrap();
+                    crate::write::write_seq_ptl_fields(
                         &mut body,
-                        entry.ptl_info.as_ref().unwrap(),
+                        ptl.seq_profile_idc.get(),
+                        ptl.level_idx,
+                        ptl.tier_flag,
+                        ptl.mlayer_count,
+                        ptl.reserved_2bits,
                     )
                     .unwrap();
                 }

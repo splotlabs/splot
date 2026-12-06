@@ -377,22 +377,6 @@ pub fn parse_tile_layout(reader: &mut BitReader<'_>, input: TileParamsInput) -> 
     parse_tile_layout_with_reader(&mut sr, input)
 }
 
-/// Parses `tile_params()` (AV2 v1.0.0 § 5.18.7.3) while reporting syntax fields
-/// and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::InvalidTileParams`], [`Error::Unimplemented`], descriptor
-/// errors, or [`Error::UnexpectedEof`].
-pub fn parse_tile_layout_observed(
-    reader: &mut BitReader<'_>,
-    input: TileParamsInput,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<TileLayout> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_tile_layout_with_reader(&mut sr, input)
-}
-
 pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     input: TileParamsInput,

@@ -13,7 +13,7 @@ use fearless_simd::{
 use splot_recon::SecondaryTransformLayout;
 use splot_recon::math::round2_signed_i32;
 
-use super::KernelError;
+use super::{KernelBuffer, KernelError};
 
 const LANES: usize = 16;
 
@@ -27,11 +27,11 @@ fn gather(layout: &SecondaryTransformLayout, coeffs: &[i32]) -> Result<[i32; 48]
         .max()
         .unwrap_or(0);
     if coeffs.len() < needed || layout.kernel.len() != layout.n * layout.width {
-        return Err(KernelError::BufferLength {
-            buffer: "secondary transform coefficients",
-            expected: needed,
-            actual: coeffs.len(),
-        });
+        return Err(KernelError::buffer_length(
+            KernelBuffer::SecondaryTransformCoefficients,
+            needed,
+            coeffs.len(),
+        ));
     }
     let bound = layout.bound;
     let mut x = [0; 48];
