@@ -34,12 +34,12 @@ pub(crate) fn checked_context(
     max_exclusive: usize,
 ) -> Result<usize, TileCdfError> {
     if actual >= max_exclusive {
-        return Err(TileCdfError::SelectorOutOfRange {
+        return Err(TileCdfError::selector_out_of_range(
             array,
             index_name,
             actual,
             max_exclusive,
-        });
+        ));
     }
     Ok(actual)
 }

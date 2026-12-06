@@ -2,11 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The user-facing frame-pipelining-depth policy ([`FrameDelay`]).
-use core::fmt;
 use core::num::NonZeroUsize;
-use core::str::FromStr;
 
-use crate::error::{FrameDelayParseError, parse_auto_or_count};
+use crate::error::{FrameDelayParseError, impl_auto_or_count_policy};
 
 /// How many frames a pipelined decoder may keep in flight at once.
 ///
@@ -48,34 +46,7 @@ impl FrameDelay {
     }
 }
 
-impl fmt::Display for FrameDelay {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::Fixed(depth) => write!(f, "{depth}"),
-        }
-    }
-}
-
-impl FromStr for FrameDelay {
-    type Err = FrameDelayParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self::from_count_or_auto(parse_auto_or_count(s)?))
-    }
-}
-
-impl From<NonZeroUsize> for FrameDelay {
-    fn from(depth: NonZeroUsize) -> Self {
-        Self::Fixed(depth)
-    }
-}
-
-impl From<usize> for FrameDelay {
-    fn from(depth: usize) -> Self {
-        Self::from_count_or_auto(depth)
-    }
-}
+impl_auto_or_count_policy!(FrameDelay, FrameDelayParseError);
 
 #[cfg(test)]
 mod tests {

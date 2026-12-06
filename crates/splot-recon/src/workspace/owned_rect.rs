@@ -146,8 +146,8 @@ fn publish_plane_into<T: ReconSample>(
     if target.storage_size != region.storage_size {
         return Err(ReconError::WorkspaceRectOutOfBounds {
             plane: region.plane,
-            storage: target.storage_size,
-            rect: region.rect,
+            storage: target.storage_size.into(),
+            rect: region.rect.into(),
         });
     }
     target.ensure_rect(region.rect)?;
@@ -278,8 +278,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         if total != self.samples.len() {
             return Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: PlaneId::Y,
-                storage: y.storage_size,
-                rect: luma_rect,
+                storage: y.storage_size.into(),
+                rect: luma_rect.into(),
             });
         }
         self.y = y;

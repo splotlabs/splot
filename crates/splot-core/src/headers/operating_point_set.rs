@@ -198,18 +198,7 @@ pub enum OpsMlayerSource {
 }
 
 /// Parsed `ops_aggregate_info()` syntax (AV2 v1.0.0 § 5.11.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct OpsAggregateInfo {
-    /// `ops_config_idc` (`f(6)`): aggregate profile identifier.
-    pub config_idc: u8,
-    /// `ops_aggregate_level_idx` (`f(5)`): aggregate level index.
-    pub aggregate_level_idx: u8,
-    /// `ops_max_tier_flag` (`f(1)`).
-    pub max_tier_flag: bool,
-    /// `ops_max_interop` (`f(4)`): maximum interoperability point.
-    pub max_interop: u8,
-}
+pub type OpsAggregateInfo = crate::headers::AggregateInfo;
 
 /// Parsed `ops_seq_profile_tier_level_info()` syntax (AV2 v1.0.0 § 5.11.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,53 +508,44 @@ fn parse_global_mlayer_source<O: SyntaxObserver>(
     }
 }
 
+const OPS_AGG_FIELDS: [&str; 4] = [
+    "ops_config_idc",
+    "ops_aggregate_level_idx",
+    "ops_max_tier_flag",
+    "ops_max_interop",
+];
+
+const OPS_PTL_FIELDS: [&str; 5] = [
+    "ops_seq_profile_idc",
+    "ops_level_idx",
+    "ops_tier_flag",
+    "ops_mlayer_count",
+    "ops_ptl_reserved_2bits",
+];
+
 fn parse_ops_aggregate_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<OpsAggregateInfo> {
-    let (config_idc, aggregate_level_idx, max_tier_flag, max_interop) =
-        crate::headers::parse_aggregate_info_fields(
-            sr,
-            "ops_aggregate_info",
-            "5.11.1",
-            [
-                "ops_config_idc",
-                "ops_aggregate_level_idx",
-                "ops_max_tier_flag",
-                "ops_max_interop",
-            ],
-        )?;
-    Ok(OpsAggregateInfo {
-        config_idc,
-        aggregate_level_idx,
-        max_tier_flag,
-        max_interop,
-    })
+    crate::headers::parse_aggregate_info_fields(sr, "ops_aggregate_info", "5.11.1", OPS_AGG_FIELDS)
 }
 
 fn parse_ops_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     target_xlayer_id: ExtendedLayerId,
 ) -> Result<OpsSeqProfileTierLevelInfo> {
-    let (seq_profile_idc, level_idx, tier_flag, mlayer_count, reserved_2bits) =
-        crate::headers::parse_seq_ptl_fields(
-            sr,
-            "ops_seq_profile_tier_level_info",
-            "5.11.2",
-            [
-                "ops_seq_profile_idc",
-                "ops_level_idx",
-                "ops_tier_flag",
-                "ops_mlayer_count",
-                "ops_ptl_reserved_2bits",
-            ],
-        )?;
+    let ptl = crate::headers::parse_seq_ptl_fields(
+        sr,
+        "ops_seq_profile_tier_level_info",
+        "5.11.2",
+        OPS_PTL_FIELDS,
+    )?;
     Ok(OpsSeqProfileTierLevelInfo {
         target_xlayer_id,
-        seq_profile_idc,
-        level_idx,
-        tier_flag,
-        mlayer_count,
-        reserved_2bits,
+        seq_profile_idc: ptl.seq_profile_idc,
+        level_idx: ptl.level_idx,
+        tier_flag: ptl.tier_flag,
+        mlayer_count: ptl.mlayer_count,
+        reserved_2bits: ptl.reserved_2bits,
     })
 }
 

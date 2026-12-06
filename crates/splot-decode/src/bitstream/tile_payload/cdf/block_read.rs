@@ -10,7 +10,7 @@ use super::{
     BlockCdfRows, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfSelector, TileCdfSubset,
 };
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 pub(crate) enum BlockSymbolTraceReadError {
     #[error("block-symbol trace CDF selection failed: {0}")]
     Cdf(#[from] TileCdfError),
@@ -261,14 +261,14 @@ fn checked_row<'a, T>(
     index_name: &'static str,
 ) -> Result<&'a mut T, BlockSymbolTraceReadError> {
     let max_exclusive = rows.len();
-    rows.get_mut(actual).ok_or(BlockSymbolTraceReadError::Cdf(
-        TileCdfError::SelectorOutOfRange {
+    rows.get_mut(actual).ok_or_else(|| {
+        BlockSymbolTraceReadError::Cdf(TileCdfError::selector_out_of_range(
             array,
             index_name,
             actual,
             max_exclusive,
-        },
-    ))
+        ))
+    })
 }
 
 /// `rows[ctx]` with the context clamped into the array: every context the

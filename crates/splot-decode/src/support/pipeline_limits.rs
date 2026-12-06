@@ -57,9 +57,8 @@ fn frame_budget_charges_reconstruction_padding_before_allocation() -> Result<()>
     }
     assert!(matches!(
         decoded_frame_storage_budget(FrameSize::new(480, 270), ChromaFormatIdc::Yuv420, u64::MAX),
-        Err(crate::DecodeError::Limit {
-            source: DecodeLimitError::ArithmeticOverflow { .. }
-        })
+        Err(crate::DecodeError::Limit { source })
+            if matches!(*source, DecodeLimitError::ArithmeticOverflow { .. })
     ));
     Ok(())
 }

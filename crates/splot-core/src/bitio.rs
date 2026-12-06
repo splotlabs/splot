@@ -7,27 +7,34 @@
 //! The AV2 § 8.2 entropy primitives live in [`crate::symbol`] and
 //! [`crate::symbol_encoder`].
 
-use crate::error::{ByteAlignmentErrorKind, Error, Result};
+use crate::error::{
+    ByteAlignmentErrorKind, Error, Leb128ErrorKind, NsErrorKind, Result, RgErrorKind, UvlcErrorKind,
+};
 use crate::span::{BitOffset, ByteOffset};
 
-/// Returns the eight bytes at `byte_index` as a big-endian window, reading
-/// bytes past the end of `data` as zero padding.
-#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-#[inline(always)]
-pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
-    if let Some(bytes) = byte_index
-        .checked_add(8)
-        .and_then(|end| data.get(byte_index..end))
-        && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
-    {
-        return u64::from_be_bytes(bytes);
-    }
+#[inline]
+pub(crate) fn try_be_u64(data: &[u8], byte_index: usize) -> Option<u64> {
+    let bytes = data.get(byte_index..)?.first_chunk::<8>()?;
+    Some(u64::from_be_bytes(*bytes))
+}
+
+#[cold]
+#[inline(never)]
+fn be_window_tail(data: &[u8], byte_index: usize) -> u64 {
     let mut window = 0u64;
     let tail = data.get(byte_index..).unwrap_or_default();
     for (offset, &byte) in tail.iter().take(8).enumerate() {
         window |= u64::from(byte) << (56 - offset * 8);
     }
     window
+}
+
+/// Returns the eight bytes at `byte_index` as a big-endian window, reading
+/// bytes past the end of `data` as zero padding.
+#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+#[inline(always)]
+pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
+    try_be_u64(data, byte_index).unwrap_or_else(|| be_window_tail(data, byte_index))
 }
 
 /// Reads fixed-width bit fields MSB-first, matching the AV2 `f(n)` descriptor.
@@ -105,6 +112,7 @@ impl<'a> BitReader<'a> {
     ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] at end of input.
+    #[inline]
     pub fn read_bit(&mut self) -> Result<u8> {
         let Some(&byte) = self.data.get(self.byte_pos) else {
             return Err(Error::UnexpectedEof {
@@ -128,6 +136,7 @@ impl<'a> BitReader<'a> {
     ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] at end of input.
+    #[inline]
     pub fn read_flag(&mut self) -> Result<bool> {
         Ok(self.read_bit()? != 0)
     }
@@ -138,6 +147,7 @@ impl<'a> BitReader<'a> {
     /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, or [`Error::UnexpectedEof`]
     /// if fewer than `n` bits remain (the reader is then positioned at end of
     /// input, matching the per-bit consumption it replaces).
+    #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
             return Err(Error::BitWidthTooLarge {
@@ -149,13 +159,7 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         let bit_pos = u32::from(self.bit_pos);
-        if let Some(bytes) = self
-            .byte_pos
-            .checked_add(8)
-            .and_then(|end| self.data.get(self.byte_pos..end))
-            && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
-        {
-            let window = u64::from_be_bytes(bytes);
+        if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let total_bit = bit_pos + n;
             self.byte_pos += (total_bit / 8) as usize;
             self.bit_pos = (total_bit % 8) as u8;
@@ -192,6 +196,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     /// Returns [`Error::BitWidthTooLarge`] if `n > 8`, or [`Error::UnexpectedEof`]
     /// if fewer than `n` bits remain.
+    #[inline]
     pub fn read_bits_u8(&mut self, n: u32) -> Result<u8> {
         if n > 8 {
             return Err(Error::BitWidthTooLarge {
@@ -211,6 +216,7 @@ impl<'a> BitReader<'a> {
     /// # Errors
     /// Returns [`Error::BitWidthTooLarge`] if `n == 0` or `n > 32`, or
     /// [`Error::UnexpectedEof`] if fewer than `n` bits remain.
+    #[inline]
     pub fn read_su(&mut self, n: u32) -> Result<i32> {
         if n == 0 || n > 32 {
             return Err(Error::BitWidthTooLarge {
@@ -220,12 +226,8 @@ impl<'a> BitReader<'a> {
         }
 
         let value = self.read_bits(n)?;
-        let sign_mask = 1u32 << (n - 1);
-        Ok(if value & sign_mask == 0 {
-            value as i32
-        } else {
-            value.wrapping_sub(sign_mask.wrapping_mul(2)) as i32
-        })
+        let shift = 32 - n;
+        Ok(((value << shift) as i32) >> shift)
     }
 
     /// Reads an AV2 `uvlc()` descriptor (AV2 v1.0.0 § 4.11.3).
@@ -237,14 +239,9 @@ impl<'a> BitReader<'a> {
     /// Returns [`Error::UnexpectedEof`] if the code is truncated, or
     /// [`Error::InvalidUvlc`] if the code has 32 or more leading zero bits.
     pub fn read_uvlc(&mut self) -> Result<u32> {
-        if let Some(bytes) = self
-            .byte_pos
-            .checked_add(8)
-            .and_then(|end| self.data.get(self.byte_pos..end))
-            && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
-        {
+        if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let bit_pos = u32::from(self.bit_pos);
-            let shifted = u64::from_be_bytes(bytes) << bit_pos;
+            let shifted = window << bit_pos;
             let lz = shifted.leading_zeros();
             let total_bits = 2 * lz + 1;
             if lz < 32 && bit_pos + total_bits <= 64 {
@@ -275,7 +272,7 @@ impl<'a> BitReader<'a> {
                 return Err(Error::InvalidUvlc {
                     offset,
                     bit_offset,
-                    message: "leadingZeros must be less than 32".to_owned(),
+                    kind: UvlcErrorKind::LeadingZerosTooLarge,
                 });
             }
         }
@@ -324,15 +321,14 @@ impl<'a> BitReader<'a> {
             if byte & 0x80 == 0 {
                 return u32::try_from(value).map_err(|_| Error::InvalidLeb128 {
                     offset: start_offset,
-                    message: "value exceeds (1 << 32) - 1".to_owned(),
+                    kind: Leb128ErrorKind::ValueOverflow,
                 });
             }
         }
 
         Err(Error::InvalidLeb128 {
             offset: start_offset,
-            message: "LEB128 uses more than 8 bytes (MSB of the 8th byte, index 7, is set)"
-                .to_owned(),
+            kind: Leb128ErrorKind::TooManyBytes,
         })
     }
 
@@ -346,7 +342,7 @@ impl<'a> BitReader<'a> {
             return Err(Error::InvalidNs {
                 offset: self.byte_offset(),
                 bit_offset: self.bit_offset(),
-                message: "n must be greater than 0".to_owned(),
+                kind: NsErrorKind::ZeroDomain,
             });
         }
 
@@ -386,14 +382,9 @@ impl<'a> BitReader<'a> {
             });
         }
 
-        if let Some(bytes) = self
-            .byte_pos
-            .checked_add(8)
-            .and_then(|end| self.data.get(self.byte_pos..end))
-            && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
-        {
+        if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let bit_pos = u32::from(self.bit_pos);
-            let shifted = u64::from_be_bytes(bytes) << bit_pos;
+            let shifted = window << bit_pos;
             let q = (!shifted).leading_zeros();
             let total_bits = q + 1 + n;
             if q < 32 && bit_pos + total_bits <= 64 {
@@ -426,7 +417,7 @@ impl<'a> BitReader<'a> {
                 let overflow = || Error::InvalidRg {
                     offset: start_offset,
                     bit_offset: start_bit_offset,
-                    message: "decoded value does not fit in u32".to_owned(),
+                    kind: RgErrorKind::ValueOverflow,
                 };
                 let base = if q == 0 {
                     0
@@ -442,7 +433,7 @@ impl<'a> BitReader<'a> {
         Err(Error::InvalidRg {
             offset: start_offset,
             bit_offset: start_bit_offset,
-            message: "rg(n) prefix must terminate within 32 bits".to_owned(),
+            kind: RgErrorKind::PrefixTooLong,
         })
     }
 
@@ -966,7 +957,7 @@ mod tests {
                     return Err(Error::InvalidUvlc {
                         offset,
                         bit_offset,
-                        message: "leadingZeros must be less than 32".to_owned(),
+                        kind: UvlcErrorKind::LeadingZerosTooLarge,
                     });
                 }
             }
@@ -983,7 +974,7 @@ mod tests {
                     let overflow = || Error::InvalidRg {
                         offset: start_offset,
                         bit_offset: start_bit_offset,
-                        message: "decoded value does not fit in u32".to_owned(),
+                        kind: RgErrorKind::ValueOverflow,
                     };
                     let base = if q == 0 {
                         0
@@ -998,7 +989,7 @@ mod tests {
             Err(Error::InvalidRg {
                 offset: start_offset,
                 bit_offset: start_bit_offset,
-                message: "rg(n) prefix must terminate within 32 bits".to_owned(),
+                kind: RgErrorKind::PrefixTooLong,
             })
         }
 

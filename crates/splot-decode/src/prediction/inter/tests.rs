@@ -47,12 +47,14 @@ fn inter_allocation_errors_stay_operational() {
     let error = inter_allocation!("test inter allocation");
     assert!(matches!(
         error,
-        DecodeError::Reconstruction {
-            source: ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "test inter allocation",
-            },
-        }
+        DecodeError::Reconstruction { source }
+            if matches!(
+                *source,
+                ReconError::WorkspaceAllocationFailed {
+                    plane: PlaneId::Y,
+                    context: "test inter allocation",
+                }
+            )
     ));
 }
 
@@ -751,9 +753,8 @@ fn inter_frame_validation_admits_delta_q_and_rejects_missing_params() {
                 .expect_err("missing delta-Q params must stay fail-closed");
             assert!(matches!(
                 error,
-                DecodeError::HeaderState {
-                    source: DecodeHeaderStateError::IncompleteInterFrameTools
-                }
+                DecodeError::HeaderState { source }
+                    if matches!(*source, DecodeHeaderStateError::IncompleteInterFrameTools)
             ));
             Ok(())
         };
@@ -2287,9 +2288,11 @@ fn effective_quantizer_deltas_include_frame_and_sequence_offsets() {
     sequence.transform_quant_entropy = None;
     assert!(matches!(
         super::frame_walk::required_inter_quantizer_deltas(&sequence, &quantization),
-        Err(DecodeError::HeaderState {
-            source: crate::error::DecodeHeaderStateError::MissingSequenceTransformQuantEntropy,
-        })
+        Err(DecodeError::HeaderState { source })
+            if matches!(
+                *source,
+                crate::error::DecodeHeaderStateError::MissingSequenceTransformQuantEntropy
+            )
     ));
 }
 

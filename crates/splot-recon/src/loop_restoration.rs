@@ -280,10 +280,10 @@ fn read_frame_sample<T: ReconSample>(
     if x >= storage_size.width() || y >= storage_size.height() {
         return Err(ReconError::LoopRestorationSourceSampleOutOfBounds {
             plane,
-            x,
-            y,
-            width: storage_size.width(),
-            height: storage_size.height(),
+            x: crate::error::sat_u32(x),
+            y: crate::error::sat_u32(y),
+            width: crate::error::sat_u32(storage_size.width()),
+            height: crate::error::sat_u32(storage_size.height()),
         });
     }
     if plane_ref.stride_samples() < storage_size.width() {

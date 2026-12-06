@@ -74,7 +74,7 @@ fn frame_decode_geometry_maps_impossible_inputs_to_typed_state_errors() {
         ) else {
             panic!("invalid geometry was accepted");
         };
-        assert!(matches!(error, DecodeError::HeaderState { ref source } if *source == expected));
+        assert!(matches!(&error, DecodeError::HeaderState { source } if **source == expected));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
     }
 }
@@ -93,9 +93,8 @@ fn inter_frame_validation_requires_compound_tool_facts() {
                 .expect_err("missing optical-flow refinement type must stay fail-closed");
             assert!(matches!(
                 error,
-                DecodeError::HeaderState {
-                    source: DecodeHeaderStateError::IncompleteInterFrameTools
-                }
+                DecodeError::HeaderState { source }
+                    if matches!(*source, DecodeHeaderStateError::IncompleteInterFrameTools)
             ));
 
             core.inter
@@ -107,9 +106,8 @@ fn inter_frame_validation_requires_compound_tool_facts() {
                 .expect_err("missing sequence inter tools must stay fail-closed");
             assert!(matches!(
                 error,
-                DecodeError::HeaderState {
-                    source: DecodeHeaderStateError::IncompleteInterFrameTools
-                }
+                DecodeError::HeaderState { source }
+                    if matches!(*source, DecodeHeaderStateError::IncompleteInterFrameTools)
             ));
             Ok(())
         };
@@ -180,9 +178,8 @@ fn inter_residual_cctx_pair_mismatch_is_a_typed_state_error() {
     .expect_err("mismatched CCTX pair");
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::MissingInterResidualCctxPair,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::MissingInterResidualCctxPair)
     ));
 }
 
@@ -216,9 +213,8 @@ fn invalid_inter_residual_block_ranges_are_reconstruction_state() {
 
         assert!(matches!(
             error,
-            DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidInterResidualReconstruction,
-            }
+            DecodeError::HeaderState { source }
+                if matches!(*source, DecodeHeaderStateError::InvalidInterResidualReconstruction)
         ));
     }
 }
@@ -259,9 +255,8 @@ fn invalid_inter_residual_tx_size_is_reconstruction_state() {
 
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterResidualReconstruction,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::InvalidInterResidualReconstruction)
     ));
 }
 
@@ -313,9 +308,8 @@ fn invalid_inter_residual_cctx_tx_size_fails_closed() {
 
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterResidualReconstruction,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::InvalidInterResidualReconstruction)
     ));
 }
 
@@ -392,7 +386,7 @@ fn missing_inter_header_regions_are_typed_header_state_errors() {
     for (mutate, expected) in cases {
         let error = decode_inter_frame_after_core_mutation(TWO_FRAME_INTER_FIXTURE, mutate)
             .expect_err("header state");
-        assert!(matches!(error, DecodeError::HeaderState { source } if source == expected));
+        assert!(matches!(error, DecodeError::HeaderState { source } if *source == expected));
     }
 }
 
@@ -472,9 +466,8 @@ fn contradictory_intra_only_tile_group_state_is_typed() {
             .expect_err("contradictory intra-only tile-group state");
         assert!(matches!(
             error,
-            DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidIntraOnlyTileGroupState
-            }
+            DecodeError::HeaderState { source }
+                if matches!(*source, DecodeHeaderStateError::InvalidIntraOnlyTileGroupState)
         ));
     }
 }
@@ -506,9 +499,11 @@ fn shared_reference_sample_failures_are_typed_reference_state_errors() {
     };
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::MissingFrame { slot: 0 }
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::MissingFrame { slot: 0 }
+            )
     ));
 
     let Err(error) = super::super::hold_reference_slot(&reference, 1) else {
@@ -516,12 +511,14 @@ fn shared_reference_sample_failures_are_typed_reference_state_errors() {
     };
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::SlotOutOfRange {
-                slot: 1,
-                slot_count: 1
-            }
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::SlotOutOfRange {
+                    slot: 1,
+                    slot_count: 1
+                }
+            )
     ));
 
     let frame = crate::test_support::decoded_frame(4, 4);
@@ -535,9 +532,11 @@ fn shared_reference_sample_failures_are_typed_reference_state_errors() {
     };
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: 0 }
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: 0 }
+            )
     ));
 }
 
@@ -597,7 +596,7 @@ fn bridge_frame_validation_maps_impossible_state_to_typed_errors() {
         mutate(&mut mutated);
         let error = super::super::validate_bridge_frame_core(&mutated)
             .expect_err("impossible bridge state");
-        assert!(matches!(error, DecodeError::HeaderState { ref source } if *source == expected));
+        assert!(matches!(&error, DecodeError::HeaderState { source } if **source == expected));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
     }
 }
@@ -650,9 +649,12 @@ fn missing_reference_cdf_context_is_a_typed_reference_state_error() {
             .expect_err("missing reference CDF context");
         assert!(matches!(
             error,
-            DecodeError::ReferenceState {
-                source: crate::DecodeReferenceStateError::MissingCdfContext { slot: actual }
-            } if actual == slot as usize
+            DecodeError::ReferenceState { source }
+                if matches!(
+                    *source,
+                    crate::DecodeReferenceStateError::MissingCdfContext { slot: actual }
+                        if actual == slot as usize
+                )
         ));
     }
 }
@@ -668,9 +670,12 @@ fn missing_reference_ccso_params_is_a_typed_reference_state_error() {
             .expect_err("missing saved CCSO parameters");
         assert!(matches!(
             error,
-            DecodeError::ReferenceState {
-                source: crate::DecodeReferenceStateError::MissingCcsoParams { slot: actual }
-            } if actual == slot as usize
+            DecodeError::ReferenceState { source }
+                if matches!(
+                    *source,
+                    crate::DecodeReferenceStateError::MissingCcsoParams { slot: actual }
+                        if actual == slot as usize
+                )
         ));
     }
 }
@@ -754,9 +759,8 @@ fn ras_missing_reference_map_is_a_typed_header_state_error() {
         .expect_err("RAS reference map");
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::MissingInterControlRegion
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::MissingInterControlRegion)
     ));
 }
 
@@ -1113,9 +1117,8 @@ fn tip_output_quantization_missing_control_is_a_typed_header_state_error() {
             .expect_err("missing TIP inter control");
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::MissingInterControlRegion,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::MissingInterControlRegion)
     ));
 }
 
@@ -1240,9 +1243,11 @@ fn tip_output_missing_reference_quantizer_is_a_typed_reference_state_error() {
             .expect_err("TIP reference quantizer metadata");
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::error::DecodeReferenceStateError::MissingQuantizerMetadata { slot: 0 },
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::error::DecodeReferenceStateError::MissingQuantizerMetadata { slot: 0 }
+            )
     ));
 }
 
@@ -1350,9 +1355,8 @@ fn impossible_tip_output_state_is_a_typed_header_state_error() {
         .expect_err("incomplete TIP-output state");
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::IncompleteTipOutput
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::IncompleteTipOutput)
     ));
 }
 
@@ -1396,7 +1400,9 @@ fn impossible_tip_output_runtime_inputs_are_typed_state_errors() {
         ) {
             Ok(geometry) => geometry,
             Err(error) => {
-                assert!(matches!(error, DecodeError::HeaderState { source } if source == expected));
+                assert!(
+                    matches!(error, DecodeError::HeaderState { source } if *source == expected)
+                );
                 continue;
             }
         };
@@ -1413,7 +1419,7 @@ fn impossible_tip_output_runtime_inputs_are_typed_state_errors() {
             )
         })
         .expect_err("TIP-output runtime state");
-        assert!(matches!(error, DecodeError::HeaderState { source } if source == expected));
+        assert!(matches!(error, DecodeError::HeaderState { source } if *source == expected));
     }
 }
 
@@ -1451,9 +1457,11 @@ fn unpublished_tip_output_motion_field_is_a_typed_reference_state_error() {
     .expect_err("unpublished TIP-output motion field");
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::error::DecodeReferenceStateError::MissingMotionFieldPublication,
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::error::DecodeReferenceStateError::MissingMotionFieldPublication
+            )
     ));
 }
 
@@ -1489,9 +1497,8 @@ fn impossible_sef_state_is_a_typed_header_state_error() {
         .expect_err("incomplete SEF state");
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::IncompleteShowExistingFrame
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::IncompleteShowExistingFrame)
     ));
 }
 
@@ -2138,9 +2145,11 @@ fn bru_inactive_zero_remaining_trailing_bits_and_incompatible_refs_fail_closed()
     };
     assert!(matches!(
         err,
-        DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::MissingFrame { slot }
-        } if slot == bru_slot
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::MissingFrame { slot } if slot == bru_slot
+            )
     ));
 }
 

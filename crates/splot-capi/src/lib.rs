@@ -1314,23 +1314,32 @@ pub unsafe extern "C" fn splot_close(decoder: *mut *mut SplotDecoder) {
     }
 }
 
-fn sanitize_c_message(message: &str) -> Box<[u8]> {
-    let mut bytes = Vec::with_capacity(message.len().saturating_add(1));
-    bytes.extend(
-        message
-            .as_bytes()
-            .iter()
-            .map(|&byte| if byte == 0 { b'?' } else { byte }),
-    );
-    bytes.push(0);
-    bytes.into_boxed_slice()
+fn sanitize_c_message(message: &(impl core::fmt::Display + ?Sized)) -> Box<[u8]> {
+    use core::fmt::Write as _;
+
+    struct NulSafeBytes(Vec<u8>);
+    impl core::fmt::Write for NulSafeBytes {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.0.extend(
+                s.as_bytes()
+                    .iter()
+                    .map(|&byte| if byte == 0 { b'?' } else { byte }),
+            );
+            Ok(())
+        }
+    }
+
+    let mut out = NulSafeBytes(Vec::with_capacity(64));
+    let _ = write!(out, "{message}");
+    out.0.push(0);
+    out.0.into_boxed_slice()
 }
 
 fn record_decoder_error(last_error: &mut Option<Box<[u8]>>, error: &DecodeError) -> c_int {
     if matches!(error, DecodeError::State { .. }) {
         SPLOT_ESTATE
     } else {
-        *last_error = Some(sanitize_c_message(&error.to_string()));
+        *last_error = Some(sanitize_c_message(error));
         SPLOT_EDECODE
     }
 }

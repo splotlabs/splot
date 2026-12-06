@@ -318,8 +318,8 @@ fn validate_frame_planes(
     if y_visible != luma_visible {
         return Err(ReconError::PlaneSizeMismatch {
             plane: PlaneId::Y,
-            expected: luma_visible,
-            actual: y_visible,
+            expected: luma_visible.into(),
+            actual: y_visible.into(),
         });
     }
 
@@ -351,8 +351,8 @@ fn check_chroma_plane(
     if visible != expected {
         return Err(ReconError::PlaneSizeMismatch {
             plane,
-            expected,
-            actual: visible,
+            expected: expected.into(),
+            actual: visible.into(),
         });
     }
     Ok(())

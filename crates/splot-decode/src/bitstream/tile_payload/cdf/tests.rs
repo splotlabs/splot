@@ -82,14 +82,14 @@ fn assert_selector_out_of_range(
 ) {
     assert_eq!(
         tile.with_row_mut(selector, |row| row.to_vec()).unwrap_err(),
-        TileCdfError::SelectorOutOfRange {
-            array,
-            index_name,
-            actual,
-            max_exclusive,
-        },
+        TileCdfError::selector_out_of_range(array, index_name, actual, max_exclusive),
         "{selector:?}"
     );
+}
+
+#[test]
+fn tile_cdf_error_stays_compact() {
+    assert!(core::mem::size_of::<TileCdfError>() <= 16);
 }
 
 #[test]
@@ -804,12 +804,7 @@ fn selector_returns_rows_and_bounds_errors() {
         .unwrap_err();
     assert_eq!(
         err,
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::DoSquareSplit,
-            index_name: "plane_start",
-            actual: 1,
-            max_exclusive: 1,
-        }
+        TileCdfError::selector_out_of_range(TileCdfArray::DoSquareSplit, "plane_start", 1, 1)
     );
 
     let err = tile
@@ -823,12 +818,7 @@ fn selector_returns_rows_and_bounds_errors() {
         .unwrap_err();
     assert_eq!(
         err,
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::DoSplit,
-            index_name: "ctx",
-            actual: 64,
-            max_exclusive: 64,
-        }
+        TileCdfError::selector_out_of_range(TileCdfArray::DoSplit, "ctx", 64, 64)
     );
 
     let err = tile
@@ -842,12 +832,7 @@ fn selector_returns_rows_and_bounds_errors() {
         .unwrap_err();
     assert_eq!(
         err,
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::DoExtPartition,
-            index_name: "plane_start",
-            actual: 2,
-            max_exclusive: 2,
-        }
+        TileCdfError::selector_out_of_range(TileCdfArray::DoExtPartition, "plane_start", 2, 2)
     );
 
     let err = tile
@@ -861,12 +846,7 @@ fn selector_returns_rows_and_bounds_errors() {
         .unwrap_err();
     assert_eq!(
         err,
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::RectType,
-            index_name: "plane_start",
-            actual: 2,
-            max_exclusive: 2,
-        }
+        TileCdfError::selector_out_of_range(TileCdfArray::RectType, "plane_start", 2, 2)
     );
 
     let err = tile
@@ -880,12 +860,7 @@ fn selector_returns_rows_and_bounds_errors() {
         .unwrap_err();
     assert_eq!(
         err,
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::RectType,
-            index_name: "ctx",
-            actual: 64,
-            max_exclusive: 64,
-        }
+        TileCdfError::selector_out_of_range(TileCdfArray::RectType, "ctx", 64, 64)
     );
 
     let err = tile
@@ -899,12 +874,7 @@ fn selector_returns_rows_and_bounds_errors() {
         .unwrap_err();
     assert_eq!(
         err,
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::DoUneven4WayPartition,
-            index_name: "ctx",
-            actual: 64,
-            max_exclusive: 64,
-        }
+        TileCdfError::selector_out_of_range(TileCdfArray::DoUneven4WayPartition, "ctx", 64, 64)
     );
 }
 

@@ -334,12 +334,8 @@ fn checked_row_mut<'a, T, const N: usize>(
     index_name: &'static str,
     array: TileCdfArray,
 ) -> Result<&'a mut T, TileCdfError> {
-    rows.get_mut(index).ok_or(TileCdfError::SelectorOutOfRange {
-        array,
-        index_name,
-        actual: index,
-        max_exclusive: N,
-    })
+    rows.get_mut(index)
+        .ok_or_else(|| TileCdfError::selector_out_of_range(array, index_name, index, N))
 }
 
 fn checked_cdf_row_mut<'a, const ROW_LEN: usize, const N: usize>(
@@ -364,10 +360,5 @@ fn checked_cdf_bank_row_mut<'a, const ROW_LEN: usize, const OUTER: usize, const 
 }
 
 fn precision_error(precision: usize) -> TileCdfError {
-    TileCdfError::SelectorOutOfRange {
-        array: TileCdfArray::JointShell6Class,
-        index_name: "precision",
-        actual: precision,
-        max_exclusive: 7,
-    }
+    TileCdfError::selector_out_of_range(TileCdfArray::JointShell6Class, "precision", precision, 7)
 }

@@ -11,9 +11,11 @@ use crate::bitstream::tile_payload::{
 fn assert_invalid_tile_state(error: &crate::DecodeError) {
     assert!(matches!(
         error,
-        crate::DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState
-        }
+        crate::DecodeError::HeaderState { source }
+            if matches!(
+                source.as_ref(),
+                crate::DecodeHeaderStateError::InvalidInterTileConstructionState
+            )
     ));
 }
 
@@ -24,12 +26,14 @@ fn allocation_error() -> std::collections::TryReserveError {
 fn assert_workspace_allocation(error: &crate::DecodeError, expected_context: &'static str) {
     assert!(matches!(
         error,
-        crate::DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context,
-            },
-        } if *context == expected_context
+        crate::DecodeError::Reconstruction { source }
+            if matches!(
+                source.as_ref(),
+                splot_recon::ReconError::WorkspaceAllocationFailed {
+                    plane: PlaneId::Y,
+                    context,
+                } if *context == expected_context
+            )
     ));
 }
 
@@ -204,10 +208,12 @@ fn invalid_loop_restoration_index_is_typed_and_fail_atomic() {
     .unwrap_err();
 
     assert!(matches!(
-        error,
-        crate::DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState
-        }
+        &error,
+        crate::DecodeError::HeaderState { source }
+            if matches!(
+                source.as_ref(),
+                crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState
+            )
     ));
     assert_eq!(blocks, expected_blocks);
     assert_eq!(filters, expected_filters);

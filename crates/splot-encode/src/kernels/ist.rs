@@ -27,11 +27,11 @@ fn gather(layout: &SecondaryTransformLayout, coeffs: &[i32]) -> Result<[i32; 48]
         .max()
         .unwrap_or(0);
     if coeffs.len() < needed || layout.kernel.len() != layout.n * layout.width {
-        return Err(KernelError::BufferLength {
-            buffer: "secondary transform coefficients",
-            expected: needed,
-            actual: coeffs.len(),
-        });
+        return Err(KernelError::buffer_length(
+            "secondary transform coefficients",
+            needed,
+            coeffs.len(),
+        ));
     }
     let bound = layout.bound;
     let mut x = [0; 48];

@@ -272,10 +272,10 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     let orig_pels = orig_w * orig_h;
     if !is_row_prefix(dequant.len(), adj_w, adj_pels) || residual.len() != orig_pels {
         return Err(ReconError::InverseTransform2dOuterBufferMismatch {
-            dequant_expected: adj_pels,
-            residual_expected: orig_pels,
-            dequant_len: dequant.len(),
-            residual_len: residual.len(),
+            dequant_expected: crate::error::sat_u32(adj_pels),
+            residual_expected: crate::error::sat_u32(orig_pels),
+            dequant_len: crate::error::sat_u32(dequant.len()),
+            residual_len: crate::error::sat_u32(residual.len()),
         });
     }
 

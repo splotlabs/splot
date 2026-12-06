@@ -40,9 +40,9 @@ pub enum Y4mError {
         .actual.bit_depth().bits(), .actual.pixel_format())]
     StreamParameterMismatch {
         /// Format committed by the stream header.
-        expected: Y4mFrameFormat,
+        expected: Box<Y4mFrameFormat>,
         /// Format derived from the frame being appended.
-        actual: Y4mFrameFormat,
+        actual: Box<Y4mFrameFormat>,
     },
     /// The caller-provided writer returned an I/O error.
     #[error("Y4M writer I/O error: {source}")]
@@ -341,7 +341,10 @@ impl<W: Write> Y4mWriter<W> {
         let actual = Y4mFrameFormat::from_frame(frame);
         let expected = self.frame_format;
         if actual != expected {
-            return Err(Y4mError::StreamParameterMismatch { expected, actual });
+            return Err(Y4mError::StreamParameterMismatch {
+                expected: Box::new(expected),
+                actual: Box::new(actual),
+            });
         }
 
         Y4mFrameHeader::new().write_to(&mut self.writer)?;
@@ -710,8 +713,8 @@ mod tests {
             assert!(matches!(
                 err,
                 Y4mError::StreamParameterMismatch { expected, actual }
-                    if expected == Y4mFrameFormat::from_frame(&first)
-                        && actual == Y4mFrameFormat::from_frame(&mismatch)
+                    if *expected == Y4mFrameFormat::from_frame(&first)
+                        && *actual == Y4mFrameFormat::from_frame(&mismatch)
             ));
         }
 

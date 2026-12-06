@@ -1274,9 +1274,7 @@ pub(crate) fn plan_stream(
         }
         ParsedBitstream::Ivf(ivf) => {
             if let Some(error) = &ivf.error {
-                return Err(DecodeError::MalformedSource {
-                    issue: issue_from_ivf_error(error),
-                });
+                return Err(DecodeError::malformed_source(issue_from_ivf_error(error)));
             }
             if let Some(header) = ivf.header {
                 check_ivf_codec(header)?;
@@ -1305,9 +1303,7 @@ pub(super) fn payload_error(frame: Option<usize>, error: &splot_core::Error) -> 
     } else {
         DecodeSourceIssueKind::AnnexBParseError
     };
-    DecodeError::MalformedSource {
-        issue: issue_from_core_error(kind, frame, error),
-    }
+    DecodeError::malformed_source(issue_from_core_error(kind, frame, error))
 }
 
 pub(super) struct PlanBuilder {
@@ -1407,7 +1403,7 @@ impl PlanBuilder {
     fn ensure_limit(&mut self, name: DecodeLimitName, count: u64) -> Result<()> {
         if let Err(source) = self.limits.ensure(name, count) {
             return Err(match self.first_unsupported.take() {
-                Some(unsupported) => DecodeError::UnsupportedStructure { unsupported },
+                Some(unsupported) => DecodeError::unsupported_structure(unsupported),
                 None => source.into(),
             });
         }
@@ -1421,7 +1417,7 @@ impl PlanBuilder {
         let role = match classify_obu(envelope, &mut self.layer_filter) {
             Ok(role) => role,
             Err(DecodeError::UnsupportedStructure { unsupported }) => {
-                self.first_unsupported.get_or_insert(unsupported);
+                self.first_unsupported.get_or_insert(*unsupported);
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -1464,7 +1460,7 @@ impl PlanBuilder {
 
     pub(super) fn finish(self, warnings: &[IvfWarning]) -> Result<DecodeStreamPlan> {
         if let Some(unsupported) = self.first_unsupported {
-            return Err(DecodeError::UnsupportedStructure { unsupported });
+            return Err(DecodeError::unsupported_structure(unsupported));
         }
         self.layer_filter.ensure_operating_point_at_eof(
             self.saw_any_frame,
@@ -1652,17 +1648,13 @@ impl CandidateScan {
         } else {
             DecodeObuSourceKind::AnnexB
         };
-        while let Some(envelope) =
-            cursor
-                .next_obu()
-                .map_err(|error| DecodeError::MalformedSource {
-                    issue: issue_from_core_error(
-                        DecodeSourceIssueKind::AnnexBParseError,
-                        None,
-                        &error,
-                    ),
-                })?
-        {
+        while let Some(envelope) = cursor.next_obu().map_err(|error| {
+            DecodeError::malformed_source(issue_from_core_error(
+                DecodeSourceIssueKind::AnnexBParseError,
+                None,
+                &error,
+            ))
+        })? {
             let role = classify_obu(envelope, &mut self.layer_filter)?;
             let planned = DecodePlannedObu::new(self.index, source_kind, ivf_frame, envelope, role);
             if is_coded_frame_obu(planned.header.obu_type) {
@@ -1736,15 +1728,15 @@ fn unsupported(
     spec_section: &'static str,
     message: &'static str,
 ) -> Result<DecodePlannedObuRole> {
-    Err(DecodeError::UnsupportedStructure {
-        unsupported: DecodeUnsupportedStructure {
+    Err(DecodeError::unsupported_structure(
+        DecodeUnsupportedStructure {
             reason,
             obu_type: envelope.header.obu_type,
             offset: envelope.offset,
             spec_section,
             message,
         },
-    })
+    ))
 }
 
 pub(crate) fn issue_from_core_error(
@@ -1787,19 +1779,17 @@ pub(super) fn check_ivf_codec(header: IvfHeader) -> Result<()> {
     if fourcc == *b"AV02" {
         return Ok(());
     }
-    Err(DecodeError::MalformedSource {
-        issue: DecodeSourceIssue {
-            kind: DecodeSourceIssueKind::IvfUnsupportedCodec,
-            rule_id: Some("decode/unsupported-ivf-codec"),
-            spec_section: None,
-            offset: Some(ByteOffset::new(8)),
-            frame_index: None,
-            message: format!(
-                "IVF codec fourcc 0x{:02X}{:02X}{:02X}{:02X} is not AV02",
-                fourcc[0], fourcc[1], fourcc[2], fourcc[3]
-            ),
-        },
-    })
+    Err(DecodeError::malformed_source(DecodeSourceIssue {
+        kind: DecodeSourceIssueKind::IvfUnsupportedCodec,
+        rule_id: Some("decode/unsupported-ivf-codec"),
+        spec_section: None,
+        offset: Some(ByteOffset::new(8)),
+        frame_index: None,
+        message: format!(
+            "IVF codec fourcc 0x{:02X}{:02X}{:02X}{:02X} is not AV02",
+            fourcc[0], fourcc[1], fourcc[2], fourcc[3]
+        ),
+    }))
 }
 
 fn issue_from_ivf_source(
@@ -1839,27 +1829,7 @@ fn ivf_warning_frame_index(warning: &IvfWarning) -> Option<usize> {
 }
 
 fn core_error_offset(error: &splot_core::Error) -> Option<ByteOffset> {
-    match error {
-        splot_core::Error::UnexpectedEof { offset, .. }
-        | splot_core::Error::InvalidLeb128 { offset, .. }
-        | splot_core::Error::InvalidUvlc { offset, .. }
-        | splot_core::Error::InvalidNs { offset, .. }
-        | splot_core::Error::InvalidRg { offset, .. }
-        | splot_core::Error::InvalidQuantizerMatrix { offset, .. }
-        | splot_core::Error::InvalidObuHeader { offset, .. }
-        | splot_core::Error::InvalidTrailingBits { offset, .. }
-        | splot_core::Error::InvalidByteAlignment { offset, .. }
-        | splot_core::Error::InvalidSequenceHeader { offset, .. }
-        | splot_core::Error::InvalidTileParams { offset, .. }
-        | splot_core::Error::ObuSizeOutOfRange { offset, .. }
-        | splot_core::Error::InvalidObuExtension { offset, .. }
-        | splot_core::Error::ObuPayloadOutOfRange { offset, .. }
-        | splot_core::Error::InvalidLayerConfigRecord { offset, .. }
-        | splot_core::Error::InvalidAtlasSegment { offset, .. }
-        | splot_core::Error::InvalidPadding { offset, .. }
-        | splot_core::Error::InvalidMetadata { offset, .. } => Some(*offset),
-        _ => None,
-    }
+    error.byte_offset()
 }
 
 #[cfg(test)]

@@ -20,9 +20,10 @@ use crate::headers::film_grain::{
     FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, FilmGrainSlotUpdate, MAX_FILM_GRAIN,
 };
 use crate::headers::frame::encoder_stream::{
-    FrameFilmGrain, FrameTiles, check_tx_params, encoder_mfh_view, obu_header_in_layers,
-    plane_quantization, resolved_frame_size, tile_framing, write_encoder_tile_info,
-    write_film_grain_config, write_intra_frame_tail, write_mfh_reference, write_quant_and_filters,
+    FrameFilmGrain, FrameTiles, check_tx_params, checked_obu_header, encoder_mfh_view,
+    obu_header_in_layers, plane_quantization, resolved_frame_size, tile_framing,
+    write_encoder_tile_info, write_film_grain_config, write_intra_frame_tail, write_mfh_reference,
+    write_quant_and_filters,
 };
 use crate::headers::frame::get_ref_frames::get_relative_dist;
 use crate::headers::frame::global_motion::{DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction};
@@ -481,29 +482,30 @@ fn parse_inter_frame_header(
     })
 }
 
-fn parse_encoded_header(
+pub(super) fn parse_encoded_header_in_layers(
     seq: &CoreSeqView,
     refs: &FrameReferenceStateView<'_>,
-    params: &InterFrameParams,
+    layers: ObuLayerScope,
+    multi_frame_header: bool,
     obu_type: ObuType,
     bytes: Vec<u8>,
     complete: impl FnOnce(&FrameHeaderCore) -> bool,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if params.xlayer.get() > 30 {
+    if layers.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
     let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(true))?;
     let mut core = init_core_from_prefix(&prefix, obu_type, true);
-    let mfh = encoder_mfh_view(seq, params.tx.multi_frame_header);
+    let mfh = encoder_mfh_view(seq, multi_frame_header);
     parse_core_body_in_layers(
         &mut reader,
         &mut core,
         seq,
         mfh.as_ref(),
         refs,
-        params.mlayer,
-        params.tlayer,
+        layers.mlayer,
+        layers.tlayer,
     )?;
     core.consumed_bits = reader.consumed_bits();
     if !complete(&core) {
@@ -513,10 +515,33 @@ fn parse_encoded_header(
     Ok(EncodedFrameHeader {
         core,
         bits,
-        tlayer: params.tlayer,
-        mlayer: params.mlayer,
-        xlayer: params.xlayer,
+        tlayer: layers.tlayer,
+        mlayer: layers.mlayer,
+        xlayer: layers.xlayer,
     })
+}
+
+fn parse_encoded_header(
+    seq: &CoreSeqView,
+    refs: &FrameReferenceStateView<'_>,
+    params: &InterFrameParams,
+    obu_type: ObuType,
+    bytes: Vec<u8>,
+    complete: impl FnOnce(&FrameHeaderCore) -> bool,
+) -> Result<EncodedFrameHeader, EncoderHeaderError> {
+    parse_encoded_header_in_layers(
+        seq,
+        refs,
+        ObuLayerScope {
+            xlayer: params.xlayer,
+            mlayer: params.mlayer,
+            tlayer: params.tlayer,
+        },
+        params.tx.multi_frame_header,
+        obu_type,
+        bytes,
+        complete,
+    )
 }
 
 /// AV2 § 6.17.2 reference scaling bounds: `2 * FrameWidth >= RefFrameWidth`,
@@ -1056,15 +1081,12 @@ pub fn encode_inter_frame_obu_with_bru(
     tile_groups: u32,
     bru_tile_active: Option<&[bool]>,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    if header.xlayer.get() > 30 {
-        return Err(unsupported("extended layer id outside 0..=30"));
-    }
-    let obu = obu_header_in_layers(
+    let obu = checked_obu_header(
         header.core.obu_type,
         header.xlayer,
         header.mlayer,
         header.tlayer,
-    );
+    )?;
     let bru_inactive = header
         .core
         .inter
@@ -1074,7 +1096,7 @@ pub fn encode_inter_frame_obu_with_bru(
         if !tiles.is_empty() || bru_tile_active.is_some_and(|flags| !flags.is_empty()) {
             return Err(unsupported("tiles on a bru_inactive frame"));
         }
-        return encode_bru_inactive_tile_group_obu(header, obu);
+        return encode_recorded_header_obu(header, true);
     }
     let use_bru = header
         .core
@@ -1107,23 +1129,6 @@ pub fn encode_inter_frame_obu_with_bru(
             Ok(payload.into_bytes())
         },
     )
-}
-
-#[cold]
-#[inline(never)]
-fn encode_bru_inactive_tile_group_obu(
-    header: &EncodedFrameHeader,
-    obu: ObuHeader,
-) -> Result<Vec<u8>, EncoderHeaderError> {
-    let mut payload =
-        BitWriter::with_capacity(header.bits.num_frame_header_bits().div_ceil(8) as usize + 2);
-    payload.write_flag(true)?; // is_first_tile_group
-    header.bits.write_to(&mut payload)?;
-    payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
-    let bytes = payload.into_bytes();
-    let mut w = BitWriter::with_capacity(bytes.len() + 7);
-    write_annexb_obu(&mut w, &obu, &bytes)?;
-    Ok(w.into_bytes())
 }
 
 /// The `(tg_start, tg_end)` of each tile group when `num_tiles` tiles in
@@ -1365,29 +1370,28 @@ pub fn build_tip_output_frame_header(
 }
 
 /// Serializes a frame-header-only OBU (`OBU_REGULAR_TIP`, `OBU_LEADING_TIP`,
-/// or `OBU_BRIDGE_FRAME`): the recorded header bits and `trailing_bits()`.
-pub(super) fn encode_header_only_obu(
+/// `OBU_BRIDGE_FRAME`, or a `bru_inactive` tile group): optional
+/// `is_first_tile_group = 1`, the recorded header bits, and `trailing_bits()`.
+pub(super) fn encode_recorded_header_obu(
     header: &EncodedFrameHeader,
+    include_first_tile_group: bool,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    if header.xlayer.get() > 30 {
-        return Err(unsupported("extended layer id outside 0..=30"));
-    }
+    let obu = checked_obu_header(
+        header.core.obu_type,
+        header.xlayer,
+        header.mlayer,
+        header.tlayer,
+    )?;
     let mut payload =
         BitWriter::with_capacity(header.bits.num_frame_header_bits().div_ceil(8) as usize + 2);
+    if include_first_tile_group {
+        payload.write_flag(true)?; // is_first_tile_group
+    }
     header.bits.write_to(&mut payload)?;
     payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
     let bytes = payload.into_bytes();
     let mut w = BitWriter::with_capacity(bytes.len() + 7);
-    write_annexb_obu(
-        &mut w,
-        &obu_header_in_layers(
-            header.core.obu_type,
-            header.xlayer,
-            header.mlayer,
-            header.tlayer,
-        ),
-        &bytes,
-    )?;
+    write_annexb_obu(&mut w, &obu, &bytes)?;
     Ok(w.into_bytes())
 }
 
@@ -1399,7 +1403,7 @@ pub(super) fn encode_header_only_obu(
 pub fn encode_tip_output_frame_obu(
     header: &EncodedFrameHeader,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    encode_header_only_obu(header)
+    encode_recorded_header_obu(header, false)
 }
 
 /// Layer placement `(obu_xlayer_id, obu_mlayer_id, obu_tlayer_id)` of a coded

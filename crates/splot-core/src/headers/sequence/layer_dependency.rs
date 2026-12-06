@@ -27,6 +27,17 @@ pub const MAX_NUM_MLAYERS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MLayerDependencyMap([u8; MAX_NUM_MLAYERS]);
 
+#[inline]
+const fn layer_map_bit(
+    rows: [u8; MAX_NUM_MLAYERS],
+    row: EmbeddedLayerId,
+    col: EmbeddedLayerId,
+) -> bool {
+    let r = row.get() as usize;
+    let c = col.get();
+    r < MAX_NUM_MLAYERS && c < MAX_NUM_MLAYERS as u8 && ((rows[r] >> c) & 1) != 0
+}
+
 impl MLayerDependencyMap {
     /// Builds the § 5.4.1 default fill:
     /// `MLayerDependencyMap[currLayer][refLayer] = refLayer <= currLayer &&
@@ -47,12 +58,7 @@ impl MLayerDependencyMap {
     #[must_use]
     #[inline]
     pub fn depends_on(&self, curr: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
-        let r = reference.get();
-        r < MAX_NUM_MLAYERS as u8
-            && self
-                .0
-                .get(usize::from(curr.get()))
-                .is_some_and(|&bits| (bits >> r) & 1 != 0)
+        layer_map_bit(self.0, curr, reference)
     }
 
     /// Stores a signaled `mlayer_dependency_map` bit; out-of-range indices (never
@@ -116,12 +122,7 @@ impl MLayerPresenceMap {
     #[must_use]
     #[inline]
     pub fn is_present(&self, mlayer: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
-        let r = reference.get();
-        r < MAX_NUM_MLAYERS as u8
-            && self
-                .0
-                .get(usize::from(mlayer.get()))
-                .is_some_and(|&bits| (bits >> r) & 1 != 0)
+        layer_map_bit(self.0, mlayer, reference)
     }
 
     /// Returns the nearest source of content interpretation for each embedded layer.

@@ -420,17 +420,15 @@ impl ScopedAtlases {
 }
 
 fn parse_error(error: &splot_core::Error) -> DecodeError {
-    DecodeError::MalformedSource {
-        issue: crate::stream_plan::issue_from_core_error(
-            crate::DecodeSourceIssueKind::ObuPayloadParseError,
-            None,
-            error,
-        ),
-    }
+    DecodeError::malformed_source(crate::stream_plan::issue_from_core_error(
+        crate::DecodeSourceIssueKind::ObuPayloadParseError,
+        None,
+        error,
+    ))
 }
 
 fn invalid(offset: ByteOffset, section: &'static str, message: String) -> DecodeError {
-    DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::obu_payload_parse(offset, section, message),
-    }
+    DecodeError::malformed_source(DecodeSourceIssue::obu_payload_parse(
+        offset, section, message,
+    ))
 }

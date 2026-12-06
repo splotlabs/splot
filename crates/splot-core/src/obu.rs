@@ -658,7 +658,7 @@ fn read_obu_header_from_slice_impl<O: SyntaxObserver>(
 pub fn read_obu_header(input: &[u8], start: ByteOffset) -> Result<ObuHeader> {
     let start_idx = usize::try_from(start.get()).map_err(|_| Error::InvalidObuHeader {
         offset: start,
-        message: "start offset overflows usize".to_owned(),
+        kind: crate::error::ObuHeaderErrorKind::StartOffsetOverflow,
     })?;
     let buf = match input.get(start_idx..) {
         Some(slice) => slice,

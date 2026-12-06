@@ -367,9 +367,7 @@ fn user_defined_qm<O: SyntaxObserver>(
                         Error::InvalidQuantizerMatrix {
                             offset: delta_offset,
                             bit_offset: delta_bit_offset,
-                            message: format!(
-                                "quant_delta {quant_delta} must be in {QUANT_DELTA_MIN}..={QUANT_DELTA_MAX}"
-                            ),
+                            quant_delta,
                         },
                     );
                 }

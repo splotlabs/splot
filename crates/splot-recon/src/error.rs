@@ -13,8 +13,142 @@ use crate::{
 /// Result alias used by `splot-recon` constructors and helpers.
 pub type Result<T> = core::result::Result<T, ReconError>;
 
+#[inline]
+pub(crate) const fn sat_u32(value: usize) -> u32 {
+    if value > u32::MAX as usize {
+        u32::MAX
+    } else {
+        value as u32
+    }
+}
+
+/// Compact `u32`-backed plane size carried in [`ReconError`] diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ErrorSize {
+    width: u32,
+    height: u32,
+}
+
+impl ErrorSize {
+    /// Converts a [`PlaneSize`], saturating dimensions above `u32::MAX`.
+    pub const fn from_size(size: PlaneSize) -> Self {
+        Self {
+            width: sat_u32(size.width()),
+            height: sat_u32(size.height()),
+        }
+    }
+
+    /// Returns width in samples.
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Returns height in samples.
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+}
+
+impl From<PlaneSize> for ErrorSize {
+    fn from(size: PlaneSize) -> Self {
+        Self::from_size(size)
+    }
+}
+
+/// Compact `u32`-backed plane rectangle carried in [`ReconError`] diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ErrorRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl ErrorRect {
+    /// Converts a [`PlaneRect`], saturating coordinates above `u32::MAX`.
+    pub const fn from_rect(rect: PlaneRect) -> Self {
+        Self {
+            x: sat_u32(rect.x()),
+            y: sat_u32(rect.y()),
+            width: sat_u32(rect.width()),
+            height: sat_u32(rect.height()),
+        }
+    }
+
+    /// Returns the x origin in samples.
+    pub const fn x(self) -> u32 {
+        self.x
+    }
+
+    /// Returns the y origin in samples.
+    pub const fn y(self) -> u32 {
+        self.y
+    }
+
+    /// Returns width in samples.
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Returns height in samples.
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+}
+
+impl From<PlaneRect> for ErrorRect {
+    fn from(rect: PlaneRect) -> Self {
+        Self::from_rect(rect)
+    }
+}
+
+/// Compact `u32`-backed full-width row band (`x == 0`) carried in [`ReconError`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ErrorBand {
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl ErrorBand {
+    /// Converts a full-width band [`PlaneRect`], saturating coordinates above `u32::MAX`.
+    pub const fn from_rect(rect: PlaneRect) -> Self {
+        Self {
+            y: sat_u32(rect.y()),
+            width: sat_u32(rect.width()),
+            height: sat_u32(rect.height()),
+        }
+    }
+
+    /// Returns the x origin in samples (`0` for a full-width row band).
+    pub const fn x(self) -> u32 {
+        0
+    }
+
+    /// Returns the y origin in samples.
+    pub const fn y(self) -> u32 {
+        self.y
+    }
+
+    /// Returns width in samples.
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Returns height in samples.
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+}
+
+impl From<PlaneRect> for ErrorBand {
+    fn from(rect: PlaneRect) -> Self {
+        Self::from_rect(rect)
+    }
+}
+
 /// Errors reported while constructing decoded frame and plane model values.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 #[non_exhaustive]
 pub enum ReconError {
     /// AV2 § 6.4.1 reserved or unsupported `bit_depth_idc` value.
@@ -87,9 +221,9 @@ pub enum ReconError {
     #[error("visible rectangle x={} y={} width={} height={} is outside storage {}x{}", .rect.x(), .rect.y(), .rect.width(), .rect.height(), .storage.width(), .storage.height())]
     VisibleRectOutOfBounds {
         /// Storage dimensions used for the bounds check.
-        storage: PlaneSize,
+        storage: ErrorSize,
         /// Visible rectangle that exceeded `storage`.
-        rect: PlaneRect,
+        rect: ErrorRect,
     },
     /// A luma crop origin was not aligned for the chroma subsampling format.
     #[error(
@@ -123,9 +257,9 @@ pub enum ReconError {
         /// Plane whose visible size was checked.
         plane: PlaneId,
         /// Expected visible size.
-        expected: PlaneSize,
+        expected: ErrorSize,
         /// Actual visible size.
-        actual: PlaneSize,
+        actual: ErrorSize,
     },
     /// A plane's storage size does not match the decoded-frame metadata.
     #[error("plane {} storage size mismatch: expected {}x{}, got {}x{}", .plane.name(), .expected.width(), .expected.height(), .actual.width(), .actual.height())]
@@ -133,9 +267,9 @@ pub enum ReconError {
         /// Plane whose storage size was checked.
         plane: PlaneId,
         /// Expected storage size.
-        expected: PlaneSize,
+        expected: ErrorSize,
         /// Actual storage size.
-        actual: PlaneSize,
+        actual: ErrorSize,
     },
     /// The sample storage type cannot represent the requested bit depth.
     #[error("sample type {sample_type} cannot represent {}-bit decoded output", .bit_depth.bits())]
@@ -197,9 +331,9 @@ pub enum ReconError {
         /// Plane whose storage bounds were checked.
         plane: PlaneId,
         /// Storage dimensions used for the bounds check.
-        storage: PlaneSize,
+        storage: ErrorSize,
         /// Rectangle that exceeded `storage`.
-        rect: PlaneRect,
+        rect: ErrorRect,
     },
     /// A current-frame row surface rectangle crossed its exclusive row band.
     #[error("current-frame workspace {} rectangle x={} y={} width={} height={} is outside row band x={} y={} width={} height={}", .plane.name(), .rect.x(), .rect.y(), .rect.width(), .rect.height(), .band.x(), .band.y(), .band.width(), .band.height())]
@@ -207,9 +341,9 @@ pub enum ReconError {
         /// Plane whose row-band bounds were checked.
         plane: PlaneId,
         /// Exclusive row band assigned to the surface.
-        band: PlaneRect,
+        band: ErrorBand,
         /// Rectangle that crossed `band`.
-        rect: PlaneRect,
+        rect: ErrorRect,
     },
     /// A requested current-frame rectangle surface was not a free full-width band.
     #[error("current-frame workspace {} rectangle x={} y={} width={} height={} is not a full-width band of storage {}x{} below settled row {settled_rows}", .plane.name(), .rect.x(), .rect.y(), .rect.width(), .rect.height(), .storage.width(), .storage.height())]
@@ -217,11 +351,11 @@ pub enum ReconError {
         /// Plane being partitioned into bands.
         plane: PlaneId,
         /// Storage dimensions the band had to span.
-        storage: PlaneSize,
+        storage: ErrorSize,
         /// Rectangle that was not a free full-width band.
-        rect: PlaneRect,
+        rect: ErrorRect,
         /// First plane row this split had not handed out yet.
-        settled_rows: usize,
+        settled_rows: u32,
     },
     /// A caller-provided workspace write stride was too small.
     #[error("current-frame workspace {} write stride {stride_samples} samples is smaller than write width {width}", .plane.name())]
@@ -248,11 +382,11 @@ pub enum ReconError {
     WorkspaceCopyShapeMismatch {
         /// Plane being copied.
         plane: PlaneId,
-        /// Source rectangle. Named `source_rect` rather than `source` because
-        /// `thiserror` treats a field named `source` as the error source.
-        source_rect: PlaneRect,
-        /// Target rectangle.
-        target_rect: PlaneRect,
+        /// Source rectangle dimensions. Named `source_rect` rather than `source`
+        /// because `thiserror` treats a field named `source` as the error source.
+        source_rect: ErrorSize,
+        /// Target rectangle dimensions.
+        target_rect: ErrorSize,
     },
     /// A square intra prediction block size is outside the modeled range.
     #[error("unsupported square intra block log2 size {log2_size}; expected {min} through {max}")]
@@ -619,13 +753,13 @@ pub enum ReconError {
     )]
     InverseTransform2dOuterBufferMismatch {
         /// Expected dequantized-coefficient length (adjusted `adjW * adjH`).
-        dequant_expected: usize,
+        dequant_expected: u32,
         /// Expected residual length (original `w * h`).
-        residual_expected: usize,
+        residual_expected: u32,
         /// Supplied dequantized-coefficient buffer length.
-        dequant_len: usize,
+        dequant_len: u32,
         /// Supplied residual buffer length.
-        residual_len: usize,
+        residual_len: u32,
     },
     /// A § 7.15.3 secondary transform operating side was not a power of two in
     /// `4..=32`.
@@ -676,13 +810,13 @@ pub enum ReconError {
     )]
     DeblockFilterLineTooShort {
         /// Supplied current-side base index (`boundary`).
-        boundary: usize,
+        boundary: u32,
         /// Supplied previous-side maximum width (`maxWidthNeg`).
-        max_width_neg: usize,
+        max_width_neg: u32,
         /// Derived filter width (`Max(maxWidthNeg, maxWidthPos)`).
-        width: usize,
+        width: u32,
         /// Supplied sample-line length.
-        len: usize,
+        len: u32,
     },
     /// A § 7.20.3 Wiener NS filter output stride was smaller than the block width.
     #[error(
@@ -787,13 +921,13 @@ pub enum ReconError {
     )]
     PcWienerInvalidTxSkip {
         /// Luma sample x coordinate after § 7.20.4 clipping.
-        x: usize,
+        x: u32,
         /// Luma sample y coordinate after § 7.20.4 clipping.
-        y: usize,
+        y: u32,
         /// Zero-based `LrTxSkip` row.
-        row: usize,
+        row: u32,
         /// Zero-based `LrTxSkip` column.
-        col: usize,
+        col: u32,
         /// Supplied value.
         value: i32,
     },
@@ -844,13 +978,13 @@ pub enum ReconError {
         /// Plane whose source sample was requested.
         plane: PlaneId,
         /// Requested coded-plane x coordinate.
-        x: usize,
+        x: u32,
         /// Requested coded-plane y coordinate.
-        y: usize,
+        y: u32,
         /// Coded plane width.
-        width: usize,
+        width: u32,
         /// Coded plane height.
-        height: usize,
+        height: u32,
     },
     /// A § 7.14.4 dequantization block had an unsupported transform shape.
     #[error(

@@ -26,27 +26,27 @@ pub enum DecodeError {
     #[error("failed to start the decode threads: {source}")]
     Pool {
         /// The underlying parallel-runtime error.
-        #[from]
-        source: splot_parallel::ParallelError,
+        #[source]
+        source: Box<splot_parallel::ParallelError>,
     },
     /// A decode source failed a local decode resource policy.
     #[error("decode stream plan rejected by resource limit: {source}")]
     Limit {
         /// The underlying limit failure.
-        #[from]
-        source: DecodeLimitError,
+        #[source]
+        source: Box<DecodeLimitError>,
     },
     /// The supplied decode source recorded a fatal container or bitstream parse issue.
     #[error("malformed decode source: {issue}")]
     MalformedSource {
         /// Source issue that prevented planning or runtime syntax decode.
-        issue: DecodeSourceIssue,
+        issue: Box<DecodeSourceIssue>,
     },
     /// The supplied source uses AV2 structures outside the supported planner tier.
     #[error("unsupported decode stream structure: {unsupported}")]
     UnsupportedStructure {
         /// Unsupported structure metadata.
-        unsupported: DecodeUnsupportedStructure,
+        unsupported: Box<DecodeUnsupportedStructure>,
     },
     /// The supplied source is valid enough to plan, but outside the current
     /// runtime hash tier.
@@ -59,29 +59,29 @@ pub enum DecodeError {
     #[error("decode header state failed: {source}")]
     HeaderState {
         /// Underlying header-state consistency failure.
-        #[from]
-        source: DecodeHeaderStateError,
+        #[source]
+        source: Box<DecodeHeaderStateError>,
     },
     /// Runtime reconstruction model construction failed after tier validation.
     #[error("decode reconstruction failed: {source}")]
     Reconstruction {
         /// Underlying reconstruction model error.
-        #[from]
-        source: splot_recon::ReconError,
+        #[source]
+        source: Box<splot_recon::ReconError>,
     },
     /// Runtime reference-frame state was internally inconsistent.
     #[error("decode reference state failed: {source}")]
     ReferenceState {
         /// Underlying reference-state consistency failure.
-        #[from]
-        source: DecodeReferenceStateError,
+        #[source]
+        source: Box<DecodeReferenceStateError>,
     },
     /// Decode output serialization or caller-writer I/O failed.
     #[error("decode output failed: {source}")]
     Output {
         /// Output serialization or write failure.
-        #[from]
-        source: DecodeOutputError,
+        #[source]
+        source: Box<DecodeOutputError>,
     },
     /// Reading the decode input failed.
     #[error("failed to read decode input: {source}")]
@@ -148,7 +148,75 @@ pub enum DecoderStateError {
     Draining,
 }
 
+impl From<splot_parallel::ParallelError> for DecodeError {
+    #[cold]
+    fn from(source: splot_parallel::ParallelError) -> Self {
+        Self::Pool {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<DecodeLimitError> for DecodeError {
+    #[cold]
+    fn from(source: DecodeLimitError) -> Self {
+        Self::Limit {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<DecodeHeaderStateError> for DecodeError {
+    #[cold]
+    fn from(source: DecodeHeaderStateError) -> Self {
+        Self::HeaderState {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<splot_recon::ReconError> for DecodeError {
+    #[cold]
+    fn from(source: splot_recon::ReconError) -> Self {
+        Self::Reconstruction {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<DecodeReferenceStateError> for DecodeError {
+    #[cold]
+    fn from(source: DecodeReferenceStateError) -> Self {
+        Self::ReferenceState {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<DecodeOutputError> for DecodeError {
+    #[cold]
+    fn from(source: DecodeOutputError) -> Self {
+        Self::Output {
+            source: Box::new(source),
+        }
+    }
+}
+
 impl DecodeError {
+    #[cold]
+    pub(crate) fn malformed_source(issue: DecodeSourceIssue) -> Self {
+        Self::MalformedSource {
+            issue: Box::new(issue),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn unsupported_structure(unsupported: DecodeUnsupportedStructure) -> Self {
+        Self::UnsupportedStructure {
+            unsupported: Box::new(unsupported),
+        }
+    }
+
     pub(crate) const fn input(source: io::Error) -> Self {
         Self::Input { source }
     }
@@ -655,5 +723,15 @@ impl DecodeOutputError {
             Self::InvalidFrameSet { reason, .. } => reason.to_string(),
             Self::Io { source, .. } => source.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::DecodeError;
+
+    #[test]
+    fn decode_error_stays_compact() {
+        assert!(core::mem::size_of::<DecodeError>() <= 24);
     }
 }

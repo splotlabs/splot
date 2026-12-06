@@ -1616,10 +1616,9 @@ mod tests {
 
             assert!(
                 matches!(
-                    result,
-                    Err(DecodeError::HeaderState {
-                        source: DecodeHeaderStateError::InvalidGdfFilterState
-                    })
+                    &result,
+                    Err(DecodeError::HeaderState { source })
+                        if matches!(source.as_ref(), DecodeHeaderStateError::InvalidGdfFilterState)
                 ),
                 "{name} returned {result:?}"
             );
@@ -2027,9 +2026,8 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(DecodeError::Reconstruction {
-                source: splot_recon::ReconError::WorkspaceAllocationFailed { .. },
-            })
+            Err(DecodeError::Reconstruction { source })
+                if matches!(*source, splot_recon::ReconError::WorkspaceAllocationFailed { .. })
         ));
         assert!(scratch.is_empty());
     }

@@ -183,11 +183,7 @@ impl Quantizer {
 fn check_lengths(coeffs: &[i32], levels: &[i32], dequant: &[i32]) -> Result<(), KernelError> {
     for (buffer, len) in [("levels", levels.len()), ("dequant", dequant.len())] {
         if len != coeffs.len() {
-            return Err(KernelError::BufferLength {
-                buffer,
-                expected: coeffs.len(),
-                actual: len,
-            });
+            return Err(KernelError::buffer_length(buffer, coeffs.len(), len));
         }
     }
     Ok(())

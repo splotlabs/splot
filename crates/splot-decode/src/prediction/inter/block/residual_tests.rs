@@ -34,12 +34,14 @@ fn residual_block_allocation_failure_is_operational() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: ReconPlaneId::Y,
-                context: "inter residual transform-block list",
-            }
-        }
+        crate::DecodeError::Reconstruction { source }
+            if matches!(
+                *source,
+                splot_recon::ReconError::WorkspaceAllocationFailed {
+                    plane: ReconPlaneId::Y,
+                    context: "inter residual transform-block list",
+                }
+            )
     ));
 }
 
@@ -49,9 +51,11 @@ fn residual_table_bounds_failure_is_typed_coefficient_state() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState,
-        }
+        crate::DecodeError::HeaderState { source }
+            if matches!(
+                *source,
+                crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState
+            )
     ));
 }
 
@@ -91,18 +95,22 @@ fn residual_parse_failures_keep_typed_boundary() {
         let error = residual_read_error(entropy_error, SPEC_RESIDUAL, offset);
         assert!(matches!(
             error,
-            crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterResidualCoefficientEntropyState,
-            }
+            crate::DecodeError::HeaderState { source }
+                if matches!(
+                    *source,
+                    crate::DecodeHeaderStateError::InvalidInterResidualCoefficientEntropyState
+                )
         ));
     }
 
     let error = residual_read_error(&fallback, SPEC_RESIDUAL, offset);
     assert!(matches!(
         error,
-        crate::DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState,
-        }
+        crate::DecodeError::HeaderState { source }
+            if matches!(
+                *source,
+                crate::DecodeHeaderStateError::InvalidInterResidualCoefficientState
+            )
     ));
 
     let mut allocation = Vec::<u8>::new();
@@ -110,12 +118,14 @@ fn residual_parse_failures_keep_typed_boundary() {
     let error = residual_read_error(&allocation_error, SPEC_RESIDUAL, offset);
     assert!(matches!(
         error,
-        crate::DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: ReconPlaneId::Y,
-                context: "inter residual coefficient parse state",
-            }
-        }
+        crate::DecodeError::Reconstruction { source }
+            if matches!(
+                *source,
+                splot_recon::ReconError::WorkspaceAllocationFailed {
+                    plane: ReconPlaneId::Y,
+                    context: "inter residual coefficient parse state",
+                }
+            )
     ));
 }
 

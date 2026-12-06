@@ -18,9 +18,11 @@ type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn is_warp_state(error: &DecodeError) -> bool {
     matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterWarpModelState,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(
+                source.as_ref(),
+                DecodeHeaderStateError::InvalidInterWarpModelState
+            )
     )
 }
 
@@ -66,9 +68,8 @@ fn invalid_wedge_angle_distance_state_is_typed_separately() {
     for (angle, dist) in [(20, 0), (0, 4), (0, 0), (5, 0), (10, 0)] {
         assert!(matches!(
             wedge_index(angle, dist),
-            Err(DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidInterWedgeState,
-            })
+            Err(DecodeError::HeaderState { source })
+                if matches!(*source, DecodeHeaderStateError::InvalidInterWedgeState)
         ));
     }
 }

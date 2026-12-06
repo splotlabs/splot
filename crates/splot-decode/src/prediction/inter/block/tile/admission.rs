@@ -2089,10 +2089,12 @@ mod tests {
         };
 
         assert!(matches!(
-            error,
-            crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
-            }
+            &error,
+            crate::DecodeError::HeaderState { source }
+                if matches!(
+                    source.as_ref(),
+                    crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+                )
         ));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
         Ok(())
@@ -2116,13 +2118,15 @@ mod tests {
         };
 
         assert!(matches!(
-            error,
-            crate::DecodeError::ReferenceState {
-                source: crate::DecodeReferenceStateError::MissingMotionFieldBandPublication {
-                    slot: 0,
-                    band: 0
-                }
-            }
+            &error,
+            crate::DecodeError::ReferenceState { source }
+                if matches!(
+                    source.as_ref(),
+                    crate::DecodeReferenceStateError::MissingMotionFieldBandPublication {
+                        slot: 0,
+                        band: 0
+                    }
+                )
         ));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
         Ok(())
@@ -2166,10 +2170,12 @@ mod tests {
             .ok_or("missing commit state must fail")?;
 
         assert!(matches!(
-            error,
-            crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
-            }
+            &error,
+            crate::DecodeError::HeaderState { source }
+                if matches!(
+                    source.as_ref(),
+                    crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+                )
         ));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
         Ok(())
@@ -2198,9 +2204,11 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState
-            })
+            Err(crate::DecodeError::HeaderState { source })
+                if matches!(
+                    *source,
+                    crate::DecodeHeaderStateError::InvalidInterTileConstructionState
+                )
         ));
         assert!(observer.band(0).is_none());
         assert!(observer.field().is_none());
@@ -2430,9 +2438,11 @@ mod tests {
         );
         assert!(matches!(
             nonempty_result,
-            Err(crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
-            })
+            Err(crate::DecodeError::HeaderState { source })
+                if matches!(
+                    *source,
+                    crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+                )
         ));
     }
 }

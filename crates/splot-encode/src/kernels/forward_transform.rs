@@ -237,18 +237,14 @@ impl ForwardTransform2d {
     fn check_buffers(&self, residual: &[i32], coeffs: &[i32]) -> Result<(), KernelError> {
         let (w, h) = (self.coeff_width(), self.coeff_height());
         if residual.len() != self.residual_len() {
-            return Err(KernelError::BufferLength {
-                buffer: "residual",
-                expected: self.residual_len(),
-                actual: residual.len(),
-            });
+            return Err(KernelError::buffer_length(
+                "residual",
+                self.residual_len(),
+                residual.len(),
+            ));
         }
         if coeffs.len() != w * h {
-            return Err(KernelError::BufferLength {
-                buffer: "coeffs",
-                expected: w * h,
-                actual: coeffs.len(),
-            });
+            return Err(KernelError::buffer_length("coeffs", w * h, coeffs.len()));
         }
         Ok(())
     }

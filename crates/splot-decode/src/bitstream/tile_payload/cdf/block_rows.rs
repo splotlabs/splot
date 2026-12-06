@@ -262,14 +262,9 @@ cdf_rows! {
 macro_rules! checked_block_row {
     ($rows:expr, $index:expr, $index_name:literal, $array:expr) => {{
         let max_exclusive = $rows.len();
-        $rows
-            .get_mut($index)
-            .ok_or(TileCdfError::SelectorOutOfRange {
-                array: $array,
-                index_name: $index_name,
-                actual: $index,
-                max_exclusive,
-            })
+        $rows.get_mut($index).ok_or_else(|| {
+            TileCdfError::selector_out_of_range($array, $index_name, $index, max_exclusive)
+        })
     }};
 }
 
@@ -725,12 +720,12 @@ impl BlockCdfRows {
                     6 => Ok(self.palette_size_6_y_color()[ctx].as_mut_slice()),
                     7 => Ok(self.palette_size_7_y_color()[ctx].as_mut_slice()),
                     8 => Ok(self.palette_size_8_y_color()[ctx].as_mut_slice()),
-                    _ => Err(TileCdfError::SelectorOutOfRange {
-                        array: TileCdfArray::PaletteYColorIndex,
-                        index_name: "palette_size",
-                        actual: palette_size,
-                        max_exclusive: 9,
-                    }),
+                    _ => Err(TileCdfError::selector_out_of_range(
+                        TileCdfArray::PaletteYColorIndex,
+                        "palette_size",
+                        palette_size,
+                        9,
+                    )),
                 }
             }
             #[cfg(test)]

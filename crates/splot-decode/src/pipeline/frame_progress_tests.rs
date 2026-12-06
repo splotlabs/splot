@@ -249,9 +249,11 @@ fn a_repeated_or_out_of_range_publish_never_moves_the_watermark_backwards() {
 fn is_filter_state_error(result: &crate::Result<()>) -> bool {
     matches!(
         result,
-        Err(crate::error::DecodeError::HeaderState {
-            source: crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState,
-        })
+        Err(crate::error::DecodeError::HeaderState { source })
+            if matches!(
+                source.as_ref(),
+                crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState
+            )
     )
 }
 

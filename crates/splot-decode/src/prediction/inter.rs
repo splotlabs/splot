@@ -468,19 +468,17 @@ fn primary_out_of_range(
     index: u8,
     reference_count: usize,
 ) -> DecodeError {
-    DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::frame_header_conformance(
-            offset,
-            candidate
-                .and_then(DecodePlannedObu::ivf_frame)
-                .map(DecodeIvfFrameContext::frame_index),
-            SPEC_HEADER_SEMANTICS,
-            format!(
-                "primary reference index {index} is outside the active \
+    DecodeError::malformed_source(DecodeSourceIssue::frame_header_conformance(
+        offset,
+        candidate
+            .and_then(DecodePlannedObu::ivf_frame)
+            .map(DecodeIvfFrameContext::frame_index),
+        SPEC_HEADER_SEMANTICS,
+        format!(
+            "primary reference index {index} is outside the active \
                  {reference_count}-entry map"
-            ),
         ),
-    }
+    ))
 }
 
 fn resolve_initial_frame_cdfs_reusing(
@@ -1044,7 +1042,7 @@ pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSamp
                     use_ddt,
                     bit_depth,
                 )
-                .map_err(inter_residual_reconstruction_error)?;
+                .map_err(|err| inter_residual_reconstruction_error(&err))?;
                 continue;
             }
             let (log2_width, log2_height) = inter_residual_log2(block)
@@ -1074,14 +1072,14 @@ pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSamp
                 use_ddt,
                 sample_depth,
             )
-            .map_err(inter_residual_reconstruction_error)?;
+            .map_err(|err| inter_residual_reconstruction_error(&err))?;
         }
         Ok(())
     })
 }
 
-fn inter_residual_reconstruction_error(error: GeneralIntraResidualError) -> DecodeError {
-    match error {
+fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError {
+    match *error {
         GeneralIntraResidualError::Reconstruct { source } => source.into(),
         _ => DecodeHeaderStateError::InvalidInterResidualReconstruction.into(),
     }
@@ -1092,25 +1090,26 @@ fn inter_residual_reconstruction_error(error: GeneralIntraResidualError) -> Deco
 fn inter_residual_reconstruction_failures_keep_their_public_error_category() {
     assert!(matches!(
         inter_residual_reconstruction_error(
-            GeneralIntraResidualError::InvalidReconstructionState {
+            &GeneralIntraResidualError::InvalidReconstructionState {
                 context: "inter residual test",
             },
         ),
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterResidualReconstruction,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::InvalidInterResidualReconstruction)
     ));
     assert!(matches!(
-        inter_residual_reconstruction_error(GeneralIntraResidualError::Reconstruct {
+        inter_residual_reconstruction_error(&GeneralIntraResidualError::Reconstruct {
             source: splot_recon::ReconError::ArithmeticOverflow {
                 context: "inter residual test",
             },
         }),
-        DecodeError::Reconstruction {
-            source: splot_recon::ReconError::ArithmeticOverflow {
-                context: "inter residual test",
-            },
-        }
+        DecodeError::Reconstruction { source }
+            if matches!(
+                *source,
+                splot_recon::ReconError::ArithmeticOverflow {
+                    context: "inter residual test",
+                }
+            )
     ));
 }
 
@@ -1798,14 +1797,12 @@ pub(super) fn malformed_frame_header(
     spec_section: &'static str,
     message: String,
 ) -> DecodeError {
-    DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::frame_header_conformance(
-            offset,
-            frame_index,
-            spec_section,
-            message,
-        ),
-    }
+    DecodeError::malformed_source(DecodeSourceIssue::frame_header_conformance(
+        offset,
+        frame_index,
+        spec_section,
+        message,
+    ))
 }
 
 fn validate_sef_frame_core(
@@ -1883,27 +1880,27 @@ fn required_tip_reference_pair(
         .display_order_hint()
         .ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
     let pair = find_mv_stack::tip_reference_pair_from_hints(current_order_hint, &hints)
-        .ok_or_else(|| DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
+        .ok_or_else(|| {
+            DecodeError::malformed_source(DecodeSourceIssue::frame_header_conformance(
                 offset,
                 frame_index,
                 SPEC_TIP_TEMPORAL_SCALE,
                 "TIP has no usable past/future reference pair".to_owned(),
-            ),
+            ))
         })?;
     let intra = |ref_frame| {
         block_reference_slot(&inter.ref_frame_idx, ref_frame)
             .map(|slot| reference.ref_is_intra_frame.get(slot as usize) == Some(&true))
     };
     if intra(pair.past_ref)? && intra(pair.future_ref)? {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
+        return Err(DecodeError::malformed_source(
+            DecodeSourceIssue::frame_header_conformance(
                 offset,
                 frame_index,
                 SPEC_TIP_TEMPORAL_SCALE,
                 "TIP has no inter frame as ClosestPast or ClosestFuture".to_owned(),
             ),
-        });
+        ));
     }
     Ok(pair)
 }
@@ -1999,14 +1996,14 @@ fn validate_tip_output_frame_parse(
         && core.inter.as_ref().and_then(|inter| inter.tip_frame_mode)
             != Some(TipFrameMode::AsOutput)
     {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
+        return Err(DecodeError::malformed_source(
+            DecodeSourceIssue::frame_header_conformance(
                 offset,
                 frame_index,
                 SPEC_FRAME_HEADER_INFO_SEMANTICS,
                 "TIP-frame OBU did not compute TipFrameMode == TIP_FRAME_AS_OUTPUT".to_owned(),
             ),
-        });
+        ));
     }
     Ok(())
 }
@@ -2104,16 +2101,14 @@ fn parse_inter_frame_core(
 ) -> Result<FrameHeaderCore> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     if envelope.header.obu_type != ObuType::BridgeFrame {
-        reader
-            .read_bit()
-            .map_err(|_| DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    envelope.offset,
-                    frame_index,
-                    SPEC_TILE_GROUP,
-                    "tile group payload ends before is_first_tile_group".to_owned(),
-                ),
-            })?;
+        reader.read_bit().map_err(|_| {
+            DecodeError::malformed_source(DecodeSourceIssue::frame_header_conformance(
+                envelope.offset,
+                frame_index,
+                SPEC_TILE_GROUP,
+                "tile group payload ends before is_first_tile_group".to_owned(),
+            ))
+        })?;
     }
     let input = FrameHeaderParseInput {
         obu_type: envelope.header.obu_type,
@@ -2174,14 +2169,14 @@ fn validate_frame_header_parse_status(
     unsupported_message: &'static str,
 ) -> Result<()> {
     if core.status.is_truncated_in_modeled_region() {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
+        return Err(DecodeError::malformed_source(
+            DecodeSourceIssue::frame_header_conformance(
                 offset,
                 frame_index,
                 "6.2.1",
                 truncated_message.to_owned(),
             ),
-        });
+        ));
     }
     match core.status {
         FrameHeaderParseStatus::UnsupportedUntilFeature { feature_id } => Err(unsupported_at(
@@ -2317,8 +2312,8 @@ fn validate_ras_reference_ids(
     for &slot in inter.ref_frame_idx.iter().take(count) {
         let slot = slot as usize;
         let Some(id) = reference.ref_long_term_id.get(slot).copied() else {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::malformed_source(
+                DecodeSourceIssue::frame_header_conformance(
                     offset,
                     frame_index,
                     SPEC_FRAME_HEADER_INFO_SEMANTICS,
@@ -2327,15 +2322,15 @@ fn validate_ras_reference_ids(
                         reference.ref_long_term_id.len()
                     ),
                 ),
-            });
+            ));
         };
         if id.is_none_or(|id| !core.ref_long_term_ids.contains(&id)) {
             let description = id.map_or_else(
                 || "no long-term ID".to_owned(),
                 |id| format!("RefLongTermId {id}"),
             );
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::malformed_source(
+                DecodeSourceIssue::frame_header_conformance(
                     offset,
                     frame_index,
                     SPEC_FRAME_HEADER_INFO_SEMANTICS,
@@ -2345,7 +2340,7 @@ fn validate_ras_reference_ids(
                         core.ref_long_term_ids
                     ),
                 ),
-            });
+            ));
         }
     }
     Ok(())

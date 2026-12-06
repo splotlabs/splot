@@ -2,11 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The user-facing worker-thread-count policy ([`ThreadCount`]).
-use core::fmt;
 use core::num::NonZeroUsize;
-use core::str::FromStr;
 
-use crate::error::{ThreadCountParseError, parse_auto_or_count};
+use crate::error::{ThreadCountParseError, impl_auto_or_count_policy};
 
 /// How many worker threads a codec context should use.
 ///
@@ -44,34 +42,7 @@ impl ThreadCount {
     }
 }
 
-impl fmt::Display for ThreadCount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::Fixed(count) => write!(f, "{count}"),
-        }
-    }
-}
-
-impl FromStr for ThreadCount {
-    type Err = ThreadCountParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self::from_count_or_auto(parse_auto_or_count(s)?))
-    }
-}
-
-impl From<NonZeroUsize> for ThreadCount {
-    fn from(count: NonZeroUsize) -> Self {
-        Self::Fixed(count)
-    }
-}
-
-impl From<usize> for ThreadCount {
-    fn from(count: usize) -> Self {
-        Self::from_count_or_auto(count)
-    }
-}
+impl_auto_or_count_policy!(ThreadCount, ThreadCountParseError);
 
 #[cfg(test)]
 mod tests {

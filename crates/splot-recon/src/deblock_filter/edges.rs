@@ -401,10 +401,10 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
 #[cold]
 fn too_short(boundary: usize, len: usize) -> ReconError {
     ReconError::DeblockFilterLineTooShort {
-        boundary,
-        max_width_neg: REACH,
-        width: REACH,
-        len,
+        boundary: crate::error::sat_u32(boundary),
+        max_width_neg: REACH as u32,
+        width: REACH as u32,
+        len: crate::error::sat_u32(len),
     }
 }
 

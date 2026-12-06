@@ -1029,19 +1029,10 @@ impl<'a> SymbolDecoder<'a> {
 
     /// Tops the buffered window back up to [`DIF_BUFFER_BITS`] future bits,
     /// reading payload bits past the end as ones (inverted zero padding).
-    #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-    #[inline(always)]
     fn refill(&mut self) {
         let byte_index = usize::try_from(self.fed_bits / 8).unwrap_or(usize::MAX);
         let bit_offset = (self.fed_bits & 7) as u32;
-        let bytes = byte_index
-            .checked_add(8)
-            .and_then(|end| self.data.get(byte_index..end))
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok());
-        let raw = match bytes {
-            Some(bytes) => u64::from_be_bytes(bytes),
-            None => be_window(self.data, byte_index),
-        };
+        let raw = be_window(self.data, byte_index);
         let window = !(raw << bit_offset);
         let buffered = self.buffered.max(0) as u32;
         self.dif |= window >> (16 + buffered);
@@ -1050,7 +1041,8 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Guarantees at least `bits` buffered future bits below the value window.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
     fn ensure_buffered(&mut self, bits: u32) {
         if self.buffered < bits as i32 {
             self.refill();
@@ -1256,7 +1248,9 @@ impl<'a> SymbolDecoder<'a> {
             7 => self.read_symbol_arity::<T, 6>(cdf),
             8 => self.read_symbol_arity::<T, 7>(cdf),
             9 => self.read_symbol_arity::<T, 8>(cdf),
-            len => Err(self.cdf_error(SymbolCdfErrorKind::UnsupportedLength { len })),
+            len => Err(self.cdf_error(SymbolCdfErrorKind::UnsupportedLength {
+                len: len.min(usize::from(u16::MAX)) as u16,
+            })),
         }
     }
 
@@ -1818,7 +1812,9 @@ pub(crate) fn trusted_cdf_shape<T: CdfStorage>(
     let len = cdf.len();
     let n = len.saturating_sub(1);
     if !(MIN_SYMBOLS..=MAX_SYMBOLS).contains(&n) {
-        return Err(SymbolCdfErrorKind::UnsupportedLength { len });
+        return Err(SymbolCdfErrorKind::UnsupportedLength {
+            len: len.min(usize::from(u16::MAX)) as u16,
+        });
     }
     let state = cdf[n - 1].to_i32();
     let rate_index = if state < 0 {
@@ -1828,7 +1824,7 @@ pub(crate) fn trusted_cdf_shape<T: CdfStorage>(
     };
     if !(0..PARA_ADJUSTMENT_LIST.len() as i32).contains(&rate_index) {
         return Err(SymbolCdfErrorKind::AdaptationRateOutOfRange {
-            index: n - 1,
+            index: (n - 1) as u16,
             value: rate_index,
         });
     }
@@ -1845,18 +1841,23 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
     let len = cdf.len();
     let n = len.saturating_sub(1);
     if !(MIN_SYMBOLS..=MAX_SYMBOLS).contains(&n) {
-        return Err(SymbolCdfErrorKind::UnsupportedLength { len });
+        return Err(SymbolCdfErrorKind::UnsupportedLength {
+            len: len.min(usize::from(u16::MAX)) as u16,
+        });
     }
 
     for index in 0..n - 1 {
         let value = cdf[index].to_i32();
         if !(1..=CDF_PROB_MAX).contains(&value) {
-            return Err(SymbolCdfErrorKind::ProbabilityOutOfRange { index, value });
+            return Err(SymbolCdfErrorKind::ProbabilityOutOfRange {
+                index: index as u16,
+                value,
+            });
         }
         if index > 0 && value < cdf[index - 1].to_i32() {
             return Err(SymbolCdfErrorKind::DecreasingCumulative {
-                previous_index: index - 1,
-                index,
+                previous_index: (index - 1) as u16,
+                index: index as u16,
             });
         }
     }
@@ -1869,14 +1870,14 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
     };
     if !(0..PARA_ADJUSTMENT_LIST.len() as i32).contains(&rate_index) {
         return Err(SymbolCdfErrorKind::AdaptationRateOutOfRange {
-            index: n - 1,
+            index: (n - 1) as u16,
             value: rate_index,
         });
     }
     let count = state >> CDF_COUNT_SHIFT;
     if !(0..=MAX_CDF_COUNT).contains(&count) {
         return Err(SymbolCdfErrorKind::CountOutOfRange {
-            index: n - 1,
+            index: (n - 1) as u16,
             value: count,
         });
     }

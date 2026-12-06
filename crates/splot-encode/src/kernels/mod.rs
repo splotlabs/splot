@@ -501,9 +501,9 @@ pub(crate) enum KernelError {
         /// The buffer name.
         buffer: &'static str,
         /// The required length.
-        expected: usize,
+        expected: u32,
         /// The supplied length.
-        actual: usize,
+        actual: u32,
     },
     /// The quantizer step is below one reconstruction unit, or the
     /// denominator is not a power of two in `1..=8`.
@@ -526,6 +526,16 @@ pub(crate) enum KernelError {
         /// The requested rounding in Q8.
         rounding_q8: u32,
     },
+}
+
+impl KernelError {
+    pub(crate) fn buffer_length(buffer: &'static str, expected: usize, actual: usize) -> Self {
+        Self::BufferLength {
+            buffer,
+            expected: u32::try_from(expected).unwrap_or(u32::MAX),
+            actual: u32::try_from(actual).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 /// A block size accepted by the distortion kernels: width and height are each

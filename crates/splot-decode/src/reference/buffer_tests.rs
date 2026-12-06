@@ -396,12 +396,14 @@ fn zero_slots_rejected() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::Reconstruction {
-            source: splot_recon::ReconError::InvalidReferenceStoreCapacity {
-                capacity: 0,
-                max_slots: ReferenceSlot::MAX_SLOTS
-            }
-        }
+        crate::DecodeError::Reconstruction { source }
+            if matches!(
+                *source,
+                splot_recon::ReconError::InvalidReferenceStoreCapacity {
+                    capacity: 0,
+                    max_slots: ReferenceSlot::MAX_SLOTS
+                }
+            )
     ));
 }
 
@@ -411,18 +413,22 @@ fn frame_index_lookup_rejects_out_of_range_and_missing_slots() {
 
     assert!(matches!(
         buf.frame_index_for_slot(8),
-        Err(crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::SlotOutOfRange {
-                slot: 8,
-                slot_count: 8,
-            },
-        })
+        Err(crate::DecodeError::ReferenceState { source })
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::SlotOutOfRange {
+                    slot: 8,
+                    slot_count: 8,
+                }
+            )
     ));
     assert!(matches!(
         buf.frame_index_for_slot(0),
-        Err(crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::MissingFrame { slot: 0 },
-        })
+        Err(crate::DecodeError::ReferenceState { source })
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::MissingFrame { slot: 0 }
+            )
     ));
 }
 
@@ -437,9 +443,11 @@ fn valid_slot_without_frame_index_is_reference_state_error() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::MissingFrame { slot: 0 },
-        }
+        crate::DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::MissingFrame { slot: 0 }
+            )
     ));
 }
 
@@ -455,13 +463,15 @@ fn valid_slot_with_out_of_range_frame_index_is_reference_state_error() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::FrameIndexOutOfRange {
-                slot: 0,
-                frame_index: 3,
-                frame_count: 0,
-            },
-        }
+        crate::DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::FrameIndexOutOfRange {
+                    slot: 0,
+                    frame_index: 3,
+                    frame_count: 0,
+                }
+            )
     ));
 }
 
@@ -476,9 +486,11 @@ fn valid_slot_with_missing_retained_frame_is_reference_state_error() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::MissingFrame { slot: 0 },
-        }
+        crate::DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::MissingFrame { slot: 0 }
+            )
     ));
 }
 
@@ -511,16 +523,18 @@ fn valid_slot_with_mismatched_frame_size_is_reference_state_error() {
 
     assert!(matches!(
         error,
-        crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::FrameSizeMismatch {
-                slot: 0,
-                frame_index: 0,
-                expected_width: 64,
-                expected_height: 64,
-                actual_width: 32,
-                actual_height: 64,
-            },
-        }
+        crate::DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::FrameSizeMismatch {
+                    slot: 0,
+                    frame_index: 0,
+                    expected_width: 64,
+                    expected_height: 64,
+                    actual_width: 32,
+                    actual_height: 64,
+                }
+            )
     ));
 }
 
@@ -530,9 +544,11 @@ fn sef_derive_requires_a_hidden_not_previously_shown_reference() {
     buf.update(0, &key_update(), true);
     assert!(matches!(
         buf.mark_sef_derive_output(0, false),
-        Err(crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::ShowExistingFrameIneligible { slot: 0 }
-        })
+        Err(crate::DecodeError::ReferenceState { source })
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::ShowExistingFrameIneligible { slot: 0 }
+            )
     ));
 
     let mut hidden = inter_update();
@@ -543,9 +559,11 @@ fn sef_derive_requires_a_hidden_not_previously_shown_reference() {
     buf.mark_sef_derive_output(1, false).unwrap();
     assert!(matches!(
         buf.mark_sef_derive_output(1, false),
-        Err(crate::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::ShowExistingFrameIneligible { slot: 1 }
-        })
+        Err(crate::DecodeError::ReferenceState { source })
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::ShowExistingFrameIneligible { slot: 1 }
+            )
     ));
 }
 

@@ -117,6 +117,21 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         self.reader.consumed_bits()
     }
 
+    #[inline]
+    fn in_scope<T>(
+        &mut self,
+        scope: ScopeKind,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.observer.is_noop() {
+            return f(self);
+        }
+        self.observer.enter_scope(scope);
+        let result = f(self);
+        self.observer.exit_scope();
+        result
+    }
+
     /// Runs `f` inside a named AV2 syntax structure scope, always emitting
     /// `exit_scope` even on error.
     #[inline]
@@ -126,14 +141,7 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         spec_section: Option<&'static str>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.observer.is_noop() {
-            return f(self);
-        }
-        self.observer
-            .enter_scope(ScopeKind::Structure { name, spec_section });
-        let result = f(self);
-        self.observer.exit_scope();
-        result
+        self.in_scope(ScopeKind::Structure { name, spec_section }, f)
     }
 
     /// Runs `f` inside an indexed loop-iteration scope, always emitting
@@ -145,14 +153,7 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         index: usize,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.observer.is_noop() {
-            return f(self);
-        }
-        self.observer
-            .enter_scope(ScopeKind::LoopItem { name, index });
-        let result = f(self);
-        self.observer.exit_scope();
-        result
+        self.in_scope(ScopeKind::LoopItem { name, index }, f)
     }
 
     /// Reports a semantic validation error at `bit_offset` and returns `Err(error)`.

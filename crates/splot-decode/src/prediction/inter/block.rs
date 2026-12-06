@@ -2394,7 +2394,7 @@ fn map_inter_partition_traversal_error(
         TilePartitionTraversalError::Allocation(_) => {
             inter_allocation!("inter partition traversal state")
         }
-        TilePartitionTraversalError::Limit(source) => crate::error::DecodeError::Limit { source },
+        TilePartitionTraversalError::Limit(source) => crate::error::DecodeError::from(source),
         TilePartitionTraversalError::Decision(error) if error.is_source_read_failure() => {
             crate::pipeline::malformed_tile_payload(tile_offset, "5.20.3.2", error)
         }

@@ -28,8 +28,8 @@
 //! written, so `read(write(x)) == x` holds for every parser-produced model.
 
 use crate::headers::operating_point_set::{
-    OperatingPointPayload, OperatingPointSet, OpsAggregateInfo, OpsColorInfo, OpsDecoderModelInfo,
-    OpsMlayerInfo, OpsMlayerSource, OpsSeqProfileTierLevelInfo, OpsXlayerEntry,
+    OperatingPointPayload, OperatingPointSet, OpsColorInfo, OpsDecoderModelInfo, OpsMlayerInfo,
+    OpsMlayerSource, OpsXlayerEntry,
 };
 use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
@@ -297,7 +297,13 @@ fn write_top_level_ptl(
                 .aggregate_info
                 .as_ref()
                 .ok_or_else(|| non_canonical("aggregate_info_gate"))?;
-            write_ops_aggregate_info(body, aggregate)?;
+            crate::write::write_aggregate_info_fields(
+                body,
+                aggregate.config_idc,
+                aggregate.aggregate_level_idx,
+                aggregate.max_tier_flag,
+                aggregate.max_interop,
+            )?;
         } else if payload.aggregate_info.is_some() {
             return Err(non_canonical("aggregate_info_gate"));
         }
@@ -384,7 +390,14 @@ fn write_entry_ptl(
         if ptl.target_xlayer_id != target_xlayer {
             return Err(non_canonical("entry_ptl_gate"));
         }
-        write_ops_seq_profile_tier_level_info(body, ptl)?;
+        crate::write::write_seq_ptl_fields(
+            body,
+            ptl.seq_profile_idc.get(),
+            ptl.level_idx,
+            ptl.tier_flag,
+            ptl.mlayer_count,
+            ptl.reserved_2bits,
+        )?;
     } else if entry.ptl_info.is_some() {
         return Err(non_canonical("entry_ptl_gate"));
     }
@@ -426,33 +439,6 @@ fn write_global_mlayer_source(
             _ => Err(non_canonical("global_mlayer_source")),
         },
     }
-}
-
-/// Writes `ops_aggregate_info()` (AV2 v1.0.0 § 5.11.1).
-fn write_ops_aggregate_info(body: &mut BitWriter, info: &OpsAggregateInfo) -> WriteResult<()> {
-    crate::write::write_aggregate_info_fields(
-        body,
-        info.config_idc,
-        info.aggregate_level_idx,
-        info.max_tier_flag,
-        info.max_interop,
-    )
-}
-
-/// Writes `ops_seq_profile_tier_level_info()` (AV2 v1.0.0 § 5.11.2). `target_xlayer_id`
-/// is a parse-context field (not on the wire) and is checked by the caller.
-fn write_ops_seq_profile_tier_level_info(
-    body: &mut BitWriter,
-    ptl: &OpsSeqProfileTierLevelInfo,
-) -> WriteResult<()> {
-    crate::write::write_seq_ptl_fields(
-        body,
-        ptl.seq_profile_idc.get(),
-        ptl.level_idx,
-        ptl.tier_flag,
-        ptl.mlayer_count,
-        ptl.reserved_2bits,
-    )
 }
 
 /// Writes `ops_decoder_model_info()` (AV2 v1.0.0 § 5.11.3).

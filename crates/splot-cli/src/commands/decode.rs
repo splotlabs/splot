@@ -326,59 +326,61 @@ impl DecodeArgs {
     }
 }
 
-fn render_text_diagnostic(report: &DecodeDiagnosticReport, output_format: DecodeOutputFormat) {
+fn render_text_diagnostic(
+    report: &DecodeDiagnosticReport,
+    output_format: DecodeOutputFormat,
+) -> io::Result<()> {
+    let mut err = BufWriter::new(io::stderr().lock());
     let diagnostic = &report.diagnostic;
-    render_text_base(diagnostic);
-    eprintln!("output_format: {}", output_format.as_str());
+    writeln!(err, "rule_id: {}", diagnostic.rule_id)?;
+    writeln!(err, "severity: {}", diagnostic.severity)?;
+    writeln!(err, "spec_section: {}", spec_section_text(diagnostic))?;
+    writeln!(err, "message: {}", diagnostic.message)?;
+    writeln!(err, "output_format: {}", output_format.as_str())?;
     match &report.details {
         DecodeDiagnosticDetails::MalformedSource(details) => {
-            eprintln!("detail_kind: malformed_source");
-            eprintln!("source_issue_kind: {}", details.source_issue_kind);
-            eprintln!(
+            writeln!(err, "detail_kind: malformed_source")?;
+            writeln!(err, "source_issue_kind: {}", details.source_issue_kind)?;
+            writeln!(
+                err,
                 "parser_rule_id: {}",
                 details.parser_rule_id.unwrap_or_default()
-            );
-            eprintln!("byte_offset: {}", OptDisplay(details.byte_offset));
-            eprintln!("ivf_frame_index: {}", OptDisplay(details.frame_index));
-            eprintln!("parser_message: {}", details.parser_message);
+            )?;
+            writeln!(err, "byte_offset: {}", OptDisplay(details.byte_offset))?;
+            writeln!(err, "ivf_frame_index: {}", OptDisplay(details.frame_index))?;
+            writeln!(err, "parser_message: {}", details.parser_message)?;
         }
         DecodeDiagnosticDetails::ResourceLimit(details) => {
-            eprintln!("detail_kind: resource_limit");
-            eprintln!("limit_name: {}", details.limit_name);
-            eprintln!("limit: {}", OptDisplay(details.limit));
-            eprintln!("actual: {}", OptDisplay(details.actual));
-            eprintln!("unit: {}", details.unit);
-            eprintln!("byte_offset: {}", OptDisplay(details.byte_offset));
-            eprintln!("bit_offset: {}", OptDisplay(details.bit_offset));
+            writeln!(err, "detail_kind: resource_limit")?;
+            writeln!(err, "limit_name: {}", details.limit_name)?;
+            writeln!(err, "limit: {}", OptDisplay(details.limit))?;
+            writeln!(err, "actual: {}", OptDisplay(details.actual))?;
+            writeln!(err, "unit: {}", details.unit)?;
+            writeln!(err, "byte_offset: {}", OptDisplay(details.byte_offset))?;
+            writeln!(err, "bit_offset: {}", OptDisplay(details.bit_offset))?;
         }
         DecodeDiagnosticDetails::UnsupportedStructure(details) => {
-            eprintln!("detail_kind: unsupported_structure");
-            eprintln!("unsupported_reason: {}", details.unsupported_reason);
-            eprintln!("obu_type: {}", details.obu_type);
-            eprintln!("byte_offset: {}", details.byte_offset);
+            writeln!(err, "detail_kind: unsupported_structure")?;
+            writeln!(err, "unsupported_reason: {}", details.unsupported_reason)?;
+            writeln!(err, "obu_type: {}", details.obu_type)?;
+            writeln!(err, "byte_offset: {}", details.byte_offset)?;
         }
         DecodeDiagnosticDetails::UnsupportedFeature(details) => {
-            eprintln!("detail_kind: unsupported_feature");
-            eprintln!("unsupported_reason: {}", details.unsupported_reason);
-            eprintln!("byte_offset: {}", OptDisplay(details.byte_offset));
+            writeln!(err, "detail_kind: unsupported_feature")?;
+            writeln!(err, "unsupported_reason: {}", details.unsupported_reason)?;
+            writeln!(err, "byte_offset: {}", OptDisplay(details.byte_offset))?;
         }
         DecodeDiagnosticDetails::OutputError(details) => {
-            eprintln!("detail_kind: output_error");
-            eprintln!("output_operation: {}", details.operation);
-            eprintln!("output_source_kind: {}", details.source_kind);
-            eprintln!("output_source_message: {}", details.source_message);
+            writeln!(err, "detail_kind: output_error")?;
+            writeln!(err, "output_operation: {}", details.operation)?;
+            writeln!(err, "output_source_kind: {}", details.source_kind)?;
+            writeln!(err, "output_source_message: {}", details.source_message)?;
         }
         _ => {
-            eprintln!("detail_kind: unknown");
+            writeln!(err, "detail_kind: unknown")?;
         }
     }
-}
-
-fn render_text_base(diagnostic: &DecodeDiagnostic) {
-    eprintln!("rule_id: {}", diagnostic.rule_id);
-    eprintln!("severity: {}", diagnostic.severity);
-    eprintln!("spec_section: {}", spec_section_text(diagnostic));
-    eprintln!("message: {}", diagnostic.message);
+    err.flush()
 }
 
 fn spec_section_text(diagnostic: &DecodeDiagnostic) -> &'static str {
@@ -718,7 +720,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
             out.flush()?;
         }
     } else {
-        render_text_diagnostic(&report, output_format);
+        render_text_diagnostic(&report, output_format)?;
     }
 
     Ok(ExitCode::from(1))
@@ -831,9 +833,14 @@ fn publish_output(
     write: impl FnOnce(&mut (dyn io::Write + Send)) -> core::result::Result<(), DecodeError>,
 ) -> core::result::Result<(), DecodeError> {
     publish_output_with(path, artifact, write, |error| {
-        matches!(error, DecodeError::Output {
-            source: DecodeOutputError::Io { source, .. },
-        } if source.kind() == io::ErrorKind::BrokenPipe)
+        matches!(
+            error,
+            DecodeError::Output { source }
+                if matches!(
+                    source.as_ref(),
+                    DecodeOutputError::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe
+                )
+        )
     })
 }
 

@@ -223,18 +223,37 @@ pub(super) fn parse_error_diagnostic(error: &Error) -> Diagnostic {
         .unwrap_or_else(|| payload_parse_error_diagnostic(error, "Annex B"))
 }
 
-pub(super) fn ivf_error_diagnostic(error: &IvfError) -> Diagnostic {
-    debug_assert!(IVF_DIAGNOSTIC_RULE_IDS.contains(&error.rule_id()));
-    Diagnostic::new(Severity::Error, error.rule_id(), error.to_string())
+fn ivf_diagnostic(
+    severity: Severity,
+    allowed: &[&str],
+    rule_id: &'static str,
+    message: String,
+    offset: ByteOffset,
+) -> Diagnostic {
+    debug_assert!(allowed.contains(&rule_id));
+    Diagnostic::new(severity, rule_id, message)
         .with_spec_section("IVF")
-        .with_byte_offset(error.offset())
+        .with_byte_offset(offset)
+}
+
+pub(super) fn ivf_error_diagnostic(error: &IvfError) -> Diagnostic {
+    ivf_diagnostic(
+        Severity::Error,
+        &IVF_DIAGNOSTIC_RULE_IDS,
+        error.rule_id(),
+        error.to_string(),
+        error.offset(),
+    )
 }
 
 pub(super) fn ivf_warning_diagnostic(warning: &IvfWarning) -> Diagnostic {
-    debug_assert!(IVF_WARNING_DIAGNOSTIC_RULE_IDS.contains(&warning.rule_id()));
-    Diagnostic::new(Severity::Warning, warning.rule_id(), warning.to_string())
-        .with_spec_section("IVF")
-        .with_byte_offset(warning.offset())
+    ivf_diagnostic(
+        Severity::Warning,
+        &IVF_WARNING_DIAGNOSTIC_RULE_IDS,
+        warning.rule_id(),
+        warning.to_string(),
+        warning.offset(),
+    )
 }
 
 /// Observes one OBU into the validator context and runs the stateless checks over

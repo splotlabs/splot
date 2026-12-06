@@ -146,8 +146,8 @@ impl PlaneRect {
             Ok(())
         } else {
             Err(ReconError::VisibleRectOutOfBounds {
-                storage,
-                rect: self,
+                storage: storage.into(),
+                rect: self.into(),
             })
         }
     }

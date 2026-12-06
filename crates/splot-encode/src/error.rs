@@ -337,7 +337,7 @@ pub enum Error {
 
     /// A preset field override names no field or does not fit it.
     #[error(transparent)]
-    Preset(#[from] crate::preset::PresetError),
+    Preset(Box<crate::preset::PresetError>),
 
     /// Input samples have a different bit depth than the configuration.
     #[error("input bit depth {actual:?} does not match the configured {expected:?}")]
@@ -438,11 +438,32 @@ pub enum Error {
 /// A specialized [`Result`](core::result::Result) for encoder operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
+impl From<crate::preset::PresetError> for Error {
+    #[cold]
+    fn from(source: crate::preset::PresetError) -> Self {
+        Self::Preset(Box::new(source))
+    }
+}
+
 pub(crate) fn coding<E: std::error::Error + Send + Sync + 'static>(
     stage: &'static str,
 ) -> impl FnOnce(E) -> Error {
     move |source| Error::Coding {
         stage,
         source: Box::new(source),
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::Error;
+    use crate::kernels::KernelError;
+    use crate::tile_writer::TileWriterError;
+
+    #[test]
+    fn encode_errors_stay_compact() {
+        assert!(core::mem::size_of::<Error>() <= 48);
+        assert!(core::mem::size_of::<TileWriterError>() <= 40);
+        assert!(core::mem::size_of::<KernelError>() <= 24);
     }
 }

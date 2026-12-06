@@ -28,7 +28,7 @@ use crate::headers::sequence::{
     parse_sequence_header,
 };
 use crate::headers::tile_group::TileGroupFraming;
-use crate::obu::{ObuHeader, ParsedObu};
+use crate::obu::ObuHeader;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature};
 use crate::span::ByteOffset;
 use crate::tile::{TileParamsInput, TileSpacing, TileStarts};
@@ -39,7 +39,7 @@ use crate::write::{
     BitWriter, LrReferenceFilters, WriteError, write_annexb_obu, write_ccso_plane_params,
     write_cdef_params, write_deblocking_filter_params, write_gdf_params,
     write_inter_segmentation_params, write_intrabc_params, write_lr_params_for_inter,
-    write_obu_payload, write_quantization_params, write_setup_qm_params, write_tile_group_obu,
+    write_quantization_params, write_sequence_header, write_setup_qm_params, write_tile_group_obu,
 };
 
 /// Frame-level segmentation map (§ 5.18.7.1) for [`KeyFrameTxParams`].
@@ -2016,39 +2016,27 @@ pub fn encode_key_frame_temporal_unit(
     (pre_seq_obus, key_obus): (&[u8], &[u8]),
     xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    if xlayer.get() > 30 {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "extended layer id outside 0..=30",
-        }
-        .into());
-    }
+    let seq_header = checked_obu_header(
+        ObuType::SequenceHeader,
+        xlayer,
+        EmbeddedLayerId::BASE,
+        TemporalLayerId::BASE,
+    )?;
     let view = CoreSeqView::from_sequence(seq).ok_or(EncoderHeaderError::Incomplete)?;
     if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
         return Err(EncoderHeaderError::Incomplete);
     }
     let mut unit = encode_temporal_delimiter_obu()?;
     unit.extend_from_slice(pre_seq_obus);
-    let mut w = BitWriter::new();
     if with_sequence_header {
         let mut payload = BitWriter::new();
-        write_obu_payload(
-            &mut payload,
-            &ParsedObu::SequenceHeader(Box::new(seq.clone())),
-            ObuType::SequenceHeader.is_extensible_obu(),
-            &[],
-        )?;
-        write_annexb_obu(
-            &mut w,
-            &obu_header_in_layers(
-                ObuType::SequenceHeader,
-                xlayer,
-                EmbeddedLayerId::BASE,
-                TemporalLayerId::BASE,
-            ),
-            &payload.into_bytes(),
-        )?;
+        write_sequence_header(&mut payload, seq)?;
+        payload.write_flag(false)?; // obu_extension_flag (§ 5.2.1)
+        payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
+        let mut w = BitWriter::new();
+        write_annexb_obu(&mut w, &seq_header, &payload.into_bytes())?;
+        unit.extend_from_slice(&w.into_bytes());
     }
-    unit.extend_from_slice(&w.into_bytes());
     unit.extend_from_slice(key_obus);
     let groups = crate::headers::frame::encoder_inter_stream::write_tile_groups(
         core,
@@ -2088,6 +2076,21 @@ pub(super) fn tile_framing(core: &FrameHeaderCore, tiles: &[&[u8]]) -> TileGroup
         .and_then(|info| info.tile_size_bytes)
         .unwrap_or(1);
     TileGroupFraming::tiles(&sizes, size_bytes)
+}
+
+pub(super) fn checked_obu_header(
+    obu_type: ObuType,
+    xlayer: ExtendedLayerId,
+    mlayer: EmbeddedLayerId,
+    tlayer: TemporalLayerId,
+) -> Result<ObuHeader, EncoderHeaderError> {
+    if xlayer.get() > 30 {
+        return Err(WriteError::NonCanonicalFrameHeader {
+            what: "extended layer id outside 0..=30",
+        }
+        .into());
+    }
+    Ok(obu_header_in_layers(obu_type, xlayer, mlayer, tlayer))
 }
 
 pub(super) const fn obu_header_in_layers(

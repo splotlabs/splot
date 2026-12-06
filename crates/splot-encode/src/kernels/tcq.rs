@@ -278,11 +278,7 @@ pub(crate) fn tcq<R: CoeffRates + ?Sized>(
     let scan = empty.scan();
     for (buffer, len) in [("coeffs", coeffs.len()), ("levels", levels.len())] {
         if len != scan.len() {
-            return Err(KernelError::BufferLength {
-                buffer,
-                expected: scan.len(),
-                actual: len,
-            });
+            return Err(KernelError::buffer_length(buffer, scan.len(), len));
         }
     }
     levels.fill(0);

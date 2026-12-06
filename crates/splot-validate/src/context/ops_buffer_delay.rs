@@ -61,20 +61,21 @@ pub(super) struct BufferDelayBaseline {
 /// check and the deferred-error replacement path
 /// (`check_ops_buffer_delay_sums`), where it is the `on_drop` diagnostic emitted when a
 /// late CLK reveals the deferred intra-CVS error to be a genuine cross-CVS change.
-pub(super) fn ops_buffer_delay_cross_cvs_warning(
+fn ops_buffer_delay_diagnostic(
+    severity: crate::diagnostic::Severity,
+    rule_id: &'static str,
     key: OpsBufferDelayKey,
     previous_sum: u64,
     sum: u64,
+    detail: &str,
     offset: ByteOffset,
 ) -> Diagnostic {
-    Diagnostic::warning(
-        "decoder-model/buffer-delay-sum-changed-across-cvs",
+    Diagnostic::new(
+        severity,
+        rule_id,
         format!(
             "operating point set {} operating point {} for obu_xlayer_id {} changes its \
-             ops_decoder_buffer_delay + ops_encoder_buffer_delay sum from {} to {} across \
-             a coded-video-sequence or OPS-reset boundary; the § 6.4.13 / § 6.10.5 \
-             \"video sequence\" scope is unspecified, so this finding is advisory under \
-             the broad reading",
+             ops_decoder_buffer_delay + ops_encoder_buffer_delay sum from {} to {} {detail}",
             key.ops_id,
             key.op_index,
             key.xlayer.get(),
@@ -86,36 +87,41 @@ pub(super) fn ops_buffer_delay_cross_cvs_warning(
     .with_byte_offset(offset)
 }
 
-/// Builds the § 6.10.5 operating-point intra-CVS error
-/// (`decoder-model/buffer-delay-sum-changed`, severity `error`) for a change of the
-/// explicitly signalled buffer-delay sum from `previous_sum` to `sum` for the
-/// `(obu_xlayer_id, opsID, op)` triple `key`, observed within one coded video sequence
-/// with no intervening OPS reset. Shared by the eager/deferred same-epoch path and the
-/// pre-first-CLK same-temporal-unit path (`check_ops_buffer_delay_sums`), which differ
-/// only in how the comparison is routed across the § 7.3.6 temporal-unit-granular CVS
-/// boundary, not in the diagnostic text.
+pub(super) fn ops_buffer_delay_cross_cvs_warning(
+    key: OpsBufferDelayKey,
+    previous_sum: u64,
+    sum: u64,
+    offset: ByteOffset,
+) -> Diagnostic {
+    ops_buffer_delay_diagnostic(
+        crate::diagnostic::Severity::Warning,
+        "decoder-model/buffer-delay-sum-changed-across-cvs",
+        key,
+        previous_sum,
+        sum,
+        "across a coded-video-sequence or OPS-reset boundary; the § 6.4.13 / § 6.10.5 \
+         \"video sequence\" scope is unspecified, so this finding is advisory under the broad \
+         reading",
+        offset,
+    )
+}
+
 pub(super) fn ops_buffer_delay_intra_cvs_error(
     key: OpsBufferDelayKey,
     previous_sum: u64,
     sum: u64,
     offset: ByteOffset,
 ) -> Diagnostic {
-    Diagnostic::error(
+    ops_buffer_delay_diagnostic(
+        crate::diagnostic::Severity::Error,
         "decoder-model/buffer-delay-sum-changed",
-        format!(
-            "operating point set {} operating point {} for obu_xlayer_id {} changes its \
-             ops_decoder_buffer_delay + ops_encoder_buffer_delay sum from {} to {} within \
-             one coded video sequence with no intervening OPS reset; § 6.10.5 requires the \
-             sum be kept constant",
-            key.ops_id,
-            key.op_index,
-            key.xlayer.get(),
-            previous_sum,
-            sum,
-        ),
+        key,
+        previous_sum,
+        sum,
+        "within one coded video sequence with no intervening OPS reset; § 6.10.5 requires the \
+         sum be kept constant",
+        offset,
     )
-    .with_spec_section("6.10.5")
-    .with_byte_offset(offset)
 }
 
 /// One stored activated-sequence-header buffer-delay baseline (§ 6.4.13): the last

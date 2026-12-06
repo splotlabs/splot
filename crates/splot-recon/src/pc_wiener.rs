@@ -290,10 +290,10 @@ where
             let skip = tx_skip(lookup)?;
             if !(0..=1).contains(&skip) {
                 return Err(ReconError::PcWienerInvalidTxSkip {
-                    x: lookup.x,
-                    y: lookup.y,
-                    row: lookup.row,
-                    col: lookup.col,
+                    x: crate::error::sat_u32(lookup.x),
+                    y: crate::error::sat_u32(lookup.y),
+                    row: crate::error::sat_u32(lookup.row),
+                    col: crate::error::sat_u32(lookup.col),
                     value: skip,
                 });
             }
@@ -976,10 +976,10 @@ type SubclassLut = (
 pub(super) fn check_tx_skip_cells(run: PcWienerTxSkipRun, cells: &[u8]) -> Result<()> {
     match cells.iter().position(|&value| value > 1) {
         Some(index) => Err(ReconError::PcWienerInvalidTxSkip {
-            x: run_x(run, index),
-            y: run.y,
-            row: run.row,
-            col: run.col + index,
+            x: crate::error::sat_u32(run_x(run, index)),
+            y: crate::error::sat_u32(run.y),
+            row: crate::error::sat_u32(run.row),
+            col: crate::error::sat_u32(run.col + index),
             value: i32::from(cells[index]),
         }),
         None => Ok(()),
@@ -1312,10 +1312,10 @@ where
     let value = tx_skip(PcWienerTxSkipLookup { x, y, row, col })?;
     if !(0..=1).contains(&value) {
         return Err(ReconError::PcWienerInvalidTxSkip {
-            x,
-            y,
-            row,
-            col,
+            x: crate::error::sat_u32(x),
+            y: crate::error::sat_u32(y),
+            row: crate::error::sat_u32(row),
+            col: crate::error::sat_u32(col),
             value,
         });
     }

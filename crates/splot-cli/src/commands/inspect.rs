@@ -1717,9 +1717,8 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
     let parsed = parse_bitstream_partial(&data);
 
     if args.json {
-        let records = inspect_records(&parsed);
         let mut out = BufWriter::new(io::stdout().lock());
-        serde_json::to_writer_pretty(&mut out, &records)
+        serde_json::to_writer_pretty(&mut out, &InspectRecords(&parsed))
             .context("failed to serialize inspection")?;
         writeln!(out)?;
         out.flush()?;
@@ -1734,46 +1733,56 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
     }
 }
 
-fn inspect_records(parsed: &ParsedBitstream<'_>) -> Vec<InspectRecord> {
-    let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
-    let mut multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize] =
-        Default::default();
-    let mut records = Vec::new();
+struct InspectRecords<'a>(&'a ParsedBitstream<'a>);
 
-    match parsed {
-        ParsedBitstream::AnnexB(parsed) => {
-            records.reserve(parsed.obus.len());
-            for obu in &parsed.obus {
-                records.push(InspectRecord::new(
-                    records.len(),
-                    obu,
-                    &mut sequences,
-                    &mut multi_frame_headers,
-                    None,
-                    None,
-                ));
-            }
-        }
-        ParsedBitstream::Ivf(parsed) => {
-            let ivf_header = parsed.header;
-            let capacity = parsed.frames.iter().map(|frame| frame.obus.len()).sum();
-            records.reserve(capacity);
-            for frame in &parsed.frames {
-                for obu in &frame.obus {
-                    records.push(InspectRecord::new(
-                        records.len(),
+impl Serialize for InspectRecords<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+
+        let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
+        let mut multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize] =
+            Default::default();
+        let mut index = 0usize;
+
+        match self.0 {
+            ParsedBitstream::AnnexB(parsed) => {
+                let mut seq = serializer.serialize_seq(Some(parsed.obus.len()))?;
+                for obu in &parsed.obus {
+                    let record = InspectRecord::new(
+                        index,
                         obu,
                         &mut sequences,
                         &mut multi_frame_headers,
-                        ivf_header,
-                        Some(frame.frame),
-                    ));
+                        None,
+                        None,
+                    );
+                    seq.serialize_element(&record)?;
+                    index += 1;
                 }
+                seq.end()
+            }
+            ParsedBitstream::Ivf(parsed) => {
+                let ivf_header = parsed.header;
+                let total: usize = parsed.frames.iter().map(|frame| frame.obus.len()).sum();
+                let mut seq = serializer.serialize_seq(Some(total))?;
+                for frame in &parsed.frames {
+                    for obu in &frame.obus {
+                        let record = InspectRecord::new(
+                            index,
+                            obu,
+                            &mut sequences,
+                            &mut multi_frame_headers,
+                            ivf_header,
+                            Some(frame.frame),
+                        );
+                        seq.serialize_element(&record)?;
+                        index += 1;
+                    }
+                }
+                seq.end()
             }
         }
     }
-
-    records
 }
 
 fn print_human(parsed: &ParsedBitstream<'_>, headers_only: bool) -> io::Result<()> {

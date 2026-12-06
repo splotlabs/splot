@@ -305,11 +305,7 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
     let scan = type_scan(width, height, block.tx_type).map_err(|_| shape_error(block))?;
     let n = width * height;
     if coeffs.len() != n {
-        return Err(KernelError::BufferLength {
-            buffer: "coeffs",
-            expected: n,
-            actual: coeffs.len(),
-        });
+        return Err(KernelError::buffer_length("coeffs", n, coeffs.len()));
     }
     let quantizer = block.quantizer(128)?;
     let nonzero = kernels.quantize(&quantizer, coeffs, levels, dequant)?;

@@ -48,9 +48,11 @@ fn scheduled_motion_fields_require_selected_metadata_only() -> TestResult {
         RefSlots::from_iter_checked([Some(settled), None]).unwrap_or_default();
     assert!(matches!(
         reference.resolve_motion_fields(&[1]),
-        Err(DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::MissingMotionFieldPublication
-        })
+        Err(DecodeError::ReferenceState { source })
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::MissingMotionFieldPublication
+            )
     ));
     let resolved = reference.resolve_motion_fields(&[0])?;
     assert!(resolved[0].is_some());
@@ -67,10 +69,12 @@ fn scheduled_motion_fields_require_selected_metadata_only() -> TestResult {
             return Err("selected motion metadata was accepted".into());
         };
         assert!(matches!(
-            error,
-            DecodeError::ReferenceState {
-                source: crate::DecodeReferenceStateError::MissingMotionFieldPublication
-            }
+            &error,
+            DecodeError::ReferenceState { source }
+                if matches!(
+                    source.as_ref(),
+                    crate::DecodeReferenceStateError::MissingMotionFieldPublication
+                )
         ));
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
     }
@@ -103,29 +107,35 @@ fn frame_segment_id_map_maps_construction_failures_by_kind()
     for (mi_rows, mi_cols) in [(0, 1), (1, 0)] {
         assert!(matches!(
             frame_segment_id_map(mi_rows, mi_cols),
-            Err(DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidSegmentIdMapDimensions {
-                    mi_rows: actual_rows,
-                    mi_cols: actual_cols,
-                }
-            }) if actual_rows == mi_rows && actual_cols == mi_cols
+            Err(DecodeError::HeaderState { source })
+                if matches!(
+                    *source,
+                    DecodeHeaderStateError::InvalidSegmentIdMapDimensions {
+                        mi_rows: actual_rows,
+                        mi_cols: actual_cols,
+                    } if actual_rows == mi_rows && actual_cols == mi_cols
+                )
         ));
     }
 
     assert!(matches!(
         frame_segment_id_map(usize::MAX, 2),
-        Err(DecodeError::HeaderState {
-            source: DecodeHeaderStateError::SegmentIdMapSizeOverflow { .. }
-        })
+        Err(DecodeError::HeaderState { source })
+            if matches!(
+                *source,
+                DecodeHeaderStateError::SegmentIdMapSizeOverflow { .. }
+            )
     ));
     assert!(matches!(
         frame_segment_id_map(usize::MAX, 1),
-        Err(DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                context: "inter frame segment id map",
-                ..
-            }
-        })
+        Err(DecodeError::Reconstruction { source })
+            if matches!(
+                *source,
+                splot_recon::ReconError::WorkspaceAllocationFailed {
+                    context: "inter frame segment id map",
+                    ..
+                }
+            )
     ));
     Ok(())
 }
@@ -206,12 +216,14 @@ fn inter_block_reference_hold_rejects_every_invalid_bawp_list_index() -> TestRes
         };
         assert!(matches!(
             error,
-            DecodeError::ReferenceState {
-                source: crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
-                    index: actual,
-                    list_len: 1,
-                }
-            } if actual == index
+            DecodeError::ReferenceState { source }
+                if matches!(
+                    *source,
+                    crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
+                        index: actual,
+                        list_len: 1,
+                    } if actual == index
+                )
         ));
     }
     Ok(())
@@ -231,12 +243,14 @@ fn block_reference_dimension_metadata_bounds_are_typed() -> TestResult {
 
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::SlotOutOfRange {
-                slot: 0,
-                slot_count: 0,
-            }
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::SlotOutOfRange {
+                    slot: 0,
+                    slot_count: 0,
+                }
+            )
     ));
 
     reference.ref_frame_width.push(64);
@@ -246,12 +260,14 @@ fn block_reference_dimension_metadata_bounds_are_typed() -> TestResult {
     };
     assert!(matches!(
         error,
-        DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::SlotOutOfRange {
-                slot: 0,
-                slot_count: 0,
-            }
-        }
+        DecodeError::ReferenceState { source }
+            if matches!(
+                *source,
+                crate::DecodeReferenceStateError::SlotOutOfRange {
+                    slot: 0,
+                    slot_count: 0,
+                }
+            )
     ));
     Ok(())
 }
@@ -285,9 +301,8 @@ fn block_mode_failures_keep_typed_boundary() -> TestResult {
     let error = symbol_read_error(source, ByteOffset::new(42));
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterBlockModeState,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::InvalidInterBlockModeState)
     ));
 
     let selector = TileCdfSelector::SingleMode { ctx: 0 };
@@ -304,9 +319,8 @@ fn block_mode_failures_keep_typed_boundary() -> TestResult {
     let error = symbol_read_error(source, ByteOffset::new(43));
     assert!(matches!(
         error,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::InvalidInterBlockModeState,
-        }
+        DecodeError::HeaderState { source }
+            if matches!(*source, DecodeHeaderStateError::InvalidInterBlockModeState)
     ));
     Ok(())
 }
@@ -334,13 +348,15 @@ fn partition_walk_failures_keep_typed_boundaries() {
         ));
     let missing_sdp_luma = map_inter_multiblock_error(missing_sdp_luma, offset);
     assert!(matches!(
-        missing_sdp_luma,
-        DecodeError::HeaderState {
-            source: DecodeHeaderStateError::MissingSdpLumaModeState {
-                mi_row: 7,
-                mi_col: 11,
-            },
-        }
+        &missing_sdp_luma,
+        DecodeError::HeaderState { source }
+            if matches!(
+                source.as_ref(),
+                DecodeHeaderStateError::MissingSdpLumaModeState {
+                    mi_row: 7,
+                    mi_col: 11,
+                }
+            )
     ));
     assert!(
         crate::diagnostic::DecodeDiagnosticReport::from_decode_error(&missing_sdp_luma).is_none(),
@@ -359,12 +375,14 @@ fn partition_walk_failures_keep_typed_boundaries() {
             ),),
             offset,
         ),
-        DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                context: "inter partition traversal state",
-                ..
-            },
-        }
+        DecodeError::Reconstruction { source }
+            if matches!(
+                *source,
+                splot_recon::ReconError::WorkspaceAllocationFailed {
+                    context: "inter partition traversal state",
+                    ..
+                }
+            )
     ));
 
     let limit = crate::DecodeLimitError::HostAllocationTooLarge {
@@ -378,7 +396,7 @@ fn partition_walk_failures_keep_typed_boundaries() {
             ),
             offset,
         ),
-        DecodeError::Limit { source } if source == limit
+        DecodeError::Limit { source } if *source == limit
     ));
 
     for error in [
@@ -401,9 +419,8 @@ fn partition_walk_failures_keep_typed_boundaries() {
                 ),
                 offset,
             ),
-            DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidInterPartitionState,
-            }
+            DecodeError::HeaderState { source }
+                if matches!(*source, DecodeHeaderStateError::InvalidInterPartitionState)
         ));
     }
 
@@ -899,9 +916,8 @@ fn interintra_invalid_derived_geometry_and_placement_are_typed() -> TestResult {
 
         assert!(matches!(
             error,
-            DecodeError::HeaderState {
-                source: DecodeHeaderStateError::InvalidBlockGeometry
-            }
+            DecodeError::HeaderState { source }
+                if matches!(*source, DecodeHeaderStateError::InvalidBlockGeometry)
         ));
     }
     Ok(())

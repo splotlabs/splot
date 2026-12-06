@@ -77,12 +77,6 @@ impl<V> CompletionCell<V> {
         self.value.get()
     }
 
-    /// Consumes the cell and returns the value if it was set.
-    #[must_use]
-    pub fn into_inner(self) -> Option<V> {
-        self.value.into_inner()
-    }
-
     /// Whether the value was published.
     #[must_use]
     pub fn is_set(&self) -> bool {
@@ -153,6 +147,6 @@ mod tests {
         cell.reset();
         assert!(!cell.is_set());
         assert_eq!(cell.get_mut(), None);
-        assert_eq!(cell.into_inner(), None);
+        assert_eq!(cell.get(), None);
     }
 }
