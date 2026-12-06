@@ -1356,7 +1356,7 @@ impl IntraTileSyntax {
         let state = self.inter_ref()?;
         let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
         self.put_mode_symbols(leaf, motion, symbols)?;
-        Ok(motion.coded_mvds())
+        Ok(motion.coded_mvds().to_vec())
     }
 
     /// Prices into `symbols` the mode syntax and the motion vector difference

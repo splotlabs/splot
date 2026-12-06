@@ -495,22 +495,21 @@ impl EncoderInterTile {
     pub(crate) fn near_near_vectors(
         &mut self,
         frontier: &DecodeBlockFrontier,
-        motions: &[EncoderCompoundMotion],
-    ) -> Vec<Option<[MotionVector; 2]>> {
-        let parsed: Vec<_> = motions
-            .iter()
-            .map(|&motion| {
+        coded: &[([usize; 2], EncoderCompoundMotion)],
+    ) -> Vec<([usize; 2], [MotionVector; 2])> {
+        let mut block = None;
+        let mut syntaxes = Vec::with_capacity(coded.len());
+        for &(drl, motion) in coded {
+            if let Ok((parsed_block, syntax, _)) =
                 self.inter_syntax(frontier, EncoderMotion::Compound(motion), true)
-                    .ok()
-            })
-            .collect();
-        let Some(block) = parsed.iter().flatten().map(|(block, ..)| *block).next() else {
-            return vec![None; motions.len()];
+            {
+                block.get_or_insert(parsed_block);
+                syntaxes.push((drl, syntax));
+            }
+        }
+        let Some(block) = block else {
+            return Vec::new();
         };
-        let syntaxes: Vec<Option<InterBlockSyntax>> = parsed
-            .into_iter()
-            .map(|parsed| parsed.map(|(_, syntax, _)| syntax))
-            .collect();
         self.with_resolution_state(&block, |state| near_near_mvs(&block, &syntaxes, state))
     }
 
