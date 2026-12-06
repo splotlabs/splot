@@ -89,6 +89,11 @@ impl SbRowSlide {
         self.keep.end.saturating_sub(self.keep.start)
     }
 
+    /// Cell index range of the retained rows in a `cols`-wide plane.
+    pub(crate) const fn keep_cells(&self, cols: usize) -> Range<usize> {
+        self.keep.start * cols..self.keep.end * cols
+    }
+
     /// Moves the kept rows of a `cols`-wide plane to its top, then clears the
     /// current superblock row's rows. An unsized plane is left alone.
     pub(crate) fn apply<T: Copy>(&self, plane: &mut [T], cols: usize, default: T) {

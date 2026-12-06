@@ -234,9 +234,36 @@ impl LeafRecord {
     const STORED_OWN: u8 = 1 << 3;
 }
 
+/// Bit position of the per-slide generation tag in a packed plane cell.
+const CELL_GEN_SHIFT: u32 = 20;
+/// Maximum non-zero generation tag before wrapping and clearing the plane.
+const CELL_MAX_GEN: u32 = (1 << (32 - CELL_GEN_SHIFT)) - 1;
+/// Bit mask of the leaf index in a packed plane cell.
+const CELL_LEAF_MASK: u32 = (1 << CELL_GEN_SHIFT) - 1;
+
+/// Packs `leaf` with `generation` into a plane cell, or `None` past the mask.
+#[inline]
+const fn pack_cell(generation: u32, leaf: u32) -> Option<u32> {
+    if leaf <= CELL_LEAF_MASK {
+        Some((generation << CELL_GEN_SHIFT) | leaf)
+    } else {
+        None
+    }
+}
+
+/// Unpacks a plane cell belonging to `generation`, or `None` when unpublished.
+#[inline]
+const fn unpack_cell(raw: u32, generation: u32) -> Option<usize> {
+    if (raw >> CELL_GEN_SHIFT) == generation {
+        Some((raw & CELL_LEAF_MASK) as usize)
+    } else {
+        None
+    }
+}
+
 /// Footprint guard: a plane cell is four bytes and a leaf record forty-eight.
 const _: () = {
-    assert!(size_of::<Option<NonZeroU32>>() == 4);
+    assert!(size_of::<u32>() == 4);
     assert!(size_of::<LeafRecord>() == 48);
     assert!(size_of::<NeighbourMotion>() == 72);
 };
@@ -454,8 +481,8 @@ pub(crate) const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = Neighbour
 /// Backing storage of the grid plane and its tables, recycled as one unit.
 #[derive(Default)]
 pub(super) struct GridPlanes {
-    /// Index+1 of the leaf covering each cell, `None` where none is published.
-    cells: Vec<Option<NonZeroU32>>,
+    /// Generation-tagged leaf index covering each cell, stale or 0 when empty.
+    cells: Vec<u32>,
     leaves: Vec<LeafRecord>,
     /// Warp models of the resolved leaves that have any.
     models: Vec<[i32; 6]>,
@@ -480,9 +507,11 @@ fn edge(line: &[NeighbourFlags], inside: bool, at: usize) -> NeighbourFlags {
         .unwrap_or(ABSENT_NEIGHBOUR_FLAGS)
 }
 
-/// Sizes one tile's grid plane and empties its tables.
+/// Sizes one tile's grid plane, empties its tables, and advances `generation`
+/// without zeroing reused cells unless the generation wraps.
 fn reset_grid_planes(
     planes: &mut GridPlanes,
+    generation: &mut u32,
     cells: usize,
     table_reserve: usize,
 ) -> Result<(), std::collections::TryReserveError> {
@@ -496,11 +525,19 @@ fn reset_grid_planes(
     take_spare_plane(&mut planes.leaves, table_reserve);
     take_spare_plane(&mut planes.models, 0);
     if planes.cells.len() == cells {
-        planes.cells.fill(None);
+        if *generation > 0 && *generation < CELL_MAX_GEN {
+            *generation += 1;
+        } else {
+            planes.cells.fill(0);
+            *generation = 1;
+        }
     } else {
         planes.cells.clear();
         planes.cells.try_reserve_exact(cells)?;
-        planes.cells.resize(cells, None);
+        planes.cells.resize(cells, 0);
+        if *generation == 0 || *generation >= CELL_MAX_GEN {
+            *generation = 1;
+        }
     }
     Ok(())
 }
@@ -539,7 +576,7 @@ pub(crate) struct GridCheckpoint {
     /// a rollback puts back: a later rollback to an older checkpoint drops them.
     appended: (Vec<LeafRecord>, Vec<[i32; 6]>),
     footprint: Option<(Range<usize>, Range<usize>)>,
-    cells: Vec<Option<NonZeroU32>>,
+    cells: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -553,6 +590,8 @@ pub(crate) struct NeighbourMvGrid {
     readable: (usize, usize, usize),
     /// First grid row past the window's superblock row, zero before the first.
     sb_row_end: usize,
+    /// Active non-zero generation tag of `planes.cells`.
+    generation: u32,
     pub(super) planes: GridPlanes,
     /// Whether only the edge lines are kept: a resolve pass rebuilds the
     /// plane on its own grid from the parsed leaves.
@@ -630,7 +669,7 @@ impl NeighbourMvGrid {
         } else {
             cells / 2
         };
-        reset_grid_planes(&mut self.planes, cells, table_reserve)
+        reset_grid_planes(&mut self.planes, &mut self.generation, cells, table_reserve)
             .map_err(|_| TileGridConstructionError::Allocation)?;
         if matches!(mode, NeighbourGridMode::Motion | NeighbourGridMode::Encoder) {
             self.above.clear();
@@ -757,10 +796,10 @@ impl NeighbourMvGrid {
         if self.edges_only {
             return NO_LEAF;
         }
-        let Some(slot) = u32::try_from(self.planes.leaves.len())
-            .ok()
-            .and_then(|leaf| NonZeroU32::new(leaf.wrapping_add(1)))
-        else {
+        let Ok(leaf) = u32::try_from(self.planes.leaves.len()) else {
+            return NO_LEAF;
+        };
+        let Some(slot) = pack_cell(self.generation, leaf) else {
             return NO_LEAF;
         };
         self.planes.leaves.push(LeafRecord {
@@ -792,19 +831,19 @@ impl NeighbourMvGrid {
         {
             for run in region.chunks_mut(stride) {
                 if let Some(run) = run.get_mut(..width) {
-                    crate::support::fill_mi_run(run, Some(slot));
+                    crate::support::fill_mi_run(run, slot);
                 }
             }
-            return slot.get() - 1;
+            return leaf;
         }
         for rr in rows {
             if let Some(span) = self.row_span(rr, &cols)
                 && let Some(cells) = self.planes.cells.get_mut(span)
             {
-                crate::support::fill_mi_run(cells, Some(slot));
+                crate::support::fill_mi_run(cells, slot);
             }
         }
-        slot.get() - 1
+        leaf
     }
 
     /// Resolves the motion of one leaf whose flags this grid already holds,
@@ -824,21 +863,21 @@ impl NeighbourMvGrid {
         let Some((rows, cols)) = self.footprint(r, c, n4w, n4h) else {
             return;
         };
-        if let Some(slot) = self
+        if let Some(leaf) = self
             .index_at(rows.start, cols.start)
-            .and_then(|index| *self.planes.cells.get(index)?)
+            .and_then(|index| unpack_cell(*self.planes.cells.get(index)?, self.generation))
         {
-            self.record_leaf_motion(slot.get() - 1, r, c, n4w, n4h, values);
+            self.record_leaf_motion(leaf as u32, r, c, n4w, n4h, values);
         }
     }
 
     /// [`Self::record_motion`] of [`ZERO_NEIGHBOUR_MOTION_VALUES`], which a
     /// leaf's record holds from its publication.
     pub(crate) fn record_zero_motion(&mut self, r: usize, c: usize, n4w: usize, n4h: usize) {
-        if let Some(slot) = self
+        if let Some(leaf) = self
             .index_at(r, c)
-            .and_then(|index| *self.planes.cells.get(index)?)
-            && let Some(record) = self.planes.leaves.get_mut(slot.get() as usize - 1)
+            .and_then(|index| unpack_cell(*self.planes.cells.get(index)?, self.generation))
+            && let Some(record) = self.planes.leaves.get_mut(leaf)
             && (record.base_r, record.base_c, record.bw4, record.bh4)
                 == (r as u32, c as u32, n4w as u8, n4h as u8)
         {
@@ -1208,12 +1247,15 @@ impl NeighbourMvGrid {
                 .row_span(row, &cols)
                 .and_then(|span| self.planes.cells.get(span));
             for index in 0..cols.len() {
-                let cell = cells.and_then(|cells| cells.get(index).copied().flatten());
-                edge.cells.push(cell.and_then(|slot| {
-                    if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot.get()) {
+                let leaf_idx = cells
+                    .and_then(|cells| cells.get(index).copied())
+                    .and_then(|raw| unpack_cell(raw, self.generation));
+                edge.cells.push(leaf_idx.and_then(|leaf_idx| {
+                    let old_id = leaf_idx as u32;
+                    if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == old_id) {
                         return Some(name);
                     }
-                    let mut leaf = *self.planes.leaves.get(slot.get() as usize - 1)?;
+                    let mut leaf = *self.planes.leaves.get(leaf_idx)?;
                     let count = (leaf.model_bits
                         & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
                         .count_ones() as usize;
@@ -1222,7 +1264,7 @@ impl NeighbourMvGrid {
                     edge.models.extend_from_slice(models.get(..count)?);
                     edge.leaves.push(leaf);
                     let name = NonZeroU32::new(u32::try_from(edge.leaves.len()).ok()?)?;
-                    names.push((slot.get(), name));
+                    names.push((old_id, name));
                     Some(name)
                 }));
             }
@@ -1257,12 +1299,16 @@ impl NeighbourMvGrid {
             }));
         self.planes.models.extend_from_slice(&edge.models);
         let mut saved = edge.cells.chunks(edge.cols.len().max(1));
+        let generation = self.generation;
         for row in edge.rows.clone() {
             if let (Some(span), Some(saved)) = (self.row_span(row, &edge.cols), saved.next())
                 && let Some(cells) = self.planes.cells.get_mut(span)
             {
                 for (cell, name) in cells.iter_mut().zip(saved) {
-                    *cell = name.and_then(|name| name.checked_add(leaves));
+                    *cell = name
+                        .and_then(|name| leaves.checked_add(name.get() - 1))
+                        .and_then(|leaf| pack_cell(generation, leaf))
+                        .unwrap_or(0);
                 }
             }
         }
@@ -1323,7 +1369,36 @@ impl NeighbourMvGrid {
         if let Some(slide) = slide
             && !self.edges_only
         {
-            slide.apply(&mut self.planes.cells, self.mi_cols, None);
+            let old_gen = self.generation;
+            let wrap = old_gen == 0 || old_gen >= CELL_MAX_GEN;
+            let new_gen = if wrap { 1 } else { old_gen + 1 };
+            let keep = slide.keep_cells(self.mi_cols);
+            let keep_len = keep.len();
+            if keep_len > 0 && keep.end <= self.planes.cells.len() {
+                if keep.start >= keep_len {
+                    let (head, tail) = self.planes.cells.split_at_mut(keep.start);
+                    for (dst, &raw) in head[..keep_len].iter_mut().zip(&tail[..keep_len]) {
+                        *dst = if (raw >> CELL_GEN_SHIFT) == old_gen {
+                            (new_gen << CELL_GEN_SHIFT) | (raw & CELL_LEAF_MASK)
+                        } else {
+                            0
+                        };
+                    }
+                } else {
+                    for i in 0..keep_len {
+                        let raw = self.planes.cells[keep.start + i];
+                        self.planes.cells[i] = if (raw >> CELL_GEN_SHIFT) == old_gen {
+                            (new_gen << CELL_GEN_SHIFT) | (raw & CELL_LEAF_MASK)
+                        } else {
+                            0
+                        };
+                    }
+                }
+            }
+            if wrap && let Some(rest) = self.planes.cells.get_mut(keep_len..) {
+                rest.fill(0);
+            }
+            self.generation = new_gen;
             if !self.encoder_mode {
                 let keep_rows = slide.keep_rows();
                 if keep_rows == 0 {
@@ -1370,15 +1445,17 @@ impl NeighbourMvGrid {
             }
         }
 
+        let generation = self.generation;
         if let Some(kept) = self
             .planes
             .cells
             .get_mut(..keep_rows.saturating_mul(self.mi_cols))
         {
             for cell in kept {
-                if let Some(slot) = *cell {
-                    *cell = slot.get().checked_sub(leaf_shift).and_then(NonZeroU32::new);
-                }
+                *cell = unpack_cell(*cell, generation)
+                    .and_then(|idx| (idx as u32).checked_sub(leaf_shift))
+                    .and_then(|idx| pack_cell(generation, idx))
+                    .unwrap_or(0);
             }
         }
     }
@@ -1463,8 +1540,8 @@ impl NeighbourMvGrid {
     }
 
     fn leaf_at(&self, r: i32, c: i32) -> Option<&LeafRecord> {
-        let slot = (*self.planes.cells.get(self.index(r, c)?)?)?;
-        self.planes.leaves.get(slot.get() as usize - 1)
+        let raw = *self.planes.cells.get(self.index(r, c)?)?;
+        self.planes.leaves.get(unpack_cell(raw, self.generation)?)
     }
 
     /// [`Self::flags_at`] of each position, negative coordinates wrapped, with
@@ -1478,11 +1555,15 @@ impl NeighbourMvGrid {
         &self,
         positions: [(usize, usize); N],
     ) -> [NeighbourFlags; N] {
-        let (cells, leaves) = (self.planes.cells.as_slice(), self.planes.leaves.as_slice());
+        let (cells, leaves, generation) = (
+            self.planes.cells.as_slice(),
+            self.planes.leaves.as_slice(),
+            self.generation,
+        );
         positions.map(|(r, c)| {
             self.index_at(r, c)
-                .and_then(|index| *cells.get(index)?)
-                .and_then(|slot| leaves.get(slot.get() as usize - 1))
+                .and_then(|index| unpack_cell(*cells.get(index)?, generation))
+                .and_then(|leaf| leaves.get(leaf))
                 .map_or(ABSENT_NEIGHBOUR_FLAGS, |leaf| leaf.flags)
         })
     }
