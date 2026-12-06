@@ -291,6 +291,9 @@ fn filter_row(
                     weights[n] = quadrant_weights(&own, &pred, vectors, decay, shift);
                 }
                 for (q, &weight) in weights[n].iter().enumerate() {
+                    if weight == 0 {
+                        continue;
+                    }
                     counts[q] += weight;
                     let start = q / GRID * qh * bw + q % GRID * qw;
                     for row in 0..qh {

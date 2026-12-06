@@ -15,9 +15,10 @@
 //! levels after it. With `lambda_q8 == 0` the result is the round-to-nearest
 //! quantization.
 //!
-//! Both quantization passes run on [`EncoderKernels::quantize`], so
-//! [`super::SimdKernels`] vectorizes them; the reverse-scan decisions are
-//! sequential.
+//! The initial round-to-nearest quantization pass runs on
+//! [`EncoderKernels::quantize`] so [`super::SimdKernels`] vectorizes it, while
+//! the reverse-scan decisions compute `L - 1` reconstructions via
+//! [`Quantizer::dequant_at`].
 //!
 //! [`hide_parity`] runs after any quantizer. When the block hides the parity
 //! of its scan index 0 level and that level has the other parity, it moves the
@@ -209,8 +210,8 @@ impl CoeffRates for ApproxCoeffRates {
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
 /// `4..=32`, [`KernelError::BufferLength`] for a buffer that does not hold the
 /// block, and [`KernelError::InvalidQuantizer`] for an invalid step.
-pub(crate) fn rdoq<R: CoeffRates + ?Sized>(
-    kernels: &dyn EncoderKernels,
+pub(crate) fn rdoq<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
+    kernels: &K,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     rates: &mut R,
@@ -239,9 +240,6 @@ struct RdoqScratch {
     walk_levels: Option<CoeffLevels>,
     empty_levels: Option<CoeffLevels>,
     dirty: usize,
-    probe: Vec<i32>,
-    lower: Vec<i32>,
-    lower_dq: Vec<i32>,
     pick: Vec<u8>,
     kept: Vec<u128>,
     as_last: Vec<Option<u128>>,
@@ -289,9 +287,9 @@ fn refill<T: Clone>(buffer: &mut Vec<T>, len: usize, value: T) -> &mut Vec<T> {
 }
 
 /// [`rdoq`] with its buffers in `scratch`.
-fn rdoq_in<R: CoeffRates + ?Sized>(
+fn rdoq_in<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
-    kernels: &dyn EncoderKernels,
+    kernels: &K,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, lambda_q8): (&mut R, u64),
@@ -320,36 +318,12 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
         .iter()
         .rposition(|&pos| levels[usize::from(pos)] != 0)
         .map_or(0, |last| last + 1);
-    let active_len = scan[..eob]
-        .iter()
-        .map(|&pos| usize::from(pos) + 1)
-        .max()
-        .unwrap_or(0);
-
-    // A floor quantizer maps `recon(L) - 1` to `L - 1`: recon rises by at least one per level.
-    let limit = (1u32 << (7 + u32::from(block.bit_depth.bits()))) - 1;
-    let probe = &mut scratch.probe;
-    probe.clear();
-    probe.extend(
-        levels[..active_len]
-            .iter()
-            .zip(&dequant[..active_len])
-            .map(|(&l, &dq)| l.signum() * (dq.unsigned_abs().min(limit) as i32 - 1)),
-    );
-    {
-        let lower = refill(&mut scratch.lower, active_len, 0);
-        let lower_dq = refill(&mut scratch.lower_dq, active_len, 0);
-        let floor_quantizer = quantizer.with_rounding(0)?;
-        kernels.quantize(&floor_quantizer, probe, lower, lower_dq)?;
-    }
 
     let lambda = u128::from(lambda_q8);
     let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
     let walk_levels = scratch.reset_grids(width, height, block.tx_type, block)?;
     let mut walk = Walk::with_levels(block, width, height, walk_levels);
     scratch.dirty = eob;
-    let lower = scratch.lower.as_slice();
-    let lower_dq = scratch.lower_dq.as_slice();
     let empty = scratch
         .empty_levels
         .as_ref()
@@ -362,9 +336,11 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
         for c in (0..eob).rev() {
             let pos = usize::from(scan[c]);
             let is_last = c + 1 == eob;
+            let level = levels[pos];
+            let lo = level - level.signum();
             let candidates = [
-                (levels[pos].unsigned_abs(), dequant[pos]),
-                (lower[pos].unsigned_abs(), lower_dq[pos]),
+                (level.unsigned_abs(), dequant[pos]),
+                (lo.unsigned_abs(), quantizer.dequant_at(pos, lo)),
                 (0, 0),
             ];
             let distortion = |dq: i32| {
@@ -419,7 +395,10 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
         (levels[pos], dequant[pos]) = match k {
             _ if c >= best.0 => (0, 0),
             0 => continue,
-            1 => (lower[pos], lower_dq[pos]),
+            1 => {
+                let lo = levels[pos] - levels[pos].signum();
+                (lo, quantizer.dequant_at(pos, lo))
+            }
             _ => (0, 0),
         };
     }

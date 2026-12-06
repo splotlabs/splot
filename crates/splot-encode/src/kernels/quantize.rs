@@ -132,19 +132,6 @@ impl Quantizer {
         })
     }
 
-    /// This quantizer with deadzone `rounding_q8` in `0..=128`, reusing the
-    /// precomputed steps and optional quantization-matrix weights.
-    ///
-    /// # Errors
-    /// Returns [`KernelError::InvalidRounding`] if `rounding_q8 > 128`.
-    pub(crate) fn with_rounding(mut self, rounding_q8: u32) -> Result<Self, KernelError> {
-        if rounding_q8 > 128 {
-            return Err(KernelError::InvalidRounding { rounding_q8 });
-        }
-        self.rounding_q8 = rounding_q8;
-        Ok(self)
-    }
-
     /// This quantizer with the § 7.14.4 matrix weight `m` of each raster
     /// coefficient in `weights`, whose step is `q2 = Round2(q * m, 5)`.
     ///
@@ -169,6 +156,20 @@ impl Quantizer {
             Some(&step) => step,
             None if i == 0 => self.dc,
             None => self.ac,
+        }
+    }
+
+    /// The exact § 7.14.4 reconstruction of `level` at raster coefficient `i`.
+    #[inline]
+    pub(crate) fn dequant_at(&self, i: usize, level: i32) -> i32 {
+        if level == 0 {
+            return 0;
+        }
+        let r = self.step(i).raw(level.unsigned_abs());
+        if level < 0 {
+            -(r.min(self.bound) as i32)
+        } else {
+            r.min(self.bound - 1) as i32
         }
     }
 

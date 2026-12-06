@@ -13,13 +13,7 @@
 /// Resolves the active host SIMD backend for callers that do not pass one explicitly.
 #[inline]
 pub(crate) fn auto_backend() -> Option<splot_core::simd::SimdBackend> {
-    static BACKEND: std::sync::OnceLock<Option<splot_core::simd::SimdBackend>> =
-        std::sync::OnceLock::new();
-    *BACKEND.get_or_init(|| {
-        splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .ok()
-            .map(splot_core::simd::ResolvedBackend::backend)
-    })
+    splot_core::simd::SimdBackend::auto()
 }
 
 #[cfg(test)]

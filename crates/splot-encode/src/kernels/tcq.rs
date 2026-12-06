@@ -247,8 +247,8 @@ impl TcqScratch {
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
 /// `4..=32`, and [`KernelError::BufferLength`] for a buffer that does not hold
 /// the block.
-pub(crate) fn tcq<R: CoeffRates + ?Sized>(
-    kernels: &dyn EncoderKernels,
+pub(crate) fn tcq<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
+    kernels: &K,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, scratch): (&mut R, &mut TcqScratch),

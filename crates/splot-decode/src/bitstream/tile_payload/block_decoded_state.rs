@@ -268,6 +268,68 @@ impl TileBlockDecodedState {
     pub(crate) const fn sb_size4(&self) -> usize {
         self.sb_size4
     }
+
+    pub(crate) fn snapshot_rows(
+        &self,
+        luma_rows: &core::ops::Range<usize>,
+    ) -> BlockDecodedSnapshot {
+        let mut ranges = [(0u8, 0u8); MAX_PLANES];
+        let mut total = 0usize;
+        let sb_mask = self.sb_size4.saturating_sub(1);
+        for (plane, range) in ranges.iter_mut().enumerate().take(self.num_planes) {
+            let sub_y = self.subsampling(plane).1;
+            let limit = self.plane_rows[plane];
+            let (start, end) = if luma_rows.is_empty() || limit == 0 {
+                (0, 0)
+            } else {
+                let y0 = (luma_rows.start & sb_mask) >> sub_y;
+                let y1 = ((((luma_rows.end - 1) & sb_mask) >> sub_y) + 1).min(limit);
+                if y0 <= y1 { (y0, y1) } else { (0, limit) }
+            };
+            *range = (start as u8, end as u8);
+            total += end - start;
+        }
+        let mut words = if total <= 8 {
+            BlockDecodedWords::Inline([0; 8])
+        } else {
+            BlockDecodedWords::Heap(Vec::with_capacity(total))
+        };
+        let mut pos = 0usize;
+        for (plane, &(start, end)) in ranges.iter().enumerate().take(self.num_planes) {
+            let slice = &self.rows[plane][usize::from(start)..usize::from(end)];
+            match &mut words {
+                BlockDecodedWords::Inline(buf) => {
+                    buf[pos..pos + slice.len()].copy_from_slice(slice);
+                    pos += slice.len();
+                }
+                BlockDecodedWords::Heap(vec) => vec.extend_from_slice(slice),
+            }
+        }
+        BlockDecodedSnapshot { ranges, words }
+    }
+
+    pub(crate) fn restore_rows(&mut self, snapshot: &BlockDecodedSnapshot) {
+        let words = match &snapshot.words {
+            BlockDecodedWords::Inline(buf) => buf.as_slice(),
+            BlockDecodedWords::Heap(vec) => vec.as_slice(),
+        };
+        let mut pos = 0usize;
+        for (plane, &(start, end)) in snapshot.ranges.iter().enumerate().take(self.num_planes) {
+            let dst = &mut self.rows[plane][usize::from(start)..usize::from(end)];
+            dst.copy_from_slice(&words[pos..pos + dst.len()]);
+            pos += dst.len();
+        }
+    }
+}
+
+pub(crate) struct BlockDecodedSnapshot {
+    ranges: [(u8, u8); MAX_PLANES],
+    words: BlockDecodedWords,
+}
+
+enum BlockDecodedWords {
+    Inline([u64; 8]),
+    Heap(Vec<u64>),
 }
 
 const fn plane_subsampling(

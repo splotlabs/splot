@@ -230,7 +230,7 @@ fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Ve
     let mut received = vec![vec![0u64; blocks]; nodes.len()];
     let mut amounts = vec![0; blocks];
     for (slot, node) in nodes.iter().enumerate().rev() {
-        crate::kernels::tpl::propagate(
+        propagate_block_shares(
             &node.intra,
             &node.best,
             &received[slot],
@@ -250,6 +250,22 @@ fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Ve
         }
     }
     received
+}
+
+/// `out[i] = (intra[i] + received[i]) * kept / max(intra[i], 1)` with
+/// `kept = intra[i] - min(intra[i], best[i] + noise)`. Sums and products wrap.
+fn propagate_block_shares(
+    intra: &[u32],
+    best: &[u32],
+    received: &[u64],
+    noise: u32,
+    out: &mut [u64],
+) {
+    for (((out, &intra), &best), &received) in out.iter_mut().zip(intra).zip(best).zip(received) {
+        let (intra, best) = (u64::from(intra), u64::from(best));
+        let kept = intra - intra.min(best + u64::from(noise));
+        *out = intra.wrapping_add(received).wrapping_mul(kept) / intra.max(1);
+    }
 }
 
 /// `log2((intra + received) / intra)` in Q8.
@@ -587,5 +603,27 @@ mod tests {
             );
         }
         assert!(model(0)[0].qindex_offset < model(2)[0].qindex_offset);
+    }
+
+    #[test]
+    fn propagate_block_shares_scales_cost_and_wraps() {
+        let mut out = [0; 4];
+        propagate_block_shares(
+            &[100, 100, 0, u32::MAX],
+            &[40, 100, 0, 0],
+            &[300, 9, 5, u64::MAX],
+            10,
+            &mut out,
+        );
+        let sum = u64::from(u32::MAX).wrapping_add(u64::MAX);
+        assert_eq!(
+            out,
+            [
+                (100 + 300) * 50 / 100,
+                0,
+                0,
+                sum.wrapping_mul(u64::from(u32::MAX) - 10) / u64::from(u32::MAX)
+            ]
+        );
     }
 }

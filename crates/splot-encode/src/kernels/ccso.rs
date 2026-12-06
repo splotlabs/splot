@@ -10,7 +10,9 @@
 //! The SIMD form classifies 16 samples at a time in `u16` lanes, as the
 //! decoder does, and adds the lanes to their classes in lane order.
 
-use fearless_simd::{Bytes as _, Level, Select, Simd, SimdBase as _, dispatch, u16x16, u64x2};
+use fearless_simd::{
+    Bytes as _, Level, Select, Simd, SimdBase as _, dispatch, i16x8, i16x16, u16x16, u64x2,
+};
 
 use super::{load_last_u16x8, load_last_u16x16};
 
@@ -159,10 +161,12 @@ fn accumulate_kernel<S: Simd, const N: usize>(
             quant_step,
             band_shift,
         );
-        let source = &row.source[x..x + LANES];
-        let filtered = &row.filtered[x..x + LANES];
-        for ((&class, &source), &filtered) in class.iter().zip(source).zip(filtered) {
-            stats.sum[usize::from(class)] += i64::from(source) - i64::from(filtered);
+        let diffs: [i16; LANES] = (u16x16::from_slice(simd, &row.source[x..x + LANES])
+            - u16x16::from_slice(simd, &row.filtered[x..x + LANES]))
+        .bitcast::<i16x16<S>>()
+        .into();
+        for (&class, diff) in class.iter().zip(diffs) {
+            stats.sum[usize::from(class)] += i64::from(diff);
             stats.count[usize::from(class)] += 1;
         }
         x += LANES;
@@ -180,43 +184,48 @@ fn accumulate_kernel<S: Simd, const N: usize>(
         let words: [u64; 2] = classes::<S, _, N>(simd, center, taps, quant_step, band_shift)
             .bitcast::<u64x2<S>>()
             .into();
+        let diffs: [i16; 8] = (load_last_u16x8(simd, &row.source[..len])
+            - load_last_u16x8(simd, &row.filtered[..len]))
+        .bitcast::<i16x8<S>>()
+        .into();
         let start = 8 - len;
-        for (i, (&source, &filtered)) in row.source[..len]
-            .iter()
-            .zip(&row.filtered[..len])
-            .enumerate()
-        {
+        for (i, &diff) in diffs[start..].iter().enumerate() {
             let lane = start + i;
             let word = if lane < 4 { words[0] } else { words[1] };
             let class = usize::from((word >> ((lane & 3) * 16)) as u16);
-            stats.sum[class] += i64::from(source) - i64::from(filtered);
+            stats.sum[class] += i64::from(diff);
             stats.count[class] += 1;
         }
         return;
     }
-    let (center, tap0, tap1) = if len >= LANES {
+    let (center, tap0, tap1, diffs) = if len >= LANES {
         let at = len - LANES;
         (
             u16x16::from_slice(simd, &row.center[at..len]),
             u16x16::from_slice(simd, &row.tap0[at..len]),
             u16x16::from_slice(simd, &row.tap1[at..len]),
+            (u16x16::from_slice(simd, &row.source[at..len])
+                - u16x16::from_slice(simd, &row.filtered[at..len]))
+            .bitcast::<i16x16<S>>(),
         )
     } else {
         (
             load_last_u16x16(simd, &row.center[..len]),
             load_last_u16x16(simd, &row.tap0[..len]),
             load_last_u16x16(simd, &row.tap1[..len]),
+            (load_last_u16x16(simd, &row.source[..len])
+                - load_last_u16x16(simd, &row.filtered[..len]))
+            .bitcast::<i16x16<S>>(),
         )
     };
     let class = classes::<S, _, N>(simd, center, [tap0, tap1], quant_step, band_shift);
-    let tail = len - fresh;
-    for ((&class, &source), &filtered) in class.as_array()[LANES - fresh..]
+    let diffs: [i16; LANES] = diffs.into();
+    for (&class, &diff) in class.as_array()[LANES - fresh..]
         .iter()
-        .zip(&row.source[tail..len])
-        .zip(&row.filtered[tail..len])
+        .zip(&diffs[LANES - fresh..])
     {
         let class = usize::from(class);
-        stats.sum[class] += i64::from(source) - i64::from(filtered);
+        stats.sum[class] += i64::from(diff);
         stats.count[class] += 1;
     }
 }
