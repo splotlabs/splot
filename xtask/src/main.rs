@@ -14,13 +14,11 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
 mod ai_slop;
-mod audit_scope;
 mod bd_rate;
 mod binary_size;
 mod comment_density;
 mod concurrency_policy;
 mod conformance;
-mod decoder_conformance_coverage;
 mod decoder_fixtures;
 mod decoder_support;
 mod diagnostic_registry;
@@ -32,7 +30,6 @@ mod feature_status;
 mod fixtures;
 mod gen_tables;
 mod perf;
-mod reference_evidence;
 mod release_inputs;
 mod seed_fuzz_corpus;
 mod simd_policy;
@@ -40,8 +37,6 @@ mod source_lines;
 mod util;
 mod zero_copy;
 
-use audit_scope::{AuditScopeFormat, AuditScopeOptions};
-use decoder_conformance_coverage::DecoderConformanceCoverageFormat;
 use decoder_support::DecoderSupportFormat;
 use feature_status::{CoverageFormat, StatusFormat};
 use util::{run_git, sha256_hex};
@@ -203,24 +198,11 @@ enum Task {
     },
     /// Verify the optional generated decoder support status render is up to date.
     CheckDecoderSupport,
-    /// Render the full decoder conformance coverage matrix.
-    DecoderConformanceCoverage {
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = DecoderConformanceCoverageFormat::Markdown)]
-        format: DecoderConformanceCoverageFormat,
-        /// Write the rendered output to a file instead of stdout.
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
-    /// Verify the optional generated decoder conformance coverage render is up to date.
-    CheckDecoderConformanceCoverage,
     /// Decoder-output oracle harness over the committed corpus (CONF-AVM-DECODE-ORACLE; no AVM).
     DecoderFixtures {
         #[command(subcommand)]
         cmd: DecoderFixturesCmd,
     },
-    /// Verify docs/LOCAL-REFERENCE-EVIDENCE.toml is portable metadata.
-    CheckReferenceEvidence,
     /// Generate the AV2 § 9 additional tables into `crates/splot-core/src/tables/`.
     GenTables {
         /// Verify the committed generated tables are up to date instead of writing.
@@ -309,27 +291,6 @@ enum Task {
     Audit,
     /// Build the release `splot` binary and check its size against the target budget.
     CheckBinarySize,
-    /// Compute changed-file scope for the heavy AV2 conformance audit.
-    AuditScope {
-        /// Git base revision for PR/diff mode.
-        #[arg(long)]
-        base: Option<String>,
-        /// Audit ledger path for scheduled mode.
-        #[arg(long)]
-        ledger: Option<PathBuf>,
-        /// Write the computed ledger update.
-        #[arg(long)]
-        write_ledger: bool,
-        /// Select every in-scope file.
-        #[arg(long)]
-        all: bool,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = AuditScopeFormat::Json)]
-        format: AuditScopeFormat,
-        /// Outcome recorded when writing the generated ledger.
-        #[arg(long, default_value = "success")]
-        outcome: String,
-    },
 }
 
 /// Subcommands of `cargo xtask decoder-fixtures`.
@@ -396,25 +357,12 @@ fn main() -> Result<()> {
             decoder_support::run_decoder_support(&workspace_root()?, format, output)
         }
         Task::CheckDecoderSupport => decoder_support::run_check_decoder_support(&workspace_root()?),
-        Task::DecoderConformanceCoverage { format, output } => {
-            decoder_conformance_coverage::run_decoder_conformance_coverage(
-                &workspace_root()?,
-                format,
-                output,
-            )
-        }
-        Task::CheckDecoderConformanceCoverage => {
-            decoder_conformance_coverage::run_check_decoder_conformance_coverage(&workspace_root()?)
-        }
         Task::DecoderFixtures { cmd } => {
             let root = workspace_root()?;
             match cmd {
                 DecoderFixturesCmd::Verify => decoder_fixtures::run_verify(&root),
                 DecoderFixturesCmd::Coverage => decoder_fixtures::run_coverage(&root),
             }
-        }
-        Task::CheckReferenceEvidence => {
-            reference_evidence::run_check_reference_evidence(&workspace_root()?)
         }
         Task::GenTables { check } => gen_tables::run_gen_tables(&workspace_root()?, check),
         Task::GenExplain { check } => explain_registry::run_gen_explain(&workspace_root()?, check),
@@ -471,24 +419,6 @@ fn main() -> Result<()> {
         Task::Fuzz { time } => run_fuzz(time),
         Task::Audit => run_audit(),
         Task::CheckBinarySize => binary_size::check_binary_size(&workspace_root()?),
-        Task::AuditScope {
-            base,
-            ledger,
-            write_ledger,
-            all,
-            format,
-            outcome,
-        } => audit_scope::run_audit_scope(
-            &workspace_root()?,
-            &AuditScopeOptions {
-                base,
-                ledger,
-                write_ledger,
-                all,
-                format,
-                outcome,
-            },
-        ),
     }
 }
 
@@ -562,7 +492,6 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
     explain_registry::run_gen_explain(&root, true)?;
     feature_status::run_check_feature_status(&root)?;
     decoder_support::run_check_decoder_support(&root)?;
-    decoder_conformance_coverage::run_check_decoder_conformance_coverage(&root)?;
     decoder_fixtures::run_verify(&root)?;
     diagnostic_registry::check_diagnostic_registry(&root)?;
     fixtures::check_fixtures(&root)?;

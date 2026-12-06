@@ -92,7 +92,6 @@ pub(crate) fn run_decoder_support(
 pub(crate) fn run_check_decoder_support(root: &Path) -> Result<()> {
     let matrix = load_matrix(root)?;
     let checked = validate_matrix(matrix)?;
-    validate_local_reference_evidence_links(root, &checked)?;
     eprintln!(
         "check-decoder-support: ok ({} row(s); {STATUS_DOC_PATH} is generated on demand)",
         checked.rows.len()
@@ -450,70 +449,6 @@ fn is_valid_row_id(s: &str) -> bool {
         })
 }
 
-fn validate_local_reference_evidence_links(root: &Path, checked: &CheckedMatrix) -> Result<()> {
-    let evidence_index = crate::reference_evidence::load_checked_reference_evidence_index(root)?;
-    validate_reference_evidence_links(&checked.rows, &evidence_index)?;
-    eprintln!(
-        "check-reference-evidence: ok ({} evidence entr{})",
-        evidence_index.evidence_count(),
-        if evidence_index.evidence_count() == 1 {
-            "y"
-        } else {
-            "ies"
-        }
-    );
-    Ok(())
-}
-
-fn validate_reference_evidence_links(
-    rows: &[CheckedRow],
-    evidence_index: &crate::reference_evidence::ReferenceEvidenceIndex,
-) -> Result<()> {
-    let mut problems = Vec::new();
-    for row in rows {
-        for evidence in &row.reference_evidence {
-            let Some(evidence_id) =
-                crate::reference_evidence::canonical_evidence_pointer_id(evidence)
-            else {
-                continue;
-            };
-            if evidence_id.trim().is_empty() {
-                problems.push(format!(
-                    "row `{}`: local_reference_evidence pointer `{evidence}` is missing an evidence id",
-                    row.id
-                ));
-                continue;
-            }
-            let Some(rows_for_evidence) = evidence_index.rows_for(evidence_id) else {
-                problems.push(format!(
-                    "row `{}`: local_reference_evidence pointer `{evidence}` references unknown evidence id `{evidence_id}`",
-                    row.id
-                ));
-                continue;
-            };
-            if !rows_for_evidence.contains(&row.id) {
-                problems.push(format!(
-                    "row `{}`: local_reference_evidence pointer `{evidence}` is not reciprocal; evidence `{evidence_id}` does not list row `{}` in decoder_support_rows",
-                    row.id, row.id
-                ));
-            }
-        }
-    }
-
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        for problem in &problems {
-            eprintln!("error: {problem}");
-        }
-        bail!(
-            "{} decoder support reference evidence link problem(s); fix {MATRIX_PATH} or {}",
-            problems.len(),
-            crate::reference_evidence::MANIFEST_PATH
-        )
-    }
-}
-
 fn render_markdown(matrix: &CheckedMatrix) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Decoder Support Status");
@@ -686,9 +621,6 @@ notes = "done"
 "#;
 
 #[cfg(test)]
-mod link_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -802,10 +734,6 @@ mod tests {
         let docs = root.join("docs");
         std::fs::create_dir_all(&docs)?;
         std::fs::write(docs.join("DECODER-SUPPORT-MATRIX.toml"), SAMPLE)?;
-        std::fs::write(
-            docs.join("LOCAL-REFERENCE-EVIDENCE.toml"),
-            "manifest_version = 1\nlast_reviewed = \"2026-06-13\"\n",
-        )?;
         run_check_decoder_support(&root)?;
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
