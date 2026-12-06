@@ -13,6 +13,7 @@
 //! SAD search one sample around each, and the SATD of the best position is
 //! the cost. Costs are integers, so the analysis is deterministic.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -195,21 +196,47 @@ impl Lookahead {
         sources: Sources<'_>,
     ) -> Option<&[BlockMotion]> {
         if !self.motion.contains_key(&(current, reference)) {
-            let built = [current, reference].map(|display| match &self.last_full {
-                Some((last, _)) if *last == display => None,
-                _ => sources(display).map(hme::full_level),
-            });
-            let full = |i: usize, display: u64| {
-                built[i].as_ref().or_else(|| {
-                    let (last, plane) = self.last_full.as_ref()?;
-                    (*last == display).then_some(plane)
-                })
-            };
-            let fulls = (full(0, current)?, full(1, reference)?);
-            let searched = self.searched((current, reference), fulls)?;
+            let searched = self.search_pair((current, reference), sources)?;
             self.keep((current, reference), searched);
         }
         self.motion.get(&(current, reference)).map(Vec::as_slice)
+    }
+
+    /// Like [`Self::motion`], reading cached blocks when present and searching
+    /// without mutating `self.motion` or `self.fields` otherwise.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn motion_blocks_only(
+        &self,
+        current: u64,
+        reference: u64,
+        sources: Sources<'_>,
+    ) -> Option<Cow<'_, [BlockMotion]>> {
+        if let Some(cached) = self.motion.get(&(current, reference)) {
+            return Some(Cow::Borrowed(cached.as_slice()));
+        }
+        let (_, blocks) = self.search_pair((current, reference), sources)?;
+        Some(Cow::Owned(blocks))
+    }
+
+    /// Searches `pair` using cached or freshly built full-resolution levels.
+    fn search_pair(
+        &self,
+        (current, reference): (u64, u64),
+        sources: Sources<'_>,
+    ) -> Option<(FrameMotion, Vec<BlockMotion>)> {
+        let built = [current, reference].map(|display| match &self.last_full {
+            Some((last, _)) if *last == display => None,
+            _ => sources(display).map(hme::full_level),
+        });
+        let full = |i: usize, display: u64| {
+            built[i].as_ref().or_else(|| {
+                let (last, plane) = self.last_full.as_ref()?;
+                (*last == display).then_some(plane)
+            })
+        };
+        let fulls = (full(0, current)?, full(1, reference)?);
+        self.searched((current, reference), fulls)
     }
 
     /// The open-loop motion of `current` against `reference`, whose full

@@ -824,13 +824,361 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
             );
         }
     });
-    let (one, _) = stream((1, PixelFormat::Yuv420, BitDepth::Ten));
-    each_case([2], |threads| {
-        assert!(
-            stream((threads, PixelFormat::Yuv420, BitDepth::Ten)).0 == one,
-            "{threads} threads"
+    let mut tiled = super::config(512, 128, BitDepth::Eight, 9, 90);
+    tiled.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    tiled.keyint = core::num::NonZeroU32::MIN;
+    let tiled_frame = tiled_text(&tiled, 0);
+    let tiled_plan = crate::gop::plan(0, tiled.keyint);
+    let tiled_coder = IntraFrameCoder::with_preset(&tiled, preset).unwrap();
+    let tiled_core = tiled_plan
+        .header(
+            &tiled_coder.view,
+            &tiled_coder.references,
+            90,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools(
+                (&tiled_coder.preset, crate::preset::PresetContext::default()),
+                &tiled_coder.tiles,
+                90,
+            ),
+        )
+        .unwrap();
+    for tile_index in 0..2 {
+        let mut writer = KeyFrameTileWriter::new(
+            &tiled_coder.sequence,
+            &tiled_core,
+            &tiled_coder.references,
+            tile_index,
+        )
+        .unwrap();
+        let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
+        let sb = writer.syntax().superblock_size4() * 4;
+        let padded = PaddedSource::new(
+            &tiled_frame,
+            tiled_coder.chroma,
+            mi_cols * 4 + sb,
+            mi_rows * 4 + sb,
         );
+        let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
+        let mut residual =
+            SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &tiled_coder.preset, lambda);
+        let (luma, stride, width, height) = padded.luma();
+        let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+        residual.intrabc = Some(&bv_search);
+        let mut tile_far = 0usize;
+        while writer.next_superblock_root().is_some() {
+            let (tree, _) = writer
+                .search_superblock(|syntax, root| {
+                    let mut trial =
+                        TrialCoder::new(syntax, &mut residual, &tiled_coder.preset, lambda, None);
+                    search_partition(&mut trial, root, &tiled_coder.preset, lambda)
+                })
+                .unwrap();
+            tile_far += leaves(&tree, far);
+            writer
+                .write_superblock(
+                    &SuperblockDecision {
+                        tree,
+                        segment: None,
+                        bru_mode: None,
+                    },
+                    &mut residual,
+                )
+                .unwrap();
+        }
+        assert!(
+            tile_far > 0,
+            "tile {tile_index} coded no far IntraBC DRL leaf"
+        );
+    }
+    let tiled_bytes = |threads| {
+        let mut cfg = tiled.clone();
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let mut c = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        c.encode_frame(&tiled_frame, &tiled_plan, 90)
+            .unwrap()
+            .temporal_unit
+    };
+    let one = tiled_bytes(1);
+    each_case([2, 8], |threads| {
+        assert!(tiled_bytes(threads) == one, "{threads} threads");
     });
+}
+
+/// With `intrabc_drl = 2`, BVP DRL selection minimizes the real coded
+/// `intrabc_mode + drl_idx + bvd` rate: it picks `drl = 0` over a slightly
+/// closer far index when the extra DRL unary bits outweigh any BVD saving,
+/// picks a far index `>= 2` when zero-BVD or a much smaller BVD saves real
+/// bits, and seeds valid reference vectors as zero-BVD candidates even when
+/// the hash table misses.
+#[test]
+fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
+    let preset = preset_with(|p| {
+        (p.intrabc, p.intrabc_local, p.intrabc_drl, p.sdp) = (true, true, 2, false);
+    });
+    let config = config(256, 128, BitDepth::Eight, 9, 90);
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let key = crate::gop::plan(0, config.keyint);
+    let core = key
+        .header(
+            &coder.view,
+            &coder.references,
+            90,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools(
+                (&coder.preset, crate::preset::PresetContext::default()),
+                &coder.tiles,
+                90,
+            ),
+        )
+        .unwrap();
+    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
+    let sb = writer.syntax().superblock_size4() * 4;
+    let source = tiled_text(&config, 0);
+    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
+    let mut residual =
+        SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &coder.preset, lambda);
+    let (luma, stride, width, height) = padded.luma();
+    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    residual.intrabc = Some(&bv_search);
+    for _ in 0..6 {
+        let tree = PartitionTree::Leaf(LeafChoice::largest(
+            splot_decode::encoder_syntax::IntraModes::DC,
+        ));
+        writer
+            .write_superblock(
+                &SuperblockDecision {
+                    tree,
+                    segment: None,
+                    bru_mode: None,
+                },
+                &mut residual,
+            )
+            .unwrap();
+    }
+    let root = writer.next_superblock_root().unwrap();
+    let syntax = writer.syntax_mut();
+    let row = syntax.children(root, Partition::Horz).unwrap()[0];
+    let node = syntax.children(row, Partition::Vert).unwrap()[0];
+    let leaf = syntax.leaf(node).unwrap();
+    let refs = syntax.intrabc_ref_bvs(&leaf).unwrap();
+    assert_eq!(refs.len(), 4);
+    let vectors = syntax.intrabc_vectors(&leaf).unwrap();
+    let adapting_rate = |syntax: &mut splot_decode::encoder_syntax::IntraTileSyntax,
+                         bv: MotionVector,
+                         drl: usize| {
+        let snap = syntax.snapshot(node).unwrap();
+        let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+        syntax
+            .write_intrabc_modes(
+                &leaf,
+                splot_decode::encoder_syntax::IntrabcModes {
+                    bv,
+                    drl,
+                    morph: false,
+                },
+                &mut sink,
+            )
+            .unwrap();
+        syntax.restore(&snap).unwrap();
+        sink.bits
+    };
+    let far = (2..refs.len())
+        .find(|&i| refs[i] != refs[0] && refs[i] != refs[1])
+        .expect("expected a distinct far BVP reference");
+    let rate_zero = adapting_rate(syntax, refs[far], 0);
+    let rate_far = adapting_rate(syntax, refs[far], far);
+    assert_eq!(
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], 0)
+            .unwrap()
+            .unwrap(),
+        rate_zero
+    );
+    assert_eq!(
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], far)
+            .unwrap()
+            .unwrap(),
+        rate_far
+    );
+    assert!(
+        rate_far < rate_zero,
+        "zero-BVD at drl={far} ({rate_far:?}) should beat drl=0 + BVD ({rate_zero:?})"
+    );
+    assert_eq!(
+        crate::intrabc::best_drl_by_rate(syntax, &leaf, refs[far], refs.len())
+            .unwrap()
+            .unwrap()
+            .0,
+        far
+    );
+    let near_far = MotionVector {
+        row: refs[far].row - 8,
+        col: refs[far].col,
+    };
+    let rate_near_zero = adapting_rate(syntax, near_far, 0);
+    let rate_near_far = adapting_rate(syntax, near_far, far);
+    assert_eq!(
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, 0)
+            .unwrap()
+            .unwrap(),
+        rate_near_zero
+    );
+    assert_eq!(
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, far)
+            .unwrap()
+            .unwrap(),
+        rate_near_far
+    );
+    assert!(
+        rate_near_far < rate_near_zero,
+        "small BVD at drl={far} ({rate_near_far:?}) should beat far BVD at drl=0 ({rate_near_zero:?})"
+    );
+    assert_eq!(
+        crate::intrabc::best_drl_by_rate(syntax, &leaf, near_far, refs.len())
+            .unwrap()
+            .unwrap()
+            .0,
+        far
+    );
+    let l1 = |a: MotionVector, b: MotionVector| {
+        (a.row - b.row).unsigned_abs() + (a.col - b.col).unsigned_abs()
+    };
+    let (lw, lh) = leaf.dimensions().unwrap();
+    let (lx, ly) = (leaf.col4() * 4, leaf.row4() * 4);
+    let mut hash_hit_case: Option<(MotionVector, usize)> = None;
+    for dy in -(ly as i32)..=0 {
+        for dx in -(lx as i32)..=(256 - lx - lw) as i32 {
+            let bv = MotionVector {
+                row: dy * 8,
+                col: dx * 8,
+            };
+            if refs.contains(&bv) || !vectors.valid(bv) {
+                continue;
+            }
+            let l1_nearest = (0..refs.len()).min_by_key(|&i| l1(bv, refs[i])).unwrap();
+            if l1_nearest < 2 {
+                continue;
+            }
+            let r0 = adapting_rate(syntax, bv, 0);
+            let rf = adapting_rate(syntax, bv, l1_nearest);
+            assert_eq!(
+                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0)
+                    .unwrap()
+                    .unwrap(),
+                r0
+            );
+            assert_eq!(
+                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, l1_nearest)
+                    .unwrap()
+                    .unwrap(),
+                rf
+            );
+            if r0 < rf {
+                let (picked, _) = crate::intrabc::best_drl_by_rate(syntax, &leaf, bv, refs.len())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(picked, 0);
+                hash_hit_case = Some((bv, l1_nearest));
+                break;
+            }
+        }
+        if hash_hit_case.is_some() {
+            break;
+        }
+    }
+    let (win_bv, l1_far) = hash_hit_case.expect(
+        "expected a valid vector slightly closer to a far ref where drl=0 costs fewer bits",
+    );
+    let noise_luma: Vec<u16> = (0..256 * 128u32)
+        .map(|i| ((i.wrapping_mul(2_654_435_761) >> 24) & 0xff) as u16)
+        .collect();
+    let mut hit_luma = noise_luma.clone();
+    let sx = (lx as i32 + win_bv.col / 8) as usize;
+    let sy = (ly as i32 + win_bv.row / 8) as usize;
+    for r in 0..lh {
+        for c in 0..lw {
+            hit_luma[(ly + r) * 256 + (lx + c)] = noise_luma[(sy + r) * 256 + (sx + c)];
+        }
+    }
+    let hit_frame = SourceFrame::new(
+        &config,
+        0,
+        [hit_luma, vec![128; 128 * 64], vec![128; 128 * 64]],
+    )
+    .unwrap();
+    let padded_hit =
+        PaddedSource::new(&hit_frame, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let mut residual_hit =
+        SourceResidualCoder::new(&padded_hit, 90, BitDepth::Eight, &coder.preset, lambda);
+    let (hluma, hstride, hw, hh) = padded_hit.luma();
+    let hit_search = crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh));
+    residual_hit.intrabc = Some(&hit_search);
+    let hit_default = crate::intrabc::intrabc_choices(
+        syntax,
+        &residual_hit,
+        &leaf,
+        (false, false, false, 0),
+        lambda,
+    )
+    .unwrap();
+    assert_eq!(
+        hit_default[0].intrabc.map(|m| (m.bv, m.drl)),
+        Some((win_bv, l1_far))
+    );
+    let hit_drl = crate::intrabc::intrabc_choices(
+        syntax,
+        &residual_hit,
+        &leaf,
+        (false, false, false, 2),
+        lambda,
+    )
+    .unwrap();
+    let emitted = hit_drl
+        .iter()
+        .find_map(|choice| choice.intrabc.filter(|m| m.bv == win_bv))
+        .expect("intrabc_choices should emit the hash-hit vector");
+    assert_eq!(emitted.drl, 0);
+    let unique = SourceFrame::new(
+        &config,
+        0,
+        [noise_luma, vec![128; 128 * 64], vec![128; 128 * 64]],
+    )
+    .unwrap();
+    let padded_unique =
+        PaddedSource::new(&unique, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let mut residual_unique =
+        SourceResidualCoder::new(&padded_unique, 90, BitDepth::Eight, &coder.preset, lambda);
+    let (uluma, ustride, uw, uh) = padded_unique.luma();
+    let unique_search = crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh));
+    residual_unique.intrabc = Some(&unique_search);
+    let off = crate::intrabc::intrabc_choices(
+        syntax,
+        &residual_unique,
+        &leaf,
+        (false, false, false, 0),
+        lambda,
+    )
+    .unwrap();
+    assert!(off.is_empty(), "unique noise has no 8x8 hash match");
+    let seeded = crate::intrabc::intrabc_choices(
+        syntax,
+        &residual_unique,
+        &leaf,
+        (false, false, false, 2),
+        lambda,
+    )
+    .unwrap();
+    assert!(
+        seeded
+            .iter()
+            .any(|choice| choice.intrabc.is_some_and(|m| m.bv == refs[m.drl])),
+        "intrabc_drl > 0 should seed a valid zero-BVD reference candidate"
+    );
 }
 
 /// AVM decodes key frames whose IntraBC leaves pick among four reference

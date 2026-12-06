@@ -493,6 +493,11 @@ thread_local! {
     /// `NEWMV` with `use_amvd`.
     pub(crate) static CODED_SINGLE: core::cell::Cell<[usize; 4]> =
         const { core::cell::Cell::new([0; 4]) };
+    /// Non-TIP single `NEWMV` leaves of the final passes on this thread with
+    /// an explicit block precision (`flex_mvres`), a precision coarser than
+    /// half-pel (`1`-pel, `4`-pel or `8`-pel), and `use_amvd`.
+    pub(crate) static CODED_MVD: core::cell::Cell<[usize; 3]> =
+        const { core::cell::Cell::new([0; 3]) };
 }
 
 /// Adds the coded IDTX `blocks` of a lossless inter leaf of `(width,
@@ -579,6 +584,16 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
         seen[2] += usize::from(single.bawp.is_some_and(|bawp| !bawp.chroma));
         seen[3] += usize::from(single.ref_frame == references && single.amvd);
         CODED_SINGLE.set(seen);
+        if single.ref_frame < references && single.mode == InterMode::New {
+            let mut mvd = CODED_MVD.get();
+            mvd[0] += usize::from(single.precision.is_some());
+            mvd[1] +=
+                usize::from(single.precision.is_some_and(|p| {
+                    p < splot_decode::encoder_syntax::MV_PRECISION_EIGHTH_PEL - 2
+                }));
+            mvd[2] += usize::from(single.amvd);
+            CODED_MVD.set(mvd);
+        }
         counts[4] += usize::from(single.interintra.is_some());
         counts[5] += usize::from(single.interintra.is_some() && tile_edge);
         counts[6] += usize::from(single.bawp.is_some());
@@ -1316,6 +1331,59 @@ pub(crate) fn snap_amvd(mv: MotionVector, base: MotionVector) -> MotionVector {
         row: round(mv.row, base.row),
         col: round(mv.col, base.col),
     }
+}
+
+/// The one or two `base + k * step` values bracketing `v`.
+fn step_bracket_1d(v: i32, base: i32, step: i32) -> (i32, Option<i32>) {
+    let lo = base + (v - base).div_euclid(step) * step;
+    (lo, (lo != v).then_some(lo + step))
+}
+
+/// The one or two `base` plus zero or `±` [`AMVD_STEPS`] values bracketing `v`.
+fn amvd_bracket_1d(v: i32, base: i32) -> (i32, Option<i32>) {
+    let d = v - base;
+    if d == 0 {
+        return (base, None);
+    }
+    let sign = d.signum();
+    let abs = d.abs();
+    let mut prev = 0;
+    for &step in &AMVD_STEPS {
+        if abs == step {
+            return (base + sign * step, None);
+        }
+        if abs < step {
+            return (base + sign * prev, Some(base + sign * step));
+        }
+        prev = step;
+    }
+    (base + sign * prev, None)
+}
+
+/// The 1, 2 or 4 unique lattice vectors bracketing `mv` over `base` for a
+/// uniform `step` (`Some(step)`) or adaptive-MVD steps (`None`).
+pub(crate) fn bracket_mv(
+    mv: MotionVector,
+    base: MotionVector,
+    step: Option<i32>,
+) -> ([MotionVector; 4], usize) {
+    let (r0, r1) = match step {
+        Some(step) => step_bracket_1d(mv.row, base.row, step),
+        None => amvd_bracket_1d(mv.row, base.row),
+    };
+    let (c0, c1) = match step {
+        Some(step) => step_bracket_1d(mv.col, base.col, step),
+        None => amvd_bracket_1d(mv.col, base.col),
+    };
+    let mut out = [MotionVector::default(); 4];
+    let mut len = 0;
+    for row in [Some(r0), r1].into_iter().flatten() {
+        for col in [Some(c0), c1].into_iter().flatten() {
+            out[len] = MotionVector { row, col };
+            len += 1;
+        }
+    }
+    (out, len)
 }
 
 /// `coder.code(tx)`, checked to use `tx.tx_type`.

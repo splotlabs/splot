@@ -34,10 +34,10 @@ const ITERATIONS: usize = 64;
 /// The distance, in full-resolution luma samples, within which a pair fits.
 const INLIER_SAMPLES: f64 = 1.5;
 /// The share of pairs a model must fit.
-const MIN_INLIER_PERCENT: usize = 50;
+pub(crate) const MIN_INLIER_PERCENT: usize = 50;
 /// The least corner motion, in luma samples, of the zoom and rotation of a
 /// kept model.
-const MIN_CORNER_SAMPLES: f64 = 1.0;
+pub(crate) const MIN_CORNER_SAMPLES: f64 = 1.0;
 /// The pairs a frame needs before any model is trusted.
 pub(crate) const MIN_PAIRS: usize = 16;
 /// The intra SATD below which a block is too flat for its vector to count.
@@ -84,10 +84,10 @@ pub(crate) fn estimate(
             continue;
         };
         for reference in references {
-            let Some(motion) = lookahead.motion(display, reference, sources) else {
-                continue;
-            };
             if level >= 2 {
+                let Some(motion) = lookahead.motion_blocks_only(display, reference, sources) else {
+                    continue;
+                };
                 let (Some(now), Some(then)) = (sources(display), sources(reference)) else {
                     continue;
                 };
@@ -102,7 +102,7 @@ pub(crate) fn estimate(
                 let seed = display ^ reference.rotate_left(32);
                 let found = crate::global_motion_search::estimate(
                     &frames,
-                    (motion, &intra),
+                    (&motion, &intra),
                     ((cols, rows), block),
                     sad_per_bit,
                     seed,
@@ -112,6 +112,9 @@ pub(crate) fn estimate(
                 }
                 continue;
             }
+            let Some(motion) = lookahead.motion(display, reference, sources) else {
+                continue;
+            };
             let pairs = pairs(motion, &intra, (cols, rows), block);
             let frame = ((cols * block) as f64, (rows * block) as f64);
             if let Some(model) = fit(pairs, frame, display ^ reference.rotate_left(32)) {
