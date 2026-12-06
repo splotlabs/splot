@@ -69,3 +69,25 @@ impl InterModeSymbols for TileModeSymbols<'_, '_> {
         read_row(self.symbols, row_at(bank, frame_ctx)) as u8
     }
 }
+
+#[expect(clippy::inline_always, reason = "measured: per-leaf reference read")]
+#[inline(always)]
+pub(crate) fn read_single_ref(
+    cdfs: &mut TileCdfSubset,
+    symbols: &mut SymbolDecoder<'_>,
+    num_total_refs: usize,
+    ctx: impl Fn(usize) -> usize,
+) -> usize {
+    let decisions = num_total_refs.saturating_sub(1);
+    for ref_idx in 0..decisions {
+        let bank = row_at(cdfs.block_rows_mut().single_ref(), ctx(ref_idx));
+        if read_row(symbols, row_at(bank, ref_idx)) != 0 {
+            return ref_idx;
+        }
+    }
+    decisions
+}
+
+#[cfg(test)]
+#[path = "single_ref/tests.rs"]
+mod single_ref_tests;

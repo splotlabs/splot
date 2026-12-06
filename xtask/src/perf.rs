@@ -33,7 +33,7 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::git_util::run_git;
+use crate::util::run_git;
 
 /// Release streams of `tests/conformance/ewouth-av2.toml`: name, file, frames.
 const STREAMS: [(&str, &str, u32); 5] = [

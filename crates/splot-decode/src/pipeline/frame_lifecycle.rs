@@ -32,7 +32,7 @@ use crate::error::{DecodeError, Result};
 use crate::filters::deblock;
 use crate::prediction::inter;
 use crate::reference::buffer as reference_buffer;
-use crate::support::capability::missing_capability_message;
+use crate::support::missing_capability_message;
 
 pub(crate) fn effective_allow_screen_content_tools(core: &FrameHeaderCore) -> bool {
     core.allow_screen_content_tools

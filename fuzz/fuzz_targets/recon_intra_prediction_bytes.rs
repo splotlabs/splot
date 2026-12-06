@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
+#[path = "../support/recon.rs"]
+mod recon_support;
+use recon_support::{FuzzInput, sample_from_input};
+
 use libfuzzer_sys::fuzz_target;
 use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
 use splot_recon::{
@@ -552,18 +556,6 @@ fn samples_from_input<T: ReconSample>(
     Some(samples)
 }
 
-fn sample_from_input<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitDepth) -> Option<T> {
-    let value = match bit_depth {
-        BitDepth::Eight => u16::from(input.byte()),
-        BitDepth::Ten => {
-            let high = u16::from(input.byte());
-            let low = u16::from(input.byte() & 0b0000_0011);
-            ((high << 2) | low) & bit_depth.max_sample()
-        }
-    };
-    T::try_from_u16(value).ok()
-}
-
 fn invalid_sample<T: ReconSample>(bit_depth: BitDepth) -> Option<T> {
     bit_depth
         .max_sample()
@@ -625,21 +617,5 @@ fn plane_from_input(input: &mut FuzzInput<'_>) -> PlaneId {
         0 => PlaneId::Y,
         1 => PlaneId::U,
         _ => PlaneId::V,
-    }
-}
-
-struct FuzzInput<'a> {
-    bytes: std::slice::Iter<'a, u8>,
-}
-
-impl<'a> FuzzInput<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes: bytes.iter(),
-        }
-    }
-
-    fn byte(&mut self) -> u8 {
-        self.bytes.next().copied().unwrap_or(0)
     }
 }

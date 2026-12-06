@@ -705,7 +705,7 @@ fn reference_output<T: ReconSample>(
                     break;
                 }
                 let row = stripe_row_slice(
-                    &stripes[current].planes[plane],
+                    stripes[current].plane(plane),
                     stripe_width,
                     i,
                     geometry.widths[plane],
@@ -722,7 +722,7 @@ fn reference_output<T: ReconSample>(
                                 return g;
                             }
                             let old = i32::from(
-                                stripes[current ^ 1].planes[plane][old_row * stripe_width + x],
+                                stripes[current ^ 1].plane(plane)[old_row * stripe_width + x],
                             );
                             let (wo, wn) = match (plane_sub_y, i) {
                                 (0, 0) => (27, 17),

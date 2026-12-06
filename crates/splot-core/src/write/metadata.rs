@@ -362,9 +362,7 @@ fn write_group_unit_cancel(scratch: &mut BitWriter, unit: &MetadataGroupUnit) ->
             what: "muh_header_size",
         });
     }
-    for _ in 0..unit.header_extension_len {
-        scratch.write_bits_u8(0, 8)?;
-    }
+    scratch.write_zero_bits((unit.header_extension_len as u64).saturating_mul(8));
     Ok(())
 }
 
@@ -446,9 +444,7 @@ fn write_group_unit_body(
     scratch.write_bits_u8(muh_priority, 8)?;
     scratch.write_bits_u8(muh_reserved_zero_2bits, 2)?;
     write_layer_maps(scratch, unit, muh_layer_idc, obu_xlayer_id)?;
-    for _ in 0..unit.header_extension_len {
-        scratch.write_bits_u8(0, 8)?;
-    }
+    scratch.write_zero_bits((unit.header_extension_len as u64).saturating_mul(8));
     write_metadata_unit(scratch, metadata_unit, passthrough)
 }
 
@@ -466,7 +462,7 @@ fn check_layer_maps(
                     what: "layer_map_presence",
                 });
             };
-            let set_bits = (0..31u32).filter(|n| xlayer_map & (1 << n) != 0).count();
+            let set_bits = (xlayer_map & 0x7fff_ffff).count_ones() as usize;
             if unit.muh_mlayer_maps.len() != set_bits {
                 return Err(WriteError::NonCanonicalMetadata {
                     what: "layer_map_count",
@@ -539,9 +535,7 @@ pub fn write_metadata_unit(
         });
     }
     writer.append(&scratch)?;
-    for _ in 0..(target_bits - typed_bits) {
-        writer.write_bit(0)?;
-    }
+    writer.write_zero_bits(target_bits - typed_bits);
     Ok(())
 }
 

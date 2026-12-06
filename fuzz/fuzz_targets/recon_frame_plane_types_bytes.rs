@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
+#[path = "../support/recon.rs"]
+mod recon_support;
+use recon_support::FuzzInput;
+
 use core::mem;
 
 use libfuzzer_sys::fuzz_target;
@@ -496,28 +500,6 @@ impl PlaneModel {
         let row = self.visible.y() + visible_row;
         let index = row * self.stride + self.visible.x() + column;
         self.samples[index]
-    }
-}
-
-struct FuzzInput<'a> {
-    bytes: std::slice::Iter<'a, u8>,
-}
-
-impl<'a> FuzzInput<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { bytes: data.iter() }
-    }
-
-    fn byte(&mut self) -> u8 {
-        self.bytes.next().copied().unwrap_or(0)
-    }
-
-    fn word(&mut self) -> u16 {
-        u16::from_le_bytes([self.byte(), self.byte()])
-    }
-
-    fn sample(&mut self, bit_depth: BitDepth) -> u16 {
-        self.word() % (bit_depth.max_sample() + 1)
     }
 }
 

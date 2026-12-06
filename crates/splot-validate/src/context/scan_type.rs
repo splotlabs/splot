@@ -73,10 +73,11 @@ pub(super) struct ScanTypeObservation {
     /// exact § 7.3.6 CVS scoping (CLK pruning and deferral decisions) and by the
     /// § 7.3.8.11 CI-parameter epoch checks.
     pub(super) tu_index: u64,
-    /// CI identities already emitted against eagerly in this observation's own TU.
+    /// Bitmask of `obu_mlayer_id` (`0..8`) per `obu_xlayer_id` (`0..32`) for CI
+    /// identities already emitted against eagerly in this observation's own TU.
     /// RAP repair skips these pairs only; another CI may still need re-pairing after
     /// its stale pre-RAP comparison was deferred and dropped.
-    pub(super) eagerly_emitted: BTreeSet<ContentInterpretationKey>,
+    pub(super) eagerly_emitted: [u8; 32],
 }
 
 /// Per-scope scan-type observations (AV2 § 6.16.10). Append-only within the coded
@@ -110,7 +111,7 @@ impl ScanTypeScope {
 /// content-interpretation records.
 #[derive(Debug, Default)]
 pub(super) struct ScanTypeCvsState {
-    pub(super) scopes: BTreeMap<ExtendedLayerId, ScanTypeScope>,
+    pub(super) scopes: [Option<ScanTypeScope>; 32],
 }
 
 /// The pairing context of a § 6.16.10 Table 6.18 scan-type / content-interpretation
@@ -211,8 +212,15 @@ impl ValidatorContext {
         let scope_key = obu.header.extended_layer_id;
         let tu_index = self.cvs.tu_index;
 
-        for (key, scope) in &self.scan_type.scopes {
-            if !(*key == scope_key || key.is_global() || scope_key.is_global()) {
+        for (idx, scope) in self.scan_type.scopes.iter().enumerate() {
+            let Some(scope) = scope.as_ref() else {
+                continue;
+            };
+            let Ok(x_u8) = u8::try_from(idx) else {
+                continue;
+            };
+            let key = ExtendedLayerId::from_bits(x_u8);
+            if !(key == scope_key || key.is_global() || scope_key.is_global()) {
                 continue;
             }
             let Some((baseline, baseline_group)) = scope.group_baseline() else {
@@ -234,12 +242,12 @@ impl ValidatorContext {
                 .with_spec_section("6.16.10")
                 .with_byte_offset(obu.offset);
                 self.cvs
-                    .defer_or_emit(*key, baseline.tu_index, diagnostic, report);
+                    .defer_or_emit(key, baseline.tu_index, diagnostic, report);
             }
         }
 
         let required = group.required_ci_scan_type_idc();
-        let mut eagerly_emitted = BTreeSet::new();
+        let mut eagerly_emitted = [0u8; 32];
         for ((ci_xlayer, ci_mlayer), record) in &self.content_interpretations {
             if !(scope_key.is_global() || *ci_xlayer == scope_key) {
                 continue;
@@ -261,7 +269,7 @@ impl ValidatorContext {
                 self.cvs
                     .defer_or_emit(*ci_xlayer, record.tu_index, diagnostic, report);
                 if same_tu {
-                    eagerly_emitted.insert((*ci_xlayer, *ci_mlayer));
+                    eagerly_emitted[usize::from(ci_xlayer.get())] |= 1u8 << ci_mlayer.get();
                 }
             }
             if matches!(value, 7 | 8)
@@ -272,15 +280,13 @@ impl ValidatorContext {
                 self.cvs
                     .defer_or_emit(*ci_xlayer, record.tu_index, diagnostic, report);
                 if same_tu {
-                    eagerly_emitted.insert((*ci_xlayer, *ci_mlayer));
+                    eagerly_emitted[usize::from(ci_xlayer.get())] |= 1u8 << ci_mlayer.get();
                 }
             }
         }
 
-        self.scan_type
-            .scopes
-            .entry(scope_key)
-            .or_default()
+        self.scan_type.scopes[usize::from(scope_key.get())]
+            .get_or_insert_default()
             .observations
             .push(ScanTypeObservation {
                 mps_pic_struct_type: value,
@@ -315,7 +321,7 @@ impl ValidatorContext {
             &[ci_xlayer, GLOBAL_XLAYER_ID]
         };
         for &scope_key in scope_keys {
-            let Some(scope) = self.scan_type.scopes.get(&scope_key) else {
+            let Some(scope) = self.scan_type.scopes[usize::from(scope_key.get())].as_ref() else {
                 continue;
             };
             for observation in &scope.observations {
@@ -323,9 +329,9 @@ impl ValidatorContext {
                     continue;
                 }
                 if repair
-                    && observation
-                        .eagerly_emitted
-                        .contains(&(ci_xlayer, ci_mlayer))
+                    && (observation.eagerly_emitted[usize::from(ci_xlayer.get())]
+                        & (1u8 << ci_mlayer.get()))
+                        != 0
                 {
                     continue;
                 }
@@ -381,7 +387,8 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         let established = self.scan_type_ci_established(scope_key);
-        let Some(scope) = self.scan_type.scopes.get_mut(&scope_key) else {
+        let idx = usize::from(scope_key.get());
+        let Some(scope) = self.scan_type.scopes[idx].as_mut() else {
             return;
         };
         if !established
@@ -411,7 +418,7 @@ impl ValidatorContext {
             .observations
             .retain(|observation| observation.tu_index >= keep_from_tu);
         if scope.observations.is_empty() {
-            self.scan_type.scopes.remove(&scope_key);
+            self.scan_type.scopes[idx] = None;
         }
     }
 }

@@ -114,18 +114,33 @@ impl CompoundRefinement {
 
 impl EncoderMotion {
     /// The motion vector differences in coding order (§ 5.20.7.7).
-    pub(crate) fn coded_mvds(self) -> Vec<MotionVector> {
+    pub(crate) fn coded_mvds(self) -> splot_core::tile::InlineVec<MotionVector, 2> {
+        let mut mvds = splot_core::tile::InlineVec::empty(MotionVector::ZERO);
         match self {
-            Self::Single(single) if single.mode == SINGLE_MODE_NEWMV => vec![single.mvd],
-            Self::Warp(warp) => warp.mvd.into_iter().collect(),
+            Self::Single(single) if single.mode == SINGLE_MODE_NEWMV => {
+                let _ = mvds.push(single.mvd);
+            }
+            Self::Warp(warp) => {
+                if let Some(mvd) = warp.mvd {
+                    let _ = mvds.push(mvd);
+                }
+            }
             Self::Compound(compound) if !compound.skip_mode => match compound.y_mode {
-                CompoundMode::NearNew => vec![compound.mvd[1]],
-                CompoundMode::NewNear | CompoundMode::JointNew => vec![compound.mvd[0]],
-                CompoundMode::NewNew => compound.mvd.to_vec(),
-                CompoundMode::NearNear | CompoundMode::GlobalGlobal => Vec::new(),
+                CompoundMode::NearNew => {
+                    let _ = mvds.push(compound.mvd[1]);
+                }
+                CompoundMode::NewNear | CompoundMode::JointNew => {
+                    let _ = mvds.push(compound.mvd[0]);
+                }
+                CompoundMode::NewNew => {
+                    let _ = mvds.push(compound.mvd[0]);
+                    let _ = mvds.push(compound.mvd[1]);
+                }
+                CompoundMode::NearNear | CompoundMode::GlobalGlobal => {}
             },
-            _ => Vec::new(),
+            _ => {}
         }
+        mvds
     }
 }
 

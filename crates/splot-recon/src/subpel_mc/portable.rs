@@ -10,12 +10,24 @@
 //! two-pass value. § 6 Table 6.3 admits only 8- and 10-bit samples, so a
 //! horizontal value fits `i16`.
 
-use super::block::{Block, Sink, Taps};
+use super::block::{self, Block, Sample, Sink, Taps};
 use super::{
     INTER_ROUND0, NUM_PHASES, NUM_TAPS, ReferencePlaneView, SCALE_SUBPEL_BITS, SUBPEL_FILTERS,
     SUBPEL_MASK, SubpelPredictParams, scaled_position,
 };
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
+use splot_core::simd::SimdBackend;
+
+pub(super) fn predict_staged<T: Sample>(
+    backend: SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+) {
+    let len = block::stage_needed(block);
+    block::with_stage(len, None, |stage| {
+        predict(backend, block, sink, stage);
+    });
+}
 
 /// Samples the kernels widen to `i16` lanes.
 pub(super) trait Lanes: crate::ReconSample {

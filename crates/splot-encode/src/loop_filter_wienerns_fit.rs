@@ -144,20 +144,27 @@ impl Search<'_> {
     }
 }
 
+type TapGroup = splot_core::tile::InlineVec<usize, 2>;
+
 /// The coefficients `wiener_ns_length` subset `subset` codes, grouped so that
 /// a group shares one value: pairs of luma taps of a chroma filter with
 /// `wiener_ns_uv_sym`, single coefficients otherwise.
-fn tap_groups(n: usize, chroma: bool, subset: usize, sym: bool) -> Vec<Vec<usize>> {
+fn tap_groups(n: usize, chroma: bool, subset: usize, sym: bool) -> Vec<TapGroup> {
     let mut groups = Vec::new();
     let mut j = 0;
     while j < n {
         if !wiener_ns_tap_present(chroma, subset, j) {
             j += 1;
         } else if sym && j >= CHROMA_SHORT && j + 1 < n {
-            groups.push(vec![j, j + 1]);
+            let mut group = TapGroup::default();
+            group.push(j);
+            group.push(j + 1);
+            groups.push(group);
             j += 2;
         } else {
-            groups.push(vec![j]);
+            let mut group = TapGroup::default();
+            group.push(j);
+            groups.push(group);
             j += 1;
         }
     }
@@ -182,7 +189,7 @@ fn group_b(stats: &WienerStats, g: &[usize]) -> f64 {
 
 /// The least-squares weights of `groups`, by a Cholesky factorization with
 /// a small ridge, or `None` for a singular system.
-fn solve(stats: &WienerStats, groups: &[Vec<usize>]) -> Option<Vec<f64>> {
+fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<Vec<f64>> {
     let n = groups.len();
     let trace: f64 = groups.iter().map(|g| group_a(stats, g, g)).sum();
     if n == 0 || trace <= 0.0 {
@@ -220,7 +227,7 @@ fn solve(stats: &WienerStats, groups: &[Vec<usize>]) -> Option<Vec<f64>> {
 
 /// Moves the value of one group by one step while that lowers the predicted
 /// squared error, within the coded ranges.
-fn refine(stats: &WienerStats, chroma: bool, groups: &[Vec<usize>], coeffs: &mut [i16]) {
+fn refine(stats: &WienerStats, chroma: bool, groups: &[TapGroup], coeffs: &mut [i16]) {
     for _ in 0..8 * coeffs.len() {
         let mut best = (0.0, 0, 0i16);
         for (index, group) in groups.iter().enumerate() {
@@ -324,7 +331,7 @@ fn class_of(subset: usize, sym: bool, coeffs: &[i16]) -> Result<WienerNsFrameFil
 
 /// A coded class whose coefficients are all `0`.
 fn zero_class(n: usize) -> Result<WienerNsFrameFilterClass> {
-    class_of(0, false, &vec![0; n])
+    class_of(0, false, &[0i16; 18][..n])
 }
 
 fn bank_of(classes: &[WienerNsFrameFilterClass]) -> Result<WienerNsFrameFilterBank> {
@@ -407,7 +414,8 @@ mod tests {
     fn chroma_groups_pair_the_luma_taps() {
         assert_eq!(tap_groups(CHROMA_COEFFS, true, 0, true).len(), 6);
         let sym = tap_groups(CHROMA_COEFFS, true, 1, true);
-        assert_eq!(sym[6..], [vec![6, 7], vec![8, 9]]);
+        assert_eq!(&*sym[6], &[6, 7]);
+        assert_eq!(&*sym[7], &[8, 9]);
         assert_eq!(tap_groups(CHROMA_COEFFS, true, 2, true).len(), 12);
         assert_eq!(tap_groups(CHROMA_COEFFS, true, 2, false).len(), 18);
     }

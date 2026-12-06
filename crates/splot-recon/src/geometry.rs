@@ -5,6 +5,14 @@
 
 use crate::{ReconError, Result};
 
+const fn check_positive(value: usize, field: &'static str) -> Result<usize> {
+    if value == 0 {
+        Err(ReconError::ZeroDimension { field })
+    } else {
+        Ok(value)
+    }
+}
+
 /// Positive two-dimensional plane size in samples.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PlaneSize {
@@ -25,16 +33,14 @@ impl PlaneSize {
     /// # Errors
     /// Returns [`ReconError::ZeroDimension`] if either dimension is zero.
     pub const fn new(width: usize, height: usize) -> Result<Self> {
-        if width == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "plane width",
-            });
-        }
-        if height == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "plane height",
-            });
-        }
+        let width = match check_positive(width, "plane width") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let height = match check_positive(height, "plane height") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
         Ok(Self { width, height })
     }
 
@@ -77,16 +83,14 @@ impl PlaneRect {
     /// # Errors
     /// Returns [`ReconError::ZeroDimension`] if width or height is zero.
     pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Result<Self> {
-        if width == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "visible width",
-            });
-        }
-        if height == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "visible height",
-            });
-        }
+        let width = match check_positive(width, "visible width") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let height = match check_positive(height, "visible height") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             x,
             y,

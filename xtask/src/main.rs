@@ -31,7 +31,6 @@ mod explain_registry;
 mod feature_status;
 mod fixtures;
 mod gen_tables;
-mod git_util;
 mod perf;
 mod reference_evidence;
 mod release_inputs;
@@ -45,7 +44,7 @@ use audit_scope::{AuditScopeFormat, AuditScopeOptions};
 use decoder_conformance_coverage::DecoderConformanceCoverageFormat;
 use decoder_support::DecoderSupportFormat;
 use feature_status::{CoverageFormat, StatusFormat};
-use git_util::{run_git, sha256_hex};
+use util::{run_git, sha256_hex};
 
 /// SPDX identifier line every tracked `.rs` file must begin with.
 const SPDX_LINE: &str = "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";

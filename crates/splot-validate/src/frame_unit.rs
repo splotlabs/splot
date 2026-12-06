@@ -49,12 +49,11 @@
 //! rather than re-deriving, so the two layers agree by construction (e.g. on
 //! `TIP, BRT, TIP` the BRT head splits the two TIPs into two units).
 
-use std::collections::BTreeMap;
-
 use splot_core::annexb::ObuEnvelope;
 use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 
+use crate::XLayerSet;
 use crate::diagnostic::{Diagnostic, ValidationReport};
 
 /// Per-OBU classification handed to the segmenter by the validator.
@@ -231,6 +230,16 @@ enum FlushKind {
     EndOfStream,
 }
 
+/// Per-extended-layer `(mlayer, tlayer)` unit slots, indexed by `mlayer` (`0..8`) and
+/// `tlayer` (`0..4`). `active_slots` tracks occupied slots as bit `mlayer * 4 + tlayer`
+/// so flushing and resetting iterate in ascending `(mlayer, tlayer)` order without
+/// reallocating or scanning empty slots.
+#[derive(Debug, Default)]
+struct XLayerUnits {
+    slots: [[Option<UnitState>; 4]; 8],
+    active_slots: u32,
+}
+
 /// Coded-frame-unit segmenter (AV2 § 7.3.3 / § 7.3.4 / § 7.3.5 / § 7.3.8.10).
 ///
 /// One instance lives in the validator context. It is fed every OBU in stream
@@ -240,14 +249,16 @@ enum FlushKind {
 /// triple, since § 7.3.3 / § 7.3.4 define a coded frame unit over that triple.
 #[derive(Debug, Default)]
 pub(crate) struct FrameUnitSegmenter {
-    layers: BTreeMap<(ExtendedLayerId, EmbeddedLayerId, TemporalLayerId), UnitState>,
+    layers: [Option<Box<XLayerUnits>>; 32],
+    active_xlayers: XLayerSet,
     /// Number of distinct coded frames opened for each `(xlayer, mlayer)` embedded layer in
     /// the current temporal unit, counted at each coded frame's first OBU. Each coded frame is
     /// its own unit (§ 7.3.3 / § 7.3.4), so completed units is this minus the open one (see
     /// [`Self::completed_units_for_embedded_layer`]). Keying by `(xlayer, mlayer)` makes it
     /// tlayer-agnostic, matching the § 7.3.8.10 scope (mirror line 880): a second coded frame
     /// at a different `obu_tlayer_id` counts as a later unit.
-    coded_frames_opened_for_embedded_layer: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), u32>,
+    coded_frames_opened_for_embedded_layer: [[u32; 8]; 32],
+    opened_xlayers: XLayerSet,
 }
 
 impl FrameUnitSegmenter {
@@ -257,8 +268,22 @@ impl FrameUnitSegmenter {
     /// before the reset; the eager structural checks have already fired.
     pub(crate) fn reset_temporal_unit(&mut self, report: &mut ValidationReport) {
         self.flush_open_units(FlushKind::TemporalUnitBoundary, report);
-        self.layers.clear();
-        self.coded_frames_opened_for_embedded_layer.clear();
+        for xlayer in self.active_xlayers.iter() {
+            if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
+                let mut mask = layer.active_slots;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    layer.slots[bit / 4][bit % 4] = None;
+                }
+                layer.active_slots = 0;
+            }
+        }
+        self.active_xlayers.clear();
+        for xlayer in self.opened_xlayers.iter() {
+            self.coded_frames_opened_for_embedded_layer[usize::from(xlayer.get())] = [0; 8];
+        }
+        self.opened_xlayers.clear();
     }
 
     /// Number of coded frame units this `(xlayer, mlayer)` embedded layer has completed in
@@ -271,11 +296,9 @@ impl FrameUnitSegmenter {
         xlayer: ExtendedLayerId,
         mlayer: EmbeddedLayerId,
     ) -> u32 {
-        self.coded_frames_opened_for_embedded_layer
-            .get(&(xlayer, mlayer))
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(1)
+        self.coded_frames_opened_for_embedded_layer[usize::from(xlayer.get())]
+            [usize::from(mlayer.get())]
+        .saturating_sub(1)
     }
 
     /// Flushes the final temporal unit's open units (AV2 § 7.3.2 end condition:
@@ -288,9 +311,19 @@ impl FrameUnitSegmenter {
     /// head-only unit (head OBUs with no coded frame) at the `kind`-appropriate
     /// severity.
     fn flush_open_units(&mut self, kind: FlushKind, report: &mut ValidationReport) {
-        for state in self.layers.values_mut() {
-            Self::resolve_unit(state, report);
-            Self::report_head_only_unit(state, kind, report);
+        for xlayer in self.active_xlayers.iter() {
+            let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() else {
+                continue;
+            };
+            let mut mask = layer.active_slots;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(state) = &mut layer.slots[bit / 4][bit % 4] {
+                    Self::resolve_unit(state, report);
+                    Self::report_head_only_unit(state, kind, report);
+                }
+            }
         }
     }
 
@@ -347,12 +380,13 @@ impl FrameUnitSegmenter {
         if obu.header.extended_layer_id.is_global() || matches!(role, SegRole::Padding) {
             return false;
         }
-        let key = (
-            obu.header.extended_layer_id,
-            obu.header.embedded_layer_id,
-            obu.header.temporal_layer_id,
-        );
-        let Some(state) = self.layers.get(&key) else {
+        let x = usize::from(obu.header.extended_layer_id.get());
+        let m = usize::from(obu.header.embedded_layer_id.get());
+        let t = usize::from(obu.header.temporal_layer_id.get());
+        let Some(state) = self.layers[x]
+            .as_deref()
+            .and_then(|layer| layer.slots[m][t].as_ref())
+        else {
             return true;
         };
         if Self::starts_new_unit(state, role, obu.header.obu_type) {
@@ -395,35 +429,28 @@ impl FrameUnitSegmenter {
             return None;
         }
 
-        let key = (
-            obu.header.extended_layer_id,
-            obu.header.embedded_layer_id,
-            obu.header.temporal_layer_id,
-        );
-        let embedded_key = (obu.header.extended_layer_id, obu.header.embedded_layer_id);
-        let coded_frames_opened_for_embedded_layer =
-            &mut self.coded_frames_opened_for_embedded_layer;
-        let state = self.layers.entry(key).or_insert_with(UnitState::new);
-
-        Self::observe_in_layer(
-            state,
-            embedded_key,
-            coded_frames_opened_for_embedded_layer,
-            obu,
-            role,
-            report,
-        )
+        let xlayer = obu.header.extended_layer_id;
+        let x = usize::from(xlayer.get());
+        let m = usize::from(obu.header.embedded_layer_id.get());
+        let t = usize::from(obu.header.temporal_layer_id.get());
+        self.active_xlayers.insert(xlayer);
+        let layer = self.layers[x].get_or_insert_default();
+        layer.active_slots |= 1u32 << (m * 4 + t);
+        let state = layer.slots[m][t].get_or_insert_with(UnitState::new);
+        let opened_count = &mut self.coded_frames_opened_for_embedded_layer[x][m];
+        let prev_opened = *opened_count;
+        let boundary = Self::observe_in_layer(state, opened_count, obu, role, report);
+        if *opened_count != prev_opened {
+            self.opened_xlayers.insert(xlayer);
+        }
+        boundary
     }
 
     /// Drives one layer-triple's state machine for a single OBU. Returns the
     /// frame-bearing OBU's [`FrameBoundary`] (`None` for a non-frame OBU).
     fn observe_in_layer(
         state: &mut UnitState,
-        embedded_key: (ExtendedLayerId, EmbeddedLayerId),
-        coded_frames_opened_for_embedded_layer: &mut BTreeMap<
-            (ExtendedLayerId, EmbeddedLayerId),
-            u32,
-        >,
+        opened_count: &mut u32,
         obu: &ObuEnvelope<'_>,
         role: SegRole,
         report: &mut ValidationReport,
@@ -449,13 +476,7 @@ impl FrameUnitSegmenter {
 
         match role {
             SegRole::ContentInterpretation => {
-                Self::observe_ci(
-                    state,
-                    embedded_key,
-                    coded_frames_opened_for_embedded_layer,
-                    obu,
-                    report,
-                );
+                Self::observe_ci(state, *opened_count, obu, report);
                 None
             }
             SegRole::MultiFrameHeader => {
@@ -481,8 +502,7 @@ impl FrameUnitSegmenter {
                 output,
             } => Some(Self::observe_tile_frame(
                 state,
-                embedded_key,
-                coded_frames_opened_for_embedded_layer,
+                opened_count,
                 is_first_tile_group,
                 output_class(output),
                 obu,
@@ -490,8 +510,7 @@ impl FrameUnitSegmenter {
             )),
             SegRole::SefFrame => Some(Self::observe_frame(
                 state,
-                embedded_key,
-                coded_frames_opened_for_embedded_layer,
+                opened_count,
                 output_class(type_decided_output(obu.header.obu_type)),
                 true,
                 false, // a SEF is a single-OBU coded frame, judged by the SEF rule
@@ -502,8 +521,7 @@ impl FrameUnitSegmenter {
             )),
             SegRole::TipFrame { output } => Some(Self::observe_frame(
                 state,
-                embedded_key,
-                coded_frames_opened_for_embedded_layer,
+                opened_count,
                 output_class(output),
                 false,
                 true,  // TIP frames carry no in-band coded-frame delimiter
@@ -514,8 +532,7 @@ impl FrameUnitSegmenter {
             )),
             SegRole::BridgeFrame { output } => Some(Self::observe_frame(
                 state,
-                embedded_key,
-                coded_frames_opened_for_embedded_layer,
+                opened_count,
                 output_class(output),
                 false,
                 true,             // OBU_BRIDGE_FRAME carries no in-band coded-frame delimiter
@@ -586,19 +603,12 @@ impl FrameUnitSegmenter {
     /// Observes a content-interpretation OBU (region 1; § 7.3.8.10 placement).
     fn observe_ci(
         unit: &mut UnitState,
-        embedded_key: (ExtendedLayerId, EmbeddedLayerId),
-        coded_frames_opened_for_embedded_layer: &BTreeMap<(ExtendedLayerId, EmbeddedLayerId), u32>,
+        opened_count: u32,
         obu: &ObuEnvelope<'_>,
         report: &mut ValidationReport,
     ) {
-        let completed = coded_frames_opened_for_embedded_layer
-            .get(&embedded_key)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(1);
-        let in_later_unit = completed > 0
-            || (unit.coded_frame.is_none()
-                && coded_frames_opened_for_embedded_layer.contains_key(&embedded_key));
+        let completed = opened_count.saturating_sub(1);
+        let in_later_unit = completed > 0 || (unit.coded_frame.is_none() && opened_count > 0);
         if in_later_unit {
             report.push(frame_unit_error(
                 "frame-unit/ci-not-in-first-frame-unit",
@@ -712,11 +722,7 @@ impl FrameUnitSegmenter {
     /// Observes a tile-group frame OBU (the coded frame; first-tile-group rule).
     fn observe_tile_frame(
         state: &mut UnitState,
-        embedded_key: (ExtendedLayerId, EmbeddedLayerId),
-        coded_frames_opened_for_embedded_layer: &mut BTreeMap<
-            (ExtendedLayerId, EmbeddedLayerId),
-            u32,
-        >,
+        opened_count: &mut u32,
         is_first_tile_group: Option<bool>,
         class: OutputClass,
         obu: &ObuEnvelope<'_>,
@@ -726,8 +732,7 @@ impl FrameUnitSegmenter {
         let delimiter_unreadable = !first_in_frame && is_first_tile_group.is_none();
         let boundary = Self::observe_frame(
             state,
-            embedded_key,
-            coded_frames_opened_for_embedded_layer,
+            opened_count,
             class,
             false,
             false, // tile-group OBUs carry the is_first_tile_group delimiter
@@ -767,11 +772,7 @@ impl FrameUnitSegmenter {
     #[expect(clippy::too_many_arguments)]
     fn observe_frame(
         state: &mut UnitState,
-        embedded_key: (ExtendedLayerId, EmbeddedLayerId),
-        coded_frames_opened_for_embedded_layer: &mut BTreeMap<
-            (ExtendedLayerId, EmbeddedLayerId),
-            u32,
-        >,
+        opened_count: &mut u32,
         class: OutputClass,
         is_sef: bool,
         is_no_delimiter_frame: bool,
@@ -791,10 +792,7 @@ impl FrameUnitSegmenter {
                 if !state.region_blind {
                     state.region = Region::CodedFrame;
                 }
-                let opened = coded_frames_opened_for_embedded_layer
-                    .entry(embedded_key)
-                    .or_insert(0);
-                *opened = opened.saturating_add(1);
+                *opened_count = opened_count.saturating_add(1);
                 FrameBoundary::OpensNewUnit
             }
             Some(mut frame) => {
@@ -920,6 +918,7 @@ fn frame_unit_error(
 mod tests {
     use super::*;
     use splot_core::obu::ObuHeader;
+    use splot_core::types::TemporalLayerId;
 
     /// A synthetic OBU envelope at (xlayer 0, mlayer 0, tlayer 0) for driving the
     /// segmenter directly. The payload is unused (the segmenter consumes the

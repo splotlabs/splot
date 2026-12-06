@@ -211,33 +211,48 @@ struct ActiveMsdo {
     msdo: MultistreamDecoderOperation,
     payload: Vec<u8>,
     key_fields: MsdoKeyFields,
-    ceilings: BTreeMap<u8, SubStreamCeiling>,
+    ceilings: [Option<SubStreamCeiling>; 32],
+    ceiling_mask: u32,
 }
 
 impl ActiveMsdo {
     fn from_validated(msdo: MultistreamDecoderOperation, payload: &[u8]) -> Self {
-        let mut ceilings: BTreeMap<u8, SubStreamCeiling> = BTreeMap::new();
+        let mut ceilings: [Option<SubStreamCeiling>; 32] = [None; 32];
+        let mut ceiling_mask = 0u32;
         for sub in msdo.sub_streams() {
             let entry = SubStreamCeiling {
                 profile: sub.sub_stream_max_profile,
                 level: sub.sub_stream_max_level,
                 tier: sub.sub_stream_max_tier,
             };
-            ceilings
-                .entry(sub.sub_xlayer_id)
-                .and_modify(|existing| {
-                    existing.profile = existing.profile.min(entry.profile);
-                    existing.level = existing.level.min(entry.level);
-                    existing.tier = existing.tier.min(entry.tier);
-                })
-                .or_insert(entry);
+            let idx = usize::from(sub.sub_xlayer_id);
+            if let Some(slot) = ceilings.get_mut(idx) {
+                ceiling_mask |= 1u32 << idx;
+                match slot {
+                    Some(existing) => {
+                        existing.profile = existing.profile.min(entry.profile);
+                        existing.level = existing.level.min(entry.level);
+                        existing.tier = existing.tier.min(entry.tier);
+                    }
+                    None => *slot = Some(entry),
+                }
+            }
         }
         Self {
             msdo,
             payload: payload.to_vec(),
             key_fields: MsdoKeyFields::from_msdo(&msdo),
             ceilings,
+            ceiling_mask,
         }
+    }
+
+    fn ceiling(&self, xlayer_id: u8) -> Option<SubStreamCeiling> {
+        self.ceilings.get(usize::from(xlayer_id)).copied().flatten()
+    }
+
+    fn contains_xlayer(&self, xlayer_id: u8) -> bool {
+        self.ceiling(xlayer_id).is_some()
     }
 }
 
@@ -248,7 +263,7 @@ pub(super) struct GlobalHlsState {
     atlases: super::atlas::ScopedAtlases,
     activated_global_lcrs: [Option<Arc<LcrGlobalInfo>>; 8],
     filtered_global_lcr_parent: Option<Arc<LcrGlobalInfo>>,
-    global_ops_counts: BTreeMap<u8, u8>,
+    global_ops_counts: [u8; 16],
     global_metadata: Vec<GlobalMetadataEntry>,
     active_msdo: Option<ActiveMsdo>,
     cmvs_start_tu_index: Option<u64>,
@@ -279,12 +294,10 @@ impl GlobalHlsState {
 
     fn record_ops(&mut self, ops: &OperatingPointSet) {
         if ops.reset_flag {
-            self.global_ops_counts.clear();
+            self.global_ops_counts = [0; 16];
         }
-        if ops.ops_cnt == 0 {
-            self.global_ops_counts.remove(&ops.ops_id);
-        } else {
-            self.global_ops_counts.insert(ops.ops_id, ops.ops_cnt);
+        if let Some(slot) = self.global_ops_counts.get_mut(usize::from(ops.ops_id)) {
+            *slot = ops.ops_cnt;
         }
     }
 
@@ -351,8 +364,10 @@ impl GlobalHlsState {
                 effects.apply_global_lcr(id as u8, info.xlayer_map);
             }
         }
-        for (&ops_id, &ops_cnt) in &self.global_ops_counts {
-            effects.apply_ops_entry(GLOBAL_XLAYER_ID, ops_id, ops_cnt);
+        for (ops_id, &ops_cnt) in self.global_ops_counts.iter().enumerate() {
+            if ops_cnt != 0 {
+                effects.apply_ops_entry(GLOBAL_XLAYER_ID, ops_id as u8, ops_cnt);
+            }
         }
         for entry in &self.global_metadata {
             if let Some((persistence_idc, item)) = &entry.item
@@ -386,7 +401,7 @@ impl GlobalHlsState {
 
     fn xlayer_declared_in_multistream(&self, xlayer: ExtendedLayerId) -> bool {
         if let Some(active) = &self.active_msdo {
-            return active.ceilings.contains_key(&xlayer.get());
+            return active.contains_xlayer(xlayer.get());
         }
         self.routed_global_lcrs()
             .any(|record| record.xlayer_map & (1 << xlayer.get()) != 0)
@@ -1038,7 +1053,7 @@ impl XLayerTable {
                 .global
                 .active_msdo
                 .as_ref()
-                .is_some_and(|msdo| !msdo.ceilings.contains_key(&xlayer_id))
+                .is_some_and(|msdo| !msdo.contains_xlayer(xlayer_id))
             {
                 continue;
             }
@@ -1186,7 +1201,7 @@ impl XLayerTable {
                         .global
                         .active_msdo
                         .as_ref()
-                        .is_some_and(|prev| prev.ceilings.keys().ne(next_active.ceilings.keys()))
+                        .is_some_and(|prev| prev.ceiling_mask != next_active.ceiling_mask)
                     {
                         self.global_lcr_group_change = Some(envelope.offset);
                     }
@@ -1577,7 +1592,7 @@ impl XLayerTable {
             .global
             .active_msdo
             .as_ref()
-            .is_some_and(|msdo| msdo.ceilings.contains_key(&xlayer.get()));
+            .is_some_and(|msdo| msdo.contains_xlayer(xlayer.get()));
         if let Some(atlas) = self
             .layer_atlases
             .get_mut(usize::from(xlayer.get()))
@@ -1669,7 +1684,7 @@ impl XLayerTable {
         }
 
         if let Some(active) = &self.global.active_msdo {
-            let Some(&ceiling) = active.ceilings.get(&xlayer.get()) else {
+            let Some(ceiling) = active.ceiling(xlayer.get()) else {
                 return Err(malformed(
                     offset,
                     "6.6",

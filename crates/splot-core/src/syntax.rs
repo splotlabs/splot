@@ -328,6 +328,12 @@ pub trait SyntaxObserver {
     /// Called when parsing fails, after all fields read before the error have
     /// been reported.
     fn on_error(&mut self, event: SyntaxErrorRef<'_>);
+
+    #[doc(hidden)]
+    #[inline]
+    fn is_noop(&self) -> bool {
+        false
+    }
 }
 
 impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
@@ -355,6 +361,15 @@ impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
     fn on_error(&mut self, event: SyntaxErrorRef<'_>) {
         (**self).on_error(event);
     }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "allows static observer branches to fold away in hot parsers"
+    )]
+    #[inline(always)]
+    fn is_noop(&self) -> bool {
+        (**self).is_noop()
+    }
 }
 
 /// Zero-sized observer that discards all events at zero runtime cost.
@@ -379,6 +394,15 @@ impl SyntaxObserver for NoopObserver {
 
     #[inline(always)]
     fn on_error(&mut self, _event: SyntaxErrorRef<'_>) {}
+
+    #[expect(
+        clippy::inline_always,
+        reason = "allows static observer branches to fold away in hot parsers"
+    )]
+    #[inline(always)]
+    fn is_noop(&self) -> bool {
+        true
+    }
 }
 
 /// Caller-configured bounds on recorded syntax output for hostile input.

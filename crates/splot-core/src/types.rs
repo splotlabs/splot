@@ -171,6 +171,7 @@ pub enum ObuType {
 impl ObuType {
     /// Maps a raw 5-bit `obu_type` value to an [`ObuType`], preserving reserved values.
     #[must_use]
+    #[inline]
     pub const fn from_raw(value: u8) -> Self {
         match value {
             0 => Self::Reserved0,
@@ -205,6 +206,7 @@ impl ObuType {
 
     /// Returns the raw `obu_type` value.
     #[must_use]
+    #[inline]
     pub const fn raw(self) -> u8 {
         match self {
             Self::Reserved0 => 0,
@@ -319,6 +321,7 @@ impl ObuType {
 
     /// `IsRegular` per AV2 v1.0.0 § 5.18.1 (`docs/spec/av2/1.0.0/05-syntax-structures.md`).
     #[must_use]
+    #[inline]
     pub const fn is_regular_frame(self) -> bool {
         matches!(
             self,

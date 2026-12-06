@@ -320,7 +320,7 @@ impl RuntimeReferenceBuffer {
     pub(crate) fn restrict_references_for_switch(
         &mut self,
         current_layer: EmbeddedLayerId,
-        presence: &splot_core::headers::sequence::MLayerPresenceMap,
+        presence: splot_core::headers::sequence::MLayerPresenceMap,
     ) -> Vec<usize> {
         let mut restricted = Vec::new();
         for (index, slot) in self.slots.iter_mut().enumerate() {

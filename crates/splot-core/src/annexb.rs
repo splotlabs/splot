@@ -16,7 +16,7 @@
 //! `num_bytes_in_obu - header_size_bytes` (AV2 § 5.2.1 `open_bitstream_unit`).
 
 use crate::error::{Error, Result};
-use crate::leb128::read_leb128;
+use crate::leb128::read_leb128_slice;
 use crate::obu::{
     ObuHeader, ParsedObu, PayloadStatus, dispatch_obu_payload, read_obu_header_from_slice,
 };
@@ -178,8 +178,7 @@ fn parse_one_obu(
     base_offset: ByteOffset,
 ) -> Result<(ObuEnvelope<'_>, usize)> {
     let prefix_offset = base_offset.saturating_add(cursor as u64);
-    let prefix = read_leb128(input, ByteOffset::new(cursor as u64))
-        .map_err(|error| rebase_leb128_error(error, base_offset))?;
+    let prefix = read_leb128_slice(input.get(cursor..).unwrap_or_default(), prefix_offset)?;
     let header_start = cursor.saturating_add(usize::from(prefix.bytes_read));
     let size = prefix.value;
 
@@ -222,20 +221,6 @@ fn parse_one_obu(
         payload,
     };
     Ok((envelope, obu_end))
-}
-
-fn rebase_leb128_error(error: Error, base_offset: ByteOffset) -> Error {
-    match error {
-        Error::UnexpectedEof { offset, needed } => Error::UnexpectedEof {
-            offset: base_offset.saturating_add(offset.get()),
-            needed,
-        },
-        Error::InvalidLeb128 { offset, message } => Error::InvalidLeb128 {
-            offset: base_offset.saturating_add(offset.get()),
-            message,
-        },
-        other => other,
-    }
 }
 
 #[cfg(test)]

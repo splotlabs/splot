@@ -80,36 +80,39 @@ impl FrameDecisions {
     pub(crate) fn write_superblock(
         &mut self,
         writer: &mut KeyFrameTileWriter,
-        (decision, qindex): (SuperblockDecision, Option<u32>),
+        entry: (SuperblockDecision, Option<u32>),
         coder: &mut impl ResidualCoder,
     ) -> core::result::Result<(), TileWriterError> {
-        writer.write_superblock(
-            &decision,
-            &mut Recording {
-                coder,
-                transforms: &mut self.transforms,
-                palette_maps: &mut self.palette_maps,
-            },
-        )?;
-        self.superblocks.push((decision, qindex));
-        Ok(())
+        self.record_superblock(writer, entry, coder, true)
     }
 
     /// [`Self::write_superblock`] through [`KeyFrameTileWriter::commit_superblock`].
     pub(crate) fn commit_superblock(
         &mut self,
         writer: &mut KeyFrameTileWriter,
-        (decision, qindex): (SuperblockDecision, Option<u32>),
+        entry: (SuperblockDecision, Option<u32>),
         coder: &mut impl ResidualCoder,
     ) -> core::result::Result<(), TileWriterError> {
-        writer.commit_superblock(
-            &decision,
-            &mut Recording {
-                coder,
-                transforms: &mut self.transforms,
-                palette_maps: &mut self.palette_maps,
-            },
-        )?;
+        self.record_superblock(writer, entry, coder, false)
+    }
+
+    fn record_superblock(
+        &mut self,
+        writer: &mut KeyFrameTileWriter,
+        (decision, qindex): (SuperblockDecision, Option<u32>),
+        coder: &mut impl ResidualCoder,
+        write: bool,
+    ) -> core::result::Result<(), TileWriterError> {
+        let mut recording = Recording {
+            coder,
+            transforms: &mut self.transforms,
+            palette_maps: &mut self.palette_maps,
+        };
+        if write {
+            writer.write_superblock(&decision, &mut recording)?;
+        } else {
+            writer.commit_superblock(&decision, &mut recording)?;
+        }
         self.superblocks.push((decision, qindex));
         Ok(())
     }
@@ -427,6 +430,9 @@ pub(crate) fn finish_frame(
             ccso_blocks: Vec::new(),
         });
     }
+    let luma = recon.coded_luma_size();
+    let (cdef_rows, cdef_cols) =
+        cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
     let search = Search {
         seq,
         header,
@@ -434,6 +440,7 @@ pub(crate) fn finish_frame(
         source,
         recorder: &recorder,
         recon: &recon,
+        cdef_zeros: vec![Some(0); cdef_rows * cdef_cols],
         lambda: Lambda::from_qindex(qindex, recon.bit_depth()).map_err(coding("lambda"))?,
         first_pass: &pass.core,
         start: &pass.start,
@@ -508,14 +515,7 @@ pub(crate) fn finish_frame(
     })
 }
 
-fn coding<E: std::error::Error + Send + Sync + 'static>(
-    stage: &'static str,
-) -> impl FnOnce(E) -> Error {
-    move |source| Error::Coding {
-        stage,
-        source: Box::new(source),
-    }
-}
+pub(super) use crate::error::coding;
 
 struct Search<'a> {
     seq: &'a SequenceHeader,
@@ -524,6 +524,7 @@ struct Search<'a> {
     source: &'a SourceFrame,
     recorder: &'a FilterRecorder,
     recon: &'a DecodedFrame<u16>,
+    cdef_zeros: Vec<Option<usize>>,
     lambda: Lambda,
     first_pass: &'a FrameHeaderCore,
     start: &'a FrameStart,
@@ -647,13 +648,12 @@ impl Search<'_> {
     ) -> Result<DecodedFrame<u16>> {
         self.cancel.check()?;
         let core = self.header(params)?;
-        let (rows, cols) = self.cdef_grid();
         apply_loop_filters(
             self.seq,
             &core,
             self.recorder,
             frame,
-            (&vec![Some(0); rows * cols], &[], None),
+            (&self.cdef_zeros, &[], None),
             lr_on,
         )
         .map_err(coding("loop filters"))
@@ -799,33 +799,30 @@ impl Search<'_> {
             .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
             .collect();
         let cost = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
-        let total = |sets: &[(usize, usize)]| {
-            let distortion: u64 = (0..units)
-                .map(|unit| sets.iter().map(|&set| cost(unit, set)).min().unwrap_or(0))
-                .sum();
-            RdCost {
-                distortion,
-                rate: cdef_rate(sets.len(), units),
-            }
-            .cost(self.lambda)
-        };
         let mut sets: Vec<(usize, usize)> = Vec::new();
+        let mut unit_best = vec![u64::MAX; units];
         let mut best_total = u128::MAX;
         while sets.len() < MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths)) {
-            let mut trial = sets.clone();
-            trial.push((0, 0));
+            let rate = cdef_rate(sets.len() + 1, units);
             let pick = pairs
                 .iter()
                 .filter(|pair| !sets.contains(pair))
                 .map(|&pair| {
-                    *trial.last_mut().unwrap_or(&mut (0, 0)) = pair;
-                    (total(&trial), pair)
+                    let distortion: u64 = unit_best
+                        .iter()
+                        .enumerate()
+                        .map(|(unit, &cur)| cur.min(cost(unit, pair)))
+                        .sum();
+                    (RdCost { distortion, rate }.cost(self.lambda), pair)
                 })
                 .min_by_key(|&(value, _)| value);
             match pick {
                 Some((value, pair)) if value < best_total => {
                     best_total = value;
                     sets.push(pair);
+                    for (unit, best) in unit_best.iter_mut().enumerate() {
+                        *best = (*best).min(cost(unit, pair));
+                    }
                 }
                 _ => break,
             }

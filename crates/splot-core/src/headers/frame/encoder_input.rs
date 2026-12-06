@@ -112,8 +112,8 @@ impl CoreSeqView {
                 seq_tile_info_present_flag: false,
                 allow_tile_info_change: false,
                 seq_tile_params: None,
-                seq_sb_col_starts: std::sync::Arc::from(Vec::new()),
-                seq_sb_row_starts: std::sync::Arc::from(Vec::new()),
+                seq_sb_col_starts: std::sync::Arc::from([]),
+                seq_sb_row_starts: std::sync::Arc::from([]),
                 seq_sb_size: SuperblockSize::Block128x128,
                 use_256x256_superblock: false,
                 use_128x128_superblock: true,
@@ -208,7 +208,7 @@ const FROZEN_TIER_BASE_Q_IDX: u8 = 255;
 /// to an `IntraHeaderComplete` core. `base_q_idx` must be nonzero (a zero value would make
 /// `CodedLossless == 1` and change the body's bit layout); callers enforce that.
 fn minimal_intra_clk_body_bytes(base_q_idx: u8) -> WriteResult<Vec<u8>> {
-    let mut writer = BitWriter::new();
+    let mut writer = BitWriter::with_capacity(8);
     writer.write_uvlc(0)?; // cur_mfh_id == 0 (direct reference, no MFH)
     writer.write_uvlc(0)?; // seq_header_id_in_frame_header == 0
     writer.write_bit(0)?; // allow_screen_content_tools (SCC == SELECT forces this; 0 => no force_integer_mv)
@@ -342,7 +342,7 @@ fn encode_minimal_intra_clk_tile_group_obu_impl(
     let (core, seq) = build_minimal_intra_clk_core_impl(base_q_idx)?;
     let structure = TileGroupStructure::single_tile_first_group();
     let framing = TileGroupFraming::single_tile(tile_data.len() as u64);
-    let mut writer = BitWriter::new();
+    let mut writer = BitWriter::with_capacity(tile_data.len() + 16);
     write_tile_group_obu(
         &mut writer,
         &core,
@@ -380,22 +380,26 @@ pub fn encode_minimal_intra_clk_annexb_obu(
     encode_minimal_intra_clk_annexb_obu_impl(FROZEN_TIER_BASE_Q_IDX, tile_data)
 }
 
-fn encode_minimal_intra_clk_annexb_obu_impl(
-    base_q_idx: u8,
-    tile_data: &[u8],
-) -> Result<Vec<u8>, MinimalIntraTileGroupError> {
-    let payload = encode_minimal_intra_clk_tile_group_obu_impl(base_q_idx, tile_data)?;
+fn wrap_no_ext_annexb_obu(obu_type: ObuType, payload: &[u8]) -> WriteResult<Vec<u8>> {
     let header = ObuHeader {
         has_header_extension: false,
-        obu_type: ObuType::ClosedLoopKey,
+        obu_type,
         temporal_layer_id: TemporalLayerId::from_bits(0),
         embedded_layer_id: EmbeddedLayerId::from_bits(0),
         extended_layer_id: ExtendedLayerId::from_bits(0),
         header_size_bytes: 1,
     };
-    let mut writer = BitWriter::new();
-    write_annexb_obu(&mut writer, &header, &payload)?;
+    let mut writer = BitWriter::with_capacity(payload.len() + 6);
+    write_annexb_obu(&mut writer, &header, payload)?;
     Ok(writer.into_bytes())
+}
+
+fn encode_minimal_intra_clk_annexb_obu_impl(
+    base_q_idx: u8,
+    tile_data: &[u8],
+) -> Result<Vec<u8>, MinimalIntraTileGroupError> {
+    let payload = encode_minimal_intra_clk_tile_group_obu_impl(base_q_idx, tile_data)?;
+    Ok(wrap_no_ext_annexb_obu(ObuType::ClosedLoopKey, &payload)?)
 }
 
 /// Serializes a standalone AV2 `OBU_TEMPORAL_DELIMITER` (§ 5.5) in Annex B framing (§ B.2,
@@ -420,7 +424,7 @@ pub fn encode_temporal_delimiter_obu() -> Result<Vec<u8>, WriteError> {
         extended_layer_id: GLOBAL_XLAYER_ID,
         header_size_bytes: 1,
     };
-    let mut writer = BitWriter::new();
+    let mut writer = BitWriter::with_capacity(4);
     write_annexb_obu(&mut writer, &header, &[])?;
     Ok(writer.into_bytes())
 }
@@ -496,17 +500,7 @@ fn minimal_intra_sequence_header_payload() -> Result<Vec<u8>, MinimalIntraSequen
 pub fn encode_minimal_intra_sequence_header_obu() -> Result<Vec<u8>, MinimalIntraSequenceHeaderError>
 {
     let payload = minimal_intra_sequence_header_payload()?;
-    let header = ObuHeader {
-        has_header_extension: false,
-        obu_type: ObuType::SequenceHeader,
-        temporal_layer_id: TemporalLayerId::from_bits(0),
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        extended_layer_id: ExtendedLayerId::from_bits(0),
-        header_size_bytes: 1,
-    };
-    let mut writer = BitWriter::new();
-    write_annexb_obu(&mut writer, &header, &payload)?;
-    Ok(writer.into_bytes())
+    Ok(wrap_no_ext_annexb_obu(ObuType::SequenceHeader, &payload)?)
 }
 
 /// Error assembling the canonical minimal-intra IVF temporal unit
@@ -550,7 +544,7 @@ pub fn encode_minimal_intra_clk_ivf_with_base_q_idx(
     let temporal_unit =
         encode_minimal_intra_clk_temporal_unit_with_base_q_idx(base_q_idx, tile_data)?;
 
-    let mut ivf = Vec::new();
+    let mut ivf = Vec::with_capacity(32 + 12 + temporal_unit.len());
     write_ivf_header(&mut ivf, &IvfHeader::new(*b"AV02", 64, 64, 30, 1, 1))?;
     write_ivf_frame(&mut ivf, 0, &temporal_unit)?;
     Ok(ivf)
@@ -631,7 +625,7 @@ pub fn encode_padding_obu_in_xlayer(
     if let Some(last) = body.last_mut() {
         *last = 0x80;
     }
-    let mut writer = BitWriter::new();
+    let mut writer = BitWriter::with_capacity(body.len() + 7);
     write_annexb_obu(&mut writer, &header, &body)?;
     Ok(writer.into_bytes())
 }

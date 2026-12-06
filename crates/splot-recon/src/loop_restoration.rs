@@ -14,8 +14,8 @@
 //! `RECON-LOOP-RESTORATION-SOURCE-READ`.
 
 #[cfg(test)]
-use crate::{DecodedFrameInfo, FrameRef, PlaneSize};
-use crate::{PlaneId, ReconError, ReconSample, Result};
+use crate::{DecodedFrameInfo, FrameRef, PlaneSize, ReconSample};
+use crate::{PlaneId, ReconError, Result};
 
 /// Source frame selected by AV2 § 7.20.2 for a loop-restoration sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,8 +67,9 @@ pub struct LoopRestorationSourceSample {
 }
 
 /// Resolved AV2 § 7.20.2 source sample plus the selected frame value.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LoopRestorationSourceSampleValue<T: ReconSample> {
+pub(crate) struct LoopRestorationSourceSampleValue<T: ReconSample> {
     /// Source sample coordinate and frame selection.
     pub sample: LoopRestorationSourceSample,
     /// Sample value read from the selected immutable frame view.

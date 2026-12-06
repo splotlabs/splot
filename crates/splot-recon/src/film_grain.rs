@@ -312,9 +312,11 @@ fn synthesize<S: Simd, T: ReconSample>(
         })
         .collect();
     let (min_value, max_luma, max_chroma) = output_ranges(grain, bit_depth);
-    let noise: Vec<Option<PlaneNoise>> = (0..num_planes)
-        .map(|plane| plane_noise(model, plane, bit_depth, max_luma, max_chroma))
-        .collect();
+    let noise: [Option<PlaneNoise>; 3] = core::array::from_fn(|plane| {
+        (plane < num_planes)
+            .then(|| plane_noise(model, plane, bit_depth, max_luma, max_chroma))
+            .flatten()
+    });
     for (plane, output) in outputs.iter_mut().enumerate() {
         if noise[plane].is_none() {
             for row in &sources[plane] {
@@ -322,7 +324,7 @@ fn synthesize<S: Simd, T: ReconSample>(
             }
         }
     }
-    if noise.iter().all(Option::is_none) {
+    if noise[..num_planes].iter().all(Option::is_none) {
         return Ok(outputs);
     }
 
@@ -352,8 +354,7 @@ fn synthesize<S: Simd, T: ReconSample>(
         index: vec![0; chroma_width],
         scale: vec![0; chroma_width],
     };
-    let active: [bool; 3] =
-        core::array::from_fn(|plane| noise.get(plane).is_some_and(Option::is_some));
+    let active: [bool; 3] = noise.each_ref().map(Option::is_some);
     for luma_num in 0..stripe_count(geometry.heights[0], luma_size) {
         let current = luma_num & 1;
         fill_stripe(
@@ -367,7 +368,7 @@ fn synthesize<S: Simd, T: ReconSample>(
             &templates,
             grain_range,
         );
-        for (plane, plane_noise) in noise.iter().enumerate() {
+        for (plane, plane_noise) in noise[..num_planes].iter().enumerate() {
             let Some(plane_noise) = plane_noise else {
                 continue;
             };
@@ -388,7 +389,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                     break;
                 }
                 let fresh = stripe_row_slice(
-                    &stripes[current].planes[plane],
+                    stripes[current].plane(plane),
                     stripe_width,
                     stripe_row,
                     plane_width,
@@ -396,7 +397,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                 let noise_row: &[i16] =
                     if model.overlap_flag && luma_num > 0 && stripe_row < blend_rows {
                         let old = stripe_row_slice(
-                            &stripes[current ^ 1].planes[plane],
+                            stripes[current ^ 1].plane(plane),
                             stripe_width,
                             stripe_row + (luma_size >> plane_sub_y),
                             plane_width,
@@ -1021,25 +1022,43 @@ fn init_scaling_lut(points: &[FilmGrainScalingPoint], lut: &mut [i32; SCALING_LU
 }
 
 /// One § 7.21.7.5 `noiseStripe`: per plane `(lumaSize + 2) >> subY` rows of
-/// `widths[plane]` samples.
+/// `widths[plane]` samples, stored contiguously in `samples`.
 struct Stripe {
-    planes: Vec<Vec<i16>>,
-    widths: Vec<usize>,
+    samples: Vec<i16>,
+    offsets: [usize; 4],
+    widths: [usize; 3],
+    plane_count: usize,
 }
 
 impl Stripe {
     fn new(plane_widths: &[usize], luma_size: usize, sub_x: usize, sub_y: usize) -> Self {
-        let mut planes = Vec::with_capacity(plane_widths.len());
-        let mut widths = Vec::with_capacity(plane_widths.len());
+        let mut offsets = [0; 4];
+        let mut widths = [0; 3];
+        let mut total = 0usize;
         for (plane, &width) in plane_widths.iter().enumerate() {
             let plane_sub_x = if plane > 0 { sub_x } else { 0 };
             let plane_sub_y = if plane > 0 { sub_y } else { 0 };
             let stripe_width = width + ((luma_size + 2) >> plane_sub_x) + 2;
             let stripe_height = (luma_size + 2) >> plane_sub_y;
-            widths.push(stripe_width);
-            planes.push(vec![0; stripe_width * stripe_height]);
+            widths[plane] = stripe_width;
+            offsets[plane] = total;
+            total += stripe_width * stripe_height;
+            offsets[plane + 1] = total;
         }
-        Self { planes, widths }
+        Self {
+            samples: vec![0; total],
+            offsets,
+            widths,
+            plane_count: plane_widths.len(),
+        }
+    }
+
+    fn plane(&self, plane: usize) -> &[i16] {
+        &self.samples[self.offsets[plane]..self.offsets[plane + 1]]
+    }
+
+    fn plane_mut(&mut self, plane: usize) -> &mut [i16] {
+        &mut self.samples[self.offsets[plane]..self.offsets[plane + 1]]
     }
 }
 
@@ -1076,7 +1095,7 @@ fn fill_stripe<S: Simd>(
         let _ = rng.get(1);
         let _ = rng.get(1);
         let _ = rng.get(1);
-        for plane in (0..stripe.planes.len()).filter(|&plane| active[plane]) {
+        for plane in (0..stripe.plane_count).filter(|&plane| active[plane]) {
             fill_stripe_plane(
                 simd,
                 stripe,
@@ -1148,7 +1167,7 @@ fn fill_stripe_plane<S: Simd>(
         },
         range: (grain_min as i16, grain_max as i16),
     };
-    let target = &mut stripe.planes[plane];
+    let target = stripe.plane_mut(plane);
     match block_width {
         34 => block.copy::<S, 34>(simd, target),
         18 => block.copy::<S, 18>(simd, target),

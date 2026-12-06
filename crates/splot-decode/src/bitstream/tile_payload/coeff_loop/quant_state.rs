@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `DECODE-COEFF-QUANT-STATE-WRITE`.
 
-use super::scan_walk::CoeffScanEntry;
+use super::CoeffScanEntry;
 
 const TCQ_STATES: usize = 8;
 pub(crate) const MAX_CONFORMING_QUANT_MAGNITUDE: u32 = 1 << 20;

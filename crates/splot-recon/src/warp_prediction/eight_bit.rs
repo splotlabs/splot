@@ -442,6 +442,11 @@ mod avx2 {
         )
     }
 
+    #[inline]
+    const fn shared_shear(shear: i32) -> bool {
+        7 * shear.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS
+    }
+
     /// Adjacent horizontal rows rounded to `InterRound0` and interleaved
     /// for the vertical tap pairs. Each column keeps the earlier row in
     /// its low word and the later row in its high word.
@@ -453,10 +458,11 @@ mod avx2 {
         [alpha, beta, ..]: [i32; 4],
         sx4: i32,
     ) -> [__m256i; 14] {
-        if 7 * alpha.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS {
-            return horizontal::<true>(t, window, alpha, beta, sx4);
+        if shared_shear(alpha) {
+            horizontal::<true>(t, window, alpha, beta, sx4)
+        } else {
+            horizontal::<false>(t, window, alpha, beta, sx4)
         }
-        horizontal::<false>(t, window, alpha, beta, sx4)
     }
 
     #[inline]
@@ -511,10 +517,11 @@ mod avx2 {
         sy4: i32,
         round1: u32,
     ) -> [__m256i; 8] {
-        if 7 * gamma.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS {
-            return vertical::<true>(pairs, gamma, delta, sy4, round1);
+        if shared_shear(gamma) {
+            vertical::<true>(pairs, gamma, delta, sy4, round1)
+        } else {
+            vertical::<false>(pairs, gamma, delta, sy4, round1)
         }
-        vertical::<false>(pairs, gamma, delta, sy4, round1)
     }
 
     #[inline]

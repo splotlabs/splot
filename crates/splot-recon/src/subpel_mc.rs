@@ -50,9 +50,9 @@ use block::Sink;
 #[cfg(test)]
 pub(crate) use cell::subpel_compound_cells;
 pub use cell::{CompoundCells, subpel_compound_cells_with};
+pub use copy::blend_compound_average_weighted_sample;
 #[cfg(test)]
-pub(crate) use copy::blend_compound_average_equal;
-pub use copy::{blend_compound_average_weighted, blend_compound_average_weighted_sample};
+pub(crate) use copy::{blend_compound_average_equal, blend_compound_average_weighted};
 #[cfg(test)]
 pub(crate) use fullpel_u8::subpel_predict_block_strided_into_u8;
 pub use fullpel_u8::{
@@ -473,10 +473,13 @@ impl<'a, T: ReconSample> ReferencePlaneView<'a, T> {
         Some((self.samples.get(row * self.stride..)?, self.stride))
     }
 
-    /// This view of eight-bit storage as `u8` samples.
-    pub(crate) fn as_u8(&self) -> Option<ReferencePlaneView<'a, u8>> {
+    #[inline]
+    fn cast_samples<U: ReconSample>(
+        &self,
+        samples: Option<&'a [U]>,
+    ) -> Option<ReferencePlaneView<'a, U>> {
         Some(ReferencePlaneView {
-            samples: T::u8_slice(self.samples)?,
+            samples: samples?,
             stride: self.stride,
             width: self.width,
             height: self.height,
@@ -484,15 +487,14 @@ impl<'a, T: ReconSample> ReferencePlaneView<'a, T> {
         })
     }
 
+    /// This view of eight-bit storage as `u8` samples.
+    pub(crate) fn as_u8(&self) -> Option<ReferencePlaneView<'a, u8>> {
+        self.cast_samples(T::u8_slice(self.samples))
+    }
+
     /// This view of 16-bit storage as `u16` samples.
     pub(crate) fn as_u16(&self) -> Option<ReferencePlaneView<'a, u16>> {
-        Some(ReferencePlaneView {
-            samples: T::u16_slice(self.samples)?,
-            stride: self.stride,
-            width: self.width,
-            height: self.height,
-            readable_rows: self.readable_rows,
-        })
+        self.cast_samples(T::u16_slice(self.samples))
     }
 
     /// Row `row` of the view, `width` samples, clamped like [`Self::sample`].
@@ -1143,28 +1145,27 @@ std::thread_local! {
         const { std::cell::Cell::new(Vec::new()) };
 }
 
+#[inline]
+pub(super) fn with_scratch_slot<T: Copy + Default, R>(
+    slot: &std::cell::Cell<Vec<T>>,
+    len: usize,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    let mut storage = slot.take();
+    if storage.len() < len {
+        storage.resize(len, T::default());
+    }
+    let result = f(&mut storage[..len]);
+    slot.set(storage);
+    result
+}
+
 pub(super) fn with_compound_pred0_narrow<R>(len: usize, f: impl FnOnce(&mut [i16]) -> R) -> R {
-    COMPOUND_PRED0_NARROW.with(|slot| {
-        let mut pred0 = slot.take();
-        if pred0.len() < len {
-            pred0.resize(len, 0);
-        }
-        let result = f(&mut pred0[..len]);
-        slot.set(pred0);
-        result
-    })
+    COMPOUND_PRED0_NARROW.with(|slot| with_scratch_slot(slot, len, f))
 }
 
 pub(super) fn with_compound_pred0<R>(len: usize, f: impl FnOnce(&mut [i32]) -> R) -> R {
-    COMPOUND_PRED0.with(|slot| {
-        let mut pred0 = slot.take();
-        if pred0.len() < len {
-            pred0.resize(len, 0);
-        }
-        let result = f(&mut pred0[..len]);
-        slot.set(pred0);
-        result
-    })
+    COMPOUND_PRED0.with(|slot| with_scratch_slot(slot, len, f))
 }
 
 /// The COMPOUND_AVERAGE, clipped to `bit_depth`, of one unscaled

@@ -373,6 +373,23 @@ pub(crate) fn validate_output_shape(
     Ok(required)
 }
 
+pub(crate) fn fill_dc_rect_into<T: ReconSample>(
+    size: IntraRectBlockSize,
+    output: &mut [T],
+    stride_samples: usize,
+    compute_sample: impl FnOnce() -> Result<T>,
+) -> Result<()> {
+    let required = validate_output_shape(
+        size,
+        output.len(),
+        stride_samples,
+        "intra prediction output buffer length",
+    )?;
+    let sample = compute_sample()?;
+    fill_validated_output_shape(size, output, stride_samples, required, sample);
+    Ok(())
+}
+
 pub(crate) fn fill_validated_output_shape<T: ReconSample>(
     size: IntraRectBlockSize,
     output: &mut [T],

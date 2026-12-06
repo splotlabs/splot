@@ -19,7 +19,7 @@ use crate::bitstream::stream_plan::{
     ActiveLayerFilter, CandidateScan, DecodeSourceIssue, is_tile_group_continuation,
 };
 use crate::error::{DecodeError, Result};
-use crate::support::capability::missing_capability_message;
+use crate::support::missing_capability_message;
 use crate::{DecodeLimits, DecodeOptions, DecodePlannedObu};
 
 type OnSkippedTuFn<'a> = dyn FnMut(&UnitBytes, &[ObuEnvelope<'_>], bool, bool) -> Result<()> + 'a;

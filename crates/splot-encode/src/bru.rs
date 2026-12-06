@@ -209,8 +209,8 @@ pub(crate) fn plan_bru_frame(
     } else {
         u64::from(qindex >= 64) << shift
     };
-    let sub_x = usize::from(matches!(chroma, PixelFormat::Yuv420 | PixelFormat::Yuv422));
-    let sub_y = usize::from(matches!(chroma, PixelFormat::Yuv420));
+    let sub_x = usize::from(chroma.subsampling_x());
+    let sub_y = usize::from(chroma.subsampling_y());
 
     let total = sb_rows * sb_cols;
     let mut active = vec![false; total];

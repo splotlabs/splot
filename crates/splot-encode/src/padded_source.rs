@@ -15,7 +15,7 @@ use splot_recon::{PixelFormat, PlaneSize};
 pub(crate) struct PaddedSource {
     planes: [Vec<u16>; 3],
     strides: [usize; 3],
-    visible: Vec<PlaneSize>,
+    visible: [Option<PlaneSize>; 3],
 }
 
 impl PaddedSource {
@@ -56,7 +56,7 @@ impl PaddedSource {
         Self {
             planes,
             strides,
-            visible: sizes.to_vec(),
+            visible: core::array::from_fn(|p| sizes.get(p).copied()),
         }
     }
 
@@ -79,8 +79,7 @@ impl PaddedSource {
 
     /// The visible luma width and height.
     pub(crate) fn visible_luma(&self) -> core::result::Result<(usize, usize), TileWriterError> {
-        self.visible
-            .first()
+        self.visible[0]
             .map(|size| (size.width(), size.height()))
             .ok_or(TileWriterError::Unsupported("plane index"))
     }
@@ -114,6 +113,8 @@ impl PaddedSource {
         let size = self
             .visible
             .get(tx.plane)
+            .copied()
+            .flatten()
             .ok_or(TileWriterError::Unsupported("plane index"))?;
         let visible_w = w.min(size.width().saturating_sub(tx.x));
         let visible_h = h.min(size.height().saturating_sub(tx.y));
@@ -155,6 +156,8 @@ impl PaddedSource {
         let size = self
             .visible
             .get(tx.plane)
+            .copied()
+            .flatten()
             .ok_or(TileWriterError::Unsupported("plane index"))?;
         if tx.x + w > size.width() || tx.y + h > size.height() {
             return Ok(0);

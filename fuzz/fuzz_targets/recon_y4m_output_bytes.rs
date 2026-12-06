@@ -4,7 +4,10 @@
 
 #[path = "../support/output.rs"]
 mod output;
+#[path = "../support/recon.rs"]
+mod recon_support;
 use output::FailAfterBytes;
+use recon_support::{FuzzInput, sample_from_input};
 
 use libfuzzer_sys::fuzz_target;
 use splot_recon::{
@@ -215,18 +218,6 @@ fn plane_from_input<T: ReconSample>(
     Plane::from_vec(storage, stride_samples, visible_rect, samples).ok()
 }
 
-fn sample_from_input<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitDepth) -> Option<T> {
-    let value = match bit_depth {
-        BitDepth::Eight => u16::from(input.byte()),
-        BitDepth::Ten => {
-            let high = u16::from(input.byte());
-            let low = u16::from(input.byte() & 0b0000_0011);
-            ((high << 2) | low) & bit_depth.max_sample()
-        }
-    };
-    T::try_from_u16(value).ok()
-}
-
 fn frame_rate_from_input(input: &mut FuzzInput<'_>) -> Option<Y4mFrameRate> {
     let numerator = 1 + u32::from(input.byte());
     let denominator = 1 + u32::from(input.byte());
@@ -239,21 +230,5 @@ const fn alternate_pixel_format(pixel_format: PixelFormat) -> PixelFormat {
         PixelFormat::Yuv420 => PixelFormat::Monochrome,
         PixelFormat::Yuv422 => PixelFormat::Yuv444,
         PixelFormat::Yuv444 => PixelFormat::Yuv422,
-    }
-}
-
-struct FuzzInput<'a> {
-    bytes: std::slice::Iter<'a, u8>,
-}
-
-impl<'a> FuzzInput<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes: bytes.iter(),
-        }
-    }
-
-    fn byte(&mut self) -> u8 {
-        self.bytes.next().copied().unwrap_or(0)
     }
 }

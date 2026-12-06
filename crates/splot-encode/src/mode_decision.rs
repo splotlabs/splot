@@ -28,7 +28,9 @@ use crate::kernels::{BlockDims, kernels};
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
-use crate::rd::partition::{PartitionSearch, first_pass_levels, search_guided};
+use crate::rd::partition::{
+    PartitionMemo, PartitionSearch, first_pass_levels, search_guided_with_memo,
+};
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{
@@ -123,6 +125,17 @@ const LUMA: Range<usize> = 0..1;
 const CHROMA: Range<usize> = 1..3;
 const ALL: Range<usize> = 0..3;
 
+/// Per-superblock scratch buffers reused across [`TrialCoder`] runs in a tile.
+#[derive(Default)]
+pub(crate) struct TrialScratch {
+    luma: HashMap<u64, Partition>,
+    compound: compound_search::CompoundScratch,
+    scored: Vec<(InterPrediction, u64, Bits)>,
+    samples: Vec<u16>,
+    leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
+    memo: PartitionMemo<PartitionNode>,
+}
+
 /// Codes partition and leaf trials into the facade of one superblock search.
 pub(crate) struct TrialCoder<'a, 'b> {
     syntax: &'a mut IntraTileSyntax,
@@ -151,6 +164,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
 }
 
 impl<'a, 'b> TrialCoder<'a, 'b> {
+    #[cfg(test)]
     pub(crate) fn new(
         syntax: &'a mut IntraTileSyntax,
         coder: &'a mut SourceResidualCoder<'b>,
@@ -158,19 +172,48 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         lambda: Lambda,
         motion: Option<&'a MotionSearch>,
     ) -> Self {
+        Self::with_scratch(
+            syntax,
+            coder,
+            preset,
+            lambda,
+            motion,
+            TrialScratch::default(),
+        )
+    }
+
+    fn with_scratch(
+        syntax: &'a mut IntraTileSyntax,
+        coder: &'a mut SourceResidualCoder<'b>,
+        preset: &'a PresetParams,
+        lambda: Lambda,
+        motion: Option<&'a MotionSearch>,
+        scratch: TrialScratch,
+    ) -> Self {
         Self {
             syntax,
             coder,
             preset,
             lambda,
             motion,
-            luma: HashMap::new(),
-            compound: compound_search::CompoundScratch::default(),
-            scored: Vec::new(),
-            samples: Vec::new(),
+            luma: scratch.luma,
+            compound: scratch.compound,
+            scored: scratch.scored,
+            samples: scratch.samples,
             reference_intra: None,
             coded: true,
-            leaves: HashMap::new(),
+            leaves: scratch.leaves,
+        }
+    }
+
+    fn into_scratch(self) -> TrialScratch {
+        TrialScratch {
+            luma: self.luma,
+            compound: self.compound,
+            scored: self.scored,
+            samples: self.samples,
+            leaves: self.leaves,
+            memo: PartitionMemo::default(),
         }
     }
 
@@ -262,21 +305,26 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             y_mode,
             ..IntraModes::DC
         });
-        let mut ranked = Vec::new();
+        let mut ranked = Vec::with_capacity(INTRA_MODES.len());
         self.rank(leaf, base, LUMA, &mut ranked)?;
-        let deltas: Vec<IntraModes> = self
-            .shortlist(ranked.clone())
-            .into_iter()
-            .filter(|choice| choice.modes.y_mode.is_directional())
-            .flat_map(|choice| {
-                (-MAX_ANGLE_DELTA..=MAX_ANGLE_DELTA)
-                    .filter(|&delta| delta != 0)
-                    .map(move |angle_delta| IntraModes {
-                        angle_delta,
-                        ..choice.modes
-                    })
-            })
-            .collect();
+        ranked.sort_by_key(|&(satd, _)| satd);
+        let budget = usize::from(self.preset.intra_modes.at(self.coder.context).max(1));
+        let mut directional = [IntraModes::DC; INTRA_MODES.len()];
+        let mut dir_len = 0;
+        for &(_, modes) in ranked.iter().take(budget) {
+            if modes.y_mode.is_directional() {
+                directional[dir_len] = modes;
+                dir_len += 1;
+            }
+        }
+        let deltas = directional[..dir_len].iter().copied().flat_map(|modes| {
+            (-MAX_ANGLE_DELTA..=MAX_ANGLE_DELTA)
+                .filter(|&delta| delta != 0)
+                .map(move |angle_delta| IntraModes {
+                    angle_delta,
+                    ..modes
+                })
+        });
         self.rank(leaf, deltas, LUMA, &mut ranked)?;
         let angular = self.preset.dip.then(|| {
             ranked
@@ -291,21 +339,24 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         }
         if self.preset.mrl_trials > 0 {
             let blend = leaf.dimensions()? != (4, 4); // § 7.13.2.7 `not4x4`
-            let lines: Vec<IntraModes> = shortlist
-                .iter()
-                .filter(|choice| choice.modes.y_mode.is_directional())
-                .take(MRL_MODES)
-                .flat_map(|choice| {
-                    MRL_LINES
-                        .into_iter()
-                        .filter(move |mrl| blend || !mrl.secondary)
-                        .map(move |mrl| IntraModes {
-                            mrl,
-                            ..choice.modes
-                        })
-                })
-                .collect();
-            let mut ranked = Vec::new();
+            let mut dir = [IntraModes::DC; MRL_MODES];
+            let mut dir_len = 0;
+            for choice in &shortlist {
+                if choice.modes.y_mode.is_directional() {
+                    dir[dir_len] = choice.modes;
+                    dir_len += 1;
+                    if dir_len == MRL_MODES {
+                        break;
+                    }
+                }
+            }
+            let lines = dir[..dir_len].iter().copied().flat_map(|modes| {
+                MRL_LINES
+                    .into_iter()
+                    .filter(move |mrl| blend || !mrl.secondary)
+                    .map(move |mrl| IntraModes { mrl, ..modes })
+            });
+            let mut ranked = Vec::with_capacity(dir_len * MRL_LINES.len());
             self.rank(leaf, lines, LUMA, &mut ranked)?;
             ranked.sort_by_key(|&(satd, _)| satd);
             ranked.truncate(usize::from(self.preset.mrl_trials));
@@ -325,15 +376,14 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         if !self.syntax.dip_allowed(leaf, IntraModes::DC) {
             return Ok(Vec::new());
         }
-        let candidates: Vec<IntraModes> = (0..self.syntax.dip_modes()?)
-            .flat_map(|mode| {
-                [false, true].map(|transpose| IntraModes {
-                    dip: Some(Dip { mode, transpose }),
-                    ..IntraModes::DC
-                })
+        let modes = self.syntax.dip_modes()?;
+        let candidates = (0..modes).flat_map(|mode| {
+            [false, true].map(|transpose| IntraModes {
+                dip: Some(Dip { mode, transpose }),
+                ..IntraModes::DC
             })
-            .collect();
-        let mut ranked = Vec::new();
+        });
+        let mut ranked = Vec::with_capacity(usize::from(modes) * 2);
         self.rank(leaf, candidates, LUMA, &mut ranked)?;
         ranked.sort_by_key(|&(satd, _)| satd);
         let trials = usize::from(self.preset.dip_trials.max(1));
@@ -546,6 +596,7 @@ impl TrialCoder<'_, '_> {
             .collect::<core::result::Result<Vec<_>, _>>()?;
         let searches = self.newmv_references(leaf, &all_mvs)?;
         let bru_ref = self.syntax.bru_ref();
+        let mut seeds = Vec::new();
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
             if bru_ref == Some(ref_frame) {
                 searched.push(None);
@@ -563,7 +614,7 @@ impl TrialCoder<'_, '_> {
                 bawp: None,
             };
             push(mvs.global, mode(InterMode::Global, 0));
-            let mut seeds = Vec::new();
+            seeds.clear();
             for (drl, &mv) in mvs.near.iter().enumerate() {
                 seeds.push(mv);
                 push(mv, mode(InterMode::Near, drl));
@@ -571,7 +622,7 @@ impl TrialCoder<'_, '_> {
             let Some(motion) = self.motion else {
                 continue;
             };
-            if !searches.get(ref_frame).copied().unwrap_or(true) {
+            if ref_frame < 16 && (searches >> ref_frame) & 1 == 0 {
                 searched.push(None);
                 continue;
             }
@@ -649,16 +700,17 @@ impl TrialCoder<'_, '_> {
         if let (Some(motion), Some(base), true) =
             (self.motion, interintra_base, self.preset.interintra)
         {
-            let interintra: Vec<_> = self
-                .interintra_choice(leaf, motion, base)?
-                .into_iter()
-                .map(|modes| LeafChoice::inter(InterPrediction::Single(modes)))
-                .collect();
+            let interintra = self.interintra_choice(leaf, motion, base)?;
             #[cfg(test)]
-            if let (Some(&choice), true) = (interintra.first(), FORCE_INTERINTRA.get()) {
-                return Ok(vec![choice]);
+            if let (Some(modes), true) = (interintra[0], FORCE_INTERINTRA.get()) {
+                return Ok(vec![LeafChoice::inter(InterPrediction::Single(modes))]);
             }
-            choices.extend(interintra);
+            choices.extend(
+                interintra
+                    .into_iter()
+                    .flatten()
+                    .map(|modes| LeafChoice::inter(InterPrediction::Single(modes))),
+            );
         }
         if let (Some(motion), true) = (self.motion, self.preset.bawp) {
             let mut bases: Vec<InterModes> = interintra_base.into_iter().collect();
@@ -678,6 +730,7 @@ impl TrialCoder<'_, '_> {
                 choices.extend(
                     found
                         .into_iter()
+                        .flatten()
                         .map(|modes| LeafChoice::inter(InterPrediction::Single(modes))),
                 );
             }
@@ -698,7 +751,7 @@ impl TrialCoder<'_, '_> {
             choices.extend(warps.into_iter().map(|(_, warp)| LeafChoice::inter(warp)));
             if let (Some(base), true) = (candidate, self.preset.warp_interintra > 0) {
                 let found = self.warp_interintra_choice(leaf, motion, base)?;
-                choices.extend(found.into_iter().map(LeafChoice::inter));
+                choices.extend(found.into_iter().flatten().map(LeafChoice::inter));
             }
         }
         if self.preset.compound_candidates > 0 && self.syntax.skip_mode_allowed(leaf) {
@@ -918,13 +971,14 @@ impl TrialCoder<'_, '_> {
         let Some(motion) = self.motion else {
             return Ok(());
         };
-        let refs = match *prediction {
-            InterPrediction::Single(modes) => vec![modes.ref_frame],
-            InterPrediction::Compound(modes) => vec![modes.refs.0, modes.refs.1],
+        let (refs, list_len) = match *prediction {
+            InterPrediction::Single(modes) => ([modes.ref_frame, 0], 1),
+            InterPrediction::Compound(modes) => ([modes.refs.0, modes.refs.1], 2),
             InterPrediction::SkipMode { .. } | InterPrediction::Warp(_) => return Ok(()),
         };
         let mvs = self.syntax.inter_mvs(leaf, *prediction)?;
-        let lists: Vec<_> = refs.into_iter().zip(mvs).collect();
+        let lists_buf = [(refs[0], mvs[0]), (refs[1], mvs[1])];
+        let lists = &lists_buf[..list_len];
         let full_pel = lists
             .iter()
             .all(|(_, mv)| mv.row % FULL_PEL == 0 && mv.col % FULL_PEL == 0);
@@ -941,7 +995,7 @@ impl TrialCoder<'_, '_> {
             let satd = if full_pel {
                 0
             } else {
-                motion.prediction_satd(self.syntax, &lists, filter, leaf_rect(leaf)?)?
+                motion.prediction_satd(self.syntax, lists, filter, leaf_rect(leaf)?)?
             };
             let cost = satd + motion.bits_cost(sink.bits);
             if best.is_none_or(|(best_cost, _)| cost < best_cost) {
@@ -1055,24 +1109,66 @@ impl TrialCoder<'_, '_> {
         self.best(leaf, vec![choice, large], ALL, start)
     }
 
+    /// Luma SATD of compound candidate `trial` with derived vectors `mvs`
+    /// (the decoder's prediction with `preset.implicit_mask` or `REFINE_ALL`
+    /// optical flow; the plain average otherwise).
+    fn compound_candidate_satd(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        trial: CompoundModes,
+        mvs: [MotionVector; 2],
+    ) -> Result<Option<u64>> {
+        let refined = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
+            && codable(
+                self.syntax
+                    .compound_refinements(leaf, trial)
+                    .map_err(Into::into),
+            )?
+            .is_some_and(|(.., refined)| refined);
+        #[cfg(test)]
+        RANKED_REFINED.set({
+            let global = trial.mode == CompoundMode::GlobalGlobal;
+            let [yes, no, global_yes] = RANKED_REFINED.get();
+            [
+                yes + usize::from(refined),
+                no + usize::from(!refined),
+                global_yes + usize::from(refined && global),
+            ]
+        });
+        if self.preset.implicit_mask || refined {
+            let prediction = InterPrediction::Compound(trial);
+            Ok(self.luma_score(leaf, prediction)?.map(|(satd, _)| satd))
+        } else {
+            Ok(Some(motion.prediction_satd(
+                self.syntax,
+                &[(trial.refs.0, mvs[0]), (trial.refs.1, mvs[1])],
+                InterpolationFilter::EightTap,
+                leaf_rect(leaf)?,
+            )?))
+        }
+    }
+
     /// The `preset.compound_candidates` compound predictions of `leaf` with
     /// the lowest luma SATD (of the decoder's prediction with
     /// `preset.implicit_mask`, whose `COMPOUND_AVERAGE` blends with the
     /// implicit mask, § 7.13.3.14; of the plain average otherwise) plus the
     /// exact rate of their mode and difference
     /// syntax, DRL indices included (priced for the [`PRICED_COMPOUND_SHARE`]
-    /// times as many lowest-SATD ones; a candidate with the references and
-    /// vectors of an earlier one is dropped, which measured better than
-    /// keeping the cheapest), over the reference pairs of the first
-    /// `preset.compound_refs` references (the § 7.7 map ranks the closest
-    /// first). Each pair tries `NEAR_NEARMV` over the DRL indices, and a pair
-    /// of distinct references also `GLOBAL_GLOBALMV` and the `NEWMV` modes,
-    /// `JOINT_NEWMV` with each of the first `preset.jmvd_scales`
-    /// `jmvd_scale_mode` values, whose lists take the single-reference search
-    /// results `searched` (one per reference, `None` where the reference
-    /// searched no `NEWMV`). With `preset.same_ref_modes` a same-reference
-    /// pair also tries `NEAR_NEWMV` over the list-0 DRL indices and
-    /// `NEW_NEWMV` with [`Self::same_ref_partner`] (§ 5.20.7.6
+    /// times as many lowest-SATD ones; when `jmvd_scales > 1` or
+    /// `same_ref_modes` is enabled, deduplication and shortlist ranking use
+    /// exact mode rate so cheaper codings replace pricier ones at identical
+    /// vectors and high-rate modes cannot evict low-rate modes), over the
+    /// reference pairs of the first `preset.compound_refs` references (the
+    /// § 7.7 map ranks the closest first). Each pair tries `NEAR_NEARMV` over
+    /// the DRL indices, and a pair of distinct references also
+    /// `GLOBAL_GLOBALMV` and the `NEWMV` modes, `JOINT_NEWMV` with each of
+    /// the first `preset.jmvd_scales` `jmvd_scale_mode` values (locally
+    /// refined when `jmvd_scales > 1`), whose lists take the single-reference
+    /// search results `searched` (one per reference, `None` where the
+    /// reference searched no `NEWMV`). With `preset.same_ref_modes` a
+    /// same-reference pair also tries `NEAR_NEWMV` over the list-0 DRL
+    /// indices and `NEW_NEWMV` with [`Self::same_ref_partner`] (§ 5.20.7.6
     /// `compound_mode_same_refs`); its `GLOBAL_GLOBALMV` predicts the samples
     /// of `GLOBALMV` at a higher rate, so it is not tried. With
     /// `preset.compound_local_warp` each kept `NEW_NEWMV` also enters with
@@ -1090,7 +1186,9 @@ impl TrialCoder<'_, '_> {
         {
             return Ok(Vec::new());
         }
+        let rate_aware = self.preset.jmvd_scales > 1 || self.preset.same_ref_modes;
         let mut ranked: Vec<(u64, [MotionVector; 2], CompoundModes)> = Vec::new();
+        let mut ranked_rates: Vec<(u64, Bits)> = Vec::new();
         let bru_ref = self.syntax.bru_ref();
         for refs in self.syntax.compound_pairs() {
             if refs.1 >= usize::from(self.preset.compound_refs)
@@ -1132,11 +1230,21 @@ impl TrialCoder<'_, '_> {
                     ] {
                         trials.push(modes(mode, [0; 2], [first, second]));
                     }
-                    for jmvd_scale_mode in 0..self.preset.jmvd_scales {
-                        trials.push(CompoundModes {
-                            jmvd_scale_mode,
-                            ..modes(CompoundMode::JointNew, [0; 2], [first, second])
-                        });
+                    if self.preset.jmvd_scales > 1 {
+                        self.push_refined_joint_new(
+                            leaf,
+                            motion,
+                            refs,
+                            [first, second],
+                            &mut trials,
+                        )?;
+                    } else {
+                        for jmvd_scale_mode in 0..self.preset.jmvd_scales {
+                            trials.push(CompoundModes {
+                                jmvd_scale_mode,
+                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
+                            });
+                        }
                     }
                 }
             } else if let (true, Some(&Some(first))) = (self.preset.same_ref_modes, found.0) {
@@ -1148,7 +1256,23 @@ impl TrialCoder<'_, '_> {
                 }
             }
             if self.preset.compound_amvd && self.syntax.adaptive_mvd() {
-                let amvd = self.compound_amvd_trials(leaf, &trials)?;
+                let mut amvd_input = trials.clone();
+                if refs.0 != refs.1
+                    && self.preset.jmvd_scales > 1
+                    && let (Some(&Some(first)), Some(&Some(second))) = found
+                {
+                    for jmvd_scale_mode in 0..self.preset.jmvd_scales.min(JMVD_AMVD_SCALE_MODES) {
+                        if !amvd_input.iter().any(|t| {
+                            t.mode == CompoundMode::JointNew && t.jmvd_scale_mode == jmvd_scale_mode
+                        }) {
+                            amvd_input.push(CompoundModes {
+                                jmvd_scale_mode,
+                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
+                            });
+                        }
+                    }
+                }
+                let amvd = self.compound_amvd_trials(leaf, &amvd_input)?;
                 trials.extend(amvd);
             }
             derived.extend(trials.into_iter().map(|trial| (trial, None)));
@@ -1182,54 +1306,39 @@ impl TrialCoder<'_, '_> {
                 if trial.mode == CompoundMode::GlobalGlobal && FORCE_GLOBAL_GLOBAL.get() {
                     return Ok(vec![LeafChoice::inter(InterPrediction::Compound(trial))]);
                 }
+                if rate_aware {
+                    self.rank_compound_rate_aware(
+                        leaf,
+                        motion,
+                        trial,
+                        mvs,
+                        &mut ranked,
+                        &mut ranked_rates,
+                    )?;
+                    continue;
+                }
                 if ranked.iter().any(|(_, seen, other)| {
                     *seen == mvs && other.refs == refs && other.amvd == trial.amvd
                 }) {
                     continue;
                 }
-                let refined = self.coder.opfl_refine_type == crate::gop::REFINE_ALL
-                    && codable(
-                        self.syntax
-                            .compound_refinements(leaf, trial)
-                            .map_err(Into::into),
-                    )?
-                    .is_some_and(|(.., refined)| refined);
-                #[cfg(test)]
-                RANKED_REFINED.set({
-                    let global = trial.mode == CompoundMode::GlobalGlobal;
-                    let [yes, no, global_yes] = RANKED_REFINED.get();
-                    [
-                        yes + usize::from(refined),
-                        no + usize::from(!refined),
-                        global_yes + usize::from(refined && global),
-                    ]
-                });
-                let satd = if self.preset.implicit_mask || refined {
-                    let prediction = InterPrediction::Compound(trial);
-                    let Some((satd, _)) = self.luma_score(leaf, prediction)? else {
-                        continue;
-                    };
-                    satd
-                } else {
-                    motion.prediction_satd(
-                        self.syntax,
-                        &[(refs.0, mvs[0]), (refs.1, mvs[1])],
-                        InterpolationFilter::EightTap,
-                        leaf_rect(leaf)?,
-                    )?
+                let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
+                    continue;
                 };
                 ranked.push((satd, mvs, trial));
             }
         }
         let keep = usize::from(self.preset.compound_candidates);
-        ranked.sort_by_key(|&(satd, ..)| satd);
+        ranked.sort_by_key(|&(cost, ..)| cost);
         ranked.truncate(keep * PRICED_COMPOUND_SHARE);
         let mut priced = Vec::with_capacity(ranked.len());
         for (mut cost, _, trial) in ranked {
-            let mut sink = RateSink::adapting();
-            self.syntax
-                .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
-            cost += motion.bits_cost(sink.bits);
+            if !rate_aware {
+                let mut sink = RateSink::adapting();
+                self.syntax
+                    .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
+                cost += motion.bits_cost(sink.bits);
+            }
             let optflow_blocks = if self.preset.optflow_typed_rank
                 && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
             {
@@ -1423,32 +1532,40 @@ impl TrialCoder<'_, '_> {
         trial: CompoundModes,
         typed: &[(i64, CompoundModes)],
     ) -> Result<CompoundModes> {
-        let mut variants = vec![trial];
+        let mut variants = [trial; 7];
+        let mut len = 1;
         if self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE || self.preset.refinemv {
             let (reads_optflow, ..) = self.syntax.compound_refinements(leaf, trial)?;
             if reads_optflow {
-                variants.push(CompoundModes {
+                variants[len] = CompoundModes {
                     optflow: true,
                     ..trial
-                });
+                };
+                len += 1;
             }
-            let base = variants.len();
+            let base = len;
             for index in 0..base {
                 let variant = variants[index];
                 if self.syntax.compound_refinements(leaf, variant)?.1 {
-                    variants.push(CompoundModes {
+                    variants[len] = CompoundModes {
                         refinemv: true,
                         ..variant
-                    });
+                    };
+                    len += 1;
                 }
             }
         }
-        variants.extend(typed.iter().map(|&(_, variant)| variant));
-        if variants.len() == 1 {
+        for &(_, variant) in typed {
+            if len < variants.len() {
+                variants[len] = variant;
+                len += 1;
+            }
+        }
+        if len == 1 {
             return Ok(trial);
         }
         let mut best = (u64::MAX, trial, 0, Bits::default());
-        for variant in variants {
+        for &variant in &variants[..len] {
             let prediction = InterPrediction::Compound(variant);
             let Some(blocks) = codable(
                 self.syntax
@@ -1552,21 +1669,23 @@ impl TrialCoder<'_, '_> {
         Ok(Some((satd, sink.bits)))
     }
 
-    /// Whether each reference searches `NEWMV` at `leaf`: empty (every one)
-    /// unless `preset.newmv_ref_margin` prunes; then the two references whose
-    /// `GLOBALMV` and `NEARMV` candidates (`all_mvs`) score lowest in MDS0
-    /// terms, and each reference within the margin, in 1/16, of the best.
-    fn newmv_references(&mut self, leaf: &LeafBlock, all_mvs: &[SingleMvs]) -> Result<Vec<bool>> {
+    /// Bitmask of references that search `NEWMV` at `leaf`: `u16::MAX` (every
+    /// one) unless `preset.newmv_ref_margin` prunes; then the two references
+    /// whose `GLOBALMV` and `NEARMV` candidates (`all_mvs`) score lowest in
+    /// MDS0 terms, and each reference within the margin, in 1/16, of the best.
+    fn newmv_references(&mut self, leaf: &LeafBlock, all_mvs: &[SingleMvs]) -> Result<u16> {
         let margin = self.preset.newmv_ref_margin.at(self.coder.context);
         let (true, Some(motion)) = (margin != u8::MAX && all_mvs.len() > 2, self.motion) else {
-            return Ok(Vec::new());
+            return Ok(u16::MAX);
         };
         let (w, h) = leaf.dimensions()?;
         let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
-        let mut scores = Vec::with_capacity(all_mvs.len());
-        for (ref_frame, mvs) in all_mvs.iter().enumerate() {
+        let mut scores = [u64::MAX; 16];
+        let count = all_mvs.len().min(scores.len());
+        for (ref_frame, mvs) in all_mvs.iter().take(count).enumerate() {
             let mut best = u64::MAX;
-            let mut seen = Vec::new();
+            let mut seen = [MotionVector::default(); 16];
+            let mut seen_len = 0;
             let modes = core::iter::once((mvs.global, InterMode::Global, 0)).chain(
                 mvs.near
                     .iter()
@@ -1574,10 +1693,13 @@ impl TrialCoder<'_, '_> {
                     .map(|(drl, &mv)| (mv, InterMode::Near, drl)),
             );
             for (mv, mode, drl) in modes {
-                if seen.contains(&mv) {
+                if seen[..seen_len].contains(&mv) {
                     continue;
                 }
-                seen.push(mv);
+                if seen_len < seen.len() {
+                    seen[seen_len] = mv;
+                    seen_len += 1;
+                }
                 let prediction = InterPrediction::Single(InterModes {
                     ref_frame,
                     mode,
@@ -1593,19 +1715,26 @@ impl TrialCoder<'_, '_> {
                     best = best.min(satd + rate_scale * motion.bits_cost(bits));
                 }
             }
-            scores.push(best);
+            scores[ref_frame] = best;
         }
-        let mut ranked = scores.clone();
-        ranked.sort_unstable();
+        let mut ranked = scores;
+        ranked[..count].sort_unstable();
         let (first, second) = (ranked[0], ranked[1]);
         let bound = u128::from(first) * (16 + u128::from(margin));
-        let searches: Vec<bool> = scores
-            .into_iter()
-            .map(|score| score <= second || u128::from(score) * 16 <= bound)
-            .collect();
+        let mut mask = 0u16;
+        let mut pruned = 0usize;
+        for (ref_frame, &score) in scores[..count].iter().enumerate() {
+            if score <= second || u128::from(score) * 16 <= bound {
+                mask |= 1u16 << ref_frame;
+            } else {
+                pruned += 1;
+            }
+        }
         #[cfg(test)]
-        NEWMV_PRUNED.set(NEWMV_PRUNED.get() + searches.iter().filter(|&&on| !on).count());
-        Ok(searches)
+        NEWMV_PRUNED.set(NEWMV_PRUNED.get() + pruned);
+        #[cfg(not(test))]
+        let _ = pruned;
+        Ok(mask)
     }
 
     /// Adds to `candidates` the `V_PRED` and `H_PRED` DPCM luma (`luma`) or
@@ -1805,9 +1934,19 @@ pub(crate) fn two_pass_partition(
         });
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
-    let mut trial = TrialCoder::new(syntax, coder, preset, lambda, motion);
+    let mut scratch = core::mem::take(&mut coder.trial_scratch);
+    scratch.luma.clear();
+    scratch.scored.clear();
+    scratch.leaves.clear();
+    let mut memo = core::mem::take(&mut scratch.memo);
+    let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
-    Ok(search_guided(&mut trial, root, preset, lambda, levels.as_ref())?.0)
+    let result =
+        search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
+    let mut scratch = trial.into_scratch();
+    scratch.memo = memo;
+    coder.trial_scratch = scratch;
+    Ok(result?.0)
 }
 
 /// The luma rectangle `(x, y, width, height)` of `leaf`.
@@ -2094,7 +2233,7 @@ impl TrialCoder<'_, '_> {
         if self.syntax.intra_allowed(&leaf) && !skip_intra {
             candidates.push(self.intra_choice(node, &leaf, &start)?);
         }
-        candidates.extend(crate::intrabc::intrabc_choices(
+        crate::intrabc::intrabc_choices(
             self.syntax,
             self.coder,
             &leaf,
@@ -2105,7 +2244,9 @@ impl TrialCoder<'_, '_> {
                 self.preset.intrabc_drl,
             ),
             self.lambda,
-        )?);
+            &mut self.samples,
+            &mut candidates,
+        )?;
         if inter {
             let inter = self.inter_candidates(&leaf)?;
             #[cfg(test)]
@@ -2152,7 +2293,9 @@ impl TrialCoder<'_, '_> {
 mod compound_search;
 pub(crate) use compound_search::choose_opfl_refine_type;
 #[cfg(test)]
-pub(crate) use compound_search::{TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS};
+pub(crate) use compound_search::{
+    COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
+};
 #[path = "interintra_search.rs"]
 mod interintra_search;
 #[path = "tip_search.rs"]

@@ -29,14 +29,13 @@ use super::cdf::coeff_context::{
 };
 use super::cdf::{CoeffBaseRow, CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
 use super::coeff_loop::base_level_pass::tx_class_index;
-use super::coeff_loop::max_level::{
-    CoeffMaxLevelConfig, coeff_is_low_frequency, derive_coeff_max_level, visible_max_level,
-};
-use super::coeff_loop::scan_walk::CoeffScanEntry;
 use super::coeff_loop::sign_symbol::{
     CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_coeff_sign_source,
 };
-use super::coeff_loop::{TX_GEOMETRY, eob_context};
+use super::coeff_loop::{
+    CoeffMaxLevelConfig, CoeffScanEntry, TX_GEOMETRY, coeff_is_low_frequency,
+    derive_coeff_max_level, eob_context, visible_max_level,
+};
 use super::coeff_state::{
     CoeffContextUpdate, LevelGrid, TileCoeffContextState, TransformCoeffBlockState,
 };

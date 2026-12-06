@@ -5,6 +5,40 @@
 
 use super::*;
 
+/// Single-pass parsed facts for a frame-bearing OBU, shared across segmentation,
+/// frame-header copy checks, CELU tracking, and reference-state updates.
+#[derive(Default)]
+pub(super) struct ObservedFrame {
+    pub(super) is_first_tile_group: Option<bool>,
+    pub(super) core: Option<FrameHeaderCore>,
+}
+
+/// Builds a frame-header reference diagnostic located at `obu`.
+pub(super) fn frame_header_error(
+    rule_id: &'static str,
+    spec_section: &'static str,
+    obu: &ObuEnvelope<'_>,
+    message: String,
+) -> Diagnostic {
+    Diagnostic::error(rule_id, message)
+        .with_spec_section(spec_section)
+        .with_byte_offset(obu.offset)
+}
+
+/// Builds the `hls/unavailable-multi-frame-header` diagnostic (AV2 § 7.3.8.7).
+pub(super) fn frame_header_unavailable_mfh(cur_mfh_id: MfhId, obu: &ObuEnvelope<'_>) -> Diagnostic {
+    Diagnostic::error(
+        "hls/unavailable-multi-frame-header",
+        format!(
+            "frame header references cur_mfh_id {}, but no multi-frame header with that id is \
+             available in-band (external HLS is disabled)",
+            cur_mfh_id.get()
+        ),
+    )
+    .with_spec_section("7.3.8.7")
+    .with_byte_offset(obu.offset)
+}
+
 impl ValidatorContext {
     /// Resets the §6.12/§6.13 coded-frame windows for quantizer-matrix and film-grain
     /// state at any coded frame, including a SEF (the § 7.3.3 grammar makes a SEF its
@@ -27,128 +61,181 @@ impl ValidatorContext {
         obu: &ObuEnvelope<'_>,
         options: &ValidationOptions,
         report: &mut ValidationReport,
-    ) {
+    ) -> ObservedFrame {
         if !is_frame_bearing(obu.header.obu_type) {
-            return;
+            return ObservedFrame::default();
         }
 
+        let is_first_tile_group = Self::frame_is_first_tile_group(obu);
         let first_picture_in_tu = self.first_picture_in_tu(obu.header.extended_layer_id);
         self.frames_seen_in_tu.insert(obu.header.extended_layer_id);
 
         let Some(prefix) = parse_frame_prefix(obu, first_picture_in_tu) else {
-            return;
+            return ObservedFrame {
+                is_first_tile_group,
+                core: None,
+            };
         };
 
         let resolved = self.resolve_frame_header_reference(&prefix, obu, options, report);
 
         self.note_frame_rap_references(&prefix, resolved, obu.header.extended_layer_id, obu.offset);
 
-        self.apply_qm_reset_for_frame(obu, first_picture_in_tu, resolved);
+        let Some(seq_id) = resolved else {
+            self.apply_qm_reset_for_frame(obu, first_picture_in_tu, None, None);
+            return ObservedFrame {
+                is_first_tile_group,
+                core: None,
+            };
+        };
 
-        if let Some(seq_id) = resolved {
-            let xlayer = obu.header.extended_layer_id;
-            if prefix.is_key_frame && !xlayer.is_global() {
-                self.activate_global_lcr_reference(xlayer, seq_id);
+        let xlayer = obu.header.extended_layer_id;
+        if prefix.is_key_frame && !xlayer.is_global() {
+            self.activate_global_lcr_reference(xlayer, seq_id);
+        }
+        let x_idx = usize::from(xlayer.get());
+        let prior_seq = self.active_sequence_by_xlayer[x_idx];
+        let prior_frame_confirmed = self.frame_confirmed_xlayers.contains(xlayer);
+        let prior_activation_cvs =
+            prior_frame_confirmed.then_some(self.frame_confirmed_activation_cvs[x_idx]);
+        self.check_single_active_sequence_header(
+            obu,
+            seq_id,
+            prior_seq,
+            prior_frame_confirmed,
+            prior_activation_cvs,
+            options,
+            report,
+        );
+
+        let previous = self.active_sequence_by_xlayer[x_idx].replace(seq_id);
+        let newly_confirmed = self.frame_confirmed_xlayers.insert(xlayer);
+        self.frame_confirmed_activation_cvs[x_idx] = self.cvs.cvs_epoch(xlayer);
+        self.frame_confirmed_activation_tu[x_idx] = Some(self.cvs.tu_index);
+        if let Some(activated) = self.hls.sequence(xlayer, seq_id) {
+            if activated.offset.is_none() {
+                self.sequence_fingerprints
+                    .entry((xlayer, seq_id))
+                    .or_insert((activated.fingerprint, self.cvs.tu_index));
             }
-            let prior_seq = self.active_sequence_by_xlayer.get(&xlayer).copied();
-            let prior_frame_confirmed = self.frame_confirmed_xlayers.contains(&xlayer);
-            let prior_activation_cvs = self.frame_confirmed_activation_cvs.get(&xlayer).copied();
-            self.check_single_active_sequence_header(
-                obu,
-                seq_id,
-                prior_seq,
-                prior_frame_confirmed,
-                prior_activation_cvs,
-                options,
-                report,
+            self.frame_confirmed_activated_limits[x_idx] = Some((
+                activated.header.general.max_tlayer_id,
+                activated.header.general.max_mlayer_id,
+            ));
+        }
+        if previous != Some(seq_id) || newly_confirmed {
+            self.on_sequence_activation(xlayer, obu.offset, options, report);
+        } else if obu.header.obu_type == ObuType::ClosedLoopKey {
+            self.note_annex_a_iop_activation(xlayer, obu.offset, options);
+        }
+        let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+        if previous != Some(seq_id) || newly_confirmed || is_clk {
+            let external_hls_suppresses = matches!(
+                &options.external_hls,
+                ExternalHlsMode::Provided(set) if set.declares_any_sequence_header()
             );
+            if !external_hls_suppresses {
+                let byte_offset = obu.offset.saturating_add(1);
+                self.retroactive_distinct_mlayer_check(xlayer, byte_offset, report);
+            }
+        }
+        self.check_monotonic_output_order_agreement(xlayer, obu.offset, options, report);
 
-            let previous = self.active_sequence_by_xlayer.insert(xlayer, seq_id);
-            let newly_confirmed = self.frame_confirmed_xlayers.insert(xlayer);
-            self.frame_confirmed_activation_cvs
-                .insert(xlayer, self.cvs.cvs_epoch(xlayer));
-            self.frame_confirmed_activation_tu
-                .insert(xlayer, self.cvs.tu_index);
-            if let Some(activated) = self.hls.sequence(xlayer, seq_id) {
-                if activated.offset.is_none() {
-                    self.sequence_fingerprints
-                        .entry((xlayer, seq_id))
-                        .or_insert((activated.fingerprint, self.cvs.tu_index));
-                }
-                self.frame_confirmed_activated_limits.insert(
-                    xlayer,
-                    (
-                        activated.header.general.max_tlayer_id,
-                        activated.header.general.max_mlayer_id,
-                    ),
-                );
-            }
-            if previous != Some(seq_id) || newly_confirmed {
-                self.on_sequence_activation(xlayer, obu.offset, options, report);
-            } else if obu.header.obu_type == ObuType::ClosedLoopKey {
-                self.note_annex_a_iop_activation(xlayer, obu.offset, options);
-            }
-            let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
-            if previous != Some(seq_id) || newly_confirmed || is_clk {
-                let external_hls_suppresses = matches!(
-                    &options.external_hls,
-                    ExternalHlsMode::Provided(set) if set.declares_any_sequence_header()
-                );
-                if !external_hls_suppresses {
-                    let byte_offset = obu.offset.saturating_add(1);
-                    self.retroactive_distinct_mlayer_check(xlayer, byte_offset, report);
-                }
-            }
-            self.check_monotonic_output_order_agreement(xlayer, obu.offset, options, report);
+        self.check_seq_buffer_delay_sum(obu.header.extended_layer_id, obu.offset, options, report);
 
-            self.check_seq_buffer_delay_sum(
+        let prelim_role = Self::prelim_seg_role_for_frame(obu.header.obu_type, is_first_tile_group);
+        if self.frame_unit.commits_pending_ref_update(obu, prelim_role) {
+            self.commit_pending_ref_update();
+            self.reference_state.prepare_for_frame(
                 obu.header.extended_layer_id,
-                obu.offset,
+                obu.header.obu_type,
+                first_picture_in_tu,
+            );
+        }
+
+        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
+        let parsed_core = if let Some(active_sequence) = self.hls.sequence_header(xlayer, seq_id) {
+            let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
+            let mut reference_scratch = ReferenceStateScratch::default();
+            let reference_buffer = self
+                .reference_state
+                .view_into(xlayer, &mut reference_scratch)
+                .unwrap_or_else(FrameReferenceStateView::unknown);
+            Some(parse_frame_core(
+                &mut reader,
+                obu.header,
+                first_picture_in_tu,
+                active_sequence,
+                mfh_record,
+                &reference_buffer,
+            ))
+        } else {
+            None
+        };
+
+        let verified_core_matches = parsed_core
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().and_then(Option::as_ref))
+            .is_some_and(|core| {
+                let referenced = if core.cur_mfh_id.is_zero() {
+                    core.referenced_sequence_header_id
+                } else {
+                    self.hls
+                        .frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id)
+                        .map(|record| record.mfh_seq_header_id)
+                };
+                referenced == Some(seq_id)
+            });
+
+        let core_for_qm = if verified_core_matches {
+            parsed_core
+                .as_ref()
+                .and_then(|res| res.as_ref().ok().and_then(Option::as_ref))
+        } else {
+            None
+        };
+        self.apply_qm_reset_for_frame(obu, first_picture_in_tu, Some(seq_id), core_for_qm);
+
+        let mut rap_refs = FrameRapReferences::default();
+        if let Some(parsed) = parsed_core.as_ref()
+            && let Some(state) = self.hls.layer(xlayer)
+            && let Some(stored) = &state.sequences[usize::from(seq_id.get())]
+        {
+            let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
+            rap_refs = frame_header_core_checks(
+                obu,
+                parsed.as_ref().map(Option::as_ref),
+                &mut reader,
+                &stored.header,
+                mfh_record,
+                FrameCheckState {
+                    allocations: &mut self.frame_allocations,
+                    qm: &state.qm,
+                    film_grain: &state.film_grain,
+                },
                 options,
                 report,
             );
+        }
 
-            let role = self.seg_role_for(obu, first_picture_in_tu);
-            if self.frame_unit.commits_pending_ref_update(obu, role) {
-                self.commit_pending_ref_update();
-                self.reference_state.prepare_for_frame(
-                    obu.header.extended_layer_id,
-                    obu.header.obu_type,
-                    first_picture_in_tu,
-                );
-            }
-            let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
-            let mut rap_refs = FrameRapReferences::default();
-            if let Some(state) = self.hls.layer(xlayer)
-                && let Some(stored) = &state.sequences[usize::from(seq_id.get())]
-            {
-                let mut reference_scratch = ReferenceStateScratch::default();
-                let reference_buffer = self
-                    .reference_state
-                    .view_into(obu.header.extended_layer_id, &mut reference_scratch)
-                    .unwrap_or_else(FrameReferenceStateView::unknown);
-                rap_refs = frame_header_core_checks(
-                    obu,
-                    first_picture_in_tu,
-                    &stored.header,
-                    mfh_record,
-                    FrameCheckState {
-                        allocations: &mut self.frame_allocations,
-                        qm: &state.qm,
-                        film_grain: &state.film_grain,
-                        reference_buffer,
-                    },
-                    options,
-                    report,
-                );
-            }
-            let xlayer = obu.header.extended_layer_id;
-            if let Some(slot) = rap_refs.film_grain_slot {
-                self.note_rap_reference(RapHlsKey::FilmGrain { xlayer, slot }, xlayer, obu.offset);
-            }
-            for level in rap_refs.qm_levels {
-                self.note_rap_reference(RapHlsKey::QmLevel { xlayer, level }, xlayer, obu.offset);
-            }
+        if let Some(slot) = rap_refs.film_grain_slot {
+            self.note_rap_reference(RapHlsKey::FilmGrain { xlayer, slot }, xlayer, obu.offset);
+        }
+        let mut qm_mask = rap_refs.qm_levels_mask;
+        while qm_mask != 0 {
+            let level = qm_mask.trailing_zeros() as u8;
+            qm_mask &= qm_mask - 1;
+            self.note_rap_reference(RapHlsKey::QmLevel { xlayer, level }, xlayer, obu.offset);
+        }
+
+        let core = if verified_core_matches {
+            parsed_core.and_then(|res| res.ok().flatten())
+        } else {
+            None
+        };
+        ObservedFrame {
+            is_first_tile_group,
+            core,
         }
     }
 

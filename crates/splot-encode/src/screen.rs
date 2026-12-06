@@ -27,14 +27,15 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
     let (width, height) = (luma.width(), luma.height());
     let samples = &frame.planes()[0];
     let flat = FLAT_RANGE_8BIT << (frame.bit_depth().max_sample().count_ones() - 8);
-    let mut block = Vec::with_capacity(BLOCK * BLOCK);
+    let mut block = [0u16; BLOCK * BLOCK];
     let (mut textured, mut drawn) = (0usize, 0usize);
     for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
         for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
-            block.clear();
-            for row in y..y + BLOCK {
-                let at = row * width + x;
-                block.extend_from_slice(samples.get(at..at + BLOCK).unwrap_or(&[]));
+            for (dy, dst) in block.chunks_exact_mut(BLOCK).enumerate() {
+                let at = (y + dy) * width + x;
+                if let Some(src) = samples.get(at..at + BLOCK) {
+                    dst.copy_from_slice(src);
+                }
             }
             let (colours, range) = kernels().block_colours(&block, DRAWN_COLOURS);
             if range > flat {

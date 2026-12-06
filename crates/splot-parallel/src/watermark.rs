@@ -40,11 +40,10 @@ impl WatermarkCell {
     }
 
     /// Raises the watermark and wakes the bound row scheduler.
-    pub fn publish(&self, value: usize) -> usize {
+    pub fn publish(&self, value: usize) {
         if self.value.fetch_max(value, Ordering::AcqRel) < value {
             crate::rows::wake_bound();
         }
-        self.current()
     }
 }
 
@@ -55,9 +54,12 @@ mod tests {
     #[test]
     fn publish_is_monotonic_and_reset_clears_a_failure() {
         let mut cell = WatermarkCell::new();
-        assert_eq!(cell.publish(3), 3);
-        assert_eq!(cell.publish(2), 3);
-        assert_eq!(cell.publish(WatermarkCell::FAILED), WatermarkCell::FAILED);
+        cell.publish(3);
+        assert_eq!(cell.current(), 3);
+        cell.publish(2);
+        assert_eq!(cell.current(), 3);
+        cell.publish(WatermarkCell::FAILED);
+        assert_eq!(cell.current(), WatermarkCell::FAILED);
         cell.reset();
         assert_eq!(cell.current(), 0);
     }

@@ -1177,15 +1177,7 @@ impl RawFrameGeometry {
 }
 
 fn per_frame_digest_line(index: usize, frame: &[u8]) -> String {
-    use sha2::Digest as _;
-    use std::fmt::Write as _;
-
-    let mut line = format!("{index:06} ");
-    for byte in sha2::Sha256::digest(frame) {
-        let _ = write!(line, "{byte:02x}");
-    }
-    line.push('\n');
-    line
+    format!("{index:06} {}\n", common::sha256_hex(frame))
 }
 
 /// The §10.1 mission harness: byte-compares splot raw decode output against the

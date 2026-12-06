@@ -583,6 +583,9 @@ fn validate_padded_samples<L: LrBackend, T: ReconSample>(
     (width, height): (usize, usize),
     max_sample: u16,
 ) -> Result<()> {
+    if max_sample >= T::MAX_VALUE {
+        return Ok(());
+    }
     for row in 0..height {
         let values = rows
             .row(row, width)
@@ -1810,6 +1813,16 @@ fn scale_coord(value: isize, shift: u8, context: &'static str) -> Result<isize> 
     }
 }
 
+/// Five consecutive padded rows sliced into `N`-sample chunks starting at `c`.
+#[inline]
+pub(super) fn five_rows<'a, S, const N: usize>(
+    rows: &[&'a [S]],
+    c: usize,
+) -> Option<[&'a [S; N]; 2 * WIENER_NS_CHROMA_TAP_RADIUS + 1]> {
+    let row = |dy: usize| rows.get(dy)?.get(c..)?.first_chunk::<N>();
+    Some([row(0)?, row(1)?, row(2)?, row(3)?, row(4)?])
+}
+
 #[cfg(test)]
 #[path = "wienerns_chroma_filter_tests.rs"]
 mod tests;
@@ -1823,7 +1836,7 @@ mod lanes8 {
 
     use super::{
         WIENER_NS_CHROMA_COEFF_SLOTS, WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS,
-        WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS,
+        WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS, five_rows,
     };
 
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
@@ -1837,8 +1850,7 @@ mod lanes8 {
     /// The [`Window`] from column `c` of `rows`.
     #[inline]
     pub(super) fn window<'a>(rows: &[&'a [u16]], c: usize) -> Option<Window<'a>> {
-        let row = |dy: usize| rows.get(dy)?.get(c..)?.first_chunk::<REACH>();
-        Some([row(0)?, row(1)?, row(2)?, row(3)?, row(4)?])
+        five_rows(rows, c)
     }
 
     /// The [`Window`] of `rows` from column `c` as [`window`] reads it,

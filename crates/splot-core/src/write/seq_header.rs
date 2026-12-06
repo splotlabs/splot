@@ -466,7 +466,7 @@ fn check_dependency_maps_encodable(general: &SequenceHeaderGeneral) -> WriteResu
             });
         }
     } else {
-        check_mlayer_unsignaled_matches_default(general, &m_default)?;
+        check_mlayer_unsignaled_matches_default(general, m_default)?;
     }
 
     let t_default = TLayerDependencyMap::default_for(general.max_tlayer_id, general.max_mlayer_id);
@@ -512,7 +512,7 @@ fn check_dependency_maps_encodable(general: &SequenceHeaderGeneral) -> WriteResu
 /// would not round-trip.
 fn check_mlayer_unsignaled_matches_default(
     general: &SequenceHeaderGeneral,
-    default: &MLayerDependencyMap,
+    default: MLayerDependencyMap,
 ) -> WriteResult<()> {
     let max_mlayer = general.max_mlayer_id.get();
     let map = &general.mlayer_dependency_map;

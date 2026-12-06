@@ -133,6 +133,10 @@ impl KeyFrameTileWriter {
             .with_cdf_update_mode(update)
             .with_max_output_bytes(MAX_TILE_BYTES)
             .with_max_operations(MAX_TILE_OPERATIONS);
+        #[cfg(test)]
+        if tile == 0 {
+            DIP_NEW.with_borrow_mut(std::collections::HashSet::clear);
+        }
         Ok(Self {
             syntax,
             symbols: SymbolEncoder::with_config(config),
@@ -222,6 +226,18 @@ impl KeyFrameTileWriter {
             return self.code_bru_superblock(root, decision, mode, coder, write);
         }
         self.syntax.begin_superblock(root);
+        self.walk_active_superblock(root, decision, coder, write)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    fn walk_active_superblock(
+        &mut self,
+        root: PartitionNode,
+        decision: &SuperblockDecision,
+        coder: &mut impl ResidualCoder,
+        write: bool,
+    ) -> Result<()> {
         if let Some(segment) = decision.segment {
             self.syntax.set_superblock_segment(segment)?;
         }
@@ -236,13 +252,11 @@ impl KeyFrameTileWriter {
                 filters: Some(&mut self.filters),
                 coded: false,
             }
-            .write_node(root, &decision.tree, coder)?;
+            .write_node(root, &decision.tree, coder)
         } else {
             let mut sink = crate::rd::coeff_rate::RateSink::adapting();
-            Walk::trial(&mut self.syntax, &mut sink).write_node(root, &decision.tree, coder)?;
+            Walk::trial(&mut self.syntax, &mut sink).write_node(root, &decision.tree, coder)
         }
-        self.written += 1;
-        Ok(())
     }
 
     /// Codes one superblock of a `use_bru == 1` frame: writes `bru_mode` when
@@ -265,25 +279,7 @@ impl KeyFrameTileWriter {
         }
         self.filters.record_bru_mode(root, mode);
         if mode == BruMode::Active {
-            if let Some(segment) = decision.segment {
-                self.syntax.set_superblock_segment(segment)?;
-            }
-            if write {
-                if self.syntax.sdp_roots(root).is_none() {
-                    self.filters
-                        .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
-                }
-                Walk {
-                    syntax: &mut self.syntax,
-                    sink: &mut self.symbols,
-                    filters: Some(&mut self.filters),
-                    coded: false,
-                }
-                .write_node(root, &decision.tree, coder)?;
-            } else {
-                let mut sink = crate::rd::coeff_rate::RateSink::adapting();
-                Walk::trial(&mut self.syntax, &mut sink).write_node(root, &decision.tree, coder)?;
-            }
+            self.walk_active_superblock(root, decision, coder, write)?;
         } else {
             if write && self.syntax.sdp_roots(root).is_none() {
                 self.filters
@@ -619,6 +615,7 @@ std::thread_local! {
     /// trials (a [`Walk`] lives for one trial); a nested walk finds them empty.
     static PREDICTIONS: core::cell::Cell<[Vec<u16>; 2]> = core::cell::Cell::default();
     static RESIDUAL_EOBS: core::cell::Cell<Vec<usize>> = const { core::cell::Cell::new(Vec::new()) };
+    static BLOCK_LEVELS: core::cell::Cell<Vec<Vec<i32>>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
 /// One syntax pass over a tile: the facade, a symbol sink, and the filter
@@ -833,7 +830,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             counts[usize::from(blocks.iter().any(|tx| tx.plane == 0 && tx.tx_size > 0))] += 1;
             LOSSLESS_FSC_CODED.set(counts);
         }
-        let mut levels = vec![Vec::new(); blocks.len()];
+        let mut levels = BLOCK_LEVELS.take();
+        levels.clear();
+        levels.resize_with(blocks.len(), Vec::new);
         let [mut prediction, mut v_prediction] = PREDICTIONS.take();
         // Luma first: the decoder reconstructs CFL chroma after the whole luma.
         for luma in [true, false] {
@@ -911,6 +910,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             }
         }
         RESIDUAL_EOBS.set(eobs);
+        levels.clear();
+        BLOCK_LEVELS.set(levels);
         Ok(blocks)
     }
 
@@ -967,6 +968,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 })?;
             RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
         }
+        let mut levels = levels;
+        levels.clear();
+        BLOCK_LEVELS.set(levels);
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
         }
@@ -1030,6 +1034,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 })?;
             RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
         }
+        let mut levels = levels;
+        levels.clear();
+        BLOCK_LEVELS.set(levels);
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
         }
@@ -1046,7 +1053,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         blocks: &mut [TransformBlock],
         coder: &mut impl ResidualCoder,
     ) -> Result<(Vec<Vec<i32>>, bool)> {
-        let mut levels = vec![Vec::new(); blocks.len()];
+        let mut levels = BLOCK_LEVELS.take();
+        levels.clear();
+        levels.resize_with(blocks.len(), Vec::new);
         let [mut prediction, v_prediction] = PREDICTIONS.take();
         for index in 0..blocks.len() {
             let mut tx = blocks[index];

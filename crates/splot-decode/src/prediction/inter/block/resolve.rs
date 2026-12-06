@@ -1113,26 +1113,20 @@ fn single_list_stack(
 /// instead of one per block; `None` for any other block.
 pub(super) fn near_near_mvs(
     block: &MvBlockContext,
-    syntaxes: &[Option<InterBlockSyntax>],
+    syntaxes: &[([usize; 2], InterBlockSyntax)],
     state: &MvResolutionState<'_>,
-) -> Vec<Option<[MotionVector; 2]>> {
-    let mut paired: Vec<(bool, CompoundMvStack)> = Vec::new();
-    let mut lists: Vec<((i8, bool), MvStack)> = Vec::new();
+) -> Vec<([usize; 2], [MotionVector; 2])> {
+    let mut paired: [Option<CompoundMvStack>; 2] = [None, None];
+    let mut lists: [Option<((i8, bool), MvStack)>; 4] = [None, None, None, None];
+    let mut lists_len = 0usize;
     let mut out = Vec::with_capacity(syntaxes.len());
-    for syntax in syntaxes {
-        let Some(compound) = syntax.as_ref().and_then(|syntax| match &syntax.motion {
-            InterMotionSyntax::Compound(compound)
-                if compound.y_mode == CompoundMode::NearNear
-                    && !compound.skip_mode
-                    && !compound.local_warp =>
-            {
-                Some(compound)
-            }
-            _ => None,
-        }) else {
-            out.push(None);
+    for &(drl, ref syntax) in syntaxes {
+        let InterMotionSyntax::Compound(compound) = &syntax.motion else {
             continue;
         };
+        if compound.y_mode != CompoundMode::NearNear || compound.skip_mode || compound.local_warp {
+            continue;
+        }
         let precision = state.frame_precision;
         let refs = [block.ref_frame0, compound.ref_frame1];
         let global_mvs =
@@ -1140,9 +1134,9 @@ pub(super) fn near_near_mvs(
         let mvs = if let Some(indices) = compound.independent_idx {
             core::array::from_fn(|list| {
                 let key = (refs[list], compound.temporal_first[list]);
-                let index = lists
+                let index = lists[..lists_len]
                     .iter()
-                    .position(|(seen, _)| *seen == key)
+                    .position(|entry| entry.as_ref().is_some_and(|(seen, _)| *seen == key))
                     .unwrap_or_else(|| {
                         let stack = single_list_stack(
                             state,
@@ -1152,36 +1146,37 @@ pub(super) fn near_near_mvs(
                             key.1,
                             ALL_CANDIDATES,
                         );
-                        lists.push((key, stack));
-                        lists.len() - 1
+                        let slot = lists_len;
+                        if let Some(entry) = lists.get_mut(slot) {
+                            *entry = Some((key, stack));
+                            lists_len += 1;
+                        }
+                        slot
                     });
-                lists[index].1.candidate(usize::from(indices[list]))
+                lists
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map_or(MotionVector::ZERO, |(_, stack)| {
+                        stack.candidate(usize::from(indices[list]))
+                    })
             })
         } else {
             let key = compound.temporal_allowed;
-            let index = paired
-                .iter()
-                .position(|(seen, _)| *seen == key)
-                .unwrap_or_else(|| {
-                    let temporal = if key { state.temporal } else { None };
-                    let stack = find_compound_mv_stack_upto(
-                        state.grid,
-                        block,
-                        global_mvs,
-                        state.bank(),
-                        state.drl_reorder,
-                        temporal,
-                        ALL_CANDIDATES,
-                    );
-                    paired.push((key, stack));
-                    paired.len() - 1
-                });
-            paired[index]
-                .1
-                .candidate(usize::from(compound.ref_mv_idx))
-                .mvs
+            let stack = paired[usize::from(key)].get_or_insert_with(|| {
+                let temporal = if key { state.temporal } else { None };
+                find_compound_mv_stack_upto(
+                    state.grid,
+                    block,
+                    global_mvs,
+                    state.bank(),
+                    state.drl_reorder,
+                    temporal,
+                    ALL_CANDIDATES,
+                )
+            });
+            stack.candidate(usize::from(compound.ref_mv_idx)).mvs
         };
-        out.push(Some(mvs));
+        out.push((drl, mvs));
     }
     out
 }

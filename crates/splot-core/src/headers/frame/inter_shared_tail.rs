@@ -308,7 +308,10 @@ fn derived_primary_is_none(
     chosen_primary_is_none(reference_state, &control.ref_frame_idx)
 }
 
-type FilterTaps<'a> = [Vec<Option<&'a [i16]>>; 3];
+type FilterTaps<'a> = [crate::tile::InlineVec<
+    Option<&'a [i16]>,
+    { super::restoration::MAX_WIENER_DICTIONARY_SLOTS },
+>; 3];
 
 /// Ordered § 5.20.10.6 reference counts and retained taps, including missing
 /// classes so that a signaled match keeps its position.
@@ -318,7 +321,7 @@ pub(super) fn lr_reference_filters<'a>(
     num_total_refs: u32,
 ) -> ([usize; 3], FilterTaps<'a>) {
     let mut counts = [0usize; 3];
-    let mut entries: FilterTaps<'_> = Default::default();
+    let mut entries: FilterTaps<'_> = [crate::tile::InlineVec::empty(None); 3];
     let Some(slot_counts) = reference_state.lr_frame_filter_class_counts else {
         return (counts, entries);
     };
@@ -346,15 +349,13 @@ pub(super) fn lr_reference_filters<'a>(
         else {
             continue;
         };
-        let remaining = super::restoration::MAX_WIENER_DICTIONARY_SLOTS - entries[0].len();
-        entries[0].extend(
-            (0..usize::from(classes[0]).min(remaining))
-                .map(|class| planes[0].get(class).map(AsRef::as_ref)),
+        entries[0].extend_within(
+            (0..usize::from(classes[0])).map(|class| planes[0].get(class).map(AsRef::as_ref)),
         );
         for (plane, checks) in [(1usize, [1usize, 2usize]), (2, [2, 1])] {
             for check in checks {
                 if classes[check] > 0 {
-                    entries[plane].push(planes[check].first().map(AsRef::as_ref));
+                    let _ = entries[plane].push(planes[check].first().map(AsRef::as_ref));
                 }
             }
         }

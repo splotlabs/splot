@@ -6,11 +6,10 @@
 //!
 //! Feature tracking: `DECODE-COEFF-BASE-DERIVED-LEVEL-PASS`.
 
-use super::base_symbol::CoeffBaseSymbolReadError;
 use splot_recon::TransformClass;
 
-use super::max_level::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 use super::quant_state::next_tcq_state;
+use super::{COEFF_BASE_RANGE, CoeffBaseSymbolReadError, NUM_BASE_LEVELS};
 
 const PHTHRESH: usize = 4;
 

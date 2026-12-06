@@ -29,7 +29,7 @@ pub(super) struct TemporalUnitState {
     /// is out of order: `obu-order/non-global-hls-before-coded-layer`. Tracking a
     /// *set* (not the last layer alone) catches a reordered header for an earlier
     /// extended layer after a later layer's frame region has begun.
-    pub(super) coded_frame_started_xlayer: BTreeSet<ExtendedLayerId>,
+    pub(super) coded_frame_started_xlayer: XLayerSet,
 }
 
 impl TemporalUnitState {
@@ -237,7 +237,7 @@ impl TemporalUnitState {
                 | ObuType::SequenceHeader
         );
         if is_hls_header {
-            if self.coded_frame_started_xlayer.contains(&xlayer) {
+            if self.coded_frame_started_xlayer.contains(xlayer) {
                 report.push(
                     ordering_error(
                         "obu-order/non-global-hls-before-coded-layer",
@@ -301,8 +301,7 @@ pub(super) fn is_metadata_obu(obu: &ObuEnvelope<'_>) -> bool {
 /// Reads `metadata_is_suffix` (the first payload bit of both metadata OBU types,
 /// AV2 § 5.17.2 / § 5.17.3), returning `None` if the payload is empty.
 pub(super) fn metadata_is_suffix(obu: &ObuEnvelope<'_>) -> Option<bool> {
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    reader.read_bit().ok().map(|bit| bit != 0)
+    obu.payload.first().map(|&byte| (byte & 0x80) != 0)
 }
 
 pub(super) fn is_global_hls_prefix_obu(obu: &ObuEnvelope<'_>) -> bool {

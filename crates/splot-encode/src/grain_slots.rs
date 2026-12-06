@@ -27,7 +27,7 @@ use super::{
     estimate_with_original, merged, scaling_at,
 };
 use crate::config::Config;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, coding};
 use crate::frame::SourceFrame;
 use crate::gop::{self, GopFrame, SwitchKind};
 use crate::rate_control::FrameType;
@@ -326,10 +326,7 @@ impl GrainSlotTable {
             },
             &model,
         )
-        .map_err(|source| Error::Coding {
-            stage: "film grain",
-            source: Box::new(source),
-        })?;
+        .map_err(coding("film grain"))?;
         self.slots[usize::from(target)] = Some(SlotEntry {
             model,
             mlayer,

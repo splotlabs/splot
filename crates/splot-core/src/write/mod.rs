@@ -92,3 +92,36 @@ pub use tile_group::{
     write_tile_group_continuation_obu, write_tile_group_obu, write_tile_group_payload,
     write_tile_group_structure, write_tile_group_structure_with_bru,
 };
+
+/// Writes the shared 16-bit aggregate profile/level/tier/interop layout used by
+/// `lcr_aggregate_info()` (§ 5.8.3) and `ops_aggregate_info()` (§ 5.11.1).
+pub(super) fn write_aggregate_info_fields(
+    writer: &mut BitWriter,
+    config_idc: u8,
+    aggregate_level_idx: u8,
+    max_tier_flag: bool,
+    max_interop: u8,
+) -> WriteResult<()> {
+    writer.write_bits_u8(config_idc, 6)?;
+    writer.write_bits_u8(aggregate_level_idx, 5)?;
+    writer.write_flag(max_tier_flag)?;
+    writer.write_bits_u8(max_interop, 4)
+}
+
+/// Writes the shared 16-bit sequence profile/tier/level layout used by
+/// `lcr_seq_profile_tier_level_info()` (§ 5.8.4) and
+/// `ops_seq_profile_tier_level_info()` (§ 5.11.2).
+pub(super) fn write_seq_ptl_fields(
+    writer: &mut BitWriter,
+    profile_idc: u8,
+    level_idx: u8,
+    tier_flag: bool,
+    mlayer_count: u8,
+    reserved_2bits: u8,
+) -> WriteResult<()> {
+    writer.write_bits_u8(profile_idc, 5)?;
+    writer.write_bits_u8(level_idx, 5)?;
+    writer.write_flag(tier_flag)?;
+    writer.write_bits_u8(mlayer_count, 3)?;
+    writer.write_bits_u8(reserved_2bits, 2)
+}

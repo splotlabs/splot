@@ -318,7 +318,7 @@ pub fn write_frame_wiener_ns_filter(
         capped_ref,
         sampled_pc_wiener_filter_count(plane, num_classes, capped_ref, nopcw),
     ];
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     let mut prior = crate::tile::InlineVec::<usize, MAX_WIENER_NS_CLASSES>::default();
     for (c, class) in bank.classes.iter().enumerate() {
         let m = usize::from(class.match_index);

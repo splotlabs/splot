@@ -869,18 +869,19 @@ impl ReconRowEntry {
         Self { publication, state }
     }
 
-    fn slot<'a>(&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> {
+    const fn slot_index(&self) -> Option<usize> {
         match self.state {
-            EntryState::Slot(index) => slots.get(index as usize),
+            EntryState::Slot(index) => Some(index as usize),
             EntryState::Intra(_) | EntryState::OutOfFrame | EntryState::Spent => None,
         }
     }
 
+    fn slot<'a>(&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> {
+        slots.get(self.slot_index()?)
+    }
+
     pub(super) fn slot_mut<'a>(&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> {
-        match self.state {
-            EntryState::Slot(index) => slots.get_mut(index as usize),
-            EntryState::Intra(_) | EntryState::OutOfFrame | EntryState::Spent => None,
-        }
+        slots.get_mut(self.slot_index()?)
     }
 
     pub(super) fn command<'a>(&'a self, slots: &'a [LeafSlot]) -> Option<ReconCommandRef<'a>> {

@@ -26,12 +26,14 @@ impl FrameAllocations {
             self.multistream = self.saw_msdo;
         }
         self.saw_msdo = false;
-        if self.multistream {
-            report.diagnostics.append(&mut self.pending);
-        } else {
-            self.pending.clear();
+        if !self.pending.is_empty() {
+            if self.multistream {
+                report.diagnostics.append(&mut self.pending);
+            } else {
+                self.pending.clear();
+            }
+            self.limits_seen.fill(0);
         }
-        self.limits_seen.fill(0);
     }
 
     pub(super) fn check_frame(
@@ -47,6 +49,7 @@ impl FrameAllocations {
             return;
         };
         let layer = obu.header.extended_layer_id;
+        let has_msdo = self.latest.is_some();
         let allocated = self
             .latest
             .as_ref()
@@ -95,7 +98,11 @@ impl FrameAllocations {
             // TODO(spec: AV2-A-LEVELS-TIERS): check the Annex A.4 per-tile width and area limits.
         }
         let native_refs = native.excess_ref_frames(sequence, frame);
-        let allocated_refs = allocated.excess_ref_frames(sequence, frame);
+        let allocated_refs = if has_msdo {
+            allocated.excess_ref_frames(sequence, frame)
+        } else {
+            native_refs
+        };
         if let Some((count, _)) = native_refs.or(allocated_refs) {
             check(
                 Limit::References,
