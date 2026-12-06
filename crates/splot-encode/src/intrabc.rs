@@ -71,23 +71,22 @@ impl BvSearch {
         }
         let mut prev = vec![u32::MAX; hashes.len()];
         if !hashes.is_empty() {
-            let cap = hashes.len().saturating_mul(2).next_power_of_two().max(8);
-            let mask = cap - 1;
-            let mut heads = vec![(0u32, u32::MAX); cap];
+            let mut heads = vec![(0u32, u32::MAX); 16];
+            let mut distinct = 0usize;
             for (at, &hash) in hashes.iter().enumerate() {
-                let mut slot = (hash.wrapping_mul(0x9E37_79B1) as usize) & mask;
-                loop {
-                    let (key, last) = heads[slot];
-                    if last == u32::MAX {
-                        heads[slot] = (hash, at as u32);
-                        break;
+                if let Some(last) = insert_head(&mut heads, hash, at as u32) {
+                    prev[at] = last;
+                } else {
+                    distinct += 1;
+                    if distinct * 2 >= heads.len() {
+                        let mut grown = vec![(0u32, u32::MAX); heads.len() * 2];
+                        for &(key, last) in &heads {
+                            if last != u32::MAX {
+                                insert_head(&mut grown, key, last);
+                            }
+                        }
+                        heads = grown;
                     }
-                    if key == hash {
-                        prev[at] = last;
-                        heads[slot].1 = at as u32;
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
                 }
             }
         }
@@ -154,6 +153,37 @@ impl BvSearch {
             }
         }
         Some(refine(best?, cost))
+    }
+}
+
+/// Full-avalanche 32-bit mix so low-zero hashes spread across all buckets.
+#[inline]
+fn mix_hash(mut x: u32) -> usize {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x as usize
+}
+
+/// Inserts `(hash, at)` into the open-addressed `heads` table, returning the
+/// previous position for `hash` when it was already present.
+#[inline]
+fn insert_head(heads: &mut [(u32, u32)], hash: u32, at: u32) -> Option<u32> {
+    let mask = heads.len() - 1;
+    let mut slot = mix_hash(hash) & mask;
+    loop {
+        let (key, last) = heads[slot];
+        if last == u32::MAX {
+            heads[slot] = (hash, at);
+            return None;
+        }
+        if key == hash {
+            heads[slot].1 = at;
+            return Some(last);
+        }
+        slot = (slot + 1) & mask;
     }
 }
 
@@ -570,6 +600,36 @@ mod tests {
         assert_eq!(
             search.search((&plane, 64), (40, 20, 4, 8), |_| true, false),
             None
+        );
+    }
+
+    #[test]
+    fn handles_uniform_and_low_zero_bit_planes() {
+        let flat = vec![128u16; 64 * 32];
+        let search = BvSearch::new(&flat, 64, (64, 32));
+        assert_eq!(
+            search.search((&flat, 64), (16, 8, 8, 8), |mv| mv == [-8 * 8, 0], false),
+            Some(([-8 * 8, 0], 0))
+        );
+
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut binary: Vec<u16> = (0..64 * 32)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if state & 1 == 0 { 0 } else { 128 }
+            })
+            .collect();
+        for row in 0..8 {
+            for col in 0..8 {
+                binary[(16 + row) * 64 + 32 + col] = binary[(4 + row) * 64 + 8 + col];
+            }
+        }
+        let search = BvSearch::new(&binary, 64, (64, 32));
+        assert_eq!(
+            search.search((&binary, 64), (32, 16, 8, 8), |_| true, false),
+            Some(([-12 * 8, -24 * 8], 0))
         );
     }
 }

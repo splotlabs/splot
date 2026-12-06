@@ -287,4 +287,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sums_match_scalar_oracle_on_random_and_extreme_inputs() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u16 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+        let backend = crate::test_backend();
+        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
+            let cases: [Vec<u16>; 5] = [
+                vec![0; len],
+                vec![u16::MAX; len],
+                (0..len)
+                    .map(|i| if i & 1 == 0 { 0 } else { u16::MAX })
+                    .collect(),
+                (0..len)
+                    .map(|i| if i & 1 == 0 { u16::MAX } else { 0 })
+                    .collect(),
+                (0..len).map(|_| next_u16()).collect(),
+            ];
+            for wide in cases {
+                let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 8) as u8).collect();
+                let signed: Vec<i16> = wide.iter().map(|&v| (v >> 1) as i16).collect();
+                for every_second in [false, true] {
+                    let step = if every_second { 2 } else { 1 };
+                    let want_u16: u32 = wide.iter().step_by(step).map(|&v| u32::from(v)).sum();
+                    let want_u8: u32 = narrow.iter().step_by(step).map(|&v| u32::from(v)).sum();
+                    let want_i16: u32 = signed
+                        .iter()
+                        .step_by(step)
+                        .map(|&v| u32::from(v as u16))
+                        .sum();
+                    assert_eq!(sum_samples_with(backend, &wide, every_second), want_u16);
+                    assert_eq!(sum_samples_with(backend, &narrow, every_second), want_u8);
+                    assert_eq!(sum_samples_with(backend, &signed, every_second), want_i16);
+                }
+            }
+        }
+    }
 }

@@ -693,15 +693,13 @@ fn short_tile_diffs<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, co
     (src, src_stride): (&[u16], usize),
     (pred, pred_stride): (&[u16], usize),
 ) -> [V; N] {
-    let sample = |s: &[u16], at: usize| s.get(at).map_or(0, |&v| i32::from(v));
-    core::array::from_fn(|i| {
+    let row = |s: &[u16], stride: usize, i: usize| {
         V::simd_from(
             simd,
-            core::array::from_fn(|j| {
-                sample(src, i * src_stride + j) - sample(pred, i * pred_stride + j)
-            }),
+            core::array::from_fn(|j| s.get(i * stride + j).map_or(0, |&v| i32::from(v))),
         )
-    })
+    };
+    core::array::from_fn(|i| row(src, src_stride, i) - row(pred, pred_stride, i))
 }
 
 #[inline]
