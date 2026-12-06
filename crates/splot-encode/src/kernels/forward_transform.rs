@@ -43,7 +43,7 @@ use splot_recon::{
     transpose4,
 };
 
-use super::KernelError;
+use super::{KernelBuffer, KernelError};
 
 /// Extra fractional bits kept in the forward matrices.
 const EXTRA_BITS: u32 = 6;
@@ -237,18 +237,18 @@ impl ForwardTransform2d {
     fn check_buffers(&self, residual: &[i32], coeffs: &[i32]) -> Result<(), KernelError> {
         let (w, h) = (self.coeff_width(), self.coeff_height());
         if residual.len() != self.residual_len() {
-            return Err(KernelError::BufferLength {
-                buffer: "residual",
-                expected: self.residual_len(),
-                actual: residual.len(),
-            });
+            return Err(KernelError::buffer_length(
+                KernelBuffer::Residual,
+                self.residual_len(),
+                residual.len(),
+            ));
         }
         if coeffs.len() != w * h {
-            return Err(KernelError::BufferLength {
-                buffer: "coeffs",
-                expected: w * h,
-                actual: coeffs.len(),
-            });
+            return Err(KernelError::buffer_length(
+                KernelBuffer::Coeffs,
+                w * h,
+                coeffs.len(),
+            ));
         }
         Ok(())
     }

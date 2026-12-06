@@ -39,13 +39,7 @@ fn params(
 
 fn reparse_sequence(seq: &SequenceHeader) -> SequenceHeader {
     let mut w = BitWriter::new();
-    write_obu_payload(
-        &mut w,
-        &ParsedObu::SequenceHeader(Box::new(seq.clone())),
-        ObuType::SequenceHeader.is_extensible_obu(),
-        &[],
-    )
-    .unwrap();
+    write_sequence_header(&mut w, seq).unwrap();
     let bytes = w.into_bytes();
     parse_sequence_header(&mut BitReader::new(&bytes, ByteOffset::new(0))).unwrap()
 }
@@ -1261,7 +1255,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
                             Ok(core.status)
                         });
                 let complete = FrameHeaderParseStatus::IntraHeaderComplete;
-                assert!(parsed.map_or(true, |s| s != complete), "{d:?} cut at {len}");
+                assert!(parsed != Ok(complete), "{d:?} cut at {len}");
             }
         }
         let off = CoreSeqView::from_sequence(

@@ -87,7 +87,7 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
                     return false;
                 };
                 let values = S::filter16(t, &chroma, &luma, pairs, reads_luma, max_sample);
-                O::write_lanes::<16>(slot, values);
+                O::write_lanes16(t, slot, values);
                 c += 16;
             }
         }

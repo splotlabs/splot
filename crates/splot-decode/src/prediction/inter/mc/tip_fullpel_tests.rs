@@ -712,12 +712,67 @@ fn kernel_timing_sad_rows() {
         rows::<8>(backend, max);
         rows::<12>(backend, max);
     }
-    let left: [u8; 16] = core::array::from_fn(|i| (i * 191) as u8);
-    let right: [u8; 16] = core::array::from_fn(|i| (i * 79) as u8);
-    measure("refinemv/byte-sad/8", || {
-        black_box(byte_sad::<8>(backend, black_box(&left), black_box(&right)).unwrap());
+    let pack = |bytes: &[u8; 12]| {
+        [
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            u64::from(u32::from_le_bytes(bytes[8..12].try_into().unwrap())),
+        ]
+    };
+    let rows: [([u64; 2], [u64; 2]); 6] = core::array::from_fn(|r| {
+        let left: [u8; 12] = core::array::from_fn(|i| ((r * 13 + i) * 191) as u8);
+        let right: [u8; 12] = core::array::from_fn(|i| ((r * 17 + i) * 79) as u8);
+        (pack(&left), pack(&right))
     });
-    measure("refinemv/byte-sad/12", || {
-        black_box(byte_sad::<12>(backend, black_box(&left), black_box(&right)).unwrap());
+    measure("refinemv/byte-sad/12x6", || {
+        black_box(splot_core::with_simd!(backend, simd => byte_sad_12x6(simd, black_box(&rows))));
+    });
+}
+
+#[test]
+fn byte_sad_12x6_matches_scalar_oracle_across_patterns() {
+    type Grid = [[u8; 12]; 6];
+    let pack = |bytes: &[u8; 12]| {
+        [
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            u64::from(u32::from_le_bytes(bytes[8..12].try_into().unwrap())),
+        ]
+    };
+    let oracle = |left: &Grid, right: &Grid| -> u32 {
+        left.iter()
+            .zip(right)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+            .sum()
+    };
+    let mut seed = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u8 = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 56) as u8
+    };
+    let cases: [(Grid, Grid); 5] = [
+        ([[0u8; 12]; 6], [[0u8; 12]; 6]),
+        ([[u8::MAX; 12]; 6], [[0u8; 12]; 6]),
+        ([[u8::MAX; 12]; 6], [[u8::MAX; 12]; 6]),
+        (
+            core::array::from_fn(|r| {
+                core::array::from_fn(|c| if (r + c) & 1 == 0 { 0 } else { u8::MAX })
+            }),
+            core::array::from_fn(|r| {
+                core::array::from_fn(|c| if (r + c) & 1 == 0 { u8::MAX } else { 0 })
+            }),
+        ),
+        (
+            core::array::from_fn(|_| core::array::from_fn(|_| next_u8())),
+            core::array::from_fn(|_| core::array::from_fn(|_| next_u8())),
+        ),
+    ];
+    crate::test_support::with_auto_backend!(backend => {
+        for (left, right) in &cases {
+            let packed = core::array::from_fn(|r| (pack(&left[r]), pack(&right[r])));
+            let actual = splot_core::with_simd!(backend, simd => byte_sad_12x6(simd, &packed));
+            assert_eq!(actual, oracle(left, right));
+        }
     });
 }

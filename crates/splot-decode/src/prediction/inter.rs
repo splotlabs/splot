@@ -1044,7 +1044,7 @@ pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSamp
                     use_ddt,
                     bit_depth,
                 )
-                .map_err(inter_residual_reconstruction_error)?;
+                .map_err(|error| inter_residual_reconstruction_error(&error))?;
                 continue;
             }
             let (log2_width, log2_height) = inter_residual_log2(block)
@@ -1074,15 +1074,15 @@ pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSamp
                 use_ddt,
                 sample_depth,
             )
-            .map_err(inter_residual_reconstruction_error)?;
+            .map_err(|error| inter_residual_reconstruction_error(&error))?;
         }
         Ok(())
     })
 }
 
-fn inter_residual_reconstruction_error(error: GeneralIntraResidualError) -> DecodeError {
+fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError {
     match error {
-        GeneralIntraResidualError::Reconstruct { source } => source.into(),
+        GeneralIntraResidualError::Reconstruct { source } => (*source).into(),
         _ => DecodeHeaderStateError::InvalidInterResidualReconstruction.into(),
     }
 }
@@ -1092,7 +1092,7 @@ fn inter_residual_reconstruction_error(error: GeneralIntraResidualError) -> Deco
 fn inter_residual_reconstruction_failures_keep_their_public_error_category() {
     assert!(matches!(
         inter_residual_reconstruction_error(
-            GeneralIntraResidualError::InvalidReconstructionState {
+            &GeneralIntraResidualError::InvalidReconstructionState {
                 context: "inter residual test",
             },
         ),
@@ -1101,7 +1101,7 @@ fn inter_residual_reconstruction_failures_keep_their_public_error_category() {
         }
     ));
     assert!(matches!(
-        inter_residual_reconstruction_error(GeneralIntraResidualError::Reconstruct {
+        inter_residual_reconstruction_error(&GeneralIntraResidualError::Reconstruct {
             source: splot_recon::ReconError::ArithmeticOverflow {
                 context: "inter residual test",
             },

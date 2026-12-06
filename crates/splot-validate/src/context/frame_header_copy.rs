@@ -9,6 +9,9 @@ use super::*;
 /// Continuation tile groups reuse this layout rather than carrying fresh `tile_info()`.
 #[derive(Debug, Clone)]
 pub(super) struct FrameHeaderCopyRecord {
+    /// Whether this slot currently holds an active recorded first frame header.
+    /// Keeping the allocation alive when deactivated avoids per-frame `Vec<u8>` churn.
+    active: bool,
     /// The first tile group's recorded `frame_header()` bits (`NumFrameHeaderBits`), for the
     /// bit-for-bit `frame_header_copy()` comparison (§6.17.1).
     pub(super) header_bits: RecordedFrameHeaderBits,
@@ -152,13 +155,16 @@ impl ValidatorContext {
         let is_tile_group = obu.header.obu_type.is_tile_group();
         match boundary {
             FrameBoundary::OpensNewUnit => {
-                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut() {
-                    layer[m][t] = None;
-                }
-                if is_tile_group && let Some(recorded) = Self::record_first_frame_header(obu, core)
+                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut()
+                    && let Some(slot) = layer[m][t].as_mut()
                 {
-                    self.frame_header_copy_xlayers.insert(xlayer);
-                    self.frame_header_copy_record[x].get_or_insert_default()[m][t] = Some(recorded);
+                    slot.active = false;
+                }
+                if is_tile_group {
+                    let layer = self.frame_header_copy_record[x].get_or_insert_default();
+                    if Self::record_first_frame_header_into(&mut layer[m][t], obu, core) {
+                        self.frame_header_copy_xlayers.insert(xlayer);
+                    }
                 }
             }
             FrameBoundary::ContinuesUnit => {
@@ -166,13 +172,16 @@ impl ValidatorContext {
                     && let Some(recorded) = self.frame_header_copy_record[x]
                         .as_deref()
                         .and_then(|layer| layer[m][t].as_ref())
+                        .filter(|recorded| recorded.active)
                 {
                     check_frame_header_copy(obu, recorded, report);
                 }
             }
             FrameBoundary::Ambiguous => {
-                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut() {
-                    layer[m][t] = None;
+                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut()
+                    && let Some(slot) = layer[m][t].as_mut()
+                {
+                    slot.active = false;
                 }
             }
         }
@@ -185,7 +194,9 @@ impl ValidatorContext {
             {
                 for row in layer.iter_mut() {
                     for slot in row.iter_mut() {
-                        *slot = None;
+                        if let Some(record) = slot.as_mut() {
+                            record.active = false;
+                        }
                     }
                 }
             }
@@ -193,24 +204,50 @@ impl ValidatorContext {
         self.frame_header_copy_xlayers.clear();
     }
 
-    pub(super) fn record_first_frame_header(
+    pub(super) fn record_first_frame_header_into(
+        slot: &mut Option<FrameHeaderCopyRecord>,
         obu: &ObuEnvelope<'_>,
         core: Option<&FrameHeaderCore>,
-    ) -> Option<FrameHeaderCopyRecord> {
-        let core = core?;
+    ) -> bool {
+        let Some(core) = core else {
+            return false;
+        };
         if core.status != FrameHeaderParseStatus::IntraHeaderComplete {
-            return None;
+            return false;
         }
-        let tile_info = core.tile_info.as_ref()?;
+        let Some(tile_info) = core.tile_info.as_ref() else {
+            return false;
+        };
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        if reader.read_bit().ok()? == 0 {
-            return None;
+        if reader.read_bit().ok() != Some(1) {
+            return false;
         }
-        let header_bits = RecordedFrameHeaderBits::record(&mut reader, core.consumed_bits).ok()?;
-        Some(FrameHeaderCopyRecord {
-            header_bits,
-            layout: TileGroupLayout::from(tile_info),
-            tile_size_bytes: tile_info.tile_size_bytes,
-        })
+        let layout = TileGroupLayout::from(tile_info);
+        let tile_size_bytes = tile_info.tile_size_bytes;
+        if let Some(existing) = slot.as_mut() {
+            if existing
+                .header_bits
+                .record_into(&mut reader, core.consumed_bits)
+                .is_err()
+            {
+                existing.active = false;
+                return false;
+            }
+            existing.layout = layout;
+            existing.tile_size_bytes = tile_size_bytes;
+            existing.active = true;
+        } else {
+            let Ok(header_bits) = RecordedFrameHeaderBits::record(&mut reader, core.consumed_bits)
+            else {
+                return false;
+            };
+            *slot = Some(FrameHeaderCopyRecord {
+                active: true,
+                header_bits,
+                layout,
+                tile_size_bytes,
+            });
+        }
+        true
     }
 }

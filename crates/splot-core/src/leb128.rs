@@ -6,7 +6,7 @@
 //! LEB128 is byte-aligned, uses at most 8 bytes, and the decoded value must be
 //! `<= (1 << 32) - 1`. Non-minimal encodings are allowed by the spec.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Leb128ErrorKind, Result};
 use crate::span::ByteOffset;
 
 /// A decoded LEB128 value together with the number of bytes it occupied.
@@ -28,7 +28,7 @@ pub struct Leb128 {
 pub fn read_leb128(input: &[u8], start: ByteOffset) -> Result<Leb128> {
     let start_idx = usize::try_from(start.get()).map_err(|_| Error::InvalidLeb128 {
         offset: start,
-        message: "start offset overflows usize".to_owned(),
+        kind: Leb128ErrorKind::StartOffsetOverflow,
     })?;
     read_leb128_slice(input.get(start_idx..).unwrap_or_default(), start)
 }
@@ -48,7 +48,7 @@ pub(crate) fn read_leb128_slice(slice: &[u8], base_offset: ByteOffset) -> Result
         if byte & 0x80 == 0 {
             let value = u32::try_from(value).map_err(|_| Error::InvalidLeb128 {
                 offset: base_offset,
-                message: "value exceeds (1 << 32) - 1".to_owned(),
+                kind: Leb128ErrorKind::ValueOverflow,
             })?;
             return Ok(Leb128 {
                 value,
@@ -59,7 +59,7 @@ pub(crate) fn read_leb128_slice(slice: &[u8], base_offset: ByteOffset) -> Result
 
     Err(Error::InvalidLeb128 {
         offset: base_offset.saturating_add(7),
-        message: "LEB128 uses more than 8 bytes (MSB of byte 7 is set)".to_owned(),
+        kind: Leb128ErrorKind::TooManyBytes,
     })
 }
 

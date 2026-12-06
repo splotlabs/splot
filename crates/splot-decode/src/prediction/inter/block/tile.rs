@@ -23,7 +23,7 @@ pub(crate) use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
 use super::super::MotionFieldHandle;
 use super::temporal::MotionFieldUnits;
 use crate::prediction::TileGridConstructionError;
-use crate::tile::block_context::{ChromaSampling, FrameTileCtx};
+use crate::tile::block_context::FrameTileCtx;
 use parking_lot::Mutex;
 
 pub(super) struct TileDecodeOutput {
@@ -592,7 +592,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 context.params.mi_cols,
                 context.params.mi_rows,
                 context.params.bit_depth,
-                ChromaSampling::from_chroma_format_idc(chroma),
+                chroma,
             )
             .with_tile_bounds(tile_rows.start, tile_cols.start, tile_cols.end),
             output: TileParserOutput {

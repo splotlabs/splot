@@ -465,6 +465,7 @@ fn search<S: PartitionSearch>(
         None
     };
     let mut best: Option<(u128, PartitionTree, RdCost, Option<S::Saved>)> = None;
+    let mut dirty_since_best = false;
     let mut best_trial = None;
     let mut unsplit = None;
     let mut best_split = None;
@@ -492,6 +493,7 @@ fn search<S: PartitionSearch>(
         if index > 0
             && let Some(start) = &start
         {
+            dirty_since_best = true;
             coder.restore(start)?;
         }
         let mut rate = coder.partition_rate(node, *partition)?;
@@ -586,6 +588,7 @@ fn search<S: PartitionSearch>(
                         None
                     };
                     best = Some((j, tree, cost, end));
+                    dirty_since_best = false;
                 }
                 j
             }
@@ -627,7 +630,7 @@ fn search<S: PartitionSearch>(
             RdCost::default(),
         )));
     };
-    if let Some(end) = &end {
+    if dirty_since_best && let Some(end) = &end {
         coder.restore(end)?;
     }
     if let Some(trial) = best_trial {

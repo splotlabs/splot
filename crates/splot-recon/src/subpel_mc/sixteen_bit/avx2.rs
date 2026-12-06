@@ -14,7 +14,7 @@
 #![expect(clippy::inline_always, reason = "measured word-lane row helpers")]
 
 use super::super::block::{Block, Sink, Taps};
-use super::super::rows::{self, Average, Out, Prep, Put, store_pair};
+use super::super::rows::{self, Average, Out, Prep, Put};
 pub(super) use cells::{compound_cell, compound_windows, program};
 
 mod cells;
@@ -158,12 +158,7 @@ trait WordOut: Out {
 /// `4..8` into `b`.
 #[inline(always)]
 pub(super) fn store_u16(t: Avx2, a: &mut [u16], b: Option<&mut [u16]>, values: __m128i) {
-    let values = u16x8::<Avx2>::simd_from(t, values);
-    match (b, a.first_chunk_mut::<8>()) {
-        (Some(b), _) => store_pair(a, b, values.to_array()),
-        (None, Some(slot)) => values.store_array(slot),
-        (None, None) => {}
-    }
+    super::super::rows::store_8(a, b, u16x8::<Avx2>::simd_from(t, values).to_array());
 }
 
 impl WordOut for Put<'_, u16> {
@@ -182,12 +177,7 @@ impl WordOut for Put<'_, u16> {
 impl WordOut for Prep<'_, i32> {
     #[inline(always)]
     fn sums(t: Avx2, a: &mut [i32], b: Option<&mut [i32]>, sums: __m256i) {
-        let sums = i32x8::<Avx2>::simd_from(t, sums);
-        match (b, a.first_chunk_mut::<8>()) {
-            (Some(b), _) => store_pair(a, b, sums.to_array()),
-            (None, Some(slot)) => sums.store_array(slot),
-            (None, None) => {}
-        }
+        super::super::rows::store_8(a, b, i32x8::<Avx2>::simd_from(t, sums).to_array());
     }
 }
 

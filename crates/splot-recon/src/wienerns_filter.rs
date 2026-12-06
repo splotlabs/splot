@@ -930,7 +930,7 @@ pub(crate) trait LumaSimdOutput: Copy + eight_bit::ByteLaneOutput {
     fn from_u16(value: u16) -> Self;
 
     /// Stores 16 values already within the sample range.
-    fn store16(values: [u16; 16], output: &mut [Self; 16]);
+    fn store16<S: Simd>(simd: S, values: [u16; 16], output: &mut [Self; 16]);
 
     /// The output as samples of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
@@ -944,7 +944,7 @@ impl LumaSimdOutput for u16 {
     }
 
     #[inline]
-    fn store16(values: [u16; 16], output: &mut [Self; 16]) {
+    fn store16<S: Simd>(_simd: S, values: [u16; 16], output: &mut [Self; 16]) {
         *output = values;
     }
 
@@ -962,8 +962,10 @@ impl LumaSimdOutput for u8 {
     }
 
     #[inline]
-    fn store16(values: [u16; 16], output: &mut [Self; 16]) {
-        *output = values.map(|value| value as u8);
+    fn store16<S: Simd>(simd: S, values: [u16; 16], output: &mut [Self; 16]) {
+        let low = fearless_simd::u16x8::from_slice(simd, &values[..8]);
+        let high = fearless_simd::u16x8::from_slice(simd, &values[8..]);
+        simd.relaxed_narrow_u16x8(low, high).store_array(output);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1164,13 +1166,21 @@ fn filter_luma_segment_simd<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
         while col < len {
             let at = if len >= 16 { col.min(len - 16) } else { 0 };
             let window = cell_window(rows, c0 + at);
-            let values = if let Some(window) = window
+            let filter = |window: &[&[T; CELL_REACH]; LUMA_WINDOW_ROWS], target: &mut [O; 16]| {
+                lr_madd::filter16_store::<L, LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
+                    backend, window, weights, max_sample, target,
+                );
+            };
+            let mut lanes = [O::from_u16(0); 16];
+            let slot = filtered
+                .get_mut(at..)
+                .and_then(<[O]>::first_chunk_mut::<16>);
+            let target = slot.unwrap_or(&mut lanes);
+            if let Some(window) = window
                 .as_ref()
                 .and_then(|window| window.first_chunk::<LUMA_WINDOW_ROWS>())
             {
-                lr_madd::filter16::<L, LumaTaps, T, LUMA_WINDOW_ROWS, CELL_REACH>(
-                    backend, window, weights, max_sample,
-                )
+                filter(window, target);
             } else {
                 for (row, copy) in rows.iter().zip(&mut copy) {
                     let source = row.get(c0 + at..).unwrap_or_default();
@@ -1179,21 +1189,12 @@ fn filter_luma_segment_simd<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
                     copy[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-padded window row
                 }
                 let window = copy.each_ref();
-                lr_madd::filter16::<L, LumaTaps, T, LUMA_WINDOW_ROWS, CELL_REACH>(
-                    backend, &window, weights, max_sample,
-                )
-            };
-            if let Some(slot) = filtered
-                .get_mut(at..)
-                .and_then(<[O]>::first_chunk_mut::<16>)
-            {
-                O::store16(values, slot);
-            } else {
-                let mut lanes = [O::from_u16(0); 16];
-                O::store16(values, &mut lanes);
+                filter(&window, target);
+            }
+            if at + 16 > len {
                 let tail = &mut filtered[at..];
-                let len = tail.len().min(16);
-                tail[..len].copy_from_slice(&lanes[..len]); // splot-copy-ok: the columns of a block narrower than one lane group
+                let count = tail.len().min(16);
+                tail[..count].copy_from_slice(&lanes[..count]); // splot-copy-ok: the columns of a block narrower than one lane group
             }
             col = at + 16;
         }

@@ -28,7 +28,6 @@ mod quantize;
 pub(crate) mod rdoq;
 pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
-pub(crate) mod tpl;
 pub(crate) mod wiener;
 
 use fearless_simd::{
@@ -476,6 +475,29 @@ fearless_simd::kernel!(
     }
 );
 
+/// Identifies a caller buffer in [`KernelError::BufferLength`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum KernelBuffer {
+    Residual,
+    Coeffs,
+    Levels,
+    Dequant,
+    SecondaryTransformCoefficients,
+}
+
+impl core::fmt::Display for KernelBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Residual => "residual",
+            Self::Coeffs => "coeffs",
+            Self::Levels => "levels",
+            Self::Dequant => "dequant",
+            Self::SecondaryTransformCoefficients => "secondary transform coefficients",
+        })
+    }
+}
+
 /// An invalid kernel argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum KernelError {
@@ -483,9 +505,9 @@ pub(crate) enum KernelError {
     #[error("invalid kernel block size {width}x{height}")]
     InvalidBlockDims {
         /// Requested width in samples.
-        width: usize,
+        width: u32,
         /// Requested height in samples.
-        height: usize,
+        height: u32,
     },
     /// The transform shape is not one of the AV2 `TX_SIZES_ALL` shapes.
     #[error("invalid transform shape log2 {log2_width}x{log2_height}")]
@@ -499,11 +521,11 @@ pub(crate) enum KernelError {
     #[error("{buffer} holds {actual} values, expected {expected}")]
     BufferLength {
         /// The buffer name.
-        buffer: &'static str,
+        buffer: KernelBuffer,
         /// The required length.
-        expected: usize,
+        expected: u32,
         /// The supplied length.
-        actual: usize,
+        actual: u32,
     },
     /// The quantizer step is below one reconstruction unit, or the
     /// denominator is not a power of two in `1..=8`.
@@ -526,6 +548,17 @@ pub(crate) enum KernelError {
         /// The requested rounding in Q8.
         rounding_q8: u32,
     },
+}
+
+impl KernelError {
+    #[cold]
+    pub(crate) fn buffer_length(buffer: KernelBuffer, expected: usize, actual: usize) -> Self {
+        Self::BufferLength {
+            buffer,
+            expected: u32::try_from(expected).unwrap_or(u32::MAX),
+            actual: u32::try_from(actual).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 /// A block size accepted by the distortion kernels: width and height are each
@@ -553,7 +586,10 @@ impl BlockDims {
         if valid(width) && valid(height) {
             Ok(Self { width, height })
         } else {
-            Err(KernelError::InvalidBlockDims { width, height })
+            Err(KernelError::InvalidBlockDims {
+                width: u32::try_from(width).unwrap_or(u32::MAX),
+                height: u32::try_from(height).unwrap_or(u32::MAX),
+            })
         }
     }
 
@@ -568,222 +604,61 @@ impl BlockDims {
     }
 }
 
-/// The encoder hot kernels.
-///
-/// Sample inputs are strided `u16` blocks (the encoder stores every bit depth
-/// as `u16`): row `y` starts at `y * stride`, and each slice must hold at least
-/// `(height - 1) * stride + width` samples with `stride >= width`. Rows that a
-/// short slice does not hold are not counted.
-pub(crate) trait EncoderKernels: Sync {
-    /// Sum of absolute differences.
-    fn sad(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-    ) -> u32;
+macro_rules! define_encoder_kernels {
+    (
+        $(
+            $(#[$doc:meta])*
+            fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
+                => ($scalar:path, $simd:path);
+        )*
+    ) => {
+        /// The encoder hot kernels.
+        ///
+        /// Sample inputs are strided `u16` blocks (the encoder stores every bit depth
+        /// as `u16`): row `y` starts at `y * stride`, and each slice must hold at least
+        /// `(height - 1) * stride + width` samples with `stride >= width`. Rows that a
+        /// short slice does not hold are not counted.
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "production callers invoke inherent SimdKernels methods; scalar parity tests exercise the full trait"
+            )
+        )]
+        pub(crate) trait EncoderKernels: Sync {
+            $(
+                $(#[$doc])*
+                fn $name(&self, $($arg: $ty),*) $(-> $ret)?;
+            )*
+        }
 
-    /// The SADs of `src` against the blocks of `pred` at each of the
-    /// `out.len()` horizontal offsets `0, 1, ..` ([`distortion::sad_row_simd`]).
-    fn sad_row(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-        out: &mut [u32],
-    );
+        impl SimdKernels {
+            $(
+                #[inline]
+                pub(crate) fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                    $simd($($arg),*)
+                }
+            )*
+        }
 
-    /// Sum of squared differences.
-    fn sse(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-    ) -> u64;
+        impl EncoderKernels for SimdKernels {
+            $(
+                #[inline]
+                fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                    Self::$name(self, $($arg),*)
+                }
+            )*
+        }
 
-    /// Sum of squared differences of the first `min(a.len(), b.len())` samples.
-    fn sse_row(&self, a: &[u16], b: &[u16]) -> u64;
-
-    /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
-    /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
-    /// tiles; other blocks use 4x4 tiles.
-    fn satd(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-    ) -> u64;
-
-    /// The row-major `src - pred` of the block into `out` (`width * height`
-    /// values; a shorter `out` takes the rows that fit).
-    fn residual(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-        out: &mut [i32],
-    );
-
-    /// Forward 2D transform of a row-major `residual` block of the original
-    /// transform size into `coeffs` (the adjusted size of at most 32x32).
-    ///
-    /// # Errors
-    /// Returns [`KernelError::BufferLength`] if a buffer length does not match
-    /// `tx`.
-    fn forward_transform_2d(
-        &self,
-        tx: &ForwardTransform2d,
-        residual: &[i32],
-        coeffs: &mut [i32],
-    ) -> Result<(), KernelError>;
-
-    /// Quantizes `coeffs` into `levels` and writes the exact § 7.14.4
-    /// reconstruction of each level into `dequant`. Index 0 uses the DC
-    /// quantizer and every other index the AC quantizer. Returns the number of
-    /// non-zero levels.
-    ///
-    /// # Errors
-    /// Returns [`KernelError::BufferLength`] if the three buffers differ in
-    /// length.
-    fn quantize(
-        &self,
-        quantizer: &Quantizer,
-        coeffs: &[i32],
-        levels: &mut [i32],
-        dequant: &mut [i32],
-    ) -> Result<usize, KernelError>;
-
-    /// [`Self::quantize`] that also returns the squared error of `dequant`
-    /// against `coeffs`, `Σ (|c| - |dq|)²` (wrapping), from the same pass.
-    ///
-    /// # Errors
-    /// Returns [`KernelError::BufferLength`] if the three buffers differ in
-    /// length.
-    fn quantize_error(
-        &self,
-        quantizer: &Quantizer,
-        coeffs: &[i32],
-        levels: &mut [i32],
-        dequant: &mut [i32],
-    ) -> Result<(usize, u64), KernelError>;
-
-    /// The forward § 7.15.3 secondary transform of the adjusted `coeffs`
-    /// in place ([`ist::forward_simd`]).
-    ///
-    /// # Errors
-    /// Returns [`KernelError::BufferLength`] if `coeffs` misses a position of
-    /// `layout`.
-    fn forward_ist(
-        &self,
-        layout: &SecondaryTransformLayout,
-        coeffs: &mut [i32],
-    ) -> Result<(), KernelError>;
-
-    /// `[Σd², Σd·e, Σe²]` of a source `s` and two predictions, with the
-    /// per-sample `d·e` and `e²` into `de` and `ee` ([`compound::terms_simd`]).
-    fn compound_terms(
-        &self,
-        s: &[u16],
-        preds: (&[u16], &[u16]),
-        de: &mut [i32],
-        ee: &mut [i32],
-    ) -> [i64; 3];
-
-    /// `[Σm·de, Σm·ee, Σm²·ee]` of a blend mask ([`compound::mask_moments_simd`]).
-    fn mask_moments(&self, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3];
-
-    /// The difference-weighted mask of two predictions
-    /// ([`compound::diff_mask_simd`]).
-    fn diff_mask(&self, p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]);
-
-    /// `[Σ u², Σ v², Σ u·v]` of U and V coefficients ([`cctx::stats_simd`]).
-    fn cctx_stats(&self, u: &[i32], v: &[i32]) -> [i64; 3];
-
-    /// The forward cross-chroma rotation `[cos, sin]` of U and V
-    /// coefficients in place ([`cctx::rotate_simd`]).
-    fn cctx_rotate(&self, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]);
-
-    /// `(min(distinct values, limit + 1), max - min)` of `block`
-    /// ([`colours::colours_simd`]).
-    fn block_colours(&self, block: &[u16], limit: usize) -> (usize, u16);
-
-    /// The index of the color of `colors` nearest each sample of `samples`
-    /// into `out` ([`colours::nearest_simd`]).
-    fn nearest_colours(&self, samples: &[u16], colors: &[u16], out: &mut [u8]);
-
-    /// The hash of each eight-sample run of `row` into `out`
-    /// ([`hash::row_hashes_simd`]).
-    fn row_hashes(&self, row: &[u16], out: &mut [u32]);
-
-    /// The 8x8 block hash of each position of eight row-hash runs into
-    /// `out` ([`hash::column_hashes_simd`]).
-    fn column_hashes(&self, rows: [&[u32]; hash::HASH_SIDE], out: &mut [u32]);
-
-    /// One chroma row of the luma rows above, at and below it, down-sampled
-    /// by the CfL taps `weights` ([`cfl::downsample_simd`]).
-    fn cfl_downsample(&self, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]);
-
-    /// One TCQ trellis step: adds the branch metrics of every state to its
-    /// path cost and keeps the cheaper branch into each next state
-    /// ([`tcq::step_simd`]).
-    fn tcq_step(
-        &self,
-        prev: &[u64; tcq::STATES],
-        branches: &tcq::Branches,
-        lambda: u64,
-    ) -> tcq::Survivors;
-
-    /// The 8x8 SADs of a block grid at four horizontal positions
-    /// ([`motion::sad8x8_x4_simd`]).
-    fn sad8x8_x4(
-        &self,
-        src: (&[u8], usize),
-        refs: (&[u8], usize),
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    );
-
-    /// The 2x2 sums of a grid of four-position SADs ([`motion::sad_quads_simd`]).
-    fn sad_quads(
-        &self,
-        input: &[[u32; motion::WAYS]],
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    );
-
-    /// Keeps each block's best of four positions ([`motion::keep_best_simd`]).
-    fn keep_best(&self, sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion]);
-
-    /// One row of a plane halved by 2x2 means ([`motion::downscale_row_simd`]).
-    fn downscale_row(&self, top: &[u8], bottom: &[u8], out: &mut [u8]);
-
-    /// The weight of each 16x16 quadrant of a temporal-filter neighbour
-    /// ([`temporal_filter::weights_simd`]).
-    fn tf_weights(
-        &self,
-        errors: &[u32; temporal_filter::QUADRANTS],
-        distances: &[u32; temporal_filter::QUADRANTS],
-        decay: u32,
-        out: &mut [u32; temporal_filter::QUADRANTS],
-    );
-
-    /// Adds `weight` times each sample of `pred` to `accum`
-    /// ([`temporal_filter::accumulate_simd`]).
-    fn tf_accumulate(&self, pred: &[u16], weight: u32, accum: &mut [u32]);
-
-    /// The rounded quotients of `accum` by `count`
-    /// ([`temporal_filter::normalize_simd`]).
-    fn tf_normalize(&self, accum: &[u32], count: u32, out: &mut [u16]);
+        #[cfg(test)]
+        impl EncoderKernels for ScalarKernels {
+            $(
+                fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                    $scalar($($arg),*)
+                }
+            )*
+        }
+    };
 }
 
 /// The scalar reference kernels.
@@ -794,409 +669,218 @@ pub(crate) struct ScalarKernels;
 pub(crate) struct SimdKernels;
 
 /// The kernels the encoder uses.
-pub(crate) fn kernels() -> &'static dyn EncoderKernels {
+#[inline]
+pub(crate) const fn kernels() -> &'static SimdKernels {
     &SimdKernels
 }
 
-#[cfg(test)]
-impl EncoderKernels for ScalarKernels {
+define_encoder_kernels! {
+    /// Sum of absolute differences.
     fn sad(
-        &self,
         src: &[u16],
         src_stride: usize,
         pred: &[u16],
         pred_stride: usize,
         dims: BlockDims,
-    ) -> u32 {
-        distortion::sad_scalar(src, src_stride, pred, pred_stride, dims)
-    }
+    ) -> u32 => (distortion::sad_scalar, distortion::sad_simd);
 
+    /// The SADs of `src` against the blocks of `pred` at each of the
+    /// `out.len()` horizontal offsets `0, 1, ..` ([`distortion::sad_row_simd`]).
     fn sad_row(
-        &self,
         src: &[u16],
         src_stride: usize,
         pred: &[u16],
         pred_stride: usize,
         dims: BlockDims,
         out: &mut [u32],
-    ) {
-        distortion::sad_row_scalar(src, src_stride, pred, pred_stride, dims, out);
-    }
+    ) => (distortion::sad_row_scalar, distortion::sad_row_simd);
 
+    /// Sum of squared differences.
     fn sse(
-        &self,
         src: &[u16],
         src_stride: usize,
         pred: &[u16],
         pred_stride: usize,
         dims: BlockDims,
-    ) -> u64 {
-        distortion::sse_scalar(src, src_stride, pred, pred_stride, dims)
-    }
+    ) -> u64 => (distortion::sse_scalar, distortion::sse_simd);
 
-    fn sse_row(&self, a: &[u16], b: &[u16]) -> u64 {
-        distortion::sse_row_scalar(a, b)
-    }
+    /// Sum of squared differences of the first `min(a.len(), b.len())` samples.
+    fn sse_row(a: &[u16], b: &[u16]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
 
+    /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
+    /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
+    /// tiles; other blocks use 4x4 tiles.
     fn satd(
-        &self,
         src: &[u16],
         src_stride: usize,
         pred: &[u16],
         pred_stride: usize,
         dims: BlockDims,
-    ) -> u64 {
-        distortion::satd_scalar(src, src_stride, pred, pred_stride, dims)
-    }
+    ) -> u64 => (distortion::satd_scalar, distortion::satd_simd);
 
+    /// The row-major `src - pred` of the block into `out` (`width * height`
+    /// values; a shorter `out` takes the rows that fit).
     fn residual(
-        &self,
         src: &[u16],
         src_stride: usize,
         pred: &[u16],
         pred_stride: usize,
         dims: BlockDims,
         out: &mut [i32],
-    ) {
-        distortion::residual_scalar(src, src_stride, pred, pred_stride, dims, out);
-    }
+    ) => (distortion::residual_scalar, distortion::residual_simd);
 
+    /// Forward 2D transform of a row-major `residual` block of the original
+    /// transform size into `coeffs` (the adjusted size of at most 32x32).
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if a buffer length does not match
+    /// `tx`.
     fn forward_transform_2d(
-        &self,
         tx: &ForwardTransform2d,
         residual: &[i32],
         coeffs: &mut [i32],
-    ) -> Result<(), KernelError> {
-        forward_transform::forward_scalar(tx, residual, coeffs)
-    }
+    ) -> Result<(), KernelError> => (forward_transform::forward_scalar, forward_transform::forward_simd);
 
+    /// Quantizes `coeffs` into `levels` and writes the exact § 7.14.4
+    /// reconstruction of each level into `dequant`. Index 0 uses the DC
+    /// quantizer and every other index the AC quantizer. Returns the number of
+    /// non-zero levels.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if the three buffers differ in
+    /// length.
     fn quantize(
-        &self,
         quantizer: &Quantizer,
         coeffs: &[i32],
         levels: &mut [i32],
         dequant: &mut [i32],
-    ) -> Result<usize, KernelError> {
-        quantize::quantize_scalar(quantizer, coeffs, levels, dequant)
-    }
+    ) -> Result<usize, KernelError> => (quantize::quantize_scalar, quantize::quantize_simd);
 
+    /// [`Self::quantize`] that also returns the squared error of `dequant`
+    /// against `coeffs`, `Σ (|c| - |dq|)²` (wrapping), from the same pass.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if the three buffers differ in
+    /// length.
     fn quantize_error(
-        &self,
         quantizer: &Quantizer,
         coeffs: &[i32],
         levels: &mut [i32],
         dequant: &mut [i32],
-    ) -> Result<(usize, u64), KernelError> {
-        quantize::quantize_error_scalar(quantizer, coeffs, levels, dequant)
-    }
+    ) -> Result<(usize, u64), KernelError> => (quantize::quantize_error_scalar, quantize::quantize_error_simd);
 
+    /// The forward § 7.15.3 secondary transform of the adjusted `coeffs`
+    /// in place ([`ist::forward_simd`]).
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if `coeffs` misses a position of
+    /// `layout`.
     fn forward_ist(
-        &self,
         layout: &SecondaryTransformLayout,
         coeffs: &mut [i32],
-    ) -> Result<(), KernelError> {
-        ist::forward_scalar(layout, coeffs)
-    }
+    ) -> Result<(), KernelError> => (ist::forward_scalar, ist::forward_simd);
 
+    /// `[Σd², Σd·e, Σe²]` of a source `s` and two predictions, with the
+    /// per-sample `d·e` and `e²` into `de` and `ee` ([`compound::terms_simd`]).
     fn compound_terms(
-        &self,
         s: &[u16],
         preds: (&[u16], &[u16]),
         de: &mut [i32],
         ee: &mut [i32],
-    ) -> [i64; 3] {
-        compound::terms_scalar(s, preds, de, ee)
-    }
+    ) -> [i64; 3] => (compound::terms_scalar, compound::terms_simd);
 
-    fn mask_moments(&self, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-        compound::mask_moments_scalar(mask, de, ee)
-    }
+    /// `[Σm·de, Σm·ee, Σm²·ee]` of a blend mask ([`compound::mask_moments_simd`]).
+    fn mask_moments(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
+        => (compound::mask_moments_scalar, compound::mask_moments_simd);
 
-    fn diff_mask(&self, p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
-        compound::diff_mask_scalar(p0, p1, shift, out);
-    }
+    /// The difference-weighted mask of two predictions
+    /// ([`compound::diff_mask_simd`]).
+    fn diff_mask(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8])
+        => (compound::diff_mask_scalar, compound::diff_mask_simd);
 
-    fn cctx_stats(&self, u: &[i32], v: &[i32]) -> [i64; 3] {
-        cctx::stats_scalar(u, v)
-    }
+    /// `[Σ u², Σ v², Σ u·v]` of U and V coefficients ([`cctx::stats_simd`]).
+    fn cctx_stats(u: &[i32], v: &[i32]) -> [i64; 3] => (cctx::stats_scalar, cctx::stats_simd);
 
-    fn cctx_rotate(&self, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
-        cctx::rotate_scalar(u, v, rotation);
-    }
+    /// The forward cross-chroma rotation `[cos, sin]` of U and V
+    /// coefficients in place ([`cctx::rotate_simd`]).
+    fn cctx_rotate(u: &mut [i32], v: &mut [i32], rotation: [i32; 2])
+        => (cctx::rotate_scalar, cctx::rotate_simd);
 
-    fn block_colours(&self, block: &[u16], limit: usize) -> (usize, u16) {
-        colours::colours_scalar(block, limit)
-    }
+    /// `(min(distinct values, limit + 1), max - min)` of `block`
+    /// ([`colours::colours_simd`]).
+    fn block_colours(block: &[u16], limit: usize) -> (usize, u16)
+        => (colours::colours_scalar, colours::colours_simd);
 
-    fn nearest_colours(&self, samples: &[u16], colors: &[u16], out: &mut [u8]) {
-        colours::nearest_scalar(samples, colors, out);
-    }
+    /// The index of the color of `colors` nearest each sample of `samples`
+    /// into `out` ([`colours::nearest_simd`]).
+    fn nearest_colours(samples: &[u16], colors: &[u16], out: &mut [u8])
+        => (colours::nearest_scalar, colours::nearest_simd);
 
-    fn row_hashes(&self, row: &[u16], out: &mut [u32]) {
-        hash::row_hashes_scalar(row, out);
-    }
+    /// The hash of each eight-sample run of `row` into `out`
+    /// ([`hash::row_hashes_simd`]).
+    fn row_hashes(row: &[u16], out: &mut [u32]) => (hash::row_hashes_scalar, hash::row_hashes_simd);
 
-    fn column_hashes(&self, rows: [&[u32]; hash::HASH_SIDE], out: &mut [u32]) {
-        hash::column_hashes_scalar(rows, out);
-    }
+    /// The 8x8 block hash of each position of eight row-hash runs into
+    /// `out` ([`hash::column_hashes_simd`]).
+    fn column_hashes(rows: [&[u32]; hash::HASH_SIDE], out: &mut [u32])
+        => (hash::column_hashes_scalar, hash::column_hashes_simd);
 
-    fn cfl_downsample(&self, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
-        cfl::downsample_scalar(weights, rows, out);
-    }
+    /// One chroma row of the luma rows above, at and below it, down-sampled
+    /// by the CfL taps `weights` ([`cfl::downsample_simd`]).
+    fn cfl_downsample(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32])
+        => (cfl::downsample_scalar, cfl::downsample_simd);
 
+    /// One TCQ trellis step: adds the branch metrics of every state to its
+    /// path cost and keeps the cheaper branch into each next state
+    /// ([`tcq::step_simd`]).
     fn tcq_step(
-        &self,
         prev: &[u64; tcq::STATES],
         branches: &tcq::Branches,
         lambda: u64,
-    ) -> tcq::Survivors {
-        tcq::step_scalar(prev, branches, lambda)
-    }
+    ) -> tcq::Survivors => (tcq::step_scalar, tcq::step_simd);
 
+    /// The 8x8 SADs of a block grid at four horizontal positions
+    /// ([`motion::sad8x8_x4_simd`]).
     fn sad8x8_x4(
-        &self,
         src: (&[u8], usize),
         refs: (&[u8], usize),
         cols: usize,
         out: &mut [[u32; motion::WAYS]],
-    ) {
-        motion::sad8x8_x4_scalar(src, refs, cols, out);
-    }
+    ) => (motion::sad8x8_x4_scalar, motion::sad8x8_x4_simd);
 
+    /// The 2x2 sums of a grid of four-position SADs ([`motion::sad_quads_simd`]).
     fn sad_quads(
-        &self,
         input: &[[u32; motion::WAYS]],
         cols: usize,
         out: &mut [[u32; motion::WAYS]],
-    ) {
-        motion::sad_quads_scalar(input, cols, out);
-    }
+    ) => (motion::sad_quads_scalar, motion::sad_quads_simd);
 
-    fn keep_best(&self, sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion]) {
-        motion::keep_best_scalar(sads, mv, best);
-    }
+    /// Keeps each block's best of four positions ([`motion::keep_best_simd`]).
+    fn keep_best(sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion])
+        => (motion::keep_best_scalar, motion::keep_best_simd);
 
-    fn downscale_row(&self, top: &[u8], bottom: &[u8], out: &mut [u8]) {
-        motion::downscale_row_scalar(top, bottom, out);
-    }
+    /// One row of a plane halved by 2x2 means ([`motion::downscale_row_simd`]).
+    fn downscale_row(top: &[u8], bottom: &[u8], out: &mut [u8])
+        => (motion::downscale_row_scalar, motion::downscale_row_simd);
 
+    /// The weight of each 16x16 quadrant of a temporal-filter neighbour
+    /// ([`temporal_filter::weights_simd`]).
     fn tf_weights(
-        &self,
         errors: &[u32; temporal_filter::QUADRANTS],
         distances: &[u32; temporal_filter::QUADRANTS],
         decay: u32,
         out: &mut [u32; temporal_filter::QUADRANTS],
-    ) {
-        temporal_filter::weights_scalar(errors, distances, decay, out);
-    }
+    ) => (temporal_filter::weights_scalar, temporal_filter::weights_simd);
 
-    fn tf_accumulate(&self, pred: &[u16], weight: u32, accum: &mut [u32]) {
-        temporal_filter::accumulate_scalar(pred, weight, accum);
-    }
+    /// Adds `weight` times each sample of `pred` to `accum`
+    /// ([`temporal_filter::accumulate_simd`]).
+    fn tf_accumulate(pred: &[u16], weight: u32, accum: &mut [u32])
+        => (temporal_filter::accumulate_scalar, temporal_filter::accumulate_simd);
 
-    fn tf_normalize(&self, accum: &[u32], count: u32, out: &mut [u16]) {
-        temporal_filter::normalize_scalar(accum, count, out);
-    }
-}
-
-impl EncoderKernels for SimdKernels {
-    fn sad(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-    ) -> u32 {
-        distortion::sad_simd(src, src_stride, pred, pred_stride, dims)
-    }
-
-    fn sad_row(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-        out: &mut [u32],
-    ) {
-        distortion::sad_row_simd(src, src_stride, pred, pred_stride, dims, out);
-    }
-
-    fn sse(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-    ) -> u64 {
-        distortion::sse_simd(src, src_stride, pred, pred_stride, dims)
-    }
-
-    fn sse_row(&self, a: &[u16], b: &[u16]) -> u64 {
-        distortion::sse_row_simd(a, b)
-    }
-
-    fn satd(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-    ) -> u64 {
-        distortion::satd_simd(src, src_stride, pred, pred_stride, dims)
-    }
-
-    fn residual(
-        &self,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        dims: BlockDims,
-        out: &mut [i32],
-    ) {
-        distortion::residual_simd(src, src_stride, pred, pred_stride, dims, out);
-    }
-
-    fn forward_transform_2d(
-        &self,
-        tx: &ForwardTransform2d,
-        residual: &[i32],
-        coeffs: &mut [i32],
-    ) -> Result<(), KernelError> {
-        forward_transform::forward_simd(tx, residual, coeffs)
-    }
-
-    fn quantize(
-        &self,
-        quantizer: &Quantizer,
-        coeffs: &[i32],
-        levels: &mut [i32],
-        dequant: &mut [i32],
-    ) -> Result<usize, KernelError> {
-        quantize::quantize_simd(quantizer, coeffs, levels, dequant)
-    }
-
-    fn quantize_error(
-        &self,
-        quantizer: &Quantizer,
-        coeffs: &[i32],
-        levels: &mut [i32],
-        dequant: &mut [i32],
-    ) -> Result<(usize, u64), KernelError> {
-        quantize::quantize_error_simd(quantizer, coeffs, levels, dequant)
-    }
-
-    fn forward_ist(
-        &self,
-        layout: &SecondaryTransformLayout,
-        coeffs: &mut [i32],
-    ) -> Result<(), KernelError> {
-        ist::forward_simd(layout, coeffs)
-    }
-
-    fn compound_terms(
-        &self,
-        s: &[u16],
-        preds: (&[u16], &[u16]),
-        de: &mut [i32],
-        ee: &mut [i32],
-    ) -> [i64; 3] {
-        compound::terms_simd(s, preds, de, ee)
-    }
-
-    fn mask_moments(&self, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-        compound::mask_moments_simd(mask, de, ee)
-    }
-
-    fn diff_mask(&self, p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
-        compound::diff_mask_simd(p0, p1, shift, out);
-    }
-
-    fn cctx_stats(&self, u: &[i32], v: &[i32]) -> [i64; 3] {
-        cctx::stats_simd(u, v)
-    }
-
-    fn cctx_rotate(&self, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
-        cctx::rotate_simd(u, v, rotation);
-    }
-
-    fn block_colours(&self, block: &[u16], limit: usize) -> (usize, u16) {
-        colours::colours_simd(block, limit)
-    }
-
-    fn nearest_colours(&self, samples: &[u16], colors: &[u16], out: &mut [u8]) {
-        colours::nearest_simd(samples, colors, out);
-    }
-
-    fn row_hashes(&self, row: &[u16], out: &mut [u32]) {
-        hash::row_hashes_simd(row, out);
-    }
-
-    fn column_hashes(&self, rows: [&[u32]; hash::HASH_SIDE], out: &mut [u32]) {
-        hash::column_hashes_simd(rows, out);
-    }
-
-    fn cfl_downsample(&self, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
-        cfl::downsample_simd(weights, rows, out);
-    }
-
-    fn tcq_step(
-        &self,
-        prev: &[u64; tcq::STATES],
-        branches: &tcq::Branches,
-        lambda: u64,
-    ) -> tcq::Survivors {
-        tcq::step_simd(prev, branches, lambda)
-    }
-
-    fn sad8x8_x4(
-        &self,
-        src: (&[u8], usize),
-        refs: (&[u8], usize),
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    ) {
-        motion::sad8x8_x4_simd(src, refs, cols, out);
-    }
-
-    fn sad_quads(
-        &self,
-        input: &[[u32; motion::WAYS]],
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    ) {
-        motion::sad_quads_simd(input, cols, out);
-    }
-
-    fn keep_best(&self, sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion]) {
-        motion::keep_best_simd(sads, mv, best);
-    }
-
-    fn downscale_row(&self, top: &[u8], bottom: &[u8], out: &mut [u8]) {
-        motion::downscale_row_simd(top, bottom, out);
-    }
-
-    fn tf_weights(
-        &self,
-        errors: &[u32; temporal_filter::QUADRANTS],
-        distances: &[u32; temporal_filter::QUADRANTS],
-        decay: u32,
-        out: &mut [u32; temporal_filter::QUADRANTS],
-    ) {
-        temporal_filter::weights_simd(errors, distances, decay, out);
-    }
-
-    fn tf_accumulate(&self, pred: &[u16], weight: u32, accum: &mut [u32]) {
-        temporal_filter::accumulate_simd(pred, weight, accum);
-    }
-
-    fn tf_normalize(&self, accum: &[u32], count: u32, out: &mut [u16]) {
-        temporal_filter::normalize_simd(accum, count, out);
-    }
+    /// The rounded quotients of `accum` by `count`
+    /// ([`temporal_filter::normalize_simd`]).
+    fn tf_normalize(accum: &[u32], count: u32, out: &mut [u16])
+        => (temporal_filter::normalize_scalar, temporal_filter::normalize_simd);
 }
 
 /// Row lengths that end in every remainder of a group of `lanes`, with rows

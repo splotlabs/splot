@@ -371,7 +371,7 @@ pub fn encode_global_ops_obus(
         let payloads: Vec<OperatingPointPayload> = chunk
             .iter()
             .enumerate()
-            .map(|(idx, (agg, subs))| global_op_payload(idx as u8, agg.clone(), subs))
+            .map(|(idx, (agg, subs))| global_op_payload(idx as u8, *agg, subs))
             .collect();
         let ops = OperatingPointSet {
             xlayer_id: GLOBAL_XLAYER_ID,

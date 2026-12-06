@@ -552,8 +552,12 @@ fn general_intra_reconstruction_failures_have_typed_taxonomy() {
         splot_recon::ReconError::InvalidPlaneTxType { plane_tx_type: 16 },
         splot_recon::ReconError::WorkspaceRectOutOfBounds {
             plane: PlaneId::Y,
-            storage: splot_recon::PlaneSize::new(4, 4).expect("valid plane size"),
-            rect: splot_recon::PlaneRect::new(4, 0, 1, 1).expect("valid plane rectangle"),
+            storage: splot_recon::PlaneSize::new(4, 4)
+                .expect("valid plane size")
+                .into(),
+            rect: splot_recon::PlaneRect::new(4, 0, 1, 1)
+                .expect("valid plane rectangle")
+                .into(),
         },
     ];
     for failure in invariant_failures {
@@ -690,7 +694,7 @@ fn ctx_with_bit_depth(
         480,
         270,
         bit_depth,
-        ChromaSampling::Yuv420,
+        splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
     )
 }
 

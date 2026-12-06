@@ -11,6 +11,42 @@ use thiserror::Error;
 
 use crate::span::{BitOffset, ByteOffset};
 
+/// Specific ways a LEB128 value can violate AV2 § 4.11.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Leb128ErrorKind {
+    /// The caller-supplied start byte offset overflowed `usize`.
+    #[error("start offset overflows usize")]
+    StartOffsetOverflow,
+    /// The decoded value exceeded `(1 << 32) - 1`.
+    #[error("value exceeds (1 << 32) - 1")]
+    ValueOverflow,
+    /// The continuation bit of the eighth byte was set.
+    #[error("LEB128 uses more than 8 bytes (MSB of byte 7 is set)")]
+    TooManyBytes,
+}
+
+/// Specific ways an `ns(n)` or subexp descriptor can fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NsErrorKind {
+    /// `ns(0)` was requested.
+    #[error("n must be greater than 0")]
+    ZeroDomain,
+    /// A decoded subexp value exceeded the representable signed range.
+    #[error("decoded subexp value does not fit in i64")]
+    SubexpOverflow,
+}
+
+/// Specific ways an `rg(n)` descriptor can violate AV2 § 4.11.10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RgErrorKind {
+    /// The unary prefix did not terminate within 32 bits.
+    #[error("rg(n) prefix must terminate within 32 bits")]
+    PrefixTooLong,
+    /// The decoded value did not fit in `u32`.
+    #[error("decoded value does not fit in u32")]
+    ValueOverflow,
+}
+
 /// Specific ways `trailing_bits(nbBits)` can violate AV2 § 6.2.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum TrailingBitsErrorKind {
@@ -160,7 +196,7 @@ pub enum SymbolCdfErrorKind {
     #[error("CDF cumulative entry {index} has value {value}, expected 1..=32767")]
     ProbabilityOutOfRange {
         /// Offending CDF index.
-        index: usize,
+        index: u16,
         /// Offending value.
         value: i32,
     },
@@ -170,15 +206,15 @@ pub enum SymbolCdfErrorKind {
     #[error("CDF cumulative entry {index} must not be less than entry {previous_index}")]
     DecreasingCumulative {
         /// Previous cumulative CDF index.
-        previous_index: usize,
+        previous_index: u16,
         /// Offending CDF index.
-        index: usize,
+        index: u16,
     },
     /// The rate index of `cdf[N - 1]` is not a valid `Para_Adjustment_List` row.
     #[error("CDF adaptation-rate entry {index} has value {value}, expected 0..=124")]
     AdaptationRateOutOfRange {
         /// Offending CDF index.
-        index: usize,
+        index: u16,
         /// Offending value.
         value: i32,
     },
@@ -186,7 +222,7 @@ pub enum SymbolCdfErrorKind {
     #[error("CDF use-count entry {index} has value {value}, expected 0..=32")]
     CountOutOfRange {
         /// Offending CDF index.
-        index: usize,
+        index: u16,
         /// Offending value.
         value: i32,
     },
@@ -276,7 +312,7 @@ pub enum MetadataErrorKind {
 }
 
 /// Errors produced while parsing AV2 bitstreams.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum Error {
     /// A feature defined by the AV2 spec is recognized but not yet modeled.
@@ -305,68 +341,66 @@ pub enum Error {
     },
 
     /// A LEB128 value violated AV2 § 4.11.6.
-    #[error("invalid LEB128 at byte {offset}: {message}")]
+    #[error("invalid LEB128 at byte {offset}: {kind}")]
     InvalidLeb128 {
         /// Offset of the start of the LEB128 value.
         offset: ByteOffset,
-        /// Human-readable reason.
-        message: String,
+        /// Specific LEB128 violation.
+        kind: Leb128ErrorKind,
     },
 
-    /// A `uvlc()` descriptor violated AV2 § 4.11.3.
-    #[error("invalid uvlc() at byte {offset}.{bit_offset}: {message}")]
+    /// A `uvlc()` descriptor violated AV2 § 4.11.3 (`leadingZeros >= 32`).
+    #[error("invalid uvlc() at byte {offset}.{bit_offset}: leadingZeros must be less than 32")]
     InvalidUvlc {
         /// Offset of the offending bit.
         offset: ByteOffset,
         /// Bit offset within [`Self::InvalidUvlc::offset`].
         bit_offset: BitOffset,
-        /// Human-readable reason.
-        message: String,
     },
 
     /// An `ns(n)` descriptor was requested with an invalid parameter.
-    #[error("invalid ns(n) at byte {offset}.{bit_offset}: {message}")]
+    #[error("invalid ns(n) at byte {offset}.{bit_offset}: {kind}")]
     InvalidNs {
         /// Offset of the descriptor request.
         offset: ByteOffset,
         /// Bit offset within [`Self::InvalidNs::offset`].
         bit_offset: BitOffset,
-        /// Human-readable reason.
-        message: String,
+        /// Specific `ns(n)` violation.
+        kind: NsErrorKind,
     },
 
     /// An `rg(n)` descriptor violated AV2 § 4.11.10 (it must never return a value
     /// less than 0, i.e. its unary prefix must terminate within 32 bits).
-    #[error("invalid rg(n) at byte {offset}.{bit_offset}: {message}")]
+    #[error("invalid rg(n) at byte {offset}.{bit_offset}: {kind}")]
     InvalidRg {
         /// Offset of the start of the descriptor.
         offset: ByteOffset,
         /// Bit offset within [`Self::InvalidRg::offset`].
         bit_offset: BitOffset,
-        /// Human-readable reason.
-        message: String,
+        /// Specific `rg(n)` violation.
+        kind: RgErrorKind,
     },
 
     /// A `quantizer_matrix_obu()` / `user_defined_qm()` value violated AV2 § 5.13 /
     /// § 6.4.11 (for example a `quant_delta` outside the conformant `-128..=127`
     /// range).
-    #[error("invalid quantizer matrix at byte {offset}.{bit_offset}: {message}")]
+    #[error(
+        "invalid quantizer matrix at byte {offset}.{bit_offset}: quant_delta {quant_delta} must be in -128..=127"
+    )]
     InvalidQuantizerMatrix {
         /// Offset of the offending value.
         offset: ByteOffset,
         /// Bit offset within [`Self::InvalidQuantizerMatrix::offset`].
         bit_offset: BitOffset,
-        /// Human-readable reason.
-        message: String,
+        /// Out-of-range `quant_delta` value.
+        quant_delta: i32,
     },
 
-    /// An OBU header violated AV2 § 5.2.2.
-    #[error("invalid OBU header at byte {offset}: {message}")]
+    /// An OBU header violated AV2 § 5.2.2 (start offset overflowed `usize`).
+    #[error("invalid OBU header at byte {offset}: start offset overflows usize")]
     InvalidObuHeader {
         /// Offset of the start of the OBU header.
         offset: ByteOffset,
-        /// Human-readable reason.
-        message: String,
     },
 
     /// `trailing_bits(nbBits)` violated AV2 § 6.2.3.
@@ -528,5 +562,92 @@ pub enum Error {
     },
 }
 
+impl Error {
+    const fn offsets(&self) -> (Option<ByteOffset>, Option<BitOffset>) {
+        match *self {
+            Self::InvalidUvlc {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidNs {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidRg {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidQuantizerMatrix {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidTrailingBits {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidByteAlignment {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidSequenceHeader {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidTileParams {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidGlobalMotion {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidObuExtension {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidLayerConfigRecord {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidAtlasSegment {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidPadding {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidMetadata {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidSymbolCdf {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidSymbolDecoderState {
+                offset, bit_offset, ..
+            } => (Some(offset), Some(bit_offset)),
+            Self::UnexpectedEof { offset, .. }
+            | Self::InvalidLeb128 { offset, .. }
+            | Self::InvalidObuHeader { offset, .. }
+            | Self::ObuSizeOutOfRange { offset, .. }
+            | Self::ObuPayloadOutOfRange { offset, .. } => (Some(offset), None),
+            Self::Unimplemented { .. } | Self::BitWidthTooLarge { .. } => (None, None),
+        }
+    }
+
+    /// Returns the byte offset associated with this error, if any.
+    #[must_use]
+    pub const fn byte_offset(&self) -> Option<ByteOffset> {
+        self.offsets().0
+    }
+
+    /// Returns the bit offset within [`Self::byte_offset`] associated with this error, if any.
+    #[must_use]
+    pub const fn bit_offset(&self) -> Option<BitOffset> {
+        self.offsets().1
+    }
+}
+
 /// Convenience alias for results produced by `splot-core`.
 pub type Result<T> = core::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn core_error_stays_compact() {
+        assert!(
+            core::mem::size_of::<Error>() <= 32,
+            "splot_core::Error grew to {} bytes",
+            core::mem::size_of::<Error>()
+        );
+    }
+}

@@ -71,22 +71,11 @@ impl BvSearch {
         }
         let mut prev = vec![u32::MAX; hashes.len()];
         if !hashes.is_empty() {
-            let mut heads = vec![(0u32, u32::MAX); 16];
-            let mut distinct = 0usize;
+            let cap = (hashes.len() * 2).next_power_of_two().max(16);
+            let mut heads = vec![(0u32, u32::MAX); cap];
             for (at, &hash) in hashes.iter().enumerate() {
                 if let Some(last) = insert_head(&mut heads, hash, at as u32) {
                     prev[at] = last;
-                } else {
-                    distinct += 1;
-                    if distinct * 2 >= heads.len() {
-                        let mut grown = vec![(0u32, u32::MAX); heads.len() * 2];
-                        for &(key, last) in &heads {
-                            if last != u32::MAX {
-                                insert_head(&mut grown, key, last);
-                            }
-                        }
-                        heads = grown;
-                    }
                 }
             }
         }
@@ -218,6 +207,9 @@ fn refine(
     let (row, col) = (i64::from(best.0[0] / 8), i64::from(best.0[1] / 8));
     for dy in -REFINE..=REFINE {
         for dx in -REFINE..=REFINE {
+            if (dy, dx) == (0, 0) {
+                continue;
+            }
             if let Some(found) = cost(row + dy, col + dx)
                 && found.1 < best.1
             {

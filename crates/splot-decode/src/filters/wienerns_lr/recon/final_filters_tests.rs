@@ -1366,7 +1366,6 @@ fn unsplit_luma_lr(
                 output_stride: width,
                 bit_depth: BitDepth::Ten,
                 filter_set_index,
-                subclass_block_size: MI_SIZE,
                 subclasses,
             };
             let (rows, col) = window.tail(PC_WIENER_FILTER_TAP_RADIUS).unwrap();

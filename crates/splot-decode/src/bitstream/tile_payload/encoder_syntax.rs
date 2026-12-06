@@ -1365,11 +1365,22 @@ impl IntraTileSyntax {
         self.intra_neighbours(leaf).y_mode_index_ctx()
     }
 
-    fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {
+    fn logged_row(
+        &mut self,
+        key: CdfRow,
+        context: &'static str,
+        select: impl FnOnce(&mut TileCdfSubset) -> core::result::Result<&mut [u16], super::TileCdfError>,
+    ) -> Result<&mut [u16]> {
         let (base, _) = self.cdfs.rows_span();
-        let row = self.cdfs.row_mut(selector).map_err(rule("CDF row"))?;
-        self.journal.log(base, CdfRow::Tile(selector), row);
+        let row = select(&mut self.cdfs).map_err(rule(context))?;
+        self.journal.log(base, key, row);
         Ok(row)
+    }
+
+    fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {
+        self.logged_row(CdfRow::Tile(selector), "CDF row", |cdfs| {
+            cdfs.row_mut(selector)
+        })
     }
 }
 

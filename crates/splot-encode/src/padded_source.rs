@@ -132,8 +132,7 @@ impl PaddedSource {
             .chunks(stride)
             .zip(recon.chunks(w))
             .take(visible_h)
-            .flat_map(|(src, rec)| src[..visible_w].iter().zip(&rec[..visible_w]))
-            .map(|(&s, &r)| u64::from(s.abs_diff(r)).pow(2))
+            .map(|(src, rec)| kernels().sse_row(&src[..visible_w], &rec[..visible_w]))
             .sum())
     }
 

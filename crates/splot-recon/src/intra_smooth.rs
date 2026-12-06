@@ -5,9 +5,7 @@
 //!
 //! Feature tracking: `RECON-INTRA-SMOOTH-PREDICTION`.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::u8x16;
-use fearless_simd::{Simd, SimdBase, u8x32, u16x8, u16x16};
+use fearless_simd::{Simd, SimdBase, u8x16, u8x32, u16x8, u16x16};
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::{IntraLaneSample, validate_output_shape, validate_sample_type};
@@ -593,16 +591,34 @@ fn predict_smooth_u8(
     if let Some(token) = backend.avx2_token() {
         return smooth_u8_avx2(token, block, left, above, output, stride);
     }
-    let left = left.map(u16::from);
-    let mut top = [0; LANE_LEN];
-    let mut row = [0u16; MAX_SMOOTH_SIDE];
-    for (lane, &sample) in row.iter_mut().zip(above) {
-        *lane = u16::from(sample);
-    }
-    above_lanes(&row, width, &mut top);
     let corners = corners.map(u16::from);
     splot_core::with_simd!(backend, simd => {
-        smooth_lanes(simd, size, mode, [&left, &top], corners, output, stride);
+        let mut left_wide = [0u16; LANE_LEN];
+        for (dst, src) in left_wide
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(left.as_chunks::<16>().0)
+        {
+            let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, src));
+            simd.combine_u16x8(low, high).store_array(dst);
+        }
+        let mut row = [0u16; MAX_SMOOTH_SIDE];
+        let (above_chunks, above_rest) = above.as_chunks::<16>();
+        for (dst, src) in row.as_chunks_mut::<16>().0.iter_mut().zip(above_chunks) {
+            let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, src));
+            simd.combine_u16x8(low, high).store_array(dst);
+        }
+        if !above_rest.is_empty() {
+            let padded = crate::sample_range::zero_padded_group::<u8, 16>(above_rest);
+            let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, &padded));
+            let widened = simd.combine_u16x8(low, high).to_array();
+            let offset = above_chunks.len() * 16;
+            row[offset..offset + above_rest.len()].copy_from_slice(&widened[..above_rest.len()]); // splot-copy-ok: widen short smooth above edge
+        }
+        let mut top = [0; LANE_LEN];
+        above_lanes(&row, width, &mut top);
+        smooth_lanes(simd, size, mode, [&left_wide, &top], corners, output, stride);
     });
 }
 
@@ -983,44 +999,36 @@ fn validate_edges<T: ReconSample>(
     {
         return Ok(());
     }
-    for (sample_index, sample) in edges.left[..size.height()].iter().copied().enumerate() {
-        validate_sample(IntraSmoothEdge::Left, sample_index, sample, bit_depth)?;
+    for (slice, main_edge, corner_edge, corner_idx) in [
+        (
+            edges.left,
+            IntraSmoothEdge::Left,
+            IntraSmoothEdge::BottomLeft,
+            size.height(),
+        ),
+        (
+            edges.above,
+            IntraSmoothEdge::Above,
+            IntraSmoothEdge::TopRight,
+            size.width(),
+        ),
+    ] {
+        if let Some((sample_index, &sample)) =
+            slice.iter().enumerate().find(|(_, s)| s.to_u16() > max)
+        {
+            return Err(ReconError::IntraSmoothSampleOutOfRange {
+                edge: if sample_index == corner_idx {
+                    corner_edge
+                } else {
+                    main_edge
+                },
+                sample_index,
+                value: sample.to_u16(),
+                max,
+            });
+        }
     }
-    validate_sample(
-        IntraSmoothEdge::BottomLeft,
-        size.height(),
-        edges.left[size.height()],
-        bit_depth,
-    )?;
-    for (sample_index, sample) in edges.above[..size.width()].iter().copied().enumerate() {
-        validate_sample(IntraSmoothEdge::Above, sample_index, sample, bit_depth)?;
-    }
-    validate_sample(
-        IntraSmoothEdge::TopRight,
-        size.width(),
-        edges.above[size.width()],
-        bit_depth,
-    )
-}
-
-fn validate_sample<T: ReconSample>(
-    edge: IntraSmoothEdge,
-    sample_index: usize,
-    sample: T,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    let value = sample.to_u16();
-    let max = bit_depth.max_sample();
-    if value > max {
-        Err(ReconError::IntraSmoothSampleOutOfRange {
-            edge,
-            sample_index,
-            value,
-            max,
-        })
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]

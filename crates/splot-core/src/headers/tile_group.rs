@@ -650,48 +650,88 @@ pub fn parse_tile_group_framing_into(
     tile_size_bytes: u32,
     is_bridge: bool,
 ) {
-    let region_len = payload.len() as u64;
-    let tsb = u64::from(tile_size_bytes.clamp(1, 4));
     framing.tiles.clear();
     framing.defect = None;
-    let tiles = &mut framing.tiles;
 
     let max_tiles = crate::tile::MAX_TILE_COLS * crate::tile::MAX_TILE_ROWS;
-    let tg_end = tg_end.min(tg_start.saturating_add(max_tiles - 1));
-
-    let mut pos = 0u64;
-    let mut sz = region_len;
-
-    if tg_end < tg_start {
+    let clamped_end = tg_end.min(tg_start.saturating_add(max_tiles - 1));
+    if clamped_end < tg_start {
         return;
     }
 
-    tiles
-        .try_reserve_exact(usize::try_from(tg_end.saturating_sub(tg_start)).unwrap_or(0) + 1)
+    framing
+        .tiles
+        .try_reserve_exact(usize::try_from(clamped_end.saturating_sub(tg_start)).unwrap_or(0) + 1)
         .ok();
+
+    framing.defect = walk_tile_group_framing(
+        payload,
+        tg_start,
+        clamped_end,
+        tile_size_bytes,
+        is_bridge,
+        |tile| framing.tiles.push(tile),
+    );
+}
+
+/// Validates tile framing without allocating a per-tile span table.
+#[must_use]
+pub fn check_tile_group_framing(
+    payload: &[u8],
+    tg_start: u32,
+    tg_end: u32,
+    tile_size_bytes: u32,
+    is_bridge: bool,
+) -> Option<TileFramingDefect> {
+    let max_tiles = crate::tile::MAX_TILE_COLS * crate::tile::MAX_TILE_ROWS;
+    let clamped_end = tg_end.min(tg_start.saturating_add(max_tiles - 1));
+    if clamped_end < tg_start {
+        return None;
+    }
+    walk_tile_group_framing(
+        payload,
+        tg_start,
+        clamped_end,
+        tile_size_bytes,
+        is_bridge,
+        |_| (),
+    )
+}
+
+fn walk_tile_group_framing(
+    payload: &[u8],
+    tg_start: u32,
+    tg_end: u32,
+    tile_size_bytes: u32,
+    is_bridge: bool,
+    mut on_tile: impl FnMut(TileFraming),
+) -> Option<TileFramingDefect> {
+    let region_len = payload.len() as u64;
+    let tsb = u64::from(tile_size_bytes.clamp(1, 4));
+    let mut pos = 0u64;
+    let mut sz = region_len;
 
     for tile_num in tg_start..=tg_end {
         let last_tile = tile_num == tg_end;
 
         if last_tile {
-            tiles.push(TileFraming {
+            on_tile(TileFraming {
                 tile_num,
                 size_field_offset: None,
                 tile_data_offset: pos,
                 tile_size: sz,
             });
             if sz == 0 && !is_bridge {
-                framing.defect = Some(TileFramingDefect::ZeroSizeTile {
+                return Some(TileFramingDefect::ZeroSizeTile {
                     tile_num,
                     tile_data_offset: pos,
                 });
-                return;
             }
             break;
         }
 
         if is_bridge {
-            tiles.push(TileFraming {
+            on_tile(TileFraming {
                 tile_num,
                 size_field_offset: None,
                 tile_data_offset: pos,
@@ -702,12 +742,11 @@ pub fn parse_tile_group_framing_into(
 
         let size_field_offset = pos;
         if pos.saturating_add(tsb) > region_len {
-            framing.defect = Some(TileFramingDefect::SizeFieldTruncated {
+            return Some(TileFramingDefect::SizeFieldTruncated {
                 tile_num,
                 size_field_offset,
                 available: region_len.saturating_sub(pos),
             });
-            return;
         }
 
         let mut tile_size_minus_1 = 0u64;
@@ -719,17 +758,16 @@ pub fn parse_tile_group_framing_into(
 
         let claimed = tile_size.saturating_add(tsb);
         if claimed > sz {
-            framing.defect = Some(TileFramingDefect::TileSizeOverflowsPayload {
+            return Some(TileFramingDefect::TileSizeOverflowsPayload {
                 tile_num,
                 size_field_offset,
                 tile_size,
                 tile_size_bytes: tsb,
                 remaining: sz,
             });
-            return;
         }
 
-        tiles.push(TileFraming {
+        on_tile(TileFraming {
             tile_num,
             size_field_offset: Some(size_field_offset),
             tile_data_offset: pos + tsb,
@@ -738,6 +776,7 @@ pub fn parse_tile_group_framing_into(
         pos += claimed;
         sz -= claimed;
     }
+    None
 }
 
 /// `NumFrameHeaderBits` plus the exact bits of a completed first frame header, recorded
@@ -796,6 +835,23 @@ impl RecordedFrameHeaderBits {
     /// payload returns the structured error rather than attempting a `ceil(n/8)`-byte
     /// allocation (which would abort the process for a huge count — a no-panic violation).
     pub fn record(reader: &mut BitReader<'_>, num_frame_header_bits: u64) -> Result<Self> {
+        let mut recorded = Self {
+            num_frame_header_bits: 0,
+            bits: Vec::new(),
+        };
+        recorded.record_into(reader, num_frame_header_bits)?;
+        Ok(recorded)
+    }
+
+    /// Records `num_frame_header_bits` bits from `reader`, reusing `self`'s backing buffer.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnexpectedEof`] if fewer than `num_frame_header_bits` bits remain.
+    pub fn record_into(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        num_frame_header_bits: u64,
+    ) -> Result<()> {
         if reader.remaining_bits() < num_frame_header_bits {
             let needed_bits = num_frame_header_bits.saturating_sub(reader.remaining_bits());
             return Err(crate::error::Error::UnexpectedEof {
@@ -803,21 +859,19 @@ impl RecordedFrameHeaderBits {
                 needed: usize::try_from(needed_bits.div_ceil(8)).unwrap_or(usize::MAX),
             });
         }
-        let byte_len = num_frame_header_bits.div_ceil(8);
-        let byte_len = usize::try_from(byte_len).unwrap_or(usize::MAX);
-        let mut bits = Vec::with_capacity(byte_len);
+        let byte_len = usize::try_from(num_frame_header_bits.div_ceil(8)).unwrap_or(usize::MAX);
+        self.bits.clear();
+        self.bits.reserve(byte_len);
         let full_bytes = num_frame_header_bits / 8;
         for _ in 0..full_bytes {
-            bits.push(reader.read_bits(8)? as u8);
+            self.bits.push(reader.read_bits(8)? as u8);
         }
         let rem = (num_frame_header_bits % 8) as u32;
         if rem != 0 {
-            bits.push((reader.read_bits(rem)? << (8 - rem)) as u8);
+            self.bits.push((reader.read_bits(rem)? << (8 - rem)) as u8);
         }
-        Ok(Self {
-            num_frame_header_bits,
-            bits,
-        })
+        self.num_frame_header_bits = num_frame_header_bits;
+        Ok(())
     }
 
     /// `NumFrameHeaderBits`: the recorded first header's exact bit length.

@@ -14,7 +14,7 @@
 //! for text output and [`ValidationReport::rendered`] for JSON, so all
 //! presentation logic lives in this crate rather than the thin CLI.
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use serde::Serialize;
 
@@ -112,23 +112,44 @@ impl ValidationReport {
     /// summary line counts are always computed from the full report.
     #[must_use]
     pub fn render_text(&self, options: &RenderOptions) -> String {
-        // Each report includes two summary lines.
         let mut out = String::with_capacity(64);
+        let _ = self.fmt_text(&mut out, options);
+        out
+    }
+
+    /// Streams the rendered text report directly to `out` under `options`.
+    ///
+    /// # Errors
+    /// Returns any I/O error returned by `out`.
+    pub fn write_text(
+        &self,
+        out: &mut impl std::io::Write,
+        options: &RenderOptions,
+    ) -> std::io::Result<()> {
+        struct Text<'a>(&'a ValidationReport, &'a RenderOptions);
+        impl fmt::Display for Text<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_text(f, self.1)
+            }
+        }
+        write!(out, "{}", Text(self, options))
+    }
+
+    fn fmt_text(&self, out: &mut impl fmt::Write, options: &RenderOptions) -> fmt::Result {
         if !options.summary_only {
             let cap = options.max_diagnostics.unwrap_or(self.diagnostics.len());
             for diagnostic in self.diagnostics.iter().take(cap) {
-                let _ = writeln!(out, "{diagnostic}");
+                writeln!(out, "{diagnostic}")?;
             }
             let omitted = self.diagnostics.len().saturating_sub(cap);
             if omitted > 0 {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "... {omitted} more diagnostic(s) not shown (--max-diagnostics {cap})"
-                );
+                )?;
             }
         }
-        let _ = self.write_summary(&mut out, options.acceptable);
-        out
+        self.write_summary(out, options.acceptable)
     }
 
     fn write_summary(&self, out: &mut impl fmt::Write, acceptable: Option<bool>) -> fmt::Result {

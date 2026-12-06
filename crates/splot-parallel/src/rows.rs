@@ -28,8 +28,8 @@ use std::thread::{JoinHandle, Thread};
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::ParallelError;
+use crate::pool::WORKER_STACK_SIZE_BYTES;
 
-const WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 const IDLE: u64 = 0xffff_ffff;
 
 /// One row of one stage, chosen by [`FrameWork::claim`] and run by
@@ -856,6 +856,12 @@ impl<W: FrameWork + Clone + 'static> WorkerLoop<W> {
     }
 }
 
+fn worker_thread_builder(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(WORKER_STACK_SIZE_BYTES)
+}
+
 /// Starts one named thread with the worker stack size.
 ///
 /// # Errors
@@ -864,9 +870,7 @@ pub fn spawn_thread(
     name: &str,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<JoinHandle<()>, ParallelError> {
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .stack_size(WORKER_STACK_SIZE_BYTES)
+    worker_thread_builder(name)
         .spawn(body)
         .map_err(|error| ParallelError::ThreadSpawn {
             message: error.to_string(),
@@ -884,9 +888,7 @@ pub fn run_on_thread<R: Send>(
     body: impl FnOnce() -> R + Send,
 ) -> Result<R, ParallelError> {
     std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new()
-            .name(name.to_owned())
-            .stack_size(WORKER_STACK_SIZE_BYTES)
+        let thread = worker_thread_builder(name)
             .spawn_scoped(scope, body)
             .map_err(|error| ParallelError::ThreadSpawn {
                 message: error.to_string(),

@@ -264,7 +264,8 @@ fn plan_rect<E: From<ResidualPlanError>>(
     if block.width4() > MAX_RESIDUAL_BLOCK_AXIS_N4 || block.height4() > MAX_RESIDUAL_BLOCK_AXIS_N4 {
         return Err(ResidualPlanError::InvalidGeometry.into());
     }
-    let (sub_x, sub_y) = block_ctx.chroma().subsampling(PlaneId::U);
+    let (sub_x, sub_y) =
+        crate::tile::block_context::plane_subsampling(block_ctx.chroma(), PlaneId::U);
     let double_chroma_w = sub_x != 0 && width_chunks > 1 && !lossless;
     let double_chroma_h = sub_y != 0 && height_chunks > 1 && !lossless;
     let defer_chroma_reconstruction = chroma_reconstruction
@@ -444,7 +445,7 @@ fn push_chroma_plans<E: From<ResidualPlanError>>(
 mod tests {
 
     use super::*;
-    use crate::tile::block_context::ChromaSampling;
+    use splot_core::headers::sequence::ChromaFormatIdc;
     use splot_recon::BitDepth;
 
     /// The single-chunk planning path plans a block of at most 64x64 with
@@ -456,9 +457,9 @@ mod tests {
             let tx = TxShape::from_luma_4x4(w4, h4).expect("block tx shape");
             let chroma_tx = TxShape::from_luma_4x4(w4.max(2), h4.max(2)).expect("chroma shape");
             for block_ctx in [
-                BlockCtx::new(block, tx, 64, 64, BitDepth::Eight, ChromaSampling::Yuv420)
+                BlockCtx::new(block, tx, 64, 64, BitDepth::Eight, ChromaFormatIdc::Yuv420)
                     .with_tile_bounds(0, 0, 64),
-                BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaSampling::Yuv420)
+                BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaFormatIdc::Yuv420)
                     .with_chroma_ref(BlockRect::new(4, 8, w4.max(2), h4.max(2)), chroma_tx),
             ] {
                 assert_eq!(residual_chunk_ctx(block_ctx, 0, 0, 1, 1), Ok(block_ctx));

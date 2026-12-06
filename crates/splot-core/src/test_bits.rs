@@ -51,6 +51,16 @@ impl Bits {
         bytes
     }
 
+    pub(crate) fn pack_padded(bits: &[bool], zero_pad: usize) -> Vec<u8> {
+        let mut out = Self::default();
+        for &bit in bits {
+            out.bit(u8::from(bit));
+        }
+        let mut bytes = out.into_bytes();
+        bytes.resize(bytes.len() + zero_pad, 0);
+        bytes
+    }
+
     pub(crate) fn align(&mut self) {
         while !self.bits.len().is_multiple_of(8) {
             self.bit(0);

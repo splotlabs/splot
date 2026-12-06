@@ -1828,7 +1828,7 @@ pub(crate) fn trusted_cdf_shape<T: CdfStorage>(
     };
     if !(0..PARA_ADJUSTMENT_LIST.len() as i32).contains(&rate_index) {
         return Err(SymbolCdfErrorKind::AdaptationRateOutOfRange {
-            index: n - 1,
+            index: (n - 1) as u16,
             value: rate_index,
         });
     }
@@ -1851,12 +1851,15 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
     for index in 0..n - 1 {
         let value = cdf[index].to_i32();
         if !(1..=CDF_PROB_MAX).contains(&value) {
-            return Err(SymbolCdfErrorKind::ProbabilityOutOfRange { index, value });
+            return Err(SymbolCdfErrorKind::ProbabilityOutOfRange {
+                index: index as u16,
+                value,
+            });
         }
         if index > 0 && value < cdf[index - 1].to_i32() {
             return Err(SymbolCdfErrorKind::DecreasingCumulative {
-                previous_index: index - 1,
-                index,
+                previous_index: (index - 1) as u16,
+                index: index as u16,
             });
         }
     }
@@ -1869,14 +1872,14 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
     };
     if !(0..PARA_ADJUSTMENT_LIST.len() as i32).contains(&rate_index) {
         return Err(SymbolCdfErrorKind::AdaptationRateOutOfRange {
-            index: n - 1,
+            index: (n - 1) as u16,
             value: rate_index,
         });
     }
     let count = state >> CDF_COUNT_SHIFT;
     if !(0..=MAX_CDF_COUNT).contains(&count) {
         return Err(SymbolCdfErrorKind::CountOutOfRange {
-            index: n - 1,
+            index: (n - 1) as u16,
             value: count,
         });
     }

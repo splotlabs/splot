@@ -369,27 +369,6 @@ fn standalone(depth: BitDepth) {
             measure(&format!("encode/{}/{}", depth.bits(), $name), || $body);
         };
     }
-    let costs: Vec<_> = samples(512, depth, 1)
-        .iter()
-        .map(|&x| u32::from(x))
-        .collect();
-    let received: Vec<_> = samples(256, depth, 7)
-        .iter()
-        .map(|&x| u64::from(x) * 2)
-        .collect();
-    let mut amounts = [0; 256];
-    for (name, blocks) in [("tpl_propagate", 256), ("tpl_propagate/45", 45)] {
-        time!(
-            name,
-            tpl::propagate(
-                &costs[..blocks],
-                &costs[256..][..blocks],
-                &received[..blocks],
-                16,
-                &mut amounts[..blocks]
-            )
-        );
-    }
     for (width, edge_case, band_case) in [
         (256, "ccso", "ccso_bo"),
         (72, "ccso/72", "ccso_bo/72"),

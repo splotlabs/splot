@@ -70,6 +70,16 @@ pub(super) fn store_pair<T: Copy, const N: usize>(a: &mut [T], b: &mut [T], lane
     }
 }
 
+/// Stores eight values into `a`, or lanes `0..4` into `a` and `4..8` into `b`.
+#[inline]
+pub(super) fn store_8<T: Copy>(a: &mut [T], b: Option<&mut [T]>, values: [T; 8]) {
+    match (b, a.first_chunk_mut::<8>()) {
+        (Some(b), _) => store_pair(a, b, values),
+        (None, Some(slot)) => *slot = values,
+        (None, None) => {}
+    }
+}
+
 /// Where a kernel stores: the output rows of a strip, as `Clip1` samples
 /// or as compound predictors.
 pub(super) trait Out {

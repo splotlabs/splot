@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
-use crate::tile::block_context::{BlockCtx, BlockRect, ChromaSampling, TxShape};
+use crate::tile::block_context::{BlockCtx, BlockRect, TxShape};
+use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::symbol::Symbol;
 use splot_core::tables::conversion::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, TX_HEIGHT_LOG2};
 use splot_recon::{BitDepth, DpcmDirection};
@@ -278,7 +279,7 @@ fn large_luma_chunks_do_not_fill_parent_residual_block() {
 fn mrl_chunk_rows_use_transform_local_superblock_boundary() {
     let block = BlockRect::new(32, 0, 16, 32);
     let tx = TxShape::from_luma_4x4(block.width4(), block.height4()).expect("test tx shape");
-    let block_ctx = BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaSampling::Yuv420);
+    let block_ctx = BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaFormatIdc::Yuv420);
     let plan = GeneralIntraResidualPlan::rect(
         block_ctx,
         RectLumaPlan::MiddleMrl {
@@ -357,7 +358,7 @@ fn cfl_chroma_keeps_read_order_and_defers_reconstruction() {
 fn maximum_444_cfl_plan_fits_deferred_plane_capacity() {
     let block = BlockRect::new(0, 0, 64, 64);
     let tx = TxShape::from_luma_4x4(block.width4(), block.height4()).expect("test tx shape");
-    let ctx = BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaSampling::Yuv444);
+    let ctx = BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaFormatIdc::Yuv444);
     let plan = GeneralIntraResidualPlan::rect(
         ctx,
         RectLumaPlan::Dc { use_tcq: true },
@@ -444,7 +445,7 @@ fn lossless_chroma_uses_partition_chroma_ref() {
 #[test]
 fn non_lossless_yuv444_chroma_follows_each_residual_chunk() {
     let block = BlockRect::new(0, 0, 32, 16);
-    let ctx = ctx_with_chroma(block, BitDepth::Eight, ChromaSampling::Yuv444);
+    let ctx = ctx_with_chroma(block, BitDepth::Eight, ChromaFormatIdc::Yuv444);
     let plan = GeneralIntraResidualPlan::rect(
         ctx,
         RectLumaPlan::Dc { use_tcq: true },
@@ -517,7 +518,7 @@ fn lossless_large_chroma_follows_each_residual_chunk() {
 fn oversized_explicit_chroma_ref_is_chunked_in_spec_read_order() {
     let block = BlockRect::new(8, 12, 32, 16);
     let tx = TxShape::from_luma_4x4(block.width4(), block.height4()).expect("block shape");
-    let ctx = BlockCtx::new(block, tx, 64, 64, BitDepth::Eight, ChromaSampling::Yuv444)
+    let ctx = BlockCtx::new(block, tx, 64, 64, BitDepth::Eight, ChromaFormatIdc::Yuv444)
         .with_chroma_ref(block, tx);
     let plan = GeneralIntraResidualPlan::rect(
         ctx,
@@ -572,9 +573,9 @@ fn every_av2_block_shape_maps_to_valid_luma_and_chroma_chunk_tx_sizes() {
         let block = BlockRect::new(0, 0, width4, height4);
         let tx = TxShape::from_luma_4x4(width4, height4).expect("AV2 block shape");
         for chroma in [
-            ChromaSampling::Yuv420,
-            ChromaSampling::Yuv422,
-            ChromaSampling::Yuv444,
+            ChromaFormatIdc::Yuv420,
+            ChromaFormatIdc::Yuv422,
+            ChromaFormatIdc::Yuv444,
         ] {
             for lossless in [false, true] {
                 let ctx = BlockCtx::new(block, tx, width4, height4, BitDepth::Eight, chroma)
@@ -620,7 +621,7 @@ fn max_residual_plan_fills_its_bound_and_rejects_a_wider_block() {
             width4,
             height4,
             BitDepth::Eight,
-            ChromaSampling::Yuv444,
+            ChromaFormatIdc::Yuv444,
         );
         GeneralIntraResidualPlan::rect(
             ctx,
@@ -958,7 +959,7 @@ fn four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_
         16,
         16,
         BitDepth::Eight,
-        ChromaSampling::Yuv420,
+        ChromaFormatIdc::Yuv420,
     );
     let plane = GeneralIntraResidualPlan::rect(
         block_ctx,
@@ -1343,10 +1344,10 @@ fn assert_case(case: Case) {
 }
 
 fn ctx(block: BlockRect, bit_depth: BitDepth) -> BlockCtx {
-    ctx_with_chroma(block, bit_depth, ChromaSampling::Yuv420)
+    ctx_with_chroma(block, bit_depth, ChromaFormatIdc::Yuv420)
 }
 
-fn ctx_with_chroma(block: BlockRect, bit_depth: BitDepth, chroma: ChromaSampling) -> BlockCtx {
+fn ctx_with_chroma(block: BlockRect, bit_depth: BitDepth, chroma: ChromaFormatIdc) -> BlockCtx {
     let tx = TxShape::from_luma_4x4(block.width4(), block.height4()).expect("test tx shape");
     BlockCtx::new(block, tx, 32, 32, bit_depth, chroma)
 }
@@ -1439,7 +1440,7 @@ fn tile_top_block_ctx() -> BlockCtx {
         16,
         16,
         BitDepth::Eight,
-        ChromaSampling::Yuv420,
+        ChromaFormatIdc::Yuv420,
     )
     .with_tile_bounds(2, 0, 16)
 }
@@ -1488,7 +1489,7 @@ fn workspace_with_tile_boundary_edges(above: u8) -> splot_recon::CurrentFrameWor
 fn plans_no_chunk_that_starts_outside_the_frame() {
     let block = BlockRect::new(0, 0, 64, 64);
     let tx = TxShape::from_luma_4x4(64, 64).expect("256x256 block shape");
-    let ctx = BlockCtx::new(block, tx, 66, 34, BitDepth::Eight, ChromaSampling::Yuv420);
+    let ctx = BlockCtx::new(block, tx, 66, 34, BitDepth::Eight, ChromaFormatIdc::Yuv420);
     let plan = GeneralIntraResidualPlan::rect(
         ctx,
         RectLumaPlan::Dc { use_tcq: false },

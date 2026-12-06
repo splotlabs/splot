@@ -318,7 +318,7 @@ pub(super) fn filter_groups<O: ByteLaneOutput>(
                 return x;
             };
             let bytes: u8x32<Avx2> = filter_row(t, source, &weights).simd_into(t);
-            O::store(bytes.into(), target);
+            O::store32(t, bytes, target);
         }
         x += LANES;
     }

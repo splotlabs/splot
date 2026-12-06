@@ -280,10 +280,10 @@ fn read_frame_sample<T: ReconSample>(
     if x >= storage_size.width() || y >= storage_size.height() {
         return Err(ReconError::LoopRestorationSourceSampleOutOfBounds {
             plane,
-            x,
-            y,
-            width: storage_size.width(),
-            height: storage_size.height(),
+            x: crate::error::sat_u32(x),
+            y: crate::error::sat_u32(y),
+            width: crate::error::sat_u32(storage_size.width()),
+            height: crate::error::sat_u32(storage_size.height()),
         });
     }
     if plane_ref.stride_samples() < storage_size.width() {
@@ -517,307 +517,197 @@ mod tests {
     }
 
     #[test]
-    fn luma_inside_stripe_reads_cdef_frame() {
-        let sample = loop_restoration_source_sample(PlaneId::Y, 12, 16, &BOUNDS_420).unwrap();
-
-        assert_eq!(
-            sample,
-            LoopRestorationSourceSample {
-                x: 12,
-                y: 16,
-                source: LoopRestorationSource::CdefFrame,
-            }
-        );
+    fn source_sample_selects_and_clamps_luma_and_chroma() {
+        for (plane, x, y, ex, ey, source) in [
+            (PlaneId::Y, 12, 16, 12, 16, LoopRestorationSource::CdefFrame),
+            (PlaneId::Y, -20, -20, 0, 6, LoopRestorationSource::CurrFrame),
+            (
+                PlaneId::Y,
+                40,
+                200,
+                31,
+                57,
+                LoopRestorationSource::CurrFrame,
+            ),
+            (PlaneId::U, 40, 40, 15, 29, LoopRestorationSource::CurrFrame),
+            (PlaneId::Y, 40, 40, 31, 40, LoopRestorationSource::CdefFrame),
+        ] {
+            assert_eq!(
+                loop_restoration_source_sample(plane, x, y, &BOUNDS_420).unwrap(),
+                LoopRestorationSourceSample {
+                    x: ex,
+                    y: ey,
+                    source
+                }
+            );
+        }
     }
 
     #[test]
-    fn luma_above_stripe_reads_curr_frame_clamped_to_two_lines() {
-        let sample = loop_restoration_source_sample(PlaneId::Y, -20, -20, &BOUNDS_420).unwrap();
+    fn source_sample_rejects_invalid_bounds() {
+        let cases = [
+            (
+                PlaneId::U,
+                LoopRestorationSourceBounds {
+                    subsampling_x: 2,
+                    ..BOUNDS_420
+                },
+                ReconError::LoopRestorationSourceInvalidSubsampling {
+                    subsampling_x: 2,
+                    subsampling_y: 1,
+                },
+            ),
+            (
+                PlaneId::Y,
+                LoopRestorationSourceBounds {
+                    luma_start_x: 32,
+                    luma_end_x: 31,
+                    ..BOUNDS_420
+                },
+                ReconError::LoopRestorationSourceInvalidBounds {
+                    field: "luma x range",
+                },
+            ),
+            (
+                PlaneId::Y,
+                LoopRestorationSourceBounds {
+                    luma_stripe_end_y: 64,
+                    ..BOUNDS_420
+                },
+                ReconError::LoopRestorationSourceInvalidBounds {
+                    field: "luma stripe y bounds",
+                },
+            ),
+            (
+                PlaneId::Y,
+                LoopRestorationSourceBounds {
+                    luma_stripe_start_y: 56,
+                    luma_stripe_end_y: 55,
+                    ..BOUNDS_420
+                },
+                ReconError::LoopRestorationSourceInvalidBounds {
+                    field: "luma stripe y range",
+                },
+            ),
+            (
+                PlaneId::Y,
+                LoopRestorationSourceBounds {
+                    luma_end_x: usize::MAX,
+                    ..BOUNDS_420
+                },
+                ReconError::ArithmeticOverflow {
+                    context: "loop restoration max x",
+                },
+            ),
+        ];
+        for (plane, bounds, expected) in cases {
+            assert_eq!(
+                loop_restoration_source_sample(plane, 0, 0, &bounds).unwrap_err(),
+                expected
+            );
+        }
+    }
 
-        assert_eq!(
-            sample,
-            LoopRestorationSourceSample {
-                x: 0,
-                y: 6,
-                source: LoopRestorationSource::CurrFrame,
-            }
-        );
+    const fn box_bounds(
+        end_x: usize,
+        end_y: usize,
+        stripe_start_y: usize,
+        stripe_end_y: usize,
+        sub: u8,
+    ) -> LoopRestorationSourceBounds {
+        LoopRestorationSourceBounds {
+            luma_start_x: 0,
+            luma_end_x: end_x,
+            luma_start_y: 0,
+            luma_end_y: end_y,
+            luma_stripe_start_y: stripe_start_y,
+            luma_stripe_end_y: stripe_end_y,
+            subsampling_x: sub,
+            subsampling_y: sub,
+        }
     }
 
     #[test]
-    fn luma_below_stripe_reads_curr_frame_clamped_to_two_lines() {
-        let sample = loop_restoration_source_sample(PlaneId::Y, 40, 200, &BOUNDS_420).unwrap();
-
-        assert_eq!(
-            sample,
-            LoopRestorationSourceSample {
-                x: 31,
-                y: 57,
-                source: LoopRestorationSource::CurrFrame,
-            }
-        );
-    }
-
-    #[test]
-    fn chroma_uses_subsampled_bounds_and_stripe() {
-        let sample = loop_restoration_source_sample(PlaneId::U, 40, 40, &BOUNDS_420).unwrap();
-
-        assert_eq!(
-            sample,
-            LoopRestorationSourceSample {
-                x: 15,
-                y: 29,
-                source: LoopRestorationSource::CurrFrame,
-            }
-        );
-    }
-
-    #[test]
-    fn luma_ignores_sequence_subsampling() {
-        let sample = loop_restoration_source_sample(PlaneId::Y, 40, 40, &BOUNDS_420).unwrap();
-
-        assert_eq!(
-            sample,
-            LoopRestorationSourceSample {
-                x: 31,
-                y: 40,
-                source: LoopRestorationSource::CdefFrame,
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_subsampling() {
-        let bounds = LoopRestorationSourceBounds {
-            subsampling_x: 2,
-            ..BOUNDS_420
-        };
-
-        let err = loop_restoration_source_sample(PlaneId::U, 0, 0, &bounds).unwrap_err();
-
-        assert_eq!(
-            err,
-            ReconError::LoopRestorationSourceInvalidSubsampling {
-                subsampling_x: 2,
-                subsampling_y: 1,
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_luma_range() {
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 32,
-            luma_end_x: 31,
-            ..BOUNDS_420
-        };
-
-        let err = loop_restoration_source_sample(PlaneId::Y, 0, 0, &bounds).unwrap_err();
-
-        assert_eq!(
-            err,
-            ReconError::LoopRestorationSourceInvalidBounds {
-                field: "luma x range",
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_stripe_outside_luma_range() {
-        let bounds = LoopRestorationSourceBounds {
-            luma_stripe_end_y: 64,
-            ..BOUNDS_420
-        };
-
-        let err = loop_restoration_source_sample(PlaneId::Y, 0, 0, &bounds).unwrap_err();
-
-        assert_eq!(
-            err,
-            ReconError::LoopRestorationSourceInvalidBounds {
-                field: "luma stripe y bounds",
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_inverted_stripe_range() {
-        let bounds = LoopRestorationSourceBounds {
-            luma_stripe_start_y: 56,
-            luma_stripe_end_y: 55,
-            ..BOUNDS_420
-        };
-
-        let err = loop_restoration_source_sample(PlaneId::Y, 0, 0, &bounds).unwrap_err();
-
-        assert_eq!(
-            err,
-            ReconError::LoopRestorationSourceInvalidBounds {
-                field: "luma stripe y range",
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_unrepresentable_luma_bound() {
-        let bounds = LoopRestorationSourceBounds {
-            luma_end_x: usize::MAX,
-            ..BOUNDS_420
-        };
-
-        let err = loop_restoration_source_sample(PlaneId::Y, 0, 0, &bounds).unwrap_err();
-
-        assert_eq!(
-            err,
-            ReconError::ArithmeticOverflow {
-                context: "loop restoration max x",
-            }
-        );
-    }
-
-    #[test]
-    fn sample_value_reads_cdef_frame_inside_stripe() {
-        let frame_info = info(PixelFormat::Yuv420, size(4, 4), rect(0, 0, 4, 4));
-        let curr_y = [10_u8; 16];
+    fn sample_value_reads_cdef_curr_chroma_and_coded_storage() {
+        let info420 = info(PixelFormat::Yuv420, size(4, 4), rect(0, 0, 4, 4));
+        let b420 = box_bounds(3, 3, 0, 3, 1);
         let cdef_y = [
             100, 101, 102, 103, 110, 111, 112, 113, 120, 121, 122, 123, 130, 131, 132, 133,
         ];
-        let curr_uv = [20_u8; 4];
-        let cdef_u = [30_u8; 4];
-        let cdef_v = [40_u8; 4];
-        let curr = yuv420_frame(frame_info, &curr_y, &curr_uv, &curr_uv);
-        let cdef = yuv420_frame(frame_info, &cdef_y, &cdef_u, &cdef_v);
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 1,
-            subsampling_y: 1,
-        };
-
-        let sample =
-            loop_restoration_source_sample_value(PlaneId::Y, 2, 1, &bounds, curr, cdef).unwrap();
-
+        let curr = yuv420_frame(info420, &[10; 16], &[1, 2, 3, 4], &[5, 6, 7, 8]);
+        let cdef = yuv420_frame(info420, &cdef_y, &[20, 21, 22, 23], &[30, 31, 32, 33]);
         assert_eq!(
-            sample,
+            loop_restoration_source_sample_value(PlaneId::Y, 2, 1, &b420, curr, cdef).unwrap(),
             LoopRestorationSourceSampleValue {
                 sample: LoopRestorationSourceSample {
                     x: 2,
                     y: 1,
-                    source: LoopRestorationSource::CdefFrame,
+                    source: LoopRestorationSource::CdefFrame
                 },
                 value: 112,
             }
         );
-    }
-
-    #[test]
-    fn sample_value_reads_curr_frame_above_stripe_after_two_line_clamp() {
-        let frame_info = info(PixelFormat::Monochrome, size(4, 8), rect(0, 0, 4, 8));
-        let curr_y = [
-            0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43, 50, 51, 52,
-            53, 60, 61, 62, 63, 70, 71, 72, 73,
-        ];
-        let cdef_y = [200_u8; 32];
-        let curr = monochrome_frame::<u8>(frame_info, &curr_y, 4, rect(0, 0, 4, 8));
-        let cdef = monochrome_frame::<u8>(frame_info, &cdef_y, 4, rect(0, 0, 4, 8));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 7,
-            luma_stripe_start_y: 4,
-            luma_stripe_end_y: 7,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let sample =
-            loop_restoration_source_sample_value(PlaneId::Y, 1, -5, &bounds, curr, cdef).unwrap();
-
         assert_eq!(
-            sample,
-            LoopRestorationSourceSampleValue {
-                sample: LoopRestorationSourceSample {
-                    x: 1,
-                    y: 2,
-                    source: LoopRestorationSource::CurrFrame,
-                },
-                value: 21,
-            }
-        );
-    }
-
-    #[test]
-    fn sample_value_reads_chroma_cdef_frame_with_subsampled_bounds() {
-        let frame_info = info(PixelFormat::Yuv420, size(4, 4), rect(0, 0, 4, 4));
-        let curr_y = [10_u8; 16];
-        let cdef_y = [11_u8; 16];
-        let curr_u = [1, 2, 3, 4];
-        let curr_v = [5, 6, 7, 8];
-        let cdef_u = [20, 21, 22, 23];
-        let cdef_v = [30, 31, 32, 33];
-        let curr = yuv420_frame(frame_info, &curr_y, &curr_u, &curr_v);
-        let cdef = yuv420_frame(frame_info, &cdef_y, &cdef_u, &cdef_v);
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 1,
-            subsampling_y: 1,
-        };
-
-        let sample =
-            loop_restoration_source_sample_value(PlaneId::U, 3, 3, &bounds, curr, cdef).unwrap();
-
-        assert_eq!(
-            sample,
+            loop_restoration_source_sample_value(PlaneId::U, 3, 3, &b420, curr, cdef).unwrap(),
             LoopRestorationSourceSampleValue {
                 sample: LoopRestorationSourceSample {
                     x: 1,
                     y: 1,
-                    source: LoopRestorationSource::CdefFrame,
+                    source: LoopRestorationSource::CdefFrame
                 },
                 value: 23,
             }
         );
-    }
 
-    #[test]
-    fn sample_value_reads_coded_storage_coordinates_despite_visible_rect_origin() {
-        let frame_info = info(PixelFormat::Monochrome, size(3, 3), rect(1, 1, 2, 2))
+        let info_above = info(PixelFormat::Monochrome, size(4, 8), rect(0, 0, 4, 8));
+        let curr_y = [
+            0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43, 50, 51, 52,
+            53, 60, 61, 62, 63, 70, 71, 72, 73,
+        ];
+        let cdef_y8 = [200_u8; 32];
+        let curr_a = monochrome_frame::<u8>(info_above, &curr_y, 4, rect(0, 0, 4, 8));
+        let cdef_a = monochrome_frame::<u8>(info_above, &cdef_y8, 4, rect(0, 0, 4, 8));
+        assert_eq!(
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                1,
+                -5,
+                &box_bounds(3, 7, 4, 7, 0),
+                curr_a,
+                cdef_a,
+            )
+            .unwrap(),
+            LoopRestorationSourceSampleValue {
+                sample: LoopRestorationSourceSample {
+                    x: 1,
+                    y: 2,
+                    source: LoopRestorationSource::CurrFrame
+                },
+                value: 21,
+            }
+        );
+
+        let info_crop = info(PixelFormat::Monochrome, size(3, 3), rect(1, 1, 2, 2))
             .with_storage_luma_size(size(4, 4))
             .unwrap();
-        let curr_y = [0_u8; 16];
-        let cdef_y = [0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33];
-        let curr = monochrome_frame::<u8>(frame_info, &curr_y, 4, rect(1, 1, 2, 2));
-        let cdef = monochrome_frame::<u8>(frame_info, &cdef_y, 4, rect(1, 1, 2, 2));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let sample =
-            loop_restoration_source_sample_value(PlaneId::Y, 3, 3, &bounds, curr, cdef).unwrap();
-
+        let cdef_crop = [0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33];
+        let curr_c = monochrome_frame::<u8>(info_crop, &[0_u8; 16], 4, rect(1, 1, 2, 2));
+        let cdef_c = monochrome_frame::<u8>(info_crop, &cdef_crop, 4, rect(1, 1, 2, 2));
         assert_eq!(
-            sample,
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                3,
+                3,
+                &box_bounds(3, 3, 0, 3, 0),
+                curr_c,
+                cdef_c,
+            )
+            .unwrap(),
             LoopRestorationSourceSampleValue {
                 sample: LoopRestorationSourceSample {
                     x: 3,
                     y: 3,
-                    source: LoopRestorationSource::CdefFrame,
+                    source: LoopRestorationSource::CdefFrame
                 },
                 value: 33,
             }
@@ -825,9 +715,15 @@ mod tests {
     }
 
     #[test]
-    fn sample_value_rejects_mismatched_frame_info() {
-        let curr_info = info(PixelFormat::Monochrome, size(4, 4), rect(0, 0, 4, 4));
-        let cdef_info = DecodedFrameInfo::new(
+    fn sample_value_rejects_mismatched_and_out_of_range_frames() {
+        let b4 = box_bounds(3, 3, 0, 3, 0);
+        let mono4 = info(PixelFormat::Monochrome, size(4, 4), rect(0, 0, 4, 4));
+        let curr_y = [10_u8; 16];
+        let cdef_y = [20_u8; 16];
+        let curr = monochrome_frame::<u8>(mono4, &curr_y, 4, rect(0, 0, 4, 4));
+        let cdef = monochrome_frame::<u8>(mono4, &cdef_y, 4, rect(0, 0, 4, 4));
+
+        let other_info = DecodedFrameInfo::new(
             OutputIndex::new(1),
             BitDepth::Eight,
             PixelFormat::Monochrome,
@@ -835,84 +731,47 @@ mod tests {
             rect(0, 0, 4, 4),
         )
         .unwrap();
-        let curr_y = [10_u8; 16];
-        let cdef_y = [20_u8; 16];
-        let curr = monochrome_frame::<u8>(curr_info, &curr_y, 4, rect(0, 0, 4, 4));
-        let cdef = monochrome_frame::<u8>(cdef_info, &cdef_y, 4, rect(0, 0, 4, 4));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::Y, 0, 0, &bounds, curr, cdef)
-            .unwrap_err();
-
         assert_eq!(
-            err,
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                0,
+                0,
+                &b4,
+                curr,
+                monochrome_frame::<u8>(other_info, &cdef_y, 4, rect(0, 0, 4, 4)),
+            )
+            .unwrap_err(),
             ReconError::LoopRestorationSourceFrameMismatch {
-                field: "frame metadata",
+                field: "frame metadata"
             }
         );
-    }
 
-    #[test]
-    fn sample_value_rejects_mismatched_plane_view_geometry() {
-        let frame_info = info(PixelFormat::Monochrome, size(4, 4), rect(0, 0, 2, 2));
-        let curr_y = [10_u8; 16];
-        let cdef_y = [20_u8; 16];
-        let curr = monochrome_frame::<u8>(frame_info, &curr_y, 4, rect(0, 0, 2, 2));
-        let cdef = monochrome_frame::<u8>(frame_info, &cdef_y, 4, rect(1, 1, 2, 2));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 1,
-            luma_start_y: 0,
-            luma_end_y: 1,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 1,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::Y, 0, 0, &bounds, curr, cdef)
-            .unwrap_err();
-
+        let geo_info = info(PixelFormat::Monochrome, size(4, 4), rect(0, 0, 2, 2));
         assert_eq!(
-            err,
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                0,
+                0,
+                &box_bounds(1, 1, 0, 1, 0),
+                monochrome_frame::<u8>(geo_info, &curr_y, 4, rect(0, 0, 2, 2)),
+                monochrome_frame::<u8>(geo_info, &cdef_y, 4, rect(1, 1, 2, 2)),
+            )
+            .unwrap_err(),
             ReconError::LoopRestorationSourceFrameMismatch {
-                field: "plane view geometry",
+                field: "plane view geometry"
             }
         );
-    }
-
-    #[test]
-    fn sample_value_rejects_sample_outside_coded_plane() {
-        let frame_info = info(PixelFormat::Monochrome, size(4, 4), rect(0, 0, 4, 4));
-        let curr_y = [10_u8; 16];
-        let cdef_y = [20_u8; 16];
-        let curr = monochrome_frame::<u8>(frame_info, &curr_y, 4, rect(0, 0, 4, 4));
-        let cdef = monochrome_frame::<u8>(frame_info, &cdef_y, 4, rect(0, 0, 4, 4));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 7,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 7,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::Y, 0, 6, &bounds, curr, cdef)
-            .unwrap_err();
 
         assert_eq!(
-            err,
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                0,
+                6,
+                &box_bounds(3, 7, 0, 7, 0),
+                curr,
+                cdef,
+            )
+            .unwrap_err(),
             ReconError::LoopRestorationSourceSampleOutOfBounds {
                 plane: PlaneId::Y,
                 x: 0,
@@ -921,72 +780,46 @@ mod tests {
                 height: 4,
             }
         );
-    }
 
-    #[test]
-    fn sample_value_rejects_u8_storage_for_ten_bit_frame() {
-        let frame_info = info_with_bit_depth(
+        assert_eq!(
+            loop_restoration_source_sample_value(PlaneId::U, 0, 0, &b4, curr, cdef).unwrap_err(),
+            ReconError::MissingChromaPlane { plane: PlaneId::U }
+        );
+
+        let ten = info_with_bit_depth(
             BitDepth::Ten,
             PixelFormat::Monochrome,
             size(4, 4),
             rect(0, 0, 4, 4),
         );
-        let curr_y = [10_u8; 16];
-        let cdef_y = [20_u8; 16];
-        let curr = monochrome_frame::<u8>(frame_info, &curr_y, 4, rect(0, 0, 4, 4));
-        let cdef = monochrome_frame::<u8>(frame_info, &cdef_y, 4, rect(0, 0, 4, 4));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::Y, 0, 0, &bounds, curr, cdef)
-            .unwrap_err();
-
         assert_eq!(
-            err,
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                0,
+                0,
+                &b4,
+                monochrome_frame::<u8>(ten, &curr_y, 4, rect(0, 0, 4, 4)),
+                monochrome_frame::<u8>(ten, &cdef_y, 4, rect(0, 0, 4, 4)),
+            )
+            .unwrap_err(),
             ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: BitDepth::Ten,
             }
         );
-    }
 
-    #[test]
-    fn sample_value_rejects_source_sample_above_bit_depth() {
-        let frame_info = info_with_bit_depth(
-            BitDepth::Ten,
-            PixelFormat::Monochrome,
-            size(4, 4),
-            rect(0, 0, 4, 4),
-        );
-        let curr_y = [0_u16; 16];
-        let mut cdef_y = [0_u16; 16];
-        cdef_y[0] = 1024;
-        let curr = monochrome_frame::<u16>(frame_info, &curr_y, 4, rect(0, 0, 4, 4));
-        let cdef = monochrome_frame::<u16>(frame_info, &cdef_y, 4, rect(0, 0, 4, 4));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::Y, 0, 0, &bounds, curr, cdef)
-            .unwrap_err();
-
+        let mut bad_cdef = [0_u16; 16];
+        bad_cdef[0] = 1024;
         assert_eq!(
-            err,
+            loop_restoration_source_sample_value(
+                PlaneId::Y,
+                0,
+                0,
+                &b4,
+                monochrome_frame::<u16>(ten, &[0_u16; 16], 4, rect(0, 0, 4, 4)),
+                monochrome_frame::<u16>(ten, &bad_cdef, 4, rect(0, 0, 4, 4)),
+            )
+            .unwrap_err(),
             ReconError::SampleOutOfRange {
                 plane: PlaneId::Y,
                 sample_index: 0,
@@ -994,35 +827,18 @@ mod tests {
                 max: 1023,
             }
         );
-    }
 
-    #[test]
-    fn sample_value_rejects_chroma_subsampling_mismatch_for_yuv444() {
-        let frame_info = info(PixelFormat::Yuv444, size(4, 4), rect(0, 0, 4, 4));
-        let curr_y = [10_u8; 16];
-        let cdef_y = [11_u8; 16];
-        let curr_u = [1_u8; 16];
-        let curr_v = [2_u8; 16];
-        let cdef_u = [3_u8; 16];
-        let cdef_v = [4_u8; 16];
-        let curr = yuv444_frame(frame_info, &curr_y, &curr_u, &curr_v);
-        let cdef = yuv444_frame(frame_info, &cdef_y, &cdef_u, &cdef_v);
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 1,
-            subsampling_y: 1,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::U, 2, 2, &bounds, curr, cdef)
-            .unwrap_err();
-
+        let info444 = info(PixelFormat::Yuv444, size(4, 4), rect(0, 0, 4, 4));
         assert_eq!(
-            err,
+            loop_restoration_source_sample_value(
+                PlaneId::U,
+                2,
+                2,
+                &box_bounds(3, 3, 0, 3, 1),
+                yuv444_frame(info444, &curr_y, &[1; 16], &[2; 16]),
+                yuv444_frame(info444, &[11; 16], &[3; 16], &[4; 16]),
+            )
+            .unwrap_err(),
             ReconError::LoopRestorationSourceSubsamplingMismatch {
                 plane: PlaneId::U,
                 subsampling_x: 1,
@@ -1031,29 +847,5 @@ mod tests {
                 expected_y: 0,
             }
         );
-    }
-
-    #[test]
-    fn sample_value_rejects_missing_chroma_plane() {
-        let frame_info = info(PixelFormat::Monochrome, size(4, 4), rect(0, 0, 4, 4));
-        let curr_y = [10_u8; 16];
-        let cdef_y = [20_u8; 16];
-        let curr = monochrome_frame::<u8>(frame_info, &curr_y, 4, rect(0, 0, 4, 4));
-        let cdef = monochrome_frame::<u8>(frame_info, &cdef_y, 4, rect(0, 0, 4, 4));
-        let bounds = LoopRestorationSourceBounds {
-            luma_start_x: 0,
-            luma_end_x: 3,
-            luma_start_y: 0,
-            luma_end_y: 3,
-            luma_stripe_start_y: 0,
-            luma_stripe_end_y: 3,
-            subsampling_x: 0,
-            subsampling_y: 0,
-        };
-
-        let err = loop_restoration_source_sample_value(PlaneId::U, 0, 0, &bounds, curr, cdef)
-            .unwrap_err();
-
-        assert_eq!(err, ReconError::MissingChromaPlane { plane: PlaneId::U });
     }
 }

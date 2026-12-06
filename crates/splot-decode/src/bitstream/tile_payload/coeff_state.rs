@@ -12,7 +12,7 @@ use std::collections::TryReserveError;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_recon::PlaneId;
 
-use crate::tile::block_context::ChromaSampling;
+use crate::tile::block_context::plane_subsampling;
 
 const PLANE_COUNT: usize = 3;
 const MAX_ADJUSTED_TX_EXTENT: usize = 32;
@@ -121,7 +121,7 @@ impl TransformCoeffBlockState {
         let (mut level, used_len, mut quant_sign, sign_end) =
             COEFF_BLOCK_BUFFERS.with(Cell::take).unwrap_or_default();
         if level.len() == LEVEL_GRID_LEN {
-            if let Some(used) = level.get_mut(..used_len.max(level_len)) {
+            if let Some(used) = level.get_mut(..used_len) {
                 used.fill(0);
             }
         } else {
@@ -298,19 +298,6 @@ impl TileCoeffContextState {
         mi_cols: Range<usize>,
         chroma: ChromaFormatIdc,
     ) -> Result<(), TileCoeffStateError> {
-        self.reset_for_tile_with_chroma_sampling(
-            mi_rows,
-            mi_cols,
-            ChromaSampling::from_chroma_format_idc(chroma),
-        )
-    }
-
-    fn reset_for_tile_with_chroma_sampling(
-        &mut self,
-        mi_rows: Range<usize>,
-        mi_cols: Range<usize>,
-        chroma: ChromaSampling,
-    ) -> Result<(), TileCoeffStateError> {
         let rows = mi_rows.end.saturating_sub(mi_rows.start);
         let cols = mi_cols.end.saturating_sub(mi_cols.start);
         Self::allocation(rows, cols)?;
@@ -319,7 +306,7 @@ impl TileCoeffContextState {
         let mut plane_rows = [0; PLANE_COUNT];
         let mut plane_cols = [0; PLANE_COUNT];
         for (index, plane) in PLANES.iter().copied().enumerate() {
-            let (sub_x, sub_y) = chroma.subsampling(plane);
+            let (sub_x, sub_y) = plane_subsampling(chroma, plane);
             plane_row_origins[index] = mi_rows.start >> sub_y;
             plane_col_origins[index] = mi_cols.start >> sub_x;
             plane_rows[index] = (subsampled_context_len(mi_rows.end, sub_y)?)

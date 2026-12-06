@@ -18,10 +18,9 @@
 //! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
 //! separate written license from Bartosz Tomczyk.
 
+#[inline]
 pub(crate) fn simd_backend() -> Option<splot_core::simd::SimdBackend> {
-    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .ok()
-        .map(splot_core::simd::ResolvedBackend::backend)
+    splot_core::simd::SimdBackend::auto()
 }
 
 #[cfg(test)]

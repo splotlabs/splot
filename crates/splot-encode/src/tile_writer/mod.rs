@@ -58,8 +58,8 @@ pub(crate) enum TileWriterError {
     #[error("partition {partition:?} is not codable at ({row4}, {col4}): {reason}")]
     Partition {
         partition: Partition,
-        row4: usize,
-        col4: usize,
+        row4: u32,
+        col4: u32,
         reason: &'static str,
     },
     #[error("decision shape mismatch: {0}")]
@@ -736,8 +736,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             .map_err(|error| match error {
                 EncoderSyntaxError::Unsupported(reason) => TileWriterError::Partition {
                     partition,
-                    row4: node.row4(),
-                    col4: node.col4(),
+                    row4: u32::try_from(node.row4()).unwrap_or(u32::MAX),
+                    col4: u32::try_from(node.col4()).unwrap_or(u32::MAX),
                     reason,
                 },
                 error => error.into(),

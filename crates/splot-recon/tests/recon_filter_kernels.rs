@@ -828,7 +828,6 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
         output_stride: w,
         bit_depth: depth,
         filter_set_index: 0,
-        subclass_block_size: 4,
         subclasses: &classes,
     };
     let source = PcWienerPaddedSource::from_rows(&rows, 0, w, w).unwrap();

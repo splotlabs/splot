@@ -65,13 +65,19 @@ fn origin(prediction: DeblockPredictionUnit, (sub_x, sub_y): (usize, usize)) -> 
     [at(prediction.base_c, sub_x), at(prediction.base_r, sub_y)]
 }
 
+const NO_EDGE: u8 = u8::MAX;
+
 /// The cell from cell `first` on, along one axis, whose cells start the
-/// prediction unit at plane sample `origin` on that axis, if any.
-fn edge(origin: usize, first: usize) -> Option<usize> {
-    origin
-        .is_multiple_of(MI_SIZE)
-        .then(|| (origin / MI_SIZE).checked_sub(first))
-        .flatten()
+/// prediction unit at plane sample `origin` on that axis, or [`NO_EDGE`].
+fn edge(origin: usize, first: usize) -> u8 {
+    if origin.is_multiple_of(MI_SIZE)
+        && let Some(delta) = (origin / MI_SIZE).checked_sub(first)
+        && delta < usize::from(NO_EDGE)
+    {
+        delta as u8
+    } else {
+        NO_EDGE
+    }
 }
 
 #[derive(Default)]
@@ -186,7 +192,7 @@ impl PlaneFacts {
         let [key, info, qindex] = rect.values;
         let [edge_col, edge_row] = rect.edges;
         let mut row_info = [info; N];
-        if let Some(cell) = edge_col.and_then(|col| row_info.get_mut(col)) {
+        if let Some(cell) = row_info.get_mut(usize::from(edge_col)) {
             *cell |= EDGE_V;
         }
         let (keys, infos, qindexes) =
@@ -209,7 +215,8 @@ impl PlaneFacts {
             qindexes[at..at + N].copy_from_slice(&[qindex; N]);
             at += self.stride;
         }
-        if let Some(row) = edge_row.filter(|&row| row < rect.rows)
+        let row = usize::from(edge_row);
+        if row < rect.rows
             && let Some(cells) = infos.get_mut(rect.at + row * self.stride..)
             && let Some(cells) = cells.first_chunk_mut::<N>()
             && rect.at + row * self.stride <= last
@@ -233,10 +240,14 @@ impl PlaneFacts {
                 return;
             };
             fill_mi_run(keys, key);
-            let edge = if Some(row) == edge_row { EDGE_H } else { 0 };
+            let edge = if row == usize::from(edge_row) {
+                EDGE_H
+            } else {
+                0
+            };
             fill_mi_run(infos, info | edge);
             fill_mi_run(qindexes, qindex);
-            if let Some(cell) = edge_col.and_then(|col| infos.get_mut(col)) {
+            if let Some(cell) = infos.get_mut(usize::from(edge_col)) {
                 *cell |= EDGE_V;
             }
             at += self.stride;
@@ -246,11 +257,11 @@ impl PlaneFacts {
 
 /// One record's cells: the first, its row count, the key, info and `qindex`
 /// it writes, and the column and row (from its first) that start its
-/// prediction unit.
+/// prediction unit (or [`NO_EDGE`]).
 #[derive(Clone, Copy)]
 struct Rect {
     at: usize,
     rows: usize,
     values: [u16; 3],
-    edges: [Option<usize>; 2],
+    edges: [u8; 2],
 }

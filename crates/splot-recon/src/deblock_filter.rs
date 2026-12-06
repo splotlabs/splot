@@ -188,11 +188,11 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
         .get()
         .checked_mul(3)
         .and_then(|offset| params.boundary.checked_add(offset))
-        .ok_or(ReconError::DeblockFilterLineTooShort {
-            boundary: params.boundary,
-            max_width_neg: params.max_width_neg,
-            width: params.max_width_neg.max(params.max_width_pos),
-            len: samples.len(),
+        .ok_or_else(|| ReconError::DeblockFilterLineTooShort {
+            boundary: crate::error::sat_u32(params.boundary),
+            max_width_neg: crate::error::sat_u32(params.max_width_neg),
+            width: crate::error::sat_u32(params.max_width_neg.max(params.max_width_pos)),
+            len: crate::error::sat_u32(samples.len()),
         })?;
     validate_sample_filter_span(
         samples.len(),
@@ -240,10 +240,10 @@ fn validate_sample_filter_span(
             .is_some_and(|last| last < len);
     if !span_is_valid {
         return Err(ReconError::DeblockFilterLineTooShort {
-            boundary,
-            max_width_neg,
-            width,
-            len,
+            boundary: crate::error::sat_u32(boundary),
+            max_width_neg: crate::error::sat_u32(max_width_neg),
+            width: crate::error::sat_u32(width),
+            len: crate::error::sat_u32(len),
         });
     }
     Ok(())
@@ -510,10 +510,10 @@ pub fn deblock_filter_choice<T: ReconSample>(
     for line in [s, t] {
         if boundary < max_samples_neg || boundary + pos_span > line.len() {
             return Err(ReconError::DeblockFilterLineTooShort {
-                boundary,
-                max_width_neg,
-                width: max_width_neg.max(max_width_pos),
-                len: line.len(),
+                boundary: crate::error::sat_u32(boundary),
+                max_width_neg: crate::error::sat_u32(max_width_neg),
+                width: crate::error::sat_u32(max_width_neg.max(max_width_pos)),
+                len: crate::error::sat_u32(line.len()),
             });
         }
     }
@@ -582,10 +582,10 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
                 .is_some_and(|last| last < samples.len());
         if !valid {
             return Err(ReconError::DeblockFilterLineTooShort {
-                boundary: line_boundary,
-                max_width_neg,
-                width: max_width_neg.max(max_width_pos),
-                len: samples.len(),
+                boundary: crate::error::sat_u32(line_boundary),
+                max_width_neg: crate::error::sat_u32(max_width_neg),
+                width: crate::error::sat_u32(max_width_neg.max(max_width_pos)),
+                len: crate::error::sat_u32(samples.len()),
             });
         }
     }

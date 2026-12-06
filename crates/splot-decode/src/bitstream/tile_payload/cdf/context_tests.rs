@@ -155,9 +155,8 @@ fn derives_vertical_ext_context_from_above_neighbors() {
 fn rejects_invalid_context_inputs_before_table_use() {
     let empty: [u8; 0] = [];
     let block_size_error = TileCdfError::BlockSizeOutOfRange {
-        table: "bSize",
-        b_size: BLOCK_SIZES,
-        max_exclusive: BLOCK_SIZES,
+        b_size: BLOCK_SIZES as u32,
+        max_exclusive: BLOCK_SIZES as u32,
     };
     assert_eq!(
         PartitionContextInput::new(BLOCK_SIZES, 0, 0, 0, [&empty, &empty], [&empty, &empty])
@@ -174,18 +173,18 @@ fn rejects_invalid_context_inputs_before_table_use() {
     assert_eq!(
         PartitionContextInput::new(BLOCK_16X16, 2, 0, 0, [&left, &left], [&above, &above])
             .unwrap_err(),
-        TileCdfError::SelectorOutOfRange {
-            array: TileCdfArray::DoSplit,
-            index_name: "plane_start",
-            actual: 2,
-            max_exclusive: DO_SPLIT_PLANE_CONTEXTS,
-        }
+        TileCdfError::selector_out_of_range(
+            TileCdfArray::DoSplit,
+            super::super::CdfSelectorAxis::PlaneStart,
+            2,
+            DO_SPLIT_PLANE_CONTEXTS,
+        )
     );
     assert_eq!(
         PartitionContextInput::new(BLOCK_16X16, 0, 4, 0, [&left, &left], [&above, &above])
             .unwrap_err(),
         TileCdfError::PartitionNeighborOutOfRange {
-            array: "LeftMiSizes",
+            is_above: false,
             plane_start: 0,
             index: 4,
             len: 4,
@@ -195,7 +194,7 @@ fn rejects_invalid_context_inputs_before_table_use() {
         PartitionContextInput::new(BLOCK_32X32, 0, 0, 0, [&left, &left], [&above, &above])
             .unwrap_err(),
         TileCdfError::PartitionNeighborOutOfRange {
-            array: "LeftMiSizes",
+            is_above: false,
             plane_start: 0,
             index: 4,
             len: 4,

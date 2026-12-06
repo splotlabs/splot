@@ -288,19 +288,26 @@ impl ValidatorContext {
         }
 
         let new_general = sequence_header.general;
-        let previous_header = self.hls.layer_mut(xlayer).sequences
-            [usize::from(seq_header_id.get())]
-        .replace(Box::new(StoredSequenceHeader {
-            header: sequence_header,
-            offset: Some(obu.offset),
-            fingerprint,
-        }));
+        let slot = &mut self.hls.layer_mut(xlayer).sequences[usize::from(seq_header_id.get())];
+        let previous_general = if let Some(existing) = slot.as_deref_mut() {
+            let old = existing.header.general;
+            existing.header = sequence_header;
+            existing.offset = Some(obu.offset);
+            existing.fingerprint = fingerprint;
+            Some(old)
+        } else {
+            *slot = Some(Box::new(StoredSequenceHeader {
+                header: sequence_header,
+                offset: Some(obu.offset),
+                fingerprint,
+            }));
+            None
+        };
         self.active_sequence_by_xlayer[usize::from(xlayer.get())].get_or_insert(seq_header_id);
 
         self.snapshot_lcr_association(xlayer, seq_header_id, new_general.seq_lcr_id.get());
 
-        let agreement_inputs_changed = previous_header.as_ref().is_some_and(|previous| {
-            let old = previous.header.general;
+        let agreement_inputs_changed = previous_general.is_some_and(|old| {
             old.mlayer_dependency_map != new_general.mlayer_dependency_map
                 || old.tlayer_dependency_map != new_general.tlayer_dependency_map
                 || old.seq_lcr_id != new_general.seq_lcr_id

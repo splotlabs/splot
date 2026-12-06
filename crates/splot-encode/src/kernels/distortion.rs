@@ -13,10 +13,10 @@
 
 use fearless_simd::{
     Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdWiden as _, dispatch, i32x4,
-    i32x8, u16x8, u16x16, u32x8, u64x4,
+    i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
 };
 
-use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32};
+use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
@@ -106,16 +106,11 @@ pub(super) fn sse_row_scalar(a: &[u16], b: &[u16]) -> u64 {
 #[inline]
 fn row_abs_diff<S: Simd>(simd: S, a: &[u16], b: &[u16], mut f: impl FnMut(u32x8<S>)) {
     if a.len() <= 8 && b.len() <= 8 {
-        let pad = |row: &[u16]| {
-            let mut lanes = [0; 8];
-            match row.len() {
-                8 => lanes.copy_from_slice(row),
-                4 => lanes[..4].copy_from_slice(row),
-                n => lanes[..n].copy_from_slice(row),
-            }
-            u16x8::simd_from(simd, lanes)
+        let load = |row: &[u16]| match row.first_chunk::<8>() {
+            Some(full) => u16x8::load_array_ref(simd, full),
+            None => u64x2::load_array(simd, pack_low_u16_8(row)).bitcast(),
         };
-        let (a, b) = (pad(a), pad(b));
+        let (a, b) = (load(a), load(b));
         let (lo, hi) = (a.max(b) - a.min(b)).widen();
         f(lo.combine(hi));
         return;
@@ -335,7 +330,11 @@ fn sad_row_kernel<S: Simd>(
                 acc += lo.combine(hi);
             }
         }
-        out.copy_from_slice(&acc.as_slice()[..out.len()]);
+        if out.len() == L {
+            acc.store_slice(out);
+        } else {
+            out.copy_from_slice(&acc.as_slice()[..out.len()]);
+        }
     }
 }
 
@@ -693,13 +692,21 @@ fn short_tile_diffs<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, co
     (src, src_stride): (&[u16], usize),
     (pred, pred_stride): (&[u16], usize),
 ) -> [V; N] {
-    let row = |s: &[u16], stride: usize, i: usize| {
-        V::simd_from(
-            simd,
-            core::array::from_fn(|j| s.get(i * stride + j).map_or(0, |&v| i32::from(v))),
-        )
+    let row = |s: &[u16], stride: usize, i: usize| -> i32x8<S> {
+        let slice = s
+            .get(i * stride..)
+            .map_or(&[][..], |tail| &tail[..tail.len().min(N)]);
+        let lanes: u16x8<S> = match slice.first_chunk::<8>() {
+            Some(full) => u16x8::load_array_ref(simd, full),
+            None => u64x2::load_array(simd, pack_low_u16_8(slice)).bitcast(),
+        };
+        let (lo, hi) = lanes.widen();
+        lo.combine(hi).bitcast()
     };
-    core::array::from_fn(|i| row(src, src_stride, i) - row(pred, pred_stride, i))
+    core::array::from_fn(|i| {
+        let diff = row(src, src_stride, i) - row(pred, pred_stride, i);
+        V::from_slice(simd, &diff.as_slice()[..N])
+    })
 }
 
 #[inline]

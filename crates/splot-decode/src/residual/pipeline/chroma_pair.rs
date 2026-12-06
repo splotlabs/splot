@@ -29,7 +29,8 @@ pub(super) fn cctx_allowed(plane: &ResidualPlanePlan, frame: FrameTileCtx) -> bo
     if plane.plane_id != PlaneId::U {
         return false;
     }
-    let (sub_x, sub_y) = frame.chroma().subsampling(plane.plane_id);
+    let (sub_x, sub_y) =
+        crate::tile::block_context::plane_subsampling(frame.chroma(), plane.plane_id);
     let block = frame.plane_block(plane.rect, plane.tx, plane.plane_id);
     is_cctx_geometry_allowed(
         sub_x != 0 && sub_y != 0,

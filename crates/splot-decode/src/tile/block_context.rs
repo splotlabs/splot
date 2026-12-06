@@ -9,29 +9,12 @@ use splot_recon::{BitDepth, PlaneId};
 
 use crate::bitstream::tile_payload::BlockSize;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ChromaSampling {
-    Monochrome,
-    Yuv420,
-    Yuv422,
-    Yuv444,
-}
-
-impl ChromaSampling {
-    pub(crate) const fn from_chroma_format_idc(chroma: ChromaFormatIdc) -> Self {
-        match chroma {
-            ChromaFormatIdc::Monochrome => Self::Monochrome,
-            ChromaFormatIdc::Yuv420 => Self::Yuv420,
-            ChromaFormatIdc::Yuv422 => Self::Yuv422,
-            ChromaFormatIdc::Yuv444 => Self::Yuv444,
-        }
-    }
-
-    pub(crate) const fn subsampling(self, plane: PlaneId) -> (u32, u32) {
-        match (self, plane) {
-            (_, PlaneId::Y) | (Self::Yuv444, PlaneId::U | PlaneId::V) => (0, 0),
-            (Self::Monochrome | Self::Yuv420, PlaneId::U | PlaneId::V) => (1, 1),
-            (Self::Yuv422, PlaneId::U | PlaneId::V) => (1, 0),
+pub(crate) const fn plane_subsampling(chroma: ChromaFormatIdc, plane: PlaneId) -> (u32, u32) {
+    match plane {
+        PlaneId::Y => (0, 0),
+        PlaneId::U | PlaneId::V => {
+            let (sx, sy) = chroma.subsampling();
+            (sx as u32, sy as u32)
         }
     }
 }
@@ -246,7 +229,7 @@ pub(crate) struct FrameTileCtx {
     tile_mi_col_end: u16,
     tile_mi_row_start: u16,
     bit_depth: BitDepth,
-    chroma: ChromaSampling,
+    chroma: ChromaFormatIdc,
 }
 
 impl FrameTileCtx {
@@ -254,7 +237,7 @@ impl FrameTileCtx {
         frame_mi_cols: usize,
         frame_mi_rows: usize,
         bit_depth: BitDepth,
-        chroma: ChromaSampling,
+        chroma: ChromaFormatIdc,
     ) -> Self {
         Self {
             frame_mi_cols: frame_mi_cols as u16,
@@ -279,7 +262,7 @@ impl FrameTileCtx {
         self.frame_mi_rows as usize
     }
 
-    pub(crate) const fn chroma(self) -> ChromaSampling {
+    pub(crate) const fn chroma(self) -> ChromaFormatIdc {
         self.chroma
     }
 
@@ -300,7 +283,7 @@ impl FrameTileCtx {
 
     /// The `plane` samples of `block`, a luma 4x4 rectangle with shape `tx`.
     pub(crate) fn plane_block(self, block: BlockRect, tx: TxShape, plane: PlaneId) -> PlaneBlock {
-        let (sub_x, sub_y) = self.chroma.subsampling(plane);
+        let (sub_x, sub_y) = plane_subsampling(self.chroma, plane);
         PlaneBlock {
             x: (u32::from(block.col4) * 4) >> sub_x,
             y: (u32::from(block.row4) * 4) >> sub_y,
@@ -318,7 +301,7 @@ impl FrameTileCtx {
         plane_tx: TxShape,
         plane: PlaneId,
     ) -> NeighbourAvailability {
-        let (sub_x, _) = self.chroma.subsampling(plane);
+        let (sub_x, _) = plane_subsampling(self.chroma, plane);
         let width4 = (block.width4 >> sub_x).max(1) as usize;
         let above_decoded_cols =
             (self.tile_mi_col_end.saturating_sub(block.col4) >> sub_x) as usize;
@@ -344,7 +327,7 @@ impl FrameTileCtx {
         plane: PlaneId,
         block_decoded: &crate::bitstream::tile_payload::TileBlockDecodedState,
     ) -> NeighbourAvailability {
-        let (sub_x, sub_y) = self.chroma.subsampling(plane);
+        let (sub_x, sub_y) = plane_subsampling(self.chroma, plane);
         let sb_mask = block_decoded.sb_size4().saturating_sub(1);
         let x4 = (block.col4() & sb_mask) >> sub_x;
         let y4 = (block.row4() & sb_mask) >> sub_y;
@@ -384,7 +367,7 @@ impl BlockCtx {
         frame_mi_cols: usize,
         frame_mi_rows: usize,
         bit_depth: BitDepth,
-        chroma: ChromaSampling,
+        chroma: ChromaFormatIdc,
     ) -> Self {
         Self::from_frame(
             block,
@@ -429,7 +412,7 @@ impl BlockCtx {
         self
     }
 
-    pub(crate) const fn chroma(self) -> ChromaSampling {
+    pub(crate) const fn chroma(self) -> ChromaFormatIdc {
         self.frame.chroma
     }
 

@@ -37,12 +37,12 @@ use splot_core::headers::frame::{
     CcsoParams, CcsoPlaneParams, CdefParams, CdefStrengthSet, CdefStrengthSets,
     DeblockingFilterParams, DeltaQParams, FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput,
     FrameHeaderParseStatus, FrameHeaderPrefix, FrameHeaderTail, FrameReferenceStateView, FrameType,
-    GdfParams, InterControl, InterStop, InterpolationFilter, LosslessInfo, LrParams, LrPlaneParams,
-    MvPrecision, QuantizationParams, SefTrailingBits, SegmentationParams, SetupQmParams, TileInfo,
-    TipFrameMode, WienerNsFrameFilterBank, WienerNsFrameFilterClass, parse_frame_header_core,
+    GdfParams, InterControl, InterStop, InterpolationFilter, LosslessInfo, LrParams, MvPrecision,
+    QuantizationParams, SefTrailingBits, SegmentationParams, SetupQmParams, TileInfo, TipFrameMode,
+    parse_frame_header_core,
 };
 use splot_core::headers::metadata::{
-    MetadataGroupObu, MetadataShortObu, MetadataUnit, parse_metadata_group, parse_metadata_short,
+    MetadataGroupObu, MetadataUnit, parse_metadata_group, parse_metadata_short,
 };
 use splot_core::headers::operating_point_set::{OperatingPointSet, parse_operating_point_set};
 use splot_core::headers::quantizer_matrix::{QuantizerMatrixObu, parse_quantizer_matrix};
@@ -218,9 +218,15 @@ impl InspectSyntax {
                 padding_len: padding.padding_len,
                 trailing_len: padding.trailing_len,
             }),
-            ParsedObu::MetadataShort(metadata) => {
-                Self::MetadataShort(MetadataShortView::new(&metadata))
-            }
+            ParsedObu::MetadataShort(metadata) => Self::MetadataShort(MetadataShortView {
+                is_suffix: metadata.metadata_is_suffix,
+                layer_idc: metadata.muh_layer_idc,
+                cancel: metadata.muh_cancel_flag,
+                persistence_idc: metadata.muh_persistence_idc,
+                metadata_type: metadata.metadata_type.value(),
+                metadata_type_name: metadata.metadata_type.spec_name(),
+                unit: metadata.unit.as_ref().map(MetadataUnitView::new),
+            }),
             ParsedObu::MetadataGroup(group) => Self::MetadataGroup(MetadataGroupView::new(&group)),
             _ => return None,
         })
@@ -342,20 +348,6 @@ impl MetadataUnitView {
             metadata_type: unit.metadata_type.value(),
             metadata_type_name: unit.metadata_type.spec_name(),
             payload_size: unit.payload_size,
-        }
-    }
-}
-
-impl MetadataShortView {
-    fn new(metadata: &MetadataShortObu) -> Self {
-        Self {
-            is_suffix: metadata.metadata_is_suffix,
-            layer_idc: metadata.muh_layer_idc,
-            cancel: metadata.muh_cancel_flag,
-            persistence_idc: metadata.muh_persistence_idc,
-            metadata_type: metadata.metadata_type.value(),
-            metadata_type_name: metadata.metadata_type.spec_name(),
-            unit: metadata.unit.as_ref().map(MetadataUnitView::new),
         }
     }
 }
@@ -1316,36 +1308,10 @@ struct LrPlaneParamsView {
     frame_filter_bank: Option<WienerNsFrameFilterBankView>,
 }
 
-impl LrPlaneParamsView {
-    fn new(plane: &LrPlaneParams) -> Self {
-        Self {
-            restoration_type: plane.restoration_type.label(),
-            frame_filters_on: plane.frame_filters_on,
-            num_filter_classes: plane.num_filter_classes,
-            frame_filter_bank: plane
-                .frame_filter_bank
-                .as_ref()
-                .map(WienerNsFrameFilterBankView::new),
-        }
-    }
-}
-
 /// Parsed frame-level Wiener NS bank for `--json` (AV2 § 5.20.10.6).
 #[derive(Serialize)]
 struct WienerNsFrameFilterBankView {
     classes: Vec<WienerNsFrameFilterClassView>,
-}
-
-impl WienerNsFrameFilterBankView {
-    fn new(bank: &WienerNsFrameFilterBank) -> Self {
-        Self {
-            classes: bank
-                .classes
-                .iter()
-                .map(WienerNsFrameFilterClassView::new)
-                .collect(),
-        }
-    }
 }
 
 /// One frame-level Wiener NS class for `--json` (AV2 § 5.20.10.6).
@@ -1358,19 +1324,6 @@ struct WienerNsFrameFilterClassView {
     subset: Option<u8>,
     wiener_ns_uv_sym: bool,
     coeffs: Vec<i16>,
-}
-
-impl WienerNsFrameFilterClassView {
-    fn new(class: &WienerNsFrameFilterClass) -> Self {
-        Self {
-            match_index: class.match_index,
-            merged: class.merged,
-            ref_bank: class.ref_bank,
-            subset: class.subset,
-            wiener_ns_uv_sym: class.wiener_ns_uv_sym,
-            coeffs: class.coeffs.to_vec(),
-        }
-    }
 }
 
 /// Parsed `lr_params()` for `--json` (AV2 § 5.18.7.11). The per-plane entries are empty
@@ -1388,7 +1341,31 @@ impl LrParamsView {
         Self {
             uses_lr: params.uses_lr,
             loop_restoration_size: params.loop_restoration_size,
-            planes: params.planes.iter().map(LrPlaneParamsView::new).collect(),
+            planes: params
+                .planes
+                .iter()
+                .map(|plane| LrPlaneParamsView {
+                    restoration_type: plane.restoration_type.label(),
+                    frame_filters_on: plane.frame_filters_on,
+                    num_filter_classes: plane.num_filter_classes,
+                    frame_filter_bank: plane.frame_filter_bank.as_ref().map(|bank| {
+                        WienerNsFrameFilterBankView {
+                            classes: bank
+                                .classes
+                                .iter()
+                                .map(|class| WienerNsFrameFilterClassView {
+                                    match_index: class.match_index,
+                                    merged: class.merged,
+                                    ref_bank: class.ref_bank,
+                                    subset: class.subset,
+                                    wiener_ns_uv_sym: class.wiener_ns_uv_sym,
+                                    coeffs: class.coeffs.to_vec(),
+                                })
+                                .collect(),
+                        }
+                    }),
+                })
+                .collect(),
         }
     }
 }
@@ -1717,9 +1694,8 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
     let parsed = parse_bitstream_partial(&data);
 
     if args.json {
-        let records = inspect_records(&parsed);
         let mut out = BufWriter::new(io::stdout().lock());
-        serde_json::to_writer_pretty(&mut out, &records)
+        serde_json::to_writer_pretty(&mut out, &InspectRecords(&parsed))
             .context("failed to serialize inspection")?;
         writeln!(out)?;
         out.flush()?;
@@ -1734,46 +1710,56 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
     }
 }
 
-fn inspect_records(parsed: &ParsedBitstream<'_>) -> Vec<InspectRecord> {
-    let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
-    let mut multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize] =
-        Default::default();
-    let mut records = Vec::new();
+struct InspectRecords<'a>(&'a ParsedBitstream<'a>);
 
-    match parsed {
-        ParsedBitstream::AnnexB(parsed) => {
-            records.reserve(parsed.obus.len());
-            for obu in &parsed.obus {
-                records.push(InspectRecord::new(
-                    records.len(),
-                    obu,
-                    &mut sequences,
-                    &mut multi_frame_headers,
-                    None,
-                    None,
-                ));
-            }
-        }
-        ParsedBitstream::Ivf(parsed) => {
-            let ivf_header = parsed.header;
-            let capacity = parsed.frames.iter().map(|frame| frame.obus.len()).sum();
-            records.reserve(capacity);
-            for frame in &parsed.frames {
-                for obu in &frame.obus {
-                    records.push(InspectRecord::new(
-                        records.len(),
+impl Serialize for InspectRecords<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+
+        let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
+        let mut multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize] =
+            Default::default();
+        let mut index = 0usize;
+
+        match self.0 {
+            ParsedBitstream::AnnexB(parsed) => {
+                let mut seq = serializer.serialize_seq(Some(parsed.obus.len()))?;
+                for obu in &parsed.obus {
+                    let record = InspectRecord::new(
+                        index,
                         obu,
                         &mut sequences,
                         &mut multi_frame_headers,
-                        ivf_header,
-                        Some(frame.frame),
-                    ));
+                        None,
+                        None,
+                    );
+                    seq.serialize_element(&record)?;
+                    index += 1;
                 }
+                seq.end()
+            }
+            ParsedBitstream::Ivf(parsed) => {
+                let ivf_header = parsed.header;
+                let total: usize = parsed.frames.iter().map(|frame| frame.obus.len()).sum();
+                let mut seq = serializer.serialize_seq(Some(total))?;
+                for frame in &parsed.frames {
+                    for obu in &frame.obus {
+                        let record = InspectRecord::new(
+                            index,
+                            obu,
+                            &mut sequences,
+                            &mut multi_frame_headers,
+                            ivf_header,
+                            Some(frame.frame),
+                        );
+                        seq.serialize_element(&record)?;
+                        index += 1;
+                    }
+                }
+                seq.end()
             }
         }
     }
-
-    records
 }
 
 fn print_human(parsed: &ParsedBitstream<'_>, headers_only: bool) -> io::Result<()> {

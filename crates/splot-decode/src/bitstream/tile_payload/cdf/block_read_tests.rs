@@ -124,7 +124,7 @@ fn invalid_block_symbol_selector_fails_before_symbol_read() {
         err,
         BlockSymbolTraceReadError::Cdf(TileCdfError::SelectorOutOfRange {
             array: super::super::TileCdfArray::YModeIndex,
-            index_name: "ctx",
+            index_name: super::super::CdfSelectorAxis::Ctx,
             actual: 3,
             max_exclusive: 3,
         })
@@ -189,7 +189,7 @@ fn read_block_symbol_rejects_out_of_range_context_without_consuming_entropy() {
         err,
         BlockSymbolTraceReadError::Cdf(TileCdfError::SelectorOutOfRange {
             array: super::super::TileCdfArray::YModeIndex,
-            index_name: "ctx",
+            index_name: super::super::CdfSelectorAxis::Ctx,
             actual: 99,
             max_exclusive: 3,
         })

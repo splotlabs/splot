@@ -10,9 +10,9 @@
 
 use crate::error::SymbolCdfErrorKind;
 use crate::symbol::{
-    CDF_COUNT_SHIFT, CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, EC_PROB_SHIFT, MAX_LITERAL_BITS,
-    RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, floor_log2, trusted_rate, update_cdf,
-    validate_cdf_shape,
+    CDF_COUNT_SHIFT, CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, CdfValidationMode, EC_PROB_SHIFT,
+    MAX_LITERAL_BITS, RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, floor_log2, trusted_rate,
+    update_cdf, validate_cdf_shape,
 };
 use crate::tables::conversion::{PARA_ADJUSTMENT_LIST, PROB_INC};
 use crate::write::{WriteError, WriteResult};
@@ -27,36 +27,6 @@ const BYPASS_LITERAL_CHUNK_BITS: u32 = 8;
 /// `low` settles whole bytes once it holds this many bits and keeps at least
 /// 24, so a 16-bit range and its carry always stay inside the register.
 const SETTLE_BITS: u32 = 32;
-
-macro_rules! write_symbol_to_cdf {
-    ($encoder:expr, $cdf:expr, $symbol:expr) => {{
-        let encoder = $encoder;
-        let cdf = $cdf;
-        let shape =
-            validate_cdf_shape(cdf).map_err(|kind| WriteError::InvalidSymbolCdf { kind })?;
-        let symbol = usize::from($symbol.get());
-        if symbol >= shape.n {
-            return Err(WriteError::SymbolOutOfRange {
-                symbol: symbol as u8,
-                symbols: shape.n,
-            });
-        }
-
-        let (cur, width) = encoder.symbol_interval(cdf, shape.n, symbol)?;
-        let bits = SYMBOL_VALUE_BITS - floor_log2(width);
-        encoder.reserve(u64::from(bits), 1)?;
-        encoder.low = (encoder.low + u64::from(cur)) << bits;
-        encoder.range = width << bits;
-        encoder.advance(bits);
-        encoder.symbol_count = encoder.symbol_count.saturating_add(1);
-
-        if encoder.config.cdf_update == CdfUpdateMode::Enabled {
-            update_cdf(cdf, shape, symbol);
-        }
-
-        Ok(())
-    }};
-}
 
 /// `pp(symbol)`, the § 8.2.6 split point of `symbol` in the CDF row `cdf`
 /// (layout of [`SymbolEncoder::write_symbol_u16`]) on a 4096 scale: before
@@ -99,7 +69,7 @@ fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> Write
     if rate_index >= PARA_ADJUSTMENT_LIST.len() {
         return Err(WriteError::InvalidSymbolCdf {
             kind: SymbolCdfErrorKind::AdaptationRateOutOfRange {
-                index: N - 1,
+                index: (N - 1) as u16,
                 value: rate_index as i32,
             },
         });
@@ -121,7 +91,7 @@ fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> Write
 /// Adapts `cdf` after `symbol` exactly as [`SymbolEncoder::write_symbol_u16`]
 /// does with CDF updates enabled, without coding it; rate models price a
 /// symbol with the row, then adapt it. Like
-/// [`CdfValidationMode::Trusted`](crate::symbol::CdfValidationMode::Trusted),
+/// [`CdfValidationMode::Trusted`],
 /// it checks only the length and adaptation-rate index, so it is for rows the
 /// caller owns.
 ///
@@ -149,6 +119,7 @@ pub fn adapt_cdf_u16(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymbolEncoderConfig {
     cdf_update: CdfUpdateMode,
+    cdf_validation: CdfValidationMode,
     max_output_bytes: usize,
     max_operations: usize,
 }
@@ -159,6 +130,7 @@ impl SymbolEncoderConfig {
     pub const fn new() -> Self {
         Self {
             cdf_update: CdfUpdateMode::Enabled,
+            cdf_validation: CdfValidationMode::Validated,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_operations: DEFAULT_MAX_OPERATIONS,
         }
@@ -168,6 +140,12 @@ impl SymbolEncoderConfig {
     #[must_use]
     pub const fn cdf_update_mode(self) -> CdfUpdateMode {
         self.cdf_update
+    }
+
+    /// Returns the configured CDF validation mode.
+    #[must_use]
+    pub const fn cdf_validation_mode(self) -> CdfValidationMode {
+        self.cdf_validation
     }
 
     /// Returns the configured maximum output payload size in bytes.
@@ -180,6 +158,13 @@ impl SymbolEncoderConfig {
     #[must_use]
     pub const fn with_cdf_update_mode(mut self, mode: CdfUpdateMode) -> Self {
         self.cdf_update = mode;
+        self
+    }
+
+    /// Returns a copy of this configuration with a different CDF validation mode.
+    #[must_use]
+    pub const fn with_cdf_validation_mode(mut self, mode: CdfValidationMode) -> Self {
+        self.cdf_validation = mode;
         self
     }
 
@@ -403,17 +388,110 @@ impl SymbolEncoder {
     /// [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded,
     /// or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
     pub fn write_symbol(&mut self, cdf: &mut [i32], symbol: Symbol) -> WriteResult<()> {
-        write_symbol_to_cdf!(self, cdf, symbol)
+        self.write_symbol_validated(cdf, symbol)
     }
 
     /// Writes one AV2 § 8.2.6 symbol from a compact `u16` CDF row.
     ///
-    /// The row layout and errors are identical to [`Self::write_symbol`].
+    /// In [`CdfValidationMode::Validated`] (the default), validates the full
+    /// row shape just like [`Self::write_symbol`]. In
+    /// [`CdfValidationMode::Trusted`], delegates to [`Self::write_trusted_u16`]
+    /// and skips per-entry probability, monotonicity, and count checks.
     ///
     /// # Errors
-    /// Returns the same errors as [`Self::write_symbol`].
+    /// In [`CdfValidationMode::Validated`], returns the same errors as
+    /// [`Self::write_symbol`]. In [`CdfValidationMode::Trusted`], returns the
+    /// errors documented on [`Self::write_trusted_u16`] (row length, symbol
+    /// range, adaptation-rate index when updates are enabled, zero interval
+    /// width, and output/operation limits).
     pub fn write_symbol_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
-        write_symbol_to_cdf!(self, cdf, symbol)
+        if self.config.cdf_validation == CdfValidationMode::Trusted {
+            return self.write_trusted_u16(cdf, symbol);
+        }
+        self.write_symbol_validated(cdf, symbol)
+    }
+
+    /// Writes one AV2 § 8.2.6 symbol from a caller-owned `u16` CDF row without
+    /// full-row probability, monotonicity, or count validation, regardless of
+    /// [`SymbolEncoderConfig::cdf_validation_mode`].
+    ///
+    /// # Errors
+    /// Returns [`WriteError::InvalidSymbolCdf`] for an unsupported row length or
+    /// adaptation-rate index (when updates are enabled),
+    /// [`WriteError::SymbolOutOfRange`] for a symbol outside the row arity,
+    /// [`WriteError::SymbolArithmeticRange`] for a zero interval width, or
+    /// limit errors when configured bounds are exceeded.
+    #[inline]
+    pub fn write_trusted_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
+        let len = cdf.len();
+        if !(3..=9).contains(&len) {
+            return Err(WriteError::InvalidSymbolCdf {
+                kind: SymbolCdfErrorKind::UnsupportedLength { len },
+            });
+        }
+        let n = len - 1;
+        let sym = usize::from(symbol.get());
+        if sym >= n {
+            return Err(WriteError::SymbolOutOfRange {
+                symbol: symbol.get(),
+                symbols: n,
+            });
+        }
+        if self.config.cdf_update == CdfUpdateMode::Enabled {
+            let state = cdf[n - 1];
+            let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
+            if rate_index >= PARA_ADJUSTMENT_LIST.len() {
+                return Err(WriteError::InvalidSymbolCdf {
+                    kind: SymbolCdfErrorKind::AdaptationRateOutOfRange {
+                        index: (n - 1) as u16,
+                        value: rate_index as i32,
+                    },
+                });
+            }
+        }
+        self.commit_symbol_interval(cdf, n, sym)?;
+        if self.config.cdf_update == CdfUpdateMode::Enabled {
+            adapt_cdf_u16(cdf, symbol)?;
+        }
+        Ok(())
+    }
+
+    fn write_symbol_validated<T: CdfStorage>(
+        &mut self,
+        cdf: &mut [T],
+        symbol: Symbol,
+    ) -> WriteResult<()> {
+        let shape =
+            validate_cdf_shape(cdf).map_err(|kind| WriteError::InvalidSymbolCdf { kind })?;
+        let sym = usize::from(symbol.get());
+        if sym >= shape.n {
+            return Err(WriteError::SymbolOutOfRange {
+                symbol: symbol.get(),
+                symbols: shape.n,
+            });
+        }
+        self.commit_symbol_interval(cdf, shape.n, sym)?;
+        if self.config.cdf_update == CdfUpdateMode::Enabled {
+            update_cdf(cdf, shape, sym);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn commit_symbol_interval<T: CdfStorage>(
+        &mut self,
+        cdf: &[T],
+        n: usize,
+        symbol: usize,
+    ) -> WriteResult<()> {
+        let (cur, width) = self.symbol_interval(cdf, n, symbol)?;
+        let bits = SYMBOL_VALUE_BITS - floor_log2(width);
+        self.reserve(u64::from(bits), 1)?;
+        self.low = (self.low + u64::from(cur)) << bits;
+        self.range = width << bits;
+        self.advance(bits);
+        self.symbol_count = self.symbol_count.saturating_add(1);
+        Ok(())
     }
 
     /// Finalizes the symbol payload and returns owned tile-payload bytes.
