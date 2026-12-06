@@ -214,12 +214,11 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16
         return u16x8::load_array_ref(simd, lanes);
     }
     if let Some(bytes) = T::u8_slice(line).and_then(|line| line.get(col..)?.first_chunk::<8>()) {
-        let bytes: [u8; 16] = core::array::from_fn(|lane| bytes.get(lane).copied().unwrap_or(0));
-        return u8x16::load_array(simd, bytes).widen().0;
+        let mut padded = [0u8; 16];
+        padded[..8].copy_from_slice(bytes); // splot-copy-ok: zero-extend eight byte samples into a 16-byte SIMD load
+        return u8x16::load_array(simd, padded).widen().0;
     }
-    u16x8::from_fn(simd, |lane| {
-        line.get(col + lane).map_or(0, |sample| sample.to_u16())
-    })
+    u16x8::splat(simd, 0)
 }
 
 /// Runs the rows of [`bilinear_12x12_block`] in one pass: `horizontal`

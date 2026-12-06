@@ -757,31 +757,64 @@ fn validate_padded_u16_source<L: LrBackend, T: ReconSample>(
     Ok(())
 }
 
-struct ClassifyRowOp<'a, O> {
-    outer: &'a [u16],
-    window: &'a mut [u16],
-    row_sums: &'a [u8],
+struct ClassifyGridOp<'a, 's, T, FR, O> {
+    source_row: FR,
+    feature_rows: &'a mut [u16],
+    skip_sums: &'a [u8],
+    skip_stride: usize,
+    cell_cols: usize,
+    plane_width: usize,
+    plan: PooledPlan,
     tables: (&'a QvalOffsetsCache, &'a [u8; PC_WIENER_LUT_INPUTS]),
     bit_depth: BitDepth,
-    cells: &'a mut [O],
+    output: &'a mut [O],
+    _marker: core::marker::PhantomData<&'s T>,
 }
 
-impl<O: ClassifiedCell> LrSimdOp<Option<()>> for ClassifyRowOp<'_, O> {
-    #[expect(
-        clippy::inline_always,
-        reason = "measured PC-Wiener classification hot path"
-    )]
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> Option<()> {
-        window_rows(simd, self.outer, self.window);
-        classify_cells(
-            simd,
-            self.window,
-            self.row_sums,
-            self.tables,
-            self.bit_depth,
-            self.cells,
-        )
+impl<'s, T, FR, O> LrSimdOp<Result<()>> for ClassifyGridOp<'_, 's, T, FR, O>
+where
+    T: LumaSimdSource + 's,
+    FR: Fn(usize) -> Result<&'s [T]>,
+    O: ClassifiedCell,
+{
+    #[inline]
+    fn run<S: Simd>(self, simd: S) -> Result<()> {
+        let row_count = self.feature_rows.len();
+        let rows_missing = || ReconError::BufferLengthMismatch {
+            expected: row_count,
+            actual: 0,
+        };
+        let plane_width = self.plane_width;
+        let build_row = |feature_rows: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> {
+            let rows = [
+                (self.source_row)(2 * pooled_row)?,
+                (self.source_row)(2 * pooled_row + 1)?,
+                (self.source_row)(2 * pooled_row + 2)?,
+                (self.source_row)(2 * pooled_row + 3)?,
+            ];
+            let planes = feature_rows
+                .get_mut(3 * slot * plane_width..(3 * slot + 3) * plane_width)
+                .ok_or_else(rows_missing)?;
+            let (vertical, rest) = planes.split_at_mut(plane_width);
+            let (anti_diag, diag) = rest.split_at_mut(plane_width);
+            pooled_feature_row(simd, rows, [vertical, anti_diag, diag], &self.plan)
+                .ok_or_else(rows_missing)
+        };
+        build_row(self.feature_rows, 0, 0)?;
+        for (cell_row, (cells, row_sums)) in self
+            .output
+            .chunks_mut(self.cell_cols)
+            .zip(self.skip_sums.chunks(self.skip_stride))
+            .enumerate()
+        {
+            build_row(self.feature_rows, 2, 2 * cell_row + 1)?;
+            build_row(self.feature_rows, (cell_row + 1) & 1, 2 * cell_row + 2)?;
+            let (outer, window) = self.feature_rows.split_at_mut(6 * plane_width);
+            window_rows(simd, outer, window);
+            classify_cells(simd, window, row_sums, self.tables, self.bit_depth, cells)
+                .ok_or_else(rows_missing)?;
+        }
+        Ok(())
     }
 }
 
@@ -854,46 +887,19 @@ where
             context: "PC-Wiener feature rows",
         })?;
     feature_rows.resize(row_count, 0);
-    let rows_missing = || ReconError::BufferLengthMismatch {
-        expected: row_count,
-        actual: 0,
-    };
-    let build_row = |feature_rows: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> {
-        let rows = [
-            source_row(2 * pooled_row)?,
-            source_row(2 * pooled_row + 1)?,
-            source_row(2 * pooled_row + 2)?,
-            source_row(2 * pooled_row + 3)?,
-        ];
-        let planes = feature_rows
-            .get_mut(3 * slot * plane_width..(3 * slot + 3) * plane_width)
-            .ok_or_else(rows_missing)?;
-        let (vertical, rest) = planes.split_at_mut(plane_width);
-        let (anti_diag, diag) = rest.split_at_mut(plane_width);
-        pooled_feature_row(backend, rows, [vertical, anti_diag, diag], &plan)
-            .ok_or_else(rows_missing)
-    };
-    build_row(feature_rows, 0, 0)?;
-    for (cell_row, (cells, row_sums)) in output
-        .chunks_mut(cell_cols)
-        .zip(skip_sums.chunks(skip_stride))
-        .enumerate()
-    {
-        build_row(feature_rows, 2, 2 * cell_row + 1)?;
-        build_row(feature_rows, (cell_row + 1) & 1, 2 * cell_row + 2)?;
-        let (outer, window) = feature_rows.split_at_mut(6 * plane_width);
-        backend
-            .run(ClassifyRowOp {
-                outer,
-                window,
-                row_sums,
-                tables: (offsets_cache, lut),
-                bit_depth: params.bit_depth,
-                cells,
-            })
-            .ok_or_else(rows_missing)?;
-    }
-    Ok(())
+    backend.run(ClassifyGridOp {
+        source_row,
+        feature_rows: &mut feature_rows[..row_count],
+        skip_sums,
+        skip_stride,
+        cell_cols,
+        plane_width,
+        plan,
+        tables: (offsets_cache, lut),
+        bit_depth: params.bit_depth,
+        output: &mut output[..cell_count],
+        _marker: core::marker::PhantomData,
+    })
 }
 
 /// Adds both outer pooled rows into the middle row. The last outer row
@@ -1058,34 +1064,10 @@ impl PooledPlan {
 /// column, so it is exactly 3x3 pooled entries. A pooled feature is at most
 /// `4 * 2 * 1023` under § 6 Table 6.3's 10-bit cap, so three pooled rows still
 /// fit `i16` lanes.
-struct PooledLanesOp<'a, T, const REACH: usize> {
-    rows: [&'a [T; REACH]; 4],
-    planes: [&'a mut [u16; 16]; 3],
-}
-
-impl<T: LumaSimdSource, const REACH: usize> LrSimdOp<()> for PooledLanesOp<'_, T, REACH> {
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) {
-        pooled_lanes(simd, self.rows, self.planes);
-    }
-}
-
-struct ClippedFeaturesOp<'a, T> {
-    rows: [&'a [T; 18]; 4],
-}
-
-impl<T: LumaSimdSource> LrSimdOp<[u16; 3]> for ClippedFeaturesOp<'_, T> {
-    #[inline]
-    fn run<S: Simd>(self, simd: S) -> [u16; 3] {
-        clipped_features(simd, self.rows)
-    }
-}
-
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn pooled_feature_row<'a, L: LrBackend, T: LumaSimdSource>(
-    backend: L,
+fn pooled_feature_row<'a, S: Simd, T: LumaSimdSource>(
+    simd: S,
     rows: [&'a [T]; 4],
     mut planes: [&mut [u16]; 3],
     plan: &PooledPlan,
@@ -1107,18 +1089,15 @@ fn pooled_feature_row<'a, L: LrBackend, T: LumaSimdSource>(
             r2.first_chunk::<34>(),
             r3.first_chunk::<34>(),
         ) {
-            backend.run(PooledLanesOp {
-                rows: [r0, r1, r2, r3],
-                planes: [vertical, anti_diag, diag],
-            });
+            pooled_lanes(simd, [r0, r1, r2, r3], [vertical, anti_diag, diag]);
         }
     }
     for &(start, wide) in plan.tails.iter().flatten() {
         let linear = [r0, r1, r2, r3];
         if wide {
-            pooled_chunk::<L, T, 34>(backend, linear, &mut planes, start)?;
+            pooled_chunk::<S, T, 34>(simd, linear, &mut planes, start)?;
         } else {
-            pooled_chunk::<L, T, 18>(backend, linear, &mut planes, start)?;
+            pooled_chunk::<S, T, 18>(simd, linear, &mut planes, start)?;
         }
     }
     if plan.linear < plan.width {
@@ -1129,9 +1108,7 @@ fn pooled_feature_row<'a, L: LrBackend, T: LumaSimdSource>(
         let [Some(c0), Some(c1), Some(c2), Some(c3)] = rows.map(column) else {
             return None;
         };
-        let values = backend.run(ClippedFeaturesOp {
-            rows: [&c0, &c1, &c2, &c3],
-        });
+        let values = clipped_features(simd, [&c0, &c1, &c2, &c3]);
         for (plane, value) in planes.into_iter().zip(values) {
             plane.get_mut(plan.linear..plan.width)?.fill(value);
         }
@@ -1144,8 +1121,8 @@ fn pooled_feature_row<'a, L: LrBackend, T: LumaSimdSource>(
 /// zero-padded past their ends; `None` when a plane is short.
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn pooled_chunk<'a, L: LrBackend, T: LumaSimdSource, const REACH: usize>(
-    backend: L,
+fn pooled_chunk<'a, S: Simd, T: LumaSimdSource, const REACH: usize>(
+    simd: S,
     rows: [&'a [T]; 4],
     planes: &mut [&mut [u16]; 3],
     start: usize,
@@ -1166,24 +1143,22 @@ fn pooled_chunk<'a, L: LrBackend, T: LumaSimdSource, const REACH: usize>(
         tail(r2).first_chunk::<REACH>(),
         tail(r3).first_chunk::<REACH>(),
     ) {
-        backend.run(PooledLanesOp {
-            rows: [r0, r1, r2, r3],
-            planes: [vertical, anti_diag, diag],
-        });
+        pooled_lanes(simd, [r0, r1, r2, r3], [vertical, anti_diag, diag]);
         return Some(());
     }
     let padded = |row: &'a [T]| zero_padded::<T, REACH>(tail(row));
     let (r0, r1, r2, r3) = (padded(r0), padded(r1), padded(r2), padded(r3));
-    backend.run(PooledLanesOp {
-        rows: [&r0, &r1, &r2, &r3],
-        planes: [vertical, anti_diag, diag],
-    });
+    pooled_lanes(simd, [&r0, &r1, &r2, &r3], [vertical, anti_diag, diag]);
     Some(())
 }
 
 /// The first `N` of `samples`, zero past their end.
+#[inline]
 fn zero_padded<T: Copy + Default, const N: usize>(samples: &[T]) -> [T; N] {
-    core::array::from_fn(|lane| samples.get(lane).copied().unwrap_or_default())
+    samples
+        .first_chunk::<N>()
+        .copied()
+        .unwrap_or_else(|| crate::sample_range::zero_padded_group::<T, N>(samples))
 }
 
 /// Pools `REACH - 2` feature columns of two feature rows into 16 entries of
@@ -1606,6 +1581,7 @@ pub fn pc_wiener_subclass_table(
 /// Returns typed [`ReconError`] values for unsupported sample storage, invalid
 /// block geometry or table indices, too-small buffers, source lookup failures,
 /// and source samples outside the active bit-depth range. Output is fail-atomic.
+#[cfg(test)]
 #[inline]
 pub(crate) fn pc_wiener_filter_block<T, F>(
     output: &mut [T],
@@ -1709,12 +1685,38 @@ impl<'a, T: ReconSample> PcWienerPaddedSource<'a, T> {
 }
 
 struct PcWienerPaddedFilterSetup {
-    filters: &'static [[i32; 13]; PC_WIENER_FULL_CLASSES],
     classes: &'static [LaneClass; PC_WIENER_FULL_CLASSES],
     max_sample: u16,
-    /// Whether the cell-lane kernel applies: 4x4 subclass cells over a source
-    /// inside the active bit depth.
-    lanes: bool,
+}
+
+#[cold]
+fn validate_pc_wiener_padded_range<T: ReconSample>(
+    params: &PcWienerFilter<'_>,
+    source: &PcWienerPaddedSource<'_, T>,
+) -> Result<()> {
+    let mut source_sample = |x, y| source.sample(x, y, params.width);
+    for row in 0..params.height {
+        let row = usize_to_isize(row, "PC-Wiener filter row")?;
+        for col in 0..params.width {
+            let col = usize_to_isize(col, "PC-Wiener filter column")?;
+            let _ = source_value(&mut source_sample, col, row, params.bit_depth)?;
+            for &(dy, dx) in &PC_WIENER_CONFIG {
+                let _ = source_value(
+                    &mut source_sample,
+                    coordinate_add(col, dx, "PC-Wiener filter x")?,
+                    coordinate_add(row, dy, "PC-Wiener filter y")?,
+                    params.bit_depth,
+                )?;
+                let _ = source_value(
+                    &mut source_sample,
+                    coordinate_add(col, -dx, "PC-Wiener filter x")?,
+                    coordinate_add(row, -dy, "PC-Wiener filter y")?,
+                    params.bit_depth,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
@@ -1724,7 +1726,12 @@ fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
     source: &PcWienerPaddedSource<'_, T>,
 ) -> Result<PcWienerPaddedFilterSetup> {
     validate_sample_type::<T>(params.bit_depth)?;
-    let (_, filters) = validate_pc_wiener_filter(output_len, params)?;
+    if params.subclass_block_size != PC_WIENER_BLOCK_SIZE {
+        return Err(ReconError::PcWienerInvalidBounds {
+            field: "PC-Wiener filter geometry",
+        });
+    }
+    let _ = validate_pc_wiener_filter(output_len, params)?;
     let classes = PC_WIENER_CLASSES.get(params.filter_set_index).ok_or(
         ReconError::PcWienerInvalidBounds {
             field: "PC-Wiener filter set index",
@@ -1735,20 +1742,20 @@ fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
     let max_sample = params.bit_depth.max_sample();
     let padded_width = params.width + 2 * PC_WIENER_FILTER_TAP_RADIUS;
     let padded_rows = params.height + 2 * PC_WIENER_FILTER_TAP_RADIUS;
-    let lanes = params.subclass_block_size == PC_WIENER_BLOCK_SIZE
-        && (T::MAX_VALUE <= max_sample
-            || (0..padded_rows).all(|row| {
-                source
-                    .rows
-                    .row(row, padded_width)
-                    .and_then(T::u16_slice)
-                    .is_some_and(|samples| !backend.u16_samples_exceed(samples, max_sample))
-            }));
+    if T::MAX_VALUE > max_sample
+        && (0..padded_rows).any(|row| {
+            source
+                .rows
+                .row(row, padded_width)
+                .and_then(T::u16_slice)
+                .is_none_or(|samples| backend.u16_samples_exceed(samples, max_sample))
+        })
+    {
+        validate_pc_wiener_padded_range(params, source)?;
+    }
     Ok(PcWienerPaddedFilterSetup {
-        filters,
         classes,
         max_sample,
-        lanes,
     })
 }
 
@@ -1795,9 +1802,6 @@ fn pc_wiener_filter_block_padded_with_backend<L: LrBackend, T: ReconSample>(
     source: &PcWienerPaddedSource<'_, T>,
 ) -> Result<()> {
     let setup = prepare_pc_wiener_padded_filter(backend, output.len(), params, source)?;
-    if !setup.lanes {
-        return pc_wiener_filter_block(output, params, |x, y| source.sample(x, y, params.width));
-    }
 
     if let Some(destination) = T::u16_slice_mut(output) {
         return filter_pc_wiener_padded(
@@ -1969,29 +1973,43 @@ fn filter_pc_wiener_padded<
                 }
             }
             let col = if tail { stop } else { c0 + 16 * full };
-            for row in group_rows.clone() {
-                let output = &mut destination[row * params.output_stride..][..params.width];
-                let rows = window[row % PC_WIENER_BLOCK_SIZE..]
-                    .first_chunk::<PC_WIENER_WINDOW_ROWS>()
-                    .ok_or_else(rows_error)?;
-                for (x, slot) in output.iter_mut().enumerate().take(stop).skip(col) {
-                    let coeffs =
-                        &setup.filters[usize::from(row_subclasses[x / PC_WIENER_BLOCK_SIZE])];
-                    let tap = |dy: isize, dx: isize| {
-                        i32::from(
-                            rows[R.wrapping_add_signed(dy)][(x + R).wrapping_add_signed(dx)]
-                                .to_u16(),
-                        )
-                    };
-                    let center = tap(0, 0);
-                    let mut sum = (center << PC_WIENER_PREC_BITS) + center * coeffs[12];
-                    for (&(dy, dx), &coeff) in PC_WIENER_CONFIG.iter().zip(coeffs) {
-                        sum += (tap(dy, dx) + tap(-dy, -dx)) * coeff;
+            if col < stop {
+                let tail_len = stop - col;
+                let base_cell = col / PC_WIENER_BLOCK_SIZE;
+                let cell_class = |offset: usize| {
+                    let id = row_subclasses
+                        .get(base_cell + offset)
+                        .copied()
+                        .unwrap_or_else(|| row_subclasses[base_cell]);
+                    &setup.classes[usize::from(id) % PC_WIENER_FULL_CLASSES]
+                };
+                let weights = lr_madd::run_weights::<L, PcTaps>(
+                    backend,
+                    [cell_class(0), cell_class(1), cell_class(2), cell_class(3)],
+                );
+                let weights = &weights[..=PC_WIENER_CONFIG.len() / 2];
+                let mut padded_rows = [[T::default(); 22]; PC_WIENER_WINDOW_ROWS];
+                let mut lanes = [O::from_u16(0); 16];
+                for row in group_rows.clone() {
+                    let output = &mut destination[row * params.output_stride..][..params.width];
+                    let rows = window[row % PC_WIENER_BLOCK_SIZE..]
+                        .first_chunk::<PC_WIENER_WINDOW_ROWS>()
+                        .ok_or_else(rows_error)?;
+                    for (src, dst) in rows.iter().zip(&mut padded_rows) {
+                        let available = src.get(col..).unwrap_or_default();
+                        let copy_len = available.len().min(22);
+                        *dst = [T::default(); 22];
+                        dst[..copy_len].copy_from_slice(&available[..copy_len]); // splot-copy-ok: zero-padded PC-Wiener SIMD tail window
                     }
-                    *slot = O::from_u16(
-                        round2_i32(sum, PC_WIENER_PREC_BITS).clamp(0, i32::from(setup.max_sample))
-                            as u16,
+                    let tail_window = padded_rows.each_ref();
+                    lr_madd::filter16_store::<L, PcTaps, T, O, PC_WIENER_WINDOW_ROWS, 22>(
+                        backend,
+                        &tail_window,
+                        weights,
+                        setup.max_sample,
+                        &mut lanes,
                     );
+                    output[col..stop].copy_from_slice(&lanes[..tail_len]); // splot-copy-ok: publish PC-Wiener SIMD tail samples
                 }
             }
             c0 = stop;
@@ -2082,6 +2100,7 @@ fn validate_pc_wiener_filter(
     Ok((sample_count, filters))
 }
 
+#[cfg(test)]
 fn pc_wiener_subclass_at(params: &PcWienerFilter<'_>, row: usize, col: usize) -> usize {
     let subclass_cols = params.width.div_ceil(params.subclass_block_size);
     usize::from(
@@ -2090,6 +2109,7 @@ fn pc_wiener_subclass_at(params: &PcWienerFilter<'_>, row: usize, col: usize) ->
     )
 }
 
+#[cfg(test)]
 fn write_pc_wiener_block<T: ReconSample>(
     output: &mut [T],
     filtered: &[T],

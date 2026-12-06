@@ -275,7 +275,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     pub fn retarget(&mut self, luma_rect: PlaneRect) -> Result<()> {
         let (y, u, v) = Self::regions(self.info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        if total != self.samples.len() {
+        if total != self.active_len() {
             return Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: PlaneId::Y,
                 storage: y.storage_size.into(),
@@ -286,6 +286,13 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         self.u = u;
         self.v = v;
         Ok(())
+    }
+
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.v
+            .or(self.u)
+            .map_or_else(|| self.y.end(), |last| last.end())
     }
 
     /// Lays this rectangle out over another one, keeping the sample storage.
@@ -306,18 +313,17 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     ) -> Result<()> {
         let (y, u, v) = Self::regions(info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        // Only the samples this rectangle gains are initialized. The ones it
-        // keeps are stale, exactly as they are on the same-size
-        // [`Self::retarget`] path, because reconstruction writes every sample
-        // of a surface before reading it.
-        self.samples.truncate(total);
-        self.samples
-            .try_reserve_exact(total.saturating_sub(self.samples.len()))
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "owned rectangle samples",
-            })?;
-        self.samples.resize(total, fill);
+        // Retain high-water initialized storage across shape changes so smaller
+        // edge rectangles do not truncate and force a later re-zero pass.
+        if self.samples.len() < total {
+            self.samples
+                .try_reserve_exact(total - self.samples.len())
+                .map_err(|_| ReconError::WorkspaceAllocationFailed {
+                    plane: PlaneId::Y,
+                    context: "owned rectangle samples",
+                })?;
+            self.samples.resize(total, fill);
+        }
         self.info = info;
         self.kernels = kernels;
         self.y = y;
@@ -331,9 +337,10 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         self.y.rect
     }
 
-    /// Resets every sample while retaining the rectangle's allocation.
+    /// Resets every active sample while retaining the rectangle's allocation.
     pub fn fill(&mut self, sample: T) {
-        self.samples.fill(sample);
+        let active = self.active_len();
+        self.samples[..active].fill(sample);
     }
 
     pub(super) fn plane(&self, plane: PlaneId) -> Result<OwnedPlaneRef<'_, T>> {

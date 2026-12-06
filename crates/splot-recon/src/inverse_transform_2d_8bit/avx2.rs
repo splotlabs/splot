@@ -127,39 +127,44 @@ fn bytes(t: Avx2, order: &[u8; 32]) -> __m256i {
 }
 
 #[inline]
+fn chunk_or_zero<const N: usize>(s: &[i32], at: usize) -> [i32; N] {
+    s.get(at..)
+        .and_then(<[i32]>::first_chunk::<N>)
+        .copied()
+        .unwrap_or([0; N])
+}
+
+#[inline]
+fn store_chunk<const N: usize>(s: &mut [i32], at: usize, values: [i32; N]) {
+    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<N>) {
+        *out = values;
+    }
+}
+
+#[inline]
 #[target_feature(enable = "avx2")]
 fn load8(t: Avx2, s: &[i32], at: usize) -> __m256i {
-    let zero = _mm256_setzero_si256();
-    s.get(at..)
-        .and_then(<[i32]>::first_chunk::<8>)
-        .map_or(zero, |c| i32x8::load_array_ref(t, c).into())
+    i32x8::load_array(t, chunk_or_zero::<8>(s, at)).into()
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load4(t: Avx2, s: &[i32], at: usize) -> __m128i {
-    let zero = _mm_setzero_si128();
-    s.get(at..)
-        .and_then(<[i32]>::first_chunk::<4>)
-        .map_or(zero, |c| i32x4::load_array_ref(t, c).into())
+    i32x4::load_array(t, chunk_or_zero::<4>(s, at)).into()
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store8(t: Avx2, s: &mut [i32], at: usize, v: __m256i) {
-    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>) {
-        let v: i32x8<Avx2> = v.simd_into(t);
-        v.store_array(out);
-    }
+    let v: i32x8<Avx2> = v.simd_into(t);
+    store_chunk(s, at, v.to_array());
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store4(t: Avx2, s: &mut [i32], at: usize, v: __m128i) {
-    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<4>) {
-        let v: i32x4<Avx2> = v.simd_into(t);
-        v.store_array(out);
-    }
+    let v: i32x4<Avx2> = v.simd_into(t);
+    store_chunk(s, at, v.to_array());
 }
 
 /// The 128-bit pair weights at `k` in both lanes.
@@ -953,13 +958,18 @@ fn dct4(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 4] {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn dct8(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 8] {
-    butterfly::<4, 8>(
-        &dct4(v, mask, rnd),
+fn dct_butterfly<const H: usize, const N: usize, const P: usize>(
+    even: &[__m256i; H],
+    v: &[__m256i],
+    mask: u32,
+    odd: &[[u32; H]; P],
+) -> [__m256i; N] {
+    butterfly::<H, N>(
+        even,
         &products(
-            v.get(2..).unwrap_or_default(),
-            mask >> 2,
-            &ODD8,
+            v.get(P..).unwrap_or_default(),
+            mask >> P,
+            odd,
             _mm256_setzero_si256(),
         ),
     )
@@ -967,16 +977,14 @@ fn dct8(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 8] {
 
 #[inline]
 #[target_feature(enable = "avx2")]
+fn dct8(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 8] {
+    dct_butterfly(&dct4(v, mask, rnd), v, mask, &ODD8)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
 fn dct16(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 16] {
-    butterfly::<8, 16>(
-        &dct8(v, mask, rnd),
-        &products(
-            v.get(4..).unwrap_or_default(),
-            mask >> 4,
-            &ODD16,
-            _mm256_setzero_si256(),
-        ),
-    )
+    dct_butterfly(&dct8(v, mask, rnd), v, mask, &ODD16)
 }
 
 /// Column outputs as `i16` rows of a tile, added after the pass.

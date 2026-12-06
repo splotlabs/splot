@@ -241,20 +241,96 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
 /// already hold the row's exact byte length; any tail beyond the zipped
 /// samples is left untouched, so callers size it exactly.
 fn fill_sample_bytes<T: ReconSample>(bit_depth: BitDepth, row: &[T], row_bytes: &mut [u8]) {
+    if bit_depth == BitDepth::Eight
+        && let Some(u8_row) = T::u8_slice(row)
+    {
+        let len = u8_row.len().min(row_bytes.len());
+        row_bytes[..len].copy_from_slice(&u8_row[..len]); // splot-copy-ok: serialize 8-bit samples into output byte stream
+        return;
+    }
+    let Some(backend) = crate::auto_backend() else {
+        return;
+    };
+    splot_core::with_simd!(backend, simd => {
+        fill_sample_bytes_simd(simd, bit_depth, row, row_bytes);
+    });
+}
+
+#[inline]
+fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    bit_depth: BitDepth,
+    row: &[T],
+    row_bytes: &mut [u8],
+) {
+    use fearless_simd::{Bytes as _, SimdBase, SimdWiden, u8x16, u16x8};
+
+    let to_le_bytes = |v: u16x8<S>| -> u8x16<S> {
+        let le = if cfg!(target_endian = "little") {
+            v
+        } else {
+            (v >> 8) | (v << 8)
+        };
+        le.bitcast()
+    };
+
     match bit_depth {
         BitDepth::Eight => {
-            if let Some(u8_row) = T::u8_slice(row) {
-                row_bytes[..u8_row.len()].copy_from_slice(u8_row); // splot-copy-ok: serialize 8-bit samples into output byte stream
+            let Some(words) = T::u16_slice(row) else {
                 return;
+            };
+            let len = words.len().min(row_bytes.len());
+            let (words, row_bytes) = (&words[..len], &mut row_bytes[..len]);
+            let (chunks, rest) = words.as_chunks::<16>();
+            for (dst, src) in row_bytes.as_chunks_mut::<16>().0.iter_mut().zip(chunks) {
+                let low = u16x8::from_slice(simd, &src[..8]);
+                let high = u16x8::from_slice(simd, &src[8..]);
+                simd.relaxed_narrow_u16x8(low, high).store_array(dst);
             }
-            for (byte, sample) in row_bytes.iter_mut().zip(row) {
-                *byte = sample.to_u16() as u8;
+            if !rest.is_empty() {
+                let padded = crate::sample_range::zero_padded_group::<u16, 16>(rest);
+                let low = u16x8::from_slice(simd, &padded[..8]);
+                let high = u16x8::from_slice(simd, &padded[8..]);
+                let bytes: [u8; 16] = simd.relaxed_narrow_u16x8(low, high).into();
+                let offset = chunks.len() * 16;
+                row_bytes[offset..].copy_from_slice(&bytes[..rest.len()]); // splot-copy-ok: serialize 8-bit tail into output byte stream
             }
         }
         BitDepth::Ten => {
-            for (pair, sample) in row_bytes.chunks_exact_mut(2).zip(row) {
-                // splot-copy-ok: serialize a decoded sample into the frame-hash input byte stream
-                pair.copy_from_slice(&sample.to_u16().to_le_bytes());
+            let count = row.len().min(row_bytes.len() / 2);
+            let out_bytes = &mut row_bytes[..count * 2];
+            if let Some(words) = T::u16_slice(row) {
+                let words = &words[..count];
+                let (chunks, rest) = words.as_chunks::<8>();
+                for (dst, src) in out_bytes.as_chunks_mut::<16>().0.iter_mut().zip(chunks) {
+                    to_le_bytes(u16x8::from_slice(simd, src)).store_array(dst);
+                }
+                if !rest.is_empty() {
+                    let padded = crate::sample_range::zero_padded_group::<u16, 8>(rest);
+                    let bytes: [u8; 16] = to_le_bytes(u16x8::from_slice(simd, &padded)).into();
+                    let offset = chunks.len() * 16;
+                    out_bytes[offset..].copy_from_slice(&bytes[..rest.len() * 2]); // splot-copy-ok: serialize 10-bit tail into output byte stream
+                }
+                return;
+            }
+            if let Some(bytes) = T::u8_slice(row) {
+                let bytes = &bytes[..count];
+                let (chunks, rest) = bytes.as_chunks::<16>();
+                for (dst, src) in out_bytes.as_chunks_mut::<32>().0.iter_mut().zip(chunks) {
+                    let (low, high) = u8x16::from_slice(simd, src).widen();
+                    let (dst_lo, dst_hi) = dst.split_at_mut(16);
+                    to_le_bytes(low).store_slice(dst_lo);
+                    to_le_bytes(high).store_slice(dst_hi);
+                }
+                if !rest.is_empty() {
+                    let padded = crate::sample_range::zero_padded_group::<u8, 16>(rest);
+                    let (low, high) = u8x16::from_slice(simd, &padded).widen();
+                    let mut tmp = [0u8; 32];
+                    to_le_bytes(low).store_slice(&mut tmp[..16]);
+                    to_le_bytes(high).store_slice(&mut tmp[16..]);
+                    let offset = chunks.len() * 32;
+                    out_bytes[offset..].copy_from_slice(&tmp[..rest.len() * 2]); // splot-copy-ok: serialize 10-bit byte tail into output byte stream
+                }
             }
         }
     }
@@ -762,5 +838,83 @@ mod tests {
             .write_to(&mut writer)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn fill_sample_bytes_matches_scalar_oracle_across_lane_boundaries() {
+        fn oracle<T: ReconSample>(bit_depth: BitDepth, row: &[T]) -> Vec<u8> {
+            match bit_depth {
+                BitDepth::Eight => row.iter().map(|s| s.to_u16() as u8).collect(),
+                BitDepth::Ten => row.iter().flat_map(|s| s.to_u16().to_le_bytes()).collect(),
+            }
+        }
+
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound) as u16
+        };
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 67] {
+            for pattern in 0..4u8 {
+                let words8: Vec<u16> = (0..len)
+                    .map(|i| match pattern {
+                        0 => 0,
+                        1 => 255,
+                        2 => {
+                            if i % 2 == 0 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
+                        _ => next(256),
+                    })
+                    .collect();
+                let mut got = vec![0xaa; len];
+                fill_sample_bytes(BitDepth::Eight, &words8, &mut got);
+                assert_eq!(got, oracle(BitDepth::Eight, &words8), "8-bit u16 len={len}");
+
+                let bytes8: Vec<u8> = words8.iter().map(|&v| v as u8).collect();
+                let mut got_u8 = vec![0xaa; len];
+                fill_sample_bytes(BitDepth::Eight, &bytes8, &mut got_u8);
+                assert_eq!(
+                    got_u8,
+                    oracle(BitDepth::Eight, &bytes8),
+                    "8-bit u8 len={len}"
+                );
+
+                let mut got_u8_10 = vec![0xaa; len * 2];
+                fill_sample_bytes(BitDepth::Ten, &bytes8, &mut got_u8_10);
+                assert_eq!(
+                    got_u8_10,
+                    oracle(BitDepth::Ten, &bytes8),
+                    "10-bit u8 len={len}"
+                );
+
+                let words10: Vec<u16> = (0..len)
+                    .map(|i| match pattern {
+                        0 => 0,
+                        1 => 1023,
+                        2 => {
+                            if i % 2 == 0 {
+                                0
+                            } else {
+                                1023
+                            }
+                        }
+                        _ => next(1024),
+                    })
+                    .collect();
+                let mut got10 = vec![0xaa; len * 2];
+                fill_sample_bytes(BitDepth::Ten, &words10, &mut got10);
+                assert_eq!(
+                    got10,
+                    oracle(BitDepth::Ten, &words10),
+                    "10-bit u16 len={len}"
+                );
+            }
+        }
     }
 }

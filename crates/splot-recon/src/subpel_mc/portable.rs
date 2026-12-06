@@ -438,9 +438,7 @@ fn scaled_with<S: Simd, T: Lanes>(
             };
             line[..left].fill(edge(first_x));
             line[right..span].fill(edge(last_x));
-            for (slot, sample) in line[left..right].iter_mut().zip(inner) {
-                *slot = sample.to_u16() as i16;
-            }
+            widen_line_to_i16(simd, inner, &mut line[left..right]);
             for c in (0..w).step_by(4) {
                 let dot = |lane: usize| {
                     let p = scaled_position(start_x, step_x, (c + lane).min(w - 1));
@@ -478,6 +476,49 @@ fn scaled_with<S: Simd, T: Lanes>(
             }
         }
     });
+}
+
+#[inline]
+fn widen_line_to_i16<S: Simd, T: crate::ReconSample>(simd: S, src: &[T], dst: &mut [i16]) {
+    let len = src.len().min(dst.len());
+    let dst = &mut dst[..len];
+    if let Some(bytes) = T::u8_slice(src) {
+        let bytes = &bytes[..len];
+        let (chunks, rest) = bytes.as_chunks::<16>();
+        for (out, chunk) in dst.as_chunks_mut::<16>().0.iter_mut().zip(chunks) {
+            let (low, high) = u8x16::load_array_ref(simd, chunk).widen();
+            let (out_lo, out_hi) = out.split_at_mut(8);
+            low.bitcast::<i16x8<S>>().store_slice(out_lo);
+            high.bitcast::<i16x8<S>>().store_slice(out_hi);
+        }
+        if !rest.is_empty() {
+            let padded = crate::sample_range::zero_padded_group::<u8, 16>(rest);
+            let (low, high) = u8x16::load_array(simd, padded).widen();
+            let mut lanes = [0i16; 16];
+            low.bitcast::<i16x8<S>>().store_slice(&mut lanes[..8]);
+            high.bitcast::<i16x8<S>>().store_slice(&mut lanes[8..]);
+            let offset = chunks.len() * 16;
+            dst[offset..].copy_from_slice(&lanes[..rest.len()]); // splot-copy-ok: widen short scaled reference tail
+        }
+        return;
+    }
+    if let Some(words) = T::u16_slice(src) {
+        let words = &words[..len];
+        let (chunks, rest) = words.as_chunks::<8>();
+        for (out, chunk) in dst.as_chunks_mut::<8>().0.iter_mut().zip(chunks) {
+            u16x8::load_array_ref(simd, chunk)
+                .bitcast::<i16x8<S>>()
+                .store_array(out);
+        }
+        if !rest.is_empty() {
+            let padded = crate::sample_range::zero_padded_group::<u16, 8>(rest);
+            let lanes = u16x8::load_array(simd, padded)
+                .bitcast::<i16x8<S>>()
+                .to_array();
+            let offset = chunks.len() * 8;
+            dst[offset..].copy_from_slice(&lanes[..rest.len()]); // splot-copy-ok: widen short scaled reference tail
+        }
+    }
 }
 
 /// The active tap weights of `taps` splatted into eight-lane vectors.

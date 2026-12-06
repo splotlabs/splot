@@ -309,21 +309,24 @@ pub(super) mod avx2 {
     };
 
     #[inline]
+    fn chunk_or_zero<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+        bytes
+            .get(at..)
+            .and_then(<[u8]>::first_chunk::<N>)
+            .copied()
+            .unwrap_or([0; N])
+    }
+
+    #[inline]
     #[target_feature(enable = "avx2")]
     fn load16(t: Avx2, bytes: &[u8], at: usize) -> __m128i {
-        match bytes.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-            Some(bytes) => u8x16::load_array_ref(t, bytes).into(),
-            None => _mm_setzero_si128(),
-        }
+        u8x16::load_array(t, chunk_or_zero::<16>(bytes, at)).into()
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
     fn load32(t: Avx2, bytes: &[u8], at: usize) -> __m256i {
-        match bytes.get(at..).and_then(<[u8]>::first_chunk::<32>) {
-            Some(bytes) => u8x32::load_array_ref(t, bytes).into(),
-            None => _mm256_setzero_si256(),
-        }
+        u8x32::load_array(t, chunk_or_zero::<32>(bytes, at)).into()
     }
 
     fearless_simd::kernel!(

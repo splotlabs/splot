@@ -18,7 +18,7 @@
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written, fullpel_u16_simd};
 use super::super::eight_bit::neon::{Reads, Sums, reads, slide, sums32};
-use super::super::rows::{self, Average, Out, Prep, Put, rows_mut, store_pair};
+use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
 use super::super::{CellPlacement, ReferencePlaneView};
 use core::arch::aarch64::*;
 use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, u16x8};
@@ -733,12 +733,7 @@ trait WordOut: Out {
 /// `4..8` into `b`.
 #[inline(always)]
 fn store_u16(t: Neon, a: &mut [u16], b: Option<&mut [u16]>, values: uint16x8_t) {
-    let values = u16x8::<Neon>::simd_from(t, values);
-    match (b, a.first_chunk_mut::<8>()) {
-        (Some(b), _) => store_pair(a, b, values.to_array()),
-        (None, Some(slot)) => values.store_array(slot),
-        (None, None) => {}
-    }
+    super::super::rows::store_8(a, b, u16x8::<Neon>::simd_from(t, values).to_array());
 }
 
 impl WordOut for Put<'_, u16> {

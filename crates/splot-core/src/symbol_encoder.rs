@@ -91,7 +91,7 @@ fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> Write
 /// Adapts `cdf` after `symbol` exactly as [`SymbolEncoder::write_symbol_u16`]
 /// does with CDF updates enabled, without coding it; rate models price a
 /// symbol with the row, then adapt it. Like
-/// [`CdfValidationMode::Trusted`](crate::symbol::CdfValidationMode::Trusted),
+/// [`CdfValidationMode::Trusted`],
 /// it checks only the length and adaptation-rate index, so it is for rows the
 /// caller owns.
 ///
@@ -393,13 +393,17 @@ impl SymbolEncoder {
 
     /// Writes one AV2 § 8.2.6 symbol from a compact `u16` CDF row.
     ///
-    /// The row layout and errors are identical to [`Self::write_symbol`].
-    /// When configured with [`CdfValidationMode::Trusted`], skips full-row
-    /// monotonicity validation and adapts probabilities through the trusted
-    /// path.
+    /// In [`CdfValidationMode::Validated`] (the default), validates the full
+    /// row shape just like [`Self::write_symbol`]. In
+    /// [`CdfValidationMode::Trusted`], delegates to [`Self::write_trusted_u16`]
+    /// and skips per-entry probability, monotonicity, and count checks.
     ///
     /// # Errors
-    /// Returns the same errors as [`Self::write_symbol`].
+    /// In [`CdfValidationMode::Validated`], returns the same errors as
+    /// [`Self::write_symbol`]. In [`CdfValidationMode::Trusted`], returns the
+    /// errors documented on [`Self::write_trusted_u16`] (row length, symbol
+    /// range, adaptation-rate index when updates are enabled, zero interval
+    /// width, and output/operation limits).
     pub fn write_symbol_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         if self.config.cdf_validation == CdfValidationMode::Trusted {
             return self.write_trusted_u16(cdf, symbol);
@@ -408,13 +412,15 @@ impl SymbolEncoder {
     }
 
     /// Writes one AV2 § 8.2.6 symbol from a caller-owned `u16` CDF row without
-    /// full-row monotonicity validation.
+    /// full-row probability, monotonicity, or count validation, regardless of
+    /// [`SymbolEncoderConfig::cdf_validation_mode`].
     ///
     /// # Errors
     /// Returns [`WriteError::InvalidSymbolCdf`] for an unsupported row length or
-    /// adaptation-rate index, [`WriteError::SymbolOutOfRange`] for a symbol
-    /// outside the row arity, [`WriteError::SymbolArithmeticRange`] for a zero
-    /// interval width, or limit errors when configured bounds are exceeded.
+    /// adaptation-rate index (when updates are enabled),
+    /// [`WriteError::SymbolOutOfRange`] for a symbol outside the row arity,
+    /// [`WriteError::SymbolArithmeticRange`] for a zero interval width, or
+    /// limit errors when configured bounds are exceeded.
     #[inline]
     pub fn write_trusted_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         let len = cdf.len();

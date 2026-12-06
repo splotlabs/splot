@@ -438,13 +438,11 @@ fn filter_run_groups<
                 ) else {
                     return false;
                 };
-                O::store16(
-                    filter16::<L, F, T, ROWS, REACH>(
-                        backend,
-                        rows_of,
-                        &weights[..=pairs],
-                        max_sample,
-                    ),
+                filter16_store::<L, F, T, O, ROWS, REACH>(
+                    backend,
+                    rows_of,
+                    &weights[..=pairs],
+                    max_sample,
                     target,
                 );
             }
@@ -538,6 +536,67 @@ macro_rules! by_lane_kernel {
 #[cfg(target_arch = "aarch64")]
 pub(crate) use by_lane_kernel;
 
+struct PortableStoreOp<'a, 'w, F, T, O, const ROWS: usize, const REACH: usize> {
+    window: &'a [&'a [T; REACH]; ROWS],
+    weights: &'w [MaddWeights],
+    max_sample: u16,
+    output: &'a mut [O; 16],
+    _marker: core::marker::PhantomData<F>,
+}
+
+impl<F: TapPairs, T: LumaSimdSource, O: LumaSimdOutput, const ROWS: usize, const REACH: usize>
+    LrSimdOp<()> for PortableStoreOp<'_, '_, F, T, O, ROWS, REACH>
+{
+    #[expect(
+        clippy::inline_always,
+        reason = "forwards the inline row kernel into backend dispatch"
+    )]
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        let values =
+            portable::<S, F, T, ROWS, REACH>(simd, self.window, self.weights, self.max_sample);
+        <O as LumaSimdOutput>::store16(simd, values, self.output);
+    }
+}
+
+/// Filters 16 samples of one row from padded `window` rows and stores them into
+/// `output` inside a single SIMD dispatch.
+#[expect(
+    clippy::inline_always,
+    reason = "measured: the row kernel must inline into its group loop"
+)]
+#[inline(always)]
+pub(crate) fn filter16_store<
+    L: LrBackend,
+    F: TapPairs,
+    T: LumaSimdSource,
+    O: LumaSimdOutput,
+    const ROWS: usize,
+    const REACH: usize,
+>(
+    backend: L,
+    window: &[&[T; REACH]; ROWS],
+    weights: &[MaddWeights],
+    max_sample: u16,
+    output: &mut [O; 16],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = backend.avx2_token()
+        && let Some(values) = F::avx2(token, window, weights, max_sample)
+    {
+        <O as LumaSimdOutput>::store16(token, values, output);
+        return;
+    }
+    backend.run(PortableStoreOp::<F, T, O, ROWS, REACH> {
+        window,
+        weights,
+        max_sample,
+        output,
+        _marker: core::marker::PhantomData,
+    });
+}
+
+#[cfg(test)]
 struct PortableOp<'a, 'w, F, T, const ROWS: usize, const REACH: usize> {
     window: &'a [&'a [T; REACH]; ROWS],
     weights: &'w [MaddWeights],
@@ -545,6 +604,7 @@ struct PortableOp<'a, 'w, F, T, const ROWS: usize, const REACH: usize> {
     _marker: core::marker::PhantomData<F>,
 }
 
+#[cfg(test)]
 impl<F: TapPairs, T: LumaSimdSource, const ROWS: usize, const REACH: usize> LrSimdOp<[u16; 16]>
     for PortableOp<'_, '_, F, T, ROWS, REACH>
 {
@@ -560,6 +620,7 @@ impl<F: TapPairs, T: LumaSimdSource, const ROWS: usize, const REACH: usize> LrSi
 
 /// The 16 filtered samples of one row from padded `window` rows, each slice
 /// starting `RADIUS` columns left of the first sample.
+#[cfg(test)]
 #[expect(
     clippy::inline_always,
     reason = "measured: the row kernel must inline into its group loop"

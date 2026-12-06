@@ -1087,26 +1087,46 @@ const WIENER_NS_CONFIG_UV_PAIRS: [(isize, isize, usize); WIENER_NS_CHROMA_COEFF_
 trait ChromaOutputSample: ReconSample {
     fn from_clamped_u16(value: u16) -> Self;
 
-    fn write_lanes<const LANES: usize>(output: &mut [Self], values: [u16; LANES]) {
-        for (output, value) in output.iter_mut().zip(values) {
-            *output = Self::from_clamped_u16(value);
-        }
-    }
+    fn write_lanes8<S: Simd>(simd: S, output: &mut [Self; 8], values: [u16; 8]);
+
+    fn write_lanes16<S: Simd>(simd: S, output: &mut [Self; 16], values: [u16; 16]);
 }
 
 impl ChromaOutputSample for u16 {
+    #[inline]
     fn from_clamped_u16(value: u16) -> Self {
         value
     }
 
-    fn write_lanes<const LANES: usize>(output: &mut [Self], values: [u16; LANES]) {
-        output.copy_from_slice(&values); // splot-copy-ok: publish SIMD chroma Wiener NS samples
+    #[inline]
+    fn write_lanes8<S: Simd>(_simd: S, output: &mut [Self; 8], values: [u16; 8]) {
+        *output = values;
+    }
+
+    #[inline]
+    fn write_lanes16<S: Simd>(_simd: S, output: &mut [Self; 16], values: [u16; 16]) {
+        *output = values;
     }
 }
 
 impl ChromaOutputSample for u8 {
+    #[inline]
     fn from_clamped_u16(value: u16) -> Self {
         value as u8
+    }
+
+    #[inline]
+    fn write_lanes8<S: Simd>(simd: S, output: &mut [Self; 8], values: [u16; 8]) {
+        let lanes = fearless_simd::u16x8::from_slice(simd, &values);
+        let bytes: [u8; 16] = simd.relaxed_narrow_u16x8(lanes, lanes).into();
+        output.copy_from_slice(&bytes[..8]); // splot-copy-ok: publish SIMD chroma Wiener NS samples
+    }
+
+    #[inline]
+    fn write_lanes16<S: Simd>(simd: S, output: &mut [Self; 16], values: [u16; 16]) {
+        let low = fearless_simd::u16x8::from_slice(simd, &values[..8]);
+        let high = fearless_simd::u16x8::from_slice(simd, &values[8..]);
+        simd.relaxed_narrow_u16x8(low, high).store_array(output);
     }
 }
 
@@ -1278,7 +1298,9 @@ fn filter_chroma_rows<S: Simd, O: ChromaOutputSample, T: ReconSample + LumaSimdS
             );
             let [low, high] = sums.map(|sum| (sum >> WIENER_NS_PREC_BITS).clamp(zero, max));
             let values: u16x16<S> = low.narrow(high).bitcast();
-            O::write_lanes::<16>(&mut output[c..c + 16], values.into());
+            if let Some(slot) = output.get_mut(c..).and_then(<[O]>::first_chunk_mut::<16>) {
+                O::write_lanes16(simd, slot, values.into());
+            }
             c += 16;
         }
     }
@@ -1377,14 +1399,18 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
                     max_sample,
                 );
                 let (low, high) = values.split_at(8);
-                O::write_lanes::<8>(
-                    &mut output[first * params.output_stride + c..][..8],
-                    low.try_into().unwrap_or([0; 8]),
-                );
-                O::write_lanes::<8>(
-                    &mut output[second * params.output_stride + c..][..8],
-                    high.try_into().unwrap_or([0; 8]),
-                );
+                if let Some(slot) = output
+                    .get_mut(first * params.output_stride + c..)
+                    .and_then(<[O]>::first_chunk_mut::<8>)
+                {
+                    O::write_lanes8(token, slot, low.try_into().unwrap_or([0; 8]));
+                }
+                if let Some(slot) = output
+                    .get_mut(second * params.output_stride + c..)
+                    .and_then(<[O]>::first_chunk_mut::<8>)
+                {
+                    O::write_lanes8(token, slot, high.try_into().unwrap_or([0; 8]));
+                }
             }
         }
         true
@@ -1427,13 +1453,14 @@ fn filter_chroma_lanes8<S: Simd, O: ChromaOutputSample, T: ReconSample + LumaSim
                 chroma
             };
             let values = lanes8::filter8(simd, &chroma, &luma, &weights, reads_luma, max_sample);
-            match output.get_mut(c..c + 8) {
-                Some(output) => O::write_lanes::<8>(output, values),
-                None => {
-                    for (slot, value) in output[c..].iter_mut().zip(values) {
-                        *slot = O::from_clamped_u16(value);
-                    }
-                }
+            if let Some(output) = output.get_mut(c..).and_then(<[O]>::first_chunk_mut::<8>) {
+                O::write_lanes8(simd, output, values);
+            } else {
+                let mut lanes = [O::from_clamped_u16(0); 8];
+                O::write_lanes8(simd, &mut lanes, values);
+                let tail = &mut output[c..];
+                let count = tail.len().min(8);
+                tail[..count].copy_from_slice(&lanes[..count]); // splot-copy-ok: publish narrow chroma Wiener NS block
             }
             c += 8;
         }
@@ -1992,9 +2019,30 @@ mod neon {
         ) -> bool {
             let (coeffs, reads_luma) = weights;
             if reads_luma {
-                rows::<true>(t, output, size, chroma, luma, coeffs, max_sample)
+                filter_rows::<u16, true>(t, output, size, chroma, luma, coeffs, max_sample)
             } else {
-                rows::<false>(t, output, size, chroma, luma, coeffs, max_sample)
+                filter_rows::<u16, false>(t, output, size, chroma, luma, coeffs, max_sample)
+            }
+        }
+    );
+
+    fearless_simd::kernel!(
+        /// [`filter_block`] over `u8` chroma into `u8` output.
+        #[inline]
+        pub(super) fn filter_block_bytes(
+            t: Neon,
+            output: (&mut [u8], usize),
+            size: (usize, usize),
+            chroma: &[&[u8]],
+            luma: Plane<'_>,
+            weights: (&[i16; WIENER_NS_CHROMA_COEFFS], bool),
+            max_sample: u16,
+        ) -> bool {
+            let (coeffs, reads_luma) = weights;
+            if reads_luma {
+                filter_rows::<u8, true>(t, output, size, chroma, luma, coeffs, max_sample)
+            } else {
+                filter_rows::<u8, false>(t, output, size, chroma, luma, coeffs, max_sample)
             }
         }
     );
@@ -2023,166 +2071,164 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn rows<const LUMA: bool>(
-        t: Neon,
-        (output, output_stride): (&mut [u16], usize),
-        (width, height): (usize, usize),
-        chroma: Plane<'_>,
-        luma: Plane<'_>,
-        coeffs: &[i16; WIENER_NS_CHROMA_COEFFS],
-        max_sample: u16,
-    ) -> bool {
-        if width < 16 {
-            return false;
+    fn load_u16_8(t: Neon, group: &[&[u16; REACH]; ROWS], row: usize, col: usize) -> int16x8_t {
+        match group
+            .get(row)
+            .and_then(|row| row.get(col..))
+            .and_then(<[u16]>::first_chunk::<8>)
+        {
+            Some(lanes) => vreinterpretq_s16_u16(u16x8::load_array_ref(t, lanes).into()),
+            None => vdupq_n_s16(0),
         }
-        let mut lanes = [0; 24];
-        lanes[..WIENER_NS_CHROMA_COEFFS].copy_from_slice(coeffs); // splot-copy-ok: the coefficients into three weight vectors
-        let weights: [int16x8_t; 3] = core::array::from_fn(|k| {
-            let at = 8 * k;
-            match lanes.get(at..).and_then(<[i16]>::first_chunk::<8>) {
-                Some(lanes) => i16x8::load_array_ref(t, lanes).into(),
-                None => vdupq_n_s16(0),
-            }
-        });
-        let max = vdupq_n_u16(max_sample);
-        let tap = |offset: isize| R.wrapping_add_signed(offset);
-        for r in 0..height {
-            let start = r * output_stride;
-            let (Some(target), Some(chroma_rows)) = (
-                output.get_mut(start..start + width),
-                window(chroma, r, width),
-            ) else {
-                return false;
-            };
-            let luma_rows = if LUMA {
-                match window(luma, r, width) {
-                    Some(rows) => rows,
-                    None => return false,
-                }
-            } else {
-                chroma_rows
-            };
-            let mut c = 0;
-            while c < width {
-                c = c.min(width - 16);
-                let (Some(chroma_group), Some(luma_group)) =
-                    (group(&chroma_rows, c), group(&luma_rows, c))
-                else {
-                    return false;
-                };
-                let load = |group: &[&[u16; REACH]; ROWS], row: usize, col: usize| -> int16x8_t {
-                    match group
-                        .get(row)
-                        .and_then(|row| row.get(col..))
-                        .and_then(<[u16]>::first_chunk::<8>)
-                    {
-                        Some(lanes) => {
-                            vreinterpretq_s16_u16(u16x8::load_array_ref(t, lanes).into())
-                        }
-                        None => vdupq_n_s16(0),
-                    }
-                };
-                let center = [load(&chroma_group, R, R), load(&chroma_group, R, R + 8)];
-                let mut acc = [
-                    vshll_n_s16::<7>(vget_low_s16(center[0])),
-                    vshll_high_n_s16::<7>(center[0]),
-                    vshll_n_s16::<7>(vget_low_s16(center[1])),
-                    vshll_high_n_s16::<7>(center[1]),
-                ];
-                let twice = center.map(|center| vaddq_s16(center, center));
-                macro_rules! mac {
-                    ($terms:expr, $vector:expr, $lane:expr) => {{
-                        const L: i32 = $lane;
-                        let w = weights[$vector];
-                        let [s0, s1] = $terms;
-                        acc[0] = vmlal_laneq_s16::<L>(acc[0], vget_low_s16(s0), w);
-                        acc[1] = vmlal_high_laneq_s16::<L>(acc[1], s0, w);
-                        acc[2] = vmlal_laneq_s16::<L>(acc[2], vget_low_s16(s1), w);
-                        acc[3] = vmlal_high_laneq_s16::<L>(acc[3], s1, w);
-                    }};
-                }
-                macro_rules! chroma_pairs {
-                    ($($j:literal)*) => {$({
-                        let (dy, dx, _) = WIENER_NS_CONFIG_UV_PAIRS[$j];
-                        let (p, q) = ((tap(dy), tap(dx)), (tap(-dy), tap(-dx)));
-                        let terms: [int16x8_t; 2] = core::array::from_fn(|h| {
-                            let sum = vaddq_s16(
-                                load(&chroma_group, p.0, p.1 + 8 * h),
-                                load(&chroma_group, q.0, q.1 + 8 * h),
-                            );
-                            vsubq_s16(sum, twice[h])
-                        });
-                        mac!(terms, 0, WIENER_NS_CONFIG_UV_PAIRS[$j].2 as i32);
-                    })*};
-                }
-                chroma_pairs!(0 1 2 3 4 5);
-                if LUMA {
-                    let luma_center = [load(&luma_group, R, R), load(&luma_group, R, R + 8)];
-                    macro_rules! luma_taps {
-                        ($($i:literal)*) => {$({
-                            const SLOT: usize = $i + WIENER_NS_CHROMA_COEFF_SLOTS;
-                            let (dy, dx, _) = WIENER_NS_CONFIG_UV[$i];
-                            let terms: [int16x8_t; 2] = core::array::from_fn(|h| {
-                                vsubq_s16(
-                                    load(&luma_group, tap(dy), tap(dx) + 8 * h),
-                                    luma_center[h],
-                                )
-                            });
-                            mac!(terms, SLOT / 8, (SLOT % 8) as i32);
-                        })*};
-                    }
-                    luma_taps!(0 1 2 3 4 5 6 7 8 9 10 11);
-                }
-                let narrow =
-                    |a, b| vminq_u16(vqrshrun_high_n_s32::<7>(vqrshrun_n_s32::<7>(a), b), max);
-                let Some(slot) = target.get_mut(c..).and_then(<[u16]>::first_chunk_mut::<16>)
-                else {
-                    return false;
-                };
-                let (low, high) = slot.split_at_mut(8);
-                let (Some(low), Some(high)) =
-                    (low.first_chunk_mut::<8>(), high.first_chunk_mut::<8>())
-                else {
-                    return false;
-                };
-                u16x8::<Neon>::simd_from(t, narrow(acc[0], acc[1])).store_array(low);
-                u16x8::<Neon>::simd_from(t, narrow(acc[2], acc[3])).store_array(high);
-                c += 16;
-            }
-        }
-        true
     }
 
     fearless_simd::kernel!(
-        /// [`filter_block`] over `u8` chroma into `u8` output.
         #[inline]
-        pub(super) fn filter_block_bytes(
+        fn u16_load16(
             t: Neon,
-            output: (&mut [u8], usize),
-            size: (usize, usize),
-            chroma: &[&[u8]],
-            luma: Plane<'_>,
-            weights: (&[i16; WIENER_NS_CHROMA_COEFFS], bool),
-            max_sample: u16,
+            group: &[&[u16; REACH]; ROWS],
+            row: usize,
+            col: usize,
+        ) -> [int16x8_t; 2] {
+            [
+                load_u16_8(t, group, row, col),
+                load_u16_8(t, group, row, col + 8),
+            ]
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        fn u16_store16(
+            t: Neon,
+            target: &mut [u16],
+            c: usize,
+            low: uint16x8_t,
+            high: uint16x8_t,
         ) -> bool {
-            let (coeffs, reads_luma) = weights;
-            if reads_luma {
-                byte_rows::<true>(t, output, size, chroma, luma, coeffs, max_sample)
-            } else {
-                byte_rows::<false>(t, output, size, chroma, luma, coeffs, max_sample)
+            let Some(slot) = target.get_mut(c..).and_then(<[u16]>::first_chunk_mut::<16>) else {
+                return false;
+            };
+            let (dst_lo, dst_hi) = slot.split_at_mut(8);
+            let (Some(dst_lo), Some(dst_hi)) =
+                (dst_lo.first_chunk_mut::<8>(), dst_hi.first_chunk_mut::<8>())
+            else {
+                return false;
+            };
+            u16x8::<Neon>::simd_from(t, low).store_array(dst_lo);
+            u16x8::<Neon>::simd_from(t, high).store_array(dst_hi);
+            true
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        fn u8_load16(
+            t: Neon,
+            group: &[&[u8; REACH]; ROWS],
+            row: usize,
+            col: usize,
+        ) -> [int16x8_t; 2] {
+            match group
+                .get(row)
+                .and_then(|row| row.get(col..))
+                .and_then(<[u8]>::first_chunk::<16>)
+            {
+                Some(lanes) => {
+                    let lanes: uint8x16_t = u8x16::load_array_ref(t, lanes).into();
+                    [
+                        vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(lanes))),
+                        vreinterpretq_s16_u16(vmovl_high_u8(lanes)),
+                    ]
+                }
+                None => [vdupq_n_s16(0); 2],
             }
         }
     );
 
-    /// [`rows`] over `u8` chroma: each tap one 16-byte load widened to two
-    /// `i16` vectors, each group narrowed to bytes.
+    fearless_simd::kernel!(
+        #[inline]
+        fn u8_store16(
+            t: Neon,
+            target: &mut [u8],
+            c: usize,
+            low: uint16x8_t,
+            high: uint16x8_t,
+        ) -> bool {
+            let Some(slot) = target.get_mut(c..).and_then(<[u8]>::first_chunk_mut::<16>) else {
+                return false;
+            };
+            let values = vmovn_high_u16(vmovn_u16(low), high);
+            u8x16::<Neon>::simd_from(t, values).store_array(slot);
+            true
+        }
+    );
+
+    trait NeonChromaSample: Copy {
+        fn load16(
+            t: Neon,
+            group: &[&[Self; REACH]; ROWS],
+            row: usize,
+            col: usize,
+        ) -> [int16x8_t; 2];
+
+        fn store16(
+            t: Neon,
+            target: &mut [Self],
+            c: usize,
+            low: uint16x8_t,
+            high: uint16x8_t,
+        ) -> bool;
+    }
+
+    impl NeonChromaSample for u16 {
+        #[inline]
+        fn load16(
+            t: Neon,
+            group: &[&[u16; REACH]; ROWS],
+            row: usize,
+            col: usize,
+        ) -> [int16x8_t; 2] {
+            u16_load16(t, group, row, col)
+        }
+
+        #[inline]
+        fn store16(
+            t: Neon,
+            target: &mut [u16],
+            c: usize,
+            low: uint16x8_t,
+            high: uint16x8_t,
+        ) -> bool {
+            u16_store16(t, target, c, low, high)
+        }
+    }
+
+    impl NeonChromaSample for u8 {
+        #[inline]
+        fn load16(t: Neon, group: &[&[u8; REACH]; ROWS], row: usize, col: usize) -> [int16x8_t; 2] {
+            u8_load16(t, group, row, col)
+        }
+
+        #[inline]
+        fn store16(
+            t: Neon,
+            target: &mut [u8],
+            c: usize,
+            low: uint16x8_t,
+            high: uint16x8_t,
+        ) -> bool {
+            u8_store16(t, target, c, low, high)
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "neon")]
-    fn byte_rows<const LUMA: bool>(
+    fn filter_rows<S: NeonChromaSample, const LUMA: bool>(
         t: Neon,
-        (output, output_stride): (&mut [u8], usize),
+        (output, output_stride): (&mut [S], usize),
         (width, height): (usize, usize),
-        chroma: &[&[u8]],
+        chroma: &[&[S]],
         luma: Plane<'_>,
         coeffs: &[i16; WIENER_NS_CHROMA_COEFFS],
         max_sample: u16,
@@ -2200,32 +2246,6 @@ mod neon {
         });
         let max = vdupq_n_u16(max_sample);
         let tap = |offset: isize| R.wrapping_add_signed(offset);
-        let bytes = |group: &[&[u8; REACH]; ROWS], row: usize, col: usize| -> [int16x8_t; 2] {
-            match group
-                .get(row)
-                .and_then(|row| row.get(col..))
-                .and_then(<[u8]>::first_chunk::<16>)
-            {
-                Some(lanes) => {
-                    let lanes: uint8x16_t = u8x16::load_array_ref(t, lanes).into();
-                    [
-                        vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(lanes))),
-                        vreinterpretq_s16_u16(vmovl_high_u8(lanes)),
-                    ]
-                }
-                None => [vdupq_n_s16(0); 2],
-            }
-        };
-        let words = |group: &[&[u16; REACH]; ROWS], row: usize, col: usize| -> int16x8_t {
-            match group
-                .get(row)
-                .and_then(|row| row.get(col..))
-                .and_then(<[u16]>::first_chunk::<8>)
-            {
-                Some(lanes) => vreinterpretq_s16_u16(u16x8::load_array_ref(t, lanes).into()),
-                None => vdupq_n_s16(0),
-            }
-        };
         for r in 0..height {
             let start = r * output_stride;
             let (Some(target), Some(chroma_rows)) = (
@@ -2248,7 +2268,7 @@ mod neon {
                 let Some(chroma_group) = group(&chroma_rows, c) else {
                     return false;
                 };
-                let center = bytes(&chroma_group, R, R);
+                let center = S::load16(t, &chroma_group, R, R);
                 let mut acc = [
                     vshll_n_s16::<7>(vget_low_s16(center[0])),
                     vshll_high_n_s16::<7>(center[0]),
@@ -2270,8 +2290,8 @@ mod neon {
                 macro_rules! chroma_pairs {
                     ($($j:literal)*) => {$({
                         let (dy, dx, _) = WIENER_NS_CONFIG_UV_PAIRS[$j];
-                        let p = bytes(&chroma_group, tap(dy), tap(dx));
-                        let q = bytes(&chroma_group, tap(-dy), tap(-dx));
+                        let p = S::load16(t, &chroma_group, tap(dy), tap(dx));
+                        let q = S::load16(t, &chroma_group, tap(-dy), tap(-dx));
                         let terms: [int16x8_t; 2] = core::array::from_fn(|h| {
                             vsubq_s16(vaddq_s16(p[h], q[h]), twice[h])
                         });
@@ -2283,14 +2303,17 @@ mod neon {
                     let Some(luma_group) = group(luma_rows, c) else {
                         return false;
                     };
-                    let luma_center = [words(&luma_group, R, R), words(&luma_group, R, R + 8)];
+                    let luma_center = [
+                        load_u16_8(t, &luma_group, R, R),
+                        load_u16_8(t, &luma_group, R, R + 8),
+                    ];
                     macro_rules! luma_taps {
                         ($($i:literal)*) => {$({
                             const SLOT: usize = $i + WIENER_NS_CHROMA_COEFF_SLOTS;
                             let (dy, dx, _) = WIENER_NS_CONFIG_UV[$i];
                             let terms: [int16x8_t; 2] = core::array::from_fn(|h| {
                                 vsubq_s16(
-                                    words(&luma_group, tap(dy), tap(dx) + 8 * h),
+                                    load_u16_8(t, &luma_group, tap(dy), tap(dx) + 8 * h),
                                     luma_center[h],
                                 )
                             });
@@ -2301,12 +2324,9 @@ mod neon {
                 }
                 let narrow =
                     |a, b| vminq_u16(vqrshrun_high_n_s32::<7>(vqrshrun_n_s32::<7>(a), b), max);
-                let Some(slot) = target.get_mut(c..).and_then(<[u8]>::first_chunk_mut::<16>) else {
+                if !S::store16(t, target, c, narrow(acc[0], acc[1]), narrow(acc[2], acc[3])) {
                     return false;
-                };
-                let values =
-                    vmovn_high_u16(vmovn_u16(narrow(acc[0], acc[1])), narrow(acc[2], acc[3]));
-                u8x16::<Neon>::simd_from(t, values).store_array(slot);
+                }
                 c += 16;
             }
         }

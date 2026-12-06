@@ -23,7 +23,7 @@
 //!
 //! **Header-derived ids.** A record carries `obu_xlayer_id`-derived ids that have no bit
 //! representation in the § 5.8 body: [`LcrLocalInfo::xlayer_id`] and the `xlayer_id` of each
-//! [`LcrSeqProfileTierLevelInfo`] (the `i` / `xId` argument). For a *global* record the PTL /
+//! [`LcrSeqProfileTierLevelInfo`](crate::headers::layer_config_record::LcrSeqProfileTierLevelInfo) (the `i` / `xId` argument). For a *global* record the PTL /
 //! payload ids are the `lcr_xlayer_map` set-bit ids and are checked against the map (a length /
 //! id disagreement is rejected, since the map is a written field). For a *local* record both
 //! are the OBU header's `obu_xlayer_id`, which the dispatch threads in: the writer rejects a
