@@ -443,3 +443,182 @@ fn sequence_flag_streams_decode_alike_on_any_thread_count() {
         }
     }
 }
+
+/// [`crate::tile_writer::bracket_mv`] returns the exact 1, 2 or 4 unique
+/// bracketing lattice vectors for uniform step grids and adaptive-MVD steps,
+/// including negative differences, non-zero bases and clamping past 128.
+#[test]
+fn bracket_mv_covers_uniform_and_amvd_lattices() {
+    use crate::tile_writer::bracket_mv;
+
+    let base = MotionVector { row: 3, col: -5 };
+    let mv = |row, col| MotionVector { row, col };
+
+    let (pts, len) = bracket_mv(mv(11, -13), base, Some(8));
+    assert_eq!(&pts[..len], &[mv(11, -13)]);
+
+    let (pts, len) = bracket_mv(mv(8, -13), base, Some(4));
+    assert_eq!(&pts[..len], &[mv(7, -13), mv(11, -13)]);
+
+    let (pts, len) = bracket_mv(mv(8, -8), base, Some(4));
+    assert_eq!(&pts[..len], &[mv(7, -9), mv(7, -5), mv(11, -9), mv(11, -5)]);
+
+    let (pts, len) = bracket_mv(mv(3, -5), base, None);
+    assert_eq!(&pts[..len], &[mv(3, -5)]);
+
+    let (pts, len) = bracket_mv(mv(4, -10), base, None);
+    assert_eq!(&pts[..len], &[mv(3, -9), mv(3, -11), mv(5, -9), mv(5, -11)]);
+
+    let (pts, len) = bracket_mv(mv(14, -6), base, None);
+    assert_eq!(
+        &pts[..len],
+        &[mv(11, -5), mv(11, -7), mv(19, -5), mv(19, -7)]
+    );
+
+    let (pts, len) = bracket_mv(mv(250, -250), base, None);
+    assert_eq!(&pts[..len], &[mv(131, -133)]);
+}
+
+/// A 2x2-tiled spatially-varying motion stream with `mvd_tools` and
+/// `eighth_pel_max_qindex` (`threads` threads, `chroma`, `bit_depth`, `qp`):
+/// units, recon, and [`crate::tile_writer::CODED_MVD`] counts.
+fn mvd_bracketing_stream(
+    mvd_tools: [bool; 3],
+    eighth_pel_max_qindex: u16,
+    bit_depth: BitDepth,
+    chroma: PixelFormat,
+    qp: u16,
+    threads: usize,
+) -> (Vec<u8>, Vec<u8>, [usize; 2]) {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        mvd_tools,
+        eighth_pel_max_qindex,
+        subpel_depth: 3,
+        ..*Preset::new(6).unwrap().params()
+    }));
+    let mut cfg = config(136, 72, bit_depth, 6, qp);
+    cfg.chroma = chroma;
+    cfg.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 1,
+    };
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+    let frame = |cfg: &Config, idx: u32| {
+        let t = f64::from(idx);
+        crate::hme::tests::moved(cfg, u64::from(idx), |x, y| {
+            (
+                0.5 * t * t + 0.04 * x as f64 * t,
+                0.375 * t + 0.03 * y as f64 * t,
+            )
+        })
+    };
+    crate::tile_writer::CODED_MVD.set([0; 2]);
+    let (units, expected, _, _) = super::carry::planned_stream_frames(&cfg, coder, frame, qp, 9);
+    (units, expected, crate::tile_writer::CODED_MVD.get())
+}
+
+/// The 2x2 bracketing search codes both coarser `flex_mvres` precisions and
+/// `use_amvd` on single `NEWMV` blocks across eighth-pel and quarter-pel
+/// frames (with sign derivation active on quarter-pel), decodes bit-exact to
+/// the encoder recon in 4:2:0 8-bit and 4:4:4 10-bit, and produces identical
+/// bytes on 1, 2 and 8 threads.
+#[test]
+fn mvd_bracketing_codes_coarse_precisions_and_amvd_on_any_thread_count() {
+    let (one_8th, expected_8th, coded_8th) =
+        mvd_bracketing_stream([true; 3], 255, BitDepth::Eight, PixelFormat::Yuv420, 140, 1);
+    assert_same_samples(&decode(&one_8th), &expected_8th, "mvd bracketing 8th-pel");
+    for threads in [2, 8] {
+        assert!(
+            mvd_bracketing_stream(
+                [true; 3],
+                255,
+                BitDepth::Eight,
+                PixelFormat::Yuv420,
+                140,
+                threads
+            )
+            .0 == one_8th,
+            "{threads} threads 8th-pel"
+        );
+    }
+
+    let (one_qpel, expected_qpel, coded_qpel) =
+        mvd_bracketing_stream([true; 3], 0, BitDepth::Ten, PixelFormat::Yuv444, 160, 1);
+    assert_same_samples(
+        &decode(&one_qpel),
+        &expected_qpel,
+        "mvd bracketing qpel 4:4:4 10-bit",
+    );
+    for threads in [2, 8] {
+        assert!(
+            mvd_bracketing_stream(
+                [true; 3],
+                0,
+                BitDepth::Ten,
+                PixelFormat::Yuv444,
+                160,
+                threads
+            )
+            .0 == one_qpel,
+            "{threads} threads qpel"
+        );
+    }
+
+    let (amvd_only, expected_amvd, coded_amvd) = mvd_bracketing_stream(
+        [true, false, false],
+        255,
+        BitDepth::Eight,
+        PixelFormat::Yuv420,
+        140,
+        1,
+    );
+    assert_same_samples(&decode(&amvd_only), &expected_amvd, "mvd bracketing amvd");
+
+    let total_flex = coded_8th[0] + coded_qpel[0];
+    let total_amvd = coded_8th[1] + coded_qpel[1] + coded_amvd[1];
+    assert!(
+        total_flex > 0 && total_amvd > 0,
+        "expected coded flex_mvres and amvd blocks: 8th={coded_8th:?} qpel={coded_qpel:?} amvd={coded_amvd:?}"
+    );
+}
+
+/// AVM decodes MVD-bracketing streams (`flex_mvres` alone and all three tools
+/// across eighth-pel and quarter-pel frames) identically to splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_mvd_bracketing_streams_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (label, tools, eighth_max, depth, chroma, qp) in [
+        (
+            "flex-8th-420-8b",
+            [false, false, true],
+            255,
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            140,
+        ),
+        (
+            "all3-8th-420-8b",
+            [true, true, true],
+            255,
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            140,
+        ),
+        (
+            "all3-qpel-444-10b",
+            [true, true, true],
+            0,
+            BitDepth::Ten,
+            PixelFormat::Yuv444,
+            160,
+        ),
+    ] {
+        let (units, expected, _) = mvd_bracketing_stream(tools, eighth_max, depth, chroma, qp, 2);
+        let avm = avm_decode(&avmdec, &[units], (136, 72), depth, label);
+        assert!(avm == expected, "{label}: AVM output differs");
+    }
+}
