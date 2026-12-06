@@ -29,6 +29,8 @@ struct UnitMrlReplan {
 }
 
 impl ResidualPlanePlan {
+    #[cold]
+    #[inline(never)]
     pub(super) fn unit_directional_replan(
         &self,
         luma_context: LumaTransformTypeContext,
@@ -39,22 +41,7 @@ impl ResidualPlanePlan {
             dpcm,
         } = self.reconstruction
         {
-            let Some(base) = mode.directional_base_angle() else {
-                return ResidualReconstructionPlan::Chroma { mode, dpcm };
-            };
-            let nominal = base + i32::from(angle_delta_uv) * 3;
-            let unit_w = 1usize << self.tx.width_log2();
-            let unit_h = 1usize << self.tx.height_log2();
-            let mapped =
-                crate::pipeline::general_intra::wide_angle_mapped_p_angle(unit_w, unit_h, nominal);
-            let Ok(p_angle) = u16::try_from(mapped) else {
-                return ResidualReconstructionPlan::Chroma { mode, dpcm };
-            };
-            return match p_angle {
-                1..=89 | 181..=270 => ResidualReconstructionPlan::ChromaOneSided(p_angle, dpcm),
-                91..=179 => ResidualReconstructionPlan::ChromaMiddle(p_angle, dpcm),
-                _ => ResidualReconstructionPlan::Chroma { mode, dpcm },
-            };
+            return super::plan::resolve_chroma_directional(mode, angle_delta_uv, dpcm, self.tx);
         }
         let (use_tcq, mrl) = match self.reconstruction {
             ResidualReconstructionPlan::Luma(
@@ -207,7 +194,16 @@ impl ResidualPlanePlan {
         luma_context: LumaTransformTypeContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (x, y) = (self.x as usize, self.y as usize);
-        match self.unit_directional_replan(luma_context) {
+        let reconstruction = if (self.plane_id != PlaneId::Y || self.tx_fills_residual_block())
+            && !matches!(
+                self.reconstruction,
+                ResidualReconstructionPlan::ChromaDirectional { .. }
+            ) {
+            self.reconstruction
+        } else {
+            self.unit_directional_replan(luma_context)
+        };
+        match reconstruction {
             ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, use_tcq }) => {
                 let Some(color_map) = palette_color_map else {
                     return Err(GeneralIntraResidualError::InvalidReconstructionState {
@@ -412,7 +408,10 @@ impl ResidualPlanePlan {
                 } else {
                     (neighbours.num_below_left(), neighbours.num_above_right())
                 };
-                if apply_ibp && luma_context.angle_delta_y() % 2 == 0 {
+                if apply_ibp
+                    && luma_context.angle_delta_y() % 2 == 0
+                    && splot_recon::ibp_dr_blend_fires(p_angle)
+                {
                     let secondary_filter = crate::prediction::intra_edge::unit_edge_filter(
                         intra_edge,
                         workspace,

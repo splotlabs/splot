@@ -104,7 +104,7 @@ impl<T: ReconSample> TileCommit<T> {
                 scratch,
                 workspace,
                 &mut self.block_decoded,
-                motion,
+                pixel_commit::MotionTarget::Shared(motion),
                 &shared,
             )?;
             Ok(row.into_buffers())
@@ -772,7 +772,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
     temporal: &TemporalMvContext,
     references: &crate::prediction::inter::PixelReferenceGate<'_, T>,
     buffers: ReconRowBuffers,
-    motion: &MotionFieldUnits,
+    motion: &mut MotionFieldUnits,
     commit: &mut TileCommit<T>,
 ) -> Result<ReconRowBuffers> {
     references.wait()?;
@@ -800,6 +800,21 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
             );
         }
         let mut row = ReconRow::from_buffers(buffers);
+        let records = &mut commit.frame_filter_records;
+        core::mem::swap(
+            &mut row.filter_records.deblock_blocks,
+            &mut records.deblock_blocks,
+        );
+        core::mem::swap(
+            &mut row.filter_records.chroma_deblock_blocks,
+            &mut records.chroma_deblock_blocks,
+        );
+        core::mem::swap(
+            &mut row.filter_records.tx_skip_records,
+            &mut records.tx_skip_records,
+        );
+        row.filter_records.has_sub_pu = records.has_deblock_sub_pu;
+        row.filter_records.direct = true;
         let result = (|| {
             let mut parsed = 0;
             let mut reached_last = false;
@@ -821,15 +836,6 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
                     &parser.mv_grid,
                 );
-                let records = &mut commit.frame_filter_records;
-                row.filter_records.publish_into(
-                    &mut records.deblock_blocks,
-                    &mut records.chroma_deblock_blocks,
-                    &mut records.has_deblock_sub_pu,
-                    &mut records.tx_skip_records,
-                    &row.residual_blocks,
-                    context.sequence.general.chroma_format_idc,
-                )?;
                 parsed += 1;
                 reached_last = last;
                 if row.ordinal != commit.next {
@@ -843,7 +849,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                     scratch,
                     commit.workspace.as_mut(),
                     &mut commit.block_decoded,
-                    motion,
+                    pixel_commit::MotionTarget::Exclusive(motion),
                     &shared,
                 )?;
             }
@@ -852,6 +858,22 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
             }
             Ok(())
         })();
+        let records = &mut commit.frame_filter_records;
+        core::mem::swap(
+            &mut row.filter_records.deblock_blocks,
+            &mut records.deblock_blocks,
+        );
+        core::mem::swap(
+            &mut row.filter_records.chroma_deblock_blocks,
+            &mut records.chroma_deblock_blocks,
+        );
+        core::mem::swap(
+            &mut row.filter_records.tx_skip_records,
+            &mut records.tx_skip_records,
+        );
+        records.has_deblock_sub_pu = row.filter_records.has_sub_pu;
+        row.filter_records.direct = false;
+        row.filter_records.clear();
         if let Some(workspace) = commit.workspace.as_mut() {
             crate::pipeline::general_intra::swap_general_intra_scratch(
                 scratch.general_intra_mut(),
@@ -2401,7 +2423,7 @@ mod tests {
             &mut scratch,
             None,
             &mut block_decoded,
-            &motion,
+            super::pixel_commit::MotionTarget::Shared(&motion),
             &shared,
         );
         assert!(empty_result.is_ok());
@@ -2425,7 +2447,7 @@ mod tests {
             &mut scratch,
             None,
             &mut block_decoded,
-            &motion,
+            super::pixel_commit::MotionTarget::Shared(&motion),
             &shared,
         );
         assert!(matches!(

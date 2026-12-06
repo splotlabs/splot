@@ -108,7 +108,58 @@ impl RowPairs<Avx2> for InLane {
     ) {
         slot_rows_with(simd, window, sink, classes, block, params);
     }
+
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn classify_chunk(
+        self,
+        simd: Avx2,
+        sums: [i16x16<Avx2>; 4],
+        next: [i16x16<Avx2>; 4],
+        tables: &[[i16; 16]; 4],
+    ) -> i32x8<Avx2> {
+        classify_chunk_avx2(simd, sums, next, tables)
+    }
 }
+
+kernel!(
+    /// AVX2 in-lane [`super::classify_chunk`]: keeps direction pairs inside
+    /// each 128-bit lane instead of crossing lanes with `vpermq`.
+    #[inline(always)]
+    fn classify_chunk_avx2(
+        simd: Avx2,
+        sums: [i16x16<Avx2>; 4],
+        next: [i16x16<Avx2>; 4],
+        tables: &[[i16; 16]; 4],
+    ) -> i32x8<Avx2> {
+        use core::arch::x86_64::{
+            _mm256_add_epi32, _mm256_andnot_si256, _mm256_cmpgt_epi16, _mm256_hadd_epi16,
+            _mm256_madd_epi16, _mm256_min_epi16, _mm256_or_si256, _mm256_set1_epi16,
+            _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32,
+            _mm256_slli_epi32, _mm256_srai_epi16, _mm256_unpacklo_epi16,
+        };
+        let interleave = _mm256_setr_epi8(
+            0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5,
+            12, 13, 6, 7, 14, 15,
+        );
+        let columns = |d: usize| sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]);
+        let pair = |d: usize, class_bit: i16| {
+            let hab = _mm256_hadd_epi16(columns(d).into(), columns(d + 1).into());
+            let swapped = _mm256_shuffle_epi32::<0x4e>(hab);
+            let gt = _mm256_cmpgt_epi16(hab, swapped);
+            let bit = _mm256_andnot_si256(gt, _mm256_set1_epi16(class_bit));
+            let packed = _mm256_srai_epi16::<4>(_mm256_shuffle_epi8(hab, interleave));
+            let clipped = _mm256_min_epi16(packed, i16x16::from_slice(simd, &tables[d]).into());
+            let bias = _mm256_madd_epi16(clipped, i16x16::from_slice(simd, &tables[d + 1]).into());
+            (bit, bias)
+        };
+        let (first, bias0) = pair(0, 1);
+        let (second, bias1) = pair(2, 2);
+        let index = _mm256_unpacklo_epi16(_mm256_or_si256(first, second), _mm256_setzero_si256());
+        let bias = _mm256_add_epi32(bias0, bias1);
+        _mm256_or_si256(_mm256_slli_epi32::<2>(bias), index).simd_into(simd)
+    }
+);
 
 /// Bit `index * 18 + k` is set when weight `index` of tap `k` is zero in every
 /// GDF table for every class in the `classes` bit set.
@@ -816,5 +867,45 @@ fn lane_range_matches_lane_extremes() {
             u16x16::from_slice(simd, &high),
         );
         assert_eq!(lane_range(simd, lanes.0, lanes.1), expected, "case {case}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn classify_chunk_avx2_matches_generic() {
+    let Some(simd) = fearless_simd::Level::baseline().as_avx2() else {
+        return;
+    };
+    let mut seed = 0x517c_c1b7_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed >> 16
+    };
+    for case in 0..256 {
+        let mut grad = || {
+            core::array::from_fn::<i16, 16, _>(|_| match case {
+                0 => 0,
+                1 => 8184,
+                2 => 4092,
+                _ => (next() % 8185) as i16,
+            })
+        };
+        let sums = [grad(), grad(), grad(), grad()];
+        let next_sums = if case == 2 {
+            sums
+        } else {
+            [grad(), grad(), grad(), grad()]
+        };
+        let tables = [
+            core::array::from_fn(|_| (next() % 512) as i16),
+            core::array::from_fn(|_| ((next() % 1025) as i16) - 512),
+            core::array::from_fn(|_| (next() % 512) as i16),
+            core::array::from_fn(|_| ((next() % 1025) as i16) - 512),
+        ];
+        let sums_v = sums.map(|v| i16x16::from_slice(simd, &v));
+        let next_v = next_sums.map(|v| i16x16::from_slice(simd, &v));
+        let actual = classify_chunk_avx2(simd, sums_v, next_v, &tables).to_array();
+        let expected = super::classify_chunk(simd, sums_v, next_v, &tables).to_array();
+        assert_eq!(actual, expected, "case {case}");
     }
 }

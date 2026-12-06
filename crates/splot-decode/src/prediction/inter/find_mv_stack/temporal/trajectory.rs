@@ -61,10 +61,11 @@ impl PackedPosition {
         x: u16::MAX,
     };
 
+    #[inline]
     fn new(position: Position) -> Option<Self> {
-        Some(Self {
-            y: u16::try_from(position.0).ok()?,
-            x: u16::try_from(position.1).ok()?,
+        u16::try_from(position.0 | position.1).ok().map(|_| Self {
+            y: position.0 as u16,
+            x: position.1 as u16,
         })
     }
 
@@ -337,11 +338,11 @@ pub(super) struct TrajectoryBand<'a> {
     cells: usize,
     epoch: u8,
     row_base: usize,
-    step: usize,
     step_mask: usize,
     unit_size8: usize,
     unit_mask: usize,
     unit_shift: u32,
+    col_offset8: usize,
     width8: usize,
     height8: usize,
 }
@@ -392,11 +393,15 @@ impl<'a> TrajectoryGrids<'a> {
             cells,
             epoch: scratch.epoch,
             row_base,
-            step: self.step,
             step_mask: self.step - 1,
             unit_size8: self.unit_size8,
             unit_mask: self.unit_size8 - 1,
             unit_shift: self.unit_size8.trailing_zeros(),
+            col_offset8: if self.step == 1 {
+                self.unit_size8 / 2
+            } else {
+                self.unit_size8
+            },
             width8: self.width8,
             height8: self.height8,
         })
@@ -627,11 +632,15 @@ impl<'s> OwnedTrajectoryBand<'s> {
             cells: self.cells_per_reference,
             epoch: self.scratch.epoch,
             row_base: self.row_base,
-            step: self.step,
             step_mask: self.step - 1,
             unit_size8: self.unit_size8,
             unit_mask,
             unit_shift: self.unit_size8.trailing_zeros(),
+            col_offset8: if self.step == 1 {
+                self.unit_size8 / 2
+            } else {
+                self.unit_size8
+            },
             width8: self.width8,
             height8: self.height8,
         }
@@ -679,7 +688,7 @@ impl TrajectoryBand<'_> {
             height8: self.height8,
             cells: self.cells,
             unit_size8: self.unit_size8,
-            col_offset8: self.col_offset8(),
+            col_offset8: self.col_offset8,
             reference_count: self.reference_count,
         }
     }
@@ -779,18 +788,10 @@ impl TrajectoryBand<'_> {
         value & !self.step_mask
     }
 
-    fn col_offset8(&self) -> usize {
-        if self.step == 1 {
-            self.unit_size8 / 2
-        } else {
-            self.unit_size8
-        }
-    }
-
     fn position_bounds(&self, base: Position) -> (usize, usize, usize, usize) {
         let base_y = self.unit_base(base.0);
         let base_x = self.unit_base(base.1);
-        let col_offset = self.col_offset8();
+        let col_offset = self.col_offset8;
         (
             base_y,
             base_y + self.unit_size8,
@@ -891,7 +892,7 @@ impl TrajectoryBand<'_> {
         let Some(slots) = self.positions_at_slot(slot) else {
             return;
         };
-        let mut mask = slots.mask;
+        let mut mask = slots.mask & 7;
         while mask != 0 {
             let phase = mask.trailing_zeros() as usize;
             mask &= mask - 1;

@@ -19,7 +19,7 @@ use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
 use core::arch::x86_64::*;
-use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x16};
+use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32};
 
 mod cell;
 
@@ -32,7 +32,15 @@ fn fits<T>(block: &Block<'_, T>) -> bool {
 
 /// Predicts `block` into an eight-bit `sink`, as [`super::predict`] admits.
 pub(super) fn predict(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
-    if fits(block) {
+    if matches!(
+        sink,
+        Sink::Put { .. }
+            | Sink::Prep { .. }
+            | Sink::PrepNarrow { .. }
+            | Sink::Average { .. }
+            | Sink::AverageNarrow { .. }
+    ) && fits(block)
+    {
         predict_on(t, block, sink);
         true
     } else {
@@ -255,16 +263,6 @@ fearless_simd::kernel!(
                     },
                 );
             }
-            Sink::PutWide { output, stride, .. } => {
-                strips(
-                    t,
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                );
-            }
             Sink::Prep { output, stride } => {
                 strips(
                     t,
@@ -323,7 +321,7 @@ fearless_simd::kernel!(
                     },
                 );
             }
-            Sink::AverageWide { .. } => {}
+            _ => {}
         }
     }
 );
@@ -601,10 +599,6 @@ macro_rules! store_pair {
         };
         match ($a, $b) {
             (Row::Bytes(a), Row::Bytes(b)) => bytes_pair::<$c>(a, b, values),
-            (Row::Words(a), Row::Words(b)) => {
-                let lanes = u16x16::<Avx2>::simd_from(t, clip_words(values)).to_array();
-                copy_pair::<$c, _>(a, b, &lanes);
-            }
             (Row::Narrow(a), Row::Narrow(b)) => halves(a, b, (low, high)),
             (Row::Wide(a), Row::Wide(b)) => {
                 let low = _mm256_cvtepi16_epi32(low);
@@ -727,7 +721,6 @@ fn pair_block<const H: usize, const V: usize, const C: usize, O: LaneOut>(
 /// predictors, or the first predictors and samples of an average.
 enum Row<'r> {
     Bytes(&'r mut [u8]),
-    Words(&'r mut [u16]),
     Narrow(&'r mut [i16]),
     Wide(&'r mut [i32]),
     AverageNarrow(&'r [i16], &'r mut [u8]),
@@ -760,7 +753,6 @@ macro_rules! lane_outs {
 
 lane_outs! {
     Put<'_, u8> => |row| Row::Bytes(row);
-    Put<'_, u16> => |row| Row::Words(row);
     Prep<'_, i16> => |row| Row::Narrow(row);
     Prep<'_, i32> => |row| Row::Wide(row);
     Average<'_, i16, u8> => |(first, row)| Row::AverageNarrow(first, row);
@@ -777,11 +769,6 @@ fn store16(t: Avx2, row: Row<'_>, values: __m256i, forward: i32) {
     ];
     match row {
         Row::Bytes(row) => bytes16(t, row, values),
-        Row::Words(row) => {
-            if let Some(slot) = row.first_chunk_mut::<16>() {
-                u16x16::<Avx2>::simd_from(t, clip_words(values)).store_array(slot);
-            }
-        }
         Row::Narrow(row) => {
             if let Some(slot) = row.first_chunk_mut::<16>() {
                 i16x16::<Avx2>::simd_from(t, values).store_array(slot);
@@ -865,16 +852,6 @@ fn bytes_pair<const C: usize>(a: &mut [u8], b: &mut [u8], values: __m256i) {
             *b = _mm_extract_epi32::<1>(packed).to_le_bytes();
         }
     }
-}
-
-/// `Clip1` of 16 eight-bit values in their `u16` lanes.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn clip_words(values: __m256i) -> __m256i {
-    _mm256_min_epi16(
-        _mm256_max_epi16(values, _mm256_setzero_si256()),
-        _mm256_set1_epi16(255),
-    )
 }
 
 /// The COMPOUND_AVERAGE of two groups of compound predictors, before

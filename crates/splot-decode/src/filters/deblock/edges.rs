@@ -151,7 +151,7 @@ impl<'a> Strengths<'a> {
 /// thresholds the § 7.17.2 combination of both sides'.
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
-fn decide_lanes<S: Simd, const PLANE: usize, const PASS: usize>(
+fn decide_lanes<S: Simd, const CHROMA: bool, const PASS: usize>(
     simd: S,
     (curr, prev): (Side<S>, Side<S>),
     [curr_q, curr_side, prev_q, prev_side]: [u16x16<S>; 4],
@@ -170,7 +170,7 @@ fn decide_lanes<S: Simd, const PLANE: usize, const PASS: usize>(
         & valid;
     let code = |info: u16x16<S>| (info >> (3 * PASS as u32)) & 7;
     let size = code(curr.info).min(code(prev.info)).min(control & 0xff);
-    let table = u8x32::from_slice(simd, &WIDTHS[usize::from(PLANE != 0)]);
+    let table = u8x32::from_slice(simd, &WIDTHS[usize::from(CHROMA)]);
     let index = size * 0x0101 + ((control & SB_EDGE) << 3);
     let widths = simd.swizzle_dyn_within_blocks_u8x32(table, index.bitcast::<u8x32<S>>());
     let combine = |curr: u16x16<S>, prev: u16x16<S>| {
@@ -326,9 +326,15 @@ impl PassEdges {
         );
         if !plane_pass.allow_df_sub_pu {
             let facts = grid.facts.ok_or(DeblockError::Workspace)?;
-            return self.build_from_facts::<PLANE, PASS>(
-                backend, facts, plane_pass, geometry, first, &strengths,
-            );
+            return if PLANE == 0 {
+                self.build_from_facts::<false, PASS>(
+                    backend, facts, plane_pass, geometry, first, &strengths,
+                )
+            } else {
+                self.build_from_facts::<true, PASS>(
+                    backend, facts, plane_pass, geometry, first, &strengths,
+                )
+            };
         }
         if PASS == 0 {
             let reach = if PLANE == 0 { 16 } else { 8 };
@@ -505,7 +511,7 @@ impl PassEdges {
     /// vertical edges reuse the row above's decisions when all 17 cells match
     /// except for `EDGE_H`. The leftmost cell's match comes from the previous
     /// group after the first.
-    fn build_from_facts<const PLANE: usize, const PASS: usize>(
+    fn build_from_facts<const CHROMA: bool, const PASS: usize>(
         &mut self,
         backend: splot_core::simd::SimdBackend,
         facts: &PlaneFacts,
@@ -517,7 +523,7 @@ impl PassEdges {
         let sub_x = plane_pass.plane_sub_x;
         let mut strengths = Strengths::new(cache);
         let (rows, cols, stride) = (self.rows, self.cols, self.stride);
-        let reach = if PLANE == 0 { 16 } else { 8 };
+        let reach = if CHROMA { 8 } else { 16 };
         let disable = geometry.disable_loopfilters_across_tiles;
         let control = |near: bool, sb_edge: bool, tile: bool| {
             size_code(if near { reach as u32 } else { 64 }) as u16
@@ -529,7 +535,7 @@ impl PassEdges {
                 .tile_starts
                 .map_or((0, 0), |starts| (starts.as_ptr() as usize, starts.len()));
             let key = (stride, geometry.width, sub_x, tiles, disable);
-            let (controls, laid_out) = &mut self.controls[usize::from(PLANE != 0)];
+            let (controls, laid_out) = &mut self.controls[usize::from(CHROMA)];
             if *laid_out != key || controls.len() != stride {
                 controls.clear();
                 controls.extend((0..stride).map(|col| {
@@ -578,7 +584,7 @@ impl PassEdges {
                 self.edges[out] = DeblockEdge::NONE;
                 let mut row_marks = u16x16::splat(simd, 0);
                 let controls = if PASS == 0 {
-                    self.controls[usize::from(PLANE != 0)].0.get(offset..offset + span)
+                    self.controls[usize::from(CHROMA)].0.get(offset..offset + span)
                 } else {
                     Some(&[][..])
                 };
@@ -644,7 +650,7 @@ impl PassEdges {
                     }
                     let strengths = strengths.of(simd, sides.0.qindex, sides.1.qindex);
                     let (words, uncovered_lane) =
-                        decide_lanes::<_, PLANE, PASS>(simd, sides, strengths, control, valid);
+                        decide_lanes::<_, CHROMA, PASS>(simd, sides, strengths, control, valid);
                     if uncovered_lane {
                         return Err(uncovered());
                     }
@@ -1103,7 +1109,7 @@ fn kernel_timing_edge_decisions() {
         let control = u16x16::splat(simd, 4);
         let valid = control.simd_eq(control);
         measure("deblock/decide-luma-vertical/16", || {
-            black_box(decide_lanes::<_, 0, 0>(
+            black_box(decide_lanes::<_, false, 0>(
                 simd,
                 black_box(pair),
                 black_box(strengths),
@@ -1112,7 +1118,7 @@ fn kernel_timing_edge_decisions() {
             ));
         });
         measure("deblock/decide-chroma-horizontal/16", || {
-            black_box(decide_lanes::<_, 1, 1>(
+            black_box(decide_lanes::<_, true, 1>(
                 simd,
                 black_box(pair),
                 black_box(strengths),

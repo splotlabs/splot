@@ -55,28 +55,45 @@ pub(crate) fn fill_mi_run<T: Copy>(run: &mut [T], value: T) {
 /// word loads (the OR does not mind bytes read twice).
 #[inline(always)]
 pub(crate) fn or_mi_run(run: &[u8]) -> u8 {
-    fn word<const N: usize>(bytes: Option<&[u8; N]>) -> u64 {
-        let mut word = [0u8; 8];
-        if let Some(bytes) = bytes {
-            word[..N].copy_from_slice(bytes);
-        }
-        u64::from_le_bytes(word)
+    #[inline]
+    fn u32_word(bytes: Option<&[u8; 4]>) -> u32 {
+        bytes.map_or(0, |b| u32::from_ne_bytes(*b))
+    }
+    #[inline]
+    fn u64_word(bytes: Option<&[u8; 8]>) -> u64 {
+        bytes.map_or(0, |b| u64::from_ne_bytes(*b))
     }
     let len = run.len();
-    let word = match len {
-        0 => 0,
-        1..=3 => u64::from(run[0] | run[len / 2] | run[len - 1]),
-        4..=7 => word::<4>(run.first_chunk()) | word::<4>(run.last_chunk()),
-        8..=15 => word::<8>(run.first_chunk()) | word::<8>(run.last_chunk()),
-        16..=32 => {
-            let head = run.get(8..).unwrap_or_default();
-            let tail = run.get(..len - 8).unwrap_or_default();
-            word::<8>(run.first_chunk())
-                | word::<8>(head.first_chunk())
-                | word::<8>(tail.last_chunk())
-                | word::<8>(run.last_chunk())
-        }
-        _ => u64::from(run.iter().fold(0, |acc, &v| acc | v)),
+    if len <= 3 {
+        return match len {
+            0 => 0,
+            1 => run[0],
+            2 => run[0] | run[1],
+            _ => run[0] | run[1] | run[2],
+        };
+    }
+    if len <= 7 {
+        let w = if len == 4 {
+            u32_word(run.first_chunk())
+        } else {
+            u32_word(run.first_chunk()) | u32_word(run.last_chunk())
+        };
+        let w = w | (w >> 16);
+        return (w | (w >> 8)) as u8;
+    }
+    let word = if len == 8 {
+        u64_word(run.first_chunk())
+    } else if len <= 15 {
+        u64_word(run.first_chunk()) | u64_word(run.last_chunk())
+    } else if len <= 32 {
+        let head = run.get(8..).unwrap_or_default();
+        let tail = run.get(..len - 8).unwrap_or_default();
+        u64_word(run.first_chunk())
+            | u64_word(head.first_chunk())
+            | u64_word(tail.last_chunk())
+            | u64_word(run.last_chunk())
+    } else {
+        return run.iter().fold(0, |acc, &v| acc | v);
     };
     let word = word | (word >> 32);
     let word = word | (word >> 16);

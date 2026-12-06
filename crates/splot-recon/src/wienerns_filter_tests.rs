@@ -1631,3 +1631,45 @@ fn typed_luma_padded_matches_oracle_across_backend_scratch_reuse() {
         }
     }
 }
+
+#[test]
+fn u8_streaming_stages_non_flat_trailing_chunk_after_flat_prefix() {
+    const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
+    let (width, height) = (48, 8);
+    let padded_w = width + 2 * R;
+    let padded_h = height + 2 * R;
+    let rows: Vec<Vec<u8>> = (0..padded_h)
+        .map(|y| {
+            (0..padded_w)
+                .map(|x| {
+                    if x < 32 + 2 * R {
+                        120
+                    } else {
+                        ((x * 17 + y * 31) % 256) as u8
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let row_refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    let source = WienerNsLumaPaddedSource::from_rows(&row_refs, 0, width, height).unwrap();
+    let coeffs = [[24, -12, 8, -4, 6, 4, -2, 3, -1, 2, -2, 1, 2, -1, 1, -1]];
+    let params = WienerNsLumaFilter {
+        width,
+        height,
+        output_stride: width,
+        bit_depth: BitDepth::Eight,
+        coeffs_by_class: &coeffs,
+        subclasses: None,
+    };
+    let mut expected = vec![0u16; width * height];
+    wiener_ns_filter_luma_block(&mut expected, &params, |x, y| {
+        u16::from(rows[(y + R as isize) as usize][(x + R as isize) as usize])
+    })
+    .unwrap();
+    let mut out = vec![0u8; width * height];
+    let mut scratch = WienerNsLumaScratch::default();
+    wiener_ns_filter_luma_block_padded_into(&mut out, &params, &source, &mut scratch).unwrap();
+    let expected_u8: Vec<u8> = expected.into_iter().map(|v| v as u8).collect();
+    assert_eq!(out, expected_u8);
+}

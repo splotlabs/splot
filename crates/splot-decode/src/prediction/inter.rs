@@ -25,7 +25,7 @@ use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
     CoeffBlock, FrameCdfSubset, FrameQuantizerDeltasScope, FrameSegmentIdMap,
     GeneralIntraResidualError, ResidualScratch, add_cctx_pair_residual_in_place_with,
-    reconstruct_inter_coeff_block_residual_rect_into_with, with_residual_scratch,
+    reconstruct_inter_coeff_block_residual_rect_into_with,
 };
 use crate::error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError};
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk, WalkStage};
@@ -1008,6 +1008,7 @@ fn compound_is_joint_context_from_order_hints(
 pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
+    scratch: &mut ResidualScratch,
     residual: &InterResidual,
     residual_blocks: &[InterResidualBlock],
     residual_coeffs: &[i32],
@@ -1023,61 +1024,63 @@ pub(in crate::prediction::inter) fn add_inter_residual_to_workspace<T: ReconSamp
         return Ok(());
     }
     let sample_depth = sink.info().bit_depth();
-    with_residual_scratch(|scratch| {
-        for (index, block) in blocks.iter().enumerate() {
-            if block.cctx_pair_delta < 0 {
-                continue;
-            }
-            if block.plane == ReconPlaneId::U
-                && let Some(cctx_type) = block.coeffs.cctx_type().filter(|&kind| kind != 0)
-            {
-                let v_block = inter_residual_chroma_pair(blocks, index, block)
-                    .ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?;
-                reconstruct_inter_residual_chroma_cctx_pair(
-                    backend,
-                    sink,
-                    scratch,
-                    [block, v_block],
-                    residual_coeffs,
-                    qindex,
-                    cctx_type,
-                    use_ddt,
-                    bit_depth,
-                )
-                .map_err(inter_residual_reconstruction_error)?;
-                continue;
-            }
-            let (log2_width, log2_height) = inter_residual_log2(block)
-                .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-            if block.coeffs.eob == 0 {
-                #[cfg(feature = "block-evidence")]
-                crate::block_evidence::stages::skip_inter_residual(
-                    block,
-                    (log2_width, log2_height),
-                );
-                continue;
-            }
-            let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
-                .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-            let block_size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
-            reconstruct_inter_coeff_block_residual_rect_into_with(
+    for (index, block) in blocks.iter().enumerate() {
+        if block.cctx_pair_delta < 0 {
+            continue;
+        }
+        if block.plane == ReconPlaneId::U
+            && let Some(cctx_type) = block.coeffs.cctx_type().filter(|&kind| kind != 0)
+        {
+            let v_block = inter_residual_chroma_pair(blocks, index, block)
+                .ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?;
+            reconstruct_inter_residual_chroma_cctx_pair(
                 backend,
                 sink,
                 scratch,
-                coeffs,
-                block.plane,
-                usize::from(block.x),
-                usize::from(block.y),
-                block_size,
+                [block, v_block],
+                residual_coeffs,
                 qindex,
-                block.plane == ReconPlaneId::Y && luma_use_tcq,
+                cctx_type,
                 use_ddt,
-                sample_depth,
+                bit_depth,
             )
             .map_err(inter_residual_reconstruction_error)?;
+            continue;
         }
-        Ok(())
-    })
+        #[cfg(not(feature = "block-evidence"))]
+        if block.coeffs.eob == 0 {
+            if usize::from(block.tx_size) >= splot_core::tables::conversion::TX_WIDTH_LOG2.len() {
+                return Err(DecodeHeaderStateError::InvalidInterResidualReconstruction.into());
+            }
+            continue;
+        }
+        let (log2_width, log2_height) = inter_residual_log2(block)
+            .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+        #[cfg(feature = "block-evidence")]
+        if block.coeffs.eob == 0 {
+            crate::block_evidence::stages::skip_inter_residual(block, (log2_width, log2_height));
+            continue;
+        }
+        let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
+            .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+        let block_size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
+        reconstruct_inter_coeff_block_residual_rect_into_with(
+            backend,
+            sink,
+            scratch,
+            coeffs,
+            block.plane,
+            usize::from(block.x),
+            usize::from(block.y),
+            block_size,
+            qindex,
+            block.plane == ReconPlaneId::Y && luma_use_tcq,
+            use_ddt,
+            sample_depth,
+        )
+        .map_err(inter_residual_reconstruction_error)?;
+    }
+    Ok(())
 }
 
 fn inter_residual_reconstruction_error(error: GeneralIntraResidualError) -> DecodeError {
@@ -1121,11 +1124,7 @@ fn inter_residual_chroma_pair<'a>(
 ) -> Option<&'a InterResidualBlock> {
     let delta = usize::try_from(u.cctx_pair_delta).ok()?;
     let v = blocks.get(u_index.checked_add(delta)?)?;
-    is_matching_inter_residual_v_block(u, v).then_some(v)
-}
-
-fn is_matching_inter_residual_v_block(u: &InterResidualBlock, v: &InterResidualBlock) -> bool {
-    v.plane == ReconPlaneId::V && u.x == v.x && u.y == v.y && u.tx_size == v.tx_size
+    (v.plane == ReconPlaneId::V && u.x == v.x && u.y == v.y && u.tx_size == v.tx_size).then_some(v)
 }
 
 #[expect(clippy::too_many_arguments)]

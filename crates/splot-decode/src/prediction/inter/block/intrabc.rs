@@ -175,6 +175,7 @@ impl IntrabcReconCommand {
         backend: splot_core::simd::SimdBackend,
         residual_blocks: &[InterResidualBlock],
         residual_coeffs: &[i32],
+        residual_scratch: &mut crate::bitstream::tile_payload::ResidualScratch,
         workspace: &mut CurrentFrameWorkspace<T>,
     ) -> Result<()> {
         let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
@@ -215,6 +216,7 @@ impl IntrabcReconCommand {
             add_inter_residual_to_workspace(
                 backend,
                 &mut CurrentFrameSurface::Frame(workspace),
+                residual_scratch,
                 residual,
                 residual_blocks,
                 residual_coeffs,

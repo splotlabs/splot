@@ -168,6 +168,7 @@ fn inter_residual_cctx_pair_mismatch_is_a_typed_state_error() {
         super::super::add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(&mut workspace),
+            &mut crate::bitstream::tile_payload::ResidualScratch::boxed(),
             &residual,
             &residual_blocks,
             &[],
@@ -201,6 +202,7 @@ fn invalid_inter_residual_block_ranges_are_reconstruction_state() {
             super::super::add_inter_residual_to_workspace(
                 backend,
                 &mut CurrentFrameSurface::Frame(&mut workspace),
+                &mut crate::bitstream::tile_payload::ResidualScratch::boxed(),
                 &super::super::InterResidual {
                     block_range: start..end,
                 },
@@ -246,6 +248,7 @@ fn invalid_inter_residual_tx_size_is_reconstruction_state() {
         super::super::add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(&mut workspace),
+            &mut crate::bitstream::tile_payload::ResidualScratch::boxed(),
             &residual,
             &residual_blocks,
             &[],
@@ -300,6 +303,7 @@ fn invalid_inter_residual_cctx_tx_size_fails_closed() {
         super::super::add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(&mut workspace),
+            &mut crate::bitstream::tile_payload::ResidualScratch::boxed(),
             &residual,
             &residual_blocks,
             &[],

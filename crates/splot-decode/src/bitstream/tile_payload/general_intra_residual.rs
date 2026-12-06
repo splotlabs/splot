@@ -202,7 +202,30 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
     })
 }
 frame_cell_scope!(FrameQmScope, FRAME_QM, Option<QmFrameLevels>);
-frame_cell_scope!(FrameQmSegmentScope, FRAME_QM_SEGMENT_ID, usize);
+
+pub(crate) struct FrameQmSegmentScope(Option<usize>);
+
+impl FrameQmSegmentScope {
+    #[inline]
+    pub(crate) fn install(value: usize) -> Self {
+        Self(FRAME_QM_SEGMENT_ID.with(|cell| {
+            let cur = cell.get();
+            (cur != value).then(|| {
+                cell.set(value);
+                cur
+            })
+        }))
+    }
+}
+
+impl Drop for FrameQmSegmentScope {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            FRAME_QM_SEGMENT_ID.with(|cell| cell.set(prev));
+        }
+    }
+}
 
 pub(crate) struct FrameUserQmScope(Option<FrameUserQmLevels>);
 
@@ -2004,7 +2027,7 @@ fn reconstruct_general_intra_block_rect_with_prediction_core<T: ReconSample>(
     kernels: splot_recon::KernelSelection,
     block: CoeffBlock<'_>,
     prediction: &[T],
-    out: &mut Vec<T>,
+    out: &mut [T],
     qindex: u32,
     plane_id: PlaneId,
     log2_width: u32,
@@ -2037,7 +2060,12 @@ fn reconstruct_general_intra_block_rect_with_prediction_core<T: ReconSample>(
             actual: block.dense_len(),
         });
     }
-    out.resize(setup.samples, T::default());
+    if out.len() != setup.samples {
+        return Err(GeneralIntraResidualError::PredictionLength {
+            expected: setup.samples,
+            actual: out.len(),
+        });
+    }
     with_residual_scratch(|scratch| {
         let residual = reconstruct::intra_residual(
             backend, kernels, block, &setup, secondary, scratch, false,
@@ -2064,6 +2092,17 @@ pub(crate) struct ResidualScratch {
     transform: splot_recon::InverseTransformAddScratch,
 }
 
+impl ResidualScratch {
+    pub(crate) fn boxed() -> Box<Self> {
+        Box::new(Self {
+            dequant: [0; MAX_ADJUSTED_COEFFS],
+            dequant_pair: [0; MAX_ADJUSTED_COEFFS],
+            residual: [0; MAX_ORIGINAL_SAMPLES],
+            transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
+        })
+    }
+}
+
 thread_local! {
     static RESIDUAL_SCRATCH: std::cell::Cell<Option<Box<ResidualScratch>>> =
         const { std::cell::Cell::new(None) };
@@ -2071,14 +2110,7 @@ thread_local! {
 
 pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
     RESIDUAL_SCRATCH.with(|cell| {
-        let mut scratch = cell.take().unwrap_or_else(|| {
-            Box::new(ResidualScratch {
-                dequant: [0; MAX_ADJUSTED_COEFFS],
-                dequant_pair: [0; MAX_ADJUSTED_COEFFS],
-                residual: [0; MAX_ORIGINAL_SAMPLES],
-                transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
-            })
-        });
+        let mut scratch = cell.take().unwrap_or_else(ResidualScratch::boxed);
         let result = f(&mut scratch);
         cell.set(Some(scratch));
         result

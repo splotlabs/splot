@@ -36,15 +36,17 @@ pub(crate) struct GeneralIntraReconScratch<T: ReconSample> {
     pub(crate) cfl_luma_ac: Vec<i16>,
     pub(crate) cfl_prediction: Vec<T>,
     pub(crate) mhccp_chroma: [Vec<u16>; 2],
+    pub(crate) residual: Box<crate::bitstream::tile_payload::ResidualScratch>,
 }
 
 impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
     fn default() -> Self {
         Self {
-            intra_prediction: IntraPredictionScratch::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
+            intra_prediction: IntraPredictionScratch::with_capacity(64 * 64),
             cfl_luma_ac: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             cfl_prediction: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             mhccp_chroma: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),
+            residual: crate::bitstream::tile_payload::ResidualScratch::boxed(),
         }
     }
 }
@@ -279,6 +281,7 @@ pub(crate) fn decode_one_general_intra_block(
             ResidualPlanInput::Chroma {
                 chroma_plan,
                 lossless_luma_fsc,
+                lossless,
             },
             &LeafResidualFacts {
                 block_ctx: &block_ctx,

@@ -605,6 +605,34 @@ fn analyse_cfl_block<T: ReconSample, P: CflLaneSample, const F: usize>(
     splot_core::with_simd!(backend, simd => {
         geometry.gather_luma(backend, simd, luma, block, &layout, luma_ac)
     })?;
+    finish_mhccp_block(
+        backend,
+        workspace,
+        &geometry,
+        layout,
+        planes,
+        block,
+        luma_ac,
+        mhccp_chroma,
+        models,
+        mhccp_layout,
+    )?;
+    Ok(None)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn finish_mhccp_block<T: ReconSample>(
+    backend: SimdBackend,
+    workspace: &CurrentFrameWorkspace<T>,
+    geometry: &MhccpGeometry,
+    layout: MhccpLayout,
+    planes: &[CflPlane<'_>],
+    block: CflBlock,
+    luma_ac: &[i16],
+    mhccp_chroma: &mut [Vec<u16>; 2],
+    models: &mut [Option<MhccpPredictor>],
+    mhccp_layout: &mut Option<MhccpLayout>,
+) -> core::result::Result<(), GeneralIntraResidualError> {
     for (&(plane_id, _, _), refs) in planes.iter().zip(mhccp_chroma.iter_mut()) {
         geometry.gather_chroma(workspace, plane_id, block, &layout, refs)?;
     }
@@ -622,7 +650,7 @@ fn analyse_cfl_block<T: ReconSample, P: CflLaneSample, const F: usize>(
         models.fill(multi(params));
     }
     *mhccp_layout = Some(layout);
-    Ok(None)
+    Ok(())
 }
 
 /// [`cfl_predict_block`] of the U and V `models` of one `L`, in one pass

@@ -266,13 +266,17 @@ fn adapt_probability_lanes<const L: usize>(
     adapt_probabilities_scalar(cdf, first..probabilities.min(first + L), rate, symbol);
 }
 
-/// Four, five or eight row entries in one register without a stack round trip.
+/// Two, four, five or eight row entries in one register without a stack round trip.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn load_row_lanes(token: LaneToken, row: &[u16], len: usize) -> u16x8<LaneToken> {
     if len >= 8 {
         return u16x8::from_slice(token, &row[..8]);
+    }
+    if len == 2 {
+        let pair = u32::from(row[0]) | (u32::from(row[1]) << 16);
+        return u64x2::load_array(token, [u64::from(pair), 0]).bitcast();
     }
     let word = u64::from(row[0])
         | u64::from(row[1]) << 16
@@ -491,12 +495,11 @@ fn bits_set(bits: u64) -> u32 {
 /// The lane count [`load_row_lanes`] reads for an `N`-ary row.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const fn row_lanes<const N: usize>() -> usize {
-    if N >= 7 {
-        8
-    } else if N == 6 {
-        5
-    } else {
-        4
+    match N {
+        3 => 2,
+        4 | 5 => 4,
+        6 => 5,
+        _ => 8,
     }
 }
 
@@ -527,7 +530,9 @@ fn row_search_lanes<const N: usize>(
 }
 
 /// The § 8.2.6 step on the `N - 1` probabilities of the row `value` was
-/// loaded from, shrinking the lanes `below` the symbol.
+/// loaded from, shrinking the lanes `below` the symbol and writing
+/// `next_state` at `cdf[N - 1]` in non-overlapping store widths matching
+/// [`load_row_lanes`].
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
@@ -537,22 +542,49 @@ fn adapt_lanes<const N: usize>(
     value: u16x8<LaneToken>,
     below: mask16x8<LaneToken>,
     rate: u32,
+    next_state: u16,
 ) {
     let shrunk = value - (value >> rate);
     let grown = value + ((u16x8::splat(token, CDF_PROB_SCALE as u16) - value) >> rate);
-    let index = i16x8::load_array(token, [0, 1, 2, 3, 4, 5, 6, 7]);
-    let adapted = index
-        .simd_lt(i16x8::splat(token, N as i16 - 1))
-        .select(below.select(shrunk, grown), value);
-    if row_lanes::<N>() >= 8 {
-        adapted.store_slice(&mut cdf[..8]);
-    } else {
-        let words = *adapted.bitcast::<u64x2<LaneToken>>().as_array();
-        for (lane, entry) in cdf.iter_mut().take(4).enumerate() {
-            *entry = (words[0] >> (16 * lane)) as u16;
+    let probs = below.select(shrunk, grown);
+    match N {
+        3 => {
+            let w0 = probs.bitcast::<u64x2<LaneToken>>().as_array()[0];
+            cdf[0] = w0 as u16;
+            cdf[1] = (w0 >> 16) as u16;
+            cdf[2] = next_state;
         }
-        if row_lanes::<N>() == 5 {
-            cdf[4] = words[1] as u16;
+        4 => {
+            let w0 = probs.bitcast::<u64x2<LaneToken>>().as_array()[0];
+            let combined = (w0 & 0x0000_ffff_ffff_ffff) | (u64::from(next_state) << 48);
+            for (lane, entry) in cdf.iter_mut().take(4).enumerate() {
+                *entry = (combined >> (16 * lane)) as u16;
+            }
+        }
+        5 | 6 => {
+            let words = *probs.bitcast::<u64x2<LaneToken>>().as_array();
+            for (lane, entry) in cdf.iter_mut().take(4).enumerate() {
+                *entry = (words[0] >> (16 * lane)) as u16;
+            }
+            if N == 6 {
+                cdf[4] = words[1] as u16;
+            }
+            cdf[N - 1] = next_state;
+        }
+        _ => {
+            let index = i16x8::load_array(token, [0, 1, 2, 3, 4, 5, 6, 7]);
+            let state_vec = u16x8::splat(token, next_state);
+            let tail = if N == 7 {
+                index
+                    .simd_eq(i16x8::splat(token, 6))
+                    .select(state_vec, value)
+            } else {
+                state_vec
+            };
+            let adapted = index
+                .simd_lt(i16x8::splat(token, N as i16 - 1))
+                .select(probs, tail);
+            adapted.store_slice(&mut cdf[..8]);
         }
     }
 }
@@ -1034,14 +1066,7 @@ impl<'a> SymbolDecoder<'a> {
     fn refill(&mut self) {
         let byte_index = usize::try_from(self.fed_bits / 8).unwrap_or(usize::MAX);
         let bit_offset = (self.fed_bits & 7) as u32;
-        let bytes = byte_index
-            .checked_add(8)
-            .and_then(|end| self.data.get(byte_index..end))
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok());
-        let raw = match bytes {
-            Some(bytes) => u64::from_be_bytes(bytes),
-            None => be_window(self.data, byte_index),
-        };
+        let raw = be_window(self.data, byte_index);
         let window = !(raw << bit_offset);
         let buffered = self.buffered.max(0) as u32;
         self.dif |= window >> (16 + buffered);
@@ -1301,6 +1326,13 @@ impl<'a> SymbolDecoder<'a> {
         Ok(Symbol::new(symbol as u8))
     }
 
+    /// Whether this decoder adapts CDF rows on symbol reads.
+    #[must_use]
+    #[inline]
+    pub const fn updates_cdf(&self) -> bool {
+        matches!(self.config.cdf_update, CdfUpdateMode::Enabled)
+    }
+
     /// Decodes one symbol of an `L`-entry row the caller owns and keeps
     /// within the § 8.2.6 invariants (spec defaults adapted only by reads),
     /// in the configured update mode. It skips every per-read check in
@@ -1311,6 +1343,16 @@ impl<'a> SymbolDecoder<'a> {
     pub fn read_trusted<const L: usize>(&mut self, cdf: &mut [u16; L]) -> u32 {
         self.read_trusted_len(cdf, self.config.cdf_update == CdfUpdateMode::Enabled)
             .unwrap_or(0)
+    }
+
+    /// [`Self::read_trusted`] with `UPDATE` specialized at compile time.
+    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    pub fn read_trusted_mode<const UPDATE: bool, const L: usize>(
+        &mut self,
+        cdf: &mut [u16; L],
+    ) -> u32 {
+        self.read_trusted_len(cdf, UPDATE).unwrap_or(0)
     }
 
     /// [`Self::read_trusted`] of a row of three to five symbols, from its
@@ -1471,6 +1513,32 @@ impl<'a> SymbolDecoder<'a> {
             return 0;
         }
         self.ensure_buffered(15);
+        if N == 2 {
+            let r8 = self.range_hi >> 24;
+            let p0 = u32::from(cdf[0]);
+            let f = CDF_PROB_SCALE.saturating_sub(p0);
+            let pp = ((f >> EC_PROB_SHIFT) << 4) + PROB_INC_U32[0][0];
+            let split = ((r8 * pp) >> 7) << 19;
+            let symbol_one = self.dif < u64::from(split) << 32;
+            let cur = if symbol_one { 0 } else { split };
+            let prev = if symbol_one { split } else { self.range_hi };
+            #[cfg(feature = "entropy-observation")]
+            if self.observe_entropy {
+                self.observe_cdf::<u16, 2>(cdf, u32::from(symbol_one), cur, prev, update);
+            }
+            self.consume(cur, prev);
+            if update {
+                let state = cdf[1];
+                let rate = trusted_rate::<2>(state);
+                let r = rate & RATE_BITS;
+                let v = p0 as i32;
+                let grown = v + (((CDF_PROB_SCALE as i32) - v) >> r);
+                let shrunk = v - (v >> r);
+                cdf[0] = (if symbol_one { shrunk } else { grown }) as u16;
+                cdf[1] = counted(state, rate);
+            }
+            return u32::from(symbol_one);
+        }
         if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
             return self
                 .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
@@ -1604,8 +1672,14 @@ impl<'a> SymbolDecoder<'a> {
         if update {
             let state = cdf[N - 1];
             let rate = trusted_rate::<N>(state);
-            adapt_lanes::<N>(token, cdf, value, below, rate & RATE_BITS);
-            cdf[N - 1] = counted(state, rate);
+            adapt_lanes::<N>(
+                token,
+                cdf,
+                value,
+                below,
+                rate & RATE_BITS,
+                counted(state, rate),
+            );
         }
         symbol
     }

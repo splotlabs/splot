@@ -47,7 +47,6 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
     let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
     let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
     let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
-    let mut above_buf = [T::default(); MAX_DIP_EDGE_SAMPLES];
     let mut left_buf = [T::default(); MAX_DIP_EDGE_SAMPLES];
     let (above_len, left_len) = (width + (width >> 2), height + (height >> 2));
     let readable = (
@@ -55,19 +54,25 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
         (height + num4_below_left * MI_SIZE).min(left_len),
     );
     let in_frame = workspace.with_intra_block_frame(PlaneId::Y, x, y, block_size, |frame| {
-        let Some((left, top_left)) = gather_dip_edges(
+        let Some((left, top_left, fallback_above)) = gather_dip_edges(
             frame,
             availability,
             readable,
             bit_depth,
-            [&mut above_buf[..above_len], &mut left_buf[..left_len]],
+            &mut left_buf[..left_len],
         ) else {
             return Ok(false);
         };
         let (row, output, stride) = frame.above_row_and_target();
-        let above = match row.get(..readable.0.min(row.len())) {
-            Some(row) if availability.above => row,
-            _ => &above_buf[..above_len],
+        let above_buf;
+        let above = if let Some(fill) = fallback_above {
+            above_buf = [fill; MAX_DIP_EDGE_SAMPLES];
+            &above_buf[..above_len]
+        } else {
+            let Some(row) = row.get(..readable.0.min(row.len())) else {
+                return Ok(false);
+            };
+            row
         };
         predict_intra_dip_rect_into_with(
             backend,
@@ -100,6 +105,7 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
         }
         return Ok(());
     }
+    let mut above_buf = [T::default(); MAX_DIP_EDGE_SAMPLES];
     let (left, above, top_left) = dip_reference_edges(
         workspace,
         x,
@@ -214,18 +220,18 @@ fn dip_reference_edges<'a, T: ReconSample>(
 /// Gathers the § 7.13.2.3 DIP edges of an in-storage block straight from the
 /// frame, the counterpart of [`dip_reference_edges`]: an available left edge
 /// reads its first `readable` samples, clamped at the storage edge, into
-/// `left`, and an available above edge stays in its frame row; an absent edge
-/// takes its fallback value in `above` or `left`. Returns how many `left`
-/// samples hold the edge, whose last repeats past them, and the top-left
-/// sample, or `None` when an edge the availability claims is not stored,
-/// which the checked path reports.
+/// `left`, and an available above edge stays in its frame row; an absent above
+/// edge returns its fill value instead of touching a caller buffer. Returns how
+/// many `left` samples hold the edge, the top-left sample, and the optional
+/// above fill value, or `None` when an edge the availability claims is not
+/// stored, which the checked path reports.
 fn gather_dip_edges<T: ReconSample>(
     frame: &IntraBlockFrame<'_, T>,
     availability: IntraEdgeAvailability,
     (above_readable, left_readable): (usize, usize),
     bit_depth: BitDepth,
-    [above, left]: [&mut [T]; 2],
-) -> Option<(usize, T)> {
+    left: &mut [T],
+) -> Option<(usize, T, Option<T>)> {
     let row = frame.above_row();
     let first_above = if availability.above {
         if above_readable.min(row.len()) == 0 {
@@ -247,15 +253,14 @@ fn gather_dip_edges<T: ReconSample>(
         left.fill(fill);
         (left.len(), None)
     };
-    if !availability.above {
-        above.fill(first_left.unwrap_or_else(|| noneighbour_above::<T>(bit_depth)));
-    }
+    let fallback_above = (!availability.above)
+        .then(|| first_left.unwrap_or_else(|| noneighbour_above::<T>(bit_depth)));
     let top_left = match (first_above, first_left) {
         (Some(_), Some(_)) => frame.top_left()?,
         (Some(first), None) | (None, Some(first)) => first,
         (None, None) => noneighbour_corner::<T>(bit_depth),
     };
-    Some((left_len, top_left))
+    Some((left_len, top_left, fallback_above))
 }
 
 #[derive(Clone, Copy)]

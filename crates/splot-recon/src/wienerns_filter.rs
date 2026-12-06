@@ -427,7 +427,7 @@ fn wiener_ns_filter_luma_block_padded_layout_into<L: LrBackend, T: ReconSample>(
         &scratch.prepared_classes,
         subclasses,
         context.max_sample,
-        context.eight_bit.then_some(&scratch.eight_bit),
+        context.eight_bit.then_some(&mut scratch.eight_bit),
     )
 }
 
@@ -474,12 +474,16 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
         && scratch
             .eight_bit
             .prepare(backend, params.width, params.coeffs_by_class, subclasses)
-        && scratch.eight_bit.stage(
-            backend,
-            |index| padded_row(source.rows, index, padded_width).ok(),
-            params.width,
-            params.height,
-        );
+        && if T::u8_slice(&[]).is_some() {
+            scratch.eight_bit.prepare_streaming(params.width)
+        } else {
+            scratch.eight_bit.stage(
+                backend,
+                |index| padded_row(source.rows, index, padded_width).ok(),
+                params.width,
+                params.height,
+            )
+        };
     if !eight_bit && T::MAX_VALUE > max_sample {
         let mut checked_until = 0;
         for index in 0..padded_rows {
@@ -525,7 +529,7 @@ fn wiener_ns_filter_luma_block_padded_layout_u8_into<L: LrBackend, T: ReconSampl
                 &scratch.prepared_classes,
                 subclasses,
                 context.max_sample,
-                context.eight_bit.then_some(&scratch.eight_bit),
+                context.eight_bit.then_some(&mut scratch.eight_bit),
             )
         };
     }
@@ -614,7 +618,7 @@ fn filter_padded_luma_rows_in_range<L: LrBackend, T: ReconSample>(
     prepared_classes: &[PreparedLumaClass],
     subclasses: LumaSubclassLayout<'_>,
     max_sample: u16,
-    eight_bit: Option<&eight_bit::EightBitLuma>,
+    eight_bit: Option<&mut eight_bit::EightBitLuma>,
 ) -> Result<()> {
     if let Some(output) = T::u16_slice_mut(output) {
         return filter_padded_luma_rows_simd(
@@ -717,7 +721,7 @@ fn filter_padded_luma_rows_simd<'a, L: LrBackend, S, T: LumaSimdSource + 'a, O: 
     prepared_classes: &[PreparedLumaClass],
     subclasses: LumaSubclassLayout<'_>,
     max_sample: u16,
-    eight_bit: Option<&eight_bit::EightBitLuma>,
+    mut eight_bit: Option<&mut eight_bit::EightBitLuma>,
 ) -> Result<()> {
     let padded_width = params.width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
     let mut flat = FlatChunks::new();
@@ -750,70 +754,101 @@ fn filter_padded_luma_rows_simd<'a, L: LrBackend, S, T: LumaSimdSource + 'a, O: 
             first = end;
             continue;
         }
-        let lanes_done = eight_bit.map_or(0, |eight_bit| {
-            eight_bit.filter_cell_rows(
+        let lanes_done = if let Some(eight_bit) = eight_bit.as_deref_mut() {
+            let staged_first = if let Some(u8_window) = T::u8_table(window) {
+                if flat.all_chunks_flat(params.width.div_ceil(32)) {
+                    Some(0)
+                } else {
+                    eight_bit.stage_window(u8_window, first, padded_width)
+                }
+            } else {
+                Some(first)
+            };
+            staged_first.map_or(0, |staged_first| {
+                eight_bit.filter_cell_rows(
+                    backend,
+                    output,
+                    output_stride,
+                    staged_first,
+                    (first, end, rows.start),
+                    params.width,
+                    subclasses,
+                    &flat,
+                )
+            })
+        } else {
+            0
+        };
+        if lanes_done < params.width {
+            filter_padded_luma_remaining_cols(
                 backend,
                 output,
                 output_stride,
+                &source,
                 (first, end, rows.start),
-                params.width,
+                (lanes_done, params.width),
+                prepared_classes,
                 subclasses,
-                &flat,
-            )
-        });
-        let cells_done = filter_luma_cell_groups(
-            backend,
-            output,
-            output_stride,
-            &source,
-            (first, end, rows.start),
-            (lanes_done, params.width),
-            prepared_classes,
-            subclasses,
-            (max_sample, &flat),
-        )?;
-        if cells_done >= params.width {
-            first = end;
-            continue;
+                (max_sample, &flat),
+            )?;
         }
-        for_each_luma_segment(
-            first,
-            params.width,
-            subclasses,
-            |segment_start, len, subclass| {
-                let (segment_start, len) = if segment_start + len <= cells_done {
-                    return Ok(());
-                } else if segment_start < cells_done {
-                    (cells_done, segment_start + len - cells_done)
-                } else {
-                    (segment_start, len)
-                };
-                let class = prepared_classes
-                    .get(subclass)
-                    .ok_or_else(|| luma_segment_error(params.width))?;
-                for r in first..end {
-                    let start = (r - rows.start) * output_stride + segment_start;
-                    let (Some(window), Some(filtered)) = (
-                        source[r - first..].first_chunk::<LUMA_WINDOW_ROWS>(),
-                        output.get_mut(start..start + len),
-                    ) else {
-                        return Err(luma_segment_error(params.width));
-                    };
-                    filter_luma_segment_simd(
-                        backend,
-                        filtered,
-                        window,
-                        segment_start,
-                        class,
-                        max_sample,
-                    );
-                }
-                Ok(())
-            },
-        )?;
         first = end;
     }
     Ok(())
+}
+
+/// Filters the columns not handled by the 8-bit fast path, out of line so its
+/// stack frame stays off the 8-bit loop.
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn filter_padded_luma_remaining_cols<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
+    backend: L,
+    output: &mut [O],
+    output_stride: usize,
+    source: &[&[T]; LUMA_WINDOW_ROWS + 3],
+    (first, end, origin): (usize, usize, usize),
+    (lanes_done, width): (usize, usize),
+    prepared_classes: &[PreparedLumaClass],
+    subclasses: LumaSubclassLayout<'_>,
+    (max_sample, flat): (u16, &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>),
+) -> Result<()> {
+    let cells_done = filter_luma_cell_groups(
+        backend,
+        output,
+        output_stride,
+        source,
+        (first, end, origin),
+        (lanes_done, width),
+        prepared_classes,
+        subclasses,
+        (max_sample, flat),
+    )?;
+    if cells_done >= width {
+        return Ok(());
+    }
+    for_each_luma_segment(first, width, subclasses, |segment_start, len, subclass| {
+        let (segment_start, len) = if segment_start + len <= cells_done {
+            return Ok(());
+        } else if segment_start < cells_done {
+            (cells_done, segment_start + len - cells_done)
+        } else {
+            (segment_start, len)
+        };
+        let class = prepared_classes
+            .get(subclass)
+            .ok_or_else(|| luma_segment_error(width))?;
+        for r in first..end {
+            let start = (r - origin) * output_stride + segment_start;
+            let (Some(window), Some(filtered)) = (
+                source[r - first..].first_chunk::<LUMA_WINDOW_ROWS>(),
+                output.get_mut(start..start + len),
+            ) else {
+                return Err(luma_segment_error(width));
+            };
+            filter_luma_segment_simd(backend, filtered, window, segment_start, class, max_sample);
+        }
+        Ok(())
+    })
 }
 
 /// Filters the rows `first..end` of the 4x4 cell row they share in groups of
@@ -977,6 +1012,9 @@ pub(crate) trait LumaSimdSource: Copy + Default {
     /// Zero-extends 16 samples.
     fn widen16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
 
+    /// Whether every sample in `row` equals `sample` (for `row.len() >= 16`).
+    fn row_holds<S: Simd>(simd: S, row: &[Self], sample: u16) -> bool;
+
     /// The rows as `u16` rows when the samples are `u16`.
     #[cfg(target_arch = "x86_64")]
     fn u16_rows<'a, const ROWS: usize, const REACH: usize>(
@@ -1011,10 +1049,44 @@ pub(crate) trait LumaSimdSource: Copy + Default {
     fn hide(t: Neon, lanes: [int16x8_t; 2], pad: i16x8<Neon>) -> [int16x8_t; 2];
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "constant chunk reach unrolls row flatness check"
+)]
+#[inline(always)]
+fn row_diff<T, const N: usize, V: Copy + core::ops::BitOr<Output = V>>(
+    row: &[T],
+    zero: V,
+    diff: impl Fn(&[T; N]) -> V,
+) -> V {
+    let width = row.len();
+    let lane = |at: usize| {
+        row.get(at..)
+            .and_then(<[T]>::first_chunk::<N>)
+            .map_or(zero, &diff)
+    };
+    let mut acc = lane(width.saturating_sub(N));
+    let mut x = 0;
+    while x + N < width {
+        acc = acc | lane(x);
+        x += N;
+    }
+    acc
+}
+
 impl LumaSimdSource for u16 {
     #[inline]
     fn widen16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S> {
         u16x16::load_array_ref(simd, samples)
+    }
+
+    #[inline(always)]
+    fn row_holds<S: Simd>(simd: S, row: &[Self], sample: u16) -> bool {
+        use fearless_simd::prelude::*;
+        let splat = u16x16::splat(simd, sample);
+        let zero = u16x16::splat(simd, 0);
+        let diff = row_diff::<u16, 16, _>(row, zero, |c| u16x16::load_array_ref(simd, c) ^ splat);
+        !simd.any_true_mask16x16(diff.simd_ne(zero))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1083,6 +1155,24 @@ impl LumaSimdSource for u8 {
             let (low, high) = lanes.widen();
             simd.combine_u16x8(low, high)
         }
+    }
+
+    #[inline(always)]
+    fn row_holds<S: Simd>(simd: S, row: &[Self], sample: u16) -> bool {
+        use fearless_simd::{prelude::*, u8x32};
+        let byte = sample as u8;
+        if row.len() >= 32 {
+            let splat = u8x32::splat(simd, byte);
+            let diff = row_diff::<u8, 32, _>(row, u8x32::splat(simd, 0), |c| {
+                u8x32::load_array_ref(simd, c) ^ splat
+            });
+            return !simd
+                .any_true_mask16x16(diff.bitcast::<u16x16<S>>().simd_ne(u16x16::splat(simd, 0)));
+        }
+        let splat = u8x16::splat(simd, byte);
+        let zero = u8x16::splat(simd, 0);
+        let diff = row_diff::<u8, 16, _>(row, zero, |c| u8x16::load_array_ref(simd, c) ^ splat);
+        !simd.any_true_mask8x16(diff.simd_ne(zero))
     }
 
     #[cfg(target_arch = "x86_64")]

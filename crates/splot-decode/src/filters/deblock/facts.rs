@@ -169,13 +169,22 @@ impl PlaneFacts {
     #[expect(clippy::inline_always, reason = "keeps the rect in registers")]
     #[inline(always)]
     fn paint(&mut self, rect: Rect, width: usize) {
-        match width {
-            1 => self.fill_rect::<1>(rect),
-            2 => self.fill_rect::<2>(rect),
-            4 => self.fill_rect::<4>(rect),
-            8 => self.fill_rect::<8>(rect),
-            16 => self.fill_rect::<16>(rect),
-            width => self.fill_rect_any(rect, width),
+        if width <= 4 {
+            if width == 4 {
+                self.fill_rect::<4>(rect);
+            } else if width == 2 {
+                self.fill_rect::<2>(rect);
+            } else if width == 1 {
+                self.fill_rect::<1>(rect);
+            } else {
+                self.fill_rect_any(rect, width);
+            }
+        } else if width == 8 {
+            self.fill_rect::<8>(rect);
+        } else if width == 16 {
+            self.fill_rect::<16>(rect);
+        } else {
+            self.fill_rect_any(rect, width);
         }
     }
 

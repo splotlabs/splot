@@ -256,6 +256,24 @@ pub(super) static ADJACENT_PAIRS: [(u8, u8); 16] = {
     out
 };
 
+const _: () = {
+    let mut i = 0;
+    while i < 4 {
+        let count = 2usize << i;
+        let mut q = 0;
+        while q < count {
+            assert!(DCT_PAIRS[i][q].0 < DCT_PAIRS[i][q].1);
+            q += 1;
+        }
+        i += 1;
+    }
+    let mut q = 0;
+    while q < 16 {
+        assert!(ADJACENT_PAIRS[q].0 < ADJACENT_PAIRS[q].1);
+        q += 1;
+    }
+};
+
 /// `pshufb` interleaving the `i16` samples `0..4` and `4..8` of a lane, in
 /// order or (`reversed`) from the last.
 const fn interleave(low_reversed: bool, high_reversed: bool) -> [u8; 32] {

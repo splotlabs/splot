@@ -708,7 +708,8 @@ fn kernel_timing_cdf() {
                 let (symbol, cur, prev, value, below) =
                     row_search_lanes::<N>(token, black_box(&cdf[..=N]), black_box(12000), 50000);
                 if update {
-                    adapt_lanes::<N>(token, black_box(&mut out[..=N]), value, below, 4);
+                    let state = out[N - 1];
+                    adapt_lanes::<N>(token, black_box(&mut out[..=N]), value, below, 4, state);
                     black_box(&out);
                 }
                 black_box((symbol, cur, prev));

@@ -281,21 +281,25 @@ impl PreparedWarpPrediction {
                     block_y: (y + local_y) as i32,
                     ..self.params
                 };
+                let sections = width / WARPED_BLOCK_SIZE;
                 let written = match output.get_mut(local_y * stride..) {
-                    Some(target) if section_h == WARPED_BLOCK_SIZE => {
-                        let sections = width / WARPED_BLOCK_SIZE;
-                        eight_bit::put_row(
-                            backend,
-                            reference,
-                            &row,
-                            &self.shear,
-                            sections,
-                            target,
-                            stride,
-                        )
-                    }
+                    Some(target) if section_h == WARPED_BLOCK_SIZE => eight_bit::put_row(
+                        backend,
+                        reference,
+                        &row,
+                        &self.shear,
+                        sections,
+                        target,
+                        stride,
+                    ),
                     _ => 0,
                 };
+                if width == sections * WARPED_BLOCK_SIZE
+                    && sections < 64
+                    && written == (1u64 << sections) - 1
+                {
+                    continue;
+                }
                 for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
                     if section < 64 && written >> section & 1 != 0 {
                         continue;

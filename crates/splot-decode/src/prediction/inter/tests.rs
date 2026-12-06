@@ -576,6 +576,7 @@ fn inter_residual_cctx_pairs_chroma_blocks_and_applies_ddt() {
         super::add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(&mut workspace),
+            &mut crate::bitstream::tile_payload::ResidualScratch::boxed(),
             &residual,
             &residual_blocks,
             &u_quant,
@@ -648,6 +649,7 @@ fn intrabc_residual_keeps_adst_when_inter_ddt_is_enabled() {
         super::add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(&mut workspace),
+            &mut crate::bitstream::tile_payload::ResidualScratch::boxed(),
             &residual,
             &residual_blocks,
             &quant,

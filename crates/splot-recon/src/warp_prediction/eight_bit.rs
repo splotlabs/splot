@@ -319,10 +319,12 @@ mod avx2 {
             phases: [i32; 2],
             round1: u32,
         ) -> [[i32; 8]; 8] {
-            let pairs = horizontal_pairs(t, window, shear, phases[0]);
+            let mut pairs = [_mm256_setzero_si256(); 14];
+            horizontal_pairs(t, window, shear, phases[0], &mut pairs);
+            let mut rows = [_mm256_setzero_si256(); 8];
+            sums(&pairs, shear, phases[1], round1, &mut rows);
             let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
-            sums(&pairs, shear, phases[1], round1)
-                .map(|sum| i32x8::<Avx2>::simd_from(t, _mm256_sra_epi32(sum, shift)).to_array())
+            rows.map(|sum| i32x8::<Avx2>::simd_from(t, _mm256_sra_epi32(sum, shift)).to_array())
         }
     );
 
@@ -387,9 +389,17 @@ mod avx2 {
         ) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
+            let mut pairs = [_mm256_setzero_si256(); 14];
+            let mut rows = [_mm256_setzero_si256(); 8];
             sections(reference, placed, output, |window, phases, target| {
-                let pairs = horizontal_pairs(t, window, shear, phases[0]);
-                let rows = sums(&pairs, shear, phases[1], INTER_ROUND1_NON_COMPOUND);
+                horizontal_pairs(t, window, shear, phases[0], &mut pairs);
+                sums(
+                    &pairs,
+                    shear,
+                    phases[1],
+                    INTER_ROUND1_NON_COMPOUND,
+                    &mut rows,
+                );
                 for (pair, rows) in rows.chunks_exact(2).enumerate() {
                     let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
                         _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[0]),
@@ -427,19 +437,15 @@ mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn filters<const SHARED: bool>(table: &[[u8; 8]; 512], keys: __m256i) -> (__m256i, __m256i) {
-        let rows = _mm256_srli_epi32::<23>(keys);
-        if SHARED {
-            let first = _mm256_extract_epi32::<0>(rows);
-            if first == _mm256_extract_epi32::<7>(rows) {
-                let weights = _mm256_set1_epi64x(i64::from_le_bytes(table[first as usize & 511]));
-                return (weights, weights);
-            }
-        }
-        (
-            rows_u64(table, _mm256_castsi256_si128(rows)),
-            rows_u64(table, _mm256_extracti128_si256::<1>(rows)),
-        )
+    fn shared_vertical_weights(row: [u8; 8]) -> [__m256i; 4] {
+        let bytes = _mm_cvtsi64_si128(i64::from_le_bytes(row));
+        let wide = _mm256_broadcastsi128_si256(_mm_unpacklo_epi8(_mm_setzero_si128(), bytes));
+        [
+            _mm256_shuffle_epi32::<0x00>(wide),
+            _mm256_shuffle_epi32::<0x55>(wide),
+            _mm256_shuffle_epi32::<0xaa>(wide),
+            _mm256_shuffle_epi32::<0xff>(wide),
+        ]
     }
 
     #[inline]
@@ -447,44 +453,20 @@ mod avx2 {
         7 * shear.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS
     }
 
-    /// Adjacent horizontal rows rounded to `InterRound0` and interleaved
-    /// for the vertical tap pairs. Each column keeps the earlier row in
-    /// its low word and the later row in its high word.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn horizontal_pairs(
+    fn horizontal_with(
         t: Avx2,
         window: &Window<'_>,
-        [alpha, beta, ..]: [i32; 4],
-        sx4: i32,
-    ) -> [__m256i; 14] {
-        if shared_shear(alpha) {
-            horizontal::<true>(t, window, alpha, beta, sx4)
-        } else {
-            horizontal::<false>(t, window, alpha, beta, sx4)
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn horizontal<const SHARED: bool>(
-        t: Avx2,
-        window: &Window<'_>,
-        alpha: i32,
-        beta: i32,
-        sx4: i32,
-    ) -> [__m256i; 14] {
+        out: &mut [__m256i; 14],
+        mut next_taps: impl FnMut() -> (__m256i, __m256i),
+    ) {
         let shuffle_a: __m256i = u8x32::load_array(t, SHUFFLE_A).into();
         let shuffle_b: __m256i = u8x32::load_array(t, SHUFFLE_B).into();
         let (scale, bias) = (_mm256_set1_epi16(1 << 13), _mm256_set1_epi32(1 << 15));
-        let step = |shear: i32| shear << (23 - WARPEDDIFF_PREC_BITS);
-        let first = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
-        let mut keys = column_keys(first, step(alpha));
-        let row_step = _mm256_set1_epi32(step(beta));
         let mut source_at = window.column;
         let mut next_row = || {
-            let (taps_a, taps_b) = filters::<SHARED>(&EVEN_ODD, keys);
-            keys = _mm256_add_epi32(keys, row_step);
+            let (taps_a, taps_b) = next_taps();
             let source = window
                 .rows
                 .get(source_at..)
@@ -499,12 +481,104 @@ mod avx2 {
             _mm256_add_epi32(_mm256_madd_epi16(_mm256_hadd_epi16(a, b), scale), bias)
         };
         let mut previous = next_row();
-        core::array::from_fn(|_| {
+        for slot in out {
             let next = next_row();
-            let pair = _mm256_blend_epi16::<0xaa>(_mm256_srli_epi32::<16>(previous), next);
+            *slot = _mm256_blend_epi16::<0xaa>(_mm256_srli_epi32::<16>(previous), next);
             previous = next;
-            pair
-        })
+        }
+    }
+
+    /// Adjacent horizontal rows rounded to `InterRound0` and interleaved
+    /// for the vertical tap pairs. Each column keeps the earlier row in
+    /// its low word and the later row in its high word.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn horizontal_pairs(
+        t: Avx2,
+        window: &Window<'_>,
+        [alpha, beta, ..]: [i32; 4],
+        sx4: i32,
+        out: &mut [__m256i; 14],
+    ) {
+        if alpha == 0 {
+            let mut row_key = key(sx4.wrapping_sub(7 * beta));
+            if beta == 0 {
+                let taps =
+                    _mm256_set1_epi64x(i64::from_le_bytes(EVEN_ODD[(row_key >> 23) as usize]));
+                horizontal_with(t, window, out, || (taps, taps));
+                return;
+            }
+            let step_y = (beta << (23 - WARPEDDIFF_PREC_BITS)) as u32;
+            horizontal_with(t, window, out, || {
+                let taps =
+                    _mm256_set1_epi64x(i64::from_le_bytes(EVEN_ODD[(row_key >> 23) as usize]));
+                row_key = row_key.wrapping_add(step_y);
+                (taps, taps)
+            });
+            return;
+        }
+        if shared_shear(alpha) {
+            horizontal::<true>(t, window, alpha, beta, sx4, out);
+        } else {
+            horizontal::<false>(t, window, alpha, beta, sx4, out);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn horizontal<const SHARED: bool>(
+        t: Avx2,
+        window: &Window<'_>,
+        alpha: i32,
+        beta: i32,
+        sx4: i32,
+        out: &mut [__m256i; 14],
+    ) {
+        let step = |shear: i32| shear << (23 - WARPEDDIFF_PREC_BITS);
+        let step_x = step(alpha);
+        let step_y = step(beta);
+        let first = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
+        let mut keys = column_keys(first, step_x);
+        let row_step = _mm256_set1_epi32(step_y);
+        let mut key0 = first;
+        let span = (7 * step_x) as u32;
+        horizontal_with(t, window, out, || {
+            let cur_keys = keys;
+            keys = _mm256_add_epi32(keys, row_step);
+            if SHARED {
+                let cur0 = key0;
+                key0 = key0.wrapping_add(step_y as u32);
+                let idx = (cur0 >> 23) as usize;
+                if idx == (cur0.wrapping_add(span) >> 23) as usize {
+                    let taps = _mm256_set1_epi64x(i64::from_le_bytes(EVEN_ODD[idx]));
+                    return (taps, taps);
+                }
+            }
+            let rows = _mm256_srli_epi32::<23>(cur_keys);
+            (
+                rows_u64(&EVEN_ODD, _mm256_castsi256_si128(rows)),
+                rows_u64(&EVEN_ODD, _mm256_extracti128_si256::<1>(rows)),
+            )
+        });
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn vertical_with(
+        pairs: &[__m256i; 14],
+        round1: u32,
+        out: &mut [__m256i; 8],
+        mut next_weights: impl FnMut() -> [__m256i; 4],
+    ) {
+        let round = _mm256_set1_epi32(1 << (round1 + 7));
+        for (row, slot) in out.iter_mut().enumerate() {
+            let weights = next_weights();
+            let mut sum = round;
+            for (pair, &weights) in weights.iter().enumerate() {
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs[row + 2 * pair], weights));
+            }
+            *slot = sum;
+        }
     }
 
     /// The vertical-pass sums of the eight output rows of a section, each
@@ -516,11 +590,27 @@ mod avx2 {
         [.., gamma, delta]: [i32; 4],
         sy4: i32,
         round1: u32,
-    ) -> [__m256i; 8] {
+        out: &mut [__m256i; 8],
+    ) {
+        if gamma == 0 {
+            let mut row_key = key(sy4.wrapping_sub(4 * delta));
+            if delta == 0 {
+                let weights = shared_vertical_weights(NATURAL[(row_key >> 23) as usize]);
+                vertical_with(pairs, round1, out, || weights);
+                return;
+            }
+            let step_y = (delta << (23 - WARPEDDIFF_PREC_BITS)) as u32;
+            vertical_with(pairs, round1, out, || {
+                let weights = shared_vertical_weights(NATURAL[(row_key >> 23) as usize]);
+                row_key = row_key.wrapping_add(step_y);
+                weights
+            });
+            return;
+        }
         if shared_shear(gamma) {
-            vertical::<true>(pairs, gamma, delta, sy4, round1)
+            vertical::<true>(pairs, gamma, delta, sy4, round1, out);
         } else {
-            vertical::<false>(pairs, gamma, delta, sy4, round1)
+            vertical::<false>(pairs, gamma, delta, sy4, round1, out);
         }
     }
 
@@ -532,32 +622,42 @@ mod avx2 {
         delta: i32,
         sy4: i32,
         round1: u32,
-    ) -> [__m256i; 8] {
+        out: &mut [__m256i; 8],
+    ) {
         let step = |shear: i32| shear << (23 - WARPEDDIFF_PREC_BITS);
-        let round = _mm256_set1_epi32(1 << (round1 + 7));
+        let step_x = step(gamma);
+        let step_y = step(delta);
         let zero = _mm256_setzero_si256();
         let first = key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma));
-        let mut keys = column_keys(first, step(gamma));
-        let row_step = _mm256_set1_epi32(step(delta));
-        core::array::from_fn(|row| {
-            let (near, far) = filters::<SHARED>(&NATURAL, keys);
+        let mut keys = column_keys(first, step_x);
+        let row_step = _mm256_set1_epi32(step_y);
+        let mut key0 = first;
+        let span = (7 * step_x) as u32;
+        vertical_with(pairs, round1, out, || {
+            let cur_keys = keys;
             keys = _mm256_add_epi32(keys, row_step);
+            if SHARED {
+                let cur0 = key0;
+                key0 = key0.wrapping_add(step_y as u32);
+                let idx = (cur0 >> 23) as usize;
+                if idx == (cur0.wrapping_add(span) >> 23) as usize {
+                    return shared_vertical_weights(NATURAL[idx]);
+                }
+            }
+            let rows = _mm256_srli_epi32::<23>(cur_keys);
+            let near = rows_u64(&NATURAL, _mm256_castsi256_si128(rows));
+            let far = rows_u64(&NATURAL, _mm256_extracti128_si256::<1>(rows));
             let low = _mm256_unpacklo_epi16(near, far);
             let high = _mm256_unpackhi_epi16(near, far);
             let near = _mm256_unpacklo_epi16(low, high);
             let far = _mm256_unpackhi_epi16(low, high);
-            let weights = [
+            [
                 _mm256_unpacklo_epi8(zero, near),
                 _mm256_unpackhi_epi8(zero, near),
                 _mm256_unpacklo_epi8(zero, far),
                 _mm256_unpackhi_epi8(zero, far),
-            ];
-            let mut sum = round;
-            for (pair, &weights) in weights.iter().enumerate() {
-                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs[row + 2 * pair], weights));
-            }
-            sum
-        })
+            ]
+        });
     }
 }
 

@@ -97,3 +97,162 @@ pub(super) fn direction_byte_rows<S: SimdToken>(
         simd.widen_i8x16(lanes).0
     })
 }
+
+/// Copies the unfiltered 8x8 luma interior of a bytes-only segment block into `rows`.
+#[inline(never)]
+pub(super) fn copy_unfiltered_luma_bytes(
+    bytes: &[u8; LUMA_PADDED_BYTES],
+    rows: &mut [u8],
+    stride: usize,
+) -> bool {
+    for row in 0..8 {
+        let start = (row + TAP_REACH) * LUMA_BYTE_STRIDE + TAP_REACH;
+        let (Some(src), Some(dst)) = (
+            bytes.get(start..).and_then(<[u8]>::first_chunk::<8>),
+            rows.get_mut(row * stride..)
+                .and_then(<[u8]>::first_chunk_mut::<8>),
+        ) else {
+            return false;
+        };
+        *dst = (u64::from_ne_bytes(*src) ^ 0x8080_8080_8080_8080).to_ne_bytes();
+    }
+    true
+}
+
+/// The 32-lane kernel of [`luma_segment_with`] alone, for a block of a
+/// bytes-only segment; `false` when the filter does not fit it.
+#[inline(always)]
+pub(super) fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
+    simd: S,
+    quads: Q,
+    bytes: Option<&[u8; LUMA_PADDED_BYTES]>,
+    range: i32,
+    plan: &CdefFilterPlan,
+    out: (&mut [T], usize),
+) -> bool {
+    const STRIDE: usize = LUMA_BYTE_STRIDE;
+    const SPAN8: usize = LUMA_BYTE_SPAN;
+    const AREA8: usize = LUMA_PADDED_BYTES;
+    let (Some(bytes), true) = (bytes, plan.wide8) else {
+        return false;
+    };
+    let filter = &plan.filter;
+    let inputs = (bytes, plan, &LUMA_BYTE_STARTS);
+    macro_rules! run {
+        ($mode:ident) => {
+            cdef_by_families!(
+                filter,
+                cdef_filter_rows_wide8::<S, Q, _, STRIDE, 2, 8, SPAN8, AREA8, $mode>(
+                    simd, quads, inputs, out
+                ),
+                Some(())
+            )
+        };
+    }
+    match plan.mode(range) {
+        CDEF_LINEAR => run!(CDEF_LINEAR),
+        CDEF_CLAMPED => run!(CDEF_CLAMPED),
+        _ => run!(CDEF_GENERAL),
+    }
+    .is_some()
+}
+
+#[inline(never)]
+pub(super) fn cdef_filter_segment_bytes_u8_portable(
+    backend: SimdBackend,
+    segment: &CdefLumaSegment,
+    unit: &CdefUnitFilters,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+    fill_flat: [bool; 3],
+    output: CdefSegmentOutput<'_, u8>,
+) -> bool {
+    splot_core::with_simd!(backend, simd => segment_bytes_u8(
+        simd, Ordered, segment, unit, blocks, fill_flat, output,
+    ))
+}
+
+#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
+#[inline(always)]
+pub(super) fn segment_bytes_u8<S: SimdToken, Q: QuadLanes<S>>(
+    simd: S,
+    quads: Q,
+    segment: &CdefLumaSegment,
+    unit: &CdefUnitFilters,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+    fill_flat: [bool; 3],
+    ((luma_out, luma_stride), mut chroma): CdefSegmentOutput<'_, u8>,
+) -> bool {
+    let chroma_dims = chroma
+        .as_ref()
+        .map(|(_, [(u, us), (v, vs)])| [(u.len(), *us), (v.len(), *vs)]);
+    if !segment_output_fits(luma_out.len(), luma_stride, chroma_dims) {
+        return false;
+    }
+    for (block, filters) in blocks.into_iter().enumerate() {
+        let chroma_block = chroma.as_mut().filter(|_| filters.chroma);
+        if !filters.luma && chroma_block.is_none() {
+            continue;
+        }
+        let (Some(packed), Some([least, greatest])) =
+            (segment.padded_block_bytes(block), segment.range(block))
+        else {
+            return false;
+        };
+        let use_range = filters.luma && unit.luma_active;
+        let luma_flat = use_range && least == greatest;
+        let (y_dir, var) = if !unit.directions || luma_flat {
+            (0, 0)
+        } else {
+            quads.direction(simd, direction_byte_rows(simd, packed))
+        };
+        let [y_plan, uv_plan] = unit.block(y_dir, var);
+        if use_range {
+            let Some(out) = luma_out.get_mut(8 * block..) else {
+                return false;
+            };
+            let written = if luma_flat {
+                !fill_flat[0] || fill_rows(out, luma_stride, 8, least).is_some()
+            } else if y_plan.filter.pri_str == 0 && y_plan.filter.sec_str == 0 {
+                !fill_flat[0] || copy_unfiltered_luma_bytes(packed, out, luma_stride)
+            } else {
+                let range = i32::from(greatest) - i32::from(least);
+                luma_wide8_with(
+                    simd,
+                    quads,
+                    Some(packed),
+                    range,
+                    &y_plan,
+                    (out, luma_stride),
+                )
+            };
+            if !written {
+                return false;
+            }
+        }
+        let Some((pair, planes)) = chroma_block else {
+            continue;
+        };
+        if uv_plan.filter.pri_str == 0 && uv_plan.filter.sec_str == 0 {
+            continue;
+        }
+        let (Some(range), Some(bytes)) = (pair.range(block), pair.padded_block_bytes(block)) else {
+            return false;
+        };
+        let [(u, u_stride), (v, v_stride)] = planes;
+        let (Some(u), Some(v)) = (u.get_mut(4 * block..), v.get_mut(4 * block..)) else {
+            return false;
+        };
+        if !filter_byte_pair(
+            simd,
+            quads,
+            bytes,
+            range,
+            &uv_plan,
+            fill_flat,
+            [(u, *u_stride), (v, *v_stride)],
+        ) {
+            return false;
+        }
+    }
+    true
+}
