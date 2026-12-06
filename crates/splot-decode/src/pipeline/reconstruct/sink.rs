@@ -8,9 +8,9 @@ use crate::block_evidence::{DecodeStage, stages};
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraDcEdges, IntraPredictionScratchBuffer,
-    IntraRectBlockSize, PlaneId, ReconSample, predict_intra_dc_rect_value,
-    predict_intra_ibp_dc_rect_into_with,
+    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraDcEdges, IntraPredictionBuffer,
+    IntraPredictionScratchBuffer, IntraRectBlockSize, PlaneId, ReconSample,
+    predict_intra_dc_rect_value, predict_intra_ibp_dc_rect_into_with,
 };
 #[cfg(test)]
 use splot_recon::{
@@ -306,7 +306,7 @@ pub(super) fn build_mrl_luma_prediction<T: ReconSample>(
         bool,
         &mut [T],
     ) -> core::result::Result<(), GeneralIntraResidualError>,
-) -> core::result::Result<Vec<T>, GeneralIntraResidualError> {
+) -> core::result::Result<IntraPredictionBuffer<T>, GeneralIntraResidualError> {
     let mut prediction = workspace.take_intra_prediction_buffer(
         IntraPredictionScratchBuffer::Primary,
         PlaneId::Y,
@@ -335,7 +335,7 @@ pub(crate) fn write_intra_prediction_block<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
-    prediction: Vec<T>,
+    prediction: IntraPredictionBuffer<T>,
     plane_id: PlaneId,
     x: usize,
     y: usize,

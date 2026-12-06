@@ -41,7 +41,7 @@ pub(crate) struct GeneralIntraReconScratch<T: ReconSample> {
 impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
     fn default() -> Self {
         Self {
-            intra_prediction: IntraPredictionScratch::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
+            intra_prediction: IntraPredictionScratch::with_capacity(64 * 64),
             cfl_luma_ac: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             cfl_prediction: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             mhccp_chroma: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),

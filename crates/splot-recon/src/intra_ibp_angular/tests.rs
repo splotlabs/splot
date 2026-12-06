@@ -24,10 +24,10 @@ fn ibp_blend_fires_matches_avm_enabled_set() {
     for p in [
         39u16, 45, 51, 61, 67, 73, 84, 186, 197, 203, 209, 219, 225, 231,
     ] {
-        assert!(ibp_blend_fires(p), "p_angle {p} should fire IBP");
+        assert!(ibp_dr_blend_fires(p), "p_angle {p} should fire IBP");
     }
     for p in [0u16, 90, 135, 180, 270] {
-        assert!(!ibp_blend_fires(p), "p_angle {p} must not fire IBP");
+        assert!(!ibp_dr_blend_fires(p), "p_angle {p} must not fire IBP");
     }
 }
 
@@ -74,7 +74,7 @@ fn ibp_blend_asymmetric_primary_second_is_order_sensitive() {
 #[test]
 fn ibp_disabled_mode_is_no_op() {
     assert!(
-        !ibp_blend_fires(88),
+        !ibp_dr_blend_fires(88),
         "angle 88 -> mode_index 0 -> is_ibp_enabled[0]=false"
     );
     let size = rect(4, 4);
@@ -100,7 +100,7 @@ fn ibp_blend_rejects_undersized_buffers() {
 /// samples.
 #[test]
 fn ibp_u16_lane_blend_matches_the_scalar_blend() {
-    for p_angle in (0..ZONE_3_INDEX_BASE).filter(|&p| ibp_blend_fires(p)) {
+    for p_angle in (0..ZONE_3_INDEX_BASE).filter(|&p| ibp_dr_blend_fires(p)) {
         let [weights, transposed] =
             ibp_weight_table(enabled_weight_angle(p_angle).unwrap()).unwrap();
         assert!(weights.iter().flatten().all(|&s| s <= 1 << DIV_LUT_BITS));

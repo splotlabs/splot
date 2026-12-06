@@ -408,7 +408,10 @@ impl ResidualPlanePlan {
                 } else {
                     (neighbours.num_below_left(), neighbours.num_above_right())
                 };
-                if apply_ibp && luma_context.angle_delta_y() % 2 == 0 {
+                if apply_ibp
+                    && luma_context.angle_delta_y() % 2 == 0
+                    && splot_recon::ibp_dr_blend_fires(p_angle)
+                {
                     let secondary_filter = crate::prediction::intra_edge::unit_edge_filter(
                         intra_edge,
                         workspace,

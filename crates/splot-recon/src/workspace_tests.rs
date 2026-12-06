@@ -186,13 +186,23 @@ fn intra_prediction_scratch_is_task_local_and_reusable() {
         .take_buffer(IntraPredictionScratchBuffer::Primary, PlaneId::Y, 64)
         .unwrap();
     assert_ne!(second_buffer.as_ptr(), first_pointer);
-    assert_eq!(second_buffer, vec![0; 64]);
+    assert_eq!(&*second_buffer, &[0; 64][..]);
 
     let first_buffer = first
         .take_buffer(IntraPredictionScratchBuffer::Primary, PlaneId::Y, 16)
         .unwrap();
     assert_eq!(first_buffer.as_ptr(), first_pointer);
-    assert_eq!(first_buffer, vec![7; 16], "the stale samples stay");
+    assert_eq!(&*first_buffer, &[7; 16][..], "the stale samples stay");
+    first.recycle_buffer(IntraPredictionScratchBuffer::Primary, first_buffer);
+    let grown_buffer = first
+        .take_buffer(IntraPredictionScratchBuffer::Primary, PlaneId::Y, 64)
+        .unwrap();
+    assert_eq!(grown_buffer.as_ptr(), first_pointer);
+    assert_eq!(
+        &*grown_buffer,
+        &[7; 64][..],
+        "high-water backing avoids re-zeroing on size growth"
+    );
 }
 
 #[test]

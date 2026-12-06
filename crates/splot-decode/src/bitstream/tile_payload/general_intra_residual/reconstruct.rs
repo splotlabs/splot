@@ -140,13 +140,16 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into<T:
     dpcm: Option<DpcmDirection>,
     bit_depth: BitDepth,
 ) -> Result<(), GeneralIntraResidualError> {
-    crate::test_support::with_auto_backend!(backend => {
+    let prev_len = out.len();
+    let saved_tail = (prev_len > prediction.len()).then(|| out[prediction.len()..].to_vec());
+    out.resize(prediction.len(), T::default());
+    let result = crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_coeff_block_rect_with_prediction_into_with(
             backend,
             splot_recon::KernelSelection::default(),
             block,
             prediction,
-            out,
+            out.as_mut_slice(),
             qindex,
             plane_id,
             log2_width,
@@ -158,7 +161,14 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into<T:
             #[cfg(feature = "block-evidence")]
             None,
         )
-    })
+    });
+    if result.is_err() {
+        out.truncate(prev_len);
+        if let Some(tail) = saved_tail {
+            out.extend_from_slice(&tail);
+        }
+    }
+    result
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -169,7 +179,7 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
     kernels: splot_recon::KernelSelection,
     block: CoeffBlock<'_>,
     prediction: &[T],
-    out: &mut Vec<T>,
+    out: &mut [T],
     qindex: u32,
     plane_id: PlaneId,
     log2_width: u32,

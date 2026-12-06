@@ -39,8 +39,10 @@ const IS_IBP_ENABLED: [bool; 16] = [
     false, true,
 ];
 
-#[cfg(test)]
-fn ibp_blend_fires(p_angle: u16) -> bool {
+/// Returns whether the AV2 §7.13.2.9 IBP angular blend modifies samples at `p_angle`.
+#[inline]
+#[must_use]
+pub fn ibp_dr_blend_fires(p_angle: u16) -> bool {
     enabled_weight_angle(p_angle).is_some()
 }
 

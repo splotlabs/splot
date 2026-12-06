@@ -2002,7 +2002,7 @@ fn reconstruct_general_intra_block_rect_with_prediction_core<T: ReconSample>(
     kernels: splot_recon::KernelSelection,
     block: CoeffBlock<'_>,
     prediction: &[T],
-    out: &mut Vec<T>,
+    out: &mut [T],
     qindex: u32,
     plane_id: PlaneId,
     log2_width: u32,
@@ -2035,7 +2035,12 @@ fn reconstruct_general_intra_block_rect_with_prediction_core<T: ReconSample>(
             actual: block.dense_len(),
         });
     }
-    out.resize(setup.samples, T::default());
+    if out.len() != setup.samples {
+        return Err(GeneralIntraResidualError::PredictionLength {
+            expected: setup.samples,
+            actual: out.len(),
+        });
+    }
     with_residual_scratch(|scratch| {
         let residual = reconstruct::intra_residual(
             backend, kernels, block, &setup, secondary, scratch, false,

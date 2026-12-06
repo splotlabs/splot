@@ -120,6 +120,30 @@ pub enum IntraPredictionScratchBuffer {
     Secondary,
 }
 
+/// One checked-out reusable intra-prediction buffer whose backing storage never
+/// shrinks, avoiding repeated zero-fills across varying block sizes.
+#[derive(Debug, Eq, PartialEq)]
+pub struct IntraPredictionBuffer<T: ReconSample> {
+    buf: Vec<T>,
+    len: usize,
+}
+
+impl<T: ReconSample> core::ops::Deref for IntraPredictionBuffer<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.buf[..self.len]
+    }
+}
+
+impl<T: ReconSample> core::ops::DerefMut for IntraPredictionBuffer<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf[..self.len]
+    }
+}
+
 /// Two reusable prediction buffers owned by one reconstruction task.
 ///
 /// A workspace keeps one instance for the existing ordered reconstruction API.
@@ -158,7 +182,7 @@ impl<T: ReconSample> IntraPredictionScratch<T> {
         slot: IntraPredictionScratchBuffer,
         plane: PlaneId,
         sample_count: usize,
-    ) -> Result<Vec<T>> {
+    ) -> Result<IntraPredictionBuffer<T>> {
         if sample_count > MAX_INTRA_PREDICTION_SAMPLES {
             return Err(ReconError::WorkspaceIntraPredictionScratchTooLarge {
                 sample_count,
@@ -166,21 +190,30 @@ impl<T: ReconSample> IntraPredictionScratch<T> {
             });
         }
         let mut buffer = mem::take(self.buffer_mut(slot));
-        if buffer.capacity() < sample_count {
-            buffer
-                .try_reserve_exact(sample_count - buffer.len())
-                .map_err(|_| ReconError::WorkspaceAllocationFailed {
-                    plane,
-                    context: "intra prediction scratch",
-                })?;
+        if buffer.len() < sample_count {
+            if buffer.capacity() < sample_count {
+                buffer
+                    .try_reserve_exact(sample_count - buffer.len())
+                    .map_err(|_| ReconError::WorkspaceAllocationFailed {
+                        plane,
+                        context: "intra prediction scratch",
+                    })?;
+            }
+            buffer.resize(sample_count, T::default());
         }
-        buffer.resize(sample_count, T::default());
-        Ok(buffer)
+        Ok(IntraPredictionBuffer {
+            buf: buffer,
+            len: sample_count,
+        })
     }
 
     /// Returns a prediction buffer to this scratch owner for reuse.
-    pub fn recycle_buffer(&mut self, slot: IntraPredictionScratchBuffer, buffer: Vec<T>) {
-        *self.buffer_mut(slot) = buffer;
+    pub fn recycle_buffer(
+        &mut self,
+        slot: IntraPredictionScratchBuffer,
+        buffer: IntraPredictionBuffer<T>,
+    ) {
+        *self.buffer_mut(slot) = buffer.buf;
     }
 
     fn buffer_mut(&mut self, slot: IntraPredictionScratchBuffer) -> &mut Vec<T> {
@@ -1311,7 +1344,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         slot: IntraPredictionScratchBuffer,
         plane: PlaneId,
         sample_count: usize,
-    ) -> Result<Vec<T>> {
+    ) -> Result<IntraPredictionBuffer<T>> {
         self.intra_prediction_scratch
             .take_buffer(slot, plane, sample_count)
     }
@@ -1320,7 +1353,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     pub fn recycle_intra_prediction_buffer(
         &mut self,
         slot: IntraPredictionScratchBuffer,
-        buffer: Vec<T>,
+        buffer: IntraPredictionBuffer<T>,
     ) {
         self.intra_prediction_scratch.recycle_buffer(slot, buffer);
     }

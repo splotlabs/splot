@@ -175,7 +175,7 @@ pub use intra_directional_angle::{
     predict_intra_middle_directional_angle_rect_into_with,
 };
 pub use intra_edge_filter::apply_intra_edge_filter_with;
-pub use intra_ibp_angular::apply_ibp_dr_blend_rect_with;
+pub use intra_ibp_angular::{apply_ibp_dr_blend_rect_with, ibp_dr_blend_fires};
 pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
     IntraSmoothEdge, IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode,
@@ -265,8 +265,8 @@ pub use wienerns_filter::{
 pub use workspace::{
     CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameRectRowsMut,
     CurrentFrameSurface, CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame,
-    IntraPredictionScratch, IntraPredictionScratchBuffer, OwnedFrameRect, OwnedFrameRectRows,
-    WorkspaceRectRows, wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
+    IntraPredictionBuffer, IntraPredictionScratch, IntraPredictionScratchBuffer, OwnedFrameRect,
+    OwnedFrameRectRows, WorkspaceRectRows, wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,

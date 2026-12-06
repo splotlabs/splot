@@ -91,13 +91,12 @@ impl<const R: usize> FlatChunks<R> {
         }
         self.first = first_u32;
         self.mask = 0;
-        let full = (width / CHUNK).min(MAX_CHUNKS);
-        for chunk in 0..full {
-            self.update_chunk(backend, window, first_u32, chunk, CHUNK + 2 * R);
-        }
-        if full < MAX_CHUNKS && !width.is_multiple_of(CHUNK) && width % CHUNK + 2 * R >= LANES {
-            self.update_chunk(backend, window, first_u32, full, width % CHUNK + 2 * R);
-        }
+        backend.run(FlatUpdateOp {
+            flat: self,
+            window,
+            first: first_u32,
+            width,
+        });
     }
 
     #[expect(
@@ -105,9 +104,9 @@ impl<const R: usize> FlatChunks<R> {
         reason = "a constant reach unrolls the row check"
     )]
     #[inline(always)]
-    fn update_chunk<L: LrBackend, T: LumaSimdSource>(
+    fn update_chunk<S: Simd, T: LumaSimdSource>(
         &mut self,
-        backend: L,
+        simd: S,
         window: &[&[T]],
         first: u32,
         chunk: usize,
@@ -118,8 +117,8 @@ impl<const R: usize> FlatChunks<R> {
         }
         let known = self.flat_until[chunk].saturating_sub(first) as usize;
         self.flat_until[chunk] = 0;
-        match flat_value(
-            backend,
+        match flat_value_lanes(
+            simd,
             window,
             CHUNK * chunk,
             reach,
@@ -221,29 +220,32 @@ impl<T: LumaSimdSource> LumaFlatGroup<'_, '_, '_, T> {
     }
 }
 
-struct FlatValueOp<'a, T> {
+struct FlatUpdateOp<'f, 'a, T, const R: usize> {
+    flat: &'f mut FlatChunks<R>,
     window: &'a [&'a [T]],
-    start: usize,
+    first: u32,
     width: usize,
-    known: usize,
-    value: u16,
 }
 
-impl<T: LumaSimdSource> LrSimdOp<core::result::Result<u16, usize>> for FlatValueOp<'_, T> {
-    #[expect(
-        clippy::inline_always,
-        reason = "a constant width unrolls the row check"
-    )]
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> core::result::Result<u16, usize> {
-        flat_value_lanes(
-            simd,
-            self.window,
-            self.start,
-            self.width,
-            self.known,
-            self.value,
-        )
+impl<T: LumaSimdSource, const R: usize> LrSimdOp<()> for FlatUpdateOp<'_, '_, T, R> {
+    fn run<S: Simd>(self, simd: S) {
+        let full = (self.width / CHUNK).min(MAX_CHUNKS);
+        for chunk in 0..full {
+            self.flat
+                .update_chunk(simd, self.window, self.first, chunk, CHUNK + 2 * R);
+        }
+        if full < MAX_CHUNKS
+            && !self.width.is_multiple_of(CHUNK)
+            && self.width % CHUNK + 2 * R >= LANES
+        {
+            self.flat.update_chunk(
+                simd,
+                self.window,
+                self.first,
+                full,
+                self.width % CHUNK + 2 * R,
+            );
+        }
     }
 }
 
@@ -251,28 +253,6 @@ impl<T: LumaSimdSource> LrSimdOp<core::result::Result<u16, usize>> for FlatValue
 /// hold, given that the first `known` rows hold `value`; otherwise the
 /// window row that every window holding it shows two values in. Rows go
 /// bottom up, so that row stays in the next windows longest.
-#[expect(
-    clippy::inline_always,
-    reason = "a constant width unrolls the row check"
-)]
-#[inline(always)]
-fn flat_value<L: LrBackend, T: LumaSimdSource>(
-    backend: L,
-    window: &[&[T]],
-    start: usize,
-    width: usize,
-    known: usize,
-    value: u16,
-) -> core::result::Result<u16, usize> {
-    backend.run(FlatValueOp {
-        window,
-        start,
-        width,
-        known,
-        value,
-    })
-}
-
 #[expect(
     clippy::inline_always,
     reason = "a constant width unrolls the row check"
