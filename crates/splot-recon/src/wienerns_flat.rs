@@ -85,7 +85,14 @@ impl<const R: usize> FlatChunks<R> {
         first: usize,
         width: usize,
     ) {
-        let first_u32 = first as u32;
+        let Some(first_u32) = first
+            .checked_add(window.len())
+            .and_then(|end| u32::try_from(end).ok())
+            .map(|_| first as u32)
+        else {
+            *self = Self::new();
+            return;
+        };
         if first_u32 < self.first {
             *self = Self::new();
         }
@@ -439,5 +446,13 @@ mod tests {
         flat.update(test_backend(), &window(&source), 0, 64);
         assert_eq!(flat.split(0, 40), (0, Some((5, 32))));
         assert_eq!(flat.split(32, 40), (32, Some((5, 40))));
+    }
+
+    #[test]
+    fn high_row_index_above_u32_skips_flat_cache_without_panicking() {
+        let samples = vec![vec![5u16; 32 + 2 * R]; 12];
+        let mut flat = FlatChunks::<R>::new();
+        flat.update(test_backend(), &window(&samples), u32::MAX as usize, 32);
+        assert!(!flat.any());
     }
 }
