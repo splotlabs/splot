@@ -102,51 +102,6 @@ impl From<PlaneRect> for ErrorRect {
     }
 }
 
-/// Compact `u32`-backed full-width row band (`x == 0`) carried in [`ReconError`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ErrorBand {
-    y: u32,
-    width: u32,
-    height: u32,
-}
-
-impl ErrorBand {
-    /// Converts a full-width band [`PlaneRect`], saturating coordinates above `u32::MAX`.
-    pub const fn from_rect(rect: PlaneRect) -> Self {
-        Self {
-            y: sat_u32(rect.y()),
-            width: sat_u32(rect.width()),
-            height: sat_u32(rect.height()),
-        }
-    }
-
-    /// Returns the x origin in samples (`0` for a full-width row band).
-    pub const fn x(self) -> u32 {
-        0
-    }
-
-    /// Returns the y origin in samples.
-    pub const fn y(self) -> u32 {
-        self.y
-    }
-
-    /// Returns width in samples.
-    pub const fn width(self) -> u32 {
-        self.width
-    }
-
-    /// Returns height in samples.
-    pub const fn height(self) -> u32 {
-        self.height
-    }
-}
-
-impl From<PlaneRect> for ErrorBand {
-    fn from(rect: PlaneRect) -> Self {
-        Self::from_rect(rect)
-    }
-}
-
 /// Errors reported while constructing decoded frame and plane model values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 #[non_exhaustive]
@@ -341,7 +296,7 @@ pub enum ReconError {
         /// Plane whose row-band bounds were checked.
         plane: PlaneId,
         /// Exclusive row band assigned to the surface.
-        band: ErrorBand,
+        band: ErrorRect,
         /// Rectangle that crossed `band`.
         rect: ErrorRect,
     },

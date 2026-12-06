@@ -12,21 +12,14 @@ use crate::error::{
 };
 use crate::span::{BitOffset, ByteOffset};
 
-#[inline]
+#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+#[inline(always)]
 pub(crate) fn try_be_u64(data: &[u8], byte_index: usize) -> Option<u64> {
-    let bytes = data.get(byte_index..)?.first_chunk::<8>()?;
-    Some(u64::from_be_bytes(*bytes))
-}
-
-#[cold]
-#[inline(never)]
-fn be_window_tail(data: &[u8], byte_index: usize) -> u64 {
-    let mut window = 0u64;
-    let tail = data.get(byte_index..).unwrap_or_default();
-    for (offset, &byte) in tail.iter().take(8).enumerate() {
-        window |= u64::from(byte) << (56 - offset * 8);
-    }
-    window
+    let bytes = byte_index
+        .checked_add(8)
+        .and_then(|end| data.get(byte_index..end))?;
+    let bytes = <[u8; 8]>::try_from(bytes).ok()?;
+    Some(u64::from_be_bytes(bytes))
 }
 
 /// Returns the eight bytes at `byte_index` as a big-endian window, reading
@@ -34,7 +27,15 @@ fn be_window_tail(data: &[u8], byte_index: usize) -> u64 {
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
-    try_be_u64(data, byte_index).unwrap_or_else(|| be_window_tail(data, byte_index))
+    if let Some(window) = try_be_u64(data, byte_index) {
+        return window;
+    }
+    let mut window = 0u64;
+    let tail = data.get(byte_index..).unwrap_or_default();
+    for (offset, &byte) in tail.iter().take(8).enumerate() {
+        window |= u64::from(byte) << (56 - offset * 8);
+    }
+    window
 }
 
 /// Reads fixed-width bit fields MSB-first, matching the AV2 `f(n)` descriptor.

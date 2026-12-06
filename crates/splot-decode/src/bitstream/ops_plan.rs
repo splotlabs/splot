@@ -268,9 +268,9 @@ impl OperatingPointTracker {
             .unavailable_reason
             .unwrap_or("requested operating point is unavailable")
             .to_owned();
-        DecodeError::malformed_source(DecodeSourceIssue::frame_unit_conformance(
-            offset, None, "6.10.1", message,
-        ))
+        DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::frame_unit_conformance(offset, None, "6.10.1", message),
+        }
     }
 
     pub(crate) fn resolved_entries(&self) -> &[(ExtendedLayerId, [u8; 8])] {
@@ -282,24 +282,24 @@ impl OperatingPointTracker {
     pub(crate) fn apply_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let ops = parse_operating_point_set(&mut reader, envelope.header.extended_layer_id)
-            .map_err(|error| {
-                DecodeError::malformed_source(DecodeSourceIssue::obu_payload_parse(
+            .map_err(|error| DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::obu_payload_parse(
                     envelope.offset,
                     "5.10",
                     format!("failed to parse operating point set: {error}"),
-                ))
+                ),
             })?;
         finish_obu_payload(
             &mut reader,
             envelope.payload,
             envelope.header.obu_type.is_extensible_obu(),
         )
-        .map_err(|error| {
-            DecodeError::malformed_source(DecodeSourceIssue::obu_payload_parse(
+        .map_err(|error| DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::obu_payload_parse(
                 envelope.offset,
                 "5.10",
                 format!("operating point set payload tail invalid: {error}"),
-            ))
+            ),
         })?;
         validate_ops_semantics(&ops, envelope.offset)?;
 
@@ -362,8 +362,8 @@ impl OperatingPointTracker {
 
 pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset) -> Result<()> {
     if ops.has_nonzero_local_reserved_bits() {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::sequence_header_conformance(
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_conformance(
                 offset,
                 "6.10.2",
                 format!(
@@ -371,11 +371,11 @@ pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset
                     ops.xlayer_id.get()
                 ),
             ),
-        ));
+        });
     }
     if ops.has_reserved_mlayer_info_idc() {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::sequence_header_conformance(
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_conformance(
                 offset,
                 "6.10.2",
                 format!(
@@ -383,7 +383,7 @@ pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset
                     ops.ops_id
                 ),
             ),
-        ));
+        });
     }
     for payload in &ops.payloads {
         validate_ops_payload(ops, payload, offset)?;
@@ -397,8 +397,8 @@ fn validate_ops_payload(
     offset: ByteOffset,
 ) -> Result<()> {
     if payload.has_size_mismatch() {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::sequence_header_conformance(
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_conformance(
                 offset,
                 "6.10.2",
                 format!(
@@ -409,14 +409,14 @@ fn validate_ops_payload(
                     payload.computed_size_bytes
                 ),
             ),
-        ));
+        });
     }
     for entry in &payload.xlayer_entries {
         if let Some(ptl) = &entry.ptl_info
             && ptl.reserved_2bits != 0
         {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::sequence_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::sequence_header_conformance(
                     offset,
                     "6.10.4",
                     format!(
@@ -426,7 +426,7 @@ fn validate_ops_payload(
                         entry.xlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         if let OpsMlayerSource::Inherited {
             embedded_ops_id,
@@ -435,8 +435,8 @@ fn validate_ops_payload(
             && embedded_ops_id == ops.ops_id
             && (embedded_op_index >= ops.ops_cnt || embedded_op_index >= payload.index)
         {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::sequence_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::sequence_header_conformance(
                     offset,
                     "6.10.2",
                     format!(
@@ -444,7 +444,7 @@ fn validate_ops_payload(
                         ops.ops_id, payload.index, embedded_op_index
                     ),
                 ),
-            ));
+            });
         }
     }
     Ok(())

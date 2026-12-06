@@ -175,7 +175,7 @@ fn rejects_invalid_context_inputs_before_table_use() {
             .unwrap_err(),
         TileCdfError::selector_out_of_range(
             TileCdfArray::DoSplit,
-            "plane_start",
+            super::super::CdfSelectorAxis::PlaneStart,
             2,
             DO_SPLIT_PLANE_CONTEXTS,
         )

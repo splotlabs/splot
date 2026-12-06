@@ -30,11 +30,9 @@ fn assert_tile_payload_error(error: &crate::DecodeError, offset: ByteOffset) {
 fn assert_invalid_tile_traversal(error: &crate::DecodeError) {
     assert!(matches!(
         error,
-        crate::DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidInterTileTraversalState
-            )
+        crate::DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidInterTileTraversalState,
+        }
     ));
 }
 

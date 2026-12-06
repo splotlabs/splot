@@ -476,6 +476,29 @@ fearless_simd::kernel!(
     }
 );
 
+/// Identifies a caller buffer in [`KernelError::BufferLength`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum KernelBuffer {
+    Residual,
+    Coeffs,
+    Levels,
+    Dequant,
+    SecondaryTransformCoefficients,
+}
+
+impl core::fmt::Display for KernelBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Residual => "residual",
+            Self::Coeffs => "coeffs",
+            Self::Levels => "levels",
+            Self::Dequant => "dequant",
+            Self::SecondaryTransformCoefficients => "secondary transform coefficients",
+        })
+    }
+}
+
 /// An invalid kernel argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum KernelError {
@@ -483,9 +506,9 @@ pub(crate) enum KernelError {
     #[error("invalid kernel block size {width}x{height}")]
     InvalidBlockDims {
         /// Requested width in samples.
-        width: usize,
+        width: u32,
         /// Requested height in samples.
-        height: usize,
+        height: u32,
     },
     /// The transform shape is not one of the AV2 `TX_SIZES_ALL` shapes.
     #[error("invalid transform shape log2 {log2_width}x{log2_height}")]
@@ -499,7 +522,7 @@ pub(crate) enum KernelError {
     #[error("{buffer} holds {actual} values, expected {expected}")]
     BufferLength {
         /// The buffer name.
-        buffer: &'static str,
+        buffer: KernelBuffer,
         /// The required length.
         expected: u32,
         /// The supplied length.
@@ -529,7 +552,8 @@ pub(crate) enum KernelError {
 }
 
 impl KernelError {
-    pub(crate) fn buffer_length(buffer: &'static str, expected: usize, actual: usize) -> Self {
+    #[cold]
+    pub(crate) fn buffer_length(buffer: KernelBuffer, expected: usize, actual: usize) -> Self {
         Self::BufferLength {
             buffer,
             expected: u32::try_from(expected).unwrap_or(u32::MAX),
@@ -563,7 +587,10 @@ impl BlockDims {
         if valid(width) && valid(height) {
             Ok(Self { width, height })
         } else {
-            Err(KernelError::InvalidBlockDims { width, height })
+            Err(KernelError::InvalidBlockDims {
+                width: u32::try_from(width).unwrap_or(u32::MAX),
+                height: u32::try_from(height).unwrap_or(u32::MAX),
+            })
         }
     }
 

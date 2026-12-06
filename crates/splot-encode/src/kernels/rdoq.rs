@@ -31,7 +31,7 @@ use splot_decode::encoder_syntax::{
 };
 use splot_recon::{BitDepth, dequant_coefficient, qm_weighted_quantizer};
 
-use super::{EncoderKernels, KernelError, Quantizer};
+use super::{EncoderKernels, KernelBuffer, KernelError, Quantizer};
 
 /// One bit in the rate unit (1/256 bit).
 pub(crate) const BIT: u32 = 256;
@@ -305,7 +305,11 @@ fn rdoq_in<R: CoeffRates + ?Sized>(
     let scan = type_scan(width, height, block.tx_type).map_err(|_| shape_error(block))?;
     let n = width * height;
     if coeffs.len() != n {
-        return Err(KernelError::buffer_length("coeffs", n, coeffs.len()));
+        return Err(KernelError::buffer_length(
+            KernelBuffer::Coeffs,
+            n,
+            coeffs.len(),
+        ));
     }
     let quantizer = block.quantizer(128)?;
     let nonzero = kernels.quantize(&quantizer, coeffs, levels, dequant)?;

@@ -25,7 +25,7 @@ pub(super) fn decode_tile_boundary_error(
     offset: ByteOffset,
 ) -> DecodeError {
     match error {
-        FrameCandidateTileBoundaryError::Limit(source) => DecodeError::from(source),
+        FrameCandidateTileBoundaryError::Limit(source) => DecodeError::Limit { source },
         FrameCandidateTileBoundaryError::Malformed(malformed) => unsupported(
             malformed_tile_boundary_reason(malformed),
             None,
@@ -147,9 +147,7 @@ pub(crate) fn malformed_tile_payload(
     spec_section: &'static str,
     error: impl core::fmt::Display,
 ) -> DecodeError {
-    DecodeError::malformed_source(DecodeSourceIssue::tile_payload(
-        byte_offset,
-        spec_section,
-        error.to_string(),
-    ))
+    DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::tile_payload(byte_offset, spec_section, error.to_string()),
+    }
 }

@@ -13,9 +13,13 @@
 /// Resolves the active host SIMD backend for callers that do not pass one explicitly.
 #[inline]
 pub(crate) fn auto_backend() -> Option<splot_core::simd::SimdBackend> {
-    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .ok()
-        .map(splot_core::simd::ResolvedBackend::backend)
+    static BACKEND: std::sync::OnceLock<Option<splot_core::simd::SimdBackend>> =
+        std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+            .ok()
+            .map(splot_core::simd::ResolvedBackend::backend)
+    })
 }
 
 #[cfg(test)]
@@ -137,7 +141,7 @@ pub use dequant_process::{
     dequant_coefficient, dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
     quantization_matrix_weight,
 };
-pub use error::{ErrorBand, ErrorRect, ErrorSize, ReconError, Result};
+pub use error::{ErrorRect, ErrorSize, ReconError, Result};
 pub use film_grain::{apply_film_grain, apply_film_grain_into_with};
 pub use format::{BitDepth, PixelFormat, PlaneId, ReconSample};
 pub use frame::{

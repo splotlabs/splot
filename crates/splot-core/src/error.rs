@@ -206,7 +206,7 @@ pub enum SymbolCdfErrorKind {
     #[error("CDF length {len} is not supported; expected 3..=9")]
     UnsupportedLength {
         /// Actual row length.
-        len: u16,
+        len: usize,
     },
     /// A cumulative probability entry is outside the supported AV2 coding range.
     #[error("CDF cumulative entry {index} has value {value}, expected 1..=32767")]

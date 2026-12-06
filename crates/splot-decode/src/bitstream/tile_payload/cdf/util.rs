@@ -7,21 +7,26 @@ use splot_core::symbol::CDF_COUNT_SHIFT;
 
 use super::layout::{RowLenBounds, rows_of_len, rows_of_len_mut};
 use super::{
-    CDF_PROB_SCALE, DO_SPLIT_PLANE_CONTEXTS, DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS, TileCdfArray,
-    TileCdfError,
+    CDF_PROB_SCALE, CdfSelectorAxis, DO_SPLIT_PLANE_CONTEXTS, DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS,
+    TileCdfArray, TileCdfError,
 };
 
 pub(crate) fn checked_plane(
     array: TileCdfArray,
     plane_start: usize,
 ) -> Result<usize, TileCdfError> {
-    checked_context(array, "plane_start", plane_start, DO_SPLIT_PLANE_CONTEXTS)
+    checked_context(
+        array,
+        CdfSelectorAxis::PlaneStart,
+        plane_start,
+        DO_SPLIT_PLANE_CONTEXTS,
+    )
 }
 
 pub(crate) fn checked_square_split_plane(plane_start: usize) -> Result<usize, TileCdfError> {
     checked_context(
         TileCdfArray::DoSquareSplit,
-        "plane_start",
+        CdfSelectorAxis::PlaneStart,
         plane_start,
         DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS,
     )
@@ -29,7 +34,7 @@ pub(crate) fn checked_square_split_plane(plane_start: usize) -> Result<usize, Ti
 
 pub(crate) fn checked_context(
     array: TileCdfArray,
-    index_name: &'static str,
+    index_name: CdfSelectorAxis,
     actual: usize,
     max_exclusive: usize,
 ) -> Result<usize, TileCdfError> {

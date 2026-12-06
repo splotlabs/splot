@@ -24,8 +24,8 @@ use super::cdf_store_valid;
 use super::coeff_context::CoeffBaseSelection;
 use super::util::checked_context;
 use super::{
-    CDF_ROW_LEN, CoeffCdfQContext, TileCdfArray, TileCdfError, avg_cdf_store, blend_cdf_store,
-    scale_cdf_store,
+    CDF_ROW_LEN, CdfSelectorAxis, CoeffCdfQContext, TileCdfArray, TileCdfError, avg_cdf_store,
+    blend_cdf_store, scale_cdf_store,
 };
 
 pub(super) const EOB_PLANE_CTXS: usize = 3;
@@ -346,7 +346,7 @@ impl CoeffCdfRows {
                 let tx_size = checked_tx_size(TileCdfArray::CoeffBaseEob, tx_size)?;
                 let ctx = checked_context(
                     TileCdfArray::CoeffBaseEob,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     COEFF_BASE_EOB_CONTEXTS,
                 )?;
@@ -355,7 +355,7 @@ impl CoeffCdfRows {
             CoeffCdfSelector::BaseEobUv { ctx } => {
                 let ctx = checked_context(
                     TileCdfArray::CoeffBaseEobUv,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     COEFF_BASE_EOB_CONTEXTS,
                 )?;
@@ -365,7 +365,7 @@ impl CoeffCdfRows {
                 let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::CoeffBaseBob, tx_size_ctx)?;
                 let ctx = checked_context(
                     TileCdfArray::CoeffBaseBob,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     COEFF_BASE_BOB_CONTEXTS,
                 )?;
@@ -375,7 +375,7 @@ impl CoeffCdfRows {
                 let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::CoeffBaseIdtx, tx_size_ctx)?;
                 let ctx = checked_context(
                     TileCdfArray::CoeffBaseIdtx,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     IDTX_SIG_COEF_CONTEXTS,
                 )?;
@@ -385,7 +385,7 @@ impl CoeffCdfRows {
                 let tx_size = checked_tx_size(TileCdfArray::CoeffBaseLfEob, tx_size)?;
                 let ctx = checked_context(
                     TileCdfArray::CoeffBaseLfEob,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     COEFF_BASE_EOB_CONTEXTS,
                 )?;
@@ -394,7 +394,7 @@ impl CoeffCdfRows {
             CoeffCdfSelector::BaseLfEobUv { ctx } => {
                 let ctx = checked_context(
                     TileCdfArray::CoeffBaseLfEobUv,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     COEFF_BASE_EOB_CONTEXTS,
                 )?;
@@ -414,13 +414,22 @@ impl CoeffCdfRows {
             }
             CoeffCdfSelector::BrIdtx { tx_size_ctx, ctx } => {
                 let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::CoeffBrIdtx, tx_size_ctx)?;
-                let ctx =
-                    checked_context(TileCdfArray::CoeffBrIdtx, "ctx", ctx, IDTX_LEVEL_CONTEXTS)?;
+                let ctx = checked_context(
+                    TileCdfArray::CoeffBrIdtx,
+                    CdfSelectorAxis::Ctx,
+                    ctx,
+                    IDTX_LEVEL_CONTEXTS,
+                )?;
                 Ok(self.coeff_br_idtx()[tx_size_ctx][ctx].as_mut_slice())
             }
             CoeffCdfSelector::IdtxSign { tx_size_ctx, ctx } => {
                 let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::IdtxSign, tx_size_ctx)?;
-                let ctx = checked_context(TileCdfArray::IdtxSign, "ctx", ctx, IDTX_SIGN_CONTEXTS)?;
+                let ctx = checked_context(
+                    TileCdfArray::IdtxSign,
+                    CdfSelectorAxis::Ctx,
+                    ctx,
+                    IDTX_SIGN_CONTEXTS,
+                )?;
                 Ok(self.idtx_sign()[tx_size_ctx][ctx].as_mut_slice())
             }
         }
@@ -457,7 +466,7 @@ fn row2<T, const C: usize>(
     array: TileCdfArray,
     ctx: usize,
 ) -> Result<&mut T, TileCdfError> {
-    let ctx = checked_context(array, "ctx", ctx, C)?;
+    let ctx = checked_context(array, CdfSelectorAxis::Ctx, ctx, C)?;
     Ok(&mut rows[ctx])
 }
 
@@ -473,15 +482,25 @@ fn row4<const L: usize, const C: usize>(
     [tx_size, ctx, tcq_ctx]: [usize; 3],
 ) -> Result<&mut [u16; L], TileCdfError> {
     let tx_size = checked_tx_size(array, tx_size)?;
-    let ctx = checked_context(array, "ctx", ctx, C)?;
-    let tcq_ctx = checked_context(array, "tcq_ctx", tcq_ctx, COEFF_BASE_TCQ_CONTEXTS)?;
+    let ctx = checked_context(array, CdfSelectorAxis::Ctx, ctx, C)?;
+    let tcq_ctx = checked_context(
+        array,
+        CdfSelectorAxis::TcqCtx,
+        tcq_ctx,
+        COEFF_BASE_TCQ_CONTEXTS,
+    )?;
     Ok(&mut rows[tx_size][ctx][tcq_ctx])
 }
 
 fn checked_tx_size(array: TileCdfArray, tx_size: usize) -> Result<usize, TileCdfError> {
-    checked_context(array, "tx_size", tx_size, TX_SIZE_CONTEXTS)
+    checked_context(array, CdfSelectorAxis::TxSize, tx_size, TX_SIZE_CONTEXTS)
 }
 
 fn checked_fsc_tx_size(array: TileCdfArray, tx_size_ctx: usize) -> Result<usize, TileCdfError> {
-    checked_context(array, "tx_size_ctx", tx_size_ctx, FSC_TX_SIZE_CONTEXTS)
+    checked_context(
+        array,
+        CdfSelectorAxis::TxSizeCtx,
+        tx_size_ctx,
+        FSC_TX_SIZE_CONTEXTS,
+    )
 }

@@ -35,7 +35,7 @@ pub(crate) fn frame_tiles(
     (params, view): (&EncoderStreamParams, &CoreSeqView),
 ) -> Result<FrameTiles> {
     let refused = |reason| Error::InvalidTiles {
-        tiles: config.tiles.clone(),
+        tiles: Box::new(config.tiles.clone()),
         reason,
     };
     let base = FrameTiles {

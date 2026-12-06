@@ -207,25 +207,21 @@ fn joint_context_keeps_reference_bounds_fail_closed() {
     let reference = order_hints(&[9, 11]);
     assert!(matches!(
         facts(&reference, &[0, 1], 10, 2).is_joint_context((2, 0)),
-        Err(crate::error::DecodeError::ReferenceState { source })
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
-                    index: 2,
-                    list_len: 2,
-                }
-            )
+        Err(crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
+                index: 2,
+                list_len: 2,
+            }
+        })
     ));
     assert!(matches!(
         facts(&reference, &[2], 10, 1).is_joint_context((0, 0)),
-        Err(crate::error::DecodeError::ReferenceState { source })
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot: 2,
-                    slot_count: 2,
-                }
-            )
+        Err(crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot: 2,
+                slot_count: 2,
+            }
+        })
     ));
 }
 
@@ -259,8 +255,9 @@ fn compound_ref_distance_signs_keep_invalid_reference_map_fail_closed() {
     let error = facts(&reference, &[], 10, 1).distance_signs().unwrap_err();
     assert!(matches!(
         error,
-        crate::error::DecodeError::HeaderState { source }
-            if matches!(*source, crate::DecodeHeaderStateError::InvalidInterReferenceMap)
+        crate::error::DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidInterReferenceMap
+        }
     ));
 }
 
@@ -271,14 +268,12 @@ fn compound_ref_distance_signs_keep_missing_order_hint_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot: 0,
-                    slot_count: 0,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot: 0,
+                slot_count: 0,
+            }
+        }
     ));
 }
 
@@ -304,8 +299,9 @@ fn compound_reference_tools_keep_missing_frame_size_typed() {
         .unwrap_err();
     assert!(matches!(
         error,
-        crate::error::DecodeError::HeaderState { source }
-            if matches!(*source, crate::DecodeHeaderStateError::MissingFrameSize)
+        crate::error::DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::MissingFrameSize,
+        }
     ));
 
     core.frame_type = Some(FrameType::Switch);
@@ -341,14 +337,12 @@ fn compound_reference_order_hint_keeps_reference_list_bounds_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
-                    index: 1,
-                    list_len: 1,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
+                index: 1,
+                list_len: 1,
+            }
+        }
     ));
 }
 
@@ -389,14 +383,12 @@ fn compound_reference_order_hint_keeps_negative_reference_index_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
-                    index: -1,
-                    list_len: 1,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
+                index: -1,
+                list_len: 1,
+            }
+        }
     ));
 }
 
@@ -409,14 +401,12 @@ fn compound_reference_order_hint_keeps_slot_conversion_and_bounds_fail_closed() 
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot,
-                    slot_count: 1,
-                } if slot == expected_slot
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot,
+                slot_count: 1,
+            }
+        } if slot == expected_slot
     ));
 }
 
@@ -427,14 +417,12 @@ fn compound_reference_facts_keep_reference_list_bounds_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
-                    index: 0,
-                    list_len: 0,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
+                index: 0,
+                list_len: 0,
+            }
+        }
     ));
 }
 
@@ -445,14 +433,12 @@ fn compound_reference_facts_keep_negative_reference_index_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
-                    index: -1,
-                    list_len: 1,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::ReferenceListIndexOutOfRange {
+                index: -1,
+                list_len: 1,
+            }
+        }
     ));
 }
 
@@ -465,14 +451,12 @@ fn compound_reference_facts_keep_slot_conversion_and_bounds_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot,
-                    slot_count: 1,
-                } if slot == expected_slot
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot,
+                slot_count: 1,
+            }
+        } if slot == expected_slot
     ));
 }
 
@@ -483,14 +467,12 @@ fn compound_reference_facts_keep_missing_order_hint_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot: 0,
-                    slot_count: 0,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot: 0,
+                slot_count: 0,
+            }
+        }
     ));
 }
 
@@ -502,14 +484,12 @@ fn compound_reference_facts_keep_missing_width_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot: 0,
-                    slot_count: 0,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot: 0,
+                slot_count: 0,
+            }
+        }
     ));
 }
 
@@ -522,14 +502,12 @@ fn compound_reference_facts_keep_missing_height_fail_closed() {
 
     assert!(matches!(
         error,
-        crate::error::DecodeError::ReferenceState { source }
-            if matches!(
-                *source,
-                crate::DecodeReferenceStateError::SlotOutOfRange {
-                    slot: 0,
-                    slot_count: 0,
-                }
-            )
+        crate::error::DecodeError::ReferenceState {
+            source: crate::DecodeReferenceStateError::SlotOutOfRange {
+                slot: 0,
+                slot_count: 0,
+            }
+        }
     ));
 }
 

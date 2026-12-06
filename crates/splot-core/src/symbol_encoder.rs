@@ -110,9 +110,7 @@ pub fn adapt_cdf_u16(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         8 => adapt_cdf_u16_arity::<7>(cdf, symbol),
         9 => adapt_cdf_u16_arity::<8>(cdf, symbol),
         len => Err(WriteError::InvalidSymbolCdf {
-            kind: SymbolCdfErrorKind::UnsupportedLength {
-                len: len.min(usize::from(u16::MAX)) as u16,
-            },
+            kind: SymbolCdfErrorKind::UnsupportedLength { len },
         }),
     }
 }
@@ -422,9 +420,7 @@ impl SymbolEncoder {
         let len = cdf.len();
         if !(3..=9).contains(&len) {
             return Err(WriteError::InvalidSymbolCdf {
-                kind: SymbolCdfErrorKind::UnsupportedLength {
-                    len: len.min(usize::from(u16::MAX)) as u16,
-                },
+                kind: SymbolCdfErrorKind::UnsupportedLength { len },
             });
         }
         let n = len - 1;

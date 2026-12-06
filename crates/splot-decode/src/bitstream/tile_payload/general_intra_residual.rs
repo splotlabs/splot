@@ -888,7 +888,7 @@ pub(crate) fn read_luma_tx_partition_type(
     let fsc_mode = usize::from(fsc_mode);
     let is_inter = usize::from(is_inter);
     let do_partition = cdfs
-        .read_block_symbol_trace(
+        .read_block_symbol(
             TileCdfSelector::TxDoPartition {
                 fsc_mode,
                 is_inter,
@@ -897,7 +897,6 @@ pub(crate) fn read_luma_tx_partition_type(
             symbols,
         )
         .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-        .get()
         != 0;
     if !do_partition {
         return Ok(LumaTxPartition::None);
@@ -909,7 +908,7 @@ pub(crate) fn read_luma_tx_partition_type(
             mi_size,
         )?;
         let symbol = cdfs
-            .read_block_symbol_trace(
+            .read_block_symbol(
                 TileCdfSelector::TxPartitionType {
                     fsc_mode,
                     is_inter,
@@ -918,8 +917,7 @@ pub(crate) fn read_luma_tx_partition_type(
                 },
                 symbols,
             )
-            .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-            .get();
+            .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?;
         return Ok(LumaTxPartition::from_partition_type_symbol(symbol));
     }
     let vert_or_horz_group = block_size_table_usize(
@@ -931,7 +929,7 @@ pub(crate) fn read_luma_tx_partition_type(
         let tx_2or3 = if reduced_tx_part_set {
             0
         } else {
-            cdfs.read_block_symbol_trace(
+            cdfs.read_block_symbol(
                 TileCdfSelector::Tx2Or3PartitionType {
                     fsc_mode,
                     is_inter,
@@ -940,7 +938,6 @@ pub(crate) fn read_luma_tx_partition_type(
                 symbols,
             )
             .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-            .get()
         };
         return Ok(if allow_horz {
             if tx_2or3 != 0 {

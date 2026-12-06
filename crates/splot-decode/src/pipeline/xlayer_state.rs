@@ -424,23 +424,23 @@ fn frame_allocation_error(
     value: u64,
     limit: u64,
 ) -> DecodeError {
-    DecodeError::malformed_source(DecodeSourceIssue::frame_header_conformance(
-        offset,
-        None,
-        "A.4",
-        format!(
-            "extended layer {} frame exceeds {name}: {value} > {limit}",
-            xlayer.get()
+    DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::frame_header_conformance(
+            offset,
+            None,
+            "A.4",
+            format!(
+                "extended layer {} frame exceeds {name}: {value} > {limit}",
+                xlayer.get()
+            ),
         ),
-    ))
+    }
 }
 
 fn malformed(offset: ByteOffset, spec_section: &'static str, message: String) -> DecodeError {
-    DecodeError::malformed_source(DecodeSourceIssue::sequence_header_conformance(
-        offset,
-        spec_section,
-        message,
-    ))
+    DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::sequence_header_conformance(offset, spec_section, message),
+    }
 }
 
 fn iop_of_profile(profile_idc: u8) -> Option<u8> {

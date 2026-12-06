@@ -553,13 +553,15 @@ pub(super) fn ivf_key_frame_unit<'a>(
         })
     {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-        let candidate_id = reader.read_uvlc().map_err(|error| {
-            DecodeError::malformed_source(DecodeSourceIssue::sequence_header_parse(
-                envelope.offset,
-                "5.4.1",
-                error.to_string(),
-            ))
-        })?;
+        let candidate_id = reader
+            .read_uvlc()
+            .map_err(|error| DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::sequence_header_parse(
+                    envelope.offset,
+                    "5.4.1",
+                    error.to_string(),
+                ),
+            })?;
         if candidate_id != u32::from(sequence_id.get()) {
             continue;
         }

@@ -188,7 +188,7 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
         .get()
         .checked_mul(3)
         .and_then(|offset| params.boundary.checked_add(offset))
-        .ok_or(ReconError::DeblockFilterLineTooShort {
+        .ok_or_else(|| ReconError::DeblockFilterLineTooShort {
             boundary: crate::error::sat_u32(params.boundary),
             max_width_neg: crate::error::sat_u32(params.max_width_neg),
             width: crate::error::sat_u32(params.max_width_neg.max(params.max_width_pos)),

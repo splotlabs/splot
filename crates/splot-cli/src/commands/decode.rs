@@ -833,14 +833,9 @@ fn publish_output(
     write: impl FnOnce(&mut (dyn io::Write + Send)) -> core::result::Result<(), DecodeError>,
 ) -> core::result::Result<(), DecodeError> {
     publish_output_with(path, artifact, write, |error| {
-        matches!(
-            error,
-            DecodeError::Output { source }
-                if matches!(
-                    source.as_ref(),
-                    DecodeOutputError::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe
-                )
-        )
+        matches!(error, DecodeError::Output {
+            source: DecodeOutputError::Io { source, .. },
+        } if source.kind() == io::ErrorKind::BrokenPipe)
     })
 }
 

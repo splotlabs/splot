@@ -1471,8 +1471,9 @@ mod tests {
             inter.tip_interpolation_filter = filter;
             assert!(matches!(
                 output_interpolation_filter(&inter),
-                Err(crate::DecodeError::HeaderState { source })
-                    if matches!(*source, crate::DecodeHeaderStateError::IncompleteTipOutput)
+                Err(crate::DecodeError::HeaderState {
+                    source: crate::DecodeHeaderStateError::IncompleteTipOutput
+                })
             ));
         }
     }
@@ -1482,20 +1483,16 @@ mod tests {
         let invalid = |inter: InterControl| {
             assert!(matches!(
                 tip_prediction_controls(Some(&inter)),
-                Err(crate::DecodeError::HeaderState { source })
-                    if matches!(
-                        *source,
-                        crate::DecodeHeaderStateError::InvalidInterTipPredictionState
-                    )
+                Err(crate::DecodeError::HeaderState {
+                    source: crate::DecodeHeaderStateError::InvalidInterTipPredictionState
+                })
             ));
         };
         assert!(matches!(
             tip_prediction_controls(None),
-            Err(crate::DecodeError::HeaderState { source })
-                if matches!(
-                    *source,
-                    crate::DecodeHeaderStateError::MissingInterControlRegion
-                )
+            Err(crate::DecodeError::HeaderState {
+                source: crate::DecodeHeaderStateError::MissingInterControlRegion
+            })
         ));
         let mut inter = InterControl::default();
         invalid(inter.clone());

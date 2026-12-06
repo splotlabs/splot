@@ -46,12 +46,10 @@ fn impossible_mhccp_direction_is_typed_internal_state() {
         ByteOffset::new(42),
     );
     assert!(matches!(
-        &error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidGeneralIntraMhccpDirection
-            )
+        error,
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraMhccpDirection,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
 }
@@ -123,11 +121,9 @@ fn general_intra_cdf_failures_are_typed_internal_and_do_not_mutate_rows() {
     );
     assert!(matches!(
         &selector_error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidGeneralIntraModeState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraModeState,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&selector_error).is_none());
 
@@ -151,11 +147,9 @@ fn general_intra_cdf_failures_are_typed_internal_and_do_not_mutate_rows() {
     );
     assert!(matches!(
         &invalid_error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidGeneralIntraModeState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraModeState,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&invalid_error).is_none());
 
@@ -174,11 +168,9 @@ fn general_intra_cdf_failures_are_typed_internal_and_do_not_mutate_rows() {
     );
     assert!(matches!(
         &state_error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidGeneralIntraModeState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraModeState,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&state_error).is_none());
 }
@@ -287,11 +279,9 @@ fn palette_entropy_failures_are_typed_internal_and_fail_atomic() {
     );
     assert!(matches!(
         selector_error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                *source,
-                crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState,
+        }
     ));
 
     let selector = TileCdfSelector::IdentityRowY { ctx: 0 };
@@ -313,11 +303,9 @@ fn palette_entropy_failures_are_typed_internal_and_fail_atomic() {
     );
     assert!(matches!(
         invalid_error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                *source,
-                crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState,
+        }
     ));
 
     let state_error = general_intra_residual_error(
@@ -333,11 +321,9 @@ fn palette_entropy_failures_are_typed_internal_and_fail_atomic() {
     );
     assert!(matches!(
         state_error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                *source,
-                crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState,
+        }
     ));
 }
 
@@ -353,11 +339,9 @@ fn palette_color_index_escape_is_typed_internal_state() {
 
     assert!(matches!(
         &error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteColorState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteColorState,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
 }
@@ -366,24 +350,23 @@ fn palette_color_index_escape_is_typed_internal_state() {
 fn residual_plan_failures_keep_internal_and_resource_taxonomy() {
     let geometry = general_intra_residual_plan_error(ResidualPlanError::InvalidGeometry);
     assert!(matches!(
-        &geometry,
-        DecodeError::HeaderState { source }
-            if matches!(source.as_ref(), crate::DecodeHeaderStateError::InvalidBlockGeometry)
+        geometry,
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidBlockGeometry,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&geometry).is_none());
 
     let allocation =
         general_intra_residual_plan_error(ResidualPlanError::Allocation { plane: PlaneId::U });
     assert!(matches!(
-        &allocation,
-        DecodeError::Reconstruction { source }
-            if matches!(
-                source.as_ref(),
-                splot_recon::ReconError::WorkspaceAllocationFailed {
-                    plane: PlaneId::U,
-                    context: "general-intra residual plan",
-                }
-            )
+        allocation,
+        DecodeError::Reconstruction {
+            source: splot_recon::ReconError::WorkspaceAllocationFailed {
+                plane: PlaneId::U,
+                context: "general-intra residual plan",
+            },
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&allocation).is_none());
 }
@@ -457,14 +440,12 @@ fn coefficient_parse_failures_have_typed_recursive_taxonomy() {
     );
     assert!(matches!(
         allocation,
-        DecodeError::Reconstruction { source }
-            if matches!(
-                *source,
-                splot_recon::ReconError::WorkspaceAllocationFailed {
-                    plane: PlaneId::Y,
-                    context: "general-intra coefficient parse state",
-                }
-            )
+        DecodeError::Reconstruction {
+            source: splot_recon::ReconError::WorkspaceAllocationFailed {
+                plane: PlaneId::Y,
+                context: "general-intra coefficient parse state",
+            }
+        }
     ));
 }
 
@@ -480,14 +461,12 @@ fn coefficient_context_state_failures_have_exhaustive_typed_taxonomy() {
     );
     assert!(matches!(
         &allocation,
-        DecodeError::Reconstruction { source }
-            if matches!(
-                source.as_ref(),
-                splot_recon::ReconError::WorkspaceAllocationFailed {
-                    plane: PlaneId::Y,
-                    context: "general-intra coefficient context state",
-                }
-            )
+        DecodeError::Reconstruction {
+            source: splot_recon::ReconError::WorkspaceAllocationFailed {
+                plane: PlaneId::Y,
+                context: "general-intra coefficient context state",
+            },
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&allocation).is_none());
 
@@ -534,11 +513,9 @@ fn coefficient_context_state_failures_have_exhaustive_typed_taxonomy() {
         let error = general_intra_coeff_context_error(&failure);
         assert!(matches!(
             &error,
-            DecodeError::HeaderState { source }
-                if matches!(
-                    source.as_ref(),
-                    crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientContextState
-                )
+            DecodeError::HeaderState {
+                source: crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientContextState,
+            }
         ));
         assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
     }
@@ -564,11 +541,9 @@ fn general_intra_reconstruction_failures_have_typed_taxonomy() {
         let error = general_intra_residual_error(failure, offset);
         assert!(matches!(
             &error,
-            DecodeError::HeaderState { source }
-                if matches!(
-                    source.as_ref(),
-                    crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState
-                )
+            DecodeError::HeaderState {
+                source: crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState,
+            }
         ));
         assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
     }
@@ -589,11 +564,9 @@ fn general_intra_reconstruction_failures_have_typed_taxonomy() {
         let error = general_intra_reconstruction_error(failure);
         assert!(matches!(
             &error,
-            DecodeError::HeaderState { source }
-                if matches!(
-                    source.as_ref(),
-                    crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState
-                )
+            DecodeError::HeaderState {
+                source: crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState,
+            }
         ));
         assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
     }
@@ -623,11 +596,9 @@ fn directional_edge_failure_is_typed_internal_state() {
 
     assert!(matches!(
         &error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidGeneralIntraDirectionalEdgeState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraDirectionalEdgeState,
+        }
     ));
     assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
 }
@@ -647,11 +618,9 @@ fn coefficient_entropy_and_geometry_failures_are_typed_header_state() {
     );
     assert!(matches!(
         entropy,
-        DecodeError::HeaderState { source }
-            if matches!(
-                *source,
-                crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientEntropyState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientEntropyState,
+        }
     ));
 
     let geometry = general_intra_residual_error(
@@ -663,11 +632,9 @@ fn coefficient_entropy_and_geometry_failures_are_typed_header_state() {
     );
     assert!(matches!(
         geometry,
-        DecodeError::HeaderState { source }
-            if matches!(
-                *source,
-                crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientState
-            )
+        DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientState,
+        }
     ));
 }
 

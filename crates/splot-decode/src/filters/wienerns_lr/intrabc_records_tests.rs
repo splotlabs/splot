@@ -246,11 +246,9 @@ fn assert_invalid_block_vector_error(error: &DecodeError) {
 fn assert_state_error(error: &DecodeError) {
     assert!(matches!(
         error,
-        DecodeError::HeaderState { source }
-            if matches!(
-                source.as_ref(),
-                crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords
-            )
+        DecodeError::HeaderState {
+            source: crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords,
+        }
     ));
 }
 

@@ -323,7 +323,7 @@ pub enum Error {
     #[error("tile layout {tiles:?}: {reason}")]
     InvalidTiles {
         /// Requested layout.
-        tiles: crate::config::TileLayout,
+        tiles: Box<crate::config::TileLayout>,
         /// The rule the layout breaks.
         reason: &'static str,
     },

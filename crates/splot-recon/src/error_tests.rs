@@ -462,7 +462,7 @@ fn display_matches_pre_migration_messages() {
 #[test]
 fn recon_error_stays_compact() {
     assert!(
-        core::mem::size_of::<ReconError>() <= 32,
+        core::mem::size_of::<ReconError>() <= 40,
         "ReconError grew to {} bytes",
         core::mem::size_of::<ReconError>()
     );
@@ -470,5 +470,35 @@ fn recon_error_stays_compact() {
         core::mem::size_of::<crate::Y4mError>() <= 24,
         "Y4mError grew to {} bytes",
         core::mem::size_of::<crate::Y4mError>()
+    );
+}
+
+#[test]
+fn row_band_error_preserves_nonzero_x_origin() {
+    let info = crate::DecodedFrameInfo::new(
+        crate::OutputIndex::new(0),
+        BitDepth::Eight,
+        crate::PixelFormat::Yuv420,
+        sz(32, 32),
+        rc(0, 0, 32, 32),
+    )
+    .unwrap();
+    let owned_rect = rc(16, 8, 8, 8);
+    let mut owned =
+        crate::OwnedFrameRect::new(info, crate::KernelSelection::default(), owned_rect, 0u8)
+            .unwrap();
+    let surface = crate::CurrentFrameSurface::OwnedRect(&mut owned);
+    let err = surface.rect_rows(PlaneId::Y, rc(4, 8, 4, 4)).unwrap_err();
+    assert_eq!(
+        err,
+        ReconError::WorkspaceRowBandRectOutOfBounds {
+            plane: PlaneId::Y,
+            band: owned_rect.into(),
+            rect: rc(4, 8, 4, 4).into(),
+        }
+    );
+    assert!(
+        err.to_string()
+            .contains("row band x=16 y=8 width=8 height=8")
     );
 }

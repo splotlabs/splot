@@ -79,14 +79,12 @@ fn projected_temporal_reset_reports_allocation_failure() {
     let result = field.reset(2, usize::MAX);
     assert!(matches!(
         &result,
-        Err(crate::DecodeError::Reconstruction { source })
-            if matches!(
-                source.as_ref(),
-                splot_recon::ReconError::WorkspaceAllocationFailed {
-                    plane: splot_recon::PlaneId::Y,
-                    context: "inter projected temporal motion field"
-                }
-            )
+        Err(crate::DecodeError::Reconstruction {
+            source: splot_recon::ReconError::WorkspaceAllocationFailed {
+                plane: splot_recon::PlaneId::Y,
+                context: "inter projected temporal motion field"
+            }
+        })
     ));
 }
 
@@ -1898,12 +1896,10 @@ fn refresh_rejects_a_malformed_selected_projection_source() {
         )
     });
     assert!(matches!(
-        &result,
-        Err(crate::DecodeError::HeaderState { source })
-            if matches!(
-                source.as_ref(),
-                crate::DecodeHeaderStateError::InvalidInterTemporalMotionState
-            )
+        result,
+        Err(crate::DecodeError::HeaderState {
+            source: crate::DecodeHeaderStateError::InvalidInterTemporalMotionState
+        })
     ));
     if let Err(error) = result {
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());

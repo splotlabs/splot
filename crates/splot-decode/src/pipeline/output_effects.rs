@@ -376,13 +376,15 @@ impl OutputEffectState {
             let offset = self
                 .second_brt_offset
                 .ok_or(DecodeHeaderStateError::MissingBufferRemovalTimingOffset)?;
-            return Err(DecodeError::malformed_source(DecodeSourceIssue::frame_unit_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_unit_conformance(
                     offset,
                     frame_index,
                     "7.3.4",
                     "a coded non-output frame unit may contain at most one buffer removal timing OBU"
                         .to_owned(),
-                )));
+                ),
+            });
         }
         let mlayer_idx = usize::from(envelope.header.embedded_layer_id.get());
         let starts_cvs = first_picture_in_tu
@@ -469,8 +471,8 @@ impl OutputEffectState {
             _ => true,
         };
         if !satisfied {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::sequence_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::sequence_header_conformance(
                     envelope.offset,
                     "A.2",
                     format!(
@@ -478,7 +480,7 @@ impl OutputEffectState {
                         sequence.general.max_mlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         Ok(())
     }
@@ -526,8 +528,8 @@ impl OutputEffectState {
 
     fn observe_mfh(&mut self, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader) -> Result<()> {
         if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -537,11 +539,11 @@ impl OutputEffectState {
                         sequence.general.max_mlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         if envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -551,7 +553,7 @@ impl OutputEffectState {
                         sequence.general.max_tlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let mfh = parse_multi_frame_header(&mut reader).map_err(|_| {
@@ -616,8 +618,8 @@ impl OutputEffectState {
 
     fn observe_qm(&mut self, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader) -> Result<()> {
         if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -627,11 +629,11 @@ impl OutputEffectState {
                         sequence.general.max_mlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         if envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -641,7 +643,7 @@ impl OutputEffectState {
                         sequence.general.max_tlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let qm = parse_quantizer_matrix(&mut reader).map_err(|_| {
@@ -700,8 +702,8 @@ impl OutputEffectState {
 
     fn observe_ci(&mut self, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader) -> Result<()> {
         if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -711,7 +713,7 @@ impl OutputEffectState {
                         sequence.general.max_mlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let content = parse_content_interpretation(&mut reader).map_err(|_| {
@@ -1037,8 +1039,8 @@ pub(crate) fn parse_validated_lcr(envelope: ObuEnvelope<'_>) -> Result<LayerConf
     finish(&mut reader, envelope, "layer_config_record_tail", "5.8")?;
     if let LayerConfigurationRecord::Global(ref info) = record {
         if info.global_config_record_id == 0 || info.global_config_record_id > 7 {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::sequence_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::sequence_header_conformance(
                     envelope.offset,
                     "6.8.2",
                     format!(
@@ -1046,27 +1048,27 @@ pub(crate) fn parse_validated_lcr(envelope: ObuEnvelope<'_>) -> Result<LayerConf
                         info.global_config_record_id
                     ),
                 ),
-            ));
+            });
         }
         if info.xlayer_map == 0 || (info.xlayer_map & (1u32 << 31)) != 0 {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::sequence_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::sequence_header_conformance(
                     envelope.offset,
                     "6.8.2",
                     "global LCR lcr_xlayer_map must be in 1..=(1 << 31) - 1".to_owned(),
                 ),
-            ));
+            });
         }
     } else if let LayerConfigurationRecord::Local(info) = &record
         && info.local_id == 0
     {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::obu_payload_parse(
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::obu_payload_parse(
                 envelope.offset,
                 "6.8.3",
                 "lcr_local_id must be in 1..=7".to_owned(),
             ),
-        ));
+        });
     }
     Ok(record)
 }
@@ -1186,11 +1188,9 @@ fn malformed_obu_payload(
     spec: &'static str,
     error: impl core::fmt::Display,
 ) -> DecodeError {
-    DecodeError::malformed_source(DecodeSourceIssue::obu_payload_parse(
-        envelope.offset,
-        spec,
-        error.to_string(),
-    ))
+    DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::obu_payload_parse(envelope.offset, spec, error.to_string()),
+    }
 }
 
 fn metadata_order_error(envelope: ObuEnvelope<'_>, expected_suffix: bool) -> crate::DecodeError {
@@ -1416,8 +1416,9 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(DecodeError::HeaderState { source })
-                if matches!(*source, DecodeHeaderStateError::MissingFrameOutputClassification)
+            Err(DecodeError::HeaderState {
+                source: DecodeHeaderStateError::MissingFrameOutputClassification,
+            })
         ));
     }
 

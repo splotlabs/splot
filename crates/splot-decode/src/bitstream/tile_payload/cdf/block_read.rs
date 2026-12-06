@@ -6,8 +6,10 @@
 use splot_core::Error as CoreError;
 use splot_core::symbol::{Symbol, SymbolDecoder};
 
+use super::util::tx_partition_type_array;
 use super::{
-    BlockCdfRows, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfSelector, TileCdfSubset,
+    BlockCdfRows, CdfSelectorAxis, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfSelector,
+    TileCdfSubset,
 };
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -65,15 +67,30 @@ impl TileCdfSubset {
             TileCdfSelector::DpcmModeUv => read_row(symbols, rows.dpcm_mode_uv()),
             TileCdfSelector::YModeSet => read_row(symbols, rows.y_mode_set()),
             TileCdfSelector::YModeIndex { ctx } => {
-                let row = checked_row(rows.y_mode_index(), ctx, TileCdfArray::YModeIndex, "ctx")?;
+                let row = checked_row(
+                    rows.y_mode_index(),
+                    ctx,
+                    TileCdfArray::YModeIndex,
+                    CdfSelectorAxis::Ctx,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::YModeOffset { ctx } => {
-                let row = checked_row(rows.y_mode_offset(), ctx, TileCdfArray::YModeOffset, "ctx")?;
+                let row = checked_row(
+                    rows.y_mode_offset(),
+                    ctx,
+                    TileCdfArray::YModeOffset,
+                    CdfSelectorAxis::Ctx,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::IsCfl { ctx } => {
-                let row = checked_row(rows.is_cfl(), ctx, TileCdfArray::IsCfl, "ctx")?;
+                let row = checked_row(
+                    rows.is_cfl(),
+                    ctx,
+                    TileCdfArray::IsCfl,
+                    CdfSelectorAxis::Ctx,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::UvModeCflNotAllowed { ctx } => {
@@ -81,19 +98,29 @@ impl TileCdfSubset {
                     rows.uv_mode_cfl_not_allowed(),
                     ctx,
                     TileCdfArray::UvModeCflNotAllowed,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                 )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::UseDip { ctx } => {
-                let row = checked_row(rows.use_dip(), ctx, TileCdfArray::UseDip, "ctx")?;
+                let row = checked_row(
+                    rows.use_dip(),
+                    ctx,
+                    TileCdfArray::UseDip,
+                    CdfSelectorAxis::Ctx,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::DipMode => read_row(symbols, rows.dip_mode()),
             TileCdfSelector::CflIndex => read_row(symbols, rows.cfl_index()),
             TileCdfSelector::CflSign => read_row(symbols, rows.cfl_sign()),
             TileCdfSelector::CflAlpha { ctx } => {
-                let row = checked_row(rows.cfl_alpha(), ctx, TileCdfArray::CflAlpha, "ctx")?;
+                let row = checked_row(
+                    rows.cfl_alpha(),
+                    ctx,
+                    TileCdfArray::CflAlpha,
+                    CdfSelectorAxis::Ctx,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::CflMhccp => read_row(symbols, rows.cfl_mhccp()),
@@ -102,7 +129,7 @@ impl TileCdfSubset {
                     rows.cfl_mh_dir(),
                     size_group,
                     TileCdfArray::CflMhDir,
-                    "size_group",
+                    CdfSelectorAxis::SizeGroup,
                 )?;
                 read_row(symbols, row)
             }
@@ -116,14 +143,24 @@ impl TileCdfSubset {
                     tile.lossless_tx_size(),
                     size_group,
                     TileCdfArray::LosslessTxSize,
-                    "size_group",
+                    CdfSelectorAxis::SizeGroup,
                 )?;
-                let row = checked_row(group, is_inter, TileCdfArray::LosslessTxSize, "is_inter")?;
+                let row = checked_row(
+                    group,
+                    is_inter,
+                    TileCdfArray::LosslessTxSize,
+                    CdfSelectorAxis::IsInter,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::BruMode => read_row(symbols, tile.bru_mode()),
             TileCdfSelector::RegionType { ctx } => {
-                let row = checked_row(tile.region_type(), ctx, TileCdfArray::RegionType, "ctx")?;
+                let row = checked_row(
+                    tile.region_type(),
+                    ctx,
+                    TileCdfArray::RegionType,
+                    CdfSelectorAxis::Ctx,
+                )?;
                 read_row(symbols, row)
             }
             TileCdfSelector::Skip { ctx } => read_row(symbols, row_at(rows.skip(), ctx)),
@@ -158,6 +195,296 @@ impl TileCdfSubset {
             TileCdfSelector::TipDrlMode { idx } => {
                 read_row(symbols, row_at(rows.tip_drl_mode(), idx))
             }
+            TileCdfSelector::TxDoPartition {
+                fsc_mode,
+                is_inter,
+                txfm_split_group,
+            } => read_checked_3d(
+                symbols,
+                tile.tx_do_partition(),
+                (fsc_mode, CdfSelectorAxis::FscMode),
+                (is_inter, CdfSelectorAxis::IsInter),
+                (txfm_split_group, CdfSelectorAxis::TxfmSplitGroup),
+                TileCdfArray::TxDoPartition,
+            )?,
+            TileCdfSelector::Tx2Or3PartitionType {
+                fsc_mode,
+                is_inter,
+                ctx,
+            } => read_checked_3d(
+                symbols,
+                tile.tx_2or3_partition_type(),
+                (fsc_mode, CdfSelectorAxis::FscMode),
+                (is_inter, CdfSelectorAxis::IsInter),
+                (ctx, CdfSelectorAxis::Ctx),
+                TileCdfArray::Tx2Or3PartitionType,
+            )?,
+            TileCdfSelector::TxPartitionType {
+                fsc_mode,
+                is_inter,
+                ctx,
+                reduced,
+            } => {
+                let array = tx_partition_type_array(reduced);
+                let table = if reduced {
+                    tile.tx_partition_type_reduced()
+                } else {
+                    tile.tx_partition_type()
+                };
+                read_checked_3d(
+                    symbols,
+                    table,
+                    (fsc_mode, CdfSelectorAxis::FscMode),
+                    (is_inter, CdfSelectorAxis::IsInter),
+                    (ctx, CdfSelectorAxis::Ctx),
+                    array,
+                )?
+            }
+            TileCdfSelector::DeltaQ => read_row(symbols, tile.delta_q()),
+            TileCdfSelector::UseGdf => read_row(symbols, tile.use_gdf()),
+            TileCdfSelector::IntrabcMode => read_row(symbols, tile.intrabc_mode()),
+            TileCdfSelector::IntrabcPrecision => read_row(symbols, tile.intrabc_precision()),
+            TileCdfSelector::MorphPred { ctx } => read_checked_1d(
+                symbols,
+                tile.morph_pred(),
+                ctx,
+                TileCdfArray::MorphPred,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::IsInter { ctx } => read_checked_1d(
+                symbols,
+                rows.is_inter(),
+                ctx,
+                TileCdfArray::IsInter,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::SkipMode { ctx } => read_checked_1d(
+                symbols,
+                rows.skip_mode(),
+                ctx,
+                TileCdfArray::SkipMode,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::SingleMode { ctx } => read_checked_1d(
+                symbols,
+                rows.single_mode(),
+                ctx,
+                TileCdfArray::SingleMode,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::CompMode { ctx } => read_checked_1d(
+                symbols,
+                rows.comp_mode(),
+                ctx,
+                TileCdfArray::CompMode,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::IsJoint { ctx } => read_checked_1d(
+                symbols,
+                rows.is_joint(),
+                ctx,
+                TileCdfArray::IsJoint,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::CompoundModeNonJoint { ctx } => read_checked_1d(
+                symbols,
+                rows.compound_mode_non_joint(),
+                ctx,
+                TileCdfArray::CompoundModeNonJoint,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::CompoundModeSameRefs { ctx } => read_checked_1d(
+                symbols,
+                rows.compound_mode_same_refs(),
+                ctx,
+                TileCdfArray::CompoundModeSameRefs,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::CompoundType => read_row(symbols, rows.compound_type()),
+            TileCdfSelector::CompGroupIdx { ctx } => read_checked_1d(
+                symbols,
+                rows.comp_group_idx(),
+                ctx,
+                TileCdfArray::CompGroupIdx,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::CwpIdx { idx } => read_checked_1d(
+                symbols,
+                rows.cwp_idx(),
+                idx,
+                TileCdfArray::CwpIdx,
+                CdfSelectorAxis::Idx,
+            )?,
+            TileCdfSelector::DrlMode { idx, ctx } => read_checked_2d(
+                symbols,
+                rows.drl_mode(),
+                (idx, CdfSelectorAxis::Idx),
+                (ctx, CdfSelectorAxis::Ctx),
+                TileCdfArray::DrlMode,
+            )?,
+            TileCdfSelector::SingleRef { ctx, ref_idx } => read_checked_2d(
+                symbols,
+                rows.single_ref(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (ref_idx, CdfSelectorAxis::Ref),
+                TileCdfArray::SingleRef,
+            )?,
+            TileCdfSelector::CompRef0 { ctx, ref_idx } => read_checked_2d(
+                symbols,
+                rows.comp_ref0(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (ref_idx, CdfSelectorAxis::Ref),
+                TileCdfArray::CompRef0,
+            )?,
+            TileCdfSelector::CompRef1 {
+                ctx,
+                bit_type,
+                ref_idx,
+            } => read_checked_3d(
+                symbols,
+                rows.comp_ref1(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (bit_type, CdfSelectorAxis::BitType),
+                (ref_idx, CdfSelectorAxis::Ref),
+                TileCdfArray::CompRef1,
+            )?,
+            TileCdfSelector::InterpFilter { ctx } => read_checked_1d(
+                symbols,
+                rows.interp_filter(),
+                ctx,
+                TileCdfArray::InterpFilter,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::UseBawp => read_row(symbols, rows.use_bawp()),
+            TileCdfSelector::UseOptflow { ctx } => read_checked_1d(
+                symbols,
+                rows.use_optflow(),
+                ctx,
+                TileCdfArray::UseOptflow,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::UseRefinemv { ctx } => read_checked_1d(
+                symbols,
+                rows.use_refinemv(),
+                ctx,
+                TileCdfArray::UseRefinemv,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::UseMostProbablePrecision { ctx } => read_checked_1d(
+                symbols,
+                rows.use_most_probable_precision(),
+                ctx,
+                TileCdfArray::UseMostProbablePrecision,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::PbMvPrecision { ctx, frame_ctx } => read_checked_2d(
+                symbols,
+                rows.pb_mv_precision(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (frame_ctx, CdfSelectorAxis::FrameCtx),
+                TileCdfArray::PbMvPrecision,
+            )?,
+            TileCdfSelector::IsLongSideDct { is_inter } => read_checked_1d(
+                symbols,
+                rows.is_long_side_dct(),
+                is_inter,
+                TileCdfArray::IsLongSideDct,
+                CdfSelectorAxis::IsInter,
+            )?,
+            TileCdfSelector::IntraTxTypeLong { tx_size_sqr } => read_checked_1d(
+                symbols,
+                rows.intra_tx_type_long(),
+                tx_size_sqr,
+                TileCdfArray::IntraTxTypeLong,
+                CdfSelectorAxis::TxSizeSqr,
+            )?,
+            TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr } => read_checked_1d(
+                symbols,
+                rows.intra_tx_type_set1(),
+                tx_size_sqr,
+                TileCdfArray::IntraTxTypeSet1,
+                CdfSelectorAxis::TxSizeSqr,
+            )?,
+            TileCdfSelector::IntraTxTypeSet2 { tx_size_sqr } => read_checked_1d(
+                symbols,
+                rows.intra_tx_type_set2(),
+                tx_size_sqr,
+                TileCdfArray::IntraTxTypeSet2,
+                CdfSelectorAxis::TxSizeSqr,
+            )?,
+            TileCdfSelector::InterTxTypeLong { ctx, tx_size_sqr } => read_checked_2d(
+                symbols,
+                rows.inter_tx_type_long(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (tx_size_sqr, CdfSelectorAxis::TxSizeSqr),
+                TileCdfArray::InterTxTypeLong,
+            )?,
+            TileCdfSelector::InterTxTypeSet1 { ctx, tx_size_sqr } => read_checked_2d(
+                symbols,
+                rows.inter_tx_type_set1(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (tx_size_sqr, CdfSelectorAxis::TxSizeSqr),
+                TileCdfArray::InterTxTypeSet1,
+            )?,
+            TileCdfSelector::InterTxTypeSet2 { ctx } => read_checked_1d(
+                symbols,
+                rows.inter_tx_type_set2(),
+                ctx,
+                TileCdfArray::InterTxTypeSet2,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::InterTxTypeIndexSet1 { ctx } => read_checked_1d(
+                symbols,
+                rows.inter_tx_type_index_set1(),
+                ctx,
+                TileCdfArray::InterTxTypeIndexSet1,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::InterTxTypeIndexSet2 { ctx } => read_checked_1d(
+                symbols,
+                rows.inter_tx_type_index_set2(),
+                ctx,
+                TileCdfArray::InterTxTypeIndexSet2,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::InterTxTypeOffsetSet1 { ctx } => read_checked_1d(
+                symbols,
+                rows.inter_tx_type_offset_set1(),
+                ctx,
+                TileCdfArray::InterTxTypeOffsetSet1,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::InterTxTypeOffsetSet2 { ctx } => read_checked_1d(
+                symbols,
+                rows.inter_tx_type_offset_set2(),
+                ctx,
+                TileCdfArray::InterTxTypeOffsetSet2,
+                CdfSelectorAxis::Ctx,
+            )?,
+            TileCdfSelector::InterTxTypeSet3 { ctx, tx_size_sqr } => read_checked_2d(
+                symbols,
+                rows.inter_tx_type_set3(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (tx_size_sqr, CdfSelectorAxis::TxSizeSqr),
+                TileCdfArray::InterTxTypeSet3,
+            )?,
+            TileCdfSelector::InterTxTypeSet4 { ctx, tx_size_sqr } => read_checked_2d(
+                symbols,
+                rows.inter_tx_type_set4(),
+                (ctx, CdfSelectorAxis::Ctx),
+                (tx_size_sqr, CdfSelectorAxis::TxSizeSqr),
+                TileCdfArray::InterTxTypeSet4,
+            )?,
+            TileCdfSelector::SecTxType {
+                is_inter,
+                tx_size_sqr,
+            } => read_checked_2d(
+                symbols,
+                rows.sec_tx_type(),
+                (is_inter, CdfSelectorAxis::IsInter),
+                (tx_size_sqr, CdfSelectorAxis::TxSizeSqr),
+                TileCdfArray::SecTxType,
+            )?,
             selector => {
                 return self
                     .read_block_symbol_trace(selector, symbols)
@@ -254,21 +581,59 @@ pub(crate) fn read_row<const L: usize>(
 
 #[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
 #[inline(always)]
-fn checked_row<'a, T>(
-    rows: &'a mut [T],
+fn checked_row<T>(
+    rows: &mut [T],
     actual: usize,
     array: TileCdfArray,
-    index_name: &'static str,
-) -> Result<&'a mut T, BlockSymbolTraceReadError> {
+    index_name: CdfSelectorAxis,
+) -> Result<&mut T, BlockSymbolTraceReadError> {
     let max_exclusive = rows.len();
-    rows.get_mut(actual).ok_or_else(|| {
-        BlockSymbolTraceReadError::Cdf(TileCdfError::selector_out_of_range(
-            array,
-            index_name,
-            actual,
-            max_exclusive,
-        ))
-    })
+    let Some(row) = rows.get_mut(actual) else {
+        return Err(BlockSymbolTraceReadError::Cdf(
+            TileCdfError::selector_out_of_range(array, index_name, actual, max_exclusive),
+        ));
+    };
+    Ok(row)
+}
+
+#[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
+#[inline(always)]
+fn read_checked_1d<const L: usize>(
+    symbols: &mut SymbolDecoder<'_>,
+    rows: &mut [[u16; L]],
+    index: usize,
+    array: TileCdfArray,
+    axis: CdfSelectorAxis,
+) -> Result<usize, BlockSymbolTraceReadError> {
+    let row = checked_row(rows, index, array, axis)?;
+    Ok(read_row(symbols, row))
+}
+
+#[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
+#[inline(always)]
+fn read_checked_2d<const L: usize, const INNER: usize>(
+    symbols: &mut SymbolDecoder<'_>,
+    rows: &mut [[[u16; L]; INNER]],
+    (i0, a0): (usize, CdfSelectorAxis),
+    (i1, a1): (usize, CdfSelectorAxis),
+    array: TileCdfArray,
+) -> Result<usize, BlockSymbolTraceReadError> {
+    let bank = checked_row(rows, i0, array, a0)?;
+    read_checked_1d(symbols, bank, i1, array, a1)
+}
+
+#[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
+#[inline(always)]
+fn read_checked_3d<const L: usize, const MID: usize, const INNER: usize>(
+    symbols: &mut SymbolDecoder<'_>,
+    rows: &mut [[[[u16; L]; INNER]; MID]],
+    (i0, a0): (usize, CdfSelectorAxis),
+    (i1, a1): (usize, CdfSelectorAxis),
+    (i2, a2): (usize, CdfSelectorAxis),
+    array: TileCdfArray,
+) -> Result<usize, BlockSymbolTraceReadError> {
+    let mid = checked_row(rows, i0, array, a0)?;
+    read_checked_2d(symbols, mid, (i1, a1), (i2, a2), array)
 }
 
 /// `rows[ctx]` with the context clamped into the array: every context the

@@ -50,8 +50,8 @@ use super::coeff_rows::{
     CoeffCdfRows, DC_SIGN_GROUPS, EOB_PLANE_CTXS, PLANE_TYPES, TX_SIZE_CONTEXTS,
 };
 use super::{
-    CDF_ROW_LEN, CoeffCdfQContext, TileCdfArray, TileCdfError, TileCdfSelector, avg_cdf_store,
-    blend_cdf_store, checked_context, scale_cdf_store,
+    CDF_ROW_LEN, CdfSelectorAxis, CoeffCdfQContext, TileCdfArray, TileCdfError, TileCdfSelector,
+    avg_cdf_store, blend_cdf_store, checked_context, scale_cdf_store,
 };
 
 const Y_MODE_SET_CDF_ROW_LEN: usize = 5;
@@ -260,16 +260,22 @@ cdf_rows! {
 }
 
 macro_rules! checked_block_row {
-    ($rows:expr, $index:expr, $index_name:literal, $array:expr) => {{
+    ($rows:expr, $index:expr, $index_name:ident, $array:expr) => {{
         let max_exclusive = $rows.len();
-        $rows.get_mut($index).ok_or_else(|| {
-            TileCdfError::selector_out_of_range($array, $index_name, $index, max_exclusive)
-        })
+        match $rows.get_mut($index) {
+            Some(row) => Ok(row),
+            None => Err(TileCdfError::selector_out_of_range(
+                $array,
+                CdfSelectorAxis::$index_name,
+                $index,
+                max_exclusive,
+            )),
+        }
     }};
 }
 
 macro_rules! block_row_slice {
-    ($rows:expr, $index:expr, $index_name:literal, $array:expr) => {{
+    ($rows:expr, $index:expr, $index_name:ident, $array:expr) => {{
         let row = checked_block_row!($rows, $index, $index_name, $array)?;
         Ok(row.as_mut_slice())
     }};
@@ -292,10 +298,10 @@ impl BlockCdfRows {
             TileCdfSelector::DpcmModeUv => Ok(self.dpcm_mode_uv().as_mut_slice()),
             TileCdfSelector::YModeSet => Ok(self.y_mode_set().as_mut_slice()),
             TileCdfSelector::YModeIndex { ctx } => {
-                block_row_slice!(self.y_mode_index(), ctx, "ctx", TileCdfArray::YModeIndex)
+                block_row_slice!(self.y_mode_index(), ctx, Ctx, TileCdfArray::YModeIndex)
             }
             TileCdfSelector::YModeOffset { ctx } => {
-                block_row_slice!(self.y_mode_offset(), ctx, "ctx", TileCdfArray::YModeOffset)
+                block_row_slice!(self.y_mode_offset(), ctx, Ctx, TileCdfArray::YModeOffset)
             }
             TileCdfSelector::TxbSkip {
                 plane_type,
@@ -307,37 +313,37 @@ impl BlockCdfRows {
                 block_row_slice!(
                     self.coeff.txb_skip()[plane_type][tx_size],
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::TxbSkip
                 )
             }
             TileCdfSelector::UvModeCflNotAllowed { ctx } => block_row_slice!(
                 self.uv_mode_cfl_not_allowed(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::UvModeCflNotAllowed
             ),
             TileCdfSelector::IsCfl { ctx } => {
-                block_row_slice!(self.is_cfl(), ctx, "ctx", TileCdfArray::IsCfl)
+                block_row_slice!(self.is_cfl(), ctx, Ctx, TileCdfArray::IsCfl)
             }
             TileCdfSelector::CflIndex => Ok(self.cfl_index().as_mut_slice()),
             TileCdfSelector::CflSign => Ok(self.cfl_sign().as_mut_slice()),
             TileCdfSelector::CflAlpha { ctx } => {
-                block_row_slice!(self.cfl_alpha(), ctx, "ctx", TileCdfArray::CflAlpha)
+                block_row_slice!(self.cfl_alpha(), ctx, Ctx, TileCdfArray::CflAlpha)
             }
             TileCdfSelector::CflMhccp => Ok(self.cfl_mhccp().as_mut_slice()),
             TileCdfSelector::CflMhDir { size_group } => block_row_slice!(
                 self.cfl_mh_dir(),
                 size_group,
-                "size_group",
+                SizeGroup,
                 TileCdfArray::CflMhDir
             ),
             TileCdfSelector::UseDip { ctx } => {
-                block_row_slice!(self.use_dip(), ctx, "ctx", TileCdfArray::UseDip)
+                block_row_slice!(self.use_dip(), ctx, Ctx, TileCdfArray::UseDip)
             }
             TileCdfSelector::DipMode => Ok(self.dip_mode().as_mut_slice()),
             TileCdfSelector::VTxbSkip { ctx } => {
-                block_row_slice!(self.coeff.v_txb_skip(), ctx, "ctx", TileCdfArray::VTxbSkip)
+                block_row_slice!(self.coeff.v_txb_skip(), ctx, Ctx, TileCdfArray::VTxbSkip)
             }
             TileCdfSelector::EobExtra => Ok(self.coeff.eob_extra().as_mut_slice()),
             TileCdfSelector::EobPt { size, eob_ctx } => {
@@ -362,98 +368,98 @@ impl BlockCdfRows {
                 block_row_slice!(
                     self.coeff.dc_sign()[plane_type][group],
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::DcSign
                 )
             }
             TileCdfSelector::IsInter { ctx } => {
-                block_row_slice!(self.is_inter(), ctx, "ctx", TileCdfArray::IsInter)
+                block_row_slice!(self.is_inter(), ctx, Ctx, TileCdfArray::IsInter)
             }
             TileCdfSelector::SkipMode { ctx } => {
-                block_row_slice!(self.skip_mode(), ctx, "ctx", TileCdfArray::SkipMode)
+                block_row_slice!(self.skip_mode(), ctx, Ctx, TileCdfArray::SkipMode)
             }
             TileCdfSelector::Skip { ctx } => {
-                block_row_slice!(self.skip(), ctx, "ctx", TileCdfArray::Skip)
+                block_row_slice!(self.skip(), ctx, Ctx, TileCdfArray::Skip)
             }
             TileCdfSelector::SingleMode { ctx } => {
-                block_row_slice!(self.single_mode(), ctx, "ctx", TileCdfArray::SingleMode)
+                block_row_slice!(self.single_mode(), ctx, Ctx, TileCdfArray::SingleMode)
             }
             TileCdfSelector::IsWarp { ctx } => {
-                block_row_slice!(self.is_warp(), ctx, "ctx", TileCdfArray::IsWarp)
+                block_row_slice!(self.is_warp(), ctx, Ctx, TileCdfArray::IsWarp)
             }
             TileCdfSelector::WarpMv => Ok(self.warp_mv().as_mut_slice()),
             TileCdfSelector::WarpIdx { ctx } => {
-                block_row_slice!(self.warp_idx(), ctx, "ctx", TileCdfArray::WarpIdx)
+                block_row_slice!(self.warp_idx(), ctx, Ctx, TileCdfArray::WarpIdx)
             }
             TileCdfSelector::WarpWithMvd => Ok(self.warp_with_mvd().as_mut_slice()),
             TileCdfSelector::WarpPrecision { block_size } => block_row_slice!(
                 self.warp_precision(),
                 block_size,
-                "block_size",
+                BlockSize,
                 TileCdfArray::WarpPrecision
             ),
             TileCdfSelector::WarpDeltaParamLow { index_type } => block_row_slice!(
                 self.warp_delta_param_low(),
                 index_type,
-                "index_type",
+                IndexType,
                 TileCdfArray::WarpDeltaParamLow
             ),
             TileCdfSelector::WarpDeltaParamHigh { index_type } => block_row_slice!(
                 self.warp_delta_param_high(),
                 index_type,
-                "index_type",
+                IndexType,
                 TileCdfArray::WarpDeltaParamHigh
             ),
             TileCdfSelector::WarpDeltaParamSign => Ok(self.warp_delta_param_sign().as_mut_slice()),
             TileCdfSelector::WarpInterIntra { bsize_group } => block_row_slice!(
                 self.warp_inter_intra(),
                 bsize_group,
-                "bsize_group",
+                BsizeGroup,
                 TileCdfArray::WarpInterIntra
             ),
             TileCdfSelector::InterIntra { bsize_group } => block_row_slice!(
                 self.inter_intra(),
                 bsize_group,
-                "bsize_group",
+                BsizeGroup,
                 TileCdfArray::InterIntra
             ),
             TileCdfSelector::InterIntraMode { bsize_group } => block_row_slice!(
                 self.inter_intra_mode(),
                 bsize_group,
-                "bsize_group",
+                BsizeGroup,
                 TileCdfArray::InterIntraMode
             ),
             TileCdfSelector::WedgeInterIntra => Ok(self.wedge_inter_intra().as_mut_slice()),
             TileCdfSelector::WedgeQuad => Ok(self.wedge_quad().as_mut_slice()),
             TileCdfSelector::WedgeAngle { quad } => {
-                block_row_slice!(self.wedge_angle(), quad, "quad", TileCdfArray::WedgeAngle)
+                block_row_slice!(self.wedge_angle(), quad, Quad, TileCdfArray::WedgeAngle)
             }
             TileCdfSelector::WedgeDist1 => Ok(self.wedge_dist1().as_mut_slice()),
             TileCdfSelector::WedgeDist2 => Ok(self.wedge_dist2().as_mut_slice()),
             TileCdfSelector::DrlMode { idx, ctx } => {
-                let bank = checked_block_row!(self.drl_mode(), idx, "idx", TileCdfArray::DrlMode)?;
-                block_row_slice!(bank, ctx, "ctx", TileCdfArray::DrlMode)
+                let bank = checked_block_row!(self.drl_mode(), idx, Idx, TileCdfArray::DrlMode)?;
+                block_row_slice!(bank, ctx, Ctx, TileCdfArray::DrlMode)
             }
             TileCdfSelector::SkipDrlMode { idx } => {
-                block_row_slice!(self.skip_drl_mode(), idx, "idx", TileCdfArray::SkipDrlMode)
+                block_row_slice!(self.skip_drl_mode(), idx, Idx, TileCdfArray::SkipDrlMode)
             }
             TileCdfSelector::TipMode { ctx } => {
-                block_row_slice!(self.tip_mode(), ctx, "ctx", TileCdfArray::TipMode)
+                block_row_slice!(self.tip_mode(), ctx, Ctx, TileCdfArray::TipMode)
             }
             TileCdfSelector::TipPredMode => Ok(self.tip_pred_mode().as_mut_slice()),
             TileCdfSelector::TipDrlMode { idx } => {
-                block_row_slice!(self.tip_drl_mode(), idx, "idx", TileCdfArray::TipDrlMode)
+                block_row_slice!(self.tip_drl_mode(), idx, Idx, TileCdfArray::TipDrlMode)
             }
             TileCdfSelector::SingleRef { ctx, ref_idx } => {
                 let bank =
-                    checked_block_row!(self.single_ref(), ctx, "ctx", TileCdfArray::SingleRef)?;
-                block_row_slice!(bank, ref_idx, "ref", TileCdfArray::SingleRef)
+                    checked_block_row!(self.single_ref(), ctx, Ctx, TileCdfArray::SingleRef)?;
+                block_row_slice!(bank, ref_idx, Ref, TileCdfArray::SingleRef)
             }
             TileCdfSelector::CompMode { ctx } => {
-                block_row_slice!(self.comp_mode(), ctx, "ctx", TileCdfArray::CompMode)
+                block_row_slice!(self.comp_mode(), ctx, Ctx, TileCdfArray::CompMode)
             }
             TileCdfSelector::IsJoint { ctx } => {
-                block_row_slice!(self.is_joint(), ctx, "ctx", TileCdfArray::IsJoint)
+                block_row_slice!(self.is_joint(), ctx, Ctx, TileCdfArray::IsJoint)
             }
             TileCdfSelector::JmvdScaleMode => Ok(self.jmvd_scale_mode().as_mut_slice()),
             TileCdfSelector::JmvdAdaptiveScaleMode => {
@@ -462,91 +468,78 @@ impl BlockCdfRows {
             TileCdfSelector::CompoundModeNonJoint { ctx } => block_row_slice!(
                 self.compound_mode_non_joint(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::CompoundModeNonJoint
             ),
             TileCdfSelector::CompoundModeSameRefs { ctx } => block_row_slice!(
                 self.compound_mode_same_refs(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::CompoundModeSameRefs
             ),
             TileCdfSelector::CompoundType => Ok(self.compound_type().as_mut_slice()),
             TileCdfSelector::CompGroupIdx { ctx } => {
-                block_row_slice!(
-                    self.comp_group_idx(),
-                    ctx,
-                    "ctx",
-                    TileCdfArray::CompGroupIdx
-                )
+                block_row_slice!(self.comp_group_idx(), ctx, Ctx, TileCdfArray::CompGroupIdx)
             }
             TileCdfSelector::CwpIdx { idx } => {
-                block_row_slice!(self.cwp_idx(), idx, "idx", TileCdfArray::CwpIdx)
+                block_row_slice!(self.cwp_idx(), idx, Idx, TileCdfArray::CwpIdx)
             }
             TileCdfSelector::CompRef0 { ctx, ref_idx } => {
-                let bank =
-                    checked_block_row!(self.comp_ref0(), ctx, "ctx", TileCdfArray::CompRef0)?;
-                block_row_slice!(bank, ref_idx, "ref", TileCdfArray::CompRef0)
+                let bank = checked_block_row!(self.comp_ref0(), ctx, Ctx, TileCdfArray::CompRef0)?;
+                block_row_slice!(bank, ref_idx, Ref, TileCdfArray::CompRef0)
             }
             TileCdfSelector::CompRef1 {
                 ctx,
                 bit_type,
                 ref_idx,
             } => {
-                let bank =
-                    checked_block_row!(self.comp_ref1(), ctx, "ctx", TileCdfArray::CompRef1)?;
-                let bit_bank =
-                    checked_block_row!(bank, bit_type, "bit_type", TileCdfArray::CompRef1)?;
-                block_row_slice!(bit_bank, ref_idx, "ref", TileCdfArray::CompRef1)
+                let bank = checked_block_row!(self.comp_ref1(), ctx, Ctx, TileCdfArray::CompRef1)?;
+                let bit_bank = checked_block_row!(bank, bit_type, BitType, TileCdfArray::CompRef1)?;
+                block_row_slice!(bit_bank, ref_idx, Ref, TileCdfArray::CompRef1)
             }
             TileCdfSelector::ReadMv(selector) => self.read_mv.row_mut(selector),
             TileCdfSelector::InterpFilter { ctx } => {
-                block_row_slice!(self.interp_filter(), ctx, "ctx", TileCdfArray::InterpFilter)
+                block_row_slice!(self.interp_filter(), ctx, Ctx, TileCdfArray::InterpFilter)
             }
             TileCdfSelector::UseBawp => Ok(self.use_bawp().as_mut_slice()),
             TileCdfSelector::UseBawpChroma => Ok(self.use_bawp_chroma().as_mut_slice()),
             TileCdfSelector::UseAmvd { index, ctx } => {
                 let bank =
-                    checked_block_row!(self.use_amvd(), index, "index", TileCdfArray::UseAmvd)?;
-                block_row_slice!(bank, ctx, "ctx", TileCdfArray::UseAmvd)
+                    checked_block_row!(self.use_amvd(), index, Index, TileCdfArray::UseAmvd)?;
+                block_row_slice!(bank, ctx, Ctx, TileCdfArray::UseAmvd)
             }
             TileCdfSelector::UseOptflow { ctx } => {
-                block_row_slice!(self.use_optflow(), ctx, "ctx", TileCdfArray::UseOptflow)
+                block_row_slice!(self.use_optflow(), ctx, Ctx, TileCdfArray::UseOptflow)
             }
             TileCdfSelector::UseRefinemv { ctx } => {
-                block_row_slice!(self.use_refinemv(), ctx, "ctx", TileCdfArray::UseRefinemv)
+                block_row_slice!(self.use_refinemv(), ctx, Ctx, TileCdfArray::UseRefinemv)
             }
             TileCdfSelector::UseExtendWarp { ctx } => block_row_slice!(
                 self.use_extend_warp(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::UseExtendWarp
             ),
             TileCdfSelector::UseLocalWarp { ctx } => {
-                block_row_slice!(
-                    self.use_local_warp(),
-                    ctx,
-                    "ctx",
-                    TileCdfArray::UseLocalWarp
-                )
+                block_row_slice!(self.use_local_warp(), ctx, Ctx, TileCdfArray::UseLocalWarp)
             }
             TileCdfSelector::UseMostProbablePrecision { ctx } => block_row_slice!(
                 self.use_most_probable_precision(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::UseMostProbablePrecision
             ),
             TileCdfSelector::PbMvPrecision { ctx, frame_ctx } => {
                 let bank = checked_block_row!(
                     self.pb_mv_precision(),
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::PbMvPrecision
                 )?;
-                block_row_slice!(bank, frame_ctx, "frame_ctx", TileCdfArray::PbMvPrecision)
+                block_row_slice!(bank, frame_ctx, FrameCtx, TileCdfArray::PbMvPrecision)
             }
             TileCdfSelector::ExplicitBawp { ctx } => {
-                block_row_slice!(self.explicit_bawp(), ctx, "ctx", TileCdfArray::ExplicitBawp)
+                block_row_slice!(self.explicit_bawp(), ctx, Ctx, TileCdfArray::ExplicitBawp)
             }
             TileCdfSelector::ExplicitBawpScale => Ok(self.explicit_bawp_scale().as_mut_slice()),
             TileCdfSelector::UseWienerNs => Ok(self.use_wiener_ns().as_mut_slice()),
@@ -555,15 +548,15 @@ impl BlockCdfRows {
                 let bank = checked_block_row!(
                     self.flex_restoration_type(),
                     tool,
-                    "tool",
+                    Tool,
                     TileCdfArray::FlexRestorationType
                 )?;
-                block_row_slice!(bank, plane, "plane", TileCdfArray::FlexRestorationType)
+                block_row_slice!(bank, plane, Plane, TileCdfArray::FlexRestorationType)
             }
             TileCdfSelector::WienerNsLength { plane_ctx } => block_row_slice!(
                 self.wiener_ns_length(),
                 plane_ctx,
-                "plane_ctx",
+                PlaneCtx,
                 TileCdfArray::WienerNsLength
             ),
             TileCdfSelector::WienerNsUvSym => Ok(self.wiener_ns_uv_sym().as_mut_slice()),
@@ -571,26 +564,26 @@ impl BlockCdfRows {
             TileCdfSelector::IsLongSideDct { is_inter } => block_row_slice!(
                 self.is_long_side_dct(),
                 is_inter,
-                "is_inter",
+                IsInter,
                 TileCdfArray::IsLongSideDct
             ),
             TileCdfSelector::IntraTxTypeLong { tx_size_sqr } => block_row_slice!(
                 self.intra_tx_type_long(),
                 tx_size_sqr,
-                "tx_size_sqr",
+                TxSizeSqr,
                 TileCdfArray::IntraTxTypeLong
             ),
             TileCdfSelector::InterTxTypeLong { ctx, tx_size_sqr } => {
                 let eob_row = checked_block_row!(
                     self.inter_tx_type_long(),
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::InterTxTypeLong
                 )?;
                 block_row_slice!(
                     eob_row,
                     tx_size_sqr,
-                    "tx_size_sqr",
+                    TxSizeSqr,
                     TileCdfArray::InterTxTypeLong
                 )
             }
@@ -598,57 +591,57 @@ impl BlockCdfRows {
                 let ctx_row = checked_block_row!(
                     self.inter_tx_type_set1(),
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::InterTxTypeSet1
                 )?;
                 block_row_slice!(
                     ctx_row,
                     tx_size_sqr,
-                    "tx_size_sqr",
+                    TxSizeSqr,
                     TileCdfArray::InterTxTypeSet1
                 )
             }
             TileCdfSelector::InterTxTypeSet2 { ctx } => block_row_slice!(
                 self.inter_tx_type_set2(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::InterTxTypeSet2
             ),
             TileCdfSelector::InterTxTypeIndexSet1 { ctx } => block_row_slice!(
                 self.inter_tx_type_index_set1(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::InterTxTypeIndexSet1
             ),
             TileCdfSelector::InterTxTypeIndexSet2 { ctx } => block_row_slice!(
                 self.inter_tx_type_index_set2(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::InterTxTypeIndexSet2
             ),
             TileCdfSelector::InterTxTypeOffsetSet1 { ctx } => block_row_slice!(
                 self.inter_tx_type_offset_set1(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::InterTxTypeOffsetSet1
             ),
             TileCdfSelector::InterTxTypeOffsetSet2 { ctx } => block_row_slice!(
                 self.inter_tx_type_offset_set2(),
                 ctx,
-                "ctx",
+                Ctx,
                 TileCdfArray::InterTxTypeOffsetSet2
             ),
             TileCdfSelector::InterTxTypeSet3 { ctx, tx_size_sqr } => {
                 let ctx_row = checked_block_row!(
                     self.inter_tx_type_set3(),
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::InterTxTypeSet3
                 )?;
                 block_row_slice!(
                     ctx_row,
                     tx_size_sqr,
-                    "tx_size_sqr",
+                    TxSizeSqr,
                     TileCdfArray::InterTxTypeSet3
                 )
             }
@@ -656,26 +649,26 @@ impl BlockCdfRows {
                 let ctx_row = checked_block_row!(
                     self.inter_tx_type_set4(),
                     ctx,
-                    "ctx",
+                    Ctx,
                     TileCdfArray::InterTxTypeSet4
                 )?;
                 block_row_slice!(
                     ctx_row,
                     tx_size_sqr,
-                    "tx_size_sqr",
+                    TxSizeSqr,
                     TileCdfArray::InterTxTypeSet4
                 )
             }
             TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr } => block_row_slice!(
                 self.intra_tx_type_set1(),
                 tx_size_sqr,
-                "tx_size_sqr",
+                TxSizeSqr,
                 TileCdfArray::IntraTxTypeSet1
             ),
             TileCdfSelector::IntraTxTypeSet2 { tx_size_sqr } => block_row_slice!(
                 self.intra_tx_type_set2(),
                 tx_size_sqr,
-                "tx_size_sqr",
+                TxSizeSqr,
                 TileCdfArray::IntraTxTypeSet2
             ),
             TileCdfSelector::SecTxType {
@@ -686,7 +679,7 @@ impl BlockCdfRows {
                 block_row_slice!(
                     self.sec_tx_type()[is_inter],
                     tx_size_sqr,
-                    "tx_size_sqr",
+                    TxSizeSqr,
                     TileCdfArray::SecTxType
                 )
             }
@@ -698,17 +691,12 @@ impl BlockCdfRows {
             TileCdfSelector::PaletteYMode => Ok(self.palette_y_mode().as_mut_slice()),
             TileCdfSelector::PaletteYSize => Ok(self.palette_y_size().as_mut_slice()),
             TileCdfSelector::IdentityRowY { ctx } => {
-                block_row_slice!(
-                    self.identity_row_y(),
-                    ctx,
-                    "ctx",
-                    TileCdfArray::IdentityRowY
-                )
+                block_row_slice!(self.identity_row_y(), ctx, Ctx, TileCdfArray::IdentityRowY)
             }
             TileCdfSelector::PaletteYColorIndex { palette_size, ctx } => {
                 let ctx = checked_context(
                     TileCdfArray::PaletteYColorIndex,
-                    "ctx",
+                    CdfSelectorAxis::Ctx,
                     ctx,
                     PALETTE_COLOR_CONTEXTS,
                 )?;
@@ -722,7 +710,7 @@ impl BlockCdfRows {
                     8 => Ok(self.palette_size_8_y_color()[ctx].as_mut_slice()),
                     _ => Err(TileCdfError::selector_out_of_range(
                         TileCdfArray::PaletteYColorIndex,
-                        "palette_size",
+                        CdfSelectorAxis::PaletteSize,
                         palette_size,
                         9,
                     )),
@@ -768,26 +756,36 @@ impl BlockCdfRows {
 }
 
 fn checked_eob_plane_ctx(eob_ctx: usize) -> Result<usize, TileCdfError> {
-    checked_context(TileCdfArray::EobPt, "eob_ctx", eob_ctx, EOB_PLANE_CTXS)
+    checked_context(
+        TileCdfArray::EobPt,
+        CdfSelectorAxis::EobCtx,
+        eob_ctx,
+        EOB_PLANE_CTXS,
+    )
 }
 
 fn checked_sec_tx_is_inter(is_inter: usize) -> Result<usize, TileCdfError> {
     checked_context(
         TileCdfArray::SecTxType,
-        "is_inter",
+        CdfSelectorAxis::IsInter,
         is_inter,
         SEC_TX_TYPE_IS_INTER_CONTEXTS,
     )
 }
 
 fn checked_dc_sign_group(group: usize) -> Result<usize, TileCdfError> {
-    checked_context(TileCdfArray::DcSign, "group", group, DC_SIGN_GROUPS)
+    checked_context(
+        TileCdfArray::DcSign,
+        CdfSelectorAxis::Group,
+        group,
+        DC_SIGN_GROUPS,
+    )
 }
 
 fn checked_plane_type(array: TileCdfArray, plane_type: usize) -> Result<usize, TileCdfError> {
-    checked_context(array, "plane_type", plane_type, PLANE_TYPES)
+    checked_context(array, CdfSelectorAxis::PlaneType, plane_type, PLANE_TYPES)
 }
 
 fn checked_tx_size(array: TileCdfArray, tx_size: usize) -> Result<usize, TileCdfError> {
-    checked_context(array, "tx_size", tx_size, TX_SIZE_CONTEXTS)
+    checked_context(array, CdfSelectorAxis::TxSize, tx_size, TX_SIZE_CONTEXTS)
 }

@@ -674,11 +674,9 @@ fn selectable_transform_record_failures_are_typed_header_state_errors() {
             table: "Tx_Width",
             index: usize::MAX
         }),
-        crate::error::DecodeError::HeaderState { source }
-            if matches!(
-                *source,
-                crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords
-            )
+        crate::error::DecodeError::HeaderState {
+            source: crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords,
+        }
     ));
     assert!(matches!(
         selectable_symbol_read_error(ByteOffset::new(9), "5.20.5.11"),

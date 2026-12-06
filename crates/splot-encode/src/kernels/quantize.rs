@@ -33,7 +33,7 @@ use fearless_simd::{
 
 use splot_recon::{BitDepth, qm_weighted_quantizer};
 
-use super::KernelError;
+use super::{KernelBuffer, KernelError};
 
 /// The largest coded `Quant` magnitude.
 const MAX_LEVEL: u32 = splot_decode::encoder_syntax::MAX_QUANT_MAGNITUDE - 1;
@@ -181,7 +181,10 @@ impl Quantizer {
 }
 
 fn check_lengths(coeffs: &[i32], levels: &[i32], dequant: &[i32]) -> Result<(), KernelError> {
-    for (buffer, len) in [("levels", levels.len()), ("dequant", dequant.len())] {
+    for (buffer, len) in [
+        (KernelBuffer::Levels, levels.len()),
+        (KernelBuffer::Dequant, dequant.len()),
+    ] {
         if len != coeffs.len() {
             return Err(KernelError::buffer_length(buffer, coeffs.len(), len));
         }

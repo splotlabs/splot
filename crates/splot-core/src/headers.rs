@@ -71,7 +71,6 @@ pub use tile_group::{
 
 /// Aggregate profile/level/tier/interop metadata shared by LCR (§ 5.8.3) and OPS (§ 5.11.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct AggregateInfo {
     /// `*_config_idc` (`f(6)`).
     pub config_idc: u8,

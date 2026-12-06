@@ -84,8 +84,9 @@ pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<
     let input_len = bytes.len() as u64;
     if is_ivf(bytes) {
         let mut builder = PlanBuilder::new(BitstreamFormat::Ivf, input_len, options)?;
-        let malformed =
-            |error: IvfError| DecodeError::malformed_source(issue_from_ivf_error(&error));
+        let malformed = |error: IvfError| DecodeError::MalformedSource {
+            issue: issue_from_ivf_error(&error),
+        };
         let header = parse_ivf_header(bytes).map_err(malformed)?;
         let mut cursor = IvfFrameCursor::new(bytes, header);
         let mut warning = None;
@@ -314,7 +315,9 @@ impl<R: Read> ReaderUnits<R> {
         }
         self.ensure_input()
             .err()
-            .unwrap_or_else(|| DecodeError::malformed_source(issue_from_ivf_error(&error)))
+            .unwrap_or_else(|| DecodeError::MalformedSource {
+                issue: issue_from_ivf_error(&error),
+            })
     }
 
     fn ensure_fourcc(&mut self) -> Result<()> {
@@ -398,13 +401,16 @@ pub(crate) fn runtime_obus<'a>(
     obus: &mut Vec<ObuEnvelope<'a>>,
 ) -> Result<()> {
     let mut cursor = AnnexBObuCursor::new(bytes.bytes(), ByteOffset::new(bytes.base()));
-    while let Some(envelope) = cursor.next_obu().map_err(|error| {
-        DecodeError::malformed_source(crate::bitstream::stream_plan::issue_from_core_error(
-            crate::DecodeSourceIssueKind::AnnexBParseError,
-            None,
-            &error,
-        ))
-    })? {
+    while let Some(envelope) = cursor
+        .next_obu()
+        .map_err(|error| DecodeError::MalformedSource {
+            issue: crate::bitstream::stream_plan::issue_from_core_error(
+                crate::DecodeSourceIssueKind::AnnexBParseError,
+                None,
+                &error,
+            ),
+        })?
+    {
         if !envelope.header.obu_type.is_reserved() {
             obus.push(envelope);
         }

@@ -51,7 +51,7 @@ impl DecodeDiagnosticReport {
             | DecodeError::InvalidEmbeddedSelection { .. }
             | DecodeError::InvalidExtendedSelection { .. }
             | DecodeError::InvalidOperatingPointSelection { .. } => None,
-            DecodeError::Limit { source } => Some(Self::resource_limit(**source)),
+            DecodeError::Limit { source } => Some(Self::resource_limit(*source)),
             DecodeError::MalformedSource { issue } => Some(Self::malformed_source(issue)),
             DecodeError::UnsupportedStructure { unsupported } => {
                 Some(Self::unsupported_structure(unsupported))

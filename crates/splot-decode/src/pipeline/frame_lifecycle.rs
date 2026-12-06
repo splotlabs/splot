@@ -218,8 +218,8 @@ impl FilmGrainSlots {
         sequence: &SequenceHeader,
     ) -> Result<()> {
         if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -229,11 +229,11 @@ impl FilmGrainSlots {
                         sequence.general.max_mlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         if envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     envelope.offset,
                     None,
                     "6.2.2",
@@ -243,7 +243,7 @@ impl FilmGrainSlots {
                         sequence.general.max_tlayer_id.get()
                     ),
                 ),
-            ));
+            });
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let film_grain = parse_film_grain(&mut reader).map_err(|_| {
@@ -324,8 +324,8 @@ impl FilmGrainSlots {
                 slot.temporal_layer_id,
             )
         {
-            return Err(DecodeError::malformed_source(
-                DecodeSourceIssue::frame_header_conformance(
+            return Err(DecodeError::MalformedSource {
+                issue: DecodeSourceIssue::frame_header_conformance(
                     frame_offset,
                     None,
                     "6.17.10.1",
@@ -333,7 +333,7 @@ impl FilmGrainSlots {
                         "film grain model fgm_id {fgm_id} violates active layer dependency maps"
                     ),
                 ),
-            ));
+            });
         }
         Ok(Some(ActiveFilmGrain {
             model: slot.model.clone(),
@@ -363,12 +363,12 @@ fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig>
 
 pub(crate) fn parse_sequence(envelope: ObuEnvelope<'_>) -> Result<SequenceHeader> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    parse_sequence_header(&mut reader).map_err(|error| {
-        DecodeError::malformed_source(DecodeSourceIssue::sequence_header_parse(
+    parse_sequence_header(&mut reader).map_err(|error| DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::sequence_header_parse(
             envelope.offset,
             "5.4.1",
             error.to_string(),
-        ))
+        ),
     })
 }
 
@@ -383,15 +383,15 @@ pub(super) fn validate_sequence(sequence: &SequenceHeader, offset: ByteOffset) -
     }
     if let Err(error) = validate_profile_chroma(general.seq_profile_idc, general.chroma_format_idc)
     {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
-        ));
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
+        });
     }
     if let Err(error) = validate_profile_max_mlayer(general.seq_profile_idc, general.max_mlayer_id)
     {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
-        ));
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
+        });
     }
     if sequence.intra.is_none() {
         return Err(unsupported_at(
@@ -540,8 +540,8 @@ pub(crate) fn parse_frame_core_with_reference(
     reference_state: &FrameReferenceStateView<'_>,
 ) -> Result<FrameHeaderCore> {
     if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::frame_header_conformance(
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::frame_header_conformance(
                 envelope.offset,
                 None,
                 "6.2.2",
@@ -551,11 +551,11 @@ pub(crate) fn parse_frame_core_with_reference(
                     sequence.general.max_mlayer_id.get()
                 ),
             ),
-        ));
+        });
     }
     if envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-        return Err(DecodeError::malformed_source(
-            DecodeSourceIssue::frame_header_conformance(
+        return Err(DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::frame_header_conformance(
                 envelope.offset,
                 None,
                 "6.2.2",
@@ -565,7 +565,7 @@ pub(crate) fn parse_frame_core_with_reference(
                     sequence.general.max_tlayer_id.get()
                 ),
             ),
-        ));
+        });
     }
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     let is_first_tile_group = reader.read_bit().map_err(|_| {

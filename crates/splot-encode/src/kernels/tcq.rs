@@ -29,7 +29,7 @@ use splot_recon::dequant_coefficient;
 use super::rdoq::{
     BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock, base_levels, golomb_bits,
 };
-use super::{EncoderKernels, KernelError};
+use super::{EncoderKernels, KernelBuffer, KernelError};
 
 /// The candidate slots of a coefficient in one state: zero, the even nonzero
 /// level, and the odd level.
@@ -276,7 +276,10 @@ pub(crate) fn tcq<R: CoeffRates + ?Sized>(
     let (grids, empty) = grids.split_at_mut(TCQ_STATES);
     let empty = &empty[0];
     let scan = empty.scan();
-    for (buffer, len) in [("coeffs", coeffs.len()), ("levels", levels.len())] {
+    for (buffer, len) in [
+        (KernelBuffer::Coeffs, coeffs.len()),
+        (KernelBuffer::Levels, levels.len()),
+    ] {
         if len != scan.len() {
             return Err(KernelError::buffer_length(buffer, scan.len(), len));
         }

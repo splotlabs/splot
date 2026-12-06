@@ -55,7 +55,7 @@ fn lr_source_read_resource_limit_cites_source_read_process() {
     let source = DecodeLimits::zero()
         .ensure(DecodeLimitName::MaxLoopRestorationSourceReads, 1)
         .unwrap_err();
-    let error = DecodeError::from(source);
+    let error = DecodeError::Limit { source };
 
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
 
@@ -92,10 +92,12 @@ fn unsupported_structure_report_uses_planner_metadata() {
 
 #[test]
 fn output_error_report_has_stable_operation_details() {
-    let error = DecodeError::from(DecodeOutputError::io(
-        DecodeOutputOperation::WriteY4mStream,
-        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
-    ));
+    let error = DecodeError::Output {
+        source: DecodeOutputError::io(
+            DecodeOutputOperation::WriteY4mStream,
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
+        ),
+    };
 
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
 
@@ -112,10 +114,12 @@ fn output_error_report_has_stable_operation_details() {
 
 #[test]
 fn raw_output_error_report_uses_raw_support_row() {
-    let error = DecodeError::from(DecodeOutputError::io(
-        DecodeOutputOperation::WriteRawStream,
-        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
-    ));
+    let error = DecodeError::Output {
+        source: DecodeOutputError::io(
+            DecodeOutputOperation::WriteRawStream,
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
+        ),
+    };
 
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
 
@@ -132,10 +136,12 @@ fn raw_output_error_report_uses_raw_support_row() {
 
 #[test]
 fn frame_set_output_error_report_uses_stable_source_kind() {
-    let error = DecodeError::from(DecodeOutputError::invalid_frame_set(
-        DecodeOutputOperation::SerializeY4m,
-        "runtime Y4M output requires at least one decoded frame",
-    ));
+    let error = DecodeError::Output {
+        source: DecodeOutputError::invalid_frame_set(
+            DecodeOutputOperation::SerializeY4m,
+            "runtime Y4M output requires at least one decoded frame",
+        ),
+    };
 
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
 
