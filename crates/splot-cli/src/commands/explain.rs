@@ -61,14 +61,14 @@ pub(crate) fn run(args: &ExplainArgs) -> Result<ExitCode> {
         bail!("unknown rule id `{rule_id}`; {suggestion}");
     };
 
+    let mut out = BufWriter::new(io::stdout().lock());
     if args.json {
-        let mut out = BufWriter::new(io::stdout().lock());
         serde_json::to_writer_pretty(&mut out, info)?;
         writeln!(out)?;
-        out.flush()?;
     } else {
-        print_info(info);
+        print_info(&mut out, info)?;
     }
+    out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -87,14 +87,14 @@ fn list(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Prints the human-readable description of one diagnostic.
-fn print_info(info: &splot_validate::DiagnosticInfo) {
-    println!("{}", info.rule_id);
-    println!("  severity: {}", info.severity);
+/// Writes the human-readable description of one diagnostic to `out`.
+fn print_info(out: &mut impl io::Write, info: &splot_validate::DiagnosticInfo) -> io::Result<()> {
+    writeln!(out, "{}", info.rule_id)?;
+    writeln!(out, "  severity: {}", info.severity)?;
     match info.section {
-        Some(section) => println!("  section:  {section}"),
-        None => println!("  section:  (none recorded)"),
+        Some(section) => writeln!(out, "  section:  {section}")?,
+        None => writeln!(out, "  section:  (none recorded)")?,
     }
-    println!("  summary:  {}", info.summary);
-    println!("\nFull registry: docs/DIAGNOSTICS.md");
+    writeln!(out, "  summary:  {}", info.summary)?;
+    writeln!(out, "\nFull registry: docs/DIAGNOSTICS.md")
 }

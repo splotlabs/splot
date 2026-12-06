@@ -72,13 +72,14 @@ impl ParsedObuPayload {
     pub(crate) fn parse(obu: &ObuEnvelope<'_>) -> Self {
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let xlayer = obu.header.extended_layer_id;
+        let extensible = obu.header.obu_type.is_extensible_obu();
         match obu.header.obu_type {
             ObuType::SequenceHeader => {
                 Self::SequenceHeader(parse_sequence_header(&mut reader).map(|header| {
                     let tile_params = header.tile.as_ref().and_then(|tile| tile.params);
                     let tail = header
                         .is_fully_parsed()
-                        .then(|| finish_obu_payload(&mut reader, obu.payload, true));
+                        .then(|| finish_obu_payload(&mut reader, obu.payload, extensible));
                     ParsedSequenceHeader {
                         header: Some(Box::new(header)),
                         tile_params,
@@ -87,52 +88,52 @@ impl ParsedObuPayload {
                 }))
             }
             ObuType::Msdo => Self::Msdo(parse_msdo(&mut reader).map(|msdo| {
-                let tail = finish_obu_payload(&mut reader, obu.payload, false);
+                let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                 (msdo, tail)
             })),
             ObuType::MultiFrameHeader => {
                 Self::MultiFrameHeader(parse_multi_frame_header(&mut reader).map(|mfh| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, true);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(mfh), tail)
                 }))
             }
             ObuType::LayerConfigurationRecord => Self::LayerConfigurationRecord(
                 parse_layer_config_record(&mut reader, xlayer).map(|record| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, true);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(record), tail)
                 }),
             ),
             ObuType::AtlasSegment => Self::AtlasSegment(
                 parse_scoped_atlas_segment(&mut reader, xlayer).map(|atlas| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, true);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(atlas), tail)
                 }),
             ),
             ObuType::OperatingPointSet => {
                 Self::OperatingPointSet(parse_operating_point_set(&mut reader, xlayer).map(|ops| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, true);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(ops), tail)
                 }))
             }
             ObuType::BufferRemovalTiming => {
                 Self::BufferRemovalTiming(parse_buffer_removal_timing(&mut reader).map(|brt| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, false);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (brt, tail)
                 }))
             }
             ObuType::QuantizationMatrix => {
                 Self::QuantizationMatrix(parse_quantizer_matrix(&mut reader).map(|qm| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, false);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(qm), tail)
                 }))
             }
             ObuType::FilmGrain => Self::FilmGrain(parse_film_grain(&mut reader).map(|fg| {
-                let tail = finish_obu_payload(&mut reader, obu.payload, false);
+                let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                 (Box::new(fg), tail)
             })),
             ObuType::ContentInterpretation => {
                 Self::ContentInterpretation(parse_content_interpretation(&mut reader).map(|ci| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, true);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (ci, tail)
                 }))
             }
@@ -141,13 +142,13 @@ impl ParsedObuPayload {
             }
             ObuType::MetadataShort => Self::MetadataShort(
                 parse_metadata_short(&mut reader, obu.payload.len()).map(|metadata| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, false);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(metadata), tail)
                 }),
             ),
             ObuType::MetadataGroup => {
                 Self::MetadataGroup(parse_metadata_group(&mut reader, xlayer).map(|group| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, false);
+                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
                     (Box::new(group), tail)
                 }))
             }

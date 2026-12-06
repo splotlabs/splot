@@ -152,6 +152,25 @@ pub fn sum_samples_with<T: SummedSample>(
     splot_core::with_simd!(backend, simd => sum_lanes(simd, samples, every_second))
 }
 
+const EVEN_LANE_MASK: [u16; 16] = [
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+    u16::MAX,
+    0,
+];
+
 #[inline]
 pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
     simd: S,
@@ -160,36 +179,26 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
 ) -> u32 {
     splot_core::in_scope!(simd, {
         let (chunks, rest) = samples.as_chunks::<16>();
-        let mask = u16x16::from_slice(
-            simd,
-            &core::array::from_fn::<u16, 16, _>(|lane| {
-                if every_second && lane % 2 == 1 {
-                    0
-                } else {
-                    u16::MAX
-                }
-            }),
-        );
-        let add = {
+        let mask = every_second.then(|| u16x16::from_slice(simd, &EVEN_LANE_MASK));
+        let pair_sum = {
             #[inline(always)]
-            |sum: fearless_simd::u32x8<S>, group: &[T; 16]| {
-                let (low, high) = simd.widen_u16x16(T::lanes(simd, group) & mask);
-                sum + low + high
+            |group: &[T; 16]| {
+                let lanes = match mask {
+                    Some(mask) => T::lanes(simd, group) & mask,
+                    None => T::lanes(simd, group),
+                };
+                let (low, high) = simd.widen_u16x16(lanes);
+                low + high
             }
         };
         let mut sum = chunks
             .iter()
-            .fold(fearless_simd::u32x8::splat(simd, 0), add);
+            .fold(fearless_simd::u32x8::splat(simd, 0), |acc, group| {
+                acc + pair_sum(group)
+            });
         if !rest.is_empty() {
-            let mut padded = [T::default(); 16];
-            let mut at = 0;
-            for width in [8, 4, 2, 1] {
-                if rest.len() - at >= width {
-                    padded[at..at + width].copy_from_slice(&rest[at..at + width]); // splot-copy-ok: zero-pad the last sample group
-                    at += width;
-                }
-            }
-            sum = add(sum, &padded);
+            let tail = pair_sum(&zero_padded_group::<T, 16>(rest));
+            sum = if chunks.is_empty() { tail } else { sum + tail };
         }
         simd.reduce_sum_u32x8(sum)
     })

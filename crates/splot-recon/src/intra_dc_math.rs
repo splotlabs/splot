@@ -333,23 +333,6 @@ fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16) -> Option<u32> {
     if samples.len() > 1 << 16 {
         return None;
     }
-    if samples.len() <= 16 {
-        if let Some(narrow) = T::u8_slice(samples)
-            && max >= u16::from(u8::MAX)
-        {
-            return Some(narrow.iter().map(|&s| u32::from(s)).sum());
-        }
-        if let Some(wide) = T::u16_slice(samples) {
-            let mut sum = 0u32;
-            for &s in wide {
-                if s > max {
-                    return None;
-                }
-                sum += u32::from(s);
-            }
-            return Some(sum);
-        }
-    }
     let backend = crate::auto_backend()?;
     if let Some(wide) = T::u16_slice(samples) {
         return (!crate::sample_range::u16_samples_exceed_with(backend, wide, max))

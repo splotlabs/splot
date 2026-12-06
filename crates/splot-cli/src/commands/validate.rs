@@ -68,15 +68,15 @@ pub(crate) fn run(args: &ValidateArgs) -> Result<ExitCode> {
         summary_only: args.summary_only,
         acceptable: Some(acceptable),
     };
+    let mut out = BufWriter::new(io::stdout().lock());
     if args.json {
-        let mut out = BufWriter::new(io::stdout().lock());
         serde_json::to_writer_pretty(&mut out, &report.rendered(&render))
             .context("failed to serialize report")?;
         writeln!(out)?;
-        out.flush()?;
     } else {
-        print!("{}", report.render_text(&render));
+        write!(out, "{}", report.render_text(&render))?;
     }
+    out.flush()?;
 
     Ok(if acceptable {
         ExitCode::from(0)

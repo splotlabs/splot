@@ -1459,6 +1459,7 @@ mod tests {
     struct Burst {
         stage: ParallelStage,
         ready: Vec<AtomicBool>,
+        unready_claimed: AtomicBool,
         runs: Vec<AtomicUsize>,
         wake: RowWake,
     }
@@ -1468,6 +1469,7 @@ mod tests {
             let burst = Arc::new(Self {
                 stage: ParallelStage::new(),
                 ready: (0..rows).map(|_| AtomicBool::new(false)).collect(),
+                unready_claimed: AtomicBool::new(false),
                 runs: (0..rows).map(|_| AtomicUsize::new(0)).collect(),
                 wake,
             });
@@ -1495,6 +1497,13 @@ mod tests {
         }
 
         fn run(&self, claim: Claim, _worker: usize) {
+            if !self
+                .ready
+                .get(claim.row)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                self.unready_claimed.store(true, Ordering::SeqCst);
+            }
             if let Some(runs) = self.runs.get(claim.row) {
                 runs.fetch_add(1, Ordering::SeqCst);
             }
@@ -1521,7 +1530,7 @@ mod tests {
                 .map(|first| {
                     let frame = Arc::clone(&frame);
                     spawn_thread("dispatcher", move || {
-                        for row in (2 * first..ROWS).step_by(2 * DISPATCHERS) {
+                        for row in (2 * first..ROWS - 2).step_by(2 * DISPATCHERS) {
                             frame.mark_ready(row);
                         }
                     })
@@ -1538,8 +1547,25 @@ mod tests {
             })
             .unwrap();
             let started = Instant::now();
+            scheduler.wait(|| {
+                frame.runs[..ROWS - 2]
+                    .iter()
+                    .all(|runs| runs.load(Ordering::SeqCst) == 1)
+                    || started.elapsed() > Duration::from_secs(10)
+            });
+            assert!(
+                !frame.unready_claimed.load(Ordering::SeqCst),
+                "a row ran before mark_ready"
+            );
+            assert_eq!(frame.runs[ROWS - 2].load(Ordering::SeqCst), 0);
+            assert_eq!(frame.runs[ROWS - 1].load(Ordering::SeqCst), 0);
+            frame.mark_ready(ROWS - 2);
             scheduler.wait(|| frame.done() || started.elapsed() > Duration::from_secs(10));
             assert!(frame.done(), "a dispatched row was dropped");
+            assert!(
+                !frame.unready_claimed.load(Ordering::SeqCst),
+                "a row ran before mark_ready"
+            );
             assert!(
                 frame
                     .runs
@@ -1555,10 +1581,12 @@ mod tests {
         const ROWS: usize = 64;
         let stage = ParallelStage::new();
         stage.set_rows(ROWS);
+        let start = std::sync::Barrier::new(4);
         let claimed: Vec<usize> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
+                        start.wait();
                         let mut mine = Vec::new();
                         while let Some(row) = stage.claim(|_| true) {
                             stage.finish(row);

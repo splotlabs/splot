@@ -942,6 +942,133 @@ mod tests {
     }
 
     #[test]
+    fn windowed_uvlc_and_rg_match_per_bit_across_alignments() {
+        fn pack_bits(bits: &[u8]) -> Vec<u8> {
+            let mut out = vec![0u8; bits.len().div_ceil(8).max(16)];
+            for (idx, &bit) in bits.iter().enumerate() {
+                if bit != 0 {
+                    out[idx / 8] |= 1 << (7 - (idx % 8));
+                }
+            }
+            out
+        }
+
+        fn ref_uvlc(reader: &mut BitReader<'_>) -> Result<u32> {
+            let mut lz = 0u32;
+            loop {
+                let offset = reader.byte_offset();
+                let bit_offset = reader.bit_offset();
+                if reader.read_bit()? == 1 {
+                    break;
+                }
+                lz += 1;
+                if lz >= 32 {
+                    return Err(Error::InvalidUvlc {
+                        offset,
+                        bit_offset,
+                        message: "leadingZeros must be less than 32".to_owned(),
+                    });
+                }
+            }
+            let suffix = reader.read_bits(lz)?;
+            Ok(suffix + (1u32 << lz) - 1)
+        }
+
+        fn ref_rg(reader: &mut BitReader<'_>, n: u32) -> Result<u32> {
+            let start_offset = reader.byte_offset();
+            let start_bit_offset = reader.bit_offset();
+            for q in 0u32..32 {
+                if reader.read_bit()? == 0 {
+                    let rem = reader.read_bits(n)?;
+                    let overflow = || Error::InvalidRg {
+                        offset: start_offset,
+                        bit_offset: start_bit_offset,
+                        message: "decoded value does not fit in u32".to_owned(),
+                    };
+                    let base = if q == 0 {
+                        0
+                    } else if n == 32 {
+                        return Err(overflow());
+                    } else {
+                        q.checked_mul(1u32 << n).ok_or_else(overflow)?
+                    };
+                    return base.checked_add(rem).ok_or_else(overflow);
+                }
+            }
+            Err(Error::InvalidRg {
+                offset: start_offset,
+                bit_offset: start_bit_offset,
+                message: "rg(n) prefix must terminate within 32 bits".to_owned(),
+            })
+        }
+
+        let uvlc_cases: &[(u32, u32)] = &[
+            (0, 0),
+            (1, 0),
+            (1, 1),
+            (15, 0x5555),
+            (30, 0x2AAA_AAAA),
+            (31, 0x7FFF_FFFF),
+            (32, 0),
+        ];
+        for &(lz, suffix) in uvlc_cases {
+            for offset in 0..8u32 {
+                let mut bits = vec![1u8; offset as usize];
+                bits.extend(core::iter::repeat_n(0u8, lz as usize));
+                if lz < 32 {
+                    bits.push(1);
+                    for shift in (0..lz).rev() {
+                        bits.push(((suffix >> shift) & 1) as u8);
+                    }
+                }
+                let data = pack_bits(&bits);
+                let mut actual = BitReader::new(&data, ByteOffset::new(0));
+                let mut expected = BitReader::new(&data, ByteOffset::new(0));
+                let _ = actual.read_bits(offset).unwrap();
+                let _ = expected.read_bits(offset).unwrap();
+                assert_eq!(
+                    actual.read_uvlc().map_err(|e| format!("{e:?}")),
+                    ref_uvlc(&mut expected).map_err(|e| format!("{e:?}"))
+                );
+                assert_eq!(actual.consumed_bits(), expected.consumed_bits());
+            }
+        }
+
+        let rg_cases: &[(u32, u32, u32)] = &[
+            (0, 0, 0),
+            (0, 31, 0),
+            (5, 12, 21),
+            (31, 1, 0x7FFF_FFFF),
+            (31, 2, 0),
+            (32, 0, u32::MAX),
+            (32, 1, 0),
+            (2, 32, 0),
+        ];
+        for &(n, q, rem) in rg_cases {
+            for offset in 0..8u32 {
+                let mut bits = vec![0u8; offset as usize];
+                bits.extend(core::iter::repeat_n(1u8, q as usize));
+                if q < 32 {
+                    bits.push(0);
+                    for shift in (0..n).rev() {
+                        bits.push(((rem >> shift) & 1) as u8);
+                    }
+                }
+                let data = pack_bits(&bits);
+                let mut actual = BitReader::new(&data, ByteOffset::new(0));
+                let mut expected = BitReader::new(&data, ByteOffset::new(0));
+                let _ = actual.read_bits(offset).unwrap();
+                let _ = expected.read_bits(offset).unwrap();
+                assert_eq!(
+                    actual.read_rg(n).map_err(|e| format!("{e:?}")),
+                    ref_rg(&mut expected, n).map_err(|e| format!("{e:?}"))
+                );
+                assert_eq!(actual.consumed_bits(), expected.consumed_bits());
+            }
+        }
+    }
+
+    #[test]
     fn byte_align_zero_accepts_zero_bits_and_rejects_one_bits() {
         let mut aligned = BitReader::new(&[0b1000_0000], ByteOffset::new(0));
         let _ = aligned.read_bit().unwrap();

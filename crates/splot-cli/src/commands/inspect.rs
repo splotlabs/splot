@@ -1841,17 +1841,22 @@ fn print_obus<'data>(
 
 fn print_parse_issues(parsed: &ParsedBitstream<'_>) -> bool {
     let mut failed = false;
+    let mut err = io::stderr().lock();
     match parsed {
         ParsedBitstream::AnnexB(parsed) => {
             if let Some(error) = &parsed.error {
-                eprintln!("error: failed to parse remainder of bitstream: {error}");
+                let _ = writeln!(
+                    err,
+                    "error: failed to parse remainder of bitstream: {error}"
+                );
                 failed = true;
             }
         }
         ParsedBitstream::Ivf(parsed) => {
             for frame in &parsed.frames {
                 if let Some(error) = &frame.error {
-                    eprintln!(
+                    let _ = writeln!(
+                        err,
                         "error: failed to parse IVF frame {} payload: {error}",
                         frame.frame.index
                     );
@@ -1859,10 +1864,10 @@ fn print_parse_issues(parsed: &ParsedBitstream<'_>) -> bool {
                 }
             }
             for warning in &parsed.warnings {
-                eprintln!("warning: {}", inspect_ivf_warning(warning));
+                let _ = writeln!(err, "warning: {}", inspect_ivf_warning(warning));
             }
             if let Some(error) = &parsed.error {
-                eprintln!("error: failed to parse IVF container: {error}");
+                let _ = writeln!(err, "error: failed to parse IVF container: {error}");
                 failed = true;
             }
         }
