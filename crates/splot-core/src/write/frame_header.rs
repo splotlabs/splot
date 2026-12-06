@@ -4,22 +4,6 @@
 //! AV2 frame-header **prefix** writer (`ENC-BITSTREAM-WRITER`) — the inverse of the
 //! § 5.18.2 activation prefix parser
 //! [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
-//!
-//! `frame_header_info()` (AV2 v1.0.0 § 5.18.2,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) opens with the activation /
-//! reference fields: `cur_mfh_id` (`uvlc`, inferred `0` for a bridge frame) and, when
-//! `cur_mfh_id == 0`, `seq_header_id_in_frame_header` (`uvlc`). Every other field on a
-//! [`FrameHeaderPrefix`] is *derived* from `obu_type` (`isKeyFrame`, `IsBridge`,
-//! `IsRegular`, `startCVS`) and is **not** written — the writer validates those derived
-//! fields are exactly what the § 5.18.2 derivation would produce before emitting any bit,
-//! so a model the parser could not have produced is rejected (reject-before-write) rather
-//! than silently re-encoded.
-//!
-//! This is the foundation slice of the frame-header writer; the per-structure config
-//! writers and the composing `write_frame_header` (which restricts to the modeled intra
-//! path) build on it. The prefix itself is frame-type-agnostic, exactly like the parser:
-//! it round-trips every prefix the parser produces (bridge, `cur_mfh_id == 0`, and
-//! `cur_mfh_id > 0`).
 
 use crate::headers::frame::{FrameHeaderPrefix, derive_is_regular, derive_key_frame};
 use crate::headers::sequence::SequenceHeaderId;
@@ -27,15 +11,6 @@ use crate::types::ObuType;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// Validates that `prefix` is a [`FrameHeaderPrefix`] the § 5.18.2
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) parser could have produced,
-/// before any bit is written.
-///
-/// The parser derives `isFirst`, `isKeyFrame`, `IsBridge`, `IsRegular`, and (for non-CLK
-/// types) `startCVS` from `obu_type`, and reads `cur_mfh_id` / `seq_header_id_in_frame_header`
-/// only on the branches described in the module docs. A model whose derived fields or
-/// `Option` presence disagrees with that derivation is non-canonical and is rejected with a
-/// typed [`WriteError::NonCanonicalFrameHeader`].
 pub(crate) fn check_frame_header_prefix_encodable(prefix: &FrameHeaderPrefix) -> WriteResult<()> {
     let reject = |what: &'static str| Err(WriteError::NonCanonicalFrameHeader { what });
 
@@ -104,10 +79,6 @@ pub(crate) fn check_frame_header_prefix_encodable(prefix: &FrameHeaderPrefix) ->
     Ok(())
 }
 
-/// Returns the bit length of `value` encoded as `uvlc()` (AV2 v1.0.0 § 4.11.4,
-/// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-4`): `2 * leadingZeros + 1` where
-/// `leadingZeros = floor(log2(value + 1))`. `value` must be `< u32::MAX` (the encodable
-/// domain), which the caller validates before calling.
 fn uvlc_bit_len(value: u32) -> u64 {
     let m = u64::from(value) + 1;
     let leading_zeros = 63 - m.leading_zeros() as u64;
@@ -118,19 +89,8 @@ fn uvlc_bit_len(value: u32) -> u64 {
 /// frame-header activation prefix, the exact inverse of
 /// [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
 ///
-/// Field writes (in § 5.18.2 read order): `cur_mfh_id` `uvlc` (omitted, inferred `0`, for a
-/// bridge frame); then, when `cur_mfh_id == 0`, `seq_header_id_in_frame_header` `uvlc`. The
-/// derived `is_*` / `startCVS` fields carry no bits. The model is fully validated before any
-/// bit is written.
-///
-/// Both errors are returned before any bit is written (the writer buffer is left unchanged).
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalFrameHeader`] if the prefix is not a model the § 5.18.2 parser
-///   could have produced (a derived flag, `startCVS`, the bridge `cur_mfh_id` inference, an
-///   `Option` presence, or `consumed_bits` disagrees with the derivation).
-/// - [`WriteError::ValueOutOfRange`] if `cur_mfh_id` or `seq_header_id_in_frame_header` is
-///   `u32::MAX` (outside the `uvlc()` domain).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_frame_header_prefix(
     writer: &mut BitWriter,
     prefix: &FrameHeaderPrefix,

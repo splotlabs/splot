@@ -4,66 +4,25 @@
 //! AV2 `seg_info(numSegments)` writer — the inverse of the § 5.4.9
 //! `seg_info()` parser ([`crate::segment::parse_seg_info`];
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`) (`ENC-BITSTREAM-WRITER`).
-//!
-//! `seg_info()` is the reusable segmentation-feature syntax shared by the sequence
-//! segment config (§ 5.4.4) and the multi-frame header (§ 5.7). This writer
-//! serializes a parsed [`SegmentInfo`] back to bits via [`BitWriter`], in the spec's `for i { for j { ... } }` order.
-//!
-//! The parser stores *clipped* feature data — each enabled signed feature is
-//! `Clip3(-limit, limit, su(n))` and each unsigned feature is `Clip3(0, limit, f(b))`
-//! — and disabled features are zeroed, so several model values have no bitstream home
-//! and must be rejected up front with a typed [`WriteError`] before any bit is written
-//! (reject-before-write): a feature whose data lies outside its `[-limit, limit]` clip
-//! window, an enabled zero-width unsigned feature carrying non-zero data, a disabled
-//! feature carrying non-zero data, or a segment beyond `numSegments` that is not
-//! disabled. Because `Clip3` is idempotent on in-window values, an in-window value
-//! round-trips exactly. See [`WriteError::NonCanonicalSequenceValue`].
 
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `Segmentation_Feature_Bits[SEG_LVL_MAX]` (AV2 v1.0.0 § 5.4.9,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`): value bits coded per enabled
-/// feature. Duplicated locally (the parser's copy is private) so the writer derives the
-/// exact `su(n)`/`f(b)` widths the parser read.
 const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [9, 0, 0];
 
-/// `Segmentation_Feature_Signed[SEG_LVL_MAX]` (AV2 v1.0.0 § 5.4.9): whether each
-/// feature value is signed (`su`) or unsigned (`f`).
 const SEGMENTATION_FEATURE_SIGNED: [bool; SEG_LVL_MAX] = [true, false, false];
 
-/// `MAXQ_BITS = MAXQ_8_BITS + 4 * MAXQ_OFFSET = 255 + 4 * 24` (AV2 v1.0.0 § 3), the
-/// `SEG_LVL_ALT_Q` clip limit.
 const MAXQ_BITS: i32 = 255 + 4 * 24;
 
-/// `Segmentation_Feature_Max[SEG_LVL_MAX]` (AV2 v1.0.0 § 5.4.9): the per-feature clip
-/// limit. An enabled feature's stored data must lie in `[-max, max]` (signed) or
-/// `[0, max]` (unsigned) to be reproducible.
 const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 
 /// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of
 /// [`crate::segment::parse_seg_info`].
 ///
-/// `num_segments` is the caller's `MaxSegments` (8 or 16 at the sequence/MFH sites);
-/// the writer emits, for each of the first `min(num_segments, MAX_SEGMENTS)` segments
-/// and each of the `SEG_LVL_MAX` features, the `feature_enabled` bit followed (when
-/// enabled) by the feature value via `su(1 + bitsToRead)` for signed features or
-/// `f(bitsToRead)` for unsigned ones. For features `1` and `2` `bitsToRead` is `0`, so
-/// no value bits follow even when the feature is enabled (matching the parser).
-///
-/// The model is fully validated before any bit is written, so a rejected model leaves
-/// `writer` unchanged.
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalSequenceValue`] if [`SegmentInfo::num_segments`] does not
-///   equal `min(num_segments, MAX_SEGMENTS)`; if a segment at index `>= num_segments` is
-///   not disabled; if a disabled feature carries non-zero data; if an enabled signed
-///   feature's data is outside `[-limit, limit]`; or if an enabled zero-width unsigned
-///   feature carries non-zero data (it can only ever decode to `0`).
-/// - [`WriteError::ValueOutOfRange`] propagated from the `su` writer for a value outside
-///   its width (unreachable once the clip-window check passes).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_seg_info(
     writer: &mut BitWriter,
     info: &SegmentInfo,
@@ -88,15 +47,6 @@ pub fn write_seg_info(
     Ok(())
 }
 
-/// Validates that `info` is a [`SegmentInfo`] the § 5.4.9 parser could have produced for
-/// `num_segments`, returning a typed [`WriteError`] before any bit is written. Mirrors
-/// the parser's clip/zero derivation so the writer emits bits only from reproducible
-/// values.
-///
-/// Exposed `pub(crate)` so a containing structure (e.g. `sequence_segment_config()`,
-/// § 5.4.4) can pre-validate the nested `seg_info()` body in its own up-front check pass
-/// — otherwise the outer writer would emit its leading flags before [`write_seg_info`]
-/// rejected a bad body, breaking reject-before-write for the composite structure.
 pub(crate) fn check_seg_info_encodable(info: &SegmentInfo, num_segments: u8) -> WriteResult<()> {
     let count = (num_segments as usize).min(MAX_SEGMENTS);
     if info.num_segments as usize != count {
@@ -121,8 +71,6 @@ pub(crate) fn check_seg_info_encodable(info: &SegmentInfo, num_segments: u8) -> 
     Ok(())
 }
 
-/// Validates one `(enabled, data)` feature pair against the § 5.4.9 clip/zero rules for
-/// feature index `j`.
 fn check_feature_encodable(feature: SegmentFeature, j: usize) -> WriteResult<()> {
     if !feature.enabled {
         if feature.data != 0 {

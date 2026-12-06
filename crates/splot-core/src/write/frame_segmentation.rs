@@ -6,24 +6,6 @@
 //! ([`crate::headers::frame::parse_segmentation_params`];
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path
 //! (`ENC-BITSTREAM-WRITER`).
-//!
-//! This writer reads a parsed [`SegmentationParams`] together with the
-//! same sequence-derived ([`CoreSeqSegView`]) and resolved multi-frame-header
-//! ([`MfhSegView`]) inputs the parser consumed, and serializes the structure back to
-//! bits via [`BitWriter`] in the parser's exact field order. The fresh-`seg_info()`
-//! branch reuses the shared § 5.4.9 body writer
-//! ([`crate::write::write_seg_info`];
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`).
-//!
-//! The parser *derives* several [`SegmentationParams`] fields without reading bits —
-//! `reuse_seg_info` is inferred when `allowChange == 0`; `segmentation_update_map` is
-//! inferred `1` and `segmentation_temporal_update` is inferred `0` on this intra path;
-//! `SegIdPreSkip` / `LastActiveSegId` are computed from the feature table; and the
-//! reuse branch copies the stored feature data verbatim. A caller can construct a
-//! [`SegmentationParams`] whose derived fields disagree with the bits that would be
-//! emitted, which would reparse differently, so each such value is rejected up front
-//! with a typed [`WriteError`] before any bit is written (reject-before-write). See
-//! [`WriteError::NonCanonicalFrameHeader`].
 
 use crate::headers::frame::{CoreSeqSegView, MfhSegView, SegmentationParams};
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
@@ -31,26 +13,11 @@ use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 use crate::write::segment::{check_seg_info_encodable, write_seg_info};
 
-/// `SEG_LVL_SKIP`: index of the skip segment feature (AV2 v1.0.0 § 3,
-/// `docs/spec/av2/1.0.0/03-symbols.md`), the `SegIdPreSkip` threshold in § 5.18.7.1
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`). Mirrors the private
-/// constant in [`crate::headers::frame`]'s `segmentation` module.
 const SEG_LVL_SKIP: usize = 1;
 
-/// The all-disabled feature table, the parser's value when `segmentation_enabled == 0`
-/// and the reuse default when the reuse source is absent (AV2 v1.0.0 § 5.18.7.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`).
 const ALL_DISABLED: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS] =
     [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
 
-/// Re-derives the § 5.18.7.1 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`)
-/// `(haveSegParams, allowChange, reuseSource)` triple exactly as
-/// [`crate::headers::frame::parse_segmentation_params`], so the writer signals or infers
-/// `reuse_seg_info` from the same inputs the parser used.
-///
-/// `reuse_source` carries the feature data a `reuse_seg_info` copy draws from
-/// (`MfhFeatureData` on the MFH branch, `SeqFeatureData` on the sequence branch); it is
-/// `None` when no stored data is available.
 fn derive_seg_params(
     seg: &CoreSeqSegView,
     mfh: Option<&MfhSegView>,
@@ -69,12 +36,6 @@ fn derive_seg_params(
     }
 }
 
-/// Re-derives `SegIdPreSkip` / `LastActiveSegId` over `0 <= i < min(MaxSegments,
-/// MAX_SEGMENTS)` exactly as [`crate::headers::frame::parse_segmentation_params`]
-/// (AV2 v1.0.0 § 5.18.7.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`).
-///
-/// The bound is clamped at [`MAX_SEGMENTS`] so a hostile `max_segments` cannot index out
-/// of `features` (matching the parser, which clamps via `seg_info()`).
 fn derive_seg_id_state(
     features: &[[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
     max_segments: u8,
@@ -99,28 +60,8 @@ fn derive_seg_id_state(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path, the exact
 /// inverse of [`crate::headers::frame::parse_segmentation_params`].
 ///
-/// `seg` and `mfh` carry the same sequence-derived and resolved-multi-frame-header inputs
-/// the parser consumed; pass `mfh == None` for the `cur_mfh_id == 0` direct-reference path
-/// (or any path where the MFH gate is `0`). The writer emits `segmentation_enabled` `f(1)`
-/// always, then — when enabled — `reuse_seg_info` `f(1)` only on the `allowChange` path,
-/// followed by the fresh `seg_info(MaxSegments)` (§ 5.4.9) body when `reuse_seg_info == 0`.
-/// `segmentation_update_map` (inferred `1`) and `segmentation_temporal_update` (inferred
-/// `0`) and `SegIdPreSkip` / `LastActiveSegId` are derived, never coded.
-///
-/// The model is fully validated before any bit is written, so a rejected model leaves
-/// `writer` unchanged.
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalFrameHeader`] if any derived/inferred field disagrees with
-///   the parser's re-derivation over the same inputs — an inferred `reuse_seg_info` that
-///   does not equal `haveSegParams`; a reuse `features` table that does not equal the
-///   reuse source; a `segmentation_update_map` / `segmentation_temporal_update` that does
-///   not match the inferred intra-path constants; a `SegIdPreSkip` / `LastActiveSegId`
-///   that does not match the table re-derivation; or a disabled model carrying any
-///   non-default field.
-/// - [`WriteError::NonCanonicalSequenceValue`] propagated from
-///   [`crate::write::write_seg_info`] if the fresh `features` table is not a § 5.4.9 body
-///   the parser could have produced (e.g. data outside its clip window).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_segmentation_params(
     writer: &mut BitWriter,
     params: &SegmentationParams,
@@ -137,9 +78,7 @@ pub fn write_segmentation_params(
 /// (§ 5.18.7.1). `None` is the inferred path of [`write_segmentation_params`].
 ///
 /// # Errors
-/// The errors of [`write_segmentation_params`]; on the coded path a model
-/// with `segmentation_temporal_update` and no `segmentation_update_map`, or
-/// with `segmentation_temporal_update` in a switch frame.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_inter_segmentation_params(
     writer: &mut BitWriter,
     params: &SegmentationParams,
@@ -175,15 +114,6 @@ pub fn write_inter_segmentation_params(
     Ok(())
 }
 
-/// Validates that `params` is a [`SegmentationParams`] the § 5.18.7.1
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) parser could have produced
-/// for `seg` / `mfh`, returning a typed [`WriteError`] before any bit is written. Every
-/// reject path leaves the writer's `bit_len()` at `0`.
-///
-/// Mirrors the parser's derivation so the writer only emits bits from a model that
-/// reparses identically: the inferred `reuse_seg_info`, the reuse-vs-fresh feature data,
-/// the inferred intra-path map/temporal flags, and the `SegIdPreSkip` / `LastActiveSegId`
-/// derivation are each re-derived and compared.
 fn check_segmentation_encodable(
     params: &SegmentationParams,
     seg: &CoreSeqSegView,

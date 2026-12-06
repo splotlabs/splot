@@ -4,44 +4,6 @@
 //! The `atlas_segment_info_obu()` writer (AV2 v1.0.0 § 5.9,
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-9`) — the inverse of
 //! [`crate::headers::atlas_segment::parse_atlas_segment`].
-//!
-//! The OBU codes `atlas_segment_id` `f(3)`, then `ats_atlas_segment_mode_idc`
-//! `uvlc()` selecting one of five per-mode bodies, and closes with
-//! `ats_label_segment_info()` (§ 5.9.1). The five modes are:
-//!
-//! - `ENHANCED_ATLAS` (idc 0): `ats_enhanced_atlas_info()` (§ 5.9.2) — `ats_region_info()`
-//!   (§ 5.9.2.1, a region grid with uniform or explicit column/row dimensions) then
-//!   `ats_region_to_segment_mapping()` (§ 5.9.2.2, a single-region-per-segment flag
-//!   plus, when not single-region, an explicit per-segment region-rectangle list).
-//! - `BASIC_ATLAS` (idc 1): `ats_basic_info()` (§ 5.9.5) — explicit per-segment
-//!   rectangles with an optional per-segment `ats_input_stream_id`.
-//! - `SINGLE_ATLAS` (idc 2): the nominal width/height pair (§ 5.9), one segment.
-//! - `MULTISTREAM_ATLAS` (idc 3) / `MULTISTREAM_ALPHA_ATLAS` (idc 4):
-//!   `ats_multistream_info()` / `ats_multistream_with_alpha_info()` (§ 5.9.3 / § 5.9.4)
-//!   — per-segment input-stream composition, optional background, and (alpha variant
-//!   only) a per-segment alpha flag.
-//!
-//! ## The derived `numSegments`
-//!
-//! `numSegments` is **not** a wire field: the parser derives it from the mode body
-//! (`1` for `SINGLE_ATLAS`, `num_atlas_segments_minus_1 + 1` for the explicit-count
-//! modes, `mapping.num_atlas_segments_minus_1 + 1` for `ENHANCED_ATLAS`, where for the
-//! single-region path `num_atlas_segments_minus_1 = num_regions_in_atlas - 1`). The
-//! writer re-derives it the same way from the mode body and rejects a stored
-//! `AtlasSegment::num_segments` that disagrees, so the parse-context value round-trips
-//! without being written. It also drives the `ats_label_segment_info()` id loop length,
-//! which must match `label.segment_ids.len()`.
-//!
-//! ## Tolerated values reproduced verbatim
-//!
-//! § 6.9.2 notes that `ats_atlas_segment_id` and `ats_signaled_atlas_segment_ids_flag`
-//! are descriptive id-assignment elements with no bitstream-conformance requirement, so
-//! any `atlas_segment_id` (`f(3)`) and any signaled `segment_ids` (`f(8)` each) the
-//! parser preserves are reproduced exactly, never rejected.
-//!
-//! `OBU_ATLAS_SEGMENT` is an **extensible** OBU type (§ 5.2.1), so the OBU tail is the
-//! dispatch's generic extensible tail (`obu_extension_flag = 0` then `trailing_bits()`);
-//! this writer emits the body, not the tail.
 
 use crate::headers::atlas_segment::{
     AtlasBasicInfo, AtlasBasicSegment, AtlasEnhancedInfo, AtlasLabelSegmentInfo, AtlasModeInfo,
@@ -52,23 +14,12 @@ use crate::headers::atlas_segment::{
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `atlas_segment_id` is `f(3)`.
 const ATLAS_SEGMENT_ID_BITS: u32 = 3;
-/// `ats_input_stream_id` / `ats_msi_input_stream_id` are `f(5)`.
 const INPUT_STREAM_ID_BITS: u32 = 5;
-/// `ats_atlas_segment_id` (the signaled label id) is `f(8)`.
 const LABEL_SEGMENT_ID_BITS: u32 = 8;
-/// `ats_msi_background_red/green/blue_value` are `f(8)` each.
 const BACKGROUND_F8: u32 = 8;
-/// `MAX_NUM_ATLAS_SEGMENTS` (AV2 § 3): the conformance bound the parser enforces on the
-/// per-mode segment count (`num_atlas_segments_minus_1 < MAX_NUM_ATLAS_SEGMENTS`, and
-/// the derived `numSegments <= MAX_NUM_ATLAS_SEGMENTS`).
 const MAX_NUM_ATLAS_SEGMENTS: u32 = 256;
-/// `MAX_ATLAS_COLS` (AV2 § 3): the conformance bound the parser enforces on
-/// `ats_num_region_columns_minus_1` (`< MAX_ATLAS_COLS`).
 const MAX_ATLAS_COLS: u32 = 64;
-/// `MAX_ATLAS_ROWS` (AV2 § 3): the conformance bound the parser enforces on
-/// `ats_num_region_rows_minus_1` (`< MAX_ATLAS_ROWS`).
 const MAX_ATLAS_ROWS: u32 = 64;
 
 /// Writes an `atlas_segment_info_obu()` body (AV2 v1.0.0 § 5.9), the inverse of
@@ -77,50 +28,7 @@ const MAX_ATLAS_ROWS: u32 = 64;
 /// this writes the typed body only.
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not byte-aligned (an OBU
-///   payload begins on a byte boundary).
-/// - [`WriteError::NonCanonicalAtlasSegment`] for a constructed model the § 5.9 parser
-///   could never produce, so it would not round-trip. The `what` label names the
-///   offending field:
-///   - `"mode_info_variant"`: the [`AtlasModeInfo`] variant disagrees with `mode` (the
-///     parser builds the variant from the mode, so a mismatch is parser-unproducible).
-///   - `"num_segments"`: the stored `num_segments` disagrees with the value the writer
-///     re-derives from the mode body (the parse-context derivation), or it exceeds
-///     `MAX_NUM_ATLAS_SEGMENTS` (the parser's bound).
-///   - `"region_dimension"`: `ats_num_region_columns_minus_1 >= MAX_ATLAS_COLS` or
-///     `ats_num_region_rows_minus_1 >= MAX_ATLAS_ROWS` (the parser rejects these).
-///   - `"region_uniform_dims"`: the `region_width_minus_1` / `region_height_minus_1`
-///     uniform pair or the `column_widths_minus_1` / `row_heights_minus_1` explicit
-///     lists do not match `uniform_spacing` and the region counts (the parser reads
-///     exactly one of the two forms, sized by the counts).
-///   - `"num_regions_in_atlas"`: the stored `num_regions_in_atlas` disagrees with
-///     `(columns_minus_1 + 1) * (rows_minus_1 + 1)` (the parser's derivation).
-///   - `"single_region_segments"`: a single-region-per-segment mapping carries an
-///     explicit `segments` list (the parser leaves it empty and derives the count from
-///     `num_regions_in_atlas`), or its stored `num_atlas_segments_minus_1` disagrees
-///     with `num_regions_in_atlas - 1`.
-///   - `"segment_count"`: a per-mode `num_atlas_segments_minus_1 >= MAX_NUM_ATLAS_SEGMENTS`
-///     (the parser's bound), or a `segments` `Vec` whose length disagrees with
-///     `num_atlas_segments_minus_1 + 1`.
-///   - `"stream_id_gate"`: a basic-mode segment's `input_stream_id` presence disagrees
-///     with `stream_id_present` (the parser reads it iff the flag is set).
-///   - `"duplicate_input_stream_id"`: two segments name the same input stream.
-///   - `"alpha_segments_gate"`: the multistream `alpha_segments_present` presence
-///     disagrees with the alpha-vs-non-alpha mode (`Some` only for `MULTISTREAM_ALPHA`),
-///     or a non-last/last per-segment `alpha_segment_flag` disagrees with the § 6.9.5
-///     inference (the last segment's flag is inferred `false` and coded for none of the
-///     non-alpha variant's segments).
-///   - `"label_segment_count"`: `label.segment_ids.len()` disagrees with the derived
-///     `numSegments`.
-///   - `"label_unsignaled_ids"`: an unsignaled label (`signaled_atlas_segment_ids ==
-///     false`) does not carry the inferred identity ids (`segment_ids[i] == i`), which
-///     the parser fills.
-/// - [`WriteError::ValueTooWide`] / [`WriteError::ValueOutOfRange`] from the primitive
-///   writers for a field value outside its descriptor's domain.
-///
-/// All checks run before any bit reaches `writer` (the body is drafted into a scratch
-/// and appended only on full success), so a rejected model leaves `writer` unchanged and
-/// the writer never panics.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_atlas_segment(writer: &mut BitWriter, atlas: &AtlasSegment) -> WriteResult<()> {
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
@@ -152,7 +60,6 @@ pub fn write_atlas_segment(writer: &mut BitWriter, atlas: &AtlasSegment) -> Writ
     writer.append(&scratch)
 }
 
-/// Returns `true` when `info`'s variant is the one the § 5.9 parser builds for `mode`.
 fn mode_matches_info(mode: AtlasSegmentMode, info: &AtlasModeInfo) -> bool {
     matches!(
         (mode, info),
@@ -167,14 +74,6 @@ fn mode_matches_info(mode: AtlasSegmentMode, info: &AtlasModeInfo) -> bool {
     )
 }
 
-/// Re-derives `numSegments` from the mode body exactly as `parse_atlas_segment` does:
-/// `1` for `SINGLE_ATLAS`, `num_atlas_segments_minus_1 + 1` for the explicit-count modes,
-/// and `mapping.num_atlas_segments_minus_1 + 1` for `ENHANCED_ATLAS`.
-///
-/// # Errors
-/// Returns [`WriteError::NonCanonicalAtlasSegment`] with `what == "segment_count"` if a
-/// per-mode `num_atlas_segments_minus_1` is `>= MAX_NUM_ATLAS_SEGMENTS` (the parser's
-/// bound, which also keeps the `+ 1` from overflowing `u32`).
 fn derive_num_segments(info: &AtlasModeInfo) -> WriteResult<u32> {
     let minus_1 = match info {
         AtlasModeInfo::Single(_) => return Ok(1),
@@ -190,22 +89,16 @@ fn derive_num_segments(info: &AtlasModeInfo) -> WriteResult<u32> {
     Ok(minus_1 + 1)
 }
 
-/// Writes the `SINGLE_ATLAS` nominal dimensions (AV2 v1.0.0 § 5.9).
 fn write_single_info(scratch: &mut BitWriter, info: AtlasSingleInfo) -> WriteResult<()> {
     scratch.write_uvlc(info.nominal_width_minus_1)?;
     scratch.write_uvlc(info.nominal_height_minus_1)
 }
 
-/// Writes `ats_enhanced_atlas_info(xAId)` (AV2 v1.0.0 § 5.9.2): `ats_region_info()`
-/// then `ats_region_to_segment_mapping()`.
 fn write_enhanced_atlas_info(scratch: &mut BitWriter, info: &AtlasEnhancedInfo) -> WriteResult<()> {
     write_region_info(scratch, &info.region)?;
     write_region_to_segment_mapping(scratch, &info.region, &info.mapping)
 }
 
-/// Writes `ats_region_info(xAId)` (AV2 v1.0.0 § 5.9.2.1): the column/row counts, the
-/// uniform-spacing flag, then either the uniform region width/height pair or the explicit
-/// per-column / per-row dimension lists.
 fn write_region_info(scratch: &mut BitWriter, region: &AtlasRegionInfo) -> WriteResult<()> {
     if region.num_region_columns_minus_1 >= MAX_ATLAS_COLS
         || region.num_region_rows_minus_1 >= MAX_ATLAS_ROWS
@@ -258,9 +151,6 @@ fn write_region_info(scratch: &mut BitWriter, region: &AtlasRegionInfo) -> Write
     Ok(())
 }
 
-/// Writes `ats_region_to_segment_mapping(xAId)` (AV2 v1.0.0 § 5.9.2.2): the
-/// single-region-per-segment flag and, when not single-region, the coded
-/// `ats_num_atlas_segments_minus_1` followed by the per-segment region rectangles.
 fn write_region_to_segment_mapping(
     scratch: &mut BitWriter,
     region: &AtlasRegionInfo,
@@ -290,8 +180,6 @@ fn write_region_to_segment_mapping(
     Ok(())
 }
 
-/// Writes one `ats_region_to_segment_mapping()` per-segment region rectangle
-/// (AV2 v1.0.0 § 5.9.2.2).
 fn write_segment_region(scratch: &mut BitWriter, segment: &AtlasSegmentRegion) -> WriteResult<()> {
     scratch.write_uvlc(segment.top_left_region_column)?;
     scratch.write_uvlc(segment.top_left_region_row)?;
@@ -299,9 +187,6 @@ fn write_segment_region(scratch: &mut BitWriter, segment: &AtlasSegmentRegion) -
     scratch.write_uvlc(segment.bottom_right_region_row_off)
 }
 
-/// Writes `ats_basic_info(xAId)` (AV2 v1.0.0 § 5.9.5): the stream-id-present flag, the
-/// atlas width/height, the coded `ats_num_atlas_segments_minus_1`, then the per-segment
-/// rectangles (each with an optional `ats_input_stream_id`).
 fn write_basic_info(scratch: &mut BitWriter, info: &AtlasBasicInfo) -> WriteResult<()> {
     if info.num_atlas_segments_minus_1 >= MAX_NUM_ATLAS_SEGMENTS {
         return Err(non_canonical("segment_count"));
@@ -327,8 +212,6 @@ fn write_basic_info(scratch: &mut BitWriter, info: &AtlasBasicInfo) -> WriteResu
     Ok(())
 }
 
-/// Writes one `ats_basic_info()` segment (AV2 v1.0.0 § 5.9.5). `stream_id_present`
-/// gates the optional `ats_input_stream_id` `f(5)`.
 fn write_basic_segment(
     scratch: &mut BitWriter,
     stream_id_present: bool,
@@ -349,11 +232,6 @@ fn write_basic_segment(
     scratch.write_uvlc(segment.height)
 }
 
-/// Writes `ats_multistream_info()` / `ats_multistream_with_alpha_info()`
-/// (AV2 v1.0.0 § 5.9.3 / § 5.9.4): the atlas width/height, the coded
-/// `ats_msi_num_atlas_segments_minus_1`, the alpha-segments-present flag (alpha variant
-/// only), the optional background, then the per-segment composition (each with a
-/// conditionally-coded alpha flag).
 fn write_multistream_info(
     scratch: &mut BitWriter,
     info: &AtlasMultistreamInfo,
@@ -397,9 +275,6 @@ fn write_multistream_info(
     Ok(())
 }
 
-/// Writes one `ats_multistream_info()` segment (AV2 v1.0.0 § 5.9.3 / § 5.9.4).
-/// `codes_alpha` is `true` only for a non-last segment of the alpha variant, in which
-/// case the per-segment `ats_msi_alpha_segment_flag` `f(1)` follows the rectangle.
 fn write_multistream_segment(
     scratch: &mut BitWriter,
     segment: &AtlasMultistreamSegment,
@@ -425,10 +300,6 @@ fn write_input_stream_id(scratch: &mut BitWriter, id: u8, seen: &mut u32) -> Wri
     Ok(())
 }
 
-/// Writes `ats_label_segment_info(xlayerId, xAId, numSegments)` (AV2 v1.0.0 § 5.9.1):
-/// `ats_signaled_atlas_segment_ids_flag` `f(1)` then, when signaled, `numSegments`
-/// explicit `ats_atlas_segment_id` `f(8)` values; when not signaled the ids are the
-/// inferred identity indices (`segment_ids[i] == i`) and no bits are coded.
 fn write_label_segment_info(
     scratch: &mut BitWriter,
     label: &AtlasLabelSegmentInfo,
@@ -454,8 +325,6 @@ fn write_label_segment_info(
     Ok(())
 }
 
-/// Helper constructing the atlas-segment-specific non-canonical reject with a stable
-/// `what`.
 fn non_canonical(what: &'static str) -> WriteError {
     WriteError::NonCanonicalAtlasSegment { what }
 }

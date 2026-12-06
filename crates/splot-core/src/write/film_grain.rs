@@ -5,43 +5,6 @@
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-14`, and the `film_grain_model()`
 //! syntax § 5.18.10.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-2`) — the
 //! inverse of [`crate::headers::film_grain::parse_film_grain`].
-//!
-//! The OBU is `fgm_update_flags` `f(8)` (a bitmap of updated model slots),
-//! `fgm_chroma_idc` `uvlc()`, then — for each of the `MAX_FILM_GRAIN` (`8`) slots
-//! whose bit is set in `fgm_update_flags`, in ascending slot order — one
-//! `film_grain_model()` (§ 5.18.10.2). The derived `subX` / `subY` / `monochrome`
-//! the parser computes from `fgm_chroma_idc` are not wire fields; the writer
-//! re-derives them and rejects a model that disagrees. `OBU_FILM_GRAIN` is **not**
-//! an extensible OBU type (§ 5.2.1), so the OBU tail is `trailing_bits()` only (the
-//! dispatch's generic tail with `is_extensible == false`); this writer emits the
-//! body, not the tail.
-//!
-//! ## The canonicalization (the model is lossy versus the wire)
-//!
-//! The model stores only the *cumulative* scaling-point coordinate `value` and the
-//! `scaling` per point, and the *de-biased* AR coefficient `coeffs` — it does **not**
-//! store the wire bit-widths the parser read (`point_value_increment_bits_minus_1`,
-//! `point_scaling_bits_minus_5`, `bits_per_ar_coeff_*_minus_5`) nor the per-point
-//! increments. So this writer **re-derives** the bit widths the way the leb128 writer
-//! re-derives its minimal length: it picks, per array, the smallest in-range width
-//! that fits every value, recomputes the wire form (increments from the cumulative
-//! values, biased AR coefficients), and writes that. A reparse re-reads the same
-//! cumulative values / scalings / de-biased coefficients regardless of the widths
-//! chosen (the widths are not in the model's [`PartialEq`]), so the **semantic**
-//! round-trip `read(write(x)) == x` holds — but **byte-exactness is not guaranteed**
-//! (a producer that used wider-than-minimal widths is re-emitted minimally).
-//!
-//! - **Scaling points** (`read_scaling_points`): the increments are `point[0].value`
-//!   then `point[i].value - point[i - 1].value`; the writer rejects non-monotonic
-//!   points (the parser only produces non-decreasing cumulative values). `bitsIncr`
-//!   is the smallest width in `1..=8` such that every increment `< (1 << bitsIncr)`;
-//!   `bitsScal` is the smallest in `5..=8` such that every scaling `< (1 << bitsScal)`.
-//!   If no in-range width fits (an increment `>= 256`, or a scaling `>= 256`) the
-//!   model is rejected.
-//! - **AR coeffs** (`read_ar_coeffs`): `bitsCoef` is the smallest in `5..=8` such that
-//!   every coeff is in `[-(1 << (bitsCoef - 1)), (1 << (bitsCoef - 1)))` (so the biased
-//!   `raw = coeff + (1 << (bitsCoef - 1))` fits `f(bitsCoef)`). If no width fits, the
-//!   model is rejected.
 
 use crate::headers::film_grain::{
     CHROMA_FORMAT_400, FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN,
@@ -50,28 +13,17 @@ use crate::headers::film_grain::{
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `fgm_update_flags` is `f(8)`.
 const UPDATE_FLAGS_BITS: u32 = 8;
-/// `num_y_points` / `num_cb_points` / `num_cr_points` are `f(4)`.
 const NUM_POINTS_BITS: u32 = 4;
-/// `point_value_increment_bits_minus_1` is `f(3)`.
 const POINT_INCR_BITS_MINUS_1_BITS: u32 = 3;
-/// `point_scaling_bits_minus_5` / `bits_per_ar_coeff_*_minus_5` and the various 2-bit
-/// fields (`grain_scaling_minus_8`, `ar_coeff_lag`, `ar_coeff_shift_minus_6`,
-/// `grain_scale_shift`) are `f(2)`.
 const F2: u32 = 2;
-/// `cb_mult` / `cb_luma_mult` / `cr_mult` / `cr_luma_mult` are `f(8)`.
 const MULT_BITS: u32 = 8;
-/// `cb_offset` / `cr_offset` are `f(9)`.
 const OFFSET_BITS: u32 = 9;
 
-/// `bitsIncr = point_value_increment_bits_minus_1 + 1` is in `1..=8`.
 const INCR_WIDTH_MIN: u32 = 1;
 const INCR_WIDTH_MAX: u32 = 8;
-/// `bitsScal = point_scaling_bits_minus_5 + 5` is in `5..=8`.
 const SCAL_WIDTH_MIN: u32 = 5;
 const SCAL_WIDTH_MAX: u32 = 8;
-/// `bitsCoef = bits_per_ar_coeff_*_minus_5 + 5` is in `5..=8`.
 const COEF_WIDTH_MIN: u32 = 5;
 const COEF_WIDTH_MAX: u32 = 8;
 
@@ -81,42 +33,7 @@ const COEF_WIDTH_MAX: u32 = 8;
 /// this writes the typed body only.
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not byte-aligned (an OBU
-///   payload begins on a byte boundary).
-/// - [`WriteError::NonCanonicalFilmGrain`] for a constructed model the § 5.14 /
-///   § 5.18.10.2 parser could never produce, so it would not round-trip. The `what`
-///   label names the offending invariant:
-///   - `"chroma_subsampling"`: `sub_x` / `sub_y` / `monochrome` disagree with
-///     re-deriving them from `chroma_idc` (the parser derives them, they are not wire
-///     fields).
-///   - `"slot_update_flags"`: the `models` slots do not match the set bits of
-///     `update_flags` (each `slot == bit index`, ascending, `len == popcount`).
-///   - `"monochrome_chroma_scaling"`: `chroma_scaling_from_luma` is `true` while
-///     `monochrome` (the parser forces it `0` when monochrome).
-///   - `"chroma_points_gate"`: `num_cb_points` / `num_cr_points` is non-zero (or its
-///     point `Vec` non-empty) while `monochrome || chroma_scaling_from_luma` (the
-///     parser reads no chroma points then).
-///   - `"num_y_points_len"` / `"num_cb_points_len"` / `"num_cr_points_len"`: a
-///     `num_*_points` that disagrees with its point `Vec`'s length.
-///   - `"ar_coeffs_y_len"` / `"ar_coeffs_cb_len"` / `"ar_coeffs_cr_len"`: an AR-coeff
-///     `Vec` length that disagrees with its gate (`num_y_points > 0` ⇒ `numPosLuma`;
-///     `chroma_scaling_from_luma || num_*_points > 0` ⇒ `numPosChroma`; else `0`).
-///   - `"cb_mult_gate"` / `"cb_offset_gate"` / `"cr_mult_gate"` / `"cr_offset_gate"`:
-///     a `cb_*` / `cr_*` `Option` presence that disagrees with `num_cb_points > 0` /
-///     `num_cr_points > 0`.
-///   - `"mc_identity_clip"`: `mc_identity` is `true` while `!clip_to_restricted_range`
-///     (the parser forces it `0` then).
-///   - `"non_monotonic_points"`: a scaling-point `value` is below its predecessor (the
-///     parser only produces non-decreasing cumulative values).
-///   - `"point_increment_width"` / `"point_scaling_width"`: a per-point increment /
-///     scaling fits no in-range bit width (`>= 256`).
-///   - `"ar_coeff_width"`: an AR coeff fits no in-range bit width.
-/// - [`WriteError::ValueTooWide`] from the primitive writers for a field value outside
-///   its descriptor's domain (`num_*_points >= 16`, `cb_offset >= 512`, …).
-///
-/// All checks run before any bit reaches `writer` (the body is drafted into a scratch
-/// and appended only on full success), so a rejected model leaves `writer` unchanged
-/// and the writer never panics.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_film_grain(writer: &mut BitWriter, fg: &FilmGrainObu) -> WriteResult<()> {
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
@@ -148,9 +65,6 @@ pub fn write_film_grain(writer: &mut BitWriter, fg: &FilmGrainObu) -> WriteResul
     writer.append(&scratch)
 }
 
-/// Writes one `film_grain_model()` (AV2 v1.0.0 § 5.18.10.2), the inverse of the
-/// parser's `parse_film_grain_model`. `monochrome` is the value the OBU derived from
-/// `fgm_chroma_idc`; it gates `chroma_scaling_from_luma` and the chroma scaling points.
 fn write_film_grain_model(
     scratch: &mut BitWriter,
     model: &FilmGrainModel,
@@ -257,11 +171,6 @@ fn write_film_grain_model(
     Ok(())
 }
 
-/// Writes one scaling function's points (the part after the `f(4)` count, which the
-/// caller writes): when there are points, `point_value_increment_bits_minus_1` `f(3)`
-/// and `point_scaling_bits_minus_5` `f(2)`, then per point the increment `f(bitsIncr)`
-/// and `scaling` `f(bitsScal)`. The widths are re-derived minimally (see the module
-/// docs); an empty `points` writes nothing.
 fn write_scaling_points(
     scratch: &mut BitWriter,
     points: &[FilmGrainScalingPoint],
@@ -299,11 +208,6 @@ fn write_scaling_points(
     Ok(())
 }
 
-/// Writes the AR-coefficient array of one scaling function: `bits_per_ar_coeff_minus_5`
-/// `f(2)` then each biased coefficient `f(bitsCoef)`. `bitsCoef` is re-derived minimally
-/// (the smallest in `5..=8` such that every coeff is in
-/// `[-(1 << (bitsCoef - 1)), (1 << (bitsCoef - 1)))`). The caller only calls this when
-/// the array is present, so an empty array (`numPos == 0`) still writes the width.
 fn write_ar_coeffs(scratch: &mut BitWriter, coeffs: &[i32]) -> WriteResult<()> {
     let bits_coef = minimal_coeff_width(coeffs).ok_or_else(|| non_canonical("ar_coeff_width"))?;
     scratch.write_bits(bits_coef - 5, F2)?;
@@ -315,9 +219,6 @@ fn write_ar_coeffs(scratch: &mut BitWriter, coeffs: &[i32]) -> WriteResult<()> {
     Ok(())
 }
 
-/// Writes a `(mult, luma_mult, offset)` triple gated on `present` (`num_*_points > 0`):
-/// each value `f(8)`/`f(8)`/`f(9)`. Rejects an `Option` presence that disagrees with the
-/// gate (`mult_gate` for `mult`/`luma_mult`, `offset_gate` for `offset`).
 fn write_mult_offset(
     scratch: &mut BitWriter,
     present: bool,
@@ -345,16 +246,10 @@ fn write_mult_offset(
     Ok(())
 }
 
-/// Returns the smallest width `w` in `min_width..=max_width` such that `value` fits an
-/// unsigned `f(w)` field (`value < (1 << w)`), or `None` if even `max_width` is too
-/// narrow. `max_width <= 8`, so `1 << max_width` never overflows.
 fn minimal_width(value: u32, min_width: u32, max_width: u32) -> Option<u32> {
     (min_width..=max_width).find(|&w| u64::from(value) < (1u64 << w))
 }
 
-/// Returns the smallest `bitsCoef` in `5..=8` whose signed range
-/// `[-(1 << (bitsCoef - 1)), (1 << (bitsCoef - 1)))` holds every coeff, or `None` if even
-/// width `8` is too narrow. An empty slice fits the minimum width.
 fn minimal_coeff_width(coeffs: &[i32]) -> Option<u32> {
     (COEF_WIDTH_MIN..=COEF_WIDTH_MAX).find(|&w| {
         let half = 1i64 << (w - 1);
@@ -364,7 +259,6 @@ fn minimal_coeff_width(coeffs: &[i32]) -> Option<u32> {
     })
 }
 
-/// Helper constructing the film-grain non-canonical reject with a stable `what`.
 fn non_canonical(what: &'static str) -> WriteError {
     WriteError::NonCanonicalFilmGrain { what }
 }

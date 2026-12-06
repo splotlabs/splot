@@ -2,25 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Typed errors for the AV2 bitstream writer (`ENC-BITSTREAM-WRITER`).
-//!
-//! The writer is the inverse of the [`crate::bitio::BitReader`] descriptors. A
-//! [`WriteError`] is raised when a model value cannot be encoded by the requested
-//! AV2 descriptor — for example a value too large for a fixed field, or a width
-//! outside a descriptor's domain. These are *encoder-side* programming errors
-//! (the caller asked for an impossible encoding), distinct from the parser's
-//! conformance/EOF [`crate::error::Error`] variants, so the writer carries its own
-//! self-contained error type and never touches the parser error model.
 
 use thiserror::Error;
 
 use crate::error::SymbolCdfErrorKind;
 
 /// An AV2 bitstream-writer descriptor could not encode the requested value.
-///
-/// Every variant corresponds to a precondition of the matching
-/// [`crate::bitio::BitReader`] descriptor: the writer rejects exactly the values
-/// the reader could never have produced, so the round-trip property
-/// `read(write(x)) == x` holds for every value the writer accepts.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum WriteError {

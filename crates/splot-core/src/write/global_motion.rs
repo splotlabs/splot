@@ -15,8 +15,7 @@ use crate::write::{BitWriter, WriteError, WriteResult};
 /// (`PrevGmParams[ ref ][ idx ]`), the inverse of `read_global_param`.
 ///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] for a value off the coefficient's
-/// precision lattice or outside its range.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_global_param(
     writer: &mut BitWriter,
     idx: usize,
@@ -55,7 +54,6 @@ pub fn write_global_param(
     write_subexp(writer, num_syms, GLOBAL_PARAM_K, v)
 }
 
-/// The inverse of `inverse_recenter( r, v )` (§ 5.18.9.6).
 const fn recenter(r: i32, v: i32) -> i32 {
     if v > 2 * r {
         v
@@ -66,7 +64,6 @@ const fn recenter(r: i32, v: i32) -> i32 {
     }
 }
 
-/// Writes `v` as `decode_subexp( num_syms, k )` reads it (§ 5.18.9.5).
 fn write_subexp(writer: &mut BitWriter, num_syms: i32, k: u32, v: i32) -> WriteResult<()> {
     let (num_syms, v) = (num_syms.unsigned_abs(), v.unsigned_abs());
     let (mut i, mut mk) = (0u32, 0u32);

@@ -5,27 +5,6 @@
 //! inverse of [`parse_frame_header_core`](crate::headers::frame::parse_frame_header_core)
 //! on the path that reaches
 //! [`FrameHeaderParseStatus::IntraHeaderComplete`].
-//!
-//! [`write_frame_header_core`] emits the whole intra `frame_header_info()` (AV2 v1.0.0
-//! § 5.18.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) in read order: the
-//! § 5.18.2 activation prefix (delegated to [`write_frame_header_prefix`]), the
-//! frame-type-dependent control-region "glue" bits written directly here (the frame-type
-//! arm, the long-term-id reads, the output-control flags, `order_hint`,
-//! `refresh_frame_flags`, and `disable_cdf_update`), and each § 5.18 sub-structure
-//! delegated to its existing sub-writer (`frame_size()`, `screen_content_params()`,
-//! `intrabc_params()`, `tile_info()`, the quantization / segmentation cluster, the
-//! loop-filter cluster, loop restoration / CCSO, and the § 5.18.2 intra tail).
-//!
-//! Only a model the parser could have produced on the `IntraHeaderComplete` path is
-//! accepted: an internal pre-write check runs **in full before the first bit** and rejects
-//! a non-intra status, a show-existing / inter model, a missing required `Option`, a
-//! control-region inferred value that disagrees with its derivation, or an out-of-domain
-//! coded field, with a typed
-//! [`WriteError::NonCanonicalFrameHeader`]. Because the glue bits precede the delegated
-//! sub-writers (each of which also validates before its own first bit), the whole header
-//! is drafted into a **scratch [`BitWriter`]** first; the caller's `writer` is appended to
-//! only on full success, so a sub-writer reject mid-compose never leaves a partial buffer
-//! (the caller's writer is untouched, `bit_len() == 0`).
 
 use crate::headers::frame::FrameTailInput;
 use crate::headers::frame::{
@@ -50,13 +29,10 @@ use crate::write::frame_segmentation::write_segmentation_params;
 use crate::write::frame_tail::write_intra_tail;
 use crate::write::frame_tiling::write_tile_info;
 
-/// Rejects a [`FrameHeaderCore`] with a stable `what` label.
 fn reject<T>(what: &'static str) -> WriteResult<T> {
     Err(WriteError::NonCanonicalFrameHeader { what })
 }
 
-/// Returns `f(n)` writability: `value` fits an `n`-bit fixed field (`n == 0` accepts only
-/// `0`, matching the parser's `read_f` no-bit inference).
 fn fits_in_f(value: u32, n: u32) -> bool {
     if n >= u32::BITS {
         true
@@ -65,8 +41,6 @@ fn fits_in_f(value: u32, n: u32) -> bool {
     }
 }
 
-/// `allFrames = (1 << NumRefFrames) - 1` (AV2 § 5.18.2), saturating defensively — the
-/// inverse-side mirror of the parser's `all_frames_mask`.
 fn all_frames_mask(num_ref_frames: u32) -> u32 {
     if num_ref_frames >= u32::BITS {
         u32::MAX
@@ -75,9 +49,6 @@ fn all_frames_mask(num_ref_frames: u32) -> u32 {
     }
 }
 
-/// How `refresh_frame_flags` is coded for the model's frame type and sequence flags
-/// (AV2 § 5.18.2, the inverse of `read_refresh_frame_flags`). Computed once during
-/// validation and reused when emitting the glue, so the two never disagree.
 #[derive(Debug, Clone, Copy)]
 enum RefreshFlagsArm {
     /// KEY closed-loop with `max_mlayer_id == 0`: `allFrames` inferred, no bit.
@@ -95,9 +66,6 @@ enum RefreshFlagsArm {
     Direct,
 }
 
-/// Derives, and validates the encodability of, the `refresh_frame_flags` coding arm for the
-/// model's frame type and sequence flags (AV2 § 5.18.2). Returns the arm to emit, or rejects
-/// when the stored `refresh_frame_flags` cannot be represented by the selected arm.
 fn refresh_flags_arm(
     seq: &CoreSeqView,
     obu_type: ObuType,
@@ -155,8 +123,6 @@ fn refresh_flags_arm(
     }
 }
 
-/// Emits the `refresh_frame_flags` glue for the selected arm (AV2 § 5.18.2), the inverse of
-/// `read_refresh_frame_flags`. `bits = CeilLog2(NumRefFrames)`.
 fn write_refresh_frame_flags(
     writer: &mut BitWriter,
     seq: &CoreSeqView,
@@ -181,9 +147,6 @@ fn write_refresh_frame_flags(
     }
 }
 
-/// The fully-validated control-region facts a [`FrameHeaderCore`] carries on the
-/// `IntraHeaderComplete` path, gathered once by [`check_frame_header_core_encodable`] so the
-/// emit step never re-unwraps an `Option` or re-derives an arm.
 struct IntraGlue {
     frame_type: FrameType,
     single_picture: bool,
@@ -197,18 +160,6 @@ struct IntraGlue {
     coded_lossless: bool,
 }
 
-/// Validates that `core` is a [`FrameHeaderCore`] the § 5.18.2
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) parser could have produced on
-/// the [`FrameHeaderParseStatus::IntraHeaderComplete`] path, gathering the control-region
-/// facts the writer emits. Runs fully **before any bit** so the composition is
-/// reject-before-write as a whole.
-///
-/// Rejects (with [`WriteError::NonCanonicalFrameHeader`], `what` naming the field): a status
-/// other than `IntraHeaderComplete`; a non-intra / show-existing / inter model; any required
-/// `Option` that is `None` on the intra path; a control-region inferred value that disagrees
-/// with its derivation; a `starts_cvs` that disagrees with
-/// `obu_type == OBU_CLOSED_LOOP_KEY && first_picture_in_tu`; a `refresh_frame_flags` the
-/// selected arm cannot represent; or an out-of-domain coded field.
 fn check_frame_header_core_encodable(
     core: &FrameHeaderCore,
     seq: &CoreSeqView,
@@ -464,26 +415,8 @@ fn check_frame_header_core_encodable(
 /// [`parse_frame_header_core`](crate::headers::frame::parse_frame_header_core) on the
 /// [`FrameHeaderParseStatus::IntraHeaderComplete`] path.
 ///
-/// `seq` is the active sequence-derived view ([`CoreSeqView::from_sequence`]); `mfh` is the
-/// resolved multi-frame-header view ([`MfhFrameView::from_record`]) for a `cur_mfh_id > 0`
-/// frame, `None` for the `cur_mfh_id == 0` direct path. `first_picture_in_tu` is the stateful
-/// `FirstPictureInTU` the parser derived `core.starts_cvs` from (AV2 § 5.18.2,
-/// `startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`); it is threaded here so
-/// the check can confirm the stored `starts_cvs` matches that derivation (the prefix writes no
-/// bits for it, so a mutated value would otherwise be silently dropped). The whole header is
-/// drafted into a scratch [`BitWriter`] and appended to `writer` only on full success, so any
-/// reject — the internal pre-write check **or** a delegated sub-writer's own check — leaves
-/// `writer` untouched (reject-before-write for the entire composition).
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalFrameHeader`] if `core` is not a model the § 5.18.2 parser
-///   could have produced on the intra path (wrong status, a show-existing / inter model, a
-///   missing required `Option`, an inferred value that disagrees with its derivation, a
-///   `starts_cvs` that disagrees with `obu_type == OBU_CLOSED_LOOP_KEY && first_picture_in_tu`,
-///   a `refresh_frame_flags` the selected arm cannot represent, or an out-of-domain coded
-///   field), or if a delegated sub-writer rejects its sub-structure.
-/// - Any other [`WriteError`] a delegated sub-writer or descriptor raises (e.g. a width that
-///   overflows its `f(n)` field).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_frame_header_core(
     writer: &mut BitWriter,
     core: &FrameHeaderCore,
@@ -498,10 +431,6 @@ pub fn write_frame_header_core(
     writer.append(&scratch)
 }
 
-/// Emits the validated intra frame header into `scratch` in § 5.18.2 read order. Every
-/// `Option` and arm consumed here was validated by [`check_frame_header_core_encodable`];
-/// the `ok_or` fallbacks keep the writer panic-free under direct misuse without inventing
-/// bits.
 fn write_intra_header_into(
     scratch: &mut BitWriter,
     core: &FrameHeaderCore,
@@ -771,12 +700,6 @@ fn write_intra_header_into(
     Ok(())
 }
 
-/// Reconstructs the [`FrameHeaderPrefix`](crate::headers::frame::FrameHeaderPrefix) the
-/// activation-prefix parser would have produced for `core` (AV2 § 5.18.2), so the prefix
-/// writer can emit and re-validate it. `consumed_bits` is recomputed by writing the
-/// canonical activation `uvlc` fields to a scratch writer (the same bit count the prefix
-/// writer derives), and `starts_cvs` is the prefix's `Option<bool>` form of the core's
-/// concrete flag.
 fn reconstruct_prefix(
     core: &FrameHeaderCore,
 ) -> WriteResult<crate::headers::frame::FrameHeaderPrefix> {
@@ -811,10 +734,6 @@ fn reconstruct_prefix(
     })
 }
 
-/// Parses a frame-header body (activation prefix + `parse_core_body`) against a directly
-/// built [`CoreSeqView`] / [`MfhFrameView`], the writer-test equivalent of the parser's
-/// in-module `parse_body_with_mfh` helper (which is not reachable from this module). Shared
-/// by both `include!`d test modules below.
 #[cfg(test)]
 fn parse_core_body_for_test(
     data: &[u8],

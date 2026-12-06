@@ -75,10 +75,6 @@ impl Bits {
         self.bits.len()
     }
 
-    pub(crate) fn extend(&mut self, other: Bits) {
-        self.bits.extend(other.bits);
-    }
-
     pub(crate) fn leb128_byte(&mut self, value: u32) {
         assert!(value < 128, "test helper only encodes single-byte leb128");
         self.f(value, 8);
@@ -92,14 +88,6 @@ impl Bits {
         } else {
             self.f(value + m, w);
         }
-    }
-
-    pub(crate) fn ptl(&mut self, profile: u32, level: u32, tier: u8, mlayer: u32, reserved: u32) {
-        self.f(profile, 5);
-        self.f(level, 5);
-        self.bit(tier);
-        self.f(mlayer, 3);
-        self.f(reserved, 2);
     }
 
     pub(crate) fn raw(&mut self, s: &str) {
@@ -137,12 +125,6 @@ impl Bits {
             2 * (value.unsigned_abs())
         };
         self.uvlc(uvlc);
-    }
-
-    pub(crate) fn deltas(&mut self, delta: i32, count: usize) {
-        for _ in 0..count {
-            self.svlc(delta);
-        }
     }
 
     pub(crate) fn tu(&mut self, value: u32, mx: u32) {

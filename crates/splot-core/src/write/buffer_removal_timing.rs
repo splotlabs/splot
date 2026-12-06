@@ -4,23 +4,13 @@
 //! The `buffer_removal_timing_obu()` writer (AV2 v1.0.0 § 5.12,
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-12`) — the inverse of
 //! [`crate::headers::buffer_removal_timing::parse_buffer_removal_timing`].
-//!
-//! The OBU has two forms selected by `br_ops_dependent_flag` (`f(1)`): the extended-layer form (a
-//! single `br_time` `rg(4)`), and the operating-point-set form (`br_ops_id` `f(4)`, `br_ops_cnt`
-//! `f(3)`, then `br_ops_cnt` per-operating-point entries of `br_decoder_model_present_op_flag`
-//! `f(1)` plus an optional `br_time_op` `rg(4)`). `OBU_BUFFER_REMOVAL_TIMING` is **not** an
-//! extensible OBU type, so the OBU tail is `trailing_bits()` only (the dispatch's generic tail with
-//! `is_extensible == false`); this writer emits the body, not the tail.
 
 use crate::headers::buffer_removal_timing::BufferRemovalTiming;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `br_ops_id` is a 4-bit field (`f(4)`).
 const BR_OPS_ID_BITS: u32 = 4;
-/// `br_ops_cnt` is a 3-bit field (`f(3)`).
 const BR_OPS_COUNT_BITS: u32 = 3;
-/// `br_time` / `br_time_op` use a `rg(4)` Rice-Golomb code.
 const BR_TIME_RG_ORDER: u32 = 4;
 
 /// Writes a `buffer_removal_timing_obu()` body (AV2 v1.0.0 § 5.12), the inverse of
@@ -29,18 +19,7 @@ const BR_TIME_RG_ORDER: u32 = 4;
 /// the typed body only.
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not byte-aligned (an OBU payload begins on a
-///   byte boundary).
-/// - [`WriteError::NonCanonicalBufferRemovalTiming`] for a constructed model the § 5.12 parser could
-///   never produce: an `op_times` length that disagrees with `br_ops_cnt` (`op_count`), a
-///   per-operating-point `index` that disagrees with its position (`op_index`), or a `br_time_op`
-///   presence that disagrees with `br_decoder_model_present_op_flag` (`op_decoder_model_flag`).
-/// - [`WriteError::ValueTooWide`] (`br_ops_id` / `br_ops_cnt` out of their field) or
-///   [`WriteError::ValueOutOfRange`] (a `br_time` / `br_time_op` whose `rg(4)` quotient is `≥ 32`,
-///   which the parser could not have produced) from the primitive writers.
-///
-/// All checks run before any bit reaches `writer` (the body is drafted into a scratch and appended
-/// only on full success), so a rejected model leaves `writer` unchanged and the writer never panics.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_buffer_removal_timing(
     writer: &mut BitWriter,
     brt: &BufferRemovalTiming,

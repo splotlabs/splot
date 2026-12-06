@@ -3,25 +3,6 @@
 
 //! AV2 frame-header **loop-restoration** and **CCSO** writers (`ENC-BITSTREAM-WRITER`) — the
 //! inverses of the § 5.18.7.11 / § 5.18.7.12 parsers in [`crate::headers::frame`]:
-//!
-//! - [`write_lr_params`] — `lr_params()` (§ 5.18.7.11,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-11`): the per-plane `indexToTool`
-//!   selection (`tool_index ns(n)`), the `frame_filters_on` gate, and the luma/chroma
-//!   `LoopRestorationSize` size-shift signaling.
-//! - [`write_ccso_params`] — `ccso_params()` (§ 5.18.7.12,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-12`): `ccso_frame_flag`, the
-//!   per-plane `ccso_planes` arm, and the `(d0, d1, band)`-ordered `ccso_offset_idx tu(7)`
-//!   table.
-//!
-//! Serializes a parsed structure back to bits via [`BitWriter`].
-//! Each writer threads the same gating inputs the parser receives (the sequence
-//! [`CoreSeqRestorationView`] / [`CoreSeqCcsoView`], `coded_lossless`, `num_planes`, the
-//! [`LrGeometry`]) and validates the whole structure before any bit is written
-//! (reject-before-write): every reject path leaves `writer.bit_len() == 0`.
-//!
-//! `frame_filters_on` planes code the § 5.20.10.6 frame bank with
-//! [`write_frame_wiener_ns_filter`], or `temporal_pred_flag` with `rst_ref_pic_idx`;
-//! [`write_lr_params_for_inter`] takes the reference state the inter parser reads.
 
 use crate::headers::frame::{
     CCSO_INPUT_INTERVAL, CcsoParams, CoreSeqCcsoView, CoreSeqRestorationView,
@@ -33,37 +14,17 @@ use crate::headers::sequence::SuperblockSize;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `ccso_scale_idx` is `f(2)` (AV2 v1.0.0 § 5.18.7.12), so it fits `0..4`.
 const CCSO_SCALE_IDX_MAX_PLUS_1: u8 = 4;
-/// `ccso_quant_idx` is `f(2)` (AV2 v1.0.0 § 5.18.7.12), so it fits `0..4`.
 const CCSO_QUANT_IDX_MAX_PLUS_1: u8 = 4;
-/// `ccso_ext_filter` is `f(3)` (AV2 v1.0.0 § 5.18.7.12), so it fits `0..8`.
 const CCSO_EXT_FILTER_MAX_PLUS_1: u8 = 8;
-/// `ccso_offset_idx` is `tu(7)` (AV2 v1.0.0 § 5.18.7.12), so each value fits `0..=7`.
 const CCSO_OFFSET_IDX_MAX: u8 = 7;
 
 /// Writes `lr_params()` (AV2 v1.0.0 § 5.18.7.11,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-11`), the inverse of
 /// [`crate::headers::frame::parse_lr_params`].
 ///
-/// When `coded_lossless || !view.enable_restoration` the parser writes no bits and leaves
-/// `uses_lr == false`, `planes` empty, and `loop_restoration_size == default_restoration_size`,
-/// so the model must match. Otherwise the writer emits, per plane, the `tool_index ns(n)`
-/// against the shared `indexToTool` table, the `frame_filters_on f(1)` `0`-bit for the
-/// `WienerNonsep` / `Switchable` arm, then the luma/chroma size-shift flags. The model is fully
-/// validated before any bit is written (reject-before-write).
-///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] for any model the § 5.18.7.11 parser could not
-/// have produced: frame-filter state on a plane that does not code it, or a bank the
-/// § 5.20.10.6 syntax cannot code (`lr_frame_filters_on`, `lr_frame_filter_bank`); a disabled-arm model
-/// that is non-default (`lr_disabled`); a plane count that disagrees with `num_planes`
-/// (`lr_num_planes`); a restoration type absent from the (tool-disabled) `indexToTool` table
-/// (`lr_tool_index`); a `num_filter_classes` outside a coded luma bank (`lr_num_filter_classes`); a stored
-/// `loop_restoration_size` that is not the inferred default for an unused luma/chroma plane or
-/// disagrees with `loop_restoration_size[1]` for plane 2 (`lr_size`); a size that is not an
-/// exact power-of-two division of its base or whose shift is unreachable for the frame `SbSize`
-/// (`lr_size`); or a `uses_lr` that disagrees with the per-plane derivation (`lr_uses_lr`).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_lr_params(
     writer: &mut BitWriter,
     params: &LrParams,
@@ -99,8 +60,7 @@ pub struct LrReferenceFilters<'a> {
 /// [`crate::headers::frame::parse_lr_params_for_inter`].
 ///
 /// # Errors
-/// As [`write_lr_params`], and `lr_frame_filters_on` for a `rst_ref_pic_idx` outside
-/// `refs.num_ref_frames`.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_lr_params_for_inter(
     writer: &mut BitWriter,
     params: &LrParams,
@@ -161,8 +121,6 @@ pub fn write_lr_params_for_inter(
     writer.append(&w)
 }
 
-/// `temporal_pred_flag`, `rst_ref_pic_idx` and `num_filter_classes_idx` of a plane
-/// with `frame_filters_on` (§ 5.18.7.11).
 fn write_frame_filter_source(
     w: &mut BitWriter,
     plane: usize,
@@ -201,8 +159,6 @@ fn write_frame_filter_source(
     Ok(())
 }
 
-/// The re-derived § 5.18.7.11 state the LR writer needs before emitting any bit: whether the
-/// structure is disabled, the per-plane `uses_*` derivation, and the luma/chroma size shifts.
 struct LrPlan {
     /// `coded_lossless || !enable_restoration`: the no-bits disabled arm.
     disabled: bool,
@@ -218,9 +174,6 @@ struct LrPlan {
     chroma_shift: u32,
 }
 
-/// Validates an [`LrParams`] is a model the § 5.18.7.11
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-11`) parser could have produced, and
-/// re-derives the [`LrPlan`], before any bit is written.
 fn check_lr_encodable(
     params: &LrParams,
     coded_lossless: bool,
@@ -353,11 +306,6 @@ fn check_lr_encodable(
     })
 }
 
-/// Recovers the size `shift` such that `size == base >> shift` (the inverse of
-/// `read_lr_size_shift`'s `RESTORATION_TILESIZE_MAX >> shift` derivation, AV2 § 5.18.7.11),
-/// then validates the shift is reachable for `sb_size`. Requires `size != 0` and an exact
-/// power-of-two division `base == size << shift`; rejects anything else with
-/// [`WriteError::NonCanonicalFrameHeader`] (`lr_size`).
 fn lr_size_to_shift(size: u32, base: u32, sb_size: SuperblockSize) -> WriteResult<u32> {
     if size == 0 || base < size {
         return Err(WriteError::NonCanonicalFrameHeader { what: "lr_size" });
@@ -371,9 +319,6 @@ fn lr_size_to_shift(size: u32, base: u32, sb_size: SuperblockSize) -> WriteResul
     Ok(shift)
 }
 
-/// Validates a recovered size `shift` is one `read_lr_size_shift` could have produced for the
-/// frame `SbSize` (AV2 § 5.18.7.11, mirror :7287-7369): `BLOCK_256X256` reaches only shifts
-/// `0` / `1`; `BLOCK_128X128` reaches `0` / `1` / `2`; every other `SbSize` reaches `0..=3`.
 fn lr_shift_is_reachable(shift: u32, sb_size: SuperblockSize) -> WriteResult<()> {
     let reachable = match sb_size {
         SuperblockSize::Block256x256 => shift <= 1,
@@ -387,10 +332,6 @@ fn lr_shift_is_reachable(shift: u32, sb_size: SuperblockSize) -> WriteResult<()>
     }
 }
 
-/// Writes the luma/chroma restoration size-shift flags (the inverse of `read_lr_size_shift`,
-/// AV2 § 5.18.7.11, mirror :7287-7369): the `*_use_half_size` / `*_use_max_size` /
-/// `*_use_quarter_size` flag cascade with the same `SbSize`-dependent inferences the reader
-/// applies. The `shift` is already validated reachable for `sb_size`.
 fn write_lr_size_shift(
     writer: &mut BitWriter,
     shift: u32,
@@ -418,27 +359,8 @@ fn write_lr_size_shift(
 /// [`crate::headers::frame::parse_ccso_params`]. Byte-exact via the surfaced
 /// [`ccso_offset_idx`](crate::headers::frame::CcsoPlaneParams::ccso_offset_idx).
 ///
-/// When `coded_lossless || !view.enable_ccso` the parser writes no bits and leaves
-/// `ccso_frame_flag == None` with `planes` empty, so the model must match. Otherwise
-/// `ccso_frame_flag` is inferred `Some(true)` for a single picture (no bit) or written `f(1)`;
-/// when `Some(false)` the structure returns with no further per-plane bits. When `Some(true)`,
-/// each plane writes `ccso_planes f(1)` and, when set, the `ccso_bo_only` / `ccso_scale_idx` /
-/// `ccso_quant_idx` / `ccso_ext_filter` / `ccso_edge_clf` / `ccso_max_band_log2` arm followed by
-/// the `(d0, d1, band)`-ordered `ccso_offset_idx tu(7)` table. The model is fully validated
-/// before any bit is written (reject-before-write).
-///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] for any model the § 5.18.7.12 parser could not have
-/// produced: a disabled-arm model that is non-default (`ccso_disabled`); a single-picture
-/// `ccso_frame_flag` that is not `Some(true)` (`ccso_frame_flag`); a missing `ccso_frame_flag`
-/// on the coded arm (`ccso_frame_flag`); a non-empty `planes` when the flag is `Some(false)`
-/// (`ccso_frame_disabled`); a plane count that disagrees with `num_planes` (`ccso_num_planes`);
-/// a `Some` field on a disabled plane or a `None` field on an enabled plane
-/// (`ccso_plane_fields`); an out-of-domain `ccso_scale_idx` / `ccso_quant_idx` /
-/// `ccso_ext_filter` / `ccso_max_band_log2` (`ccso_*`); an inferred field that is non-default in
-/// the `ccso_bo_only` / `quantStep == 0` arms (`ccso_bo_only_fields` / `ccso_edge_clf`); an
-/// `ccso_offset_idx` length that disagrees with `maxEdgeInterval^2 * maxBand`
-/// (`ccso_offset_idx_len`); or an offset value above `7` (`ccso_offset_idx`).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_ccso_params(
     writer: &mut BitWriter,
     params: &CcsoParams,
@@ -475,7 +397,7 @@ pub fn write_ccso_params(
 /// any reuse flags: `ccso_bo_only` through the `ccso_offset_idx` table.
 ///
 /// # Errors
-/// As [`write_ccso_params`] for a plane.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_ccso_plane_params(
     writer: &mut BitWriter,
     plane: &crate::headers::frame::CcsoPlaneParams,
@@ -518,9 +440,6 @@ pub fn write_ccso_plane_params(
     Ok(())
 }
 
-/// Validates a [`CcsoParams`] is a model the § 5.18.7.12
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-12`) parser could have produced,
-/// before any bit is written.
 fn check_ccso_encodable(
     params: &CcsoParams,
     coded_lossless: bool,
@@ -575,10 +494,6 @@ fn check_ccso_encodable(
     Ok(())
 }
 
-/// Validates one [`CcsoPlaneParams`](crate::headers::frame::CcsoPlaneParams) is a plane the
-/// § 5.18.7.12 parser could have produced on the writer's supported intra path,
-/// before any bit is written: the inter-only `reuse_ccso` / `sb_reuse_ccso` arm
-/// is not emitted, so planes carrying either flag are rejected.
 fn check_ccso_plane_encodable(plane: &crate::headers::frame::CcsoPlaneParams) -> WriteResult<()> {
     if plane.reuse_ccso || plane.sb_reuse_ccso || plane.ccso_ref_idx.is_some() {
         return Err(WriteError::NonCanonicalFrameHeader {

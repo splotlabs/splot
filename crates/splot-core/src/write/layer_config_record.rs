@@ -4,47 +4,6 @@
 //! The `layer_config_record_obu()` writer (AV2 v1.0.0 § 5.8,
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-8`) — the inverse of
 //! [`crate::headers::layer_config_record::parse_layer_config_record`].
-//!
-//! The OBU branches on `obu_xlayer_id`: the global scope parses `lcr_global_info()`
-//! (§ 5.8.1) and any other scope parses `lcr_local_info(obu_xlayer_id)` (§ 5.8.2). The
-//! parsed model is the [`LayerConfigurationRecord`] enum, so this writer branches on the
-//! `Global` / `Local` variant rather than on a threaded header id — the header's
-//! `obu_xlayer_id` is the dispatch's concern ([`crate::write::write_complete_obu`] threads
-//! it, and the global/local variant of a *parsed* record always agrees with it).
-//!
-//! The body inverts, in read order: the `lcr_global_info()` / `lcr_local_info()` prefix
-//! (including the atlas-id-vs-`lcr_*_reserved_zero_3bits` else-branch), the optional
-//! `lcr_aggregate_info()` (§ 5.8.3), the per-xlayer `lcr_seq_profile_tier_level_info()`
-//! (§ 5.8.4) and length-bounded `lcr_global_payload()` (§ 5.8.5) loops, and — for a local
-//! record — the embedded `lcr_xlayer_info(0, xId)` (§ 5.8.6). `lcr_xlayer_info()` nests
-//! `lcr_rep_info()` (§ 5.8.7), `lcr_xlayer_color_info()` (§ 5.8.9), a `byte_alignment()`
-//! ([`BitWriter::align_to_byte`]), and then either `lcr_embedded_layer_info()` (§ 5.8.8) or
-//! the else-branch atlas reference (`isGlobal && lcr_global_atlas_id_present_flag`).
-//!
-//! **Header-derived ids.** A record carries `obu_xlayer_id`-derived ids that have no bit
-//! representation in the § 5.8 body: [`LcrLocalInfo::xlayer_id`] and the `xlayer_id` of each
-//! [`LcrSeqProfileTierLevelInfo`](crate::headers::layer_config_record::LcrSeqProfileTierLevelInfo) (the `i` / `xId` argument). For a *global* record the PTL /
-//! payload ids are the `lcr_xlayer_map` set-bit ids and are checked against the map (a length /
-//! id disagreement is rejected, since the map is a written field). For a *local* record both
-//! are the OBU header's `obu_xlayer_id`, which the dispatch threads in: the writer rejects a
-//! record whose scope (`Global` / `Local`) or stored `xlayer_id` disagrees with the header, and
-//! a PTL whose `xlayer_id` disagrees with the record's — a `(header, record)` mismatch is
-//! parser-unproducible (the parser picks the variant and fills both ids from the one
-//! `obu_xlayer_id`) and would reparse as a different model. None of these ids are emitted; they
-//! are re-derived on reparse from the threaded header, so a *parsed* record round-trips.
-//!
-//! **`lcr_global_payload()` filler (§ 5.8.5).** The payload is exactly `lcr_data_size * 8`
-//! bits: after `lcr_num_dependent_xlayer_map` and `lcr_xlayer_info(1, n)`, the remaining
-//! bits are reserved `lcr_remaining_payload_bit`s the model stores as
-//! [`LcrGlobalPayload::remaining_payload_bits`]. The writer measures the content bits it
-//! emitted and rejects unless `content_bits + remaining_payload_bits == lcr_data_size * 8`
-//! (the value the parser re-derives), then emits that many zero bits. The filler length is
-//! bounded by the model's own `lcr_data_size`, a real syntax field — not by arbitrary
-//! external bytes — so there is no unbounded allocation.
-//!
-//! `OBU_LAYER_CONFIGURATION_RECORD` is an **extensible** OBU type (§ 5.2.1), so the OBU tail
-//! is the dispatch's generic extensible tail (`obu_extension_flag = 0` then
-//! `trailing_bits()`); this writer emits the body, not the tail.
 
 use crate::headers::layer_config_record::{
     LayerConfigurationRecord, LcrEmbeddedLayerInfo, LcrGlobalInfo, LcrGlobalPayload, LcrLocalInfo,
@@ -54,20 +13,12 @@ use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `MAX_NUM_TLAYERS` (AV2 § 3): the bit width of `lcr_tlayer_map` (`f(n)`,
-/// `n == MAX_NUM_TLAYERS`) in `lcr_embedded_layer_info()` (§ 5.8.8).
 const MAX_NUM_TLAYERS: u32 = 4;
-/// `AUX_LAYER` (AV2 § 3 / § 6.8.9): `lcr_layer_type` value that codes an `lcr_auxiliary_type`.
 const AUX_LAYER: u8 = 1;
-/// `VIEW_EXPLICIT` (AV2 § 6.8.9, `lcr_view_type` table): codes an explicit `lcr_view_id`.
 const VIEW_EXPLICIT: u8 = 4;
 
-/// `lcr_xlayer_map` is `f(31)`; the set bits are the associated `LcrXLayerID[]`.
 const XLAYER_MAP_BITS: u32 = 31;
 
-/// The atlas-presence context threaded into `lcr_xlayer_info()` (AV2 § 5.8.6): the
-/// `isGlobal` flag and the global / local atlas-id-present flags that select the
-/// else-branch atlas reference and the per-embedded-layer atlas fields (§ 5.8.8).
 struct XlayerCtx {
     /// `isGlobal`: `true` for `lcr_global_payload()`, `false` for `lcr_local_info()`.
     is_global: bool,
@@ -78,8 +29,6 @@ struct XlayerCtx {
 }
 
 impl XlayerCtx {
-    /// `atlasSegmentPresent` per AV2 § 5.8.8: the global flag for a global record,
-    /// otherwise the per-xlayer local flag.
     const fn atlas_segment_present(&self) -> bool {
         if self.is_global {
             self.global_atlas_id_present
@@ -94,55 +43,29 @@ impl XlayerCtx {
 /// the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]);
 /// this writes the typed body only.
 ///
-/// `obu_xlayer_id` is the OBU header's `obu_xlayer_id` (the dispatch threads the real value;
-/// [`crate::write::write_obu_payload`] defaults it to the non-global `0`). The § 5.8 parser
-/// selects the `Global` / `Local` body from it, so the writer rejects a record whose variant or
-/// stored local `xlayer_id` disagrees with it.
-///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not byte-aligned (an OBU payload
-///   begins on a byte boundary).
-/// - [`WriteError::NonCanonicalLayerConfigRecord`] for a constructed model the § 5.8 parser
-///   could never produce (a `Global` / `Local` variant or local `xlayer_id` that disagrees with
-///   `obu_xlayer_id`, a local PTL `xlayer_id` that disagrees with the record's, a gated `Option`
-///   vs its flag, a set-bit-derived list length / id, the embedded-vs-atlas exclusivity, or the
-///   `lcr_global_payload` filler invariant); the `what` label names the offending field.
-/// - [`WriteError::ValueTooWide`] / [`WriteError::ValueOutOfRange`] from the primitive
-///   writers for a field outside its descriptor domain (e.g. a `lcr_global_config_record_id`
-///   that does not fit `f(3)`, or a `lcr_max_pic_width` of `u32::MAX`, which the `uvlc`
-///   reader could never have produced).
-///
-/// All checks run before any bit reaches `writer` (the body is drafted into a scratch and
-/// appended only on full success), so a rejected model leaves `writer` unchanged and the
-/// writer never panics.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_layer_config_record(
     writer: &mut BitWriter,
     record: &LayerConfigurationRecord,
     obu_xlayer_id: ExtendedLayerId,
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-
-    let mut scratch = BitWriter::new();
-    match record {
+    writer.draft_aligned(|scratch| match record {
         LayerConfigurationRecord::Global(info) => {
             if !obu_xlayer_id.is_global() {
                 return Err(non_canonical("xlayer_scope"));
             }
-            write_lcr_global_info(&mut scratch, info)?;
+            write_lcr_global_info(scratch, info)
         }
         LayerConfigurationRecord::Local(info) => {
             if obu_xlayer_id.is_global() {
                 return Err(non_canonical("xlayer_scope"));
             }
-            write_lcr_local_info(&mut scratch, info, obu_xlayer_id)?;
+            write_lcr_local_info(scratch, info, obu_xlayer_id)
         }
-    }
-    writer.append(&scratch)
+    })
 }
 
-/// Writes `lcr_global_info()` (AV2 v1.0.0 § 5.8.1).
 fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> WriteResult<()> {
     let xlayer_ids = derive_xlayer_ids(info.xlayer_map);
 
@@ -220,12 +143,6 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
     Ok(())
 }
 
-/// Writes `lcr_local_info(xId)` (AV2 v1.0.0 § 5.8.2). The record's `xlayer_id` and any nested
-/// PTL `xlayer_id` are the OBU header's `obu_xlayer_id` — parse-context with no bit
-/// representation, but decidable once the dispatch threads the header in, so a constructed model
-/// whose stored `xlayer_id` disagrees with the header (or whose PTL `xlayer_id` disagrees with
-/// the record's) is rejected: the parser passes the one `obu_xlayer_id` into both, so a
-/// disagreement is parser-unproducible and would not round-trip.
 fn write_lcr_local_info(
     scratch: &mut BitWriter,
     info: &LcrLocalInfo,
@@ -274,10 +191,6 @@ fn write_lcr_local_info(
     write_lcr_xlayer_info(scratch, &info.xlayer_info, &ctx)
 }
 
-/// Writes the atlas-id-vs-`reserved_zero_3bits` else-branch shared by `lcr_global_info()`
-/// and `lcr_local_info()` (AV2 § 5.8.1 / § 5.8.2). When the present flag is set the atlas id
-/// must be `Some` and the parser forces `reserved_zero_3bits` to `0`; when clear the atlas id
-/// must be `None` and the reserved field is reproduced verbatim within `f(3)`.
 fn write_atlas_or_reserved_3bits(
     scratch: &mut BitWriter,
     present: bool,
@@ -298,13 +211,6 @@ fn write_atlas_or_reserved_3bits(
     }
 }
 
-/// Writes `lcr_global_payload(n, sz)` (AV2 v1.0.0 § 5.8.5): the `lcr_data_size[i]` `leb128()`
-/// prefix, then `lcr_num_dependent_xlayer_map` (iff `lcr_dependent_xlayers_flag && n > 0`),
-/// the embedded `lcr_xlayer_info(1, n)`, and the trailing `lcr_remaining_payload_bit` filler.
-///
-/// The payload is exactly `sz * 8` bits. The writer rejects unless the content it emitted
-/// plus the stored [`LcrGlobalPayload::remaining_payload_bits`] equals `sz * 8` — the value
-/// the parser re-derives — then emits that many zero filler bits.
 fn write_lcr_global_payload(
     scratch: &mut BitWriter,
     payload: &LcrGlobalPayload,
@@ -341,10 +247,6 @@ fn write_lcr_global_payload(
     Ok(())
 }
 
-/// Writes `lcr_xlayer_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.6): four present flags, the
-/// gated `lcr_rep_info()` / `lcr_xlayer_purpose_id` / `lcr_xlayer_color_info()`, a
-/// `byte_alignment()`, then either `lcr_embedded_layer_info()` or the else-branch atlas
-/// reference (`isGlobal && lcr_global_atlas_id_present_flag`).
 fn write_lcr_xlayer_info(
     scratch: &mut BitWriter,
     info: &LcrXlayerInfo,
@@ -388,7 +290,6 @@ fn write_lcr_xlayer_info(
     }
 }
 
-/// Writes `lcr_rep_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.7).
 fn write_lcr_rep_info(scratch: &mut BitWriter, rep: &LcrRepInfo) -> WriteResult<()> {
     scratch.write_uvlc(rep.max_pic_width)?;
     scratch.write_uvlc(rep.max_pic_height)?;
@@ -408,8 +309,6 @@ fn write_lcr_rep_info(scratch: &mut BitWriter, rep: &LcrRepInfo) -> WriteResult<
     Ok(())
 }
 
-/// Writes `lcr_xlayer_color_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.9). The
-/// `(primaries, transfer, matrix)` triple is read iff `layer_color_description_idc == 0`.
 fn write_lcr_xlayer_color_info(
     scratch: &mut BitWriter,
     color: &LcrXlayerColorInfo,
@@ -427,9 +326,6 @@ fn write_lcr_xlayer_color_info(
     scratch.write_flag(color.full_range_flag)
 }
 
-/// Writes `lcr_embedded_layer_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.8): the `f(8)`
-/// `lcr_mlayer_map`, then one layer per set bit `j` (ascending), each closed by a
-/// `byte_alignment()`. `atlas_segment_present` gates the per-layer atlas triple.
 fn write_lcr_embedded_layer_info(
     scratch: &mut BitWriter,
     embedded: &LcrEmbeddedLayerInfo,
@@ -504,14 +400,10 @@ fn write_lcr_embedded_layer_info(
     Ok(())
 }
 
-/// Derives `LcrXLayerID[]` from `lcr_xlayer_map` (AV2 § 5.8.1): the set bit indices of the
-/// 31-bit map, ascending — the order the PTL and payload loops iterate.
 fn derive_xlayer_ids(xlayer_map: u32) -> impl Iterator<Item = u8> + Clone {
     (0u8..31).filter(move |&i| xlayer_map & (1u32 << u32::from(i)) != 0)
 }
 
-/// Helper constructing the layer-config-record-specific non-canonical reject with a stable
-/// `what`.
 fn non_canonical(what: &'static str) -> WriteError {
     WriteError::NonCanonicalLayerConfigRecord { what }
 }

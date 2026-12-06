@@ -5,23 +5,6 @@
 //! general parser ([`crate::headers::sequence::parse_sequence_header_general`];
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`) and `seq_decoder_model_info()`
 //! (§ 5.4.13; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`) (`ENC-BITSTREAM-WRITER`).
-//!
-//! This module covers the §5.4.1 fields up to (but not including) the first child
-//! config (`sequence_partition_config()`): the general fields, the cropping window,
-//! the decoder-model cascade, and the two dependency maps. The top-level
-//! `write_sequence_header` composes these helpers in §5.4.1 read order.
-//!
-//! Serializes a parsed [`SequenceHeaderGeneral`] back to bits via [`BitWriter`]. The universal
-//! contract is semantic `read(write(x)) == x` for every model the parser can produce:
-//! `parse_sequence_header_general(write_sequence_header_general(g)) == g`.
-//!
-//! Several §5.4.1 structures are stored *derived* rather than as raw bits — the
-//! dependency maps (default-fill plus signaled overrides), the inferred constants of a
-//! `single_picture_header_flag == 1` header, and the `minus_1`/present-flag pairs. A
-//! model carrying a value the parser could never have emitted is rejected up front with
-//! a typed [`WriteError`] *before any bit is written* (reject-before-write), so the
-//! writer emits bits only from values the parser would have signaled and the round-trip
-//! property is provable. See [`WriteError::NonCanonicalSequenceValue`].
 
 use super::seq_config::check_field_width;
 use crate::headers::frame::ceil_log2;
@@ -33,16 +16,9 @@ use crate::types::{EmbeddedLayerId, TemporalLayerId};
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `MAX_NUM_TLAYERS` (AV2 § 3): number of temporal layers a dependency map spans.
 const MAX_NUM_TLAYERS: u8 = 4;
-/// `MAX_NUM_MLAYERS` (AV2 § 3): number of embedded layers a dependency map spans.
 const MAX_NUM_MLAYERS: u8 = 8;
 
-/// Returns the `seq_tier` bit (`0` for [`Tier::Main`], `1` for [`Tier::High`]).
-///
-/// AV2 v1.0.0 § 5.4.1 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`) reads
-/// `seq_tier` as `f(1)`; the model's [`Tier`] has no `to_bit`, so the inverse of
-/// [`Tier::from_bit`] is derived here.
 const fn seq_tier_bit(tier: Tier) -> u8 {
     match tier {
         Tier::Main => 0,
@@ -54,29 +30,8 @@ const fn seq_tier_bit(tier: Tier) -> u8 {
 /// § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the exact inverse of
 /// [`crate::headers::sequence::parse_sequence_header_general`].
 ///
-/// Writes, in §5.4.1 read order: `seq_header_id` (`uvlc`), `seq_profile_idc` (`f(5)`),
-/// `single_picture_header_flag` (`f(1)`), `seq_level_idx` (`f(5)`), the conditional
-/// `seq_tier` (`f(1)`), `chroma_format_idc`/`bit_depth_idc` (`uvlc`), the non-single-picture
-/// layer block, the frame-dimension fields, the cropping window
-/// ([`write_cropping_window`]), the decoder-model cascade
-/// ([`write_sequence_decoder_model_info`]), and the dependency maps
-/// ([`write_dependency_maps`]). This writes the §5.4.1 prefix only — no child config and
-/// no `film_grain_params_present`.
-///
-/// The model is fully validated before any bit is written, so a rejected model leaves
-/// `writer` unchanged.
-///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if the writer is not on a byte boundary (the
-///   sequence-header payload begins byte-aligned, immediately after the OBU header).
-/// - [`WriteError::ValueTooWide`] if a fixed-width field (`seq_profile_idc` f(5),
-///   `seq_level_idx` f(5), a layer id, `seq_max_mlayer_cnt_minus_1`, a frame-bits field,
-///   `max_frame_*_minus_1`) exceeds its bit width — unreachable for a parser-produced model.
-/// - [`WriteError::ValueOutOfRange`] if a `uvlc`/`ns` value lies outside the descriptor
-///   domain.
-/// - [`WriteError::NonCanonicalSequenceValue`] if a derived/inferred value disagrees with
-///   the §5.4.1 re-derivation (e.g. `seq_tier == High` with the gate false, a single-picture
-///   inferred constant, an `Option`/present-flag mismatch, or a non-canonical dependency map).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_sequence_header_general(
     writer: &mut BitWriter,
     general: &SequenceHeaderGeneral,
@@ -152,18 +107,10 @@ pub fn write_sequence_header_general(
     write_dependency_maps(writer, general)
 }
 
-/// Returns `true` when `seq_tier` is signaled as `f(1)` (AV2 § 5.4.1): the gate is
-/// `seq_level_idx > 3 && !single_picture_header_flag`. When the gate is false the parser
-/// infers [`Tier::Main`] and no bit is read.
 const fn seq_tier_is_signaled(general: &SequenceHeaderGeneral) -> bool {
     general.seq_level_idx.get() > 3 && !general.single_picture_header_flag
 }
 
-/// Validates that `general` is a model the §5.4.1 parser could have produced, returning a
-/// typed [`WriteError`] before any bit is written. Mirrors `check_header_encodable` in
-/// [`crate::write::obu`]: it enforces field widths, the single-picture inferred constants,
-/// the `seq_tier` gate, the `minus_1`/present-flag pairings, the cropping-window present
-/// flag, the decoder-model `Option`/flag agreement, and dependency-map canonicality.
 pub(crate) fn check_general_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
     check_field_width(u64::from(general.seq_profile_idc.get()), 5)?;
     check_field_width(u64::from(general.seq_level_idx.get()), 5)?;
@@ -277,11 +224,7 @@ pub(crate) fn check_general_encodable(general: &SequenceHeaderGeneral) -> WriteR
 /// offsets are inferred to `0` and no bits follow.
 ///
 /// # Errors
-/// - [`WriteError::NonCanonicalSequenceValue`] if `seq_cropping_window_present_flag == 0`
-///   but the stored [`CroppingWindow`] is non-default (the parser infers an all-zero
-///   window, so a non-zero offset has no bitstream home), or if any offset exceeds the
-///   §6.4.1 `max_frame_*_minus_1` bound.
-/// - [`WriteError::ValueOutOfRange`] from the `uvlc` writer for an unencodable offset.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_cropping_window(
     writer: &mut BitWriter,
     general: &SequenceHeaderGeneral,
@@ -298,8 +241,6 @@ pub fn write_cropping_window(
     Ok(())
 }
 
-/// Validates the cropping window against the §5.4.1/§6.4.1 rules: a clear present-flag
-/// implies the default window, and each present offset is `<= max_frame_*_minus_1`.
 fn check_cropping_window_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
     if !general.seq_cropping_window_present_flag {
         if general.cropping_window != CroppingWindow::default() {
@@ -328,8 +269,7 @@ fn check_cropping_window_encodable(general: &SequenceHeaderGeneral) -> WriteResu
 /// it), so there are no canonicality hazards here.
 ///
 /// # Errors
-/// - [`WriteError::ValueOutOfRange`] if either `uvlc` delay equals `u32::MAX` (the reader
-///   never produces a value needing 32 leading zero bits).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_sequence_decoder_model_info(
     writer: &mut BitWriter,
     info: &SequenceDecoderModelInfo,
@@ -340,9 +280,6 @@ pub fn write_sequence_decoder_model_info(
     writer.write_flag(info.low_delay_mode_flag)
 }
 
-/// Validates that `seq_decoder_model_info()`'s `uvlc` delays are encodable — neither
-/// equals `u32::MAX`, which the `uvlc` reader never produces (it would need 32 leading
-/// zero bits). AV2 v1.0.0 § 5.4.13.
 fn check_decoder_model_info_encodable(info: &SequenceDecoderModelInfo) -> WriteResult<()> {
     if info.decoder_buffer_delay == u32::MAX {
         return Err(WriteError::ValueOutOfRange {
@@ -363,24 +300,8 @@ fn check_decoder_model_info_encodable(info: &SequenceDecoderModelInfo) -> WriteR
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of the parser's
 /// `parse_dependency_maps`.
 ///
-/// The model stores the *derived* [`MLayerDependencyMap`] / [`TLayerDependencyMap`] plus
-/// three present-flags, not the raw signaled bits. This writer re-derives the exact
-/// signaled-bit sequence from the stored maps the same way the parser derived the maps
-/// (default-fill, then signaled overrides in the spec's loop order):
-///
-/// - `mlayer_dependency_present_flag` is signaled iff `max_mlayer_id > 0`; when set, the
-///   diagonal-first bits of rows `1..=max_mlayer_id` come from
-///   [`MLayerDependencyMap::depends_on`] (`refLayer` from `currLayer` down to `0`).
-/// - `tlayer_dependency_present_flag` is signaled iff `max_tlayer_id > 0`; when set,
-///   `multi_tlayer_dependency_map_present_flag` is signaled only when `max_mlayer_id > 0`,
-///   then bits are emitted for embedded layer `0` (and all layers when `multi`), copying
-///   layer 0 to layers `>0` when `!multi` (no bits emitted for the copied entries).
-///
 /// # Errors
-/// [`WriteError::NonCanonicalSequenceValue`] if a stored map is not reproducible from its
-/// present-flags — a clear present-flag whose map differs from the §5.4.1 default fill,
-/// a signaled mlayer map whose row 0 differs from the default, or a `!multi` tlayer map
-/// whose layers `>0` differ from layer 0.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_dependency_maps(
     writer: &mut BitWriter,
     general: &SequenceHeaderGeneral,
@@ -431,18 +352,6 @@ pub fn write_dependency_maps(
     Ok(())
 }
 
-/// Validates that the stored dependency maps are reproducible from their present-flags,
-/// the central round-trip guard for the §5.4.1 dependency region. Mirrors the parser's
-/// derivation so the writer emits bits only from values the parser would have signaled.
-///
-/// Three guards (each → [`WriteError::NonCanonicalSequenceValue`]):
-///
-/// 1. **Default-fill consistency.** A clear present-flag means the parser left the map at
-///    its §5.4.1 default fill; a stored non-default map could never have been parsed.
-/// 2. **mlayer row-0 consistency.** mlayer row 0 is never signaled (it keeps the default);
-///    a signaled mlayer map whose row 0 differs from the default is non-canonical.
-/// 3. **tlayer copy consistency.** With `!multi`, layers `1..=max_mlayer` copy layer 0;
-///    a stored map that does not already satisfy `tlayer[m] == tlayer[0]` is non-canonical.
 fn check_dependency_maps_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
     let max_mlayer = general.max_mlayer_id.get();
     let max_tlayer = general.max_tlayer_id.get();
@@ -506,10 +415,6 @@ fn check_dependency_maps_encodable(general: &SequenceHeaderGeneral) -> WriteResu
     Ok(())
 }
 
-/// Ensures every mlayer entry the parser does not signal (row 0, rows `> max_mlayer`, and
-/// the strict upper triangle `refLayer > currLayer`) equals the §5.4.1 default fill — those
-/// entries keep their default after a `present == 1` parse, so a divergent stored value
-/// would not round-trip.
 fn check_mlayer_unsignaled_matches_default(
     general: &SequenceHeaderGeneral,
     default: MLayerDependencyMap,
@@ -540,10 +445,6 @@ fn check_mlayer_unsignaled_matches_default(
     Ok(())
 }
 
-/// Ensures a `tlayer_dependency_present_flag == 1` tlayer map is reproducible: signaled
-/// entries (embedded layer 0, or all layers when `multi`) are taken as-is, the `!multi`
-/// copy of layer 0 to layers `>0` must already hold, and every unsignaled entry must equal
-/// the §5.4.1 default fill.
 fn check_tlayer_canonical_when_present(
     general: &SequenceHeaderGeneral,
     default: &TLayerDependencyMap,

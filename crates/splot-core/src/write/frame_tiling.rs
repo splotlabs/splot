@@ -5,23 +5,6 @@
 //! inverse of the `tile_info()` parser (§ 5.18.7.2,
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`) in
 //! [`crate::headers::frame`]:
-//!
-//! - [`write_tile_info`] — `tile_info()` on the intra path: the `reuse_tile_info`
-//!   eligibility flag, then either the § 5.18.7.4 `reuse_tile_params()` re-derivation
-//!   (no layout bits) or the explicit § 5.18.7.3 `tile_params()` bits, then the trailing
-//!   `context_update_tile_id` / `tile_size_bytes_minus_1` fields.
-//!
-//! Serializes a parsed [`TileInfo`] back to bits via [`BitWriter`]. The universal contract is semantic `read(write(x)) == x` for every
-//! model the parser can produce: `parse_tile_info(write_tile_info(info)) == info`.
-//!
-//! **Re-derive, never store raw bits.** The reuse eligibility and the per-axis grid are
-//! recomputed exactly as the parser does (`uniform_eligible()` / the superblock grid),
-//! so the writer lands on the same bit boundaries. The explicit branch reuses the
-//! § 5.18.7.3 `write_tile_params` / `check_tile_params_encodable` from
-//! [`crate::write::seq_tile`] against the [`TileParams`] the parser surfaced on
-//! [`TileInfo::tile_params`]. A model whose stored fields the parser could never have
-//! produced is rejected up front with a typed [`WriteError`] *before any bit is written*
-//! (reject-before-write).
 
 use crate::bitio::BitReader;
 use crate::headers::frame::{CoreSeqTileView, FrameSize, TileInfo, uniform_eligible};
@@ -35,13 +18,6 @@ use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 use crate::write::seq_tile::{compute_tile_grid, write_tile_params};
 
-/// The re-derived `tile_info()` grid the writer needs before emitting any bit: the frame
-/// `SbSize`, the `MiCols` / `MiRows` derived from the frame dimensions, and whether the
-/// stored layout is `reuse_tile_info` eligible. Recomputed exactly as `parse_tile_info`
-/// (AV2 v1.0.0 § 5.18.7.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`) does.
-/// The `sbShift2` for the `MiColStarts` derivation is branch-dependent (it is
-/// `Mi_Width_Log2[seqSbSize]` for a uniform layout, else `Mi_Width_Log2[SbSize]`) and is
-/// computed per branch via [`branch_sb_shift2`].
 struct TileInfoGrid {
     sb_size: SuperblockSize,
     mi_cols: u32,
@@ -49,11 +25,6 @@ struct TileInfoGrid {
     eligible: bool,
 }
 
-/// The `sbShift2` the parser uses for `MiColStarts[i] = sbColStarts[i] << sbShift2`
-/// (AV2 v1.0.0 § 5.18.7.2 / § 5.18.7.3 / § 5.18.7.4,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`): `Mi_Width_Log2[seqSbSize]` for
-/// a uniform layout (the uniform branch reassigns `sbShift`), else `Mi_Width_Log2[SbSize]`.
-/// Clamped below 32 to match the parser's `<<`-overflow guard for hostile direct API usage.
 fn branch_sb_shift2(uniform: bool, seq_sb_size: SuperblockSize, sb_size: SuperblockSize) -> u32 {
     let shift = if uniform {
         mi_width_log2(seq_sb_size)
@@ -63,10 +34,6 @@ fn branch_sb_shift2(uniform: bool, seq_sb_size: SuperblockSize, sb_size: Superbl
     shift.min(31)
 }
 
-/// Recomputes the pre-bit grid + reuse eligibility (AV2 v1.0.0 § 5.18.7.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`), or a typed [`WriteError`] for
-/// the reserved-level case the parser stops on (`seq_tile_info_present_flag` set but
-/// `seq_tile_params` `None`).
 fn compute_tile_info_grid(
     tile: &CoreSeqTileView,
     frame_size: FrameSize,
@@ -112,33 +79,8 @@ fn compute_tile_info_grid(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`), the byte-exact inverse of
 /// [`crate::headers::frame::parse_tile_info`].
 ///
-/// The gating inputs mirror the parser: `frame_size` is the parsed `FrameWidth` /
-/// `FrameHeight`; `frame_is_intra` selects the frame `SbSize` (§ 5.18.2); `is_bridge`
-/// forces `haveTileParams = 0`; `tip_frame_as_output` is
-/// `TipFrameMode == TIP_FRAME_AS_OUTPUT` and gates the trailing
-/// `context_update_tile_id` / `tile_size_bytes_minus_1` reads.
-///
-/// Field writes (in § 5.18.7.2 read order): `reuse_tile_info` `f(1)` (only when eligible
-/// and `allow_tile_info_change`, else inferred with no bit); then either no layout bits
-/// (reuse) or the explicit § 5.18.7.3 `tile_params()` bits; then, for a multi-tile,
-/// non-bridge, non-TIP-as-output layout, `context_update_tile_id`
-/// `f(TileRowsLog2 + TileColsLog2)` (only when `!enable_avg_cdf || !avg_cdf_type`, else
-/// inferred `0`) and `tile_size_bytes_minus_1` `f(2)`.
-///
-/// The model is fully validated before any bit is written (reject-before-write).
-///
 /// # Errors
-/// - [`WriteError::UnwritableSequenceHeader`] if `seq_tile_info_present_flag` is set but
-///   the sequence tile layout is `None` (a reserved `seq_level_idx` the parser stops on).
-/// - [`WriteError::NonCanonicalFrameHeader`] if a derived/inferred value disagrees with
-///   the § 5.18.7.2 re-derivation: an inferred `reuse_tile_info` that does not match its
-///   gate; reuse-branch counts / log2 / `mi_*_starts` that do not match the re-derived
-///   `reuse_tile_params()`; a missing `tile_params` on the explicit branch; a
-///   gated-off `context_update_tile_id != 0`; or `tile_size_bytes` whose presence
-///   disagrees with the trailing-field gate.
-/// - [`WriteError::ValueTooWide`] if `context_update_tile_id` does not fit its
-///   `f(TileRowsLog2 + TileColsLog2)` field, or `tile_size_bytes` is outside `1..=4`.
-/// - any § 5.18.7.3 [`WriteError`] from the explicit `tile_params()` re-derivation.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_tile_info(
     writer: &mut BitWriter,
     info: &TileInfo,
@@ -195,10 +137,6 @@ pub fn write_tile_info(
     Ok(())
 }
 
-/// Recovers the explicit-branch `sbColStarts` / `sbRowStarts` from the stored
-/// `mi_*_starts`: drop the trailing `MiCols` / `MiRows` sentinel and undo the `<< sbShift2`
-/// (AV2 v1.0.0 § 5.18.7.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`:
-/// `MiColStarts[i] = sbColStarts[i] << sbShift2`).
 fn explicit_sb_starts(
     info: &TileInfo,
     sb_shift2: u32,
@@ -215,12 +153,6 @@ fn explicit_sb_starts(
     )
 }
 
-/// Returns `true` if `starts` is a parser-reachable superblock-tile start array within a
-/// `bound`-superblock dimension: non-empty, beginning at `0`, strictly increasing, and with
-/// every start below `bound` (each tile is at least one superblock and lies inside the grid).
-/// The explicit non-uniform `write_tile_params` path subtracts `bound - startSb` and
-/// `next - startSb`, so a non-canonical model failing any of these would underflow-panic
-/// rather than return a typed error; the writer rejects it before the replay.
 fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
     !starts.is_empty()
         && starts[0] == 0
@@ -228,8 +160,6 @@ fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
         && starts.windows(2).all(|w| w[1] > w[0])
 }
 
-/// The superblock column / row counts for the frame `SbSize`
-/// (`sbCols = (MiCols + sb4x4 - 1) >> sbShift`), matching the parser's § 5.18.7.2 derivation.
 fn sb_dims(grid: &TileInfoGrid) -> (u32, u32) {
     let sb4x4 = num_4x4_blocks_wide(grid.sb_size);
     let sb_shift = mi_width_log2(grid.sb_size);
@@ -238,9 +168,6 @@ fn sb_dims(grid: &TileInfoGrid) -> (u32, u32) {
     (sb_cols, sb_rows)
 }
 
-/// Builds the `tile_params()` input for the explicit branch (AV2 v1.0.0 § 5.18.7.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-3`), exactly as the parser's call
-/// site does: `tile_params(FrameWidth, FrameHeight, seqSbSize, SbSize, IsBridge)`.
 fn explicit_input(
     tile: &CoreSeqTileView,
     frame_size: FrameSize,
@@ -258,10 +185,6 @@ fn explicit_input(
     }
 }
 
-/// Validates that `info` is a model the parser could have produced (AV2 v1.0.0 § 5.18.7.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`) and returns the re-derived
-/// grid, before any bit is written (reject-before-write). Every reject path leaves
-/// `writer.bit_len() == 0` because [`write_tile_info`] calls this first.
 fn check_tile_info_encodable(
     info: &TileInfo,
     tile: &CoreSeqTileView,
@@ -292,11 +215,6 @@ fn check_tile_info_encodable(
     Ok(grid)
 }
 
-/// Validates the reuse branch: the stored counts / log2 / `mi_*_starts` equal the
-/// `reuse_tile_params()` re-derivation (AV2 v1.0.0 § 5.18.7.4,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-4`), built from the stored sequence
-/// layout exactly as the parser's reuse arm does (uniform passes empty seq start slices;
-/// non-uniform passes the recorded `SeqSbColStarts` / `SeqSbRowStarts`).
 fn check_reuse_layout(
     info: &TileInfo,
     tile: &CoreSeqTileView,
@@ -359,12 +277,6 @@ fn check_reuse_layout(
     Ok(())
 }
 
-/// Validates the explicit branch: the surfaced [`TileParams`] + the `sb_*_starts` recovered
-/// from `mi_*_starts` are a layout the parser could have produced (AV2 v1.0.0 § 5.18.7.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-3`), and the stored counts / log2 /
-/// `mi_*_starts` match that derivation exactly. For a bridge frame `tile_params()` writes no
-/// bits (it infers the uniform layout), so the stored layout is validated against
-/// `parse_tile_layout(is_bridge=true)` instead.
 fn check_explicit_layout(
     info: &TileInfo,
     tile: &CoreSeqTileView,
@@ -429,12 +341,6 @@ fn check_explicit_layout(
     check_layout_summary(info, params, &layout, grid)
 }
 
-/// Validates a bridge-frame explicit layout (AV2 v1.0.0 § 5.18.7.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-3`): `tile_params()` infers the
-/// uniform layout and reads no bits, so the stored [`TileParams`] / `mi_*_starts` must equal
-/// what [`crate::tile::parse_tile_layout`] derives with `is_bridge = true` from an empty
-/// reader (it never reads a bit on that path). Any divergence could not have been parsed
-/// here.
 fn check_bridge_layout(
     info: &TileInfo,
     params: &TileParams,
@@ -451,13 +357,6 @@ fn check_bridge_layout(
     check_layout_summary(info, params, &layout, grid)
 }
 
-/// Validates the trailing `context_update_tile_id` / `tile_size_bytes` fields against the
-/// read gate (AV2 v1.0.0 § 5.18.7.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`): present (and in range) exactly
-/// when the multi-tile, non-bridge, non-TIP-as-output condition holds; otherwise inferred
-/// absent. When the trailing block is read, `context_update_tile_id` is additionally gated
-/// by `!enable_avg_cdf || !avg_cdf_type` (else inferred `0`, no bit) and must fit its
-/// `f(TileRowsLog2 + TileColsLog2)` field.
 fn check_trailing_fields(
     info: &TileInfo,
     tile: &CoreSeqTileView,
