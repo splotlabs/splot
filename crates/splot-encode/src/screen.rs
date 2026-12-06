@@ -47,6 +47,16 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
     textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
+/// Applies the screen-content preset fields that affect sequence header tools.
+pub(crate) const fn apply_screen_tools(
+    screen: &crate::preset::PresetParams,
+    tools: &mut splot_core::headers::frame::EncoderToolFlags,
+) {
+    tools.fsc = screen.fsc;
+    tools.screen_content = screen.palette || screen.integer_mv;
+    tools.max_bvp_drl_bits_minus_1 = screen.intrabc_drl as u32;
+}
+
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;
