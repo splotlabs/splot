@@ -21,15 +21,21 @@ const F5_MAX_PLUS_1: u8 = 32;
 const MUH_HEADER_SIZE_MAX_PLUS_1: u8 = 128;
 const METADATA_UNIT_CNT_MAX: u32 = 16383;
 
+fn ensure_meta(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(WriteError::NonCanonicalMetadata { what })
+    }
+}
+
 fn write_leb128_with_len(
     writer: &mut BitWriter,
     value: u32,
     len: usize,
     what: &'static str,
 ) -> WriteResult<()> {
-    if len == 0 || len > 8 || len < minimal_leb_len(value) {
-        return Err(WriteError::NonCanonicalMetadata { what });
-    }
+    ensure_meta(len != 0 && len <= 8 && len >= minimal_leb_len(value), what)?;
     for i in 0..len {
         let group = ((u64::from(value) >> (7 * i)) & 0x7f) as u8;
         let byte = if i < len - 1 { group | 0x80 } else { group };
@@ -49,12 +55,10 @@ fn minimal_leb_len(value: u32) -> usize {
 }
 
 fn check_canonical_metadata_type(metadata_type: MetadataType) -> WriteResult<()> {
-    if MetadataType::from_value(metadata_type.value()) != metadata_type {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "metadata_type_canonical",
-        });
-    }
-    Ok(())
+    ensure_meta(
+        MetadataType::from_value(metadata_type.value()) == metadata_type,
+        "metadata_type_canonical",
+    )
 }
 
 /// Writes `metadata_short_obu()` (AV2 v1.0.0 § 5.17.2,
@@ -71,27 +75,17 @@ pub fn write_metadata_short_obu(
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
-    if obu.muh_layer_idc >= F3_MAX_PLUS_1 || obu.muh_persistence_idc >= F3_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_field_domain",
-        });
-    }
+    ensure_meta(
+        obu.muh_layer_idc < F3_MAX_PLUS_1 && obu.muh_persistence_idc < F3_MAX_PLUS_1,
+        "muh_field_domain",
+    )?;
     check_canonical_metadata_type(obu.metadata_type)?;
+    ensure_meta(
+        obu.muh_cancel_flag != obu.unit.is_some(),
+        "short_cancel_unit",
+    )?;
     if obu.muh_cancel_flag {
-        if obu.unit.is_some() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "short_cancel_unit",
-            });
-        }
-        if !passthrough.is_empty() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "passthrough_len",
-            });
-        }
-    } else if obu.unit.is_none() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "short_cancel_unit",
-        });
+        ensure_meta(passthrough.is_empty(), "passthrough_len")?;
     }
 
     let mut scratch = BitWriter::new();
@@ -106,11 +100,10 @@ pub fn write_metadata_short_obu(
         "metadata_type_leb_len",
     )?;
     if let Some(unit) = obu.unit.as_ref() {
-        if unit.metadata_type != obu.metadata_type {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "type_payload_mismatch",
-            });
-        }
+        ensure_meta(
+            unit.metadata_type == obu.metadata_type,
+            "type_payload_mismatch",
+        )?;
         write_metadata_unit(&mut scratch, unit, passthrough)?;
     }
     writer.append(&scratch)
@@ -131,27 +124,20 @@ pub fn write_metadata_group_obu(
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
-    if passthrough.len() != obu.units.len() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_passthrough_count",
-        });
-    }
-    if obu.units.is_empty() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_unit_count",
-        });
-    }
+    ensure_meta(
+        passthrough.len() == obu.units.len(),
+        "group_passthrough_count",
+    )?;
+    ensure_meta(!obu.units.is_empty(), "group_unit_count")?;
     let cnt_minus_1 = (obu.units.len() - 1) as u64;
-    if cnt_minus_1 >= u64::from(METADATA_UNIT_CNT_MAX) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_unit_count",
-        });
-    }
-    if obu.metadata_necessity_idc >= F2_MAX_PLUS_1 || obu.metadata_application_id >= F5_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_header_domain",
-        });
-    }
+    ensure_meta(
+        cnt_minus_1 < u64::from(METADATA_UNIT_CNT_MAX),
+        "group_unit_count",
+    )?;
+    ensure_meta(
+        obu.metadata_necessity_idc < F2_MAX_PLUS_1 && obu.metadata_application_id < F5_MAX_PLUS_1,
+        "group_header_domain",
+    )?;
 
     let mut scratch = BitWriter::new();
     scratch.write_flag(obu.metadata_is_suffix)?;
@@ -211,11 +197,7 @@ pub fn write_metadata_group_obu_flat(
         slices.push(unit_bytes);
         remaining = rest;
     }
-    if !remaining.is_empty() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_passthrough_len",
-        });
-    }
+    ensure_meta(remaining.is_empty(), "group_passthrough_len")?;
     write_metadata_group_obu(writer, obu, obu_xlayer_id, &slices)
 }
 
@@ -225,11 +207,10 @@ fn write_metadata_group_unit(
     obu_xlayer_id: ExtendedLayerId,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    if unit.muh_header_size >= MUH_HEADER_SIZE_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_header_size_domain",
-        });
-    }
+    ensure_meta(
+        unit.muh_header_size < MUH_HEADER_SIZE_MAX_PLUS_1,
+        "muh_header_size_domain",
+    )?;
     check_canonical_metadata_type(unit.metadata_type)?;
 
     writer.write_leb128(unit.metadata_type.value())?;
@@ -237,11 +218,7 @@ fn write_metadata_group_unit(
     writer.write_flag(unit.muh_cancel_flag)?;
 
     if unit.muh_cancel_flag {
-        if !passthrough.is_empty() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "passthrough_len",
-            });
-        }
+        ensure_meta(passthrough.is_empty(), "passthrough_len")?;
         write_group_unit_cancel(writer, unit)?;
     } else {
         write_group_unit_body(writer, unit, obu_xlayer_id, passthrough)?;
@@ -250,24 +227,21 @@ fn write_metadata_group_unit(
 }
 
 fn write_group_unit_cancel(scratch: &mut BitWriter, unit: &MetadataGroupUnit) -> WriteResult<()> {
-    if unit.muh_payload_size.is_some()
-        || unit.muh_layer_idc.is_some()
-        || unit.muh_persistence_idc.is_some()
-        || unit.muh_priority.is_some()
-        || unit.muh_reserved_zero_2bits.is_some()
-        || unit.muh_xlayer_map.is_some()
-        || !unit.muh_mlayer_maps.is_empty()
-        || unit.unit.is_some()
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_cancel_fields",
-        });
-    }
-    if unit.header_extension_len != usize::from(unit.muh_header_size) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_header_size",
-        });
-    }
+    ensure_meta(
+        unit.muh_payload_size.is_none()
+            && unit.muh_layer_idc.is_none()
+            && unit.muh_persistence_idc.is_none()
+            && unit.muh_priority.is_none()
+            && unit.muh_reserved_zero_2bits.is_none()
+            && unit.muh_xlayer_map.is_none()
+            && unit.muh_mlayer_maps.is_empty()
+            && unit.unit.is_none(),
+        "group_cancel_fields",
+    )?;
+    ensure_meta(
+        unit.header_extension_len == usize::from(unit.muh_header_size),
+        "muh_header_size",
+    )?;
     scratch.write_zero_bits((unit.header_extension_len as u64).saturating_mul(8));
     Ok(())
 }
@@ -294,18 +268,14 @@ fn write_group_unit_body(
         unit.unit.as_ref(),
     )
     else {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_noncancel_fields",
-        });
+        return ensure_meta(false, "group_noncancel_fields").map(|()| unreachable!());
     };
-    if muh_layer_idc >= F3_MAX_PLUS_1
-        || muh_persistence_idc >= F3_MAX_PLUS_1
-        || muh_reserved_zero_2bits >= F2_MAX_PLUS_1
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_field_domain",
-        });
-    }
+    ensure_meta(
+        muh_layer_idc < F3_MAX_PLUS_1
+            && muh_persistence_idc < F3_MAX_PLUS_1
+            && muh_reserved_zero_2bits < F2_MAX_PLUS_1,
+        "muh_field_domain",
+    )?;
 
     let layer_map_bytes = check_layer_maps(unit, muh_layer_idc, obu_xlayer_id)?;
 
@@ -317,23 +287,19 @@ fn write_group_unit_body(
         .ok_or(WriteError::NonCanonicalMetadata {
             what: "muh_header_size",
         })?;
-    if !(1..=8).contains(&payload_size_bytes)
-        || payload_size_bytes < minimal_leb_len(muh_payload_size)
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_payload_size_leb_len",
-        });
-    }
-    if metadata_unit.payload_size != muh_payload_size as usize {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_payload_size",
-        });
-    }
-    if metadata_unit.metadata_type != unit.metadata_type {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "type_payload_mismatch",
-        });
-    }
+    ensure_meta(
+        (1..=8).contains(&payload_size_bytes)
+            && payload_size_bytes >= minimal_leb_len(muh_payload_size),
+        "muh_payload_size_leb_len",
+    )?;
+    ensure_meta(
+        metadata_unit.payload_size == muh_payload_size as usize,
+        "muh_payload_size",
+    )?;
+    ensure_meta(
+        metadata_unit.metadata_type == unit.metadata_type,
+        "type_payload_mismatch",
+    )?;
 
     write_leb128_with_len(
         scratch,
@@ -357,32 +323,26 @@ fn check_layer_maps(
 ) -> WriteResult<usize> {
     if muh_layer_idc == LAYER_VALUES {
         if obu_xlayer_id.is_global() {
-            let Some(xlayer_map) = unit.muh_xlayer_map else {
-                return Err(WriteError::NonCanonicalMetadata {
+            let xlayer_map = unit
+                .muh_xlayer_map
+                .ok_or(WriteError::NonCanonicalMetadata {
                     what: "layer_map_presence",
-                });
-            };
+                })?;
             let set_bits = (xlayer_map & 0x7fff_ffff).count_ones() as usize;
-            if unit.muh_mlayer_maps.len() != set_bits {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "layer_map_count",
-                });
-            }
+            ensure_meta(unit.muh_mlayer_maps.len() == set_bits, "layer_map_count")?;
             Ok(4 + set_bits)
         } else {
-            if unit.muh_xlayer_map.is_some() || unit.muh_mlayer_maps.len() != 1 {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "layer_map_count",
-                });
-            }
+            ensure_meta(
+                unit.muh_xlayer_map.is_none() && unit.muh_mlayer_maps.len() == 1,
+                "layer_map_count",
+            )?;
             Ok(1)
         }
     } else {
-        if unit.muh_xlayer_map.is_some() || !unit.muh_mlayer_maps.is_empty() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "layer_map_count",
-            });
-        }
+        ensure_meta(
+            unit.muh_xlayer_map.is_none() && unit.muh_mlayer_maps.is_empty(),
+            "layer_map_count",
+        )?;
         Ok(0)
     }
 }
@@ -420,11 +380,7 @@ pub fn write_metadata_unit(
     write_metadata_payload(&mut scratch, &unit.payload, passthrough)?;
     let typed_bits = scratch.bit_len();
     let target_bits = (unit.payload_size as u64).saturating_mul(8);
-    if typed_bits > target_bits {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "payload_overflows_size",
-        });
-    }
+    ensure_meta(typed_bits <= target_bits, "payload_overflows_size")?;
     writer.append(&scratch)?;
     writer.write_zero_bits(target_bits - typed_bits);
     Ok(())
@@ -432,16 +388,14 @@ pub fn write_metadata_unit(
 
 fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
     check_canonical_metadata_type(unit.metadata_type)?;
-    if !type_matches_payload(unit.metadata_type, &unit.payload) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "type_payload_mismatch",
-        });
-    }
-    if unit.payload_size as u64 > u64::from(u32::MAX) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "unit_payload_size",
-        });
-    }
+    ensure_meta(
+        type_matches_payload(unit.metadata_type, &unit.payload),
+        "type_payload_mismatch",
+    )?;
+    ensure_meta(
+        u32::try_from(unit.payload_size).is_ok(),
+        "unit_payload_size",
+    )?;
     let consistent = match &unit.payload {
         MetadataPayload::IccProfile(p) => unit.payload_size == p.payload_len,
         MetadataPayload::UnknownRaw(p) => unit.payload_size == p.raw_len,
@@ -454,12 +408,7 @@ fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
         }
         _ => true,
     };
-    if !consistent {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "unit_payload_size",
-        });
-    }
-    Ok(())
+    ensure_meta(consistent, "unit_payload_size")
 }
 
 /// Returns `true` if `metadata_type` selects `payload`'s variant (AV2 § 6.16, Table 6.17).
@@ -524,23 +473,11 @@ pub fn write_metadata_payload(
 }
 
 fn require_empty_passthrough(passthrough: &[u8]) -> WriteResult<()> {
-    if passthrough.is_empty() {
-        Ok(())
-    } else {
-        Err(WriteError::NonCanonicalMetadata {
-            what: "passthrough_len",
-        })
-    }
+    ensure_meta(passthrough.is_empty(), "passthrough_len")
 }
 
 fn require_passthrough_len(passthrough: &[u8], expected: usize) -> WriteResult<()> {
-    if passthrough.len() == expected {
-        Ok(())
-    } else {
-        Err(WriteError::NonCanonicalMetadata {
-            what: "passthrough_len",
-        })
-    }
+    ensure_meta(passthrough.len() == expected, "passthrough_len")
 }
 
 fn write_hdr_mdcv(writer: &mut BitWriter, p: &MetadataHdrMdcv) -> WriteResult<()> {
@@ -559,12 +496,10 @@ fn write_itut_t35(
     p: &MetadataItutT35,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    let ext_present = p.itu_t_t35_country_code == 0xFF;
-    if ext_present != p.itu_t_t35_country_code_extension_byte.is_some() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "itut_t35_extension",
-        });
-    }
+    ensure_meta(
+        (p.itu_t_t35_country_code == 0xFF) == p.itu_t_t35_country_code_extension_byte.is_some(),
+        "itut_t35_extension",
+    )?;
     require_passthrough_len(passthrough, p.payload_len)?;
     writer.write_bits_u8(p.itu_t_t35_country_code, 8)?;
     if let Some(ext) = p.itu_t_t35_country_code_extension_byte {
@@ -609,52 +544,43 @@ fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<(
 }
 
 fn check_timecode_encodable(p: &MetadataTimecode) -> WriteResult<()> {
-    if p.counting_type >= 32
-        || p.n_frames >= 512
-        || p.seconds_value.is_some_and(|v| v >= 64)
-        || p.minutes_value.is_some_and(|v| v >= 64)
-        || p.hours_value.is_some_and(|v| v >= 32)
-        || p.time_offset_length >= 32
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "timecode_domain",
-        });
-    }
+    ensure_meta(
+        p.counting_type < 32
+            && p.n_frames < 512
+            && p.seconds_value.is_none_or(|v| v < 64)
+            && p.minutes_value.is_none_or(|v| v < 64)
+            && p.hours_value.is_none_or(|v| v < 32)
+            && p.time_offset_length < 32,
+        "timecode_domain",
+    )?;
     if p.full_timestamp_flag {
-        if p.seconds_value.is_none() || p.minutes_value.is_none() || p.hours_value.is_none() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "timecode_presence",
-            });
-        }
-    } else if (p.minutes_value.is_some() && p.seconds_value.is_none())
-        || (p.hours_value.is_some() && p.minutes_value.is_none())
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "timecode_presence",
-        });
+        ensure_meta(
+            p.seconds_value.is_some() && p.minutes_value.is_some() && p.hours_value.is_some(),
+            "timecode_presence",
+        )?;
+    } else {
+        ensure_meta(
+            (p.minutes_value.is_none() || p.seconds_value.is_some())
+                && (p.hours_value.is_none() || p.minutes_value.is_some()),
+            "timecode_presence",
+        )?;
     }
-    if (p.time_offset_length > 0) != p.time_offset_value.is_some() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "timecode_presence",
-        });
-    }
+    ensure_meta(
+        (p.time_offset_length > 0) == p.time_offset_value.is_some(),
+        "timecode_presence",
+    )?;
     if let Some(offset) = p.time_offset_value {
         let length = u32::from(p.time_offset_length);
-        if length < 32 && offset >= (1u32 << length) {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "timecode_domain",
-            });
-        }
+        ensure_meta(length >= 32 || offset < (1u32 << length), "timecode_domain")?;
     }
     Ok(())
 }
 
 fn write_scan_type(writer: &mut BitWriter, p: MetadataScanType) -> WriteResult<()> {
-    if p.mps_pic_struct_type >= 32 || p.mps_source_scan_type_idc >= 4 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "scan_type_domain",
-        });
-    }
+    ensure_meta(
+        p.mps_pic_struct_type < 32 && p.mps_source_scan_type_idc < 4,
+        "scan_type_domain",
+    )?;
     writer.write_bits_u8(p.mps_pic_struct_type, 5)?;
     writer.write_bits_u8(p.mps_source_scan_type_idc, 2)?;
     writer.write_flag(p.mps_duplicate_flag)
@@ -664,23 +590,14 @@ fn write_decoded_frame_hash(
     writer: &mut BitWriter,
     p: &MetadataDecodedFrameHash,
 ) -> WriteResult<()> {
-    if p.hash_type >= 16 || p.reserved >= 2 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "frame_hash_domain",
-        });
-    }
-    if p.per_plane {
-        let expected = if p.is_monochrome { 1 } else { 3 };
-        if p.plane_hashes.len() != expected || p.frame_hash.is_some() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "frame_hash_presence",
-            });
-        }
-    } else if !p.plane_hashes.is_empty() || p.frame_hash.is_none() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "frame_hash_presence",
-        });
-    }
+    ensure_meta(p.hash_type < 16 && p.reserved < 2, "frame_hash_domain")?;
+    let expected = if p.is_monochrome { 1 } else { 3 };
+    let valid_presence = if p.per_plane {
+        p.plane_hashes.len() == expected && p.frame_hash.is_none()
+    } else {
+        p.plane_hashes.is_empty() && p.frame_hash.is_some()
+    };
+    ensure_meta(valid_presence, "frame_hash_presence")?;
 
     writer.write_bits_u8(p.hash_type, 4)?;
     writer.write_flag(p.per_plane)?;
@@ -698,11 +615,10 @@ fn write_decoded_frame_hash(
 }
 
 fn write_banding_hints(writer: &mut BitWriter, p: &MetadataBandingHints) -> WriteResult<()> {
-    if !p.coding_banding_present_flag && p.hints.is_some() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "banding_hints_presence",
-        });
-    }
+    ensure_meta(
+        p.coding_banding_present_flag || p.hints.is_none(),
+        "banding_hints_presence",
+    )?;
     if let Some(detail) = p.hints.as_ref() {
         check_banding_detail_encodable(detail)?;
     }
@@ -719,16 +635,15 @@ fn write_banding_hints(writer: &mut BitWriter, p: &MetadataBandingHints) -> Writ
 }
 
 fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()> {
-    let expected_components = if detail.three_color_components_flag {
+    let expected = if detail.three_color_components_flag {
         3
     } else {
         1
     };
-    if detail.components.len() != expected_components {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "banding_component_count",
-        });
-    }
+    ensure_meta(
+        detail.components.len() == expected,
+        "banding_component_count",
+    )?;
     for component in &detail.components {
         if component.banding_in_component_present_flag {
             let (Some(width), Some(step)) = (
@@ -739,17 +654,13 @@ fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()
                     what: "banding_component_fields",
                 });
             };
-            if width >= 64 || step >= 16 {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "banding_component_domain",
-                });
-            }
-        } else if component.max_band_width_minus_4.is_some()
-            || component.max_band_step_minus_1.is_some()
-        {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "banding_component_fields",
-            });
+            ensure_meta(width < 64 && step < 16, "banding_component_domain")?;
+        } else {
+            ensure_meta(
+                component.max_band_width_minus_4.is_none()
+                    && component.max_band_step_minus_1.is_none(),
+                "banding_component_fields",
+            )?;
         }
     }
     if let Some(band_units) = detail.band_units.as_ref() {
@@ -759,37 +670,32 @@ fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()
 }
 
 fn check_band_units_encodable(band_units: &BandUnits) -> WriteResult<()> {
-    if band_units.num_band_units_rows_minus_1 >= 32 || band_units.num_band_units_cols_minus_1 >= 32
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "band_units_domain",
-        });
-    }
+    ensure_meta(
+        band_units.num_band_units_rows_minus_1 < 32 && band_units.num_band_units_cols_minus_1 < 32,
+        "band_units_domain",
+    )?;
     let rows = usize::from(band_units.num_band_units_rows_minus_1) + 1;
     let cols = usize::from(band_units.num_band_units_cols_minus_1) + 1;
-    if let Some(varying) = band_units.varying_size.as_ref()
-        && (varying.band_block_in_luma_samples >= 8
-            || varying.vert_size_in_band_blocks_minus_1.len() != rows
-            || varying.horz_size_in_band_blocks_minus_1.len() != cols
-            || varying
-                .vert_size_in_band_blocks_minus_1
-                .iter()
-                .any(|&v| v >= 32)
-            || varying
-                .horz_size_in_band_blocks_minus_1
-                .iter()
-                .any(|&v| v >= 32))
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "band_units_varying",
-        });
+    if let Some(varying) = band_units.varying_size.as_ref() {
+        ensure_meta(
+            varying.band_block_in_luma_samples < 8
+                && varying.vert_size_in_band_blocks_minus_1.len() == rows
+                && varying.horz_size_in_band_blocks_minus_1.len() == cols
+                && varying
+                    .vert_size_in_band_blocks_minus_1
+                    .iter()
+                    .all(|&v| v < 32)
+                && varying
+                    .horz_size_in_band_blocks_minus_1
+                    .iter()
+                    .all(|&v| v < 32),
+            "band_units_varying",
+        )?;
     }
-    if band_units.banding_in_band_unit_present.len() != rows.saturating_mul(cols) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "band_units_present_count",
-        });
-    }
-    Ok(())
+    ensure_meta(
+        band_units.banding_in_band_unit_present.len() == rows.saturating_mul(cols),
+        "band_units_present_count",
+    )
 }
 
 fn write_banding_detail(writer: &mut BitWriter, detail: &BandingHintsDetail) -> WriteResult<()> {

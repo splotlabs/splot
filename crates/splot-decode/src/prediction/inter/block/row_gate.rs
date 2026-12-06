@@ -336,7 +336,7 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
 
 /// Whether `bounds` hold now for a frame whose reference lists are
 /// `ref_frame_idx`, without the temporal state the gate itself carries.
-pub fn bounds_satisfied<T: ReconSample>(
+pub(crate) fn bounds_satisfied<T: ReconSample>(
     reference: &InterReferenceState<T>,
     core: &FrameHeaderCore,
     ref_frame_idx: &[u32],

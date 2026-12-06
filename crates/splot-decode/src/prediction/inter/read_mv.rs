@@ -121,7 +121,6 @@ pub(crate) const fn mv_clamp_to_integer(v: i32) -> i32 {
     }
 }
 
-#[inline]
 pub fn lower_mv_precision(precision: u8, mv: MotionVector) -> MotionVector {
     if precision >= MV_PRECISION_EIGHTH_PEL {
         return mv;

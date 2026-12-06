@@ -16,7 +16,7 @@ use super::EncoderReferences;
 use super::{EncoderSyntaxError, Result, rule};
 use splot_decode::codec_shared::pipeline::{derive_visible_luma_rect, frame_ref_update_from_core};
 use splot_decode::codec_shared::prediction::inter::{
-    MotionFieldHandle, bridge, hold_reference_slot, resolve_initial_frame_cdfs,
+    MotionFieldHandle, bridge, hold_reference_slot_u16, resolve_initial_frame_cdfs,
     validate_bridge_frame_core,
 };
 
@@ -47,8 +47,8 @@ impl EncoderReferences {
             .ok_or(EncoderSyntaxError::Unsupported(
                 "bridge frame without bridge_frame_ref_idx",
             ))?;
-        let source =
-            hold_reference_slot(&self.state, ref_slot).map_err(rule("bridge reference slot"))?;
+        let source = hold_reference_slot_u16(&self.state, ref_slot)
+            .map_err(rule("bridge reference slot"))?;
         let ref_size = source.info().coded_luma_size();
         let ref_w = ref_size.width() as u64;
         let ref_h = ref_size.height() as u64;
@@ -70,7 +70,7 @@ impl EncoderReferences {
             .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;
         let visible = derive_visible_luma_rect(&self.sequence, frame_size.width, frame_size.height)
             .map_err(rule("bridge visible rect"))?;
-        bridge::reconstruct(
+        bridge::reconstruct_u16(
             self.backend,
             &source,
             partition,

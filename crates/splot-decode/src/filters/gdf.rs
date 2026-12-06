@@ -307,7 +307,6 @@ pub(crate) fn apply_stripe<T: ReconSample>(
 /// BitDepth)`, so the rounding keeps `err` exact, and a sample range wide
 /// enough that no `err` clips.
 #[expect(clippy::too_many_arguments)]
-#[inline]
 pub fn error_stripe(
     backend: splot_core::simd::SimdBackend,
     core: &FrameHeaderCore,
@@ -663,7 +662,6 @@ fn lossless_spans(
     Ok(())
 }
 
-#[inline]
 pub fn gdf_stripe_row(core: &FrameHeaderCore, y: usize, luma_height: usize) -> Result<usize> {
     let frame_end_y = luma_height.checked_sub(1).ok_or_else(gdf_state_error)?;
     let tile_end_y = core.tile_info.as_ref().map_or(Ok(frame_end_y), |tile| {

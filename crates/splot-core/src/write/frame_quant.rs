@@ -89,6 +89,14 @@ pub fn write_quantization_params(
     Ok(())
 }
 
+fn ensure_hdr(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(WriteError::NonCanonicalFrameHeader { what })
+    }
+}
+
 fn check_quantization_encodable(
     params: &QuantizationParams,
     quant: &CoreSeqQuantView,
@@ -101,41 +109,29 @@ fn check_quantization_encodable(
             width_bits: n,
         });
     }
-
-    let y_dc_coded = !tip_frame_as_output && quant.y_dc_delta_q_enabled;
-    if y_dc_coded {
+    if !tip_frame_as_output && quant.y_dc_delta_q_enabled {
         check_delta_q_encodable(params.delta_q_y_dc)?;
-    } else if params.delta_q_y_dc != 0 {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "delta_q_y_dc",
-        });
+    } else {
+        ensure_hdr(params.delta_q_y_dc == 0, "delta_q_y_dc")?;
     }
-
     let chroma_block = quant.num_planes > 1
         && (quant.uv_ac_delta_q_enabled || (!tip_frame_as_output && quant.uv_dc_delta_q_enabled));
     if !chroma_block {
-        if params.diff_uv_delta
-            || params.delta_q_u_dc != 0
-            || params.delta_q_u_ac != 0
-            || params.delta_q_v_dc != 0
-            || params.delta_q_v_ac != 0
-        {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "quant_chroma_delta",
-            });
-        }
-        return Ok(());
+        return ensure_hdr(
+            !params.diff_uv_delta
+                && params.delta_q_u_dc == 0
+                && params.delta_q_u_ac == 0
+                && params.delta_q_v_dc == 0
+                && params.delta_q_v_ac == 0,
+            "quant_chroma_delta",
+        );
     }
-
-    if !quant.separate_uv_delta_q && params.diff_uv_delta {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "diff_uv_delta",
-        });
-    }
-
+    ensure_hdr(
+        quant.separate_uv_delta_q || !params.diff_uv_delta,
+        "diff_uv_delta",
+    )?;
     let uv_dc_coded = !tip_frame_as_output && quant.uv_dc_delta_q_enabled;
     let uv_ac_coded = quant.uv_ac_delta_q_enabled;
-
     check_chroma_ac(params.delta_q_u_ac, uv_ac_coded, "delta_q_u_ac")?;
     check_chroma_dc(
         params.delta_q_u_dc,
@@ -144,7 +140,6 @@ fn check_quantization_encodable(
         quant.equal_ac_dc_q,
         "delta_q_u_dc",
     )?;
-
     if params.diff_uv_delta {
         check_chroma_ac(params.delta_q_v_ac, uv_ac_coded, "delta_q_v_ac")?;
         check_chroma_dc(
@@ -154,12 +149,12 @@ fn check_quantization_encodable(
             quant.equal_ac_dc_q,
             "delta_q_v_dc",
         )?;
-    } else if params.delta_q_v_dc != params.delta_q_u_dc
-        || params.delta_q_v_ac != params.delta_q_u_ac
-    {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "quant_v_inferred",
-        });
+    } else {
+        ensure_hdr(
+            params.delta_q_v_dc == params.delta_q_u_dc
+                && params.delta_q_v_ac == params.delta_q_u_ac,
+            "quant_v_inferred",
+        )?;
     }
     Ok(())
 }
@@ -167,10 +162,8 @@ fn check_quantization_encodable(
 fn check_chroma_ac(value: i32, coded: bool, what: &'static str) -> WriteResult<()> {
     if coded {
         check_delta_q_encodable(value)
-    } else if value != 0 {
-        Err(WriteError::NonCanonicalFrameHeader { what })
     } else {
-        Ok(())
+        ensure_hdr(value == 0, what)
     }
 }
 
@@ -182,19 +175,17 @@ fn check_chroma_dc(
     what: &'static str,
 ) -> WriteResult<()> {
     if equal_ac_dc_q {
-        if dc != ac {
-            return Err(WriteError::NonCanonicalFrameHeader { what });
-        }
-        if dc_coded {
-            return check_delta_q_encodable(dc);
-        }
-        Ok(())
-    } else if dc_coded {
+        ensure_hdr(dc == ac, what)?;
+        return if dc_coded {
+            check_delta_q_encodable(dc)
+        } else {
+            Ok(())
+        };
+    }
+    if dc_coded {
         check_delta_q_encodable(dc)
-    } else if dc != 0 {
-        Err(WriteError::NonCanonicalFrameHeader { what })
     } else {
-        Ok(())
+        ensure_hdr(dc == 0, what)
     }
 }
 
@@ -242,26 +233,21 @@ fn check_setup_qm_encodable(
     segmentation_enabled: bool,
 ) -> WriteResult<()> {
     if !qm.using_qmatrix {
-        if qm.pic_qm_num_minus_1 != 0 || qm.levels.iter().any(|l| *l != QmSetLevels::default()) {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "setup_qm_disabled",
-            });
-        }
-        return Ok(());
+        return ensure_hdr(
+            qm.pic_qm_num_minus_1 == 0 && qm.levels.iter().all(|l| *l == QmSetLevels::default()),
+            "setup_qm_disabled",
+        );
     }
-
     if qm.pic_qm_num_minus_1 >= 4 {
         return Err(WriteError::ValueTooWide {
             value: u64::from(qm.pic_qm_num_minus_1),
             width_bits: 2,
         });
     }
-    if !segmentation_enabled && qm.pic_qm_num_minus_1 != 0 {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "pic_qm_num_minus_1",
-        });
-    }
-
+    ensure_hdr(
+        segmentation_enabled || qm.pic_qm_num_minus_1 == 0,
+        "pic_qm_num_minus_1",
+    )?;
     let qm_num = usize::from(qm.pic_qm_num_minus_1) + 1;
     for (i, level) in qm.levels.iter().enumerate() {
         if i < qm_num {
@@ -269,18 +255,15 @@ fn check_setup_qm_encodable(
             if quant.num_planes > 1 {
                 check_qm_level_value(level.qm_u)?;
                 check_qm_level_value(level.qm_v)?;
-                if !quant.separate_uv_delta_q && level.qm_v != level.qm_u {
-                    return Err(WriteError::NonCanonicalFrameHeader { what: "qm_v" });
-                }
-            } else if level.qm_u != 0 || level.qm_v != 0 {
-                return Err(WriteError::NonCanonicalFrameHeader {
-                    what: "qm_monochrome",
-                });
+                ensure_hdr(
+                    quant.separate_uv_delta_q || level.qm_v == level.qm_u,
+                    "qm_v",
+                )?;
+            } else {
+                ensure_hdr(level.qm_u == 0 && level.qm_v == 0, "qm_monochrome")?;
             }
-        } else if *level != QmSetLevels::default() {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "qm_level_beyond_num",
-            });
+        } else {
+            ensure_hdr(*level == QmSetLevels::default(), "qm_level_beyond_num")?;
         }
     }
     Ok(())
@@ -319,16 +302,8 @@ pub fn write_delta_q_params(
 }
 
 fn check_delta_q_params_encodable(dq: DeltaQParams, base_q_idx: u32) -> WriteResult<()> {
-    if base_q_idx == 0 && dq.delta_q_present {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "delta_q_present",
-        });
-    }
-    if !dq.delta_q_present && dq.delta_q_res != 0 {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "delta_q_res",
-        });
-    }
+    ensure_hdr(base_q_idx != 0 || !dq.delta_q_present, "delta_q_present")?;
+    ensure_hdr(dq.delta_q_present || dq.delta_q_res == 0, "delta_q_res")?;
     if dq.delta_q_res >= 4 {
         return Err(WriteError::ValueTooWide {
             value: u64::from(dq.delta_q_res),
@@ -433,74 +408,46 @@ fn check_lossless_encodable(
             && i64::from(quantization.delta_q_u_ac) + i64::from(quant.base_uv_ac_delta_q) <= 0
             && i64::from(quantization.delta_q_v_ac) + i64::from(quant.base_uv_ac_delta_q) <= 0;
 
-        if stored_lossless != lossless {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "lossless_array",
-            });
-        }
+        ensure_hdr(stored_lossless == lossless, "lossless_array")?;
         if lossless {
             has_lossless_segment = true;
         } else {
             coded_lossless = false;
         }
-
         if qm.using_qmatrix {
             if lossless {
-                if stored_levels != [15, 15, 15] {
-                    return Err(WriteError::NonCanonicalFrameHeader {
-                        what: "seg_qm_level_lossless",
-                    });
-                }
+                ensure_hdr(stored_levels == [15, 15, 15], "seg_qm_level_lossless")?;
             } else {
                 *qm_index_slot = recover_qm_index(qm, stored_levels)?;
             }
-        } else if stored_levels != [0, 0, 0] {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "seg_qm_level_disabled",
-            });
-        }
-    }
-
-    if info.lossless_array.iter().skip(count).any(|&l| l)
-        || info
-            .seg_qm_levels
-            .iter()
-            .skip(count)
-            .any(|&t| t != [0, 0, 0])
-    {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "lossless_tail",
-        });
-    }
-
-    if info.coded_lossless != coded_lossless {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "coded_lossless",
-        });
-    }
-    if info.has_lossless_segment != has_lossless_segment {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "has_lossless_segment",
-        });
-    }
-
-    let tcq_coded = !coded_lossless && quant.choose_tcq_per_frame;
-    if !tcq_coded {
-        let inferred = if coded_lossless {
-            false
         } else {
-            quant.enable_tcq
-        };
-        if info.allow_tcq != inferred {
-            return Err(WriteError::NonCanonicalFrameHeader { what: "allow_tcq" });
+            ensure_hdr(stored_levels == [0, 0, 0], "seg_qm_level_disabled")?;
         }
+    }
+
+    ensure_hdr(
+        info.lossless_array.iter().skip(count).all(|&l| !l)
+            && info
+                .seg_qm_levels
+                .iter()
+                .skip(count)
+                .all(|&t| t == [0, 0, 0]),
+        "lossless_tail",
+    )?;
+    ensure_hdr(info.coded_lossless == coded_lossless, "coded_lossless")?;
+    ensure_hdr(
+        info.has_lossless_segment == has_lossless_segment,
+        "has_lossless_segment",
+    )?;
+
+    if coded_lossless || !quant.choose_tcq_per_frame {
+        ensure_hdr(
+            info.allow_tcq == (!coded_lossless && quant.enable_tcq),
+            "allow_tcq",
+        )?;
     }
     let ph_coded = !coded_lossless && quant.enable_parity_hiding && !info.allow_tcq;
-    if !ph_coded && info.allow_parity_hiding {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "allow_parity_hiding",
-        });
-    }
+    ensure_hdr(ph_coded || !info.allow_parity_hiding, "allow_parity_hiding")?;
 
     Ok(DerivedLossless {
         count,

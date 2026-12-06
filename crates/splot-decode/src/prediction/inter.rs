@@ -258,7 +258,7 @@ pub(crate) fn tip_output_products(
 
 /// Predicts a TIP output frame's samples and its stored motion field.
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_tip_output<T: ReconSample>(
+pub(crate) fn reconstruct_tip_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut InterDecodeScratch<T>,
     planes: splot_recon::FramePlaneSamples<T>,
@@ -910,7 +910,7 @@ fn block_reference_out_of_range(index: i8, list_len: usize) -> DecodeError {
     DecodeReferenceStateError::ReferenceListIndexOutOfRange { index, list_len }.into()
 }
 
-pub fn hold_reference_slot<T: ReconSample>(
+pub(crate) fn hold_reference_slot<T: ReconSample>(
     reference: &InterReferenceState<T>,
     slot: u32,
 ) -> Result<reference::HeldFrameSamples<'_, T>> {
@@ -1004,8 +1004,12 @@ fn compound_is_joint_context_from_order_hints(
     let one_restricted = first_order_hint.is_restricted() != second_order_hint.is_restricted();
     usize::from(same_side || first_dist != second_dist || one_restricted)
 }
+pub use block::prediction::{
+    add_inter_residual_to_workspace_u16, hold_reference_slot_u16, reconstruct_tip_output_u16,
+};
+
 #[expect(clippy::too_many_arguments)]
-pub fn add_inter_residual_to_workspace<T: ReconSample>(
+pub(crate) fn add_inter_residual_to_workspace<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     residual: &InterResidual,
@@ -1860,7 +1864,6 @@ fn validate_sef_frame_core(
 /// Whether frame `core` over `reference` has the past/future reference pair
 /// TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9):
 /// the rule the decoder checks.
-#[inline]
 pub fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool {
     required_tip_reference_pair(core, reference, ByteOffset::new(0), None).is_ok()
 }
@@ -2393,7 +2396,6 @@ pub fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
     Ok(())
 }
 
-#[inline]
 pub fn effective_quantizer_deltas(
     sequence: &SequenceHeader,
     quantization: &QuantizationParams,

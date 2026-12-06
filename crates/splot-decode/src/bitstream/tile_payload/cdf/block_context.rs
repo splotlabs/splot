@@ -218,7 +218,6 @@ pub fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u8> {
     Some(DEFAULT_MODE_LIST_UV[idx])
 }
 
-#[inline]
 pub fn resolve_chroma_mode(y_mode: IntraYMode, uv_mode: u8) -> Option<(u8, SupportedChromaMode)> {
     let uv_mode_value = get_intra_uv_mode_set(y_mode, uv_mode)?;
     let table = if uv_mode == 0 && y_mode.is_directional() {

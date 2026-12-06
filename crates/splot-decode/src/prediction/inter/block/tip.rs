@@ -700,7 +700,37 @@ fn batch_candidates(
 /// with. A compound block goes through the plane pass of `mc::predict_tip_units`;
 /// a single-reference block (§ 7.13.3.1 weight 16) puts each unit.
 #[expect(clippy::too_many_arguments)]
-pub fn predict_block<T: ReconSample>(
+pub fn predict_block_u16(
+    backend: splot_core::simd::SimdBackend,
+    scratch: &mut TipReconstructScratch,
+    sink: &mut CurrentFrameSurface<'_, '_, u16>,
+    records: Option<&mut Vec<TemporalMotionBlock>>,
+    predict: bool,
+    placed: &PlacedInterBlock,
+    frame: &TipFramePlan,
+    temporal: &TemporalMvContext,
+    refs: (
+        &InterReferenceState<u16>,
+        &super::super::RowReferences<'_, u16>,
+    ),
+    tile_offset: ByteOffset,
+) -> Result<()> {
+    predict_block(
+        backend,
+        scratch,
+        sink,
+        records,
+        predict,
+        placed,
+        frame,
+        temporal,
+        refs,
+        tile_offset,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn predict_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut TipReconstructScratch,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -1359,7 +1389,7 @@ impl<T: ReconSample> TipOutputStages<T> {
 ///
 /// # Errors
 /// Returns the deblock diagnostic.
-pub fn deblock_output<T: ReconSample>(
+pub(crate) fn deblock_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     sequence: &SequenceHeader,

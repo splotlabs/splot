@@ -319,7 +319,7 @@ pub fn child_calls(
 
 /// Pushes `call`'s § 5.20.3.1 child calls onto `sink` in syntax order.
 #[inline(always)]
-pub fn child_calls_into<S: ChildCallSink>(
+pub(crate) fn child_calls_into<S: ChildCallSink>(
     sink: &mut S,
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,

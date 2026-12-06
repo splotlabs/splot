@@ -60,15 +60,15 @@ pub mod cctx;
 mod luma_transform_partition;
 pub mod reconstruct;
 
-pub use cctx::add_cctx_pair_residual_in_place_with;
+pub(crate) use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
-pub use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
+pub(crate) use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
 #[cfg(test)]
 use luma_transform_partition::MAX_LUMA_TRANSFORM_PARTITION_UNITS;
 pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
 use reconstruct::reconstruct_block_setup;
 #[cfg(test)]
-pub use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
+pub(crate) use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
 pub(crate) use reconstruct::{
     add_general_intra_coeff_block_residual_in_place_with,
     reconstruct_general_intra_coeff_block_rect_into_frame_with,
@@ -985,7 +985,6 @@ pub(crate) fn read_luma_tx_partition_type(
     })
 }
 
-#[inline]
 pub fn luma_transform_records_for_partition(
     start_x: usize,
     start_y: usize,
@@ -1922,7 +1921,6 @@ fn transform_set(
     )
 }
 
-#[inline]
 pub fn transform_set_from_flags(
     reduced_tx_set: usize,
     enable_chroma_dctonly: bool,
@@ -2190,7 +2188,6 @@ pub fn block_recon_params(
 
 /// The § 5.20.7.29 transform type of a lossy intra chroma block, which codes no
 /// transform-type symbol: `Mode_To_Txfm` of `uv_mode`, or `DCT_DCT` outside the set.
-#[inline]
 pub fn intra_chroma_plane_tx_type(
     plane: usize,
     tx_size: usize,

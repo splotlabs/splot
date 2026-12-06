@@ -127,7 +127,7 @@ pub fn resolve_secondary_inverse_transform(
 
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_general_intra_coeff_block_rect_with_prediction_into<T: ReconSample>(
+pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into<T: ReconSample>(
     block: CoeffBlock<'_>,
     prediction: &[T],
     out: &mut Vec<T>,
@@ -162,7 +162,9 @@ pub fn reconstruct_general_intra_coeff_block_rect_with_prediction_into<T: ReconS
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_with<T: ReconSample>(
+pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_with<
+    T: ReconSample,
+>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
     block: CoeffBlock<'_>,

@@ -6,7 +6,7 @@
 //! [`WienerNsLrReconSink`] wraps a reconstructed [`CurrentFrameWorkspace`] produced
 //! by the unified decode engine and runs the shared §7.2 in-loop filter chain
 //! (deblock → CDEF → CCSO → loop-restoration) over it via
-//! [`WienerNsLrReconSink::into_filtered_frame`]. The module also exposes the
+//! `WienerNsLrReconSink::into_filtered_frame`. The module also exposes the
 //! §7.13.2.17 intra edge-filter-strength selection and the §7.17 chroma-transform
 //! deblock helper used by the surrounding filter code.
 
@@ -272,7 +272,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         }
     }
 
-    pub fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
+    pub(crate) fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
         self.filter_records = records;
     }
 
@@ -292,26 +292,26 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         self.stage_capture = capture;
     }
 
-    pub fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
+    pub(crate) fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
 
-    pub fn set_ccso_grid(
+    pub(crate) fn set_ccso_grid(
         &mut self,
         grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
     ) {
         self.ccso_grid = grid;
     }
 
-    pub fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
+    pub(crate) fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
         self.gdf_grid = grid;
     }
 
-    pub const fn set_cfl_ds_filter_index(&mut self, index: u8) {
+    pub(crate) const fn set_cfl_ds_filter_index(&mut self, index: u8) {
         self.cfl_ds_filter_index = index;
     }
 
-    pub const fn set_gdf_reference_context(
+    pub(crate) const fn set_gdf_reference_context(
         &mut self,
         context: Option<crate::filters::gdf::GdfReferenceContext>,
     ) {
@@ -496,7 +496,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         Ok(setup)
     }
 
-    pub fn into_filtered_frame(
+    pub(crate) fn into_filtered_frame(
         self,
         backend: splot_core::simd::SimdBackend,
         core: Arc<splot_core::headers::frame::FrameHeaderCore>,
@@ -511,6 +511,24 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         let (frame, _shell) = frontier.run_inline(backend)?.finish(writer);
         frame
     }
+}
+
+impl WienerNsLrReconSink<u16> {
+    pub fn into_filtered_frame_u16(
+        self,
+        backend: splot_core::simd::SimdBackend,
+        core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+        disable_loopfilters_across_tiles: bool,
+        deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
+    ) -> FrozenFrame<u16> {
+        self.into_filtered_frame(
+            backend,
+            core,
+            disable_loopfilters_across_tiles,
+            deblock_quant_deltas,
+            None,
+        )
+    }
 
     /// Runs loop restoration alone over a workspace that already holds the
     /// post-CDEF/CCSO frame while reading § 7.20.2
@@ -521,8 +539,8 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         backend: splot_core::simd::SimdBackend,
         mut core: splot_core::headers::frame::FrameHeaderCore,
         disable_loopfilters_across_tiles: bool,
-        deblocked: &DecodedFrame<T>,
-    ) -> FrozenFrame<T> {
+        deblocked: &DecodedFrame<u16>,
+    ) -> FrozenFrame<u16> {
         let (a, b) = (deblocked.info(), self.info);
         if a.bit_depth() != b.bit_depth()
             || a.pixel_format() != b.pixel_format()

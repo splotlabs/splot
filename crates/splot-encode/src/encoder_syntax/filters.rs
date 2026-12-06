@@ -753,13 +753,12 @@ pub fn apply_loop_filters(
         (cdef_indices, ccso_blocks, gdf),
         lr_on,
     )?;
-    sink.into_filtered_frame(
+    sink.into_filtered_frame_u16(
         backend,
         Arc::new(core.clone()),
         seq.filter
             .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
         splot_decode::codec_shared::pipeline::deblock_quant_deltas(seq, core),
-        None,
     )
     .and_then(|(filtered, _)| {
         filtered.ok_or_else(
@@ -882,12 +881,6 @@ fn prepare_filter_sink(
         (0, 0, usize::MAX, usize::MAX),
     )?;
     let luma = frame.coded_luma_size();
-    let mut sink = splot_decode::codec_shared::filters::wienerns_lr::recon_final_filter_sink(
-        workspace,
-        luma.width(),
-        luma.height(),
-        frame.bit_depth(),
-    );
     let bru_modes = if core
         .inter
         .as_ref()
@@ -915,13 +908,21 @@ fn prepare_filter_sink(
     records.tx_skip_records.clone_from(&recorder.tx_skip);
     records.lr_source_blocks = lr_source_blocks;
     records.bru_modes = bru_modes;
-    sink.set_filter_records(records);
-    sink.set_cdef_grid(Some(cdef_grid));
-    sink.set_ccso_grid(ccso_unit_grid(seq, core, ccso_blocks)?.map(Arc::new));
-    sink.set_cfl_ds_filter_index(seq.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index));
-    let (grid, reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
-    sink.set_gdf_grid(grid);
-    sink.set_gdf_reference_context(reference);
+    let ccso_grid = ccso_unit_grid(seq, core, ccso_blocks)?.map(Arc::new);
+    let cfl_ds_filter_index = seq.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index);
+    let (gdf_grid, gdf_reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
+    let sink = splot_decode::codec_shared::filters::wienerns_lr::recon_final_filter_sink_u16(
+        workspace,
+        luma.width(),
+        luma.height(),
+        frame.bit_depth(),
+        records,
+        Some(cdef_grid),
+        ccso_grid,
+        cfl_ds_filter_index,
+        gdf_grid,
+        gdf_reference,
+    );
     Ok((backend, sink))
 }
 

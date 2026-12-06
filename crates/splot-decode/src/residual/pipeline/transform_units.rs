@@ -4,7 +4,7 @@
 //! Per-transform-unit residual replanning.
 
 use splot_core::simd::SimdBackend;
-use splot_recon::{CurrentFrameWorkspace, PlaneId, ReconSample};
+use splot_recon::{CurrentFrameWorkspace, PlaneId};
 
 use crate::bitstream::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
@@ -23,7 +23,7 @@ impl GeneralIntraResidualPlan {
     /// `quant` and `eob`, through the decoder's own kernel dispatch; a palette
     /// luma block predicts from its row-major `palette_map`.
     #[expect(clippy::too_many_arguments)]
-    pub fn reconstruct_unit<T: ReconSample>(
+    pub fn reconstruct_unit(
         &self,
         backend: SimdBackend,
         index: usize,
@@ -31,8 +31,8 @@ impl GeneralIntraResidualPlan {
         eob: usize,
         (plane_tx_type, use_tcq, intra_ist): (usize, bool, Option<IntraIstSyntax>),
         palette_map: Option<&[u8]>,
-        scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-        workspace: &mut CurrentFrameWorkspace<T>,
+        scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<u16>,
+        workspace: &mut CurrentFrameWorkspace<u16>,
         block_decoded: &TileBlockDecodedState,
         (qindex, lossless): (u32, bool),
         intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
@@ -64,13 +64,13 @@ impl GeneralIntraResidualPlan {
     /// their row-major adjusted `quant` and `eob`, with cross-chroma transform
     /// `cctx_type`, through the decoder's paired reconstruction.
     #[expect(clippy::too_many_arguments)]
-    pub fn reconstruct_cctx_pair<T: ReconSample>(
+    pub fn reconstruct_cctx_pair(
         &self,
         backend: SimdBackend,
         [u, v]: [(usize, &[i32], usize); 2],
         (plane_tx_type, cctx_type): (usize, usize),
-        scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-        workspace: &mut CurrentFrameWorkspace<T>,
+        scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<u16>,
+        workspace: &mut CurrentFrameWorkspace<u16>,
         block_decoded: &TileBlockDecodedState,
         qindex: u32,
         intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,

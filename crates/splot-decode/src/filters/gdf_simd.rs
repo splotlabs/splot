@@ -1056,11 +1056,16 @@ fn classify_tiled_gradient_row<S: Simd>(
     classes: &mut [[i32; 8]],
     tables: &[[i16; 16]; 4],
 ) -> Option<()> {
+    const START: usize = TAP_REACH - 2;
+    const _: () = assert!(START + TILE_COLS + 18 <= TILE_STRIDE);
+    if classes.len() > TILE_COLS / 16 {
+        return None;
+    }
     splot_core::in_scope!(simd, {
         let scan = {
             #[inline(always)]
             |chunk: usize, out: &mut GradChunk, previous: &GradChunk| {
-                let start = TAP_REACH - 2 + 16 * chunk;
+                let start = START + 16 * chunk;
                 let rows = rows.each_ref().map(|row| {
                     row.get(start..)
                         .and_then(<[u16]>::first_chunk::<18>)

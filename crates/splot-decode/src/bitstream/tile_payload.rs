@@ -41,7 +41,8 @@ pub use cdf::block_context::IntraJointMode;
 pub use cdf::block_context::IntraYMode;
 pub use cdf::block_context::SupportedChromaMode;
 pub(crate) use cdf::block_context::{IntraYModeClass, MrlSelection, SupportedDirectionalLumaMode};
-pub use cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
+pub use cdf::block_read::BlockSymbolTraceReadError;
+pub(crate) use cdf::block_read::{read_row, row_at};
 pub(crate) use cdf::{COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN};
 pub use cdf::{
     FrameCdfSubset, MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN, TileCdfSelector, TileCdfSubset,

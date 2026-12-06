@@ -34,7 +34,8 @@ pub use lr_records::{WienerNsLrSourceBlock, WienerNsLrUnitFilter};
 #[cfg(test)]
 use lr_syntax::{WienerNsUnitFilterState, read_wiener_ns_unit_filter};
 pub use lr_syntax::{pc_wiener_unit_source_blocks, superblock_lr_units};
-pub use partition_children::{ChildCallSink, child_calls, child_calls_into};
+pub(crate) use partition_children::child_calls_into;
+pub use partition_children::{ChildCallSink, child_calls};
 pub use state_publication::DecodedLeafPublication;
 pub use state_publication::publish_intra_leaf_state;
 pub use tree_walk::BRU_ACTIVE;

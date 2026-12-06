@@ -74,7 +74,7 @@ pub fn placed_inter_block_at<B>(
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_placed_inter_block<T: ReconSample>(
+pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
@@ -155,7 +155,7 @@ pub fn reconstruct_placed_inter_block<T: ReconSample>(
 /// Predicts one deferable inter block (no interintra, no BAWP, no
 /// current-frame reads, no refined motion) into `sink`.
 #[inline]
-pub fn reconstruct_pure_inter_block<T: ReconSample>(
+pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     placed: &PlacedInterBlock,
@@ -178,7 +178,7 @@ pub fn reconstruct_pure_inter_block<T: ReconSample>(
 /// unit into `units`, then `records` from it (§ 7.22), then with `predict`
 /// every plane from it into `sink`.
 #[expect(clippy::too_many_arguments)]
-pub fn predict_refined_inter_block<T: ReconSample>(
+pub(super) fn predict_refined_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     units: &mut mc::RefinedUnits,
@@ -202,6 +202,120 @@ pub fn predict_refined_inter_block<T: ReconSample>(
         mc::predict_refined_block(backend, sink, &block, units, tile_offset)?;
     }
     Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn reconstruct_placed_inter_block_u16(
+    backend: splot_core::simd::SimdBackend,
+    interintra_scratch: &mut super::interintra::InterIntraScratch<u16>,
+    workspace: &mut CurrentFrameWorkspace<u16>,
+    placed: &PlacedInterBlock,
+    block_decoded: &TileBlockDecodedState,
+    lists: super::super::BlockLists<'_, u16>,
+    reference: &InterReferenceState<u16>,
+    bit_depth: BitDepth,
+    enable_ibp: bool,
+    tile_offset: ByteOffset,
+) -> Result<()> {
+    reconstruct_placed_inter_block(
+        backend,
+        interintra_scratch,
+        workspace,
+        placed,
+        block_decoded,
+        lists,
+        reference,
+        bit_depth,
+        enable_ibp,
+        tile_offset,
+    )
+}
+
+pub fn reconstruct_pure_inter_block_u16(
+    backend: splot_core::simd::SimdBackend,
+    sink: &mut CurrentFrameSurface<'_, '_, u16>,
+    placed: &PlacedInterBlock,
+    lists: super::super::BlockLists<'_, u16>,
+    reference: &InterReferenceState<u16>,
+    tile_offset: ByteOffset,
+) -> Result<()> {
+    reconstruct_pure_inter_block(backend, sink, placed, lists, reference, tile_offset)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn predict_refined_inter_block_u16(
+    backend: splot_core::simd::SimdBackend,
+    sink: &mut CurrentFrameSurface<'_, '_, u16>,
+    units: &mut mc::RefinedUnits,
+    placed: &PlacedInterBlock,
+    refine: (bool, bool),
+    refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>),
+    predict: bool,
+    tile_offset: ByteOffset,
+    records: &mut dyn FnMut(&mc::RefinedUnits) -> Result<()>,
+) -> Result<()> {
+    predict_refined_inter_block(
+        backend,
+        sink,
+        units,
+        placed,
+        refine,
+        refs,
+        predict,
+        tile_offset,
+        records,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn reconstruct_tip_output_u16(
+    backend: splot_core::simd::SimdBackend,
+    scratch: &mut super::super::InterDecodeScratch<u16>,
+    planes: splot_recon::FramePlaneSamples<u16>,
+    core: &FrameHeaderCore,
+    sequence: &SequenceHeader,
+    reference: &InterReferenceState<u16>,
+    geometry: super::super::FrameDecodeGeometry,
+    offset: ByteOffset,
+) -> Result<(
+    splot_recon::DecodedFrame<u16>,
+    super::super::TemporalMotionField,
+)> {
+    super::super::reconstruct_tip_output(
+        backend, scratch, planes, core, sequence, reference, geometry, offset,
+    )
+}
+
+pub fn hold_reference_slot_u16(
+    reference: &InterReferenceState<u16>,
+    slot: u32,
+) -> Result<super::super::reference::HeldFrameSamples<'_, u16>> {
+    super::super::hold_reference_slot(reference, slot)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn add_inter_residual_to_workspace_u16(
+    backend: splot_core::simd::SimdBackend,
+    sink: &mut CurrentFrameSurface<'_, '_, u16>,
+    residual: &InterResidual,
+    residual_blocks: &[InterResidualBlock],
+    residual_coeffs: &[i32],
+    qindex: u32,
+    luma_use_tcq: bool,
+    use_ddt: bool,
+    bit_depth: BitDepth,
+) -> Result<()> {
+    super::super::add_inter_residual_to_workspace(
+        backend,
+        sink,
+        residual,
+        residual_blocks,
+        residual_coeffs,
+        qindex,
+        luma_use_tcq,
+        use_ddt,
+        bit_depth,
+    )
 }
 
 #[cfg(feature = "block-evidence")]

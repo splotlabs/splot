@@ -65,7 +65,7 @@ use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
     PlacedInterBlock, ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, mc,
+    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace_u16, hold_reference_slot_u16, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -799,7 +799,7 @@ impl EncoderInterTile {
             return Ok(mvs);
         }
         if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            prediction::reconstruct_placed_inter_block(
+            prediction::reconstruct_placed_inter_block_u16(
                 backend,
                 &mut self.interintra_scratch,
                 workspace,
@@ -821,7 +821,7 @@ impl EncoderInterTile {
             predicted?;
             return Ok(mvs);
         }
-        prediction::reconstruct_pure_inter_block(
+        prediction::reconstruct_pure_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
@@ -841,7 +841,7 @@ impl EncoderInterTile {
         use_intrabc: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        add_inter_residual_to_workspace(
+        add_inter_residual_to_workspace_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &residual.range(),
@@ -956,7 +956,7 @@ impl EncoderInterTile {
         units: &mut mc::RefinedUnits,
         predict: bool,
     ) -> Result<()> {
-        prediction::predict_refined_inter_block(
+        prediction::predict_refined_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             units,
@@ -968,7 +968,7 @@ impl EncoderInterTile {
             ),
             predict,
             ByteOffset::new(0),
-            |_| Ok(()),
+            &mut |_| Ok(()),
         )
     }
 
@@ -996,7 +996,7 @@ impl EncoderInterTile {
             &self.ref_frame_idx,
             &self.reference,
         )?;
-        tip::predict_block(
+        tip::predict_block_u16(
             backend,
             &mut self.tip_scratch,
             &mut sink,
@@ -1278,12 +1278,12 @@ impl EncoderInterTile {
             .get(usize::try_from(ref_frame).unwrap_or(usize::MAX))
             .copied()
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let held = hold_reference_slot(&self.reference, slot)?;
+        let held = hold_reference_slot_u16(&self.reference, slot)?;
         let scalings = self
             .ref_facts
             .scalings(ref_frame)
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let (view, _, params) = mc::plane_prediction(
+        let (view, _, params) = mc::plane_prediction_u16(
             self.frame_info()?,
             held.samples(scalings),
             ReconPlaneId::Y,

@@ -21,13 +21,36 @@ pub mod tx_records;
 
 pub(crate) use self::recon::chroma_transform_deblock_block;
 
-pub fn recon_final_filter_sink<T: splot_recon::ReconSample>(
+pub(crate) fn recon_final_filter_sink<T: splot_recon::ReconSample>(
     workspace: splot_recon::CurrentFrameWorkspace<T>,
     luma_width: usize,
     luma_height: usize,
     bit_depth: splot_recon::BitDepth,
 ) -> recon::WienerNsLrReconSink<T> {
     recon::WienerNsLrReconSink::for_final_filtering(workspace, luma_width, luma_height, bit_depth)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn recon_final_filter_sink_u16(
+    workspace: splot_recon::CurrentFrameWorkspace<u16>,
+    luma_width: usize,
+    luma_height: usize,
+    bit_depth: splot_recon::BitDepth,
+    records: FrameFilterRecords,
+    cdef_grid: Option<crate::filters::cdef::CdefUnitGrid>,
+    ccso_grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
+    cfl_ds_filter_index: u8,
+    gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
+    gdf_reference: Option<crate::filters::gdf::GdfReferenceContext>,
+) -> recon::WienerNsLrReconSink<u16> {
+    let mut sink = recon_final_filter_sink(workspace, luma_width, luma_height, bit_depth);
+    sink.set_filter_records(records);
+    sink.set_cdef_grid(cdef_grid);
+    sink.set_ccso_grid(ccso_grid);
+    sink.set_cfl_ds_filter_index(cfl_ds_filter_index);
+    sink.set_gdf_grid(gdf_grid);
+    sink.set_gdf_reference_context(gdf_reference);
+    sink
 }
 pub use self::tx_records::WienerNsLrTxSkipTransformRecord;
 

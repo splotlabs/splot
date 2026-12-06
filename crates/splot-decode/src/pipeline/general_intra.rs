@@ -118,7 +118,6 @@ impl GeneralIntraReconCommand {
     }
 }
 
-#[inline]
 pub fn general_intra_chroma_tools(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,

@@ -111,92 +111,84 @@ const fn seq_tier_is_signaled(general: &SequenceHeaderGeneral) -> bool {
     general.seq_level_idx.get() > 3 && !general.single_picture_header_flag
 }
 
+fn ensure_seq(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(WriteError::NonCanonicalSequenceValue { what })
+    }
+}
+
 pub(crate) fn check_general_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
     check_field_width(u64::from(general.seq_profile_idc.get()), 5)?;
     check_field_width(u64::from(general.seq_level_idx.get()), 5)?;
-
-    if !seq_tier_is_signaled(general) && matches!(general.seq_tier, Tier::High) {
-        return Err(WriteError::NonCanonicalSequenceValue { what: "seq_tier" });
-    }
+    ensure_seq(
+        seq_tier_is_signaled(general) || !matches!(general.seq_tier, Tier::High),
+        "seq_tier",
+    )?;
 
     if general.single_picture_header_flag {
-        // §5.4.1 single-picture inference: the six-field layer block, the decoder-model
-        // cascade, and the dependency-map flags are all inferred. A stored value other than
-        // the parser's inferred constant could never have been signaled.
-        if general.seq_lcr_id.get() != 0
-            || !general.still_picture
-            || general.max_tlayer_id.get() != 0
-            || general.max_mlayer_id.get() != 0
-            || general.seq_max_mlayer_count.get() != 1
-            || !general.monotonic_output_order_flag
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "single_picture_layer_block",
-            });
-        }
-        if general.seq_initial_display_delay_minus_1.is_some()
-            || general.decoder_model_info_present_flag
-            || general.num_units_in_decoding_tick.is_some()
-            || general.seq_decoder_model_info_present_flag
-            || general.decoder_model_info.is_some()
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "single_picture_decoder_model",
-            });
-        }
+        ensure_seq(
+            general.seq_lcr_id.get() == 0
+                && general.still_picture
+                && general.max_tlayer_id.get() == 0
+                && general.max_mlayer_id.get() == 0
+                && general.seq_max_mlayer_count.get() == 1
+                && general.monotonic_output_order_flag,
+            "single_picture_layer_block",
+        )?;
+        ensure_seq(
+            general.seq_initial_display_delay_minus_1.is_none()
+                && !general.decoder_model_info_present_flag
+                && general.num_units_in_decoding_tick.is_none()
+                && !general.seq_decoder_model_info_present_flag
+                && general.decoder_model_info.is_none(),
+            "single_picture_decoder_model",
+        )?;
     } else {
         check_field_width(u64::from(general.seq_lcr_id.get()), 3)?;
         check_field_width(u64::from(general.max_tlayer_id.get()), 2)?;
         check_field_width(u64::from(general.max_mlayer_id.get()), 3)?;
         if general.max_mlayer_id.get() > 0 {
             let count = general.seq_max_mlayer_count.get();
-            if count == 0 {
-                return Err(WriteError::NonCanonicalSequenceValue {
-                    what: "seq_max_mlayer_count",
-                });
-            }
+            ensure_seq(count != 0, "seq_max_mlayer_count")?;
             let minus_1 = u32::from(count - 1);
-            if minus_1 > u32::from(general.max_mlayer_id.get()) {
-                return Err(WriteError::NonCanonicalSequenceValue {
-                    what: "seq_max_mlayer_count",
-                });
-            }
-            let n = ceil_log2(u32::from(general.max_mlayer_id.get()) + 1);
-            check_field_width(u64::from(minus_1), n)?;
-        } else if general.seq_max_mlayer_count.get() != 1 {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "seq_max_mlayer_count",
-            });
+            ensure_seq(
+                minus_1 <= u32::from(general.max_mlayer_id.get()),
+                "seq_max_mlayer_count",
+            )?;
+            check_field_width(
+                u64::from(minus_1),
+                ceil_log2(u32::from(general.max_mlayer_id.get()) + 1),
+            )?;
+        } else {
+            ensure_seq(
+                general.seq_max_mlayer_count.get() == 1,
+                "seq_max_mlayer_count",
+            )?;
         }
-
         if let Some(delay) = general.seq_initial_display_delay_minus_1 {
             check_field_width(u64::from(delay), 4)?;
         }
-
         if general.decoder_model_info_present_flag {
-            match general.num_units_in_decoding_tick {
-                Some(0) | None => {
-                    return Err(WriteError::NonCanonicalSequenceValue {
-                        what: "num_units_in_decoding_tick",
-                    });
-                }
-                Some(_) => {}
-            }
-            if general.seq_decoder_model_info_present_flag != general.decoder_model_info.is_some() {
-                return Err(WriteError::NonCanonicalSequenceValue {
-                    what: "decoder_model_info",
-                });
-            }
+            ensure_seq(
+                general.num_units_in_decoding_tick.is_some_and(|v| v != 0),
+                "num_units_in_decoding_tick",
+            )?;
+            ensure_seq(
+                general.seq_decoder_model_info_present_flag == general.decoder_model_info.is_some(),
+                "decoder_model_info",
+            )?;
             if let Some(info) = &general.decoder_model_info {
                 check_decoder_model_info_encodable(info)?;
             }
-        } else if general.num_units_in_decoding_tick.is_some()
-            || general.seq_decoder_model_info_present_flag
-            || general.decoder_model_info.is_some()
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "decoder_model_info",
-            });
+        } else {
+            ensure_seq(
+                general.num_units_in_decoding_tick.is_none()
+                    && !general.seq_decoder_model_info_present_flag
+                    && general.decoder_model_info.is_none(),
+                "decoder_model_info",
+            )?;
         }
     }
 
@@ -243,22 +235,20 @@ pub fn write_cropping_window(
 
 fn check_cropping_window_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
     if !general.seq_cropping_window_present_flag {
-        if general.cropping_window != CroppingWindow::default() {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "cropping_window",
-            });
-        }
-        return Ok(());
+        return ensure_seq(
+            general.cropping_window == CroppingWindow::default(),
+            "cropping_window",
+        );
     }
-    let w = &general.cropping_window;
-    let max_w = general.max_frame_width.minus_1();
-    let max_h = general.max_frame_height.minus_1();
-    if w.left > max_w || w.right > max_w || w.top > max_h || w.bottom > max_h {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "cropping_window",
-        });
-    }
-    Ok(())
+    let (w, max_w, max_h) = (
+        &general.cropping_window,
+        general.max_frame_width.minus_1(),
+        general.max_frame_height.minus_1(),
+    );
+    ensure_seq(
+        w.left <= max_w && w.right <= max_w && w.top <= max_h && w.bottom <= max_h,
+        "cropping_window",
+    )
 }
 
 /// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13,
@@ -353,65 +343,53 @@ pub fn write_dependency_maps(
 }
 
 fn check_dependency_maps_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
-    let max_mlayer = general.max_mlayer_id.get();
-    let max_tlayer = general.max_tlayer_id.get();
-
+    let (max_mlayer, max_tlayer) = (general.max_mlayer_id.get(), general.max_tlayer_id.get());
     let m_default = MLayerDependencyMap::default_for(general.max_mlayer_id);
     if max_mlayer == 0 {
-        if general.mlayer_dependency_present_flag {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "mlayer_dependency_present_flag",
-            });
-        }
-        if general.mlayer_dependency_map != m_default {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "mlayer_dependency_map",
-            });
-        }
+        ensure_seq(
+            !general.mlayer_dependency_present_flag,
+            "mlayer_dependency_present_flag",
+        )?;
+        ensure_seq(
+            general.mlayer_dependency_map == m_default,
+            "mlayer_dependency_map",
+        )?;
     } else if !general.mlayer_dependency_present_flag {
-        if general.mlayer_dependency_map != m_default {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "mlayer_dependency_map",
-            });
-        }
+        ensure_seq(
+            general.mlayer_dependency_map == m_default,
+            "mlayer_dependency_map",
+        )?;
     } else {
         check_mlayer_unsignaled_matches_default(general, m_default)?;
     }
 
     let t_default = TLayerDependencyMap::default_for(general.max_tlayer_id, general.max_mlayer_id);
     if max_tlayer == 0 {
-        if general.tlayer_dependency_present_flag
-            || general.multi_tlayer_dependency_map_present_flag
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "tlayer_dependency_present_flag",
-            });
-        }
-        if general.tlayer_dependency_map != t_default {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "tlayer_dependency_map",
-            });
-        }
+        ensure_seq(
+            !general.tlayer_dependency_present_flag
+                && !general.multi_tlayer_dependency_map_present_flag,
+            "tlayer_dependency_present_flag",
+        )?;
+        ensure_seq(
+            general.tlayer_dependency_map == t_default,
+            "tlayer_dependency_map",
+        )?;
     } else if !general.tlayer_dependency_present_flag {
-        if general.multi_tlayer_dependency_map_present_flag {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "multi_tlayer_dependency_map_present_flag",
-            });
-        }
-        if general.tlayer_dependency_map != t_default {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "tlayer_dependency_map",
-            });
-        }
+        ensure_seq(
+            !general.multi_tlayer_dependency_map_present_flag,
+            "multi_tlayer_dependency_map_present_flag",
+        )?;
+        ensure_seq(
+            general.tlayer_dependency_map == t_default,
+            "tlayer_dependency_map",
+        )?;
     } else {
-        if max_mlayer == 0 && general.multi_tlayer_dependency_map_present_flag {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "multi_tlayer_dependency_map_present_flag",
-            });
-        }
+        ensure_seq(
+            max_mlayer != 0 || !general.multi_tlayer_dependency_map_present_flag,
+            "multi_tlayer_dependency_map_present_flag",
+        )?;
         check_tlayer_canonical_when_present(general, &t_default)?;
     }
-
     Ok(())
 }
 
@@ -420,26 +398,19 @@ fn check_mlayer_unsignaled_matches_default(
     default: MLayerDependencyMap,
 ) -> WriteResult<()> {
     let max_mlayer = general.max_mlayer_id.get();
-    let map = &general.mlayer_dependency_map;
     for curr in 0..MAX_NUM_MLAYERS {
         for reference in 0..MAX_NUM_MLAYERS {
-            let signaled = curr >= 1 && curr <= max_mlayer && reference <= curr;
-            if signaled {
+            if curr >= 1 && curr <= max_mlayer && reference <= curr {
                 continue;
             }
-            let stored = map.depends_on(
+            let (c, r) = (
                 EmbeddedLayerId::from_bits(curr),
                 EmbeddedLayerId::from_bits(reference),
             );
-            let expected = default.depends_on(
-                EmbeddedLayerId::from_bits(curr),
-                EmbeddedLayerId::from_bits(reference),
-            );
-            if stored != expected {
-                return Err(WriteError::NonCanonicalSequenceValue {
-                    what: "mlayer_dependency_map",
-                });
-            }
+            ensure_seq(
+                general.mlayer_dependency_map.depends_on(c, r) == default.depends_on(c, r),
+                "mlayer_dependency_map",
+            )?;
         }
     }
     Ok(())
@@ -449,47 +420,27 @@ fn check_tlayer_canonical_when_present(
     general: &SequenceHeaderGeneral,
     default: &TLayerDependencyMap,
 ) -> WriteResult<()> {
-    let max_mlayer = general.max_mlayer_id.get();
-    let max_tlayer = general.max_tlayer_id.get();
+    let (max_mlayer, max_tlayer) = (general.max_mlayer_id.get(), general.max_tlayer_id.get());
     let multi = general.multi_tlayer_dependency_map_present_flag;
     let map = &general.tlayer_dependency_map;
-
-    let depends = |m: u8, curr: u8, reference: u8| {
-        map.depends_on(
+    let dep = |t: &TLayerDependencyMap, m, c, r| {
+        t.depends_on(
             EmbeddedLayerId::from_bits(m),
-            TemporalLayerId::from_bits(curr),
-            TemporalLayerId::from_bits(reference),
+            TemporalLayerId::from_bits(c),
+            TemporalLayerId::from_bits(r),
         )
     };
-    let default_depends = |m: u8, curr: u8, reference: u8| {
-        default.depends_on(
-            EmbeddedLayerId::from_bits(m),
-            TemporalLayerId::from_bits(curr),
-            TemporalLayerId::from_bits(reference),
-        )
-    };
-
     for m in 0..MAX_NUM_MLAYERS {
         for curr in 0..MAX_NUM_TLAYERS {
             for reference in 0..MAX_NUM_TLAYERS {
                 let in_region =
                     m <= max_mlayer && (1..=max_tlayer).contains(&curr) && reference <= curr;
-                if !in_region {
-                    if depends(m, curr, reference) != default_depends(m, curr, reference) {
-                        return Err(WriteError::NonCanonicalSequenceValue {
-                            what: "tlayer_dependency_map",
-                        });
-                    }
-                    continue;
-                }
-                if !multi && m > 0 {
-                    let layer0 = depends(0, curr, reference);
-                    if depends(m, curr, reference) != layer0 {
-                        return Err(WriteError::NonCanonicalSequenceValue {
-                            what: "tlayer_dependency_map",
-                        });
-                    }
-                }
+                let ok = if !in_region {
+                    dep(map, m, curr, reference) == dep(default, m, curr, reference)
+                } else {
+                    multi || m == 0 || dep(map, m, curr, reference) == dep(map, 0, curr, reference)
+                };
+                ensure_seq(ok, "tlayer_dependency_map")?;
             }
         }
     }

@@ -15,7 +15,7 @@ use super::{CoeffBlock, GeneralIntraResidualError, with_residual_scratch};
 
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSample>(
+pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSample>(
     u_block: CoeffBlock<'_>,
     u_prediction: &[T],
     v_block: CoeffBlock<'_>,
@@ -30,7 +30,7 @@ pub fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSampl
     let mut u_out = Vec::new();
     let mut v_out = Vec::new();
     crate::test_support::with_auto_backend!(backend => {
-        reconstruct_general_intra_chroma_cctx_pair_into_with(
+        reconstruct_cctx_pair_vec(
             backend,
             u_block,
             u_prediction,
@@ -50,7 +50,40 @@ pub fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSampl
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn reconstruct_general_intra_chroma_cctx_pair_into_with<T: ReconSample>(
+pub fn reconstruct_general_intra_chroma_cctx_pair_into_with(
+    backend: SimdBackend,
+    u_block: CoeffBlock<'_>,
+    u_prediction: &[u16],
+    v_block: CoeffBlock<'_>,
+    v_prediction: &[u16],
+    qindex: u32,
+    log2_width: u32,
+    log2_height: u32,
+    cctx_type: usize,
+    use_ddt: bool,
+    bit_depth: BitDepth,
+    u_out: &mut Vec<u16>,
+    v_out: &mut Vec<u16>,
+) -> Result<(), GeneralIntraResidualError> {
+    reconstruct_cctx_pair_vec(
+        backend,
+        u_block,
+        u_prediction,
+        v_block,
+        v_prediction,
+        qindex,
+        log2_width,
+        log2_height,
+        cctx_type,
+        use_ddt,
+        bit_depth,
+        u_out,
+        v_out,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn reconstruct_cctx_pair_vec<T: ReconSample>(
     backend: SimdBackend,
     u_block: CoeffBlock<'_>,
     u_prediction: &[T],
@@ -141,7 +174,7 @@ pub fn reconstruct_general_intra_chroma_cctx_pair_into_with<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
+pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,
     scratch: &mut super::ResidualScratch,

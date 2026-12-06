@@ -1148,7 +1148,6 @@ fn single_list_stack(
 /// `syntaxes`, compound blocks at one position with one reference pair
 /// that differ in DRL indices, from one paired stack and one stack per list
 /// instead of one per block; `None` for any other block.
-#[inline]
 pub fn near_near_mvs(
     block: &MvBlockContext,
     syntaxes: &[([usize; 2], InterBlockSyntax)],

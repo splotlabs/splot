@@ -557,7 +557,6 @@ pub(crate) type ResidualUnit = (usize, usize, usize, usize, bool);
 /// blocks of each 64x64 chunk, each followed at the first chunk of a chroma
 /// group by the U blocks, then the V blocks, of the group; a `lossless` leaf
 /// groups no chunks and codes 4x4 chroma blocks.
-#[inline]
 pub fn inter_residual_units(
     frontier: &DecodeBlockFrontier,
     chroma: ChromaFormatIdc,

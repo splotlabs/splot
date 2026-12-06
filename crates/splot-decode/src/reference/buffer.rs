@@ -368,8 +368,19 @@ impl RuntimeReferenceBuffer {
         })
     }
 
+    /// [`Self::state`] over `u16` frames returned by `lookup(slot, frame_index)`.
+    pub fn state_from_u16<'a>(
+        &self,
+        lookup: &mut dyn FnMut(
+            usize,
+            usize,
+        ) -> Result<(RefFrameSlot<u16>, Option<&'a PipelineFrame>)>,
+    ) -> Result<InterReferenceState<u16>> {
+        self.state_from(lookup)
+    }
+
     /// [`Self::state`] over frames that `lookup(slot, frame_index)` returns.
-    pub fn state_from<'a, T: ReconSample>(
+    fn state_from<'a, T: ReconSample>(
         &self,
         mut lookup: impl FnMut(usize, usize) -> Result<(RefFrameSlot<T>, Option<&'a PipelineFrame>)>,
     ) -> Result<InterReferenceState<T>> {

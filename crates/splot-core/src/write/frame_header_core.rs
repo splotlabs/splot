@@ -33,6 +33,14 @@ fn reject<T>(what: &'static str) -> WriteResult<T> {
     Err(WriteError::NonCanonicalFrameHeader { what })
 }
 
+fn ensure(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond { Ok(()) } else { reject(what) }
+}
+
+fn require<T>(value: Option<T>, what: &'static str) -> WriteResult<T> {
+    value.ok_or(WriteError::NonCanonicalFrameHeader { what })
+}
+
 fn fits_in_f(value: u32, n: u32) -> bool {
     if n >= u32::BITS {
         true
@@ -166,35 +174,30 @@ fn check_frame_header_core_encodable(
     mfh: Option<&MfhFrameView>,
     first_picture_in_tu: bool,
 ) -> WriteResult<IntraGlue> {
-    if core.status != FrameHeaderParseStatus::IntraHeaderComplete {
-        return reject("status");
-    }
-    if core.starts_cvs != (core.obu_type == ObuType::ClosedLoopKey && first_picture_in_tu) {
-        return reject("starts_cvs");
-    }
-    if core.frame_is_intra != Some(true) {
-        return reject("frame_is_intra");
-    }
-    if core.show_existing_frame != Some(false) {
-        return reject("show_existing_frame");
-    }
-    let Some(frame_type) = core.frame_type else {
-        return reject("frame_type");
-    };
-    let frame_is_intra = matches!(frame_type, FrameType::Key | FrameType::IntraOnly);
-    if !frame_is_intra {
-        return reject("frame_type");
-    }
-    let obu_type = core.obu_type;
-
-    let single_picture = seq.single_picture_header_flag;
-
-    if !single_picture && (obu_type.is_sef() || obu_type.is_tip_frame()) {
-        return reject("frame_type");
-    }
-    if obu_type == ObuType::BridgeFrame {
-        return reject("bridge_unsupported");
-    }
+    ensure(
+        core.status == FrameHeaderParseStatus::IntraHeaderComplete,
+        "status",
+    )?;
+    ensure(
+        core.starts_cvs == (core.obu_type == ObuType::ClosedLoopKey && first_picture_in_tu),
+        "starts_cvs",
+    )?;
+    ensure(core.frame_is_intra == Some(true), "frame_is_intra")?;
+    ensure(
+        core.show_existing_frame == Some(false),
+        "show_existing_frame",
+    )?;
+    let frame_type = require(core.frame_type, "frame_type")?;
+    ensure(
+        matches!(frame_type, FrameType::Key | FrameType::IntraOnly),
+        "frame_type",
+    )?;
+    let (obu_type, single_picture) = (core.obu_type, seq.single_picture_header_flag);
+    ensure(
+        single_picture || (!obu_type.is_sef() && !obu_type.is_tip_frame()),
+        "frame_type",
+    )?;
+    ensure(obu_type != ObuType::BridgeFrame, "bridge_unsupported")?;
 
     let expected_frame_type =
         if single_picture || obu_type == ObuType::ClosedLoopKey || obu_type == ObuType::OpenLoopKey
@@ -203,199 +206,142 @@ fn check_frame_header_core_encodable(
         } else {
             FrameType::IntraOnly
         };
-    if frame_type != expected_frame_type {
-        return reject("frame_type");
-    }
+    ensure(frame_type == expected_frame_type, "frame_type")?;
 
-    let Some(immediate_output_frame) = core.immediate_output_frame else {
-        return reject("immediate_output_frame");
-    };
-    let Some(implicit_output_frame) = core.implicit_output_frame else {
-        return reject("implicit_output_frame");
-    };
-    let Some(frame_size_override_flag) = core.frame_size_override_flag else {
-        return reject("frame_size_override_flag");
-    };
-    let Some(order_hint_lsb) = core.order_hint_lsb else {
-        return reject("order_hint_lsb");
-    };
-    let Some(refresh_frame_flags) = core.refresh_frame_flags else {
-        return reject("refresh_frame_flags");
-    };
-    let Some(disable_cdf_update) = core.disable_cdf_update else {
-        return reject("disable_cdf_update");
-    };
-    if core.allow_screen_content_tools.is_none() {
-        return reject("allow_screen_content_tools");
+    let immediate_output_frame = require(core.immediate_output_frame, "immediate_output_frame")?;
+    let implicit_output_frame = require(core.implicit_output_frame, "implicit_output_frame")?;
+    let frame_size_override_flag =
+        require(core.frame_size_override_flag, "frame_size_override_flag")?;
+    let order_hint_lsb = require(core.order_hint_lsb, "order_hint_lsb")?;
+    let refresh_frame_flags = require(core.refresh_frame_flags, "refresh_frame_flags")?;
+    let disable_cdf_update = require(core.disable_cdf_update, "disable_cdf_update")?;
+    for (present, what) in [
+        (
+            core.allow_screen_content_tools.is_some(),
+            "allow_screen_content_tools",
+        ),
+        (core.force_integer_mv.is_some(), "force_integer_mv"),
+        (core.allow_intrabc.is_some(), "allow_intrabc"),
+        (core.intrabc.is_some(), "intrabc"),
+        (core.frame_size.is_some(), "frame_size"),
+        (core.tile_info.is_some(), "tile_info"),
+        (core.quantization_params.is_some(), "quantization_params"),
+        (core.segmentation_params.is_some(), "segmentation_params"),
+        (core.setup_qm_params.is_some(), "setup_qm_params"),
+        (core.delta_q_params.is_some(), "delta_q_params"),
+        (
+            core.deblocking_filter_params.is_some(),
+            "deblocking_filter_params",
+        ),
+        (core.gdf_params.is_some(), "gdf_params"),
+        (core.cdef_params.is_some(), "cdef_params"),
+        (core.lr_params.is_some(), "lr_params"),
+        (core.ccso_params.is_some(), "ccso_params"),
+        (core.intra_tail.is_some(), "intra_tail"),
+        (
+            seq.film_grain_params_present.is_some(),
+            "film_grain_params_present",
+        ),
+        (
+            core.frame_to_show_map_idx.is_none(),
+            "frame_to_show_map_idx",
+        ),
+        (core.inter.is_none(), "inter"),
+        (core.sef_film_grain.is_none(), "sef_film_grain"),
+        (core.sef_trailing_bits.is_none(), "sef_trailing_bits"),
+        (
+            !single_picture || immediate_output_frame,
+            "immediate_output_frame",
+        ),
+        (
+            !single_picture || !implicit_output_frame,
+            "implicit_output_frame",
+        ),
+        (
+            single_picture || obu_type != ObuType::OpenLoopKey || !immediate_output_frame,
+            "immediate_output_frame",
+        ),
+        (
+            !(immediate_output_frame || seq.monotonic_output_order_flag) || !implicit_output_frame,
+            "implicit_output_frame",
+        ),
+        (
+            !single_picture || !frame_size_override_flag,
+            "frame_size_override_flag",
+        ),
+        (
+            fits_in_f(order_hint_lsb, seq.order_hint_bits),
+            "order_hint_lsb",
+        ),
+        (
+            core.allow_intrabc == core.intrabc.as_ref().map(|i| i.allow_intrabc),
+            "allow_intrabc",
+        ),
+        (
+            core.restricted_prediction_switch.is_none(),
+            "restricted_prediction_switch",
+        ),
+        (!core.reached_qm_reset, "reached_qm_reset"),
+        (core.cur_mfh_id.is_zero() == mfh.is_none(), "mfh_record"),
+    ] {
+        ensure(present, what)?;
     }
-    if core.force_integer_mv.is_none() {
-        return reject("force_integer_mv");
-    }
-    if core.allow_intrabc.is_none() {
-        return reject("allow_intrabc");
-    }
-    if core.intrabc.is_none() {
-        return reject("intrabc");
-    }
-    if core.frame_size.is_none() {
-        return reject("frame_size");
-    }
-    if core.tile_info.is_none() {
-        return reject("tile_info");
-    }
-    if core.quantization_params.is_none() {
-        return reject("quantization_params");
-    }
-    if core.segmentation_params.is_none() {
-        return reject("segmentation_params");
-    }
-    if core.setup_qm_params.is_none() {
-        return reject("setup_qm_params");
-    }
-    if core.delta_q_params.is_none() {
-        return reject("delta_q_params");
-    }
-    let Some(lossless_info) = core.lossless_info.as_ref() else {
-        return reject("lossless_info");
-    };
-    if core.deblocking_filter_params.is_none() {
-        return reject("deblocking_filter_params");
-    }
-    if core.gdf_params.is_none() {
-        return reject("gdf_params");
-    }
-    if core.cdef_params.is_none() {
-        return reject("cdef_params");
-    }
-    if core.lr_params.is_none() {
-        return reject("lr_params");
-    }
-    if core.ccso_params.is_none() {
-        return reject("ccso_params");
-    }
-    if core.intra_tail.is_none() {
-        return reject("intra_tail");
-    }
-    if seq.film_grain_params_present.is_none() {
-        return reject("film_grain_params_present");
-    }
+    let lossless_info = require(core.lossless_info.as_ref(), "lossless_info")?;
 
-    if core.frame_to_show_map_idx.is_some() {
-        return reject("frame_to_show_map_idx");
-    }
-    if core.inter.is_some() {
-        return reject("inter");
-    }
-    // sef_film_grain is the show-existing-frame film_grain_config,
-    // None on the intra path.
-    if core.sef_film_grain.is_some() {
-        return reject("sef_film_grain");
-    }
-    if core.sef_trailing_bits.is_some() {
-        return reject("sef_trailing_bits");
-    }
-
-    if single_picture && !immediate_output_frame {
-        return reject("immediate_output_frame");
-    }
-    if single_picture && implicit_output_frame {
-        return reject("implicit_output_frame");
-    }
-    if !single_picture && obu_type == ObuType::OpenLoopKey && immediate_output_frame {
-        return reject("immediate_output_frame");
-    }
-    if (immediate_output_frame || seq.monotonic_output_order_flag) && implicit_output_frame {
-        return reject("implicit_output_frame");
-    }
-    if single_picture && frame_size_override_flag {
-        return reject("frame_size_override_flag");
-    }
-    if !fits_in_f(order_hint_lsb, seq.order_hint_bits) {
-        return reject("order_hint_lsb");
-    }
-
-    match (core.allow_intrabc, core.intrabc.as_ref()) {
-        (Some(flat), Some(intrabc)) if flat == intrabc.allow_intrabc => {}
-        _ => return reject("allow_intrabc"),
-    }
-
-    if core.restricted_prediction_switch.is_some() {
-        return reject("restricted_prediction_switch");
-    }
-    if core.reached_qm_reset {
-        return reject("reached_qm_reset");
-    }
     if single_picture {
-        if core.long_term_id.is_some() {
-            return reject("long_term_id");
-        }
+        ensure(core.long_term_id.is_none(), "long_term_id")?;
     } else if frame_type == FrameType::Key {
-        let Some(long_term_id) = core.long_term_id else {
-            return reject("long_term_id");
-        };
-        let Some(plus_1) = long_term_id.checked_add(1) else {
-            return reject("long_term_id");
-        };
-        if plus_1 < 0 || u64::try_from(plus_1).map_or(true, |v| v > u64::from(u32::MAX)) {
-            return reject("long_term_id");
-        }
-        if !fits_in_f(plus_1 as u32, seq.long_term_frame_id_bits) {
-            return reject("long_term_id");
-        }
-    } else if core.long_term_id != Some(-1) {
-        return reject("long_term_id");
+        let plus_1 = require(
+            core.long_term_id.and_then(|v| v.checked_add(1)),
+            "long_term_id",
+        )?;
+        let plus_1_u32 = require(u32::try_from(plus_1).ok(), "long_term_id")?;
+        ensure(
+            fits_in_f(plus_1_u32, seq.long_term_frame_id_bits),
+            "long_term_id",
+        )?;
+    } else {
+        ensure(core.long_term_id == Some(-1), "long_term_id")?;
     }
     let ref_lt_coded = !single_picture
         && (obu_type == ObuType::RasFrame || obu_type == ObuType::OpenLoopKey)
         && seq.long_term_frame_id_bits != 0;
     if ref_lt_coded {
-        let len = core.ref_long_term_ids.len();
-        if !fits_in_f(u32::try_from(len).unwrap_or(u32::MAX), 3) {
-            return reject("ref_long_term_ids");
-        }
-        for &id in &core.ref_long_term_ids {
-            if !fits_in_f(id, seq.long_term_frame_id_bits) {
-                return reject("ref_long_term_ids");
-            }
-        }
-    } else if !core.ref_long_term_ids.is_empty() {
-        return reject("ref_long_term_ids");
+        let len = u32::try_from(core.ref_long_term_ids.len()).unwrap_or(u32::MAX);
+        ensure(fits_in_f(len, 3), "ref_long_term_ids")?;
+        ensure(
+            core.ref_long_term_ids
+                .iter()
+                .all(|&id| fits_in_f(id, seq.long_term_frame_id_bits)),
+            "ref_long_term_ids",
+        )?;
+    } else {
+        ensure(core.ref_long_term_ids.is_empty(), "ref_long_term_ids")?;
     }
 
-    let derived_forbidden = if ref_lt_coded && seq.long_term_frame_id_bits < u32::BITS {
-        let reserved = 1u32
-            .wrapping_shl(seq.long_term_frame_id_bits)
-            .wrapping_sub(1);
-        core.ref_long_term_ids.contains(&reserved)
-    } else {
-        false
-    };
-    if core.forbidden_ref_long_term_id != derived_forbidden {
-        return reject("forbidden_ref_long_term_id");
-    }
+    let derived_forbidden = ref_lt_coded
+        && seq.long_term_frame_id_bits < u32::BITS
+        && core.ref_long_term_ids.contains(
+            &1u32
+                .wrapping_shl(seq.long_term_frame_id_bits)
+                .wrapping_sub(1),
+        );
+    ensure(
+        core.forbidden_ref_long_term_id == derived_forbidden,
+        "forbidden_ref_long_term_id",
+    )?;
 
     if core.is_bridge {
-        let Some(idx) = core.bridge_frame_ref_idx else {
-            return reject("bridge_frame_ref_idx");
-        };
-        if !fits_in_f(idx, ceil_log2(seq.num_ref_frames)) {
-            return reject("bridge_frame_ref_idx");
-        }
-    } else if core.bridge_frame_ref_idx.is_some() {
-        return reject("bridge_frame_ref_idx");
+        let idx = require(core.bridge_frame_ref_idx, "bridge_frame_ref_idx")?;
+        ensure(
+            fits_in_f(idx, ceil_log2(seq.num_ref_frames)),
+            "bridge_frame_ref_idx",
+        )?;
+    } else {
+        ensure(core.bridge_frame_ref_idx.is_none(), "bridge_frame_ref_idx")?;
     }
 
     let refresh_arm = refresh_flags_arm(seq, obu_type, frame_type, refresh_frame_flags)?;
-
-    let coded_lossless = lossless_info.coded_lossless;
-
-    if !core.cur_mfh_id.is_zero() && mfh.is_none() {
-        return reject("mfh_record");
-    }
-    if core.cur_mfh_id.is_zero() && mfh.is_some() {
-        return reject("mfh_record");
-    }
-
     Ok(IntraGlue {
         frame_type,
         single_picture,
@@ -406,7 +352,7 @@ fn check_frame_header_core_encodable(
         refresh_frame_flags,
         refresh_arm,
         disable_cdf_update,
-        coded_lossless,
+        coded_lossless: lossless_info.coded_lossless,
     })
 }
 
@@ -478,11 +424,10 @@ fn write_intra_header_into(
         let ref_lt_coded = (obu_type == ObuType::RasFrame || obu_type == ObuType::OpenLoopKey)
             && seq.long_term_frame_id_bits != 0;
         if ref_lt_coded {
-            let num = u32::try_from(core.ref_long_term_ids.len()).map_err(|_| {
-                WriteError::NonCanonicalFrameHeader {
-                    what: "ref_long_term_ids",
-                }
-            })?;
+            let num = require(
+                u32::try_from(core.ref_long_term_ids.len()).ok(),
+                "ref_long_term_ids",
+            )?;
             scratch.write_bits(num, 3)?;
             for &id in &core.ref_long_term_ids {
                 scratch.write_bits(id, seq.long_term_frame_id_bits)?;
@@ -508,9 +453,7 @@ fn write_intra_header_into(
     } else {
         mfh.map(|view| view.default_dims)
     };
-    let frame_size = core
-        .frame_size
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "frame_size" })?;
+    let frame_size = require(core.frame_size, "frame_size")?;
     write_frame_size(
         scratch,
         &frame_size,
@@ -520,16 +463,11 @@ fn write_intra_header_into(
         default_dims,
     )?;
 
-    let allow_scc = core
-        .allow_screen_content_tools
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "allow_screen_content_tools",
-        })?;
-    let force_imv = core
-        .force_integer_mv
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "force_integer_mv",
-        })?;
+    let allow_scc = require(
+        core.allow_screen_content_tools,
+        "allow_screen_content_tools",
+    )?;
+    let force_imv = require(core.force_integer_mv, "force_integer_mv")?;
     write_screen_content_params(
         scratch,
         allow_scc,
@@ -538,61 +476,33 @@ fn write_intra_header_into(
         seq.seq_force_integer_mv,
     )?;
 
-    let intrabc = core
-        .intrabc
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "intrabc" })?;
+    let intrabc = require(core.intrabc.as_ref(), "intrabc")?;
     write_intrabc_params(scratch, intrabc, true, seq.allow_frame_max_bvp_drl_bits)?;
-
     scratch.write_flag(glue.disable_cdf_update)?;
 
-    let tile_info = core
-        .tile_info
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "tile_info" })?;
+    let tile_info = require(core.tile_info.as_ref(), "tile_info")?;
     write_tile_info(
         scratch, tile_info, &seq.tile, frame_size, true, false, false,
     )?;
 
-    let quantization =
-        core.quantization_params
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader {
-                what: "quantization_params",
-            })?;
+    let quantization = require(core.quantization_params.as_ref(), "quantization_params")?;
     write_quantization_params(scratch, quantization, &seq.quant, false)?;
 
-    let segmentation =
-        core.segmentation_params
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader {
-                what: "segmentation_params",
-            })?;
-    let mfh_seg = mfh.and_then(|view| view.seg.as_ref());
-    write_segmentation_params(scratch, segmentation, &seq.seg, mfh_seg)?;
+    let segmentation = require(core.segmentation_params.as_ref(), "segmentation_params")?;
+    write_segmentation_params(
+        scratch,
+        segmentation,
+        &seq.seg,
+        mfh.and_then(|v| v.seg.as_ref()),
+    )?;
 
-    let qm = core
-        .setup_qm_params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "setup_qm_params",
-        })?;
+    let qm = require(core.setup_qm_params.as_ref(), "setup_qm_params")?;
     write_setup_qm_params(scratch, qm, &seq.quant, segmentation.segmentation_enabled)?;
 
-    let delta_q = core
-        .delta_q_params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "delta_q_params",
-        })?;
+    let delta_q = require(core.delta_q_params.as_ref(), "delta_q_params")?;
     write_delta_q_params(scratch, delta_q, quantization.base_q_idx)?;
 
-    let lossless = core
-        .lossless_info
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "lossless_info",
-        })?;
+    let lossless = require(core.lossless_info.as_ref(), "lossless_info")?;
     write_lossless_info(
         scratch,
         lossless,
@@ -605,13 +515,10 @@ fn write_intra_header_into(
     )?;
 
     let coded_lossless = glue.coded_lossless;
-    let deblocking =
-        core.deblocking_filter_params
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader {
-                what: "deblocking_filter_params",
-            })?;
-    let mfh_deblocking = mfh.map(|view| &view.deblocking);
+    let deblocking = require(
+        core.deblocking_filter_params.as_ref(),
+        "deblocking_filter_params",
+    )?;
     write_deblocking_filter_params(
         scratch,
         deblocking,
@@ -619,13 +526,10 @@ fn write_intra_header_into(
         seq.quant.num_planes,
         seq.filter.df_par_bits_minus_2,
         seq.filter.enable_df_sub_pu && core.frame_type == Some(FrameType::Inter),
-        mfh_deblocking,
+        mfh.map(|view| &view.deblocking),
     )?;
 
-    let gdf = core
-        .gdf_params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "gdf_params" })?;
+    let gdf = require(core.gdf_params.as_ref(), "gdf_params")?;
     let geometry = GdfGeometry {
         sb_size: seq.tile.frame_sb_size(true),
         mi_cols: tile_info.mi_col_starts.last().copied().unwrap_or(0),
@@ -637,12 +541,7 @@ fn write_intra_header_into(
     };
     write_gdf_params(scratch, gdf, coded_lossless, &seq.filter, geometry)?;
 
-    let cdef = core
-        .cdef_params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "cdef_params",
-        })?;
+    let cdef = require(core.cdef_params.as_ref(), "cdef_params")?;
     write_cdef_params(
         scratch,
         cdef,
@@ -651,10 +550,7 @@ fn write_intra_header_into(
         &seq.filter,
     )?;
 
-    let lr = core
-        .lr_params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "lr_params" })?;
+    let lr = require(core.lr_params.as_ref(), "lr_params")?;
     let lr_geometry = LrGeometry::new(seq.tile.frame_sb_size(true), seq.chroma_format_idc);
     write_lr_params(
         scratch,
@@ -665,12 +561,7 @@ fn write_intra_header_into(
         lr_geometry,
     )?;
 
-    let ccso = core
-        .ccso_params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader {
-            what: "ccso_params",
-        })?;
+    let ccso = require(core.ccso_params.as_ref(), "ccso_params")?;
     write_ccso_params(
         scratch,
         ccso,
@@ -679,25 +570,20 @@ fn write_intra_header_into(
         &seq.ccso,
     )?;
 
-    let tail = core
-        .intra_tail
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "intra_tail" })?;
+    let tail = require(core.intra_tail.as_ref(), "intra_tail")?;
     let film_grain_params_present =
-        seq.film_grain_params_present
-            .ok_or(WriteError::NonCanonicalFrameHeader {
-                what: "film_grain_params_present",
-            })?;
-    let tail_input = FrameTailInput {
-        coded_lossless,
-        film_grain_params_present,
-        single_picture_header_flag: seq.single_picture_header_flag,
-        immediate_output_frame: glue.immediate_output_frame,
-        implicit_output_frame: glue.implicit_output_frame,
-    };
-    write_intra_tail(scratch, tail, &tail_input)?;
-
-    Ok(())
+        require(seq.film_grain_params_present, "film_grain_params_present")?;
+    write_intra_tail(
+        scratch,
+        tail,
+        &FrameTailInput {
+            coded_lossless,
+            film_grain_params_present,
+            single_picture_header_flag: seq.single_picture_header_flag,
+            immediate_output_frame: glue.immediate_output_frame,
+            implicit_output_frame: glue.implicit_output_frame,
+        },
+    )
 }
 
 fn reconstruct_prefix(
@@ -707,16 +593,13 @@ fn reconstruct_prefix(
 
     let mut probe = BitWriter::new();
     if !core.is_bridge {
-        let cur = core.cur_mfh_id.get();
-        probe.write_uvlc(cur)?;
+        probe.write_uvlc(core.cur_mfh_id.get())?;
     }
     if core.cur_mfh_id.is_zero() {
-        let raw =
-            core.seq_header_id_in_frame_header
-                .ok_or(WriteError::NonCanonicalFrameHeader {
-                    what: "seq_header_id_in_frame_header",
-                })?;
-        probe.write_uvlc(raw)?;
+        probe.write_uvlc(require(
+            core.seq_header_id_in_frame_header,
+            "seq_header_id_in_frame_header",
+        )?)?;
     }
     let consumed_bits = probe.bit_len();
 

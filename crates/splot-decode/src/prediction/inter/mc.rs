@@ -724,8 +724,25 @@ fn predict_plane<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
+pub fn plane_prediction_u16(
+    info: DecodedFrameInfo,
+    reference: ReferenceSamples<'_, u16>,
+    plane: PlaneId,
+    rect: McBlockRect,
+    mv: MotionVector,
+    interp: InterpolationFilter,
+    sub_x: u32,
+    sub_y: u32,
+    offset: ByteOffset,
+) -> Result<(ReferencePlaneView<'_, u16>, PlaneRect, SubpelPredictParams)> {
+    plane_prediction(
+        info, reference, plane, rect, mv, interp, sub_x, sub_y, offset,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
 #[inline]
-pub fn plane_prediction<T: ReconSample>(
+pub(crate) fn plane_prediction<T: ReconSample>(
     info: DecodedFrameInfo,
     reference: ReferenceSamples<'_, T>,
     plane: PlaneId,

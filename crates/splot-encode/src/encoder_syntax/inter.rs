@@ -537,7 +537,7 @@ fn settled_state(
     frames: &[Option<SettledFrame>],
 ) -> Result<InterReferenceState<u16>> {
     let mut state = buffer
-        .state_from(|slot, index| {
+        .state_from_u16(&mut |slot, index| {
             let (frame, ..) = frames
                 .get(index)
                 .and_then(Option::as_ref)
