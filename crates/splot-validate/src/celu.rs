@@ -43,14 +43,13 @@
 //! so output-CELU samples are grouped by their known bits and each compared to its group's
 //! representative. A known-but-unequal-bits pair is covered by constraint (1) instead.
 
-use std::collections::BTreeMap;
-
 use splot_core::annexb::ObuEnvelope;
 use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
+use splot_core::types::{EmbeddedLayerId, ObuType};
 
 use crate::diagnostic::{Diagnostic, ValidationReport};
 use crate::frame_unit::FrameBoundary;
+use crate::{MLayerSet, XLayerSet};
 
 /// The CELU-relevant classification of one OBU, computed by the validator from the
 /// already-parsed state and handed to [`CodedExtendedLayerTracker::observe`].
@@ -196,7 +195,9 @@ struct CeluState {
     /// the whole-CELU constraint findings.
     first_offset: ByteOffset,
     /// Per-embedded-layer frame-unit accounting (output presence, ascending order).
-    embedded: BTreeMap<EmbeddedLayerId, EmbeddedLayerState>,
+    embedded: [Option<EmbeddedLayerState>; 8],
+    /// Occupied indices of [`Self::embedded`], ascending.
+    active_embedded: MLayerSet,
     /// The highest `obu_mlayer_id` whose frame unit has opened, for the ascending-mlayer
     /// frame-unit ordering rule. `None` until the first frame unit opens.
     max_embedded_seen: Option<EmbeddedLayerId>,
@@ -252,7 +253,8 @@ impl CeluState {
         Self {
             phase: CeluPhase::Start,
             first_offset,
-            embedded: BTreeMap::new(),
+            embedded: [const { None }; 8],
+            active_embedded: MLayerSet::default(),
             max_embedded_seen: None,
             saw_frame_bearing_obu: false,
             output_order_hint: None,
@@ -265,6 +267,11 @@ impl CeluState {
             clk_olk_mix_reported: false,
             lowest_embedded_first_unit: None,
         }
+    }
+
+    fn embedded_mut(&mut self, id: EmbeddedLayerId) -> &mut EmbeddedLayerState {
+        self.active_embedded.insert(id);
+        self.embedded[usize::from(id.get())].get_or_insert_default()
     }
 }
 
@@ -281,11 +288,8 @@ impl CeluState {
 /// samples, so an undecidable participant cannot suppress a proven mismatch.
 #[derive(Debug, Default)]
 struct DohTuAccumulator {
-    /// Per known `OrderHintBits` value, each group's first decidable output-CELU sample (its
-    /// OrderHint LSB proxy). A later output CELU is compared to its own group's
-    /// representative, since the LSB proxy is sound only within one bits width; unknown-bits
-    /// output CELUs stay out of all groups.
-    output_order_hint_by_bits: BTreeMap<u32, u32>,
+    /// Per known `OrderHintBits` (`0..=16`), each group's first decidable output-CELU sample.
+    output_order_hint_by_bits: [Option<u32>; 17],
     /// The (representative, found, anchor) of the first within-group output-CELU OrderHint
     /// that disagreed with its bits-group's representative, if any — emitted at
     /// [`Self::resolve`], deduplicated to one emission per temporal unit. A known-but-unequal
@@ -308,8 +312,10 @@ struct DohTuAccumulator {
 /// global OBUs are not part of any CELU.
 #[derive(Debug, Default)]
 pub(crate) struct CodedExtendedLayerTracker {
-    /// The open CELUs of the current temporal unit, keyed by `obu_xlayer_id`.
-    celus: BTreeMap<ExtendedLayerId, CeluState>,
+    /// The open CELUs of the current temporal unit, indexed by `obu_xlayer_id`.
+    celus: [Option<Box<CeluState>>; 32],
+    /// Active extended layers in the current temporal unit, ascending.
+    active_xlayers: XLayerSet,
     /// Cross-CELU display-order agreement within this temporal unit.
     doh: DohTuAccumulator,
     /// Whether the temporal unit's recorded DOH constraint flag is active (`lcr_doh_…` in
@@ -337,10 +343,12 @@ impl CodedExtendedLayerTracker {
 
         let xlayer = obu.header.extended_layer_id;
         let embedded = obu.header.embedded_layer_id;
-        let celu = self
-            .celus
-            .entry(xlayer)
-            .or_insert_with(|| CeluState::new(obu.offset));
+        let x = usize::from(xlayer.get());
+        let is_new = self.active_xlayers.insert(xlayer);
+        let celu = self.celus[x].get_or_insert_with(|| Box::new(CeluState::new(obu.offset)));
+        if is_new {
+            **celu = CeluState::new(obu.offset);
+        }
 
         match role {
             CeluRole::LayerConfigurationRecord => {
@@ -513,9 +521,8 @@ impl CodedExtendedLayerTracker {
         obu: &ObuEnvelope<'_>,
         report: &mut ValidationReport,
     ) {
-        let units_opened = celu
-            .embedded
-            .get(&embedded)
+        let units_opened = celu.embedded[usize::from(embedded.get())]
+            .as_ref()
             .map_or(0, |state| state.units_opened);
         if units_opened >= 1 {
             report.push(celu_error(
@@ -553,8 +560,7 @@ impl CodedExtendedLayerTracker {
                 Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
                 Self::record_leadingness(celu, facts.leadingness, obu, report);
                 if facts.output != Some(false) {
-                    let layer = celu.embedded.entry(embedded).or_default();
-                    layer.output_presence_poisoned = true;
+                    celu.embedded_mut(embedded).output_presence_poisoned = true;
                 }
                 return;
             }
@@ -562,7 +568,7 @@ impl CodedExtendedLayerTracker {
         }
 
         {
-            let layer = celu.embedded.entry(embedded).or_default();
+            let layer = celu.embedded_mut(embedded);
             if layer.output_slot_consumed && !layer.output_slot_grammar_reported {
                 layer.output_slot_grammar_reported = true;
                 report.push(celu_error(
@@ -585,7 +591,7 @@ impl CodedExtendedLayerTracker {
         let is_olk = facts.obu_type == ObuType::OpenLoopKey;
         Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
 
-        let layer = celu.embedded.entry(embedded).or_default();
+        let layer = celu.embedded_mut(embedded);
         let unit_index = layer.units_opened;
         layer.units_opened = layer.units_opened.saturating_add(1);
         match facts.output {
@@ -654,15 +660,21 @@ impl CodedExtendedLayerTracker {
     /// rules, the CLK/OLK lowest-layer-first rules, and the CELU's contribution to the
     /// cross-CELU DOH OrderHint accumulator.
     fn resolve_celu(celu: &CeluState, doh: &mut DohTuAccumulator, report: &mut ValidationReport) {
-        let has_decided_unit = celu
-            .embedded
-            .values()
-            .any(|l| l.saw_output_unit || l.saw_nonoutput_unit);
+        let mut has_decided_unit = false;
+        let mut all_without_output = true;
+        for embedded in celu.active_embedded.iter() {
+            let Some(l) = celu.embedded[usize::from(embedded.get())].as_ref() else {
+                continue;
+            };
+            if l.saw_output_unit || l.saw_nonoutput_unit {
+                has_decided_unit = true;
+            }
+            if l.saw_output_unit || l.output_class_unknown || l.output_presence_poisoned {
+                all_without_output = false;
+            }
+        }
         let header_only = !celu.saw_frame_bearing_obu;
-        let frame_bearing_without_output = has_decided_unit
-            && celu.embedded.values().all(|l| {
-                !l.saw_output_unit && !l.output_class_unknown && !l.output_presence_poisoned
-            });
+        let frame_bearing_without_output = has_decided_unit && all_without_output;
         if header_only || frame_bearing_without_output {
             report.push(
                 Diagnostic::error(
@@ -676,7 +688,10 @@ impl CodedExtendedLayerTracker {
             );
         }
 
-        for (embedded, layer) in &celu.embedded {
+        for embedded in celu.active_embedded.iter() {
+            let Some(layer) = celu.embedded[usize::from(embedded.get())].as_ref() else {
+                continue;
+            };
             if layer.saw_nonoutput_unit
                 && !layer.saw_output_unit
                 && !layer.output_class_unknown
@@ -780,13 +795,15 @@ impl CodedExtendedLayerTracker {
     /// temporal-unit boundary (a global temporal delimiter) and at the end of the
     /// bitstream.
     pub(crate) fn reset_temporal_unit(&mut self, report: &mut ValidationReport) {
-        for celu in self.celus.values() {
-            Self::resolve_celu(celu, &mut self.doh, report);
+        for xlayer in self.active_xlayers.iter() {
+            if let Some(celu) = self.celus[usize::from(xlayer.get())].as_deref() {
+                Self::resolve_celu(celu, &mut self.doh, report);
+            }
         }
         if self.doh_flag_active {
             self.doh.resolve(report);
         }
-        self.celus.clear();
+        self.active_xlayers.clear();
         self.doh = DohTuAccumulator::default();
         self.doh_flag_active = false;
     }
@@ -818,11 +835,15 @@ impl DohTuAccumulator {
         let Some(bits) = order_hint_bits else {
             return;
         };
-        match self.output_order_hint_by_bits.get(&bits) {
-            None => {
-                self.output_order_hint_by_bits.insert(bits, order_hint);
-            }
-            Some(&representative) => {
+        let Some(slot) = usize::try_from(bits)
+            .ok()
+            .and_then(|idx| self.output_order_hint_by_bits.get_mut(idx))
+        else {
+            return;
+        };
+        match *slot {
+            None => *slot = Some(order_hint),
+            Some(representative) => {
                 if representative != order_hint && self.order_hint_mismatch.is_none() {
                     self.order_hint_mismatch = Some((representative, order_hint, offset));
                 }

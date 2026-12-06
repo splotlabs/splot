@@ -3,10 +3,17 @@
 
 //! Decode support-tier capability gates and local limit helpers.
 
-pub(crate) mod capability;
 pub(crate) mod decode_buffers;
 pub(crate) mod pipeline_limits;
 pub(crate) mod reusable_scratch;
+
+macro_rules! missing_capability_message {
+    ($id:literal $(, $key:ident = $value:literal)* $(,)?) => {
+        concat!("unsupported capability: ", $id $(, " ", stringify!($key), "=", $value)*)
+    };
+}
+
+pub(crate) use missing_capability_message;
 
 /// `range.step_by(step)` by addition: `step_by` divides by a runtime step.
 pub(crate) fn step_range(
@@ -92,6 +99,10 @@ pub(crate) fn or_mi_run(run: &[u8]) -> u8 {
     let word = word | (word >> 16);
     (word | (word >> 8)) as u8
 }
+
+#[cfg(test)]
+#[path = "capability_tests.rs"]
+mod capability_tests;
 
 #[cfg(test)]
 mod tests {

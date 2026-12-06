@@ -34,7 +34,7 @@ use splot_core::obu::{ObuHeader, ParsedObu, PayloadStatus};
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
 use splot_core::write::{BitWriter, write_annexb_obu, write_complete_obu, write_obu_payload};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, coding};
 
 const SEQ_SLOTS: usize = MAX_SEQ_NUM as usize;
 const MFH_SLOTS: usize = MAX_MFH_NUM as usize;
@@ -244,7 +244,7 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
         verify_doh_alignment(&parsed, tu_count)?;
     }
 
-    let desc = build_descriptor(&parsed, doh_constraint);
+    let mut desc = build_descriptor(&parsed, doh_constraint);
     let msdo_obu = encode_msdo_obu(&desc).map_err(coding("msdo"))?;
     let global_lcr_obu = if options.layer_records >= 1 {
         Some(
@@ -275,14 +275,13 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
                 out.extend_from_slice(ops);
             }
             if options.atlas {
-                let mut tu_desc = desc.clone();
-                for (slot, sub) in tu_desc.sub_streams.iter_mut().zip(&parsed) {
+                for (slot, sub) in desc.sub_streams.iter_mut().zip(&parsed) {
                     let (w, h) = sub.per_tu_dims[tu_idx];
                     slot.width = w;
                     slot.height = h;
                 }
                 let atlas_obu =
-                    encode_multistream_atlas_obu(&tu_desc).map_err(coding("multistream atlas"))?;
+                    encode_multistream_atlas_obu(&desc).map_err(coding("multistream atlas"))?;
                 out.extend_from_slice(&atlas_obu);
             }
         }
@@ -768,13 +767,10 @@ fn inspect_frame_obu(
 
     let mut reader = BitReader::new(obu.payload, obu.payload_offset());
     if obu_type.is_tile_group() {
-        let first_bit = reader.read_bit().map_err(|err| Error::MuxInputInvalid {
+        let _ = reader.read_bit().map_err(|err| Error::MuxInputInvalid {
             xlayer: xlayer_u8,
             what: format!("truncated tile group OBU: {err}"),
         })?;
-        if first_bit == 0 {
-            return Ok(());
-        }
     }
     if obu_type == ObuType::ClosedLoopKey && first_picture_in_tu {
         *ref_order = RefOrderState::default();
@@ -1277,15 +1273,6 @@ fn read_is_first_tile_group(obu: &ObuEnvelope<'_>, xlayer: u8) -> Result<bool> {
         what: format!("truncated tile-group OBU: {err}"),
     })?;
     Ok(bit != 0)
-}
-
-fn coding<E: std::error::Error + Send + Sync + 'static>(
-    stage: &'static str,
-) -> impl FnOnce(E) -> Error {
-    move |source| Error::Coding {
-        stage,
-        source: Box::new(source),
-    }
 }
 
 #[cfg(test)]

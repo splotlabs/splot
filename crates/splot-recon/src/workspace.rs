@@ -695,8 +695,13 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         size: IntraRectBlockSize,
         samples: &[T],
     ) -> Result<()> {
-        let rect = checked_sample_block_rect(plane, x, y, size, samples.len())?;
-        self.write_rect_with(backend, plane, rect, samples, size.width())
+        self.write_rect_with(
+            backend,
+            plane,
+            checked_sample_block_rect(plane, x, y, size, samples.len())?,
+            samples,
+            size.width(),
+        )
     }
 
     #[cfg(test)]
@@ -1073,18 +1078,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Returns [`ReconError`] for a band workspace, which does not store the
     /// whole frame.
     pub fn as_frame_ref(&self) -> Result<FrameRef<'_, T>> {
-        Ok(FrameRef::from_parts(
-            self.info,
-            self.y.as_plane_ref()?,
-            self.u
-                .as_ref()
-                .map(CurrentFramePlane::as_plane_ref)
-                .transpose()?,
-            self.v
-                .as_ref()
-                .map(CurrentFramePlane::as_plane_ref)
-                .transpose()?,
-        ))
+        let (y, u, v) = map_planes(
+            &self.y,
+            self.u.as_ref(),
+            self.v.as_ref(),
+            CurrentFramePlane::as_plane_ref,
+        )?;
+        Ok(FrameRef::from_parts(self.info, y, u, v))
     }
 
     /// Borrows the workspace as an exclusive [`FrameMut`] without copying.
@@ -1096,18 +1096,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Returns [`ReconError`] for a band workspace, which does not store the
     /// whole frame.
     pub fn as_frame_mut(&mut self) -> Result<FrameMut<'_, T>> {
-        Ok(FrameMut::from_parts(
-            self.info,
-            self.y.as_plane_mut()?,
-            self.u
-                .as_mut()
-                .map(CurrentFramePlane::as_plane_mut)
-                .transpose()?,
-            self.v
-                .as_mut()
-                .map(CurrentFramePlane::as_plane_mut)
-                .transpose()?,
-        ))
+        let (y, u, v) = map_planes(
+            &mut self.y,
+            self.u.as_mut(),
+            self.v.as_mut(),
+            CurrentFramePlane::as_plane_mut,
+        )?;
+        Ok(FrameMut::from_parts(self.info, y, u, v))
     }
 
     /// Hands this workspace's sample buffers to the next frame that needs them.
@@ -1253,11 +1248,11 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         plane: PlaneId,
         source: PlaneRect,
         target: PlaneRect,
-        scratch: &mut Vec<T>,
+        _scratch: &mut Vec<T>,
     ) -> Result<()> {
-        let source_plane = self.plane(plane)?;
-        source_plane.ensure_rect(source)?;
-        source_plane.ensure_rect(target)?;
+        let plane_mut = self.plane_mut(plane)?;
+        plane_mut.ensure_rect(source)?;
+        plane_mut.ensure_rect(target)?;
         if source.size() != target.size() {
             return Err(ReconError::WorkspaceCopyShapeMismatch {
                 plane,
@@ -1266,37 +1261,21 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             });
         }
 
-        let sample_count =
-            source
-                .width()
-                .checked_mul(source.height())
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "current-frame workspace copy sample count",
-                })?;
-        scratch.clear();
-        scratch.try_reserve_exact(sample_count).map_err(|_| {
-            ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "copy scratch",
-            }
-        })?;
-        for row in source_plane.rect_rows(source)? {
-            // splot-copy-ok: IntrABC copy snapshots the bounded source rectangle before overlapping target writes.
-            scratch.extend_from_slice(row);
+        let src_local_y = plane_mut.band_row(source.y(), source.height())?;
+        let dst_local_y = plane_mut.band_row(target.y(), target.height())?;
+        let stride = plane_mut.stride_samples();
+        let width = source.width();
+        let height = source.height();
+        let samples = &mut plane_mut.samples;
+        let reverse = target.y() >= source.y();
+        for index in 0..height {
+            let row = if reverse { height - 1 - index } else { index };
+            let src_start = (src_local_y + row) * stride + source.x();
+            let dst_start = (dst_local_y + row) * stride + target.x();
+            // splot-copy-ok: in-place overlap-safe IntrABC block copy
+            samples.copy_within(src_start..src_start + width, dst_start);
         }
-        let target_plane = self.plane_mut(plane)?;
-        let local_y = target_plane.band_row(target.y(), target.height())?;
-        let stride = target_plane.stride_samples();
-        let source = (&scratch[..], source.width());
-        let samples = &mut target_plane.samples;
-        copy_into_rect(
-            samples,
-            stride,
-            (target.x(), local_y),
-            target,
-            source,
-            copy_row_samples,
-        )
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1327,8 +1306,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         size: IntraRectBlockSize,
         samples: &[T],
     ) -> Result<()> {
-        let rect = checked_sample_block_rect(plane, x, y, size, samples.len())?;
-        self.write_rect_with(backend, plane, rect, samples, size.width())
+        self.write_rect_with(
+            backend,
+            plane,
+            checked_sample_block_rect(plane, x, y, size, samples.len())?,
+            samples,
+            size.width(),
+        )
     }
 
     /// Takes a reusable, initialized intra-prediction buffer from this workspace.
@@ -1842,20 +1826,25 @@ fn block_rect(x: usize, y: usize, size: IntraRectBlockSize) -> Result<PlaneRect>
 }
 
 #[inline]
+fn map_planes<I, O>(
+    y: I,
+    u: Option<I>,
+    v: Option<I>,
+    mut f: impl FnMut(I) -> Result<O>,
+) -> Result<(O, Option<O>, Option<O>)> {
+    Ok((f(y)?, u.map(&mut f).transpose()?, v.map(f).transpose()?))
+}
+
+#[inline]
 fn select_plane<'a, P>(
     plane: PlaneId,
     y: &'a P,
     u: Option<&'a P>,
     v: Option<&'a P>,
 ) -> Result<&'a P> {
-    let selected = if matches!(plane, PlaneId::Y) {
-        Some(y)
-    } else if matches!(plane, PlaneId::U) {
-        u
-    } else {
-        v
-    };
-    selected.ok_or(ReconError::MissingWorkspacePlane { plane })
+    plane
+        .select(y, u, v)
+        .ok_or(ReconError::MissingWorkspacePlane { plane })
 }
 
 #[inline]
@@ -1865,14 +1854,9 @@ fn select_plane_mut<'a, P>(
     u: Option<&'a mut P>,
     v: Option<&'a mut P>,
 ) -> Result<&'a mut P> {
-    let selected = if matches!(plane, PlaneId::Y) {
-        Some(y)
-    } else if matches!(plane, PlaneId::U) {
-        u
-    } else {
-        v
-    };
-    selected.ok_or(ReconError::MissingWorkspacePlane { plane })
+    plane
+        .select(y, u, v)
+        .ok_or(ReconError::MissingWorkspacePlane { plane })
 }
 
 #[inline]

@@ -243,6 +243,10 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
 fn fill_sample_bytes<T: ReconSample>(bit_depth: BitDepth, row: &[T], row_bytes: &mut [u8]) {
     match bit_depth {
         BitDepth::Eight => {
+            if let Some(u8_row) = T::u8_slice(row) {
+                row_bytes[..u8_row.len()].copy_from_slice(u8_row); // splot-copy-ok: serialize 8-bit samples into output byte stream
+                return;
+            }
             for (byte, sample) in row_bytes.iter_mut().zip(row) {
                 *byte = sample.to_u16() as u8;
             }

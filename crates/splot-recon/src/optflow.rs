@@ -859,6 +859,16 @@ fn reduce_distances(distances: [i32; 2]) -> [i32; 2] {
     ]
 }
 
+macro_rules! gradient_lanes {
+    ($ty:ty, $near:expr, $far:expr, $round:expr) => {{
+        let near = ($near[0] - $near[1]) * 42;
+        let far = ($far[0] - $far[1]) * 5;
+        let magnitude: $ty = ($round)((near.max(far) - near.min(far)).bitcast()).bitcast();
+        let sign = far.simd_gt(near).to_vector();
+        (magnitude ^ sign) - sign
+    }};
+}
+
 /// `Round2Signed(42 * (near[0] - near[1]) - 5 * (far[0] - far[1]), shift)`
 /// in sixteen `i16` lanes, as [`gradient_i16`] derives it: `tmp` comes from
 /// validated samples, `Round2Signed(d0 * s0 - d1 * s1, BitDepth - 8)` with
@@ -872,11 +882,7 @@ fn gradient_16<S: Simd>(
     far: [i16x16<S>; 2],
     round: impl FnOnce(u16x16<S>) -> u16x16<S>,
 ) -> i16x16<S> {
-    let near = (near[0] - near[1]) * 42;
-    let far = (far[0] - far[1]) * 5;
-    let magnitude: i16x16<S> = round((near.max(far) - near.min(far)).bitcast()).bitcast();
-    let sign = far.simd_gt(near).to_vector();
-    (magnitude ^ sign) - sign
+    gradient_lanes!(i16x16<S>, near, far, round)
 }
 
 /// `(magnitude + 64) >> 7` with the `edges` lanes, whose taps are doubled,
@@ -1075,11 +1081,7 @@ fn gradient_i16<S: Simd>(
     far: [i16x8<S>; 2],
     round: impl FnOnce(u16x8<S>) -> u16x8<S>,
 ) -> i16x8<S> {
-    let near = (near[0] - near[1]) * 42;
-    let far = (far[0] - far[1]) * 5;
-    let magnitude: i16x8<S> = round((near.max(far) - near.min(far)).bitcast()).bitcast();
-    let sign = far.simd_gt(near).to_vector();
-    (magnitude ^ sign) - sign
+    gradient_lanes!(i16x8<S>, near, far, round)
 }
 
 /// Adds the regularizing unit `area` to the `su2` and `sv2` diagonal of raw

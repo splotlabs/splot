@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 
 /// Crates that only `splot-parallel` may depend on directly: the single data-parallel
 /// engine (`rayon`, plus its lower-level `rayon-core` so the umbrella cannot be
@@ -483,19 +483,7 @@ pub(crate) fn check_concurrency_policy(root: &Path) -> Result<()> {
     let crates = collect_crate_manifest_info(root)?;
     let sources = collect_source_lines(root)?;
     let violations = evaluate_concurrency_policy(&crates, &sources);
-
-    if violations.is_empty() {
-        eprintln!("check-concurrency-policy: ok");
-        Ok(())
-    } else {
-        for violation in &violations {
-            eprintln!("{violation}");
-        }
-        bail!(
-            "check-concurrency-policy: {} violation(s)",
-            violations.len()
-        )
-    }
+    crate::util::report_policy_violations("check-concurrency-policy", &violations)
 }
 
 /// Builds the per-crate direct-dependency view from every workspace member's manifest.

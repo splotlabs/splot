@@ -11,7 +11,7 @@ use splot_core::headers::frame::{
 };
 use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::gop::{GopFrame, GopStep};
 use crate::intra_frame::{IntraFrameCoder, coding};
 use crate::rate_control::FrameType;
@@ -169,22 +169,14 @@ pub(crate) fn emit_bridges_for_frame(
         };
         let header =
             build_bridge_frame_header(&coder.view, &coder.references.header_view(), &params)
-                .map_err(|source| Error::Coding {
-                    stage: "bridge frame header",
-                    source: Box::new(source),
-                })?;
+                .map_err(coding("bridge frame header"))?;
         if out.is_empty() && plan.opens_temporal_unit {
-            let td = encode_temporal_delimiter_obu().map_err(|source| Error::Coding {
-                stage: "bridge temporal delimiter",
-                source: Box::new(source),
-            })?;
+            let td =
+                encode_temporal_delimiter_obu().map_err(coding("bridge temporal delimiter"))?;
             out.extend_from_slice(&td);
             plan.opens_temporal_unit = false;
         }
-        let obu = encode_bridge_frame_obu(&header).map_err(|source| Error::Coding {
-            stage: "bridge frame OBU",
-            source: Box::new(source),
-        })?;
+        let obu = encode_bridge_frame_obu(&header).map_err(coding("bridge frame OBU"))?;
         out.extend_from_slice(&obu);
 
         coder

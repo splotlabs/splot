@@ -48,28 +48,34 @@ pub(crate) fn lr_unit_symbols(
     tool: FrameRestorationType,
     plane: usize,
     kind: Option<LrUnitType>,
-) -> Result<Vec<(LrSymbol, bool)>> {
+) -> Result<splot_core::tile::InlineVec<(LrSymbol, bool), 2>> {
     let flex = |tool| LrSymbol::Flex { tool, plane };
-    Ok(match (tool, kind) {
+    let mut out = splot_core::tile::InlineVec::empty((LrSymbol::UsePcWiener, false));
+    match (tool, kind) {
         (FrameRestorationType::PcWiener, None | Some(LrUnitType::PcWiener)) => {
-            vec![(LrSymbol::UsePcWiener, kind.is_some())]
+            out.push((LrSymbol::UsePcWiener, kind.is_some()));
         }
         (FrameRestorationType::WienerNonsep, None | Some(LrUnitType::WienerNs)) => {
-            vec![(LrSymbol::UseWienerNs, kind.is_some())]
+            out.push((LrSymbol::UseWienerNs, kind.is_some()));
         }
-        (FrameRestorationType::Switchable, None) => vec![(flex(0), true)],
+        (FrameRestorationType::Switchable, None) => {
+            out.push((flex(0), true));
+        }
         (FrameRestorationType::Switchable, Some(LrUnitType::PcWiener)) => {
-            vec![(flex(0), false), (flex(1), true)]
+            out.push((flex(0), false));
+            out.push((flex(1), true));
         }
         (FrameRestorationType::Switchable, Some(LrUnitType::WienerNs)) => {
-            vec![(flex(0), false), (flex(1), false)]
+            out.push((flex(0), false));
+            out.push((flex(1), false));
         }
         _ => {
             return Err(TileWriterError::Shape(
                 "a restoration unit type the plane does not code",
             ));
         }
-    })
+    }
+    Ok(out)
 }
 
 /// The filter state of one tile.
@@ -122,7 +128,7 @@ impl TileFilters {
     ) -> Result<()> {
         for unit in self.lr.units(root)? {
             let kind = self.syntax.lr_on.get(&unit).copied();
-            for (symbol, value) in lr_unit_symbols(self.lr_tools[unit.plane], unit.plane, kind)? {
+            for &(symbol, value) in &lr_unit_symbols(self.lr_tools[unit.plane], unit.plane, kind)? {
                 symbols.symbol(syntax.lr_symbol_cdf(symbol)?, Symbol::new(u8::from(value)))?;
             }
         }

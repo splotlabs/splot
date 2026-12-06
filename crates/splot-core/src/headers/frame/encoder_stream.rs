@@ -852,7 +852,7 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
         }
         .into());
     }
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     w.write_uvlc(u32::from(tools.seq_header_id))?; // seq_header_id
     w.write_bits(u32::from(profile.get()), 5)?;
     w.write_flag(single)?; // single_picture_header_flag
@@ -1314,7 +1314,7 @@ fn key_frame_header_bits(
         .into());
     }
     let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
-    let mut w = BitWriter::new();
+    let mut w = BitWriter::with_capacity(64);
     write_mfh_reference(&mut w, seq, tx.multi_frame_header)?;
     if tx.long_term_id_plus_1 >> seq.long_term_frame_id_bits != 0 {
         return Err(WriteError::NonCanonicalFrameHeader {
@@ -1639,12 +1639,8 @@ pub(super) fn write_quant_and_filters(
         w.write_flag(true)?; // allow_parity_hiding
     }
     let [col_starts, row_starts] = spacing.map(|axis| {
-        let starts: Vec<u32> = axis
-            .starts
-            .as_ref()
-            .iter()
-            .map(|&sb| sb << sb_shift)
-            .collect();
+        let mut starts = TileStarts::default();
+        starts.extend_within(axis.starts.as_ref().iter().map(|&sb| sb << sb_shift));
         (starts, axis.count)
     });
     let mis = |frame: u32| 2 * frame.div_ceil(8);
@@ -1973,9 +1969,9 @@ fn write_frame_tile_params(
             let scale = crate::tile::mi_width_log2(seq.tile.seq_sb_size)
                 .saturating_sub(crate::tile::mi_width_log2(sb_size));
             let [cols, rows] = starts.map(|axis| {
-                axis.iter()
-                    .map(|&start| start << scale)
-                    .collect::<Vec<u32>>()
+                let mut scaled = TileStarts::default();
+                scaled.extend_within(axis.iter().map(|&start| start << scale));
+                scaled
             });
             explicit_tile_layout(&input, &cols, &rows)?
         }

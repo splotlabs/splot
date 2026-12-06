@@ -1471,7 +1471,7 @@ fn decode_frames_in_order(
                         let presence = layer.sequence.general.mlayer_dependency_map.presence_map();
                         let slots = layer.reference.restrict_references_for_switch(
                             inter_envelope.header.embedded_layer_id,
-                            &presence,
+                            presence,
                         );
                         let emitted = layer.scheduler.restrict_slots(&slots);
                         let total_emitted = xlayers.total_emitted_count();

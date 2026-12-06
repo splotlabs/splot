@@ -6,22 +6,24 @@
 
 #![expect(clippy::unwrap_used)]
 
-use core::num::NonZeroU64;
-use std::io::{self, Read};
+mod common;
 
+use core::num::NonZeroU64;
+
+use common::{
+    ChunkedReader, context, pictures_to_raw, stream_decode_with_settings, temporal_units, write_obu,
+};
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{CoreSeqView, encode_show_existing_frame_obu};
 use splot_core::headers::sequence::parse_sequence_header;
-use splot_core::obu::ObuHeader;
 use splot_core::span::ByteOffset;
-use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::types::{ExtendedLayerId, ObuType, TemporalLayerId};
-use splot_core::write::{BitWriter, write_annexb_obu};
+use splot_core::write::BitWriter;
 use splot_decode::{
     DataProps, DecodeContext, DecodeError, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
-    DecodePlannedObuRole, DecodeRuntimeConfig, Decoder, DecoderSettings, FrameDelay, Picture,
-    PictureSamples, PlaneId, SendStatus, TemporalLayerSelection, ThreadCount,
+    DecodePlannedObuRole, Decoder, DecoderSettings, FrameDelay, SendStatus, TemporalLayerSelection,
+    ThreadCount,
 };
 
 const TLAYER2_BASE_AND_ENH: &[u8] = include_bytes!(
@@ -173,107 +175,6 @@ const SPARSE_DIGESTS: &[(&str, u8)] = &[
         0,
     ),
 ];
-
-struct ChunkedReader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-    chunk_size: usize,
-}
-
-impl<'a> ChunkedReader<'a> {
-    const fn new(bytes: &'a [u8], chunk_size: usize) -> Self {
-        Self {
-            bytes,
-            offset: 0,
-            chunk_size,
-        }
-    }
-}
-
-impl Read for ChunkedReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = &self.bytes[self.offset..];
-        if remaining.is_empty() || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = remaining.len().min(buf.len()).min(self.chunk_size);
-        buf[..n].copy_from_slice(&remaining[..n]);
-        self.offset += n;
-        Ok(n)
-    }
-}
-
-fn context(threads: usize, frame_delay: usize) -> DecodeContext {
-    DecodeContext::new(
-        DecodeRuntimeConfig::new(ThreadCount::from(threads))
-            .with_frame_delay(FrameDelay::from(frame_delay)),
-    )
-    .unwrap()
-}
-
-fn temporal_units(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut reader = TemporalUnitReader::new(bytes);
-    let mut out = Vec::new();
-    while let Some(unit) = reader.next_temporal_unit().unwrap() {
-        out.push(unit.bytes.to_vec());
-    }
-    out
-}
-
-fn write_obu(writer: &mut BitWriter, header: ObuHeader, payload: &[u8]) {
-    write_annexb_obu(writer, &header, payload).unwrap();
-}
-
-fn stream_decode_with_settings(
-    bytes: &[u8],
-    settings: &DecoderSettings,
-) -> Result<Vec<Picture>, DecodeError> {
-    let mut decoder = Decoder::new(*settings)?;
-    let mut pictures = Vec::new();
-    for (idx, unit) in temporal_units(bytes).iter().enumerate() {
-        let props = DataProps::default().with_pts(i64::try_from(idx).unwrap());
-        loop {
-            match decoder.send_data(unit, props)? {
-                SendStatus::Accepted => break,
-                SendStatus::Full => {
-                    while let Some(picture) = decoder.get_picture()? {
-                        pictures.push(picture);
-                    }
-                }
-            }
-        }
-        while let Some(picture) = decoder.get_picture()? {
-            pictures.push(picture);
-        }
-    }
-    decoder.drain();
-    while let Some(picture) = decoder.get_picture()? {
-        pictures.push(picture);
-    }
-    Ok(pictures)
-}
-
-fn pictures_to_raw(pictures: &[Picture]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for picture in pictures {
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            match picture.plane(plane) {
-                Some(PictureSamples::Eight(plane)) => {
-                    for row in plane.visible_rows() {
-                        out.extend_from_slice(row);
-                    }
-                }
-                Some(PictureSamples::Ten(plane)) => {
-                    for sample in plane.visible_rows().flatten() {
-                        out.extend_from_slice(&sample.to_le_bytes());
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-    out
-}
 
 fn raw_via_context(bytes: &[u8], selection: TemporalLayerSelection) -> Vec<u8> {
     let mut out = Vec::new();

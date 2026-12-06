@@ -5,13 +5,20 @@
 
 use std::io::Read;
 
+use splot_core::Error;
+use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
+use splot_core::ivf::{
+    IvfError, IvfFrameCursor, IvfFrameRead, IvfWarning, is_ivf, parse_ivf_header,
+};
 use splot_core::span::ByteOffset;
 
-use crate::diagnostic::ValidationReport;
+use crate::checks::{
+    ParsedObuPayload, payload_parse_error_diagnostic, run_obu_checks, syntax_error_diagnostic,
+};
+use crate::context::ValidatorContext;
+use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
 use crate::options::ValidationOptions;
 
-mod diagnostics;
-mod runner;
 mod streaming;
 
 pub use streaming::StreamValidateError;
@@ -144,7 +151,7 @@ impl Validator {
         data: &[u8],
         options: &ValidationOptions,
     ) -> ValidationReport {
-        runner::validate_bytes_with_options(data, options)
+        validate_bytes_with_options(data, options)
     }
 
     /// Validates a forward-only `Read` stream (raw Annex B or IVF-wrapped Annex
@@ -199,4 +206,121 @@ impl Validator {
     ) -> ValidationExecution {
         streaming::validate_reader_with_evidence(reader, options, limits, should_cancel)
     }
+}
+
+const IVF_DIAGNOSTIC_RULE_IDS: [&str; 5] = [
+    "ivf/truncated-header",
+    "ivf/invalid-signature",
+    "ivf/invalid-header-length",
+    "ivf/truncated-frame-header",
+    "ivf/truncated-frame-payload",
+];
+
+const IVF_WARNING_DIAGNOSTIC_RULE_IDS: [&str; 1] = ["ivf/trailing-partial-frame-header"];
+
+pub(super) fn parse_error_diagnostic(error: &Error) -> Diagnostic {
+    syntax_error_diagnostic(error)
+        .unwrap_or_else(|| payload_parse_error_diagnostic(error, "Annex B"))
+}
+
+pub(super) fn ivf_error_diagnostic(error: &IvfError) -> Diagnostic {
+    debug_assert!(IVF_DIAGNOSTIC_RULE_IDS.contains(&error.rule_id()));
+    Diagnostic::new(Severity::Error, error.rule_id(), error.to_string())
+        .with_spec_section("IVF")
+        .with_byte_offset(error.offset())
+}
+
+pub(super) fn ivf_warning_diagnostic(warning: &IvfWarning) -> Diagnostic {
+    debug_assert!(IVF_WARNING_DIAGNOSTIC_RULE_IDS.contains(&warning.rule_id()));
+    Diagnostic::new(Severity::Warning, warning.rule_id(), warning.to_string())
+        .with_spec_section("IVF")
+        .with_byte_offset(warning.offset())
+}
+
+/// Observes one OBU into the validator context and runs the stateless checks over
+/// it using a single payload parse. Shared by the in-memory and streaming paths.
+pub(super) fn process_obu(
+    context: &mut ValidatorContext,
+    obu: &ObuEnvelope<'_>,
+    options: &ValidationOptions,
+    report: &mut ValidationReport,
+) {
+    let mut parsed = ParsedObuPayload::parse(obu);
+    context.observe_obu(obu, &mut parsed, options, report);
+    run_obu_checks(obu, &parsed, report);
+}
+
+fn validate_bytes_with_options(data: &[u8], options: &ValidationOptions) -> ValidationReport {
+    let mut report = ValidationReport::new();
+    let mut context = ValidatorContext::with_options(options);
+
+    if !is_ivf(data) {
+        let mut cursor = AnnexBObuCursor::new(data, ByteOffset::new(0));
+        let mut annexb_error = None;
+        while cursor.has_remaining() {
+            match cursor.next_obu() {
+                Ok(Some(obu)) => process_obu(&mut context, &obu, options, &mut report),
+                Ok(None) => break,
+                Err(error) => {
+                    annexb_error = Some(error);
+                    break;
+                }
+            }
+        }
+        context.finish(options, &mut report);
+        if let Some(error) = annexb_error {
+            report.push(parse_error_diagnostic(&error));
+        }
+        return report;
+    }
+
+    match parse_ivf_header(data) {
+        Err(error) => {
+            context.finish(options, &mut report);
+            report.push(ivf_error_diagnostic(&error));
+        }
+        Ok(header) => {
+            let mut ivf_cursor = IvfFrameCursor::new(data, header);
+            let mut ivf_warning = None;
+            let mut ivf_error = None;
+            loop {
+                match ivf_cursor.next_frame_record() {
+                    Ok(IvfFrameRead::Frame(frame)) => {
+                        let mut obu_cursor =
+                            AnnexBObuCursor::new(frame.payload, frame.payload_offset);
+                        while obu_cursor.has_remaining() {
+                            match obu_cursor.next_obu() {
+                                Ok(Some(obu)) => {
+                                    process_obu(&mut context, &obu, options, &mut report);
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    report.push(parse_error_diagnostic(&error));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(IvfFrameRead::Warning(warning)) => {
+                        ivf_warning = Some(warning);
+                        break;
+                    }
+                    Ok(IvfFrameRead::End) => break,
+                    Err(error) => {
+                        ivf_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            context.finish(options, &mut report);
+            if let Some(warning) = ivf_warning {
+                report.push(ivf_warning_diagnostic(&warning));
+            }
+            if let Some(error) = ivf_error {
+                report.push(ivf_error_diagnostic(&error));
+            }
+        }
+    }
+
+    report
 }

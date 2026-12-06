@@ -22,23 +22,19 @@ use super::super::coeff_state::{
     TileCoeffContextState, TileCoeffStateError,
 };
 use super::base_level_pass::{CoeffBaseDerivedLevelPassError, tx_class_index};
-use super::base_symbol::CoeffBaseSymbolReadError;
-use super::branch::NonZeroCoeffBlockStart;
-use super::max_level::{
-    COEFF_BASE_RANGE, CoeffMaxLevelConfig, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS,
-    derive_coeff_max_level, visible_max_level,
-};
 use super::ordinary_pass::{CoeffOrdinaryBranchError, CoeffOrdinaryPassError};
-use super::quant_pass::CoeffQuantPassError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState, next_tcq_state,
 };
 use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantState};
-use super::scan_walk::CoeffScanEntry;
 use super::sign_symbol::{
     CoeffSignSourceDeriveConfig, derive_coeff_sign_source, read_preflighted_nonzero_coeff_sign,
 };
-use super::{CoeffLoopContextError, TxGeometry};
+use super::{
+    COEFF_BASE_RANGE, CoeffBaseSymbolReadError, CoeffLoopContextError, CoeffMaxLevelConfig,
+    CoeffQuantPassError, CoeffScanEntry, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS,
+    NonZeroCoeffBlockStart, TxGeometry, derive_coeff_max_level, visible_max_level,
+};
 
 const PHTHRESH: u32 = 4;
 

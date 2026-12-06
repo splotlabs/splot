@@ -8,6 +8,7 @@
 //! documents. An unknown rule id is a clean operational error (exit 2), never a
 //! panic.
 
+use std::io::{self, BufWriter, Write as _};
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
@@ -60,36 +61,40 @@ pub(crate) fn run(args: &ExplainArgs) -> Result<ExitCode> {
         bail!("unknown rule id `{rule_id}`; {suggestion}");
     };
 
+    let mut out = BufWriter::new(io::stdout().lock());
     if args.json {
-        let json = serde_json::to_string_pretty(info)?;
-        println!("{json}");
+        serde_json::to_writer_pretty(&mut out, info)?;
+        writeln!(out)?;
     } else {
-        print_info(info);
+        print_info(&mut out, info)?;
     }
+    out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Lists every known rule id (text: one id per line; JSON: the full catalog).
 fn list(json: bool) -> Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     if json {
-        let json = serde_json::to_string_pretty(explain::all())?;
-        println!("{json}");
+        serde_json::to_writer_pretty(&mut out, explain::all())?;
+        writeln!(out)?;
     } else {
         for info in explain::all() {
-            println!("{}", info.rule_id);
+            writeln!(out, "{}", info.rule_id)?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 
-/// Prints the human-readable description of one diagnostic.
-fn print_info(info: &splot_validate::DiagnosticInfo) {
-    println!("{}", info.rule_id);
-    println!("  severity: {}", info.severity);
+/// Writes the human-readable description of one diagnostic to `out`.
+fn print_info(out: &mut impl io::Write, info: &splot_validate::DiagnosticInfo) -> io::Result<()> {
+    writeln!(out, "{}", info.rule_id)?;
+    writeln!(out, "  severity: {}", info.severity)?;
     match info.section {
-        Some(section) => println!("  section:  {section}"),
-        None => println!("  section:  (none recorded)"),
+        Some(section) => writeln!(out, "  section:  {section}")?,
+        None => writeln!(out, "  section:  (none recorded)")?,
     }
-    println!("  summary:  {}", info.summary);
-    println!("\nFull registry: docs/DIAGNOSTICS.md");
+    writeln!(out, "  summary:  {}", info.summary)?;
+    writeln!(out, "\nFull registry: docs/DIAGNOSTICS.md")
 }

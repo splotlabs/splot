@@ -1118,24 +1118,31 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (hluma, hstride, hw, hh) = padded_hit.luma();
     let hit_search = crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh));
     residual_hit.intrabc = Some(&hit_search);
-    let hit_default = crate::intrabc::intrabc_choices(
+    let mut predicted = Vec::new();
+    let mut hit_default = Vec::new();
+    crate::intrabc::intrabc_choices(
         syntax,
         &residual_hit,
         &leaf,
         (false, false, false, 0),
         lambda,
+        &mut predicted,
+        &mut hit_default,
     )
     .unwrap();
     assert_eq!(
         hit_default[0].intrabc.map(|m| (m.bv, m.drl)),
         Some((win_bv, l1_far))
     );
-    let hit_drl = crate::intrabc::intrabc_choices(
+    let mut hit_drl = Vec::new();
+    crate::intrabc::intrabc_choices(
         syntax,
         &residual_hit,
         &leaf,
         (false, false, false, 2),
         lambda,
+        &mut predicted,
+        &mut hit_drl,
     )
     .unwrap();
     let emitted = hit_drl
@@ -1156,21 +1163,27 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (uluma, ustride, uw, uh) = padded_unique.luma();
     let unique_search = crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh));
     residual_unique.intrabc = Some(&unique_search);
-    let off = crate::intrabc::intrabc_choices(
+    let mut off = Vec::new();
+    crate::intrabc::intrabc_choices(
         syntax,
         &residual_unique,
         &leaf,
         (false, false, false, 0),
         lambda,
+        &mut predicted,
+        &mut off,
     )
     .unwrap();
     assert!(off.is_empty(), "unique noise has no 8x8 hash match");
-    let seeded = crate::intrabc::intrabc_choices(
+    let mut seeded = Vec::new();
+    crate::intrabc::intrabc_choices(
         syntax,
         &residual_unique,
         &leaf,
         (false, false, false, 2),
         lambda,
+        &mut predicted,
+        &mut seeded,
     )
     .unwrap();
     assert!(

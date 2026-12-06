@@ -443,30 +443,6 @@ size-field byte offset within the bitstream. A continuation with no recorded fir
 | `trailing-bits/missing-one-bit` | error | § 6.2.3 | trailing_bits() is missing the required leading 1 bit |
 | `trailing-bits/zero-bit-not-zero` | error | § 6.2.3 | a trailing_zero_bit after the one-bit is non-zero |
 
-## Check registry identifiers
-
-These are `Check::id()` registry identifiers, **not** diagnostics emitted verbatim: a failed
-parse of the corresponding OBU surfaces a specific `bitstream/parse-error`,
-`trailing-bits/*`, or `byte-alignment/*` diagnostic via `syntax_error_diagnostic()` instead.
-They are listed here so the registry's documented set equals the rule-id literals present in
-the source (the `Parse §` column is the section the OBU's syntax is parsed from).
-
-| Registry ID | Parse § | Routed through |
-|---|---|---|
-| `atlas/syntax` | § 5.9 | `syntax_error_diagnostic()` |
-| `brt/syntax` | § 5.12 | `syntax_error_diagnostic()` |
-| `content-interpretation/syntax` | § 5.15 | `syntax_error_diagnostic()` |
-| `film-grain/syntax` | § 5.14 | `syntax_error_diagnostic()` |
-| `lcr/syntax` | § 5.8 | `syntax_error_diagnostic()` |
-| `metadata/syntax` | § 5.17 | `syntax_error_diagnostic()` |
-| `mfh/syntax` | § 5.7 | `syntax_error_diagnostic()` |
-| `msdo/syntax` | § 6.6 | `syntax_error_diagnostic()` |
-| `ops/syntax` | § 5.10 | `syntax_error_diagnostic()` |
-| `padding/syntax` | § 5.16 | `syntax_error_diagnostic()` |
-| `qm/syntax` | § 5.13 | `syntax_error_diagnostic()` |
-| `sequence-header/syntax` | § 5.4 | `syntax_error_diagnostic()` |
-| `trailing-bits/empty-syntax-obu-payload` | § 5.2.3 | `syntax_error_diagnostic()` |
-
 <!-- validator-diagnostics-registry:end -->
 
 <!-- decoder-diagnostics-registry:begin -->

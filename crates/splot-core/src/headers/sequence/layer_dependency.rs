@@ -25,7 +25,7 @@ pub const MAX_NUM_MLAYERS: usize = 8;
 /// the default. The mirror also spells this variable `MlayerDependencyMap` in
 /// § 6.8.9 / § 6.10.7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MLayerDependencyMap([[bool; MAX_NUM_MLAYERS]; MAX_NUM_MLAYERS]);
+pub struct MLayerDependencyMap([u8; MAX_NUM_MLAYERS]);
 
 impl MLayerDependencyMap {
     /// Builds the § 5.4.1 default fill:
@@ -34,12 +34,10 @@ impl MLayerDependencyMap {
     /// entries.
     #[must_use]
     pub fn default_for(max_mlayer_id: EmbeddedLayerId) -> Self {
-        let max_mlayer = usize::from(max_mlayer_id.get());
-        let mut map = [[false; MAX_NUM_MLAYERS]; MAX_NUM_MLAYERS];
-        for (curr_layer, row) in map.iter_mut().enumerate() {
-            for (ref_layer, entry) in row.iter_mut().enumerate() {
-                *entry = ref_layer <= curr_layer && curr_layer <= max_mlayer;
-            }
+        let max_mlayer = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
+        let mut map = [0u8; MAX_NUM_MLAYERS];
+        for (curr_layer, row) in map.iter_mut().enumerate().take(max_mlayer + 1) {
+            *row = ((1u16 << (curr_layer + 1)) - 1) as u8;
         }
         Self(map)
     }
@@ -47,24 +45,29 @@ impl MLayerDependencyMap {
     /// Returns `MLayerDependencyMap[curr][reference]`. Ids outside the 3-bit
     /// `obu_mlayer_id` range read as `false`.
     #[must_use]
+    #[inline]
     pub fn depends_on(&self, curr: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
-        self.0
-            .get(usize::from(curr.get()))
-            .and_then(|row| row.get(usize::from(reference.get())))
-            .copied()
-            .unwrap_or(false)
+        let r = reference.get();
+        r < MAX_NUM_MLAYERS as u8
+            && self
+                .0
+                .get(usize::from(curr.get()))
+                .is_some_and(|&bits| (bits >> r) & 1 != 0)
     }
 
     /// Stores a signaled `mlayer_dependency_map` bit; out-of-range indices (never
     /// produced by the parser, whose loop bounds come from the 3-bit
     /// `max_mlayer_id`) are ignored rather than panicking.
     pub(super) fn set(&mut self, curr_layer: u8, ref_layer: u8, value: bool) {
-        if let Some(entry) = self
-            .0
-            .get_mut(usize::from(curr_layer))
-            .and_then(|row| row.get_mut(usize::from(ref_layer)))
+        if ref_layer < MAX_NUM_MLAYERS as u8
+            && let Some(row) = self.0.get_mut(usize::from(curr_layer))
         {
-            *entry = value;
+            let mask = 1u8 << ref_layer;
+            if value {
+                *row |= mask;
+            } else {
+                *row &= !mask;
+            }
         }
     }
 
@@ -77,21 +80,23 @@ impl MLayerDependencyMap {
     /// (transitively) requires `refMlayer`.
     #[must_use]
     pub fn presence_map(&self) -> MLayerPresenceMap {
-        let mut presence = [[false; MAX_NUM_MLAYERS]; MAX_NUM_MLAYERS];
+        let mut presence = [0u8; MAX_NUM_MLAYERS];
         for mlayer_id in 0..MAX_NUM_MLAYERS {
+            let deps = self.0[mlayer_id] | (1u8 << mlayer_id);
+            let mut row = 0u8;
             for ref_mlayer in 0..MAX_NUM_MLAYERS {
-                if mlayer_id == ref_mlayer || self.0[mlayer_id][ref_mlayer] {
-                    presence[mlayer_id][ref_mlayer] = true;
-                    let inherited_row = presence[ref_mlayer];
-                    for (curr, inherited) in presence[mlayer_id]
-                        .iter_mut()
-                        .zip(inherited_row.iter())
-                        .take(ref_mlayer)
-                    {
-                        *curr |= *inherited;
-                    }
+                let bit = 1u8 << ref_mlayer;
+                if deps & bit != 0 {
+                    row |= bit;
+                    let inherited = if ref_mlayer == mlayer_id {
+                        row
+                    } else {
+                        presence[ref_mlayer]
+                    };
+                    row |= inherited & (bit - 1);
                 }
             }
+            presence[mlayer_id] = row;
         }
         MLayerPresenceMap(presence)
     }
@@ -103,18 +108,20 @@ impl MLayerDependencyMap {
 /// consumed by the § 5.18.2 `reset_qm()` SWITCH/RAS arm
 /// (`MLayerPresenceMap[QmMLayerId[level]][obu_mlayer_id]`, mirror :5352).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MLayerPresenceMap([[bool; MAX_NUM_MLAYERS]; MAX_NUM_MLAYERS]);
+pub struct MLayerPresenceMap([u8; MAX_NUM_MLAYERS]);
 
 impl MLayerPresenceMap {
     /// Returns `MLayerPresenceMap[mlayer][reference]`. Ids outside the 3-bit `obu_mlayer_id`
     /// range read as `false` (no panic).
     #[must_use]
+    #[inline]
     pub fn is_present(&self, mlayer: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
-        self.0
-            .get(usize::from(mlayer.get()))
-            .and_then(|row| row.get(usize::from(reference.get())))
-            .copied()
-            .unwrap_or(false)
+        let r = reference.get();
+        r < MAX_NUM_MLAYERS as u8
+            && self
+                .0
+                .get(usize::from(mlayer.get()))
+                .is_some_and(|&bits| (bits >> r) & 1 != 0)
     }
 
     /// Returns the nearest source of content interpretation for each embedded layer.
@@ -129,14 +136,12 @@ impl MLayerPresenceMap {
         declared: [bool; MAX_NUM_MLAYERS],
     ) -> [Option<EmbeddedLayerId>; MAX_NUM_MLAYERS] {
         std::array::from_fn(|layer| {
-            let layer_id = EmbeddedLayerId::from_bits(layer as u8);
             if declared[layer] {
-                Some(layer_id)
+                Some(EmbeddedLayerId::from_bits(layer as u8))
             } else {
-                (0..layer)
-                    .rev()
-                    .map(|source| EmbeddedLayerId::from_bits(source as u8))
-                    .find(|&source| self.is_present(layer_id, source))
+                let lower_present = self.0[layer] & ((1u8 << layer) - 1);
+                (lower_present != 0)
+                    .then(|| EmbeddedLayerId::from_bits(7 - lower_present.leading_zeros() as u8))
             }
         })
     }
@@ -156,7 +161,7 @@ impl MLayerPresenceMap {
 /// all embedded layers"). The mirror also spells this variable
 /// `TlayerDependencyMap` in § 6.8.9 / § 6.10.7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TLayerDependencyMap([[[bool; MAX_NUM_TLAYERS]; MAX_NUM_TLAYERS]; MAX_NUM_MLAYERS]);
+pub struct TLayerDependencyMap([u16; MAX_NUM_MLAYERS]);
 
 impl TLayerDependencyMap {
     /// Builds the § 5.4.1 default fill:
@@ -165,36 +170,35 @@ impl TLayerDependencyMap {
     /// all `MAX_NUM_MLAYERS x MAX_NUM_TLAYERS x MAX_NUM_TLAYERS` entries.
     #[must_use]
     pub fn default_for(max_tlayer_id: TemporalLayerId, max_mlayer_id: EmbeddedLayerId) -> Self {
-        let max_tlayer = usize::from(max_tlayer_id.get());
-        let max_mlayer = usize::from(max_mlayer_id.get());
-        let mut map = [[[false; MAX_NUM_TLAYERS]; MAX_NUM_TLAYERS]; MAX_NUM_MLAYERS];
-        for (m_layer, plane) in map.iter_mut().enumerate() {
-            for (curr_tlayer, row) in plane.iter_mut().enumerate() {
-                for (ref_tlayer, entry) in row.iter_mut().enumerate() {
-                    *entry = ref_tlayer <= curr_tlayer
-                        && curr_tlayer <= max_tlayer
-                        && m_layer <= max_mlayer;
-                }
-            }
+        let max_tlayer = usize::from(max_tlayer_id.get()).min(MAX_NUM_TLAYERS - 1);
+        let max_mlayer = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
+        let mut plane = 0u16;
+        for curr_tlayer in 0..=max_tlayer {
+            plane |= ((1u16 << (curr_tlayer + 1)) - 1) << (curr_tlayer * MAX_NUM_TLAYERS);
         }
+        let mut map = [0u16; MAX_NUM_MLAYERS];
+        map[..=max_mlayer].fill(plane);
         Self(map)
     }
 
     /// Returns `TLayerDependencyMap[mlayer][curr][reference]`. Ids outside the
     /// 3-bit `obu_mlayer_id` / 2-bit `obu_tlayer_id` ranges read as `false`.
     #[must_use]
+    #[inline]
     pub fn depends_on(
         &self,
         mlayer: EmbeddedLayerId,
         curr: TemporalLayerId,
         reference: TemporalLayerId,
     ) -> bool {
-        self.0
-            .get(usize::from(mlayer.get()))
-            .and_then(|plane| plane.get(usize::from(curr.get())))
-            .and_then(|row| row.get(usize::from(reference.get())))
-            .copied()
-            .unwrap_or(false)
+        let c = curr.get();
+        let r = reference.get();
+        c < MAX_NUM_TLAYERS as u8
+            && r < MAX_NUM_TLAYERS as u8
+            && self
+                .0
+                .get(usize::from(mlayer.get()))
+                .is_some_and(|&bits| (bits >> (c * MAX_NUM_TLAYERS as u8 + r)) & 1 != 0)
     }
 
     /// Stores a signaled (or row-0-replicated) `tlayer_dependency_map` bit;
@@ -202,13 +206,16 @@ impl TLayerDependencyMap {
     /// from the 2-bit `max_tlayer_id` and 3-bit `max_mlayer_id`) are ignored
     /// rather than panicking.
     fn set(&mut self, m_layer: u8, curr_tlayer: u8, ref_tlayer: u8, value: bool) {
-        if let Some(entry) = self
-            .0
-            .get_mut(usize::from(m_layer))
-            .and_then(|plane| plane.get_mut(usize::from(curr_tlayer)))
-            .and_then(|row| row.get_mut(usize::from(ref_tlayer)))
+        if curr_tlayer < MAX_NUM_TLAYERS as u8
+            && ref_tlayer < MAX_NUM_TLAYERS as u8
+            && let Some(plane) = self.0.get_mut(usize::from(m_layer))
         {
-            *entry = value;
+            let mask = 1u16 << (curr_tlayer * MAX_NUM_TLAYERS as u8 + ref_tlayer);
+            if value {
+                *plane |= mask;
+            } else {
+                *plane &= !mask;
+            }
         }
     }
 }

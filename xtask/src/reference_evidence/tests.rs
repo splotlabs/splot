@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 
-use crate::git_util::sha256_hex;
+use crate::util::sha256_hex;
 
 const FEATURE_ID: &str = "DOC-DETERMINISTIC-FRAME-HASH-CONTRACT";
 const ROW_ID: &str = "deterministic-frame-hash";

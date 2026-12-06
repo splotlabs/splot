@@ -190,21 +190,20 @@ pub(super) fn search(
             .map(|ctx| input.start.ccso_blk_cdf(plane, ctx))
             .collect::<core::result::Result<_, _>>()
             .map_err(coding("ccso_blk CDF"))?;
-        let merged = |variant: Variant| {
-            if variant.stats_log2 == 6 {
-                merge(&bands, variant)
-            } else {
-                merge(&stats[variant.candidate], variant)
-            }
-        };
+        let mut merged_buf = Vec::new();
         let mut best: Option<PlaneChoice> = None;
         for variant in
             variants(ladder, bo_band_log2).filter(|variant| !forced() || variant.band_log2 > 3)
         {
+            if variant.stats_log2 == 6 {
+                merge_into(&bands, variant, &mut merged_buf);
+            } else {
+                merge_into(&stats[variant.candidate], variant, &mut merged_buf);
+            }
             let choice = evaluate(
                 input,
                 (plane, &cdfs, grid.cols),
-                &merged(variant),
+                &merged_buf,
                 (ladder, variant),
                 (None, None),
             )?;
@@ -215,10 +214,15 @@ pub(super) fn search(
         let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused)?;
         for (ref_index, on) in reused.blocks(plane) {
             for variant in variants(ladder, bo_band_log2) {
+                if variant.stats_log2 == 6 {
+                    merge_into(&bands, variant, &mut merged_buf);
+                } else {
+                    merge_into(&stats[variant.candidate], variant, &mut merged_buf);
+                }
                 let mut choice = evaluate(
                     input,
                     (plane, &cdfs, grid.cols),
-                    &merged(variant),
+                    &merged_buf,
                     (ladder, variant),
                     (None, Some(on)),
                 )?;
@@ -378,7 +382,8 @@ fn reuse_choices(
             stats_log2: if band_log2 > 3 { 6 } else { 3 },
         };
         let stride = reused.triples.len();
-        let merged = if variant.stats_log2 == 6 {
+        let mut merged = Vec::new();
+        if variant.stats_log2 == 6 {
             let bands: Vec<CcsoStats<BO_CLASSES>> = reused
                 .rows
                 .iter()
@@ -386,7 +391,7 @@ fn reuse_choices(
                 .flatten()
                 .cloned()
                 .collect();
-            merge(&bands, variant)
+            merge_into(&bands, variant, &mut merged);
         } else {
             let stats: Vec<CcsoStats> = reused
                 .rows
@@ -396,8 +401,8 @@ fn reuse_choices(
                     row[start..start + grid.cols].iter().cloned()
                 })
                 .collect();
-            merge(&stats, variant)
-        };
+            merge_into(&stats, variant, &mut merged);
+        }
         let scale = saved.ccso_scale_idx.unwrap_or(0);
         let offsets: Vec<(u8, i32)> = saved
             .ccso_offset_idx
@@ -519,20 +524,19 @@ fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8) -> impl Iterator<Item = V
         .chain(wide)
 }
 
-/// The coded-class sums and counts of `variant` in each unit of `stats`.
-fn merge<const N: usize>(stats: &[CcsoStats<N>], variant: Variant) -> Vec<Vec<(i64, u32)>> {
-    stats
-        .iter()
-        .map(|unit| {
-            let mut merged = vec![(0, 0); variant.classes()];
-            for class in 0..N {
-                let target = &mut merged[variant.class(class)];
-                target.0 += unit.sum[class];
-                target.1 += unit.count[class];
-            }
-            merged
-        })
-        .collect()
+/// The coded-class sums and counts of `variant` in each unit of `stats`,
+/// written flat (`stats.len() * variant.classes()`) into `out`.
+fn merge_into<const N: usize>(stats: &[CcsoStats<N>], variant: Variant, out: &mut Vec<(i64, u32)>) {
+    let classes = variant.classes();
+    out.clear();
+    out.resize(stats.len() * classes, (0, 0));
+    for (unit, slot) in stats.iter().zip(out.chunks_exact_mut(classes)) {
+        for class in 0..N {
+            let target = &mut slot[variant.class(class)];
+            target.0 += unit.sum[class];
+            target.1 += unit.count[class];
+        }
+    }
 }
 
 /// The cost, parameters and unit flags of `variant` on `plane`, whose units
@@ -541,18 +545,19 @@ fn merge<const N: usize>(stats: &[CcsoStats<N>], variant: Variant) -> Vec<Vec<(i
 fn evaluate(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid_cols): (usize, &[Vec<u16>], usize),
-    merged: &[Vec<(i64, u32)>],
+    merged: &[(i64, u32)],
     (ladder, variant): (&[(u8, u8, u8)], Variant),
     (fixed, flags): (FixedParams<'_>, Option<&[bool]>),
 ) -> Result<PlaneChoice> {
     let (ext_filter, scale, quant) = ladder[variant.candidate];
     let classes = variant.classes();
-    let mut on = flags.map_or_else(|| vec![true; merged.len()], <[bool]>::to_vec);
+    let unit_count = merged.len() / classes;
+    let mut on = flags.map_or_else(|| vec![true; unit_count], <[bool]>::to_vec);
     let mut result = None;
     for _ in 0..if flags.is_some() { 1 } else { 2 } {
         let mut totals = vec![(0i64, 0u32); classes];
         for unit in merged
-            .iter()
+            .chunks_exact(classes)
             .zip(&on)
             .filter_map(|(unit, &on)| on.then_some(unit))
         {
@@ -581,7 +586,7 @@ fn evaluate(
                 .collect()
         };
         let deltas: Vec<i64> = merged
-            .iter()
+            .chunks_exact(classes)
             .map(|unit| {
                 unit.iter()
                     .zip(&offsets)
@@ -664,9 +669,15 @@ fn decide(
 ) -> Result<(Vec<bool>, Bits)> {
     let mut on = vec![false; deltas.len()];
     let mut bits = Bits::default();
+    let mut rows: [Vec<u16>; BLK_CONTEXTS] = core::array::from_fn(|ctx| {
+        cdfs.get(ctx)
+            .map_or_else(Vec::new, |row| vec![0; row.len()])
+    });
     for tile in 0..tile_count(input.core) {
         let mut map = CcsoBlockMap::new(input.seq, input.core, tile).map_err(coding("ccso map"))?;
-        let mut rows = cdfs.to_vec();
+        for (dst, src) in rows.iter_mut().zip(cdfs) {
+            dst.copy_from_slice(src);
+        }
         for unit in map.units() {
             let (Some(ctx), Some(&delta)) = (
                 map.ctx(plane, unit),

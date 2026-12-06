@@ -18,7 +18,7 @@ use splot_recon::{
 };
 
 use super::{BLOCK, PlaneNoise, plane_noise, plane_noise_direct};
-use crate::error::{Error, Result};
+use crate::error::{Result, coding};
 
 /// The largest `ar_coeff_lag`.
 const MAX_LAG: usize = 3;
@@ -212,18 +212,16 @@ pub(super) fn fit(planes: &[PlaneNoise], noisy: [bool; 3], sub: (usize, usize)) 
         .enumerate()
         .filter_map(|(index, normal)| {
             let normal = normal.as_ref()?;
-            let errors: Vec<Option<f64>> = (0..=MAX_LAG)
-                .map(|lag| {
-                    let set = tap_set(lag, index > 0 && noisy[0]);
-                    let (count, taps) = (normal.count as f64, set.len() as f64);
-                    let error = if set.is_empty() {
-                        Some(1.0)
-                    } else {
-                        normal.solve(&set).map(|(_, error)| error)
-                    };
-                    error.map(|error| error * (count + taps) / (count - taps))
-                })
-                .collect();
+            let errors: [Option<f64>; MAX_LAG + 1] = core::array::from_fn(|lag| {
+                let set = tap_set(lag, index > 0 && noisy[0]);
+                let (count, taps) = (normal.count as f64, set.len() as f64);
+                let error = if set.is_empty() {
+                    Some(1.0)
+                } else {
+                    normal.solve(&set).map(|(_, error)| error)
+                };
+                error.map(|error| error * (count + taps) / (count - taps))
+            });
             let best = errors.iter().flatten().copied().reduce(f64::min)?;
             errors
                 .iter()
@@ -398,50 +396,48 @@ fn synthesize(
             (*count, *points) = (1, point.clone());
         }
     }
-    let size = PlaneSize::new(CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding)?;
-    let rect = PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding)?;
+    let size = PlaneSize::new(CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
+    let rect =
+        PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
-        .map_err(coding)?;
+        .map_err(coding("film grain"))?;
     if bit_depth == BitDepth::Eight {
         let flat = flat_frame::<u8>(info)?;
         Ok(packed(
-            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED).map_err(coding)?,
+            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED)
+                .map_err(coding("film grain"))?,
         ))
     } else {
         let flat = flat_frame::<u16>(info)?;
         Ok(packed(
-            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED).map_err(coding)?,
+            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED)
+                .map_err(coding("film grain"))?,
         ))
-    }
-}
-
-/// The `stage: "film grain"` coding error of `source`.
-fn coding(source: impl std::error::Error + Send + Sync + 'static) -> Error {
-    Error::Coding {
-        stage: "film grain",
-        source: Box::new(source),
     }
 }
 
 /// The flat mid-grey frame of `info`.
 fn flat_frame<T: ReconSample>(info: DecodedFrameInfo) -> Result<DecodedFrame<T>> {
-    let mid = T::try_from_u16(mid(info.bit_depth())).map_err(coding)?;
+    let mid = T::try_from_u16(mid(info.bit_depth())).map_err(coding("film grain"))?;
     let plane = |size: PlaneSize| {
         let rect = PlaneRect::new(0, 0, size.width(), size.height())?;
         let samples = vec![mid; size.width() * size.height()];
         Plane::from_vec(size, size.width(), rect, samples)
     };
     let luma = info.storage_luma_size();
-    let chroma = info.pixel_format().chroma_size(luma).map_err(coding)?;
+    let chroma = info
+        .pixel_format()
+        .chroma_size(luma)
+        .map_err(coding("film grain"))?;
     let (u, v) = match chroma {
         Some(size) => (
-            Some(plane(size).map_err(coding)?),
-            Some(plane(size).map_err(coding)?),
+            Some(plane(size).map_err(coding("film grain"))?),
+            Some(plane(size).map_err(coding("film grain"))?),
         ),
         None => (None, None),
     };
-    let planes = FramePlanes::new(plane(luma).map_err(coding)?, u, v);
-    DecodedFrame::try_new(info, planes).map_err(coding)
+    let planes = FramePlanes::new(plane(luma).map_err(coding("film grain"))?, u, v);
+    DecodedFrame::try_new(info, planes).map_err(coding("film grain"))
 }
 
 /// The visible samples of each plane of `frame`, packed like source planes.
@@ -449,11 +445,12 @@ fn packed<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<u16>; 3] {
     let view = frame.as_frame_ref();
     [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
         view.plane(id).map_or_else(Vec::new, |plane| {
-            plane
-                .visible_rows()
-                .flatten()
-                .map(|&sample| sample.to_u16())
-                .collect()
+            let vis = plane.visible_size();
+            let mut out = Vec::with_capacity(vis.width() * vis.height());
+            for row in plane.visible_rows() {
+                out.extend(row.iter().map(|&sample| sample.to_u16()));
+            }
+            out
         })
     })
 }

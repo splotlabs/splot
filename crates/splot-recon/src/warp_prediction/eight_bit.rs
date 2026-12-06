@@ -449,6 +449,11 @@ mod avx2 {
     }
 
     #[inline]
+    const fn shared_shear(shear: i32) -> bool {
+        7 * shear.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS
+    }
+
+    #[inline]
     #[target_feature(enable = "avx2")]
     fn horizontal_with(
         t: Avx2,
@@ -512,7 +517,7 @@ mod avx2 {
             });
             return;
         }
-        if 7 * alpha.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS {
+        if shared_shear(alpha) {
             horizontal::<true>(t, window, alpha, beta, sx4, out);
         } else {
             horizontal::<false>(t, window, alpha, beta, sx4, out);
@@ -602,7 +607,7 @@ mod avx2 {
             });
             return;
         }
-        if 7 * gamma.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS {
+        if shared_shear(gamma) {
             vertical::<true>(pairs, gamma, delta, sy4, round1, out);
         } else {
             vertical::<false>(pairs, gamma, delta, sy4, round1, out);

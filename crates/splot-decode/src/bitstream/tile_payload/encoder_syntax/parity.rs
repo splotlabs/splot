@@ -5,8 +5,7 @@
 //! decoder's own first coefficient pass.
 
 use super::super::coeff_loop::base_level_pass::CoeffBaseFirstPassSummary;
-use super::super::coeff_loop::max_level::{coeff_is_low_frequency, visible_max_level};
-use super::super::coeff_loop::scan_walk::CoeffScanEntry;
+use super::super::coeff_loop::{CoeffScanEntry, coeff_is_low_frequency, visible_max_level};
 use super::{IntraTileSyntax, Result, TransformBlock, TxType, tx_log2};
 
 /// A luma block that may hide the parity of its scan index 0 level

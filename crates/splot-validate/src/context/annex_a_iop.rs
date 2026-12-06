@@ -24,7 +24,7 @@ pub(super) struct AnnexAIopTracker {
 pub(super) struct TuIopFacts {
     /// Distinct non-global `obu_xlayer_id` values observed in this temporal unit (Table A.3
     /// extended-layer base count, mirror lines 146-151).
-    pub(super) distinct_xlayers: BTreeSet<ExtendedLayerId>,
+    pub(super) distinct_xlayers: XLayerSet,
     /// The largest `num_streams_minus_2 + 2` of any OBU_MSDO in this temporal unit, with
     /// the OBU offset, when present.
     pub(super) msdo: Option<(u32, ByteOffset)>,
@@ -70,7 +70,7 @@ pub(super) enum AnnexAIopState {
 pub(super) struct AnnexAIopWindow {
     /// Distinct non-global `obu_xlayer_id` values observed across the window (Table A.3
     /// extended-layer base count).
-    pub(super) distinct_xlayers: BTreeSet<ExtendedLayerId>,
+    pub(super) distinct_xlayers: XLayerSet,
     /// The largest `num_streams_minus_2 + 2` of any OBU_MSDO in the window, when present —
     /// the declared Table A.3 extended-layer count under `MultiStreamDecoderMode == 1`
     /// (mirror lines 148-149).
@@ -105,7 +105,7 @@ pub(super) struct AnnexAIopWindow {
 impl Default for AnnexAIopWindow {
     fn default() -> Self {
         Self {
-            distinct_xlayers: BTreeSet::new(),
+            distinct_xlayers: XLayerSet::default(),
             msdo_num_streams: None,
             msdo_profile_idc: None,
             local_lcr_present: false,
@@ -208,9 +208,7 @@ impl AnnexAIopTracker {
         pending: &TuIopFacts,
         tu_index: u64,
     ) {
-        window
-            .distinct_xlayers
-            .extend(pending.distinct_xlayers.iter().copied());
+        window.distinct_xlayers.union_with(pending.distinct_xlayers);
         if let Some((num_streams, offset)) = pending.msdo {
             window.msdo_num_streams = Some(window.msdo_num_streams.unwrap_or(0).max(num_streams));
             window.anchor_offset = offset;
@@ -298,7 +296,7 @@ impl ValidatorContext {
         if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
             return;
         }
-        if !self.frame_confirmed_xlayers.contains(&xlayer) {
+        if !self.frame_confirmed_xlayers.contains(xlayer) {
             return;
         }
         let Some((seq_header_id, general)) = self.active_general_for(xlayer) else {

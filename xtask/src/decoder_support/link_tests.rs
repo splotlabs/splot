@@ -185,7 +185,7 @@ kind = "digest-equality"
 left = "avm-raw-md5"
 right = "dav2d-raw-md5"
 "#,
-        crate::git_util::sha256_hex(fixture),
+        crate::util::sha256_hex(fixture),
         fixture.len()
     )
 }

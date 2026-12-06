@@ -79,7 +79,7 @@ impl Drop for TransformCoeffBlockState {
         if self.level.len() != LEVEL_GRID_LEN {
             return;
         }
-        COEFF_BLOCK_BUFFERS.with(|slot| {
+        let _ = COEFF_BLOCK_BUFFERS.try_with(|slot| {
             slot.set(Some((
                 core::mem::take(&mut self.level),
                 self.level_len,

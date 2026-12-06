@@ -2438,7 +2438,6 @@ mod motion_field;
 pub(crate) mod mv_scaling;
 pub(crate) mod read_mv;
 pub(crate) mod reference;
-mod single_ref;
 
 pub use block::encoder_leaf::{Bawp, CompoundType};
 pub(crate) use block::encoder_leaf::{

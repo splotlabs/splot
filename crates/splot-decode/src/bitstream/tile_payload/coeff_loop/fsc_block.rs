@@ -16,16 +16,15 @@ use super::super::cdf::coeff_context::coeff_base_bob_ctx;
 use super::super::coeff_state::{
     CoeffBlockLines, LEVEL_STRIDE, TileCoeffContextState, TileCoeffStateError,
 };
-use super::branch::NonZeroCoeffBlockStart;
 use splot_recon::TransformClass;
 
-use super::max_level::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 use super::ordinary_pass::CoeffOrdinaryPassError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, CoeffQuantStateWriteError,
 };
 use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantError, CoeffReadQuantState};
 use super::transform_block::{LEVEL_WORD, entry_grid, entry_pos, grid_scan};
+use super::{COEFF_BASE_RANGE, NUM_BASE_LEVELS, NonZeroCoeffBlockStart};
 
 const FSC_MAX_LEVEL: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
 /// Grid-word fields counting the decoded positive and negative signs, above

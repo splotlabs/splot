@@ -77,22 +77,13 @@ fn intrabc_bilinear_rows_cover_only_weighted_rows() {
         last_y: 63,
         bit_depth: splot_recon::BitDepth::Ten,
     };
+    assert_eq!(intrabc_bilinear_rows(&params(16 << 10, 8)), (16, 23));
     assert_eq!(
-        crate::filters::wienerns_lr::recon::full_recon::intrabc_bilinear_rows(&params(16 << 10, 8)),
-        (16, 23)
-    );
-    assert_eq!(
-        crate::filters::wienerns_lr::recon::full_recon::intrabc_bilinear_rows(&params(
-            (16 << 10) + 512,
-            8
-        )),
+        intrabc_bilinear_rows(&params((16 << 10) + 512, 8)),
         (16, 24)
     );
     assert_eq!(
-        crate::filters::wienerns_lr::recon::full_recon::intrabc_bilinear_rows(&params(
-            (60 << 10) + 512,
-            8
-        )),
+        intrabc_bilinear_rows(&params((60 << 10) + 512, 8)),
         (60, 63)
     );
 }

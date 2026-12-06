@@ -1130,13 +1130,7 @@ impl Encoder {
                             .ok_or(Error::Unsupported {
                                 what: "a wave with fewer coded frames than planned",
                             })?;
-                        if !bridges.is_empty() {
-                            let mut unit =
-                                Vec::with_capacity(bridges.len() + coded.temporal_unit.len());
-                            unit.extend_from_slice(&bridges);
-                            unit.extend_from_slice(&coded.temporal_unit);
-                            coded.temporal_unit = unit;
-                        }
+                        prepend_bytes(&bridges, &mut coded.temporal_unit);
                         (bridges, coded)
                     };
                     let (mut later, crosses) =
@@ -1252,12 +1246,7 @@ impl Encoder {
                     .ok_or(Error::Unsupported {
                         what: "a frame coded again without its result",
                     })?;
-            if !bridge_prefix.is_empty() {
-                let mut unit = Vec::with_capacity(bridge_prefix.len() + coded.temporal_unit.len());
-                unit.extend_from_slice(bridge_prefix);
-                unit.extend_from_slice(&coded.temporal_unit);
-                coded.temporal_unit = unit;
-            }
+            prepend_bytes(bridge_prefix, &mut coded.temporal_unit);
             tries.push((qp, coded.temporal_unit.len() as u64 * 8));
         }
         if let Some(buffer) = &mut self.buffer {
@@ -1483,6 +1472,15 @@ fn frames_later_in_unit(steps: &[GopStep]) -> ((u64, u64), bool) {
     }
     later.1 += 1;
     (later, true)
+}
+
+fn prepend_bytes(prefix: &[u8], unit: &mut Vec<u8>) {
+    if !prefix.is_empty() {
+        let mut combined = Vec::with_capacity(prefix.len() + unit.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(unit);
+        *unit = combined;
+    }
 }
 
 #[cfg(test)]

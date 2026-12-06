@@ -109,13 +109,17 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         Self { source, scalings }
     }
 
+    #[cfg(test)]
+    fn leaked_scalings(info: DecodedFrameInfo) -> &'static [PlaneScaling; 2] {
+        let scalings = PlaneScaling::of_reference_planes(info, info.coded_luma_size());
+        Box::leak(Box::new(scalings))
+    }
+
     /// Reads a settled reference frame against a current frame of its own
     /// coded size.
     #[cfg(test)]
     pub(crate) fn settled(frame: &'a DecodedFrame<T>) -> Self {
-        let info = frame.info();
-        let scalings = PlaneScaling::of_reference_planes(info, info.coded_luma_size());
-        Self::settled_with(frame, Box::leak(Box::new(scalings)))
+        Self::settled_with(frame, Self::leaked_scalings(frame.info()))
     }
 
     /// Reads the published prefix of a still-filtering reference frame.
@@ -133,9 +137,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
     /// own coded size.
     #[cfg(test)]
     pub(crate) fn publishing(published: &PublishedFrame<'a, T>) -> Self {
-        let info = published.storage().info();
-        let scalings = PlaneScaling::of_reference_planes(info, info.coded_luma_size());
-        Self::publishing_with(published, Box::leak(Box::new(scalings)))
+        Self::publishing_with(published, Self::leaked_scalings(published.storage().info()))
     }
 
     /// The same samples read through other per-frame `scalings`.

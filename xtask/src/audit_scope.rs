@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::git_util::{run_git, sha256_hex};
+use crate::util::{load_toml, run_git, sha256_hex};
 
 const PROTOCOL_VERSION: u32 = 1;
 const DEFAULT_LEDGER_PATH: &str = "docs/audits/av2-conformance-ledger.json";
@@ -544,7 +544,7 @@ fn force_wide_review_reason(path: &str) -> Option<String> {
         "docs/IMPLEMENTATION-MATRIX.toml" => Some("implementation-matrix".to_owned()),
         _ if matches!(
             path,
-            "xtask/src/audit_scope.rs" | "xtask/src/git_util.rs" | "xtask/src/main.rs"
+            "xtask/src/audit_scope.rs" | "xtask/src/util.rs" | "xtask/src/main.rs"
         ) =>
         {
             Some("audit-scope-tooling".to_owned())
@@ -714,26 +714,24 @@ fn feature_ids_in_text(text: &str, known_ids: &BTreeSet<String>) -> BTreeSet<Str
 }
 
 fn load_feature_index(root: &Path) -> Result<FeatureIndex> {
-    let path = root.join("docs/IMPLEMENTATION-MATRIX.toml");
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    feature_index_from_matrix_text(&text)
+    let value: toml::Value = load_toml(&root.join("docs/IMPLEMENTATION-MATRIX.toml"))?;
+    Ok(feature_index_from_matrix_value(&value))
 }
 
 fn load_feature_index_at_revision(root: &Path, rev: &str) -> Result<FeatureIndex> {
     validate_revision_argument(rev)?;
     let text = git_file_at_revision(root, rev, "docs/IMPLEMENTATION-MATRIX.toml")
         .with_context(|| format!("failed to read implementation matrix at {rev}"))?;
-    feature_index_from_matrix_text(&text)
+    let value: toml::Value =
+        toml::from_str(&text).context("failed to parse implementation matrix")?;
+    Ok(feature_index_from_matrix_value(&value))
 }
 
-fn feature_index_from_matrix_text(text: &str) -> Result<FeatureIndex> {
-    let value: toml::Value =
-        toml::from_str(text).context("failed to parse implementation matrix")?;
+fn feature_index_from_matrix_value(value: &toml::Value) -> FeatureIndex {
     let features = value
         .get("feature")
         .and_then(toml::Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let mut known_ids = BTreeSet::new();
     let mut by_module: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -754,25 +752,72 @@ fn feature_index_from_matrix_text(text: &str) -> Result<FeatureIndex> {
                 .insert(id.to_owned());
         }
     }
-    Ok(FeatureIndex {
+    FeatureIndex {
         known_ids,
         by_module,
-    })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceSource<'a> {
+    Worktree,
+    Revision {
+        rev: &'a str,
+        tree_paths: &'a [String],
+    },
+}
+
+impl WorkspaceSource<'_> {
+    fn load_member_manifest(&self, root: &Path, member: &str) -> Result<Option<toml::Value>> {
+        match *self {
+            Self::Worktree => {
+                let manifest_path = root.join(member).join("Cargo.toml");
+                if !manifest_path.is_file() {
+                    return Ok(None);
+                }
+                load_toml(&manifest_path).map(Some)
+            }
+            Self::Revision { rev, .. } => {
+                let manifest_path = format!("{member}/Cargo.toml");
+                let Ok(text) = git_file_at_revision(root, rev, &manifest_path) else {
+                    return Ok(None);
+                };
+                toml::from_str(&text)
+                    .with_context(|| format!("failed to parse {manifest_path} at {rev}"))
+                    .map(Some)
+            }
+        }
+    }
+
+    fn member_paths(&self, root: &Path, pattern: &str) -> Result<Vec<String>> {
+        match *self {
+            Self::Worktree => workspace_member_paths(root, pattern),
+            Self::Revision { tree_paths, .. } => {
+                workspace_member_paths_at_revision(root, pattern, tree_paths)
+            }
+        }
+    }
 }
 
 fn load_workspace_members(root: &Path) -> Result<Vec<WorkspaceMember>> {
-    let path = root.join("Cargo.toml");
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    workspace_members_from_manifest_text(root, &text)
+    let value: toml::Value = load_toml(&root.join("Cargo.toml"))?;
+    workspace_members_from_manifest(root, &value, WorkspaceSource::Worktree)
 }
 
 fn load_workspace_members_at_revision(root: &Path, rev: &str) -> Result<Vec<WorkspaceMember>> {
     validate_revision_argument(rev)?;
     let text = git_file_at_revision(root, rev, "Cargo.toml")
         .with_context(|| format!("failed to read workspace manifest at {rev}"))?;
+    let value: toml::Value = toml::from_str(&text).context("failed to parse workspace manifest")?;
     let tree_paths = git_lines(root, &["ls-tree", "-r", "--name-only", rev, "--"])?;
-    workspace_members_from_manifest_text_at_revision(root, rev, &text, &tree_paths)
+    workspace_members_from_manifest(
+        root,
+        &value,
+        WorkspaceSource::Revision {
+            rev,
+            tree_paths: &tree_paths,
+        },
+    )
 }
 
 fn combined_workspace_members(
@@ -790,25 +835,29 @@ fn combined_workspace_members(
     out
 }
 
-fn workspace_members_from_manifest_text(root: &Path, text: &str) -> Result<Vec<WorkspaceMember>> {
-    let value: toml::Value = toml::from_str(text).context("failed to parse workspace manifest")?;
+fn workspace_members_from_manifest(
+    root: &Path,
+    value: &toml::Value,
+    source: WorkspaceSource<'_>,
+) -> Result<Vec<WorkspaceMember>> {
     let members = value
         .get("workspace")
         .and_then(|workspace| workspace.get("members"))
         .and_then(toml::Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let exclude_patterns = workspace_exclude_patterns(root, &value)?;
-    let workspace_dependency_paths = workspace_dependency_paths(root, &value);
+    let exclude_patterns = workspace_exclude_patterns(root, value)?;
+    let workspace_dependency_paths = workspace_dependency_paths(root, value);
     let mut out = Vec::new();
     let mut seen_paths = BTreeSet::new();
     for member in members {
         let Some(path) = member.as_str() else {
             continue;
         };
-        for member_path in workspace_member_paths(root, path)? {
+        for member_path in source.member_paths(root, path)? {
             insert_workspace_member_path(
                 root,
+                source,
                 &member_path,
                 &exclude_patterns,
                 &mut seen_paths,
@@ -820,6 +869,7 @@ fn workspace_members_from_manifest_text(root: &Path, text: &str) -> Result<Vec<W
     for dependency_path in workspace_dependency_paths.values() {
         if insert_workspace_member_path(
             root,
+            source,
             dependency_path,
             &exclude_patterns,
             &mut seen_paths,
@@ -830,78 +880,11 @@ fn workspace_members_from_manifest_text(root: &Path, text: &str) -> Result<Vec<W
     }
     while let Some(member_path) = pending_paths.pop() {
         for dependency_path in
-            package_path_dependencies(root, &member_path, &workspace_dependency_paths)?
+            package_path_dependencies(root, source, &member_path, &workspace_dependency_paths)?
         {
             if insert_workspace_member_path(
                 root,
-                &dependency_path,
-                &exclude_patterns,
-                &mut seen_paths,
-                &mut out,
-            )? {
-                pending_paths.push(dependency_path);
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-fn workspace_members_from_manifest_text_at_revision(
-    root: &Path,
-    rev: &str,
-    text: &str,
-    tree_paths: &[String],
-) -> Result<Vec<WorkspaceMember>> {
-    let value: toml::Value = toml::from_str(text).context("failed to parse workspace manifest")?;
-    let members = value
-        .get("workspace")
-        .and_then(|workspace| workspace.get("members"))
-        .and_then(toml::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let exclude_patterns = workspace_exclude_patterns(root, &value)?;
-    let workspace_dependency_paths = workspace_dependency_paths(root, &value);
-    let mut out = Vec::new();
-    let mut seen_paths = BTreeSet::new();
-    for member in members {
-        let Some(path) = member.as_str() else {
-            continue;
-        };
-        for member_path in workspace_member_paths_at_revision(root, path, tree_paths)? {
-            insert_workspace_member_path_at_revision(
-                root,
-                rev,
-                &member_path,
-                &exclude_patterns,
-                &mut seen_paths,
-                &mut out,
-            )?;
-        }
-    }
-    let mut pending_paths: Vec<String> = seen_paths.iter().cloned().collect();
-    for dependency_path in workspace_dependency_paths.values() {
-        if insert_workspace_member_path_at_revision(
-            root,
-            rev,
-            dependency_path,
-            &exclude_patterns,
-            &mut seen_paths,
-            &mut out,
-        )? {
-            pending_paths.push(dependency_path.clone());
-        }
-    }
-    while let Some(member_path) = pending_paths.pop() {
-        for dependency_path in package_path_dependencies_at_revision(
-            root,
-            rev,
-            &member_path,
-            &workspace_dependency_paths,
-        )? {
-            if insert_workspace_member_path_at_revision(
-                root,
-                rev,
+                source,
                 &dependency_path,
                 &exclude_patterns,
                 &mut seen_paths,
@@ -917,40 +900,18 @@ fn workspace_members_from_manifest_text_at_revision(
 
 fn insert_workspace_member_path(
     root: &Path,
+    source: WorkspaceSource<'_>,
     member_path: &str,
     exclude_patterns: &[String],
     seen_paths: &mut BTreeSet<String>,
     members: &mut Vec<WorkspaceMember>,
 ) -> Result<bool> {
-    if workspace_path_is_excluded(member_path, exclude_patterns) {
+    if workspace_path_is_excluded(member_path, exclude_patterns)
+        || !seen_paths.insert(member_path.to_owned())
+    {
         return Ok(false);
     }
-    if !seen_paths.insert(member_path.to_owned()) {
-        return Ok(false);
-    }
-    let package = package_name_for_member(root, member_path)?;
-    members.push(WorkspaceMember {
-        package,
-        path: member_path.to_owned(),
-    });
-    Ok(true)
-}
-
-fn insert_workspace_member_path_at_revision(
-    root: &Path,
-    rev: &str,
-    member_path: &str,
-    exclude_patterns: &[String],
-    seen_paths: &mut BTreeSet<String>,
-    members: &mut Vec<WorkspaceMember>,
-) -> Result<bool> {
-    if workspace_path_is_excluded(member_path, exclude_patterns) {
-        return Ok(false);
-    }
-    if !seen_paths.insert(member_path.to_owned()) {
-        return Ok(false);
-    }
-    let package = package_name_for_member_at_revision(root, rev, member_path)?;
+    let package = package_name_for_member(root, source, member_path)?;
     members.push(WorkspaceMember {
         package,
         path: member_path.to_owned(),
@@ -1049,38 +1010,13 @@ fn workspace_dependency_paths(
 
 fn package_path_dependencies(
     root: &Path,
+    source: WorkspaceSource<'_>,
     member_path: &str,
     workspace_dependency_paths: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
-    let manifest_path = root.join(member_path).join("Cargo.toml");
-    if !manifest_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let value: toml::Value = crate::util::load_toml(&manifest_path)?;
-    let manifest_dir = root.join(member_path);
-    let mut out = BTreeSet::new();
-    collect_package_path_dependencies(
-        root,
-        &manifest_dir,
-        &value,
-        workspace_dependency_paths,
-        &mut out,
-    );
-    Ok(out.into_iter().collect())
-}
-
-fn package_path_dependencies_at_revision(
-    root: &Path,
-    rev: &str,
-    member_path: &str,
-    workspace_dependency_paths: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
-    let manifest_path = format!("{member_path}/Cargo.toml");
-    let Ok(text) = git_file_at_revision(root, rev, &manifest_path) else {
+    let Some(value) = source.load_member_manifest(root, member_path)? else {
         return Ok(Vec::new());
     };
-    let value: toml::Value = toml::from_str(&text)
-        .with_context(|| format!("failed to parse {manifest_path} at {rev}"))?;
     let manifest_dir = root.join(member_path);
     let mut out = BTreeSet::new();
     collect_package_path_dependencies(
@@ -1201,24 +1137,27 @@ fn workspace_path_is_excluded(path: &str, exclude_patterns: &[String]) -> bool {
     })
 }
 
-fn matches_workspace_pattern(pattern: &str, path: &str) -> bool {
+fn matches_workspace_segments(pattern: &str, path: &str, exact: bool) -> bool {
     let pattern_segments: Vec<&str> = pattern.split('/').collect();
     let path_segments: Vec<&str> = path.split('/').collect();
-    pattern_segments.len() <= path_segments.len()
+    let len_ok = if exact {
+        pattern_segments.len() == path_segments.len()
+    } else {
+        pattern_segments.len() <= path_segments.len()
+    };
+    len_ok
         && pattern_segments
             .iter()
             .zip(path_segments.iter())
             .all(|(pattern, path)| matches_glob_segment(pattern, path))
 }
 
+fn matches_workspace_pattern(pattern: &str, path: &str) -> bool {
+    matches_workspace_segments(pattern, path, false)
+}
+
 fn matches_workspace_member_pattern(pattern: &str, path: &str) -> bool {
-    let pattern_segments: Vec<&str> = pattern.split('/').collect();
-    let path_segments: Vec<&str> = path.split('/').collect();
-    pattern_segments.len() == path_segments.len()
-        && pattern_segments
-            .iter()
-            .zip(path_segments.iter())
-            .all(|(pattern, path)| matches_glob_segment(pattern, path))
+    matches_workspace_segments(pattern, path, true)
 }
 
 fn contains_glob(pattern: &str) -> bool {
@@ -1334,36 +1273,18 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
     out
 }
 
-fn package_name_for_member(root: &Path, member: &str) -> Result<String> {
-    let manifest_path = root.join(member).join("Cargo.toml");
-    if manifest_path.is_file() {
-        let value: toml::Value = crate::util::load_toml(&manifest_path)?;
-        if let Some(name) = value
+fn package_name_for_member(
+    root: &Path,
+    source: WorkspaceSource<'_>,
+    member: &str,
+) -> Result<String> {
+    if let Some(value) = source.load_member_manifest(root, member)?
+        && let Some(name) = value
             .get("package")
             .and_then(|package| package.get("name"))
             .and_then(toml::Value::as_str)
-        {
-            return Ok(name.to_owned());
-        }
-    }
-    Ok(member
-        .rsplit_once('/')
-        .map_or(member, |(_, name)| name)
-        .to_owned())
-}
-
-fn package_name_for_member_at_revision(root: &Path, rev: &str, member: &str) -> Result<String> {
-    let manifest_path = format!("{member}/Cargo.toml");
-    if let Ok(text) = git_file_at_revision(root, rev, &manifest_path) {
-        let value: toml::Value = toml::from_str(&text)
-            .with_context(|| format!("failed to parse {manifest_path} at {rev}"))?;
-        if let Some(name) = value
-            .get("package")
-            .and_then(|package| package.get("name"))
-            .and_then(toml::Value::as_str)
-        {
-            return Ok(name.to_owned());
-        }
+    {
+        return Ok(name.to_owned());
     }
     Ok(member
         .rsplit_once('/')
@@ -2332,7 +2253,7 @@ edition = "2024"
             ("Cargo.toml", "workspace-membership"),
             ("docs/IMPLEMENTATION-MATRIX.toml", "implementation-matrix"),
             ("xtask/src/audit_scope.rs", "audit-scope-tooling"),
-            ("xtask/src/git_util.rs", "audit-scope-tooling"),
+            ("xtask/src/util.rs", "audit-scope-tooling"),
             ("xtask/src/main.rs", "audit-scope-tooling"),
             ("docs/spec/av2/1.0.0/CHECKSUMS", "spec-mirror-integrity"),
             (
@@ -2385,7 +2306,8 @@ module = "crates/splot-core/src/obu.rs"
 id = "XTASK-AUDIT-SCOPE"
 module = "xtask/src/audit_scope.rs"
 "#;
-        let index = feature_index_from_matrix_text(matrix)?;
+        let value: toml::Value = toml::from_str(matrix)?;
+        let index = feature_index_from_matrix_value(&value);
         let ids = feature_ids_for_path("crates/splot-core/src/obu.rs", &index);
         assert!(ids.contains("AV2-5.2.2-OBU-HEADER"));
         let text_ids = feature_ids_in_text("covered by XTASK-AUDIT-SCOPE", &index.known_ids);

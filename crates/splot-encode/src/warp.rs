@@ -83,17 +83,13 @@ pub(crate) fn search(
             high_precision: false,
             values: [0; 4],
         };
-        let mut newmv = vec![(zero, 0)];
-        if options.six_param {
-            newmv.push((zero, 1));
-        }
-        if options.local {
-            newmv.push((WarpModel::Local, 0));
-        }
-        if options.extend {
-            newmv.push((WarpModel::Extend, 0));
-        }
-        for (model, warp_idx) in newmv {
+        let newmv = [
+            Some((zero, 0)),
+            options.six_param.then_some((zero, 1)),
+            options.local.then_some((WarpModel::Local, 0)),
+            options.extend.then_some((WarpModel::Extend, 0)),
+        ];
+        for (model, warp_idx) in newmv.into_iter().flatten() {
             scorer.score(WarpModes {
                 model,
                 warp_idx,

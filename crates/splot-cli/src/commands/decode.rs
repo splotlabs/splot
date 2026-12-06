@@ -246,15 +246,25 @@ fn parse_u8_bounded(value: &str, max: u8, name: &str) -> core::result::Result<u8
 }
 
 fn parse_operating_point(value: &str) -> core::result::Result<OperatingPointSelection, String> {
-    let parts: Vec<&str> = value.split(':').collect();
-    match parts.as_slice() {
-        [scope, ops_id, op_index] if scope.eq_ignore_ascii_case("global") => {
+    let mut parts = value.split(':');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(scope), Some(ops_id), Some(op_index), None, None)
+            if scope.eq_ignore_ascii_case("global") =>
+        {
             Ok(OperatingPointSelection::Global {
                 ops_id: parse_u8_bounded(ops_id, 15, "ops_id")?,
                 op_index: parse_u8_bounded(op_index, 6, "op_index")?,
             })
         }
-        [scope, xlayer, ops_id, op_index] if scope.eq_ignore_ascii_case("local") => {
+        (Some(scope), Some(xlayer), Some(ops_id), Some(op_index), None)
+            if scope.eq_ignore_ascii_case("local") =>
+        {
             let xlayer_id = parse_u8_bounded(xlayer, 30, "extended layer")?;
             Ok(OperatingPointSelection::Local {
                 xlayer_id: ExtendedLayerId::from_bits(xlayer_id),
@@ -328,21 +338,18 @@ fn render_text_diagnostic(report: &DecodeDiagnosticReport, output_format: Decode
                 "parser_rule_id: {}",
                 details.parser_rule_id.unwrap_or_default()
             );
-            eprintln!("byte_offset: {}", option_u64_text(details.byte_offset));
-            eprintln!(
-                "ivf_frame_index: {}",
-                option_usize_text(details.frame_index)
-            );
+            eprintln!("byte_offset: {}", OptDisplay(details.byte_offset));
+            eprintln!("ivf_frame_index: {}", OptDisplay(details.frame_index));
             eprintln!("parser_message: {}", details.parser_message);
         }
         DecodeDiagnosticDetails::ResourceLimit(details) => {
             eprintln!("detail_kind: resource_limit");
             eprintln!("limit_name: {}", details.limit_name);
-            eprintln!("limit: {}", option_u64_text(details.limit));
-            eprintln!("actual: {}", option_u64_text(details.actual));
+            eprintln!("limit: {}", OptDisplay(details.limit));
+            eprintln!("actual: {}", OptDisplay(details.actual));
             eprintln!("unit: {}", details.unit);
-            eprintln!("byte_offset: {}", option_u64_text(details.byte_offset));
-            eprintln!("bit_offset: {}", option_u64_text(details.bit_offset));
+            eprintln!("byte_offset: {}", OptDisplay(details.byte_offset));
+            eprintln!("bit_offset: {}", OptDisplay(details.bit_offset));
         }
         DecodeDiagnosticDetails::UnsupportedStructure(details) => {
             eprintln!("detail_kind: unsupported_structure");
@@ -353,7 +360,7 @@ fn render_text_diagnostic(report: &DecodeDiagnosticReport, output_format: Decode
         DecodeDiagnosticDetails::UnsupportedFeature(details) => {
             eprintln!("detail_kind: unsupported_feature");
             eprintln!("unsupported_reason: {}", details.unsupported_reason);
-            eprintln!("byte_offset: {}", option_u64_text(details.byte_offset));
+            eprintln!("byte_offset: {}", OptDisplay(details.byte_offset));
         }
         DecodeDiagnosticDetails::OutputError(details) => {
             eprintln!("detail_kind: output_error");
@@ -378,12 +385,15 @@ fn spec_section_text(diagnostic: &DecodeDiagnostic) -> &'static str {
     diagnostic.spec_section.unwrap_or_default()
 }
 
-fn option_u64_text(value: Option<u64>) -> String {
-    value.map(|value| value.to_string()).unwrap_or_default()
-}
+struct OptDisplay<T>(Option<T>);
 
-fn option_usize_text(value: Option<usize>) -> String {
-    value.map(|value| value.to_string()).unwrap_or_default()
+impl<T: core::fmt::Display> core::fmt::Display for OptDisplay<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(f),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -584,43 +594,54 @@ impl<'a> DecodeHashEntryJson<'a> {
 }
 
 fn render_hash_report(report: &DecodeHashReport, json: bool) -> Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     if json {
-        let json = serde_json::to_string_pretty(&DecodeHashReportJson::new(report))
+        serde_json::to_writer_pretty(&mut out, &DecodeHashReportJson::new(report))
             .context("failed to serialize decode hash report")?;
-        println!("{json}");
+        writeln!(out)?;
+        out.flush()?;
         return Ok(());
     }
 
-    println!("contract_id: {}", report.contract_id);
-    println!("contract_version: {}", report.contract_version);
-    println!("selected_thread_policy: {}", report.selected_thread_policy);
+    writeln!(out, "contract_id: {}", report.contract_id)?;
+    writeln!(out, "contract_version: {}", report.contract_version)?;
+    writeln!(
+        out,
+        "selected_thread_policy: {}",
+        report.selected_thread_policy
+    )?;
     for variant in &report.selected_output_variants {
-        println!("selected_output_variant: {}", variant.as_str());
+        writeln!(out, "selected_output_variant: {}", variant.as_str())?;
     }
     for frame in &report.frames {
-        println!("frame.output_index: {}", frame.output_index);
-        println!(
+        writeln!(out, "frame.output_index: {}", frame.output_index)?;
+        writeln!(
+            out,
             "frame.visible_luma: {},{},{}x{}",
             frame.visible_luma_left,
             frame.visible_luma_top,
             frame.visible_luma_width,
             frame.visible_luma_height
-        );
-        println!("frame.pixel_format: {}", frame.pixel_format.as_str());
-        println!("frame.bit_depth: {}", frame.bit_depth);
+        )?;
+        writeln!(out, "frame.pixel_format: {}", frame.pixel_format.as_str())?;
+        writeln!(out, "frame.bit_depth: {}", frame.bit_depth)?;
         if let Some(atlas) = PictureAtlasView::of(frame) {
-            println!("frame.atlas: {}", serde_json::to_string(&atlas)?);
+            write!(out, "frame.atlas: ")?;
+            serde_json::to_writer(&mut out, &atlas)?;
+            writeln!(out)?;
         }
         for hash in &frame.hashes {
-            println!(
+            writeln!(
+                out,
                 "frame.hash: {} {} {} {}",
                 hash.variant.as_str(),
                 hash.algorithm_id,
                 hash.byte_stream_id,
                 hash.digest_hex
-            );
+            )?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 
@@ -682,12 +703,19 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     };
 
     if args.json {
-        let json = serde_json::to_string_pretty(&DecodeDiagnosticJson::new(&report, output_format))
-            .context("failed to serialize decode diagnostic")?;
+        let view = DecodeDiagnosticJson::new(&report, output_format);
         if stdout_carries_output {
-            eprintln!("{json}");
+            let mut err = BufWriter::new(io::stderr().lock());
+            serde_json::to_writer_pretty(&mut err, &view)
+                .context("failed to serialize decode diagnostic")?;
+            writeln!(err)?;
+            err.flush()?;
         } else {
-            println!("{json}");
+            let mut out = BufWriter::new(io::stdout().lock());
+            serde_json::to_writer_pretty(&mut out, &view)
+                .context("failed to serialize decode diagnostic")?;
+            writeln!(out)?;
+            out.flush()?;
         }
     } else {
         render_text_diagnostic(&report, output_format);

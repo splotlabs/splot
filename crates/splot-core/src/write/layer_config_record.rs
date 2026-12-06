@@ -65,10 +65,6 @@ const VIEW_EXPLICIT: u8 = 4;
 
 /// `lcr_xlayer_map` is `f(31)`; the set bits are the associated `LcrXLayerID[]`.
 const XLAYER_MAP_BITS: u32 = 31;
-/// `lcr_aggregate_level_idx` / `lcr_seq_profile_idc` / `lcr_max_level_idx` are `f(5)`.
-const AGG_F5: u32 = 5;
-/// `lcr_max_mlayer_count` is `f(3)`.
-const MLAYER_COUNT_BITS: u32 = 3;
 
 /// The atlas-presence context threaded into `lcr_xlayer_info()` (AV2 § 5.8.6): the
 /// `isGlobal` flag and the global / local atlas-id-present flags that select the
@@ -286,10 +282,13 @@ fn write_atlas_or_reserved_3bits(
 /// Writes `lcr_aggregate_info()` (AV2 v1.0.0 § 5.8.3).
 #[expect(clippy::trivially_copy_pass_by_ref)]
 fn write_lcr_aggregate_info(scratch: &mut BitWriter, agg: &LcrAggregateInfo) -> WriteResult<()> {
-    scratch.write_bits_u8(agg.config_idc, 6)?;
-    scratch.write_bits_u8(agg.aggregate_level_idx, AGG_F5)?;
-    scratch.write_flag(agg.max_tier_flag)?;
-    scratch.write_bits_u8(agg.max_interop, 4)
+    crate::write::write_aggregate_info_fields(
+        scratch,
+        agg.config_idc,
+        agg.aggregate_level_idx,
+        agg.max_tier_flag,
+        agg.max_interop,
+    )
 }
 
 /// Writes `lcr_seq_profile_tier_level_info(i)` (AV2 v1.0.0 § 5.8.4). The `i` / `xId`
@@ -299,11 +298,14 @@ fn write_lcr_seq_profile_tier_level_info(
     scratch: &mut BitWriter,
     ptl: LcrSeqProfileTierLevelInfo,
 ) -> WriteResult<()> {
-    scratch.write_bits_u8(ptl.seq_profile_idc.get(), AGG_F5)?;
-    scratch.write_bits_u8(ptl.max_level_idx, AGG_F5)?;
-    scratch.write_flag(ptl.tier_flag)?;
-    scratch.write_bits_u8(ptl.max_mlayer_count, MLAYER_COUNT_BITS)?;
-    scratch.write_bits_u8(ptl.reserved_2bits, 2)
+    crate::write::write_seq_ptl_fields(
+        scratch,
+        ptl.seq_profile_idc.get(),
+        ptl.max_level_idx,
+        ptl.tier_flag,
+        ptl.max_mlayer_count,
+        ptl.reserved_2bits,
+    )
 }
 
 /// Writes `lcr_global_payload(n, sz)` (AV2 v1.0.0 § 5.8.5): the `lcr_data_size[i]` `leb128()`
@@ -345,7 +347,8 @@ fn write_lcr_global_payload(
     if expected_remaining != payload.remaining_payload_bits {
         return Err(non_canonical("payload_size"));
     }
-    write_zero_bits(scratch, expected_remaining)
+    scratch.write_zero_bits(expected_remaining);
+    Ok(())
 }
 
 /// Writes `lcr_xlayer_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.6): four present flags, the
@@ -515,20 +518,6 @@ fn write_lcr_embedded_layer_info(
 /// 31-bit map, ascending — the order the PTL and payload loops iterate.
 fn derive_xlayer_ids(xlayer_map: u32) -> impl Iterator<Item = u8> + Clone {
     (0u8..31).filter(move |&i| xlayer_map & (1u32 << u32::from(i)) != 0)
-}
-
-/// Writes `n` reserved zero bits in 32-bit chunks (the inverse of the
-/// `lcr_remaining_payload_bit` read loop in `parse_lcr_global_payload`). `n` is bounded by
-/// the model's `lcr_data_size`, so the loop terminates without unbounded allocation.
-fn write_zero_bits(scratch: &mut BitWriter, mut n: u64) -> WriteResult<()> {
-    while n >= 32 {
-        scratch.write_bits(0, 32)?;
-        n -= 32;
-    }
-    if n > 0 {
-        scratch.write_bits(0, n as u32)?;
-    }
-    Ok(())
 }
 
 /// Helper constructing the layer-config-record-specific non-canonical reject with a stable

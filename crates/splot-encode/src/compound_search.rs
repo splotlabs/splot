@@ -37,6 +37,14 @@ thread_local! {
     /// Compound types that beat the closed-form average but not the refined
     /// prediction, so the search drops them, on this thread.
     pub(crate) static TYPED_DROPPED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Same-reference `NEW_NEWMV` partner probes on this thread: `[accepted,
+    /// rejected_before_rate_gate, rejected_by_rate_margin]`.
+    pub(crate) static SAME_REF_PARTNER_STATS: core::cell::Cell<[usize; 3]> =
+        const { core::cell::Cell::new([0; 3]) };
+    /// Rate-aware compound deduplication replacements on this thread:
+    /// `[total_replacements, joint_new_replaced_new_new]`.
+    pub(crate) static COMPOUND_DEDUP_REPLACED: core::cell::Cell<[usize; 2]> =
+        const { core::cell::Cell::new([0; 2]) };
 }
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
@@ -111,17 +119,18 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         trial: CompoundModes,
         switchable_optflow: Option<&[(TransformBlock, Vec<u16>)]>,
-    ) -> Result<(i64, Vec<(i64, CompoundModes)>)> {
-        let none = || Ok((0, Vec::new()));
-        if self.preset.compound_types == 0 {
-            return none();
-        }
+    ) -> Result<(i64, splot_core::tile::InlineVec<(i64, CompoundModes), 3>)> {
         let base = CompoundModes {
             optflow: false,
             refinemv: false,
             blend: CompoundType::default(),
             ..trial
         };
+        let empty = || splot_core::tile::InlineVec::empty((0, base));
+        let none = || Ok((0, empty()));
+        if self.preset.compound_types == 0 {
+            return none();
+        }
         let Some(types) = codable(self.syntax.compound_types(leaf, base).map_err(Into::into))?
         else {
             return none();
@@ -187,7 +196,7 @@ impl TrialCoder<'_, '_> {
                 });
             }
         }
-        let mut out = Vec::new();
+        let mut out = empty();
         let keep = |cost: i64, blend: CompoundType, best: &mut Option<(i64, CompoundType)>| {
             #[cfg(test)]
             if cost < closed && cost >= average {
@@ -206,7 +215,9 @@ impl TrialCoder<'_, '_> {
                 &mut best,
             );
         }
-        out.extend(best.take());
+        if let Some((cost, blend)) = best.take() {
+            out.push((cost, CompoundModes { blend, ..base }));
+        }
         let totals = (sde, see);
         if let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten() {
             for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
@@ -217,7 +228,9 @@ impl TrialCoder<'_, '_> {
                 let sign = CompoundType::Wedge { index, sign: true };
                 keep(inverse_cost(dd, totals, moments), sign, &mut best);
             }
-            out.extend(best.take());
+            if let Some((cost, blend)) = best.take() {
+                out.push((cost, CompoundModes { blend, ..base }));
+            }
         }
         if types.masked {
             mask.clear();
@@ -230,14 +243,11 @@ impl TrialCoder<'_, '_> {
             keep(blend_cost(dd, mde, mmee), plain, &mut best);
             let inverse = CompoundType::DiffWeighted { inverse: true };
             keep(inverse_cost(dd, totals, moments), inverse, &mut best);
-            out.extend(best.take());
+            if let Some((cost, blend)) = best.take() {
+                out.push((cost, CompoundModes { blend, ..base }));
+            }
         }
-        Ok((
-            average,
-            out.into_iter()
-                .map(|(cost, blend)| (cost, CompoundModes { blend, ..base }))
-                .collect(),
-        ))
+        Ok((average, out))
     }
 }
 
@@ -351,8 +361,12 @@ impl TrialCoder<'_, '_> {
 
     /// The list-1 vector of a same-reference `NEW_NEWMV` whose list 0 is
     /// `first`: the neighbour of `first` at one or one half sample whose
-    /// two-vector average has the least luma SATD; `None` without one inside
-    /// the reference.
+    /// two-vector average has the least luma SATD and strictly beats
+    /// single-reference `first` by at least the exact mode and difference rate
+    /// delta over single-reference `NEWMV`; `None` otherwise or without one
+    /// inside the reference.
+    #[cold]
+    #[inline(never)]
     pub(super) fn same_ref_partner(
         &mut self,
         leaf: &LeafBlock,
@@ -361,12 +375,63 @@ impl TrialCoder<'_, '_> {
         first: MotionVector,
     ) -> Result<Option<MotionVector>> {
         let rect = leaf_rect(leaf)?;
+        let mut best_single: Option<(u64, u64)> = None;
+        for drl in 0..self.syntax.drl_count() {
+            let single = InterPrediction::Single(InterModes {
+                ref_frame,
+                mode: InterMode::New,
+                drl,
+                mv: first,
+                filter: InterpolationFilter::EightTap,
+                precision: None,
+                amvd: false,
+                interintra: None,
+                bawp: None,
+            });
+            let Some(snapped_single) = codable(snap_prediction(self.syntax, leaf, single))? else {
+                continue;
+            };
+            let single_mv = match snapped_single {
+                InterPrediction::Single(modes) => modes.mv,
+                _ => first,
+            };
+            let Some(satd) = codable(motion.prediction_satd(
+                self.syntax,
+                &[(ref_frame, single_mv)],
+                InterpolationFilter::EightTap,
+                rect,
+            ))?
+            else {
+                continue;
+            };
+            let mut single_sink = RateSink::adapting();
+            if codable(
+                self.syntax
+                    .price_inter_modes(leaf, snapped_single, &mut single_sink)
+                    .map_err(Into::into),
+            )?
+            .is_none()
+            {
+                continue;
+            }
+            let cost = satd.saturating_add(motion.bits_cost(single_sink.bits));
+            if best_single.is_none_or(|(best_cost, _)| cost < best_cost) {
+                best_single = Some((cost, satd));
+            }
+        }
+        let Some((single_cost, single_satd)) = best_single else {
+            return Ok(None);
+        };
+        let mv_step = self.syntax.mv_step();
         let mut best: Option<(u64, MotionVector)> = None;
         for step in [FULL_PEL, FULL_PEL / 2] {
+            if step < mv_step {
+                continue;
+            }
             for (dr, dc) in crate::motion_search::NEIGHBOURS {
                 let partner = MotionVector {
-                    row: first.row + dr * step,
-                    col: first.col + dc * step,
+                    row: first.row.saturating_add(dr * step),
+                    col: first.col.saturating_add(dc * step),
                 };
                 let lists = [(ref_frame, first), (ref_frame, partner)];
                 let Some(satd) = codable(motion.prediction_satd(
@@ -378,12 +443,296 @@ impl TrialCoder<'_, '_> {
                 else {
                     continue;
                 };
-                if best.is_none_or(|(cost, _)| satd < cost) {
+                if satd < single_satd && best.is_none_or(|(cost, _)| satd < cost) {
                     best = Some((satd, partner));
                 }
             }
         }
-        Ok(best.map(|(_, partner)| partner))
+        let Some((best_satd, partner)) = best else {
+            #[cfg(test)]
+            SAME_REF_PARTNER_STATS.set({
+                let [accepted, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+                [accepted, pre_rej + 1, rate_rej]
+            });
+            return Ok(None);
+        };
+        let compound = InterPrediction::Compound(probe_compound_modes(
+            (ref_frame, ref_frame),
+            [first, partner],
+        ));
+        let Some(snapped_compound) = codable(snap_prediction(self.syntax, leaf, compound))? else {
+            return Ok(None);
+        };
+        let Some(mvs) = codable(
+            self.syntax
+                .inter_mvs(leaf, snapped_compound)
+                .map_err(Into::into),
+        )?
+        else {
+            return Ok(None);
+        };
+        if mvs[0] == mvs[1] {
+            #[cfg(test)]
+            SAME_REF_PARTNER_STATS.set({
+                let [accepted, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+                [accepted, pre_rej + 1, rate_rej]
+            });
+            return Ok(None);
+        }
+        let pair_satd = if mvs == [first, partner] {
+            best_satd
+        } else {
+            let Some(satd) = codable(motion.prediction_satd(
+                self.syntax,
+                &[(ref_frame, mvs[0]), (ref_frame, mvs[1])],
+                InterpolationFilter::EightTap,
+                rect,
+            ))?
+            else {
+                return Ok(None);
+            };
+            satd
+        };
+        let mut compound_sink = RateSink::adapting();
+        if codable(
+            self.syntax
+                .price_inter_modes(leaf, snapped_compound, &mut compound_sink)
+                .map_err(Into::into),
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
+        let compound_cost = pair_satd.saturating_add(motion.bits_cost(compound_sink.bits));
+        let accepted = compound_cost < single_cost;
+        #[cfg(test)]
+        SAME_REF_PARTNER_STATS.set({
+            let [acc, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+            [
+                acc + usize::from(accepted),
+                pre_rej,
+                rate_rej + usize::from(!accepted),
+            ]
+        });
+        Ok(accepted.then_some(mvs[1]))
+    }
+
+    /// Evaluates one `JOINT_NEWMV` trial by snapping its coded list, deriving
+    /// both motion vectors, pricing its mode and difference syntax, and adding
+    /// its two-vector average SATD; returns `None` if uncodable or if the
+    /// derived pair matches `skip_mvs`.
+    #[cold]
+    #[inline(never)]
+    fn eval_joint_new(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        rect: (usize, usize, usize, usize),
+        trial: CompoundModes,
+        skip_mvs: Option<[MotionVector; 2]>,
+    ) -> Result<Option<(u64, [MotionVector; 2], CompoundModes)>> {
+        let Some(InterPrediction::Compound(snapped)) = codable(snap_prediction(
+            self.syntax,
+            leaf,
+            InterPrediction::Compound(trial),
+        ))?
+        else {
+            return Ok(None);
+        };
+        let prediction = InterPrediction::Compound(snapped);
+        let Some(mvs) = codable(self.syntax.inter_mvs(leaf, prediction).map_err(Into::into))?
+        else {
+            return Ok(None);
+        };
+        if skip_mvs == Some(mvs) {
+            return Ok(None);
+        }
+        let Some(satd) = codable(motion.prediction_satd(
+            self.syntax,
+            &[(snapped.refs.0, mvs[0]), (snapped.refs.1, mvs[1])],
+            InterpolationFilter::EightTap,
+            rect,
+        ))?
+        else {
+            return Ok(None);
+        };
+        let mut sink = RateSink::adapting();
+        if codable(
+            self.syntax
+                .price_inter_modes(leaf, prediction, &mut sink)
+                .map_err(Into::into),
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            satd.saturating_add(motion.bits_cost(sink.bits)),
+            mvs,
+            snapped,
+        )))
+    }
+
+    /// Appends `JOINT_NEWMV` trials for `refs` across `0..self.preset.jmvd_scales`,
+    /// refining the coded list's vector over `±1/2` and `±1/4` pel around the
+    /// single-reference vector when a neighbour lowers joint SATD plus exact
+    /// mode and difference rate.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn push_refined_joint_new(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        refs: (usize, usize),
+        mvs: [MotionVector; 2],
+        trials: &mut Vec<CompoundModes>,
+    ) -> Result<()> {
+        let base_trial = CompoundModes {
+            mode: CompoundMode::JointNew,
+            ..probe_compound_modes(refs, mvs)
+        };
+        let Some(bases) = codable(
+            self.syntax
+                .compound_bases(leaf, &base_trial)
+                .map_err(Into::into),
+        )?
+        else {
+            return Ok(());
+        };
+        let coded_list = if bases[0].is_some() {
+            0
+        } else if bases[1].is_some() {
+            1
+        } else {
+            return Ok(());
+        };
+        let rect = leaf_rect(leaf)?;
+        let step = self.syntax.mv_step();
+        let mut scale0: Option<(u64, [MotionVector; 2], CompoundModes)> = None;
+        let mut best_nonzero: Option<(u64, [MotionVector; 2], CompoundModes)> = None;
+        for jmvd_scale_mode in 0..self.preset.jmvd_scales {
+            let initial = CompoundModes {
+                jmvd_scale_mode,
+                ..base_trial
+            };
+            let Some((mut best_cost, mut best_mvs, mut best_trial)) =
+                self.eval_joint_new(leaf, motion, rect, initial, None)?
+            else {
+                continue;
+            };
+            for radius in [FULL_PEL / 2, FULL_PEL / 4] {
+                if radius < step {
+                    continue;
+                }
+                let center = best_mvs[coded_list];
+                for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let mut cand = best_trial;
+                    cand.mvs[coded_list] = MotionVector {
+                        row: center.row.saturating_add(dr * radius),
+                        col: center.col.saturating_add(dc * radius),
+                    };
+                    let Some((cost, cand_mvs, cand_trial)) =
+                        self.eval_joint_new(leaf, motion, rect, cand, Some(best_mvs))?
+                    else {
+                        continue;
+                    };
+                    if cost < best_cost {
+                        (best_cost, best_mvs, best_trial) = (cost, cand_mvs, cand_trial);
+                    }
+                }
+            }
+            if jmvd_scale_mode == 0 {
+                scale0 = Some((best_cost, best_mvs, best_trial));
+            } else if scale0.is_none_or(|(_, mvs0, _)| best_mvs != mvs0)
+                && best_nonzero.is_none_or(|(cost, ..)| best_cost < cost)
+            {
+                best_nonzero = Some((best_cost, best_mvs, best_trial));
+            }
+        }
+        if let Some((cost0, _, trial0)) = scale0 {
+            trials.push(trial0);
+            if let Some((cost_nz, _, trial_nz)) = best_nonzero
+                && cost_nz < cost0
+            {
+                trials.push(trial_nz);
+            }
+        } else if let Some((_, _, trial_nz)) = best_nonzero {
+            trials.push(trial_nz);
+        }
+        Ok(())
+    }
+
+    /// Inserts `trial` with derived vectors `mvs` into `ranked` using exact
+    /// mode and difference rate: on a matching `(mvs, refs)` entry, replaces
+    /// the stored mode when `trial` costs strictly fewer bits; otherwise adds
+    /// it ranked by luma SATD plus mode rate.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rank_compound_rate_aware(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        trial: CompoundModes,
+        mvs: [MotionVector; 2],
+        ranked: &mut Vec<(u64, [MotionVector; 2], CompoundModes)>,
+        ranked_rates: &mut Vec<(u64, Bits)>,
+    ) -> Result<()> {
+        let mut sink = RateSink::adapting();
+        if codable(
+            self.syntax
+                .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)
+                .map_err(Into::into),
+        )?
+        .is_none()
+        {
+            return Ok(());
+        }
+        let bits = sink.bits;
+        let rate_cost = motion.bits_cost(bits);
+        if let Some(pos) = ranked
+            .iter()
+            .position(|(_, seen, other)| *seen == mvs && other.refs == trial.refs)
+        {
+            if self.preset.compound_local_warp
+                && ranked[pos].2.mode == CompoundMode::NewNew
+                && trial.mode != CompoundMode::NewNew
+            {
+                return Ok(());
+            }
+            let (satd, replace) = if self.preset.implicit_mask
+                || self.coder.opfl_refine_type == crate::gop::REFINE_ALL
+            {
+                let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
+                    return Ok(());
+                };
+                let new_cost = satd.saturating_add(rate_cost);
+                (
+                    satd,
+                    new_cost < ranked[pos].0
+                        || (new_cost == ranked[pos].0 && bits < ranked_rates[pos].1),
+                )
+            } else {
+                (ranked_rates[pos].0, bits < ranked_rates[pos].1)
+            };
+            if replace {
+                #[cfg(test)]
+                COMPOUND_DEDUP_REPLACED.set({
+                    let [total, joint] = COMPOUND_DEDUP_REPLACED.get();
+                    let replaced_newnew = ranked[pos].2.mode == CompoundMode::NewNew
+                        && trial.mode == CompoundMode::JointNew;
+                    [total + 1, joint + usize::from(replaced_newnew)]
+                });
+                ranked_rates[pos] = (satd, bits);
+                ranked[pos] = (satd.saturating_add(rate_cost), mvs, trial);
+            }
+            return Ok(());
+        }
+        let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
+            return Ok(());
+        };
+        ranked_rates.push((satd, bits));
+        ranked.push((satd.saturating_add(rate_cost), mvs, trial));
+        Ok(())
     }
 }
 
@@ -528,6 +877,8 @@ pub(crate) fn choose_opfl_refine_type(
     let mut probed = 0u32;
     let mut chosen_pair = None;
     let mut nodes = Vec::new();
+    let mut seeds0 = Vec::new();
+    let mut seeds1 = Vec::new();
     for tile in 0..tile_count(core) {
         cancel.check()?;
         let mut writer = KeyFrameTileWriter::with_start(sequence, core, references, &initial, tile)
@@ -582,8 +933,8 @@ pub(crate) fn choose_opfl_refine_type(
                     };
                     let rect = leaf_rect(&leaf)?;
                     let near = syntax.near_near_mvs(&leaf, pair)?;
-                    let mut seeds0 = Vec::with_capacity(near.len());
-                    let mut seeds1 = Vec::with_capacity(near.len());
+                    seeds0.clear();
+                    seeds1.clear();
                     for &(_, mvs) in &near {
                         seeds0.push(mvs[0]);
                         seeds1.push(mvs[1]);

@@ -107,10 +107,9 @@ pub use blend_mask::{
 };
 pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
-    CDEF_PAIR_SEGMENT_BLOCK_AREA, CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE,
-    CDEF_SEGMENT_BLOCK_AREA, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE, CDEF_UNAVAILABLE,
-    CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment, CdefSampleTaps,
-    CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefTap, CdefUnitFilters,
+    CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,
+    CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment,
+    CdefSampleTaps, CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefTap, CdefUnitFilters,
     cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
     cdef_filter_segment_with, cdef_publish_chroma_pair_with,
@@ -192,7 +191,7 @@ pub use inverse_transform_2d_outer::{
 };
 pub use loop_restoration::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
-    LoopRestorationSourceSample, LoopRestorationSourceSampleValue, loop_restoration_source_sample,
+    LoopRestorationSourceSample, loop_restoration_source_sample,
 };
 pub use optflow::{
     OptflowScratch, derive_optflow_mv_delta_8x8_strided_into_with,
@@ -226,9 +225,8 @@ pub use secondary_transform::{
 pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
     BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, InterpolationFilter,
-    REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, ReferencePlaneView, SUBPEL_FILTERS,
-    SubpelPredictParams, UnscaledPut, WindowSample, bilinear_blend_rows,
-    blend_compound_average_weighted, blend_compound_average_weighted_sample,
+    REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, ReferencePlaneView, SubpelPredictParams, UnscaledPut,
+    WindowSample, bilinear_blend_rows, blend_compound_average_weighted_sample,
     refinemv_area_sad_u8_with, refinemv_search_windows_with, subpel_compound_block_with,
     subpel_compound_cells_with, subpel_predict_12x12_bilinear_overlap_into_with,
     subpel_predict_bilinear_u8_with,

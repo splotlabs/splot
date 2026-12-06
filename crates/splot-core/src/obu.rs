@@ -496,6 +496,9 @@ pub(crate) fn parse_trailing_bits_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     nb_bits: u64,
 ) -> Result<()> {
+    if sr.observer_mut().is_noop() && sr.reader_mut().try_consume_valid_trailing_bits(nb_bits) {
+        return Ok(());
+    }
     sr.in_struct("trailing_bits", Some("5.2.3"), |sr| {
         if nb_bits == 0 {
             let err = Error::InvalidTrailingBits {
@@ -549,8 +552,43 @@ pub(crate) fn parse_trailing_bits_with_reader<O: SyntaxObserver>(
 /// Returns [`Error::UnexpectedEof`] if the header (including the extension byte,
 /// when signalled) does not fit in `obu_bytes`.
 pub fn read_obu_header_from_slice(obu_bytes: &[u8], start: ByteOffset) -> Result<ObuHeader> {
-    let mut noop = NoopObserver;
-    read_obu_header_from_slice_impl(obu_bytes, start, &mut noop)
+    let Some(&b0) = obu_bytes.first() else {
+        return Err(Error::UnexpectedEof {
+            offset: start,
+            needed: 1,
+        });
+    };
+    let has_header_extension = (b0 & 0x80) != 0;
+    let obu_type = ObuType::from_raw((b0 >> 2) & 0x1f);
+    let temporal_layer_id = TemporalLayerId::from_bits(b0 & 0x03);
+    let (embedded_layer_id, extended_layer_id, header_size_bytes) = if has_header_extension {
+        let Some(&b1) = obu_bytes.get(1) else {
+            return Err(Error::UnexpectedEof {
+                offset: start.saturating_add(1),
+                needed: 1,
+            });
+        };
+        (
+            EmbeddedLayerId::from_bits(b1 >> 5),
+            ExtendedLayerId::from_bits(b1 & 0x1f),
+            2,
+        )
+    } else {
+        let extended = if obu_type.requires_global_xlayer() {
+            GLOBAL_XLAYER_ID
+        } else {
+            ExtendedLayerId::from_bits(0)
+        };
+        (EmbeddedLayerId::from_bits(0), extended, 1)
+    };
+    Ok(ObuHeader {
+        has_header_extension,
+        obu_type,
+        temporal_layer_id,
+        embedded_layer_id,
+        extended_layer_id,
+        header_size_bytes,
+    })
 }
 
 /// Parses an AV2 OBU header from `obu_bytes` (AV2 v1.0.0 § 5.2.2) while

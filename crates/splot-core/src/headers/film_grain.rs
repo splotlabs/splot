@@ -190,7 +190,7 @@ pub(crate) fn parse_film_grain_with_reader<O: SyntaxObserver>(
         let monochrome = chroma_idc == CHROMA_FORMAT_400;
         let (sub_x, sub_y) = chroma_subsampling(chroma_idc);
 
-        let mut models = Vec::new();
+        let mut models = Vec::with_capacity(update_flags.count_ones() as usize);
         for slot in 0..MAX_FILM_GRAIN {
             if update_flags & (1 << slot) == 0 {
                 continue;

@@ -12,7 +12,7 @@ use splot_core::symbol::SymbolDecoder;
 use super::super::cdf::block_read::{read_row, row_at};
 use super::super::cdf::coeff_context::dc_sign_ctx;
 use super::super::cdf::{TileCdfSelector, TileCdfSubset};
-use super::scan_walk::CoeffScanEntry;
+use super::CoeffScanEntry;
 use splot_recon::TransformClass;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

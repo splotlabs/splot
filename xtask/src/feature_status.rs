@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::util::is_valid_feature_id;
+use crate::util::{is_valid_feature_id, load_toml, md_escape};
 
 /// Repo-relative path of the canonical matrix.
 const MATRIX_PATH: &str = "docs/IMPLEMENTATION-MATRIX.toml";
@@ -311,16 +311,14 @@ impl Proof {
 }
 
 /// Parses a matrix from TOML text.
+#[cfg(test)]
 fn parse_matrix(text: &str) -> Result<Matrix> {
     toml::from_str::<Matrix>(text).context("failed to parse the implementation matrix")
 }
 
 /// Loads the matrix from `<root>/docs/IMPLEMENTATION-MATRIX.toml`.
 fn load_matrix(root: &Path) -> Result<Matrix> {
-    let path = root.join(MATRIX_PATH);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    parse_matrix(&text)
+    load_toml(&root.join(MATRIX_PATH))
 }
 
 /// Returns the features matching the optional `category`/`kind` filters.
@@ -467,11 +465,6 @@ fn render_json(matrix: &Matrix, features: &[&Feature]) -> Result<String> {
     let mut json = serde_json::to_string_pretty(&out).context("failed to serialize matrix JSON")?;
     json.push('\n');
     Ok(json)
-}
-
-/// Escapes a cell for a markdown table.
-fn md_escape(cell: &str) -> String {
-    cell.replace('|', "\\|")
 }
 
 /// Renders the deterministic feature-status markdown table.

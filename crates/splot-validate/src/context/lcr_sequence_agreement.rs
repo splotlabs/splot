@@ -39,7 +39,7 @@ impl ValidatorContext {
         };
 
         if let Some((curr, reference)) =
-            mlayer_closure_violation(maps.mlayer_map, &general.mlayer_dependency_map)
+            mlayer_closure_violation(maps.mlayer_map, general.mlayer_dependency_map)
         {
             let key = DependencyFindingKey::Lcr {
                 xlayer,

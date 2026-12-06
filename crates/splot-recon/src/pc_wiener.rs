@@ -1607,7 +1607,7 @@ pub fn pc_wiener_subclass_table(
 /// block geometry or table indices, too-small buffers, source lookup failures,
 /// and source samples outside the active bit-depth range. Output is fail-atomic.
 #[inline]
-pub fn pc_wiener_filter_block<T, F>(
+pub(crate) fn pc_wiener_filter_block<T, F>(
     output: &mut [T],
     params: &PcWienerFilter<'_>,
     mut source_sample: F,

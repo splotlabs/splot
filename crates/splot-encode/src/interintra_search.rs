@@ -28,10 +28,10 @@ impl TrialCoder<'_, '_> {
         leaf: &LeafBlock,
         motion: &MotionSearch,
         base: InterModes,
-    ) -> Result<Vec<InterModes>> {
+    ) -> Result<[Option<InterModes>; 2]> {
         let (reads, reads_wedge) = self.syntax.interintra_reads(leaf)?;
         if !reads {
-            return Ok(Vec::new());
+            return Ok([None, None]);
         }
         let with = |mode, wedge| InterModes {
             interintra: Some(InterIntra { mode, wedge }),
@@ -39,9 +39,9 @@ impl TrialCoder<'_, '_> {
         };
         let smooth = (0..INTERINTRA_MODES).map(|mode| with(mode, None));
         let Some(best) = self.cheapest_variant(leaf, motion, smooth)? else {
-            return Ok(Vec::new());
+            return Ok([None, None]);
         };
-        let mut out = vec![best];
+        let mut out = [Some(best), None];
         let mode = best.interintra.map_or(0, |ii| ii.mode);
         if self.preset.interintra_search == 0 || !reads_wedge {
             return Ok(out);
@@ -50,7 +50,7 @@ impl TrialCoder<'_, '_> {
         if let Some(wedge) = self.cheapest_variant(leaf, motion, wedges)? {
             let index = wedge.interintra.and_then(|ii| ii.wedge);
             let modes = (0..INTERINTRA_MODES).map(|mode| with(mode, index));
-            out.extend(self.cheapest_variant(leaf, motion, modes)?);
+            out[1] = self.cheapest_variant(leaf, motion, modes)?;
         }
         Ok(out)
     }
@@ -66,9 +66,9 @@ impl TrialCoder<'_, '_> {
         leaf: &LeafBlock,
         motion: &MotionSearch,
         base: InterModes,
-    ) -> Result<Vec<InterModes>> {
+    ) -> Result<[Option<InterModes>; 2]> {
         if !codable(self.syntax.bawp_reads(leaf, base).map_err(Into::into))?.unwrap_or(false) {
-            return Ok(Vec::new());
+            return Ok([None, None]);
         }
         let variants = [None, Some(true), Some(false)].map(|explicit_scale| InterModes {
             bawp: Some(Bawp {
@@ -78,13 +78,13 @@ impl TrialCoder<'_, '_> {
             ..base
         });
         let Some(best) = self.cheapest_variant(leaf, motion, variants)? else {
-            return Ok(Vec::new());
+            return Ok([None, None]);
         };
-        let mut out = vec![best];
+        let mut out = [Some(best), None];
         if let (true, Some(bawp)) = (self.preset.bawp_search > 0, best.bawp)
             && bawp.chroma
         {
-            out.push(InterModes {
+            out[1] = Some(InterModes {
                 bawp: Some(Bawp {
                     chroma: false,
                     ..bawp
@@ -104,7 +104,7 @@ impl TrialCoder<'_, '_> {
         leaf: &LeafBlock,
         motion: &MotionSearch,
         base: WarpModes,
-    ) -> Result<Vec<InterPrediction>> {
+    ) -> Result<[Option<InterPrediction>; 2]> {
         let with = |mode, wedge| {
             InterPrediction::Warp(WarpModes {
                 interintra: Some(InterIntra { mode, wedge }),
@@ -113,9 +113,9 @@ impl TrialCoder<'_, '_> {
         };
         let smooth = (0..INTERINTRA_MODES).map(|mode| with(mode, None));
         let Some(best) = self.cheapest(leaf, motion, smooth)? else {
-            return Ok(Vec::new());
+            return Ok([None, None]);
         };
-        let mut out = vec![best];
+        let mut out = [Some(best), None];
         if let (
             2,
             InterPrediction::Warp(WarpModes {
@@ -125,7 +125,7 @@ impl TrialCoder<'_, '_> {
         ) = (self.preset.warp_interintra, best)
         {
             let wedges = (0..WEDGE_TYPES).map(|index| with(ii.mode, Some(index)));
-            out.extend(self.cheapest(leaf, motion, wedges)?);
+            out[1] = self.cheapest(leaf, motion, wedges)?;
         }
         Ok(out)
     }

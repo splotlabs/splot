@@ -11,15 +11,19 @@ const CURRENT_FRAME_INTRA_EDGE_CAPACITY: usize = 64;
 /// Owned edge samples read from a current-frame workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentFrameIntraEdges<T: ReconSample> {
-    left: Option<([T; CURRENT_FRAME_INTRA_EDGE_CAPACITY], usize)>,
-    above: Option<([T; CURRENT_FRAME_INTRA_EDGE_CAPACITY], usize)>,
+    left: [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+    left_len: usize,
+    above: [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+    above_len: usize,
 }
 
 impl<T: ReconSample> Default for CurrentFrameIntraEdges<T> {
     fn default() -> Self {
         Self {
-            left: None,
-            above: None,
+            left: [T::default(); CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+            left_len: 0,
+            above: [T::default(); CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+            above_len: 0,
         }
     }
 }
@@ -27,12 +31,12 @@ impl<T: ReconSample> Default for CurrentFrameIntraEdges<T> {
 impl<T: ReconSample> CurrentFrameIntraEdges<T> {
     /// Returns left edge samples when they were inside workspace storage.
     pub fn left_samples(&self) -> Option<&[T]> {
-        self.left.as_ref().map(|(samples, len)| &samples[..*len])
+        (self.left_len != 0).then(|| &self.left[..self.left_len])
     }
 
     /// Returns above edge samples when they were inside workspace storage.
     pub fn above_samples(&self) -> Option<&[T]> {
-        self.above.as_ref().map(|(samples, len)| &samples[..*len])
+        (self.above_len != 0).then(|| &self.above[..self.above_len])
     }
 
     /// Borrows the owned edges as DC prediction inputs.
@@ -49,11 +53,23 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         nominal: PlaneRect,
         edges: &mut CurrentFrameIntraEdges<T>,
     ) -> Result<()> {
-        edges.left = None;
-        edges.above = None;
+        edges.left_len = 0;
+        edges.above_len = 0;
         let rect = self.clamp_rect_to_storage(nominal)?;
-        self.dc_edge_samples(nominal, rect, IntraDcEdge::Left, &mut edges.left)?;
-        self.dc_edge_samples(nominal, rect, IntraDcEdge::Above, &mut edges.above)
+        self.dc_edge_samples(
+            nominal,
+            rect,
+            IntraDcEdge::Left,
+            &mut edges.left,
+            &mut edges.left_len,
+        )?;
+        self.dc_edge_samples(
+            nominal,
+            rect,
+            IntraDcEdge::Above,
+            &mut edges.above,
+            &mut edges.above_len,
+        )
     }
 
     fn dc_edge_samples(
@@ -61,7 +77,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         nominal: PlaneRect,
         rect: PlaneRect,
         edge: IntraDcEdge,
-        slot: &mut Option<([T; CURRENT_FRAME_INTRA_EDGE_CAPACITY], usize)>,
+        samples: &mut [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+        out_len: &mut usize,
     ) -> Result<()> {
         if !dc_edge_available(nominal, edge) {
             return Ok(());
@@ -74,10 +91,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             });
         }
 
-        let (samples, _) = slot.insert((
-            [T::default(); CURRENT_FRAME_INTRA_EDGE_CAPACITY],
-            nominal_len,
-        ));
         let actual_len = match edge {
             IntraDcEdge::Left => {
                 let column = self.left_column_start(rect)?;
@@ -98,6 +111,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             let last = samples[actual_len - 1];
             samples[actual_len..nominal_len].fill(last);
         }
+        *out_len = nominal_len;
         Ok(())
     }
 

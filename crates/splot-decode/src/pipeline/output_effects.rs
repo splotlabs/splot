@@ -3,7 +3,6 @@
 
 //! High-level output state consumed by one selected-layer decode.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use splot_core::annexb::ObuEnvelope;
@@ -199,7 +198,7 @@ pub(crate) struct OutputEffectState {
     global_lcr_xlayers: [Option<u32>; 8],
     brt_count: BrtCount,
     second_brt_offset: Option<ByteOffset>,
-    ops_counts: BTreeMap<(ExtendedLayerId, u8), u8>,
+    ops_counts: [[u8; 16]; 32],
     metadata: Vec<ActiveMetadata>,
     tu_index: u64,
 }
@@ -226,7 +225,7 @@ impl OutputEffectState {
             global_lcr_xlayers: [None; 8],
             brt_count: BrtCount::None,
             second_brt_offset: None,
-            ops_counts: BTreeMap::new(),
+            ops_counts: [[0; 16]; 32],
             metadata: Vec::new(),
             tu_index: 0,
         }
@@ -248,18 +247,21 @@ impl OutputEffectState {
     }
 
     pub(crate) fn apply_ops_record(&mut self, ops: &OperatingPointSet) {
-        if ops.reset_flag {
-            self.ops_counts
-                .retain(|(xlayer, _), _| *xlayer != ops.xlayer_id);
+        if ops.reset_flag
+            && let Some(row) = self.ops_counts.get_mut(usize::from(ops.xlayer_id.get()))
+        {
+            *row = [0; 16];
         }
         self.apply_ops_entry(ops.xlayer_id, ops.ops_id, ops.ops_cnt);
     }
 
     pub(crate) fn apply_ops_entry(&mut self, xlayer: ExtendedLayerId, ops_id: u8, ops_cnt: u8) {
-        if ops_cnt == 0 {
-            self.ops_counts.remove(&(xlayer, ops_id));
-        } else {
-            self.ops_counts.insert((xlayer, ops_id), ops_cnt);
+        if let Some(slot) = self
+            .ops_counts
+            .get_mut(usize::from(xlayer.get()))
+            .and_then(|row| row.get_mut(usize::from(ops_id)))
+        {
+            *slot = ops_cnt;
         }
     }
 
@@ -757,11 +759,16 @@ impl OutputEffectState {
         )
         .map_err(|error| malformed_obu_payload(envelope, "5.12", error))?;
         if let Some((ops_id, ops_count)) = brt.ops_reference() {
-            let available = self
-                .ops_counts
-                .get(&(envelope.header.extended_layer_id, ops_id))
-                .or_else(|| self.ops_counts.get(&(GLOBAL_XLAYER_ID, ops_id)));
-            if available.copied() != Some(ops_count) {
+            let lookup = |xlayer: ExtendedLayerId| {
+                self.ops_counts
+                    .get(usize::from(xlayer.get()))
+                    .and_then(|row| row.get(usize::from(ops_id)))
+                    .copied()
+                    .filter(|&count| count != 0)
+            };
+            let available =
+                lookup(envelope.header.extended_layer_id).or_else(|| lookup(GLOBAL_XLAYER_ID));
+            if available != Some(ops_count) {
                 return Err(unsupported_feature_at(
                     "buffer_removal_timing_ops_unavailable",
                     envelope.offset,

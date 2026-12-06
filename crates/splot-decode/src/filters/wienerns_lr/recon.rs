@@ -2060,7 +2060,6 @@ fn mi_extent(log2_width: u32, log2_height: u32) -> (usize, usize) {
 
 mod final_filters;
 pub(crate) use final_filters::clipped_lr_source_block;
-pub(crate) mod full_recon;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]

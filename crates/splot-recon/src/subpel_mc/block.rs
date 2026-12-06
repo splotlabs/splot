@@ -300,16 +300,7 @@ macro_rules! retained {
     ($ty:ty, $slot:ident, $lanes:ident, $n:literal) => {
         impl Sample for $ty {
             fn with_storage<R>(slot: usize, len: usize, f: impl FnOnce(&mut [Self]) -> R) -> R {
-                $slot.with(|slots| {
-                    let slot = &slots[slot & 1];
-                    let mut storage = slot.take();
-                    if storage.len() < len {
-                        storage.resize(len, 0);
-                    }
-                    let result = f(&mut storage[..len]);
-                    slot.set(storage);
-                    result
-                })
+                $slot.with(|slots| super::with_scratch_slot(&slots[slot & 1], len, f))
             }
 
             #[inline(always)]

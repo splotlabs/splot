@@ -9,7 +9,7 @@
 //! in-band availability automatically; external availability must be declared
 //! explicitly by the caller, so the default assumes none.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use splot_core::headers::operating_point_set::OperatingPointSet;
 use splot_core::headers::sequence::{MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId};
@@ -31,10 +31,10 @@ use crate::Diagnostic;
 /// see [`ExternalHlsMode::Provided`] for the suppression policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternalHlsSet {
-    sequence_header_ids: BTreeSet<u32>,
-    /// `(obu_xlayer_id, ops_id)` of operating point sets declared available externally
-    /// (AV2 § 7.3.8.5).
-    operating_point_sets: BTreeSet<(u8, u8)>,
+    sequence_header_ids: u16,
+    /// Bitmask of `ops_id` (`0..16`) per `obu_xlayer_id` (`0..32`) declared available
+    /// externally (AV2 § 7.3.8.5).
+    operating_point_sets: [u16; 32],
 }
 
 impl ExternalHlsSet {
@@ -54,7 +54,7 @@ impl ExternalHlsSet {
     #[must_use]
     pub fn with_sequence_header_id(mut self, seq_header_id: u32) -> Self {
         if seq_header_id < MAX_SEQ_NUM {
-            self.sequence_header_ids.insert(seq_header_id);
+            self.sequence_header_ids |= 1u16 << seq_header_id;
         }
         self
     }
@@ -62,7 +62,7 @@ impl ExternalHlsSet {
     /// Returns `true` if a sequence header with `seq_header_id` was declared.
     #[must_use]
     pub(crate) fn has_sequence_header(&self, seq_header_id: u32) -> bool {
-        self.sequence_header_ids.contains(&seq_header_id)
+        seq_header_id < MAX_SEQ_NUM && (self.sequence_header_ids & (1u16 << seq_header_id)) != 0
     }
 
     /// Returns `true` if any sequence header at all was declared externally. Used to
@@ -70,7 +70,7 @@ impl ExternalHlsSet {
     /// for an extended layer (AV2 § 7.3.8.1).
     #[must_use]
     pub(crate) fn declares_any_sequence_header(&self) -> bool {
-        !self.sequence_header_ids.is_empty()
+        self.sequence_header_ids != 0
     }
 
     /// Declares that an operating point set with `ops_id` for `obu_xlayer_id` is
@@ -81,7 +81,7 @@ impl ExternalHlsSet {
     #[must_use]
     pub fn with_operating_point_set(mut self, obu_xlayer_id: u8, ops_id: u8) -> Self {
         if obu_xlayer_id <= 31 && ops_id <= 15 {
-            self.operating_point_sets.insert((obu_xlayer_id, ops_id));
+            self.operating_point_sets[usize::from(obu_xlayer_id)] |= 1u16 << ops_id;
         }
         self
     }
@@ -90,7 +90,9 @@ impl ExternalHlsSet {
     /// declared available externally (AV2 § 7.3.8.5).
     #[must_use]
     pub(crate) fn has_operating_point_set(&self, obu_xlayer_id: u8, ops_id: u8) -> bool {
-        self.operating_point_sets.contains(&(obu_xlayer_id, ops_id))
+        obu_xlayer_id <= 31
+            && ops_id <= 15
+            && (self.operating_point_sets[usize::from(obu_xlayer_id)] & (1u16 << ops_id)) != 0
     }
 }
 

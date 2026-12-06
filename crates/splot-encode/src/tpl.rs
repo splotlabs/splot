@@ -172,7 +172,8 @@ pub(crate) fn analyze(
     });
     nodes
         .iter()
-        .map(|node| {
+        .enumerate()
+        .map(|(node_idx, node)| {
             let intra: u64 = node.intra.iter().map(|&c| u64::from(c)).sum();
             let floored = |costs: &[u32]| -> u64 {
                 costs
@@ -180,9 +181,7 @@ pub(crate) fn analyze(
                     .map(|&c| u64::from(c.max(MIN_BLOCK_COMPLEXITY)))
                     .sum()
             };
-            let gained: u64 = received
-                .get(&node.frame.display_index)
-                .map_or(0, |values| values.iter().sum());
+            let gained: u64 = received[node_idx].iter().sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 =
                 u64::from(log2_q8(u32::try_from(importance_q8).unwrap_or(u32::MAX))) - (8 << 8);
@@ -199,7 +198,7 @@ pub(crate) fn analyze(
                 qindex_offset: offset as i16,
                 block_costs: block_received
                     .as_ref()
-                    .and_then(|received| received.get(&node.frame.display_index))
+                    .and_then(|received| received.get(node_idx))
                     .map_or_else(Vec::new, |received| {
                         let floored = node.intra.iter().map(|&c| c.max(MIN_BLOCK_COMPLEXITY));
                         floored.zip(received.iter().copied()).collect()
@@ -220,25 +219,31 @@ fn layer_qindex_offset(decrease: i32, layer: u8) -> i32 {
 /// The amount each block of `nodes` receives from the later nodes that
 /// predict from it, walking them backwards, with `noise` added to every
 /// inter cost.
-fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> BTreeMap<u64, Vec<u64>> {
+fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Vec<u64>> {
     let blocks = cols * rows;
-    let mut received: BTreeMap<u64, Vec<u64>> = nodes
+    let mut by_display: Vec<(u64, usize)> = nodes
         .iter()
-        .map(|node| (node.frame.display_index, vec![0; blocks]))
+        .enumerate()
+        .map(|(slot, node)| (node.frame.display_index, slot))
         .collect();
+    by_display.sort_unstable_by_key(|&(display, _)| display);
+    let mut received = vec![vec![0u64; blocks]; nodes.len()];
     let mut amounts = vec![0; blocks];
-    for node in nodes.iter().rev() {
-        let own = received
-            .get(&node.frame.display_index)
-            .cloned()
-            .unwrap_or_else(|| vec![0; blocks]);
-        crate::kernels::tpl::propagate(&node.intra, &node.best, &own, noise, &mut amounts);
+    for (slot, node) in nodes.iter().enumerate().rev() {
+        crate::kernels::tpl::propagate(
+            &node.intra,
+            &node.best,
+            &received[slot],
+            noise,
+            &mut amounts,
+        );
         for (index, sources) in node.source.iter().enumerate() {
             let count = sources.iter().flatten().count() as u64;
             for &(reference, mv) in sources.iter().flatten() {
-                let Some(target) = received.get_mut(&reference) else {
+                let Ok(found) = by_display.binary_search_by_key(&reference, |&(d, _)| d) else {
                     continue;
                 };
+                let target = &mut received[by_display[found].1];
                 let (col, row) = ((index % cols) as i32, (index / cols) as i32);
                 spread(target, (cols, rows), (col, row), mv, amounts[index] / count);
             }
@@ -347,6 +352,9 @@ pub(crate) fn ssim_lambda_log2(
     strength: u8,
 ) -> Vec<i32> {
     const ZERO: [u16; SSIM_BLOCK * SSIM_BLOCK] = [0; SSIM_BLOCK * SSIM_BLOCK];
+    if strength == 0 {
+        return vec![0; sb_cols * sb_rows];
+    }
     let Ok(dims) = BlockDims::new(SSIM_BLOCK, SSIM_BLOCK) else {
         return vec![0; sb_cols * sb_rows];
     };
@@ -373,11 +381,10 @@ pub(crate) fn ssim_lambda_log2(
     (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            let blocks: Vec<i64> = (row..(row + per_sb).min(rows))
+            let sum: i64 = (row..(row + per_sb).min(rows))
                 .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c))
-                .map(|i| logs[i])
-                .collect();
-            let sum: i64 = blocks.iter().map(|&l| l - mean).sum();
+                .map(|i| logs[i] - mean)
+                .sum();
             (sum / (per_sb * per_sb) as i64 * i64::from(strength) / 100) as i32
         })
         .collect()

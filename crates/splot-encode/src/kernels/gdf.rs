@@ -75,10 +75,12 @@ pub(crate) fn scale_sse_simd(
 ) {
     let len = lr.len().min(err.len()).min(src.len());
     let rows = (&lr[..len], &err[..len], &src[..len]);
-    dispatch!(Level::baseline(), simd => scale_sse_kernel(simd, rows, (shift, max), sums));
-    if !len.is_multiple_of(LANES) {
-        dispatch!(Level::baseline(), simd => scale_sse_last(simd, rows, (shift, max), sums));
-    }
+    dispatch!(Level::baseline(), simd => {
+        scale_sse_kernel(simd, rows, (shift, max), sums);
+        if !len.is_multiple_of(LANES) {
+            scale_sse_last(simd, rows, (shift, max), sums);
+        }
+    });
 }
 
 /// The whole groups of [`scale_sse_simd`].

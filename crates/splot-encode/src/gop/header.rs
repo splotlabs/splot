@@ -19,7 +19,7 @@ use splot_core::types::{ExtendedLayerId, TemporalLayerId};
 use splot_decode::encoder_syntax::EncoderReferences;
 
 use crate::config::{Config, TileLayout};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, coding};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rate_control::FrameType;
 
@@ -706,8 +706,5 @@ fn ras_params(refs: &EncoderReferences, ref_slots: u32) -> Result<SwitchFramePar
 }
 
 fn header_error<E: std::error::Error + Send + Sync + 'static>(source: E) -> Error {
-    Error::Coding {
-        stage: "frame header",
-        source: Box::new(source),
-    }
+    coding("frame header")(source)
 }

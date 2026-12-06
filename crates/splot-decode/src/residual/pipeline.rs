@@ -9,7 +9,6 @@ use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode
 use crate::tile::block_context::{BlockRect, FrameTileCtx, TxShape};
 
 mod chroma_pair;
-mod deblock_recorder;
 mod palette;
 pub(crate) use palette::palette_color_index_context;
 mod plan;
@@ -21,7 +20,6 @@ mod transform_units;
 use crate::bitstream::tile_payload::{
     GeneralIntraResidualError, LumaTransformTypeContext, PositionedLumaCoeffBlock,
 };
-pub(crate) use deblock_recorder::DeblockRecorder;
 #[cfg(test)]
 use plan::MAX_RESIDUAL_PLANES;
 pub(crate) use plan::ResidualPlanInput;
@@ -182,6 +180,81 @@ enum ResidualReconstructionPlan {
     Rect {
         use_tcq: bool,
     },
+}
+
+/// Deblock metadata recorder for residual reconstruction.
+pub(crate) struct DeblockRecorder<'a> {
+    pub(crate) needs: crate::filters::wienerns_lr::FilterRecordNeeds,
+    pub(crate) blocks: &'a mut Vec<crate::filters::deblock::DeblockBlock>,
+    pub(crate) chroma_blocks: &'a mut crate::filters::deblock::ChromaDeblockRecords,
+    pub(crate) tx_skip_records:
+        &'a mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
+    pub(crate) block_r: usize,
+    pub(crate) block_c: usize,
+    pub(crate) chroma_subsampling: (u32, u32),
+    pub(crate) qindex: u16,
+    pub(crate) lossless: bool,
+}
+
+impl DeblockRecorder<'_> {
+    /// Records a chroma transform unit once for both planes: from its U
+    /// unit, as V's has the same geometry ([`ChromaDeblockRecords`]).
+    ///
+    /// [`ChromaDeblockRecords`]: crate::filters::deblock::ChromaDeblockRecords
+    pub(crate) fn record_chroma_unit(
+        &mut self,
+        plane_id: PlaneId,
+        x: usize,
+        y: usize,
+        tx_size: usize,
+    ) {
+        if !self.needs.deblock || plane_id != PlaneId::U {
+            return;
+        }
+        if let Some(record) = crate::filters::wienerns_lr::chroma_transform_deblock_block(
+            x,
+            y,
+            tx_size,
+            None,
+            self.chroma_subsampling,
+            self.qindex,
+            self.lossless,
+        ) {
+            self.chroma_blocks.push(record);
+        }
+    }
+
+    pub(crate) fn record_luma_unit(
+        &mut self,
+        r: usize,
+        c: usize,
+        n4w: usize,
+        n4h: usize,
+        luma_tx: usize,
+        eob: usize,
+    ) {
+        if !self.needs.any() {
+            return;
+        }
+        let luma = crate::filters::deblock::DeblockBlock {
+            r: r as u16,
+            c: c as u16,
+            n4w: n4w as u8,
+            n4h: n4h as u8,
+            tx: luma_tx as u8,
+            skip: false,
+            lossless: self.lossless,
+            qindex: self.qindex,
+            prediction: crate::filters::deblock::DeblockPredictionUnit::new(
+                self.block_r,
+                self.block_c,
+                luma_tx,
+            ),
+            sub_pu_size: None,
+        };
+        self.needs
+            .record_luma(self.blocks, self.tx_skip_records, luma, eob);
+    }
 }
 
 #[cfg(test)]

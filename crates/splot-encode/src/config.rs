@@ -6,6 +6,7 @@
 pub mod options;
 
 use core::num::NonZeroU32;
+use std::collections::BTreeMap;
 
 use splot_core::headers::sequence::{ChromaFormatIdc, CroppingWindow, LevelIdx, ProfileIdc, Tier};
 use splot_parallel::ThreadCount;
@@ -13,11 +14,74 @@ use splot_recon::{BitDepth, PixelFormat, PlaneSize};
 
 use crate::content::{ContentDescription, FrameMetadata, KeyFrameMetadata};
 use crate::error::{Error, Result};
-use crate::preset::{Preset, PresetParams};
+use crate::intra_frame::check_frame_setup;
+use crate::preset::{Preset, PresetContext, PresetField, PresetParams, ResolutionClass};
 use crate::rate_control::{Crf, check_bitrate, check_cbr, max_qindex};
 
-mod resolution;
-pub use resolution::{PresetOrigin, ResolvedConfig, ResolvedPreset};
+/// The source of a resolved preset value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PresetOrigin {
+    /// The selected speed preset supplies the value.
+    Preset,
+    /// The screen-content row supplies a value that differs from the speed preset.
+    ScreenContent,
+    /// The tune supplies the value.
+    Tune,
+    /// Fast decode supplies the value.
+    FastDecode,
+    /// An explicit override supplies the value.
+    Explicit,
+    /// Lossless coding forces the value.
+    Lossless,
+}
+
+/// A resolved preset row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResolvedPreset {
+    /// The resolved preset values.
+    pub params: PresetParams,
+    base: &'static PresetParams,
+    screen_base: Option<&'static PresetParams>,
+    overrides: BTreeMap<&'static str, PresetOrigin>,
+}
+
+impl ResolvedPreset {
+    /// Returns the source of the field value in this context.
+    #[must_use]
+    pub fn origin(&self, field: &PresetField, context: PresetContext) -> PresetOrigin {
+        if let Some(&origin) = self.overrides.get(field.name) {
+            origin
+        } else if self
+            .screen_base
+            .is_some_and(|screen| field.value(screen, context) != field.value(self.base, context))
+        {
+            PresetOrigin::ScreenContent
+        } else {
+            PresetOrigin::Preset
+        }
+    }
+}
+
+/// Effective configuration before the encoder receives frame samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResolvedConfig {
+    /// The frame width in luma samples after resize.
+    pub coded_width: u32,
+    /// The frame height in luma samples after resize.
+    pub coded_height: u32,
+    /// The resolution class of the coded frame.
+    pub resolution: ResolutionClass,
+    /// The preset row the encoder uses before it checks the first frame.
+    pub normal: ResolvedPreset,
+    /// The preset row the frame coder can select when it detects screen content.
+    ///
+    /// This field is empty when screen detection is off. The first frame determines
+    /// whether the frame coder selects this row. Sequence setup, lookahead and GOP planning use the normal row.
+    pub screen: Option<ResolvedPreset>,
+}
 
 /// Largest frame dimension AV2 can signal: `max_frame_width_minus_1` has at most
 /// 16 bits (§ 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md`).
@@ -494,7 +558,7 @@ impl Config {
 
     pub(crate) fn validated_presets(
         &self,
-        record: impl FnMut(&str, PresetOrigin),
+        record: impl FnMut(&'static str, PresetOrigin),
     ) -> Result<[PresetParams; 2]> {
         if self.denoise_noise_level > Self::MAX_DENOISE_NOISE_LEVEL {
             return Err(Error::InvalidDenoiseNoiseLevel {
@@ -1007,31 +1071,64 @@ impl Config {
     fn apply_preset(
         &self,
         row: &PresetParams,
-        mut record: impl FnMut(&str, PresetOrigin),
+        mut record: impl FnMut(&'static str, PresetOrigin),
     ) -> Result<PresetParams> {
         let mut row = *row;
         for (name, value) in self.tune.overrides() {
-            row.set(name, value)?;
-            record(name, PresetOrigin::Tune);
+            record(row.set_field(name, value)?, PresetOrigin::Tune);
         }
         if self.fast_decode {
             for (name, value) in Self::FAST_DECODE {
-                row.set(name, value)?;
-                record(name, PresetOrigin::FastDecode);
+                record(row.set_field(name, value)?, PresetOrigin::FastDecode);
             }
         }
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
             }
-            row.set(name, value)?;
-            record(name, PresetOrigin::Explicit);
+            record(row.set_field(name, value)?, PresetOrigin::Explicit);
         }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));
         }
         row.validate()?;
         Ok(row)
+    }
+
+    /// Validates the configuration and resolves both possible preset rows.
+    ///
+    /// Frame kind, coefficient level and content detection depend on the encode.
+    /// Each row contains values for all preset contexts.
+    ///
+    /// # Errors
+    /// Returns the same configuration errors as [`Self::validate`].
+    /// Returns a tile layout or coding error if the encoder cannot set up the coded frame.
+    pub fn resolve(&self) -> Result<ResolvedConfig> {
+        let mut overrides = BTreeMap::new();
+        let [normal, screen] = self.validated_presets(|key, origin| {
+            overrides.insert(key, origin);
+        })?;
+        let resized = self.resized();
+        let coded = resized.as_ref().unwrap_or(self);
+        check_frame_setup(coded, &normal)?;
+        let base = self.preset.params();
+        Ok(ResolvedConfig {
+            coded_width: coded.width,
+            coded_height: coded.height,
+            resolution: ResolutionClass::of(coded.width, coded.height),
+            screen: normal.screen_detect.then(|| ResolvedPreset {
+                params: screen,
+                base,
+                screen_base: Some(self.preset.screen_params()),
+                overrides: overrides.clone(),
+            }),
+            normal: ResolvedPreset {
+                params: normal,
+                base,
+                screen_base: None,
+                overrides,
+            },
+        })
     }
 
     /// Whether every frame is coded lossless: `ConstantQp` at `qp` 0.

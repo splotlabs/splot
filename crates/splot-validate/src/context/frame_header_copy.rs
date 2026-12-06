@@ -137,56 +137,67 @@ impl ValidatorContext {
     pub(super) fn observe_frame_header_copy(
         &mut self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
         boundary: Option<FrameBoundary>,
         report: &mut ValidationReport,
     ) {
         let Some(boundary) = boundary else {
             return;
         };
-        let key = (
-            obu.header.extended_layer_id,
-            obu.header.embedded_layer_id,
-            obu.header.temporal_layer_id,
-        );
+        let xlayer = obu.header.extended_layer_id;
+        let x = usize::from(xlayer.get());
+        let m = usize::from(obu.header.embedded_layer_id.get());
+        let t = usize::from(obu.header.temporal_layer_id.get());
 
         let is_tile_group = obu.header.obu_type.is_tile_group();
         match boundary {
             FrameBoundary::OpensNewUnit => {
-                self.frame_header_copy_record.remove(&key);
-                if is_tile_group
-                    && let Some(recorded) = self.record_first_frame_header(obu, first_picture_in_tu)
+                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut() {
+                    layer[m][t] = None;
+                }
+                if is_tile_group && let Some(recorded) = Self::record_first_frame_header(obu, core)
                 {
-                    self.frame_header_copy_record.insert(key, recorded);
+                    self.frame_header_copy_xlayers.insert(xlayer);
+                    self.frame_header_copy_record[x].get_or_insert_default()[m][t] = Some(recorded);
                 }
             }
             FrameBoundary::ContinuesUnit => {
-                if is_tile_group && let Some(recorded) = self.frame_header_copy_record.get(&key) {
+                if is_tile_group
+                    && let Some(recorded) = self.frame_header_copy_record[x]
+                        .as_deref()
+                        .and_then(|layer| layer[m][t].as_ref())
+                {
                     check_frame_header_copy(obu, recorded, report);
                 }
             }
             FrameBoundary::Ambiguous => {
-                self.frame_header_copy_record.remove(&key);
+                if let Some(layer) = self.frame_header_copy_record[x].as_deref_mut() {
+                    layer[m][t] = None;
+                }
             }
         }
     }
 
-    /// Records the bits AND tile layout of a first tile group's frame header when it parses
-    /// to completion (AV2 § 5.18.1 `NumFrameHeaderBits` + § 5.18.7.2 tile facts). Returns
-    /// `None` (record nothing → Unknown routing) when the active sequence header is
-    /// unavailable, the referenced header is not the active one, the core parse did not reach
-    /// [`FrameHeaderParseStatus::IntraHeaderComplete`], the bits cannot be re-read, or the
-    /// completed header carries no `tile_info()` (an `IntraHeaderComplete` core always parses
-    /// `tile_info()`, so the last case is defensive). The captured layout (`NumTiles` /
-    /// `tileBits` / `TileSizeBytes`) is what every *continuation* tile group of this coded
-    /// frame uses to re-derive its §5.19 structure (§5.18.1: a non-first tile group reads
-    /// `frame_header_copy()`, not a fresh `tile_info()`).
+    pub(super) fn clear_frame_header_copy_records(&mut self) {
+        for xlayer in self.frame_header_copy_xlayers.iter() {
+            if let Some(layer) =
+                self.frame_header_copy_record[usize::from(xlayer.get())].as_deref_mut()
+            {
+                for row in layer.iter_mut() {
+                    for slot in row.iter_mut() {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        self.frame_header_copy_xlayers.clear();
+    }
+
     pub(super) fn record_first_frame_header(
-        &self,
         obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
     ) -> Option<FrameHeaderCopyRecord> {
-        let core = self.frame_core_against_referenced_header(obu, first_picture_in_tu)?;
+        let core = core?;
         if core.status != FrameHeaderParseStatus::IntraHeaderComplete {
             return None;
         }

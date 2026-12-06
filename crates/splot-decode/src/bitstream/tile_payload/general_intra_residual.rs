@@ -418,15 +418,17 @@ impl LumaTxPartition {
     /// The `TxPartitionType` rows are `TX_PARTITION_TYPE_ROW_LEN` wide, so the
     /// symbol decoder cannot return above `Vert5`.
     pub(crate) const fn from_partition_type_symbol(symbol: u8) -> Self {
-        match symbol {
-            0 => Self::Split,
-            1 => Self::Horz,
-            2 => Self::Vert,
-            3 => Self::Horz4,
-            4 => Self::Vert4,
-            5 => Self::Horz5,
-            _ => Self::Vert5,
-        }
+        const PARTITIONS: [LumaTxPartition; 7] = [
+            LumaTxPartition::Split,
+            LumaTxPartition::Horz,
+            LumaTxPartition::Vert,
+            LumaTxPartition::Horz4,
+            LumaTxPartition::Vert4,
+            LumaTxPartition::Horz5,
+            LumaTxPartition::Vert5,
+        ];
+        let idx = symbol as usize;
+        PARTITIONS[if idx < 6 { idx } else { 6 }]
     }
 }
 const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];

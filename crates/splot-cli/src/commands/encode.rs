@@ -374,14 +374,11 @@ fn apply_sequence_change(
     width: u32,
     height: u32,
 ) -> Result<Vec<Packet>> {
-    let mut next_config = current_config.clone();
-    next_config.width = width;
-    next_config.height = height;
-    let flushed = encoder
-        .reconfigure(next_config.clone())
-        .context("failed to reconfigure the encoder for --sequence-change")?;
-    *current_config = next_config;
-    Ok(flushed)
+    current_config.width = width;
+    current_config.height = height;
+    encoder
+        .reconfigure(current_config.clone())
+        .context("failed to reconfigure the encoder for --sequence-change")
 }
 
 /// Parses `--tiles COLSxROWS`.
@@ -415,20 +412,23 @@ fn parse_sar(value: &str) -> Result<(u32, u32), String> {
 
 /// Parses `--crop L,R,T,B`.
 fn parse_crop(value: &str) -> Result<CroppingWindow, String> {
-    let offsets: Vec<u32> = value
-        .split(',')
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .map_err(|_| format!("`{value}` is not L,R,T,B"))?;
-    match offsets[..] {
-        [left, right, top, bottom] => Ok(CroppingWindow {
-            left,
-            right,
-            top,
-            bottom,
-        }),
-        _ => Err(format!("`{value}` is not L,R,T,B")),
-    }
+    let invalid = || format!("`{value}` is not L,R,T,B");
+    let mut parts = value.split(',');
+    let (Some(l), Some(r), Some(t), Some(b), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(invalid());
+    };
+    Ok(CroppingWindow {
+        left: l.parse().map_err(|_| invalid())?,
+        right: r.parse().map_err(|_| invalid())?,
+        top: t.parse().map_err(|_| invalid())?,
+        bottom: b.parse().map_err(|_| invalid())?,
+    })
 }
 
 /// Parses `--mastering-display G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`.
@@ -837,7 +837,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     } else {
         args.limit.map_or(u64::MAX, NonZeroU64::get)
     };
-    let mut current_config = config.clone();
+    let mut current_config = (!args.sequence_change.is_empty()).then(|| config.clone());
     let mut next_change = 0usize;
     let mut frames_read = 0u64;
     for pts in 0..limit {
@@ -849,19 +849,20 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
             .sequence_change
             .get(next_change)
             .filter(|&&(at, _, _)| at == pts)
+            && let Some(active) = current_config.as_mut()
         {
-            for packet in apply_sequence_change(&mut encoder, &mut current_config, width, height)? {
+            for packet in apply_sequence_change(&mut encoder, active, width, height)? {
                 emit_packet(&packet)?;
             }
             next_change += 1;
         }
         let frame = SourceFrame::new(&config, pts, planes)?;
-        let frame =
-            if current_config.width == header.width && current_config.height == header.height {
-                frame
-            } else {
-                frame.resized(&current_config)?
-            };
+        let active = current_config.as_ref().unwrap_or(&config);
+        let frame = if active.width == header.width && active.height == header.height {
+            frame
+        } else {
+            frame.resized(active)?
+        };
         encoder.send_frame(frame)?;
         while let Some(packet) = encoder.receive_packet()? {
             emit_packet(&packet)?;

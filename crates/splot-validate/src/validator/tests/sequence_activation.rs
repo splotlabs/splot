@@ -111,21 +111,25 @@ fn first_picture_in_tu_is_tracked_per_extended_layer() {
     let x0 = ExtendedLayerId::from_bits(0);
     let x1 = ExtendedLayerId::from_bits(1);
 
-    context.observe_obu(&obus[0], &options, &mut report); // temporal delimiter
+    let mut parsed = crate::checks::ParsedObuPayload::parse(&obus[0]);
+    context.observe_obu(&obus[0], &mut parsed, &options, &mut report); // temporal delimiter
     assert!(context.first_picture_in_tu(x0));
     assert!(context.first_picture_in_tu(x1));
 
-    context.observe_obu(&obus[1], &options, &mut report); // frame in xlayer 0
+    let mut parsed = crate::checks::ParsedObuPayload::parse(&obus[1]);
+    context.observe_obu(&obus[1], &mut parsed, &options, &mut report); // frame in xlayer 0
     assert!(!context.first_picture_in_tu(x0));
     assert!(
         context.first_picture_in_tu(x1),
         "a frame in xlayer 0 must not clear xlayer 1's FirstPictureInTU"
     );
 
-    context.observe_obu(&obus[2], &options, &mut report); // CLK in xlayer 1
+    let mut parsed = crate::checks::ParsedObuPayload::parse(&obus[2]);
+    context.observe_obu(&obus[2], &mut parsed, &options, &mut report); // CLK in xlayer 1
     assert!(!context.first_picture_in_tu(x1));
 
-    context.observe_obu(&obus[3], &options, &mut report); // next temporal unit
+    let mut parsed = crate::checks::ParsedObuPayload::parse(&obus[3]);
+    context.observe_obu(&obus[3], &mut parsed, &options, &mut report); // next temporal unit
     assert!(context.first_picture_in_tu(x0));
     assert!(context.first_picture_in_tu(x1));
 }

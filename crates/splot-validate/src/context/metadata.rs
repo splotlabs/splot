@@ -14,7 +14,7 @@ const LAYER_VALUES: u8 = 3;
 /// must agree when association sets intersect, regardless of targeting encoding.
 /// Unspecified/reserved targeting and LAYER_CURRENT on a global OBU have no
 /// concrete association; skipping them conservatively avoids false positives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HdrAssociation {
     /// `LAYER_GLOBAL` on a `GLOBAL_XLAYER_ID` OBU: "The metadata applies to all
     /// layers" (§ 6.16.3) — every embedded layer of every extended layer.
@@ -22,12 +22,20 @@ pub(super) enum HdrAssociation {
     /// `LAYER_GLOBAL` on a concrete OBU: "layers with matching obu_xlayer_id
     /// only" (§ 6.16.3) — every embedded layer of that extended layer.
     XLayerWide(ExtendedLayerId),
-    /// An explicit `(obu_xlayer_id, obu_mlayer_id)` pair set: `LAYER_CURRENT`
-    /// (the carrying OBU's own pair) or `LAYER_VALUES` ("The metadata unit is
-    /// intended for an extended layer x if bit x of muh_xlayer_map is equal to
-    /// 1" and "... for an embedded layer m if bit m of muh_mlayer_map is equal
-    /// to 1", § 6.16.3; map layout per § 5.17.3). Never empty.
-    Pairs(Vec<(ExtendedLayerId, EmbeddedLayerId)>),
+    /// Per-xlayer (`0..32`) 8-bit `muh_mlayer_map` masks: `LAYER_CURRENT` (the
+    /// carrying OBU's own pair) or `LAYER_VALUES` (§ 6.16.3 / § 5.17.3). Never all zero.
+    Masks([u8; 32]),
+}
+
+fn first_pair_in_masks(masks: &[u8; 32]) -> Option<(ExtendedLayerId, EmbeddedLayerId)> {
+    for (x, &mask) in masks.iter().enumerate() {
+        if mask != 0 {
+            let x_u8 = u8::try_from(x).ok()?;
+            let m = MLayerSet::from_mask(mask).iter().next()?;
+            return Some((ExtendedLayerId::from_bits(x_u8), m));
+        }
+    }
+    None
 }
 
 impl HdrAssociation {
@@ -38,11 +46,9 @@ impl HdrAssociation {
         match (self, other) {
             (Self::Universal, _) | (_, Self::Universal) => true,
             (Self::XLayerWide(a), Self::XLayerWide(b)) => a == b,
-            (Self::XLayerWide(x), Self::Pairs(pairs))
-            | (Self::Pairs(pairs), Self::XLayerWide(x)) => {
-                pairs.iter().any(|(pair_x, _)| pair_x == x)
-            }
-            (Self::Pairs(a), Self::Pairs(b)) => a.iter().any(|pair| b.contains(pair)),
+            (Self::XLayerWide(x), Self::Masks(masks))
+            | (Self::Masks(masks), Self::XLayerWide(x)) => masks[usize::from(x.get())] != 0,
+            (Self::Masks(a), Self::Masks(b)) => a.iter().zip(b).any(|(ma, mb)| (ma & mb) != 0),
         }
     }
 
@@ -55,30 +61,40 @@ impl HdrAssociation {
         match self {
             Self::Universal => true,
             Self::XLayerWide(x) => *x == xlayer,
-            Self::Pairs(pairs) => pairs.iter().any(|(pair_x, _)| *pair_x == xlayer),
+            Self::Masks(masks) => masks[usize::from(xlayer.get())] != 0,
         }
     }
 
     /// The concrete extended layers this association enumerates (`Universal`
     /// applies to all layers and enumerates none).
-    pub(super) fn concrete_xlayers(&self) -> Vec<ExtendedLayerId> {
+    pub(super) fn concrete_xlayers(&self) -> XLayerSet {
         match self {
-            Self::Universal => Vec::new(),
-            Self::XLayerWide(x) => vec![*x],
-            Self::Pairs(pairs) => pairs.iter().map(|(pair_x, _)| *pair_x).collect(),
+            Self::Universal => XLayerSet::default(),
+            Self::XLayerWide(x) => {
+                let mut set = XLayerSet::default();
+                set.insert(*x);
+                set
+            }
+            Self::Masks(masks) => {
+                let mut set = XLayerSet::default();
+                for (x, &mask) in masks.iter().enumerate() {
+                    if mask != 0
+                        && let Ok(x_u8) = u8::try_from(x)
+                    {
+                        set.insert(ExtendedLayerId::from_bits(x_u8));
+                    }
+                }
+                set
+            }
         }
     }
 
-    /// The concrete `(obu_xlayer_id, obu_mlayer_id)` embedded-layer pairs this
-    /// association names exactly, or `None` when the association covers every
-    /// embedded layer of an extended layer (`XLayerWide`) or all layers
-    /// (`Universal`) and so names no single concrete first coded picture. Used by
-    /// the § 6.16.5 / § 6.16.6 first-coded-picture check, which evaluates lateness
-    /// independently for each explicitly named pair.
-    pub(super) fn explicit_embedded_pairs(&self) -> Option<&[(ExtendedLayerId, EmbeddedLayerId)]> {
+    /// The concrete per-xlayer embedded-layer masks this association names
+    /// exactly, or `None` for `Universal` / `XLayerWide`.
+    pub(super) fn explicit_masks(&self) -> Option<&[u8; 32]> {
         match self {
             Self::Universal | Self::XLayerWide(_) => None,
-            Self::Pairs(pairs) => Some(pairs),
+            Self::Masks(masks) => Some(masks),
         }
     }
 
@@ -93,7 +109,7 @@ impl HdrAssociation {
         match self {
             Self::Universal => true,
             Self::XLayerWide(x) => *x == xlayer,
-            Self::Pairs(pairs) => pairs.contains(&(xlayer, mlayer)),
+            Self::Masks(masks) => (masks[usize::from(xlayer.get())] & (1u8 << mlayer.get())) != 0,
         }
     }
 }
@@ -105,21 +121,34 @@ impl HdrAssociation {
 /// reusing the documented any-CLK-drops approximation of
 /// [`CvsTracker::flush_completed_tu`] (sound: it only drops comparisons).
 pub(super) fn hdr_intersection_scope(a: &HdrAssociation, b: &HdrAssociation) -> ExtendedLayerId {
-    let xlayers: Vec<ExtendedLayerId> = match (a, b) {
-        (HdrAssociation::Universal, HdrAssociation::Universal) => Vec::new(),
+    let xlayers = match (a, b) {
+        (HdrAssociation::Universal, HdrAssociation::Universal) => XLayerSet::default(),
         (HdrAssociation::Universal, other) | (other, HdrAssociation::Universal) => {
             other.concrete_xlayers()
         }
-        (HdrAssociation::XLayerWide(x), _) | (_, HdrAssociation::XLayerWide(x)) => vec![*x],
-        (HdrAssociation::Pairs(a_pairs), HdrAssociation::Pairs(b_pairs)) => a_pairs
-            .iter()
-            .filter(|pair| b_pairs.contains(pair))
-            .map(|(pair_x, _)| *pair_x)
-            .collect(),
+        (HdrAssociation::XLayerWide(x), _) | (_, HdrAssociation::XLayerWide(x)) => {
+            let mut set = XLayerSet::default();
+            set.insert(*x);
+            set
+        }
+        (HdrAssociation::Masks(ma), HdrAssociation::Masks(mb)) => {
+            let mut set = XLayerSet::default();
+            for (x, (&a_mask, &b_mask)) in ma.iter().zip(mb).enumerate() {
+                if (a_mask & b_mask) != 0
+                    && let Ok(x_u8) = u8::try_from(x)
+                {
+                    set.insert(ExtendedLayerId::from_bits(x_u8));
+                }
+            }
+            set
+        }
     };
-    match xlayers.as_slice() {
-        [first, rest @ ..] if rest.iter().all(|x| x == first) => *first,
-        _ => GLOBAL_XLAYER_ID,
+    if xlayers.len() == 1
+        && let Some(only) = xlayers.iter().next()
+    {
+        only
+    } else {
+        GLOBAL_XLAYER_ID
     }
 }
 
@@ -129,15 +158,22 @@ pub(super) fn hdr_intersection_scope(a: &HdrAssociation, b: &HdrAssociation) -> 
 /// is intelligible.
 pub(super) fn describe_hdr_intersection(a: &HdrAssociation, b: &HdrAssociation) -> String {
     let common_pair = match (a, b) {
-        (HdrAssociation::Pairs(a_pairs), HdrAssociation::Pairs(b_pairs)) => {
-            a_pairs.iter().find(|pair| b_pairs.contains(pair)).copied()
+        (HdrAssociation::Masks(ma), HdrAssociation::Masks(mb)) => {
+            let mut inter = [0u8; 32];
+            for ((dst, &am), &bm) in inter.iter_mut().zip(ma).zip(mb) {
+                *dst = am & bm;
+            }
+            first_pair_in_masks(&inter)
         }
-        (HdrAssociation::Pairs(pairs), HdrAssociation::XLayerWide(x))
-        | (HdrAssociation::XLayerWide(x), HdrAssociation::Pairs(pairs)) => {
-            pairs.iter().find(|(pair_x, _)| pair_x == x).copied()
+        (HdrAssociation::Masks(masks), HdrAssociation::XLayerWide(x))
+        | (HdrAssociation::XLayerWide(x), HdrAssociation::Masks(masks)) => {
+            MLayerSet::from_mask(masks[usize::from(x.get())])
+                .iter()
+                .next()
+                .map(|m| (*x, m))
         }
-        (HdrAssociation::Pairs(pairs), HdrAssociation::Universal)
-        | (HdrAssociation::Universal, HdrAssociation::Pairs(pairs)) => pairs.first().copied(),
+        (HdrAssociation::Masks(masks), HdrAssociation::Universal)
+        | (HdrAssociation::Universal, HdrAssociation::Masks(masks)) => first_pair_in_masks(masks),
         _ => None,
     };
     if let Some((xlayer, mlayer)) = common_pair {
@@ -219,12 +255,14 @@ pub(super) fn derive_hdr_association(
     match header.layer_idc {
         LAYER_GLOBAL if xlayer.is_global() => Some(HdrAssociation::Universal),
         LAYER_GLOBAL => Some(HdrAssociation::XLayerWide(xlayer)),
-        LAYER_CURRENT if !xlayer.is_global() => Some(HdrAssociation::Pairs(vec![(
-            xlayer,
-            obu.header.embedded_layer_id,
-        )])),
+        LAYER_CURRENT if !xlayer.is_global() => {
+            let mut masks = [0u8; 32];
+            masks[usize::from(xlayer.get())] = 1u8 << obu.header.embedded_layer_id.get();
+            Some(HdrAssociation::Masks(masks))
+        }
         LAYER_VALUES => {
-            let mut pairs = Vec::new();
+            let mut masks = [0u8; 32];
+            let mut any = false;
             if xlayer.is_global() {
                 let xlayer_map = header.xlayer_map?;
                 let mut maps = header.mlayer_maps.iter();
@@ -233,29 +271,20 @@ pub(super) fn derive_hdr_association(
                         continue;
                     }
                     let &mlayer_map = maps.next()?;
-                    push_mlayer_pairs(&mut pairs, ExtendedLayerId::from_bits(x), mlayer_map);
+                    if mlayer_map != 0 {
+                        masks[usize::from(x)] |= mlayer_map;
+                        any = true;
+                    }
                 }
-            } else if let [single] = header.mlayer_maps {
-                push_mlayer_pairs(&mut pairs, xlayer, *single);
+            } else if let [single] = header.mlayer_maps
+                && *single != 0
+            {
+                masks[usize::from(xlayer.get())] = *single;
+                any = true;
             }
-            (!pairs.is_empty()).then_some(HdrAssociation::Pairs(pairs))
+            any.then_some(HdrAssociation::Masks(masks))
         }
         _ => None,
-    }
-}
-
-/// Appends `(xlayer, m)` for each set bit `m` of one 8-bit `muh_mlayer_map`
-/// (AV2 § 6.16.3: "The metadata unit is intended for an embedded layer m if bit
-/// m of muh_mlayer_map is equal to 1").
-pub(super) fn push_mlayer_pairs(
-    pairs: &mut Vec<(ExtendedLayerId, EmbeddedLayerId)>,
-    xlayer: ExtendedLayerId,
-    mlayer_map: u8,
-) {
-    for m in 0..8u8 {
-        if mlayer_map >> m & 1 == 1 {
-            pairs.push((xlayer, EmbeddedLayerId::from_bits(m)));
-        }
     }
 }
 
@@ -265,54 +294,47 @@ impl ValidatorContext {
     /// checks. A parse failure is silent, matching
     /// `observe_content_interpretation` — the stateless `MetadataSyntax` check owns
     /// failure reporting.
-    pub(super) fn observe_metadata(
+    pub(super) fn observe_metadata_short(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        short: &splot_core::headers::metadata::MetadataShortObu,
         report: &mut ValidationReport,
     ) {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        match obu.header.obu_type {
-            ObuType::MetadataShort => {
-                let Ok(short) = parse_metadata_short(&mut reader, obu.payload.len()) else {
-                    return;
-                };
-                let Some(unit) = short.unit else {
-                    return;
-                };
-                self.observe_metadata_unit(
-                    obu,
-                    &MetadataUnitHeader {
-                        layer_idc: short.muh_layer_idc,
-                        xlayer_map: None,
-                        mlayer_maps: &[],
-                    },
-                    &unit,
-                    report,
-                );
-            }
-            ObuType::MetadataGroup => {
-                let Ok(group) = parse_metadata_group(&mut reader, obu.header.extended_layer_id)
-                else {
-                    return;
-                };
-                for group_unit in group.units {
-                    let (Some(layer_idc), Some(unit)) = (group_unit.muh_layer_idc, group_unit.unit)
-                    else {
-                        continue;
-                    };
-                    self.observe_metadata_unit(
-                        obu,
-                        &MetadataUnitHeader {
-                            layer_idc,
-                            xlayer_map: group_unit.muh_xlayer_map,
-                            mlayer_maps: &group_unit.muh_mlayer_maps,
-                        },
-                        &unit,
-                        report,
-                    );
-                }
-            }
-            _ => {}
+        let Some(unit) = &short.unit else {
+            return;
+        };
+        self.observe_metadata_unit(
+            obu,
+            &MetadataUnitHeader {
+                layer_idc: short.muh_layer_idc,
+                xlayer_map: None,
+                mlayer_maps: &[],
+            },
+            unit,
+            report,
+        );
+    }
+
+    pub(super) fn observe_metadata_group(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        group: &splot_core::headers::metadata::MetadataGroupObu,
+        report: &mut ValidationReport,
+    ) {
+        for group_unit in &group.units {
+            let (Some(layer_idc), Some(unit)) = (group_unit.muh_layer_idc, &group_unit.unit) else {
+                continue;
+            };
+            self.observe_metadata_unit(
+                obu,
+                &MetadataUnitHeader {
+                    layer_idc,
+                    xlayer_map: group_unit.muh_xlayer_map,
+                    mlayer_maps: &group_unit.muh_mlayer_maps,
+                },
+                unit,
+                report,
+            );
         }
     }
 
@@ -428,36 +450,48 @@ impl ValidatorContext {
         is_mdcv: bool,
         report: &mut ValidationReport,
     ) {
-        let Some(pairs) = association.explicit_embedded_pairs() else {
+        let Some(masks) = association.explicit_masks() else {
             return;
         };
         let current_tu = self.cvs.tu_index;
         let is_suffix_metadata = metadata_is_suffix(obu) == Some(true);
         let mut eager_late: Vec<(ExtendedLayerId, EmbeddedLayerId)> = Vec::new();
         let mut deferred_late: Vec<((ExtendedLayerId, EmbeddedLayerId), u64)> = Vec::new();
-        for &pair in pairs {
-            let already_established = self.hdr_baselines.iter().any(|record| {
-                record.is_mdcv == is_mdcv
-                    && record.association.includes_embedded_pair(pair.0, pair.1)
-            });
-            if already_established {
+        for (x, &mask) in masks.iter().enumerate() {
+            if mask == 0 {
                 continue;
             }
-            let Some(&seen_tu) = self.embedded_layer_first_picture_seen.get(&pair) else {
+            let Ok(x_u8) = u8::try_from(x) else {
                 continue;
             };
-            if seen_tu == current_tu {
-                if is_suffix_metadata
-                    && self
-                        .frame_unit
-                        .completed_units_for_embedded_layer(pair.0, pair.1)
-                        == 0
-                {
+            let xlayer = ExtendedLayerId::from_bits(x_u8);
+            for mlayer in MLayerSet::from_mask(mask).iter() {
+                let already_established = self.hdr_baselines.iter().any(|record| {
+                    record.is_mdcv == is_mdcv
+                        && record.association.includes_embedded_pair(xlayer, mlayer)
+                });
+                if already_established {
                     continue;
                 }
-                eager_late.push(pair);
-            } else {
-                deferred_late.push((pair, seen_tu));
+                let Some(seen_tu) =
+                    self.embedded_layer_first_picture_seen[x][usize::from(mlayer.get())]
+                else {
+                    continue;
+                };
+                let pair = (xlayer, mlayer);
+                if seen_tu == current_tu {
+                    if is_suffix_metadata
+                        && self
+                            .frame_unit
+                            .completed_units_for_embedded_layer(xlayer, mlayer)
+                            == 0
+                    {
+                        continue;
+                    }
+                    eager_late.push(pair);
+                } else {
+                    deferred_late.push((pair, seen_tu));
+                }
             }
         }
         if eager_late.is_empty() && deferred_late.is_empty() {

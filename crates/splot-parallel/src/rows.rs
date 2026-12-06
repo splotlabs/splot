@@ -170,16 +170,15 @@ impl Stage {
 }
 
 const PENDING: u8 = 0;
-const READY: u8 = 1;
-const RUNNING: u8 = 2;
-const DONE: u8 = 3;
+const RUNNING: u8 = 1;
+const DONE: u8 = 2;
 
 /// A stage whose rows are independent: any ready row runs, several at a
 /// time.
 ///
 /// The row list is published once per frame and only read after that, a
-/// row changes state by an atomic exchange, and the counts of pending, ready
-/// and unfinished rows let a scan of a stage with nothing to hand out return
+/// row changes state by an atomic exchange, and the counts of pending and
+/// unfinished rows let a scan of a stage with nothing to hand out return
 /// early.
 #[derive(Debug, Default)]
 pub struct ParallelStage {
@@ -187,7 +186,6 @@ pub struct ParallelStage {
     /// The last frame's row list, kept for its allocation.
     spare: Mutex<Vec<AtomicU8>>,
     pending: AtomicUsize,
-    ready: AtomicUsize,
     unfinished: AtomicUsize,
 }
 
@@ -199,7 +197,6 @@ impl ParallelStage {
             rows: OnceLock::new(),
             spare: Mutex::new(Vec::new()),
             pending: AtomicUsize::new(0),
-            ready: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(0),
         }
     }
@@ -214,7 +211,6 @@ impl ParallelStage {
         states.clear();
         states.resize_with(rows, || AtomicU8::new(PENDING));
         self.pending.store(rows, Ordering::Release);
-        self.ready.store(0, Ordering::Release);
         self.unfinished.store(rows, Ordering::Release);
         let _ = self.rows.set(states);
     }
@@ -225,7 +221,6 @@ impl ParallelStage {
             *self.spare.get_mut() = states;
         }
         *self.pending.get_mut() = 0;
-        *self.ready.get_mut() = 0;
         *self.unfinished.get_mut() = 0;
     }
 
@@ -243,39 +238,12 @@ impl ParallelStage {
         let states = self.states();
         let mut from = 0;
         loop {
-            let row = from + first_in(&states[from..], PENDING)?;
+            let row = from + first_pending(&states[from..])?;
             if !ready(row) {
                 return None;
             }
             if exchange(&states[row], PENDING, RUNNING) {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
-                return Some(row);
-            }
-            from = row + 1;
-        }
-    }
-
-    /// Marks `row` as runnable, for a producer that knows when its input lands.
-    pub fn ready(&self, row: usize) {
-        if let Some(state) = self.states().get(row)
-            && exchange(state, PENDING, READY)
-        {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-            self.ready.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    /// Claims the first row a producer marked [`ready`](Self::ready).
-    pub fn claim_ready(&self) -> Option<usize> {
-        if self.ready.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let states = self.states();
-        let mut from = 0;
-        loop {
-            let row = from + first_in(&states[from..], READY)?;
-            if exchange(&states[row], READY, RUNNING) {
-                self.ready.fetch_sub(1, Ordering::AcqRel);
                 return Some(row);
             }
             from = row + 1;
@@ -315,10 +283,10 @@ impl ParallelStage {
     }
 }
 
-fn first_in(states: &[AtomicU8], wanted: u8) -> Option<usize> {
+fn first_pending(states: &[AtomicU8]) -> Option<usize> {
     states
         .iter()
-        .position(|state| state.load(Ordering::Acquire) == wanted)
+        .position(|state| state.load(Ordering::Acquire) == PENDING)
 }
 
 fn exchange(state: &AtomicU8, from: u8, to: u8) -> bool {
@@ -576,6 +544,8 @@ impl<W: FrameWork + Clone + 'static> WakeCore for Core<W> {
     }
 }
 
+static LIVE_CORES: AtomicUsize = AtomicUsize::new(0);
+
 type BoundWake = Option<(Arc<dyn WakeCore>, Option<usize>)>;
 
 thread_local! {
@@ -587,6 +557,9 @@ thread_local! {
 /// Hands a row to an idle worker of the scheduler the calling thread works
 /// for, after a publication through a primitive that holds no [`RowWake`].
 pub(crate) fn wake_bound() {
+    if LIVE_CORES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     BOUND.with_borrow(|bound| {
         if let Some((core, slot)) = bound {
             core.dispatch(*slot);
@@ -644,8 +617,15 @@ impl<W> core::fmt::Debug for Core<W> {
     }
 }
 
+impl<W> Drop for Core<W> {
+    fn drop(&mut self) {
+        LIVE_CORES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl<W: FrameWork + Clone> Core<W> {
     fn new(workers: usize) -> Self {
+        LIVE_CORES.fetch_add(1, Ordering::Relaxed);
         Self {
             frames: Line(Mutex::new(Frames::default())),
             slots: (0..workers).map(|_| Slot::default()).collect(),
@@ -1231,24 +1211,6 @@ mod tests {
         assert_eq!(stage.claim(|_| true), None);
     }
 
-    #[test]
-    fn a_parallel_stage_hands_out_rows_marked_ready_without_a_predicate() {
-        let stage = ParallelStage::new();
-        stage.set_rows(3);
-        assert_eq!(stage.claim_ready(), None);
-        stage.ready(2);
-        stage.ready(0);
-        assert_eq!(stage.claim_ready(), Some(0));
-        assert_eq!(stage.claim_ready(), Some(2));
-        assert_eq!(stage.claim_ready(), None, "row 1 was never marked ready");
-        stage.finish(0);
-        stage.finish(2);
-        stage.ready(1);
-        assert_eq!(stage.claim_ready(), Some(1));
-        stage.finish(1);
-        assert!(stage.is_finished());
-    }
-
     /// A frame whose every scan is slow and finds nothing.
     struct SlowScan;
 
@@ -1496,22 +1458,57 @@ mod tests {
     /// Rows marked ready from outside; running an even row marks the next.
     struct Burst {
         stage: ParallelStage,
+        ready: Vec<AtomicBool>,
+        unready_claimed: AtomicBool,
         runs: Vec<AtomicUsize>,
         wake: RowWake,
     }
 
+    impl Burst {
+        fn new(rows: usize, wake: RowWake) -> Arc<Self> {
+            let burst = Arc::new(Self {
+                stage: ParallelStage::new(),
+                ready: (0..rows).map(|_| AtomicBool::new(false)).collect(),
+                unready_claimed: AtomicBool::new(false),
+                runs: (0..rows).map(|_| AtomicUsize::new(0)).collect(),
+                wake,
+            });
+            burst.stage.set_rows(rows);
+            burst
+        }
+
+        fn mark_ready(&self, row: usize) {
+            if let Some(flag) = self.ready.get(row) {
+                flag.store(true, Ordering::Release);
+            }
+            self.wake.notify();
+        }
+    }
+
     impl FrameWork for Burst {
         fn claim(&self) -> Option<Claim> {
-            self.stage.claim_ready().map(|row| Claim { stage: 0, row })
+            self.stage
+                .claim(|row| {
+                    self.ready
+                        .get(row)
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                })
+                .map(|row| Claim { stage: 0, row })
         }
 
         fn run(&self, claim: Claim, _worker: usize) {
+            if !self
+                .ready
+                .get(claim.row)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                self.unready_claimed.store(true, Ordering::SeqCst);
+            }
             if let Some(runs) = self.runs.get(claim.row) {
                 runs.fetch_add(1, Ordering::SeqCst);
             }
             if claim.row.is_multiple_of(2) {
-                self.stage.ready(claim.row + 1);
-                self.wake.notify();
+                self.mark_ready(claim.row + 1);
             }
             self.stage.finish(claim.row);
         }
@@ -1527,20 +1524,14 @@ mod tests {
         const DISPATCHERS: usize = 4;
         let scheduler = RowScheduler::new(threads(8)).unwrap();
         for _ in 0..5 {
-            let frame = Arc::new(Burst {
-                stage: ParallelStage::new(),
-                runs: (0..ROWS).map(|_| AtomicUsize::new(0)).collect(),
-                wake: scheduler.wake(),
-            });
-            frame.stage.set_rows(ROWS);
+            let frame = Burst::new(ROWS, scheduler.wake());
             scheduler.push(Arc::clone(&frame) as Arc<dyn FrameWork>);
             let dispatchers: Vec<_> = (0..DISPATCHERS)
                 .map(|first| {
                     let frame = Arc::clone(&frame);
                     spawn_thread("dispatcher", move || {
-                        for row in (2 * first..ROWS).step_by(2 * DISPATCHERS) {
-                            frame.stage.ready(row);
-                            frame.wake.notify();
+                        for row in (2 * first..ROWS - 2).step_by(2 * DISPATCHERS) {
+                            frame.mark_ready(row);
                         }
                     })
                     .unwrap()
@@ -1556,8 +1547,25 @@ mod tests {
             })
             .unwrap();
             let started = Instant::now();
+            scheduler.wait(|| {
+                frame.runs[..ROWS - 2]
+                    .iter()
+                    .all(|runs| runs.load(Ordering::SeqCst) == 1)
+                    || started.elapsed() > Duration::from_secs(10)
+            });
+            assert!(
+                !frame.unready_claimed.load(Ordering::SeqCst),
+                "a row ran before mark_ready"
+            );
+            assert_eq!(frame.runs[ROWS - 2].load(Ordering::SeqCst), 0);
+            assert_eq!(frame.runs[ROWS - 1].load(Ordering::SeqCst), 0);
+            frame.mark_ready(ROWS - 2);
             scheduler.wait(|| frame.done() || started.elapsed() > Duration::from_secs(10));
             assert!(frame.done(), "a dispatched row was dropped");
+            assert!(
+                !frame.unready_claimed.load(Ordering::SeqCst),
+                "a row ran before mark_ready"
+            );
             assert!(
                 frame
                     .runs
@@ -1573,16 +1581,14 @@ mod tests {
         const ROWS: usize = 64;
         let stage = ParallelStage::new();
         stage.set_rows(ROWS);
-        for row in (0..ROWS).step_by(2) {
-            stage.ready(row);
-        }
+        let start = std::sync::Barrier::new(4);
         let claimed: Vec<usize> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
+                        start.wait();
                         let mut mine = Vec::new();
-                        while let Some(row) = stage.claim_ready().or_else(|| stage.claim(|_| true))
-                        {
+                        while let Some(row) = stage.claim(|_| true) {
                             stage.finish(row);
                             mine.push(row);
                         }
@@ -1931,18 +1937,12 @@ mod tests {
                 |row| row + 1,
                 &log,
             );
-            let burst = Arc::new(Burst {
-                stage: ParallelStage::new(),
-                runs: (0..10).map(|_| AtomicUsize::new(0)).collect(),
-                wake: scheduler.wake(),
-            });
-            burst.stage.set_rows(10);
+            let burst = Burst::new(10, scheduler.wake());
             scheduler.push(TypedWork::Chain(Arc::clone(&first)));
             scheduler.push(TypedWork::Chain(Arc::clone(&second)));
             scheduler.push(TypedWork::Ready(Arc::clone(&burst)));
             for row in (0..10).step_by(2) {
-                burst.stage.ready(row);
-                burst.wake.notify();
+                burst.mark_ready(row);
             }
             let deadline = Instant::now() + Duration::from_secs(10);
             scheduler.wait(|| {

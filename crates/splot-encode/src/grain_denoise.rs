@@ -84,6 +84,11 @@ struct Dct16Tables {
 }
 
 impl Dct16Tables {
+    fn cached() -> &'static Self {
+        static TABLES: std::sync::OnceLock<Dct16Tables> = std::sync::OnceLock::new();
+        TABLES.get_or_init(Self::new)
+    }
+
     #[cold]
     #[inline(never)]
     fn new() -> Self {
@@ -121,7 +126,7 @@ pub(crate) fn denoise_frame(
     level: NonZeroU8,
     cancel: &CancelToken,
 ) -> Result<SourceFrame> {
-    let tables = Dct16Tables::new();
+    let tables = Dct16Tables::cached();
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
     let sigma = SIGMA_PER_LEVEL * f64::from(level.get()) * unit;
@@ -137,7 +142,7 @@ pub(crate) fn denoise_frame(
             size.height(),
             target_var,
             max_sample,
-            &tables,
+            tables,
             cancel,
         )?;
     }
@@ -380,7 +385,7 @@ mod tests {
 
     #[test]
     fn dct_roundtrip_and_parseval_hold() {
-        let tables = Dct16Tables::new();
+        let tables = Dct16Tables::cached();
         let mut input = [0.0f32; BLOCK_AREA];
         for (i, slot) in input.iter_mut().enumerate() {
             *slot = ((i * 37 + 11) % 251) as f32;
@@ -403,7 +408,7 @@ mod tests {
 
     #[test]
     fn synthesis_window_satisfies_constant_overlap_add() {
-        let tables = Dct16Tables::new();
+        let tables = Dct16Tables::cached();
         for i in 0..HOP_SIZE {
             let sum = tables.window[i] + tables.window[i + HOP_SIZE];
             assert!((sum - 1.0).abs() < 1e-5, "COLA mismatch at {i}: {sum}");

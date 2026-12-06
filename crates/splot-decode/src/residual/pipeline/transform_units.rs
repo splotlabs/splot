@@ -122,7 +122,8 @@ impl GeneralIntraResidualPlan {
             self.frame.frame_mi_cols() * 4,
             self.frame.frame_mi_rows() * 4,
         );
-        let mut units = Vec::with_capacity(count);
+        let mut units = [luma; 5];
+        let mut unit_count = 0usize;
         for record in records {
             if !luma_transform_record_starts_in_frame(&record, frame_width, frame_height) {
                 continue;
@@ -144,7 +145,12 @@ impl GeneralIntraResidualPlan {
                 luma_x,
                 luma_y,
             );
-            units.push(if fills {
+            let slot = units.get_mut(unit_count).ok_or(
+                GeneralIntraResidualError::InvalidReconstructionState {
+                    context: "luma transform partition unit count",
+                },
+            )?;
+            *slot = if fills {
                 ResidualPlanePlan {
                     residual_width4: unit.tx.width4() as u16,
                     residual_height4: unit.tx.height4() as u16,
@@ -152,9 +158,11 @@ impl GeneralIntraResidualPlan {
                 }
             } else {
                 unit
-            });
+            };
+            unit_count += 1;
         }
-        self.planes.splice(0..1, units);
+        self.planes
+            .splice(0..1, units[..unit_count].iter().copied());
         Ok(())
     }
 
