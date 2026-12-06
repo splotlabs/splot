@@ -432,7 +432,7 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8>(
     let mut mask = 0;
     for (q, &(a, b)) in pairs.iter().enumerate() {
         let (a, b) = (usize::from(a), usize::from(b));
-        if a >= rows.coded && b >= rows.coded {
+        if a >= rows.coded {
             continue;
         }
         let Some(out) = scratch.get_mut(q * PAIR..q * PAIR + N) else {
@@ -522,7 +522,7 @@ fn row_pass_direct<
     let mut mask = 0;
     for (q, &(a, b)) in pairs.iter().enumerate().take(16) {
         let (a, b) = (usize::from(a), usize::from(b));
-        if a >= coded && b >= coded {
+        if a >= coded {
             continue;
         }
         mask |= 1 << q;
@@ -537,7 +537,7 @@ fn row_pass_direct<
             })
         } else {
             let xa = input.finish(rows.row(t, a), a == 0);
-            let xb = input.finish(rows.row(t, b), b == 0);
+            let xb = input.finish(rows.row(t, b), false);
             if RK == IDENTITY {
                 let scale = _mm256_set1_epi32(row.2);
                 let va = round.apply(_mm256_mullo_epi32(clamp16(xa), scale));
@@ -851,7 +851,7 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8>(
     let mut mask = 0;
     for (q, &(a, b)) in pairs.iter().enumerate() {
         let (a, b) = (usize::from(a), usize::from(b));
-        if a >= coded && b >= coded {
+        if a >= coded {
             continue;
         }
         let (xa, xb) = (rows.x8(t, a), rows.x8(t, b));
@@ -934,33 +934,36 @@ fn butterfly<const H: usize, const M: usize>(e: &[__m256i; H], o: &[__m256i; H])
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn dct4(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 4] {
-    let even = match v.first() {
-        Some(&v) if mask & 1 != 0 => [
-            madd_splat(rnd, v, pack(64, 64)),
-            madd_splat(rnd, v, pack(64, -64)),
-        ],
-        _ => [rnd; 2],
-    };
-    let odd = products(
-        v.get(1..).unwrap_or_default(),
-        mask >> 1,
-        &ODD4,
-        _mm256_setzero_si256(),
-    );
+fn dct4(v: &[__m256i], rnd: __m256i) -> [__m256i; 4] {
+    let v0 = v.first().copied().unwrap_or(_mm256_setzero_si256());
+    let v1 = v.get(1).copied().unwrap_or(_mm256_setzero_si256());
+    let even = [
+        madd_splat(rnd, v0, pack(64, 64)),
+        madd_splat(rnd, v0, pack(64, -64)),
+    ];
+    let zero = _mm256_setzero_si256();
+    let odd = [
+        madd_splat(zero, v1, ODD4[0][0]),
+        madd_splat(zero, v1, ODD4[0][1]),
+    ];
     butterfly::<2, 4>(&even, &odd)
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dct8(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 8] {
-    let odd = products(
-        v.get(2..).unwrap_or_default(),
-        mask >> 2,
-        &ODD8,
-        _mm256_setzero_si256(),
-    );
-    butterfly::<4, 8>(&dct4(v, mask, rnd), &odd)
+    let odd = if mask & 0b1100 == 0 {
+        [_mm256_setzero_si256(); 4]
+    } else {
+        let mut sum = [_mm256_setzero_si256(); 4];
+        for (&v, k) in v.get(2..).unwrap_or_default().iter().zip(&ODD8) {
+            for (sum, &k) in sum.iter_mut().zip(k) {
+                *sum = madd_splat(*sum, v, k);
+            }
+        }
+        sum
+    };
+    butterfly::<4, 8>(&dct4(v, rnd), &odd)
 }
 
 #[inline]
@@ -995,16 +998,16 @@ struct Sinks<'a> {
 /// `w`-wide block, by `OUT`: as `i16` rows of `tile`, `TILE_ROW` words apart
 /// (a 4-wide block leaves the last 4 samples of its chunk unused), clamped
 /// into `residual`, or as `i32` rows in `rows`.
-struct Put<'a, const OUT: u8> {
+struct Put<'a, const OUT: u8, const M: usize> {
     tile: &'a mut [i32; 512],
     residual: &'a mut [i32],
-    rows: [__m256i; 32],
+    rows: [__m256i; M],
     round: Round,
     w: usize,
     c: usize,
 }
 
-impl<const OUT: u8> Put<'_, OUT> {
+impl<const OUT: u8, const M: usize> Put<'_, OUT, M> {
     /// Puts output rows `a` and `b` before their `Round2`.
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -1024,10 +1027,11 @@ impl<const OUT: u8> Put<'_, OUT> {
             return;
         }
         if OUT == DIRECT {
-            for (r, v) in [(a, va), (b, vb)] {
-                if let Some(row) = self.rows.get_mut(r) {
-                    *row = v;
-                }
+            if let Some(row) = self.rows.get_mut(a) {
+                *row = va;
+            }
+            if let Some(row) = self.rows.get_mut(b) {
+                *row = vb;
             }
             return;
         }
@@ -1055,12 +1059,12 @@ fn used_pairs(mask: u32, len: usize) -> usize {
     clippy::many_single_char_names,
     reason = "even half e, odd inputs v, kernel k and odd sum o, as in § 7.15.2.1"
 )]
-fn odd_rows<const H: usize, const P: usize, const OUT: u8, const U: usize>(
+fn odd_rows<const H: usize, const P: usize, const OUT: u8, const M: usize, const U: usize>(
     t: Avx2,
     e: &[__m256i; H],
     v: &[__m256i],
     k: &[[u32; H]; P],
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_, OUT, M>,
 ) {
     for (n, &e) in e.iter().enumerate() {
         let o = v
@@ -1080,16 +1084,16 @@ fn odd_rows<const H: usize, const P: usize, const OUT: u8, const U: usize>(
 /// [`odd_rows`] over the first `used` odd inputs, the rest being zero.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn odd_rows_used<const H: usize, const P: usize, const OUT: u8>(
+fn odd_rows_used<const H: usize, const P: usize, const OUT: u8, const M: usize>(
     t: Avx2,
     (e, v, used): (&[__m256i; H], &[__m256i], usize),
     k: &[[u32; H]; P],
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_, OUT, M>,
 ) {
     match used {
-        0..=2 => odd_rows::<H, P, OUT, 2>(t, e, v, k, put),
-        3..=4 => odd_rows::<H, P, OUT, 4>(t, e, v, k, put),
-        _ => odd_rows::<H, P, OUT, 8>(t, e, v, k, put),
+        0..=2 => odd_rows::<H, P, OUT, M, 2>(t, e, v, k, put),
+        3..=4 => odd_rows::<H, P, OUT, M, 4>(t, e, v, k, put),
+        _ => odd_rows::<H, P, OUT, M, 8>(t, e, v, k, put),
     }
 }
 
@@ -1102,7 +1106,7 @@ fn dense_rows<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
     v: &[__m256i; HM],
     k: &[[u32; M]; HM],
     rnd: __m256i,
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_, OUT, M>,
 ) {
     for m in 0..HM {
         let dot = |n: usize| {
@@ -1140,27 +1144,37 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
     }: Sinks<'_>,
 ) {
     let w = if W == 0 { w } else { W };
-    let mut put = Put::<OUT> {
+    let mut put = Put::<OUT, M> {
         tile,
         residual,
-        rows: [_mm256_setzero_si256(); 32],
+        rows: [_mm256_setzero_si256(); M],
         round: Round::new(shift),
         w,
         c: 0,
     };
     for c in 0..(w / 8).clamp(1, PAIR / 8) {
         put.c = c;
+        let load_masked = |q: usize| {
+            _mm256_and_si256(
+                load8(t, pairs, q * PAIR + 8 * c),
+                _mm256_set1_epi32(-(((mask >> q) & 1) as i32)),
+            )
+        };
         let mut v = [_mm256_setzero_si256(); HM];
-        for (q, v) in v.iter_mut().enumerate() {
-            if mask & (1 << q) != 0 {
-                *v = load8(t, pairs, q * PAIR + 8 * c);
+        if HM <= 4 {
+            for (q, slot) in v.iter_mut().enumerate() {
+                *slot = load_masked(q);
+            }
+        } else {
+            for (q, slot) in v.iter_mut().enumerate().take(used_pairs(mask, HM)) {
+                *slot = load_masked(q);
             }
         }
         col_rows::<M, HM, KIND, OUT>(t, (k, scale), &v, mask, &mut put);
     }
     if OUT == DIRECT {
         let rows = &put.rows;
-        let pair = |m: usize| _mm256_packs_epi32(rows[(2 * m) % 32], rows[(2 * m + 1) % 32]);
+        let pair = |m: usize| _mm256_packs_epi32(rows[2 * m], rows[2 * m + 1]);
         if w == 4 {
             add_pairs::<4>(dst, (stride, M), pair);
         } else {
@@ -1179,7 +1193,7 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
     (k, scale): (&[[u32; M]; HM], i32),
     v: &[__m256i; HM],
     mask: u32,
-    put: &mut Put<'_, OUT>,
+    put: &mut Put<'_, OUT, M>,
 ) {
     let round = put.round;
     match (KIND, M) {
@@ -1194,13 +1208,13 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
             }
         }
         (SPLIT, 4) => {
-            let e = dct4(v, mask, round.rnd);
+            let e = dct4(v, round.rnd);
             put.rows(t, (0, 3), e[0], e[3]);
             put.rows(t, (1, 2), e[1], e[2]);
         }
-        (SPLIT, 8) => odd_rows::<4, 2, OUT, 2>(
+        (SPLIT, 8) => odd_rows::<4, 2, OUT, M, 2>(
             t,
-            &dct4(v, mask, round.rnd),
+            &dct4(v, round.rnd),
             v.get(2..4).unwrap_or_default(),
             &ODD8,
             put,

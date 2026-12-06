@@ -1841,30 +1841,38 @@ fn block_rect(x: usize, y: usize, size: IntraRectBlockSize) -> Result<PlaneRect>
     PlaneRect::new(x, y, size.width(), size.height())
 }
 
+#[inline]
 fn select_plane<'a, P>(
     plane: PlaneId,
     y: &'a P,
     u: Option<&'a P>,
     v: Option<&'a P>,
 ) -> Result<&'a P> {
-    match plane {
-        PlaneId::Y => Ok(y),
-        PlaneId::U => u.ok_or(ReconError::MissingWorkspacePlane { plane }),
-        PlaneId::V => v.ok_or(ReconError::MissingWorkspacePlane { plane }),
-    }
+    let selected = if matches!(plane, PlaneId::Y) {
+        Some(y)
+    } else if matches!(plane, PlaneId::U) {
+        u
+    } else {
+        v
+    };
+    selected.ok_or(ReconError::MissingWorkspacePlane { plane })
 }
 
+#[inline]
 fn select_plane_mut<'a, P>(
     plane: PlaneId,
     y: &'a mut P,
     u: Option<&'a mut P>,
     v: Option<&'a mut P>,
 ) -> Result<&'a mut P> {
-    match plane {
-        PlaneId::Y => Ok(y),
-        PlaneId::U => u.ok_or(ReconError::MissingWorkspacePlane { plane }),
-        PlaneId::V => v.ok_or(ReconError::MissingWorkspacePlane { plane }),
-    }
+    let selected = if matches!(plane, PlaneId::Y) {
+        Some(y)
+    } else if matches!(plane, PlaneId::U) {
+        u
+    } else {
+        v
+    };
+    selected.ok_or(ReconError::MissingWorkspacePlane { plane })
 }
 
 #[inline]
