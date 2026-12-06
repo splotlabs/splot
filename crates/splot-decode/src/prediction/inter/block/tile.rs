@@ -96,6 +96,8 @@ pub(super) struct TileFilterRecords {
     pub(super) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
     pub(super) tx_skip_records: Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
     pub(super) inter_leaves: Vec<([u32; 3], super::filter_records::InterDeblockLeaf)>,
+    pub(super) direct: bool,
+    pub(super) has_sub_pu: [bool; 2],
 }
 
 /// The frame-level facts every tile phase reads, all owned so a resolve pass
@@ -2311,7 +2313,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
         ..
     } = params;
     frame_filter_records.clear();
-    let motion = MotionFieldUnits::new(motion_field);
+    let mut motion = MotionFieldUnits::new(motion_field);
     let mut decoded_any = false;
     let single_tile = work_units.len() == 1;
     let mut block_decoded = TileBlockDecodedState::default();
@@ -2391,7 +2393,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             temporal_context,
             &references,
             row_buffers,
-            &motion,
+            &mut motion,
             &mut commit,
         )?;
         let (next_ordered, next_workspace, next_decoded, next_records, spent_block_decoded) =

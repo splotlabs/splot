@@ -22,6 +22,35 @@ use super::{ReconCommandMut, ReconCommandRef};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
+/// Motion-field fold target: shared across scheduler workers, or exclusive on
+/// the single-threaded direct path.
+pub(super) enum MotionTarget<'a> {
+    Shared(&'a MotionFieldUnits),
+    Exclusive(&'a mut MotionFieldUnits),
+}
+
+impl MotionTarget<'_> {
+    fn fold_unit(
+        &mut self,
+        ordinal: usize,
+        records: &[super::super::find_mv_stack::TemporalMotionBlock],
+    ) -> Result<()> {
+        match self {
+            Self::Shared(motion) => motion.fold_unit(ordinal, records),
+            Self::Exclusive(motion) => {
+                motion.fold_exclusive(records);
+                Ok(())
+            }
+        }
+    }
+
+    fn unit_landed_for(&self, ordinal: usize) {
+        if let Self::Shared(motion) = self {
+            motion.unit_landed_for(ordinal);
+        }
+    }
+}
+
 /// Commits one parsed row into the frame, in tile order, clearing its buffers
 /// in place for reuse.
 #[expect(clippy::too_many_arguments)]
@@ -33,7 +62,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     scratch: &mut deferred_recon::InterReconScratch<T>,
     mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
-    motion: &MotionFieldUnits,
+    mut motion: MotionTarget<'_>,
     shared: &deferred_recon::ReconShared<'_, T>,
 ) -> Result<()> {
     let mut folded = std::mem::take(&mut scratch.temporal);
@@ -162,7 +191,9 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         residual_blocks.clear();
         residual_coeffs.clear();
         temporal.clear();
-        filter_records.clear();
+        if !filter_records.direct {
+            filter_records.clear();
+        }
         Ok(())
     })();
     if !INTRA_INSTALLED

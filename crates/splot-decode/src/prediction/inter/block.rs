@@ -1557,13 +1557,15 @@ fn decode_block(
                     tile_offset,
                 )?)
             };
-            filter_records.defer_inter_leaf(
+            filter_records.record_inter_leaf(
                 frontier,
                 residual.as_ref(),
                 None,
                 block_qindex,
                 lossless,
-            );
+                sequence.general.chroma_format_idc,
+                residual_blocks,
+            )?;
             mv_grid.record_flags(
                 mi_row,
                 mi_col,
@@ -2149,13 +2151,15 @@ fn finish_inter_leaf(
         )?;
         None
     };
-    filter_records.defer_inter_leaf(
+    filter_records.record_inter_leaf(
         frontier,
         residual.as_ref(),
         sub_pu_size,
         block_qindex,
         lossless,
-    );
+        sequence.general.chroma_format_idc,
+        residual_blocks,
+    )?;
     if params.allow_intrabc {
         intrabc_state.record_block(
             frontier.r,

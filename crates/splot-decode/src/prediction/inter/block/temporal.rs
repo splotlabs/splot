@@ -160,6 +160,17 @@ impl MotionFieldUnits {
         Ok(())
     }
 
+    /// Folds one run of records into the field without locking when the caller
+    /// has exclusive access (single-threaded tile decode).
+    pub(super) fn fold_exclusive(&mut self, records: &[TemporalMotionBlock]) {
+        if records.is_empty() {
+            return;
+        }
+        if let Some(field) = self.field.get_mut().as_mut() {
+            field.record_blocks(records);
+        }
+    }
+
     /// Folds one run of records into the field, in the caller's own order.
     pub(super) fn fold(&self, records: &[TemporalMotionBlock]) {
         if records.is_empty() {

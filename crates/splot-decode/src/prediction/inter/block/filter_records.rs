@@ -56,6 +56,48 @@ impl TileFilterRecords {
         ]
     }
 
+    /// Records an inter leaf directly when [`Self::direct`] is set, or queues
+    /// its geometry for [`Self::publish_into`] otherwise.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn record_inter_leaf(
+        &mut self,
+        frontier: &DecodeBlockFrontier,
+        residual: Option<&InterResidual>,
+        sub_pu_size: Option<crate::filters::deblock::DeblockSubPuSize>,
+        qindex: u32,
+        lossless: bool,
+        chroma_format: ChromaFormatIdc,
+        residual_blocks: &[InterResidualBlock],
+    ) -> Result<()> {
+        if !self.direct {
+            self.defer_inter_leaf(frontier, residual, sub_pu_size, qindex, lossless);
+            return Ok(());
+        }
+        if !self.needs.any() {
+            return Ok(());
+        }
+        if !self.needs.deblock && residual.is_none() {
+            self.tx_skip_records
+                .push(WienerNsLrTxSkipTransformRecord::skipped_block(
+                    frontier.r as u16,
+                    frontier.c as u16,
+                    frontier.b_size,
+                ));
+            return Ok(());
+        }
+        let leaf = InterDeblockLeaf::new(frontier, residual, sub_pu_size, qindex, lossless);
+        record_leaf_tracking_sub_pu(
+            &leaf,
+            &mut self.deblock_blocks,
+            &mut self.chroma_deblock_blocks,
+            &mut self.has_sub_pu,
+            &mut self.tx_skip_records,
+            self.needs,
+            chroma_format,
+            residual_blocks,
+        )
+    }
+
     /// Queues an inter leaf's geometry for [`Self::publish_into`].
     pub(super) fn defer_inter_leaf(
         &mut self,
@@ -106,22 +148,16 @@ impl TileFilterRecords {
                 );
                 published = marks;
             }
-            let track_sub_pu = leaf.sub_pu_size.is_some()
-                && (!has_sub_pu[0] || !has_sub_pu[1])
-                && self.needs.deblock;
-            let before = [deblock_blocks.len(), chroma_deblock_blocks.len()];
-            leaf.record_into(
+            record_leaf_tracking_sub_pu(
+                leaf,
                 deblock_blocks,
                 chroma_deblock_blocks,
+                has_sub_pu,
                 tx_skip_records,
                 self.needs,
                 chroma_format,
                 residual_blocks,
             )?;
-            if track_sub_pu {
-                has_sub_pu[0] |= deblock_blocks.len() > before[0];
-                has_sub_pu[1] |= chroma_deblock_blocks.len() > before[1];
-            }
         }
         if published == [0; 3] {
             deblock_blocks.append(&mut self.deblock_blocks);
@@ -184,6 +220,35 @@ impl TileFilterRecords {
             tx_skip_records.extend_from_slice(records);
         }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn record_leaf_tracking_sub_pu(
+    leaf: &InterDeblockLeaf,
+    deblock_blocks: &mut Vec<crate::filters::deblock::DeblockBlock>,
+    chroma_deblock_blocks: &mut crate::filters::deblock::ChromaDeblockRecords,
+    has_sub_pu: &mut [bool; 2],
+    tx_skip_records: &mut Vec<WienerNsLrTxSkipTransformRecord>,
+    needs: crate::filters::wienerns_lr::FilterRecordNeeds,
+    chroma_format: ChromaFormatIdc,
+    residual_blocks: &[InterResidualBlock],
+) -> Result<()> {
+    let track_sub_pu =
+        leaf.sub_pu_size.is_some() && (!has_sub_pu[0] || !has_sub_pu[1]) && needs.deblock;
+    let before = [deblock_blocks.len(), chroma_deblock_blocks.len()];
+    leaf.record_into(
+        deblock_blocks,
+        chroma_deblock_blocks,
+        tx_skip_records,
+        needs,
+        chroma_format,
+        residual_blocks,
+    )?;
+    if track_sub_pu {
+        has_sub_pu[0] |= deblock_blocks.len() > before[0];
+        has_sub_pu[1] |= chroma_deblock_blocks.len() > before[1];
+    }
+    Ok(())
 }
 
 impl InterDeblockLeaf {
