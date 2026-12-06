@@ -408,23 +408,6 @@ pub fn finish_obu_payload(
     finish_obu_payload_with_reader(&mut sr, payload, is_extensible)
 }
 
-/// Validates the OBU payload tail (`obu_extension_flag` and `trailing_bits()`)
-/// while reporting syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::InvalidObuExtension`], [`Error::InvalidTrailingBits`], or
-/// [`Error::UnexpectedEof`].
-pub fn finish_obu_payload_observed(
-    reader: &mut BitReader<'_>,
-    payload: &[u8],
-    is_extensible: bool,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<()> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    finish_obu_payload_with_reader(&mut sr, payload, is_extensible)
-}
-
 pub(crate) fn finish_obu_payload_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     payload: &[u8],
@@ -474,21 +457,6 @@ fn parse_empty_payload_syntax<O: SyntaxObserver>(
 pub fn parse_trailing_bits(reader: &mut BitReader<'_>, nb_bits: u64) -> Result<()> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_trailing_bits_with_reader(&mut sr, nb_bits)
-}
-
-/// Parses AV2 `trailing_bits(nbBits)` (AV2 v1.0.0 § 5.2.3) while reporting
-/// syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::InvalidTrailingBits`] or [`Error::UnexpectedEof`].
-pub fn parse_trailing_bits_observed(
-    reader: &mut BitReader<'_>,
-    nb_bits: u64,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<()> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
     parse_trailing_bits_with_reader(&mut sr, nb_bits)
 }
 
@@ -656,10 +624,8 @@ fn read_obu_header_from_slice_impl<O: SyntaxObserver>(
 /// Returns [`Error::UnexpectedEof`] if the header is truncated, or
 /// [`Error::InvalidObuHeader`] if `start` is out of range.
 pub fn read_obu_header(input: &[u8], start: ByteOffset) -> Result<ObuHeader> {
-    let start_idx = usize::try_from(start.get()).map_err(|_| Error::InvalidObuHeader {
-        offset: start,
-        kind: crate::error::ObuHeaderErrorKind::StartOffsetOverflow,
-    })?;
+    let start_idx =
+        usize::try_from(start.get()).map_err(|_| Error::InvalidObuHeader { offset: start })?;
     let buf = match input.get(start_idx..) {
         Some(slice) => slice,
         None => &[],
@@ -824,144 +790,86 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_parses_metadata_short_payload() {
-        let header = read_obu_header(&[0x20], ByteOffset::new(0)).unwrap();
-        let payload = [0x08, 0x04, 0x80];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::MetadataShort(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "metadata_short_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.17.2-METADATA-SHORT");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_metadata_group_payload() {
-        let header = read_obu_header(&[0x24], ByteOffset::new(0)).unwrap();
-        let payload = [0x00, 0x00, 0x04, 0x01, 0x80];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::MetadataGroup(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "metadata_group_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.17.3-METADATA-GROUP");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_padding_payload() {
-        let header = read_obu_header(&[0x64], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::Padding);
-        let payload = [0xDE, 0xAD, 0x80];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::Padding(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "padding_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.16-PADDING");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_layer_config_record_payload() {
-        let header = read_obu_header(&[0xC0, 0x1F], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::LayerConfigurationRecord);
-        let payload = [0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(2)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "layer_config_record_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.8-LAYER-CONFIG-RECORD");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_atlas_segment_payload() {
-        let header = read_obu_header(&[0xC4, 0x03], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::AtlasSegment);
-        let payload = [0x0F, 0x20];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(2)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::AtlasSegment(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "atlas_segment_info_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.9-ATLAS-SEGMENT");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_operating_point_set_payload() {
-        let header = read_obu_header(&[0xC8, 0x1F], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::OperatingPointSet);
-        let payload = [0x00, 0x40];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(2)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::OperatingPointSet(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "operating_point_set_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.10-OPERATING-POINT-SET");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_buffer_removal_timing_payload() {
-        let header = read_obu_header(&[0x3C], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::BufferRemovalTiming);
-        let payload = [0x02];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::BufferRemovalTiming(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "buffer_removal_timing_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.12-BUFFER-REMOVAL-TIMING");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_quantizer_matrix_payload() {
-        let header = read_obu_header(&[0x58], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::QuantizationMatrix);
-        let payload = [0x00, 0x00, 0x80];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::QuantizationMatrix(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "quantizer_matrix_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.13-QUANTIZATION-MATRIX");
-        }
-    }
-
-    #[test]
-    fn dispatch_parses_film_grain_payload() {
-        let header = read_obu_header(&[0x5C], ByteOffset::new(0)).unwrap();
-        assert_eq!(header.obu_type, ObuType::FilmGrain);
-        let payload = [0x00, 0xC0];
-        let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
-        assert!(matches!(
-            &status,
-            PayloadStatus::Parsed(ParsedObu::FilmGrain(_))
-        ));
-        if let PayloadStatus::Parsed(parsed) = &status {
-            assert_eq!(parsed.syntax_name(), "film_grain_obu");
-            assert_eq!(parsed.feature_id(), "AV2-5.14-FILM-GRAIN");
+    fn dispatch_parses_stateless_obu_payloads() {
+        type Case<'a> = (&'a [u8], Option<ObuType>, &'a [u8], &'a str, &'a str);
+        let cases: &[Case<'_>] = &[
+            (
+                &[0x20],
+                None,
+                &[0x08, 0x04, 0x80],
+                "metadata_short_obu",
+                "AV2-5.17.2-METADATA-SHORT",
+            ),
+            (
+                &[0x24],
+                None,
+                &[0x00, 0x00, 0x04, 0x01, 0x80],
+                "metadata_group_obu",
+                "AV2-5.17.3-METADATA-GROUP",
+            ),
+            (
+                &[0x64],
+                Some(ObuType::Padding),
+                &[0xDE, 0xAD, 0x80],
+                "padding_obu",
+                "AV2-5.16-PADDING",
+            ),
+            (
+                &[0xC0, 0x1F],
+                Some(ObuType::LayerConfigurationRecord),
+                &[0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40],
+                "layer_config_record_obu",
+                "AV2-5.8-LAYER-CONFIG-RECORD",
+            ),
+            (
+                &[0xC4, 0x03],
+                Some(ObuType::AtlasSegment),
+                &[0x0F, 0x20],
+                "atlas_segment_info_obu",
+                "AV2-5.9-ATLAS-SEGMENT",
+            ),
+            (
+                &[0xC8, 0x1F],
+                Some(ObuType::OperatingPointSet),
+                &[0x00, 0x40],
+                "operating_point_set_obu",
+                "AV2-5.10-OPERATING-POINT-SET",
+            ),
+            (
+                &[0x3C],
+                Some(ObuType::BufferRemovalTiming),
+                &[0x02],
+                "buffer_removal_timing_obu",
+                "AV2-5.12-BUFFER-REMOVAL-TIMING",
+            ),
+            (
+                &[0x58],
+                Some(ObuType::QuantizationMatrix),
+                &[0x00, 0x00, 0x80],
+                "quantizer_matrix_obu",
+                "AV2-5.13-QUANTIZATION-MATRIX",
+            ),
+            (
+                &[0x5C],
+                Some(ObuType::FilmGrain),
+                &[0x00, 0xC0],
+                "film_grain_obu",
+                "AV2-5.14-FILM-GRAIN",
+            ),
+        ];
+        for &(hdr_bytes, expected_type, payload, syntax_name, feature_id) in cases {
+            let header = read_obu_header(hdr_bytes, ByteOffset::new(0)).unwrap();
+            if let Some(expected_type) = expected_type {
+                assert_eq!(header.obu_type, expected_type);
+            }
+            let status =
+                dispatch_obu_payload(header, payload, ByteOffset::new(hdr_bytes.len() as u64))
+                    .unwrap();
+            let PayloadStatus::Parsed(parsed) = status else {
+                panic!("expected parsed payload for {syntax_name}, got {status:?}");
+            };
+            assert_eq!(parsed.syntax_name(), syntax_name);
+            assert_eq!(parsed.feature_id(), feature_id);
         }
     }
 

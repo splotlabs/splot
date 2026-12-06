@@ -17,7 +17,7 @@
 
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written, fullpel_u16_simd};
-use super::super::eight_bit::neon::{Reads, Sums, reads, slide, sums32};
+use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
 use super::super::{CellPlacement, ReferencePlaneView};
 use core::arch::aarch64::*;
@@ -643,21 +643,13 @@ fn weights(t: Neon, taps: &Taps) -> int16x8_t {
 #[inline]
 #[target_feature(enable = "neon")]
 fn sums4<const P: usize>(weights: int16x8_t, mut row: impl FnMut(usize) -> int16x4_t) -> int32x4_t {
-    let mut sum = vmull_laneq_s16::<0>(row(0), weights);
-    sum = vmlal_laneq_s16::<1>(sum, row(1), weights);
-    if P >= 2 {
-        sum = vmlal_laneq_s16::<2>(sum, row(2), weights);
-        sum = vmlal_laneq_s16::<3>(sum, row(3), weights);
-    }
-    if P >= 3 {
-        sum = vmlal_laneq_s16::<4>(sum, row(4), weights);
-        sum = vmlal_laneq_s16::<5>(sum, row(5), weights);
-    }
-    if P >= 4 {
-        sum = vmlal_laneq_s16::<6>(sum, row(6), weights);
-        sum = vmlal_laneq_s16::<7>(sum, row(7), weights);
-    }
-    sum
+    neon_tap_sums!(
+        P,
+        vmull_laneq_s16::<0>(row(0), weights),
+        row,
+        weights,
+        vmlal_laneq_s16
+    )
 }
 
 #[inline]

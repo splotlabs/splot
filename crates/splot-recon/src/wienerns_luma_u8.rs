@@ -347,35 +347,6 @@ impl<'r, T: crate::ReconSample, F: Fn(usize) -> Option<&'r [T]>> LrSimdOp<bool>
     }
 }
 
-#[cfg(test)]
-struct NarrowRowOp<'a> {
-    staged: &'a mut [u8],
-    row: &'a [u16],
-}
-
-#[cfg(test)]
-impl LrSimdOp<bool> for NarrowRowOp<'_> {
-    #[inline]
-    fn run<S: fearless_simd::Simd>(self, simd: S) -> bool {
-        narrow_row_lanes(simd, self.staged, self.row)
-    }
-}
-
-/// Copies `row` into `staged` as bytes; returns `false` for a sample above 255.
-#[cfg(test)]
-pub(crate) fn narrow_row<L: LrBackend, T: crate::ReconSample>(
-    backend: L,
-    staged: &mut [u8],
-    row: &[T],
-) -> bool {
-    if let Some(row) = T::u8_slice(row) {
-        let len = staged.len().min(row.len());
-        staged[..len].copy_from_slice(&row[..len]); // splot-copy-ok: fixed-stride byte-lane kernel rows
-        return true;
-    }
-    T::u16_slice(row).is_some_and(|row| backend.run(NarrowRowOp { staged, row }))
-}
-
 /// Narrows `row` into `staged` 32 lanes at a time: whole chunks, an
 /// overlapping last chunk, and a row under 32 samples through a zero-padded
 /// chunk. Returns whether every sample is at most 255.
@@ -416,7 +387,6 @@ fn narrow_row_lanes<S: fearless_simd::Simd>(simd: S, staged: &mut [u8], row: &[u
 
 /// Output samples the byte-lane kernel writes.
 pub(crate) trait ByteLaneOutput: Copy {
-    #[cfg(target_arch = "aarch64")]
     fn store16<S: fearless_simd::Simd>(
         simd: S,
         bytes: fearless_simd::u8x16<S>,
@@ -424,15 +394,24 @@ pub(crate) trait ByteLaneOutput: Copy {
     );
 
     #[cfg(target_arch = "x86_64")]
+    #[inline]
     fn store32<S: fearless_simd::Simd>(
         simd: S,
         bytes: fearless_simd::u8x32<S>,
         output: &mut [Self; 32],
-    );
+    ) {
+        let (b0, b1) = simd.split_u8x32(bytes);
+        let (out0, out1) = output.split_at_mut(16);
+        let (Some(out0), Some(out1)) = (out0.first_chunk_mut::<16>(), out1.first_chunk_mut::<16>())
+        else {
+            return;
+        };
+        Self::store16(simd, b0, out0);
+        Self::store16(simd, b1, out1);
+    }
 }
 
 impl ByteLaneOutput for u8 {
-    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn store16<S: fearless_simd::Simd>(
         _simd: S,
@@ -456,7 +435,6 @@ impl ByteLaneOutput for u8 {
 }
 
 impl ByteLaneOutput for u16 {
-    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn store16<S: fearless_simd::Simd>(
         _simd: S,
@@ -468,23 +446,6 @@ impl ByteLaneOutput for u16 {
         let (out_lo, out_hi) = output.split_at_mut(8);
         low.store_slice(out_lo);
         high.store_slice(out_hi);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn store32<S: fearless_simd::Simd>(
-        simd: S,
-        bytes: fearless_simd::u8x32<S>,
-        output: &mut [Self; 32],
-    ) {
-        use fearless_simd::{SimdBase, SimdWiden};
-        let (b0, b1) = simd.split_u8x32(bytes);
-        let (q0, q1) = b0.widen();
-        let (q2, q3) = b1.widen();
-        q0.store_slice(&mut output[0..8]);
-        q1.store_slice(&mut output[8..16]);
-        q2.store_slice(&mut output[16..24]);
-        q3.store_slice(&mut output[24..32]);
     }
 }
 
@@ -508,7 +469,7 @@ mod tests {
                     row[at] = 256 + at as u16;
                 }
                 let mut staged = vec![7u8; len + 1];
-                let fits = narrow_row(test_backend(), &mut staged[..len], &row);
+                let fits = baseline_simd!(simd => narrow_row_lanes(simd, &mut staged[..len], &row));
                 assert_eq!(fits, spike.is_none(), "{len} {spike:?}");
                 if spike.is_none() {
                     let want: Vec<u8> = row.iter().map(|&sample| sample as u8).collect();

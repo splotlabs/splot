@@ -184,7 +184,7 @@ fn rejects_invalid_context_inputs_before_table_use() {
         PartitionContextInput::new(BLOCK_16X16, 0, 4, 0, [&left, &left], [&above, &above])
             .unwrap_err(),
         TileCdfError::PartitionNeighborOutOfRange {
-            array: super::super::PartitionNeighborArray::LeftMiSizes,
+            is_above: false,
             plane_start: 0,
             index: 4,
             len: 4,
@@ -194,7 +194,7 @@ fn rejects_invalid_context_inputs_before_table_use() {
         PartitionContextInput::new(BLOCK_32X32, 0, 0, 0, [&left, &left], [&above, &above])
             .unwrap_err(),
         TileCdfError::PartitionNeighborOutOfRange {
-            array: super::super::PartitionNeighborArray::LeftMiSizes,
+            is_above: false,
             plane_start: 0,
             index: 4,
             len: 4,

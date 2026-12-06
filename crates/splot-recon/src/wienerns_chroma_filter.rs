@@ -1124,9 +1124,7 @@ impl ChromaOutputSample for u8 {
 
     #[inline]
     fn write_lanes16<S: Simd>(simd: S, output: &mut [Self; 16], values: [u16; 16]) {
-        let low = fearless_simd::u16x8::from_slice(simd, &values[..8]);
-        let high = fearless_simd::u16x8::from_slice(simd, &values[8..]);
-        simd.relaxed_narrow_u16x8(low, high).store_array(output);
+        <u8 as crate::wienerns_filter::LumaSimdOutput>::store16(simd, values, output);
     }
 }
 

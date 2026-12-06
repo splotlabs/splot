@@ -1549,29 +1549,32 @@ fn rows_direct(
 /// A 4- or 8-point row pass: its kind, pair kernel and identity scale.
 type Spec<const N: usize, const H: usize> = (u8, &'static [[u32; N]; H], i32);
 
-/// The row pass `pass` of a 4-wide block.
-const fn row_spec4(pass: Pass) -> Option<Spec<4, 2>> {
-    Some(match pass {
-        Pass::Identity4 => (IDENTITY, &DCT4, 128),
-        Pass::Dct4 => (DENSE, &DCT4, 0),
-        Pass::Adst4 => (DENSE, &ADST4, 0),
-        Pass::Fdst4 => (DENSE, &FDST4, 0),
-        _ => return None,
-    })
+macro_rules! define_row_spec {
+    ($name:ident, $n:literal, $h:literal, { $($pat:pat => $val:expr),+ $(,)? }) => {
+        const fn $name(pass: Pass) -> Option<Spec<$n, $h>> {
+            Some(match pass {
+                $($pat => $val,)+
+                _ => return None,
+            })
+        }
+    };
 }
 
-/// The row pass `pass` of an 8-wide block.
-const fn row_spec8(pass: Pass) -> Option<Spec<8, 4>> {
-    Some(match pass {
-        Pass::Identity8 => (IDENTITY, &DCT8, 181),
-        Pass::Dct8 => (SPLIT, &DCT8_SPLIT, 0),
-        Pass::Adst8 => (DENSE, &ADST8, 0),
-        Pass::Fdst8 => (DENSE, &FDST8, 0),
-        Pass::Ddtx8 => (DENSE, &DDTX8, 0),
-        Pass::Fddt8 => (DENSE, &FDDT8, 0),
-        _ => return None,
-    })
-}
+define_row_spec!(row_spec4, 4, 2, {
+    Pass::Identity4 => (IDENTITY, &DCT4, 128),
+    Pass::Dct4 => (DENSE, &DCT4, 0),
+    Pass::Adst4 => (DENSE, &ADST4, 0),
+    Pass::Fdst4 => (DENSE, &FDST4, 0),
+});
+
+define_row_spec!(row_spec8, 8, 4, {
+    Pass::Identity8 => (IDENTITY, &DCT8, 181),
+    Pass::Dct8 => (SPLIT, &DCT8_SPLIT, 0),
+    Pass::Adst8 => (DENSE, &ADST8, 0),
+    Pass::Fdst8 => (DENSE, &FDST8, 0),
+    Pass::Ddtx8 => (DENSE, &DDTX8, 0),
+    Pass::Fddt8 => (DENSE, &FDDT8, 0),
+});
 
 /// The column pass of `shape` over the written `mask` pairs of `pairs`.
 #[inline]

@@ -1147,6 +1147,27 @@ fn mla<const L: i32>(sum: int16x8_t, x: int16x8_t, weights: int16x8_t) -> int16x
     vmlaq_laneq_s16::<L>(sum, x, weights)
 }
 
+macro_rules! neon_tap_sums {
+    ($p:expr, $sum:expr, $tap:expr, $weights:expr, $mac:ident) => {{
+        let mut sum = $sum;
+        sum = $mac::<1>(sum, $tap(1), $weights);
+        if $p >= 2 {
+            sum = $mac::<2>(sum, $tap(2), $weights);
+            sum = $mac::<3>(sum, $tap(3), $weights);
+        }
+        if $p >= 3 {
+            sum = $mac::<4>(sum, $tap(4), $weights);
+            sum = $mac::<5>(sum, $tap(5), $weights);
+        }
+        if $p >= 4 {
+            sum = $mac::<6>(sum, $tap(6), $weights);
+            sum = $mac::<7>(sum, $tap(7), $weights);
+        }
+        sum
+    }};
+}
+pub(in crate::subpel_mc) use neon_tap_sums;
+
 /// `Σ` over `2 * P` taps of `tap(k) * weights[k]` in `i16` lanes.
 #[inline]
 #[target_feature(enable = "neon")]
@@ -1154,21 +1175,7 @@ fn sums16<const P: usize>(
     weights: int16x8_t,
     mut tap: impl FnMut(usize) -> int16x8_t,
 ) -> int16x8_t {
-    let mut sum = vmulq_laneq_s16::<0>(tap(0), weights);
-    sum = mla::<1>(sum, tap(1), weights);
-    if P >= 2 {
-        sum = mla::<2>(sum, tap(2), weights);
-        sum = mla::<3>(sum, tap(3), weights);
-    }
-    if P >= 3 {
-        sum = mla::<4>(sum, tap(4), weights);
-        sum = mla::<5>(sum, tap(5), weights);
-    }
-    if P >= 4 {
-        sum = mla::<6>(sum, tap(6), weights);
-        sum = mla::<7>(sum, tap(7), weights);
-    }
-    sum
+    neon_tap_sums!(P, vmulq_laneq_s16::<0>(tap(0), weights), tap, weights, mla)
 }
 
 /// The `i32` sums of a group: outputs `0..4` and `4..8`.
@@ -1191,24 +1198,11 @@ pub(in crate::subpel_mc) fn sums32<const P: usize>(
     mut tap: impl FnMut(usize) -> int16x8_t,
 ) -> Sums {
     let x = tap(0);
-    let mut sums = (
+    let first = (
         vmull_laneq_s16::<0>(vget_low_s16(x), weights),
         vmull_high_laneq_s16::<0>(x, weights),
     );
-    sums = mac::<1>(sums, tap(1), weights);
-    if P >= 2 {
-        sums = mac::<2>(sums, tap(2), weights);
-        sums = mac::<3>(sums, tap(3), weights);
-    }
-    if P >= 3 {
-        sums = mac::<4>(sums, tap(4), weights);
-        sums = mac::<5>(sums, tap(5), weights);
-    }
-    if P >= 4 {
-        sums = mac::<6>(sums, tap(6), weights);
-        sums = mac::<7>(sums, tap(7), weights);
-    }
-    sums
+    neon_tap_sums!(P, first, tap, weights, mac)
 }
 
 /// The halved-tap horizontal sums of eight outputs of the window bytes

@@ -49,6 +49,12 @@ impl ErrorSize {
     }
 }
 
+impl core::fmt::Display for ErrorSize {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
 impl From<PlaneSize> for ErrorSize {
     fn from(size: PlaneSize) -> Self {
         Self::from_size(size)
@@ -74,25 +80,15 @@ impl ErrorRect {
             height: sat_u32(rect.height()),
         }
     }
+}
 
-    /// Returns the x origin in samples.
-    pub const fn x(self) -> u32 {
-        self.x
-    }
-
-    /// Returns the y origin in samples.
-    pub const fn y(self) -> u32 {
-        self.y
-    }
-
-    /// Returns width in samples.
-    pub const fn width(self) -> u32 {
-        self.width
-    }
-
-    /// Returns height in samples.
-    pub const fn height(self) -> u32 {
-        self.height
+impl core::fmt::Display for ErrorRect {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "x={} y={} width={} height={}",
+            self.x, self.y, self.width, self.height
+        )
     }
 }
 
@@ -173,7 +169,7 @@ pub enum ReconError {
         max: u16,
     },
     /// A visible rectangle fell outside the storage rectangle.
-    #[error("visible rectangle x={} y={} width={} height={} is outside storage {}x{}", .rect.x(), .rect.y(), .rect.width(), .rect.height(), .storage.width(), .storage.height())]
+    #[error("visible rectangle {rect} is outside storage {storage}")]
     VisibleRectOutOfBounds {
         /// Storage dimensions used for the bounds check.
         storage: ErrorSize,
@@ -207,7 +203,7 @@ pub enum ReconError {
         plane: PlaneId,
     },
     /// A plane's visible size did not match the expected decoded-frame size.
-    #[error("plane {} visible size mismatch: expected {}x{}, got {}x{}", .plane.name(), .expected.width(), .expected.height(), .actual.width(), .actual.height())]
+    #[error("plane {} visible size mismatch: expected {expected}, got {actual}", .plane.name())]
     PlaneSizeMismatch {
         /// Plane whose visible size was checked.
         plane: PlaneId,
@@ -217,7 +213,7 @@ pub enum ReconError {
         actual: ErrorSize,
     },
     /// A plane's storage size does not match the decoded-frame metadata.
-    #[error("plane {} storage size mismatch: expected {}x{}, got {}x{}", .plane.name(), .expected.width(), .expected.height(), .actual.width(), .actual.height())]
+    #[error("plane {} storage size mismatch: expected {expected}, got {actual}", .plane.name())]
     PlaneStorageSizeMismatch {
         /// Plane whose storage size was checked.
         plane: PlaneId,
@@ -281,7 +277,7 @@ pub enum ReconError {
         plane: PlaneId,
     },
     /// A current-frame workspace rectangle fell outside plane storage.
-    #[error("current-frame workspace {} rectangle x={} y={} width={} height={} is outside storage {}x{}", .plane.name(), .rect.x(), .rect.y(), .rect.width(), .rect.height(), .storage.width(), .storage.height())]
+    #[error("current-frame workspace {} rectangle {rect} is outside storage {storage}", .plane.name())]
     WorkspaceRectOutOfBounds {
         /// Plane whose storage bounds were checked.
         plane: PlaneId,
@@ -291,7 +287,7 @@ pub enum ReconError {
         rect: ErrorRect,
     },
     /// A current-frame row surface rectangle crossed its exclusive row band.
-    #[error("current-frame workspace {} rectangle x={} y={} width={} height={} is outside row band x={} y={} width={} height={}", .plane.name(), .rect.x(), .rect.y(), .rect.width(), .rect.height(), .band.x(), .band.y(), .band.width(), .band.height())]
+    #[error("current-frame workspace {} rectangle {rect} is outside row band {band}", .plane.name())]
     WorkspaceRowBandRectOutOfBounds {
         /// Plane whose row-band bounds were checked.
         plane: PlaneId,
@@ -301,7 +297,7 @@ pub enum ReconError {
         rect: ErrorRect,
     },
     /// A requested current-frame rectangle surface was not a free full-width band.
-    #[error("current-frame workspace {} rectangle x={} y={} width={} height={} is not a full-width band of storage {}x{} below settled row {settled_rows}", .plane.name(), .rect.x(), .rect.y(), .rect.width(), .rect.height(), .storage.width(), .storage.height())]
+    #[error("current-frame workspace {} rectangle {rect} is not a full-width band of storage {storage} below settled row {settled_rows}", .plane.name())]
     WorkspaceRectSurfaceNotABand {
         /// Plane being partitioned into bands.
         plane: PlaneId,
@@ -333,7 +329,7 @@ pub enum ReconError {
         actual: usize,
     },
     /// A current-frame workspace copy source and target had different shapes.
-    #[error("current-frame workspace {} copy source {}x{} does not match target {}x{}", .plane.name(), .source_rect.width(), .source_rect.height(), .target_rect.width(), .target_rect.height())]
+    #[error("current-frame workspace {} copy source {source_rect} does not match target {target_rect}", .plane.name())]
     WorkspaceCopyShapeMismatch {
         /// Plane being copied.
         plane: PlaneId,

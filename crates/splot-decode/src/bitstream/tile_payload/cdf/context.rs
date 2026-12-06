@@ -85,32 +85,12 @@ impl PartitionContextInput {
             b_size,
             plane_start: plane_start as u8,
             left: [
-                neighbour(
-                    super::PartitionNeighborArray::LeftMiSizes,
-                    left,
-                    plane_start,
-                    r,
-                )?,
-                neighbour(
-                    super::PartitionNeighborArray::LeftMiSizes,
-                    left,
-                    plane_start,
-                    r + half_h,
-                )?,
+                neighbour(false, left, plane_start, r)?,
+                neighbour(false, left, plane_start, r + half_h)?,
             ],
             above: [
-                neighbour(
-                    super::PartitionNeighborArray::AboveMiSizes,
-                    above,
-                    plane_start,
-                    c,
-                )?,
-                neighbour(
-                    super::PartitionNeighborArray::AboveMiSizes,
-                    above,
-                    plane_start,
-                    c + half_w,
-                )?,
+                neighbour(true, above, plane_start, c)?,
+                neighbour(true, above, plane_start, c + half_w)?,
             ],
         })
     }
@@ -247,7 +227,7 @@ fn checked_block_size(b_size: usize) -> Result<BlockSize, TileCdfError> {
 
 #[cfg(test)]
 fn neighbour(
-    array: super::PartitionNeighborArray,
+    is_above: bool,
     line: &[u8],
     plane_start: usize,
     index: usize,
@@ -255,7 +235,7 @@ fn neighbour(
     line.get(index)
         .copied()
         .ok_or(TileCdfError::PartitionNeighborOutOfRange {
-            array,
+            is_above,
             plane_start: u8::try_from(plane_start).unwrap_or(u8::MAX),
             index: u32::try_from(index).unwrap_or(u32::MAX),
             len: u32::try_from(line.len()).unwrap_or(u32::MAX),

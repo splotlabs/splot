@@ -521,10 +521,13 @@ fn clone_impl_target(text: &str) -> Option<&str> {
 /// Returns an error if a manifest or source file cannot be read/parsed, or if the
 /// evaluator reports one or more policy violations.
 pub(crate) fn check_zero_copy_policy(root: &Path) -> Result<()> {
-    let crates = collect_crate_manifest_info(root)?;
-    let sources = collect_source_lines(root)?;
-    let violations = evaluate_zero_copy_policy(&crates, &sources);
-    crate::util::report_policy_violations("check-zero-copy-policy", &violations)
+    crate::util::report_policy_violations(
+        "check-zero-copy-policy",
+        &evaluate_zero_copy_policy(
+            &collect_crate_manifest_info(root)?,
+            &collect_source_lines(root)?,
+        ),
+    )
 }
 
 /// Walks the scanned crate `src` trees and returns every line, sorted by

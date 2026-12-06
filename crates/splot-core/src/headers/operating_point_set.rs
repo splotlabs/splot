@@ -533,7 +533,13 @@ fn parse_ops_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     target_xlayer_id: ExtendedLayerId,
 ) -> Result<OpsSeqProfileTierLevelInfo> {
-    let ptl = crate::headers::parse_seq_ptl_fields(
+    let crate::headers::RawSeqPtl {
+        seq_profile_idc,
+        level_idx,
+        tier_flag,
+        mlayer_count,
+        reserved_2bits,
+    } = crate::headers::parse_seq_ptl_fields(
         sr,
         "ops_seq_profile_tier_level_info",
         "5.11.2",
@@ -541,11 +547,11 @@ fn parse_ops_seq_profile_tier_level_info<O: SyntaxObserver>(
     )?;
     Ok(OpsSeqProfileTierLevelInfo {
         target_xlayer_id,
-        seq_profile_idc: ptl.seq_profile_idc,
-        level_idx: ptl.level_idx,
-        tier_flag: ptl.tier_flag,
-        mlayer_count: ptl.mlayer_count,
-        reserved_2bits: ptl.reserved_2bits,
+        seq_profile_idc,
+        level_idx,
+        tier_flag,
+        mlayer_count,
+        reserved_2bits,
     })
 }
 

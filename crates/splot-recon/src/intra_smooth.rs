@@ -999,44 +999,36 @@ fn validate_edges<T: ReconSample>(
     {
         return Ok(());
     }
-    for (sample_index, sample) in edges.left[..size.height()].iter().copied().enumerate() {
-        validate_sample(IntraSmoothEdge::Left, sample_index, sample, bit_depth)?;
+    for (slice, main_edge, corner_edge, corner_idx) in [
+        (
+            edges.left,
+            IntraSmoothEdge::Left,
+            IntraSmoothEdge::BottomLeft,
+            size.height(),
+        ),
+        (
+            edges.above,
+            IntraSmoothEdge::Above,
+            IntraSmoothEdge::TopRight,
+            size.width(),
+        ),
+    ] {
+        if let Some((sample_index, &sample)) =
+            slice.iter().enumerate().find(|(_, s)| s.to_u16() > max)
+        {
+            return Err(ReconError::IntraSmoothSampleOutOfRange {
+                edge: if sample_index == corner_idx {
+                    corner_edge
+                } else {
+                    main_edge
+                },
+                sample_index,
+                value: sample.to_u16(),
+                max,
+            });
+        }
     }
-    validate_sample(
-        IntraSmoothEdge::BottomLeft,
-        size.height(),
-        edges.left[size.height()],
-        bit_depth,
-    )?;
-    for (sample_index, sample) in edges.above[..size.width()].iter().copied().enumerate() {
-        validate_sample(IntraSmoothEdge::Above, sample_index, sample, bit_depth)?;
-    }
-    validate_sample(
-        IntraSmoothEdge::TopRight,
-        size.width(),
-        edges.above[size.width()],
-        bit_depth,
-    )
-}
-
-fn validate_sample<T: ReconSample>(
-    edge: IntraSmoothEdge,
-    sample_index: usize,
-    sample: T,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    let value = sample.to_u16();
-    let max = bit_depth.max_sample();
-    if value > max {
-        Err(ReconError::IntraSmoothSampleOutOfRange {
-            edge,
-            sample_index,
-            value,
-            max,
-        })
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]

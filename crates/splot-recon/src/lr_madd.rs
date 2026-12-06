@@ -226,7 +226,7 @@ pub(crate) fn pattern(class: &LaneClass, pairs: usize, pair: usize) -> MaddPatte
     [low, high, low, high, low, high, low, high]
 }
 
-/// The [`filter16`] weights of `F` for cells `0..4` of `classes`.
+/// The [`filter16_store`] weights of `F` for cells `0..4` of `classes`.
 #[inline]
 pub(crate) fn run_weights<L: LrBackend, F: TapPairs>(
     backend: L,
@@ -312,7 +312,7 @@ fn in_lane_weights(
 /// rows, row `r` stored at `r * stride + x` of `output`, with the cell
 /// `classes`. Window row `k` of output row `r` is `window[r + k]`, from the
 /// group's column on. The [`by_lane`] kernel runs it on AArch64, the
-/// [`filter16`] group kernel otherwise; returns `false` when a row, a class
+/// [`filter16_store`] group kernel otherwise; returns `false` when a row, a class
 /// or the output is short.
 #[inline]
 pub(crate) fn filter_run<
@@ -347,7 +347,7 @@ pub(crate) fn filter_run<
     )
 }
 
-/// [`filter_run`] on the [`filter16`] group kernel, groups outer and rows
+/// [`filter_run`] on the [`filter16_store`] group kernel, groups outer and rows
 /// inner: the window and output rows are cut to the run once, so a group
 /// checks one length per plane, and cell weights are built once per group.
 #[inline]
@@ -594,62 +594,6 @@ pub(crate) fn filter16_store<
         output,
         _marker: core::marker::PhantomData,
     });
-}
-
-#[cfg(test)]
-struct PortableOp<'a, 'w, F, T, const ROWS: usize, const REACH: usize> {
-    window: &'a [&'a [T; REACH]; ROWS],
-    weights: &'w [MaddWeights],
-    max_sample: u16,
-    _marker: core::marker::PhantomData<F>,
-}
-
-#[cfg(test)]
-impl<F: TapPairs, T: LumaSimdSource, const ROWS: usize, const REACH: usize> LrSimdOp<[u16; 16]>
-    for PortableOp<'_, '_, F, T, ROWS, REACH>
-{
-    #[expect(
-        clippy::inline_always,
-        reason = "forwards the inline row kernel into backend dispatch"
-    )]
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> [u16; 16] {
-        portable::<S, F, T, ROWS, REACH>(simd, self.window, self.weights, self.max_sample)
-    }
-}
-
-/// The 16 filtered samples of one row from padded `window` rows, each slice
-/// starting `RADIUS` columns left of the first sample.
-#[cfg(test)]
-#[expect(
-    clippy::inline_always,
-    reason = "measured: the row kernel must inline into its group loop"
-)]
-#[inline(always)]
-pub(crate) fn filter16<
-    L: LrBackend,
-    F: TapPairs,
-    T: LumaSimdSource,
-    const ROWS: usize,
-    const REACH: usize,
->(
-    backend: L,
-    window: &[&[T; REACH]; ROWS],
-    weights: &[MaddWeights],
-    max_sample: u16,
-) -> [u16; 16] {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(token) = backend.avx2_token()
-        && let Some(values) = F::avx2(token, window, weights, max_sample)
-    {
-        return values;
-    }
-    backend.run(PortableOp::<F, T, ROWS, REACH> {
-        window,
-        weights,
-        max_sample,
-        _marker: core::marker::PhantomData,
-    })
 }
 
 #[expect(
@@ -1258,7 +1202,7 @@ mod tests {
 
 #[cfg(test)]
 mod backend_tests {
-    use super::{Classes, LaneClass, ScalarLr, TapPairs, filter_run, filter16, run_weights};
+    use super::{Classes, LaneClass, ScalarLr, TapPairs, filter_run, filter16_store, run_weights};
     use crate::math::round2_i32;
 
     struct SmallTaps;
@@ -1322,11 +1266,13 @@ mod backend_tests {
                 padded[1][16..34].first_chunk::<18>().unwrap(),
                 padded[2][16..34].first_chunk::<18>().unwrap(),
             ];
-            let direct16 = filter16::<L, SmallTaps, u16, 3, 18>(
+            let mut direct16 = [0u16; 16];
+            filter16_store::<L, SmallTaps, u16, u16, 3, 18>(
                 backend,
                 &group_rows,
                 &group_w[..=SmallTaps::TAPS.len() / 2],
                 max_sample,
+                &mut direct16,
             );
             assert_eq!(&out16[16..32], &direct16);
             if use_u8 {

@@ -8,7 +8,7 @@
 //! [`crate::symbol_encoder`].
 
 use crate::error::{
-    ByteAlignmentErrorKind, Error, Leb128ErrorKind, NsErrorKind, Result, RgErrorKind, UvlcErrorKind,
+    ByteAlignmentErrorKind, Error, Leb128ErrorKind, NsErrorKind, Result, RgErrorKind,
 };
 use crate::span::{BitOffset, ByteOffset};
 
@@ -270,11 +270,7 @@ impl<'a> BitReader<'a> {
 
             leading_zeros += 1;
             if leading_zeros >= 32 {
-                return Err(Error::InvalidUvlc {
-                    offset,
-                    bit_offset,
-                    kind: UvlcErrorKind::LeadingZerosTooLarge,
-                });
+                return Err(Error::InvalidUvlc { offset, bit_offset });
             }
         }
 
@@ -955,11 +951,7 @@ mod tests {
                 }
                 lz += 1;
                 if lz >= 32 {
-                    return Err(Error::InvalidUvlc {
-                        offset,
-                        bit_offset,
-                        kind: UvlcErrorKind::LeadingZerosTooLarge,
-                    });
+                    return Err(Error::InvalidUvlc { offset, bit_offset });
                 }
             }
             let suffix = reader.read_bits(lz)?;

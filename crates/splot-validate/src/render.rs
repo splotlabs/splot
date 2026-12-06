@@ -126,28 +126,13 @@ impl ValidationReport {
         out: &mut impl std::io::Write,
         options: &RenderOptions,
     ) -> std::io::Result<()> {
-        struct IoFmt<'a, W: std::io::Write> {
-            inner: &'a mut W,
-            err: Option<std::io::Error>,
-        }
-        impl<W: std::io::Write> fmt::Write for IoFmt<'_, W> {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                self.inner.write_all(s.as_bytes()).map_err(|error| {
-                    self.err = Some(error);
-                    fmt::Error
-                })
+        struct Text<'a>(&'a ValidationReport, &'a RenderOptions);
+        impl fmt::Display for Text<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_text(f, self.1)
             }
         }
-        let mut adapter = IoFmt {
-            inner: out,
-            err: None,
-        };
-        if self.fmt_text(&mut adapter, options).is_err() {
-            return Err(adapter
-                .err
-                .unwrap_or_else(|| std::io::Error::other("formatting validation report failed")));
-        }
-        Ok(())
+        write!(out, "{}", Text(self, options))
     }
 
     fn fmt_text(&self, out: &mut impl fmt::Write, options: &RenderOptions) -> fmt::Result {

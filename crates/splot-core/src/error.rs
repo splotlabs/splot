@@ -25,14 +25,6 @@ pub enum Leb128ErrorKind {
     TooManyBytes,
 }
 
-/// Specific ways a `uvlc()` descriptor can violate AV2 § 4.11.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum UvlcErrorKind {
-    /// `leadingZeros` reached 32 without a terminating one bit.
-    #[error("leadingZeros must be less than 32")]
-    LeadingZerosTooLarge,
-}
-
 /// Specific ways an `ns(n)` or subexp descriptor can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NsErrorKind {
@@ -53,14 +45,6 @@ pub enum RgErrorKind {
     /// The decoded value did not fit in `u32`.
     #[error("decoded value does not fit in u32")]
     ValueOverflow,
-}
-
-/// Specific ways an OBU header read can fail outside EOF.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum ObuHeaderErrorKind {
-    /// The caller-supplied start byte offset overflowed `usize`.
-    #[error("start offset overflows usize")]
-    StartOffsetOverflow,
 }
 
 /// Specific ways `trailing_bits(nbBits)` can violate AV2 § 6.2.3.
@@ -365,15 +349,13 @@ pub enum Error {
         kind: Leb128ErrorKind,
     },
 
-    /// A `uvlc()` descriptor violated AV2 § 4.11.3.
-    #[error("invalid uvlc() at byte {offset}.{bit_offset}: {kind}")]
+    /// A `uvlc()` descriptor violated AV2 § 4.11.3 (`leadingZeros >= 32`).
+    #[error("invalid uvlc() at byte {offset}.{bit_offset}: leadingZeros must be less than 32")]
     InvalidUvlc {
         /// Offset of the offending bit.
         offset: ByteOffset,
         /// Bit offset within [`Self::InvalidUvlc::offset`].
         bit_offset: BitOffset,
-        /// Specific `uvlc()` violation.
-        kind: UvlcErrorKind,
     },
 
     /// An `ns(n)` descriptor was requested with an invalid parameter.
@@ -414,13 +396,11 @@ pub enum Error {
         quant_delta: i32,
     },
 
-    /// An OBU header violated AV2 § 5.2.2.
-    #[error("invalid OBU header at byte {offset}: {kind}")]
+    /// An OBU header violated AV2 § 5.2.2 (start offset overflowed `usize`).
+    #[error("invalid OBU header at byte {offset}: start offset overflows usize")]
     InvalidObuHeader {
         /// Offset of the start of the OBU header.
         offset: ByteOffset,
-        /// Specific OBU-header violation.
-        kind: ObuHeaderErrorKind,
     },
 
     /// `trailing_bits(nbBits)` violated AV2 § 6.2.3.
@@ -583,63 +563,75 @@ pub enum Error {
 }
 
 impl Error {
+    const fn offsets(&self) -> (Option<ByteOffset>, Option<BitOffset>) {
+        match *self {
+            Self::InvalidUvlc {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidNs {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidRg {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidQuantizerMatrix {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidTrailingBits {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidByteAlignment {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidSequenceHeader {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidTileParams {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidGlobalMotion {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidObuExtension {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidLayerConfigRecord {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidAtlasSegment {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidPadding {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidMetadata {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidSymbolCdf {
+                offset, bit_offset, ..
+            }
+            | Self::InvalidSymbolDecoderState {
+                offset, bit_offset, ..
+            } => (Some(offset), Some(bit_offset)),
+            Self::UnexpectedEof { offset, .. }
+            | Self::InvalidLeb128 { offset, .. }
+            | Self::InvalidObuHeader { offset, .. }
+            | Self::ObuSizeOutOfRange { offset, .. }
+            | Self::ObuPayloadOutOfRange { offset, .. } => (Some(offset), None),
+            Self::Unimplemented { .. } | Self::BitWidthTooLarge { .. } => (None, None),
+        }
+    }
+
     /// Returns the byte offset associated with this error, if any.
     #[must_use]
     pub const fn byte_offset(&self) -> Option<ByteOffset> {
-        match self {
-            Self::UnexpectedEof { offset, .. }
-            | Self::InvalidLeb128 { offset, .. }
-            | Self::InvalidUvlc { offset, .. }
-            | Self::InvalidNs { offset, .. }
-            | Self::InvalidRg { offset, .. }
-            | Self::InvalidQuantizerMatrix { offset, .. }
-            | Self::InvalidObuHeader { offset, .. }
-            | Self::InvalidTrailingBits { offset, .. }
-            | Self::InvalidByteAlignment { offset, .. }
-            | Self::InvalidSequenceHeader { offset, .. }
-            | Self::InvalidTileParams { offset, .. }
-            | Self::InvalidGlobalMotion { offset, .. }
-            | Self::ObuSizeOutOfRange { offset, .. }
-            | Self::InvalidObuExtension { offset, .. }
-            | Self::ObuPayloadOutOfRange { offset, .. }
-            | Self::InvalidLayerConfigRecord { offset, .. }
-            | Self::InvalidAtlasSegment { offset, .. }
-            | Self::InvalidPadding { offset, .. }
-            | Self::InvalidMetadata { offset, .. }
-            | Self::InvalidSymbolCdf { offset, .. }
-            | Self::InvalidSymbolDecoderState { offset, .. } => Some(*offset),
-            Self::Unimplemented { .. } | Self::BitWidthTooLarge { .. } => None,
-        }
+        self.offsets().0
     }
 
     /// Returns the bit offset within [`Self::byte_offset`] associated with this error, if any.
     #[must_use]
     pub const fn bit_offset(&self) -> Option<BitOffset> {
-        match self {
-            Self::InvalidUvlc { bit_offset, .. }
-            | Self::InvalidNs { bit_offset, .. }
-            | Self::InvalidRg { bit_offset, .. }
-            | Self::InvalidQuantizerMatrix { bit_offset, .. }
-            | Self::InvalidTrailingBits { bit_offset, .. }
-            | Self::InvalidByteAlignment { bit_offset, .. }
-            | Self::InvalidSequenceHeader { bit_offset, .. }
-            | Self::InvalidTileParams { bit_offset, .. }
-            | Self::InvalidGlobalMotion { bit_offset, .. }
-            | Self::InvalidObuExtension { bit_offset, .. }
-            | Self::InvalidLayerConfigRecord { bit_offset, .. }
-            | Self::InvalidAtlasSegment { bit_offset, .. }
-            | Self::InvalidPadding { bit_offset, .. }
-            | Self::InvalidMetadata { bit_offset, .. }
-            | Self::InvalidSymbolCdf { bit_offset, .. }
-            | Self::InvalidSymbolDecoderState { bit_offset, .. } => Some(*bit_offset),
-            Self::Unimplemented { .. }
-            | Self::BitWidthTooLarge { .. }
-            | Self::UnexpectedEof { .. }
-            | Self::InvalidLeb128 { .. }
-            | Self::InvalidObuHeader { .. }
-            | Self::ObuSizeOutOfRange { .. }
-            | Self::ObuPayloadOutOfRange { .. } => None,
-        }
+        self.offsets().1
     }
 }
 
