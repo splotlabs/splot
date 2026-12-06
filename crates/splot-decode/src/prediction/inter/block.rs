@@ -1774,7 +1774,7 @@ fn decode_block(
         params.skip_segment_ref
     } else if params.num_total_refs >= 2 {
         let counts = neighbour_ctx.ref_counts();
-        super::single_ref::read_single_ref(cdfs, symbols, params.num_total_refs, |ref_idx| {
+        super::mode_symbols::read_single_ref(cdfs, symbols, params.num_total_refs, |ref_idx| {
             ref_count_ctx(counts, params.num_total_refs, ref_idx)
         }) as i8
     } else {

@@ -9396,7 +9396,7 @@ fixtures = [
     "crates/splot-decode/src/prediction/inter/mv_scaling.rs",
     "crates/splot-decode/src/prediction/inter/read_mv.rs",
     "crates/splot-decode/src/prediction/inter/read_mv/tests.rs",
-    "crates/splot-decode/src/prediction/inter/single_ref.rs",
+    "crates/splot-decode/src/prediction/inter/mode_symbols.rs",
     "crates/splot-decode/src/prediction/inter/single_ref/tests.rs",
     "crates/splot-decode/src/prediction/inter/tests.rs",
     "crates/splot-decode/src/filters/wienerns_lr.rs",
@@ -18036,7 +18036,7 @@ sources = [
     "docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md#s-9-3",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/prediction/inter/single_ref.rs"
+module = "crates/splot-decode/src/prediction/inter/mode_symbols.rs"
 change_id = "decode-inter-single-ref-symbol"
 owner = "decoder"
 risk = "low"
@@ -18071,7 +18071,7 @@ commands = [
     "cargo xtask check-feature-status",
 ]
 fixtures = [
-    "crates/splot-decode/src/prediction/inter/single_ref.rs",
+    "crates/splot-decode/src/prediction/inter/mode_symbols.rs",
     "crates/splot-decode/src/prediction/inter/single_ref/tests.rs",
 ]
 diagnostics = ["decode/unsupported-feature"]

@@ -1649,6 +1649,43 @@ fn rows_view<T: ReconSample>(
     )?)
 }
 
+fn intrabc_bilinear_params(
+    scaling: super::mv_scaling::PlaneScaling,
+    w: usize,
+    h: usize,
+    bit_depth: splot_recon::BitDepth,
+) -> SubpelPredictParams {
+    SubpelPredictParams {
+        interp: InterpolationFilter::Bilinear,
+        w,
+        h,
+        start_x: scaling.start_x,
+        start_y: scaling.start_y,
+        step_x: scaling.step_x,
+        step_y: scaling.step_y,
+        first_x: 0,
+        first_y: 0,
+        last_x: scaling.last_x,
+        last_y: scaling.last_y,
+        bit_depth,
+    }
+}
+
+/// The first and last plane rows a § 7.13.3.18 `BILINEAR` prediction
+/// reads with a non-zero weight: row `p >> 10`, and the row below it when the
+/// phase `(p >> 6) & 15` is not zero, both clipped to `[firstY, lastY]`.
+fn intrabc_bilinear_rows(params: &SubpelPredictParams) -> (i32, i32) {
+    let rows = i32::try_from(params.h.saturating_sub(1)).unwrap_or(i32::MAX);
+    let last = params
+        .start_y
+        .saturating_add(rows.saturating_mul(params.step_y));
+    let clip = |row: i32| row.clamp(params.first_y, params.last_y);
+    (
+        clip(params.start_y >> 10),
+        clip((last >> 10) + i32::from((last >> 6) & 15 != 0)),
+    )
+}
+
 pub(crate) fn intrabc_predict_subpel_plane_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
@@ -1657,14 +1694,13 @@ pub(crate) fn intrabc_predict_subpel_plane_into<T: ReconSample>(
     scaling: super::mv_scaling::PlaneScaling,
 ) -> Result<()> {
     let storage = workspace.plane(plane)?.storage_size();
-    let mut params = crate::filters::wienerns_lr::recon::full_recon::intrabc_bilinear_params(
+    let mut params = intrabc_bilinear_params(
         scaling,
         target.width(),
         target.height(),
         workspace.info().bit_depth(),
     );
-    let (top, bottom) =
-        crate::filters::wienerns_lr::recon::full_recon::intrabc_bilinear_rows(&params);
+    let (top, bottom) = intrabc_bilinear_rows(&params);
     let span = || ReconError::ArithmeticOverflow {
         context: "IntraBC prediction row span",
     };
