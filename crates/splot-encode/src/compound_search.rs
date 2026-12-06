@@ -38,9 +38,9 @@ thread_local! {
     /// prediction, so the search drops them, on this thread.
     pub(crate) static TYPED_DROPPED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Same-reference `NEW_NEWMV` partner probes on this thread: `[accepted,
-    /// rejected_by_rate_margin]`.
-    pub(crate) static SAME_REF_PARTNER_STATS: core::cell::Cell<[usize; 2]> =
-        const { core::cell::Cell::new([0; 2]) };
+    /// rejected_before_rate_gate, rejected_by_rate_margin]`.
+    pub(crate) static SAME_REF_PARTNER_STATS: core::cell::Cell<[usize; 3]> =
+        const { core::cell::Cell::new([0; 3]) };
     /// Rate-aware compound deduplication replacements on this thread:
     /// `[total_replacements, joint_new_replaced_new_new]`.
     pub(crate) static COMPOUND_DEDUP_REPLACED: core::cell::Cell<[usize; 2]> =
@@ -373,31 +373,51 @@ impl TrialCoder<'_, '_> {
         first: MotionVector,
     ) -> Result<Option<MotionVector>> {
         let rect = leaf_rect(leaf)?;
-        let single = InterPrediction::Single(InterModes {
-            ref_frame,
-            mode: InterMode::New,
-            drl: 0,
-            mv: first,
-            filter: InterpolationFilter::EightTap,
-            precision: None,
-            amvd: false,
-            interintra: None,
-            bawp: None,
-        });
-        let Some(snapped_single) = codable(snap_prediction(self.syntax, leaf, single))? else {
-            return Ok(None);
-        };
-        let single_mv = match snapped_single {
-            InterPrediction::Single(modes) => modes.mv,
-            _ => first,
-        };
-        let Some(single_satd) = codable(motion.prediction_satd(
-            self.syntax,
-            &[(ref_frame, single_mv)],
-            InterpolationFilter::EightTap,
-            rect,
-        ))?
-        else {
+        let mut best_single: Option<(u64, u64)> = None;
+        for drl in 0..self.syntax.drl_count() {
+            let single = InterPrediction::Single(InterModes {
+                ref_frame,
+                mode: InterMode::New,
+                drl,
+                mv: first,
+                filter: InterpolationFilter::EightTap,
+                precision: None,
+                amvd: false,
+                interintra: None,
+                bawp: None,
+            });
+            let Some(snapped_single) = codable(snap_prediction(self.syntax, leaf, single))? else {
+                continue;
+            };
+            let single_mv = match snapped_single {
+                InterPrediction::Single(modes) => modes.mv,
+                _ => first,
+            };
+            let Some(satd) = codable(motion.prediction_satd(
+                self.syntax,
+                &[(ref_frame, single_mv)],
+                InterpolationFilter::EightTap,
+                rect,
+            ))?
+            else {
+                continue;
+            };
+            let mut single_sink = RateSink::adapting();
+            if codable(
+                self.syntax
+                    .price_inter_modes(leaf, snapped_single, &mut single_sink)
+                    .map_err(Into::into),
+            )?
+            .is_none()
+            {
+                continue;
+            }
+            let cost = satd.saturating_add(motion.bits_cost(single_sink.bits));
+            if best_single.is_none_or(|(best_cost, _)| cost < best_cost) {
+                best_single = Some((cost, satd));
+            }
+        }
+        let Some((single_cost, single_satd)) = best_single else {
             return Ok(None);
         };
         let mv_step = self.syntax.mv_step();
@@ -429,8 +449,8 @@ impl TrialCoder<'_, '_> {
         let Some((best_satd, partner)) = best else {
             #[cfg(test)]
             SAME_REF_PARTNER_STATS.set({
-                let [accepted, rejected] = SAME_REF_PARTNER_STATS.get();
-                [accepted, rejected + 1]
+                let [accepted, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+                [accepted, pre_rej + 1, rate_rej]
             });
             return Ok(None);
         };
@@ -452,8 +472,8 @@ impl TrialCoder<'_, '_> {
         if mvs[0] == mvs[1] {
             #[cfg(test)]
             SAME_REF_PARTNER_STATS.set({
-                let [accepted, rejected] = SAME_REF_PARTNER_STATS.get();
-                [accepted, rejected + 1]
+                let [accepted, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+                [accepted, pre_rej + 1, rate_rej]
             });
             return Ok(None);
         }
@@ -471,16 +491,6 @@ impl TrialCoder<'_, '_> {
             };
             satd
         };
-        let mut single_sink = RateSink::adapting();
-        if codable(
-            self.syntax
-                .price_inter_modes(leaf, snapped_single, &mut single_sink)
-                .map_err(Into::into),
-        )?
-        .is_none()
-        {
-            return Ok(None);
-        }
         let mut compound_sink = RateSink::adapting();
         if codable(
             self.syntax
@@ -491,13 +501,16 @@ impl TrialCoder<'_, '_> {
         {
             return Ok(None);
         }
-        let extra = Bits(compound_sink.bits.0.saturating_sub(single_sink.bits.0));
-        let margin = motion.bits_cost(extra);
-        let accepted = pair_satd.saturating_add(margin) < single_satd;
+        let compound_cost = pair_satd.saturating_add(motion.bits_cost(compound_sink.bits));
+        let accepted = compound_cost < single_cost;
         #[cfg(test)]
         SAME_REF_PARTNER_STATS.set({
-            let [acc, rej] = SAME_REF_PARTNER_STATS.get();
-            [acc + usize::from(accepted), rej + usize::from(!accepted)]
+            let [acc, pre_rej, rate_rej] = SAME_REF_PARTNER_STATS.get();
+            [
+                acc + usize::from(accepted),
+                pre_rej,
+                rate_rej + usize::from(!accepted),
+            ]
         });
         Ok(accepted.then_some(mvs[1]))
     }
@@ -628,15 +641,16 @@ impl TrialCoder<'_, '_> {
             }
             if jmvd_scale_mode == 0 {
                 scale0 = Some((best_cost, best_mvs, best_trial));
-            } else if best_nonzero.is_none_or(|(cost, ..)| best_cost < cost) {
+            } else if scale0.is_none_or(|(_, mvs0, _)| best_mvs != mvs0)
+                && best_nonzero.is_none_or(|(cost, ..)| best_cost < cost)
+            {
                 best_nonzero = Some((best_cost, best_mvs, best_trial));
             }
         }
-        if let Some((cost0, mvs0, trial0)) = scale0 {
+        if let Some((cost0, _, trial0)) = scale0 {
             trials.push(trial0);
-            if let Some((cost_nz, mvs_nz, trial_nz)) = best_nonzero
+            if let Some((cost_nz, _, trial_nz)) = best_nonzero
                 && cost_nz < cost0
-                && mvs_nz != mvs0
             {
                 trials.push(trial_nz);
             }
@@ -677,8 +691,16 @@ impl TrialCoder<'_, '_> {
             .iter()
             .position(|(_, seen, other)| *seen == mvs && other.refs == trial.refs)
         {
+            if self.preset.compound_local_warp
+                && ranked[pos].2.mode == CompoundMode::NewNew
+                && trial.mode != CompoundMode::NewNew
+            {
+                return Ok(());
+            }
             if bits < ranked_rates[pos].1 {
-                let satd = if self.coder.opfl_refine_type == crate::gop::REFINE_ALL {
+                let satd = if self.preset.implicit_mask
+                    || self.coder.opfl_refine_type == crate::gop::REFINE_ALL
+                {
                     let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
                         return Ok(());
                     };

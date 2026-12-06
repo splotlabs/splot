@@ -607,6 +607,10 @@ fn searched_compound_modes_decode_on_any_thread_count() {
     assert_same_samples(&decode(&fine), &expected, "fine compound modes");
     let (one, expected, cores, coded) = compound_modes_stream(180, 1, [false; 3]);
     let (single_ref, single_expected, single_coded) = same_ref_single_stream(40, 1);
+    assert!(
+        single_coded[1] > 0,
+        "same-ref NEW_NEWMV not coded in dedicated stream: {single_coded:?}"
+    );
     assert_same_samples(&decode(&single_ref), &single_expected, "same-ref NEW_NEWMV");
     let total: Vec<usize> = coded
         .iter()
@@ -650,7 +654,7 @@ fn searched_compound_modes_decode_on_any_thread_count() {
 #[test]
 fn rate_aware_jmvd_dedup_and_gated_same_ref_partner() {
     crate::mode_decision::COMPOUND_DEDUP_REPLACED.set([0; 2]);
-    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 2]);
+    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 3]);
     let (fine, ..) = compound_modes_stream(40, 1, [false; 3]);
     let [total_replaced, joint_replaced_newnew] =
         crate::mode_decision::COMPOUND_DEDUP_REPLACED.get();
@@ -658,10 +662,10 @@ fn rate_aware_jmvd_dedup_and_gated_same_ref_partner() {
         total_replaced > 0 && joint_replaced_newnew > 0,
         "expected JointNew to replace NewNew at identical mvs: [{total_replaced}, {joint_replaced_newnew}]"
     );
-    let [accepted, rejected] = crate::mode_decision::SAME_REF_PARTNER_STATS.get();
+    let [accepted, _, rate_rejected] = crate::mode_decision::SAME_REF_PARTNER_STATS.get();
     assert!(
-        accepted > 0 && rejected > 0,
-        "expected same_ref_partner to accept profitable and reject unprofitable partners: [{accepted}, {rejected}]"
+        accepted > 0 && rate_rejected > 0,
+        "expected same_ref_partner to accept profitable and rate-reject unprofitable partners: [{accepted}, {rate_rejected}]"
     );
     assert!(!fine.is_empty());
 
@@ -674,13 +678,14 @@ fn rate_aware_jmvd_dedup_and_gated_same_ref_partner() {
     let mut clean_cfg = config(136, 72, BitDepth::Eight, 6, 180);
     clean_cfg.threads = splot_parallel::ThreadCount::from(1);
     let clean_coder = IntraFrameCoder::with_preset(&clean_cfg, clean_preset).unwrap();
-    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 2]);
+    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 3]);
     let (clean_units, clean_expected, ..) =
         super::carry::planned_stream_frames(&clean_cfg, clean_coder, panning_frame, 180, 5);
-    let [clean_accepted, clean_rejected] = crate::mode_decision::SAME_REF_PARTNER_STATS.get();
+    let [clean_accepted, clean_pre_rejected, clean_rate_rejected] =
+        crate::mode_decision::SAME_REF_PARTNER_STATS.get();
     assert!(
-        clean_rejected > 0 && clean_accepted < clean_rejected,
-        "expected clean panning frame to reject most partners: [{clean_accepted}, {clean_rejected}]"
+        clean_rate_rejected > 0 && clean_accepted < clean_pre_rejected + clean_rate_rejected,
+        "expected clean panning frame to reject partners by rate margin: [{clean_accepted}, {clean_pre_rejected}, {clean_rate_rejected}]"
     );
     assert_same_samples(&decode(&clean_units), &clean_expected, "clean same-ref");
 

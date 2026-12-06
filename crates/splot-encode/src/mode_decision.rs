@@ -1202,7 +1202,23 @@ impl TrialCoder<'_, '_> {
                 }
             }
             if self.preset.compound_amvd && self.syntax.adaptive_mvd() {
-                let amvd = self.compound_amvd_trials(leaf, &trials)?;
+                let mut amvd_input = trials.clone();
+                if refs.0 != refs.1
+                    && self.preset.jmvd_scales > 1
+                    && let (Some(&Some(first)), Some(&Some(second))) = found
+                {
+                    for jmvd_scale_mode in 0..self.preset.jmvd_scales.min(JMVD_AMVD_SCALE_MODES) {
+                        if !amvd_input.iter().any(|t| {
+                            t.mode == CompoundMode::JointNew && t.jmvd_scale_mode == jmvd_scale_mode
+                        }) {
+                            amvd_input.push(CompoundModes {
+                                jmvd_scale_mode,
+                                ..modes(CompoundMode::JointNew, [0; 2], [first, second])
+                            });
+                        }
+                    }
+                }
+                let amvd = self.compound_amvd_trials(leaf, &amvd_input)?;
                 trials.extend(amvd);
             }
             derived.extend(trials.into_iter().map(|trial| (trial, None)));
