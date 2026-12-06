@@ -1328,9 +1328,10 @@ pub type CdefSegmentOutput<'a, T> = (
 /// AV2 § 7.18.2 and § 7.18.3 CDEF over the [`CDEF_SEGMENT_BLOCKS`] blocks of
 /// a gathered segment with the unit's `strengths`. Each block takes the
 /// direction and kernel of `cdef_filter_block_segment` and
-/// `cdef_filter_block_chroma_pair_segment`; a block whose window is flat
-/// filters to itself, and is written only for the planes `fill_flat` marks
-/// (luma, U, V). Returns `false` when the rows cannot hold the segment.
+/// `cdef_filter_block_chroma_pair_segment`; a block whose window is flat or
+/// whose adjusted luma strength drops to zero filters to itself, and is
+/// written only for the planes `fill_flat` marks (luma, U, V). Returns `false`
+/// when the rows cannot hold the segment.
 #[cfg(test)]
 pub(crate) fn cdef_filter_segment<T: crate::ReconSample>(
     segment: &CdefLumaSegment,
@@ -1428,12 +1429,15 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
             return false;
         };
         let [y_plan, uv_plan] = unit.block(y_dir, var);
-        if filters.luma && (y_plan.filter.pri_str != 0 || y_plan.filter.sec_str != 0) {
+        if use_range {
             let Some(out) = luma_out.get_mut(8 * block..) else {
                 return false;
             };
             let written = if luma_flat {
                 !fill_flat[0] || fill_rows(out, luma_stride, 8, least).is_some()
+            } else if y_plan.filter.pri_str == 0 && y_plan.filter.sec_str == 0 {
+                !fill_flat[0]
+                    || copy_unfiltered_luma(segment.has_pad, luma, packed, out, luma_stride)
             } else if segment.has_pad {
                 luma_segment_with(
                     simd,
@@ -1515,6 +1519,59 @@ fn fill_rows<T: crate::ReconSample>(
         rows.get_mut(row * stride..)?.get_mut(..side)?.fill(value);
     }
     Some(())
+}
+
+/// Copies the unfiltered 8x8 luma interior of a segment block into `rows`.
+#[inline(never)]
+fn copy_unfiltered_luma<T: crate::ReconSample>(
+    has_pad: bool,
+    luma: &[u16; CDEF_SEGMENT_BLOCK_AREA],
+    packed: Option<&[u8; LUMA_PADDED_BYTES]>,
+    rows: &mut [T],
+    stride: usize,
+) -> bool {
+    if has_pad {
+        for row in 0..8 {
+            let start = (row + TAP_REACH) * CDEF_SEGMENT_STRIDE + TAP_REACH;
+            let (Some(src), Some(dst)) = (
+                luma.get(start..).and_then(<[u16]>::first_chunk::<8>),
+                rows.get_mut(row * stride..).and_then(|r| r.get_mut(..8)),
+            ) else {
+                return false;
+            };
+            if let Some(dst) = T::u16_slice_mut(dst).and_then(<[u16]>::first_chunk_mut::<8>) {
+                *dst = *src;
+            } else if let Some(dst) = T::u8_slice_mut(dst) {
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s as u8;
+                }
+            } else {
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    let Ok(v) = T::try_from_u16(s) else {
+                        return false;
+                    };
+                    *d = v;
+                }
+            }
+        }
+        return true;
+    }
+    let Some(bytes) = packed else {
+        return false;
+    };
+    for row in 0..8 {
+        let start = (row + TAP_REACH) * LUMA_BYTE_STRIDE + TAP_REACH;
+        let (Some(src), Some(dst)) = (
+            bytes.get(start..).and_then(<[u8]>::first_chunk::<8>),
+            rows.get_mut(row * stride..)
+                .and_then(T::u8_slice_mut)
+                .and_then(<[u8]>::first_chunk_mut::<8>),
+        ) else {
+            return false;
+        };
+        *dst = (u64::from_ne_bytes(*src) ^ 0x8080_8080_8080_8080).to_ne_bytes();
+    }
+    true
 }
 
 /// Writes the interleaved chroma pair `output` of
@@ -2091,7 +2148,7 @@ mod tests {
                                         }
                                     }
                                 };
-                            if flags.luma && (y_filter.pri_str != 0 || y_filter.sec_str != 0) {
+                            if flags.luma && (y_pri != 0 || y_sec != 0) {
                                 let samples = reference_block(
                                     &luma,
                                     stride,

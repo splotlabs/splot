@@ -307,7 +307,7 @@ pub(crate) fn cdef_stripe_identity(
 
 fn cdef_params_guarantee_write(params: CdefFrameParams, plane: PlaneId) -> bool {
     match plane {
-        PlaneId::Y => params.y_sec != 0,
+        PlaneId::Y => params.y_pri != 0 || params.y_sec != 0,
         PlaneId::U | PlaneId::V => params.uv_pri != 0 || params.uv_sec != 0,
     }
 }
@@ -781,78 +781,83 @@ pub(crate) fn cdef_stripe_into<'a, T: ReconSample>(
                 copy_unfiltered_blocks(lookup, plane, source, output, (r, r_end))?;
             }
         }
-        let mut pad = [0u16; CDEF_PADDED_AREA];
-        let mut segment = CdefSegmentScratch::default();
-        while r < r_end {
-            let y = r * MI_SIZE;
-            let reach = |plane: FramePlane<'a, T>, sub: usize| {
-                let top = (y >> sub).saturating_sub(CDEF_TAP_REACH);
-                plane.covering(top, ((y + 8) >> sub) + CDEF_TAP_REACH)
-            };
-            let whole_y = reach(frame.deblocked_y, 0);
-            let whole_u = frame.deblocked_u.map(|plane| reach(plane, sub_y));
-            let whole_v = frame.deblocked_v.map(|plane| reach(plane, sub_y));
-            let row_span = tile_span(lookup.tile_row_starts, r, mi_rows);
-            let mut c = 0;
-            while c < mi_cols {
-                let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
-                let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
-                    c = unit_end;
-                    continue;
-                };
-                let params = lookup.strengths.get(strength_index).copied();
-                if let Some(params) = params
-                    && unit_end <= mi_cols
-                    && let Some(values) = flat_segment(
-                        backend,
-                        lookup,
-                        params,
-                        (r, c),
-                        row_span,
-                        whole_y,
-                        whole_u,
-                        whole_v,
-                    )
-                {
-                    fill_flat_segment(&mut frame, lookup, (r, c), values)?;
-                    c = unit_end;
-                    continue;
-                }
-                while c < unit_end.min(mi_cols) {
-                    if c.is_multiple_of(SEGMENT_MI)
-                        && let Some(params) = params
-                        && cdef_segment(
-                            backend,
-                            lookup,
-                            (params, strength_index),
-                            (r, c),
-                            row_span,
-                            &mut segment,
-                            (whole_y, whole_u, whole_v),
-                            &mut frame,
-                        )?
-                    {
-                        c += SEGMENT_MI;
-                        continue;
+        crate::support::reusable_scratch::with_reusable_scratch(
+            &CDEF_STRIPE_SCRATCH,
+            |scratch| -> Result<(), CdefError> {
+                let CdefStripeScratch { pad, segment } = scratch;
+                while r < r_end {
+                    let y = r * MI_SIZE;
+                    let reach = |plane: FramePlane<'a, T>, sub: usize| {
+                        let top = (y >> sub).saturating_sub(CDEF_TAP_REACH);
+                        plane.covering(top, ((y + 8) >> sub) + CDEF_TAP_REACH)
+                    };
+                    let whole_y = reach(frame.deblocked_y, 0);
+                    let whole_u = frame.deblocked_u.map(|plane| reach(plane, sub_y));
+                    let whole_v = frame.deblocked_v.map(|plane| reach(plane, sub_y));
+                    let row_span = tile_span(lookup.tile_row_starts, r, mi_rows);
+                    let mut c = 0;
+                    while c < mi_cols {
+                        let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
+                        let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
+                            c = unit_end;
+                            continue;
+                        };
+                        let params = lookup.strengths.get(strength_index).copied();
+                        if let Some(params) = params
+                            && unit_end <= mi_cols
+                            && let Some(values) = flat_segment(
+                                backend,
+                                lookup,
+                                params,
+                                (r, c),
+                                row_span,
+                                whole_y,
+                                whole_u,
+                                whole_v,
+                            )
+                        {
+                            fill_flat_segment(&mut frame, lookup, (r, c), values)?;
+                            c = unit_end;
+                            continue;
+                        }
+                        while c < unit_end.min(mi_cols) {
+                            if c.is_multiple_of(SEGMENT_MI)
+                                && let Some(params) = params
+                                && cdef_segment(
+                                    backend,
+                                    lookup,
+                                    (params, strength_index),
+                                    (r, c),
+                                    row_span,
+                                    segment,
+                                    (whole_y, whole_u, whole_v),
+                                    &mut frame,
+                                )?
+                            {
+                                c += SEGMENT_MI;
+                                continue;
+                            }
+                            if let Some(ctx) = lookup.at(r, c, params, row_span)? {
+                                compute_cdef_block::<T>(
+                                    backend,
+                                    &ctx,
+                                    pad,
+                                    whole_y,
+                                    whole_u,
+                                    whole_v,
+                                    &mut frame.filtered_y,
+                                    frame.filtered_u.as_mut(),
+                                    frame.filtered_v.as_mut(),
+                                )?;
+                            }
+                            c += STEP4;
+                        }
                     }
-                    if let Some(ctx) = lookup.at(r, c, params, row_span)? {
-                        compute_cdef_block::<T>(
-                            backend,
-                            &ctx,
-                            &mut pad,
-                            whole_y,
-                            whole_u,
-                            whole_v,
-                            &mut frame.filtered_y,
-                            frame.filtered_u.as_mut(),
-                            frame.filtered_v.as_mut(),
-                        )?;
-                    }
-                    c += STEP4;
+                    r += STEP4;
                 }
-            }
-            r += STEP4;
-        }
+                Ok(())
+            },
+        )?;
     }
     Ok(frame)
 }
@@ -1106,6 +1111,26 @@ type DeblockedRows<'a, S> = (
 struct CdefSegmentScratch {
     luma: CdefLumaSegment,
     pair: CdefPairSegment,
+}
+
+/// Reusable per-thread scratch for [`cdef_stripe_into`].
+struct CdefStripeScratch {
+    pad: [u16; CDEF_PADDED_AREA],
+    segment: CdefSegmentScratch,
+}
+
+impl Default for CdefStripeScratch {
+    fn default() -> Self {
+        Self {
+            pad: [0u16; CDEF_PADDED_AREA],
+            segment: CdefSegmentScratch::default(),
+        }
+    }
+}
+
+thread_local! {
+    static CDEF_STRIPE_SCRATCH: core::cell::RefCell<CdefStripeScratch> =
+        core::cell::RefCell::new(CdefStripeScratch::default());
 }
 
 /// CDEF over the `CDEF_SEGMENT_BLOCKS` blocks of the row segment at `(r, c)`
@@ -1369,6 +1394,10 @@ fn compute_cdef_block<S: ReconSample>(
                 backend, luma_snap, ctx, false, &y_filter, pad, filtered_y,
             )?;
         }
+    } else if y_zero && !ctx.luma_lossless && (pri_base != 0 || sec_str != 0) && ctx.fill_flat[0] {
+        filtered_y
+            .copy_columns_from(luma_snap, (y0, y0 + block_h), (x0, x0 + block_w))
+            .ok_or(CdefError::Workspace)?;
     }
     if uv_zero || ctx.chroma_lossless {
         return Ok(());
