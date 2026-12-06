@@ -187,13 +187,12 @@ impl DecodedTransformUnit<'_> {
 
     pub(crate) fn details(&self) -> BlockTransformDetails {
         let has_coefficients = self.coeffs.eob() != 0;
+        let plane_tx_type = has_coefficients
+            .then(|| TxType::from_ordinal(self.coeffs.plane_tx_type()))
+            .flatten();
         BlockTransformDetails {
             has_coefficients,
-            plane_tx_type: if has_coefficients {
-                TxType::from_ordinal(self.coeffs.plane_tx_type())
-            } else {
-                None
-            },
+            plane_tx_type,
             lossless: self.coeffs.lossless,
         }
     }
@@ -203,11 +202,9 @@ impl DecodedTransformUnit<'_> {
         id: BlockTransformId,
         context: &TransformCoefficientContext<'_>,
     ) -> Result<BlockTransformCoefficients, BlockEvidenceStatus> {
-        let width = id.coded.width().min(32);
-        let height = id.coded.height().min(32);
-        let len = width * height;
-        let mut quantized = zero_grid(len)?;
-        let mut dequantized = zero_grid(len)?;
+        let (width, height) = (id.coded.width().min(32), id.coded.height().min(32));
+        let (mut quantized, mut dequantized) =
+            (zero_grid(width * height)?, zero_grid(width * height)?);
         let eob = self.coeffs.eob();
         let cctx = self
             .cctx_u
@@ -215,8 +212,7 @@ impl DecodedTransformUnit<'_> {
         let domain = cctx.map_or(BlockCoefficientDomain::Plane, |(_, mode)| {
             BlockCoefficientDomain::CrossComponent { mode }
         });
-        let mut scan = None;
-        let mut quantization = None;
+        let (mut scan, mut quantization) = (None, None);
         if eob != 0 {
             let block = CoeffBlock::new(self.coeffs, context.arena)
                 .map_err(|_| BlockEvidenceStatus::Unavailable)?;

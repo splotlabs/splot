@@ -903,11 +903,13 @@ impl TileCdfError {
         actual: usize,
         max_exclusive: usize,
     ) -> Self {
+        let [actual, max_exclusive] =
+            [actual, max_exclusive].map(|v| u32::try_from(v).unwrap_or(u32::MAX));
         Self::SelectorOutOfRange {
             array,
             index_name,
-            actual: u32::try_from(actual).unwrap_or(u32::MAX),
-            max_exclusive: u32::try_from(max_exclusive).unwrap_or(u32::MAX),
+            actual,
+            max_exclusive,
         }
     }
 }

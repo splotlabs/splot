@@ -163,7 +163,6 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
         FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
     };
     use splot_core::headers::sequence::parse_sequence_header;
-    use splot_core::headers::tile_group::parse_tile_group_prefix;
     use splot_core::ivf::parse_ivf_partial;
     use splot_core::span::ByteOffset;
     use splot_core::types::ObuType;
@@ -178,14 +177,19 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
         .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
         .unwrap()
         .payload;
-    let seq = parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
+    let mut seq =
+        parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
+    if let Some(p) = seq.partition.as_mut() {
+        p.use_128x128_superblock = false;
+        p.use_256x256_superblock = false;
+    }
     let clk_payload = obus
         .iter()
         .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
         .unwrap()
         .payload;
     let mut reader = BitReader::new(clk_payload, ByteOffset::new(0));
-    let _tg = parse_tile_group_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)).unwrap();
+    assert!(reader.read_flag().unwrap());
     let core = parse_frame_header_core(
         &mut reader,
         &FrameHeaderParseInput {
