@@ -71,13 +71,7 @@ pub(super) const QUAD_DIFFS: u8 = 2;
 /// sums in `i8`. The rounded sum moves the centre by less than 127, so the
 /// `min`/`max` clamp may read differences saturated to `i8`.
 pub(super) fn cdef_quad_diffs_fit(filter: &CdefBlockFilter) -> bool {
-    filter.sec_str < 32
-        && [filter.pri_str, filter.sec_str]
-            .into_iter()
-            .all(|strength| {
-                (0..64).contains(&strength)
-                    && strength << constrain_damping_adj(strength, filter.damping) <= 255
-            })
+    filter.sec_str < 32 && cdef_diffs_fit(filter, 255)
 }
 
 /// [`cdef_filter_rows_8bit`] for a segment block of `ROWS` rows of 8 lanes,

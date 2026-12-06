@@ -1103,16 +1103,22 @@ fn cdef_copy_centre_rows<
     Some(())
 }
 
-/// Whether [`cdef_filter_rows_diff8`] computes `filter` exactly: strengths
-/// below 64, and `strength << dampingAdj` at most 127, so that `constrain`
-/// is already zero for every difference that saturates `i8`.
-fn cdef_i8_diffs_fit(filter: &CdefBlockFilter) -> bool {
+/// Whether both filter strengths are below 64 and `strength << dampingAdj <= limit`,
+/// so `constrain` is zero for every tap difference that saturates past `limit`.
+pub(super) fn cdef_diffs_fit(filter: &CdefBlockFilter, limit: i32) -> bool {
     [filter.pri_str, filter.sec_str]
         .into_iter()
         .all(|strength| {
             (0..64).contains(&strength)
-                && strength << constrain_damping_adj(strength, filter.damping) <= 127
+                && strength << constrain_damping_adj(strength, filter.damping) <= limit
         })
+}
+
+/// Whether [`cdef_filter_rows_diff8`] computes `filter` exactly: strengths
+/// below 64, and `strength << dampingAdj` at most 127, so that `constrain`
+/// is already zero for every difference that saturates `i8`.
+fn cdef_i8_diffs_fit(filter: &CdefBlockFilter) -> bool {
+    cdef_diffs_fit(filter, 127)
 }
 
 /// [`cdef_filter_rows`] in an interior layout on tap differences saturated

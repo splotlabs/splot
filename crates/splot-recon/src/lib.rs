@@ -191,7 +191,7 @@ pub use inverse_transform_2d_outer::{
 };
 pub use loop_restoration::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
-    LoopRestorationSourceSample, LoopRestorationSourceSampleValue, loop_restoration_source_sample,
+    LoopRestorationSourceSample, loop_restoration_source_sample,
 };
 pub use optflow::{
     OptflowScratch, derive_optflow_mv_delta_8x8_strided_into_with,
