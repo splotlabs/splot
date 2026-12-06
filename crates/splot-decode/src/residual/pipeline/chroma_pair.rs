@@ -11,7 +11,6 @@ use splot_recon::{
 use crate::bitstream::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, LumaCoeffBlock, LumaTransformTypeContext,
     TileBlockDecodedState, add_cctx_pair_residual_in_place_with, is_cctx_geometry_allowed,
-    with_residual_scratch,
 };
 use crate::prediction::chroma::cfl::reconstruct_general_intra_chroma_cfl_pair_into;
 
@@ -245,19 +244,17 @@ fn reconstruct_chroma_cctx_pair<T: ReconSample>(
         log2(u_plane.tx.width_log2()),
         log2(u_plane.tx.height_log2()),
     )?;
-    with_residual_scratch(|scratch| {
-        add_cctx_pair_residual_in_place_with(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            scratch,
-            [u_coeffs, v_coeffs],
-            (u_plane.x as usize, u_plane.y as usize, size),
-            qindex,
-            cctx_type,
-            false,
-            frame.bit_depth(),
-        )
-    })
+    add_cctx_pair_residual_in_place_with(
+        backend,
+        &mut CurrentFrameSurface::Frame(workspace),
+        &mut scratch.residual,
+        [u_coeffs, v_coeffs],
+        (u_plane.x as usize, u_plane.y as usize, size),
+        qindex,
+        cctx_type,
+        false,
+        frame.bit_depth(),
+    )
 }
 
 fn prediction_only_coeff_block(coeffs: CoeffBlock<'_>) -> LumaCoeffBlock {

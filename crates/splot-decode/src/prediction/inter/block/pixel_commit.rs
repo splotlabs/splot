@@ -121,6 +121,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                                 backend,
                                 residual_blocks,
                                 residual_coeffs,
+                                &mut scratch.general_intra_mut().residual,
                                 workspace,
                             ),
                             ReconCommandMut::Inter(command) => scratch.reconstruct(

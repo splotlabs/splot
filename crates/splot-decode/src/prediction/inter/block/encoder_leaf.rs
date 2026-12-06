@@ -587,23 +587,26 @@ impl EncoderInterTile {
             return Ok(mvs);
         }
         if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            prediction::reconstruct_placed_inter_block(
-                backend,
-                &mut self.interintra_scratch,
-                workspace,
-                &placed,
-                &[],
-                &[],
-                block_decoded,
-                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
-                &self.reference,
-                self.qindex,
-                false,
-                false,
-                self.bit_depth,
-                enable_ibp,
-                ByteOffset::new(0),
-            )?;
+            crate::bitstream::tile_payload::with_residual_scratch(|residual_scratch| {
+                prediction::reconstruct_placed_inter_block(
+                    backend,
+                    &mut self.interintra_scratch,
+                    residual_scratch,
+                    workspace,
+                    &placed,
+                    &[],
+                    &[],
+                    block_decoded,
+                    (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                    &self.reference,
+                    self.qindex,
+                    false,
+                    false,
+                    self.bit_depth,
+                    enable_ibp,
+                    ByteOffset::new(0),
+                )
+            })?;
             return Ok(mvs);
         }
         if refine.0 || placed.block.optflow_distances.is_some() {
@@ -614,20 +617,23 @@ impl EncoderInterTile {
             predicted?;
             return Ok(mvs);
         }
-        prediction::reconstruct_pure_inter_block(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            &placed,
-            &[],
-            &[],
-            (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
-            &self.reference,
-            self.qindex,
-            false,
-            false,
-            self.bit_depth,
-            ByteOffset::new(0),
-        )?;
+        crate::bitstream::tile_payload::with_residual_scratch(|residual_scratch| {
+            prediction::reconstruct_pure_inter_block(
+                backend,
+                &mut CurrentFrameSurface::Frame(workspace),
+                residual_scratch,
+                &placed,
+                &[],
+                &[],
+                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                &self.reference,
+                self.qindex,
+                false,
+                false,
+                self.bit_depth,
+                ByteOffset::new(0),
+            )
+        })?;
         Ok(mvs)
     }
 
@@ -640,20 +646,23 @@ impl EncoderInterTile {
         use_intrabc: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        super::super::add_inter_residual_to_workspace(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            &residual.range(),
-            &residual.blocks,
-            &residual.coeffs,
-            self.qindex,
-            true,
-            self.sequence
-                .transform_quant_entropy
-                .is_some_and(|tq| tq.enable_inter_ddt)
-                && !use_intrabc,
-            self.bit_depth,
-        )
+        crate::bitstream::tile_payload::with_residual_scratch(|scratch| {
+            super::super::add_inter_residual_to_workspace(
+                backend,
+                &mut CurrentFrameSurface::Frame(workspace),
+                scratch,
+                &residual.range(),
+                &residual.blocks,
+                &residual.coeffs,
+                self.qindex,
+                true,
+                self.sequence
+                    .transform_quant_entropy
+                    .is_some_and(|tq| tq.enable_inter_ddt)
+                    && !use_intrabc,
+                self.bit_depth,
+            )
+        })
     }
 
     /// Publishes a coded inter leaf: its flags, then its § 7.12 resolution.

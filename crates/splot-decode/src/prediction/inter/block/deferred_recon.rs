@@ -604,6 +604,7 @@ impl InterReconCommand {
         residual_coeffs: &[i32],
         shared: &ReconShared<'_, T>,
         interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
+        residual_scratch: &mut crate::bitstream::tile_payload::ResidualScratch,
     ) -> Result<()> {
         let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
         match sink {
@@ -611,6 +612,7 @@ impl InterReconCommand {
                 super::prediction::reconstruct_placed_inter_block(
                     backend,
                     interintra_scratch,
+                    residual_scratch,
                     workspace,
                     &self.placed,
                     residual_blocks,
@@ -630,6 +632,7 @@ impl InterReconCommand {
                 super::prediction::reconstruct_pure_inter_block(
                     backend,
                     sink,
+                    residual_scratch,
                     &self.placed,
                     residual_blocks,
                     residual_coeffs,
@@ -655,7 +658,11 @@ impl InterReconCommand {
         temporal_records: &mut Vec<TemporalMotionBlock>,
         residual: (&[InterResidualBlock], &[i32]),
         shared: &ReconShared<'_, T>,
-        (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
+        (tip_scratch, refined, residual_scratch): (
+            &mut TipReconstructScratch,
+            &mut mc::RefinedUnits,
+            &mut crate::bitstream::tile_payload::ResidualScratch,
+        ),
     ) -> Result<()> {
         let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
         let records = (!self.motion_derived).then_some(temporal_records);
@@ -703,6 +710,7 @@ impl InterReconCommand {
         super::super::add_inter_residual_to_workspace(
             backend,
             sink,
+            residual_scratch,
             block_residual,
             residual.0,
             residual.1,
@@ -723,7 +731,11 @@ impl InterReconCommand {
         residual_blocks: &[InterResidualBlock],
         residual_coeffs: &[i32],
         shared: &ReconShared<'_, T>,
-        (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
+        (tip_scratch, refined, residual_scratch): (
+            &mut TipReconstructScratch,
+            &mut mc::RefinedUnits,
+            &mut crate::bitstream::tile_payload::ResidualScratch,
+        ),
         interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     ) -> Result<()> {
         if self.is_tip() || self.refined().is_some() {
@@ -733,7 +745,7 @@ impl InterReconCommand {
                 temporal_records,
                 (residual_blocks, residual_coeffs),
                 shared,
-                (tip_scratch, refined),
+                (tip_scratch, refined, residual_scratch),
             );
         }
         if !self.motion_derived {
@@ -753,6 +765,7 @@ impl InterReconCommand {
             residual_coeffs,
             shared,
             interintra_scratch,
+            residual_scratch,
         )
     }
 }
@@ -813,7 +826,11 @@ impl<T: ReconSample> InterReconScratch<T> {
             residual_blocks,
             residual_coeffs,
             shared,
-            (&mut self.tip, &mut self.refined),
+            (
+                &mut self.tip,
+                &mut self.refined,
+                &mut self.general_intra.residual,
+            ),
             &mut self.interintra,
         )
     }

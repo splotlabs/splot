@@ -75,6 +75,7 @@ pub(super) fn placed_inter_block_at<B>(
 pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
+    residual_scratch: &mut crate::bitstream::tile_payload::ResidualScratch,
     workspace: &mut CurrentFrameWorkspace<T>,
     placed: &PlacedInterBlock,
     residual_blocks: &[InterResidualBlock],
@@ -158,6 +159,7 @@ pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
         super::super::add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
+            residual_scratch,
             residual,
             residual_blocks,
             residual_coeffs,
@@ -177,6 +179,7 @@ pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
 pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
+    residual_scratch: &mut crate::bitstream::tile_payload::ResidualScratch,
     placed: &PlacedInterBlock,
     residual_blocks: &[InterResidualBlock],
     residual_coeffs: &[i32],
@@ -202,6 +205,7 @@ pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
         super::super::add_inter_residual_to_workspace(
             backend,
             sink,
+            residual_scratch,
             residual,
             residual_blocks,
             residual_coeffs,

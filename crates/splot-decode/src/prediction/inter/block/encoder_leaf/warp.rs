@@ -344,20 +344,23 @@ impl EncoderInterTile {
             false,
             parsed,
         );
-        prediction::reconstruct_pure_inter_block(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            &placed,
-            &[],
-            &[],
-            (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
-            &self.reference,
-            self.qindex,
-            false,
-            false,
-            self.bit_depth,
-            ByteOffset::new(0),
-        )?;
+        crate::bitstream::tile_payload::with_residual_scratch(|residual_scratch| {
+            prediction::reconstruct_pure_inter_block(
+                backend,
+                &mut CurrentFrameSurface::Frame(workspace),
+                residual_scratch,
+                &placed,
+                &[],
+                &[],
+                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                &self.reference,
+                self.qindex,
+                false,
+                false,
+                self.bit_depth,
+                ByteOffset::new(0),
+            )
+        })?;
         Ok(())
     }
 

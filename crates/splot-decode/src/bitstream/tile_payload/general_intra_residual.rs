@@ -202,7 +202,30 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
     })
 }
 frame_cell_scope!(FrameQmScope, FRAME_QM, Option<QmFrameLevels>);
-frame_cell_scope!(FrameQmSegmentScope, FRAME_QM_SEGMENT_ID, usize);
+
+pub(crate) struct FrameQmSegmentScope(Option<usize>);
+
+impl FrameQmSegmentScope {
+    #[inline]
+    pub(crate) fn install(value: usize) -> Self {
+        Self(FRAME_QM_SEGMENT_ID.with(|cell| {
+            let cur = cell.get();
+            (cur != value).then(|| {
+                cell.set(value);
+                cur
+            })
+        }))
+    }
+}
+
+impl Drop for FrameQmSegmentScope {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            FRAME_QM_SEGMENT_ID.with(|cell| cell.set(prev));
+        }
+    }
+}
 
 pub(crate) struct FrameUserQmScope(Option<FrameUserQmLevels>);
 
@@ -2067,6 +2090,17 @@ pub(crate) struct ResidualScratch {
     transform: splot_recon::InverseTransformAddScratch,
 }
 
+impl ResidualScratch {
+    pub(crate) fn boxed() -> Box<Self> {
+        Box::new(Self {
+            dequant: [0; MAX_ADJUSTED_COEFFS],
+            dequant_pair: [0; MAX_ADJUSTED_COEFFS],
+            residual: [0; MAX_ORIGINAL_SAMPLES],
+            transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
+        })
+    }
+}
+
 thread_local! {
     static RESIDUAL_SCRATCH: std::cell::Cell<Option<Box<ResidualScratch>>> =
         const { std::cell::Cell::new(None) };
@@ -2074,14 +2108,7 @@ thread_local! {
 
 pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
     RESIDUAL_SCRATCH.with(|cell| {
-        let mut scratch = cell.take().unwrap_or_else(|| {
-            Box::new(ResidualScratch {
-                dequant: [0; MAX_ADJUSTED_COEFFS],
-                dequant_pair: [0; MAX_ADJUSTED_COEFFS],
-                residual: [0; MAX_ORIGINAL_SAMPLES],
-                transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
-            })
-        });
+        let mut scratch = cell.take().unwrap_or_else(ResidualScratch::boxed);
         let result = f(&mut scratch);
         cell.set(Some(scratch));
         result

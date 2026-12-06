@@ -326,15 +326,17 @@ impl EncoderInterTile {
             (u32::from(subsampling.0), u32::from(subsampling.1)),
             ByteOffset::new(0),
         )?;
-        super::super::intrabc::IntrabcReconCommand::new(
+        let command = super::super::intrabc::IntrabcReconCommand::new(
             prediction,
             None,
             0,
             self.qindex,
             false,
             self.bit_depth,
-        )
-        .reconstruct(backend, &[], &[], workspace)
+        );
+        crate::bitstream::tile_payload::with_residual_scratch(|residual_scratch| {
+            command.reconstruct(backend, &[], &[], residual_scratch, workspace)
+        })
     }
 
     /// Publishes a coded IntraBC leaf with block vector `mv`, `morph_pred =
