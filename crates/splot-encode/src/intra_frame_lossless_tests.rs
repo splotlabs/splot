@@ -510,10 +510,11 @@ fn screen_lossless_row_decodes_to_the_source_on_any_thread_count() {
         crate::tile_writer::CODED_INTRABC.set(0);
         crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
         let (units, source) = lossless_stream_of(TEXT, case, 1, 8, &[]);
+        let intrabc = crate::tile_writer::CODED_INTRABC.get();
+        let palette = crate::tile_writer::LOSSLESS_PALETTE_CODED.get();
         assert!(
-            crate::tile_writer::CODED_INTRABC.get() > 0
-                || crate::tile_writer::LOSSLESS_PALETTE_CODED.get() > 0,
-            "{name}: screen lossless row coded neither IntraBC nor palette"
+            intrabc > 0 && palette > 0,
+            "{name}: screen lossless row expected IntraBC and palette, got {intrabc} and {palette}"
         );
         assert_same_samples(&decode(&units.concat()), &source, &name);
         for threads in [2, 8] {

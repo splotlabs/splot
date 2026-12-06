@@ -323,6 +323,38 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
 }
 
 #[test]
+fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() {
+    let config_with = |overrides: &[(&str, &str)]| {
+        let mut config = Config::new(64, 32);
+        config.preset_overrides = overrides
+            .iter()
+            .map(|&(field, value)| (field.into(), value.into()))
+            .collect();
+        config
+    };
+
+    let disabled_screen = config_with(&[("screen_detect", "0"), ("intrabc_local", "0")]);
+    let resolved = disabled_screen.resolve().unwrap();
+    assert!(!resolved.normal.params.intrabc_local);
+    assert!(resolved.screen.is_none());
+
+    let local_off = config_with(&[("intrabc_local", "0")]);
+    let resolved = local_off.resolve().unwrap();
+    let screen = resolved.screen.unwrap();
+    assert!(!screen.params.intrabc_local);
+    assert!(!screen.params.intrabc_inter);
+
+    let explicit_conflict = config_with(&[("intrabc_local", "0"), ("intrabc_inter", "1")]);
+    assert!(matches!(
+        explicit_conflict.validate(),
+        Err(crate::Error::Preset(PresetError::OutOfRange {
+            field: "intrabc_inter",
+            ..
+        }))
+    ));
+}
+
+#[test]
 fn validate_rejects_unsupported_ranges() {
     for (overrides, field) in [
         (
