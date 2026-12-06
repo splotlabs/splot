@@ -371,6 +371,18 @@ trait RowPairs<S: Simd>: Copy {
         classes: i32x8<S>,
         block_params: (&GdfBlock, &GdfSymParams),
     );
+
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn classify_chunk(
+        self,
+        simd: S,
+        sums: [i16x16<S>; 4],
+        next: [i16x16<S>; 4],
+        tables: &[[i16; 16]; 4],
+    ) -> i32x8<S> {
+        classify_chunk(simd, sums, next, tables)
+    }
 }
 
 /// [`sym_rows_with`]: [`rough_half`] for every window.
@@ -1050,8 +1062,9 @@ fn pair_sum<S: Simd>(simd: S, current: &GradChunk, previous: &GradChunk) -> [i16
 }
 
 #[inline(never)]
-fn classify_tiled_gradient_row<S: Simd>(
+fn classify_tiled_gradient_row<S: Simd, P: RowPairs<S>>(
     simd: S,
+    pairs: P,
     rows: &[[u16; TILE_STRIDE]; 4],
     current: &mut [GradChunk],
     previous: &[GradChunk],
@@ -1083,7 +1096,7 @@ fn classify_tiled_gradient_row<S: Simd>(
             classes.iter_mut().zip(current).zip(previous).enumerate()
         {
             let next = scan(i + 1, current, previous);
-            *classes = classify_chunk(simd, sum, next, tables).to_array();
+            *classes = pairs.classify_chunk(simd, sum, next, tables).to_array();
             sum = next;
         }
         Some(())
@@ -1258,6 +1271,7 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
         };
         classify_tiled_gradient_row(
             simd,
+            pairs,
             rows[TAP_REACH..].first_chunk()?,
             current,
             previous,
