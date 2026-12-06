@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::test_support::refs_for;
-use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles,
-    KeyFrameTxParams, build_encoder_sequence_header, build_key_frame_header,
-    encode_key_frame_temporal_unit,
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header, encode_key_frame_temporal_unit,
 };
+use crate::test_support::refs_for;
+use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use std::collections::HashSet;
 
@@ -709,7 +709,7 @@ fn encode_case(
         0,
         &FrameFilterParams::default(),
         case.tx,
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let mut writer = KeyFrameTileWriter::new(&seq, &core, &refs_for(&seq), 0).unwrap();
@@ -863,10 +863,9 @@ fn superblock_segments_round_trip_over_delta_q() {
                 let mut case = Case::new(200, 136, bit_depth, SuperblockSize::Block64x64);
                 case.chroma = chroma;
                 case.tx.delta_q_res = delta_q_res;
-                case.tx.segmentation =
-                    Some(splot_core::headers::frame::EncoderSegmentation::alt_q_4([
-                        -49, -3, 4, 40,
-                    ]));
+                case.tx.segmentation = Some(crate::headers::EncoderSegmentation::alt_q_4([
+                    -49, -3, 4, 40,
+                ]));
                 case.tx.qm_level = (chroma == ChromaFormatIdc::Yuv444).then_some(12);
                 assert_round_trip(&case, 0x5e9 + seed as u64);
             }
@@ -897,7 +896,7 @@ fn superblock_sized_skipped_leaf_keeps_current_qindex() {
         0,
         &FrameFilterParams::default(),
         case.tx,
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
@@ -1433,7 +1432,7 @@ fn rejects_unsupported_decisions() {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let mut writer = KeyFrameTileWriter::new(&seq, &core, &refs_for(&seq), 0).unwrap();
@@ -1472,7 +1471,7 @@ fn headers(tools: EncoderToolFlags) -> (SequenceHeader, FrameHeaderCore) {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     (seq, core)
@@ -1752,7 +1751,7 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
         0,
         &FrameFilterParams::default(),
         case.tx,
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let mut writer = KeyFrameTileWriter::new(&seq, &core, &refs_for(&seq), 0).unwrap();

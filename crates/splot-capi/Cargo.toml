@@ -58,6 +58,7 @@ splot-decode.workspace = true
 
 [dev-dependencies]
 cbindgen = { version = "0.29", default-features = false }
+splot-core = { workspace = true, features = ["bitstream-writer"] }
 
 # `cargo cinstall` (cargo-c) installs libsplot, splot.pc and the header.
 [package.metadata.capi.library]

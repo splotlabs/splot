@@ -311,7 +311,8 @@ pub struct InterControl {
 /// Sequence-derived scalars the inter control region consumes (AV2 v1.0.0 § 5.4.x),
 /// gathered alongside the intra `CoreSeqView` by the caller. Named per the spec fields.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct InterSeqView {
+#[doc(hidden)]
+pub struct InterSeqView {
     /// `NumRefFrames` (§ 5.4.6): the active reference-slot count.
     pub num_ref_frames: u32,
     /// `enable_short_refresh_frame_flags` (§ 5.4.6).
@@ -404,10 +405,8 @@ fn ref_valid(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> bool {
 
 /// `RefFrameWidth[idx]` / `RefFrameHeight[idx]` from the modeled reference state, `Some`
 /// only when the slot is proven `RefValid` and its dims are modeled.
-pub(super) fn ref_dims(
-    reference_state: &FrameReferenceStateView<'_>,
-    idx: u32,
-) -> Option<(u32, u32)> {
+#[doc(hidden)]
+pub fn ref_dims(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> Option<(u32, u32)> {
     if !ref_valid(reference_state, idx) {
         return None;
     }
@@ -457,7 +456,8 @@ fn tip_ref_counts(
 /// `as_output`, else a `TIP_FRAME_AS_REF` frame whose coded
 /// `opfl_refine_type` is `frame_opfl`; `None` when `refs` cannot count its
 /// past and future references.
-pub(crate) fn tip_weight_coded(
+#[doc(hidden)]
+pub fn tip_weight_coded(
     seq: &InterSeqView,
     refs: &FrameReferenceStateView<'_>,
     (ref_frame_idx, order_hint): (&[u32], u32),
@@ -1169,7 +1169,8 @@ fn derive_implicit_ref_map(
 
 /// Derives the pre-size implicit reference map (`get_ref_frames(0)`, § 5.18.2 / § 7.7)
 /// used by `frame_size_with_refs()` (§ 5.18.4.3).
-pub(super) fn derive_pre_size_implicit_refs(
+#[doc(hidden)]
+pub fn derive_pre_size_implicit_refs(
     seq: &InterSeqView,
     reference_state: &FrameReferenceStateView<'_>,
     order_hint: u32,

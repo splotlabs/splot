@@ -170,7 +170,6 @@ impl TileGroupLayout {
 /// remaining-`sz` payload boundary (mirror :8521-8527). The § 5.20 `tile_group_payload()`
 /// body is intentionally left unparsed (owned by `AV2-5.20-TILE-GROUP-PAYLOAD`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct TileGroupStructure {
     /// `tile_start_and_end_present_flag` (inferred `0` when `NumTiles == 1`, mirror
     /// :8467-8473).
@@ -806,7 +805,8 @@ pub struct RecordedFrameHeaderBits {
 
 impl RecordedFrameHeaderBits {
     /// Keeps the header prefix that the encoder parsed from the start of `bits`.
-    pub(super) fn from_parsed_prefix(mut bits: Vec<u8>, num_frame_header_bits: u64) -> Self {
+    #[doc(hidden)]
+    pub fn from_parsed_prefix(mut bits: Vec<u8>, num_frame_header_bits: u64) -> Self {
         bits.truncate(num_frame_header_bits.div_ceil(8) as usize);
         let tail = num_frame_header_bits % 8;
         if tail != 0
@@ -894,10 +894,9 @@ impl RecordedFrameHeaderBits {
     }
 
     /// Writes all recorded header bits MSB-first into `writer`.
-    pub(crate) fn write_to(
-        &self,
-        writer: &mut crate::write::BitWriter,
-    ) -> crate::write::WriteResult<()> {
+    #[cfg(any(test, feature = "bitstream-writer"))]
+    #[doc(hidden)]
+    pub fn write_to(&self, writer: &mut crate::write::BitWriter) -> crate::write::WriteResult<()> {
         let full_bytes = (self.num_frame_header_bits / 8) as usize;
         let rem_bits = (self.num_frame_header_bits % 8) as u32;
         if let Some(prefix) = self.bits.get(..full_bytes) {

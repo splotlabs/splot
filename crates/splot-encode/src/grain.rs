@@ -13,8 +13,8 @@
 //! index; a § 7.21.7 synthesis on a flat frame converts each deviation into a
 //! scaling.
 
+use crate::headers::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
-use splot_core::headers::frame::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::ExtendedLayerId;
 use splot_recon::PixelFormat;

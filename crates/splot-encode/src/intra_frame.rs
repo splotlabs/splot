@@ -11,12 +11,14 @@ use crate::encoder_syntax::{
     BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
     PartitionNode, TransformBlock, TxType, recon_params_for_segment, tile_count, tx_log2,
 };
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams, FrameTiles, SeqTiles,
+    build_encoder_sequence_header,
+};
 #[cfg(test)]
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams,
-    FrameSize, FrameTiles, InterpolationFilter, RESTRICTED_ORDER_HINT, SeqTiles, TipGlobalMv,
-    build_encoder_sequence_header,
+    CoreSeqView, FrameSize, InterpolationFilter, RESTRICTED_ORDER_HINT, TipGlobalMv,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,

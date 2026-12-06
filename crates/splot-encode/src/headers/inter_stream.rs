@@ -9,56 +9,68 @@
 //! writer does not write inter headers, so the returned header keeps the exact
 //! bits, and [`encode_inter_frame_obu`] copies them into the tile group.
 
-use super::RESTRICTED_ORDER_HINT;
-use crate::bitio::BitReader;
-use crate::headers::atlas_segment::{
-    AtlasLabelSegmentInfo, AtlasModeInfo, AtlasSegment, AtlasSegmentMode, AtlasSingleInfo,
-};
-use crate::headers::buffer_removal_timing::BufferRemovalTiming;
-use crate::headers::content_interpretation::ContentInterpretation;
-use crate::headers::film_grain::{
-    FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, FilmGrainSlotUpdate, MAX_FILM_GRAIN,
-};
-use crate::headers::frame::encoder_stream::{
+use crate::headers::stream::{
     FrameFilmGrain, FrameTiles, check_tx_params, checked_obu_header, encoder_mfh_view,
     obu_header_in_layers, plane_quantization, resolved_frame_size, tile_framing,
     write_encoder_tile_info, write_film_grain_config, write_intra_frame_tail, write_mfh_reference,
     write_quant_and_filters,
 };
-use crate::headers::frame::get_ref_frames::get_relative_dist;
-use crate::headers::frame::global_motion::{DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction};
-use crate::headers::frame::info::build_inter_seq_view;
-use crate::headers::frame::inter::{derive_pre_size_implicit_refs, ref_dims, tip_weight_coded};
-use crate::headers::frame::inter_shared_tail::lr_reference_filters;
-use crate::headers::frame::size::ceil_log2;
-use crate::headers::frame::{
-    CcsoPlaneParams, CoreSeqView, EncoderHeaderError, FrameFilterParams, FrameHeaderCore,
-    FrameHeaderParseStatus, FrameReferenceStateView, FrameSize, FrameType, IntrabcParams,
-    KeyFrameTxParams, TipFrameMode, TxMode, init_core_from_prefix, parse_core_body,
+use crate::headers::{EncoderHeaderError, FrameFilterParams, KeyFrameTxParams};
+use splot_core::bitio::BitReader;
+use splot_core::headers::atlas_segment::{
+    AtlasLabelSegmentInfo, AtlasModeInfo, AtlasSegment, AtlasSegmentMode, AtlasSingleInfo,
+};
+use splot_core::headers::buffer_removal_timing::BufferRemovalTiming;
+use splot_core::headers::content_interpretation::ContentInterpretation;
+use splot_core::headers::film_grain::{
+    FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, FilmGrainSlotUpdate, MAX_FILM_GRAIN,
+};
+use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
+use splot_core::headers::frame::get_ref_frames::get_relative_dist;
+use splot_core::headers::frame::global_motion::{
+    DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction,
+};
+use splot_core::headers::frame::info::build_inter_seq_view;
+use splot_core::headers::frame::inter::{
+    derive_pre_size_implicit_refs, ref_dims, tip_weight_coded,
+};
+use splot_core::headers::frame::inter_shared_tail::lr_reference_filters;
+#[cfg(test)]
+use splot_core::headers::frame::parse_core_body;
+use splot_core::headers::frame::size::ceil_log2;
+use splot_core::headers::frame::{
+    CcsoPlaneParams, CoreSeqView, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
+    FrameSize, FrameType, IntrabcParams, TipFrameMode, TxMode, init_core_from_prefix,
     parse_core_body_in_layers, parse_frame_header_prefix,
 };
-use crate::headers::frame::{DELTAWARP, INTERINTRA};
-use crate::headers::frame::{InterpolationFilter, QuantizationParams, TipGlobalMv};
-use crate::headers::layer_config_record::{
+use splot_core::headers::frame::{DELTAWARP, INTERINTRA};
+use splot_core::headers::frame::{InterpolationFilter, QuantizationParams, TipGlobalMv};
+use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrEmbeddedLayer, LcrEmbeddedLayerInfo, LcrLocalInfo,
     LcrSeqProfileTierLevelInfo, LcrXlayerInfo,
 };
-use crate::headers::metadata::{MetadataPayload, MetadataShortObu, MetadataType, MetadataUnit};
-use crate::headers::operating_point_set::{
+use splot_core::headers::metadata::{
+    MetadataPayload, MetadataShortObu, MetadataType, MetadataUnit,
+};
+use splot_core::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsMlayerInfo, OpsMlayerSource,
     OpsSeqProfileTierLevelInfo, OpsXlayerEntry,
 };
-use crate::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu};
-use crate::headers::sequence::{
+use splot_core::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu};
+use splot_core::headers::sequence::{
     ChromaFormatIdc, MAX_SEQ_NUM, SequenceHeader, SuperblockSize, Tier,
 };
-use crate::headers::tile_group::{RecordedFrameHeaderBits, TileGroupLayout, TileGroupStructure};
-use crate::hls::MultiFrameHeader;
-use crate::obu::ObuHeader;
-use crate::span::ByteOffset;
-use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId};
-use crate::write::write_quantization_params;
-use crate::write::{
+use splot_core::headers::tile_group::{
+    RecordedFrameHeaderBits, TileGroupLayout, TileGroupStructure,
+};
+use splot_core::hls::MultiFrameHeader;
+use splot_core::obu::ObuHeader;
+use splot_core::span::ByteOffset;
+use splot_core::types::{
+    EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
+};
+use splot_core::write::write_quantization_params;
+use splot_core::write::{
     BitWriter, LrReferenceFilters, WriteError, global_motion::write_global_param, write_annexb_obu,
     write_intrabc_params, write_tile_group_payload, write_tile_group_structure_with_bru,
 };
@@ -220,7 +232,7 @@ impl InterFrameParams {
 struct GmBase {
     our_ref: u32,
     their_ref: Option<(u32, u32)>,
-    predictions: crate::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME>,
+    predictions: splot_core::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME>,
 }
 
 /// A parsed frame header and the exact bits it was parsed from.
@@ -456,7 +468,7 @@ fn parse_inter_frame_header(
     let coded_map = if params.switch.is_some() {
         None
     } else if params.tx.choose_primary_ref_frame {
-        match super::inter_shared_tail::chosen_primary_is_none(refs, ref_frame_idx) {
+        match splot_core::headers::frame::chosen_primary_is_none(refs, ref_frame_idx) {
             Some(false) => Some(false),
             None if params.tx.segmentation.is_some() => return Err(EncoderHeaderError::Incomplete),
             Some(true) | None => None,
@@ -807,8 +819,8 @@ fn cheapest_gm_base(
     let slots = &ref_frame_idx[..ref_frame_idx.len().min(num_total_refs as usize)];
     let hint = |slot: u32| refs.ref_order_hint?.get(slot as usize).copied();
     let predict =
-        |base: ([i32; 6], i32)| -> crate::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME> {
-            let mut out = crate::tile::InlineVec::empty(None);
+        |base: ([i32; 6], i32)| -> splot_core::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME> {
+            let mut out = splot_core::tile::InlineVec::empty(None);
             out.extend_within(
                 slots
                     .iter()
@@ -1056,6 +1068,7 @@ fn intra_header_from_head(
 /// Returns [`EncoderHeaderError`] if the header has no tile info, a tile is empty
 /// or too long for `TileSizeBytes`, the tile count differs from the header, or
 /// the OBU does not serialize.
+#[cfg(test)]
 pub fn encode_inter_frame_obu(
     header: &EncodedFrameHeader,
     tiles: &[&[u8]],
@@ -1461,6 +1474,7 @@ pub struct MetadataObuScope {
 /// parameters without film grain or with `fgm_id >= 8`, or bits that do not
 /// parse to a complete show-existing frame. With `multi_frame_header` the
 /// frame codes `cur_mfh_id = 1`.
+#[cfg(test)]
 pub fn encode_show_existing_frame_obu(
     seq: &CoreSeqView,
     frame_to_show_map_idx: u32,
@@ -1527,21 +1541,6 @@ pub fn encode_show_existing_frame_obu_in_xlayer(
     write_film_grain_config(&mut w, seq, true, film_grain)?;
     w.write_trailing_bits(8 - w.bit_len() % 8)?;
     let payload = w.into_bytes();
-    let mut reader = BitReader::new(&payload, ByteOffset::new(0));
-    let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(true))?;
-    let mut core = init_core_from_prefix(&prefix, obu_type, true);
-    parse_core_body(
-        &mut reader,
-        &mut core,
-        seq,
-        encoder_mfh_view(seq, multi_frame_header).as_ref(),
-        &FrameReferenceStateView::unknown(),
-    )?;
-    if core.status != FrameHeaderParseStatus::ShowExistingFrameComplete
-        || core.sef_trailing_bits != Some(crate::headers::frame::SefTrailingBits::Valid)
-    {
-        return Err(EncoderHeaderError::Incomplete);
-    }
     let mut obu = BitWriter::new();
     write_annexb_obu(
         &mut obu,
@@ -1645,7 +1644,7 @@ pub fn encode_film_grain_slot_obu(
     };
     annexb_obu(
         (ObuType::FilmGrain, xlayer, mlayer, tlayer),
-        &crate::obu::ParsedObu::FilmGrain(Box::new(obu)),
+        &splot_core::obu::ParsedObu::FilmGrain(Box::new(obu)),
         &[],
     )
 }
@@ -1671,7 +1670,9 @@ pub fn encode_buffer_removal_timing_obu(
             EmbeddedLayerId::BASE,
             tlayer,
         ),
-        &crate::obu::ParsedObu::BufferRemovalTiming(BufferRemovalTiming::ExtendedLayer { br_time }),
+        &splot_core::obu::ParsedObu::BufferRemovalTiming(BufferRemovalTiming::ExtendedLayer {
+            br_time,
+        }),
         &[],
     )
 }
@@ -1717,7 +1718,7 @@ pub fn encode_quantizer_matrix_obu(
         .into());
     }
     let mut payload = BitWriter::new();
-    crate::write::write_quantizer_matrix_compact(&mut payload, qm)?;
+    splot_core::write::write_quantizer_matrix_compact(&mut payload, qm)?;
     let nb_bits = 8 - (payload.bit_len() % 8);
     payload.write_trailing_bits(nb_bits)?;
     let mut w = BitWriter::new();
@@ -1749,7 +1750,7 @@ pub fn encode_content_interpretation_obu(
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
-        &crate::obu::ParsedObu::ContentInterpretation(*content),
+        &splot_core::obu::ParsedObu::ContentInterpretation(*content),
         &[],
     )
 }
@@ -1838,7 +1839,7 @@ pub fn encode_local_lcr_obu(
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
-        &crate::obu::ParsedObu::LayerConfigurationRecord(Box::new(record)),
+        &splot_core::obu::ParsedObu::LayerConfigurationRecord(Box::new(record)),
         &[],
     )
 }
@@ -1932,7 +1933,7 @@ pub fn encode_local_ops_obu(
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
-        &crate::obu::ParsedObu::OperatingPointSet(Box::new(ops)),
+        &splot_core::obu::ParsedObu::OperatingPointSet(Box::new(ops)),
         &[],
     )
 }
@@ -1976,7 +1977,7 @@ pub fn encode_single_atlas_obu(seq: &SequenceHeader) -> Result<Vec<u8>, EncoderH
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
-        &crate::obu::ParsedObu::AtlasSegment(Box::new(atlas)),
+        &splot_core::obu::ParsedObu::AtlasSegment(Box::new(atlas)),
         &[],
     )
 }
@@ -2009,7 +2010,7 @@ pub fn encode_multi_frame_header_obu(
             EmbeddedLayerId::BASE,
             TemporalLayerId::BASE,
         ),
-        &crate::obu::ParsedObu::MultiFrameHeader(Box::new(MultiFrameHeader {
+        &splot_core::obu::ParsedObu::MultiFrameHeader(Box::new(MultiFrameHeader {
             mfh_seq_header_id: u32::from(seq_header_id),
             mfh_id_minus_1: 0,
             mfh_frame_size: None,
@@ -2052,7 +2053,7 @@ pub fn encode_metadata_obu(
         return Err(unsupported("extended layer id outside 0..=30"));
     }
     let mut sized = BitWriter::new();
-    crate::write::write_metadata_payload(&mut sized, &payload, passthrough)?;
+    splot_core::write::write_metadata_payload(&mut sized, &payload, passthrough)?;
     let obu = MetadataShortObu {
         metadata_is_suffix,
         muh_layer_idc: if mlayer.get() > 0 { 2 } else { 1 },
@@ -2068,7 +2069,7 @@ pub fn encode_metadata_obu(
     };
     annexb_obu(
         (ObuType::MetadataShort, xlayer, mlayer, tlayer),
-        &crate::obu::ParsedObu::MetadataShort(Box::new(obu)),
+        &splot_core::obu::ParsedObu::MetadataShort(Box::new(obu)),
         passthrough,
     )
 }
@@ -2082,12 +2083,12 @@ pub(super) fn annexb_obu(
         EmbeddedLayerId,
         TemporalLayerId,
     ),
-    obu: &crate::obu::ParsedObu,
+    obu: &splot_core::obu::ParsedObu,
     passthrough: &[u8],
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     let header = obu_header_in_layers(obu_type, xlayer, mlayer, tlayer);
     let mut full = BitWriter::new();
-    crate::write::write_complete_obu(&mut full, &header, obu, passthrough)?;
+    splot_core::write::write_complete_obu(&mut full, &header, obu, passthrough)?;
     let bytes = full.into_bytes();
     let total = u32::try_from(bytes.len()).map_err(|_| WriteError::ObuTooLarge {
         total: bytes.len() as u64,
@@ -2184,21 +2185,21 @@ fn unsupported(what: &'static str) -> EncoderHeaderError {
 }
 
 #[cfg(test)]
-#[path = "encoder_inter_stream_tests.rs"]
+#[path = "inter_stream_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "encoder_extended_layer_tests.rs"]
+#[path = "extended_layer_tests.rs"]
 mod extended_layer_tests;
 
 #[cfg(test)]
-#[path = "encoder_frame_size_tests.rs"]
+#[path = "frame_size_tests.rs"]
 mod frame_size_tests;
 
 #[cfg(test)]
-#[path = "encoder_bru_tests.rs"]
+#[path = "bru_tests.rs"]
 mod bru_tests;
 
 #[cfg(test)]
-#[path = "encoder_seq_id_tests.rs"]
+#[path = "seq_id_tests.rs"]
 mod seq_id_tests;

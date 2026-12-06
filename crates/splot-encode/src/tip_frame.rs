@@ -5,7 +5,8 @@
 //! `allow_tip_hole_fill` (§ 5.18.2, § 7.10.3).
 
 use crate::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, tile_count};
-use splot_core::headers::frame::{FrameFilterParams, FrameHeaderCore};
+use crate::headers::FrameFilterParams;
+use splot_core::headers::frame::FrameHeaderCore;
 
 use crate::error::Result;
 use crate::frame::SourceFrame;

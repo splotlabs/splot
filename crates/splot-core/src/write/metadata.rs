@@ -575,31 +575,7 @@ fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
 }
 
 /// Returns `true` if `metadata_type` selects `payload`'s variant (AV2 § 6.16, Table 6.17).
-pub const fn type_matches_payload(metadata_type: MetadataType, payload: &MetadataPayload) -> bool {
-    matches!(
-        (metadata_type, payload),
-        (MetadataType::HdrCll, MetadataPayload::HdrCll(_))
-            | (MetadataType::HdrMdcv, MetadataPayload::HdrMdcv(_))
-            | (MetadataType::ItutT35, MetadataPayload::ItutT35(_))
-            | (MetadataType::Timecode, MetadataPayload::Timecode(_))
-            | (
-                MetadataType::DecodedFrameHash,
-                MetadataPayload::DecodedFrameHash(_)
-            )
-            | (MetadataType::BandingHints, MetadataPayload::BandingHints(_))
-            | (MetadataType::IccProfile, MetadataPayload::IccProfile(_))
-            | (MetadataType::ScanType, MetadataPayload::ScanType(_))
-            | (
-                MetadataType::TemporalPointInfo,
-                MetadataPayload::TemporalPointInfo(_)
-            )
-            | (
-                MetadataType::UserDataUnregistered,
-                MetadataPayload::UserDataUnregistered(_)
-            )
-            | (MetadataType::Reserved(_), MetadataPayload::UnknownRaw(_))
-    )
-}
+pub use crate::headers::metadata::type_matches_payload;
 
 /// Writes the typed metadata payload (AV2 v1.0.0 § 5.17.4 – § 5.17.13,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-4`), the inverse of

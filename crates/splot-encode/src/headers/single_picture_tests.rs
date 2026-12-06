@@ -6,7 +6,7 @@
 //! § 5.18.7.10, § 5.18.7.12).
 
 use super::*;
-use crate::headers::frame::FrameType;
+use splot_core::headers::frame::FrameType;
 
 fn still(width: u32, height: u32, tools: EncoderToolFlags) -> EncoderStreamParams {
     EncoderStreamParams {
@@ -70,7 +70,7 @@ fn single_picture_header_parses_with_its_inferred_values() {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     assert_eq!(core.frame_type, Some(FrameType::Key));
@@ -133,7 +133,7 @@ fn single_picture_refuses_forms_the_reduced_header_cannot_carry() {
             0,
             &filters,
             KeyFrameTxParams::default(),
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
     };
     assert!(key(None).is_err());
@@ -153,7 +153,7 @@ fn single_picture_refuses_forms_the_reduced_header_cannot_carry() {
             0,
             &FrameFilterParams::default(),
             tcq,
-            FrameTiles::default()
+            &FrameTiles::default()
         )
         .is_err()
     );

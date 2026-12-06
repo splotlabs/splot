@@ -21,11 +21,9 @@ use crate::encoder_syntax::{
     LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, RestorationSources, WIENER_NS_CONFIG_UV,
     WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, apply_loop_restoration, pc_wiener_cell_classes,
 };
+use crate::headers::{FrameFilterParams, FrameWienerNs};
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
-use splot_core::headers::frame::{
-    FrameFilterParams, FrameHeaderCore, FrameRestorationType, FrameWienerNs,
-    WienerNsFrameFilterBank,
-};
+use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, WienerNsFrameFilterBank};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::simd::SimdBackend;
 use splot_core::symbol::Symbol;

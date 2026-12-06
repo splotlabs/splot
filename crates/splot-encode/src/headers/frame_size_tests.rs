@@ -4,14 +4,14 @@
 //! Round-trip and negative tests for per-frame size overrides (§ 5.18.4.1, § 5.18.4.3).
 
 use super::*;
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::headers::frame::encoder_stream::{
+use crate::headers::stream::{
     EncoderStreamParams, EncoderToolFlags, FrameTiles, build_encoder_sequence_header,
     build_hidden_key_frame_header, build_key_frame_header, encode_key_frame_temporal_unit,
 };
-use crate::headers::frame::{FrameSize, FrameType};
-use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
-use crate::types::ExtendedLayerId;
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::headers::frame::{FrameSize, FrameType};
+use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+use splot_core::types::ExtendedLayerId;
 
 fn seq_params(width: u32, height: u32, tools: EncoderToolFlags) -> EncoderStreamParams {
     EncoderStreamParams {
@@ -93,7 +93,7 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
         ..FrameTiles::default()
     };
     let key =
-        build_key_frame_header(&view, 80, 0, &FrameFilterParams::default(), tx, tiles).unwrap();
+        build_key_frame_header(&view, 80, 0, &FrameFilterParams::default(), tx, &tiles).unwrap();
     assert_eq!(key.frame_size_override_flag, Some(true));
     assert_eq!(key.frame_size, Some(small));
     let tile_count =
@@ -126,7 +126,7 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
             frame_size: Some(FrameSize::new(256, 192)),
             ..KeyFrameTxParams::default()
         },
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     assert_eq!(full.frame_size_override_flag, Some(false));
@@ -192,7 +192,7 @@ fn invalid_frame_size_overrides_are_rejected() {
                 0,
                 &FrameFilterParams::default(),
                 tx,
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
             .is_err(),
             "expected rejection for {bad:?}"
@@ -219,7 +219,7 @@ fn invalid_frame_size_overrides_are_rejected() {
                 frame_size: Some(FrameSize::new(96, 72)),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .is_err()
     );
@@ -383,7 +383,13 @@ fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
     .unwrap();
     let view = CoreSeqView::from_sequence(&seq).unwrap();
     let mut slots = TestSlots::new();
-    slots.set(0, crate::headers::frame::RESTRICTED_ORDER_HINT, 80, 80, 0);
+    slots.set(
+        0,
+        splot_core::headers::frame::RESTRICTED_ORDER_HINT,
+        80,
+        80,
+        0,
+    );
     slots.set(1, 1, 160, 160, 1);
     let refs = slots.view();
     let restricted_hdr = build_inter_frame_header(

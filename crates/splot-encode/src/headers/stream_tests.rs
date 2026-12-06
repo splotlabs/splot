@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::headers::frame::{
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::headers::frame::{
     CdefStrengthSet, CdefStrengthSets, FrameRestorationType, FrameSize, FrameType, TxMode,
 };
-use crate::headers::sequence::{CdefOnSkipTxfm, DrlReorder};
-use crate::write::write_frame_header_core;
+use splot_core::headers::sequence::{CdefOnSkipTxfm, DrlReorder};
+use splot_core::write::write_frame_header_core;
 
 const SIZES: [(u32, u32); 9] = [
     (200, 136),
@@ -122,7 +122,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         order_hint,
                         &FrameFilterParams::default(),
                         tx,
-                        FrameTiles::default(),
+                        &FrameTiles::default(),
                     )
                     .unwrap();
                     assert_eq!(core.frame_type, Some(FrameType::Key));
@@ -305,7 +305,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
         1,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     assert_eq!(core.allow_screen_content_tools, Some(true));
@@ -344,7 +344,7 @@ fn ccso_plane() -> CcsoPlaneParams {
         ccso_ext_filter: Some(4),
         ccso_edge_clf: Some(true),
         ccso_max_band_log2: Some(1),
-        ccso_offset_idx: crate::headers::frame::CcsoOffsets::from_iter_checked([
+        ccso_offset_idx: splot_core::headers::frame::CcsoOffsets::from_iter_checked([
             3, 0, 7, 1, 2, 6, 5, 4,
         ])
         .unwrap(),
@@ -398,7 +398,7 @@ fn filter_params_reach_the_parsed_header() {
                 3,
                 &filters,
                 KeyFrameTxParams::default(),
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
             .unwrap();
             let deblock = core.deblocking_filter_params.unwrap();
@@ -430,7 +430,7 @@ fn filter_params_reach_the_parsed_header() {
             3,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         assert!(!off.cdef_params.unwrap().cdef_frame_enable);
@@ -449,7 +449,7 @@ fn filter_params_reach_the_parsed_header() {
 /// switchable or not, parses back to the same coefficients.
 #[test]
 fn wiener_ns_bank_reaches_the_parsed_header() {
-    use crate::headers::frame::{WienerNsCoeffs, WienerNsFrameFilterClass};
+    use splot_core::headers::frame::{WienerNsCoeffs, WienerNsFrameFilterClass};
     let class = |match_index, merged, subset, coeffs: [i16; 16]| WienerNsFrameFilterClass {
         match_index,
         merged,
@@ -461,7 +461,7 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
     let first = [9, -3, 4, 0, -7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let second = [-24, 39, -14, 17, -16, 15, -8, 7, 1, -1, 2, 3, -5, 6, 0, -8];
     let bank = WienerNsFrameFilterBank {
-        classes: crate::tile::InlineVec::from_iter_checked([
+        classes: splot_core::tile::InlineVec::from_iter_checked([
             class(0, false, Some(0), first),
             class(1, false, Some(3), second),
             class(1, true, None, first),
@@ -489,7 +489,7 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
                 0,
                 &filters,
                 KeyFrameTxParams::default(),
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
         };
         let core = build(120).unwrap();
@@ -525,7 +525,7 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
             0,
             &filters,
             KeyFrameTxParams::default(),
-            FrameTiles::default()
+            &FrameTiles::default()
         )
         .is_err()
     );
@@ -535,9 +535,9 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
 /// with luma restoration off.
 #[test]
 fn chroma_wiener_ns_banks_reach_the_parsed_header() {
-    use crate::headers::frame::{WienerNsCoeffs, WienerNsFrameFilterClass};
+    use splot_core::headers::frame::{WienerNsCoeffs, WienerNsFrameFilterClass};
     let bank = |subset, sym, coeffs: [i16; 18]| WienerNsFrameFilterBank {
-        classes: crate::tile::InlineVec::from_iter_checked([WienerNsFrameFilterClass {
+        classes: splot_core::tile::InlineVec::from_iter_checked([WienerNsFrameFilterClass {
             match_index: 0,
             merged: false,
             ref_bank: 0,
@@ -581,7 +581,7 @@ fn chroma_wiener_ns_banks_reach_the_parsed_header() {
         0,
         &filters,
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let lr = core.lr_params.as_ref().unwrap();
@@ -628,9 +628,15 @@ fn gdf_params_reach_the_parsed_header() {
                 gdf,
                 ..FrameFilterParams::default()
             };
-            let core =
-                build_key_frame_header(&view, 120, 0, &filters, KeyFrameTxParams::default(), tiles)
-                    .unwrap();
+            let core = build_key_frame_header(
+                &view,
+                120,
+                0,
+                &filters,
+                KeyFrameTxParams::default(),
+                &tiles,
+            )
+            .unwrap();
             let parsed = core.gdf_params.unwrap();
             assert_eq!(parsed.gdf_frame_enable, gdf.is_some());
             if gdf.is_some() {
@@ -676,7 +682,7 @@ fn rejects_filters_the_sequence_cannot_carry() {
                 0,
                 &filters,
                 KeyFrameTxParams::default(),
-                FrameTiles::default()
+                &FrameTiles::default()
             ),
             Err(EncoderHeaderError::Write(_))
         ));
@@ -732,7 +738,7 @@ fn rejects_out_of_range_inputs() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default()
+            &FrameTiles::default()
         ),
         Err(EncoderHeaderError::InvalidTxParams { .. })
     ));
@@ -747,7 +753,7 @@ fn rejects_out_of_range_inputs() {
                 tx_mode: TxMode::Only4x4,
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default()
+            &FrameTiles::default()
         ),
         Err(EncoderHeaderError::DeltaQWithoutBaseQIdx)
     ));
@@ -758,7 +764,7 @@ fn rejects_out_of_range_inputs() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default()
+            &FrameTiles::default()
         ),
         Err(EncoderHeaderError::InvalidBaseQIdx { .. })
     ));
@@ -781,7 +787,7 @@ fn rejects_out_of_range_inputs() {
                 0,
                 &FrameFilterParams::default(),
                 tx,
-                FrameTiles::default()
+                &FrameTiles::default()
             ),
             Err(EncoderHeaderError::InvalidTxParams { .. })
         ));
@@ -797,7 +803,7 @@ fn rejects_out_of_range_inputs() {
             0,
             &FrameFilterParams::default(),
             qm,
-            FrameTiles::default()
+            &FrameTiles::default()
         )
         .is_err()
     );
@@ -819,7 +825,7 @@ fn temporal_unit_carries_delimiter_sequence_and_frame() {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let tile = [0x12, 0x34, 0x56];
@@ -901,7 +907,7 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
                 0,
                 &FrameFilterParams::default(),
                 KeyFrameTxParams::default(),
-                tiles,
+                &tiles,
             )
             .unwrap()
         };
@@ -950,13 +956,13 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
         )
         .unwrap();
         assert_eq!(header.tile_info, core.tile_info);
-        let layout = crate::headers::tile_group::TileGroupLayout::new(
+        let layout = splot_core::headers::tile_group::TileGroupLayout::new(
             cols,
             rows,
             info.tile_cols_log2,
             info.tile_rows_log2,
         );
-        let structure = crate::headers::tile_group::parse_tile_group_structure(
+        let structure = splot_core::headers::tile_group::parse_tile_group_structure(
             &mut reader,
             layout,
             payload.len() as u64,
@@ -964,7 +970,7 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
         .unwrap();
         assert_eq!((structure.tg_start, structure.tg_end), (0, cols * rows - 1));
         let start = structure.header_bytes.unwrap() as usize;
-        let framing = crate::headers::tile_group::parse_tile_group_framing(
+        let framing = splot_core::headers::tile_group::parse_tile_group_framing(
             &payload[start..],
             0,
             cols * rows - 1,
@@ -977,7 +983,7 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
         assert_eq!(sizes, expected);
         assert_eq!(
             framing,
-            crate::headers::tile_group::TileGroupFraming::tiles(
+            splot_core::headers::tile_group::TileGroupFraming::tiles(
                 &expected,
                 2.min(1 + u32::from(multi))
             )
@@ -1018,7 +1024,7 @@ fn explicit_tiles_round_trip_and_bad_starts_are_refused() {
                 0,
                 &FrameFilterParams::default(),
                 KeyFrameTxParams::default(),
-                tiles,
+                &tiles,
             )
         };
         let tiles = FrameTiles {
@@ -1096,7 +1102,7 @@ fn wide_deblocking_offsets_parse_back() {
         0,
         &filters,
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let deblocking = core.deblocking_filter_params.unwrap();
@@ -1170,7 +1176,7 @@ fn key_frames_code_their_long_term_ids() {
                 0,
                 &FrameFilterParams::default(),
                 tx,
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
         };
         for plus_1 in [0, 1, (1 << bits) - 1] {
@@ -1202,7 +1208,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
             ..KeyFrameTxParams::default()
         };
         let filters = FrameFilterParams::default();
-        build_key_frame_header(view, 90, 0, &filters, tx, FrameTiles::default())
+        build_key_frame_header(view, 90, 0, &filters, tx, &FrameTiles::default())
     };
     let chromas = [
         ChromaFormatIdc::Yuv420,
@@ -1293,7 +1299,7 @@ fn lossless_key_frame_parses_as_coded_lossless() {
                 0,
                 &FrameFilterParams::default(),
                 tx,
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
         };
         let core = reparse_core(&build(lossless).unwrap(), &view);
@@ -1388,8 +1394,8 @@ fn cropping_window_reaches_the_parsed_header() {
 /// (§ 5.4.1); 4 does not fit `f(2)`; a cut sequence header does not parse.
 #[test]
 fn max_tlayer_id_reaches_the_parsed_sequence() {
-    use crate::headers::sequence::TLayerDependencyMap;
-    use crate::types::EmbeddedLayerId;
+    use splot_core::headers::sequence::TLayerDependencyMap;
+    use splot_core::types::EmbeddedLayerId;
     let stream = |max_tlayer_id| EncoderStreamParams {
         tools: EncoderToolFlags {
             max_tlayer_id: TemporalLayerId::from_bits(max_tlayer_id),
@@ -1567,12 +1573,12 @@ fn decoder_model_reaches_the_parsed_header_or_is_refused() {
 /// (§ 5.4.1, § 5.8.2, § 5.10, § 5.11, § 7.3.6).
 #[test]
 fn local_lcr_and_ops_round_trip_negative_and_eof() {
-    use crate::headers::frame::{encode_local_lcr_obu, encode_local_ops_obu};
-    use crate::headers::layer_config_record::{
+    use crate::headers::{encode_local_lcr_obu, encode_local_ops_obu};
+    use splot_core::headers::layer_config_record::{
         LayerConfigurationRecord, parse_layer_config_record,
     };
-    use crate::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
-    use crate::obu::finish_obu_payload;
+    use splot_core::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
+    use splot_core::obu::finish_obu_payload;
 
     for (chroma, profile, level, tier, max_tlayer) in [
         (
@@ -1702,7 +1708,7 @@ fn local_lcr_and_ops_round_trip_negative_and_eof() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         let pre_seq = [lcr_bytes, ops_bytes].concat();
@@ -1755,12 +1761,12 @@ fn local_lcr_and_ops_round_trip_negative_and_eof() {
 /// points (§ 5.10, § 5.11).
 #[test]
 fn embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof() {
-    use crate::headers::frame::{encode_local_lcr_obu, encode_local_ops_obu};
-    use crate::headers::layer_config_record::{
+    use crate::headers::{encode_local_lcr_obu, encode_local_ops_obu};
+    use splot_core::headers::layer_config_record::{
         LayerConfigurationRecord, parse_layer_config_record,
     };
-    use crate::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
-    use crate::obu::finish_obu_payload;
+    use splot_core::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
+    use splot_core::obu::finish_obu_payload;
 
     for (chroma, expected_profile, short_refresh) in [
         (ChromaFormatIdc::Yuv420, ProfileIdc::Main420Ip1, false),
@@ -1806,7 +1812,7 @@ fn embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         assert_eq!(core.refresh_frame_flags, Some(1));
@@ -1913,18 +1919,16 @@ fn embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof() {
 /// `OBU_ATLAS_SEGMENT` (§ 5.2.2, § 5.8.2, § 5.9, § 5.10, § 7.3.6, § 7.3.7).
 #[test]
 fn extended_layer_and_single_atlas_round_trip_negative_and_eof() {
-    use crate::headers::atlas_segment::{
+    use crate::headers::{encode_local_lcr_obu, encode_local_ops_obu, encode_single_atlas_obu};
+    use splot_core::headers::atlas_segment::{
         AtlasModeInfo, AtlasSegmentMode, parse_scoped_atlas_segment,
     };
-    use crate::headers::frame::{
-        encode_local_lcr_obu, encode_local_ops_obu, encode_single_atlas_obu,
-    };
-    use crate::headers::layer_config_record::{
+    use splot_core::headers::layer_config_record::{
         LayerConfigurationRecord, parse_layer_config_record,
     };
-    use crate::headers::operating_point_set::parse_operating_point_set;
-    use crate::obu::finish_obu_payload;
-    use crate::types::GLOBAL_XLAYER_ID;
+    use splot_core::headers::operating_point_set::parse_operating_point_set;
+    use splot_core::obu::finish_obu_payload;
+    use splot_core::types::GLOBAL_XLAYER_ID;
 
     let mut p = params(192, 128, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     p.tools.seq_lcr_id = LcrId::from_bits(1);
@@ -1937,7 +1941,7 @@ fn extended_layer_and_single_atlas_round_trip_negative_and_eof() {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
 
@@ -2125,7 +2129,7 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
             max_hint,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         assert_eq!(core.order_hint_lsb, Some(max_hint));
@@ -2226,12 +2230,14 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
 /// parsing cleanly.
 #[test]
 fn film_grain_slots_and_fgm_ids_round_trip() {
-    use crate::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint, parse_film_grain};
-    use crate::headers::frame::{
-        FrameHeaderParseInput, InterFrameParams, ObuLayerScope, build_inter_frame_header,
-        build_intra_only_frame_header, encode_film_grain_slot_obu, encode_show_existing_frame_obu,
-        parse_frame_header_core,
+    use crate::headers::{
+        InterFrameParams, ObuLayerScope, build_inter_frame_header, build_intra_only_frame_header,
+        encode_film_grain_slot_obu, encode_show_existing_frame_obu,
     };
+    use splot_core::headers::film_grain::{
+        FilmGrainModel, FilmGrainScalingPoint, parse_film_grain,
+    };
+    use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
 
     let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     p.tools.film_grain = true;
@@ -2289,7 +2295,7 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
                 film_grain: Some(fg_cfg),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         let kg = key_core.intra_tail.unwrap().film_grain;
@@ -2339,7 +2345,7 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
                 film_grain: Some(bad_fg),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .is_err()
     );

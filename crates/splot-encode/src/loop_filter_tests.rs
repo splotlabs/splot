@@ -4,12 +4,10 @@
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, apply_loop_filters, ccso_offset, tile_count,
 };
+use crate::headers::{FrameFilterParams, FrameTiles, KeyFrameTxParams, build_key_frame_header};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{
-    CcsoOffsets, CcsoPlaneParams, CoreSeqView, FrameFilterParams, FrameTiles, KeyFrameTxParams,
-    build_key_frame_header,
-};
+use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams, CoreSeqView};
 use splot_core::headers::frame::{
     FrameHeaderCore, FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
 };
@@ -347,7 +345,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
             0,
             &filters,
             KeyFrameTxParams::default(),
-            tiles,
+            &tiles,
         )
         .unwrap();
         assert_eq!(tile_count(&core), if tiled { 4 } else { 1 });

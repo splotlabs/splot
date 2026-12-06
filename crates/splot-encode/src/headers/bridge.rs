@@ -4,19 +4,20 @@
 //! Parse-backed `OBU_BRIDGE_FRAME` header builder and OBU serializer
 //! (AV2 § 5.18.2, § 5.18.4.2, § 5.18.7.3, § 6.17.2).
 
-use crate::headers::frame::encoder_inter_stream::{
+use crate::headers::EncoderHeaderError;
+use crate::headers::inter_stream::{
     EncodedFrameHeader, ObuLayerScope, encode_recorded_header_obu, parse_encoded_header_in_layers,
     ref_scale_valid, write_refresh_frame_flags,
 };
-use crate::headers::frame::encoder_stream::{FrameFilmGrain, write_film_grain_config};
-use crate::headers::frame::inter::ref_dims;
-use crate::headers::frame::size::ceil_log2;
-use crate::headers::frame::{
-    CoreSeqView, EncoderHeaderError, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
+use crate::headers::stream::{FrameFilmGrain, write_film_grain_config};
+use splot_core::headers::frame::inter::ref_dims;
+use splot_core::headers::frame::size::ceil_log2;
+use splot_core::headers::frame::{
+    CoreSeqView, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
 };
-use crate::headers::sequence::MAX_REF_FRAMES;
-use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use crate::write::{BitWriter, WriteError};
+use splot_core::headers::sequence::MAX_REF_FRAMES;
+use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
+use splot_core::write::{BitWriter, WriteError};
 
 /// Frame-level parameters of [`build_bridge_frame_header`] (AV2 § 5.18.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct BridgeFrameParams {
     pub layers: ObuLayerScope,
 }
 
+#[cfg(test)]
 impl BridgeFrameParams {
     /// Bridge parameters updating `ref_idx` in place
     /// (`bridge_frame_overwrite_flag = 0`) to `frame_size` at the base layer.
@@ -49,9 +51,9 @@ impl BridgeFrameParams {
             frame_size,
             film_grain: None,
             layers: ObuLayerScope {
-                xlayer: crate::types::ExtendedLayerId::BASE,
-                mlayer: crate::types::EmbeddedLayerId::BASE,
-                tlayer: crate::types::TemporalLayerId::BASE,
+                xlayer: splot_core::types::ExtendedLayerId::BASE,
+                mlayer: splot_core::types::EmbeddedLayerId::BASE,
+                tlayer: splot_core::types::TemporalLayerId::BASE,
             },
         }
     }
@@ -209,5 +211,5 @@ fn unsupported(what: &'static str) -> EncoderHeaderError {
 }
 
 #[cfg(test)]
-#[path = "encoder_bridge_tests.rs"]
+#[path = "bridge_tests.rs"]
 mod tests;

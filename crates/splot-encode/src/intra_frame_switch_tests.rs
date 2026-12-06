@@ -523,7 +523,7 @@ fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
                 obu_types(core::slice::from_ref(packet)).contains(&ObuType::RasFrame)
             })
             .unwrap();
-        let delimiter = splot_core::headers::frame::encode_temporal_delimiter_obu().unwrap();
+        let delimiter = crate::headers::encode_temporal_delimiter_obu().unwrap();
         let mut access = vec![hidden_key_unit(&units[0])];
         access.push(units[start][delimiter.len()..].to_vec());
         access.extend_from_slice(&units[start + 1..]);

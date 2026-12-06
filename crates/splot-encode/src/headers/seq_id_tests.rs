@@ -6,12 +6,12 @@
 //! and multi-frame header builders (§ 5.4.1, § 5.7, § 5.18.2).
 
 use super::*;
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::headers::frame::{
+use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header, encode_key_frame_temporal_unit,
 };
-use crate::headers::sequence::{BitDepthIdc, MAX_SEQ_NUM, parse_sequence_header};
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::headers::sequence::{BitDepthIdc, MAX_SEQ_NUM, parse_sequence_header};
 
 fn stream_params(seq_header_id: u8) -> EncoderStreamParams {
     EncoderStreamParams {
@@ -86,7 +86,7 @@ fn seq_header_id_round_trips_across_all_frame_and_mfh_builders() {
             0,
             &FrameFilterParams::default(),
             KeyFrameTxParams::default(),
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         assert_eq!(clk.cur_mfh_id.get(), 0);
@@ -230,7 +230,7 @@ fn seq_header_id_round_trips_across_all_frame_and_mfh_builders() {
 
         let mfh_obu = encode_multi_frame_header_obu(ExtendedLayerId::BASE, id).unwrap();
         let mfh_env = &parse_annex_b_obus_partial(&mfh_obu).obus[0];
-        let mfh = crate::hls::parse_multi_frame_header(&mut BitReader::new(
+        let mfh = splot_core::hls::parse_multi_frame_header(&mut BitReader::new(
             mfh_env.payload,
             ByteOffset::new(0),
         ))
@@ -247,7 +247,7 @@ fn seq_header_id_round_trips_across_all_frame_and_mfh_builders() {
             0,
             &FrameFilterParams::default(),
             mfh_tx,
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         assert_eq!(clk_mfh.cur_mfh_id.get(), 1);
@@ -308,7 +308,7 @@ fn seq_header_id_negative_and_eof_cases_fail() {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let unit = encode_key_frame_temporal_unit(
@@ -348,7 +348,7 @@ fn seq_header_id_negative_and_eof_cases_fail() {
     let mfh = encode_multi_frame_header_obu(ExtendedLayerId::BASE, 15).unwrap();
     let mfh_payload = parse_annex_b_obus_partial(&mfh).obus[0].payload;
     assert!(
-        crate::hls::parse_multi_frame_header(&mut BitReader::new(
+        splot_core::hls::parse_multi_frame_header(&mut BitReader::new(
             &mfh_payload[..mfh_payload.len() - 1],
             ByteOffset::new(0),
         ))

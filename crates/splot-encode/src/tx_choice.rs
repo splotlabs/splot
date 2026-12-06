@@ -6,7 +6,8 @@
 //! The RD search prices each choice with the writer's own syntax.
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, recon_params_for_segment, tx_log2};
-use splot_core::headers::frame::{KeyFrameTxParams, TxMode};
+use crate::headers::KeyFrameTxParams;
+use splot_core::headers::frame::TxMode;
 use splot_recon::{
     BitDepth, KernelSelection, PlaneId,
     reconstruct_transform_block_residual_with_secondary_and_backend,

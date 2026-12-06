@@ -80,7 +80,6 @@ impl AtlasSegmentMode {
 
 /// Parsed `atlas_segment_info_obu()` syntax (AV2 v1.0.0 § 5.9).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct AtlasSegment {
     /// `atlas_segment_id[obu_xlayer_id]` (`f(3)`): the atlas id (= `xAId`).
     pub atlas_segment_id: u8,
@@ -211,7 +210,6 @@ pub struct AtlasBasicSegment {
 /// `ats_multistream_info()` / `ats_multistream_with_alpha_info()`
 /// (AV2 v1.0.0 § 5.9.3 / § 5.9.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct AtlasMultistreamInfo {
     /// `ats_msi_width[xlayerId][xAId]` (`uvlc()`).
     pub width: u32,
@@ -249,7 +247,6 @@ pub struct AtlasMultistreamSegment {
 
 /// `ats_label_segment_info(xlayerId, xAId, numSegments)` (AV2 v1.0.0 § 5.9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct AtlasLabelSegmentInfo {
     /// `ats_signaled_atlas_segment_ids_flag[xlayerId][xAId]` (`f(1)`).
     pub signaled_atlas_segment_ids: bool,

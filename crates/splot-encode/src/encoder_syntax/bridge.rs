@@ -186,11 +186,12 @@ impl EncoderReferences {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use splot_core::headers::frame::{
-        BridgeFrameParams, CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams,
-        FrameSize, FrameTiles, KeyFrameTxParams, build_bridge_frame_header,
-        build_encoder_sequence_header, build_key_frame_header,
+    use crate::headers::{
+        BridgeFrameParams, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles,
+        KeyFrameTxParams, build_bridge_frame_header, build_encoder_sequence_header,
+        build_key_frame_header,
     };
+    use splot_core::headers::frame::{CoreSeqView, FrameSize};
     use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
     use splot_recon::{
         BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneId,
@@ -281,7 +282,7 @@ mod tests {
                 0,
                 &FrameFilterParams::default(),
                 KeyFrameTxParams::default(),
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
             .unwrap();
             let start = refs.frame_start(&key_core).unwrap();

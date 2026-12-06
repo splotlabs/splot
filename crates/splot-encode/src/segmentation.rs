@@ -17,7 +17,8 @@ use crate::encoder_syntax::{
     EncoderReferences, InterMode, InterModes, InterPrediction, IntraTileSyntax, MotionVector,
     Partition, PartitionNode,
 };
-use splot_core::headers::frame::{EncoderSegmentation, FrameHeaderCore, SegmentQmLevels};
+use crate::headers::{EncoderSegmentation, SegmentQmLevels};
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
 use splot_recon::{BitDepth, InterpolationFilter, PlaneId};
@@ -85,7 +86,7 @@ pub(crate) fn configure_frame(
                 view,
                 refs,
                 qindex,
-                &splot_core::headers::frame::FrameFilterParams::default(),
+                &crate::headers::FrameFilterParams::default(),
                 *tools,
             )
         })

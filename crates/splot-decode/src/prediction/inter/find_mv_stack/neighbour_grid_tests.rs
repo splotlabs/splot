@@ -348,7 +348,7 @@ fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
         TileIntrabcPreludeState,
     };
 
-    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
+    let (mut sequence, _) = crate::test_support::minimal_intra_sequence_and_core();
     let partition = sequence.partition.as_mut().unwrap();
     partition.use_128x128_superblock = false;
     partition.use_256x256_superblock = false;

@@ -1800,6 +1800,7 @@ fn offset_for_bit(base: ByteOffset, bit_position: u64) -> (ByteOffset, BitOffset
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(any(test, feature = "bitstream-writer")), allow(dead_code))]
 pub(crate) struct CdfShape {
     pub(crate) n: usize,
     pub(crate) rate_index: usize,
@@ -1916,12 +1917,14 @@ fn mask_for_bits(bits: u32) -> u64 {
     if bits == 0 { 0 } else { (1u64 << bits) - 1 }
 }
 
+#[cfg(any(test, feature = "bitstream-writer"))]
 #[inline]
 pub(crate) fn floor_log2(value: u32) -> u32 {
     u32::BITS - 1 - value.leading_zeros()
 }
 
 /// Applies the AV2 § 8.2.6 adaptation step.
+#[cfg(any(test, feature = "bitstream-writer"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 pub(crate) fn update_cdf<T: CdfStorage>(cdf: &mut [T], shape: CdfShape, symbol: usize) {

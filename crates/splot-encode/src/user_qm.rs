@@ -10,7 +10,7 @@
 //! [`USER_QM_LEVEL`] (§ 7.14.4 `useUserQm`).
 
 use crate::encoder_syntax::{EncoderUserQm, FrameStart};
-use splot_core::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
+use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
 use splot_core::headers::quantizer_matrix::{
     FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmPlane,
     UserDefinedQmTransform,

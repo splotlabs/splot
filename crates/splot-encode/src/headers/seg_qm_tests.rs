@@ -6,11 +6,9 @@
 //! quantizer matrices (`pic_qm_num_minus_1 > 0`).
 
 use super::*;
-use crate::headers::frame::{
-    FrameHeaderParseInput, InterFrameParams, SwitchFrameParams, build_inter_frame_header,
-    parse_frame_header_core,
-};
-use crate::headers::sequence::ChromaFormatIdc;
+use crate::headers::{InterFrameParams, SwitchFrameParams, build_inter_frame_header};
+use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
+use splot_core::headers::sequence::ChromaFormatIdc;
 
 fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, CoreSeqView) {
     let params = EncoderStreamParams {
@@ -74,7 +72,7 @@ impl RefSlots {
     }
 }
 
-fn header_bytes(bits: &crate::headers::tile_group::RecordedFrameHeaderBits) -> Vec<u8> {
+fn header_bytes(bits: &splot_core::headers::tile_group::RecordedFrameHeaderBits) -> Vec<u8> {
     let mut w = BitWriter::new();
     for i in 0..bits.num_frame_header_bits() {
         w.write_flag(bits.bit(i).unwrap()).unwrap();
@@ -83,7 +81,7 @@ fn header_bytes(bits: &crate::headers::tile_group::RecordedFrameHeaderBits) -> V
 }
 
 fn reparse_inter(
-    encoded: &crate::headers::frame::EncodedFrameHeader,
+    encoded: &crate::headers::EncodedFrameHeader,
     seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
 ) -> FrameHeaderCore {
@@ -138,7 +136,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
             0,
             &FrameFilterParams::default(),
             key_tx,
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         let parsed_seg = key.segmentation_params.unwrap();
@@ -255,7 +253,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 segmentation: Some(seg_over8),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .is_err()
     );
@@ -274,7 +272,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 segmentation: Some(temporal),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .is_err()
     );
@@ -359,7 +357,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 segmentation: Some(all_lossless_seg),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         ),
         Err(EncoderHeaderError::LosslessWith {
             what: "segmentation"
@@ -376,7 +374,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 delta_q_res: Some(0),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .is_ok()
     );
@@ -445,7 +443,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 0,
                 &FrameFilterParams::default(),
                 tx,
-                FrameTiles::default(),
+                &FrameTiles::default(),
             )
             .is_err(),
             "expected error for {tx:?}"
@@ -467,7 +465,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
                 }),
                 ..KeyFrameTxParams::default()
             },
-            FrameTiles::default(),
+            &FrameTiles::default(),
         ),
         Err(EncoderHeaderError::LosslessWith {
             what: "quantizer matrices"
@@ -540,4 +538,221 @@ fn choose_primary_ref_frame_syncs_segmentation_syntax_with_parser() {
             .unwrap()
             .segmentation_temporal_update
     );
+}
+
+fn radial_matrix(
+    w: usize,
+    h: usize,
+    slope: usize,
+) -> splot_core::headers::quantizer_matrix::UserDefinedQmPlane {
+    let mut values = Vec::with_capacity(w * h);
+    for row in 0..h {
+        let fy = row * (8 / h);
+        for col in 0..w {
+            let fx = col * (8 / w);
+            let r2 = fx * fx + fy * fy;
+            values.push((32 + (r2 * slope + 49) / 98) as u8);
+        }
+    }
+    splot_core::headers::quantizer_matrix::UserDefinedQmPlane::new(w as u8, h as u8, values)
+}
+
+fn symmetric_3plane_obu(level: u8) -> splot_core::headers::quantizer_matrix::QuantizerMatrixObu {
+    use splot_core::headers::quantizer_matrix::{
+        FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmTransform,
+    };
+    let transforms = FundamentalQmTransform::ALL
+        .into_iter()
+        .map(|transform| {
+            let (w, h) = transform.dimensions();
+            let y = radial_matrix(usize::from(w), usize::from(h), 40);
+            let uv = radial_matrix(usize::from(w), usize::from(h), 24);
+            UserDefinedQmTransform::new(transform, vec![y, uv.clone(), uv])
+        })
+        .collect();
+    QuantizerMatrixObu::new(
+        1u16 << level,
+        true,
+        vec![QuantizerMatrixLevel::user_defined(level, transforms)],
+    )
+}
+
+fn monochrome_obu(level: u8) -> splot_core::headers::quantizer_matrix::QuantizerMatrixObu {
+    use splot_core::headers::quantizer_matrix::{
+        FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmTransform,
+    };
+    let transforms = FundamentalQmTransform::ALL
+        .into_iter()
+        .map(|transform| {
+            let (w, h) = transform.dimensions();
+            let y = radial_matrix(usize::from(w), usize::from(h), 40);
+            UserDefinedQmTransform::new(transform, vec![y])
+        })
+        .collect();
+    QuantizerMatrixObu::new(
+        1u16 << level,
+        false,
+        vec![QuantizerMatrixLevel::user_defined(level, transforms)],
+    )
+}
+
+#[test]
+fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
+    use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
+    use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::quantizer_matrix::{
+        parse_quantizer_matrix, parse_quantizer_matrix_observed,
+    };
+    use splot_core::headers::sequence::ChromaFormatIdc;
+    use splot_core::obu::finish_obu_payload;
+    use splot_core::span::ByteOffset;
+    use splot_core::syntax::{SyntaxLimits, SyntaxRecorder, SyntaxValue};
+    use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
+    use splot_core::write::{BitWriter, write_quantizer_matrix};
+
+    let model = symmetric_3plane_obu(8);
+    let obu =
+        encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, ObuLayerScope::default(), &model)
+            .unwrap();
+    let parsed = parse_annex_b_obus_partial(&obu);
+    assert!(parsed.error.is_none());
+    let [env] = &parsed.obus[..] else {
+        panic!("expected one OBU");
+    };
+    assert_eq!(env.header.obu_type, ObuType::QuantizationMatrix);
+    assert_eq!(env.header.embedded_layer_id, EmbeddedLayerId::BASE);
+    assert_eq!(env.header.temporal_layer_id, TemporalLayerId::BASE);
+
+    let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(1024, 16));
+    let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
+    let decoded = parse_quantizer_matrix_observed(&mut reader, &mut recorder).unwrap();
+    finish_obu_payload(&mut reader, env.payload, false).unwrap();
+    assert_eq!(decoded, model);
+    let trace = recorder.finish();
+    let count_true = |name: &str| {
+        trace
+            .fields_read()
+            .filter(|f| f.name == name && f.value == SyntaxValue::Bool(true))
+            .count()
+    };
+    assert_eq!(count_true("symmetric"), 2);
+    assert_eq!(count_true("is_transpose_of_8x4"), 2);
+    assert_eq!(count_true("copy_from_previous_plane"), 3);
+    let mut long_w = BitWriter::new();
+    write_quantizer_matrix(&mut long_w, &model).unwrap();
+    assert!(env.payload.len() < long_w.into_bytes().len());
+
+    let mono = monochrome_obu(4);
+    let mono_obu =
+        encode_quantizer_matrix_obu(ChromaFormatIdc::Monochrome, ObuLayerScope::default(), &mono)
+            .unwrap();
+    let mono_env = &parse_annex_b_obus_partial(&mono_obu).obus[0];
+    let mut reader = BitReader::new(mono_env.payload, ByteOffset::new(0));
+    let mono_decoded = parse_quantizer_matrix(&mut reader).unwrap();
+    finish_obu_payload(&mut reader, mono_env.payload, false).unwrap();
+    assert_eq!(mono_decoded, mono);
+}
+
+#[test]
+fn encode_quantizer_matrix_obu_round_trips_asymmetric_extreme_values() {
+    use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
+    use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::quantizer_matrix::{
+        FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmPlane,
+        UserDefinedQmTransform, parse_quantizer_matrix,
+    };
+    use splot_core::headers::sequence::ChromaFormatIdc;
+    use splot_core::obu::finish_obu_payload;
+    use splot_core::span::ByteOffset;
+
+    let make_plane = |w: usize, h: usize, seed: usize| {
+        let values = (0..w * h)
+            .map(|i| match (i + seed) % 5 {
+                0 => 1u8,
+                1 => 255,
+                2 => 32,
+                3 => 160,
+                _ => ((i * 13 + seed * 7) % 255 + 1) as u8,
+            })
+            .collect();
+        UserDefinedQmPlane::new(w as u8, h as u8, values)
+    };
+    let transforms = FundamentalQmTransform::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(t, transform)| {
+            let (w, h) = transform.dimensions();
+            let planes = (0..3)
+                .map(|p| make_plane(usize::from(w), usize::from(h), t * 11 + p * 3 + 1))
+                .collect();
+            UserDefinedQmTransform::new(transform, planes)
+        })
+        .collect();
+    let model = QuantizerMatrixObu::new(
+        1u16 << 14,
+        true,
+        vec![QuantizerMatrixLevel::user_defined(14, transforms)],
+    );
+    let obu =
+        encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv444, ObuLayerScope::default(), &model)
+            .unwrap();
+    let env = &parse_annex_b_obus_partial(&obu).obus[0];
+    let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
+    let decoded = parse_quantizer_matrix(&mut reader).unwrap();
+    finish_obu_payload(&mut reader, env.payload, false).unwrap();
+    assert_eq!(decoded, model);
+}
+
+#[test]
+fn encode_quantizer_matrix_obu_rejects_invalid_models() {
+    use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
+    use splot_core::headers::sequence::ChromaFormatIdc;
+
+    let base = ObuLayerScope::default();
+    let model = symmetric_3plane_obu(8);
+
+    assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Monochrome, base, &model).is_err());
+    assert!(
+        encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &monochrome_obu(8)).is_err()
+    );
+    let mut bad_bitmap = model.clone();
+    bad_bitmap.qm_bit_map = 1u16 << 15;
+    assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &bad_bitmap).is_err());
+    let mut bad_planes = model.clone();
+    bad_planes.num_planes = 1;
+    assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &bad_planes).is_err());
+    let mut zero_in_copied_v = model.clone();
+    zero_in_copied_v.levels[0].matrices.as_mut().unwrap()[0].planes[2].values[63] = 0;
+    assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &zero_in_copied_v).is_err());
+    let mut zero_in_4x8 = model;
+    zero_in_4x8.levels[0].matrices.as_mut().unwrap()[2].planes[0].values[7] = 0;
+    assert!(encode_quantizer_matrix_obu(ChromaFormatIdc::Yuv420, base, &zero_in_4x8).is_err());
+}
+
+#[test]
+fn encode_quantizer_matrix_obu_truncations_error_without_panic() {
+    use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
+    use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
+    use splot_core::headers::sequence::ChromaFormatIdc;
+    use splot_core::obu::finish_obu_payload;
+    use splot_core::span::ByteOffset;
+
+    let obu = encode_quantizer_matrix_obu(
+        ChromaFormatIdc::Yuv420,
+        ObuLayerScope::default(),
+        &symmetric_3plane_obu(8),
+    )
+    .unwrap();
+    let env = &parse_annex_b_obus_partial(&obu).obus[0];
+    for len in 0..env.payload.len() {
+        let slice = &env.payload[..len];
+        let mut reader = BitReader::new(slice, ByteOffset::new(0));
+        let res = parse_quantizer_matrix(&mut reader)
+            .and_then(|_| finish_obu_payload(&mut reader, slice, false));
+        assert!(res.is_err(), "truncated payload len {len} must error");
+    }
 }

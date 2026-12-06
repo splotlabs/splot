@@ -15,8 +15,8 @@ use common::{
 };
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{CoreSeqView, encode_show_existing_frame_obu};
 use splot_core::headers::sequence::{ProfileIdc, parse_sequence_header};
+use splot_core::obu::ObuHeader;
 use splot_core::obu::read_obu_header_from_slice;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
@@ -558,7 +558,8 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
         .unwrap()
         .payload;
     let seq = parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
-    let seq_view = CoreSeqView::from_sequence(&seq).unwrap();
+    let num_ref_frames = seq.inter.as_ref().map_or(8, |i| i.num_ref_frames);
+    let ref_bits = splot_core::headers::frame::ceil_log2(u32::from(num_ref_frames));
 
     let mut prefix_writer = BitWriter::new();
     for obu in &obus[..=4] {
@@ -569,19 +570,30 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
     let mut rejected_slots = Vec::new();
     let mut accepted_slots = Vec::new();
     for slot in 0..8u32 {
-        let sef_bytes = encode_show_existing_frame_obu(
-            &seq_view,
-            slot,
-            None,
-            None,
-            (false, false, splot_core::types::TemporalLayerId::BASE),
-        )
-        .unwrap();
-        let sef_obu = &parse_annex_b_obus(&sef_bytes).unwrap()[0];
+        let mut sef_w = BitWriter::new();
+        sef_w.write_uvlc(0).unwrap();
+        sef_w
+            .write_uvlc(u32::from(seq.general.seq_header_id.get()))
+            .unwrap();
+        sef_w.write_bits(slot, ref_bits).unwrap();
+        sef_w.write_flag(true).unwrap();
+        if seq.film_grain_params_present == Some(true) {
+            sef_w.write_flag(false).unwrap();
+        }
+        sef_w.write_trailing_bits(8 - sef_w.bit_len() % 8).unwrap();
+        let sef_payload = sef_w.into_bytes();
+        let sef_header = ObuHeader {
+            has_header_extension: false,
+            obu_type: ObuType::RegularSef,
+            temporal_layer_id: TemporalLayerId::BASE,
+            embedded_layer_id: EmbeddedLayerId::BASE,
+            extended_layer_id: ExtendedLayerId::BASE,
+            header_size_bytes: 1,
+        };
         let mut candidate_writer = BitWriter::new();
         candidate_writer.write_le(&prefix_tu0).unwrap();
         write_obu(&mut candidate_writer, obus[0].header, obus[0].payload);
-        write_obu(&mut candidate_writer, sef_obu.header, sef_obu.payload);
+        write_obu(&mut candidate_writer, sef_header, &sef_payload);
         let candidate = candidate_writer.into_bytes();
         match context(1, 2).decode_hash_report_bytes(&candidate, DecodeOptions::default()) {
             Ok(_) | Err(DecodeError::ReferenceState { .. }) => accepted_slots.push(slot),

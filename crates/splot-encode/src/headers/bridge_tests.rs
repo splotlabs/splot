@@ -5,22 +5,20 @@
 //! and OBU serialization (§ 5.18.2, § 5.18.4.2, § 5.18.7.3, § 6.17.2).
 
 use super::{BridgeFrameParams, build_bridge_frame_header, encode_bridge_frame_obu};
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::bitio::BitReader;
-use crate::headers::frame::encoder_inter_stream::{
-    InterFrameParams, ObuLayerScope, build_inter_frame_header,
-};
-use crate::headers::frame::encoder_stream::{
+use crate::headers::inter_stream::{InterFrameParams, ObuLayerScope, build_inter_frame_header};
+use crate::headers::stream::{
     EncoderHeaderError, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain,
     build_encoder_sequence_header,
 };
-use crate::headers::frame::{
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::bitio::BitReader;
+use splot_core::headers::frame::{
     CoreSeqView, FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
     FrameType, QuantizationParams, parse_frame_header_core,
 };
-use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
-use crate::span::ByteOffset;
-use crate::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
+use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+use splot_core::span::ByteOffset;
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
 
 struct RefSlots {
     valid: Vec<bool>,
@@ -92,7 +90,7 @@ fn test_seq(
     num_ref_frames: u8,
     short_refresh: bool,
     seq_header_id: u8,
-) -> (crate::headers::sequence::SequenceHeader, CoreSeqView) {
+) -> (splot_core::headers::sequence::SequenceHeader, CoreSeqView) {
     test_seq_with_tlayer(
         width,
         height,
@@ -110,7 +108,7 @@ fn test_seq_with_tlayer(
     short_refresh: bool,
     seq_header_id: u8,
     max_tlayer_id: u8,
-) -> (crate::headers::sequence::SequenceHeader, CoreSeqView) {
+) -> (splot_core::headers::sequence::SequenceHeader, CoreSeqView) {
     let params = EncoderStreamParams {
         width,
         height,

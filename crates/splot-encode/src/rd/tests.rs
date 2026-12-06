@@ -4,12 +4,13 @@
 use crate::encoder_syntax::{
     IntraModes, IntraTileSyntax, TransformBlock, TxType, dct_recon_params,
 };
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header,
+};
 use crate::test_support::{Rng, refs_for};
 use proptest::prelude::*;
-use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameHeaderCore,
-    FrameTiles, KeyFrameTxParams, build_encoder_sequence_header, build_key_frame_header,
-};
+use splot_core::headers::frame::{CoreSeqView, FrameHeaderCore};
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::SymbolEncoder;
@@ -172,7 +173,7 @@ fn headers(
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     (seq, core)

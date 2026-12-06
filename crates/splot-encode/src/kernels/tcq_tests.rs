@@ -5,11 +5,12 @@ use crate::encoder_syntax::{
     CoeffLevels, IntraTileSyntax, TransformBlock, TxType, recon_params, tcq_index, tcq_next_state,
     tcq_quantizer,
 };
-use proptest::prelude::*;
-use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles,
-    KeyFrameTxParams, build_encoder_sequence_header, build_key_frame_header,
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header,
 };
+use proptest::prelude::*;
+use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, PlaneId, QuantizerDeltas, dequant_coefficient};
 
@@ -111,7 +112,7 @@ fn tcq_syntax(bit_depth: BitDepthIdc) -> IntraTileSyntax {
             allow_tcq: true,
             ..KeyFrameTxParams::default()
         },
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap()

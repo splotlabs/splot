@@ -135,7 +135,6 @@ impl SubStreamConfig {
 
 /// Parsed `multistream_decoder_operation_obu()` (AV2 v1.0.0 § 5.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct MultistreamDecoderOperation {
     /// `num_streams_minus_2` (`f(3)`). Conformance requires this to be `<= 2`.
     pub num_streams_minus_2: u8,
@@ -268,7 +267,6 @@ pub struct MfhFrameSize {
 ///
 /// Carries the fields used for HLS availability and frame-header references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct MultiFrameHeader {
     /// `mfh_seq_header_id`.
     pub mfh_seq_header_id: u32,

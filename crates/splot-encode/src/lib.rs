@@ -43,6 +43,7 @@ mod global_motion;
 mod global_motion_search;
 mod gop;
 mod grain;
+pub(crate) mod headers;
 mod hme;
 mod intra_frame;
 mod intrabc;

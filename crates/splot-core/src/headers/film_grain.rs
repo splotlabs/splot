@@ -30,7 +30,6 @@ const CHROMA_FORMAT_422: u32 = 3;
 
 /// Parsed `film_grain_obu()` syntax (AV2 v1.0.0 § 5.14).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct FilmGrainObu {
     /// `fgm_update_flags` (`f(8)`): bitmap of updated model slots. `0` is a § 6.13
     /// conformance violation but is preserved for the validator.
@@ -50,7 +49,6 @@ pub struct FilmGrainObu {
 
 /// One updated film grain model slot within a `film_grain_obu()` (AV2 v1.0.0 § 5.14).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct FilmGrainSlotUpdate {
     /// Slot index `i` in `0..MAX_FILM_GRAIN` (bit `i` of `fgm_update_flags`).
     pub slot: u8,
@@ -82,7 +80,6 @@ impl FilmGrainScalingPoint {
 /// Parsed `film_grain_model()` syntax (AV2 v1.0.0 § 5.18.10.2); the default
 /// has every field 0, empty or absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct FilmGrainModel {
     /// `chroma_scaling_from_luma` (`f(1)`; forced `0` when monochrome).
     pub chroma_scaling_from_luma: bool,

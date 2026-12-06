@@ -2,15 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::headers::frame::GmType;
-use crate::headers::frame::global_motion::DEFAULT_WARP_PARAMS;
-use crate::headers::frame::{
-    CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, EncoderStreamParams, EncoderToolFlags,
-    FrameHeaderParseInput, FrameType, InterpolationFilter, MvPrecision, RESTRICTED_ORDER_HINT,
-    SeqTiles, TxMode, build_encoder_sequence_header, parse_frame_header_core,
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, SeqTiles, build_encoder_sequence_header,
 };
-use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::headers::frame::GmType;
+use splot_core::headers::frame::global_motion::DEFAULT_WARP_PARAMS;
+use splot_core::headers::frame::{
+    CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, FrameHeaderParseInput, FrameType,
+    InterpolationFilter, MvPrecision, RESTRICTED_ORDER_HINT, TxMode, parse_frame_header_core,
+};
+use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 
 /// The § 7.23 slot state after one closed-loop key frame refreshed every slot:
 /// only slot 0 is valid (§ 7.20), with order hint `hint`.
@@ -109,7 +111,7 @@ fn filters(sb: SuperblockSize) -> FrameFilterParams {
                 ccso_ext_filter: Some(0),
                 ccso_edge_clf: Some(false),
                 ccso_max_band_log2: Some(1),
-                ccso_offset_idx: crate::headers::frame::CcsoOffsets::from_iter_checked([6, 1])
+                ccso_offset_idx: splot_core::headers::frame::CcsoOffsets::from_iter_checked([6, 1])
                     .unwrap(),
                 ..CcsoPlaneParams::default()
             },
@@ -394,8 +396,8 @@ fn inter_obu_carries_the_recorded_header_and_tile() {
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
     let input = FrameHeaderParseInput {
         obu_type: ObuType::RegularTileGroup,
-        obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
         first_picture_in_tu: true,
         active_sequence: Some(&seq),
         mfh_record: None,
@@ -433,8 +435,8 @@ fn show_existing_frame_obu_parses_complete() {
     let slots = Slots::after_key(17, 9, 7);
     let input = FrameHeaderParseInput {
         obu_type: ObuType::RegularSef,
-        obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
         first_picture_in_tu: true,
         active_sequence: Some(&seq),
         mfh_record: None,
@@ -469,14 +471,14 @@ fn multi_frame_header_obu_and_references_parse_back() {
     assert_eq!(parsed.obus[0].header.obu_type, ObuType::MultiFrameHeader);
     let payload = parsed.obus[0].payload;
     let mfh =
-        crate::hls::parse_multi_frame_header(&mut BitReader::new(payload, ByteOffset::new(0)))
+        splot_core::hls::parse_multi_frame_header(&mut BitReader::new(payload, ByteOffset::new(0)))
             .unwrap();
     assert_eq!((mfh.mfh_id(), mfh.mfh_seq_header_id), (1, 0));
     assert!(mfh.mfh_frame_size.is_none());
     assert!(!mfh.mfh_deblocking_filter_update && !mfh.mfh_seg_info_present_flag);
     let short = &payload[..payload.len() - 1];
     assert!(
-        crate::hls::parse_multi_frame_header(&mut BitReader::new(short, ByteOffset::new(0)))
+        splot_core::hls::parse_multi_frame_header(&mut BitReader::new(short, ByteOffset::new(0)))
             .is_err()
     );
     let seq = sequence(17, 9, BitDepthIdc::Eight, SuperblockSize::Block64x64);
@@ -486,13 +488,13 @@ fn multi_frame_header_obu_and_references_parse_back() {
             multi_frame_header,
             ..KeyFrameTxParams::default()
         };
-        let core = crate::headers::frame::build_key_frame_header(
+        let core = crate::headers::build_key_frame_header(
             &view,
             90,
             0,
             &FrameFilterParams::default(),
             tx,
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap();
         assert_eq!(core.cur_mfh_id.get(), u32::from(multi_frame_header));
@@ -524,8 +526,8 @@ fn show_existing_frame_obu_codes_an_explicit_order_hint() {
     let slots = Slots::after_key(17, 9, 7);
     let input = FrameHeaderParseInput {
         obu_type: ObuType::RegularSef,
-        obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
         first_picture_in_tu: true,
         active_sequence: Some(&seq),
         mfh_record: None,
@@ -576,13 +578,13 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         film_grain: Some(FrameFilmGrain::new(0, 0xa5c3)),
         ..KeyFrameTxParams::default()
     };
-    let core = crate::headers::frame::build_key_frame_header(
+    let core = crate::headers::build_key_frame_header(
         &view,
         90,
         0,
         &FrameFilterParams::default(),
         tx,
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let grain = core.intra_tail.unwrap().film_grain;
@@ -613,13 +615,13 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         .is_err()
     );
     assert!(
-        crate::headers::frame::build_key_frame_header(
+        crate::headers::build_key_frame_header(
             &plain,
             90,
             0,
             &FrameFilterParams::default(),
             tx,
-            FrameTiles::default()
+            &FrameTiles::default()
         )
         .is_err()
     );
@@ -696,7 +698,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
             .unwrap();
         let parsed = parse_annex_b_obus_partial(&obu);
         assert!(parsed.error.is_none());
-        let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
+        let fg = splot_core::headers::film_grain::parse_film_grain(&mut BitReader::new(
             parsed.obus[0].payload,
             ByteOffset::new(0),
         ))
@@ -707,7 +709,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         encode_film_grain_obu(ChromaFormatIdc::Yuv420, &model, ExtendedLayerId::BASE).unwrap();
     let parsed = parse_annex_b_obus_partial(&obu);
     assert!(parsed.error.is_none());
-    let fg = crate::headers::film_grain::parse_film_grain(&mut BitReader::new(
+    let fg = splot_core::headers::film_grain::parse_film_grain(&mut BitReader::new(
         parsed.obus[0].payload,
         ByteOffset::new(0),
     ))
@@ -722,7 +724,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
 /// and a payload that its type does not select is refused.
 #[test]
 fn metadata_obus_parse_back() {
-    use crate::headers::metadata::{
+    use splot_core::headers::metadata::{
         MetadataHdrCll, MetadataHdrMdcv, MetadataIccProfile, MetadataItutT35,
         MetadataUserDataUnregistered, parse_metadata_short,
     };
@@ -1495,13 +1497,13 @@ fn cdf_controls_parse_back_and_cut_headers_fail() {
         off.bits.num_frame_header_bits()
     );
     let key = |tx| {
-        crate::headers::frame::build_key_frame_header(
+        crate::headers::build_key_frame_header(
             &view,
             90,
             0,
             &FrameFilterParams::default(),
             tx,
-            FrameTiles::default(),
+            &FrameTiles::default(),
         )
         .unwrap()
     };
@@ -1604,8 +1606,8 @@ fn assert_cut_header_fails(
     let cut = header.bits.num_frame_header_bits().div_ceil(8) as usize - 1;
     let input = FrameHeaderParseInput {
         obu_type: ObuType::RegularTileGroup,
-        obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
         first_picture_in_tu: true,
         active_sequence: Some(seq),
         mfh_record: None,
@@ -1661,13 +1663,13 @@ fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
     let fresh_plane = &fresh.core.ccso_params.as_ref().unwrap().planes[1];
     assert!(!fresh_plane.reuse_ccso && fresh_plane.ccso_scale_idx == Some(2));
     assert!(build(reuse(1)).is_err(), "one reference has no index 1");
-    let key = crate::headers::frame::build_key_frame_header(
+    let key = crate::headers::build_key_frame_header(
         &view,
         90,
         0,
         &reuse(0),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     );
     assert!(key.is_err(), "a key frame cannot reuse CCSO");
     let obu = encode_inter_frame_obu(&reused, &[&[0xab]], 1).unwrap();
@@ -1675,8 +1677,8 @@ fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
     let cut = reused.bits.num_frame_header_bits().div_ceil(8) as usize - 1;
     let input = FrameHeaderParseInput {
         obu_type: ObuType::RegularTileGroup,
-        obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
         first_picture_in_tu: true,
         active_sequence: Some(&seq),
         mfh_record: None,
@@ -1882,13 +1884,13 @@ fn sequence_tile_info_is_reused_or_coded_per_frame() {
             build_inter_frame_header(view, &slots.view(), &params(cols_log2))
         };
         let key = |view: &CoreSeqView, cols_log2| {
-            crate::headers::frame::build_key_frame_header(
+            crate::headers::build_key_frame_header(
                 view,
                 90,
                 0,
                 &FrameFilterParams::default(),
                 KeyFrameTxParams::default(),
-                tiles(cols_log2),
+                &tiles(cols_log2),
             )
         };
         let header = inter(&seq, 1).unwrap();
@@ -2078,7 +2080,7 @@ fn open_loop_key_headers_keep_the_other_slots() {
     assert_eq!(core.display_order_hint(), Some(6));
     assert_eq!(core.immediate_output_frame, Some(false));
     assert_eq!(header.bits.num_frame_header_bits(), core.consumed_bits);
-    let unit = crate::headers::frame::encode_key_frame_temporal_unit(
+    let unit = crate::headers::encode_key_frame_temporal_unit(
         &seq,
         core,
         true,
@@ -2102,8 +2104,8 @@ fn open_loop_key_headers_keep_the_other_slots() {
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
     let input = FrameHeaderParseInput {
         obu_type: ObuType::OpenLoopKey,
-        obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
         first_picture_in_tu: true,
         active_sequence: Some(&seq),
         mfh_record: None,
@@ -2383,8 +2385,8 @@ fn switch_and_ras_headers_parse_back() {
         assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
         let input = FrameHeaderParseInput {
             obu_type,
-            obu_mlayer_id: crate::types::EmbeddedLayerId::BASE,
-            obu_tlayer_id: crate::types::TemporalLayerId::BASE,
+            obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+            obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
             first_picture_in_tu: true,
             active_sequence: Some(&seq),
             mfh_record: None,
@@ -2436,7 +2438,7 @@ fn inter_frame_mlayer_extension_and_dependency_gating() {
         sb_size: SuperblockSize::Block64x64,
         tools: EncoderToolFlags {
             max_mlayer_id: EmbeddedLayerId::from_bits(1),
-            seq_lcr_id: crate::headers::sequence::LcrId::from_bits(1),
+            seq_lcr_id: splot_core::headers::sequence::LcrId::from_bits(1),
             ..EncoderToolFlags::default()
         },
     })

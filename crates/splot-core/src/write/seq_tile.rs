@@ -370,7 +370,8 @@ fn check_tile_encodable(config: &SequenceTileConfig, input: &TileParamsInput) ->
 /// Pre-validated by [`check_tile_params_encodable`]; this function re-runs the same
 /// derivation and so cannot fail on a validated model (it still propagates `ns()` errors
 /// defensively).
-pub(crate) fn write_tile_params(
+#[doc(hidden)]
+pub fn write_tile_params(
     writer: &mut BitWriter,
     params: &TileParams,
     sb_col_starts: &[u32],
@@ -429,7 +430,8 @@ pub(crate) fn write_tile_params(
 ///
 /// # Errors
 /// [`WriteError::NonCanonicalSequenceValue`] for a reserved `seq_level_idx`.
-pub(crate) fn uniform_tile_layout(
+#[doc(hidden)]
+pub fn uniform_tile_layout(
     input: &TileParamsInput,
     cols_log2: u8,
     rows_log2: u8,
@@ -471,7 +473,8 @@ pub(crate) fn uniform_tile_layout(
 /// that are not `0` then strictly increasing inside the frame, or more than
 /// `MAX_TILE_COLS` columns or `MAX_TILE_ROWS` rows; [`WriteError::ValueOutOfRange`] for
 /// a tile wider than `maxTileWidthSb` or higher than `maxTileHeightSb`.
-pub(crate) fn explicit_tile_layout(
+#[doc(hidden)]
+pub fn explicit_tile_layout(
     input: &TileParamsInput,
     sb_col_starts: &[u32],
     sb_row_starts: &[u32],

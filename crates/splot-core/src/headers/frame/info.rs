@@ -71,7 +71,6 @@ use show_existing::parse_show_existing_frame;
 /// hints. The validator also consumes the modeled state directly for the § 6.17.2
 /// show-existing-frame slot-validity check.
 #[derive(Debug, Clone, Copy, Default)]
-#[non_exhaustive]
 pub struct FrameReferenceStateView<'a> {
     /// `RefValid[ i ]` per reference slot, when modeled.
     pub ref_valid: Option<&'a [bool]>,
@@ -734,7 +733,8 @@ pub(crate) fn parse_frame_header_core_with_reader<O: SyntaxObserver>(
 /// (`startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`), so the core
 /// always carries a concrete `bool` and never unwraps the prefix's `Option` (the
 /// prefix may be `None` only on the stateless front door, which does not reach here).
-pub(crate) fn init_core_from_prefix(
+#[doc(hidden)]
+pub fn init_core_from_prefix(
     prefix: &FrameHeaderPrefix,
     obu_type: ObuType,
     first_picture_in_tu: bool,
@@ -797,7 +797,8 @@ pub(crate) fn init_core_from_prefix(
 /// Parses `frame_header_info()` beyond the activation prefix (AV2 § 5.18.2), setting
 /// `core`'s fields and stop [`FrameHeaderParseStatus`]. The reader starts positioned
 /// just after the activation/reference fields.
-pub(crate) fn parse_core_body(
+#[doc(hidden)]
+pub fn parse_core_body(
     reader: &mut BitReader<'_>,
     core: &mut FrameHeaderCore,
     seq: &CoreSeqView,
@@ -818,7 +819,8 @@ pub(crate) fn parse_core_body(
 
 /// [`parse_core_body`] of a frame whose OBU codes `obu_mlayer_id = mlayer` and
 /// `obu_tlayer_id = tlayer` (§ 5.2.2).
-pub(crate) fn parse_core_body_in_layers(
+#[doc(hidden)]
+pub fn parse_core_body_in_layers(
     reader: &mut BitReader<'_>,
     core: &mut FrameHeaderCore,
     seq: &CoreSeqView,
@@ -839,7 +841,7 @@ pub(crate) fn parse_core_body_in_layers(
     )
 }
 
-pub(crate) fn parse_core_body_with_reader<O: SyntaxObserver>(
+pub(super) fn parse_core_body_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
     seq: &CoreSeqView,
@@ -1226,9 +1228,8 @@ fn finish_inter_control_with_tail(
 /// Builds the [`InterSeqView`](crate::headers::frame::inter::InterSeqView) the inter
 /// control region consumes from the parsed sequence configuration. Shared by the
 /// non-bridge inter path and the bridge path.
-pub(crate) fn build_inter_seq_view(
-    seq: &CoreSeqView,
-) -> crate::headers::frame::inter::InterSeqView {
+#[doc(hidden)]
+pub fn build_inter_seq_view(seq: &CoreSeqView) -> crate::headers::frame::inter::InterSeqView {
     use crate::headers::frame::inter::InterSeqView;
     InterSeqView {
         num_ref_frames: seq.num_ref_frames,

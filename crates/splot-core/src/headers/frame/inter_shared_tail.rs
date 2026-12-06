@@ -264,7 +264,8 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     )
 }
 
-pub(super) fn chosen_primary_is_none(
+#[doc(hidden)]
+pub fn chosen_primary_is_none(
     reference_state: &FrameReferenceStateView<'_>,
     ref_frame_idx: &[u32],
 ) -> Option<bool> {
@@ -315,7 +316,8 @@ type FilterTaps<'a> = [crate::tile::InlineVec<
 
 /// Ordered § 5.20.10.6 reference counts and retained taps, including missing
 /// classes so that a signaled match keeps its position.
-pub(super) fn lr_reference_filters<'a>(
+#[doc(hidden)]
+pub fn lr_reference_filters<'a>(
     reference_state: &FrameReferenceStateView<'a>,
     ref_frame_idx: &[u32],
     num_total_refs: u32,

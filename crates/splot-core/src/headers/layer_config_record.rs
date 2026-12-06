@@ -53,7 +53,6 @@ impl LayerConfigurationRecord {
 
 /// `lcr_global_info()` (AV2 v1.0.0 § 5.8.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct LcrGlobalInfo {
     /// `lcr_global_config_record_id` (`f(3)`); the global LCR id (conformance: 1..7).
     pub global_config_record_id: u8,
@@ -107,7 +106,6 @@ impl LcrGlobalInfo {
 
 /// `lcr_local_info(xlayerId)` (AV2 v1.0.0 § 5.8.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct LcrLocalInfo {
     /// `obu_xlayer_id` of the OBU carrying this local record.
     pub xlayer_id: u8,
@@ -187,7 +185,6 @@ pub struct LcrGlobalPayload {
 
 /// `lcr_xlayer_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct LcrXlayerInfo {
     /// `lcr_rep_info(isGlobal, xId)` (AV2 § 5.8.7), present when its flag is set.
     pub rep_info: Option<LcrRepInfo>,
@@ -255,7 +252,6 @@ pub struct LcrXlayerAtlasRef {
 
 /// `lcr_embedded_layer_info(isGlobal, xId)` (AV2 v1.0.0 § 5.8.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct LcrEmbeddedLayerInfo {
     /// `lcr_mlayer_map[isGlobal][xId]` (`f(8)`): bitmap selecting the embedded layers.
     pub mlayer_map: u8,
@@ -266,7 +262,6 @@ pub struct LcrEmbeddedLayerInfo {
 /// One embedded layer (a set bit `j` of `lcr_mlayer_map`) of
 /// `lcr_embedded_layer_info()` (AV2 v1.0.0 § 5.8.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct LcrEmbeddedLayer {
     /// The bit index `j` (the `obu_mlayer_id`) this layer describes.
     pub mlayer_index: u8,

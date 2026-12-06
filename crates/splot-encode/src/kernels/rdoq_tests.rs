@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, TxType, dct_recon_params};
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header,
+};
 use crate::test_support::refs_for;
 use proptest::prelude::*;
-use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles,
-    KeyFrameTxParams, build_encoder_sequence_header, build_key_frame_header,
-};
+use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, quantizer_value};
 
@@ -226,7 +227,7 @@ fn facade_rows_back_the_rate_model() {
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let mut rng = Residuals(7);

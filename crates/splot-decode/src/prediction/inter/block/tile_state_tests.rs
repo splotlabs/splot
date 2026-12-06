@@ -378,8 +378,7 @@ fn tile_resolve_state_reset_clears_banks_and_tracks_refmvbank_toggling() {
     use crate::prediction::inter::find_mv_stack::{self, MvBlockContext};
     use crate::prediction::inter::mc::CWP_EQUAL;
 
-    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
-    let (core, _) = splot_core::headers::frame::build_minimal_intra_clk_core().unwrap();
+    let (mut sequence, core) = crate::test_support::minimal_intra_sequence_and_core();
     sequence.inter.as_mut().unwrap().enable_refmvbank = true;
 
     let mut resolve = TileResolveState::default();

@@ -5,24 +5,26 @@
 //! `OBU_LAYER_CONFIGURATION_RECORD` (§ 5.8.1), global `OBU_OPERATING_POINT_SET`
 //! (§ 5.10, § 5.11), and multistream mode-3 `OBU_ATLAS_SEGMENT` (§ 5.9.3).
 
-use crate::headers::atlas_segment::{
+use crate::headers::inter_stream::annexb_obu;
+use crate::headers::stream::EncoderHeaderError;
+use splot_core::headers::atlas_segment::{
     AtlasLabelSegmentInfo, AtlasModeInfo, AtlasMultistreamInfo, AtlasMultistreamSegment,
     AtlasSegment, AtlasSegmentMode,
 };
-use crate::headers::frame::encoder_inter_stream::annexb_obu;
-use crate::headers::frame::encoder_stream::EncoderHeaderError;
-use crate::headers::layer_config_record::{
+use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrAggregateInfo, LcrGlobalInfo, LcrSeqProfileTierLevelInfo,
 };
-use crate::headers::operating_point_set::{
+use splot_core::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsAggregateInfo, OpsMlayerInfo, OpsMlayerSource,
     OpsSeqProfileTierLevelInfo, OpsXlayerEntry,
 };
-use crate::headers::sequence::{LevelIdx, ProfileIdc, Tier};
-use crate::hls::{MultistreamDecoderOperation, SubStreamConfig};
-use crate::obu::ParsedObu;
-use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId};
-use crate::write::WriteError;
+use splot_core::headers::sequence::{LevelIdx, ProfileIdc, Tier};
+use splot_core::hls::{MultistreamDecoderOperation, SubStreamConfig};
+use splot_core::obu::ParsedObu;
+use splot_core::types::{
+    EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
+};
+use splot_core::write::WriteError;
 
 /// Per-substream summary used to assemble multistream global OBUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,8 +478,8 @@ pub fn encode_multistream_atlas_obu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annexb::parse_annex_b_obus;
-    use crate::obu::PayloadStatus;
+    use splot_core::annexb::parse_annex_b_obus;
+    use splot_core::obu::PayloadStatus;
 
     fn sample_desc(count: usize) -> MultistreamDescriptor {
         let xlayers = [1u8, 3, 5, 7, 9, 11, 13, 15];

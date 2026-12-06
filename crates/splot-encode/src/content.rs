@@ -5,16 +5,16 @@
 //! frame as a content interpretation OBU (§ 5.15) and metadata OBUs
 //! (§ 5.17).
 
+use crate::headers::{
+    MetadataObuScope, encode_content_interpretation_obu, encode_local_lcr_obu,
+    encode_local_ops_obu, encode_metadata_obu, encode_multi_frame_header_obu,
+    encode_single_atlas_obu,
+};
 use md5::{Digest, Md5};
 use splot_core::bitio::BitReader;
 use splot_core::headers::content_interpretation::{
     AspectRatioInfo, ChromaSamplePosition as CodedChromaSamplePosition, ColorDescription,
     ColorPrimariesTriple, ContentInterpretation, DerivedColorInfo,
-};
-use splot_core::headers::frame::{
-    MetadataObuScope, encode_content_interpretation_obu, encode_local_lcr_obu,
-    encode_local_ops_obu, encode_metadata_obu, encode_multi_frame_header_obu,
-    encode_single_atlas_obu,
 };
 pub use splot_core::headers::metadata::MetadataHdrCll as ContentLightLevel;
 use splot_core::headers::metadata::{

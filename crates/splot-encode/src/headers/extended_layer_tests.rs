@@ -5,9 +5,9 @@
 
 use super::tests::{Slots, sequence};
 use super::*;
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::headers::metadata::MetadataHdrCll;
-use crate::headers::sequence::BitDepthIdc;
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::headers::metadata::MetadataHdrCll;
+use splot_core::headers::sequence::BitDepthIdc;
 
 /// Non-zero `obu_xlayer_id` writes the 2-byte OBU header extension on inter,
 /// SEF, MFH, content interpretation, BRT, and metadata OBUs, and rejects
@@ -145,7 +145,7 @@ fn extended_layer_tags_all_inter_and_auxiliary_obus() {
         .is_err()
     );
 
-    let model = crate::headers::film_grain::FilmGrainModel::default();
+    let model = splot_core::headers::film_grain::FilmGrainModel::default();
     let fg = encode_film_grain_slot_obu(
         ChromaFormatIdc::Yuv420,
         3,

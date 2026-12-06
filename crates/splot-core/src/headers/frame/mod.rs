@@ -13,59 +13,31 @@ use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 use crate::types::ObuType;
 
 mod config;
-mod encoder_bridge;
-mod encoder_input;
-mod encoder_inter_stream;
-mod encoder_multistream;
-mod encoder_stream;
 mod filtering;
-mod get_ref_frames;
-pub(crate) mod global_motion;
-mod info;
-mod inter;
-mod inter_shared_tail;
+#[doc(hidden)]
+pub mod get_ref_frames;
+#[doc(hidden)]
+pub mod global_motion;
+#[doc(hidden)]
+pub mod info;
+#[doc(hidden)]
+pub mod inter;
+#[doc(hidden)]
+pub mod inter_shared_tail;
 mod quant;
-mod restoration;
+#[doc(hidden)]
+pub mod restoration;
 mod segmentation;
-mod size;
+#[doc(hidden)]
+pub mod size;
 mod tail;
 mod tiling;
 
 pub use config::IntrabcParams;
 #[cfg(test)]
 pub(crate) use config::{parse_intrabc_params_full, parse_screen_content_params_full};
-pub use encoder_bridge::{BridgeFrameParams, build_bridge_frame_header, encode_bridge_frame_obu};
-pub use encoder_input::{
-    MinimalIntraCoreError, MinimalIntraIvfError, MinimalIntraSequenceHeaderError,
-    MinimalIntraTileGroupError, build_minimal_intra_clk_core, build_minimal_intra_sequence_header,
-    encode_minimal_intra_clk_annexb_obu, encode_minimal_intra_clk_ivf,
-    encode_minimal_intra_clk_ivf_with_base_q_idx,
-    encode_minimal_intra_clk_temporal_unit_with_base_q_idx,
-    encode_minimal_intra_clk_tile_group_obu, encode_minimal_intra_sequence_header_obu,
-    encode_padding_obu, encode_padding_obu_in_xlayer, encode_temporal_delimiter_obu,
-};
-pub use encoder_inter_stream::{
-    BruFrameParams, EncodedFrameHeader, InterFrameParams, MAX_FILM_GRAIN_POINTS, MetadataObuScope,
-    ObuLayerScope, ShowExistingFrameOptions, SwitchFrameParams, build_inter_frame_header,
-    build_intra_only_frame_header, build_open_loop_key_frame_header, build_tip_output_frame_header,
-    encode_buffer_removal_timing_obu, encode_content_interpretation_obu, encode_film_grain_obu,
-    encode_film_grain_slot_obu, encode_inter_frame_obu, encode_inter_frame_obu_with_bru,
-    encode_local_lcr_obu, encode_local_ops_obu, encode_metadata_obu, encode_multi_frame_header_obu,
-    encode_quantizer_matrix_obu, encode_show_existing_frame_obu,
-    encode_show_existing_frame_obu_in_xlayer, encode_single_atlas_obu, encode_tip_output_frame_obu,
-    tile_group_ranges,
-};
-pub use encoder_multistream::{
-    MultistreamDescriptor, MultistreamSubStreamInfo, build_msdo, encode_global_lcr_obu,
-    encode_global_ops_obus, encode_msdo_obu, encode_multistream_atlas_obu,
-};
-pub use encoder_stream::{
-    EncoderHeaderError, EncoderSegmentation, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain,
-    FrameFilterParams, FrameGdf, FrameTiles, FrameWienerNs, KeyFrameTxParams, SegmentQmLevels,
-    SeqTiles, build_encoder_sequence_header, build_hidden_key_frame_header, build_key_frame_header,
-    encode_key_frame_temporal_unit,
-};
-pub(crate) use filtering::gdf_per_block_is_coded;
+#[doc(hidden)]
+pub use filtering::gdf_per_block_is_coded;
 pub use filtering::{
     CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqFilterView, DeblockingFilterParams,
     GdfGeometry, GdfParams, InterpolationFilter, MAX_CDEF_STRENGTH_SETS, MfhDeblockingView,
@@ -87,29 +59,36 @@ pub use info::{
     FrameReferenceStateView, FrameType, MfhFrameView, SefTrailingBits, parse_frame_header_core,
     parse_frame_header_core_observed,
 };
-pub(crate) use info::{init_core_from_prefix, parse_core_body, parse_core_body_in_layers};
+#[doc(hidden)]
+pub use info::{init_core_from_prefix, parse_core_body, parse_core_body_in_layers};
 pub use inter::{
     DELTAWARP, EXTENDWARP, INTERINTRA, InterControl, InterStop, LOCALWARP, MOTION_MODES,
     MvPrecision, TipFrameMode, TipGlobalMv,
 };
-pub(crate) use quant::get_qindex_ignore_delta_q;
+#[doc(hidden)]
+pub use inter_shared_tail::chosen_primary_is_none;
+#[doc(hidden)]
+pub use quant::get_qindex_ignore_delta_q;
 pub use quant::{
     CoreSeqQuantView, DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams,
     SetupQmParams, get_qindex, parse_delta_q_params, parse_lossless_info,
     parse_quantization_params, parse_setup_qm_params, read_delta_q,
 };
+#[cfg(any(test, feature = "bitstream-writer"))]
+pub use restoration::write_frame_wiener_ns_filter;
 pub use restoration::{
     CCSO_BAND_NUM, CcsoOffsets, CcsoParams, CcsoPlaneParams, CoreSeqCcsoView,
     CoreSeqRestorationView, DECODE_NUM_FILTER_CLASSES, FrameRestorationType, LrGeometry, LrParams,
     LrPlaneParams, LrTemporalReferenceView, MAX_CCSO_OFFSETS, MAX_WIENER_NS_CLASSES,
     SlotFrameFilterTaps, WienerNsCoeffs, WienerNsFrameFilterBank, WienerNsFrameFilterClass,
     ccso_quant_step, parse_ccso_params, parse_lr_params, parse_lr_params_for_inter,
-    wiener_ns_coeff_range, wiener_ns_tap_present, write_frame_wiener_ns_filter,
+    wiener_ns_coeff_range, wiener_ns_tap_present,
 };
 /// The § 5.18.7.11 / § 5.18.7.12 helpers and constants the
 /// [`crate::write::frame_restoration`] writer shares with the parser so the two never drift:
 /// the size-signaling base/default and the `indexToTool` table.
-pub(crate) use restoration::{
+#[doc(hidden)]
+pub use restoration::{
     CCSO_INPUT_INTERVAL, RESTORATION_TILESIZE_MAX, default_restoration_size, lr_plane_tool_table,
 };
 pub use segmentation::{CoreSeqSegView, MfhSegView, SegmentationParams, parse_segmentation_params};
@@ -120,7 +99,8 @@ pub use tail::{
     FilmGrainConfig, FrameHeaderTail, FrameTailInput, TxMode, parse_film_grain_config,
     parse_intra_tail, read_tx_mode,
 };
-pub(crate) use tiling::uniform_eligible;
+#[doc(hidden)]
+pub use tiling::uniform_eligible;
 pub use tiling::{CoreSeqTileView, TileInfo, parse_tile_info};
 
 /// A prefix-only parse of the AV2 frame header (AV2 v1.0.0 § 5.18.1 / § 5.18.2).

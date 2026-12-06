@@ -9,7 +9,9 @@ use crate::error::Result;
 use crate::headers::frame::decode_signed_subexp_with_ref;
 use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
 use crate::tables::loop_restoration::PC_WIENER_FILTERS;
+#[cfg(any(test, feature = "bitstream-writer"))]
 use crate::write::bit_writer::BitWriter;
+#[cfg(any(test, feature = "bitstream-writer"))]
 use crate::write::error::{WriteError, WriteResult};
 
 use super::CoreSeqRestorationView;
@@ -288,6 +290,7 @@ pub fn wiener_ns_tap_present(chroma: bool, subset: usize, j: usize) -> bool {
 /// [`WriteError::NonCanonicalFrameHeader`] (`lr_frame_filter_bank`) for a class
 /// count, match index, subset or coefficient the syntax cannot code, or a
 /// merged class whose coefficients differ from its match.
+#[cfg(any(test, feature = "bitstream-writer"))]
 pub fn write_frame_wiener_ns_filter(
     writer: &mut BitWriter,
     plane: usize,
@@ -423,6 +426,7 @@ pub fn write_frame_wiener_ns_filter(
 }
 
 /// Writes `value` in `low..high` as `decode_signed_subexp_with_ref(low, high, r, k)`.
+#[cfg(any(test, feature = "bitstream-writer"))]
 fn write_signed_subexp_with_ref(
     writer: &mut BitWriter,
     (low, high): (i32, i32),
@@ -462,6 +466,7 @@ fn write_signed_subexp_with_ref(
 }
 
 /// The inverse of `inverse_recenter(r, v)` (§ 5.18.9.6) for `x` in `0..mx`.
+#[cfg(any(test, feature = "bitstream-writer"))]
 const fn recenter(r: i32, x: i32) -> i32 {
     if x > 2 * r {
         x

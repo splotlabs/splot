@@ -1057,6 +1057,34 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
     })
 }
 
+/// Checks whether `metadata_type` matches the variant of `payload`.
+#[must_use]
+pub const fn type_matches_payload(metadata_type: MetadataType, payload: &MetadataPayload) -> bool {
+    matches!(
+        (metadata_type, payload),
+        (MetadataType::HdrCll, MetadataPayload::HdrCll(_))
+            | (MetadataType::HdrMdcv, MetadataPayload::HdrMdcv(_))
+            | (MetadataType::ItutT35, MetadataPayload::ItutT35(_))
+            | (MetadataType::Timecode, MetadataPayload::Timecode(_))
+            | (
+                MetadataType::DecodedFrameHash,
+                MetadataPayload::DecodedFrameHash(_)
+            )
+            | (MetadataType::BandingHints, MetadataPayload::BandingHints(_))
+            | (MetadataType::IccProfile, MetadataPayload::IccProfile(_))
+            | (MetadataType::ScanType, MetadataPayload::ScanType(_))
+            | (
+                MetadataType::TemporalPointInfo,
+                MetadataPayload::TemporalPointInfo(_)
+            )
+            | (
+                MetadataType::UserDataUnregistered,
+                MetadataPayload::UserDataUnregistered(_)
+            )
+            | (MetadataType::Reserved(_), MetadataPayload::UnknownRaw(_))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

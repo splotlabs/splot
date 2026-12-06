@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::encoder_syntax::{FrameStart, TileEnd};
-use splot_core::headers::frame::{FrameHeaderCore, encode_padding_obu_in_xlayer};
+use crate::headers::encode_padding_obu_in_xlayer;
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
 use splot_recon::DecodedFrame;
 

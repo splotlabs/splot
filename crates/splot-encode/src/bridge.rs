@@ -5,10 +5,11 @@
 //! down-scaling under [`crate::Config::bridge_frames`] (§ 5.18.2, § 5.18.4.2,
 //! § 6.17.2).
 
-use splot_core::headers::frame::{
-    BridgeFrameParams, FrameReferenceStateView, FrameSize, ObuLayerScope, RESTRICTED_ORDER_HINT,
-    build_bridge_frame_header, encode_bridge_frame_obu, encode_temporal_delimiter_obu,
+use crate::headers::{
+    BridgeFrameParams, ObuLayerScope, build_bridge_frame_header, encode_bridge_frame_obu,
+    encode_temporal_delimiter_obu,
 };
+use splot_core::headers::frame::{FrameReferenceStateView, FrameSize, RESTRICTED_ORDER_HINT};
 use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
 use crate::error::Result;

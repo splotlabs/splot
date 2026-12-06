@@ -50,7 +50,7 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
 /// Applies the screen-content preset fields that affect sequence header tools.
 pub(crate) const fn apply_screen_tools(
     screen: &crate::preset::PresetParams,
-    tools: &mut splot_core::headers::frame::EncoderToolFlags,
+    tools: &mut crate::headers::EncoderToolFlags,
 ) {
     tools.fsc = screen.fsc;
     tools.screen_content = screen.palette || screen.integer_mv;

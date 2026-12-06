@@ -62,7 +62,6 @@ const OPS_INITIAL_DISPLAY_DELAY_BITS: u32 = 4;
 /// header fields are absent. When `ops_cnt > 0`, the header fields are present and
 /// `payloads` holds exactly `ops_cnt` parsed operating points.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OperatingPointSet {
     /// `obu_xlayer_id` of the OBU carrying this OPS. `GLOBAL_XLAYER_ID` marks a
     /// global OPS that applies to the whole multistream.
@@ -120,7 +119,6 @@ impl OperatingPointSet {
 
 /// Parsed `operating_point_payload()` syntax (AV2 v1.0.0 § 5.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OperatingPointPayload {
     /// Operating point index `i` within the OPS (0..`ops_cnt - 1`).
     pub index: u8,
@@ -163,7 +161,6 @@ impl OperatingPointPayload {
 
 /// One included extended layer within an `operating_point_payload()` (§ 5.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OpsXlayerEntry {
     /// `OpsxLayerId`: the included extended layer (a global xlayer-map bit `j`, or
     /// the local OBU's own `obu_xlayer_id`).
@@ -202,7 +199,6 @@ pub type OpsAggregateInfo = crate::headers::AggregateInfo;
 
 /// Parsed `ops_seq_profile_tier_level_info()` syntax (AV2 v1.0.0 § 5.11.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OpsSeqProfileTierLevelInfo {
     /// The extended layer this PTL info targets (`xId` locally, `j` globally).
     pub target_xlayer_id: ExtendedLayerId,
@@ -251,7 +247,6 @@ pub struct OpsColorInfo {
 
 /// Parsed `ops_mlayer_info()` syntax (AV2 v1.0.0 § 5.11.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OpsMlayerInfo {
     /// `ops_mlayer_map` (`f(8)`): bit `j` selects embedded layer `j`.
     pub mlayer_map: u8,

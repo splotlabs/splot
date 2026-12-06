@@ -8,34 +8,34 @@
 //! exact models a decoder derives. [`encode_key_frame_temporal_unit`] wraps one coded
 //! tile in an Annex B temporal unit.
 
-use crate::bitio::BitReader;
-use crate::headers::film_grain::MAX_FILM_GRAIN;
-use crate::headers::frame::IntrabcParams;
-use crate::headers::frame::restoration::default_restoration_size;
-use crate::headers::frame::size::ceil_log2;
-use crate::headers::frame::{
+use crate::headers::encode_temporal_delimiter_obu;
+use splot_core::bitio::BitReader;
+use splot_core::headers::film_grain::MAX_FILM_GRAIN;
+use splot_core::headers::frame::IntrabcParams;
+use splot_core::headers::frame::restoration::default_restoration_size;
+use splot_core::headers::frame::size::ceil_log2;
+use splot_core::headers::frame::{
     CcsoPlaneParams, CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqView,
     DeblockingFilterParams, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
     FrameRestorationType, FrameSize, GdfGeometry, GdfParams, LrGeometry, LrParams, LrPlaneParams,
     MAX_PIC_QM_NUM, MfhDeblockingView, MfhFrameView, QmSetLevels, QuantizationParams,
-    SegmentationParams, SetupQmParams, TxMode, WienerNsFrameFilterBank,
-    encode_temporal_delimiter_obu, gdf_per_block_is_coded, get_qindex_ignore_delta_q,
-    init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
+    SegmentationParams, SetupQmParams, TxMode, WienerNsFrameFilterBank, gdf_per_block_is_coded,
+    get_qindex_ignore_delta_q, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
 };
-use crate::headers::sequence::{
+use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, MAX_SEQ_NUM,
     ProfileIdc, SequenceDecoderModelInfo, SequenceHeader, SuperblockSize, Tier,
     parse_sequence_header,
 };
-use crate::headers::tile_group::TileGroupFraming;
-use crate::obu::ObuHeader;
-use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature};
-use crate::span::ByteOffset;
-use crate::tile::{TileParamsInput, TileSpacing, TileStarts};
-use crate::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
-use crate::write::seq_header::write_sequence_decoder_model_info;
-use crate::write::seq_tile::{explicit_tile_layout, uniform_tile_layout, write_tile_params};
-use crate::write::{
+use splot_core::headers::tile_group::TileGroupFraming;
+use splot_core::obu::ObuHeader;
+use splot_core::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature};
+use splot_core::span::ByteOffset;
+use splot_core::tile::{TileParamsInput, TileSpacing, TileStarts};
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
+use splot_core::write::seq_header::write_sequence_decoder_model_info;
+use splot_core::write::seq_tile::{explicit_tile_layout, uniform_tile_layout, write_tile_params};
+use splot_core::write::{
     BitWriter, LrReferenceFilters, WriteError, write_annexb_obu, write_ccso_plane_params,
     write_cdef_params, write_deblocking_filter_params, write_gdf_params,
     write_inter_segmentation_params, write_intrabc_params, write_lr_params_for_inter,
@@ -532,7 +532,7 @@ pub struct KeyFrameTxParams {
     pub segmentation: Option<EncoderSegmentation>,
     /// `cur_mfh_id = 1` (§ 5.18.2): the frame loads its sequence header from
     /// the multi-frame header of
-    /// [`encode_multi_frame_header_obu`](crate::headers::frame::encode_multi_frame_header_obu);
+    /// [`encode_multi_frame_header_obu`](crate::headers::encode_multi_frame_header_obu);
     /// `false` codes `cur_mfh_id = 0`.
     pub multi_frame_header: bool,
     /// Per-frame coded size (§ 5.18.4); `None` (or equal to the sequence
@@ -604,7 +604,7 @@ pub(crate) fn write_mfh_reference(
 }
 
 /// The § 5.18.2 state of the multi-frame header of
-/// [`encode_multi_frame_header_obu`](crate::headers::frame::encode_multi_frame_header_obu),
+/// [`encode_multi_frame_header_obu`](crate::headers::encode_multi_frame_header_obu),
 /// which codes no frame size, deblocking update or segmentation (§ 5.7);
 /// `None` for a frame with `cur_mfh_id = 0`.
 pub(crate) const fn encoder_mfh_view(
@@ -783,7 +783,7 @@ pub enum EncoderHeaderError {
     Write(#[from] WriteError),
     /// The canonical bits did not parse.
     #[error("header parse failed: {0}")]
-    Parse(#[from] crate::error::Error),
+    Parse(#[from] splot_core::error::Error),
     /// The parse stopped before the whole header.
     #[error("canonical header parsed only partially")]
     Incomplete,
@@ -1239,9 +1239,9 @@ pub fn build_key_frame_header(
     order_hint: u32,
     filters: &FrameFilterParams,
     tx: KeyFrameTxParams,
-    tiles: FrameTiles,
+    tiles: &FrameTiles,
 ) -> Result<FrameHeaderCore, EncoderHeaderError> {
-    build_key_frame_header_with_output(seq, base_q_idx, order_hint, filters, tx, &tiles, true)
+    build_key_frame_header_with_output(seq, base_q_idx, order_hint, filters, tx, tiles, true)
 }
 
 /// Builds a hidden `OBU_CLOSED_LOOP_KEY` frame header with
@@ -1712,7 +1712,7 @@ fn write_ccso_reuse(
             .into());
         }
         if num_refs > 1 {
-            w.write_bits(index, crate::headers::frame::size::ceil_log2(num_refs))?;
+            w.write_bits(index, splot_core::headers::frame::size::ceil_log2(num_refs))?;
         }
     }
     Ok(())
@@ -1807,7 +1807,7 @@ fn write_filter_params(
     let uses_chroma = chroma(1).is_some() || chroma(2).is_some();
     let mut lr = LrParams {
         uses_lr: filters.lr_luma_unit_size.is_some() || uses_chroma,
-        planes: crate::tile::InlineVec::default(),
+        planes: splot_core::tile::InlineVec::default(),
         loop_restoration_size: default_restoration_size(geometry),
     };
     if seq.restoration.enable_restoration && !lossless {
@@ -1881,7 +1881,10 @@ pub(super) fn write_encoder_tile_info(
             if seq.tile.allow_tile_info_change {
                 w.write_flag(true)?; // reuse_tile_info
             }
-            (layout, crate::tile::mi_width_log2(seq.tile.seq_sb_size))
+            (
+                layout,
+                splot_core::tile::mi_width_log2(seq.tile.seq_sb_size),
+            )
         }
         reused => {
             if reused.is_some() {
@@ -1892,8 +1895,8 @@ pub(super) fn write_encoder_tile_info(
     };
     if cols.count > 1 || rows.count > 1 {
         if !seq.tile.enable_avg_cdf || seq.tile.avg_cdf_type == 0 {
-            let bits =
-                crate::tile::tile_log2(1, cols.count) + crate::tile::tile_log2(1, rows.count);
+            let bits = splot_core::tile::tile_log2(1, cols.count)
+                + splot_core::tile::tile_log2(1, rows.count);
             let middle = cols.count * rows.count / 2;
             let id = if tiles.middle_cdf_update_tile {
                 middle
@@ -1924,18 +1927,26 @@ fn reused_tile_layout(
         .tile
         .seq_tile_params
         .filter(|_| seq.tile.seq_tile_info_present_flag)?;
-    let sb_log2 = crate::tile::mi_width_log2(sb_size);
+    let sb_log2 = splot_core::tile::mi_width_log2(sb_size);
     let mis = |frame: u32| 2 * frame.div_ceil(8);
     let sbs = |frame: u32| mis(frame).div_ceil(1 << sb_log2);
     let eligible = params.uniform_spacing
-        && super::tiling::uniform_eligible(params.tile_rows_log2, sbs(frame_size.height))
-        && super::tiling::uniform_eligible(params.tile_cols_log2, sbs(frame_size.width));
+        && splot_core::headers::frame::uniform_eligible(
+            params.tile_rows_log2,
+            sbs(frame_size.height),
+        )
+        && splot_core::headers::frame::uniform_eligible(
+            params.tile_cols_log2,
+            sbs(frame_size.width),
+        );
     eligible.then(|| {
         [
             (params.tile_cols_log2, frame_size.width),
             (params.tile_rows_log2, frame_size.height),
         ]
-        .map(|(log2, frame)| crate::tile::uniform_spacing(log2, mis(frame), seq.tile.seq_sb_size))
+        .map(|(log2, frame)| {
+            splot_core::tile::uniform_spacing(log2, mis(frame), seq.tile.seq_sb_size)
+        })
     })
 }
 
@@ -1966,8 +1977,8 @@ fn write_frame_tile_params(
             });
         }
         Some(starts) => {
-            let scale = crate::tile::mi_width_log2(seq.tile.seq_sb_size)
-                .saturating_sub(crate::tile::mi_width_log2(sb_size));
+            let scale = splot_core::tile::mi_width_log2(seq.tile.seq_sb_size)
+                .saturating_sub(splot_core::tile::mi_width_log2(sb_size));
             let [cols, rows] = starts.map(|axis| {
                 let mut scaled = TileStarts::default();
                 scaled.extend_within(axis.iter().map(|&start| start << scale));
@@ -1998,7 +2009,7 @@ fn write_frame_tile_params(
 /// then `seq` when `with_sequence_header`, then `key_obus`, then the key frame
 /// OBUs of `core` (closed- or open-loop) that carry the `tiles` of the frame
 /// in tile order in `tile_groups` tile groups (see
-/// [`tile_group_ranges`](crate::headers::frame::tile_group_ranges)). The
+/// [`tile_group_ranges`](crate::headers::tile_group_ranges)). The
 /// sequence header and key-frame OBUs carry `obu_xlayer_id = xlayer`
 /// (§ 5.2.2); the temporal delimiter stays global (`31`).
 ///
@@ -2038,7 +2049,7 @@ pub fn encode_key_frame_temporal_unit(
         unit.extend_from_slice(&w.into_bytes());
     }
     unit.extend_from_slice(key_obus);
-    let groups = crate::headers::frame::encoder_inter_stream::write_tile_groups(
+    let groups = crate::headers::inter_stream::write_tile_groups(
         core,
         obu_header_in_layers(
             core.obu_type,
@@ -2115,13 +2126,13 @@ pub(super) const fn obu_header_in_layers(
 }
 
 #[cfg(test)]
-#[path = "encoder_stream_tests.rs"]
+#[path = "stream_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "encoder_single_picture_tests.rs"]
+#[path = "single_picture_tests.rs"]
 mod single_picture_tests;
 
 #[cfg(test)]
-#[path = "encoder_seg_qm_tests.rs"]
+#[path = "seg_qm_tests.rs"]
 mod seg_qm_tests;

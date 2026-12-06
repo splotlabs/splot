@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::headers::frame::{
-    CcsoOffsets, CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, CoreSeqView,
-    FrameFilterParams, FrameTiles, FrameWienerNs, KeyFrameTxParams, WienerNsCoeffs,
-    WienerNsFrameFilterBank, WienerNsFrameFilterClass, build_encoder_sequence_header,
+use crate::headers::{EncoderStreamParams, EncoderToolFlags};
+use crate::headers::{
+    FrameFilterParams, FrameTiles, FrameWienerNs, KeyFrameTxParams, build_encoder_sequence_header,
     build_key_frame_header,
 };
-use splot_core::headers::frame::{EncoderStreamParams, EncoderToolFlags};
+use splot_core::headers::frame::{
+    CcsoOffsets, CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, CoreSeqView, WienerNsCoeffs,
+    WienerNsFrameFilterBank, WienerNsFrameFilterClass,
+};
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
@@ -121,7 +123,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         0,
         &filters,
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let info = DecodedFrameInfo::new(
@@ -318,7 +320,7 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
             ..FrameFilterParams::default()
         },
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let recorder = FilterRecorder::new(&seq, &core).unwrap();

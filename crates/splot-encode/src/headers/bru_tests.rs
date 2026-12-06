@@ -5,15 +5,15 @@
 //! and tile-group OBU writers (§ 5.4.6, § 5.18.2, § 5.19).
 
 use super::*;
-use crate::annexb::parse_annex_b_obus_partial;
-use crate::headers::frame::{
-    EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameHeaderParseInput, InterStop,
-    build_encoder_sequence_header, parse_frame_header_core,
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, build_encoder_sequence_header,
 };
-use crate::headers::sequence::BitDepthIdc;
-use crate::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_with_bru};
-use crate::obu::parse_trailing_bits;
-use crate::types::ObuType;
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::headers::frame::{FrameHeaderParseInput, InterStop, parse_frame_header_core};
+use splot_core::headers::sequence::BitDepthIdc;
+use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_with_bru};
+use splot_core::obu::parse_trailing_bits;
+use splot_core::types::ObuType;
 
 struct RefSlots {
     valid: [bool; 8],
