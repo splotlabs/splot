@@ -633,7 +633,13 @@ impl LevelPass<'_, '_> {
         reason = "measured: per-coefficient symbol read"
     )]
     #[inline(always)]
-    fn read_lf_level<const CLASS: usize, const LUMA: bool, const DC: bool, const TCQ: bool>(
+    fn read_lf_level<
+        const CLASS: usize,
+        const LUMA: bool,
+        const DC: bool,
+        const TCQ: bool,
+        const UPDATE: bool,
+    >(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         entry: u32,
@@ -654,7 +660,7 @@ impl LevelPass<'_, '_> {
                     ));
             }
             let row = row_at(rows.cdf.coeff_base_lf_uv(), ctx);
-            return self.symbols.read_trusted(row);
+            return self.symbols.read_trusted_mode::<UPDATE, _>(row);
         }
         let (mag, range_sum) = if CLASS == 0 {
             let near = self.sum(grid, &offsets[..3]);
@@ -696,7 +702,7 @@ impl LevelPass<'_, '_> {
                 ));
         }
         let row = &mut row_at(rows.base_lf(), ctx)[q0];
-        let level = self.symbols.read_trusted(row);
+        let level = self.symbols.read_trusted_mode::<UPDATE, _>(row);
         if level <= LF_NUM_BASE_LEVELS {
             return level;
         }
@@ -704,7 +710,7 @@ impl LevelPass<'_, '_> {
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, true>(ctx);
         let row = Self::range_row::<LUMA, true>(rows, ctx);
-        level + self.symbols.read_trusted(row)
+        level + self.symbols.read_trusted_mode::<UPDATE, _>(row)
     }
 
     /// Reads a high-frequency level, sharing the packed neighbour sum of
@@ -714,7 +720,7 @@ impl LevelPass<'_, '_> {
         reason = "measured: per-coefficient symbol read"
     )]
     #[inline(always)]
-    fn read_hf_level<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
+    fn read_hf_level<const CLASS: usize, const LUMA: bool, const TCQ: bool, const UPDATE: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         entry: u32,
@@ -741,7 +747,7 @@ impl LevelPass<'_, '_> {
                     ));
             }
             let row = row_at(rows.cdf.coeff_base_uv(), ctx);
-            self.symbols.read_trusted(row)
+            self.symbols.read_trusted_mode::<UPDATE, _>(row)
         } else {
             let q0 = if TCQ { self.tcq_q0 & 1 } else { 0 };
             let row = if CLASS == 0 {
@@ -770,7 +776,7 @@ impl LevelPass<'_, '_> {
                 }
                 &mut row_at(rows.base(), ctx)[q0]
             };
-            self.symbols.read_trusted(row)
+            self.symbols.read_trusted_mode::<UPDATE, _>(row)
         };
         if level <= NUM_BASE_LEVELS {
             return level;
@@ -779,7 +785,7 @@ impl LevelPass<'_, '_> {
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, false>(ctx);
         let row = Self::range_row::<LUMA, false>(rows, ctx);
-        level + self.symbols.read_trusted(row)
+        level + self.symbols.read_trusted_mode::<UPDATE, _>(row)
     }
 
     /// Records a decoded AC level and advances the TCQ and parity state.
@@ -804,13 +810,19 @@ impl LevelPass<'_, '_> {
     /// The high-frequency indices of [`Self::levels_pass`], out of line so
     /// the decoder state stays in registers across the loop.
     #[inline(never)]
-    fn hf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn hf_pass<
+        const CLASS: usize,
+        const LUMA: bool,
+        const TCQ: bool,
+        const PH: bool,
+        const UPDATE: bool,
+    >(
         &mut self,
         mut rows: CoeffLevelRows<'_>,
         hf: &[u32],
     ) {
         for &entry in hf.iter().rev() {
-            let level = self.read_hf_level::<CLASS, LUMA, TCQ>(&mut rows, entry);
+            let level = self.read_hf_level::<CLASS, LUMA, TCQ, UPDATE>(&mut rows, entry);
             self.finish::<TCQ, PH>(entry, level);
         }
     }
@@ -818,13 +830,19 @@ impl LevelPass<'_, '_> {
     #[allow(clippy::inline_always, reason = "measured: one loop per tool set")]
     #[cfg_attr(target_arch = "x86_64", inline(never))]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    fn lf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn lf_pass<
+        const CLASS: usize,
+        const LUMA: bool,
+        const TCQ: bool,
+        const PH: bool,
+        const UPDATE: bool,
+    >(
         &mut self,
         mut rows: CoeffLevelRows<'_>,
         lf: &[u32],
     ) {
         for &entry in lf.iter().rev() {
-            let level = self.read_lf_level::<CLASS, LUMA, false, TCQ>(&mut rows, entry);
+            let level = self.read_lf_level::<CLASS, LUMA, false, TCQ, UPDATE>(&mut rows, entry);
             self.finish::<TCQ, PH>(entry, level);
         }
     }
@@ -854,12 +872,23 @@ impl LevelPass<'_, '_> {
             return eob_level;
         }
         self.finish::<TCQ, PH>(eob_entry, eob_level);
+        let update = self.symbols.updates_cdf();
         if lf_end < eob_index {
-            self.hf_pass::<CLASS, LUMA, TCQ, PH>(rows.reborrow(), &scan[lf_end..eob_index]);
+            let hf = &scan[lf_end..eob_index];
+            if update {
+                self.hf_pass::<CLASS, LUMA, TCQ, PH, true>(rows.reborrow(), hf);
+            } else {
+                self.hf_pass::<CLASS, LUMA, TCQ, PH, false>(rows.reborrow(), hf);
+            }
         }
         let end = lf_end.min(eob_index);
         if end > 1 {
-            self.lf_pass::<CLASS, LUMA, TCQ, PH>(rows.reborrow(), &scan[1..end]);
+            let lf = &scan[1..end];
+            if update {
+                self.lf_pass::<CLASS, LUMA, TCQ, PH, true>(rows.reborrow(), lf);
+            } else {
+                self.lf_pass::<CLASS, LUMA, TCQ, PH, false>(rows.reborrow(), lf);
+            }
         }
         if PH && (self.ph >> 1) >= PHTHRESH {
             let count = if LUMA {
@@ -872,8 +901,10 @@ impl LevelPass<'_, '_> {
             let mag = self.sum(entry_grid(scan[0]), &SIG_GRID[CLASS][..count]) & 0xff;
             let row = row_at(rows.cdf.coeff_base_ph(), half_capped(mag, 4));
             self.symbols.read_trusted(row)
+        } else if update {
+            self.read_lf_level::<CLASS, LUMA, true, TCQ, true>(rows, scan[0])
         } else {
-            self.read_lf_level::<CLASS, LUMA, true, TCQ>(rows, scan[0])
+            self.read_lf_level::<CLASS, LUMA, true, TCQ, false>(rows, scan[0])
         }
     }
 }
