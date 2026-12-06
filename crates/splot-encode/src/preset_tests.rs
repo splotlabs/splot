@@ -293,6 +293,68 @@ fn every_row_passes_validate() {
 }
 
 #[test]
+fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
+    for params in PRESETS {
+        assert!(!params.intrabc_local && !params.intrabc_inter && !params.intrabc_small);
+        assert_eq!(params.intrabc_drl, 0);
+        assert!(!params.intrabc_subpel && !params.intrabc_morph);
+        assert!(!params.lossless_dpcm && !params.lossless_palette && !params.lossless_intrabc);
+        assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (0, 0));
+    }
+    for params in SCREEN_PRESETS {
+        assert!(params.intrabc_local && params.intrabc_inter && params.intrabc_small);
+        assert_eq!(params.intrabc_drl, 2);
+        assert!(!params.intrabc_subpel && !params.intrabc_morph);
+        assert!(params.lossless_dpcm && params.lossless_palette && params.lossless_intrabc);
+        assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (2, 2));
+    }
+    for pair in SCREEN_PRESETS.windows(2) {
+        let (slow, fast) = (&pair[0], &pair[1]);
+        assert!(fast.intrabc_local <= slow.intrabc_local);
+        assert!(fast.intrabc_inter <= slow.intrabc_inter);
+        assert!(fast.intrabc_drl <= slow.intrabc_drl);
+        assert!(fast.intrabc_small <= slow.intrabc_small);
+        assert!(fast.lossless_dpcm <= slow.lossless_dpcm);
+        assert!(fast.lossless_inter_tx <= slow.lossless_inter_tx);
+        assert!(fast.lossless_fsc <= slow.lossless_fsc);
+        assert!(fast.lossless_palette <= slow.lossless_palette);
+        assert!(fast.lossless_intrabc <= slow.lossless_intrabc);
+    }
+}
+
+#[test]
+fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() {
+    let config_with = |overrides: &[(&str, &str)]| {
+        let mut config = Config::new(64, 32);
+        config.preset_overrides = overrides
+            .iter()
+            .map(|&(field, value)| (field.into(), value.into()))
+            .collect();
+        config
+    };
+
+    let disabled_screen = config_with(&[("screen_detect", "0"), ("intrabc_local", "0")]);
+    let resolved = disabled_screen.resolve().unwrap();
+    assert!(!resolved.normal.params.intrabc_local);
+    assert!(resolved.screen.is_none());
+
+    let local_off = config_with(&[("intrabc_local", "0")]);
+    let resolved = local_off.resolve().unwrap();
+    let screen = resolved.screen.unwrap();
+    assert!(!screen.params.intrabc_local);
+    assert!(!screen.params.intrabc_inter);
+
+    let explicit_conflict = config_with(&[("intrabc_local", "0"), ("intrabc_inter", "1")]);
+    assert!(matches!(
+        explicit_conflict.validate(),
+        Err(crate::Error::Preset(PresetError::OutOfRange {
+            field: "intrabc_inter",
+            ..
+        }))
+    ));
+}
+
+#[test]
 fn validate_rejects_unsupported_ranges() {
     for (overrides, field) in [
         (

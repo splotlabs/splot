@@ -53,10 +53,10 @@ impl ResolvedPreset {
     pub fn origin(&self, field: &PresetField, context: PresetContext) -> PresetOrigin {
         if let Some(&origin) = self.overrides.get(field.name) {
             origin
-        } else if self
-            .screen_base
-            .is_some_and(|screen| field.value(screen, context) != field.value(self.base, context))
-        {
+        } else if self.screen_base.is_some_and(|screen| {
+            let value = field.value(screen, context);
+            value == field.value(&self.params, context) && value != field.value(self.base, context)
+        }) {
             PresetOrigin::ScreenContent
         } else {
             PresetOrigin::Preset
@@ -580,10 +580,13 @@ impl Config {
                 what: what.to_owned(),
             });
         }
-        let rows = [
-            self.apply_preset(self.preset.params(), record)?,
-            self.override_preset(self.preset.screen_params())?,
-        ];
+        let normal = self.apply_preset(self.preset.params(), false, record)?;
+        let screen = if normal.screen_detect {
+            self.apply_preset(self.preset.screen_params(), true, |_, _| {})?
+        } else {
+            normal
+        };
+        let rows = [normal, screen];
         if self.single_picture && rows.iter().any(|row| row.cdef_on_skip_mode != 0) {
             return Err(Error::SinglePictureWith {
                 what: "cdef_on_skip_mode (CdefOnSkipTxfm is inferred adaptive, § 5.4.10)"
@@ -1065,12 +1068,13 @@ impl Config {
     /// [`Self::preset_overrides`] applied, checked by
     /// [`PresetParams::validate`].
     pub(crate) fn override_preset(&self, row: &PresetParams) -> Result<PresetParams> {
-        self.apply_preset(row, |_, _| {})
+        self.apply_preset(row, false, |_, _| {})
     }
 
     fn apply_preset(
         &self,
         row: &PresetParams,
+        screen_row: bool,
         mut record: impl FnMut(&'static str, PresetOrigin),
     ) -> Result<PresetParams> {
         let mut row = *row;
@@ -1082,11 +1086,17 @@ impl Config {
                 record(row.set_field(name, value)?, PresetOrigin::FastDecode);
             }
         }
+        let mut explicit_intrabc_inter = false;
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
             }
-            record(row.set_field(name, value)?, PresetOrigin::Explicit);
+            let field = row.set_field(name, value)?;
+            explicit_intrabc_inter |= field == "intrabc_inter";
+            record(field, PresetOrigin::Explicit);
+        }
+        if screen_row && !row.intrabc_local && !explicit_intrabc_inter {
+            row.intrabc_inter = false;
         }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));
