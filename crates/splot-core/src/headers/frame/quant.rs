@@ -279,7 +279,6 @@ pub struct LosslessInfo {
 ///   `ignoreDeltaQ == 0`).
 ///
 /// Pure function of parsed data; no decoder state is consulted.
-#[doc(hidden)]
 pub fn get_qindex_ignore_delta_q(
     quant: &CoreSeqQuantView,
     base_q_idx: u32,

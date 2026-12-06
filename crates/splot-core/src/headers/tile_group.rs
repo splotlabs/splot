@@ -805,8 +805,9 @@ pub struct RecordedFrameHeaderBits {
 
 impl RecordedFrameHeaderBits {
     /// Keeps the header prefix that the encoder parsed from the start of `bits`.
-    #[doc(hidden)]
     pub fn from_parsed_prefix(mut bits: Vec<u8>, num_frame_header_bits: u64) -> Self {
+        let num_frame_header_bits =
+            num_frame_header_bits.min((bits.len() as u64).saturating_mul(8));
         bits.truncate(num_frame_header_bits.div_ceil(8) as usize);
         let tail = num_frame_header_bits % 8;
         if tail != 0

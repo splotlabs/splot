@@ -140,6 +140,9 @@ pub fn compound_reference_pair(
     input: CompoundParseInput,
     symbols: &mut impl InterModeSymbols,
 ) -> Result<(i8, i8)> {
+    if input.num_total_refs > MAX_REFS_PER_FRAME {
+        return Err(crate::DecodeHeaderStateError::InvalidInterReferenceMap.into());
+    }
     let n_refs = input.num_total_refs;
     let same_ref_compound = usize::from(input.num_same_ref_compound).min(n_refs);
     let mut ref_frames = [n_refs.saturating_sub(1); 2];

@@ -154,11 +154,14 @@ thread_local! {
 
 macro_rules! frame_cell_scope {
     ($name:ident, $field:ident, $value:ty) => {
-        pub struct $name($value);
+        pub struct $name($value, core::marker::PhantomData<*const ()>);
 
         impl $name {
             pub fn install(value: $value) -> Self {
-                Self(FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)))
+                Self(
+                    FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)),
+                    core::marker::PhantomData,
+                )
             }
         }
 
@@ -172,13 +175,13 @@ macro_rules! frame_cell_scope {
 
 /// Installs the frame quantizer deltas, which also clears the quantizers
 /// cached against the previous ones.
-pub struct FrameQuantizerDeltasScope(QuantizerDeltas);
+pub struct FrameQuantizerDeltasScope(QuantizerDeltas, core::marker::PhantomData<*const ()>);
 
 impl FrameQuantizerDeltasScope {
     pub fn install(value: QuantizerDeltas) -> Self {
         FRAME_QUANTIZER_TLS.with(|tls| {
             tls.clear_cache();
-            Self(tls.deltas.replace(value))
+            Self(tls.deltas.replace(value), core::marker::PhantomData)
         })
     }
 }
@@ -220,11 +223,17 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
 frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
 frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
 
-pub struct FrameUserQmScope(Option<FrameUserQmLevels>);
+pub struct FrameUserQmScope(
+    Option<FrameUserQmLevels>,
+    core::marker::PhantomData<*const ()>,
+);
 
 impl FrameUserQmScope {
     pub fn install(levels: Option<FrameUserQmLevels>) -> Self {
-        Self(FRAME_USER_QM.with(|cell| cell.replace(levels)))
+        Self(
+            FRAME_USER_QM.with(|cell| cell.replace(levels)),
+            core::marker::PhantomData,
+        )
     }
 }
 

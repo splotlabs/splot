@@ -221,7 +221,6 @@ pub struct TileCdfSubset {
 }
 
 impl TileCdfSubset {
-    #[inline]
     pub fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
         self.rows.row_mut(selector)
     }

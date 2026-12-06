@@ -86,7 +86,6 @@ pub struct GlobalMotionReferenceState<'a> {
 /// `Default_Warp_Params[6]` (AV2 v1.0.0 § 7, mirror :4702): the identity warp model. Index
 /// `i % 3 == 2` (the diagonal scale terms 2 and 5) is `1 << WARPEDMODEL_PREC_BITS`; every
 /// other term is `0` (mirror :7784-7786 derives the same identity initialiser).
-#[doc(hidden)]
 pub const DEFAULT_WARP_PARAMS: [i32; 6] = [
     0,
     0,
@@ -533,7 +532,6 @@ fn order_hint_to_spec(reader: &BitReader<'_>, raw: u32) -> Result<i32> {
 /// ([`RESTRICTED_ORDER_HINT`] is `RESTRICTED_OH`) in a frame with order hint `order_hint` whose
 /// `baseParams` and `baseDistance` are `base` (§ 5.18.9.1); `None` where the
 /// reference reads no model.
-#[doc(hidden)]
 pub fn base_prediction(
     order_hint: u32,
     ref_hint: u32,

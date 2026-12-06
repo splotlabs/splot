@@ -78,12 +78,14 @@ impl LosslessBlockGrid {
         [self.luma, self.chroma]
     }
 
+    #[inline]
     pub(crate) fn cdef_luma_lossless(&self, mi_row: usize, mi_col: usize) -> bool {
         any_cells(&self.luma, self.mi_rows, self.mi_cols, mi_row, mi_col)
     }
 
     /// Whether the 8x8 block at `(mi_row, mi_col)` has a lossless chroma
     /// cell, in U and V alike, whose records are one list.
+    #[inline]
     pub(crate) fn cdef_chroma_lossless(&self, mi_row: usize, mi_col: usize) -> bool {
         any_cells(&self.chroma, self.mi_rows, self.mi_cols, mi_row, mi_col)
     }

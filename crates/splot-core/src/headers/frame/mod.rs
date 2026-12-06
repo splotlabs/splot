@@ -14,21 +14,14 @@ use crate::types::ObuType;
 
 mod config;
 mod filtering;
-#[doc(hidden)]
 pub mod get_ref_frames;
-#[doc(hidden)]
 pub mod global_motion;
-#[doc(hidden)]
 pub mod info;
-#[doc(hidden)]
 pub mod inter;
-#[doc(hidden)]
 pub mod inter_shared_tail;
 mod quant;
-#[doc(hidden)]
 pub mod restoration;
 mod segmentation;
-#[doc(hidden)]
 pub mod size;
 mod tail;
 mod tiling;
@@ -36,7 +29,6 @@ mod tiling;
 pub use config::IntrabcParams;
 #[cfg(test)]
 pub(crate) use config::{parse_intrabc_params_full, parse_screen_content_params_full};
-#[doc(hidden)]
 pub use filtering::gdf_per_block_is_coded;
 pub use filtering::{
     CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqFilterView, DeblockingFilterParams,
@@ -59,15 +51,12 @@ pub use info::{
     FrameReferenceStateView, FrameType, MfhFrameView, SefTrailingBits, parse_frame_header_core,
     parse_frame_header_core_observed,
 };
-#[doc(hidden)]
 pub use info::{init_core_from_prefix, parse_core_body, parse_core_body_in_layers};
 pub use inter::{
     DELTAWARP, EXTENDWARP, INTERINTRA, InterControl, InterStop, LOCALWARP, MOTION_MODES,
     MvPrecision, TipFrameMode, TipGlobalMv,
 };
-#[doc(hidden)]
 pub use inter_shared_tail::chosen_primary_is_none;
-#[doc(hidden)]
 pub use quant::get_qindex_ignore_delta_q;
 pub use quant::{
     CoreSeqQuantView, DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams,
@@ -85,9 +74,8 @@ pub use restoration::{
     wiener_ns_coeff_range, wiener_ns_tap_present,
 };
 /// The § 5.18.7.11 / § 5.18.7.12 helpers and constants the
-/// [`crate::write::frame_restoration`] writer shares with the parser so the two never drift:
+/// `crate::write::frame_restoration` writer shares with the parser so the two never drift:
 /// the size-signaling base/default and the `indexToTool` table.
-#[doc(hidden)]
 pub use restoration::{
     CCSO_INPUT_INTERVAL, RESTORATION_TILESIZE_MAX, default_restoration_size, lr_plane_tool_table,
 };
@@ -99,7 +87,6 @@ pub use tail::{
     FilmGrainConfig, FrameHeaderTail, FrameTailInput, TxMode, parse_film_grain_config,
     parse_intra_tail, read_tx_mode,
 };
-#[doc(hidden)]
 pub use tiling::uniform_eligible;
 pub use tiling::{CoreSeqTileView, TileInfo, parse_tile_info};
 

@@ -1526,6 +1526,11 @@ pub fn encode_show_existing_frame_obu_in_xlayer(
     if frame_to_show_map_idx >= seq.num_ref_frames {
         return Err(unsupported("frame_to_show_map_idx"));
     }
+    if seq.single_picture_header_flag {
+        return Err(unsupported(
+            "show_existing_frame in a single-picture sequence",
+        ));
+    }
     seq.film_grain_params_present
         .ok_or(EncoderHeaderError::Incomplete)?;
     let mut w = BitWriter::new();

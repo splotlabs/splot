@@ -827,6 +827,7 @@ impl TemporalMotionBlock {
     }
 
     #[expect(clippy::too_many_arguments)]
+    #[inline]
     pub fn new(
         mi_row: usize,
         mi_col: usize,

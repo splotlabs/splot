@@ -5,7 +5,7 @@
 //! elements and direct bitstream descriptors.
 //!
 //! The AV2 § 8.2 entropy primitives live in [`crate::symbol`] and
-//! [`crate::symbol_encoder`].
+//! `crate::symbol_encoder` (feature `bitstream-writer`).
 
 use crate::error::{
     ByteAlignmentErrorKind, Error, Leb128ErrorKind, NsErrorKind, Result, RgErrorKind,

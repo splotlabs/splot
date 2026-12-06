@@ -409,6 +409,7 @@ impl BlockNeighbourContext {
     }
 
     /// The § 8.3.2 `count_refs` of references `0..7`, one per nibble.
+    #[inline]
     pub fn ref_counts(&self) -> u32 {
         let mut ref_counts = 0u32;
         for cell in self.cells.iter().take(self.cell_count) {
@@ -456,6 +457,7 @@ impl BlockNeighbourContext {
 
     /// The § 8.3.2 comp-mode context; `backward[r]` says whether logical
     /// reference `r` lies after the current frame.
+    #[inline]
     pub fn comp_mode_ctx(&self, backward: &[bool]) -> usize {
         let is_backward = |cell| is_backward_ref_frame(cell, backward);
         match self.cell_count {
@@ -512,6 +514,7 @@ impl BlockNeighbourContext {
         }
     }
 
+    #[inline]
     pub fn interp_filter_ctx(&self, ref_frame0: i8, ref_frame1_is_inter: bool) -> usize {
         let mut neighbour_filter_type = [SWITCHABLE_FILTERS; 2];
         for (slot, cell) in self.npos_cells.iter().take(self.npos_count).enumerate() {
@@ -550,6 +553,7 @@ impl BlockNeighbourContext {
             .count()
     }
 
+    #[inline]
     pub fn use_local_warp_ctx(&self) -> usize {
         let cells = self.npos_cells.iter().take(self.npos_count);
         usize::from(cells.clone().any(|cell| cell.is_warp()))
@@ -573,6 +577,7 @@ impl BlockNeighbourContext {
             .count()
     }
 
+    #[inline]
     pub(crate) fn pb_mv_precision_ctx(&self, frame_precision: u8) -> usize {
         usize::from(
             self.npos_cells
@@ -1033,6 +1038,7 @@ impl RefMvBank {
         }
     }
 
+    #[inline]
     pub fn update_count_for_non_inter(
         &mut self,
         mi_row: usize,
@@ -1048,6 +1054,7 @@ impl RefMvBank {
     }
 
     #[expect(clippy::too_many_arguments)]
+    #[inline]
     pub fn update_for_block(
         &mut self,
         ref_frame0: i8,
@@ -1161,6 +1168,7 @@ impl RefMvBank {
         }
     }
 
+    #[inline]
     pub fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
         let list = Self::list_index(INTRABC_REF_FRAME, None);
         let key = Self::bank_key(INTRABC_REF_FRAME, None);

@@ -123,6 +123,7 @@ pub struct LumaTransformPartitionUnits {
 }
 
 impl LumaTransformPartitionUnits {
+    #[inline]
     pub(super) fn new(
         x: usize,
         y: usize,

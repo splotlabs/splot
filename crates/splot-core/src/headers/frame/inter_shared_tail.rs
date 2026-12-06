@@ -316,7 +316,6 @@ type FilterTaps<'a> = [crate::tile::InlineVec<
 
 /// Ordered § 5.20.10.6 reference counts and retained taps, including missing
 /// classes so that a signaled match keeps its position.
-#[doc(hidden)]
 pub fn lr_reference_filters<'a>(
     reference_state: &FrameReferenceStateView<'a>,
     ref_frame_idx: &[u32],

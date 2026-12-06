@@ -5,7 +5,7 @@
 //! core parser.
 //!
 //! Gathers the state the bitstream does not repeat into the read-only views the parser —
-//! and the inverse [`crate::write`] frame-header writer — consume: [`CoreSeqView`] (built
+//! and the inverse `crate::write` frame-header writer — consume: [`CoreSeqView`] (built
 //! via [`CoreSeqView::from_sequence`]) with its § 5.4.6 inter sub-view
 //! [`CoreSeqInterView`], and [`MfhFrameView`] (built via [`MfhFrameView::from_record`])
 //! resolving a `cur_mfh_id > 0` reference. [`all_frames_mask`] is the shared
@@ -67,7 +67,7 @@ pub struct CoreSeqInterView {
 /// ([`CoreSeqQuantView`], [`CoreSeqSegView`], [`CoreSeqTileView`]) so each child
 /// parser names exactly the state it consumes.
 ///
-/// Public (crate-private fields) so the [`crate::write`] frame-header writer can take a
+/// Public (crate-private fields) so the `crate::write` frame-header writer can take a
 /// `&CoreSeqView` and read the sequence state it needs to invert `parse_frame_header_core`;
 /// external callers build one via [`CoreSeqView::from_sequence`] and treat it as opaque.
 #[derive(Debug)]
@@ -136,7 +136,7 @@ impl CoreSeqView {
     }
 
     /// Gathers the sequence-derived state the frame-header core parse — and the inverse
-    /// [`crate::write`] frame-header writer — need from a fully parsed [`SequenceHeader`]
+    /// `crate::write` frame-header writer — need from a fully parsed [`SequenceHeader`]
     /// (AV2 v1.0.0 § 5.4.1). Returns `None` when any required child config is absent (the
     /// header was not fully parsed), so neither side operates on a partial sequence header.
     #[must_use]
@@ -223,7 +223,7 @@ impl CoreSeqView {
 ///
 /// Built only on the `cur_mfh_id > 0` path (with a resolved in-band record); on the
 /// `cur_mfh_id == 0` direct path the parser keeps `None` and uses sequence state. Public
-/// (crate-private fields) so the [`crate::write`] frame-header writer can take an
+/// (crate-private fields) so the `crate::write` frame-header writer can take an
 /// `Option<&MfhFrameView>` and invert the `cur_mfh_id > 0` arms; build via
 /// [`MfhFrameView::from_record`].
 #[derive(Debug)]
@@ -245,7 +245,7 @@ pub struct MfhFrameView {
 impl MfhFrameView {
     /// Resolves a [`MultiFrameHeaderRecord`]'s § 5.7 state against the active
     /// sequence header's maxima for the `cur_mfh_id > 0` core path (AV2 § 5.18.2),
-    /// shared by the parser and the inverse [`crate::write`] frame-header writer.
+    /// shared by the parser and the inverse `crate::write` frame-header writer.
     #[must_use]
     pub fn from_record(record: &MultiFrameHeaderRecord, seq: &CoreSeqView) -> Self {
         let default_dims = match record.mfh_frame_size {

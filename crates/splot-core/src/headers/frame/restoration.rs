@@ -27,8 +27,7 @@ pub use wienerns::{
 
 /// `RESTORATION_TILESIZE_MAX` (AV2 v1.0.0 § 3, `docs/spec/av2/1.0.0/03-symbols.md`):
 /// maximum size of a loop-restoration tile. Exposed `pub(crate)` so the § 5.18.7.11 writer
-/// ([`crate::write::frame_restoration`]) can reproduce the same size-signaling base.
-#[doc(hidden)]
+/// (`crate::write::frame_restoration`) can reproduce the same size-signaling base.
 pub const RESTORATION_TILESIZE_MAX: u32 = 512;
 
 /// `RESTORE_SWITCHABLE_TYPES` (AV2 § 3): `RESTORE_SWITCHABLE == 3`, the number of
@@ -47,9 +46,8 @@ pub const MAX_CCSO_PLANES: usize = 3;
 pub const DECODE_NUM_FILTER_CLASSES: [u8; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 
 /// `CCSO_INPUT_INTERVAL` (AV2 § 3): number of CCSO edge classes (mirror :7572). Exposed
-/// `pub(crate)` so the § 5.18.7.12 writer ([`crate::write::frame_restoration`]) re-derives the
+/// `pub(crate)` so the § 5.18.7.12 writer (`crate::write::frame_restoration`) re-derives the
 /// same `maxEdgeInterval`.
-#[doc(hidden)]
 pub const CCSO_INPUT_INTERVAL: u32 = 3;
 
 /// `CCSO_BAND_NUM` (AV2 § 3): maximum number of bands allowed in CCSO. The § 6.17.7.8
@@ -76,7 +74,7 @@ const CCSO_QUANT_SZ: [[u16; 4]; 4] = [
 /// `quantStep = CCSO_Quant_Sz[scale_idx][quant_idx]` (AV2 § 5.18.7.12, mirror :7552), the
 /// CCSO quantization step. A step of `0` suppresses the `ccso_edge_clf` read. Out-of-range
 /// indices (which the f(2) reads can never produce in-band) map to `0` rather than panicking.
-/// Shared with the § 5.18.7.12 writer ([`crate::write::frame_restoration`]) so the
+/// Shared with the § 5.18.7.12 writer (`crate::write::frame_restoration`) so the
 /// edge-clf-suppression derivation never drifts between parser and writer.
 pub fn ccso_quant_step(scale_idx: u8, quant_idx: u8) -> u16 {
     CCSO_QUANT_SZ
@@ -117,7 +115,7 @@ impl FrameRestorationType {
 
     /// Maps the enum to its `RESTORE_*` tool id (the inverse of [`Self::from_tool`]):
     /// `None -> 0`, `PcWiener -> 1`, `WienerNonsep -> 2`, `Switchable -> 3`. Used by the
-    /// § 5.18.7.11 writer ([`crate::write::frame_restoration`]) to find a plane's position in
+    /// § 5.18.7.11 writer (`crate::write::frame_restoration`) to find a plane's position in
     /// the `indexToTool` table.
     #[cfg(any(test, feature = "bitstream-writer"))]
     pub(crate) const fn to_tool(self) -> u8 {
@@ -636,8 +634,7 @@ fn read_lr_size_shift<O: SyntaxObserver>(
 /// `tool_index ns(n)` range, where `allowSwitchable = toolsCount > 2`).
 ///
 /// Shared by [`parse_lr_params`] (the reader) and the § 5.18.7.11 writer
-/// ([`crate::write::frame_restoration`]) so the table never drifts between the two.
-#[doc(hidden)]
+/// (`crate::write::frame_restoration`) so the table never drifts between the two.
 pub fn lr_plane_tool_table(
     view: CoreSeqRestorationView,
     is_chroma: bool,
@@ -658,8 +655,7 @@ pub fn lr_plane_tool_table(
 
 /// `LoopRestorationSize` when restoration is disabled or before any signalling
 /// (AV2 § 5.18.7.11, mirror :7281-7285): the default unit sizes. Exposed `pub(crate)` so the
-/// § 5.18.7.11 writer ([`crate::write::frame_restoration`]) validates the disabled-arm size.
-#[doc(hidden)]
+/// § 5.18.7.11 writer (`crate::write::frame_restoration`) validates the disabled-arm size.
 pub const fn default_restoration_size(geometry: LrGeometry) -> [u32; 3] {
     let max_subsampling = if geometry.subsampling_x > geometry.subsampling_y {
         geometry.subsampling_x as u32

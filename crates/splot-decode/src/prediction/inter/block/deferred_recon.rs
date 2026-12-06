@@ -607,7 +607,9 @@ impl InterReconCommand {
     ) -> Result<()> {
         let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
         match sink {
-            CurrentFrameSurface::Frame(workspace) => {
+            CurrentFrameSurface::Frame(workspace)
+                if self.placed.block.interintra.is_some() || self.placed.block.bawp.enabled =>
+            {
                 super::prediction::reconstruct_placed_inter_block(
                     backend,
                     interintra_scratch,
@@ -626,7 +628,7 @@ impl InterReconCommand {
                     shared.tile_offset,
                 )?;
             }
-            sink @ (CurrentFrameSurface::Rect(_) | CurrentFrameSurface::OwnedRect(_)) => {
+            sink => {
                 super::prediction::reconstruct_pure_inter_block(
                     backend,
                     sink,
@@ -648,6 +650,7 @@ impl InterReconCommand {
 
     /// Reconstructs a § 7.13.3.2 TIP block or a refined compound block in
     /// one pass, deriving its § 7.22 records unless a motion pass already did.
+    #[inline(never)]
     fn reconstruct_unit_block<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,

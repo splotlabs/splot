@@ -94,13 +94,13 @@ mod tests {
         lb.f(1, 3); // lcr_local_id
         lb.bit(1); // seq_ptl_info_present
         lb.bit(0); // local_atlas_id_present
-        lb.f(0, 3); // reserved_zero_3bits
-        lb.f(0, 5); // reserved_zero_5bits
         lb.f(0, 5); // ptl profile
         lb.f(4, 5); // ptl level
         lb.bit(0); // ptl tier
         lb.f(1, 3); // ptl mlayer_count
         lb.f(0, 2); // ptl reserved_2bits
+        lb.f(0, 3); // reserved_zero_3bits
+        lb.f(0, 5); // reserved_zero_5bits
         let lx = minimal_xlayer_info(false).into_bytes();
         for &byte in &lx {
             lb.f(u32::from(byte), 8);

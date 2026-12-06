@@ -50,6 +50,7 @@ use super::global_motion::{
 use super::parse_frame_header_prefix;
 use super::{FrameHeaderPrefix, RESTRICTED_ORDER_HINT, parse_frame_header_prefix_with_reader};
 
+#[doc(hidden)]
 mod seq_view;
 mod show_existing;
 mod status;
@@ -655,7 +656,7 @@ const FRAME_HEADER_INFO_FEATURE: &str = "AV2-5.18.2-FRAME-HEADER-INFO";
 /// modeled paths and stop points.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or a typed
+/// Returns [`Error::UnexpectedEof`] or a typed
 /// descriptor error if the payload ends or is malformed before a modeled field can be
 /// read. A branch that needs unmodeled state returns `Ok` with a partial
 /// [`FrameHeaderParseStatus`], never an error and never a guessed value.
@@ -733,7 +734,6 @@ pub(crate) fn parse_frame_header_core_with_reader<O: SyntaxObserver>(
 /// (`startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`), so the core
 /// always carries a concrete `bool` and never unwraps the prefix's `Option` (the
 /// prefix may be `None` only on the stateless front door, which does not reach here).
-#[doc(hidden)]
 pub fn init_core_from_prefix(
     prefix: &FrameHeaderPrefix,
     obu_type: ObuType,
@@ -1228,7 +1228,6 @@ fn finish_inter_control_with_tail(
 /// Builds the [`InterSeqView`](crate::headers::frame::inter::InterSeqView) the inter
 /// control region consumes from the parsed sequence configuration. Shared by the
 /// non-bridge inter path and the bridge path.
-#[doc(hidden)]
 pub fn build_inter_seq_view(seq: &CoreSeqView) -> crate::headers::frame::inter::InterSeqView {
     use crate::headers::frame::inter::InterSeqView;
     InterSeqView {

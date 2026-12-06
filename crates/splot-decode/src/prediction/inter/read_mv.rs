@@ -237,6 +237,7 @@ fn apply_inter_mvd_sign_vector_set<S: MvSymbols + ?Sized, const N: usize>(
     derive_last_sign: bool,
     derive_threshold: usize,
 ) -> Result<[MotionVector; N]> {
+    validate_config(config, tile_offset)?;
     let shift = u32::from(MV_PRECISION_EIGHTH_PEL - config.precision());
     let mut nonzero_count = 0usize;
     let mut sum = 0i32;

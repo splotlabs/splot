@@ -315,7 +315,6 @@ fn lr_unit_ranges(
 
 /// The restoration units `read_lr` codes at superblock root `call`, in syntax
 /// order, as `(plane, unit_row, unit_col, tool)` (§ 5.20.10.4).
-#[inline]
 pub fn superblock_lr_units(
     frame: TilePartitionFrameFacts,
     call: TilePartitionCall,

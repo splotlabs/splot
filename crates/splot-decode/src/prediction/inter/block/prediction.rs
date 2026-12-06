@@ -71,6 +71,7 @@ pub fn placed_inter_block_at<B>(
     }
 }
 
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_placed_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -173,6 +174,7 @@ pub fn reconstruct_placed_inter_block<T: ReconSample>(
 /// Reconstructs one deferable inter block (no interintra, no BAWP, no
 /// current-frame reads, no refined motion) into `sink`: motion compensation,
 /// then residual add.
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,

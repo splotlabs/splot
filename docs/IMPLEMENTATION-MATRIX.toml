@@ -4590,7 +4590,7 @@ module = "crates/splot-encode/src/headers/mod.rs"
 change_id = "encoder-coreseqview-ctor"
 owner = "encoder"
 risk = "low"
-notes = "CoreSeqView::new_minimal_intra constructs the disabled-tool, non-single-picture 8-bit 4:2:0 view for maxima in 1..=65536. Widths are derived with a one-bit minimum. Parser/writer fixtures exercise the constructor; single-picture inferences are provided by the separate constructor tracked by ENC-FRAME-HEADER-CORE-ASSEMBLER. The encoder does not use it: it takes CoreSeqView::from_sequence of its own sequence header."
+notes = "CoreSeqView::new_minimal_intra constructs the disabled-tool, non-single-picture 8-bit 4:2:0 view for maxima in 1..=65536. Widths are derived with a one-bit minimum. Parser/writer fixtures exercise the constructor; the encoder does not use it: it takes CoreSeqView::from_sequence of its own sequence header."
 
 [feature.status]
 mapped = "done"
@@ -4611,109 +4611,13 @@ fixtures = []
 diagnostics = []
 
 [[feature]]
-id = "ENC-FRAME-HEADER-CORE-ASSEMBLER"
-name = "Encoder writer-input minimal-intra FrameHeaderCore parse-backed assembler"
-category = "encoder"
-kind = "encoder-tool"
-spec_sections = ["5.18.2", "5.4.1", "5.4.6", "5.4.7", "5.4.8"]
-sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
-module = "crates/splot-encode/src/headers/mod.rs"
-change_id = "encoder-frame-header-core-assembler"
-owner = "encoder"
-risk = "low"
-notes = "build_minimal_intra_clk_core constructs and reparses a canonical 64x64 single-picture CLK header and returns its matched CoreSeqView. The single-picture constructor applies the required inferred fields; the assembled pair uses matching superblock geometry. Typed errors and write/reparse tests protect the header contract. Minimal tile-group and packet composition consume this pair. The encoder does not use it: it builds headers with build_key_frame_header and build_inter_frame_header."
-
-[feature.status]
-mapped = "done"
-types = "done"
-parse = "not-applicable"
-validate = "not-applicable"
-write = "done"
-encode = "not-applicable"
-decode_check = "not-applicable"
-tests = "done"
-avm_diff = "not-applicable"
-perf = "not-applicable"
-
-[feature.proof]
-tests = ["crates/splot-encode/src/headers/mod.rs::tests::build_minimal_intra_clk_core_round_trips", "crates/splot-encode/src/headers/mod.rs::tests::new_minimal_intra_single_picture_applies_eight_spec_inferences"]
-commands = ["cargo test -p splot-core encoder_input"]
-fixtures = []
-diagnostics = []
-
-[[feature]]
-id = "ENC-MINIMAL-INTRA-TILE-GROUP-OBU"
-name = "Encoder writer-input minimal-intra tile-group OBU payload assembler"
-category = "encoder"
-kind = "encoder-tool"
-spec_sections = ["5.19", "5.20.1"]
-sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
-module = "crates/splot-encode/src/headers/mod.rs"
-change_id = "encoder-tile-group-obu-callsite"
-owner = "encoder"
-risk = "low"
-notes = "encode_minimal_intra_clk_tile_group_obu composes the matched minimal intra header, single-tile structure/framing, and caller-supplied coded tile bytes into an OBU payload. Empty tile data returns a typed write error. Reparsing checks the prefix and aligned tile region; coded tile content is the caller's responsibility. The encoder does not use it: it writes frame OBUs with encode_key_frame_temporal_unit and encode_inter_frame_obu."
-
-[feature.status]
-mapped = "done"
-types = "done"
-parse = "not-applicable"
-validate = "not-applicable"
-write = "done"
-encode = "not-applicable"
-decode_check = "not-applicable"
-tests = "done"
-avm_diff = "not-applicable"
-perf = "not-applicable"
-
-[feature.proof]
-tests = ["crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_clk_tile_group_obu_round_trips", "crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_clk_tile_group_obu_rejects_empty_tile_data"]
-commands = ["cargo test -p splot-core encoder_input"]
-fixtures = []
-diagnostics = []
-
-[[feature]]
-id = "ENC-MINIMAL-INTRA-CLK-ANNEXB-OBU"
-name = "Encoder writer-input minimal-intra Annex B OBU wrapper"
-category = "encoder"
-kind = "encoder-tool"
-spec_sections = ["5.2.2", "B.2"]
-sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
-module = "crates/splot-encode/src/headers/mod.rs"
-change_id = "encoder-annexb-obu-wrapper"
-owner = "encoder"
-risk = "low"
-notes = "encode_minimal_intra_clk_annexb_obu wraps the minimal CLK tile-group payload in its no-extension OBU header and Annex B length framing. Tests reparse one ClosedLoopKey OBU and preserve the payload bytes; empty tile errors propagate. Temporal-unit composition adds the sequence and delimiter OBUs. The encoder does not use it: it writes frame OBUs with encode_key_frame_temporal_unit and encode_inter_frame_obu."
-
-[feature.status]
-mapped = "done"
-types = "done"
-parse = "not-applicable"
-validate = "not-applicable"
-write = "done"
-encode = "not-applicable"
-decode_check = "not-applicable"
-tests = "done"
-avm_diff = "not-applicable"
-perf = "not-applicable"
-
-[feature.proof]
-tests = ["crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_clk_annexb_obu_round_trips", "crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_clk_annexb_obu_rejects_empty_tile_data"]
-commands = ["cargo test -p splot-core encoder_input"]
-fixtures = []
-diagnostics = []
-
-[[feature]]
 id = "ENC-TEMPORAL-DELIMITER-OBU"
 name = "Encoder temporal-delimiter OBU primitive"
 category = "encoder"
 kind = "encoder-tool"
 spec_sections = ["5.5", "5.2.2", "B.2"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
+crate = "splot-encode"
 module = "crates/splot-encode/src/headers/mod.rs"
 change_id = "encoder-temporal-delimiter-obu"
 owner = "encoder"
@@ -4734,7 +4638,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/headers/mod.rs::tests::encode_temporal_delimiter_obu_round_trips", "crates/splot-cli/tests/encode_decode_roundtrip.rs::eight_bit_clip_encodes_validates_and_decodes_to_the_encoder_stats"]
-commands = ["cargo test -p splot-core encoder_input", "cargo test -p splot-cli --test encode_decode_roundtrip --locked"]
+commands = ["cargo test -p splot-encode encode_temporal_delimiter_obu_round_trips --locked", "cargo test -p splot-cli --test encode_decode_roundtrip --locked"]
 fixtures = []
 diagnostics = []
 
@@ -4745,7 +4649,7 @@ category = "encoder"
 kind = "encoder-tool"
 spec_sections = ["5.4", "5.2.2", "5.2.3", "B.2"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
+crate = "splot-encode"
 module = "crates/splot-encode/src/headers/mod.rs"
 change_id = "enc-long-term-ids"
 owner = "encoder"
@@ -4765,8 +4669,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_carry_tests.rs::key_frames_cycle_their_long_term_ids", "crates/splot-encode/src/headers/stream_tests.rs::key_frames_code_their_long_term_ids", "crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_sequence_header_obu_matches_conformance_vector"]
-commands = ["cargo test -p splot-core key_frames_code_their_long_term_ids --locked", "cargo test -p splot-encode key_frames_cycle_their_long_term_ids --locked", "cargo test -p splot-core encoder_input"]
+tests = ["crates/splot-encode/src/intra_frame_carry_tests.rs::key_frames_cycle_their_long_term_ids", "crates/splot-encode/src/headers/stream_tests.rs::key_frames_code_their_long_term_ids"]
+commands = ["cargo test -p splot-encode key_frames_code_their_long_term_ids --locked", "cargo test -p splot-encode key_frames_cycle_their_long_term_ids --locked"]
 fixtures = ["tests/conformance/vectors/valid/syn-cos-intra-64x64-q180.ivf"]
 diagnostics = []
 
@@ -4931,70 +4835,6 @@ fixtures = []
 diagnostics = []
 
 [[feature]]
-id = "ENC-MINIMAL-INTRA-IVF"
-name = "Encoder minimal-intra IVF temporal-unit assembler"
-category = "encoder"
-kind = "encoder-tool"
-spec_sections = ["5.2.1", "B.2"]
-sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
-module = "crates/splot-encode/src/headers/mod.rs"
-change_id = "encoder-ivf-temporal-unit"
-owner = "encoder"
-risk = "low"
-notes = "encode_minimal_intra_clk_ivf assembles temporal delimiter, matching sequence header, and CLK frame into one AV02 64x64 IVF frame. Parsing tests check OBU order, shared sequence/frame geometry, and empty-tile rejection. Coded tile bytes remain caller-supplied; decoder-backed emitters are tracked separately. The encoder does not use it: splot-encode ivf.rs writes its IVF output."
-
-[feature.status]
-mapped = "done"
-types = "done"
-parse = "not-applicable"
-validate = "not-applicable"
-write = "done"
-encode = "not-applicable"
-decode_check = "not-applicable"
-tests = "done"
-avm_diff = "not-applicable"
-perf = "not-applicable"
-
-[feature.proof]
-tests = ["crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_clk_ivf_assembles_consistent_temporal_unit", "crates/splot-encode/src/headers/mod.rs::tests::encode_minimal_intra_clk_ivf_rejects_empty_tile_data"]
-commands = ["cargo test -p splot-core encoder_input"]
-fixtures = ["tests/conformance/vectors/valid/syn-cos-intra-64x64-q180.ivf"]
-diagnostics = []
-
-[[feature]]
-id = "ENC-MINIMAL-CLK-BASE-Q-IDX"
-name = "base_q_idx-parameterized minimal CLK container"
-category = "encoder"
-kind = "encoder-tool"
-spec_sections = ["5.18.2", "5.19", "5.2.2", "Annex B"]
-sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-core"
-module = "crates/splot-encode/src/headers/mod.rs"
-change_id = "encoder-minimal-clk-base-q-idx"
-owner = "encoder"
-risk = "low"
-notes = "encode_minimal_intra_clk_ivf_with_base_q_idx threads a nonzero base_q_idx through minimal header/container composition; default entry points retain 255. Zero is rejected because lossless coding changes the header layout. With QP 80 and the recorded tile bytes, the entire IVF matches the AVM-validated q80 fixture byte-for-byte. The encoder does not use it: ENC-CONFIG-QP-FIELD carries its base_q_idx."
-
-[feature.status]
-mapped = "done"
-types = "done"
-parse = "not-applicable"
-validate = "not-applicable"
-write = "done"
-encode = "not-applicable"
-decode_check = "not-applicable"
-tests = "done"
-avm_diff = "not-applicable"
-perf = "not-applicable"
-
-[feature.proof]
-tests = ["crates/splot-encode/src/headers/mod.rs::tests::ivf_with_base_q_idx_80_reproduces_the_avm_validated_q80_fixture", "crates/splot-encode/src/headers/mod.rs::tests::ivf_with_base_q_idx_zero_is_rejected_as_lossless"]
-commands = ["cargo test -p splot-core encoder_input --locked"]
-fixtures = ["tests/conformance/vectors/valid/syn-flat-intra-64x64-q80.ivf"]
-diagnostics = []
-
-[[feature]]
 id = "ENC-CONTEXT-RECEIVE-PACKET"
 name = "Public Encoder emits a real packet (Milestone A keystone)"
 category = "encoder"
@@ -5086,7 +4926,7 @@ perf = "todo"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_carry_tests.rs::implicit_output_streams_decode_in_display_order", "crates/splot-encode/src/headers/inter_stream_tests.rs::hidden_frames_code_implicit_output", "crates/splot-cli/tests/encode_decode_roundtrip.rs::implicit_output_clips_decode_in_input_order", "crates/splot-encode/src/intra_frame_carry_tests.rs::explicit_reference_map_streams_decode_alike_on_any_thread_count", "crates/splot-encode/src/headers/inter_stream_tests.rs::explicit_reference_maps_code_the_first_default_references", "crates/splot-encode/src/intra_frame_tip_tests.rs::short_refresh_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/headers/inter_stream_tests.rs", "crates/splot-encode/src/intra_frame_tests.rs::inter_frames_decode_to_the_encoder_recon_over_several_gops", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_coded_frames_like_splot", "crates/splot-encode/src/gop_tests.rs::plans_ippp_with_key_frames_every_keyint", "crates/splot-cli/tests/encode_decode_roundtrip.rs::eight_bit_clip_encodes_validates_and_decodes_to_the_encoder_stats"]
-commands = ["cargo test -p splot-core encoder_inter_stream --locked", "cargo test -p splot-encode --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test --release -p splot-encode --lib avm -- --ignored", "cargo test -p splot-cli --test encode_decode_roundtrip --locked"]
+commands = ["cargo test -p splot-encode headers::inter_stream --locked", "cargo test -p splot-encode --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test --release -p splot-encode --lib avm -- --ignored", "cargo test -p splot-cli --test encode_decode_roundtrip --locked"]
 fixtures = []
 diagnostics = []
 
@@ -5884,7 +5724,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_carry_tests.rs::chosen_primary_references_keep_the_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_carry_tests.rs::cdf_control_streams_decode_alike_on_any_thread_count", "crates/splot-encode/src/headers/inter_stream_tests.rs::cdf_controls_parse_back_and_cut_headers_fail", "crates/splot-encode/src/intra_frame_carry_tests.rs::inter_frames_start_from_the_primary_reference_cdfs", "crates/splot-encode/src/intra_frame_carry_tests.rs::tiled_mini_gops_decode_alike_on_any_thread_count", "crates/splot-encode/src/intra_frame_carry_tests.rs::avm_decodes_tiled_mini_gops_like_splot", "crates/splot-encode/src/gop_tests.rs::primary_reference_is_the_closest_layer_at_or_below_the_frame", "crates/splot-encode/src/headers/inter_stream_tests.rs::inter_headers_parse_with_the_reference_state"]
-commands = ["cargo test -p splot-encode carry --locked", "cargo test -p splot-core encoder_inter_stream --locked"]
+commands = ["cargo test -p splot-encode carry --locked", "cargo test -p splot-encode headers::inter_stream --locked"]
 fixtures = []
 diagnostics = []
 
@@ -5916,7 +5756,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_mvpred_tests.rs::sequence_flag_streams_decode_alike_on_any_thread_count", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::deep_drl_streams_decode_alike_on_any_thread_count", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mv_prediction_reaches_the_headers_and_the_decoder", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::temporal_candidates_reach_the_first_leaf_of_a_frame", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::rollback_restores_the_reference_mv_bank", "crates/splot-encode/src/intra_frame_carry_tests.rs::tiled_mini_gops_decode_alike_on_any_thread_count", "crates/splot-encode/src/headers/inter_stream_tests.rs::reference_frame_mvs_parse_over_one_and_two_references"]
-commands = ["cargo test -p splot-encode mvpred --locked", "cargo test -p splot-core encoder_inter_stream --locked"]
+commands = ["cargo test -p splot-encode mvpred --locked", "cargo test -p splot-encode headers::inter_stream --locked"]
 fixtures = []
 diagnostics = []
 
@@ -5948,7 +5788,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/preset.rs::tests::interp_filter_search_placement", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::switchable_filter_streams_match_on_any_thread_count", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::switchable_filters_reach_the_headers_and_the_decoder", "crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::deep_drl_streams_decode_alike_on_any_thread_count", "crates/splot-encode/src/headers/inter_stream_tests.rs::inter_headers_parse_with_the_reference_state"]
-commands = ["cargo test -p splot-encode mvpred --locked", "cargo test -p splot-encode random_inter --locked", "cargo test -p splot-core encoder_inter_stream --locked"]
+commands = ["cargo test -p splot-encode mvpred --locked", "cargo test -p splot-encode random_inter --locked", "cargo test -p splot-encode headers::inter_stream --locked"]
 fixtures = []
 diagnostics = []
 
@@ -5979,7 +5819,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/preset.rs::tests::mvd_tools_placement", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mvd_tools_reach_the_sequence_and_the_decoder", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mvd_tool_streams_match_on_any_thread_count", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::bracket_mv_covers_uniform_and_amvd_lattices", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mvd_bracketing_codes_coarse_precisions_and_amvd_on_any_thread_count", "crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/mv_tests.rs::adaptive_and_derived_sign_differences_round_trip", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header"]
+tests = ["crates/splot-encode/src/preset.rs::tests::mvd_tools_placement", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mvd_tools_reach_the_sequence_and_the_decoder", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mvd_tool_streams_match_on_any_thread_count", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::bracket_mv_covers_uniform_and_amvd_lattices", "crates/splot-encode/src/intra_frame_mvpred_tests.rs::mvd_bracketing_codes_coarse_precisions_and_amvd_on_any_thread_count", "crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/encoder_syntax/mv_tests.rs::adaptive_and_derived_sign_differences_round_trip", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header"]
 commands = ["cargo test -p splot-encode mvpred --locked", "cargo test -p splot-encode random_inter --locked", "cargo test -p splot-decode adaptive_and_derived --locked"]
 fixtures = []
 diagnostics = []
@@ -6204,7 +6044,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_ccso_tests.rs::ccso_block_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_ccso_tests.rs::avm_decodes_ccso_block_reuse_frames_like_splot", "crates/splot-encode/src/intra_frame_ccso_tests.rs::ccso_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_ccso_tests.rs::facade_saves_the_ccso_parameters_of_each_slot", "crates/splot-encode/src/headers/inter_stream_tests.rs::ccso_reuse_planes_parse_back_and_cut_headers_fail", "crates/splot-encode/src/intra_frame_ccso_tests.rs::full_ccso_ladder_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_ccso_tests.rs::wide_band_offsets_decode_to_the_encoder_recon", "crates/splot-encode/src/loop_filter_tests.rs::ccso_search_classes_match_the_decoder_output", "crates/splot-encode/src/loop_filter_tests.rs::filtered_frames_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_ccso_tests.rs::ccso_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_ccso_tests.rs::avm_decodes_ccso_frames_like_splot", "crates/splot-encode/src/intra_frame_ccso_tests.rs::ccso_422_and_444_tiles_decode_to_the_encoder_recon", "crates/splot-encode/src/kernels/ccso.rs::tests::simd_matches_scalar", "crates/splot-encode/src/headers/stream_tests.rs::filter_params_reach_the_parsed_header", "crates/splot-encode/src/headers/inter_stream_tests.rs::inter_headers_parse_with_the_reference_state"]
-commands = ["cargo test -p splot-encode ccso --locked", "cargo test -p splot-core encoder_stream --locked"]
+commands = ["cargo test -p splot-encode ccso --locked", "cargo test -p splot-encode headers::stream --locked"]
 fixtures = []
 diagnostics = []
 [[feature]]
@@ -6490,7 +6330,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_cdef_skip_tests.rs::lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-decode/src/bitstream/tile_payload/encoder_filters_tests.rs::cell_classes_are_the_classes_the_restoration_applies", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::class_banks_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::wiener_ns_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::temporal_wiener_ns_bank_decodes_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::wiener_ns_422_and_444_tiles_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::avm_decodes_wiener_ns_frames_like_splot", "crates/splot-encode/src/kernels/wiener.rs::tests::simd_matches_scalar", "crates/splot-encode/src/loop_filter_wienerns_fit.rs::tests::solve_recovers_a_known_filter", "crates/splot-encode/src/loop_filter_wienerns_tests.rs::equations_read_the_restoration_source_samples", "crates/splot-encode/src/headers/stream_tests.rs::wiener_ns_bank_reaches_the_parsed_header", "crates/splot-core/src/write/frame_restoration_proptests.rs::lr_round_trips"]
+tests = ["crates/splot-encode/src/intra_frame_cdef_skip_tests.rs::lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/encoder_syntax/filters_tests.rs::cell_classes_are_the_classes_the_restoration_applies", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::class_banks_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::wiener_ns_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::temporal_wiener_ns_bank_decodes_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::wiener_ns_422_and_444_tiles_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::avm_decodes_wiener_ns_frames_like_splot", "crates/splot-encode/src/kernels/wiener.rs::tests::simd_matches_scalar", "crates/splot-encode/src/loop_filter_wienerns_fit.rs::tests::solve_recovers_a_known_filter", "crates/splot-encode/src/loop_filter_wienerns_tests.rs::equations_read_the_restoration_source_samples", "crates/splot-encode/src/headers/stream_tests.rs::wiener_ns_bank_reaches_the_parsed_header", "crates/splot-core/src/write/frame_restoration_proptests.rs::lr_round_trips"]
 commands = ["cargo test -p splot-encode wiener --locked", "cargo test -p splot-core frame_restoration --locked"]
 fixtures = []
 diagnostics = []
@@ -6523,7 +6363,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/loop_filter_tests.rs::large_chroma_lr_units_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::wiener_ns_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::wiener_ns_422_and_444_tiles_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_wienerns_tests.rs::avm_decodes_wiener_ns_frames_like_splot", "crates/splot-encode/src/loop_filter_wienerns_fit.rs::tests::chroma_groups_pair_the_luma_taps", "crates/splot-encode/src/loop_filter_wienerns_tests.rs::equations_read_the_restoration_source_samples", "crates/splot-encode/src/kernels/wiener.rs::tests::simd_matches_scalar", "crates/splot-encode/src/headers/stream_tests.rs::chroma_wiener_ns_banks_reach_the_parsed_header", "crates/splot-core/src/write/frame_restoration_proptests.rs::lr_round_trips"]
-commands = ["cargo test -p splot-encode wiener --locked", "cargo test -p splot-core encoder_stream --locked"]
+commands = ["cargo test -p splot-encode wiener --locked", "cargo test -p splot-encode headers::stream --locked"]
 fixtures = []
 diagnostics = []
 
@@ -6618,7 +6458,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_cdef_skip_tests.rs::full_cdef_search_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_cdef_skip_tests.rs::cdef_on_skip_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_cdef_skip_tests.rs::avm_decodes_cdef_on_skip_frames_like_splot", "crates/splot-encode/src/headers/stream_tests.rs::filter_params_reach_the_parsed_header"]
-commands = ["cargo test -p splot-encode cdef_on_skip --locked", "cargo test -p splot-core encoder_stream --locked"]
+commands = ["cargo test -p splot-encode cdef_on_skip --locked", "cargo test -p splot-encode headers::stream --locked"]
 fixtures = []
 diagnostics = []
 
@@ -6937,7 +6777,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_tools_tests.rs::screen_streams_code_intrabc_leaves", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_intrabc_frames_like_splot", "crates/splot-encode/src/intra_tools_tests.rs::small_intrabc_codes_small_and_chroma_offset_leaves", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_small_intrabc_frames_like_splot", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/intrabc.rs::small_leaves_take_the_source_corner_of_their_chroma_block", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/intrabc.rs::local_vectors_of_chroma_offset_leaves_check_the_chroma_block", "crates/splot-encode/src/intra_tools_tests.rs::intrabc_drl_streams_code_far_reference_vectors", "crates/splot-encode/src/intra_tools_tests.rs::intrabc_drl_selection_counts_drl_and_bvd_bits", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_intrabc_drl_frames_like_splot", "crates/splot-encode/src/intra_tools_tests.rs::local_intrabc_codes_copies_in_the_first_superblock_row", "crates/splot-encode/src/intra_tools_tests.rs::local_intrabc_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_local_intrabc_frames_like_splot", "crates/splot-encode/src/intrabc_inter_tests.rs::inter_frames_code_intrabc_leaves_that_decode_to_the_recon", "crates/splot-encode/src/intrabc_inter_tests.rs::intra_only_frames_code_intrabc_leaves_that_decode_to_the_recon", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/intrabc.rs::local_vectors_use_the_last_four_regions_of_the_row", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/intrabc.rs::local_regions_of_128_superblocks_follow_the_buffer_index", "crates/splot-encode/src/intrabc.rs::finds_the_exact_earlier_copy", "crates/splot-encode/src/kernels/hash.rs::row_hashes_simd_match_scalar", "crates/splot-decode/src/bitstream/tile_payload/encoder_syntax/intrabc.rs::global_vectors_follow_the_superblock_delay", "crates/splot-encode/src/headers/stream_tests.rs::headers_round_trip_for_every_size_bit_depth_and_superblock"]
+tests = ["crates/splot-encode/src/intra_tools_tests.rs::screen_streams_code_intrabc_leaves", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_intrabc_frames_like_splot", "crates/splot-encode/src/intra_tools_tests.rs::small_intrabc_codes_small_and_chroma_offset_leaves", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_small_intrabc_frames_like_splot", "crates/splot-encode/src/encoder_syntax/intrabc.rs::small_leaves_take_the_source_corner_of_their_chroma_block", "crates/splot-encode/src/encoder_syntax/intrabc.rs::local_vectors_of_chroma_offset_leaves_check_the_chroma_block", "crates/splot-encode/src/intra_tools_tests.rs::intrabc_drl_streams_code_far_reference_vectors", "crates/splot-encode/src/intra_tools_tests.rs::intrabc_drl_selection_counts_drl_and_bvd_bits", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_intrabc_drl_frames_like_splot", "crates/splot-encode/src/intra_tools_tests.rs::local_intrabc_codes_copies_in_the_first_superblock_row", "crates/splot-encode/src/intra_tools_tests.rs::local_intrabc_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_local_intrabc_frames_like_splot", "crates/splot-encode/src/intrabc_inter_tests.rs::inter_frames_code_intrabc_leaves_that_decode_to_the_recon", "crates/splot-encode/src/intrabc_inter_tests.rs::intra_only_frames_code_intrabc_leaves_that_decode_to_the_recon", "crates/splot-encode/src/encoder_syntax/intrabc.rs::local_vectors_use_the_last_four_regions_of_the_row", "crates/splot-encode/src/encoder_syntax/intrabc.rs::local_regions_of_128_superblocks_follow_the_buffer_index", "crates/splot-encode/src/intrabc.rs::finds_the_exact_earlier_copy", "crates/splot-encode/src/kernels/hash.rs::row_hashes_simd_match_scalar", "crates/splot-encode/src/encoder_syntax/intrabc.rs::global_vectors_follow_the_superblock_delay", "crates/splot-encode/src/headers/stream_tests.rs::headers_round_trip_for_every_size_bit_depth_and_superblock"]
 commands = ["cargo test -p splot-encode intrabc --locked", "cargo test -p splot-decode intrabc --locked"]
 fixtures = []
 diagnostics = []
@@ -7225,7 +7065,7 @@ avm_diff = "done"
 perf = "todo"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::compound_type_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::compound_types_off_disable_the_sequence_tools", "crates/splot-encode/src/intra_frame_compound_tests.rs::forced_compound_types_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::searched_compound_types_decode_on_any_thread_count", "crates/splot-encode/src/kernels/compound.rs::tests::simd_matches_scalar", "crates/splot-encode/src/kernels/compound.rs::tests::moments_score_the_blend", "crates/splot-encode/src/compound_search.rs::tests::closed_form_costs_equal_the_blend_error", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_compound_types_like_splot", "crates/splot-decode/src/prediction/inter/block/encoder_leaf/blend.rs::tests::wedge_symbols_read_back_to_their_index", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header"]
+tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::compound_type_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::compound_types_off_disable_the_sequence_tools", "crates/splot-encode/src/intra_frame_compound_tests.rs::forced_compound_types_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::searched_compound_types_decode_on_any_thread_count", "crates/splot-encode/src/kernels/compound.rs::tests::simd_matches_scalar", "crates/splot-encode/src/kernels/compound.rs::tests::moments_score_the_blend", "crates/splot-encode/src/compound_search.rs::tests::closed_form_costs_equal_the_blend_error", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_compound_types_like_splot", "crates/splot-encode/src/encoder_syntax/encoder_leaf/blend.rs::tests::wedge_symbols_read_back_to_their_index", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header"]
 commands = ["cargo test -p splot-encode compound --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_ --locked -- --ignored"]
 fixtures = []
 diagnostics = []
@@ -7321,7 +7161,7 @@ avm_diff = "done"
 perf = "todo"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::bawp_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_bawp_streams_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::bawp_templates_fit_only_inside_the_reference", "crates/splot-decode/src/prediction/inter/block/encoder_leaf/blend.rs::tests::bawp_templates_stay_inside_the_plane", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header", "crates/splot-encode/src/intra_frame_tip_tests.rs::tip_newmv_and_bawp_variants_decode_on_any_thread_count"]
+tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::bawp_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_bawp_streams_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::bawp_templates_fit_only_inside_the_reference", "crates/splot-encode/src/encoder_syntax/encoder_leaf/blend.rs::tests::bawp_templates_stay_inside_the_plane", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header", "crates/splot-encode/src/intra_frame_tip_tests.rs::tip_newmv_and_bawp_variants_decode_on_any_thread_count"]
 commands = ["cargo test -p splot-encode bawp --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_bawp --locked -- --ignored"]
 fixtures = []
 diagnostics = []
