@@ -567,32 +567,32 @@ pub struct PresetParams {
     pub idtx_intra: bool,
     /// A lossless intra leaf gets RD trials with `use_dpcm_y` and
     /// `use_dpcm_uv` (§ 5.20.5.5, § 5.20.5.6) in `V_PRED` and `H_PRED`. Off
-    /// in every row; only a lossless frame codes DPCM.
+    /// in `PRESETS`, on in `SCREEN_PRESETS`; only lossless frames code DPCM.
     pub lossless_dpcm: bool,
     /// A lossless inter leaf: 1 codes each 4x4 luma unit with the cheaper
     /// of `DCT_DCT` and IDTX (`lossless_inter_tx_type`, § 5.20.8.2); 2 also
     /// tries the leaf with `lossless_tx_size = 1` (one IDTX per 32x32,
-    /// § 5.20.6.1). 0 in every row. On, the lossless switch-off keeps
-    /// `tx_type_depth` 1 for that type choice, so `reduced_tx_set` is 0.
+    /// § 5.20.6.1). 0 in `PRESETS`, 2 in `SCREEN_PRESETS`. On, the lossless
+    /// switch-off keeps `tx_type_depth` 1 so `reduced_tx_set` is 0.
     pub lossless_inter_tx: u8,
     /// A lossless intra leaf: 1 keeps `enable_idtx_intra` and gives the
     /// winning luma mode RD trials with `fsc_mode` (IDTX, § 5.20.7.29) at
     /// `lossless_tx_size` 0 and 1 (§ 5.20.6.1); 2 also codes `enable_fsc`,
-    /// whose FSC coefficient path inter IDTX luma takes too. 0 in every row.
+    /// whose FSC path inter IDTX luma takes too. 0 in `PRESETS`, 2 in `SCREEN_PRESETS`.
     pub lossless_fsc: u8,
     /// A lossless intra leaf gets the palette trials of `palette` (§ 5.20.8.1)
     /// over 4x4 Walsh-Hadamard residual units (§ 5.20.6.1); on, the lossless
-    /// switch-off keeps `palette` and so `allow_screen_content_tools`. Off in
-    /// every row.
+    /// switch-off keeps `palette` and `allow_screen_content_tools`. Off in
+    /// `PRESETS`, on in `SCREEN_PRESETS`.
     pub lossless_palette: bool,
     /// A lossless key or intra-only frame gets the IntraBC search of
     /// `intrabc` (§ 5.20.5.3, § 5.20.5.4); an IntraBC leaf is `is_inter`, so
     /// `lossless_inter_tx` gives it the 4x4 type choice and the
-    /// `lossless_tx_size` trial (§ 5.20.6.1, § 5.20.8.2). Off in every row.
+    /// `lossless_tx_size` trial (§ 5.20.6.1, § 5.20.8.2). Off in `PRESETS`, on in `SCREEN_PRESETS`.
     pub lossless_intrabc: bool,
     /// The first frame switches the sequence to the screen-content row of
-    /// its preset (FSC, palette, IntraBC and integer motion vectors on) when
-    /// it looks like screen content.
+    /// its preset (screen IntraBC, FSC, palette, integer MV, lossless tools)
+    /// when it looks like screen content.
     pub screen_detect: bool,
     /// The winning luma mode of an intra leaf gets RD trials against
     /// `DC_PRED` palettes of 2 to 8 of the leaf's most frequent luma values;
@@ -606,23 +606,22 @@ pub struct PresetParams {
     pub intrabc: bool,
     /// With `intrabc`, key and `intra_only` frames also code
     /// `allow_local_intrabc = 1`, and the copy may come from the local area
-    /// (§ 6.19.7.12). Off in every row, the screen-content rows too: not
-    /// measured.
+    /// (§ 6.19.7.12). Off in `PRESETS`, on in `SCREEN_PRESETS`.
     pub intrabc_local: bool,
     /// Inter frames code `allow_intrabc = 1` with the local area only
     /// (§ 5.18.3.4), and their intra leaves get an IntraBC RD trial, also
-    /// with `intrabc` off. Needs `intrabc_local`. Off in every row, the
-    /// screen-content rows too: not measured.
+    /// with `intrabc` off. Needs `intrabc_local`. Off in `PRESETS`, on in
+    /// `SCREEN_PRESETS`.
     pub intrabc_inter: bool,
     /// `seq_max_bvp_drl_bits_minus_1`, `0..=2`: IntraBC leaves pick the
     /// nearest reference at `0`, or minimize coded syntax rate over
-    /// `intrabc_drl + 2` references at `1..=2`. 0 in every row, the
-    /// screen-content rows too: not measured.
+    /// `intrabc_drl + 2` references at `1..=2`. 0 in `PRESETS`, 2 in
+    /// `SCREEN_PRESETS`.
     pub intrabc_drl: u8,
     /// With `intrabc`, leaves under 8 samples on a side, chroma-offset
     /// leaves among them, get an RD trial of the best copy at or within 4
-    /// samples of a reference block vector. Off in every row, the
-    /// screen-content rows too: not measured.
+    /// samples of a reference block vector. Off in `PRESETS`, on in
+    /// `SCREEN_PRESETS`.
     pub intrabc_small: bool,
     /// With `intrabc`, the best whole-sample copy of a leaf gets a
     /// half-sample and then a quarter-sample refinement step, priced
@@ -2087,7 +2086,16 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             fsc: true,
             palette: true,
             intrabc: true,
+            intrabc_local: true,
+            intrabc_inter: true,
+            intrabc_drl: 2,
+            intrabc_small: true,
             integer_mv: true,
+            lossless_dpcm: true,
+            lossless_inter_tx: 2,
+            lossless_fsc: 2,
+            lossless_palette: true,
+            lossless_intrabc: true,
             sdp: false,
             none_breakout: Levels::all(0),
             leaf_reuse: Levels::all(0),
