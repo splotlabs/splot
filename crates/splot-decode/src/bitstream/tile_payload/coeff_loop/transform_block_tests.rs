@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::super::max_level::coeff_is_low_frequency;
+use super::super::coeff_is_low_frequency;
 use super::*;
 
 #[test]

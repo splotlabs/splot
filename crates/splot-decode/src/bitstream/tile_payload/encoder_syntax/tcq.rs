@@ -7,10 +7,10 @@
 
 use std::borrow::Cow;
 
+use super::super::coeff_loop::CoeffScanEntry;
 use super::super::coeff_loop::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, next_tcq_state,
 };
-use super::super::coeff_loop::scan_walk::CoeffScanEntry;
 use super::{EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, coefficient_scan, rule};
 use splot_recon::TransformClass;
 

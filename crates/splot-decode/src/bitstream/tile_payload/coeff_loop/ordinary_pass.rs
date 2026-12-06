@@ -4,10 +4,9 @@
 //! Ordinary non-FSC coefficient pass composition.
 
 use super::super::coeff_state::TileCoeffStateError;
-use super::CoeffLoopContextError;
 use super::base_level_pass::CoeffBaseDerivedLevelPassError;
-use super::quant_pass::CoeffQuantPassError;
 use super::sign_symbol::CoeffSignReadError;
+use super::{CoeffLoopContextError, CoeffQuantPassError};
 
 pub(crate) mod geometry;
 

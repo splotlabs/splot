@@ -323,16 +323,18 @@ impl LayerDependencyFilter {
         self.decode_tlayer_masks = decode_masks;
     }
 
-    const fn is_layer_selected(&self, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId) -> bool {
+    const fn mask_has(masks: [u8; 8], mlayer: EmbeddedLayerId, tlayer: TemporalLayerId) -> bool {
         let m = mlayer.get();
         let t = tlayer.get();
-        m <= 7 && t <= 3 && (self.decode_tlayer_masks[m as usize] & (1u8 << t)) != 0
+        m <= 7 && t <= 3 && (masks[m as usize] & (1u8 << t)) != 0
+    }
+
+    const fn is_layer_selected(&self, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId) -> bool {
+        Self::mask_has(self.decode_tlayer_masks, mlayer, tlayer)
     }
 
     const fn is_layer_output(&self, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId) -> bool {
-        let m = mlayer.get();
-        let t = tlayer.get();
-        m <= 7 && t <= 3 && (self.output_tlayer_masks[m as usize] & (1u8 << t)) != 0
+        Self::mask_has(self.output_tlayer_masks, mlayer, tlayer)
     }
 }
 

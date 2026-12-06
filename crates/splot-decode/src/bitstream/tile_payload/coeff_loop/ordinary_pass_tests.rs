@@ -8,7 +8,7 @@ use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::super::super::cdf::{CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
 use super::super::super::coeff_state::{CoeffBlockLines, TileCoeffContextState};
-use super::super::branch::NonZeroCoeffBlockStart;
+use super::super::NonZeroCoeffBlockStart;
 use super::super::transform_block::{CoeffTransformBlockInput, decode_ordinary_transform_block};
 use super::super::{TX_GEOMETRY, read_nonzero_coeff_block_start};
 use super::geometry::CoeffOrdinaryBranchTxSetBaseConfig;

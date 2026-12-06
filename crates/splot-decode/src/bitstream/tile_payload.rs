@@ -50,9 +50,8 @@ pub(crate) use cdf::{
 };
 #[cfg(test)]
 pub(crate) use coeff_loop::{
-    CoeffLoopContextError,
+    CoeffLoopContextError, CoeffQuantPassError,
     ordinary_pass::{CoeffOrdinaryBranchError, CoeffOrdinaryPassError},
-    quant_pass::CoeffQuantPassError,
     quant_state::CoeffQuantStateWriteError,
     read_quant::CoeffReadQuantError,
 };
