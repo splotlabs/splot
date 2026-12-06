@@ -248,6 +248,7 @@ impl CcsoState {
             .unwrap_or(0)
     }
 
+    #[inline]
     pub fn set_block_value(
         &mut self,
         plane: usize,

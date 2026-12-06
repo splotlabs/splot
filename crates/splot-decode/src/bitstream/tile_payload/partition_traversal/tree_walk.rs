@@ -504,15 +504,6 @@ where
             return walk_detached(frame, walker, hooks, chroma, chroma_ref);
         }
         let (partition, mut call) = if call.b_size == frame.sb_size {
-            read_loop_restoration_for_call(
-                *frame,
-                call,
-                walker.tile_bounds,
-                hooks.work_unit.cdf_mut().tile_cdfs_mut(),
-                &mut walker.symbols,
-                &mut walker.lr_activity,
-                walker.limits,
-            )?;
             walker.read_root_partition_step(
                 frame,
                 call,
@@ -671,6 +662,15 @@ impl TreeWalker<SymbolDecoder<'_>> {
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
     ) -> Result<(PartitionType, TilePartitionCall), TilePartitionTraversalError> {
+        read_loop_restoration_for_call(
+            *frame,
+            node,
+            self.tile_bounds,
+            cdfs,
+            &mut self.symbols,
+            &mut self.lr_activity,
+            self.limits,
+        )?;
         let step = self.read_partition_step(frame, node, mi_size_state, cdfs)?;
         self.allow_extra_ibc_range = frame.sb_size.index() == BLOCK_128X128
             && matches!(step.0, PartitionType::Horz | PartitionType::Split);

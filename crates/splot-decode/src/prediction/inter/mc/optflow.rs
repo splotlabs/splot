@@ -17,6 +17,7 @@ pub(super) struct MotionCell {
 }
 
 impl MotionCell {
+    #[inline]
     pub(super) fn from_optflow(base_mvs: [MotionVector; 2], delta: [[i32; 2]; 2]) -> Self {
         let mut refined = [[0i32; 2]; 2];
         for reference in 0..2 {

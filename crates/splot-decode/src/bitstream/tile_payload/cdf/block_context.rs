@@ -383,7 +383,7 @@ pub struct YModeEscapeResult {
     pub intra_joint_mode: IntraJointMode,
 }
 
-#[inline]
+#[inline(never)]
 pub fn reconstruct_y_mode_with_neighbours(
     mode_idx: ModeIndex,
     neighbour_joint_modes: [IntraJointMode; 2],

@@ -112,6 +112,7 @@ pub(super) struct WienerNsLrUnitActivity {
 }
 
 impl WienerNsLrUnitActivity {
+    #[inline]
     fn record_source_block(
         &mut self,
         block: WienerNsLrSourceBlock,

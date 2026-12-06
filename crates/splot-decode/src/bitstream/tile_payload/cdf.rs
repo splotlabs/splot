@@ -208,6 +208,7 @@ impl FrameCdfSubset {
         );
     }
 
+    #[inline]
     #[must_use]
     pub fn tile_copy(&self) -> TileCdfSubset {
         TileCdfSubset {
@@ -236,6 +237,7 @@ impl TileCdfSubset {
 
     /// Averages every row as the tile-average update averages four tiles:
     /// three of them these rows and one `other`.
+    #[inline]
     pub fn blend_three_to_one(&mut self, other: &Self) {
         let own = self.rows.clone();
         for (tile_num, rows) in (0..).zip([&*own, &*own, &*own, &*other.rows]) {

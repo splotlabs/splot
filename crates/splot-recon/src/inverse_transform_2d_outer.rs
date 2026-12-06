@@ -259,7 +259,7 @@ pub fn inverse_transform_2d_outer_with(
 ///
 /// # Errors
 /// Returns the [`inverse_transform_2d_outer_with`] errors.
-#[inline]
+#[inline(never)]
 pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     backend: SimdBackend,
     params: &InverseTransform2dOuter,
@@ -401,6 +401,7 @@ const fn is_row_prefix(len: usize, width: usize, pels: usize) -> bool {
     len <= pels && len.is_multiple_of(width)
 }
 
+#[inline]
 fn transform_dimensions(params: &InverseTransform2dOuter) -> Result<(usize, usize, usize, usize)> {
     let (log2_w, log2_h) = (params.log2_width, params.log2_height);
     if !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_w)

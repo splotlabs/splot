@@ -177,7 +177,6 @@ impl IntrabcReconCommand {
         residual_coeffs: &[i32],
         workspace: &mut CurrentFrameWorkspace<T>,
     ) -> Result<()> {
-        let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
         let prediction = &self.prediction;
         match prediction.luma_source {
             IntrabcLumaSource::Subpel(scaling) => mc::intrabc_predict_subpel_plane_into(
@@ -212,6 +211,7 @@ impl IntrabcReconCommand {
             }
         }
         if let Some(residual) = self.residual.as_ref() {
+            let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
             add_inter_residual_to_workspace(
                 backend,
                 &mut CurrentFrameSurface::Frame(workspace),

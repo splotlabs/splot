@@ -81,6 +81,7 @@ impl<T: Copy> MiGrid<T> {
         self.window.plane_row(row)
     }
 
+    #[inline(never)]
     pub(crate) fn record_block(&mut self, pos: (usize, usize), extent: (usize, usize), value: T) {
         let (n4w, n4h) = extent;
         let Some((r, c)) = self.enter_block(pos) else {

@@ -668,6 +668,7 @@ impl MvStack {
         self.stack.get(idx)
     }
 
+    #[inline]
     pub(crate) fn candidate(&self, idx: usize) -> MotionVector {
         self.entry(idx).map_or(MotionVector::ZERO, |entry| entry.0)
     }
@@ -745,6 +746,7 @@ impl CompoundMvStack {
         }
     }
 
+    #[inline]
     pub(crate) fn candidate(&self, idx: usize) -> CompoundMvCandidate {
         self.stack.get(idx).copied().unwrap_or_default()
     }

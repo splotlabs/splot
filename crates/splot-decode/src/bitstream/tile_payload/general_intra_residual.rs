@@ -157,6 +157,7 @@ macro_rules! frame_cell_scope {
         pub struct $name($value, core::marker::PhantomData<*const ()>);
 
         impl $name {
+            #[inline]
             pub fn install(value: $value) -> Self {
                 Self(
                     FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)),
@@ -166,6 +167,7 @@ macro_rules! frame_cell_scope {
         }
 
         impl Drop for $name {
+            #[inline]
             fn drop(&mut self) {
                 FRAME_QUANTIZER_TLS.with(|tls| tls.$field.set(self.0));
             }

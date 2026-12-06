@@ -562,6 +562,7 @@ pub fn gdf_block_size(gdf_unit_matches_sb_size: bool, geometry: GdfGeometry<'_>)
 /// loop-filtering across tiles is disabled in a multi-tile frame; otherwise the bit is
 /// inferred `0` and `false` is returned. `gdf_frame_enable` must already be `1` for this
 /// gate to be consulted.
+#[inline]
 pub fn gdf_per_block_is_coded(filter: CoreSeqFilterView, geometry: GdfGeometry<'_>) -> bool {
     let gdf_blk_size = gdf_block_size(filter.gdf_unit_matches_sb_size, geometry);
 

@@ -71,6 +71,7 @@ pub fn placed_inter_block_at<B>(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_placed_inter_block<T: ReconSample>(
@@ -78,14 +79,9 @@ pub fn reconstruct_placed_inter_block<T: ReconSample>(
     interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
     placed: &PlacedInterBlock,
-    residual_blocks: &[InterResidualBlock],
-    residual_coeffs: &[i32],
     block_decoded: &TileBlockDecodedState,
     lists: super::super::BlockLists<'_, T>,
     reference: &InterReferenceState<T>,
-    qindex: u32,
-    luma_use_tcq: bool,
-    residual_use_ddt: bool,
     bit_depth: BitDepth,
     enable_ibp: bool,
     tile_offset: ByteOffset,
@@ -153,41 +149,18 @@ pub fn reconstruct_placed_inter_block<T: ReconSample>(
             blend?;
         }
     }
-    #[cfg(feature = "block-evidence")]
-    capture_inter_prediction(&CurrentFrameSurface::Frame(workspace), placed);
-    if let Some(residual) = placed.block.residual.as_ref() {
-        super::super::add_inter_residual_to_workspace(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            residual,
-            residual_blocks,
-            residual_coeffs,
-            qindex,
-            luma_use_tcq,
-            residual_use_ddt,
-            bit_depth,
-        )?;
-    }
     Ok(())
 }
 
-/// Reconstructs one deferable inter block (no interintra, no BAWP, no
-/// current-frame reads, no refined motion) into `sink`: motion compensation,
-/// then residual add.
-#[inline(never)]
-#[expect(clippy::too_many_arguments)]
+/// Predicts one deferable inter block (no interintra, no BAWP, no
+/// current-frame reads, no refined motion) into `sink`.
+#[inline]
 pub fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     placed: &PlacedInterBlock,
-    residual_blocks: &[InterResidualBlock],
-    residual_coeffs: &[i32],
     lists: super::super::BlockLists<'_, T>,
     reference: &InterReferenceState<T>,
-    qindex: u32,
-    luma_use_tcq: bool,
-    residual_use_ddt: bool,
-    bit_depth: BitDepth,
     tile_offset: ByteOffset,
 ) -> Result<()> {
     let held = super::super::hold_inter_block_references(lists, reference, placed)?;
@@ -197,23 +170,7 @@ pub fn reconstruct_pure_inter_block<T: ReconSample>(
         placed,
         placed.motion_compensation_rect(),
         tile_offset,
-    )?;
-    #[cfg(feature = "block-evidence")]
-    capture_inter_prediction(sink, placed);
-    if let Some(residual) = placed.block.residual.as_ref() {
-        super::super::add_inter_residual_to_workspace(
-            backend,
-            sink,
-            residual,
-            residual_blocks,
-            residual_coeffs,
-            qindex,
-            luma_use_tcq,
-            residual_use_ddt,
-            bit_depth,
-        )?;
-    }
-    Ok(())
+    )
 }
 
 /// Predicts the compound block `placed` that refines its motion (§ 7.13.3.3

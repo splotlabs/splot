@@ -408,6 +408,7 @@ pub(crate) fn fill_validated_output_shape<T: ReconSample>(
     debug_assert!(required <= output.len());
 }
 
+#[inline]
 pub(crate) fn approx_divide(num: u32, den: u32) -> Result<u16> {
     if den == 0 {
         return Err(ReconError::ArithmeticOverflow {

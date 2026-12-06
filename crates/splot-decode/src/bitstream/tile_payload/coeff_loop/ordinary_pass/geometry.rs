@@ -167,6 +167,7 @@ const fn is_directional_mode(mode: usize) -> bool {
     mode >= V_PRED && mode <= D67_PRED
 }
 
+#[inline]
 fn directional_uv_mode(
     geometry: CoeffOrdinaryTxSizeGeometryConfig,
     config: CoeffOrdinaryBranchModeToTxfmBaseConfig,
