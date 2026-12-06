@@ -412,48 +412,37 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
 ) {
     splot_core::in_scope!(simd, {
         let mut sums = [*init, *init];
-        macro_rules! load {
-            ($row_idx:expr, $col:expr) => {{
-                let row = window.row($row_idx);
-                u16x8::from_slice(simd, &row[$col + 8 * HALF..$col + 8 * HALF + 8])
-                    .bitcast::<i16x8<S>>()
-            }};
-        }
-        let index_odd = index + 8;
+        let load = {
+            #[inline(always)]
+            |row: usize, col: usize| -> i16x8<S> {
+                let row = window.row(row);
+                u16x8::from_slice(simd, &row[col + 8 * HALF..col + 8 * HALF + 8]).bitcast()
+            }
+        };
         let lookup = {
             #[inline(always)]
             |table: &[u16; 8], odd: bool| -> i16x8<S> {
                 let table = u16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
-                let idx = if odd { index_odd } else { index };
-                simd.swizzle_dyn_within_blocks_u8x16(table, idx).bitcast()
+                let index = if odd { index + 8 } else { index };
+                simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
             }
         };
         let lookup_weight = {
             #[inline(always)]
             |table: &[i16; 8], odd: bool| -> i16x8<S> {
                 let table = i16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
-                let idx = if odd { index_odd } else { index };
-                simd.swizzle_dyn_within_blocks_u8x16(table, idx).bitcast()
+                let index = if odd { index + 8 } else { index };
+                simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
             }
         };
-        let centers = [load!(TAP_REACH, TAP_REACH), load!(TAP_REACH + 1, TAP_REACH)];
+        let centers = [load(TAP_REACH, TAP_REACH), load(TAP_REACH + 1, TAP_REACH)];
         let zero = i16x8::splat(simd, 0);
-        let comb_min = i16x8::splat(simd, -512);
-        let comb_max = i16x8::splat(simd, 511);
         macro_rules! taps {
             ($($k:literal)*) => {$({
                 const K: usize = $k;
-                const DY: usize = GDF_COORDS[K].0 as usize;
-                const DX: isize = GDF_COORDS[K].1;
-                const COL_ABOVE: usize = (TAP_REACH as isize - DX) as usize;
-                const COL_BELOW: usize = (TAP_REACH as isize + DX) as usize;
+                let (dy, dx) = GDF_COORDS[K];
                 let alpha = lookup(&params.lane_alpha[K / 2], K & 1 != 0);
-                let twice = if CLIP && !COMB {
-                    (alpha + alpha).bitcast::<u16x8<S>>()
-                } else {
-                    zero.bitcast::<u16x8<S>>()
-                };
-                let low = if CLIP && COMB { zero - alpha } else { zero };
+                let low = zero - alpha;
                 let weights: [i16x8<S>; 3] = core::array::from_fn(|sum| {
                     if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
                         lookup_weight(&params.lane_weights[sum][K / 2], K & 1 != 0)
@@ -461,45 +450,38 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
                         zero
                     }
                 });
-                macro_rules! apply_row {
-                    ($r:literal) => {{
-                        let center = centers[$r];
-                        let above = load!(TAP_REACH + $r - DY, COL_ABOVE);
-                        let below = load!(TAP_REACH + $r + DY, COL_BELOW);
-                        let comb = if CLIP && !COMB {
-                            let high = (center + alpha).bitcast::<u16x8<S>>();
-                            let above = high.saturating_sub(above.bitcast::<u16x8<S>>()).min(twice);
-                            let below = high.saturating_sub(below.bitcast::<u16x8<S>>()).min(twice);
-                            (above + below).bitcast::<i16x8<S>>()
+                for (row, (center, sums)) in centers.iter().zip(&mut sums).enumerate() {
+                    let at = TAP_REACH + row;
+                    let above = load(at - dy as usize, (TAP_REACH as isize - dx) as usize);
+                    let below = load(at + dy as usize, (TAP_REACH as isize + dx) as usize);
+                    let comb = if CLIP && !COMB {
+                        let high = (*center + alpha).bitcast::<u16x8<S>>();
+                        let twice = (alpha + alpha).bitcast::<u16x8<S>>();
+                        let above = high.saturating_sub(above.bitcast::<u16x8<S>>()).min(twice);
+                        let below = high.saturating_sub(below.bitcast::<u16x8<S>>()).min(twice);
+                        (above + below).bitcast::<i16x8<S>>()
+                    } else {
+                        let (above, below) = (above - *center, below - *center);
+                        let (above, below) = if CLIP {
+                            (above.max(low).min(alpha), below.max(low).min(alpha))
                         } else {
-                            let (above, below) = (above - center, below - center);
-                            let (above, below) = if CLIP {
-                                (above.max(low).min(alpha), below.max(low).min(alpha))
-                            } else {
-                                (above, below)
-                            };
-                            let comb = above + below;
-                            if COMB {
-                                comb.max(comb_min).min(comb_max)
-                            } else {
-                                comb
-                            }
+                            (above, below)
                         };
-                        for (sum, (total, weight)) in sums[$r].iter_mut().zip(weights).enumerate() {
-                            if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
-                                let (first, second) = comb.widening_mul(weight);
-                                let product = simd.combine_i32x4(first, second);
-                                *total = if CLIP && !COMB {
-                                    *total - product
-                                } else {
-                                    *total + product
-                                };
-                            }
+                        let comb = above + below;
+                        if COMB {
+                            comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
+                        } else {
+                            comb
                         }
-                    }};
+                    };
+                    for (sum, (total, weight)) in sums.iter_mut().zip(weights).enumerate() {
+                        if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
+                            let (first, second) = comb.widening_mul(weight);
+                            let product = simd.combine_i32x4(first, second);
+                            *total = if CLIP && !COMB { *total - product } else { *total + product };
+                        }
+                    }
                 }
-                apply_row!(0);
-                apply_row!(1);
             })*};
         }
         taps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
@@ -614,8 +596,8 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
             (false, true) => halves!(false, true, &sums),
             (false, false) => halves!(false, false, &sums),
         }
-        sink.row::<S, 0>(simd, &pos[0], block);
-        sink.row::<S, 1>(simd, &pos[1], block);
+        sink.row(simd, 0, &pos[0], block);
+        sink.row(simd, 1, &pos[1], block);
     });
 }
 
@@ -770,8 +752,8 @@ fn sym_rows_with<S: Simd, W: WindowRows, R: RowSink>(
 
 /// Where [`sym_rows_with`] puts a row pair's § 7.20.5 error indices.
 trait RowSink {
-    /// Takes the error indices `pos` of row `ROW` (0 or 1) of the pair.
-    fn row<S: Simd, const ROW: usize>(&mut self, simd: S, pos: &[u16; 16], block: &GdfBlock);
+    /// Takes the error indices `pos` of row `row` (0 or 1) of the pair.
+    fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], block: &GdfBlock);
     /// Takes a pair whose samples all keep their values.
     fn keep<S: Simd>(&mut self, simd: S);
 }
@@ -780,9 +762,10 @@ trait RowSink {
 impl<O: GdfSample> RowSink for [&mut [O; 16]; 2] {
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn row<S: Simd, const ROW: usize>(&mut self, simd: S, pos: &[u16; 16], block: &GdfBlock) {
-        const { assert!(ROW < 2) };
-        add_residual(simd, pos, self[ROW], block);
+    fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], block: &GdfBlock) {
+        if let Some(output) = self.get_mut(row) {
+            add_residual(simd, pos, output, block);
+        }
     }
 
     #[inline(always)]
@@ -800,10 +783,11 @@ struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 impl RowSink for ErrorRows<'_> {
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn row<S: Simd, const ROW: usize>(&mut self, _simd: S, pos: &[u16; 16], _block: &GdfBlock) {
-        const { assert!(ROW < 2) };
-        for (error, &pos) in self.0[ROW].iter_mut().zip(pos) {
-            *error = self.1[usize::from(pos)];
+    fn row<S: Simd>(&mut self, _simd: S, row: usize, pos: &[u16; 16], _block: &GdfBlock) {
+        if let Some(errors) = self.0.get_mut(row) {
+            for (error, &pos) in errors.iter_mut().zip(pos) {
+                *error = self.1[usize::from(pos)];
+            }
         }
     }
 
@@ -1028,13 +1012,13 @@ fn padded_gradients<S: Simd>(
 /// For the final gradient chunk only the lanes within the staged tap
 /// halo are used. The fixed stride leaves room to load the whole chunk.
 #[inline(always)]
-fn tiled_gradient_window(rows: &[[u16; TILE_STRIDE]; 4], start: usize) -> [&[u16; 18]; 4] {
-    const _: () = assert!(TAP_REACH - 2 + TILE_COLS + 18 <= TILE_STRIDE);
-    rows.each_ref().map(|row| {
-        row.get(start..)
-            .and_then(<[u16]>::first_chunk::<18>)
-            .unwrap_or(&[0; 18])
-    })
+fn tiled_gradient_sources(rows: &[[u16; TILE_STRIDE]; 4]) -> impl Iterator<Item = [&[u16; 18]; 4]> {
+    const START: usize = TAP_REACH - 2;
+    const _: () = assert!(START + TILE_COLS + 18 <= TILE_STRIDE);
+    let [a, b, c, d] = rows
+        .each_ref()
+        .map(|row| row[START..].array_windows::<18>().step_by(16));
+    a.zip(b.zip(c.zip(d))).map(|(a, (b, (c, d)))| [a, b, c, d])
 }
 
 #[expect(clippy::inline_always)]
@@ -1072,15 +1056,17 @@ fn classify_tiled_gradient_row<S: Simd>(
     classes: &mut [[i32; 8]],
     tables: &[[i16; 16]; 4],
 ) -> Option<()> {
-    if classes.len() > TILE_COLS / 16 {
-        return None;
-    }
     splot_core::in_scope!(simd, {
         let scan = {
             #[inline(always)]
             |chunk: usize, out: &mut GradChunk, previous: &GradChunk| {
-                let src = tiled_gradient_window(rows, TAP_REACH - 2 + 16 * chunk);
-                let grad = pair_gradients(simd, src);
+                let start = TAP_REACH - 2 + 16 * chunk;
+                let rows = rows.each_ref().map(|row| {
+                    row.get(start..)
+                        .and_then(<[u16]>::first_chunk::<18>)
+                        .unwrap_or(&[0; 18])
+                });
+                let grad = pair_gradients(simd, rows);
                 store_gradients(grad, out);
                 splot_core::simd::lanes_from_fn(
                     #[inline(always)]
@@ -1255,9 +1241,8 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
     }
     let table = scratch.table.first_chunk()?;
     let rows = source.get(TAP_REACH - 2..)?.first_chunk()?;
-    for (chunk, out) in buffers[0].iter_mut().enumerate() {
-        let src = tiled_gradient_window(rows, TAP_REACH - 2 + 16 * chunk);
-        store_gradients(pair_gradients(simd, src), out);
+    for (source, out) in tiled_gradient_sources(rows).zip(&mut *buffers[0]) {
+        store_gradients(pair_gradients(simd, source), out);
     }
     let mut chunk_classes = [[0; 8]; TILE_COLS / 16];
     let chunk_classes = chunk_classes.get_mut(..run.div_ceil(16))?;

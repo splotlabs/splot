@@ -392,23 +392,18 @@ impl<'a> ChunkWalk<'a> {
         }
     }
 
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
     fn ints(&self, lane: usize) -> Option<LaneInts<'a>> {
-        let lane = lane & (CHUNK - 1);
         let ints = self.lanes.ints.as_flattened().as_flattened();
         ints.get(lane..)?.first_chunk().map(LaneInts)
     }
 
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
     fn target<'t>(
         &self,
         targets: &'t [ProjectionTarget],
         lane: usize,
     ) -> Option<&'t ProjectionTarget> {
-        let reference = self.lanes.refs.as_flattened()[lane & (CHUNK - 1)];
-        targets.get(usize::from(reference))
+        let reference = self.lanes.refs.as_flattened().get(lane)?;
+        targets.get(usize::from(*reference))
     }
 
     /// The walk with trajectories: every intersecting lane runs the § 7.9.8
@@ -422,40 +417,33 @@ impl<'a> ChunkWalk<'a> {
     ) {
         let source = prepared.source_ref;
         let scanned_slot = trajectories.row_slot(source, self.y8, self.x_base);
-        let bits_flat = self.lanes.bits.as_flattened();
         let mut walk = self.walk;
         while walk != 0 {
-            let lane = (walk.trailing_zeros() as usize) & (CHUNK - 1);
+            let lane = walk.trailing_zeros() as usize;
             walk &= walk - 1;
             let (Some(target), Some(ints)) =
                 (self.target(&prepared.targets, lane), self.ints(lane))
             else {
                 continue;
             };
-            let bits = bits_flat[lane];
+            let bits = self.lanes.bits.as_flattened()[lane];
             let source_slot = scanned_slot + lane * self.step;
             let mv = ints.mv();
             let end_slot = match target.end_ref {
                 Some(end) if bits & INTERSECT != 0 => {
+                    let end_slot = trajectories.slot(end, ints.cell(END_CELL));
                     if EXTEND {
                         trajectories.extend_trajectories(source, end, source_slot, None, mv);
                     }
-                    let need_reverse = EXTEND && bits & REVERSE != 0;
-                    let need_write = bits & END_WRITE != 0;
-                    if need_reverse || need_write {
-                        let end_slot = trajectories.slot(end, ints.cell(END_CELL));
-                        if need_reverse {
-                            let back = MotionVector {
-                                row: -mv.row,
-                                col: -mv.col,
-                            };
-                            let x8 = self.x_base + lane * self.step;
-                            trajectories.extend_trajectories(end, source, end_slot, Some(x8), back);
-                        }
-                        need_write.then_some(end_slot)
-                    } else {
-                        None
+                    if EXTEND && bits & REVERSE != 0 {
+                        let back = MotionVector {
+                            row: -mv.row,
+                            col: -mv.col,
+                        };
+                        let x8 = self.x_base + lane * self.step;
+                        trajectories.extend_trajectories(end, source, end_slot, Some(x8), back);
                     }
+                    (bits & END_WRITE != 0).then_some(end_slot)
                 }
                 _ => None,
             };
@@ -487,7 +475,7 @@ impl<'a> ChunkWalk<'a> {
     fn project(&self, prepared: &TemporalProjectionSource, output: &mut ProjectedFieldBand<'_>) {
         let mut walk = self.walk;
         while walk != 0 {
-            let lane = (walk.trailing_zeros() as usize) & (CHUNK - 1);
+            let lane = walk.trailing_zeros() as usize;
             walk &= walk - 1;
             if let (Some(target), Some(ints)) =
                 (self.target(&prepared.targets, lane), self.ints(lane))

@@ -324,7 +324,10 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     ///
     /// [`Self::retarget`] only moves a rectangle of the same size; this also
     /// resizes it, so a surface a frame has finished with serves the next
-    /// rectangle of any shape rather than being replaced.
+    /// rectangle of any shape rather than being replaced. Existing storage is
+    /// retained untouched (matching [`Self::retarget`]); any newly grown tail
+    /// is zero-initialized with [`Default::default`]. Call [`Self::fill`] if
+    /// uniform samples are required.
     ///
     /// # Errors
     /// Returns [`ReconError`] when the rectangle exceeds the frame or the
@@ -334,11 +337,9 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
         luma_rect: PlaneRect,
-        fill: T,
     ) -> Result<()> {
         let (y, u, v) = Self::regions(info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        let prev_active = self.active_len();
         let prev_len = self.samples.len();
         if prev_len < total {
             self.samples
@@ -347,12 +348,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
                     plane: PlaneId::Y,
                     context: "owned rectangle samples",
                 })?;
-            self.samples.resize(total, fill);
-            if prev_active < prev_len {
-                self.samples[prev_active..prev_len].fill(fill);
-            }
-        } else if prev_active < total {
-            self.samples[prev_active..total].fill(fill);
+            self.samples.resize(total, T::default());
         }
         self.info = info;
         self.kernels = kernels;

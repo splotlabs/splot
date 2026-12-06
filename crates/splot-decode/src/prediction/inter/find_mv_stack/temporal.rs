@@ -571,11 +571,7 @@ impl TemporalMotionField {
                 continue;
             }
             for (i8, run) in rows.enumerate() {
-                let mut walks = block.motion.cell_walks(
-                    usize::from(block.mi_row),
-                    usize::from(block.mi_col),
-                    i8,
-                );
+                let mut walks = block.motion.cell_walks(block.mi_row, block.mi_col, i8);
                 for slot in run {
                     let mvs = walks.each_mut().map(CellMvWalk::next);
                     *slot = temporal_cell_from_mvs(&block, resolved, mvs).store();
@@ -636,11 +632,9 @@ fn visit_temporal_block_cells(
         return;
     }
     for y8 in row8_start..row8_end {
-        let mut walks = block.motion.cell_walks(
-            usize::from(block.mi_row),
-            usize::from(block.mi_col),
-            y8 - row8_start,
-        );
+        let mut walks = block
+            .motion
+            .cell_walks(block.mi_row, block.mi_col, y8 - row8_start);
         for x8 in col8_start..col8_end {
             let mvs = walks.each_mut().map(CellMvWalk::next);
             let cell = temporal_cell_from_mvs(&block, refs, mvs);
@@ -657,10 +651,10 @@ fn temporal_block_cells8(
     width8: usize,
     height8: usize,
 ) -> Option<(Range<usize>, Range<usize>)> {
-    let row8_start = usize::from(block.mi_row) >> 1;
-    let col8_start = usize::from(block.mi_col) >> 1;
-    let row8_end = usize::from(block.row8_end).min(height8);
-    let col8_end = usize::from(block.col8_end).min(width8);
+    let row8_start = block.mi_row >> 1;
+    let col8_start = block.mi_col >> 1;
+    let row8_end = block.row8_end.min(height8);
+    let col8_end = block.col8_end.min(width8);
     (row8_start < row8_end && col8_start < col8_end)
         .then_some((row8_start..row8_end, col8_start..col8_end))
 }
@@ -786,10 +780,10 @@ impl BlockRefs {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TemporalMotionBlock {
-    mi_row: u16,
-    mi_col: u16,
-    col8_end: u16,
-    row8_end: u16,
+    mi_row: usize,
+    mi_col: usize,
+    col8_end: usize,
+    row8_end: usize,
     current_order_hint: u32,
     ref_order_hints: [Option<u32>; 2],
     motion: TemporalBlockMotion,
@@ -798,7 +792,7 @@ pub(crate) struct TemporalMotionBlock {
 impl TemporalMotionBlock {
     /// The `(MiRow, MiCol)` of the record's top-left unit.
     pub(crate) const fn origin(&self) -> (usize, usize) {
-        (self.mi_row as usize, self.mi_col as usize)
+        (self.mi_row, self.mi_col)
     }
 
     /// Appends `record`, or grows the last record past `first` by it when that
@@ -852,10 +846,10 @@ impl TemporalMotionBlock {
             (start >> 1) + extent.div_ceil(2)
         };
         Self {
-            mi_row: mi_row as u16,
-            mi_col: mi_col as u16,
-            col8_end: cell_end(mi_col, n4w, mi_cols) as u16,
-            row8_end: cell_end(mi_row, n4h, mi_rows) as u16,
+            mi_row,
+            mi_col,
+            col8_end: cell_end(mi_col, n4w, mi_cols),
+            row8_end: cell_end(mi_row, n4h, mi_rows),
             current_order_hint,
             ref_order_hints,
             motion: TemporalBlockMotion::new(mvs, warp_params),

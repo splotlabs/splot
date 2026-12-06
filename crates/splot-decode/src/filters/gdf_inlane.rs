@@ -756,8 +756,8 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
             unpack_blocks(simd, (classes >> 2) + bias[2]),
         ];
         let pos = error_index(simd, init, params);
-        sink.row::<Avx2, 0>(simd, &pos, block);
-        sink.row::<Avx2, 1>(simd, &pos, block);
+        sink.row(simd, 0, &pos, block);
+        sink.row(simd, 1, &pos, block);
         return;
     }
     let gradient = unpack_blocks(simd, (classes >> 2) + params.slot.tap_bias[2]);
@@ -772,16 +772,15 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
             let pos = row_index::<W, 0, $tier, $swap_transpose>(
                 simd, window, &masks, &gradient, clipped, params,
             );
-            sink.row::<Avx2, 0>(simd, &pos, block);
+            sink.row(simd, 0, &pos, block);
             let pos = row_index::<W, 1, $tier, $swap_transpose>(
                 simd, window, &masks, &gradient, clipped, params,
             );
-            sink.row::<Avx2, 1>(simd, &pos, block);
+            sink.row(simd, 1, &pos, block);
         }};
     }
     match (range == ROUGH, masks.0.simd_eq(zero).all_true()) {
-        (false, true) if range <= params.slot.linear_bound => rows!(LINEAR, false),
-        (false, false) if range <= params.slot.linear_bound => rows!(LINEAR, true),
+        (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, true),
         (false, true) => rows!(MIXED, false),
         (false, false) => rows!(MIXED, true),
         (true, true) => rows!(CLIPPED, false),

@@ -507,7 +507,7 @@ impl<T: ReconSample> SurfaceSource<T> {
         {
             Ok(())
         } else {
-            surface.reshape(self.info, self.kernels, rect, T::default())
+            surface.reshape(self.info, self.kernels, rect)
         };
         Some(laid_out.map(|()| {
             poison_reused_surface(&mut surface);
