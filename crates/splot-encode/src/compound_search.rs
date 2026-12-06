@@ -111,17 +111,18 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         trial: CompoundModes,
         switchable_optflow: Option<&[(TransformBlock, Vec<u16>)]>,
-    ) -> Result<(i64, Vec<(i64, CompoundModes)>)> {
-        let none = || Ok((0, Vec::new()));
-        if self.preset.compound_types == 0 {
-            return none();
-        }
+    ) -> Result<(i64, splot_core::tile::InlineVec<(i64, CompoundModes), 3>)> {
         let base = CompoundModes {
             optflow: false,
             refinemv: false,
             blend: CompoundType::default(),
             ..trial
         };
+        let empty = || splot_core::tile::InlineVec::empty((0, base));
+        let none = || Ok((0, empty()));
+        if self.preset.compound_types == 0 {
+            return none();
+        }
         let Some(types) = codable(self.syntax.compound_types(leaf, base).map_err(Into::into))?
         else {
             return none();
@@ -187,7 +188,7 @@ impl TrialCoder<'_, '_> {
                 });
             }
         }
-        let mut out = Vec::new();
+        let mut out = empty();
         let keep = |cost: i64, blend: CompoundType, best: &mut Option<(i64, CompoundType)>| {
             #[cfg(test)]
             if cost < closed && cost >= average {
@@ -206,7 +207,9 @@ impl TrialCoder<'_, '_> {
                 &mut best,
             );
         }
-        out.extend(best.take());
+        if let Some((cost, blend)) = best.take() {
+            out.push((cost, CompoundModes { blend, ..base }));
+        }
         let totals = (sde, see);
         if let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten() {
             for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
@@ -217,7 +220,9 @@ impl TrialCoder<'_, '_> {
                 let sign = CompoundType::Wedge { index, sign: true };
                 keep(inverse_cost(dd, totals, moments), sign, &mut best);
             }
-            out.extend(best.take());
+            if let Some((cost, blend)) = best.take() {
+                out.push((cost, CompoundModes { blend, ..base }));
+            }
         }
         if types.masked {
             mask.clear();
@@ -230,14 +235,11 @@ impl TrialCoder<'_, '_> {
             keep(blend_cost(dd, mde, mmee), plain, &mut best);
             let inverse = CompoundType::DiffWeighted { inverse: true };
             keep(inverse_cost(dd, totals, moments), inverse, &mut best);
-            out.extend(best.take());
+            if let Some((cost, blend)) = best.take() {
+                out.push((cost, CompoundModes { blend, ..base }));
+            }
         }
-        Ok((
-            average,
-            out.into_iter()
-                .map(|(cost, blend)| (cost, CompoundModes { blend, ..base }))
-                .collect(),
-        ))
+        Ok((average, out))
     }
 }
 
@@ -528,6 +530,8 @@ pub(crate) fn choose_opfl_refine_type(
     let mut probed = 0u32;
     let mut chosen_pair = None;
     let mut nodes = Vec::new();
+    let mut seeds0 = Vec::new();
+    let mut seeds1 = Vec::new();
     for tile in 0..tile_count(core) {
         cancel.check()?;
         let mut writer = KeyFrameTileWriter::with_start(sequence, core, references, &initial, tile)
@@ -582,8 +586,8 @@ pub(crate) fn choose_opfl_refine_type(
                     };
                     let rect = leaf_rect(&leaf)?;
                     let near = syntax.near_near_mvs(&leaf, pair)?;
-                    let mut seeds0 = Vec::with_capacity(near.len());
-                    let mut seeds1 = Vec::with_capacity(near.len());
+                    seeds0.clear();
+                    seeds1.clear();
                     for &(_, mvs) in &near {
                         seeds0.push(mvs[0]);
                         seeds1.push(mvs[1]);

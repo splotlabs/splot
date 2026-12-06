@@ -262,14 +262,7 @@ impl<const N: usize> WienerAccumulator<N> {
 
     /// Moves the lane sums into `stats`.
     pub(crate) fn flush(&mut self, stats: &mut WienerStats) {
-        let mut pair = 0;
-        for i in 0..N {
-            stats.b[i] += drain(&mut self.cross[i]);
-            for j in i..N {
-                stats.a[pair] += drain(&mut self.pairs[i][j]);
-                pair += 1;
-            }
-        }
+        drain_into(&mut self.pairs, &mut self.cross, stats);
         self.chunks = 0;
     }
 }
@@ -365,28 +358,34 @@ impl<const N: usize> WienerClassAccumulator<N> {
     }
 
     fn flush_class(&mut self, class: usize, stats: &mut [WienerStats]) {
-        let (pairs, cross, stats) = (
+        drain_into(
             &mut self.pairs[class],
             &mut self.cross[class],
             &mut stats[class],
         );
-        let mut pair = 0;
-        for i in 0..N {
-            stats.b[i] += drain(&mut cross[i]);
-            for lanes in &mut pairs[i][i..] {
-                stats.a[pair] += drain(lanes);
-                pair += 1;
-            }
-        }
         self.chunks[class] = 0;
+    }
+}
+
+fn drain_into<const L: usize, const N: usize>(
+    pairs: &mut [[[i32; L]; N]; N],
+    cross: &mut [[i32; L]; N],
+    stats: &mut WienerStats,
+) {
+    let mut pair = 0;
+    for i in 0..N {
+        stats.b[i] += drain(&mut cross[i]);
+        for lanes in &mut pairs[i][i..] {
+            stats.a[pair] += drain(lanes);
+            pair += 1;
+        }
     }
 }
 
 /// `plus + minus - 2 * centre` per sample into `out`, the length of the
 /// shortest input: the symmetric tap pair feature of the Wiener-NS fit.
 pub(crate) fn pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut Vec<i32>) {
-    let n = plus.len().min(minus.len()).min(centre.len());
-    feature_rows::<PairFeature, 3>([&plus[..n], &minus[..n], &centre[..n]], out);
+    feature_rows::<PairFeature, 3>([plus, minus, centre], out);
 }
 
 /// A Wiener-NS fit feature of `K` sample rows.
@@ -428,7 +427,7 @@ impl Feature<2> for Difference {
 /// group via [`store_last`].
 #[inline]
 fn feature_rows<F: Feature<K>, const K: usize>(rows: [&[u16]; K], out: &mut Vec<i32>) {
-    let n = rows[0].len();
+    let n = rows.iter().map(|row| row.len()).min().unwrap_or(0);
     if out.len() != n {
         out.resize(n, 0);
     }
@@ -453,7 +452,7 @@ fn feature_rows<F: Feature<K>, const K: usize>(rows: [&[u16]; K], out: &mut Vec<
                 F::of(vecs).store_slice(&mut out[at..n]);
             } else {
                 for k in 0..K {
-                    vecs[k] = load_last_u16_as_i32(simd, rows[k]);
+                    vecs[k] = load_last_u16_as_i32(simd, &rows[k][..n]);
                 }
                 store_last(out, &F::of(vecs).into());
             }
@@ -474,8 +473,7 @@ fn pair_features_scalar(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut V
 
 /// `a - b` per sample into `out`, the length of the shorter input.
 pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
-    let n = a.len().min(b.len());
-    feature_rows::<Difference, 2>([&a[..n], &b[..n]], out);
+    feature_rows::<Difference, 2>([a, b], out);
 }
 
 #[cfg(test)]

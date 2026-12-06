@@ -91,11 +91,12 @@ pub(crate) fn reconstruct(
         dequant,
         residual,
     } = scratch;
-    recon.clear();
-    recon.extend_from_slice(prediction);
     if levels.iter().all(|&level| level == 0) {
+        recon.clear();
+        recon.extend_from_slice(prediction);
         return Ok(());
     }
+    recon.resize(prediction.len(), 0);
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     let (adj_w, adj_h) = adjusted_log2(tx.tx_size)?;
     let tcq = syntax.uses_tcq(tx);

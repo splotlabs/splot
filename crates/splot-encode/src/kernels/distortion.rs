@@ -609,9 +609,9 @@ fn satd_kernel<S: Simd>(
             pred_stride,
         );
         total += if tile == 8 {
-            row_hadamard_magnitudes(simd, column_hadamard::<S, i32x8<S>, 8>(simd, a, b))
+            row_hadamard_magnitudes(simd, column_hadamard_8(simd, a, b))
         } else {
-            row_hadamard_magnitudes(simd, column_hadamard::<S, i32x4<S>, 4>(simd, a, b))
+            row_hadamard_magnitudes(simd, column_hadamard_4(simd, a, b))
         };
     }
     total
@@ -637,33 +637,75 @@ fn row_hadamard_magnitudes<S: Simd, V: SimdBase<S, Element = i32>, const N: usiz
     u64::from(acc.reduce_sum() as u32)
 }
 
-/// The `src - pred` rows of an `N x N` tile after the column Hadamard, with
-/// one bounds check per tile when both slices hold it. Rows and samples that
-/// a short slice does not hold count as zero.
 #[inline]
-fn column_hadamard<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, const N: usize>(
+fn column_hadamard_8<S: Simd>(
+    simd: S,
+    (src, src_stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
+) -> [i32x8<S>; 8] {
+    let mut v = if let (Some(a), Some(b)) = (
+        src.get(..7 * src_stride + 8),
+        pred.get(..7 * pred_stride + 8),
+    ) {
+        core::array::from_fn(|i| {
+            load_u16_as_i32(simd, &a[i * src_stride..])
+                - load_u16_as_i32(simd, &b[i * pred_stride..])
+        })
+    } else {
+        short_tile_diffs::<S, i32x8<S>, 8>(simd, (src, src_stride), (pred, pred_stride))
+    };
+    hadamard_columns(&mut v);
+    v
+}
+
+#[inline]
+fn column_hadamard_4<S: Simd>(
+    simd: S,
+    (src, src_stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
+) -> [i32x4<S>; 4] {
+    let mut v = if let (Some(a), Some(b)) = (
+        src.get(..3 * src_stride + 4),
+        pred.get(..3 * pred_stride + 4),
+    ) {
+        let pair = |slice: &[u16], stride: usize, row: usize| {
+            let mut packed = [0u16; 8];
+            packed[..4].copy_from_slice(&slice[row * stride..row * stride + 4]);
+            packed[4..].copy_from_slice(&slice[(row + 1) * stride..(row + 1) * stride + 4]);
+            let (lo, hi) = u16x8::load_array_ref(simd, &packed).widen();
+            (lo.bitcast::<i32x4<S>>(), hi.bitcast::<i32x4<S>>())
+        };
+        let (a0, a1) = pair(a, src_stride, 0);
+        let (a2, a3) = pair(a, src_stride, 2);
+        let (b0, b1) = pair(b, pred_stride, 0);
+        let (b2, b3) = pair(b, pred_stride, 2);
+        [a0 - b0, a1 - b1, a2 - b2, a3 - b3]
+    } else {
+        short_tile_diffs::<S, i32x4<S>, 4>(simd, (src, src_stride), (pred, pred_stride))
+    };
+    hadamard_columns(&mut v);
+    v
+}
+
+#[inline]
+fn short_tile_diffs<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, const N: usize>(
     simd: S,
     (src, src_stride): (&[u16], usize),
     (pred, pred_stride): (&[u16], usize),
 ) -> [V; N] {
-    let end = |stride: usize| (N - 1) * stride + N;
-    let mut d = [[0i32; N]; N];
-    if let (Some(a), Some(b)) = (src.get(..end(src_stride)), pred.get(..end(pred_stride))) {
-        for (i, row) in d.iter_mut().enumerate() {
-            let (a, b) = (&a[i * src_stride..][..N], &b[i * pred_stride..][..N]);
-            for (slot, (&a, &b)) in row.iter_mut().zip(a.iter().zip(b)) {
-                *slot = i32::from(a) - i32::from(b);
-            }
-        }
-    } else {
-        let sample = |s: &[u16], at: usize| s.get(at).map_or(0, |&v| i32::from(v));
-        for (i, row) in d.iter_mut().enumerate() {
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot = sample(src, i * src_stride + j) - sample(pred, i * pred_stride + j);
-            }
-        }
-    }
-    let mut v = d.map(|row| V::simd_from(simd, row));
+    let sample = |s: &[u16], at: usize| s.get(at).map_or(0, |&v| i32::from(v));
+    core::array::from_fn(|i| {
+        V::simd_from(
+            simd,
+            core::array::from_fn(|j| {
+                sample(src, i * src_stride + j) - sample(pred, i * pred_stride + j)
+            }),
+        )
+    })
+}
+
+#[inline]
+fn hadamard_columns<S: Simd, V: SimdBase<S, Element = i32>, const N: usize>(v: &mut [V; N]) {
     let mut half = 1;
     while half < N {
         for base in (0..N).step_by(2 * half) {
@@ -675,7 +717,6 @@ fn column_hadamard<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, con
         }
         half *= 2;
     }
-    v
 }
 
 #[cfg(test)]

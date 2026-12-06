@@ -227,17 +227,18 @@ fn intra_leaves(
             }
             Ok(())
         }
-        (PartitionTree::Leaf(choice), _) if choice.inter.is_none() => {
-            let (w, h) = node.dimensions()?;
-            out.push((node.col4() * 4, node.row4() * 4, w, h));
-            Ok(())
-        }
         (PartitionTree::Region { .. }, _) => {
             let (w, h) = node.dimensions()?;
             out.push((node.col4() * 4, node.row4() * 4, w, h));
             Ok(())
         }
-        (PartitionTree::Leaf(_), _) => Ok(()),
+        (PartitionTree::Leaf(choice), _) => {
+            if choice.inter.is_none() {
+                let (w, h) = node.dimensions()?;
+                out.push((node.col4() * 4, node.row4() * 4, w, h));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1101,7 +1102,7 @@ impl IntraFrameCoder {
             &padded,
             (&self.preset, context),
             lambda,
-            open_loop.clone(),
+            open_loop,
         )
         .map_err(coding("motion search"))?;
         let inter_intrabc = core.inter.as_ref().and_then(|inter| inter.allow_intrabc);
@@ -1208,7 +1209,7 @@ impl IntraFrameCoder {
                         syntax,
                         coder,
                         (preset, lambda),
-                        (motion, &open_loop),
+                        (motion, motion.map_or(&[][..], MotionSearch::open_loop)),
                         (root, reference_intra.as_deref()),
                     )
                 })
@@ -1612,17 +1613,19 @@ pub(crate) fn codable_children(
     node: PartitionNode,
     partition: Partition,
 ) -> core::result::Result<bool, TileWriterError> {
-    let leaves = if partition == Partition::None {
-        vec![node]
-    } else {
-        syntax.children(node, partition)?
+    let codable = |child: PartitionNode| -> core::result::Result<bool, TileWriterError> {
+        if !syntax.in_frame(child) {
+            return Ok(true);
+        }
+        let leaf = syntax.leaf(child)?;
+        Ok(syntax.intra_allowed(&leaf) || syntax.inter_allowed(&leaf))
     };
-    for child in leaves {
-        if syntax.in_frame(child) {
-            let leaf = syntax.leaf(child)?;
-            if !syntax.intra_allowed(&leaf) && !syntax.inter_allowed(&leaf) {
-                return Ok(false);
-            }
+    if partition == Partition::None {
+        return codable(node);
+    }
+    for child in syntax.children(node, partition)? {
+        if !codable(child)? {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -1666,6 +1669,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) cancel: Option<&'a crate::cancel::CancelToken>,
     /// The decision trace of the superblock in search.
     pub(crate) trace: Option<crate::trace::SearchTrace>,
+    /// Per-superblock scratch buffers reused across [`two_pass_partition`] calls.
+    pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
 }
 
 impl<'a> SourceResidualCoder<'a> {
@@ -1706,6 +1711,7 @@ impl<'a> SourceResidualCoder<'a> {
             },
             cancel: None,
             trace: None,
+            trial_scratch: crate::mode_decision::TrialScratch::default(),
         }
     }
 }
@@ -1774,7 +1780,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let ranked;
         let order = if keep < count {
             ranked = self.model_order(syntax, tx, prediction, offered, keep)?;
-            ranked.as_slice()
+            &*ranked
         } else {
             offered
         };
@@ -1799,30 +1805,33 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 }
                 return Ok(decision);
             }
-            let mut trials = vec![decision];
+            let mut consider =
+                |coder: &mut Self, syntax: &mut IntraTileSyntax, decision: TransformDecision| {
+                    let coded = TransformBlock {
+                        ist: decision.ist,
+                        ..tx
+                    };
+                    let cost = coder.luma_cost(syntax, &coded, prediction, &decision.levels)?;
+                    #[cfg(test)]
+                    exact.extend(cost.map(|cost| (tx_type, cost)));
+                    if let Some(cost) = cost
+                        && best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost)
+                    {
+                        best = Some((cost, decision));
+                    }
+                    Ok::<_, TileWriterError>(())
+                };
+            consider(self, syntax, decision)?;
             if ist && ist_rd {
-                for ist in Self::ist_kernels(syntax, &tx, ist_sets)? {
-                    trials.push(self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?);
+                for &ist in &*Self::ist_kernels(syntax, &tx, ist_sets)? {
+                    let decision = self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?;
+                    consider(self, syntax, decision)?;
                 }
             } else if ist {
                 let ist = self.ist_choice(syntax, &tx, prediction, ist_sets)?;
                 if ist != Ist::OFF {
-                    let tx = TransformBlock { ist, ..tx };
-                    trials.push(self.code(syntax, &tx, prediction)?);
-                }
-            }
-            for decision in trials {
-                let coded = TransformBlock {
-                    ist: decision.ist,
-                    ..tx
-                };
-                let cost = self.luma_cost(syntax, &coded, prediction, &decision.levels)?;
-                #[cfg(test)]
-                exact.extend(cost.map(|cost| (tx_type, cost)));
-                if let Some(cost) = cost
-                    && best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost)
-                {
-                    best = Some((cost, decision));
+                    let decision = self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?;
+                    consider(self, syntax, decision)?;
                 }
             }
         }
@@ -1922,28 +1931,26 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let mut pair = core::mem::take(&mut self.pair);
         let rotated = self.rotated_pairs(syntax, [u, v], predictions, &mut scratch, &mut pair);
         (self.scratch, self.pair) = (scratch, pair);
-        let mut best: Option<(u128, [TransformDecision; 2])> = None;
+        let mut best_cost: Option<u128> = None;
+        let mut winner: Option<[TransformDecision; 2]> = None;
         let rotated = rotated?;
         #[cfg(test)]
-        let least_energy = rotated.first().map(|[_, _, cctx]| cctx[0] as u8);
-        for [u_levels, v_levels, cctx] in rotated {
-            let coded = TransformBlock {
-                cctx: cctx[0] as u8,
-                ..*u
-            };
+        let least_energy = rotated.first().map(|&(_, _, cctx)| cctx);
+        for (u_levels, v_levels, cctx) in rotated {
+            let coded = TransformBlock { cctx, ..*u };
             if !syntax.cctx_coded(&coded, eob(&coded, &u_levels)?) {
                 continue;
             }
-            if best.is_none() {
-                let plain_cost = self.pair_cost(
+            let current_best = match best_cost {
+                Some(cost) => cost,
+                None => *best_cost.insert(self.pair_cost(
                     syntax,
                     [u, v],
                     predictions,
                     [&plain[0].levels, &plain[1].levels],
                     None,
-                )?;
-                best = Some((plain_cost, plain.clone()));
-            }
+                )?),
+            };
             let cost = self.pair_cost(
                 syntax,
                 [&coded, v],
@@ -1951,44 +1958,41 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 [&u_levels, &v_levels],
                 Some(()),
             )?;
-            if best
-                .as_ref()
-                .is_some_and(|(best_cost, _)| cost < *best_cost)
-            {
-                best = Some((
-                    cost,
-                    [
-                        TransformDecision {
-                            cctx: coded.cctx,
-                            levels: u_levels,
-                            ..plain[0].clone()
-                        },
-                        TransformDecision {
-                            levels: v_levels,
-                            ..plain[1].clone()
-                        },
-                    ],
-                ));
+            if cost < current_best {
+                best_cost = Some(cost);
+                winner = Some([
+                    TransformDecision {
+                        cctx: coded.cctx,
+                        levels: u_levels,
+                        tx_type: plain[0].tx_type,
+                        ist: plain[0].ist,
+                    },
+                    TransformDecision {
+                        cctx: 0,
+                        levels: v_levels,
+                        tx_type: plain[1].tx_type,
+                        ist: plain[1].ist,
+                    },
+                ]);
             }
         }
         #[cfg(test)]
         if !self.trial
-            && best
+            && winner
                 .as_ref()
-                .is_some_and(|(_, [u, _])| u.cctx != 0 && Some(u.cctx) != least_energy)
+                .is_some_and(|[u, _]| u.cctx != 0 && Some(u.cctx) != least_energy)
         {
             CCTX_LATER_ROTATIONS.set(CCTX_LATER_ROTATIONS.get() + 1);
         }
-        Ok(best.map_or(plain, |(_, pair)| pair))
+        Ok(winner.unwrap_or(plain))
     }
 }
 
 impl SourceResidualCoder<'_> {
     /// The levels of `u` and `v` rotated by each of the preset's
     /// `cctx_candidates` CCTX rotations that leave V the least energy, with
-    /// their `cctx_type` (as `[u, v, [cctx]]`), least energy first. One
-    /// candidate is tried only when it leaves less than the smaller plain
-    /// plane.
+    /// their `cctx_type`, least energy first. One candidate is tried only when
+    /// it leaves less than the smaller plain plane.
     fn rotated_pairs(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -1996,7 +2000,7 @@ impl SourceResidualCoder<'_> {
         [u_prediction, v_prediction]: [&[u16]; 2],
         [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
         [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
-    ) -> core::result::Result<Vec<[Vec<i32>; 3]>, TileWriterError> {
+    ) -> core::result::Result<Vec<RotatedPair>, TileWriterError> {
         let (u_params, u_forward) =
             self.forward(u, syntax, false, u_prediction, residual, u_coeffs)?;
         let (v_params, v_forward) =
@@ -2006,19 +2010,13 @@ impl SourceResidualCoder<'_> {
             let (c, s) = (i128::from(c), i128::from(s));
             s * s * i128::from(uu) + c * c * i128::from(vv) - 2 * c * s * i128::from(uv)
         };
-        let mut ranked: Vec<(i128, usize)> = CCTX_MTX
-            .iter()
-            .map(|&rotation| energy(rotation))
-            .enumerate()
-            .map(|(index, e)| (e, index))
-            .collect();
+        let mut ranked = [(0i128, 0usize); CCTX_MTX.len()];
+        for (index, &rotation) in CCTX_MTX.iter().enumerate() {
+            ranked[index] = (energy(rotation), index);
+        }
         ranked.sort_unstable();
         let keep = usize::from(self.preset.cctx_candidates.max(1));
-        if keep == 1
-            && ranked
-                .first()
-                .is_none_or(|&(e, _)| e >= i128::from(uu.min(vv)) << 16)
-        {
+        if keep == 1 && ranked[0].0 >= i128::from(uu.min(vv)) << 16 {
             return Ok(Vec::new());
         }
         let plain_v = (keep > 1).then(|| {
@@ -2033,15 +2031,12 @@ impl SourceResidualCoder<'_> {
             }
             kernels().cctx_rotate(u_coeffs, v_coeffs, CCTX_MTX[index]);
             let cctx =
-                i32::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
-            let coded = TransformBlock {
-                cctx: cctx as u8,
-                ..*u
-            };
+                u8::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
+            let coded = TransformBlock { cctx, ..*u };
             let u_levels =
                 self.levels(syntax, &coded, (&u_params, &u_forward), u_coeffs, dequant)?;
             let v_levels = self.levels(syntax, v, (&v_params, &v_forward), v_coeffs, dequant)?;
-            out.push([u_levels, v_levels, vec![cctx]]);
+            out.push((u_levels, v_levels, cctx));
         }
         Ok(out)
     }
@@ -2056,20 +2051,32 @@ impl SourceResidualCoder<'_> {
         levels: [&[i32]; 2],
         cctx: Option<()>,
     ) -> core::result::Result<u128, TileWriterError> {
+        let u_eob = eob(u, levels[0])?;
         let distortion = if let Some(()) = cctx {
             let recon = syntax.cctx_reconstruction([u, v], predictions, levels)?;
             self.source.sse(u, &recon[0])? + self.source.sse(v, &recon[1])?
         } else {
+            let eobs = [u_eob, eob(v, levels[1])?];
             let mut distortion = 0;
             for (index, tx) in [u, v].into_iter().enumerate() {
-                let quant = (self.qindex, self.bit_depth);
-                let (prediction, levels) = (predictions[index], levels[index]);
-                tx_choice::reconstruct(syntax, prediction, tx, levels, quant, &mut self.recon)?;
-                distortion += self.source.sse(tx, &self.recon.recon)?;
+                let prediction = predictions[index];
+                if eobs[index] == 0 {
+                    distortion += self.source.sse(tx, prediction)?;
+                } else {
+                    let quant = (self.qindex, self.bit_depth);
+                    tx_choice::reconstruct(
+                        syntax,
+                        prediction,
+                        tx,
+                        levels[index],
+                        quant,
+                        &mut self.recon,
+                    )?;
+                    distortion += self.source.sse(tx, &self.recon.recon)?;
+                }
             }
             distortion
         };
-        let u_eob = eob(u, levels[0])?;
         let mut sink = RateSink::frozen();
         let rate = block_rate(syntax, &mut sink, u, levels[0], false)?;
         let rate = rate + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0)?;
@@ -2254,12 +2261,16 @@ impl SourceResidualCoder<'_> {
         prediction: &[u16],
         types: &[TxType],
         keep: usize,
-    ) -> core::result::Result<Vec<TxType>, TileWriterError> {
+    ) -> core::result::Result<splot_core::tile::InlineVec<TxType, 16>, TileWriterError> {
         let mut ranked = self.model_ranking(syntax, tx, prediction, types)?;
         let (best, rest) = ranked.split_at_mut(keep);
         best.sort_unstable_by_key(|&(_, index)| index);
         rest.sort_unstable_by_key(|&(_, index)| index);
-        Ok(ranked.iter().map(|&(_, index)| types[index]).collect())
+        let mut ordered = splot_core::tile::InlineVec::empty(TxType::DctDct);
+        for &(_, index) in &ranked {
+            ordered.push(types[index]);
+        }
+        Ok(ordered)
     }
 
     /// `(model cost, index)` of each of `types`, lowest cost first (ties in
@@ -2270,16 +2281,18 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         prediction: &[u16],
         types: &[TxType],
-    ) -> core::result::Result<Vec<(u128, usize)>, TileWriterError> {
+    ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
         let mut scratch = core::mem::take(&mut self.scratch);
-        let mut levels = Vec::new();
+        let mut levels = core::mem::take(&mut self.pair[0]);
         syntax.set_scalar_trial(true);
-        let mut ranked = Vec::with_capacity(types.len());
+        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
         let mut found = Ok(());
         for (index, &tx_type) in types.iter().enumerate() {
             let tx = TransformBlock { tx_type, ..*tx };
             match self.model_cost(syntax, &tx, prediction, &mut scratch, &mut levels) {
-                Ok(cost) => ranked.push((cost.unwrap_or(u128::MAX), index)),
+                Ok(cost) => {
+                    ranked.push((cost.unwrap_or(u128::MAX), index));
+                }
                 Err(error) => {
                     found = Err(error);
                     break;
@@ -2288,6 +2301,7 @@ impl SourceResidualCoder<'_> {
         }
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         self.scratch = scratch;
+        self.pair[0] = levels;
         found?;
         ranked.sort_unstable();
         Ok(ranked)
@@ -2341,8 +2355,8 @@ impl SourceResidualCoder<'_> {
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
         sets: u8,
-    ) -> core::result::Result<Vec<Ist>, TileWriterError> {
-        let mut out = Vec::new();
+    ) -> core::result::Result<splot_core::tile::InlineVec<Ist, 12>, TileWriterError> {
+        let mut out = splot_core::tile::InlineVec::empty(Ist::OFF);
         for set in 0..sets.min(syntax.ist_sets(tx)?) {
             for sec_tx_type in 1..=3 {
                 let ist = Ist { sec_tx_type, set };
@@ -2424,16 +2438,21 @@ impl SourceResidualCoder<'_> {
         {
             return Ok(None);
         }
-        tx_choice::reconstruct(
-            syntax,
-            prediction,
-            tx,
-            levels,
-            (self.qindex, self.bit_depth),
-            &mut self.recon,
-        )?;
+        let distortion = if eob == 0 {
+            self.source.sse(tx, prediction)?
+        } else {
+            tx_choice::reconstruct(
+                syntax,
+                prediction,
+                tx,
+                levels,
+                (self.qindex, self.bit_depth),
+                &mut self.recon,
+            )?;
+            self.source.sse(tx, &self.recon.recon)?
+        };
         let cost = RdCost {
-            distortion: self.source.sse(tx, &self.recon.recon)?,
+            distortion,
             rate: block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?,
         };
         Ok(Some(cost.cost(self.lambda)))
@@ -2459,6 +2478,9 @@ fn hide<R: CoeffRates>(
     let moves = parity_moves(block, coeffs, rates, lambda_q8, levels).map_err(kernel)?;
     hide_parity(holds, moves, (levels, dequant))
 }
+
+/// Rotated U/V levels with their `cctx_type`.
+type RotatedPair = (Vec<i32>, Vec<i32>, u8);
 
 fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
     [PlaneId::Y, PlaneId::U, PlaneId::V]

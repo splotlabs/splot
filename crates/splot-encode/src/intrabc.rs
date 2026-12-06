@@ -5,8 +5,6 @@
 //! source finds earlier copies of a leaf, and a +-4 sample search refines
 //! the closest one.
 
-use std::collections::HashMap;
-
 use splot_decode::encoder_syntax::{
     EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock, MotionVector,
 };
@@ -45,14 +43,13 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-/// The 8x8 block hashes of one luma plane and the positions of each hash.
+/// The 8x8 block hashes of one luma plane, linked to earlier equal-hash positions.
 pub(crate) struct BvSearch {
-    /// Positions per row of `hashes`: `width - 7`.
+    /// Positions per row of `prev`: `width - 7`.
     columns: usize,
     rows: usize,
-    hashes: Vec<u32>,
-    /// Raster positions (`y * columns + x`) of each hash, ascending.
-    table: HashMap<u32, Vec<u32>>,
+    /// Previous earlier raster position with the same 8x8 hash, or `u32::MAX`.
+    prev: Vec<u32>,
 }
 
 impl BvSearch {
@@ -72,15 +69,32 @@ impl BvSearch {
             let run = |j: usize| &row_hashes[(y + j) * columns..(y + j + 1) * columns];
             kernels().column_hashes(core::array::from_fn(run), out);
         }
-        let mut table: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (at, &hash) in hashes.iter().enumerate() {
-            table.entry(hash).or_default().push(at as u32);
+        let mut prev = vec![u32::MAX; hashes.len()];
+        if !hashes.is_empty() {
+            let cap = hashes.len().saturating_mul(2).next_power_of_two().max(8);
+            let mask = cap - 1;
+            let mut heads = vec![(0u32, u32::MAX); cap];
+            for (at, &hash) in hashes.iter().enumerate() {
+                let mut slot = (hash.wrapping_mul(0x9E37_79B1) as usize) & mask;
+                loop {
+                    let (key, last) = heads[slot];
+                    if last == u32::MAX {
+                        heads[slot] = (hash, at as u32);
+                        break;
+                    }
+                    if key == hash {
+                        prev[at] = last;
+                        heads[slot].1 = at as u32;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
         }
         Self {
             columns,
             rows,
-            hashes,
-            table,
+            prev,
         }
     }
 
@@ -112,12 +126,15 @@ impl BvSearch {
             return None;
         }
         let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), &valid, (dy, dx));
-        let here = (ay * self.columns + ax) as u32;
-        let positions = self.table.get(self.hashes.get(here as usize)?)?;
-        let earlier = positions.partition_point(|&at| at < here);
+        let here = ay * self.columns + ax;
+        let mut cur = *self.prev.get(here)?;
         let mut best: Option<([i32; 2], u64)> = None;
         let mut priced = 0;
-        for &at in positions[..earlier].iter().rev().take(MAX_SCAN) {
+        let mut scanned = 0;
+        while cur != u32::MAX && scanned < MAX_SCAN {
+            let at = cur;
+            cur = self.prev[at as usize];
+            scanned += 1;
             let (sy, sx) = (
                 (at as usize / self.columns) as i64,
                 (at as usize % self.columns) as i64,
@@ -227,14 +244,14 @@ fn refine_quarter(
     rect: (usize, usize, usize, usize),
     valid: impl Fn([i32; 2]) -> bool,
     mut best: ([i32; 2], u64),
+    predicted: &mut Vec<u16>,
 ) -> ([i32; 2], u64) {
-    let mut predicted = Vec::new();
     for step in SUBPEL_STEPS {
         let center = best.0;
         for [dy, dx] in NEIGHBOURS {
             let mv = [center[0] + dy * step, center[1] + dx * step];
             if valid(mv)
-                && let Some(sse) = subpel_sse(plane, rect, mv, &mut predicted)
+                && let Some(sse) = subpel_sse(plane, rect, mv, predicted)
                 && sse < best.1
             {
                 best = (mv, sse);
@@ -345,13 +362,14 @@ fn intrabc_choices_drl(
     vectors: &IntrabcVectors,
     (small, subpel, morph): (bool, bool, bool),
     lambda: Lambda,
-) -> Result<Vec<LeafChoice>> {
+    (predicted, out): (&mut Vec<u16>, &mut Vec<LeafChoice>),
+) -> Result<()> {
     let Some(search) = coder.intrabc else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let (w, h) = leaf.dimensions()?;
     if !small && (w < SIDE || h < SIDE) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let (luma, stride, _, height) = coder.source.luma();
     let plane = (luma, stride, height, coder.bit_depth);
@@ -361,7 +379,7 @@ fn intrabc_choices_drl(
     let mut hash_cand: Option<(MotionVector, usize)> = None;
     if let Some(mut best) = search.search((luma, stride), rect, valid, small) {
         if subpel && best.1 != 0 {
-            best = refine_quarter(plane, rect, valid, best);
+            best = refine_quarter(plane, rect, valid, best, predicted);
         }
         let ([row, col], _) = best;
         #[cfg(test)]
@@ -371,7 +389,6 @@ fn intrabc_choices_drl(
             hash_cand = Some((bv, drl));
         }
     }
-    let mut predicted = Vec::new();
     let mut best_ref: Option<(u128, MotionVector, usize)> = None;
     for (idx, &bv) in refs.iter().enumerate() {
         if !vectors.valid(bv)
@@ -389,7 +406,7 @@ fn intrabc_choices_drl(
             )
             .map(|(_, sse)| sse)
         } else {
-            subpel_sse(plane, rect, [bv.row, bv.col], &mut predicted)
+            subpel_sse(plane, rect, [bv.row, bv.col], predicted)
         };
         let Some(sse) = sse else {
             continue;
@@ -406,20 +423,19 @@ fn intrabc_choices_drl(
             best_ref = Some((j, bv, drl));
         }
     }
-    let mut out = Vec::new();
     if let Some(cand) = hash_cand {
-        push_intrabc_candidate(syntax, vectors, cand, morph, &mut out);
+        push_intrabc_candidate(syntax, vectors, cand, morph, out);
     }
     if let Some((_, bv, drl)) = best_ref {
-        push_intrabc_candidate(syntax, vectors, (bv, drl), morph, &mut out);
+        push_intrabc_candidate(syntax, vectors, (bv, drl), morph, out);
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The IntraBC candidates of `leaf` in a frame whose block hashes `coder`
-/// holds: the [`BvSearch::search`] copy of its luma source among the
-/// vectors the leaf may code (a leaf under 8 samples on a side only with
-/// `small`), refined to quarter samples with `subpel` ([`refine_quarter`]),
+/// Appends the IntraBC candidates of `leaf` in a frame whose block hashes
+/// `coder` holds into `out`: the [`BvSearch::search`] copy of its luma source
+/// among the vectors the leaf may code (a leaf under 8 samples on a side only
+/// with `small`), refined to quarter samples with `subpel` ([`refine_quarter`]),
 /// with the `RefMvIdx` whose reference vector it equals or is closest to
 /// (when `drl_bits == 0`) or minimizes the coded DRL plus BVD rate (when
 /// `drl_bits > 0`, also seeding valid reference vectors as zero-BVD
@@ -431,12 +447,14 @@ pub(crate) fn intrabc_choices(
     leaf: &LeafBlock,
     (small, subpel, morph, drl_bits): (bool, bool, bool, u8),
     lambda: Lambda,
-) -> Result<Vec<LeafChoice>> {
+    predicted: &mut Vec<u16>,
+    out: &mut Vec<LeafChoice>,
+) -> Result<()> {
     let Some(search) = coder.intrabc else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let Some(vectors) = syntax.intrabc_vectors(leaf) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if drl_bits > 0 {
         return intrabc_choices_drl(
@@ -446,6 +464,7 @@ pub(crate) fn intrabc_choices(
             &vectors,
             (small, subpel, morph),
             lambda,
+            (predicted, out),
         );
     }
     let (w, h) = leaf.dimensions()?;
@@ -453,11 +472,11 @@ pub(crate) fn intrabc_choices(
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
     let Some(mut best) = search.search((luma, stride), rect, valid, small) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if subpel && best.1 != 0 {
         let plane = (luma, stride, height, coder.bit_depth);
-        best = refine_quarter(plane, rect, valid, best);
+        best = refine_quarter(plane, rect, valid, best, predicted);
     }
     let ([row, col], _) = best;
     #[cfg(test)]
@@ -469,9 +488,8 @@ pub(crate) fn intrabc_choices(
     let drl = (0..refs.len())
         .min_by_key(|&i| distance(&refs[i]))
         .unwrap_or(0);
-    let mut out = Vec::new();
-    push_intrabc_candidate(syntax, &vectors, (bv, drl), morph, &mut out);
-    Ok(out)
+    push_intrabc_candidate(syntax, &vectors, (bv, drl), morph, out);
+    Ok(())
 }
 
 #[cfg(test)]

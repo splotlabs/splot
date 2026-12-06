@@ -233,15 +233,8 @@ impl ForwardTransform2d {
             << (u32::from(self.pair_width) + u32::from(self.pair_height))
     }
 
-    /// Validates the buffers and returns the transform input: `residual`, or
-    /// its `pair_sum` in `scratch` (filled only then) when a side is 64.
-    fn input<'a>(
-        &self,
-        residual: &'a [i32],
-        coeffs: &[i32],
-        scratch: &'a mut Option<[i32; MAX_DIM * MAX_DIM]>,
-        pair_sum: fn(&Self, &[i32], &mut [i32]),
-    ) -> Result<&'a [i32], KernelError> {
+    /// Validates the buffer lengths against this transform's shape.
+    fn check_buffers(&self, residual: &[i32], coeffs: &[i32]) -> Result<(), KernelError> {
         let (w, h) = (self.coeff_width(), self.coeff_height());
         if residual.len() != self.residual_len() {
             return Err(KernelError::BufferLength {
@@ -257,10 +250,25 @@ impl ForwardTransform2d {
                 actual: coeffs.len(),
             });
         }
+        Ok(())
+    }
+
+    /// Validates the buffers and returns the transform input: `residual`, or
+    /// its `pair_sum` in `scratch` (filled only then) when a side is 64.
+    #[cfg(test)]
+    fn input<'a>(
+        &self,
+        residual: &'a [i32],
+        coeffs: &[i32],
+        scratch: &'a mut Option<[i32; MAX_DIM * MAX_DIM]>,
+        pair_sum: fn(&Self, &[i32], &mut [i32]),
+    ) -> Result<&'a [i32], KernelError> {
+        self.check_buffers(residual, coeffs)?;
         if !self.pair_width && !self.pair_height {
             return Ok(residual);
         }
-        let out = &mut scratch.insert([0; MAX_DIM * MAX_DIM])[..w * h];
+        let out =
+            &mut scratch.insert([0; MAX_DIM * MAX_DIM])[..self.coeff_width() * self.coeff_height()];
         pair_sum(self, residual, out);
         Ok(out)
     }
@@ -403,15 +411,34 @@ pub(super) fn forward_scalar(
     Ok(())
 }
 
+std::thread_local! {
+    /// Pair-sum scratch buffer for 64-sided forward transforms, kept off the
+    /// stack of common 4x4..32x32 calls.
+    static PAIR_SCRATCH: core::cell::Cell<Vec<i32>> = const { core::cell::Cell::new(Vec::new()) };
+}
+
 pub(super) fn forward_simd(
     tx: &ForwardTransform2d,
     residual: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
-    let mut scratch = None;
-    let input = tx.input(residual, coeffs, &mut scratch, pair_sum_simd)?;
-    dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, input, coeffs));
+    tx.check_buffers(residual, coeffs)?;
+    if tx.pair_width || tx.pair_height {
+        forward_paired_simd(tx, residual, coeffs);
+    } else {
+        dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, residual, coeffs));
+    }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [i32]) {
+    let mut scratch = PAIR_SCRATCH.take();
+    scratch.resize(tx.coeff_width() * tx.coeff_height(), 0);
+    pair_sum_simd(tx, residual, &mut scratch);
+    dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, &scratch, coeffs));
+    PAIR_SCRATCH.set(scratch);
 }
 
 #[inline]

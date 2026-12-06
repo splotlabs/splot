@@ -77,6 +77,7 @@ pub(crate) fn estimate(
 ) -> Option<[i32; 6]> {
     let scale = (block / crate::lookahead::BLOCK) as i32;
     let mut pairs = Vec::new();
+    let mut predicted = vec![0u16; block * block];
     for row in 0..rows {
         for col in 0..cols {
             let index = row * cols + col;
@@ -88,7 +89,9 @@ pub(crate) fn estimate(
             }
             let (x, y) = (col * block, row * block);
             let start = (found.mv.0 * scale * 8, found.mv.1 * scale * 8);
-            if let Some((dx, dy)) = refine_vector(frames, (x, y, block), start, scale * 8) {
+            if let Some((dx, dy)) =
+                refine_vector(frames, (x, y, block), start, scale * 8, &mut predicted)
+            {
                 let (cx, cy) = (x as f64 + block as f64 / 2.0, y as f64 + block as f64 / 2.0);
                 pairs.push([cx, cy, cx + f64::from(dx) / 8.0, cy + f64::from(dy) / 8.0]);
             }
@@ -141,15 +144,12 @@ fn refine_vector(
     (x, y, side): (usize, usize, usize),
     start: (i32, i32),
     range: i32,
+    predicted: &mut [u16],
 ) -> Option<(i32, i32)> {
     if x + side > frames.width || y + side > frames.height {
         return None;
     }
-    let mut predicted = vec![0; side * side];
-    let mut best = (
-        block_sad(frames, (x, y, side), start, &mut predicted)?,
-        start,
-    );
+    let mut best = (block_sad(frames, (x, y, side), start, predicted)?, start);
     let mut step = range.max(8);
     while step >= 2 {
         let mut moved = true;
@@ -170,7 +170,7 @@ fn refine_vector(
                 if (mv.0 - start.0).abs() > range + 8 || (mv.1 - start.1).abs() > range + 8 {
                     continue;
                 }
-                if let Some(sad) = block_sad(frames, (x, y, side), mv, &mut predicted)
+                if let Some(sad) = block_sad(frames, (x, y, side), mv, predicted)
                     && sad < best.0
                 {
                     (best, moved) = ((sad, mv), true);
