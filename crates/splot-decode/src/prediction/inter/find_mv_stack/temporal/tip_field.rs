@@ -109,19 +109,31 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                 for y in 0..rows {
                     let start = (block_y + y * STEP) * width8 + block_x;
                     let cells = field.cells[start..start + unit_cols].iter().step_by(STEP);
-                    let mut lanes = [[0; MAX_TIP_UNIT8]; 4];
-                    for (lane, cell) in cells.enumerate() {
+                    let mut lanes = [[[0i32; 8]; C]; 4];
+                    let [v_lanes, r_lanes, c_lanes, d_lanes] = &mut lanes;
+                    for ((((cell, v), r), c), d) in cells
+                        .zip(v_lanes.as_flattened_mut())
+                        .zip(r_lanes.as_flattened_mut())
+                        .zip(c_lanes.as_flattened_mut())
+                        .zip(d_lanes.as_flattened_mut())
+                    {
                         let denominator = cell.ref_offset().clamp(0, MAX_FRAME_DISTANCE) as usize;
-                        lanes[0][lane] = i32::from(cell.valid);
-                        lanes[1][lane] = i32::from(cell.mv[0]);
-                        lanes[2][lane] = i32::from(cell.mv[1]);
-                        lanes[3][lane] = DIV_MULT[denominator];
+                        *v = i32::from(cell.valid);
+                        *r = i32::from(cell.mv[0]);
+                        *c = i32::from(cell.mv[1]);
+                        *d = DIV_MULT[denominator];
                     }
+                    let load_lanes = |src: &[[i32; 8]; C]| -> TipRow<S, C> {
+                        splot_core::simd::lanes_from_fn(
+                            #[inline(always)]
+                            |chunk| i32x8::from_slice(simd, &src[chunk]),
+                        )
+                    };
                     let [valid, mv_row, mv_col, divisor] = [
-                        load(&lanes[0], 0),
-                        load(&lanes[1], 0),
-                        load(&lanes[2], 0),
-                        load(&lanes[3], 0),
+                        load_lanes(&lanes[0]),
+                        load_lanes(&lanes[1]),
+                        load_lanes(&lanes[2]),
+                        load_lanes(&lanes[3]),
                     ];
                     for (count, chunk) in counts.iter_mut().zip(valid) {
                         *count += chunk;
@@ -213,8 +225,10 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                         ]
                     };
                     let unpack = |row: TipRow<S, C>| {
-                        let mut lanes = [0; MAX_TIP_UNIT8];
-                        store(&mut lanes, 0, row);
+                        let mut lanes = [[0i32; 8]; C];
+                        for (slot, value) in lanes.iter_mut().zip(row) {
+                            value.store_array(slot);
+                        }
                         lanes
                     };
                     let [valid, mv_row, mv_col] =
@@ -222,12 +236,18 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
                     if STEP > 1 {
                         cells.fill(ProjectedTemporalMotionCell::default());
                     }
-                    for (lane, cell) in cells.iter_mut().step_by(STEP).enumerate() {
-                        let valid = valid[lane] != 0;
+                    for (((cell, &v), &r), &c) in cells
+                        .iter_mut()
+                        .step_by(STEP)
+                        .zip(valid.as_flattened())
+                        .zip(mv_row.as_flattened())
+                        .zip(mv_col.as_flattened())
+                    {
+                        let valid = v != 0;
                         *cell = ProjectedTemporalMotionCell {
                             valid,
                             ref_offset: if valid || !fill_holes { offset } else { 0 },
-                            mv: [mv_row[lane] as i16, mv_col[lane] as i16],
+                            mv: [r as i16, c as i16],
                         };
                     }
                 }

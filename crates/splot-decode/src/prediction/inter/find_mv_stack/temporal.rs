@@ -1933,7 +1933,7 @@ struct TemporalProjectionSource {
     /// One entry per reference slot and a last one for a restricted
     /// reference ([`RESTRICTED_TEMPORAL_REF`]); a stored index past them reads
     /// an empty entry from the lane tables. The table sits inline.
-    targets: [ProjectionTarget; MAX_SORTED_REFS + 1],
+    targets: [ProjectionTarget; 16],
 }
 
 impl TemporalProjectionSource {
@@ -1961,7 +1961,7 @@ impl TemporalProjectionSource {
         } else {
             source_to_current
         };
-        let mut targets = [ProjectionTarget::default(); MAX_SORTED_REFS + 1];
+        let mut targets = [ProjectionTarget::default(); 16];
         let slots = targets.iter_mut().take(MAX_SORTED_REFS);
         for (target, &hint) in slots.zip(source.ref_order_hints.iter()) {
             let Some(hint) = hint else {

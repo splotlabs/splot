@@ -397,15 +397,6 @@ impl<'a> ChunkWalk<'a> {
         ints.get(lane..)?.first_chunk().map(LaneInts)
     }
 
-    fn target<'t>(
-        &self,
-        targets: &'t [ProjectionTarget],
-        lane: usize,
-    ) -> Option<&'t ProjectionTarget> {
-        let reference = self.lanes.refs.as_flattened().get(lane)?;
-        targets.get(usize::from(*reference))
-    }
-
     /// The walk with trajectories: every intersecting lane runs the § 7.9.8
     /// intersection check, then every projecting lane observes and writes.
     #[inline(never)]
@@ -419,38 +410,41 @@ impl<'a> ChunkWalk<'a> {
         let scanned_slot = trajectories.row_slot(source, self.y8, self.x_base);
         let mut walk = self.walk;
         while walk != 0 {
-            let lane = walk.trailing_zeros() as usize;
+            let lane = walk.trailing_zeros() as usize & (CHUNK - 1);
             walk &= walk - 1;
-            let (Some(target), Some(ints)) =
-                (self.target(&prepared.targets, lane), self.ints(lane))
-            else {
+            let Some(ints) = self.ints(lane) else {
                 continue;
             };
+            let reference = usize::from(self.lanes.refs.as_flattened()[lane]);
+            debug_assert!(reference < prepared.targets.len());
+            let target = &prepared.targets[reference & 15];
             let bits = self.lanes.bits.as_flattened()[lane];
-            let source_slot = scanned_slot + lane * self.step;
             let mv = ints.mv();
-            let end_slot = match target.end_ref {
-                Some(end) if bits & INTERSECT != 0 => {
+            if EXTEND
+                && bits & INTERSECT != 0
+                && let Some(end) = target.end_ref
+            {
+                let source_slot = scanned_slot + lane * self.step;
+                trajectories.extend_trajectories(source, end, source_slot, None, mv);
+                if bits & REVERSE != 0 {
                     let end_slot = trajectories.slot(end, ints.cell(END_CELL));
-                    if EXTEND {
-                        trajectories.extend_trajectories(source, end, source_slot, None, mv);
-                    }
-                    if EXTEND && bits & REVERSE != 0 {
-                        let back = MotionVector {
-                            row: -mv.row,
-                            col: -mv.col,
-                        };
-                        let x8 = self.x_base + lane * self.step;
-                        trajectories.extend_trajectories(end, source, end_slot, Some(x8), back);
-                    }
-                    (bits & END_WRITE != 0).then_some(end_slot)
+                    let back = MotionVector {
+                        row: -mv.row,
+                        col: -mv.col,
+                    };
+                    let x8 = self.x_base + lane * self.step;
+                    trajectories.extend_trajectories(end, source, end_slot, Some(x8), back);
                 }
-                _ => None,
-            };
-            if bits & PROJECT != 0
+            }
+            if (!EXTEND || bits & PROJECT != 0)
                 && write_projection(output, target, mv, ints.cell(OUTPUT_CELL))
                 && bits & OBSERVE != 0
             {
+                let source_slot = scanned_slot + lane * self.step;
+                let end_slot = target
+                    .end_ref
+                    .filter(|_| bits & (INTERSECT | END_WRITE) == (INTERSECT | END_WRITE))
+                    .map(|end| trajectories.slot(end, ints.cell(END_CELL)));
                 let (row, col) = ints.pair(PROJECTED);
                 let (y8, x8) = ints.pair(POSITION);
                 trajectories.observe_projection_at(
@@ -475,13 +469,15 @@ impl<'a> ChunkWalk<'a> {
     fn project(&self, prepared: &TemporalProjectionSource, output: &mut ProjectedFieldBand<'_>) {
         let mut walk = self.walk;
         while walk != 0 {
-            let lane = walk.trailing_zeros() as usize;
+            let lane = walk.trailing_zeros() as usize & (CHUNK - 1);
             walk &= walk - 1;
-            if let (Some(target), Some(ints)) =
-                (self.target(&prepared.targets, lane), self.ints(lane))
-            {
-                write_projection(output, target, ints.mv(), ints.cell(OUTPUT_CELL));
-            }
+            let Some(ints) = self.ints(lane) else {
+                continue;
+            };
+            let reference = usize::from(self.lanes.refs.as_flattened()[lane]);
+            debug_assert!(reference < prepared.targets.len());
+            let target = &prepared.targets[reference & 15];
+            write_projection(output, target, ints.mv(), ints.cell(OUTPUT_CELL));
         }
     }
 }
