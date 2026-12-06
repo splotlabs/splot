@@ -1576,7 +1576,7 @@ impl TemporalMvContext {
         probe: RelativeProbe,
         cell: &NeighbourCell,
     ) -> Option<[MotionVector; 2]> {
-        if cell.flags.ref_frame0() != TIP_REF_FRAME || cell.flags.ref_frame1().is_some() {
+        if cell.flags.ref_frame0() != TIP_REF_FRAME || cell.flags.has_ref_frame1() {
             return None;
         }
         let (row, col, _) = probe.adjusted_target(block);

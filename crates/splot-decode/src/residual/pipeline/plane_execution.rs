@@ -161,16 +161,21 @@ impl ResidualPlaneArena {
             frame,
         } = self;
         let frame = *frame;
+        let chroma_angle_delta = i32::from(inherited_chroma_angle_delta(
+            uv_mode,
+            luma_transform_type_context.y_mode(),
+            luma_transform_type_context.angle_delta_y(),
+        ));
         let mut parse = |mut plane: ResidualPlanePlan| -> Result<(), ResidualParseError> {
-            let eob_u_nonzero = plane.plane_id == PlaneId::V && u_nonzero;
-            let (role, pass_eob_u_nonzero) =
-                if chroma_pair::can_hold_for_cctx_pair(&plane, segment_lossless) {
-                    (CctxRole::HoldU, false)
-                } else if plane.plane_id == PlaneId::V && !plane.defer_reconstruction && pending_u {
-                    (CctxRole::PairV, eob_u_nonzero)
-                } else {
-                    (CctxRole::None, eob_u_nonzero)
-                };
+            let (role, pass_eob_u_nonzero) = if plane.plane_id == PlaneId::Y {
+                (CctxRole::None, false)
+            } else if chroma_pair::can_hold_for_cctx_pair(&plane, segment_lossless) {
+                (CctxRole::HoldU, false)
+            } else if plane.plane_id == PlaneId::V && !plane.defer_reconstruction && pending_u {
+                (CctxRole::PairV, u_nonzero)
+            } else {
+                (CctxRole::None, plane.plane_id == PlaneId::V && u_nonzero)
+            };
             let plane_palette_map = (plane.plane_id == PlaneId::Y)
                 .then_some(luma_palette_map)
                 .flatten();
@@ -180,6 +185,7 @@ impl ResidualPlaneArena {
                 symbols,
                 coeff_ctx,
                 uv_mode,
+                chroma_angle_delta,
                 luma_transform_type_context,
                 luma_tx_partition_context,
                 plane_palette_map,
@@ -200,11 +206,9 @@ impl ResidualPlaneArena {
             if plane.plane_id == PlaneId::U && role != CctxRole::PairV {
                 u_nonzero = parsed.u_nonzero(units);
             }
-            match role {
-                CctxRole::HoldU => pending_u = true,
-                CctxRole::PairV => pending_u = false,
-                CctxRole::None => {}
-            }
+            pending_u = ((u8::from(pending_u) & u8::from(role == CctxRole::None))
+                | u8::from(role == CctxRole::HoldU))
+                != 0;
             planes.push(parsed);
             Ok(())
         };
@@ -230,6 +234,7 @@ impl ResidualPlanePlan {
         symbols: &mut SymbolDecoder<'_>,
         coeff_ctx: &mut TileCoeffContextState,
         uv_mode: usize,
+        chroma_angle_delta: i32,
         luma_transform_type_context: LumaTransformTypeContext,
         luma_tx_partition_context: Option<LumaTransformPartitionContext>,
         palette_color_map: Option<NonZeroU32>,
@@ -249,8 +254,11 @@ impl ResidualPlanePlan {
             self.plane_id,
             luma_transform_type_context,
         );
-        let angle_delta_uv =
-            chroma_angle_delta_uv(self.plane_id, uv_mode, luma_transform_type_context);
+        let angle_delta_uv = if self.plane_id == PlaneId::Y {
+            0
+        } else {
+            chroma_angle_delta
+        };
         let coeff_block = PlaneCoeffBlock {
             plane: self.plane_id.index(),
             tx_size: usize::from(self.tx_size),
@@ -882,6 +890,7 @@ fn reconstruct_deferred_planes<T: ReconSample>(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn chroma_angle_delta_uv(
     plane_id: PlaneId,
     uv_mode: usize,

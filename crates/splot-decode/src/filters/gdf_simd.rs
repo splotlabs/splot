@@ -668,6 +668,7 @@ impl GdfSample for u16 {
         lanes.bitcast::<u16x16<S>>().store_slice(samples);
     }
 
+    #[inline]
     fn add_residuals<S: Simd>(simd: S, residuals: &[i8], output: &mut [Self], block: &GdfBlock) {
         splot_core::in_scope!(simd, {
             let (residuals, _) = residuals.as_chunks::<16>();
@@ -695,6 +696,7 @@ impl GdfSample for u8 {
         simd.narrow_u16x8(low, high).store_slice(samples);
     }
 
+    #[inline]
     fn add_residuals<S: Simd>(simd: S, residuals: &[i8], output: &mut [Self], _block: &GdfBlock) {
         splot_core::in_scope!(simd, {
             let (residual_pairs, residuals) = residuals.as_chunks::<32>();

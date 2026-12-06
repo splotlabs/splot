@@ -43,21 +43,18 @@ impl NeighbourFlags {
     const TIP_SIZE_16X16: u8 = 1 << 7;
     const NO_REF: u8 = i8::MIN as u8;
 
-    const fn flag(enabled: bool, mask: u8) -> u8 {
-        if enabled { mask } else { 0 }
-    }
-
     #[inline]
     fn from_syntax(syntax: NeighbourFlagSyntax) -> Self {
+        let flags = u8::from(syntax.is_inter)
+            | (u8::from(syntax.newmv[0]) << 1)
+            | (u8::from(syntax.newmv[1]) << 2)
+            | (u8::from(syntax.skip_mode) << 3)
+            | (u8::from(syntax.skip) << 4)
+            | (u8::from(syntax.use_amvd) << 5)
+            | (u8::from(syntax.masked_compound) << 6)
+            | (u8::from(syntax.tip_size_16x16) << 7);
         Self(u64::from_le_bytes([
-            Self::flag(syntax.is_inter, Self::IS_INTER)
-                | Self::flag(syntax.newmv[0], Self::NEWMV_LIST0)
-                | Self::flag(syntax.newmv[1], Self::NEWMV_LIST1)
-                | Self::flag(syntax.skip_mode, Self::SKIP_MODE)
-                | Self::flag(syntax.skip, Self::SKIP)
-                | Self::flag(syntax.use_amvd, Self::USE_AMVD)
-                | Self::flag(syntax.masked_compound, Self::MASKED_COMPOUND)
-                | Self::flag(syntax.tip_size_16x16, Self::TIP_SIZE_16X16),
+            flags,
             syntax.ref_frame0 as u8,
             syntax
                 .ref_frame1
@@ -119,6 +116,10 @@ impl NeighbourFlags {
             Self::NO_REF => None,
             ref_frame => Some(ref_frame as i8),
         }
+    }
+
+    pub(super) const fn has_ref_frame1(self) -> bool {
+        self.byte(2) != Self::NO_REF
     }
 
     pub(super) const fn list_ref_frame(self, list: usize) -> i8 {

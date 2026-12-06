@@ -288,6 +288,7 @@ impl ResidualReconstructionPlan {
 }
 
 impl ResidualPlanePlan {
+    #[inline]
     pub(super) fn lossless_transform_unit_tx_size(
         &self,
         segment_lossless: Option<bool>,

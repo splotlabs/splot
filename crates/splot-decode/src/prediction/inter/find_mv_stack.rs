@@ -225,8 +225,11 @@ fn matches_block_ref(cell: NeighbourFlags, block: &MvBlockContext) -> bool {
     neighbour_matches_ref(cell, block.ref_frame0)
 }
 
+#[inline]
 fn neighbour_matches_ref(cell: NeighbourFlags, ref_frame: i8) -> bool {
-    cell.is_inter() && (cell.ref_frame0() == ref_frame || cell.ref_frame1() == Some(ref_frame))
+    let matches_ref1 =
+        u8::from(ref_frame != i8::MIN) & u8::from(cell.list_ref_frame(1) == ref_frame);
+    (u8::from(cell.is_inter()) & (u8::from(cell.ref_frame0() == ref_frame) | matches_ref1)) != 0
 }
 
 fn mode_ctx_match_newmv(
@@ -241,18 +244,21 @@ fn mode_ctx_match_newmv(
         if cell.ref_frame0() == block.ref_frame0 {
             return Some(cell.newmv_for_list0());
         }
-        if cell.ref_frame1() == Some(block.ref_frame0) {
+        if block.ref_frame0 != i8::MIN && cell.list_ref_frame(1) == block.ref_frame0 {
             return Some(cell.newmv_for_list1());
         }
         return None;
     };
     if cell.ref_frame0() == TIP_REF_FRAME
-        && cell.ref_frame1().is_none()
+        && !cell.has_ref_frame1()
         && tip_ref_pair == Some((block.ref_frame0, block_ref1))
     {
         return Some(cell.newmv_for_list0());
     }
-    if cell.ref_frame0() == block.ref_frame0 && cell.ref_frame1() == Some(block_ref1) {
+    if block_ref1 != i8::MIN
+        && cell.ref_frame0() == block.ref_frame0
+        && cell.list_ref_frame(1) == block_ref1
+    {
         return Some(cell.newmv_for_list0() || cell.newmv_for_list1());
     }
     None
@@ -408,7 +414,7 @@ impl BlockNeighbourContext {
             if !cell.is_inter() {
                 continue;
             }
-            for ref_frame in [cell.ref_frame0(), cell.ref_frame1().unwrap_or(-1)] {
+            for ref_frame in [cell.ref_frame0(), cell.list_ref_frame(1)] {
                 if (ref_frame as u8 as usize) < Self::MAX_NEIGHBOUR_REFS {
                     ref_counts += 1 << (4 * ref_frame as u8);
                 }
@@ -455,7 +461,7 @@ impl BlockNeighbourContext {
             0 => 1,
             1 => {
                 let neighbour = self.cells[0];
-                if neighbour.ref_frame1().is_some() {
+                if neighbour.has_ref_frame1() {
                     3
                 } else {
                     usize::from(is_backward(neighbour))
@@ -464,7 +470,7 @@ impl BlockNeighbourContext {
             _ => {
                 let first = self.cells[0];
                 let second = self.cells[1];
-                match (first.ref_frame1().is_some(), second.ref_frame1().is_some()) {
+                match (first.has_ref_frame1(), second.has_ref_frame1()) {
                     (false, false) => usize::from(is_backward(first) ^ is_backward(second)),
                     (false, true) => 2 + usize::from(is_backward(first) || !first.is_inter()),
                     (true, false) => 2 + usize::from(is_backward(second) || !second.is_inter()),
@@ -496,7 +502,7 @@ impl BlockNeighbourContext {
         if !cell.is_inter() {
             return 0;
         }
-        if cell.ref_frame1().is_some() {
+        if cell.has_ref_frame1() {
             usize::from(cell.masked_compound())
         } else if Some(cell.ref_frame0()) == furthest_future_ref {
             2
