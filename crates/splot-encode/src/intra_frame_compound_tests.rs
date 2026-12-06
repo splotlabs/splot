@@ -542,6 +542,59 @@ fn compound_modes_stream(
     )
 }
 
+/// A frame whose luma and chroma average two 1-sample-shifted copies of the
+/// panning texture, simulating motion blur that same-reference `NEW_NEWMV`
+/// predicts directly from a single reference.
+fn blurred_panning_frame(config: &Config, index: u32) -> SourceFrame {
+    let max = u32::from(config.bit_depth.max_sample());
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let Some(&size) = sizes.get(plane) else {
+            return Vec::new();
+        };
+        let (sx, sy) = match plane {
+            0 => (0, 0),
+            _ => (config.chroma.subsampling_x(), config.chroma.subsampling_y()),
+        };
+        let (dx, dy) = (i64::from(3 * index) >> sx, i64::from(2 * index) >> sy);
+        let blur = i64::from(index % 2);
+        (0..size.height() as i64)
+            .flat_map(|y| (0..size.width() as i64).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let a = u32::from(texture(x + dx, y + dy, plane, max));
+                let b = u32::from(texture(x + dx + blur, y + dy + blur, plane, max));
+                ((a + b + 1) >> 1) as u16
+            })
+            .collect()
+    });
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// A tiled 10-bit [`blurred_panning_frame`] stream restricted to the closest
+/// reference pair (`compound_refs = 1`) with `same_ref_modes = true` at `qp`
+/// on `threads` threads: the units, the recon, and the final-pass
+/// [`crate::tile_writer::CODED_MODES`] counts.
+fn same_ref_single_stream(qp: u16, threads: usize) -> (Vec<u8>, Vec<u8>, [usize; 5]) {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        compound_refs: 1,
+        same_ref_modes: true,
+        compound_skip_sad: 0,
+        compound_candidates: 8,
+        ..*Preset::new(6).unwrap().params()
+    }));
+    let mut config = config(136, 72, BitDepth::Ten, 6, qp);
+    config.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    config.threads = splot_parallel::ThreadCount::from(threads);
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    crate::tile_writer::CODED_MODES.set([0; 5]);
+    let (units, expected, ..) =
+        super::carry::planned_stream_frames(&config, coder, blurred_panning_frame, qp, 5);
+    (units, expected, crate::tile_writer::CODED_MODES.get())
+}
+
 /// The compound search codes same-reference `NEAR_NEWMV` and `NEW_NEWMV`
 /// leaves, pairs with a reference ranked 4 or later and `JOINT_NEWMV` leaves
 /// with a nonzero `jmvd_scale_mode` over a fine and a coarse stream; later
@@ -553,10 +606,21 @@ fn searched_compound_modes_decode_on_any_thread_count() {
     let (fine, expected, _, fine_coded) = compound_modes_stream(40, 1, [false; 3]);
     assert_same_samples(&decode(&fine), &expected, "fine compound modes");
     let (one, expected, cores, coded) = compound_modes_stream(180, 1, [false; 3]);
-    let total: Vec<usize> = coded.iter().zip(fine_coded).map(|(a, b)| a + b).collect();
+    let (single_ref, single_expected, single_coded) = same_ref_single_stream(40, 1);
+    assert!(
+        single_coded[1] > 0,
+        "same-ref NEW_NEWMV not coded in dedicated stream: {single_coded:?}"
+    );
+    assert_same_samples(&decode(&single_ref), &single_expected, "same-ref NEW_NEWMV");
+    let total: Vec<usize> = coded
+        .iter()
+        .zip(fine_coded)
+        .zip(single_coded)
+        .map(|((a, b), c)| a + b + c)
+        .collect();
     assert!(
         total[..4].iter().all(|&count| count > 0),
-        "{fine_coded:?} {coded:?}"
+        "{fine_coded:?} {coded:?} {single_coded:?}"
     );
     assert!(cores.iter().any(|core| {
         core.deblocking_filter_params
@@ -569,12 +633,83 @@ fn searched_compound_modes_decode_on_any_thread_count() {
             .any(|core| core.cdef_params.is_some_and(|cdef| cdef.cdef_frame_enable))
     );
     assert_same_samples(&decode(&one), &expected, "searched compound modes");
-    {
-        let threads = 2;
+    for threads in [2, 8] {
         assert!(
             compound_modes_stream(180, threads, [false; 3]).0 == one,
             "{threads} threads"
         );
+        assert!(
+            same_ref_single_stream(40, threads).0 == single_ref,
+            "same-ref {threads} threads"
+        );
+    }
+}
+
+/// Rate-aware compound deduplication preserves `JOINT_NEWMV` over `NEW_NEWMV`
+/// at identical derived vectors, `same_ref_partner` rejects unprofitable
+/// partners on clean integer-shifted content while accepting profitable ones
+/// on noisy content, and an 8-bit 4:4:4 tiled stream with `jmvd_scales = 5`
+/// and `same_ref_modes = true` decodes to the encoder recon with identical
+/// bytes on 1, 2 and 8 threads.
+#[test]
+fn rate_aware_jmvd_dedup_and_gated_same_ref_partner() {
+    crate::mode_decision::COMPOUND_DEDUP_REPLACED.set([0; 2]);
+    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 3]);
+    let (fine, ..) = compound_modes_stream(40, 1, [false; 3]);
+    let [total_replaced, joint_replaced_newnew] =
+        crate::mode_decision::COMPOUND_DEDUP_REPLACED.get();
+    assert!(
+        total_replaced > 0 && joint_replaced_newnew > 0,
+        "expected JointNew to replace NewNew at identical mvs: [{total_replaced}, {joint_replaced_newnew}]"
+    );
+    let [accepted, _, rate_rejected] = crate::mode_decision::SAME_REF_PARTNER_STATS.get();
+    assert!(
+        accepted > 0 && rate_rejected > 0,
+        "expected same_ref_partner to accept profitable and rate-reject unprofitable partners: [{accepted}, {rate_rejected}]"
+    );
+    assert!(!fine.is_empty());
+
+    let clean_preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        compound_refs: 1,
+        same_ref_modes: true,
+        compound_skip_sad: 0,
+        ..*Preset::new(6).unwrap().params()
+    }));
+    let mut clean_cfg = config(136, 72, BitDepth::Eight, 6, 180);
+    clean_cfg.threads = splot_parallel::ThreadCount::from(1);
+    let clean_coder = IntraFrameCoder::with_preset(&clean_cfg, clean_preset).unwrap();
+    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 3]);
+    let (clean_units, clean_expected, ..) =
+        super::carry::planned_stream_frames(&clean_cfg, clean_coder, panning_frame, 180, 5);
+    let [clean_accepted, clean_pre_rejected, clean_rate_rejected] =
+        crate::mode_decision::SAME_REF_PARTNER_STATS.get();
+    assert!(
+        clean_rate_rejected > 0 && clean_accepted < clean_pre_rejected + clean_rate_rejected,
+        "expected clean panning frame to reject partners by rate margin: [{clean_accepted}, {clean_pre_rejected}, {clean_rate_rejected}]"
+    );
+    assert_same_samples(&decode(&clean_units), &clean_expected, "clean same-ref");
+
+    let stream_444 = |threads: usize| {
+        let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+            jmvd_scales: 5,
+            same_ref_modes: true,
+            compound_candidates: 8,
+            ..*Preset::new(6).unwrap().params()
+        }));
+        let mut cfg = config(136, 72, BitDepth::Eight, 6, 150);
+        cfg.chroma = PixelFormat::Yuv444;
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        super::carry::planned_stream_frames(&cfg, coder, accelerating_frame, 150, 5)
+    };
+    let (one_444, expected_444, ..) = stream_444(1);
+    assert_same_samples(&decode(&one_444), &expected_444, "4:4:4 jmvd + same-ref");
+    for threads in [2, 8] {
+        assert!(stream_444(threads).0 == one_444, "4:4:4 {threads} threads");
     }
 }
 
@@ -593,7 +728,7 @@ fn searched_compound_amvd_decodes_on_any_thread_count() {
     }
 }
 
-/// AVM decodes the searched compound modes stream like splot.
+/// AVM decodes the searched compound modes streams like splot.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_searched_compound_modes_like_splot() {
@@ -609,4 +744,17 @@ fn avm_decodes_searched_compound_modes_like_splot() {
         "compound-modes",
     );
     assert!(avm == decode(&units), "AVM output differs");
+    let (same_ref, _, coded) = same_ref_single_stream(40, 1);
+    assert!(coded[1] > 0, "no same-ref NEW_NEWMV leaf: {coded:?}");
+    let avm_same_ref = avm_decode(
+        &avmdec,
+        std::slice::from_ref(&same_ref),
+        (136, 72),
+        BitDepth::Ten,
+        "compound-same-ref",
+    );
+    assert!(
+        avm_same_ref == decode(&same_ref),
+        "AVM same-ref output differs"
+    );
 }

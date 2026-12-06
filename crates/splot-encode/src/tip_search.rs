@@ -120,22 +120,45 @@ impl TrialCoder<'_, '_> {
         if !self.preset.tip_amvd || !self.syntax.adaptive_mvd() {
             return Ok(Some(coded));
         }
-        let amvd = InterPrediction::Single(InterModes {
+        self.tip_amvd_choice(leaf, motion, tip, coded).map(Some)
+    }
+
+    /// Adaptive-MVD bracketing search for a TIP `NEWMV` around `coded`.
+    #[cold]
+    #[inline(never)]
+    fn tip_amvd_choice(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: &MotionSearch,
+        tip: &SingleMvs,
+        coded: InterModes,
+    ) -> Result<InterModes> {
+        let mut best = (
+            self.tip_cost(leaf, motion, InterPrediction::Single(coded))?
+                .unwrap_or(u64::MAX),
+            coded,
+        );
+        let template = InterModes {
             amvd: true,
             ..coded
-        });
-        let Some(amvd @ InterPrediction::Single(amvd_modes)) =
-            codable(snap_prediction(self.syntax, leaf, amvd))?
-        else {
-            return Ok(Some(coded));
         };
-        let plain = self.tip_cost(leaf, motion, InterPrediction::Single(coded))?;
-        let adaptive = self.tip_cost(leaf, motion, amvd)?;
-        Ok(Some(match (plain, adaptive) {
-            (Some(plain), Some(adaptive)) if adaptive < plain => amvd_modes,
-            (None, Some(_)) => amvd_modes,
-            _ => coded,
-        }))
+        let Some(base) = codable(self.syntax.newmv_base(leaf, template).map_err(Into::into))?
+        else {
+            return Ok(coded);
+        };
+        let (points, len) = bracket_mv(coded.mv, base, None);
+        for &mv in &points[..len] {
+            if tip.near.contains(&mv) {
+                continue;
+            }
+            let candidate = InterModes { mv, ..template };
+            if let Some(cost) = self.tip_cost(leaf, motion, InterPrediction::Single(candidate))?
+                && cost < best.0
+            {
+                best = (cost, candidate);
+            }
+        }
+        Ok(best.1)
     }
 
     /// The decoder luma prediction SATD plus mode rate of the TIP
