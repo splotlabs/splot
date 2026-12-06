@@ -489,7 +489,7 @@ fn mvd_bracketing_stream(
     chroma: PixelFormat,
     qp: u16,
     threads: usize,
-) -> (Vec<u8>, Vec<u8>, [usize; 2]) {
+) -> (Vec<u8>, Vec<u8>, [usize; 3]) {
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         mvd_tools,
         eighth_pel_max_qindex,
@@ -513,7 +513,7 @@ fn mvd_bracketing_stream(
             )
         })
     };
-    crate::tile_writer::CODED_MVD.set([0; 2]);
+    crate::tile_writer::CODED_MVD.set([0; 3]);
     let (units, expected, _, _) = super::carry::planned_stream_frames(&cfg, coder, frame, qp, 9);
     (units, expected, crate::tile_writer::CODED_MVD.get())
 }
@@ -575,11 +575,9 @@ fn mvd_bracketing_codes_coarse_precisions_and_amvd_on_any_thread_count() {
     );
     assert_same_samples(&decode(&amvd_only), &expected_amvd, "mvd bracketing amvd");
 
-    let total_flex = coded_8th[0] + coded_qpel[0];
-    let total_amvd = coded_8th[1] + coded_qpel[1] + coded_amvd[1];
     assert!(
-        total_flex > 0 && total_amvd > 0,
-        "expected coded flex_mvres and amvd blocks: 8th={coded_8th:?} qpel={coded_qpel:?} amvd={coded_amvd:?}"
+        coded_8th[0] > 0 && coded_8th[1] > 0 && coded_qpel[0] > 0 && coded_amvd[2] > 0,
+        "expected coded flex_mvres (including coarser than half-pel) and amvd blocks: 8th={coded_8th:?} qpel={coded_qpel:?} amvd={coded_amvd:?}"
     );
 }
 

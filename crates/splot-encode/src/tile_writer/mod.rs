@@ -494,9 +494,10 @@ thread_local! {
     pub(crate) static CODED_SINGLE: core::cell::Cell<[usize; 4]> =
         const { core::cell::Cell::new([0; 4]) };
     /// Non-TIP single `NEWMV` leaves of the final passes on this thread with
-    /// an explicit block precision (`flex_mvres`) and with `use_amvd`.
-    pub(crate) static CODED_MVD: core::cell::Cell<[usize; 2]> =
-        const { core::cell::Cell::new([0; 2]) };
+    /// an explicit block precision (`flex_mvres`), a precision coarser than
+    /// half-pel (`1`-pel, `4`-pel or `8`-pel), and `use_amvd`.
+    pub(crate) static CODED_MVD: core::cell::Cell<[usize; 3]> =
+        const { core::cell::Cell::new([0; 3]) };
 }
 
 /// Adds the coded IDTX `blocks` of a lossless inter leaf of `(width,
@@ -586,7 +587,11 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
         if single.ref_frame < references && single.mode == InterMode::New {
             let mut mvd = CODED_MVD.get();
             mvd[0] += usize::from(single.precision.is_some());
-            mvd[1] += usize::from(single.amvd);
+            mvd[1] +=
+                usize::from(single.precision.is_some_and(|p| {
+                    p < splot_decode::encoder_syntax::MV_PRECISION_EIGHTH_PEL - 2
+                }));
+            mvd[2] += usize::from(single.amvd);
             CODED_MVD.set(mvd);
         }
         counts[4] += usize::from(single.interintra.is_some());

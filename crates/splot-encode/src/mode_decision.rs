@@ -34,7 +34,7 @@ use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{
     CompoundMode, CompoundModes, CompoundType, INTRA_MODES, InterMode, InterModes, InterPrediction,
     LeafChoice, MotionVector, PARTITIONS, Partition, PartitionTree, Result, TileWriterError, Walk,
-    bracket_mv, snap_amvd, snap_mv, snap_prediction,
+    bracket_mv, snap_mv, snap_prediction,
 };
 use crate::trace::{ModeOutcome, PartitionOutcome, SearchTrace};
 
@@ -1320,20 +1320,12 @@ impl TrialCoder<'_, '_> {
                     }
                 }
                 [Some(b0), Some(b1)] => {
-                    let snap0 = snap_amvd(trial.mvs[0], b0);
-                    let snap1 = snap_amvd(trial.mvs[1], b1);
                     let (p0, n0) = bracket_mv(trial.mvs[0], b0, None);
-                    for &mv0 in &p0[..n0] {
-                        out.push(CompoundModes {
-                            mvs: [mv0, snap1],
-                            ..amvd
-                        });
-                    }
                     let (p1, n1) = bracket_mv(trial.mvs[1], b1, None);
-                    for &mv1 in &p1[..n1] {
-                        if mv1 != snap1 {
+                    for &mv0 in &p0[..n0] {
+                        for &mv1 in &p1[..n1] {
                             out.push(CompoundModes {
-                                mvs: [snap0, mv1],
+                                mvs: [mv0, mv1],
                                 ..amvd
                             });
                         }
