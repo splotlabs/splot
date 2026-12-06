@@ -697,17 +697,22 @@ impl TrialCoder<'_, '_> {
             {
                 return Ok(());
             }
-            if bits < ranked_rates[pos].1 {
-                let satd = if self.preset.implicit_mask
-                    || self.coder.opfl_refine_type == crate::gop::REFINE_ALL
-                {
-                    let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
-                        return Ok(());
-                    };
-                    satd
-                } else {
-                    ranked_rates[pos].0
+            let (satd, replace) = if self.preset.implicit_mask
+                || self.coder.opfl_refine_type == crate::gop::REFINE_ALL
+            {
+                let Some(satd) = self.compound_candidate_satd(leaf, motion, trial, mvs)? else {
+                    return Ok(());
                 };
+                let new_cost = satd.saturating_add(rate_cost);
+                (
+                    satd,
+                    new_cost < ranked[pos].0
+                        || (new_cost == ranked[pos].0 && bits < ranked_rates[pos].1),
+                )
+            } else {
+                (ranked_rates[pos].0, bits < ranked_rates[pos].1)
+            };
+            if replace {
                 #[cfg(test)]
                 COMPOUND_DEDUP_REPLACED.set({
                     let [total, joint] = COMPOUND_DEDUP_REPLACED.get();
