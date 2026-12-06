@@ -197,9 +197,17 @@ fn lossless_inter_chroma_follows_each_luma_rule() {
 const TEXT: fn(&Config, u32) -> SourceFrame = super::intra_tools::screen_frame;
 
 const FSC: [&[(&str, &str)]; 3] = [
-    &[("lossless_fsc", "1")],
-    &[("lossless_fsc", "2"), ("lossless_dpcm", "1")],
-    &[("lossless_fsc", "2"), ("lossless_inter_tx", "2")],
+    &[("screen_detect", "0"), ("lossless_fsc", "1")],
+    &[
+        ("screen_detect", "0"),
+        ("lossless_fsc", "2"),
+        ("lossless_dpcm", "1"),
+    ],
+    &[
+        ("screen_detect", "0"),
+        ("lossless_fsc", "2"),
+        ("lossless_inter_tx", "2"),
+    ],
 ];
 
 /// With `lossless_fsc`, intra leaves of drawn text code `fsc_mode` at
@@ -292,7 +300,7 @@ fn count_chroma_lossless_tx_size(trace: &crate::trace::DecisionTrace) -> usize {
 /// streams decode bit-exact to source and match on 1, 2 and 8 threads.
 #[test]
 fn lossless_fsc_chroma_shortlist_preserves_lossless_tx_size() {
-    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    let overrides: &[(&str, &str)] = &[("screen_detect", "0"), ("lossless_fsc", "2"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {
@@ -496,12 +504,38 @@ fn avm_decodes_lossless_intrabc_to_the_source() {
 }
 
 #[test]
+fn screen_lossless_row_decodes_to_the_source_on_any_thread_count() {
+    each_case(CASES, |case| {
+        let name = format!("{case:?}");
+        crate::tile_writer::CODED_INTRABC.set(0);
+        crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
+        let (units, source) = lossless_stream_of(TEXT, case, 1, 8, &[]);
+        assert!(
+            crate::tile_writer::CODED_INTRABC.get() > 0
+                || crate::tile_writer::LOSSLESS_PALETTE_CODED.get() > 0,
+            "{name}: screen lossless row coded neither IntraBC nor palette"
+        );
+        assert_same_samples(&decode(&units.concat()), &source, &name);
+        for threads in [2, 8] {
+            let other = lossless_stream_of(TEXT, case, threads, 8, &[]).0;
+            assert_eq!(other, units, "{name} {threads}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs SPLOT_AVM_DECODER"]
+fn avm_decodes_screen_lossless_row_to_the_source() {
+    check_lossless_with_avm(TEXT, &[&[]], "lossless-screen-row");
+}
+
+#[test]
 #[ignore = "needs SPLOT_AVM_DECODER"]
 fn avm_decodes_lossless_fsc_chroma_to_the_source() {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
-    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    let overrides: &[(&str, &str)] = &[("screen_detect", "0"), ("lossless_fsc", "2"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {

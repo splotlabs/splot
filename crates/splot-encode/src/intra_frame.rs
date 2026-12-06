@@ -636,6 +636,7 @@ impl FrameCoder for IntraFrameCoder {
             self.preset = screen;
             tools.fsc = screen.fsc;
             tools.screen_content = screen.palette || screen.integer_mv;
+            tools.max_bvp_drl_bits_minus_1 = u32::from(screen.intrabc_drl);
         }
         if self.preset.cfl_filter {
             tools.cfl_ds_filter = cfl_ds_filter(first.frame);

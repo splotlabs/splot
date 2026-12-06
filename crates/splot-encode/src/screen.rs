@@ -92,8 +92,12 @@ mod tests {
         assert!(!is_screen_content(&frame(BitDepth::Ten, |_, _| 512)));
     }
 
-    /// `enable_fsc` of the stream the encoder writes for `frame`.
-    fn encoded_fsc(frame: SourceFrame, overrides: &[(&str, &str)]) -> bool {
+    /// Sequence header of the stream the encoder writes for `frame`.
+    fn encoded_sequence(
+        frame: SourceFrame,
+        rate_control: RateControlMode,
+        overrides: &[(&str, &str)],
+    ) -> splot_core::headers::sequence::SequenceHeader {
         let mut config = Config::new(64, 32);
         config.preset_overrides = overrides
             .iter()
@@ -101,7 +105,7 @@ mod tests {
             .collect();
         config.bit_depth = frame.bit_depth();
         config.preset = Preset::new(10).unwrap();
-        config.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        config.rate_control = rate_control;
         let mut encoder = Encoder::new(config).unwrap();
         encoder.send_frame(frame).unwrap();
         encoder.flush().unwrap();
@@ -112,24 +116,41 @@ mod tests {
             .iter()
             .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
             .unwrap();
-        let seq = parse_sequence_header(&mut BitReader::new(obu.payload, ByteOffset::new(0)));
-        seq.unwrap().transform_quant_entropy.unwrap().enable_fsc
+        parse_sequence_header(&mut BitReader::new(obu.payload, ByteOffset::new(0))).unwrap()
     }
 
-    /// The encoder turns FSC on for screen content only; preset overrides
-    /// win over the switch.
+    /// The encoder turns screen tools and IntraBC DRL on for screen content
+    /// only; preset overrides win over the switch in both lossy and lossless
+    /// modes.
     #[test]
     fn the_encoder_enables_fsc_for_screen_content() {
+        let lossy = RateControlMode::ConstantQp { qp: 120 };
+        let lossless = RateControlMode::ConstantQp { qp: 0 };
         let text = frame(BitDepth::Ten, |x, y| {
             if (x * 7 + y * 3) % 11 < 3 { 80 } else { 920 }
         });
-        assert!(encoded_fsc(text.clone(), &[]));
-        assert!(!encoded_fsc(text.clone(), &[("fsc", "0")]));
-        assert!(!encoded_fsc(text, &[("screen_detect", "0")]));
+        let seq = encoded_sequence(text.clone(), lossy, &[]);
+        assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 2);
+        let seq = encoded_sequence(text.clone(), lossy, &[("fsc", "0"), ("intrabc_drl", "0")]);
+        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        let seq = encoded_sequence(text.clone(), lossy, &[("screen_detect", "0")]);
+        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        let seq = encoded_sequence(text, lossless, &[]);
+        assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 2);
         let noise = frame(BitDepth::Eight, |x, y| {
             ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
         });
-        assert!(!encoded_fsc(noise.clone(), &[]));
-        assert!(encoded_fsc(noise, &[("fsc", "1")]));
+        let seq = encoded_sequence(noise.clone(), lossy, &[]);
+        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        let seq = encoded_sequence(noise.clone(), lossless, &[]);
+        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        let seq = encoded_sequence(noise, lossy, &[("fsc", "1")]);
+        assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
     }
 }
