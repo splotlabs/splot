@@ -7,10 +7,14 @@
 
 use std::collections::HashMap;
 
-use splot_decode::encoder_syntax::{IntraTileSyntax, IntrabcModes, LeafBlock, MotionVector};
+use splot_decode::encoder_syntax::{
+    EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock, MotionVector,
+};
 
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
+use crate::rd::coeff_rate::RateSink;
+use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, Result};
 use splot_recon::{
     BitDepth, InterpolationFilter, ReferencePlaneView, SubpelPredictParams,
@@ -177,6 +181,41 @@ fn refine(
     best
 }
 
+/// The squared error of the § 7.13.3.18 `BILINEAR` prediction of the `w x h`
+/// luma block at `(x, y)` of `luma` (stride and padded width `stride`,
+/// `height` rows) at `mv` (in 1/8 samples), using `predicted` as scratch.
+fn subpel_sse(
+    (luma, stride, height, bit_depth): (&[u16], usize, usize, BitDepth),
+    (x, y, w, h): (usize, usize, usize, usize),
+    mv: [i32; 2],
+    predicted: &mut Vec<u16>,
+) -> Option<u64> {
+    let (Ok(view), Ok(dims), Some(block)) = (
+        ReferencePlaneView::from_strided(luma, stride, stride, height),
+        BlockDims::new(w, h),
+        luma.get(y * stride + x..),
+    ) else {
+        return None;
+    };
+    predicted.resize(w * h, 0);
+    let params = SubpelPredictParams {
+        interp: InterpolationFilter::Bilinear,
+        w,
+        h,
+        start_x: (i32::try_from(x).ok()? * 8 + mv[1]) << 7,
+        start_y: (i32::try_from(y).ok()? * 8 + mv[0]) << 7,
+        step_x: 1 << 10,
+        step_y: 1 << 10,
+        first_x: 0,
+        first_y: 0,
+        last_x: i32::try_from(stride).ok()? - 1,
+        last_y: i32::try_from(height).ok()? - 1,
+        bit_depth,
+    };
+    subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
+    Some(kernels().sse(block, stride, predicted, w, dims))
+}
+
 /// `best` or the vector with the lowest squared error of a half-sample and
 /// then a quarter-sample step to the 8 neighbours of the best that `valid`
 /// accepts. The error is that of the `w x h` luma block at `(x, y)` of
@@ -184,44 +223,18 @@ fn refine(
 /// § 7.13.3.18 `BILINEAR` prediction from `luma` at the vector, the filter
 /// that § 5.20.5.4 gives every IntraBC leaf.
 fn refine_quarter(
-    (luma, stride, height, bit_depth): (&[u16], usize, usize, BitDepth),
-    (x, y, w, h): (usize, usize, usize, usize),
+    plane: (&[u16], usize, usize, BitDepth),
+    rect: (usize, usize, usize, usize),
     valid: impl Fn([i32; 2]) -> bool,
     mut best: ([i32; 2], u64),
 ) -> ([i32; 2], u64) {
-    let (Ok(view), Ok(dims), Some(block)) = (
-        ReferencePlaneView::from_strided(luma, stride, stride, height),
-        BlockDims::new(w, h),
-        luma.get(y * stride + x..),
-    ) else {
-        return best;
-    };
-    let mut predicted = vec![0u16; w * h];
-    let mut cost = |mv: [i32; 2]| -> Option<u64> {
-        let params = SubpelPredictParams {
-            interp: InterpolationFilter::Bilinear,
-            w,
-            h,
-            start_x: (i32::try_from(x).ok()? * 8 + mv[1]) << 7,
-            start_y: (i32::try_from(y).ok()? * 8 + mv[0]) << 7,
-            step_x: 1 << 10,
-            step_y: 1 << 10,
-            first_x: 0,
-            first_y: 0,
-            last_x: i32::try_from(stride).ok()? - 1,
-            last_y: i32::try_from(height).ok()? - 1,
-            bit_depth,
-        };
-        subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, &mut predicted)
-            .ok()?;
-        Some(kernels().sse(block, stride, &predicted, w, dims))
-    };
+    let mut predicted = Vec::new();
     for step in SUBPEL_STEPS {
         let center = best.0;
         for [dy, dx] in NEIGHBOURS {
             let mv = [center[0] + dy * step, center[1] + dx * step];
             if valid(mv)
-                && let Some(sse) = cost(mv)
+                && let Some(sse) = subpel_sse(plane, rect, mv, &mut predicted)
                 && sse < best.1
             {
                 best = (mv, sse);
@@ -231,18 +244,193 @@ fn refine_quarter(
     best
 }
 
-/// The IntraBC candidate of `leaf` in a frame whose block hashes `coder`
+/// The coded rate of `IntrabcModes { bv, drl, morph: false }` at `leaf`,
+/// counting `intrabc_mode`, the truncated-unary BVP DRL index bits,
+/// `intrabc_precision`, the joint-shell BVD and `morph_pred`; `None` when
+/// the vector difference cannot be coded with this reference.
+#[cold]
+#[inline(never)]
+pub(crate) fn intrabc_bv_rate(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    bv: MotionVector,
+    drl: usize,
+) -> Result<Option<Bits>> {
+    let mut sink = RateSink::frozen();
+    match syntax.write_intrabc_modes(
+        leaf,
+        IntrabcModes {
+            bv,
+            drl,
+            morph: false,
+        },
+        &mut sink,
+    ) {
+        Ok(()) => Ok(Some(sink.bits)),
+        Err(EncoderSyntaxError::Unsupported(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The `(drl, bits)` in `0..ref_count` that minimizes [`intrabc_bv_rate`]
+/// for `bv` at `leaf`; ties keep the lower `drl`.
+#[cold]
+#[inline(never)]
+pub(crate) fn best_drl_by_rate(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    bv: MotionVector,
+    ref_count: usize,
+) -> Result<Option<(usize, Bits)>> {
+    let mut best: Option<(usize, Bits)> = None;
+    for drl in 0..ref_count {
+        if let Some(bits) = intrabc_bv_rate(syntax, leaf, bv, drl)?
+            && best.is_none_or(|(_, best_bits)| bits < best_bits)
+        {
+            best = Some((drl, bits));
+        }
+    }
+    Ok(best)
+}
+
+/// Appends the IntraBC candidate `(bv, drl)` (and its `morph_pred = 1` twin
+/// when `morph` is enabled and valid) to `out`.
+fn push_intrabc_candidate(
+    syntax: &IntraTileSyntax,
+    vectors: &IntrabcVectors,
+    (bv, drl): (MotionVector, usize),
+    morph: bool,
+    out: &mut Vec<LeafChoice>,
+) {
+    if morph && syntax.intrabc_morph_coded() && vectors.morph_valid(bv) {
+        #[cfg(test)]
+        if FORCE_MORPH.get() {
+            out.push(LeafChoice::intrabc(IntrabcModes {
+                bv,
+                drl,
+                morph: true,
+            }));
+            return;
+        }
+        out.push(LeafChoice::intrabc(IntrabcModes {
+            bv,
+            drl,
+            morph: false,
+        }));
+        out.push(LeafChoice::intrabc(IntrabcModes {
+            bv,
+            drl,
+            morph: true,
+        }));
+    } else {
+        out.push(LeafChoice::intrabc(IntrabcModes {
+            bv,
+            drl,
+            morph: false,
+        }));
+    }
+}
+
+/// Rate-aware IntraBC candidates when `seq_max_bvp_drl_bits_minus_1 > 0`:
+/// selects the `RefMvIdx` of the hash-search vector by exact `intrabc_mode`,
+/// DRL index and BVD syntax rate ([`best_drl_by_rate`]), and also evaluates
+/// every valid reference vector in the BVP DRL stack as a zero-BVD candidate
+/// so zero-BVD hits at `drl > 0` are not missed.
+#[cold]
+#[inline(never)]
+fn intrabc_choices_drl(
+    syntax: &mut IntraTileSyntax,
+    coder: &SourceResidualCoder<'_>,
+    leaf: &LeafBlock,
+    vectors: &IntrabcVectors,
+    (small, subpel, morph): (bool, bool, bool),
+    lambda: Lambda,
+) -> Result<Vec<LeafChoice>> {
+    let Some(search) = coder.intrabc else {
+        return Ok(Vec::new());
+    };
+    let (w, h) = leaf.dimensions()?;
+    if !small && (w < SIDE || h < SIDE) {
+        return Ok(Vec::new());
+    }
+    let (luma, stride, _, height) = coder.source.luma();
+    let plane = (luma, stride, height, coder.bit_depth);
+    let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
+    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
+    let refs = syntax.intrabc_ref_bvs(leaf)?;
+    let mut hash_cand: Option<(MotionVector, usize)> = None;
+    if let Some(mut best) = search.search((luma, stride), rect, valid, small) {
+        if subpel && best.1 != 0 {
+            best = refine_quarter(plane, rect, valid, best);
+        }
+        let ([row, col], _) = best;
+        #[cfg(test)]
+        let [row, col] = quarter_moved([row, col], valid);
+        let bv = MotionVector { row, col };
+        if let Some((drl, _)) = best_drl_by_rate(syntax, leaf, bv, refs.len())? {
+            hash_cand = Some((bv, drl));
+        }
+    }
+    let mut predicted = Vec::new();
+    let mut best_ref: Option<(u128, MotionVector, usize)> = None;
+    for (idx, &bv) in refs.iter().enumerate() {
+        if !vectors.valid(bv)
+            || refs[..idx].contains(&bv)
+            || hash_cand.is_some_and(|(hash_bv, _)| hash_bv == bv)
+        {
+            continue;
+        }
+        let sse = if (bv.row | bv.col).trailing_zeros() >= 3 {
+            copy_cost(
+                (luma, stride),
+                rect,
+                &valid,
+                (i64::from(bv.row / 8), i64::from(bv.col / 8)),
+            )
+            .map(|(_, sse)| sse)
+        } else {
+            subpel_sse(plane, rect, [bv.row, bv.col], &mut predicted)
+        };
+        let Some(sse) = sse else {
+            continue;
+        };
+        let Some((drl, rate)) = best_drl_by_rate(syntax, leaf, bv, refs.len())? else {
+            continue;
+        };
+        let j = RdCost {
+            distortion: sse,
+            rate,
+        }
+        .cost(lambda);
+        if best_ref.is_none_or(|(best_j, ..)| j < best_j) {
+            best_ref = Some((j, bv, drl));
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(cand) = hash_cand {
+        push_intrabc_candidate(syntax, vectors, cand, morph, &mut out);
+    }
+    if let Some((_, bv, drl)) = best_ref {
+        push_intrabc_candidate(syntax, vectors, (bv, drl), morph, &mut out);
+    }
+    Ok(out)
+}
+
+/// The IntraBC candidates of `leaf` in a frame whose block hashes `coder`
 /// holds: the [`BvSearch::search`] copy of its luma source among the
 /// vectors the leaf may code (a leaf under 8 samples on a side only with
 /// `small`), refined to quarter samples with `subpel` ([`refine_quarter`]),
-/// with the `RefMvIdx` whose reference vector it equals, else the closest
-/// one, and with `morph` where the frame codes `morph_pred` also its twin
-/// with `morph_pred = 1`; none without a copy.
+/// with the `RefMvIdx` whose reference vector it equals or is closest to
+/// (when `drl_bits == 0`) or minimizes the coded DRL plus BVD rate (when
+/// `drl_bits > 0`, also seeding valid reference vectors as zero-BVD
+/// candidates), and with `morph` where the frame codes `morph_pred` also its
+/// twin with `morph_pred = 1`; none without a copy.
 pub(crate) fn intrabc_choices(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
     leaf: &LeafBlock,
-    (small, subpel, morph): (bool, bool, bool),
+    (small, subpel, morph, drl_bits): (bool, bool, bool, u8),
+    lambda: Lambda,
 ) -> Result<Vec<LeafChoice>> {
     let Some(search) = coder.intrabc else {
         return Ok(Vec::new());
@@ -250,6 +438,16 @@ pub(crate) fn intrabc_choices(
     let Some(vectors) = syntax.intrabc_vectors(leaf) else {
         return Ok(Vec::new());
     };
+    if drl_bits > 0 {
+        return intrabc_choices_drl(
+            syntax,
+            coder,
+            leaf,
+            &vectors,
+            (small, subpel, morph),
+            lambda,
+        );
+    }
     let (w, h) = leaf.dimensions()?;
     let (luma, stride, _, height) = coder.source.luma();
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
@@ -271,19 +469,9 @@ pub(crate) fn intrabc_choices(
     let drl = (0..refs.len())
         .min_by_key(|&i| distance(&refs[i]))
         .unwrap_or(0);
-    let morphs: &[bool] = if morph && syntax.intrabc_morph_coded() && vectors.morph_valid(bv) {
-        #[cfg(test)]
-        if FORCE_MORPH.get() {
-            return Ok(vec![LeafChoice::intrabc(IntrabcModes { bv, drl, morph })]);
-        }
-        &[false, true]
-    } else {
-        &[false]
-    };
-    Ok(morphs
-        .iter()
-        .map(|&morph| LeafChoice::intrabc(IntrabcModes { bv, drl, morph }))
-        .collect())
+    let mut out = Vec::new();
+    push_intrabc_candidate(syntax, &vectors, (bv, drl), morph, &mut out);
+    Ok(out)
 }
 
 #[cfg(test)]
