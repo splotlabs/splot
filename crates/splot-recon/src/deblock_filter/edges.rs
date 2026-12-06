@@ -403,16 +403,7 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
                 first,
                 runs,
                 |samples, stride, at, chunk| {
-                    let packed = chunk.map(|edge| edge.0 as i64);
-                    avx2::horizontal_u16(
-                        token,
-                        samples,
-                        stride,
-                        at,
-                        packed,
-                        chunk_reach(chunk),
-                        max_sample,
-                    );
+                    horizontal_u16_avx2(token, samples, stride, at, chunk, max_sample);
                 },
             );
             return Ok(());
@@ -617,6 +608,28 @@ fn run_with_simd<S: Simd, E: EdgeSample, const VERTICAL: bool>(
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn horizontal_u16_avx2(
+    token: fearless_simd::Avx2,
+    samples: &mut [u16],
+    stride: usize,
+    at: usize,
+    chunk: &[DeblockEdge; SEGMENTS],
+    max_sample: i16,
+) {
+    let packed = chunk.map(|edge| edge.0 as i64);
+    avx2::horizontal_u16(
+        token,
+        samples,
+        stride,
+        at,
+        packed,
+        chunk_reach(chunk),
+        max_sample,
+    );
+}
+
 #[cfg(test)]
 fn dispatch_u16_chunk<const VERTICAL: bool>(
     backend: SimdBackend,
@@ -628,16 +641,7 @@ fn dispatch_u16_chunk<const VERTICAL: bool>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if !VERTICAL && let Some(token) = backend.avx2_token() {
-        let packed = edges.map(|edge| edge.0 as i64);
-        avx2::horizontal_u16(
-            token,
-            samples,
-            stride,
-            first,
-            packed,
-            chunk_reach(edges),
-            max_sample,
-        );
+        horizontal_u16_avx2(token, samples, stride, first, edges, max_sample);
         return;
     }
     splot_core::with_simd!(backend, simd => {

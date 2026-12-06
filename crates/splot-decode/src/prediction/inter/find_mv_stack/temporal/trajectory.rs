@@ -709,6 +709,8 @@ impl TrajectoryBand<'_> {
 
     /// The positions this band recorded in a slot; a record from an earlier
     /// band reads as none.
+    #[expect(clippy::inline_always, reason = "measured trajectory scan walk")]
+    #[inline(always)]
     fn positions_at_slot(&self, slot: usize) -> Option<TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
         (slots.epoch == self.epoch && slots.mask != 0).then_some(*slots)

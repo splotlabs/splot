@@ -694,7 +694,7 @@ fn ctx_with_bit_depth(
         480,
         270,
         bit_depth,
-        ChromaSampling::Yuv420,
+        splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
     )
 }
 

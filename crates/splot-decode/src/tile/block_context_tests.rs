@@ -15,7 +15,7 @@ fn ctx(row4: usize, col4: usize, width4: usize, height4: usize) -> BlockCtx {
         32,
         32,
         BitDepth::Eight,
-        ChromaSampling::Yuv420,
+        ChromaFormatIdc::Yuv420,
     )
 }
 
@@ -24,7 +24,7 @@ fn plane_origin_at_the_maximum_av2_frame_edge() {
     let side4 = 1 << 14;
     let rect = BlockRect::new(side4 - 1, side4 - 1, 1, 1);
     let shape = TxShape::from_luma_4x4(1, 1).expect("4x4 shape");
-    let frame = FrameTileCtx::new(side4, side4, BitDepth::Ten, ChromaSampling::Yuv422);
+    let frame = FrameTileCtx::new(side4, side4, BitDepth::Ten, ChromaFormatIdc::Yuv422);
     let y = frame.plane_block(rect, shape, PlaneId::Y);
     let uv = frame.plane_block(rect, shape, PlaneId::U);
     assert_eq!((y.x(), y.y()), (65532, 65532));
@@ -87,7 +87,7 @@ fn large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right() {
 
     let block = BlockRect::new(16, 0, 16, 16);
     let tx = TxShape::from_luma_4x4(16, 16).expect("valid 64x64 transform");
-    let block_ctx = BlockCtx::new(block, tx, 32, 32, BitDepth::Ten, ChromaSampling::Yuv444);
+    let block_ctx = BlockCtx::new(block, tx, 32, 32, BitDepth::Ten, ChromaFormatIdc::Yuv444);
     let mut decoded =
         crate::bitstream::tile_payload::TileBlockDecodedState::new(3, 0, 0, 16, 32, 32)
             .expect("valid decoded-state grid");

@@ -241,6 +241,15 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
 /// already hold the row's exact byte length; any tail beyond the zipped
 /// samples is left untouched, so callers size it exactly.
 fn fill_sample_bytes<T: ReconSample>(bit_depth: BitDepth, row: &[T], row_bytes: &mut [u8]) {
+    fill_sample_bytes_with_backend(crate::auto_backend(), bit_depth, row, row_bytes);
+}
+
+fn fill_sample_bytes_with_backend<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
+    bit_depth: BitDepth,
+    row: &[T],
+    row_bytes: &mut [u8],
+) {
     if bit_depth == BitDepth::Eight
         && let Some(u8_row) = T::u8_slice(row)
     {
@@ -248,12 +257,15 @@ fn fill_sample_bytes<T: ReconSample>(bit_depth: BitDepth, row: &[T], row_bytes: 
         row_bytes[..len].copy_from_slice(&u8_row[..len]); // splot-copy-ok: serialize 8-bit samples into output byte stream
         return;
     }
-    let Some(backend) = crate::auto_backend() else {
-        return;
-    };
-    splot_core::with_simd!(backend, simd => {
-        fill_sample_bytes_simd(simd, bit_depth, row, row_bytes);
-    });
+    if let Some(backend) = backend {
+        splot_core::with_simd!(backend, simd => {
+            fill_sample_bytes_simd(simd, bit_depth, row, row_bytes);
+        });
+    } else {
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            fill_sample_bytes_simd(simd, bit_depth, row, row_bytes);
+        });
+    }
 }
 
 #[inline]
@@ -913,6 +925,30 @@ mod tests {
                     got10,
                     oracle(BitDepth::Ten, &words10),
                     "10-bit u16 len={len}"
+                );
+
+                let mut got_fb8 = vec![0xaa; len];
+                fill_sample_bytes_with_backend(None, BitDepth::Eight, &words8, &mut got_fb8);
+                assert_eq!(
+                    got_fb8,
+                    oracle(BitDepth::Eight, &words8),
+                    "fallback 8-bit u16 len={len}"
+                );
+
+                let mut got_fb10 = vec![0xaa; len * 2];
+                fill_sample_bytes_with_backend(None, BitDepth::Ten, &words10, &mut got_fb10);
+                assert_eq!(
+                    got_fb10,
+                    oracle(BitDepth::Ten, &words10),
+                    "fallback 10-bit u16 len={len}"
+                );
+
+                let mut got_fb_u8_10 = vec![0xaa; len * 2];
+                fill_sample_bytes_with_backend(None, BitDepth::Ten, &bytes8, &mut got_fb_u8_10);
+                assert_eq!(
+                    got_fb_u8_10,
+                    oracle(BitDepth::Ten, &bytes8),
+                    "fallback 10-bit u8 len={len}"
                 );
             }
         }

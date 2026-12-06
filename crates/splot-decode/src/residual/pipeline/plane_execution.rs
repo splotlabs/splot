@@ -26,7 +26,8 @@ use super::transform_units::tx_size_log2;
 use super::{
     DCT_DCT, DeblockRecorder, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan, chroma_pair,
 };
-use crate::tile::block_context::{BlockCtx, ChromaSampling, FrameTileCtx};
+use crate::tile::block_context::{BlockCtx, FrameTileCtx};
+use splot_core::headers::sequence::ChromaFormatIdc;
 
 /// One block's planes, as a range of the row's arena.
 ///
@@ -61,7 +62,7 @@ impl ResidualPlaneArena {
             planes: Vec::new(),
             units: Vec::new(),
             palette_maps: Vec::new(),
-            frame: FrameTileCtx::new(0, 0, BitDepth::Eight, ChromaSampling::Yuv420),
+            frame: FrameTileCtx::new(0, 0, BitDepth::Eight, ChromaFormatIdc::Yuv420),
         }
     }
 

@@ -46,34 +46,33 @@ pub(crate) struct WienerNsLrSourceBlock {
 }
 
 impl WienerNsLrSourceBlock {
-    fn merged_span(
-        &self,
-        next: &Self,
-        same_orthogonal: bool,
-        (pos, len): (usize, usize),
-        (next_pos, next_len): (usize, usize),
-    ) -> Option<usize> {
-        (self.same_filter_domain(next) && same_orthogonal && pos.checked_add(len) == Some(next_pos))
-            .then(|| len.checked_add(next_len))
-            .flatten()
+    fn merged_axis(&self, next: &Self, horizontal: bool) -> Option<usize> {
+        let (same_orthogonal, span, next_span) = if horizontal {
+            (
+                self.y == next.y && self.height == next.height,
+                (self.x, self.width),
+                (next.x, next.width),
+            )
+        } else {
+            (
+                self.x == next.x && self.width == next.width,
+                (self.y, self.height),
+                (next.y, next.height),
+            )
+        };
+        (self.same_filter_domain(next)
+            && same_orthogonal
+            && span.0.checked_add(span.1) == Some(next_span.0))
+        .then(|| span.1.checked_add(next_span.1))
+        .flatten()
     }
 
     pub(crate) fn merged_width_with(&self, next: &Self) -> Option<usize> {
-        self.merged_span(
-            next,
-            self.y == next.y && self.height == next.height,
-            (self.x, self.width),
-            (next.x, next.width),
-        )
+        self.merged_axis(next, true)
     }
 
     pub(crate) fn merged_height_with(&self, next: &Self) -> Option<usize> {
-        self.merged_span(
-            next,
-            self.x == next.x && self.width == next.width,
-            (self.y, self.height),
-            (next.y, next.height),
-        )
+        self.merged_axis(next, false)
     }
 
     /// Field-wise so the merge test needs no 14-word key arrays or `memcmp`.

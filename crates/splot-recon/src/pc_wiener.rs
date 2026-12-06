@@ -253,10 +253,7 @@ pub struct PcWienerFilter<'a> {
     pub bit_depth: BitDepth,
     /// Caller-selected § 9.8 filter set.
     pub filter_set_index: usize,
-    /// Side length covered by one subclass entry: `1` for a per-sample map or
-    /// `4` for the normative PC-Wiener classification grid.
-    pub subclass_block_size: usize,
-    /// Row-major filter indices at [`Self::subclass_block_size`] spacing.
+    /// Row-major filter indices at 4×4 (`PC_WIENER_BLOCK_SIZE`) spacing.
     pub subclasses: &'a [u8],
 }
 
@@ -1573,7 +1570,7 @@ pub fn pc_wiener_subclass_table(
 /// Applies the fixed AV2 § 7.20.4 PC-Wiener filter to a luma block.
 ///
 /// `subclasses` is a row-major map into the selected § 9.8 filter set at
-/// `subclass_block_size` spacing. `source_sample(x, y)` receives block-relative
+/// 4×4 (`PC_WIENER_BLOCK_SIZE`) spacing. `source_sample(x, y)` receives block-relative
 /// coordinates after the caller resolves § 7.20.2 source selection and frame
 /// offsets.
 ///
@@ -1726,11 +1723,6 @@ fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
     source: &PcWienerPaddedSource<'_, T>,
 ) -> Result<PcWienerPaddedFilterSetup> {
     validate_sample_type::<T>(params.bit_depth)?;
-    if params.subclass_block_size != PC_WIENER_BLOCK_SIZE {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener filter geometry",
-        });
-    }
     let _ = validate_pc_wiener_filter(output_len, params)?;
     let classes = PC_WIENER_CLASSES.get(params.filter_set_index).ok_or(
         ReconError::PcWienerInvalidBounds {
@@ -2047,11 +2039,7 @@ fn validate_pc_wiener_filter(
     output_len: usize,
     params: &PcWienerFilter<'_>,
 ) -> Result<(usize, &'static [[i32; 13]; PC_WIENER_FULL_CLASSES])> {
-    if params.width == 0
-        || params.height == 0
-        || params.output_stride < params.width
-        || !matches!(params.subclass_block_size, 1 | PC_WIENER_BLOCK_SIZE)
-    {
+    if params.width == 0 || params.height == 0 || params.output_stride < params.width {
         return Err(ReconError::PcWienerInvalidBounds {
             field: "PC-Wiener filter geometry",
         });
@@ -2071,8 +2059,8 @@ fn validate_pc_wiener_filter(
     }
     let subclass_count = params
         .width
-        .div_ceil(params.subclass_block_size)
-        .checked_mul(params.height.div_ceil(params.subclass_block_size))
+        .div_ceil(PC_WIENER_BLOCK_SIZE)
+        .checked_mul(params.height.div_ceil(PC_WIENER_BLOCK_SIZE))
         .ok_or(ReconError::ArithmeticOverflow {
             context: "PC-Wiener subclass count",
         })?;
@@ -2102,10 +2090,10 @@ fn validate_pc_wiener_filter(
 
 #[cfg(test)]
 fn pc_wiener_subclass_at(params: &PcWienerFilter<'_>, row: usize, col: usize) -> usize {
-    let subclass_cols = params.width.div_ceil(params.subclass_block_size);
+    let subclass_cols = params.width.div_ceil(PC_WIENER_BLOCK_SIZE);
     usize::from(
         params.subclasses
-            [(row / params.subclass_block_size) * subclass_cols + col / params.subclass_block_size],
+            [(row / PC_WIENER_BLOCK_SIZE) * subclass_cols + col / PC_WIENER_BLOCK_SIZE],
     )
 }
 

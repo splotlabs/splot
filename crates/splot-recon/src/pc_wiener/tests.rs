@@ -358,7 +358,6 @@ fn fixed_filter_matches_hand_computed_quadratic_sample() {
         output_stride: 1,
         bit_depth: BitDepth::Ten,
         filter_set_index: 0,
-        subclass_block_size: 1,
         subclasses: &[2],
     };
     pc_wiener_filter_block(&mut output, &params, |x, y| {
@@ -382,7 +381,6 @@ fn fixed_filter_rejects_out_of_range_subclass_without_writing() {
         output_stride: 1,
         bit_depth: BitDepth::Eight,
         filter_set_index: 0,
-        subclass_block_size: 1,
         subclasses: &[PC_WIENER_FULL_CLASSES as u8],
     };
     let err = pc_wiener_filter_block(&mut output, &params, |_, _| Ok(0)).unwrap_err();
@@ -423,7 +421,6 @@ fn padded_u16_lane_groups_match_the_callback_reference() {
                     output_stride: width,
                     bit_depth,
                     filter_set_index,
-                    subclass_block_size: PC_WIENER_BLOCK_SIZE,
                     subclasses: &subclasses,
                 };
                 let mut reference = vec![0u16; width * height];
@@ -496,7 +493,6 @@ fn padded_u16_lane_groups_match_the_callback_reference() {
                         output_stride: width,
                         bit_depth,
                         filter_set_index,
-                        subclass_block_size: PC_WIENER_BLOCK_SIZE,
                         subclasses: &subclasses,
                     };
                     let mut reference = vec![0u16; width * height];
@@ -554,7 +550,6 @@ fn padded_flat_chunks_match_the_callback_reference() {
                     output_stride: width,
                     bit_depth,
                     filter_set_index,
-                    subclass_block_size: PC_WIENER_BLOCK_SIZE,
                     subclasses: &cells,
                 };
                 let mut reference = vec![0u16; width * height];
@@ -618,7 +613,6 @@ fn packed_and_strided_pc_wiener_match<T: ReconSample>(
             output_stride: width,
             bit_depth,
             filter_set_index,
-            subclass_block_size: PC_WIENER_BLOCK_SIZE,
             subclasses: &subclasses,
         };
         let mut packed = vec![T::default(); width * height];
@@ -701,7 +695,6 @@ fn strided_pc_wiener_validates_all_geometry_and_samples_before_writing() {
         output_stride: width + 3,
         bit_depth: BitDepth::Eight,
         filter_set_index: 0,
-        subclass_block_size: PC_WIENER_BLOCK_SIZE,
         subclasses: &subclasses,
     };
     let mut output = vec![77u16; params.output_stride * height];
@@ -740,7 +733,6 @@ fn u8_source_strided_pc_wiener_simd_has_a_mutation_sensitive_oracle() {
         output_stride,
         bit_depth: BitDepth::Eight,
         filter_set_index: 0,
-        subclass_block_size: PC_WIENER_BLOCK_SIZE,
         subclasses: &[0; 16],
     };
     let mut output = vec![0xa5u8; output_stride];
@@ -770,7 +762,6 @@ fn padded_and_callback_filters_match_bit_exactly() {
         output_stride: width,
         bit_depth: BitDepth::Ten,
         filter_set_index: 1,
-        subclass_block_size: PC_WIENER_BLOCK_SIZE,
         subclasses: &subclasses,
     };
 
@@ -795,7 +786,7 @@ fn padded_and_callback_filters_match_bit_exactly() {
 }
 
 #[test]
-fn cell_subclasses_match_expanded_subclasses() {
+fn cell_subclasses_match_callback_reference() {
     let width = 7;
     let height = 5;
     let radius = PC_WIENER_FILTER_TAP_RADIUS;
@@ -807,45 +798,23 @@ fn cell_subclasses_match_expanded_subclasses() {
     let source_lines: Vec<_> = source_values.chunks(stride).collect();
     let source = PcWienerPaddedSource::from_rows(&source_lines, 0, width, height).unwrap();
     let cell_subclasses = [1, 3, 4, 2];
-    let expanded_subclasses: Vec<u8> = (0..height)
-        .flat_map(|row| {
-            (0..width).map(move |col| {
-                cell_subclasses[(row / PC_WIENER_BLOCK_SIZE) * 2 + col / PC_WIENER_BLOCK_SIZE]
-            })
-        })
-        .collect();
+    let params = PcWienerFilter {
+        width,
+        height,
+        output_stride: width,
+        bit_depth: BitDepth::Ten,
+        filter_set_index: 1,
+        subclasses: &cell_subclasses,
+    };
     let mut cell_output = vec![0u16; width * height];
-    let mut expanded_output = vec![0u16; width * height];
-    pc_wiener_filter_block_padded(
-        &mut cell_output,
-        &PcWienerFilter {
-            width,
-            height,
-            output_stride: width,
-            bit_depth: BitDepth::Ten,
-            filter_set_index: 1,
-            subclass_block_size: PC_WIENER_BLOCK_SIZE,
-            subclasses: &cell_subclasses,
-        },
-        &source,
-    )
-    .unwrap();
-    pc_wiener_filter_block(
-        &mut expanded_output,
-        &PcWienerFilter {
-            width,
-            height,
-            output_stride: width,
-            bit_depth: BitDepth::Ten,
-            filter_set_index: 1,
-            subclass_block_size: 1,
-            subclasses: &expanded_subclasses,
-        },
-        |x, y| source.sample(x, y, width),
-    )
+    let mut reference_output = vec![0u16; width * height];
+    pc_wiener_filter_block_padded(&mut cell_output, &params, &source).unwrap();
+    pc_wiener_filter_block(&mut reference_output, &params, |x, y| {
+        source.sample(x, y, width)
+    })
     .unwrap();
 
-    assert_eq!(cell_output, expanded_output);
+    assert_eq!(cell_output, reference_output);
 }
 
 #[test]
@@ -861,7 +830,6 @@ fn padded_filter_preserves_out_of_range_error_order_and_output() {
         output_stride: width,
         bit_depth: BitDepth::Eight,
         filter_set_index: 0,
-        subclass_block_size: PC_WIENER_BLOCK_SIZE,
         subclasses: &[0],
     };
 
@@ -1488,7 +1456,6 @@ fn typed_pc_wiener_classify_and_filter_match_baseline_across_scratch_reuse() {
             output_stride: width,
             bit_depth,
             filter_set_index: 1,
-            subclass_block_size: 4,
             subclasses: &expected_cells,
         };
         let trim = r - PC_WIENER_FILTER_TAP_RADIUS;

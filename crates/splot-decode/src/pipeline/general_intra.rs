@@ -22,7 +22,7 @@ use crate::residual::pipeline::{
     ParsedGeneralIntraResidual, RectChromaPlan, RectLumaPlan, ResidualParseError,
     ResidualPlanError, ResidualPlanInput,
 };
-use crate::tile::block_context::{BlockCtx, BlockRect, ChromaSampling, FrameTileCtx, TxShape};
+use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape, plane_subsampling};
 
 const MI_SIZE: usize = 4;
 const ANGLE_STEP: i32 = 3;
@@ -122,9 +122,8 @@ pub(crate) fn general_intra_chroma_tools(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> GeneralIntraChromaToolConfig {
-    let chroma_sampling =
-        ChromaSampling::from_chroma_format_idc(sequence.general.chroma_format_idc);
-    let (subsampling_x, subsampling_y) = chroma_sampling.subsampling(PlaneId::U);
+    let (subsampling_x, subsampling_y) =
+        plane_subsampling(sequence.general.chroma_format_idc, PlaneId::U);
 
     sequence
         .intra
@@ -730,7 +729,7 @@ fn parse_general_intra_residual_plan(
         tx_skip_records: leaf.tx_skip_records,
         block_r: block.row4(),
         block_c: block.col4(),
-        chroma_subsampling: facts.block_ctx.chroma().subsampling(PlaneId::U),
+        chroma_subsampling: plane_subsampling(facts.block_ctx.chroma(), PlaneId::U),
         qindex: leaf.qindex as u16,
         lossless: facts.lossless,
     };

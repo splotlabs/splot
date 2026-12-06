@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `RECON-CURRENT-FRAME-WORKSPACE`.
 
-use core::slice;
+use core::{fmt, slice};
 
 use super::*;
 
@@ -170,7 +170,6 @@ fn publish_plane_into<T: ReconSample>(
 /// The three planes share **one** allocation, laid out Y then U then V, so a
 /// band costs the allocator a single block rather than three. dav2d packs a
 /// whole picture the same way.
-#[derive(Debug, Eq, PartialEq)]
 pub struct OwnedFrameRect<T: ReconSample> {
     info: DecodedFrameInfo,
     kernels: crate::KernelSelection,
@@ -179,6 +178,32 @@ pub struct OwnedFrameRect<T: ReconSample> {
     u: Option<OwnedFramePlaneRect>,
     v: Option<OwnedFramePlaneRect>,
 }
+
+impl<T: ReconSample + fmt::Debug> fmt::Debug for OwnedFrameRect<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedFrameRect")
+            .field("info", &self.info)
+            .field("kernels", &self.kernels)
+            .field("samples", &&self.samples[..self.active_len()])
+            .field("y", &self.y)
+            .field("u", &self.u)
+            .field("v", &self.v)
+            .finish()
+    }
+}
+
+impl<T: ReconSample + PartialEq> PartialEq for OwnedFrameRect<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.info == other.info
+            && self.kernels == other.kernels
+            && self.y == other.y
+            && self.u == other.u
+            && self.v == other.v
+            && self.samples[..self.active_len()] == other.samples[..other.active_len()]
+    }
+}
+
+impl<T: ReconSample + Eq> Eq for OwnedFrameRect<T> {}
 
 impl<T: ReconSample> OwnedFrameRect<T> {
     /// Allocates one tightly packed rectangular reconstruction target.
@@ -313,16 +338,18 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     ) -> Result<()> {
         let (y, u, v) = Self::regions(info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        // Retain high-water initialized storage across shape changes so smaller
-        // edge rectangles do not truncate and force a later re-zero pass.
-        if self.samples.len() < total {
-            self.samples
-                .try_reserve_exact(total - self.samples.len())
-                .map_err(|_| ReconError::WorkspaceAllocationFailed {
+        let prev = self.samples.len();
+        if prev < total {
+            self.samples.try_reserve_exact(total - prev).map_err(|_| {
+                ReconError::WorkspaceAllocationFailed {
                     plane: PlaneId::Y,
                     context: "owned rectangle samples",
-                })?;
+                }
+            })?;
             self.samples.resize(total, fill);
+            self.samples[..prev].fill(fill);
+        } else {
+            self.samples[..total].fill(fill);
         }
         self.info = info;
         self.kernels = kernels;
