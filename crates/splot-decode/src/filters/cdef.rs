@@ -795,6 +795,12 @@ pub(crate) fn cdef_stripe_into<'a, T: ReconSample>(
                     let whole_u = frame.deblocked_u.map(|plane| reach(plane, sub_y));
                     let whole_v = frame.deblocked_v.map(|plane| reach(plane, sub_y));
                     let row_span = tile_span(lookup.tile_row_starts, r, mi_rows);
+                    let y_seg_interior = y >= row_span.0 * MI_SIZE + CDEF_TAP_REACH
+                        && y >= whole_y.origin_y() + CDEF_TAP_REACH
+                        && y + 8 + CDEF_TAP_REACH
+                            <= (row_span.1 * MI_SIZE)
+                                .min(whole_y.frame_height())
+                                .min(whole_y.end_y());
                     let mut c = 0;
                     while c < mi_cols {
                         let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
@@ -805,23 +811,39 @@ pub(crate) fn cdef_stripe_into<'a, T: ReconSample>(
                         let params = lookup.strengths.get(strength_index).copied();
                         if let Some(params) = params
                             && unit_end <= mi_cols
-                            && let Some(values) = flat_segment(
-                                backend,
-                                lookup,
-                                params,
-                                (r, c),
-                                row_span,
-                                whole_y,
-                                whole_u,
-                                whole_v,
-                            )
                         {
-                            fill_flat_segment(&mut frame, lookup, (r, c), values)?;
-                            c = unit_end;
-                            continue;
+                            let all_zero_strengths = params.y_pri == 0
+                                && params.y_sec == 0
+                                && (whole_u.is_none()
+                                    || whole_v.is_none()
+                                    || (params.uv_pri == 0 && params.uv_sec == 0));
+                            if all_zero_strengths {
+                                c = unit_end;
+                                continue;
+                            }
+                            if y_seg_interior
+                                && c > 0
+                                && let Some(values) = flat_segment(
+                                    backend,
+                                    lookup,
+                                    params,
+                                    (r, c),
+                                    row_span,
+                                    whole_y,
+                                    whole_u,
+                                    whole_v,
+                                )
+                            {
+                                fill_flat_segment(&mut frame, lookup, (r, c), values)?;
+                                c = unit_end;
+                                continue;
+                            }
                         }
                         while c < unit_end.min(mi_cols) {
-                            if c.is_multiple_of(SEGMENT_MI)
+                            if y_seg_interior
+                                && c > 0
+                                && c.is_multiple_of(SEGMENT_MI)
+                                && (c + SEGMENT_MI) * MI_SIZE + CDEF_TAP_REACH <= whole_y.width()
                                 && let Some(params) = params
                                 && cdef_segment(
                                     backend,
@@ -1350,19 +1372,41 @@ fn compute_cdef_block<S: ReconSample>(
         && y0 >= luma_start_y + CDEF_TAP_REACH
         && x0 + block_w - 1 + CDEF_TAP_REACH < luma_inside_x
         && y0 + block_h - 1 + CDEF_TAP_REACH < luma_inside_y;
-    let luma_pad_ready = luma_interior && !ctx.luma_lossless && (sec_str != 0 || pri_base != 0);
+    let luma_active = !ctx.luma_lossless && (sec_str != 0 || pri_base != 0);
+    let luma_pad_ready = luma_interior && luma_active;
+    let luma_boundary_ready = !luma_interior
+        && luma_active
+        && block_w == 8
+        && block_h == 8
+        && x0 >= luma_start_x
+        && y0 >= luma_start_y
+        && x0 + 8 <= luma_inside_x
+        && y0 + 8 <= luma_inside_y;
     let mut luma_flat = false;
     if luma_pad_ready {
         gather_interior_pad(luma_snap, pad, x0, y0, block_w, block_h)?;
         luma_flat = S::MAX_VALUE > u16::from(u8::MAX)
             && ctx.coeff_shift > 0
             && window_flat::<CDEF_PADDED_SIDE, 12, 12, 1, CDEF_PADDED_AREA>(backend, pad);
+    } else if luma_boundary_ready {
+        gather_boundary_pad(
+            luma_snap,
+            pad,
+            x0,
+            y0,
+            block_w,
+            block_h,
+            luma_start_x,
+            luma_start_y,
+            luma_inside_x,
+            luma_inside_y,
+        )?;
     }
 
     let (y_dir, var) = if (pri_base == 0 && uv_pri == 0) || luma_flat {
         (0, 0)
     } else {
-        if !luma_pad_ready {
+        if !(luma_pad_ready || luma_boundary_ready) {
             for i in 0..8 {
                 let src = luma_snap
                     .row(y0 + i.min(block_h - 1))
@@ -1385,9 +1429,17 @@ fn compute_cdef_block<S: ReconSample>(
             if ctx.fill_flat[0] {
                 fill_rect(filtered_y, x0, y0, block_w, block_h, pad[0])?;
             }
-        } else if luma_pad_ready {
+        } else if luma_pad_ready || luma_boundary_ready {
             filter_pad_into(
-                backend, filtered_y, pad, x0, y0, block_w, block_h, &y_filter, false,
+                backend,
+                filtered_y,
+                pad,
+                x0,
+                y0,
+                block_w,
+                block_h,
+                &y_filter,
+                luma_boundary_ready,
             )?;
         } else {
             compute_cdef_filter_plane::<S>(
@@ -1772,16 +1824,64 @@ fn gather_boundary_pad<S: ReconSample>(
         .saturating_add(CDEF_TAP_REACH)
         .min(inside_x);
     let destination_x = (source_x_start as isize - x0 as isize + CDEF_TAP_REACH as isize) as usize;
-    for pad_row in 0..h + 2 * CDEF_TAP_REACH {
-        let source_y = y0 as isize + pad_row as isize - CDEF_TAP_REACH as isize;
-        if !(start_y as isize..inside_y as isize).contains(&source_y) {
-            continue;
+    let source_y_start = y0.saturating_sub(CDEF_TAP_REACH).max(start_y);
+    let source_y_end = y0
+        .saturating_add(h)
+        .saturating_add(CDEF_TAP_REACH)
+        .min(inside_y);
+    if source_y_start >= source_y_end {
+        return Ok(());
+    }
+    let width = source_x_end
+        .checked_sub(source_x_start)
+        .ok_or(CdefError::Workspace)?;
+    let first_pad_row = (source_y_start as isize - y0 as isize + CDEF_TAP_REACH as isize) as usize;
+    let rows = source_y_end - source_y_start;
+    let origin_y = snap.origin_y();
+    let stride = snap.stride();
+    if source_y_start >= origin_y
+        && source_y_end <= snap.end_y()
+        && source_x_end <= snap.width()
+        && let Some(first_base) = (source_y_start - origin_y)
+            .checked_mul(stride)
+            .and_then(|off| off.checked_add(source_x_start))
+        && let Some(last_end) = (rows - 1)
+            .checked_mul(stride)
+            .and_then(|off| first_base.checked_add(off))
+            .and_then(|off| off.checked_add(width))
+        && let Some(window) = snap.samples().get(first_base..last_end)
+    {
+        if let Some(bytes) = S::u8_slice(window) {
+            for r in 0..rows {
+                let src = &bytes[r * stride..r * stride + width];
+                let start = (first_pad_row + r) * CDEF_PADDED_SIDE + destination_x;
+                let dst = pad
+                    .get_mut(start..start + width)
+                    .ok_or(CdefError::Workspace)?;
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = u16::from(s);
+                }
+            }
+            return Ok(());
         }
+        if let Some(words) = S::u16_slice(window) {
+            for r in 0..rows {
+                let src = &words[r * stride..r * stride + width];
+                let start = (first_pad_row + r) * CDEF_PADDED_SIDE + destination_x;
+                let dst = pad
+                    .get_mut(start..start + width)
+                    .ok_or(CdefError::Workspace)?;
+                dst.copy_from_slice(src);
+            }
+            return Ok(());
+        }
+    }
+    for r in 0..rows {
         let source = snap
-            .row(source_y as usize)
+            .row(source_y_start + r)
             .and_then(|row| row.get(source_x_start..source_x_end))
             .ok_or(CdefError::Workspace)?;
-        let start = pad_row * CDEF_PADDED_SIDE + destination_x;
+        let start = (first_pad_row + r) * CDEF_PADDED_SIDE + destination_x;
         let destination = pad
             .get_mut(start..start + source.len())
             .ok_or(CdefError::Workspace)?;
