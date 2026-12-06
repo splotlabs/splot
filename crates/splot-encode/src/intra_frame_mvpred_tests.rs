@@ -494,6 +494,7 @@ fn mvd_bracketing_stream(
         mvd_tools,
         eighth_pel_max_qindex,
         subpel_depth: 3,
+        max_block_log2: 6,
         ..*Preset::new(6).unwrap().params()
     }));
     let mut cfg = config(136, 72, bit_depth, 6, qp);
@@ -514,7 +515,16 @@ fn mvd_bracketing_stream(
         })
     };
     crate::tile_writer::CODED_MVD.set([0; 3]);
-    let (units, expected, _, _) = super::carry::planned_stream_frames(&cfg, coder, frame, qp, 9);
+    let (units, expected, cores, _) =
+        super::carry::planned_stream_frames(&cfg, coder, frame, qp, 9);
+    assert!(
+        cores.iter().all(|core| {
+            core.tile_info
+                .as_ref()
+                .is_some_and(|t| t.tile_cols == 2 && t.tile_rows == 2)
+        }),
+        "expected 2x2 tile layout"
+    );
     (units, expected, crate::tile_writer::CODED_MVD.get())
 }
 

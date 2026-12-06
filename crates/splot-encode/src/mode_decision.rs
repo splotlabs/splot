@@ -729,10 +729,10 @@ impl TrialCoder<'_, '_> {
         Ok(choices)
     }
 
-    /// The cheapest coding, by luma SATD plus exact mode and difference
-    /// rate, of the frame-precision `NEWMV` `modes` searched to `found`:
-    /// every block precision and adaptive MVD are searched over the 2x2
-    /// bracketing lattice vectors around `found`.
+    /// The cheapest exact-MV coding of the frame-precision `NEWMV` `modes`
+    /// searched to `found`, plus the winning shifted bracketing candidate when
+    /// a coarser block precision or adaptive-MVD vector beats it in luma SATD
+    /// plus Hadamard-scaled exact mode and difference rate.
     fn mvd_choice(
         &mut self,
         leaf: &LeafBlock,
