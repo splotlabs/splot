@@ -55,6 +55,7 @@ pub(crate) const fn apply_screen_tools(
     tools.fsc = screen.fsc;
     tools.screen_content = screen.palette || screen.integer_mv;
     tools.max_bvp_drl_bits_minus_1 = screen.intrabc_drl as u32;
+    tools.extended_sdp = !tools.single_picture && screen.sdp && screen.extended_sdp > 0;
 }
 
 #[cfg(test)]
@@ -103,9 +104,10 @@ mod tests {
         assert!(!is_screen_content(&frame(BitDepth::Ten, |_, _| 512)));
     }
 
-    /// Sequence header of the stream the encoder writes for `frame`.
-    fn encoded_sequence(
+    /// Sequence header of the stream the encoder writes for `frame` at `preset`.
+    fn encoded_sequence_at(
         frame: SourceFrame,
+        preset: u8,
         rate_control: RateControlMode,
         overrides: &[(&str, &str)],
     ) -> splot_core::headers::sequence::SequenceHeader {
@@ -115,7 +117,7 @@ mod tests {
             .map(|&(field, value)| (field.into(), value.into()))
             .collect();
         config.bit_depth = frame.bit_depth();
-        config.preset = Preset::new(10).unwrap();
+        config.preset = Preset::new(preset).unwrap();
         config.rate_control = rate_control;
         let mut encoder = Encoder::new(config).unwrap();
         encoder.send_frame(frame).unwrap();
@@ -128,6 +130,15 @@ mod tests {
             .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
             .unwrap();
         parse_sequence_header(&mut BitReader::new(obu.payload, ByteOffset::new(0))).unwrap()
+    }
+
+    /// Sequence header of the stream the encoder writes for `frame` at p10.
+    fn encoded_sequence(
+        frame: SourceFrame,
+        rate_control: RateControlMode,
+        overrides: &[(&str, &str)],
+    ) -> splot_core::headers::sequence::SequenceHeader {
+        encoded_sequence_at(frame, 10, rate_control, overrides)
     }
 
     /// The encoder turns screen tools and IntraBC DRL on for screen content
@@ -163,5 +174,22 @@ mod tests {
         assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(noise, lossy, &[("fsc", "1")]);
         assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+    }
+
+    /// At p0, auto-detected screen content clears `enable_extended_sdp` in the
+    /// sequence header while natural content keeps it enabled.
+    #[test]
+    fn p0_screen_detection_clears_extended_sdp() {
+        let lossy = RateControlMode::ConstantQp { qp: 120 };
+        let text = frame(BitDepth::Eight, |x, y| {
+            if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
+        });
+        let seq = encoded_sequence_at(text, 0, lossy, &[]);
+        assert!(!seq.partition.unwrap().enable_extended_sdp);
+        let noise = frame(BitDepth::Eight, |x, y| {
+            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
+        });
+        let seq = encoded_sequence_at(noise, 0, lossy, &[]);
+        assert!(seq.partition.unwrap().enable_extended_sdp);
     }
 }
