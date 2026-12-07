@@ -62,6 +62,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&fast.newmv_ref_margin, &slow.newmv_ref_margin));
         assert!(at_most(&fast.light_leaf, &slow.light_leaf));
         assert!(slow.compound_skip_sad == 0 || fast.compound_skip_sad >= slow.compound_skip_sad);
+        assert!(
+            slow.hme_ref_prune == 0
+                || (fast.hme_ref_prune > 0 && fast.hme_ref_prune <= slow.hme_ref_prune)
+        );
         assert!(fast.subpel_depth <= slow.subpel_depth);
         assert!(fast.eighth_pel_max_qindex <= slow.eighth_pel_max_qindex);
         assert!(fast.loop_filter_search <= slow.loop_filter_search);
@@ -266,6 +270,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("motion_range", "48,48,32,24")?;
     params.set("mds0_budgets", "4,2,2/4,2,2/2,1,1/2,1,1")?;
     params.set("pd_window", "3")?;
+    params.set("hme_ref_prune", "4")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -275,6 +280,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         motion_range: Levels::by_frame([48, 48, 32, 24]),
         mds0_budgets: Levels::by_frame([[4, 2, 2], [4, 2, 2], [2, 1, 1], [2, 1, 1]]),
         pd_window: Levels::all(3),
+        hme_ref_prune: 4,
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -295,6 +301,8 @@ fn set_rejects_unknown_fields_and_bad_values() {
     for (field, value) in [
         ("gdf_candidates", "256"),
         ("gdf_candidates", "-1"),
+        ("hme_ref_prune", "256"),
+        ("hme_ref_prune", "-1"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),

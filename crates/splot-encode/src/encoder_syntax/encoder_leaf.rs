@@ -575,6 +575,23 @@ impl EncoderInterTile {
         self.ref_frame_idx.len()
     }
 
+    /// Bitmask of active references that lie after the current frame.
+    pub(crate) fn ref_backward_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (index, &backward) in self
+            .ref_facts
+            .backward()
+            .iter()
+            .take(self.num_total_refs().min(16))
+            .enumerate()
+        {
+            if backward {
+                mask |= 1u16 << index;
+            }
+        }
+        mask
+    }
+
     /// `MaxDrlBits - 1`.
     pub(crate) const fn max_drl_bits_minus_1(&self) -> u32 {
         self.max_drl_bits_minus_1

@@ -167,6 +167,11 @@ pub struct PresetParams {
     /// 16 at p0-p4 and 24 at p5-p10 (2026-10-31): 48 lost paris p6 +0.92%
     /// over 30 frames at 0.84x CPU; 24 measured +0.29% at 0.87x.
     pub compound_skip_sad: u8,
+    /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
+    /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
+    /// skip inter search and compound pairs, while always keeping the best past
+    /// and best future references when available. `0` is off.
+    pub hme_ref_prune: u8,
     /// `NEWMV` reference pruning, per frame kind: when a leaf has more than
     /// two references, only the two whose `GLOBALMV` and `NEARMV`
     /// candidates score lowest in MDS0 terms (luma SATD plus mode rate),
@@ -1812,6 +1817,8 @@ preset_table! {
         me_seeds:              [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Skip compound search below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."
         compound_skip_sad:     [   16,    16,    16,    16,    16,    24,    24,    24,    24,    24,    24],
+        "Prune inter references whose coarse open-loop SAD exceeds the best by more than this margin, in sixteenths. Zero disables this check."
+        hme_ref_prune:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Extra reference candidates within this cost margin, in sixteenths, receive a NEWMV trial. Use 255 to search all references."
         newmv_ref_margin:      frames([
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0],
