@@ -527,7 +527,7 @@ pub(crate) fn finish_frame(
         });
     }
     let core = search.header(&params)?;
-    if !needs_tile_replay(&params) {
+    if fast_level >= 3 && !needs_tile_replay(&params) {
         let recon = apply_loop_filters(seq, &core, &recorder, &recon, (&[], &[], None), &[])
             .map_err(coding("loop filters"))?;
         return Ok(FilteredFrame {
@@ -796,6 +796,7 @@ impl Search<'_> {
     /// An inter frame of a sequence with `enable_df_sub_pu` then also
     /// filters prediction sub-unit edges unless that raises the summed SSE
     /// (always without the search).
+    #[inline(never)]
     fn deblocking(&self, preset: &PresetParams) -> Result<FrameFilterParams> {
         let chroma = self.recon.plane(PlaneId::U).is_some();
         let on = FrameFilterParams {
@@ -879,6 +880,7 @@ impl Search<'_> {
     /// Evaluates each CDEF `(pri, sec)` candidate on `deblocked` and returns
     /// per-unit `(luma, chroma)` SSE. With `reuse_zero`, `(0, 0)` measures
     /// `deblocked` directly without running `apply_loop_filters`.
+    #[inline(never)]
     fn cdef_candidate_sse(
         &self,
         candidates: Vec<(u8, u8)>,
@@ -921,6 +923,7 @@ impl Search<'_> {
 
     /// Evaluates the CDEF candidate list and SSE table according to
     /// `self.fast_level`.
+    #[cold]
     #[inline(never)]
     fn cdef_fast_candidates(
         &self,
@@ -929,100 +932,75 @@ impl Search<'_> {
         (count, on_skip, damping, has_chroma): (usize, bool, u8, bool),
     ) -> Result<CdefSearchPlan> {
         let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
-        match self.fast_level {
-            1 => {
-                if count <= CDEF_COARSE.len() {
-                    let candidates = cdef_pairs(count);
-                    let sse = self.cdef_candidate_sse(
-                        candidates.clone(),
-                        deblocked,
-                        (on_skip, damping, has_chroma, true),
-                    )?;
-                    return Ok(CdefSearchPlan {
-                        candidates,
-                        sse,
-                        tie_chroma: false,
-                        max_sets: preset_max.min(4),
-                    });
-                }
-                let mut candidates = CDEF_COARSE.to_vec();
-                let mut sse = self.cdef_candidate_sse(
-                    candidates.clone(),
-                    deblocked,
-                    (on_skip, damping, has_chroma, true),
-                )?;
-                let best_coarse = (0..candidates.len())
-                    .min_by_key(|&i| sse[i].iter().map(|&(y, uv)| y + uv).sum::<u64>())
-                    .unwrap_or(0);
-                let (best_pri, best_sec) = candidates[best_coarse];
-                let mut extras: Vec<(usize, (u8, u8))> = cdef_pairs(count)
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, pair)| !candidates.contains(pair))
-                    .collect();
-                extras.sort_by_key(|&(idx, (pri, sec))| {
-                    (pri.abs_diff(best_pri) + sec.abs_diff(best_sec), idx)
-                });
-                let refine: Vec<(u8, u8)> = extras
-                    .into_iter()
-                    .take(CDEF_REFINE_NEIGHBORS)
-                    .map(|(_, pair)| pair)
-                    .collect();
-                if !refine.is_empty() {
-                    let refine_sse = self.cdef_candidate_sse(
-                        refine.clone(),
-                        deblocked,
-                        (on_skip, damping, has_chroma, true),
-                    )?;
-                    candidates.extend(refine);
-                    sse.extend(refine_sse);
-                }
-                Ok(CdefSearchPlan {
-                    candidates,
-                    sse,
-                    tie_chroma: false,
-                    max_sets: preset_max.min(4),
-                })
-            }
-            2 => {
-                let candidates = if count < CDEF_COARSE.len() {
+        let (mut candidates, tie_chroma, max_sets, do_refine) = match self.fast_level {
+            1 if count <= CDEF_COARSE.len() => (cdef_pairs(count), false, preset_max.min(4), false),
+            1 => (CDEF_COARSE.to_vec(), false, preset_max.min(4), true),
+            2 => (
+                if count < CDEF_COARSE.len() {
                     cdef_pairs(count)
                 } else {
                     CDEF_COARSE.to_vec()
-                };
-                let sse = self.cdef_candidate_sse(
-                    candidates.clone(),
-                    deblocked,
-                    (on_skip, damping, has_chroma, true),
-                )?;
-                Ok(CdefSearchPlan {
-                    candidates,
-                    sse,
-                    tie_chroma: true,
-                    max_sets: preset_max.min(2),
-                })
+                },
+                true,
+                preset_max.min(2),
+                false,
+            ),
+            _ => (
+                vec![
+                    (0, 0),
+                    cdef_strength_for_qindex(self.qindex, self.recon.bit_depth()),
+                ],
+                true,
+                1,
+                false,
+            ),
+        };
+        let mut sse = self.cdef_candidate_sse(
+            candidates.clone(),
+            deblocked,
+            (on_skip, damping, has_chroma, true),
+        )?;
+        if do_refine {
+            let best_coarse = (0..candidates.len())
+                .min_by_key(|&i| sse[i].iter().map(|&(y, uv)| y + uv).sum::<u64>())
+                .unwrap_or(0);
+            let (best_pri, best_sec) = candidates[best_coarse];
+            let mut refine = Vec::with_capacity(CDEF_REFINE_NEIGHBORS);
+            for _ in 0..CDEF_REFINE_NEIGHBORS {
+                let next = cdef_pairs(count)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, pair)| !candidates.contains(pair) && !refine.contains(pair))
+                    .min_by_key(|&(idx, (pri, sec))| {
+                        (pri.abs_diff(best_pri) + sec.abs_diff(best_sec), idx)
+                    })
+                    .map(|(_, pair)| pair);
+                if let Some(pair) = next {
+                    refine.push(pair);
+                }
             }
-            _ => {
-                let strength = cdef_strength_for_qindex(self.qindex, self.recon.bit_depth());
-                let candidates = vec![(0, 0), strength];
-                let sse = self.cdef_candidate_sse(
-                    candidates.clone(),
+            if !refine.is_empty() {
+                let refine_sse = self.cdef_candidate_sse(
+                    refine.clone(),
                     deblocked,
                     (on_skip, damping, has_chroma, true),
                 )?;
-                Ok(CdefSearchPlan {
-                    candidates,
-                    sse,
-                    tie_chroma: true,
-                    max_sets: 1,
-                })
+                candidates.extend(refine);
+                sse.extend(refine_sse);
             }
         }
+        Ok(CdefSearchPlan {
+            candidates,
+            sse,
+            tie_chroma,
+            max_sets,
+        })
     }
 
     /// The CDEF strength sets and per-unit indices at `damping` that minimize
     /// SSE plus the approximate index rate on the deblocked frame, with CDEF
     /// on skipped transform blocks when `on_skip`, and their RD cost.
+    #[inline(never)]
     fn cdef(
         &self,
         preset: &PresetParams,
@@ -1144,6 +1122,7 @@ impl Search<'_> {
     }
 
     /// The CCSO choice on top of the CDEF choice of `params` and `syntax`.
+    #[inline(never)]
     fn ccso(
         &self,
         params: &FrameFilterParams,
@@ -1201,6 +1180,7 @@ impl Search<'_> {
 
     /// The luma PC-Wiener units that lower the SSE of `params` (whose loop
     /// restoration is on) with the CDEF and CCSO choices of `syntax`.
+    #[inline(never)]
     fn restoration(
         &self,
         params: &FrameFilterParams,
@@ -1311,6 +1291,7 @@ fn deblock_ladder(bits: u32) -> impl Iterator<Item = i32> {
 
 /// Derives the [`PresetContext`] of a frame from its first-pass header,
 /// source dimensions, and base quantizer index.
+#[inline(never)]
 pub(super) fn frame_preset_context(
     core: &FrameHeaderCore,
     source: &SourceFrame,

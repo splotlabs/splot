@@ -754,6 +754,17 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         counts[3].tile_replays <= counts[0].tile_replays,
         "level 3 should not increase tile replays: {counts:?}"
     );
+    let (sub_pu_units, _) = encode_stream_with_counts(
+        base_case,
+        3,
+        1,
+        &[
+            ("mini_gop_size", "4"),
+            ("df_sub_pu", "true"),
+            ("fast_filter_search", "3"),
+        ],
+    );
+    assert!(!decode(&sub_pu_units.concat()).is_empty());
 
     let (asym_1t, asym_counts) = encode_stream_with_counts(
         base_case,

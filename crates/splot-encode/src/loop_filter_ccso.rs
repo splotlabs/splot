@@ -184,6 +184,7 @@ pub(super) fn search(
     let reused = reuse_sources(input, grid, planes)?;
     let mut params: [CcsoPlaneParams; 3] = Default::default();
     let mut blocks = Vec::new();
+    let variant_list = variants(ladder, bo_band_log2, input.fast);
     for plane in 0..planes {
         let stats: Vec<Vec<CcsoStats>> = (0..ladder.len())
             .map(|candidate| {
@@ -207,7 +208,8 @@ pub(super) fn search(
             .map_err(coding("ccso_blk CDF"))?;
         let mut merged_buf = Vec::new();
         let mut best: Option<PlaneChoice> = None;
-        for variant in variants(ladder, bo_band_log2, input.fast)
+        for &variant in variant_list
+            .iter()
             .filter(|variant| !forced() || variant.band_log2 > 3)
         {
             if variant.stats_log2 == 6 {
@@ -228,7 +230,7 @@ pub(super) fn search(
         }
         let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused)?;
         for (ref_index, on) in reused.blocks(plane) {
-            for variant in variants(ladder, bo_band_log2, input.fast) {
+            for &variant in &variant_list {
                 if variant.stats_log2 == 6 {
                     merge_into(&bands, variant, &mut merged_buf);
                 } else {
@@ -499,48 +501,56 @@ fn ladder(count: usize) -> Vec<(u8, u8, u8)> {
 /// with `ccso_ext_filter` and `ccso_quant_idx` `0` (one per scale), and the
 /// band and edge classes of each candidate; then the band offsets of those
 /// candidates with `ccso_max_band_log2` `4..=bo_band_log2`.
-fn variants(
-    ladder: &[(u8, u8, u8)],
-    bo_band_log2: u8,
-    fast: bool,
-) -> impl Iterator<Item = Variant> + '_ {
-    let wide = ladder
-        .iter()
-        .enumerate()
-        .filter(move |&(_, &(ext, _, quant))| !fast && (ext, quant) == (0, 0))
-        .flat_map(move |(candidate, _)| {
-            (4..=bo_band_log2).map(move |band_log2| Variant {
-                candidate,
-                bo_only: true,
-                edge_clf: false,
-                band_log2,
-                stats_log2: 6,
-            })
-        });
-    ladder
-        .iter()
-        .enumerate()
-        .flat_map(move |(candidate, &(ext, scale, quant))| {
-            let edge = !fast && ccso_quant_step(scale, quant) != 0;
-            let bo_only = !fast && (ext, quant) == (0, 0);
-            (0..4u8).flat_map(move |band_log2| {
-                let variant = |bo_only, edge_clf| Variant {
+#[inline(never)]
+fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Variant> {
+    let mut out = Vec::new();
+    for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
+        let edge = !fast && ccso_quant_step(scale, quant) != 0;
+        let bo_only = !fast && (ext, quant) == (0, 0);
+        for band_log2 in 0..4u8 {
+            if bo_only {
+                out.push(Variant {
                     candidate,
-                    bo_only,
-                    edge_clf,
+                    bo_only: true,
+                    edge_clf: false,
                     band_log2,
                     stats_log2: 3,
-                };
-                [
-                    bo_only.then(|| variant(true, false)),
-                    Some(variant(false, false)),
-                    edge.then(|| variant(false, true)),
-                ]
-                .into_iter()
-                .flatten()
-            })
-        })
-        .chain(wide)
+                });
+            }
+            out.push(Variant {
+                candidate,
+                bo_only: false,
+                edge_clf: false,
+                band_log2,
+                stats_log2: 3,
+            });
+            if edge {
+                out.push(Variant {
+                    candidate,
+                    bo_only: false,
+                    edge_clf: true,
+                    band_log2,
+                    stats_log2: 3,
+                });
+            }
+        }
+    }
+    if !fast {
+        for (candidate, &(ext, _, quant)) in ladder.iter().enumerate() {
+            if (ext, quant) == (0, 0) {
+                for band_log2 in 4..=bo_band_log2 {
+                    out.push(Variant {
+                        candidate,
+                        bo_only: true,
+                        edge_clf: false,
+                        band_log2,
+                        stats_log2: 6,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The coded-class sums and counts of `variant` in each unit of `stats`,

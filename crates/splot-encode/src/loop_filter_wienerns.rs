@@ -234,6 +234,7 @@ impl Search<'_> {
     /// output is filtered once; each candidate runs the decoder's restoration
     /// alone on it while reading the two rows past each stripe from `pre_cdef`
     /// (§ 7.20.2, `docs/spec/av2/1.0.0/07-decoding-process.md`).
+    #[inline(never)]
     pub(super) fn restoration_rd(
         &self,
         pc: &FrameFilterParams,
@@ -350,16 +351,6 @@ impl Search<'_> {
                         .map(|(_, unit)| lr_on.get(unit) == Some(&LrUnitType::WienerNs))
                         .collect()
                 };
-                let gain_of = |lr_on: &BTreeMap<LrUnit, LrUnitType>| -> u64 {
-                    units
-                        .coded
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (_, unit))| lr_on.get(unit) == Some(&LrUnitType::WienerNs))
-                        .map(|(index, _)| -wns_delta[index])
-                        .sum::<i64>()
-                        .max(0) as u64
-                };
                 let mut taken = None;
                 let mut best_gain = None;
                 if !pc_off {
@@ -374,7 +365,7 @@ impl Search<'_> {
                         off_bits,
                         &mut cdf_cache,
                     )?;
-                    let gain = gain_of(&lr_on);
+                    let gain = wiener_ns_sse_gain(&units, &lr_on, &pc_delta, &wns_delta);
                     taken = Some(taken_by(&lr_on));
                     if consider(Choice {
                         cost,
@@ -393,7 +384,7 @@ impl Search<'_> {
                     off_bits,
                     &mut cdf_cache,
                 )?;
-                let gain = gain_of(&lr_on);
+                let gain = wiener_ns_sse_gain(&units, &lr_on, &[], &wns_delta);
                 let taken = taken.unwrap_or_else(|| taken_by(&lr_on));
                 if consider(Choice {
                     cost,
@@ -410,17 +401,9 @@ impl Search<'_> {
                 let (_, temporal_gain) = try_bank(Some(index), empty_bank())?;
                 if self.fast_level == 1
                     && let Some(gain) = temporal_gain
+                    && temporal_luma_enough(&units, &off_sse, gain)
                 {
-                    let off_luma_sse: u64 = units
-                        .coded
-                        .iter()
-                        .zip(&off_sse)
-                        .filter(|((_, unit), _)| unit.plane == 0)
-                        .map(|(_, &sse)| sse)
-                        .sum();
-                    if temporal_sse_enough(gain, off_luma_sse) {
-                        skip_luma_fit = true;
-                    }
+                    skip_luma_fit = true;
                 }
             }
             if !skip_luma_fit {
@@ -517,6 +500,7 @@ impl Search<'_> {
     /// chroma units are `chroma_size` (by default the luma units at chroma
     /// scale, but at least the stripe height) and must not cross a tile edge
     /// (§ 6.17.7.7).
+    #[inline(never)]
     fn chroma(
         &self,
         mut best: Choice,
@@ -579,7 +563,7 @@ impl Search<'_> {
         let mut stats_cache: Option<[Vec<WienerStats>; 2]> = None;
         for plane in 1..3 {
             let mut before: Option<Vec<u64>> = None;
-            let mut try_bank = |rst_ref_pic_idx, bank| -> Result<(Vec<bool>, Option<u64>, u64)> {
+            let mut try_bank = |rst_ref_pic_idx, bank| -> Result<(Vec<bool>, bool)> {
                 let mut params = current.params;
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
                 let core = self.header(&params)?;
@@ -600,42 +584,32 @@ impl Search<'_> {
                 }
                 let (value, lr_on) =
                     self.decide(&core, &units, &options, off_bits, &mut cdf_cache)?;
-                let mut gain = 0i64;
-                let mut base_sse = 0u64;
-                for (index, (_, unit)) in units.coded.iter().enumerate() {
-                    if unit.plane == plane {
-                        base_sse += before[index];
-                        if lr_on.contains_key(unit) {
-                            gain += before[index] as i64 - on[index] as i64;
-                        }
-                    }
-                }
                 let taken = units
                     .coded
                     .iter()
                     .filter(|(_, unit)| unit.plane == plane)
                     .map(|(_, unit)| lr_on.contains_key(unit))
                     .collect();
-                let accepted_gain = if value < cost {
+                let skip = if value < cost {
+                    let enough = self.fast_level == 1
+                        && rst_ref_pic_idx.is_some()
+                        && temporal_chroma_enough(&units, plane, &lr_on, before, &on);
                     cost = value;
                     current = Choice {
                         cost,
                         params,
                         lr_on,
                     };
-                    Some(gain.max(0) as u64)
+                    enough
                 } else {
-                    None
+                    false
                 };
-                Ok((taken, accepted_gain, base_sse))
+                Ok((taken, skip))
             };
             let mut skip_fit = self.fast_level >= 2;
             if let Some(index) = self.temporal_bank(&self.header(&base_params)?, plane) {
-                let (_, temporal_gain, base_sse) = try_bank(Some(index), empty_bank())?;
-                if self.fast_level == 1
-                    && let Some(gain) = temporal_gain
-                    && temporal_sse_enough(gain, base_sse)
-                {
+                let (_, enough) = try_bank(Some(index), empty_bank())?;
+                if enough {
                     skip_fit = true;
                 }
             }
@@ -647,7 +621,7 @@ impl Search<'_> {
             } else {
                 #[cfg(test)]
                 super::record_trial(self.trial_counts.as_ref(), |c| &c.wiener_fits);
-                stats_cache.insert(chroma_stats(input, &probe_units)?)
+                stats_cache.insert(chroma_stats(input, &probe_units, [plane == 1, true])?)
             };
             let stats = &all_stats[plane - 1];
             let mut taken = vec![true; stats.len()];
@@ -894,7 +868,11 @@ fn luma_stats(input: StatsInput<'_>, units: &Units) -> Result<Vec<WienerStats>> 
 /// the plane's units, on its visible samples, from the § 7.20.2 source
 /// samples and the § 7.20.3 luma samples of its positions, which a U unit
 /// and the V unit of the same position share.
-fn chroma_stats(input: StatsInput<'_>, units: &Units) -> Result<[Vec<WienerStats>; 2]> {
+fn chroma_stats(
+    input: StatsInput<'_>,
+    units: &Units,
+    planes_mask: [bool; 2],
+) -> Result<[Vec<WienerStats>; 2]> {
     let cdef = input.sources.cdef;
     let format = cdef.info().pixel_format();
     let max = u64::from(cdef.bit_depth().max_sample());
@@ -936,6 +914,9 @@ fn chroma_stats(input: StatsInput<'_>, units: &Units) -> Result<[Vec<WienerStats
             ];
             let luma = chroma_luma((backend, input, format), block, (luma_buffer, &mut scratch))?;
             for (plane, window) in chroma.iter().enumerate() {
+                if !planes_mask[plane] {
+                    continue;
+                }
                 let size = sizes[plane + 1];
                 for (y, span) in block_rows(block, size) {
                     let row = &planes[plane + 1][y * size.width()..];
@@ -1074,6 +1055,62 @@ pub(super) fn luma_probe() -> Result<FrameWienerNs> {
 /// Whether `sse_gain` improves `base_sse` by at least 2%.
 pub(super) const fn temporal_sse_enough(sse_gain: u64, base_sse: u64) -> bool {
     base_sse > 0 && (sse_gain as u128) * 50 >= (base_sse as u128)
+}
+
+/// Net SSE reduction over luma units selected by a restoration candidate.
+#[inline(never)]
+fn wiener_ns_sse_gain(
+    units: &Units,
+    lr_on: &BTreeMap<LrUnit, LrUnitType>,
+    pc_delta: &[i64],
+    wns_delta: &[i64],
+) -> u64 {
+    let mut gain = 0i64;
+    for (index, &(_, unit)) in units.coded.iter().enumerate() {
+        match lr_on.get(&unit) {
+            Some(LrUnitType::WienerNs) => gain -= wns_delta[index],
+            Some(LrUnitType::PcWiener) if !pc_delta.is_empty() => gain -= pc_delta[index],
+            _ => {}
+        }
+    }
+    gain.max(0) as u64
+}
+
+/// Whether a temporal luma Wiener-NS bank's `gain` improves luma SSE by `>= 2%`.
+#[cold]
+#[inline(never)]
+fn temporal_luma_enough(units: &Units, off_sse: &[u64], gain: u64) -> bool {
+    let off_luma_sse: u64 = units
+        .coded
+        .iter()
+        .zip(off_sse)
+        .filter(|((_, unit), _)| unit.plane == 0)
+        .map(|(_, &sse)| sse)
+        .sum();
+    temporal_sse_enough(gain, off_luma_sse)
+}
+
+/// Whether a temporal chroma Wiener-NS bank improves `plane` SSE by `>= 2%`.
+#[cold]
+#[inline(never)]
+fn temporal_chroma_enough(
+    units: &Units,
+    plane: usize,
+    lr_on: &BTreeMap<LrUnit, LrUnitType>,
+    before: &[u64],
+    on: &[u64],
+) -> bool {
+    let mut gain = 0i64;
+    let mut base_sse = 0u64;
+    for (index, (_, unit)) in units.coded.iter().enumerate() {
+        if unit.plane == plane {
+            base_sse += before[index];
+            if lr_on.contains_key(unit) {
+                gain += before[index] as i64 - on[index] as i64;
+            }
+        }
+    }
+    temporal_sse_enough(gain.max(0) as u64, base_sse)
 }
 
 /// A bank without classes.

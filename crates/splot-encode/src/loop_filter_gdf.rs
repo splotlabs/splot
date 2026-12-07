@@ -60,6 +60,7 @@ const HEADER_BITS: u32 = 4;
 impl Search<'_> {
     /// The GDF choice on top of `params` and `syntax`, from the first
     /// `candidates` entries of [`candidates`]; `None` keeps GDF off.
+    #[inline(never)]
     pub(super) fn gdf(
         &self,
         params: &FrameFilterParams,
@@ -85,6 +86,7 @@ impl Search<'_> {
             &FrameFilterParams {
                 deblocking: params.deblocking,
                 deblocking_delta_q: params.deblocking_delta_q,
+                deblocking_sub_pu: self.fast_level > 0 && params.deblocking_sub_pu,
                 ..FrameFilterParams::default()
             },
             (&[], &[]),
