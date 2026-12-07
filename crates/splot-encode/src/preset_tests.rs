@@ -187,9 +187,9 @@ fn mvd_tools_placement() {
     }
 }
 
-/// The measured p0 batch 3a tool placement and the screen preset SDP reset.
+/// Current p0 tool placement and the screen preset SDP reset.
 #[test]
-fn p0_batch3a_placement_and_screen_sdp_reset() {
+fn p0_tool_placement_and_screen_sdp_reset() {
     let p0 = &PRESETS[0];
     assert_eq!(
         (

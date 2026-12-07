@@ -269,8 +269,8 @@ pub struct PresetParams {
     /// `7` lost at p0 (2026-11-21, paris f10: Y +0.13%, 6:1:1 +0.16%).
     pub compound_refs: u8,
     /// `jmvd_scale_mode` values a `JOINT_NEWMV` candidate tries, `1..=5`
-    /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `5` at p0 (p0 batch 3); `1`
-    /// (scale 0 only) in p1..p10.
+    /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `5` at p0; `1` (scale 0 only)
+    /// in p1..p10.
     pub jmvd_scales: u8,
     /// Same-reference compound pairs also try `NEAR_NEWMV` and `NEW_NEWMV`
     /// (§ 5.20.7.6 `compound_mode_same_refs`), not only `NEAR_NEARMV`. Off
@@ -287,10 +287,10 @@ pub struct PresetParams {
     pub tip_amvd: bool,
     /// With `warp`, the best `WARPMV` of a leaf also tries each smooth-mask
     /// `warp_inter_intra` mode (§ 5.20.7.15), and at `2` each wedge, by luma
-    /// SATD, `0..=2`. `2` at p0 (p0 batch 3); `0` in p1..p10.
+    /// SATD, `0..=2`. `2` at p0; `0` in p1..p10.
     pub warp_interintra: u8,
     /// With `warp`, each compound `NEW_NEWMV` trial also tries
-    /// `use_local_warp` (§ 5.20.7.14). On at p0 (p0 batch 3); off in p1..p10.
+    /// `use_local_warp` (§ 5.20.7.14). On at p0; off in p1..p10.
     pub compound_local_warp: bool,
     /// Inter frames start from the saved CDFs of a reference frame instead of
     /// the default CDFs, and the sequence enables CDF averaging.
@@ -554,8 +554,7 @@ pub struct PresetParams {
     /// plane, `6` tries every rotation.
     pub cctx_candidates: u8,
     /// The chroma candidates of a CFL leaf include the three MHCCP
-    /// directions; off disables `enable_mhccp`. On at p0 (p0 batch 3); off in
-    /// p1..p10.
+    /// directions; off disables `enable_mhccp`. On at p0; off in p1..p10.
     pub mhccp: bool,
     /// The winning luma mode of an intra leaf gets one RD trial with
     /// `fsc_mode`; off disables `enable_fsc`. Off in every row: it pays only
@@ -646,8 +645,8 @@ pub struct PresetParams {
     /// chroma plane when that plane's SATD is lowest there (§ 5.20.7.32).
     pub cfl_zero_alpha: bool,
     /// The DIP prediction with the lowest SATD gets one RD trial when it
-    /// beats the best angular SATD; off disables `enable_dip`. On at p0 (p0
-    /// batch 3); off in p1..p10.
+    /// beats the best angular SATD; off disables `enable_dip`. On at p0; off
+    /// in p1..p10.
     pub dip: bool,
     /// DIP predictions by SATD that get an RD trial: `1` gives the best one
     /// a trial when it beats the best angular SATD; more drop that gate.
@@ -685,13 +684,13 @@ pub struct PresetParams {
     /// (always without the deblock search).
     pub df_sub_pu: bool,
     /// `enable_inter_ddt`: inter ADST and FDST sides of length 8 or 16
-    /// transform with the DDT kernels. On at p0 (p0 batch 3); off in p1..p10
-    /// (p6 measured park_joy -0.00%, niklas +0.03%).
+    /// transform with the DDT kernels. On at p0; off in p1..p10 (p6 measured
+    /// park_joy -0.00%, niklas +0.03%).
     pub inter_ddt: bool,
     /// `enable_inter_ist`: in a leaf's final trial, a `DCT_DCT` inter luma
     /// block of at least 16x16 ranks the three secondary kernels by kept
-    /// energy and gives the best one an RD trial. On at p0 (p0 batch 3); off
-    /// in p1..p10 (p6 measured park_joy -0.06%, paris +0.34%).
+    /// energy and gives the best one an RD trial. On at p0; off in p1..p10
+    /// (p6 measured park_joy -0.06%, paris +0.34%).
     pub inter_ist: bool,
     /// With `inter_ist`, an inter luma block gives an RD trial to every
     /// kernel in place of the one that keeps the most energy.
@@ -782,9 +781,9 @@ pub struct PresetParams {
     /// `use_global_motion` with the models the lookahead estimates; `2`
     /// estimates `ROTZOOM` and `AFFINE` models (§ 5.18.9.1) from quarter-sample
     /// vectors and keeps one only where its § 7.13.3.19 block warp beats the zero
-    /// model and the best translation by its parameter bits. `2` at p0 (p0
-    /// batch 3); `0` in p1..p10 (at `1`, p6 measured paris +0.01%, niklas
-    /// +0.00%, park_joy +0.49%).
+    /// model and the best translation by its parameter bits. `2` at p0; `0` in
+    /// p1..p10 (at `1`, p6 measured paris +0.01%, niklas +0.00%, park_joy
+    /// +0.49%).
     pub global_motion: u8,
     /// With `global_motion`, inter frames code the `our_ref` and `their_ref`
     /// (§ 5.18.9.1) of the fewest parameter bits; off, `our_ref =
@@ -807,13 +806,13 @@ pub struct PresetParams {
     /// Inter-intra (`seq_enabled_motion_modes[INTERINTRA]`): the cheapest
     /// single-reference `NEWMV` of a leaf adds its best smooth-mask
     /// `interintra_mode` by luma SATD, and with `interintra_search` its best
-    /// wedge inter-intra, to the RD trials. On at p0 (p0 batch 3); off in
-    /// p1..p10 (at p6 it measured park_joy +0.39% Y, -0.05% YUV, and paris
-    /// +0.13% Y for 3% more CPU).
+    /// wedge inter-intra, to the RD trials. On at p0; off in p1..p10 (at p6
+    /// it measured park_joy +0.39% Y, -0.05% YUV, and paris +0.13% Y for 3%
+    /// more CPU).
     pub interintra: bool,
     /// With `interintra`, the leaf also tries its best wedge inter-intra
-    /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0
-    /// (p0 batch 3); `0` in p1..p10.
+    /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0;
+    /// `0` in p1..p10.
     pub interintra_search: u8,
     /// Block adaptive weighted prediction (`enable_bawp`, every inter frame
     /// codes `allow_bawp = 1`): the cheapest single-reference `NEWMV` of a
@@ -828,8 +827,8 @@ pub struct PresetParams {
     /// (2026-11-21, paris f10: Y +0.03%, 6:1:1 +0.10%).
     pub bawp_search: u8,
     /// TIP blocks also try `NEWMV` (`tip_pred_mode = 1`, § 5.20.7.6): a
-    /// pattern search scored by the decoder's TIP prediction. On at p0 (p0
-    /// batch 3); off in p1..p10.
+    /// pattern search scored by the decoder's TIP prediction. On at p0; off in
+    /// p1..p10.
     pub tip_newmv: bool,
     /// Staged mode decision: the inter candidates of a leaf that each class
     /// (`[MVP, NEWMV, compound]`) keeps for the all-plane trials, lowest
