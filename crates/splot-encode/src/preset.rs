@@ -128,6 +128,11 @@ pub struct PresetParams {
     /// p6 ranks 7 types and tries 2 (CRF keyint 30, 30 frames: 6:1:1 -0.30%
     /// at about 1.01x instructions against 3 exact types).
     pub tx_type_model_keep: u8,
+    /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
+    /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
+    /// remaining types when its quantized `eob == 0`; `2` also skips when
+    /// `eob <= 1`.
+    pub tx_eob_skip: u8,
     /// `enable_chroma_dctonly` (§ 5.4.8): every chroma block takes
     /// `DCT_DCT` (§ 5.20.7.29). Off in every row: a restriction removes tools.
     pub chroma_dct_only: bool,
@@ -1260,6 +1265,7 @@ impl PresetParams {
         check!(lossless_inter_tx)?;
         check!(lossless_fsc)?;
         check!(reduced_tx_set)?;
+        check!(tx_eob_skip)?;
         if !matches!(self.max_pb_aspect_ratio, 0 | 2 | 4) {
             return Err(PresetError::OutOfRange {
                 field: "max_pb_aspect_ratio",
@@ -1786,6 +1792,8 @@ preset_table! {
         tx_type_depth:         [    8,     3,     3,     2,     2,     2,     3,     1,     1,     0,     0],
         "Number of ranked luma transform types to test exactly. Zero tests all offered types."
         tx_type_model_keep:    [    0,     0,     0,     0,     0,     0,     2,     0,     0,     0,     0],
+        "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
+        tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
         chroma_dct_only:       [false, false, false, false, false, false, false, false, false, false, false],
         "Code reduced_tx_part_set: blocks with one split axis use only two-way transform partitions."

@@ -52,6 +52,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
             }
         };
         assert!(type_work(fast) <= type_work(slow));
+        assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
             &fast.tx_partition_search,
             &slow.tx_partition_search
@@ -467,6 +468,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("psy_rd", "201")], "psy_rd"),
         (&[("chroma_lambda_pct", "24")], "chroma_lambda_pct"),
         (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
+        (&[("tx_eob_skip", "3")], "tx_eob_skip"),
         (&[("cdef_strengths", "0")], "cdef_strengths"),
         (&[("ccso_candidates", "113")], "ccso_candidates"),
         (&[("ccso_bo_band_log2", "7")], "ccso_bo_band_log2"),
