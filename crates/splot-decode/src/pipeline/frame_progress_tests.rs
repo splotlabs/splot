@@ -63,13 +63,18 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     let plane = published
         .plane(splot_recon::PlaneId::Y)
         .expect("published luma");
-    let (samples, half) = (plane.samples, 4 * plane.stride);
-    assert!(samples[..half].iter().all(|&sample| sample == 11));
-    assert!(samples[half..].iter().all(|&sample| sample == 22));
+    let stride = plane.stride;
+    for (row, slice) in plane.samples.chunks(stride).enumerate() {
+        let expected = if row < 4 { 11 } else { 22 };
+        assert!(slice[..8].iter().all(|&sample| sample == expected));
+    }
+    assert_eq!(plane.border as usize, splot_recon::PLANE_BORDER);
     progress.freeze_workspace(writer).expect("frozen frame");
     let frame = slot.try_frozen().expect("settled slot");
-    assert_eq!(&frame.y().samples()[..half], vec![11; half]);
-    assert_eq!(&frame.y().samples()[half..], vec![22; half]);
+    for (row, slice) in frame.y().samples().chunks(stride).enumerate() {
+        let expected = if row < 4 { 11 } else { 22 };
+        assert!(slice[..8].iter().all(|&sample| sample == expected));
+    }
 }
 
 #[test]

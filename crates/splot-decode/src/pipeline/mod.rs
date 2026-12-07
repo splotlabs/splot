@@ -725,8 +725,14 @@ fn push_split_inter<T: SplitSample>(
         core.frame_is_intra == Some(true),
     )?;
     let motion = frames.reserve_motion(geometry.motion_layout())?;
-    let (slot, finish) =
-        inflight::reserve_pending_slot(geometry.info(), T::erase, ring, frames, frame_index)?;
+    let (slot, finish) = inflight::reserve_pending_slot(
+        geometry.info(),
+        core.refresh_frame_flags != Some(0),
+        T::erase,
+        ring,
+        frames,
+        frame_index,
+    )?;
     let entropy = inter::entropy_dependencies(&core, sequence, &reference);
     let motion_deps = core
         .inter

@@ -10,14 +10,10 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use crate::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, Plane, PlaneSize, ReconError, ReconSample, Result,
-};
+use crate::{BitDepth, DecodedFrame, DecodedFrameInfo, Plane, ReconError, ReconSample, Result};
 
 /// Byte length of a `splot-dfh-sha256-v1` digest.
 const SHA256_DIGEST_BYTES: usize = 32;
-const SHA256_HEX_CHARS: usize = SHA256_DIGEST_BYTES * 2;
-const LOWER_HEX_DIGITS: &str = "0123456789abcdef";
 const BYTE_STREAM_ID: &str = "av2-output-samples-v1";
 const VARIANT_ID: &str = "raw_intermediate_output";
 
@@ -54,11 +50,7 @@ impl DecodedFrameHash {
 
     /// Returns the digest as 64 lowercase hexadecimal characters.
     pub fn to_hex(&self) -> String {
-        let mut hex = String::with_capacity(SHA256_HEX_CHARS);
-        for byte in self.0.iter().copied() {
-            push_lower_hex_byte(byte, &mut hex);
-        }
-        hex
+        self.to_string()
     }
 }
 
@@ -71,7 +63,7 @@ impl AsRef<[u8]> for DecodedFrameHash {
 impl fmt::Display for DecodedFrameHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for byte in self.0 {
-            write_lower_hex_byte(f, byte)?;
+            write!(f, "{byte:02x}")?;
         }
         Ok(())
     }
@@ -167,23 +159,24 @@ impl<'a, T: ReconSample> DecodedFrameHashInput<'a, T> {
 /// Returns [`ReconError::ArithmeticOverflow`] if the chroma size derivation, the
 /// visible sample count, or the byte count overflows `usize`.
 pub fn visible_byte_len(info: DecodedFrameInfo) -> Result<usize> {
-    let bytes_per_sample = bytes_per_sample(info.bit_depth());
-    let luma_size = info.visible_luma_rect().size();
-    let chroma_size = info.pixel_format().chroma_size(luma_size)?;
+    let bps = bytes_per_sample(info.bit_depth());
+    let luma = info.visible_luma_rect().size();
+    let chroma = info.pixel_format().chroma_size(luma)?;
     let mut total = 0usize;
-
-    for size in [Some(luma_size), chroma_size, chroma_size]
-        .into_iter()
-        .flatten()
-    {
-        let plane_len = visible_plane_byte_len(size, bytes_per_sample)?;
+    for size in [Some(luma), chroma, chroma].into_iter().flatten() {
+        let plane_len = size
+            .width()
+            .checked_mul(size.height())
+            .and_then(|n| n.checked_mul(bps))
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: BYTE_LEN_OVERFLOW_CONTEXT,
+            })?;
         total = total
             .checked_add(plane_len)
             .ok_or(ReconError::ArithmeticOverflow {
                 context: BYTE_LEN_OVERFLOW_CONTEXT,
             })?;
     }
-
     Ok(total)
 }
 
@@ -194,20 +187,6 @@ const fn bytes_per_sample(bit_depth: BitDepth) -> usize {
         BitDepth::Eight => 1,
         BitDepth::Ten => 2,
     }
-}
-
-fn visible_plane_byte_len(visible_size: PlaneSize, bytes_per_sample: usize) -> Result<usize> {
-    let sample_count = visible_size
-        .width()
-        .checked_mul(visible_size.height())
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: BYTE_LEN_OVERFLOW_CONTEXT,
-        })?;
-    sample_count
-        .checked_mul(bytes_per_sample)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: BYTE_LEN_OVERFLOW_CONTEXT,
-        })
 }
 
 /// Writes the visible plane in raw output order. Ten-bit words use little-endian byte order.
@@ -353,21 +332,6 @@ pub fn for_each_sample_byte_chunk<T: ReconSample>(
         fill_sample_bytes(bit_depth, samples, filled);
         update(filled);
     }
-}
-
-fn push_lower_hex_byte(byte: u8, hex: &mut String) {
-    hex.push_str(lower_hex_digit(byte >> 4));
-    hex.push_str(lower_hex_digit(byte & 0x0f));
-}
-
-fn write_lower_hex_byte(f: &mut fmt::Formatter<'_>, byte: u8) -> fmt::Result {
-    f.write_str(lower_hex_digit(byte >> 4))?;
-    f.write_str(lower_hex_digit(byte & 0x0f))
-}
-
-fn lower_hex_digit(nibble: u8) -> &'static str {
-    let index = usize::from(nibble);
-    LOWER_HEX_DIGITS.get(index..index + 1).unwrap_or("")
 }
 
 #[cfg(test)]

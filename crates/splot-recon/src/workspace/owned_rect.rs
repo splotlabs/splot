@@ -84,62 +84,17 @@ impl<'a, T: ReconSample> OwnedPlaneRef<'a, T> {
 }
 
 impl<'a, T: ReconSample> OwnedPlaneMut<'a, T> {
-    pub(super) const fn storage_size(&self) -> PlaneSize {
-        self.region.storage_size
-    }
-
     pub(super) const fn rect(&self) -> PlaneRect {
         self.region.rect
-    }
-
-    pub(super) const fn plane(&self) -> PlaneId {
-        self.region.plane
     }
 
     pub(super) fn ensure_rect(&self, rect: PlaneRect) -> Result<()> {
         self.region.ensure_rect(rect)
     }
 
-    pub(super) const fn samples_mut(&mut self) -> &mut [T] {
-        self.samples
-    }
-
     /// Releases the plane's samples for the caller's own lifetime.
     pub(super) const fn into_samples_mut(self) -> &'a mut [T] {
         self.samples
-    }
-
-    pub(super) fn write_rect_with(
-        &mut self,
-        backend: SimdBackend,
-        rect: PlaneRect,
-        samples: &[T],
-        row_stride_samples: usize,
-        max_sample: u16,
-    ) -> Result<()> {
-        let rect = clamp_rect_to_storage(self.region.plane, self.region.storage_size, rect)?;
-        self.region.ensure_rect(rect)?;
-        validate_write_source_with(
-            backend,
-            self.region.plane,
-            rect,
-            samples,
-            row_stride_samples,
-            self.region.storage_size.width(),
-            max_sample,
-        )?;
-        let stride = self.region.rect.width();
-        let local_x = rect.x() - self.region.rect.x();
-        let local_y = rect.y() - self.region.rect.y();
-        for row in 0..rect.height() {
-            let source = row * row_stride_samples;
-            let target = (local_y + row) * stride + local_x;
-            copy_row_samples(
-                &mut self.samples[target..target + rect.width()],
-                &samples[source..source + rect.width()],
-            );
-        }
-        Ok(())
     }
 }
 

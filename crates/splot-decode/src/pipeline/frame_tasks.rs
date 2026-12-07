@@ -1446,8 +1446,14 @@ pub(crate) fn reserve_tip_output<T: SpareFramePlanes>(
 )> {
     let geometry = inter::FrameDecodeGeometry::new(core, sequence, bit_depth, false)?;
     let motion = frames.reserve_motion(geometry.motion_layout())?;
-    let (slot, finish) =
-        super::inflight::reserve_pending_slot(geometry.info(), erase, ring, frames, frame_index)?;
+    let (slot, finish) = super::inflight::reserve_pending_slot(
+        geometry.info(),
+        core.refresh_frame_flags != Some(0),
+        erase,
+        ring,
+        frames,
+        frame_index,
+    )?;
     let products = frames.reserve_products()?;
     Ok((slot, finish, geometry, products, motion))
 }

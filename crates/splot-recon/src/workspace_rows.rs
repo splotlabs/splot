@@ -33,39 +33,44 @@ use crate::{
 use splot_core::simd::SimdBackend;
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    /// Creates a workspace over recycled plane storage, without initializing
-    /// its samples. `kernels` is the selection of the decode that opens it.
-    ///
-    /// The pooled buffers keep whatever the previous frame left in them, so
-    /// this is only for a stage that seals every row before it reads it.
+    /// Creates a workspace over recycled plane storage without initializing samples.
     ///
     /// # Errors
-    /// Returns [`ReconError`] if the sample type cannot represent the frame bit
-    /// depth, geometry arithmetic overflows, or plane allocation fails.
+    /// Returns [`ReconError`] if the sample type, geometry, or allocation fails.
     pub fn new_recycled(info: DecodedFrameInfo, kernels: crate::KernelSelection) -> Result<Self> {
         Self::with_planes(
             info,
             kernels,
             None,
             &mut crate::FramePlaneSamples::default(),
+            true,
         )
     }
 
-    /// Creates a workspace over the sample buffers a retired frame handed back,
-    /// without initializing its samples.
-    ///
-    /// Buffers the geometry cannot use are dropped and replaced, so a stream
-    /// that changes frame size costs one allocation rather than a wrong frame.
+    /// Creates a workspace over retired plane buffers without initializing samples.
     ///
     /// # Errors
-    /// Returns [`ReconError`] if the sample type cannot represent the frame bit
-    /// depth, geometry arithmetic overflows, or plane allocation fails.
+    /// As [`Self::new_recycled`].
     pub fn new_recycled_from(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
         recycled: &mut crate::FramePlaneSamples<T>,
     ) -> Result<Self> {
-        Self::with_planes(info, kernels, None, recycled)
+        Self::with_planes(info, kernels, None, recycled, true)
+    }
+
+    /// [`Self::new_recycled_from`] with explicit border-extension policy (`false` skips
+    /// border extension on non-reference show-only frames while keeping uniform pool layout).
+    ///
+    /// # Errors
+    /// As [`Self::new_recycled`].
+    pub fn new_recycled_for_frame(
+        info: DecodedFrameInfo,
+        kernels: crate::KernelSelection,
+        recycled: &mut crate::FramePlaneSamples<T>,
+        extend_borders: bool,
+    ) -> Result<Self> {
+        Self::with_planes(info, kernels, None, recycled, extend_borders)
     }
 
     /// Creates a band: each plane stores the rows of one `luma_rows` tall
@@ -143,42 +148,47 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     pub fn lend_band(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
-        [y, u, v]: [Option<(crate::LentRows<T>, usize)>; 3],
+        [y, u, v]: [Option<(crate::LentRows<T>, usize, usize)>; 3],
         scratch: IntraPredictionScratch<T>,
     ) -> Result<Self> {
         crate::intra_dc_math::validate_sample_type::<T>(info.bit_depth())?;
-        let lent =
-            |plane, storage_size: PlaneSize, visible_rect: PlaneRect, rows: Option<(_, usize)>| {
-                let Some((samples, origin_y)) = rows else {
-                    return Err(ReconError::MissingChromaPlane { plane });
-                };
-                let samples: crate::LentRows<T> = samples;
-                let stride = crate::plane_buf::plane_stride::<T>(storage_size.width()).ok_or(
-                    ReconError::ArithmeticOverflow {
-                        context: "lent band stride",
-                    },
-                )?;
-                let end = origin_y.checked_add(samples.len() / stride);
-                if samples.is_empty()
-                    || !samples.len().is_multiple_of(stride)
-                    || end.is_none_or(|end| end > storage_size.height())
-                {
-                    return Err(ReconError::WorkspaceRectOutOfBounds {
-                        plane,
-                        storage: storage_size.into(),
-                        rect: visible_rect.into(),
-                    });
-                }
-                Ok(CurrentFramePlane {
-                    plane,
-                    storage_size,
-                    visible_rect,
-                    origin_y,
-                    stride,
-                    samples: super::PlaneSamples::lent(samples),
-                    pool: None,
-                })
+        let lent = |plane,
+                    storage_size: PlaneSize,
+                    visible_rect: PlaneRect,
+                    rows: Option<(_, usize, usize)>| {
+            let Some((samples, origin_y, stride)) = rows else {
+                return Err(ReconError::MissingChromaPlane { plane });
             };
+            let samples: crate::LentRows<T> = samples;
+            let end = samples
+                .len()
+                .checked_div(stride)
+                .and_then(|rows| origin_y.checked_add(rows));
+            if samples.is_empty()
+                || stride < storage_size.width()
+                || !samples.len().is_multiple_of(stride)
+                || end.is_none_or(|end| end > storage_size.height())
+            {
+                return Err(ReconError::WorkspaceRectOutOfBounds {
+                    plane,
+                    storage: storage_size.into(),
+                    rect: visible_rect.into(),
+                });
+            }
+            Ok(CurrentFramePlane {
+                plane,
+                storage_size,
+                visible_rect,
+                origin_y,
+                stride,
+                coded_origin: 0,
+                border: 0,
+                extend_borders: false,
+                borders_extended: false,
+                samples: super::PlaneSamples::lent(samples),
+                pool: None,
+            })
+        };
         let luma_size = info.storage_luma_size();
         let y = lent(PlaneId::Y, luma_size, info.visible_luma_rect(), y)?;
         let (u, v) = match chroma_plane_geometry(
@@ -304,7 +314,13 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         rows: usize,
         mut samples: crate::PlaneBuf<T>,
     ) -> Result<Self> {
-        let stride = crate::plane_buf::plane_stride::<T>(storage_size.width()).ok_or(
+        let padded_width = storage_size
+            .width()
+            .checked_add(2 * crate::PLANE_BORDER)
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: "current-frame band width",
+            })?;
+        let stride = crate::plane_buf::plane_stride::<T>(padded_width).ok_or(
             ReconError::ArithmeticOverflow {
                 context: "current-frame band stride",
             },
@@ -317,20 +333,22 @@ impl<T: ReconSample> CurrentFramePlane<T> {
                 context: "current-frame band sample count",
             })?;
         samples.truncate(len);
-        let missing = len - samples.len();
-        samples
-            .try_reserve_exact(missing)
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
+        samples.try_resize(len, T::default()).map_err(|_| {
+            ReconError::WorkspaceAllocationFailed {
                 plane,
                 context: "band sample buffer",
-            })?;
-        samples.resize(len, T::default());
+            }
+        })?;
         Ok(Self {
             plane,
             storage_size,
             visible_rect,
             origin_y: 0,
             stride,
+            coded_origin: 0,
+            border: 0,
+            extend_borders: false,
+            borders_extended: false,
             samples: super::PlaneSamples::owned(samples),
             pool: None,
         })
@@ -378,26 +396,12 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         if target.clamp_rect_to_storage(rect)? != rect {
             return Ok(None);
         }
-        let stride_samples = target.stride_samples();
-        let first = target.row_range(rect.y(), rect.x(), rect.width())?;
-        let end = (rect.height() - 1)
-            .checked_mul(stride_samples)
-            .and_then(|offset| first.start.checked_add(offset))
-            .and_then(|start| start.checked_add(rect.width()))
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "current-frame rectangle row span",
-            })?;
-        let available = target.samples.len();
-        let samples =
-            target
-                .samples
-                .get_mut(first.start..end)
-                .ok_or(ReconError::BufferLengthMismatch {
-                    expected: end,
-                    actual: available,
-                })?;
+        let stride = target.stride_samples();
+        let local_y = target.band_row(rect.y(), rect.height())?;
+        let (samples, stride) =
+            super::contiguous_span(&mut target.samples, stride, rect.x(), local_y, rect)?;
         let local_rect = PlaneRect::new_unchecked(0, 0, rect.width(), rect.height());
-        let mut view = PlaneMut::from_parts(samples, stride_samples, rect.size(), local_rect);
+        let mut view = PlaneMut::from_parts(samples, stride, rect.size(), local_rect);
         write(&mut view).map(Some)
     }
 }
@@ -787,12 +791,7 @@ mod tests {
         assert_same_plane(&ws, &untouched, "out-of-frame origin");
 
         let short = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual_with(
-                crate::test_backend(),
-                BitDepth::Ten,
-                &[0u16; 8],
-                &[1; 8],
-            )
+            rows.add_block_residual_with(crate::test_backend(), BitDepth::Ten, &[0u16; 8], &[1; 8])
         });
         assert!(matches!(
             short,

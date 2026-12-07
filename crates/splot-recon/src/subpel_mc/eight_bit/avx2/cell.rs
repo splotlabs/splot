@@ -441,14 +441,14 @@ fn run_program<const W: usize, const G: usize>(
             let (Some(a), Some(b)) = (
                 groups::<W, G, false>(
                     t,
-                    views[0].samples,
+                    views[0].samples(),
                     (&first.0, first.1),
                     windows[0].horizontal,
                     windows[0].vertical,
                 ),
                 groups::<W, G, false>(
                     t,
-                    views[1].samples,
+                    views[1].samples(),
                     (&second.0, second.1),
                     windows[1].horizontal,
                     windows[1].vertical,

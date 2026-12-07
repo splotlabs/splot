@@ -425,8 +425,9 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
         for &coeffs in params.coeffs_by_class {
             let center_scale = (1 << WIENER_NS_PREC_BITS)
                 - 2 * coeffs.iter().map(|&coeff| i32::from(coeff)).sum::<i32>();
-            let center = i16::try_from(center_scale)
-                .map_err(|_| ReconError::InvalidParameter { context: "WienerNsFilterCenterScaleOutOfRange" })?;
+            let center = i16::try_from(center_scale).map_err(|_| ReconError::InvalidParameter {
+                context: "WienerNsFilterCenterScaleOutOfRange",
+            })?;
             scratch.prepared_classes.push((coeffs, center));
         }
     }
@@ -542,7 +543,12 @@ fn first_out_of_range_read<L: LrBackend, T: ReconSample>(
         }
     }
     match first {
-        Some((c, _dy, _dx, value)) => Err(ReconError::SampleOutOfRange { plane: PlaneId::Y, sample_index: r * width + c, value, max: max_sample }),
+        Some((c, _dy, _dx, value)) => Err(ReconError::SampleOutOfRange {
+            plane: PlaneId::Y,
+            sample_index: r * width + c,
+            value,
+            max: max_sample,
+        }),
         None => Ok(()),
     }
 }
@@ -1178,10 +1184,15 @@ fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> R
         });
     }
     if params.output_stride < params.width {
-        return Err(ReconError::StrideTooSmall { stride_samples: 0, storage_width: 0 });
+        return Err(ReconError::StrideTooSmall {
+            stride_samples: 0,
+            storage_width: 0,
+        });
     }
     if params.coeffs_by_class.is_empty() {
-        return Err(ReconError::InvalidParameter { context: "WienerNsFilterMissingClasses" });
+        return Err(ReconError::InvalidParameter {
+            context: "WienerNsFilterMissingClasses",
+        });
     }
 
     let sample_count =
@@ -1198,7 +1209,10 @@ fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> R
             context: "Wiener NS luma filter output length",
         })?;
     if output_len < expected {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     Ok(sample_count)
 }
@@ -1208,11 +1222,16 @@ fn validate_subclasses(params: &WienerNsLumaFilter<'_>, sample_count: usize) -> 
         return Ok(());
     };
     if subclasses.len() < sample_count {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
-    for (_sample_index, &subclass) in subclasses.iter().take(sample_count).enumerate() {
+    for &subclass in subclasses.iter().take(sample_count) {
         if subclass >= params.coeffs_by_class.len() {
-            return Err(ReconError::InvalidBounds { context: "WienerNsFilterSubclassOutOfRange" });
+            return Err(ReconError::InvalidBounds {
+                context: "WienerNsFilterSubclassOutOfRange",
+            });
         }
     }
     Ok(())
@@ -1233,7 +1252,10 @@ fn validate_subclass_layout(
             context: "Wiener NS luma cell subclass count",
         })?;
     if values.len() < expected {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     let classes = params.coeffs_by_class.len();
     if usize::from(
@@ -1308,7 +1330,12 @@ where
 {
     let value = source_sample(x, y).to_u16();
     if value > max_sample {
-        return Err(ReconError::SampleOutOfRange { plane: crate::PlaneId::Y, sample_index: 0, value: 0, max: 0 });
+        return Err(ReconError::SampleOutOfRange {
+            plane: crate::PlaneId::Y,
+            sample_index: 0,
+            value: 0,
+            max: 0,
+        });
     }
     Ok(value)
 }

@@ -345,10 +345,14 @@ fn partly_published(rows: usize) -> (RefFrameSlot<u8>, FrameSlotWriter<u8>) {
     let mut lease = progress.direct_stripe(0).expect("stripe lease");
     let mut target = lease.take_target().expect("stripe target");
     for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        let source = texture.plane(plane).expect("plane").samples();
+        let source = texture.plane(plane).expect("plane");
+        let (src_samples, src_stride) = (source.samples(), source.stride_samples());
         let mut destination = target.take(plane).expect("plane target");
+        let (width, dst_stride) = (destination.width(), destination.stride());
         let samples = destination.u8_samples_mut().expect("8-bit stripe");
-        samples.copy_from_slice(&source[..samples.len()]);
+        for (row, dst) in samples.chunks_exact_mut(dst_stride).enumerate() {
+            dst[..width].copy_from_slice(&src_samples[row * src_stride..row * src_stride + width]);
+        }
     }
     assert!(lease.submit());
     (slot, writer)

@@ -166,10 +166,11 @@ pub(crate) fn walk_inter_frame<T: ReconSample>(
     )?;
     scratch.payload = payload_scratch;
     let mut recycled = scratch.pooled_planes();
-    let workspace = splot_recon::CurrentFrameWorkspace::new_recycled_from(
+    let workspace = splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
         geometry.info(),
         scratch.kernels(),
         &mut recycled,
+        core.refresh_frame_flags != Some(0),
     )?; // the last frame's buffers keep its samples: restore the fill if § 7.11/§ 7.13 ever leave a coded sample unwritten
     let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
     let InterBlockDecodeOutput {

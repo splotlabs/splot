@@ -159,14 +159,19 @@ fn prepare_inverse_transform_2d(
         || !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_h)
         || (params.lossless && (log2_w != MIN_LOG2_DIM || log2_h != MIN_LOG2_DIM))
     {
-        return Err(ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidInverseTransform2dShape",
+        });
     }
 
     let w = 1usize << log2_w.min(5);
     let h = 1usize << log2_h.min(5);
     let expected = w * h;
     if dequant_len > expected || !dequant_len.is_multiple_of(w) || residual_len != expected {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
 
     let stage = if params.lossless {
@@ -195,7 +200,7 @@ pub(super) fn inverse_transform_2d_with_scratch_and_backend(
     residual: &mut [i32],
     intermediate: &mut [i32; MAX_DIM * MAX_DIM],
 ) -> Result<()> {
-    let (_expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
+    let (expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
     match stage {
         Transform2dStage::Walsh => {
             splot_core::with_simd!(backend, simd => walsh_hadamard_4x4(simd, dequant, residual));
@@ -205,7 +210,10 @@ pub(super) fn inverse_transform_2d_with_scratch_and_backend(
             if inverse_transform_2d_8bit_with(backend, transform, dequant, residual, intermediate) {
                 return Ok(());
             }
-            Err(ReconError::BufferLengthMismatch { expected: _expected, actual: residual.len() })
+            Err(ReconError::BufferLengthMismatch {
+                expected,
+                actual: residual.len(),
+            })
         }
     }
 }

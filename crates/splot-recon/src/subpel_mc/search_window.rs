@@ -28,47 +28,64 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     let Some(view) = view.as_u8() else {
         return false;
     };
+    let (vw, vh) = (view.width() as i32, view.height() as i32);
     if params.interp != InterpolationFilter::Bilinear
         || (params.step_x, params.step_y) != (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
         || !matches!((w, h), (16 | 24, 16 | 24))
-        || [params.first_x, params.last_x, params.first_y, params.last_y]
-            != [x0 + 1, x0 + w as i32 - 1, y0 + 1, y0 + h as i32 - 1]
-        || x0 + 1 < 0
-        || y0 + 1 < 0
-        || params.last_x >= view.width() as i32
-        || params.last_y >= view.readable_rows() as i32
         || output.len() < w * h
     {
         return false;
     }
-    let origin = (y0 + 1) as usize * view.stride_samples() + (x0 + 1) as usize;
-    let last_load = origin + (h - 2) * view.stride_samples() + if w == 24 { 31 } else { 16 };
-    if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
+    let reach = if w == 24 { 31 } else { 16 };
+    let (source, stride, origin) = if [params.first_x, params.last_x, params.first_y, params.last_y]
+        == [x0 + 1, x0 + w as i32 - 1, y0 + 1, y0 + h as i32 - 1]
+        && x0 + 1 >= 0
+        && y0 + 1 >= 0
+        && params.last_x < vw
+        && params.last_y < view.readable_rows() as i32
+    {
+        let stride = view.stride_samples();
+        let origin = (y0 + 1) as usize * stride + (x0 + 1) as usize;
+        let last_load = origin + (h - 2) * stride + reach;
+        if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
+            return false;
+        }
+        (view.samples(), stride, origin)
+    } else if params.first_x == (x0 + 1).clamp(0, vw - 1)
+        && params.last_x == (x0 + w as i32 - 1).clamp(0, vw - 1)
+        && params.first_y == (y0 + 1).clamp(0, vh - 1)
+        && params.last_y == (y0 + h as i32 - 1).clamp(0, vh - 1)
+        && let Some((backing, stride, origin)) =
+            view.direct_padded_border_window(x0 + 1, y0 + 1, w - 1, h - 1, reach, params.bounds())
+        && u32::try_from(origin + (h - 2) * stride + reach).is_ok()
+    {
+        (backing, stride, origin)
+    } else {
         return false;
-    }
-    let at = [origin, view.stride_samples()];
+    };
+    let at = [origin, stride];
     let phases = phases(params);
     if phases == [0, 0] {
-        let source = &view.samples()[origin..];
+        let source = &source[origin..];
         if w == 16 {
-            copy_fullpel_rows::<16>(source, view.stride_samples(), h, output);
+            copy_fullpel_rows::<16>(source, stride, h, output);
         } else {
-            copy_fullpel_rows::<24>(source, view.stride_samples(), h, output);
+            copy_fullpel_rows::<24>(source, stride, h, output);
         }
         return true;
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        avx2::window(t, view.samples(), at, [w, h], phases, output);
+        avx2::window(t, source, at, [w, h], phases, output);
         return true;
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        neon::window(t, view.samples(), at, [w, h], phases, output);
+        neon::window(t, source, at, [w, h], phases, output);
         return true;
     }
     splot_core::with_simd!(backend, simd => {
-        generic::window(simd, view.samples(), at, [w, h], phases, output);
+        generic::window(simd, source, at, [w, h], phases, output);
     });
     true
 }
@@ -142,23 +159,28 @@ fn prepare_bilinear_u8<'a, T: ReconSample>(
         || !h.is_multiple_of(2)
         || stride < w
         || output.len() < (h - 1) * stride + w
-        || x0 < params.first_x.max(0)
-        || y0 < params.first_y.max(0)
-        || x0 + w as i32 > params.last_x.min(view.width() as i32 - 1)
-        || y0 + h as i32 > params.last_y.min(view.readable_rows() as i32 - 1)
     {
         return None;
     }
-    let origin = y0 as usize * view.stride_samples() + x0 as usize;
-    let last_load = origin + h * view.stride_samples() + w + 8;
-    if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
-        return None;
+    if x0 >= params.first_x.max(0)
+        && y0 >= params.first_y.max(0)
+        && x0 + w as i32 <= params.last_x.min(view.width() as i32 - 1)
+        && y0 + h as i32 <= params.last_y.min(view.readable_rows() as i32 - 1)
+    {
+        let origin = y0 as usize * view.stride_samples() + x0 as usize;
+        let last_load = origin + h * view.stride_samples() + w + 8;
+        if last_load <= view.samples().len() && u32::try_from(last_load).is_ok() {
+            return Some((
+                view.samples(),
+                ([origin, view.stride_samples()], [w, h]),
+                phases(params),
+            ));
+        }
     }
-    Some((
-        view.samples(),
-        ([origin, view.stride_samples()], [w, h]),
-        phases(params),
-    ))
+    let (backing, stride_samples, origin) =
+        view.direct_padded_border_window(x0, y0, w + 1, h + 1, w + 8, params.bounds())?;
+    u32::try_from(origin + h * stride_samples + w + 8).ok()?;
+    Some((backing, ([origin, stride_samples], [w, h]), phases(params)))
 }
 
 /// The § 7.13.3.6 search positions `(dy, dx)` in `Refinemv_Neighbors` order.
@@ -675,41 +697,9 @@ pub(super) mod avx2 {
                 }
             }};
         }
-        macro_rules! neighbours {
-            ($(($dy:literal, $dx:literal)),*) => {
-                [$(sad!($dy, $dx)),*]
-            };
-        }
         super::best_offset(
             || sad!(0, 0),
-            || {
-                neighbours!(
-                    (-2, -2),
-                    (-2, -1),
-                    (-2, 0),
-                    (-2, 1),
-                    (-2, 2),
-                    (-1, -2),
-                    (-1, -1),
-                    (-1, 0),
-                    (-1, 1),
-                    (-1, 2),
-                    (0, -2),
-                    (0, -1),
-                    (0, 1),
-                    (0, 2),
-                    (1, -2),
-                    (1, -1),
-                    (1, 0),
-                    (1, 1),
-                    (1, 2),
-                    (2, -2),
-                    (2, -1),
-                    (2, 0),
-                    (2, 1),
-                    (2, 2)
-                )
-            },
+            || super::REFINEMV_NEIGHBORS.map(|(dy, dx)| sad!(dy, dx)),
             (2 * (STRIDE - 4) * SAD_H) as u32,
             allow_center,
         )
@@ -1138,16 +1128,6 @@ pub(super) mod neon {
             }
             Some(())
         };
-        if [h_phase, v_phase] == [0, 0] {
-            for row in 0..H - 1 {
-                let bytes = bytes(row.max(1) - 1)?;
-                store(row, 0, vqtbl1q_u8(lanes(bytes, 0)?, taps[0]))?;
-                if W == 24 {
-                    store(row, 8, lanes(bytes, 7)?)?;
-                }
-            }
-            return Some(());
-        }
         let (left, right) = (vdupq_n_u8(16 - h_phase), vdupq_n_u8(h_phase));
         let weights = (
             vdupq_n_u16(16 - u16::from(v_phase)),

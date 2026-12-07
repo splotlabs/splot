@@ -174,8 +174,7 @@ pub use intra_edge_filter::apply_intra_edge_filter_with;
 pub use intra_ibp_angular::apply_ibp_dr_blend_rect_with;
 pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
-    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode,
-    predict_intra_smooth_rect_into_with,
+    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
 pub use inverse_transform::{InverseTransform1dType, inverse_transform_1d};
 pub use inverse_transform_2d::{
@@ -201,7 +200,7 @@ pub use pc_wiener::{
     pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_with,
     pc_wiener_filter_set_index, pc_wiener_subclass_table, transpose4,
 };
-pub use plane::Plane;
+pub use plane::{PLANE_BORDER, Plane, extend_plane_borders_slice};
 pub use reconstruct::reconstruct_add_residual_with;
 pub use reconstruct_block::{
     dequantize_with_secondary_and_backend, reconstruct_transform_block_residual_with,
@@ -236,7 +235,7 @@ pub use subpel_mc::{
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,
 };
-pub use views::{FrameRef, PlaneMut, PlaneMutRows, PlaneRef, PlaneRefRows, PlaneSlice};
+pub use views::{FrameRef, PlaneMut, PlaneRef, PlaneRefRows, PlaneSlice};
 pub use warp_prediction::{
     IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE, WarpPredictBlockParams,
     ext_warp_predict_unit_with, warp_predict_block_into_with, warp_predict_block_with,
@@ -256,8 +255,8 @@ pub use wienerns_filter::{
 pub use workspace::{
     CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
     CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, IntraPredictionScratch,
-    IntraPredictionScratchBuffer, OwnedFrameRect, wedge_mask_into_with, wedge_mask_rows,
-    wedge_mask_unit,
+    IntraPredictionScratchBuffer, OwnedFrameRect, PaddedPlaneMut, wedge_mask_into_with,
+    wedge_mask_rows, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,

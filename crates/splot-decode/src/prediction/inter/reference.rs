@@ -24,7 +24,7 @@
 
 use splot_core::span::ByteOffset;
 use splot_recon::{
-    DecodedFrame, DecodedFrameInfo, PlaneId, PlaneSize, ReconSample, PlaneSlice,
+    DecodedFrame, DecodedFrameInfo, PlaneId, PlaneSize, PlaneSlice, ReconSample,
     SubpelPredictParams,
 };
 
@@ -210,12 +210,14 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
                     .ok_or_else(|| missing_plane(offset))?;
                 let readable_rows = backing.rows;
                 ensure_published(rows, last_row, backing.size, offset)?;
-                return PlaneSlice::from_published_strided(
-                    backing.samples,
+                return PlaneSlice::from_published_padded(
+                    backing.backing,
+                    backing.coded_origin,
                     backing.stride,
                     backing.size.width(),
                     backing.size.height(),
                     readable_rows,
+                    backing.border,
                 )
                 .map_err(|_| plane_geometry(offset));
             }
@@ -228,13 +230,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         if let Some(rows) = forced_rows {
             ensure_published(rows, last_row, size, offset)?;
         }
-        PlaneSlice::from_strided(
-            backing.samples(),
-            backing.stride_samples(),
-            size.width(),
-            size.height(),
-        )
-        .map_err(|_| plane_geometry(offset))
+        Ok(backing.as_plane_ref())
     }
 }
 

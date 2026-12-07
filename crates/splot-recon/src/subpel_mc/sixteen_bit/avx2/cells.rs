@@ -6,14 +6,14 @@
 //! row offsets and a column gather, so a border cell needs no copy; and the
 //! program kernel that runs a grid of cells from their placements.
 
+use super::super::super::CellPlacement;
 use super::super::super::block::{Block, Geometry, Taps, Window};
 use super::super::super::cell::{Cell as ProgramCell, Plane, Written, fullpel_u16_simd};
 use super::super::super::rows;
-use super::super::super::CellPlacement;
-use crate::PlaneSlice;
 use super::{
     average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
+use crate::PlaneSlice;
 use core::arch::x86_64::*;
 use fearless_simd::Avx2;
 
@@ -151,7 +151,7 @@ fearless_simd::kernel!(
         output: &mut [u16],
         stride: usize,
     ) -> bool {
-        let sources = [views[0].samples, views[1].samples];
+        let sources = [views[0].samples(), views[1].samples()];
         macro_rules! cell {
             ($w:literal) => {{
                 let (Some(a), Some(b)) = (
@@ -240,7 +240,7 @@ fn run_program<const W: usize>(
             let Some(output) = output.get_mut(at..) else {
                 continue;
             };
-            let sources = [views[0].samples, views[1].samples];
+            let sources = [views[0].samples(), views[1].samples()];
             if store_cell::<W>(t, sources, [&a, &b], clip, output, *stride) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }

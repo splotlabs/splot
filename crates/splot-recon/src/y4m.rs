@@ -177,17 +177,14 @@ impl Y4mFrameFormat {
     pub const fn visible_luma_size(self) -> PlaneSize {
         self.visible_luma_size
     }
-
     /// Returns the decoded sample bit depth.
     pub const fn bit_depth(self) -> BitDepth {
         self.bit_depth
     }
-
     /// Returns the decoded output pixel format.
     pub const fn pixel_format(self) -> PixelFormat {
         self.pixel_format
     }
-
     /// Returns the pinned Y4M chroma tag.
     pub const fn chroma_tag(self) -> Y4mChromaTag {
         self.chroma_tag
@@ -219,17 +216,12 @@ impl Y4mStreamHeader {
     pub const fn frame_format(self) -> Y4mFrameFormat {
         self.frame_format
     }
-
     /// Returns the stream frame rate.
     pub const fn frame_rate(self) -> Y4mFrameRate {
         self.frame_rate
     }
 
     /// Writes the serialized Y4M stream header.
-    ///
-    /// The header uses visible luma dimensions, progressive `Ip` output, the
-    /// caller-supplied frame rate, default `A0:0` sample aspect ratio, and the
-    /// repository-owned chroma tag.
     ///
     /// # Errors
     /// Returns [`Y4mError::Io`] if the caller-provided writer fails.
@@ -257,7 +249,6 @@ impl Y4mFrameHeader {
     pub const fn new() -> Self {
         Self
     }
-
     /// Returns the serialized Y4M frame header bytes.
     pub const fn as_bytes(self) -> &'static [u8] {
         b"FRAME\n"
@@ -285,8 +276,7 @@ impl<W: Write> Y4mWriter<W> {
     /// Writes the stream header and creates a Y4M writer.
     ///
     /// # Errors
-    /// Returns [`Y4mError::Io`] if the caller-provided writer fails while
-    /// receiving the stream header.
+    /// Returns [`Y4mError::Io`] if the caller-provided writer fails.
     pub fn new(mut writer: W, stream_header: Y4mStreamHeader) -> Y4mResult<Self> {
         stream_header.write_to(&mut writer)?;
         Ok(Self {
@@ -296,15 +286,10 @@ impl<W: Write> Y4mWriter<W> {
         })
     }
 
-    /// Derives the stream format from `frame`, writes the stream header, and
-    /// creates a Y4M writer.
-    ///
-    /// The frame is not written by this constructor; call [`Self::write_frame`]
-    /// to append it.
+    /// Derives the stream format from `frame`, writes the stream header, and creates a Y4M writer.
     ///
     /// # Errors
-    /// Returns [`Y4mError::Io`] if the caller-provided writer fails while
-    /// receiving the stream header.
+    /// Returns [`Y4mError::Io`] if the caller-provided writer fails.
     pub fn from_frame<T: ReconSample>(
         writer: W,
         frame: &DecodedFrame<T>,
@@ -327,16 +312,10 @@ impl<W: Write> Y4mWriter<W> {
         Ok(())
     }
 
-    /// Appends one decoded frame to the stream.
-    ///
-    /// The frame's visible dimensions, bit depth, and pixel format must match
-    /// the stream header. Mismatches are rejected before `FRAME\n` or payload
-    /// bytes are written for the attempted frame.
+    /// Appends one decoded frame to the stream, rejecting format mismatches before writing.
     ///
     /// # Errors
-    /// Returns [`Y4mError::StreamParameterMismatch`] if the frame format differs
-    /// from the stream header, or [`Y4mError::Io`] if the caller-provided
-    /// writer fails.
+    /// Returns [`Y4mError::StreamParameterMismatch`] or [`Y4mError::Io`].
     pub fn write_frame<T: ReconSample>(&mut self, frame: &DecodedFrame<T>) -> Y4mResult<()> {
         let actual = Y4mFrameFormat::from_frame(frame);
         let expected = self.frame_format;
@@ -346,7 +325,6 @@ impl<W: Write> Y4mWriter<W> {
                 actual: Box::new(actual),
             });
         }
-
         Y4mFrameHeader::new().write_to(&mut self.writer)?;
         DecodedFrameHashInput::new(frame).write_to(&mut self.writer)?;
         self.frames_written += 1;

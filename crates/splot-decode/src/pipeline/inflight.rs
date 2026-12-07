@@ -637,6 +637,7 @@ pub(super) fn settle_walk_stage<T: super::frame_tasks::SplitSample>(
         .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
     let (slot, pending) = reserve_slot(
         walked.info(),
+        true,
         Some(workspace),
         erase,
         ring,
@@ -660,17 +661,19 @@ pub(crate) struct PendingFinish<T: ReconSample> {
 /// Returns the filtered-workspace allocation's own diagnostic.
 pub(crate) fn reserve_pending_slot<T: SpareFramePlanes>(
     info: DecodedFrameInfo,
+    padded: bool,
     erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
     ring: &mut InflightRing,
     frames: &mut super::FrameStore,
     frame_index: usize,
 ) -> Result<(PipelineFrameSlot, PendingFinish<T>)> {
-    reserve_slot(info, None, erase, ring, frames, frame_index)
+    reserve_slot(info, padded, None, erase, ring, frames, frame_index)
 }
 
 /// Reserves a slot whose filter phase filters `workspace` in place, or a pooled workspace when the frame is not reconstructed yet.
 fn reserve_slot<T: SpareFramePlanes>(
     info: DecodedFrameInfo,
+    padded: bool,
     workspace: Option<CurrentFrameWorkspace<T>>,
     erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
     ring: &mut InflightRing,
@@ -681,10 +684,11 @@ fn reserve_slot<T: SpareFramePlanes>(
     let buffers = Arc::clone(&ring.buffers);
     let workspace = match workspace {
         Some(workspace) => workspace,
-        None => CurrentFrameWorkspace::new_recycled_from(
+        None => CurrentFrameWorkspace::new_recycled_for_frame(
             info,
             buffers.kernels(),
             &mut splot_recon::FramePlaneSamples::default().with_pool(Some(buffers.planes())),
+            padded,
         )?,
     };
     let (slot, writer) = match frames.take_retired()?.and_then(T::take_slot) {

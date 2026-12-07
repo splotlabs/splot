@@ -673,9 +673,20 @@ fn stripe_frames_match_full_frame_across_restoration_boundaries() {
                 PlaneId::V => frame.filtered_v.as_ref(),
             }
             .unwrap();
-            actual.extend_from_slice(filtered.samples());
+            let w = filtered.width();
+            let s = filtered.stride();
+            for row in filtered.samples().chunks(s) {
+                actual.extend_from_slice(&row[..w]);
+            }
         }
-        assert_eq!(actual, full.samples(plane).unwrap(), "plane {plane:?}");
+        let full_plane = full.plane(plane).unwrap();
+        let expected: Vec<_> = full_plane
+            .as_plane_ref()
+            .unwrap()
+            .visible_rows()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        assert_eq!(actual, expected, "plane {plane:?}");
     }
 }
 

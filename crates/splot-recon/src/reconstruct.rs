@@ -38,7 +38,10 @@ fn validate_reconstruct_add_residual<T: ReconSample>(
 ) -> Result<u16> {
     validate_sample_type::<T>(bit_depth)?;
     if prediction.len() != residual.len() || out.len() != prediction.len() {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     Ok(bit_depth.max_sample())
 }
@@ -71,7 +74,8 @@ pub fn reconstruct_add_residual_with<T: ReconSample>(
 ) -> Result<()> {
     let max_sample = validate_reconstruct_add_residual(prediction, residual, bit_depth, out)?;
     validate_prediction_range(backend, prediction, max_sample)?;
-    add_residual_row(backend, prediction, residual, i32::from(max_sample), out)
+    add_residual_row(backend, prediction, residual, i32::from(max_sample), out);
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -103,18 +107,14 @@ pub(crate) fn add_block_residual_into_rows_with<T: ReconSample>(
                 let target = row * out_stride;
                 add_residual_u16_lanes(
                     simd,
-                    &prediction[source..source + width],
+                    Some(&prediction[source..source + width]),
                     &residual[source..source + width],
                     max,
                     &mut out[target..target + width],
                 );
             }
         });
-        return Ok(());
-    }
-    if max <= i32::from(u8::MAX)
-        && let (Some(prediction), Some(out)) = (T::u8_slice(prediction), T::u8_slice_mut(out))
-    {
+    } else if let (Some(prediction), Some(out)) = (T::u8_slice(prediction), T::u8_slice_mut(out)) {
         #[cfg(target_arch = "x86_64")]
         let avx2 = backend.avx2_token();
         splot_core::with_simd!(backend, simd => {
@@ -132,19 +132,6 @@ pub(crate) fn add_block_residual_into_rows_with<T: ReconSample>(
                 );
             }
         });
-        return Ok(());
-    }
-    for row in 0..height {
-        let source = row * width;
-        let target = row * out_stride;
-        for ((slot, &pred), &res) in out[target..target + width]
-            .iter_mut()
-            .zip(&prediction[source..source + width])
-            .zip(&residual[source..source + width])
-        {
-            let reconstructed = i32::from(pred.to_u16()).saturating_add(res).clamp(0, max);
-            *slot = T::try_from_u16(reconstructed as u16)?;
-        }
     }
     Ok(())
 }
@@ -171,7 +158,10 @@ fn validate_add_block_residual<T: ReconSample>(
             context: "residual destination sample count",
         })?;
     if prediction_len != samples || residual_len != samples {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     let span = (height - 1)
         .checked_mul(out_stride)
@@ -190,10 +180,15 @@ fn validate_add_block_residual<T: ReconSample>(
 
 #[cold]
 fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u16) -> Result<()> {
-    for (_sample_index, &pred) in prediction.iter().enumerate() {
+    for (sample_index, &pred) in prediction.iter().enumerate() {
         let value = pred.to_u16();
         if value > max_sample {
-            return Err(ReconError::SampleOutOfRange { plane: crate::PlaneId::Y, sample_index: 0, value: 0, max: 0 });
+            return Err(ReconError::SampleOutOfRange {
+                plane: crate::PlaneId::Y,
+                sample_index,
+                value,
+                max: max_sample,
+            });
         }
     }
     Ok(())
@@ -219,20 +214,13 @@ fn add_residual_row<T: ReconSample>(
     residual: &[i32],
     max: i32,
     out: &mut [T],
-) -> Result<()> {
-    if let Some(prediction) = T::u16_slice(prediction)
-        && let Some(out) = T::u16_slice_mut(out)
-    {
+) {
+    if let (Some(prediction), Some(out)) = (T::u16_slice(prediction), T::u16_slice_mut(out)) {
         let len = out.len().min(prediction.len()).min(residual.len());
         splot_core::with_simd!(backend, simd => {
-            add_residual_u16_lanes(simd, &prediction[..len], &residual[..len], max, &mut out[..len]);
+            add_residual_u16_lanes(simd, Some(&prediction[..len]), &residual[..len], max, &mut out[..len]);
         });
-        return Ok(());
-    }
-    if max <= i32::from(u8::MAX)
-        && let Some(prediction) = T::u8_slice(prediction)
-        && let Some(out) = T::u8_slice_mut(out)
-    {
+    } else if let (Some(prediction), Some(out)) = (T::u8_slice(prediction), T::u8_slice_mut(out)) {
         splot_core::with_simd!(backend, simd => {
             add_residual_u8_lanes(
                 simd,
@@ -244,13 +232,7 @@ fn add_residual_row<T: ReconSample>(
                 out,
             );
         });
-        return Ok(());
     }
-    for ((slot, &pred), &res) in out.iter_mut().zip(prediction).zip(residual) {
-        let reconstructed = i32::from(pred.to_u16()).saturating_add(res).clamp(0, max);
-        *slot = T::try_from_u16(reconstructed as u16)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn add_residual_in_place_with<T: ReconSample>(
@@ -258,17 +240,13 @@ pub(crate) fn add_residual_in_place_with<T: ReconSample>(
     samples: &mut [T],
     residual: &[i32],
     max: i32,
-) -> Result<()> {
+) {
     if let Some(samples) = T::u16_slice_mut(samples) {
         let len = samples.len().min(residual.len());
         splot_core::with_simd!(backend, simd => {
-            add_residual_u16_in_place_lanes(simd, &mut samples[..len], &residual[..len], max);
+            add_residual_u16_lanes(simd, None, &residual[..len], max, &mut samples[..len]);
         });
-        return Ok(());
-    }
-    if max <= i32::from(u8::MAX)
-        && let Some(samples) = T::u8_slice_mut(samples)
-    {
+    } else if let Some(samples) = T::u8_slice_mut(samples) {
         splot_core::with_simd!(backend, simd => {
             add_residual_u8_lanes(
                 simd,
@@ -280,49 +258,32 @@ pub(crate) fn add_residual_in_place_with<T: ReconSample>(
                 samples,
             );
         });
-        return Ok(());
     }
-    for (sample, &res) in samples.iter_mut().zip(residual) {
-        let value = i32::from(sample.to_u16()).saturating_add(res).clamp(0, max);
-        *sample = T::try_from_u16(value as u16)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn add_residual_u16_in_place_lanes<S: Simd>(
-    simd: S,
-    samples: &mut [u16],
-    residual: &[i32],
-    max: i32,
-) {
-    let (groups, samples) = samples.as_chunks_mut::<8>();
-    let (residual_groups, residual) = residual.as_chunks::<8>();
-    for (group, residual) in groups.iter_mut().zip(residual_groups) {
-        *group = add_residual_lanes(simd, *group, residual, max);
-    }
-    add_residual_u16_tail(simd, None, residual, max, samples);
 }
 
 #[inline]
 fn add_residual_u16_lanes<S: Simd>(
     simd: S,
-    prediction: &[u16],
+    prediction: Option<&[u16]>,
     residual: &[i32],
     max: i32,
     out: &mut [u16],
 ) {
     let (out_groups, out) = out.as_chunks_mut::<8>();
-    let (prediction_groups, prediction) = prediction.as_chunks::<8>();
     let (residual_groups, residual) = residual.as_chunks::<8>();
-    for ((slot, &pred), res) in out_groups
-        .iter_mut()
-        .zip(prediction_groups)
-        .zip(residual_groups)
-    {
-        *slot = add_residual_lanes(simd, pred, res, max);
-    }
-    add_residual_u16_tail(simd, Some(prediction), residual, max, out);
+    let pred_tail = if let Some(prediction) = prediction {
+        let (pred_groups, tail) = prediction.as_chunks::<8>();
+        for ((slot, &pred), res) in out_groups.iter_mut().zip(pred_groups).zip(residual_groups) {
+            *slot = add_residual_lanes(simd, pred, res, max);
+        }
+        Some(tail)
+    } else {
+        for (slot, res) in out_groups.iter_mut().zip(residual_groups) {
+            *slot = add_residual_lanes(simd, *slot, res, max);
+        }
+        None
+    };
+    add_residual_u16_tail(simd, pred_tail, residual, max, out);
 }
 
 /// [`add_residual_lanes`] over the fewer than eight samples of `out`: one
@@ -706,10 +667,10 @@ mod tests {
     fn in_place_residual_add_clips_both_storage_types() {
         let residual = [i32::MIN, -300, -1, 0, 1, 300, i32::MAX, 5];
         let mut narrow = [10u8, 10, 0, 255, 254, 10, 10, 250];
-        add_residual_in_place_with(crate::test_backend(), &mut narrow, &residual, 255).unwrap();
+        add_residual_in_place_with(crate::test_backend(), &mut narrow, &residual, 255);
         assert_eq!(narrow, [0, 0, 0, 255, 255, 255, 255, 255]);
         let mut wide = [10u16, 10, 0, 1023, 1022, 10, 10, 1020];
-        add_residual_in_place_with(crate::test_backend(), &mut wide, &residual, 1023).unwrap();
+        add_residual_in_place_with(crate::test_backend(), &mut wide, &residual, 1023);
         assert_eq!(wide, [0, 0, 0, 1023, 1023, 310, 1023, 1023]);
     }
 
@@ -747,12 +708,10 @@ mod tests {
                     .map(|(&pred, &res)| i32::from(pred).saturating_add(res).clamp(0, max) as u8)
                     .collect();
                 let mut out = vec![0u8; len];
-                add_residual_row(crate::test_backend(), &prediction, &residual, max, &mut out)
-                    .unwrap();
+                add_residual_row(crate::test_backend(), &prediction, &residual, max, &mut out);
                 assert_eq!(out, expected, "len {len} max {max}");
                 let mut in_place = prediction.clone();
-                add_residual_in_place_with(crate::test_backend(), &mut in_place, &residual, max)
-                    .unwrap();
+                add_residual_in_place_with(crate::test_backend(), &mut in_place, &residual, max);
                 assert_eq!(in_place, expected, "in place len {len} max {max}");
             }
         }
@@ -912,12 +871,10 @@ mod tests {
                     &residual,
                     max,
                     &mut actual,
-                )
-                .unwrap();
+                );
                 assert_eq!(actual, expected, "len {len} {bit_depth:?}");
                 let mut in_place = prediction.clone();
-                add_residual_in_place_with(crate::test_backend(), &mut in_place, &residual, max)
-                    .unwrap();
+                add_residual_in_place_with(crate::test_backend(), &mut in_place, &residual, max);
                 assert_eq!(in_place, expected, "in place, len {len} {bit_depth:?}");
             }
         }

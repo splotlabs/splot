@@ -229,15 +229,16 @@ fn multiple_tile_groups_decode_bit_exact() -> std::result::Result<(), Box<dyn st
     let PipelineDecodedFrame::Eight(frame) = decoded else {
         return Err("fixture decoded as 10-bit".into());
     };
-    assert_eq!(frame.y().samples().len(), 128 * 64);
-    assert!(frame.y().samples().iter().all(|&sample| sample == 126));
+    let y = crate::test_support::packed(frame.y());
+    assert_eq!(y.len(), 128 * 64);
+    assert!(y.iter().all(|&sample| sample == 126));
     assert!(matches!(
         frame.u(),
-        Some(plane) if plane.samples().iter().all(|&sample| sample == 128)
+        Some(plane) if crate::test_support::packed(plane).iter().all(|&sample| sample == 128)
     ));
     assert!(matches!(
         frame.v(),
-        Some(plane) if plane.samples().iter().all(|&sample| sample == 128)
+        Some(plane) if crate::test_support::packed(plane).iter().all(|&sample| sample == 128)
     ));
     Ok(())
 }

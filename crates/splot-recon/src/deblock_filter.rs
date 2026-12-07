@@ -188,7 +188,9 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
         .get()
         .checked_mul(3)
         .and_then(|offset| params.boundary.checked_add(offset))
-        .ok_or_else(|| ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" })?;
+        .ok_or(ReconError::InvalidBounds {
+            context: "DeblockFilterLineTooShort",
+        })?;
     validate_sample_filter_span(
         samples.len(),
         &DeblockSampleFilter {
@@ -217,7 +219,9 @@ fn validate_sample_filter_span(
     if !(1..=MAX_DBL_FLT_LEN).contains(&max_width_neg)
         || !(1..=MAX_DBL_FLT_LEN).contains(&max_width_pos)
     {
-        return Err(ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" });
+        return Err(ReconError::InvalidParameter {
+            context: "DeblockFilterInvalidWidth",
+        });
     }
     let width = max_width_neg.max(max_width_pos);
     let low_extent = max_width_neg.max(2);
@@ -231,7 +235,9 @@ fn validate_sample_filter_span(
             .and_then(|span| boundary.checked_add(span))
             .is_some_and(|last| last < len);
     if !span_is_valid {
-        return Err(ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" });
+        return Err(ReconError::InvalidBounds {
+            context: "DeblockFilterLineTooShort",
+        });
     }
     Ok(())
 }
@@ -481,7 +487,9 @@ pub fn deblock_filter_choice<T: ReconSample>(
     if !(1..=MAX_DBL_FLT_LEN).contains(&max_width_neg)
         || !(1..=MAX_DBL_FLT_LEN).contains(&max_width_pos)
     {
-        return Err(ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" });
+        return Err(ReconError::InvalidParameter {
+            context: "DeblockFilterInvalidWidth",
+        });
     }
 
     let max_samples_neg = (max_width_neg + 1).clamp(3, MAX_DBL_FLT_LEN);
@@ -493,7 +501,9 @@ pub fn deblock_filter_choice<T: ReconSample>(
     };
     for line in [s, t] {
         if boundary < max_samples_neg || boundary + pos_span > line.len() {
-            return Err(ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" });
+            return Err(ReconError::InvalidBounds {
+                context: "DeblockFilterLineTooShort",
+            });
         }
     }
 
@@ -535,7 +545,9 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
     if !(1..=MAX_DBL_FLT_LEN).contains(&max_width_neg)
         || !(1..=MAX_DBL_FLT_LEN).contains(&max_width_pos)
     {
-        return Err(ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" });
+        return Err(ReconError::InvalidParameter {
+            context: "DeblockFilterInvalidWidth",
+        });
     }
 
     let stride = stride.get();
@@ -557,7 +569,9 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
                 .and_then(|span| line_boundary.checked_add(span))
                 .is_some_and(|last| last < samples.len());
         if !valid {
-            return Err(ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" });
+            return Err(ReconError::InvalidBounds {
+                context: "DeblockFilterLineTooShort",
+            });
         }
     }
 

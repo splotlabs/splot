@@ -14,8 +14,8 @@
 
 use super::{
     INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND, InterpolationFilter, NUM_FILTER_TYPES,
-    NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
-    SubpelPredictParams, plane_bounded, with_compound_pred0, with_subpel_intermediate,
+    NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, SubpelPredictParams,
+    plane_bounded, with_compound_pred0, with_subpel_intermediate,
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
@@ -93,30 +93,30 @@ impl Sink<'_> {
 
     /// Whether a `w x h` block fits the sink's storage.
     fn fits(&self, w: usize, h: usize) -> bool {
-        let end = |stride: usize| (h - 1) * stride + w;
+        let need = |len: usize, stride: usize| len >= (h - 1) * stride + w;
         match self {
-            Self::Put { output, stride } => output.len() >= end(*stride),
-            Self::PutWide { output, stride, .. } => output.len() >= end(*stride),
-            Self::Prep { output, stride } => output.len() >= end(*stride),
-            Self::PrepNarrow { output, stride } => output.len() >= end(*stride),
+            Self::Put { output, stride } => need(output.len(), *stride),
+            Self::PutWide { output, stride, .. } => need(output.len(), *stride),
+            Self::Prep { output, stride } => need(output.len(), *stride),
+            Self::PrepNarrow { output, stride } => need(output.len(), *stride),
             Self::AverageNarrow {
                 pred0,
                 output,
                 stride,
                 ..
-            } => output.len() >= end(*stride) && pred0.len() >= w * h,
+            } => need(output.len(), *stride) && pred0.len() >= w * h,
             Self::Average {
                 pred0,
                 output,
                 stride,
                 ..
-            } => output.len() >= end(*stride) && pred0.len() >= w * h,
+            } => need(output.len(), *stride) && pred0.len() >= w * h,
             Self::AverageWide {
                 pred0,
                 output,
                 stride,
                 ..
-            } => output.len() >= end(*stride) && pred0.len() >= w * h,
+            } => need(output.len(), *stride) && pred0.len() >= w * h,
         }
     }
 }
@@ -343,8 +343,8 @@ pub(super) struct Window {
     pub(super) vertical: Option<&'static Taps>,
     pub(super) column: i32,
     pub(super) row: i32,
-    columns: u16,
-    rows: u16,
+    pub(super) columns: u16,
+    pub(super) rows: u16,
     pub(super) w: u16,
     pub(super) h: u16,
 }
@@ -411,6 +411,25 @@ impl Window {
         (end <= len).then_some(origin)
     }
 
+    /// Cold-path direct [`Block`] over `view.padded_samples()` when this window
+    /// crosses frame edges covered by allocated padded borders.
+    #[inline]
+    pub(super) fn direct_padded_block<'a, T: ReconSample>(
+        &self,
+        view: &PlaneSlice<'a, T>,
+        bounds: [i32; 4],
+    ) -> Option<Block<'a, T>> {
+        let (source, stride, origin) = view.direct_padded_border_window(
+            self.column,
+            self.row,
+            usize::from(self.columns),
+            usize::from(self.rows),
+            reach(usize::from(self.w)),
+            bounds,
+        )?;
+        Some(self.block(source, stride, origin))
+    }
+
     /// The block of this window read in place from `source`.
     #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
     #[inline(always)]
@@ -442,7 +461,10 @@ impl Window {
         storage: &'s mut [T],
     ) -> Option<Block<'s, T>> {
         let bound = |value: i32, size: usize| value.max(0).min(size as i32 - 1);
-        let (first_x, last_x) = (bound(bounds[0], view.width()), bound(bounds[2], view.width()));
+        let (first_x, last_x) = (
+            bound(bounds[0], view.width()),
+            bound(bounds[2], view.width()),
+        );
         let (first_y, last_y) = (
             bound(bounds[1], view.readable_rows()),
             bound(bounds[3], view.readable_rows()),
@@ -573,7 +595,11 @@ pub(super) fn with_block<T: Sample, Res>(
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
     if let Some(origin) = window.origin(view.geometry(), bounds) {
-        return Some(f(&window.block(view.samples(), view.stride_samples(), origin)));
+        return Some(f(&window.block(
+            view.samples(),
+            view.stride_samples(),
+            origin,
+        )));
     }
     emulated(backend, *window, view, bounds, slot, f)
 }
@@ -589,6 +615,9 @@ fn emulated<T: Sample, Res>(
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
+    if let Some(block) = window.direct_padded_block(view, bounds) {
+        return Some(f(&block));
+    }
     let len = usize::from(window.rows) * reach(usize::from(window.w));
     T::with_storage(slot, len, |storage| {
         Some(f(&window.emulate(backend, view, bounds, storage)?))
@@ -603,39 +632,41 @@ pub(super) fn predict<T: ReconSample>(
     mut sink: Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
+    #[expect(clippy::inline_always, reason = "per-block subpel dispatch hot path")]
+    #[inline(always)]
+    fn dispatch_depth<S: Sample>(
+        backend: splot_core::simd::SimdBackend,
+        view: &PlaneSlice<'_, S>,
+        params: &SubpelPredictParams,
+        sink: &mut Sink<'_>,
+        scratch: Option<&mut [i16]>,
+    ) {
+        if params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS {
+            let window = Window::new(
+                params.interp,
+                params.w,
+                params.h,
+                [params.start_x, params.start_y],
+            );
+            with_block(backend, &window, view, params.bounds(), 0, |block| {
+                kernels(backend, block, sink, scratch);
+            });
+            return;
+        }
+        let params = &plane_bounded(view, params);
+        let rows = super::validate_subpel_params(params).unwrap_or(0);
+        with_subpel_intermediate(super::portable::scaled_stage(rows, params.w), |stage| {
+            super::portable::scaled(backend, view, params, sink, (stage, rows));
+        });
+    }
     if !sink.fits(params.w, params.h) {
         return;
     }
-    let unscaled =
-        params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS;
-    let window = Window::new(
-        params.interp,
-        params.w,
-        params.h,
-        [params.start_x, params.start_y],
-    );
-    let bounds = params.bounds();
-    if unscaled && let Some(view) = reference.as_u8() {
-        with_block(backend, &window, &view, bounds, 0, |block| {
-            kernels(backend, block, &mut sink, scratch);
-        });
-        return;
+    if let Some(view) = reference.as_u8() {
+        dispatch_depth(backend, &view, params, &mut sink, scratch);
+    } else if let Some(view) = reference.as_u16() {
+        dispatch_depth(backend, &view, params, &mut sink, scratch);
     }
-    if unscaled && let Some(view) = reference.as_u16() {
-        with_block(backend, &window, &view, bounds, 0, |block| {
-            kernels(backend, block, &mut sink, scratch);
-        });
-        return;
-    }
-    let params = &plane_bounded(reference, params);
-    let rows = super::validate_subpel_params(params).unwrap_or(0);
-    with_subpel_intermediate(super::portable::scaled_stage(rows, params.w), |stage| {
-        if let Some(view) = reference.as_u8() {
-            super::portable::scaled(backend, &view, params, &mut sink, (stage, rows));
-        } else if let Some(view) = reference.as_u16() {
-            super::portable::scaled(backend, &view, params, &mut sink, (stage, rows));
-        }
-    });
 }
 
 /// Runs `f` on a stage of `len` values: `scratch` when it holds them, else
@@ -711,8 +742,16 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
         place(&windows[0], references[0], bounds[0]),
         place(&windows[1], references[1], bounds[1]),
     ) {
-        let first = windows[0].block(references[0].samples(), references[0].stride_samples(), first);
-        let second = windows[1].block(references[1].samples(), references[1].stride_samples(), second);
+        let first = windows[0].block(
+            references[0].samples(),
+            references[0].stride_samples(),
+            first,
+        );
+        let second = windows[1].block(
+            references[1].samples(),
+            references[1].stride_samples(),
+            second,
+        );
         return compound_blocks(backend, [&first, &second], clip, output, stride);
     }
     compound_emulated(backend, references, windows, bounds, clip, output, stride)
@@ -730,6 +769,12 @@ fn compound_emulated<T: Sample, O: ReconSample>(
     output: &mut [O],
     stride: usize,
 ) -> bool {
+    if let (Some(a), Some(b)) = (
+        windows[0].direct_padded_block(references[0], bounds[0]),
+        windows[1].direct_padded_block(references[1], bounds[1]),
+    ) {
+        return compound_blocks(backend, [&a, &b], clip, output, stride);
+    }
     let cell = windows.iter().all(|window| {
         window.w == windows[0].w
             && is_cell(

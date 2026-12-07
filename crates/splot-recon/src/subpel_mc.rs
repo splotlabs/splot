@@ -738,33 +738,6 @@ pub fn subpel_predict_block_compound_average_strided_into_u8_with<
     Ok(())
 }
 
-#[inline]
-fn validate_compound_output<O>(
-    params: &SubpelPredictParams,
-    output: &[O],
-    output_stride: usize,
-) -> Result<()> {
-    if output_stride < params.w {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: output_stride,
-            storage_width: params.w,
-        });
-    }
-    let output_len = (params.h - 1)
-        .checked_mul(output_stride)
-        .and_then(|len| len.checked_add(params.w))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "strided compound prediction sample count",
-        })?;
-    if output.len() < output_len {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: output_len,
-            actual: output.len(),
-        });
-    }
-    Ok(())
-}
-
 /// Validating entry to the compound-average fast dispatch for unscaled blocks
 /// using caller-selected `backend`.
 ///
@@ -786,7 +759,6 @@ pub fn subpel_predict_block_compound_average_unscaled_strided_into_with<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<bool> {
-    crate::intra_dc_math::validate_sample_type::<O>(params0.bit_depth)?;
     validate_subpel_params(params0)?;
     validate_subpel_params(params1)?;
     subpel_predict_block_compound_average_fast_validated_strided_into_with(
@@ -855,7 +827,7 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     if !fast_admitted(params0, params1) {
         return Ok(false);
     }
-    validate_compound_output(params0, output, output_stride)?;
+    validate_output_len(params0, output.len(), output_stride)?;
     Ok(compound_average(
         backend,
         [reference0, reference1],
@@ -988,10 +960,9 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
         return false;
     }
     let clip = (forward, bit_depth.max_sample());
-    if let ([Some(first), Some(second)], Some(output)) = (
-        references.map(PlaneSlice::as_u8),
-        O::u8_slice_mut(output),
-    ) {
+    if let ([Some(first), Some(second)], Some(output)) =
+        (references.map(PlaneSlice::as_u8), O::u8_slice_mut(output))
+    {
         let references = [&first, &second];
         return cell::compound_at(
             crate::test_backend(),
@@ -1004,10 +975,9 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
             stride,
         );
     }
-    let ([Some(first), Some(second)], Some(output)) = (
-        references.map(PlaneSlice::as_u16),
-        O::u16_slice_mut(output),
-    ) else {
+    let ([Some(first), Some(second)], Some(output)) =
+        (references.map(PlaneSlice::as_u16), O::u16_slice_mut(output))
+    else {
         return false;
     };
     cell::compound_at(
@@ -1074,31 +1044,12 @@ fn plane_bounded<T: ReconSample>(
 }
 
 std::thread_local! {
-    /// Retained storage for the AV2 § 7.13.3.18 `intermediate[r][c]` horizontal
-    /// pass.
-    ///
-    /// `i16` holds every legal value exactly. § 7.13.3.16 fixes `InterRound0`
-    /// at 3 and notes the horizontal filter output always fits within 16 bits;
-    /// § 6 Table 6.3 admits only `BitDepth` 8 and 10, and across the
-    /// § 7.13.3.18 `Subpel_Filters` rows the positive taps sum to at most 184
-    /// and the negative taps to at most -56 (filter 2, phase 8), so at
-    /// `BitDepth == 10` the pass spans
-    /// `Round2(-56 * 1023, 3) ..= Round2(184 * 1023, 3)`, that is
-    /// `-7161..=23529`. The zero-phase shortcut writes `sample << 4 <= 16368`.
-    static SUBPEL_INTERMEDIATE: std::cell::Cell<Option<Vec<i16>>> =
-        const { std::cell::Cell::new(None) };
+    /// Retained storage for the AV2 § 7.13.3.18 `intermediate[r][c]` horizontal pass (`-7161..=23529` fits in `i16`).
+    static SUBPEL_INTERMEDIATE: std::cell::Cell<Vec<i16>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 fn with_subpel_intermediate<R>(len: usize, f: impl FnOnce(&mut [i16]) -> R) -> R {
-    SUBPEL_INTERMEDIATE.with(|slot| {
-        let mut intermediate = slot.take().unwrap_or_default();
-        if intermediate.len() < len {
-            intermediate.resize(len, 0);
-        }
-        let result = f(&mut intermediate[..len]);
-        slot.set(Some(intermediate));
-        result
-    })
+    SUBPEL_INTERMEDIATE.with(|slot| with_scratch_slot(slot, len, f))
 }
 
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]

@@ -157,7 +157,7 @@ fn published_progress(published: usize) -> (RefFrameSlot<u8>, FrameSlotWriter<u8
     let mut lease = progress.direct_stripe(0).expect("stripe lease");
     let mut target = lease.take_target().expect("stripe target");
     let mut y = target.take(PlaneId::Y).expect("luma target");
-    let stride = y.width();
+    let stride = y.stride();
     let origin_y = y.origin_y();
     for (row, samples) in y
         .u8_samples_mut()

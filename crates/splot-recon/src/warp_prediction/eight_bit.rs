@@ -20,8 +20,8 @@ use super::{
     ProjectedCenter, Shear, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
     WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, two_tap_phase,
 };
-use crate::format::ReconSample;
 use crate::PlaneSlice;
+use crate::format::ReconSample;
 
 /// One `Warped_Filters` row as bytes: taps in order (`natural`) and the even
 /// taps then the odd taps (`even_odd`).
@@ -101,10 +101,7 @@ struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
-    fn new(
-        reference: &PlaneSlice<'a, u8>,
-        (first_col, first_row): (usize, usize),
-    ) -> Option<Self> {
+    fn new(reference: &PlaneSlice<'a, u8>, (first_col, first_row): (usize, usize)) -> Option<Self> {
         let (rows, stride) = reference.rows_from(first_row)?;
         (first_col + 14 * stride + 16 <= rows.len()).then_some(Self {
             rows,
@@ -135,12 +132,41 @@ pub(super) fn section<T: ReconSample>(
             let window = Window::new(&reference, origin)?;
             return Some(avx2::section(token, &window, shear, phases, round1));
         }
+        if let Some((col, row)) = projected
+            .x4_int
+            .checked_sub(7)
+            .zip(projected.y4_int.checked_sub(7))
+            && let Some((backing, stride, origin)) =
+                reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())
+        {
+            let window = Window {
+                rows: backing.get(origin..)?,
+                column: 0,
+                stride,
+            };
+            return Some(avx2::section(token, &window, shear, phases, round1));
+        }
         return avx2::clipped(token, &reference, params, projected, shear, phases, round1);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
-        let window = Window::new(&reference, origin?)?;
+        let window = match origin {
+            Some(origin) => Window::new(&reference, origin)?,
+            None => {
+                let (col, row) = projected
+                    .x4_int
+                    .checked_sub(7)
+                    .zip(projected.y4_int.checked_sub(7))?;
+                let (backing, stride, origin) =
+                    reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())?;
+                Window {
+                    rows: backing.get(origin..)?,
+                    column: 0,
+                    stride,
+                }
+            }
+        };
         return Some(neon::section(token, &window, shear, phases, round1));
     }
     let _ = (backend, reference, shear, phases, origin, params, round1);
@@ -175,25 +201,52 @@ struct RowProjection {
 }
 
 impl RowProjection {
-    /// The source window origin and the two phases of section `section`,
-    /// or `None` when its window leaves the bounds or the plane, or when a
-    /// zero shear (`two_tap`) gives it a two-tap horizontal phase.
+    /// The source window and the two phases of section `section`: fast interior path
+    /// over `reference.samples()`, else cold padded-border direct read over `backing`.
     #[inline]
-    fn place(&self, section: usize, two_tap: bool) -> Option<((usize, usize), [i32; 2])> {
+    fn place_window<'a>(
+        &self,
+        reference: &PlaneSlice<'a, u8>,
+        section: usize,
+        two_tap: bool,
+    ) -> Option<(Window<'a>, [i32; 2])> {
         let [first_x, first_y, last_x, last_y] = self.bounds;
         let [width, height] = self.size;
         let x4 = (self.first[0] + section as i64 * self.step[0]) >> self.sub[0];
         let y4 = (self.first[1] + section as i64 * self.step[1]) >> self.sub[1];
         let (col, row) = ((x4 >> 16) - 7, (y4 >> 16) - 7);
         let phases = [(x4 & 0xffff) as i32, (y4 & 0xffff) as i32];
-        (col >= first_x
+        if two_tap && two_tap_phase(phases[0]).is_some() {
+            return None;
+        }
+        if col >= first_x
             && col + 14 <= last_x
             && col + 15 < width
             && row >= first_y
             && row + 14 <= last_y
             && row + 14 < height
-            && !(two_tap && two_tap_phase(phases[0]).is_some()))
-        .then_some(((col as usize, row as usize), phases))
+        {
+            return Some((
+                Window::new(reference, (col as usize, row as usize))?,
+                phases,
+            ));
+        }
+        let (backing, stride, origin) = reference.direct_padded_border_window(
+            i32::try_from(col).ok()?,
+            i32::try_from(row).ok()?,
+            15,
+            15,
+            16,
+            self.bounds.map(|b| b as i32),
+        )?;
+        Some((
+            Window {
+                rows: backing.get(origin..)?,
+                column: 0,
+                stride,
+            },
+            phases,
+        ))
     }
 }
 
@@ -201,7 +254,7 @@ impl RowProjection {
 type Placed<'a> = (&'a RowProjection, [i32; 4], usize, usize);
 
 /// Runs `section` on the window, phases and output of each section of a
-/// row that [`RowProjection::place`] admits, returning the mask of them.
+/// row that [`RowProjection::place_window`] admits, returning the mask of them.
 #[inline]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -214,13 +267,10 @@ fn sections(
     let two_tap = shear[0] == 0 && shear[1] == 0;
     let mut written = 0;
     for index in 0..sections {
-        let Some((origin, phases)) = projection.place(index, two_tap) else {
+        let Some((window, phases)) = projection.place_window(reference, index, two_tap) else {
             continue;
         };
-        let (Some(window), Some(target)) = (
-            Window::new(reference, origin),
-            output.get_mut(8 * index..8 * index + 7 * stride + 8),
-        ) else {
+        let Some(target) = output.get_mut(8 * index..8 * index + 7 * stride + 8) else {
             continue;
         };
         section(&window, phases, target);
@@ -287,8 +337,8 @@ pub(super) fn put_row<T: ReconSample>(
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{EVEN_ODD, NATURAL, Placed, WARPEDDIFF_PREC_BITS, Window, key, sections};
-    use crate::gather::rows_u64;
     use crate::PlaneSlice;
+    use crate::gather::rows_u64;
     use crate::warp_prediction::INTER_ROUND1_NON_COMPOUND;
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x8, u8x16, u8x32};

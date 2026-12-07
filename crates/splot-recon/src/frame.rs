@@ -266,53 +266,40 @@ impl<T: ReconSample> DecodedFrame<T> {
         samples: bool,
     ) -> Result<()> {
         validate_sample_type::<T>(info.bit_depth)?;
-
-        let luma_visible_size = info.visible_luma_rect.size();
-        validate_plane_size(PlaneId::Y, luma_visible_size, planes.y.visible_size())?;
-        if samples {
-            validate_plane_samples(PlaneId::Y, &planes.y, info.bit_depth.max_sample())?;
-        }
-
-        match info.pixel_format.chroma_size(luma_visible_size)? {
-            None => {
-                if planes.u.is_some() {
-                    return Err(ReconError::UnexpectedChromaPlane { plane: PlaneId::U });
-                }
-                if planes.v.is_some() {
-                    return Err(ReconError::UnexpectedChromaPlane { plane: PlaneId::V });
-                }
-            }
-            Some(chroma_visible_size) => {
-                let Some(u_plane) = planes.u.as_ref() else {
-                    return Err(ReconError::MissingChromaPlane { plane: PlaneId::U });
-                };
-                let Some(v_plane) = planes.v.as_ref() else {
-                    return Err(ReconError::MissingChromaPlane { plane: PlaneId::V });
-                };
-
-                validate_plane_size(PlaneId::U, chroma_visible_size, u_plane.visible_size())?;
-                validate_plane_size(PlaneId::V, chroma_visible_size, v_plane.visible_size())?;
-                if samples {
-                    validate_plane_samples(PlaneId::U, u_plane, info.bit_depth.max_sample())?;
-                    validate_plane_samples(PlaneId::V, v_plane, info.bit_depth.max_sample())?;
-                }
-            }
-        }
-
+        let luma_visible = info.visible_luma_rect.size();
+        let chroma_visible = info.pixel_format.chroma_size(luma_visible)?;
         let chroma_storage = info.pixel_format.chroma_size(info.storage_luma_size)?;
-        for (plane, expected) in [
-            (PlaneId::Y, Some(info.storage_luma_size)),
-            (PlaneId::U, chroma_storage),
-            (PlaneId::V, chroma_storage),
+        let max = info.bit_depth.max_sample();
+        for (plane, exp_vis, exp_sto) in [
+            (PlaneId::Y, Some(luma_visible), Some(info.storage_luma_size)),
+            (PlaneId::U, chroma_visible, chroma_storage),
+            (PlaneId::V, chroma_visible, chroma_storage),
         ] {
-            if let (Some(expected), Some(actual)) = (expected, planes.plane(plane))
-                && expected != actual.storage_size()
-            {
-                return Err(ReconError::PlaneStorageSizeMismatch {
-                    plane,
-                    expected: expected.into(),
-                    actual: actual.storage_size().into(),
-                });
+            match (exp_vis, planes.plane(plane)) {
+                (None, Some(_)) => return Err(ReconError::UnexpectedChromaPlane { plane }),
+                (Some(_), None) => return Err(ReconError::MissingChromaPlane { plane }),
+                (Some(expected), Some(actual)) => {
+                    if actual.visible_size() != expected {
+                        return Err(ReconError::PlaneSizeMismatch {
+                            plane,
+                            expected: expected.into(),
+                            actual: actual.visible_size().into(),
+                        });
+                    }
+                    if samples {
+                        validate_plane_samples(plane, actual, max)?;
+                    }
+                    if let Some(storage) = exp_sto
+                        && storage != actual.storage_size()
+                    {
+                        return Err(ReconError::PlaneStorageSizeMismatch {
+                            plane,
+                            expected: storage.into(),
+                            actual: actual.storage_size().into(),
+                        });
+                    }
+                }
+                (None, None) => {}
             }
         }
         Ok(())
@@ -502,12 +489,8 @@ fn validate_crop_alignment(pixel_format: PixelFormat, rect: PlaneRect) -> Result
     if pixel_format.is_monochrome() {
         return Ok(());
     }
-
-    let sub_x = pixel_format.subsampling_x();
-    let sub_y = pixel_format.subsampling_y();
-    let x_aligned = is_aligned(rect.x(), sub_x);
-    let y_aligned = is_aligned(rect.y(), sub_y);
-    if x_aligned && y_aligned {
+    let (sub_x, sub_y) = (pixel_format.subsampling_x(), pixel_format.subsampling_y());
+    if rect.x().is_multiple_of(1_usize << sub_x) && rect.y().is_multiple_of(1_usize << sub_y) {
         Ok(())
     } else {
         Err(ReconError::CropOriginNotAligned {
@@ -515,26 +498,6 @@ fn validate_crop_alignment(pixel_format: PixelFormat, rect: PlaneRect) -> Result
             y: rect.y(),
             subsampling_x: sub_x,
             subsampling_y: sub_y,
-        })
-    }
-}
-
-fn is_aligned(value: usize, subsampling: u8) -> bool {
-    if subsampling == 0 {
-        true
-    } else {
-        value.is_multiple_of(1_usize << subsampling)
-    }
-}
-
-fn validate_plane_size(plane: PlaneId, expected: PlaneSize, actual: PlaneSize) -> Result<()> {
-    if expected == actual {
-        Ok(())
-    } else {
-        Err(ReconError::PlaneSizeMismatch {
-            plane,
-            expected: expected.into(),
-            actual: actual.into(),
         })
     }
 }

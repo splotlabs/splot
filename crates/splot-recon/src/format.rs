@@ -131,26 +131,15 @@ impl PixelFormat {
         if self.is_monochrome() {
             return Ok(None);
         }
-
-        let sub_x = usize::from(self.subsampling_x());
-        let sub_y = usize::from(self.subsampling_y());
-        let width = luma_size
-            .width()
-            .checked_add(sub_x)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "chroma width",
-            })?
-            >> sub_x;
-        let height =
-            luma_size
-                .height()
-                .checked_add(sub_y)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "chroma height",
-                })?
-                >> sub_y;
-
-        PlaneSize::new(width, height).map(Some)
+        let dim = |v: usize, sub: u8, context| {
+            let s = usize::from(sub);
+            v.checked_add(s)
+                .map(|n| n >> s)
+                .ok_or(ReconError::ArithmeticOverflow { context })
+        };
+        let w = dim(luma_size.width(), self.subsampling_x(), "chroma width")?;
+        let h = dim(luma_size.height(), self.subsampling_y(), "chroma height")?;
+        PlaneSize::new(w, h).map(Some)
     }
 }
 

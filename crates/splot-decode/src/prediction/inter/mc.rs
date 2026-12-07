@@ -5,8 +5,8 @@
 use splot_recon::BitDepth;
 use splot_recon::{
     CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo,
-    InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PreparedWarpPrediction, ReconError,
-    ReconSample, PlaneSlice, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
+    InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice, PreparedWarpPrediction,
+    ReconError, ReconSample, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
     WarpPredictBlockParams, ext_warp_predict_unit_with,
     subpel_predict_12x12_bilinear_overlap_into_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
@@ -1647,9 +1647,8 @@ pub(crate) fn intrabc_copy_plane_into<T: ReconSample>(
         .min(storage.height().saturating_sub(target.y()));
     let source = PlaneRect::new(source.x(), source.y(), visible_width, visible_height)?;
     let target = PlaneRect::new(target.x(), target.y(), visible_width, visible_height)?;
-    let mut samples = RecycledMcSamples::take();
     workspace
-        .copy_rect_within_plane_into(plane, source, target, &mut samples)
+        .copy_rect_within_plane(plane, source, target)
         .map_err(Into::into)
 }
 
@@ -1662,9 +1661,7 @@ fn rows_view<T: ReconSample>(
     let source = workspace.plane(plane)?;
     let samples = source.rows(first_row, first_row + rows)?;
     let stride = source.stride_samples();
-    Ok(PlaneSlice::from_strided(
-        samples, stride, width, rows,
-    )?)
+    Ok(PlaneSlice::from_strided(samples, stride, width, rows)?)
 }
 
 fn intrabc_bilinear_params(

@@ -22,12 +22,12 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 use splot_core::tables::warp_filter::{EXT_WARPED_FILTERS, WARPED_FILTERS};
 
+use crate::PlaneSlice;
 use crate::error::{ReconError, Result};
 use crate::format::{BitDepth, ReconSample};
 use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2;
 use crate::math::{round2_i32, round2_signed, round2_signed_i32};
-use crate::PlaneSlice;
 
 mod eight_bit;
 mod ext_unit;
@@ -639,7 +639,9 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
         usize::try_from(offs)
             .ok()
             .filter(|&offs| offs < EXT_WARPED_FILTERS.len())
-            .ok_or(ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" })
+            .ok_or(ReconError::InvalidParameter {
+                context: "WarpFilterOffsetOutOfRange",
+            })
     };
     let phase_x = phase(sx4)?;
     let phase_y = phase(sy4)?;
@@ -722,7 +724,9 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
         usize::try_from(offset)
             .ok()
             .and_then(|offs| EXT_WARPED_FILTERS.get(offs))
-            .ok_or(ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" })
+            .ok_or(ReconError::InvalidParameter {
+                context: "WarpFilterOffsetOutOfRange",
+            })
     };
     let fraction = (1 << WARPEDMODEL_PREC_BITS) - 1;
     let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
@@ -955,6 +959,20 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                 &mut intermediate,
             );
         }
+    } else if let Some((col, row)) = projected
+        .x4_int
+        .checked_sub(7)
+        .zip(projected.y4_int.checked_sub(7))
+        && let Some((backing, stride, base)) =
+            reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())
+    {
+        splot_core::in_scope!(simd, {
+            for row in row_range {
+                let sx = projected.sx4 + shear.beta * (row as i32 - 7);
+                let span = warp_span(simd, &backing[base + row * stride..], 0);
+                intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
+            }
+        });
     } else {
         build_intermediate(
             simd,
@@ -1157,7 +1175,9 @@ fn interior_warp_source_origin<T: ReconSample>(
 
 fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
     if params.subsampling_x > 1 || params.subsampling_y > 1 {
-        return Err(ReconError::InvalidParameter { context: "WarpSubsamplingUnsupported" });
+        return Err(ReconError::InvalidParameter {
+            context: "WarpSubsamplingUnsupported",
+        });
     }
     let scales = [params.reference_scale_x, params.reference_scale_y];
     if scales
@@ -1173,7 +1193,9 @@ fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
         || params.first_x > params.last_x
         || params.first_y > params.last_y
     {
-        return Err(ReconError::InvalidBounds { context: "WarpReferenceBoundsInvalid" });
+        return Err(ReconError::InvalidBounds {
+            context: "WarpReferenceBoundsInvalid",
+        });
     }
     Ok(())
 }
@@ -1250,7 +1272,9 @@ fn setup_shear(warp_params: [i32; 6]) -> Result<Shear> {
     if 4 * shear.alpha.abs() + 7 * shear.beta.abs() >= WARP_SHEAR_LIMIT
         || 4 * shear.gamma.abs() + 4 * shear.delta.abs() >= WARP_SHEAR_LIMIT
     {
-        return Err(ReconError::InvalidParameter { context: "WarpInvalidShear" });
+        return Err(ReconError::InvalidParameter {
+            context: "WarpInvalidShear",
+        });
     }
     Ok(shear)
 }

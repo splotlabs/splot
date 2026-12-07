@@ -295,6 +295,15 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
             destination.copy_from_slice(source);
             return Some(());
         }
+        if stride == self.stride()
+            && origin_y >= self.origin_y()
+            && end_y <= self.end_y()
+            && let Some(base) = origin_y.checked_sub(self.origin_y())?.checked_mul(stride)
+            && let Some(source) = self.samples.get(base..base.checked_add(span)?)
+        {
+            destination.copy_from_slice(source);
+            return Some(());
+        }
         for (y, output) in (origin_y..end_y).zip(destination.chunks_mut(stride)) {
             output
                 .get_mut(..self.width())?
@@ -574,11 +583,7 @@ fn append_plane_rows<T: ReconSample>(
             .checked_mul(stride)?
             .checked_add(width)?;
         let slice = plane.samples().get(base..base.checked_add(span)?)?;
-        let full = rows - 1;
-        for row in slice.get(..full * stride)?.chunks_exact(stride) {
-            out.append_samples(row.get(..width)?);
-        }
-        out.append_samples(slice.get(full * stride..full * stride + width)?);
+        out.append_strided_rows(slice, stride, width);
         return Some(());
     }
     for y in start..end {

@@ -236,22 +236,23 @@ pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
     if !crate::sample_range::samples_exceed(samples, max) {
         return Ok(());
     }
-    #[cold]
-    fn find_exceeded<T: ReconSample>(samples: &[T], max: u16) -> Result<()> {
-        for (sample_index, sample) in samples.iter().copied().enumerate() {
-            let value = sample.to_u16();
-            if value > max {
-                return Err(ReconError::SampleOutOfRange {
-                    plane: PlaneId::Y,
-                    sample_index,
-                    value,
-                    max,
-                });
-            }
+    find_exceeded_sample(samples, max)
+}
+
+#[cold]
+fn find_exceeded_sample<T: ReconSample>(samples: &[T], max: u16) -> Result<()> {
+    for (sample_index, sample) in samples.iter().copied().enumerate() {
+        let value = sample.to_u16();
+        if value > max {
+            return Err(ReconError::SampleOutOfRange {
+                plane: PlaneId::Y,
+                sample_index,
+                value,
+                max,
+            });
         }
-        Ok(())
     }
-    find_exceeded(samples, max)
+    Ok(())
 }
 
 pub(crate) fn validate_dc_edge<T: ReconSample>(
@@ -612,8 +613,7 @@ mod tests {
                     sum: wide.iter().step_by(2).map(|&v| u32::from(v)).sum(),
                     count: len.div_ceil(2) as u32,
                 });
-                let got =
-                    validate_dc_edge_sampled_sum(Some(&wide), len, 2, BitDepth::Ten).unwrap();
+                let got = validate_dc_edge_sampled_sum(Some(&wide), len, 2, BitDepth::Ten).unwrap();
                 assert_eq!(got, expected, "u16 len={len} pattern={pattern}");
 
                 let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
@@ -622,8 +622,7 @@ mod tests {
                     count: len.div_ceil(2) as u32,
                 });
                 let got_u8 =
-                    validate_dc_edge_sampled_sum(Some(&narrow), len, 2, BitDepth::Eight)
-                        .unwrap();
+                    validate_dc_edge_sampled_sum(Some(&narrow), len, 2, BitDepth::Eight).unwrap();
                 assert_eq!(got_u8, expected_u8, "u8 len={len} pattern={pattern}");
             }
         }

@@ -883,10 +883,11 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
     );
     let progress = Arc::new(
         crate::pipeline::frame_progress::FrameProgress::from_workspace(
-            CurrentFrameWorkspace::<T>::new_recycled_from(
+            CurrentFrameWorkspace::<T>::new_recycled_for_frame(
                 geometry.info(),
                 decode_scratch.kernels(),
                 &mut recycled,
+                core.refresh_frame_flags != Some(0),
             )?,
             decode_scratch.buffers.as_ref(),
         )?,
