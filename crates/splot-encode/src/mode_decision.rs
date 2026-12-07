@@ -98,6 +98,8 @@ thread_local! {
     pub(crate) static NEAR_NEAR_CHECKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// References that skipped the `NEWMV` search on this thread.
     pub(crate) static NEWMV_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// References pruned by coarse open-loop/pyramid SAD on this thread.
+    pub(crate) static HME_REF_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Inter candidates that MDS0 dropped on this thread.
     pub(crate) static MDS0_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Leaves that skipped the intra search by the reference statistics on
@@ -594,11 +596,35 @@ impl TrialCoder<'_, '_> {
         let all_mvs = (0..self.syntax.reference_count())
             .map(|ref_frame| self.syntax.single_mvs(leaf, ref_frame))
             .collect::<core::result::Result<Vec<_>, _>>()?;
-        let searches = self.newmv_references(leaf, &all_mvs)?;
         let bru_ref = self.syntax.bru_ref();
+        let hme_mask = if self.preset.hme_ref_prune > 0
+            && let Some(motion) = self.motion
+        {
+            let mask = motion.hme_ref_mask(
+                leaf_rect(leaf)?,
+                &all_mvs,
+                bru_ref,
+                self.syntax.ref_backward_mask(),
+                self.preset.hme_ref_prune,
+            );
+            #[cfg(test)]
+            {
+                let active = (0..all_mvs.len().min(16))
+                    .filter(|&r| bru_ref != Some(r))
+                    .count();
+                let kept = (0..all_mvs.len().min(16))
+                    .filter(|&r| bru_ref != Some(r) && (mask >> r) & 1 != 0)
+                    .count();
+                HME_REF_PRUNED.set(HME_REF_PRUNED.get() + active.saturating_sub(kept));
+            }
+            mask
+        } else {
+            u16::MAX
+        };
+        let searches = self.newmv_references(leaf, &all_mvs, hme_mask)?;
         let mut seeds = Vec::new();
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
-            if bru_ref == Some(ref_frame) {
+            if bru_ref == Some(ref_frame) || (ref_frame < 16 && (hme_mask >> ref_frame) & 1 == 0) {
                 searched.push(None);
                 continue;
             }
@@ -773,7 +799,7 @@ impl TrialCoder<'_, '_> {
                     .map(|(.., prediction)| LeafChoice::inter(prediction)),
             );
         }
-        let compound = self.compound_candidates(leaf, &searched)?;
+        let compound = self.compound_candidates(leaf, &searched, hme_mask)?;
         #[cfg(test)]
         if self.preset.compound_types == FORCED_COMPOUND_TYPES && !compound.is_empty() {
             return Ok(compound);
@@ -1177,6 +1203,7 @@ impl TrialCoder<'_, '_> {
         &mut self,
         leaf: &LeafBlock,
         searched: &[Option<MotionVector>],
+        allowed: u16,
     ) -> Result<Vec<LeafChoice>> {
         let (Some(motion), true) = (self.motion, self.syntax.compound_allowed(leaf)) else {
             return Ok(Vec::new());
@@ -1193,6 +1220,8 @@ impl TrialCoder<'_, '_> {
         for refs in self.syntax.compound_pairs() {
             if refs.1 >= usize::from(self.preset.compound_refs)
                 || bru_ref.is_some_and(|bru| refs.0 == bru || refs.1 == bru)
+                || (refs.0 < 16 && (allowed >> refs.0) & 1 == 0)
+                || (refs.1 < 16 && (allowed >> refs.1) & 1 == 0)
             {
                 continue;
             }
@@ -1669,20 +1698,30 @@ impl TrialCoder<'_, '_> {
         Ok(Some((satd, sink.bits)))
     }
 
-    /// Bitmask of references that search `NEWMV` at `leaf`: `u16::MAX` (every
-    /// one) unless `preset.newmv_ref_margin` prunes; then the two references
-    /// whose `GLOBALMV` and `NEARMV` candidates (`all_mvs`) score lowest in
-    /// MDS0 terms, and each reference within the margin, in 1/16, of the best.
-    fn newmv_references(&mut self, leaf: &LeafBlock, all_mvs: &[SingleMvs]) -> Result<u16> {
+    /// Bitmask of references that search `NEWMV` at `leaf`: `allowed` unless
+    /// `preset.newmv_ref_margin` prunes further; then the two surviving
+    /// references whose `GLOBALMV` and `NEARMV` candidates (`all_mvs`) score
+    /// lowest in MDS0 terms, and each surviving reference within the margin,
+    /// in 1/16, of the best.
+    fn newmv_references(
+        &mut self,
+        leaf: &LeafBlock,
+        all_mvs: &[SingleMvs],
+        allowed: u16,
+    ) -> Result<u16> {
         let margin = self.preset.newmv_ref_margin.at(self.coder.context);
-        let (true, Some(motion)) = (margin != u8::MAX && all_mvs.len() > 2, self.motion) else {
-            return Ok(u16::MAX);
+        let count = all_mvs.len().min(16);
+        let active = (0..count).filter(|&r| (allowed >> r) & 1 != 0).count();
+        let (true, Some(motion)) = (margin != u8::MAX && active > 2, self.motion) else {
+            return Ok(allowed);
         };
         let (w, h) = leaf.dimensions()?;
         let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
         let mut scores = [u64::MAX; 16];
-        let count = all_mvs.len().min(scores.len());
         for (ref_frame, mvs) in all_mvs.iter().take(count).enumerate() {
+            if (allowed >> ref_frame) & 1 == 0 {
+                continue;
+            }
             let mut best = u64::MAX;
             let mut seen = [MotionVector::default(); 16];
             let mut seen_len = 0;
@@ -1724,6 +1763,9 @@ impl TrialCoder<'_, '_> {
         let mut mask = 0u16;
         let mut pruned = 0usize;
         for (ref_frame, &score) in scores[..count].iter().enumerate() {
+            if (allowed >> ref_frame) & 1 == 0 {
+                continue;
+            }
             if score <= second || u128::from(score) * 16 <= bound {
                 mask |= 1u16 << ref_frame;
             } else {

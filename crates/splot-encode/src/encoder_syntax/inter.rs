@@ -845,6 +845,14 @@ impl IntraTileSyntax {
             .map_or(0, |inter| inter.tile.num_total_refs())
     }
 
+    /// Bitmask of active references that lie after the current frame; `0` in an intra frame.
+    #[must_use]
+    pub fn ref_backward_mask(&self) -> u16 {
+        self.inter
+            .as_ref()
+            .map_or(0, |inter| inter.tile.ref_backward_mask())
+    }
+
     /// The number of `RefMvIdx` values `NEARMV` and `NEWMV` can code.
     #[must_use]
     pub fn drl_count(&self) -> usize {

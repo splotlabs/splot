@@ -197,6 +197,75 @@ impl MotionSearch {
         predicts_alone(&self.open_loop, self.compound_skip_sad, block)
     }
 
+    /// Bitmask of active references that survive coarse open-loop and pyramid
+    /// SAD pruning at luma `block`. Keeps every unmeasured reference, the best
+    /// past and best future references when available, and any other reference
+    /// whose coarse SAD is within `margin` sixteenths of the overall best SAD.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn hme_ref_mask(
+        &self,
+        block: (usize, usize, usize, usize),
+        all_mvs: &[crate::encoder_syntax::SingleMvs],
+        bru_ref: Option<usize>,
+        backward_mask: u16,
+        margin: u8,
+    ) -> u16 {
+        let count = all_mvs.len().min(self.references.len()).min(16);
+        if margin == 0 || count <= 1 {
+            return u16::MAX;
+        }
+        if count == 2 && bru_ref.is_none() && (backward_mask & 1) != ((backward_mask >> 1) & 1) {
+            return u16::MAX;
+        }
+        let (left, top, width, height) = block;
+        let coarse = (width.min(height).ilog2().saturating_sub(2) as usize).min(MAX_LEVEL);
+        let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse) else {
+            return u16::MAX;
+        };
+        let (sx, sy) = ((left >> coarse) as i32, (top >> coarse) as i32);
+        let source = &self.source[coarse];
+        let Some(src) = source.block(sx, sy, dims.width(), dims.height()) else {
+            return u16::MAX;
+        };
+        let scale = FULL << coarse;
+        let mut sads = [None; 16];
+        for (ref_frame, mvs) in all_mvs.iter().take(count).enumerate() {
+            if bru_ref == Some(ref_frame) {
+                continue;
+            }
+            let candidate = &self.references[ref_frame][coarse];
+            let mut positions = [(0i32, 0i32); 4];
+            let mut len = 0usize;
+            let mut push = |mv: MotionVector| {
+                let pos = (mv.col.div_euclid(scale), mv.row.div_euclid(scale));
+                if !positions[..len].contains(&pos) && len < positions.len() {
+                    positions[len] = pos;
+                    len += 1;
+                }
+            };
+            if let Some(mv) = self
+                .open_loop_leaf(ref_frame, block)
+                .and_then(|leaf| leaf.seeds[0])
+            {
+                push(mv);
+            }
+            push(mvs.global);
+            for &mv in mvs.near.iter().take(2) {
+                push(mv);
+            }
+            let mut best: Option<u32> = None;
+            for &(dx, dy) in &positions[..len] {
+                if let Some(pred) = candidate.block(sx + dx, sy + dy, dims.width(), dims.height()) {
+                    let sad = kernels().sad(src, source.stride, pred, candidate.stride, dims);
+                    best = Some(best.map_or(sad, |current| current.min(sad)));
+                }
+            }
+            sads[ref_frame] = best;
+        }
+        select_hme_refs(&sads[..count], backward_mask, margin)
+    }
+
     /// The vector, in `1/8` samples, that predicts the luma `block` (`left,
     /// top, width, height`) best from list reference `ref_frame`, starting
     /// from `seeds`; its rate is approximated as a difference from `pred`.
@@ -491,6 +560,49 @@ fn predicts_alone(
             .any(|leaf| u64::from(leaf.sad) * 16 <= threshold * u64::from(leaf.samples))
 }
 
+/// Bitmask of references that survive coarse SAD pruning: keeps every
+/// unmeasured reference, the best past and best future references when
+/// available, and any other reference whose coarse SAD is within `margin`
+/// sixteenths of the overall best SAD.
+fn select_hme_refs(sads: &[Option<u32>], backward_mask: u16, margin: u8) -> u16 {
+    if margin == 0 || sads.len() <= 1 {
+        return u16::MAX;
+    }
+    let mut best_sad: Option<u32> = None;
+    let mut best_past: Option<(u32, usize)> = None;
+    let mut best_future: Option<(u32, usize)> = None;
+    for (ref_frame, &sad) in sads.iter().take(16).enumerate() {
+        let Some(sad) = sad else {
+            continue;
+        };
+        best_sad = Some(best_sad.map_or(sad, |best| best.min(sad)));
+        let slot = if (backward_mask >> ref_frame) & 1 != 0 {
+            &mut best_future
+        } else {
+            &mut best_past
+        };
+        if slot.is_none_or(|(best, _)| sad < best) {
+            *slot = Some((sad, ref_frame));
+        }
+    }
+    let Some(best_sad) = best_sad else {
+        return u16::MAX;
+    };
+    let limit = u64::from(best_sad) * (16 + u64::from(margin));
+    let mut mask = u16::MAX;
+    for (ref_frame, &sad) in sads.iter().take(16).enumerate() {
+        let Some(sad) = sad else {
+            continue;
+        };
+        let protected = best_past.is_some_and(|(_, r)| r == ref_frame)
+            || best_future.is_some_and(|(_, r)| r == ref_frame);
+        if !protected && u64::from(sad) * 16 > limit {
+            mask &= !(1u16 << ref_frame);
+        }
+    }
+    mask
+}
+
 /// Resamples a differently sized reference luma plane to the current frame's
 /// coded size using the § 7.13.3.18 stepped convolution at zero MV so coarse
 /// pyramid search operates in current-frame coordinates.
@@ -685,5 +797,27 @@ mod tests {
             !predicts_alone(&[None, None], 255, block),
             "no lookahead motion"
         );
+    }
+
+    #[test]
+    fn select_hme_refs_keeps_past_future_and_margin() {
+        let sads = [Some(100), Some(125), Some(126), Some(400), Some(500), None];
+        let backward_mask = (1u16 << 3) | (1u16 << 4);
+        assert_eq!(select_hme_refs(&sads, backward_mask, 0), u16::MAX);
+        assert_eq!(
+            select_hme_refs(&[None, None, None], backward_mask, 4),
+            u16::MAX
+        );
+        let mask = select_hme_refs(&sads, backward_mask, 4);
+        assert_ne!(mask & (1 << 0), 0, "best past kept");
+        assert_ne!(mask & (1 << 1), 0, "within 4/16 margin kept");
+        assert_eq!(mask & (1 << 2), 0, "above 4/16 margin pruned");
+        assert_ne!(
+            mask & (1 << 3),
+            0,
+            "best future protected even above margin"
+        );
+        assert_eq!(mask & (1 << 4), 0, "weaker future pruned");
+        assert_ne!(mask & (1 << 5), 0, "unmeasured reference kept");
     }
 }
