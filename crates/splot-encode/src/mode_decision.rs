@@ -624,7 +624,9 @@ impl TrialCoder<'_, '_> {
         let searches = self.newmv_references(leaf, &all_mvs, hme_mask)?;
         let mut seeds = Vec::new();
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
-            if bru_ref == Some(ref_frame) || (ref_frame < 16 && (hme_mask >> ref_frame) & 1 == 0) {
+            if bru_ref == Some(ref_frame)
+                || (hme_mask != u16::MAX && ref_frame < 16 && (hme_mask >> ref_frame) & 1 == 0)
+            {
                 searched.push(None);
                 continue;
             }
@@ -1220,8 +1222,9 @@ impl TrialCoder<'_, '_> {
         for refs in self.syntax.compound_pairs() {
             if refs.1 >= usize::from(self.preset.compound_refs)
                 || bru_ref.is_some_and(|bru| refs.0 == bru || refs.1 == bru)
-                || (refs.0 < 16 && (allowed >> refs.0) & 1 == 0)
-                || (refs.1 < 16 && (allowed >> refs.1) & 1 == 0)
+                || (allowed != u16::MAX
+                    && ((refs.0 < 16 && (allowed >> refs.0) & 1 == 0)
+                        || (refs.1 < 16 && (allowed >> refs.1) & 1 == 0)))
             {
                 continue;
             }
@@ -1710,11 +1713,18 @@ impl TrialCoder<'_, '_> {
         allowed: u16,
     ) -> Result<u16> {
         let margin = self.preset.newmv_ref_margin.at(self.coder.context);
-        let count = all_mvs.len().min(16);
-        let active = (0..count).filter(|&r| (allowed >> r) & 1 != 0).count();
-        let (true, Some(motion)) = (margin != u8::MAX && active > 2, self.motion) else {
+        let (true, Some(motion)) = (margin != u8::MAX, self.motion) else {
             return Ok(allowed);
         };
+        let count = all_mvs.len().min(16);
+        let active = if allowed == u16::MAX {
+            count
+        } else {
+            (0..count).filter(|&r| (allowed >> r) & 1 != 0).count()
+        };
+        if active <= 2 {
+            return Ok(allowed);
+        }
         let (w, h) = leaf.dimensions()?;
         let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
         let mut scores = [u64::MAX; 16];

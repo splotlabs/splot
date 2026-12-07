@@ -819,5 +819,14 @@ mod tests {
         );
         assert_eq!(mask & (1 << 4), 0, "weaker future pruned");
         assert_ne!(mask & (1 << 5), 0, "unmeasured reference kept");
+
+        let future_best = [Some(400), Some(500), Some(100), Some(125), Some(126)];
+        let future_mask = (1u16 << 2) | (1u16 << 3) | (1u16 << 4);
+        let kept = select_hme_refs(&future_best, future_mask, 4);
+        assert_ne!(kept & (1 << 0), 0, "best past protected even above margin");
+        assert_eq!(kept & (1 << 1), 0, "weaker past pruned");
+        assert_ne!(kept & (1 << 2), 0, "best future kept");
+        assert_ne!(kept & (1 << 3), 0, "future within 4/16 margin kept");
+        assert_eq!(kept & (1 << 4), 0, "future above 4/16 margin pruned");
     }
 }
