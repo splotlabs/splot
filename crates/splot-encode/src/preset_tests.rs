@@ -205,7 +205,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
             p0.sdp_chroma_search,
             p0.extended_sdp,
         ),
-        (0, 0, 0, 1, 0)
+        (2, 8, 4, 1, 1)
     );
     assert_eq!(
         (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
@@ -219,7 +219,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
             p0.inter_ist_rd,
             p0.inter_ddt,
         ),
-        (0, false, true, true, true)
+        (4, true, true, true, true)
     );
     assert_eq!(
         (
@@ -258,6 +258,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
     );
     assert!(!SCREEN_PRESETS[0].sdp);
     assert_eq!(SCREEN_PRESETS[0].sdp_chroma_search, 0);
+    assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }
 
 #[test]
@@ -509,9 +510,14 @@ const PROBE_VALUES: [&str; 16] = [
 
 fn encode_tiny_frames(config: &Config) -> crate::Result<usize> {
     let mut encoder = Encoder::new(config.clone())?;
+    let chroma = if config.chroma.is_monochrome() {
+        0
+    } else {
+        12 * 8
+    };
     for pts in 0..2 {
         let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
-        let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
+        let planes = [luma.collect(), vec![128; chroma], vec![120; chroma]];
         encoder.send_frame(SourceFrame::new(config, pts as u64, planes)?)?;
     }
     encoder.flush()?;
@@ -533,6 +539,15 @@ fn restoration_unit_sizes_with_disabled_luma_tools() {
         ];
         assert!(encode_tiny_frames(&config).unwrap() > 0, "{mask}");
     }
+}
+
+/// Monochrome streams at p0 omit chroma-only SDP and extended SDP flags.
+#[test]
+fn monochrome_p0_encodes_with_extended_sdp_enabled() {
+    let mut config = Config::new(24, 16);
+    config.preset = Preset::new(0).unwrap();
+    config.chroma = crate::PixelFormat::Monochrome;
+    assert!(encode_tiny_frames(&config).unwrap() > 0);
 }
 
 /// `segmentation = 2` with `primary_ref_choose` (default at p0) keeps the
