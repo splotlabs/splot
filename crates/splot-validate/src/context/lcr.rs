@@ -5,52 +5,11 @@
 
 use super::*;
 
-/// One in-band global layer configuration record's § 6.8.2 agreement fields (AV2
-/// § 5.8.1): the aggregate info, per-substream PTL info indexed by `obu_xlayer_id`, the
-/// DOH-constraint flag, and the defining OBU's byte offset for the diagnostic anchor.
-/// Stored alongside the [`HlsAvailabilityStore`]'s `lcr_xlayer_map` (which the
-/// availability / association chain consumes) so the MSDO↔global-LCR agreement can read
-/// the full record of whichever global LCR the chain resolved as *activated*.
 #[derive(Debug, Clone)]
 pub(super) struct GlobalLcrRecord {
-    /// `LcrXLayerID[]` = the set-bit indices (`0..31`) of `lcr_xlayer_map`, ascending (AV2 § 5.8.1):
-    /// the § 6.8.2 constraint-2 membership set. Its length is `LcrMaxNumXLayerCount`, the
-    /// § 6.8.2 constraint-1 stream count and the Table A.3 extended-layer count.
-    pub(super) xlayer_ids: XLayerSet,
-    /// `lcr_aggregate_info()` when `lcr_aggregate_info_present_flag == 1` (§ 6.8.2
-    /// constraint 3, lines 1657-1664).
-    pub(super) aggregate_info: Option<LcrAggregateInfo>,
-    /// `lcr_seq_profile_idc[i]` / `lcr_max_level_idx[i]` / `lcr_tier_flag[i]` indexed by
-    /// `obu_xlayer_id` (i), present when `lcr_seq_profile_tier_level_info_present_flag ==
-    /// 1` (§ 6.8.2 constraint 4 (the "1." numbered as constraint 4), lines 1666-1671).
-    pub(super) seq_ptl_by_xlayer: [Option<LcrSeqPtl>; 32],
-    /// `lcr_seq_profile_tier_level_info_present_flag`.
-    pub(super) seq_ptl_present: bool,
-    /// `lcr_doh_constraint_flag` (§ 6.8.2 constraint 5 and the § 6.8.2 DOH requirement,
-    /// lines 1619-1621 / 1673).
-    pub(super) doh_constraint_flag: bool,
-    /// Byte offset of the OBU that defined this record, for the diagnostic anchor.
+    pub(super) info: std::sync::Arc<LcrGlobalInfo>,
     pub(super) offset: ByteOffset,
-    /// The [`CvsTracker::tu_index`] at which this record's defining OBU was observed (a
-    /// redefinition restamps it). The § 6.8.2 agreement applies only when the global LCR is
-    /// "present in the same coded multistream video sequence" (mirror lines 1646-1648): the
-    /// snapshot of this record taken at association time carries its observation temporal
-    /// unit, and the deferred resolution requires that temporal unit to lie within the
-    /// current CMVS window (`>= cmvs_start_tu_index`) so a record observed only in an
-    /// earlier CMVS does not leak into a later MSDO-only CMVS's evaluation.
     pub(super) observed_tu_index: u64,
-}
-
-/// One global LCR's `lcr_seq_profile_tier_level_info(i)` PTL ceiling, indexed by
-/// `obu_xlayer_id` in [`GlobalLcrRecord::seq_ptl_by_xlayer`] (AV2 § 5.8.4).
-#[derive(Debug, Clone, Copy)]
-pub(super) struct LcrSeqPtl {
-    /// `lcr_seq_profile_idc[i]`.
-    pub(super) seq_profile_idc: u8,
-    /// `lcr_max_level_idx[i]`.
-    pub(super) max_level_idx: u8,
-    /// `lcr_tier_flag[i]` as `0`/`1`.
-    pub(super) tier_flag: u8,
 }
 
 /// The § 6.4.1 LCR association of one observed sequence header; see
@@ -312,47 +271,7 @@ pub(super) struct LcrExpectedDimsFindingKey {
     pub(super) header_max: u32,
 }
 
-/// Scans an 8-bit embedded-layer bitmask for the first § 6.10.7 / § 6.8.9 closure
-/// violation under `MLayerDependencyMap`: a set bit `cMId` for which the map
-/// requires a dependency `rMId < cMId` (`MLayerDependencyMap[cMId][rMId] == 1`)
-/// whose bit is not set. Returns the violating `(cMId, rMId)` pair.
-fn closure_violation(limit: u8, mask: u8, depends_on: impl Fn(u8, u8) -> bool) -> Option<(u8, u8)> {
-    for curr in 0u8..limit {
-        if mask & (1u8 << curr) == 0 {
-            continue;
-        }
-        for reference in 0..curr {
-            if depends_on(curr, reference) && mask & (1u8 << reference) == 0 {
-                return Some((curr, reference));
-            }
-        }
-    }
-    None
-}
-
-pub(super) fn mlayer_closure_violation(mask: u8, m_map: MLayerDependencyMap) -> Option<(u8, u8)> {
-    closure_violation(8, mask, |curr, reference| {
-        m_map.depends_on(
-            EmbeddedLayerId::from_bits(curr),
-            EmbeddedLayerId::from_bits(reference),
-        )
-    })
-}
-
-pub(super) fn tlayer_closure_violation(
-    mlayer: u8,
-    mask: u8,
-    t_map: &TLayerDependencyMap,
-) -> Option<(u8, u8)> {
-    let mlayer = EmbeddedLayerId::from_bits(mlayer);
-    closure_violation(4, mask, |curr, reference| {
-        t_map.depends_on(
-            mlayer,
-            TemporalLayerId::from_bits(curr),
-            TemporalLayerId::from_bits(reference),
-        )
-    })
-}
+pub(super) use splot_core::hls_state::ops::{mlayer_closure_violation, tlayer_closure_violation};
 
 /// Builds an [`LcrRepInfoSnapshot`] from a parsed `lcr_rep_info()` and the defining LCR
 /// OBU's byte offset (AV2 § 5.8.7), mapping the parsed `format_info` / `cropping_window`
@@ -398,27 +317,12 @@ impl ValidatorContext {
                     },
                     obu.header.extended_layer_id,
                 );
-                let xlayer_ids = XLayerSet::from_mask(info.xlayer_map & 0x7FFF_FFFF);
-                let mut seq_ptl_by_xlayer = [None; 32];
-                for ptl in &info.seq_ptl_infos {
-                    if let Some(slot) = seq_ptl_by_xlayer.get_mut(usize::from(ptl.xlayer_id)) {
-                        *slot = Some(LcrSeqPtl {
-                            seq_profile_idc: ptl.seq_profile_idc.get(),
-                            max_level_idx: ptl.max_level_idx,
-                            tier_flag: u8::from(ptl.tier_flag),
-                        });
-                    }
-                }
                 if let Some(slot) = self
                     .global_lcr_records
                     .get_mut(usize::from(info.global_config_record_id))
                 {
                     *slot = Some(GlobalLcrRecord {
-                        xlayer_ids,
-                        aggregate_info: info.aggregate_info,
-                        seq_ptl_by_xlayer,
-                        seq_ptl_present: info.seq_ptl_info_present,
-                        doh_constraint_flag: info.doh_constraint_flag,
+                        info: std::sync::Arc::new(info.clone()),
                         offset: obu.offset,
                         observed_tu_index: self.cvs.tu_index,
                     });

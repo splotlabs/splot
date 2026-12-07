@@ -2006,7 +2006,7 @@ tests = [
     "crates/splot-validate/src/validator/tests/lcr_atlas.rs::lcr_aggregate_level_idx_reserved_value_is_flagged",
     "crates/splot-validate/src/validator/tests/lcr_atlas.rs::lcr_max_interop_reserved_value_is_flagged",
     "crates/splot-validate/src/validator/tests/lcr_atlas.rs::lcr_aggregate_info_defined_values_are_accepted",
-    "crates/splot-validate/src/annex_a.rs::tests::defined_max_interop_values_match_table_a3",
+    "crates/splot-core/src/level.rs::tests::defined_max_interop_values_match_table_a3",
 ]
 commands = ["cargo test -p splot-core lcr", "cargo test -p splot-validate lcr_"]
 fixtures = []
@@ -4296,7 +4296,7 @@ kind = "bitstream-semantics"
 spec_sections = ["Annex A"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-validate"
-module = "crates/splot-validate/src/annex_a.rs"
+module = "crates/splot-core/src/level.rs"
 change_id = "annex-a-profile-newtype"
 owner = "validator"
 risk = "high"
@@ -4315,7 +4315,7 @@ avm_diff = "partial"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-validate/src/annex_a.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop0_two_xlayers_without_msdo_is_flagged", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop2_requires_global_lcr_unactivated_does_not_satisfy", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop2_requires_global_lcr_activated_satisfies", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_window_seeds_pre_clk_msdo_to_new_cvs", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_same_id_reactivation_seeds_new_window", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_window_late_tu_second_xlayer_counts", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_declared_count_precedence_over_observed", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_window_suppressed_under_external_hls", "crates/splot-validate/src/annex_a.rs::tests::config_idc_profile_sets_match_table_a6", "crates/splot-validate/src/annex_a.rs::tests::interoperability_points_match_table_a1", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop0_more_than_one_embedded_layer_exceeds_budget", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop1_extended_and_embedded_combination_exceeds_budget", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_round_trips_every_5_bit_value", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_classifies_table_a1_values", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_ord_matches_raw_value_order", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_identity_is_canonical_under_misconstruction", "crates/splot-decode/src/pipeline/frame_lifecycle.rs::sequence_profile_tests", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
+tests = ["crates/splot-core/src/level.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop0_two_xlayers_without_msdo_is_flagged", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop2_requires_global_lcr_unactivated_does_not_satisfy", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop2_requires_global_lcr_activated_satisfies", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_window_seeds_pre_clk_msdo_to_new_cvs", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_same_id_reactivation_seeds_new_window", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_window_late_tu_second_xlayer_counts", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_declared_count_precedence_over_observed", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop_window_suppressed_under_external_hls", "crates/splot-core/src/level.rs::tests::config_idc_profile_sets_match_table_a6", "crates/splot-core/src/level.rs::tests::interoperability_points_match_table_a1", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop0_more_than_one_embedded_layer_exceeds_budget", "crates/splot-validate/src/validator/tests/annex_a_iop.rs::annex_a_iop1_extended_and_embedded_combination_exceeds_budget", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_round_trips_every_5_bit_value", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_classifies_table_a1_values", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_ord_matches_raw_value_order", "crates/splot-core/src/headers/sequence.rs::tests::profile_idc_identity_is_canonical_under_misconstruction", "crates/splot-decode/src/pipeline/frame_lifecycle.rs::sequence_profile_tests", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
 commands = ["cargo test -p splot-validate annex_a", "cargo test -p splot-core profile_idc", "cargo test -p splot-decode sequence_profile_tests --locked", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked"]
 fixtures = ["tests/conformance/vectors/valid/syn-profile31-mono-intra-16x16.ivf"]
 diagnostics = ["annex-a/profile-reserved", "annex-a/profile-chroma-format-mismatch", "annex-a/msdo-required-for-iop", "annex-a/lcr-required-for-iop", "annex-a/layer-budget-exceeds-iop", "decode/malformed-source"]
@@ -4328,7 +4328,7 @@ kind = "bitstream-semantics"
 spec_sections = ["Annex A"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-validate"
-module = "crates/splot-validate/src/annex_a.rs"
+module = "crates/splot-core/src/level.rs"
 change_id = "annex-a-profile-level-skeleton"
 owner = "validator"
 risk = "high"
@@ -4347,7 +4347,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/level.rs::tests", "crates/splot-core/src/hls.rs::tests::msdo_allocation_combines_native_and_aggregate_levels_by_xlayer", "crates/splot-decode/tests/msdo_multistream.rs::msdo_frame_width_uses_the_allocated_layer_and_aggregate_level", "crates/splot-validate/src/annex_a.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs"]
+tests = ["crates/splot-core/src/level.rs::tests", "crates/splot-core/src/hls.rs::tests::msdo_allocation_combines_native_and_aggregate_levels_by_xlayer", "crates/splot-decode/tests/msdo_multistream.rs::msdo_frame_width_uses_the_allocated_layer_and_aggregate_level", "crates/splot-validate/src/validator/tests/mod.rs"]
 commands = ["cargo test -p splot-validate annex_a", "cargo test -p splot-core --lib", "cargo test -p splot-decode --test msdo_multistream"]
 fixtures = ["tests/conformance/vectors/valid/syn-msdo-two-streams-8bit.obu", "tests/conformance/vectors/valid/syn-gdf-xtile-lr-512x256-q190.ivf"]
 diagnostics = ["annex-a/reference-count-exceeds-level", "annex-a/level-reserved", "annex-a/high-tier-below-4-0", "annex-a/frame-size-exceeds-level", "annex-a/frame-size-below-minimum", "annex-a/tile-count-exceeds-level"]

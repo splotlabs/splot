@@ -3,6 +3,8 @@
 
 //! LCR agreement checks against MSDO state and association snapshots.
 
+use splot_core::hls_state::msdo::{MsdoLcrViolation, check_msdo_global_lcr_agreement};
+
 use super::*;
 
 #[derive(Debug)]
@@ -223,254 +225,147 @@ impl ValidatorContext {
         self.global_lcr_group_mismatches = mismatches;
     }
 
-    /// Emits the § 6.8.2 MSDO↔global-LCR agreement diagnostics (mirror
-    /// `06-syntax-structures-semantics.md` lines 1646-1673) for the active MSDO `msdo`
-    /// (declared at `msdo_offset`) against the activated global LCR `global` (id
-    /// `global_id`). The caller guarantees CMVS membership is resolved `Inside` and both
-    /// records are present. Each diagnostic anchors at the most informative OBU — the
-    /// disagreeing record — and is deduped by `(global_id, msdo_offset, global.offset,
-    /// rule)` so the deferred resolution does not re-spam across the CMVS's temporal units.
-    ///
-    /// The constraints, in spec order:
-    /// 1. `num_streams_minus_2 + 2 == LcrMaxNumXLayerCount` (line 1650).
-    /// 2. every `sub_xlayer_id[i]` is in `LcrXLayerID[]` (lines 1651-1652).
-    /// 3. when `lcr_aggregate_info_present_flag == 1` (lines 1657-1664):
-    ///    `multistream_profile_idc` consistent with `lcr_config_idc` (Annex A.3 Table A.6),
-    ///    its interoperability point equal to `lcr_max_interop` (Table A.1),
-    ///    `multistream_level_idx == lcr_aggregate_level_idx`, and
-    ///    `multistream_tier == lcr_max_tier_flag`.
-    /// 4. when `lcr_seq_profile_tier_level_info_present_flag == 1` (lines 1666-1671): for
-    ///    each i, `sub_stream_max_profile/level/tier[i] ==
-    ///    lcr_seq_profile_idc/lcr_max_level_idx/lcr_tier_flag[sub_xlayer_id[i]]` (exact
-    ///    equality — unlike the § 6.6 sub-stream ceilings, which are `<=`).
-    /// 5. `multistream_doh_constraint_flag == lcr_doh_constraint_flag` (line 1673).
     pub(super) fn check_lcr_msdo_agreement(
         &mut self,
         global_id: u8,
         global: &GlobalLcrRecord,
-        msdo: &MsdoAggregate,
+        msdo: &MultistreamDecoderOperation,
         msdo_offset: ByteOffset,
         report: &mut ValidationReport,
     ) {
-        if msdo.sub_streams.len() != global.xlayer_ids.len() {
-            self.push_lcr_agreement(
-                "lcr/msdo-stream-count-mismatch",
-                global_id,
-                msdo_offset,
-                global.offset,
-                msdo_offset,
-                0,
-                format!(
-                    "§ 6.8.2: the OBU_MSDO declares num_streams_minus_2 + 2 = {} but the activated \
-                     global layer configuration record {global_id} has LcrMaxNumXLayerCount = {} \
-                     (the set-bit count of lcr_xlayer_map); they must be equal",
-                    msdo.sub_streams.len(),
-                    global.xlayer_ids.len(),
+        let mut violations = Vec::new();
+        check_msdo_global_lcr_agreement(msdo, &global.info, |v| violations.push(v));
+        for violation in violations {
+            let (rule_id, field, message) = match violation {
+                MsdoLcrViolation::StreamCountMismatch {
+                    msdo_count,
+                    lcr_count,
+                } => (
+                    "lcr/msdo-stream-count-mismatch",
+                    0,
+                    format!(
+                        "§ 6.8.2: the OBU_MSDO declares num_streams_minus_2 + 2 = {msdo_count} \
+                         but the activated global layer configuration record {global_id} has \
+                         LcrMaxNumXLayerCount = {lcr_count} (the set-bit count of \
+                         lcr_xlayer_map); they must be equal"
+                    ),
                 ),
-                report,
-            );
-        }
-
-        for sub in &msdo.sub_streams {
-            if sub.sub_xlayer_id >= 32
-                || !global
-                    .xlayer_ids
-                    .contains(ExtendedLayerId::from_bits(sub.sub_xlayer_id))
-            {
-                self.push_lcr_agreement(
+                MsdoLcrViolation::SubXLayerNotInLcr { sub_xlayer_id } => (
                     "lcr/msdo-sub-xlayer-not-in-lcr",
-                    global_id,
-                    msdo_offset,
-                    global.offset,
-                    msdo_offset,
-                    u32::from(sub.sub_xlayer_id),
+                    u32::from(sub_xlayer_id),
                     format!(
-                        "§ 6.8.2: the OBU_MSDO names sub_xlayer_id {} but it is not a set bit of \
+                        "§ 6.8.2: the OBU_MSDO names sub_xlayer_id {sub_xlayer_id} but it is not \
+                         a set bit of the activated global layer configuration record \
+                         {global_id}'s lcr_xlayer_map (LcrXLayerID[]); every sub_xlayer_id must \
+                         be in LcrXLayerID[]"
+                    ),
+                ),
+                MsdoLcrViolation::DohFlagMismatch {
+                    msdo: msdo_doh,
+                    lcr: lcr_doh,
+                } => (
+                    "lcr/msdo-doh-flag-mismatch",
+                    0,
+                    format!(
+                        "§ 6.8.2: multistream_doh_constraint_flag ({}) differs from the activated \
+                         global layer configuration record {global_id}'s lcr_doh_constraint_flag \
+                         ({}); they must be equal",
+                        u8::from(msdo_doh),
+                        u8::from(lcr_doh),
+                    ),
+                ),
+                MsdoLcrViolation::AggregateConfigProfileMismatch {
+                    profile_idc,
+                    config_idc,
+                } => (
+                    "lcr/msdo-aggregate-mismatch",
+                    100,
+                    format!(
+                        "§ 6.8.2: multistream_profile_idc ({profile_idc}) is not consistent with \
                          the activated global layer configuration record {global_id}'s \
-                         lcr_xlayer_map (LcrXLayerID[]); every sub_xlayer_id must be in LcrXLayerID[]",
-                        sub.sub_xlayer_id,
+                         lcr_config_idc ({config_idc}) per Annex A.3 Table A.6"
                     ),
-                    report,
-                );
-            }
-        }
-
-        if let Some(agg) = global.aggregate_info {
-            self.check_lcr_aggregate_agreement(
-                global_id,
-                agg,
-                msdo,
-                msdo_offset,
-                global.offset,
-                report,
-            );
-        }
-
-        if global.seq_ptl_present {
-            self.check_lcr_substream_ptl_agreement(global_id, global, msdo, msdo_offset, report);
-        }
-
-        let msdo_doh = msdo.doh_constraint_flag;
-        if msdo_doh != global.doh_constraint_flag {
-            self.push_lcr_agreement(
-                "lcr/msdo-doh-flag-mismatch",
-                global_id,
-                msdo_offset,
-                global.offset,
-                msdo_offset,
-                0,
-                format!(
-                    "§ 6.8.2: multistream_doh_constraint_flag ({}) differs from the activated \
-                     global layer configuration record {global_id}'s lcr_doh_constraint_flag ({}); \
-                     they must be equal",
-                    u8::from(msdo_doh),
-                    u8::from(global.doh_constraint_flag),
                 ),
-                report,
-            );
-        }
-    }
-
-    /// § 6.8.2 constraint 3 (mirror lines 1657-1664): the aggregate-info agreement, each
-    /// disagreeing field named in the `lcr/msdo-aggregate-mismatch` message. Anchored at
-    /// the OBU_MSDO (the disagreeing aggregate-profile/level/tier values it declares).
-    pub(super) fn check_lcr_aggregate_agreement(
-        &mut self,
-        global_id: u8,
-        agg: LcrAggregateInfo,
-        msdo: &MsdoAggregate,
-        msdo_offset: ByteOffset,
-        global_offset: ByteOffset,
-        report: &mut ValidationReport,
-    ) {
-        if is_defined_config_idc(agg.config_idc)
-            && !config_idc_allows_profile(agg.config_idc, msdo.profile_idc)
-        {
-            self.push_lcr_agreement(
-                "lcr/msdo-aggregate-mismatch",
-                global_id,
-                msdo_offset,
-                global_offset,
-                msdo_offset,
-                100,
-                format!(
-                    "§ 6.8.2: multistream_profile_idc ({}) is not consistent with the activated \
-                     global layer configuration record {global_id}'s lcr_config_idc ({}) per \
-                     Annex A.3 Table A.6",
-                    msdo.profile_idc, agg.config_idc,
-                ),
-                report,
-            );
-        }
-
-        if let Some(iop) = interoperability_point(msdo.profile_idc)
-            && iop.value() != agg.max_interop
-        {
-            self.push_lcr_agreement(
-                "lcr/msdo-aggregate-mismatch",
-                global_id,
-                msdo_offset,
-                global_offset,
-                msdo_offset,
-                101,
-                format!(
-                    "§ 6.8.2: the interoperability point ({}) of multistream_profile_idc ({}) per \
-                     Annex A.2 Table A.1 differs from the activated global layer configuration \
-                     record {global_id}'s lcr_max_interop ({})",
-                    iop.value(),
-                    msdo.profile_idc,
-                    agg.max_interop,
-                ),
-                report,
-            );
-        }
-
-        if msdo.level_idx != agg.aggregate_level_idx {
-            self.push_lcr_agreement(
-                "lcr/msdo-aggregate-mismatch",
-                global_id,
-                msdo_offset,
-                global_offset,
-                msdo_offset,
-                102,
-                format!(
-                    "§ 6.8.2: multistream_level_idx ({}) differs from the activated global layer \
-                     configuration record {global_id}'s lcr_aggregate_level_idx ({})",
-                    msdo.level_idx, agg.aggregate_level_idx,
-                ),
-                report,
-            );
-        }
-
-        let lcr_tier = u8::from(agg.max_tier_flag);
-        if msdo.tier != lcr_tier {
-            self.push_lcr_agreement(
-                "lcr/msdo-aggregate-mismatch",
-                global_id,
-                msdo_offset,
-                global_offset,
-                msdo_offset,
-                103,
-                format!(
-                    "§ 6.8.2: multistream_tier ({}) differs from the activated global layer \
-                     configuration record {global_id}'s lcr_max_tier_flag ({lcr_tier})",
-                    msdo.tier,
-                ),
-                report,
-            );
-        }
-    }
-
-    /// § 6.8.2 constraint 4 (mirror lines 1666-1671): for each i in
-    /// `0..=num_streams_minus_2 + 1`, the MSDO's `sub_stream_max_*[i]` equals the global
-    /// LCR's `lcr_*[sub_xlayer_id[i]]` — exact equality (unlike the § 6.6 `<=` ceilings).
-    /// An i whose `sub_xlayer_id[i]` is not in the global LCR's per-xlayer PTL map is
-    /// skipped here: it is already flagged by constraint 2
-    /// (`lcr/msdo-sub-xlayer-not-in-lcr`), so re-reporting the absent PTL entry would be
-    /// redundant. The diagnostic anchors at the OBU_MSDO (the `sub_stream_max_*` values).
-    pub(super) fn check_lcr_substream_ptl_agreement(
-        &mut self,
-        global_id: u8,
-        global: &GlobalLcrRecord,
-        msdo: &MsdoAggregate,
-        msdo_offset: ByteOffset,
-        report: &mut ValidationReport,
-    ) {
-        for sub in &msdo.sub_streams {
-            let Some(ptl) = global
-                .seq_ptl_by_xlayer
-                .get(usize::from(sub.sub_xlayer_id))
-                .and_then(Option::as_ref)
-            else {
-                continue;
-            };
-            if sub.max_profile != ptl.seq_profile_idc
-                || sub.max_level != ptl.max_level_idx
-                || sub.max_tier != ptl.tier_flag
-            {
-                self.push_lcr_agreement(
-                    "lcr/msdo-substream-ptl-mismatch",
-                    global_id,
-                    msdo_offset,
-                    global.offset,
-                    msdo_offset,
-                    u32::from(sub.sub_xlayer_id),
+                MsdoLcrViolation::AggregateInteropMismatch { iop, max_interop } => (
+                    "lcr/msdo-aggregate-mismatch",
+                    101,
                     format!(
-                        "§ 6.8.2: for sub_xlayer_id {}, the OBU_MSDO's (sub_stream_max_profile, \
-                         sub_stream_max_level, sub_stream_max_tier) = ({}, {}, {}) must equal the \
-                         activated global layer configuration record {global_id}'s \
-                         (lcr_seq_profile_idc, lcr_max_level_idx, lcr_tier_flag) = ({}, {}, {})",
-                        sub.sub_xlayer_id,
-                        sub.max_profile,
-                        sub.max_level,
-                        sub.max_tier,
-                        ptl.seq_profile_idc,
-                        ptl.max_level_idx,
-                        ptl.tier_flag,
+                        "§ 6.8.2: the interoperability point ({iop}) of multistream_profile_idc \
+                         ({}) per Annex A.2 Table A.1 differs from the activated global layer \
+                         configuration record {global_id}'s lcr_max_interop ({max_interop})",
+                        msdo.multistream_profile_idc.get(),
                     ),
-                    report,
-                );
-            }
+                ),
+                MsdoLcrViolation::AggregateLevelMismatch {
+                    msdo: msdo_level,
+                    lcr: lcr_level,
+                } => (
+                    "lcr/msdo-aggregate-mismatch",
+                    102,
+                    format!(
+                        "§ 6.8.2: multistream_level_idx ({msdo_level}) differs from the activated \
+                         global layer configuration record {global_id}'s lcr_aggregate_level_idx \
+                         ({lcr_level})"
+                    ),
+                ),
+                MsdoLcrViolation::AggregateTierMismatch {
+                    msdo: msdo_tier,
+                    lcr: lcr_tier,
+                } => (
+                    "lcr/msdo-aggregate-mismatch",
+                    103,
+                    format!(
+                        "§ 6.8.2: multistream_tier ({msdo_tier}) differs from the activated \
+                         global layer configuration record {global_id}'s lcr_max_tier_flag ({})",
+                        u8::from(lcr_tier),
+                    ),
+                ),
+                MsdoLcrViolation::SubStreamPtlMissing { .. } => continue,
+                MsdoLcrViolation::SubStreamPtlMismatch { sub_xlayer_id, .. } => {
+                    let Some(sub) = msdo
+                        .sub_streams()
+                        .iter()
+                        .find(|s| s.sub_xlayer_id == sub_xlayer_id)
+                    else {
+                        continue;
+                    };
+                    let Some(ptl) = global
+                        .info
+                        .seq_ptl_infos
+                        .iter()
+                        .find(|p| p.xlayer_id == sub_xlayer_id)
+                    else {
+                        continue;
+                    };
+                    (
+                        "lcr/msdo-substream-ptl-mismatch",
+                        u32::from(sub_xlayer_id),
+                        format!(
+                            "§ 6.8.2: for sub_xlayer_id {sub_xlayer_id}, the OBU_MSDO's \
+                             (sub_stream_max_profile, sub_stream_max_level, sub_stream_max_tier) \
+                             = ({}, {}, {}) must equal the activated global layer configuration \
+                             record {global_id}'s (lcr_seq_profile_idc, lcr_max_level_idx, \
+                             lcr_tier_flag) = ({}, {}, {})",
+                            sub.sub_stream_max_profile,
+                            sub.sub_stream_max_level,
+                            sub.sub_stream_max_tier,
+                            ptl.seq_profile_idc.get(),
+                            ptl.max_level_idx,
+                            u8::from(ptl.tier_flag),
+                        ),
+                    )
+                }
+            };
+            self.push_lcr_agreement(
+                rule_id,
+                global_id,
+                msdo_offset,
+                global.offset,
+                msdo_offset,
+                field,
+                message,
+                report,
+            );
         }
     }
 
@@ -494,7 +389,7 @@ impl ValidatorContext {
         global: &GlobalLcrRecord,
         report: &mut ValidationReport,
     ) {
-        if global.doh_constraint_flag {
+        if global.info.doh_constraint_flag {
             return;
         }
         let xlayers = self.frame_confirmed_xlayers_in_current_cmvs();

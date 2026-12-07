@@ -8,6 +8,78 @@ use crate::headers::sequence::SequenceHeader;
 use crate::hls::MultistreamDecoderOperation;
 use crate::types::{ExtendedLayerId, ObuType};
 
+/// Configurable profile `seq_profile_idc` (Annex A.2 Table A.1).
+pub const CONFIGURABLE_PROFILE_IDC: u8 = 31;
+/// First reserved `seq_level_idx` value (Annex A.4 Table A.7).
+pub const FIRST_RESERVED_LEVEL_IDX: u8 = 22;
+/// Last reserved `seq_level_idx` value (Annex A.4 Table A.7).
+pub const LAST_RESERVED_LEVEL_IDX: u8 = 30;
+/// Minimum conformant `FrameWidth` / `FrameHeight` (Annex A.4).
+pub const MIN_FRAME_DIMENSION: u32 = 16;
+
+/// Interoperability point signaled by a non-Configurable profile (Annex A.2 Table A.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteroperabilityPoint {
+    /// IOP 0 (profile 0).
+    Iop0,
+    /// IOP 1 (profiles 1, 3, 4).
+    Iop1,
+    /// IOP 2 (profile 2).
+    Iop2,
+}
+
+impl InteroperabilityPoint {
+    /// Numeric interoperability point (`0`, `1`, or `2`).
+    #[must_use]
+    pub const fn value(self) -> u8 {
+        match self {
+            Self::Iop0 => 0,
+            Self::Iop1 => 1,
+            Self::Iop2 => 2,
+        }
+    }
+}
+
+/// Returns the Annex A.2 Table A.1 interoperability point for `profile_idc`, or `None` for reserved/Configurable.
+#[must_use]
+pub const fn interoperability_point(profile_idc: u8) -> Option<InteroperabilityPoint> {
+    match profile_idc {
+        0 => Some(InteroperabilityPoint::Iop0),
+        1 | 3 | 4 => Some(InteroperabilityPoint::Iop1),
+        2 => Some(InteroperabilityPoint::Iop2),
+        _ => None,
+    }
+}
+
+/// Returns whether `profile_idc` is allowed under Annex A.3 Table A.6 `config_idc` (`0..=2`).
+#[must_use]
+pub const fn config_idc_allows_profile(config_idc: u8, profile_idc: u8) -> bool {
+    match config_idc {
+        0 => matches!(profile_idc, 0..=2 | CONFIGURABLE_PROFILE_IDC),
+        1 => matches!(profile_idc, 0..=3 | CONFIGURABLE_PROFILE_IDC),
+        2 => matches!(profile_idc, 0..=2 | 4 | CONFIGURABLE_PROFILE_IDC),
+        _ => false,
+    }
+}
+
+/// Returns whether `config_idc` is a defined Annex A.3 Table A.5 multi-sequence configuration (`0..=2`).
+#[must_use]
+pub const fn is_defined_config_idc(config_idc: u8) -> bool {
+    matches!(config_idc, 0..=2)
+}
+
+/// Returns whether `level_idx` is reserved under Annex A.4 Table A.7 (`22..=30`).
+#[must_use]
+pub const fn is_reserved_level(level_idx: u8) -> bool {
+    level_idx >= FIRST_RESERVED_LEVEL_IDX && level_idx <= LAST_RESERVED_LEVEL_IDX
+}
+
+/// Returns whether `interop` is a defined Annex A.3 Table A.3 interoperability point (`0..=2 | 15`).
+#[must_use]
+pub const fn is_defined_max_interop(interop: u8) -> bool {
+    matches!(interop, 0..=2 | 15)
+}
+
 /// Frame and tile maxima for a table-mapped level (Annex A.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameLevelLimits {
@@ -321,5 +393,74 @@ mod tests {
             (640_000, Some(3_200_000))
         );
         assert!(level_rate_limits(22).is_none() && level_rate_limits(31).is_none());
+    }
+
+    #[test]
+    fn defined_max_interop_values_match_table_a3() {
+        for (v, ok) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (3, false),
+            (14, false),
+            (15, true),
+        ] {
+            assert_eq!(is_defined_max_interop(v), ok);
+        }
+        assert!(
+            !is_reserved_level(21)
+                && is_reserved_level(22)
+                && is_reserved_level(30)
+                && !is_reserved_level(31)
+        );
+        for idx in FIRST_RESERVED_LEVEL_IDX..=31 {
+            assert_eq!(level_limits(idx), None);
+        }
+    }
+
+    #[test]
+    fn interoperability_points_match_table_a1() {
+        for (p, exp) in [
+            (0, Some(InteroperabilityPoint::Iop0)),
+            (1, Some(InteroperabilityPoint::Iop1)),
+            (2, Some(InteroperabilityPoint::Iop2)),
+            (3, Some(InteroperabilityPoint::Iop1)),
+            (4, Some(InteroperabilityPoint::Iop1)),
+            (5, None),
+            (CONFIGURABLE_PROFILE_IDC, None),
+        ] {
+            assert_eq!(interoperability_point(p), exp);
+        }
+        assert_eq!(
+            [
+                InteroperabilityPoint::Iop0.value(),
+                InteroperabilityPoint::Iop1.value(),
+                InteroperabilityPoint::Iop2.value()
+            ],
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn config_idc_profile_sets_match_table_a6() {
+        for (cfg, ok_profiles, bad_profiles) in [
+            (0u8, &[0u8, 1, 2, 31][..], &[3u8, 4, 5, 30][..]),
+            (1, &[0, 1, 2, 3, 31], &[4, 5]),
+            (2, &[0, 1, 2, 4, 31], &[3, 5]),
+        ] {
+            assert!(is_defined_config_idc(cfg));
+            assert!(
+                ok_profiles
+                    .iter()
+                    .all(|&p| config_idc_allows_profile(cfg, p))
+            );
+            assert!(
+                bad_profiles
+                    .iter()
+                    .all(|&p| !config_idc_allows_profile(cfg, p))
+            );
+        }
+        assert!(!is_defined_config_idc(3) && !is_defined_config_idc(63));
+        assert!(!config_idc_allows_profile(3, 0) && !config_idc_allows_profile(63, 31));
     }
 }

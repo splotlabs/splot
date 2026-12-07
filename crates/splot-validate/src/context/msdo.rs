@@ -26,78 +26,19 @@ pub(super) struct MsdoSubstreamMax {
     pub(super) offset: ByteOffset,
 }
 
-/// The § 6.6 MSDO aggregate fields and per-substream declaration-order entries kept for
-/// the § 6.8.2 MSDO↔global-LCR agreement and the Table A.4 interoperability-point window
-/// (AV2 § 5.6, mirror `06-syntax-structures-semantics.md` lines 1646-1673). Distinct from
-/// the per-layer [`SubStreamCeiling`] merge: § 6.8.2 constraints 1/2/4 are per-declaration
-/// (`num_streams_minus_2 + 1` entries, each carrying its `sub_xlayer_id[i]`), not the
-/// most-restrictive per-layer view § 6.6 uses.
-#[derive(Debug, Clone)]
-pub(super) struct MsdoAggregate {
-    /// `multistream_profile_idc` (AV2 § 5.6); the § 6.8.2 constraint-3 aggregate-profile
-    /// value and the Table A.4 interoperability-point source (mirror lines 1659-1662).
-    pub(super) profile_idc: u8,
-    /// `multistream_level_idx` (AV2 § 5.6); § 6.8.2 constraint-3 level equality (line
-    /// 1663).
-    pub(super) level_idx: u8,
-    /// `multistream_tier` (AV2 § 5.6); § 6.8.2 constraint-3 tier equality (line 1664).
-    pub(super) tier: u8,
-    /// `multistream_doh_constraint_flag` (AV2 § 5.6); § 6.8.2 constraint-5 DOH-flag equality
-    /// (line 1673). Snapshotted with the rest of the declaration so the agreement check
-    /// operates entirely on its `MsdoAggregate` argument rather than reaching back into the
-    /// live `msdo_substream_max` (which a later same-CMVS MSDO could retarget).
-    pub(super) doh_constraint_flag: bool,
-    /// The per-declaration `sub_xlayer_id[i]` / `sub_stream_max_*[i]` entries in
-    /// declaration order (`0..=num_streams_minus_2 + 1`), for § 6.8.2 constraints 2 and 4
-    /// (lines 1651-1671).
-    pub(super) sub_streams: Vec<MsdoSubStream>,
-}
-
-/// One accumulated OBU_MSDO snapshot for the § 6.8.2 MSDO↔global-LCR *agreement*
-/// ([`ValidatorContext::msdo_agreement_snapshots`]). Distinct from the live last-wins
-/// [`MsdoSubstreamMax`]: the agreement must hold for every MSDO present in the CMVS, so each
-/// observed MSDO is retained (deduped by `offset`) and evaluated against the resolved
-/// activated global LCR at deferred resolution.
 #[derive(Debug, Clone)]
 pub(super) struct MsdoWindowSnapshot {
-    /// The § 6.8.2 aggregate / per-substream fields this MSDO declared.
-    pub(super) aggregate: MsdoAggregate,
-    /// Byte offset of the OBU_MSDO, for the diagnostic anchor and the dedup key.
+    pub(super) msdo: MultistreamDecoderOperation,
     pub(super) offset: ByteOffset,
-    /// The [`CvsTracker::tu_index`] at which this MSDO was observed, for the § 6.8.2 "present
-    /// in the same CMVS" window filter (`>= cmvs_start_tu_index`).
     pub(super) observed_tu_index: u64,
 }
 
-/// One § 5.6 per-substream declaration (`sub_xlayer_id[i]` and the `sub_stream_max_*[i]`
-/// PTL ceiling), kept in declaration order for the § 6.8.2 per-substream equality checks.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct MsdoSubStream {
-    /// `sub_xlayer_id[i]`.
-    pub(super) sub_xlayer_id: u8,
-    /// `sub_stream_max_profile[i]`.
-    pub(super) max_profile: u8,
-    /// `sub_stream_max_level[i]`.
-    pub(super) max_level: u8,
-    /// `sub_stream_max_tier[i]`.
-    pub(super) max_tier: u8,
-}
+#[cfg(test)]
+pub(super) use splot_core::hls_state::msdo::MsdoObservation;
+pub(super) use splot_core::hls_state::msdo::{
+    MsdoObserver, SubStreamCeiling, compute_substream_ceilings,
+};
 
-/// One sub-stream's § 6.6 PTL ceiling (`sub_stream_max_profile` / `sub_stream_max_level`
-/// / `sub_stream_max_tier`).
-#[expect(clippy::struct_field_names)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct SubStreamCeiling {
-    pub(super) max_profile: u8,
-    pub(super) max_level: u8,
-    pub(super) max_tier: u8,
-}
-
-/// Dedup key for the § 6.6 sub-stream PTL-ceiling findings: the activated header, its
-/// coded-video-sequence epoch, the MSDO ceiling in force for the layer, and a
-/// fingerprint of the activated header's checked value-space fields. A redefinition that
-/// changes a checked field, or a new MSDO with a different ceiling, yields a distinct
-/// key and re-emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SubstreamMaxFindingKey {
     pub(super) xlayer: ExtendedLayerId,
@@ -105,59 +46,6 @@ pub(super) struct SubstreamMaxFindingKey {
     pub(super) cvs_epoch: u64,
     pub(super) ceiling: SubStreamCeiling,
     pub(super) value_space: AnnexAValueSpaceFingerprint,
-}
-
-/// The six § 7.3.2 condition-2 key fields of a `multistream_decoder_operation_obu()`
-/// (AV2 v1.0.0 § 7.3.2): a change in any of them at a coded-multistream-video-sequence
-/// (CMVS) begin candidate begins a *new* CMVS while one is already active. Carrying
-/// only these fields keeps the change comparison aligned with the exact spec list
-/// ("the value of multistream_profile_idc, multistream_level_idx, multistream_tier,
-/// num_streams_minus_2, multistream_even_allocation_flag, or
-/// multistream_large_picture_idc differs from the corresponding value in the previous
-/// OBU_MSDO"). `multistream_large_picture_idc` is `None` when
-/// `multistream_even_allocation_flag` is set (§ 5.6), so the `Option` participates in
-/// the comparison directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MsdoKeyFields {
-    /// `multistream_profile_idc`.
-    pub(super) profile_idc: u8,
-    /// `multistream_level_idx`.
-    pub(super) level_idx: u8,
-    /// `multistream_tier`.
-    pub(super) tier: u8,
-    /// `num_streams_minus_2`.
-    pub(super) num_streams_minus_2: u8,
-    /// `multistream_even_allocation_flag`.
-    pub(super) even_allocation_flag: bool,
-    /// `multistream_large_picture_idc` (`None` under even allocation).
-    pub(super) large_picture_idc: Option<u8>,
-}
-
-impl MsdoKeyFields {
-    /// Projects the § 7.3.2 condition-2 key fields out of a parsed MSDO.
-    pub(super) fn from_msdo(msdo: &MultistreamDecoderOperation) -> Self {
-        Self {
-            profile_idc: msdo.multistream_profile_idc.get(),
-            level_idx: msdo.multistream_level_idx,
-            tier: msdo.multistream_tier,
-            num_streams_minus_2: msdo.num_streams_minus_2,
-            even_allocation_flag: msdo.multistream_even_allocation_flag,
-            large_picture_idc: msdo.multistream_large_picture_idc,
-        }
-    }
-}
-
-/// Outcome of observing one MSDO against the previous one (AV2 v1.0.0 § 7.3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MsdoObservation {
-    /// The first MSDO seen (no previous MSDO to compare against).
-    First,
-    /// An MSDO whose § 7.3.2 condition-2 key fields are unchanged from the previous
-    /// OBU_MSDO ("an OBU with obu_type equal to OBU_MSDO that is not at a random
-    /// access point shall be identical to the previous OBU_MSDO", § 7.3.8.2).
-    Unchanged,
-    /// An MSDO whose § 7.3.2 condition-2 key fields differ from the previous OBU_MSDO.
-    Changed,
 }
 
 /// § 7.3.8.2 non-RAP MSDO identity, resolved at TU completion because a later
@@ -222,35 +110,6 @@ impl MsdoIdentityTracker {
     }
 }
 
-/// Stateful § 5.6 MSDO observer (AV2 v1.0.0 § 5.6 / § 7.3.2).
-///
-/// The validator otherwise touches `OBU_MSDO` only for temporal-unit ordering
-/// (`is_global_hls_prefix_obu`); this observer parses the payload and remembers the
-/// last-seen MSDO's § 7.3.2 condition-2 key fields so the [`CmvsTracker`] can detect
-/// the "differs from the corresponding value in the previous OBU_MSDO" condition. It
-/// holds no diagnostics of its own.
-#[derive(Debug, Default)]
-pub(super) struct MsdoObserver {
-    /// The § 7.3.2 condition-2 key fields of the most recently observed MSDO, or
-    /// `None` until the first MSDO is seen.
-    pub(super) last: Option<MsdoKeyFields>,
-}
-
-impl MsdoObserver {
-    /// Records one parsed MSDO and reports how it relates to the previous one
-    /// (AV2 v1.0.0 § 7.3.2 condition 2).
-    pub(super) fn observe(&mut self, msdo: &MultistreamDecoderOperation) -> MsdoObservation {
-        let fields = MsdoKeyFields::from_msdo(msdo);
-        let outcome = match self.last {
-            None => MsdoObservation::First,
-            Some(previous) if previous == fields => MsdoObservation::Unchanged,
-            Some(_) => MsdoObservation::Changed,
-        };
-        self.last = Some(fields);
-        outcome
-    }
-}
-
 impl ValidatorContext {
     pub(super) fn complete_msdo_temporal_unit(&mut self, report: &mut ValidationReport) {
         self.frame_allocations
@@ -284,47 +143,14 @@ impl ValidatorContext {
         self.msdo_identity
             .note_msdo(payload_fingerprint(obu.payload), obu.offset);
 
-        let mut ceilings: [Option<SubStreamCeiling>; 32] = [None; 32];
-        for sub in msdo.sub_streams() {
-            let declared = SubStreamCeiling {
-                max_profile: sub.sub_stream_max_profile,
-                max_level: sub.sub_stream_max_level,
-                max_tier: sub.sub_stream_max_tier,
-            };
-            if let Some(slot) = ceilings.get_mut(usize::from(sub.sub_xlayer_id)) {
-                match slot {
-                    Some(existing) => {
-                        existing.max_profile = existing.max_profile.min(declared.max_profile);
-                        existing.max_level = existing.max_level.min(declared.max_level);
-                        existing.max_tier = existing.max_tier.min(declared.max_tier);
-                    }
-                    None => *slot = Some(declared),
-                }
-            }
-        }
-        let aggregate = MsdoAggregate {
-            profile_idc: msdo.multistream_profile_idc.get(),
-            level_idx: msdo.multistream_level_idx,
-            tier: msdo.multistream_tier,
-            doh_constraint_flag: msdo.multistream_doh_constraint_flag,
-            sub_streams: msdo
-                .sub_streams()
-                .iter()
-                .map(|sub| MsdoSubStream {
-                    sub_xlayer_id: sub.sub_xlayer_id,
-                    max_profile: sub.sub_stream_max_profile,
-                    max_level: sub.sub_stream_max_level,
-                    max_tier: sub.sub_stream_max_tier,
-                })
-                .collect(),
-        };
+        let (ceilings, _) = compute_substream_ceilings(&msdo);
         if !self
             .msdo_agreement_snapshots
             .iter()
             .any(|snapshot| snapshot.offset == obu.offset)
         {
             self.msdo_agreement_snapshots.push(MsdoWindowSnapshot {
-                aggregate,
+                msdo,
                 offset: obu.offset,
                 observed_tu_index: self.cvs.tu_index,
             });

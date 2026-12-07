@@ -75,7 +75,7 @@ pub(super) fn check_msdo(
                     );
                 }
             }
-            if crate::annex_a::is_reserved_level(msdo.multistream_level_idx) {
+            if splot_core::level::is_reserved_level(msdo.multistream_level_idx) {
                 report.push(
                     Diagnostic::error(
                         "annex-a/level-reserved",
@@ -217,7 +217,7 @@ fn check_layer_config_record_semantics(
                 );
             }
             if let Some(aggregate) = global.aggregate_info.as_ref() {
-                if !crate::annex_a::is_defined_config_idc(aggregate.config_idc) {
+                if !splot_core::level::is_defined_config_idc(aggregate.config_idc) {
                     report.push(
                         Diagnostic::error(
                             "lcr/config-idc-reserved",
@@ -232,7 +232,7 @@ fn check_layer_config_record_semantics(
                         .with_byte_offset(obu.offset),
                     );
                 }
-                if crate::annex_a::is_reserved_level(aggregate.aggregate_level_idx) {
+                if splot_core::level::is_reserved_level(aggregate.aggregate_level_idx) {
                     report.push(
                         Diagnostic::error(
                             "lcr/aggregate-level-idx-reserved",
@@ -246,7 +246,7 @@ fn check_layer_config_record_semantics(
                         .with_byte_offset(obu.offset),
                     );
                 }
-                if !crate::annex_a::is_defined_max_interop(aggregate.max_interop) {
+                if !splot_core::level::is_defined_max_interop(aggregate.max_interop) {
                     report.push(
                         Diagnostic::error(
                             "lcr/max-interop-reserved",

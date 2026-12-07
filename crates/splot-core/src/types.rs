@@ -104,6 +104,149 @@ impl ExtendedLayerId {
     }
 }
 
+fn pop_lowest_bit(mask: &mut u32) -> Option<u8> {
+    if *mask == 0 {
+        return None;
+    }
+    let bit = mask.trailing_zeros() as u8;
+    *mask &= *mask - 1;
+    Some(bit)
+}
+
+/// Compact 32-bit bitset of [`ExtendedLayerId`] (`0..32`), iterating in ascending id order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XLayerSet(u32);
+
+impl XLayerSet {
+    /// Builds a set from a raw 32-bit mask.
+    #[must_use]
+    pub const fn from_mask(mask: u32) -> Self {
+        Self(mask)
+    }
+
+    /// Returns the raw 32-bit mask.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` when no layer bit is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Number of extended layers in the set.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Returns `true` if `id` is present.
+    #[must_use]
+    pub const fn contains(self, id: ExtendedLayerId) -> bool {
+        (self.0 & (1u32 << id.get())) != 0
+    }
+
+    /// Inserts `id`, returning `true` if it was not previously set.
+    pub const fn insert(&mut self, id: ExtendedLayerId) -> bool {
+        let bit = 1u32 << id.get();
+        let added = (self.0 & bit) == 0;
+        self.0 |= bit;
+        added
+    }
+
+    /// Clears all bits.
+    pub const fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Unions `other` into `self`.
+    pub const fn union_with(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Iterates present extended layers in ascending id order.
+    #[must_use]
+    pub const fn iter(self) -> XLayerIter {
+        XLayerIter(self.0)
+    }
+}
+
+/// Ascending iterator over [`XLayerSet`].
+#[derive(Debug, Clone)]
+pub struct XLayerIter(u32);
+
+impl Iterator for XLayerIter {
+    type Item = ExtendedLayerId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        pop_lowest_bit(&mut self.0).map(ExtendedLayerId::from_bits)
+    }
+}
+
+/// Compact 8-bit bitset of [`EmbeddedLayerId`] (`0..8`), iterating in ascending id order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MLayerSet(u8);
+
+impl MLayerSet {
+    /// Builds a set from a raw 8-bit mask.
+    #[must_use]
+    pub const fn from_mask(mask: u8) -> Self {
+        Self(mask)
+    }
+
+    /// Returns the raw 8-bit mask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` when no layer bit is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Number of embedded layers in the set.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Returns `true` if `id` is present.
+    #[must_use]
+    pub const fn contains(self, id: EmbeddedLayerId) -> bool {
+        (self.0 & (1u8 << id.get())) != 0
+    }
+
+    /// Inserts `id`, returning `true` if it was not previously set.
+    pub const fn insert(&mut self, id: EmbeddedLayerId) -> bool {
+        let bit = 1u8 << id.get();
+        let added = (self.0 & bit) == 0;
+        self.0 |= bit;
+        added
+    }
+
+    /// Iterates present embedded layers in ascending id order.
+    #[must_use]
+    pub const fn iter(self) -> MLayerIter {
+        MLayerIter(self.0 as u32)
+    }
+}
+
+/// Ascending iterator over [`MLayerSet`].
+#[derive(Debug, Clone)]
+pub struct MLayerIter(u32);
+
+impl Iterator for MLayerIter {
+    type Item = EmbeddedLayerId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        pop_lowest_bit(&mut self.0).map(EmbeddedLayerId::from_bits)
+    }
+}
+
 /// AV2 OBU type (`obu_type`; AV2 v1.0.0 Table 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObuType {

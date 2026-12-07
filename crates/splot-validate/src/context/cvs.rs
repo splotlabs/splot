@@ -366,7 +366,8 @@ impl ValidatorContext {
             self.cvs.advance_temporal_unit(report);
             self.drop_pending_timecode_inference();
             let cmvs_window_before_completion = self.cmvs.current_cmvs_start_tu_index();
-            self.cmvs.complete_temporal_unit(completed_tu_index, report);
+            self.cmvs
+                .complete_temporal_unit(completed_tu_index, |d| report.push(d));
             self.resolve_deferred_doh_constraint(options, report);
             self.resolve_deferred_lcr_msdo_agreement(options, report);
             self.resolve_deferred_cmvs_boundary(options, report);

@@ -18,16 +18,16 @@ use splot_core::headers::frame::{
     is_key_or_switch, parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::{
-    LayerConfigurationRecord, LcrAggregateInfo, LcrFormatInfo, LcrRepInfo,
+    LayerConfigurationRecord, LcrFormatInfo, LcrGlobalInfo, LcrRepInfo,
 };
 use splot_core::headers::metadata::{
     MetadataPayload, MetadataScanType, MetadataTimecode, MetadataUnit,
 };
-use splot_core::headers::operating_point_set::{OperatingPointSet, OpsMlayerInfo, OpsMlayerSource};
+use splot_core::headers::operating_point_set::{OperatingPointSet, OpsMlayerSource};
 use splot_core::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu};
 use splot_core::headers::sequence::{
-    CroppingWindow, MAX_NUM_MLAYERS, MAX_SEQ_NUM, MLayerDependencyMap, MLayerPresenceMap,
-    SequenceHeader, SequenceHeaderGeneral, SequenceHeaderId, TLayerDependencyMap, Tier, TimingInfo,
+    CroppingWindow, MAX_NUM_MLAYERS, MAX_SEQ_NUM, MLayerPresenceMap, SequenceHeader,
+    SequenceHeaderGeneral, SequenceHeaderId, Tier, TimingInfo,
 };
 use splot_core::headers::tile_group::{
     FrameHeaderCopyOutcome, RecordedFrameHeaderBits, TileFramingDefect, TileGroupLayout,
@@ -42,16 +42,16 @@ use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
 
-use crate::annex_a::{
-    InteroperabilityPoint, MIN_FRAME_DIMENSION, config_idc_allows_profile, interoperability_point,
-    is_defined_config_idc, is_reserved_level, level_limits,
-};
 use crate::celu::{CeluRole, CodedExtendedLayerTracker, FrameFacts, Leadingness};
 use crate::checks::ParsedObuPayload;
 use crate::diagnostic::{Diagnostic, ValidationReport};
 use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole, type_decided_output};
 use crate::options::{ExternalHlsMode, ValidationOptions};
 use crate::{MLayerSet, XLayerSet};
+use splot_core::level::{
+    InteroperabilityPoint, MIN_FRAME_DIMENSION, interoperability_point, is_reserved_level,
+    level_limits,
+};
 
 mod annex_a_frame_limits;
 mod annex_a_iop;
@@ -113,17 +113,7 @@ use self::temporal_unit::*;
 use self::tile_groups::*;
 use self::timecode::*;
 
-/// Computes a stable 64-bit FNV-1a fingerprint over an OBU payload's bytes.
-pub(super) fn payload_fingerprint(payload: &[u8]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = FNV_OFFSET_BASIS;
-    for &byte in payload {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
+pub(super) use splot_core::hls_state::payload_fingerprint;
 
 type LayerFrameHeaderCopyRecords = [[Option<FrameHeaderCopyRecord>; 4]; 8];
 
@@ -473,7 +463,7 @@ impl ValidatorContext {
 
         if obu.header.obu_type == ObuType::TemporalDelimiter {
             for state in self.hls.layers.iter_mut().flatten() {
-                state.qm.clear_qm_protected_at_temporal_delimiter();
+                state.qm.clear_protected();
             }
         }
 
@@ -599,7 +589,8 @@ impl ValidatorContext {
         self.temporal_unit.finish(report);
         self.cvs.flush_completed_tu(report);
         let cmvs_window_before_completion = self.cmvs.current_cmvs_start_tu_index();
-        self.cmvs.complete_temporal_unit(self.cvs.tu_index, report);
+        self.cmvs
+            .complete_temporal_unit(self.cvs.tu_index, |d| report.push(d));
         self.resolve_deferred_doh_constraint(options, report);
         self.resolve_deferred_lcr_msdo_agreement(options, report);
         self.resolve_deferred_cmvs_boundary(options, report);

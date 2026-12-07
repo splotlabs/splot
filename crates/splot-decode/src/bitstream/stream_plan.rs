@@ -277,50 +277,13 @@ impl LayerDependencyFilter {
     }
 
     fn recompute_masks(&mut self) {
-        let mut decode_masks = self.output_tlayer_masks;
-        let max_m = self.max_mlayer_id.get().min(7);
-        let max_t = self.max_tlayer_id.get().min(3);
-        loop {
-            let mut changed = false;
-            for curr_m in 0..=max_m {
-                let m_mask = decode_masks[usize::from(curr_m)];
-                if m_mask == 0 {
-                    continue;
-                }
-                let curr_m_id = EmbeddedLayerId::from_bits(curr_m);
-                for curr_t in 0..=max_t {
-                    if (m_mask & (1u8 << curr_t)) == 0 {
-                        continue;
-                    }
-                    let curr_t_id = TemporalLayerId::from_bits(curr_t);
-                    for ref_m in 0..=curr_m {
-                        if !self
-                            .mlayer_dependency_map
-                            .depends_on(curr_m_id, EmbeddedLayerId::from_bits(ref_m))
-                        {
-                            continue;
-                        }
-                        for ref_t in 0..=max_t {
-                            let ref_bit = 1u8 << ref_t;
-                            if (decode_masks[usize::from(ref_m)] & ref_bit) == 0
-                                && self.tlayer_dependency_map.depends_on(
-                                    curr_m_id,
-                                    curr_t_id,
-                                    TemporalLayerId::from_bits(ref_t),
-                                )
-                            {
-                                decode_masks[usize::from(ref_m)] |= ref_bit;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        self.decode_tlayer_masks = decode_masks;
+        self.decode_tlayer_masks = splot_core::hls_state::ops::compute_decode_tlayer_masks(
+            self.output_tlayer_masks,
+            self.max_mlayer_id,
+            self.max_tlayer_id,
+            self.mlayer_dependency_map,
+            &self.tlayer_dependency_map,
+        );
     }
 
     const fn mask_has(masks: [u8; 8], mlayer: EmbeddedLayerId, tlayer: TemporalLayerId) -> bool {

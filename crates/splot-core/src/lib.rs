@@ -31,6 +31,7 @@ pub mod coefficient;
 pub mod error;
 pub mod headers;
 pub mod hls;
+pub mod hls_state;
 pub mod ivf;
 pub mod leb128;
 pub mod level;

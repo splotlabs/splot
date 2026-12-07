@@ -132,14 +132,15 @@ impl ValidatorContext {
         }
         for ops in objects.operating_points.values() {
             context.ops.apply(
-                OperatingPointSetRecord {
-                    xlayer_id: ops.xlayer_id,
+                ops.xlayer_id,
+                ops.ops_id,
+                false,
+                Some(OperatingPointSetRecord {
                     ops_id: ops.ops_id,
                     ops_cnt: ops.ops_cnt,
                     offset: None,
                     explicit_entries: ops_explicit_entries(ops),
-                },
-                false,
+                }),
             );
         }
         context

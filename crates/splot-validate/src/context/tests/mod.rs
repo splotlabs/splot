@@ -143,7 +143,7 @@ fn cmvs_after_tu(
         tracker.note_global_lcr_present();
     }
     let mut report = ValidationReport::default();
-    tracker.complete_temporal_unit(0, &mut report);
+    tracker.complete_temporal_unit(0, |d| report.push(d));
     tracker.state()
 }
 

@@ -3,6 +3,8 @@
 
 //! High-level syntax availability and generic HLS reference helpers.
 
+use splot_core::hls_state::ancillary::MfhSlotTable;
+
 use super::*;
 
 #[derive(Debug)]
@@ -16,7 +18,7 @@ pub(super) struct StoredSequenceHeader {
 #[derive(Debug, Default)]
 pub(super) struct LayerHls {
     pub(super) sequences: [Option<Box<StoredSequenceHeader>>; MAX_SEQ_NUM as usize],
-    multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
+    mfh: MfhSlotTable,
     pub(super) qm: QuantizerMatrixState,
     pub(super) film_grain: FilmGrainState,
 }
@@ -128,60 +130,22 @@ impl HlsAvailabilityStore {
         HlsResolution::Unavailable
     }
 
-    /// Records a multi-frame header as available in-band, keyed by extended layer and `mfhId`
-    /// (AV2 § 7.3.8.7). A later redefinition of the same id overwrites the record but
-    /// keeps the id available, preserving monotonic availability.
-    #[expect(clippy::large_types_passed_by_value)]
-    pub(super) fn record_multi_frame_header(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        record: MultiFrameHeaderRecord,
-    ) {
-        self.layer_mut(xlayer).multi_frame_headers[record.mfh_id.get() as usize] =
-            Some(Box::new(record));
-    }
-
     pub(super) fn save_multi_frame_header(
         &mut self,
         obu: &ObuEnvelope<'_>,
         mfh: &splot_core::hls::MultiFrameHeader,
     ) -> Option<MfhId> {
-        if !mfh.mfh_id_in_range() {
-            return None;
-        }
-        let mfh_id = MfhId::from_raw(u32::try_from(mfh.mfh_id()).ok()?);
-        self.record_multi_frame_header(
-            obu.header.extended_layer_id,
-            MultiFrameHeaderRecord {
-                mfh_id,
-                mfh_seq_header_id: SequenceHeaderId::try_new(mfh.mfh_seq_header_id)?,
-                mfh_tlayer_id: obu.header.temporal_layer_id,
-                mfh_mlayer_id: obu.header.embedded_layer_id,
-                mfh_frame_size: mfh.mfh_frame_size,
-                mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
-                mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
-                mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
-                mfh_segment_info: mfh.segment_info,
-                mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
-                mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
-                offset: obu.offset,
-            },
-        );
-        Some(mfh_id)
+        self.layer_mut(obu.header.extended_layer_id)
+            .mfh
+            .save_from_obu(obu, mfh)
     }
 
-    /// Returns the in-band multi-frame-header record for `mfhId`, if available.
-    ///
-    /// External multi-frame-header availability is not modeled.
     pub(super) fn multi_frame_header(
         &self,
         xlayer: ExtendedLayerId,
         id: MfhId,
     ) -> Option<&MultiFrameHeaderRecord> {
-        self.layer(xlayer)?
-            .multi_frame_headers
-            .get(id.get() as usize)?
-            .as_deref()
+        self.layer(xlayer)?.mfh.get(id)
     }
 
     /// A frame can use only an MFH associated with its resolved sequence in this layer.

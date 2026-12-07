@@ -312,7 +312,7 @@ impl ValidatorContext {
             .get(&(xlayer, seq_header_id))
             .filter(|a| a.lcr_is_global)
             .and_then(|a| a.global_record.as_ref())
-            .map(|record| record.xlayer_ids.len() as u32);
+            .map(|record| (record.info.xlayer_map & 0x7FFF_FFFF).count_ones());
         self.annex_a_iop.note_activation(
             general.seq_profile_idc.get(),
             u32::from(general.seq_max_mlayer_count.get()),
