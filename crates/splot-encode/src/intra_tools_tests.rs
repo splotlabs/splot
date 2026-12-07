@@ -1555,6 +1555,133 @@ fn avm_decodes_chroma_lambda_frames_like_splot() {
     assert!(avm == recon, "chroma_lambda_444: AVM output differs");
 }
 
+/// Residual-guided transform-type early exit (`tx_eob_skip` 0, 1, 2): `0`
+/// triggers zero skips and matches the default stream byte for byte; `1` and
+/// `2` skip redundant transform evaluations on zero/DC blocks (including the
+/// `scalar_types` re-code path), decode to the encoder recon with loop filters
+/// and inter frames across 4:2:0/4:4:4 and 8/10-bit, and produce identical
+/// bytes on 1, 2 and 8 threads.
+#[test]
+fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
+    let params_for = |skip: u8, keep: u8, tcq_type_trellis: bool| -> &'static PresetParams {
+        Box::leak(Box::new(PresetParams {
+            tx_type_depth: 3,
+            tx_type_model_keep: keep,
+            tx_partition_search: Levels::all(true),
+            tcq_type_trellis,
+            tx_eob_skip: skip,
+            ..PRESETS[9]
+        }))
+    };
+    let stream = |threads: usize,
+                  chroma: PixelFormat,
+                  bit_depth: BitDepth,
+                  qp: u16,
+                  params: &'static PresetParams| {
+        let mut cfg = config(136, 72, bit_depth, 9, qp);
+        cfg.chroma = chroma;
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let mut coder = IntraFrameCoder::with_preset(&cfg, params).unwrap();
+        let (mut units, mut recon) = (Vec::new(), Vec::new());
+        for index in 0..3 {
+            let plan = crate::gop::plan(u64::from(index), cfg.keyint);
+            let coded = coder
+                .encode_frame(&panning_frame(&cfg, index), &plan, qp)
+                .unwrap();
+            recon.extend(recon_bytes(&coded, bit_depth));
+            units.push(coded.temporal_unit);
+        }
+        (units, recon)
+    };
+    let baseline = params_for(0, 2, true);
+    let (base_units, _) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, baseline);
+
+    tx_choice::TX_EOB_SKIPS.set(0);
+    let (zero_units, _) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, baseline);
+    assert_eq!(tx_choice::TX_EOB_SKIPS.get(), 0);
+    assert_eq!(zero_units, base_units);
+
+    let mut skips_by_level = [0usize; 3];
+    for level in [1u8, 2] {
+        let model_params = params_for(level, 2, true);
+        for (chroma, bit_depth, qp) in [
+            (PixelFormat::Yuv420, BitDepth::Eight, 200),
+            (PixelFormat::Yuv420, BitDepth::Ten, 280),
+            (PixelFormat::Yuv444, BitDepth::Eight, 200),
+        ] {
+            tx_choice::TX_EOB_SKIPS.set(0);
+            let (units, recon) = stream(1, chroma, bit_depth, qp, model_params);
+            let skips = tx_choice::TX_EOB_SKIPS.get();
+            assert!(
+                skips > 0,
+                "tx_eob_skip={level} {chroma:?} {bit_depth:?}: expected early exits"
+            );
+            if chroma == PixelFormat::Yuv420 && bit_depth == BitDepth::Eight {
+                skips_by_level[usize::from(level)] = skips;
+            }
+            assert_same_samples(
+                &decode(&units.concat()),
+                &recon,
+                &format!("tx_eob_skip={level} {chroma:?} {bit_depth:?}"),
+            );
+            for threads in [2, 8] {
+                assert_eq!(
+                    stream(threads, chroma, bit_depth, qp, model_params).0,
+                    units,
+                    "tx_eob_skip={level} {chroma:?} {bit_depth:?} {threads}T"
+                );
+            }
+        }
+        let scalar_params = params_for(level, 0, false);
+        tx_choice::TX_EOB_SKIPS.set(0);
+        let (units, recon) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, scalar_params);
+        assert!(tx_choice::TX_EOB_SKIPS.get() > 0);
+        assert_same_samples(
+            &decode(&units.concat()),
+            &recon,
+            &format!("tx_eob_skip={level} scalar_types"),
+        );
+    }
+    assert!(
+        skips_by_level[2] > skips_by_level[1],
+        "tx_eob_skip=2 ({}) should skip more blocks than tx_eob_skip=1 ({})",
+        skips_by_level[2],
+        skips_by_level[1]
+    );
+}
+
+/// AVM decodes `tx_eob_skip` 1 and 2 key and inter frames like splot on 4:2:0
+/// (8-bit and 10-bit) and 4:4:4.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_tx_eob_skip_frames_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for level in [1u8, 2] {
+        let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
+            tx_type_depth: 3,
+            tx_type_model_keep: 2,
+            tx_eob_skip: level,
+            ..PRESETS[9]
+        }));
+        assert_avm_decodes(params, &format!("tx_eob_skip_{level}_420"));
+        for (chroma, bit_depth, label) in [
+            (PixelFormat::Yuv420, BitDepth::Ten, "420_10bit"),
+            (PixelFormat::Yuv444, BitDepth::Eight, "444_8bit"),
+        ] {
+            let (units, recon, _) = tool_stream((2, chroma, bit_depth), params);
+            let name = format!("tx_eob_skip_{level}_{label}");
+            let avm = avm_decode(&avmdec, &units, (136, 72), bit_depth, &name);
+            assert!(avm == recon, "{name}: AVM output differs");
+        }
+    }
+}
+
 /// The units, the encoder recon and the frame headers of a key frame and
 /// three inter frames of panning content at preset 6 and qp 220 in two
 /// tiles, with

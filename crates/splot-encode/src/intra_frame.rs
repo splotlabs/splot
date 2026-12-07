@@ -1747,55 +1747,63 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let count = tx_choice::tx_type_candidates(self.preset).min(tx_types.len());
-        let inter = syntax.leaf_is_inter();
-        let ist_sets = if inter {
-            u8::from(self.preset.inter_ist && !self.trial)
-        } else {
-            self.preset.ist_sets
-        };
-        if self.candidate || (count == 1 && ist_sets == 0) {
+        let plan =
+            tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
+        if plan.direct_only(self.candidate) {
             let tx = TransformBlock {
                 tx_type: tx_types[0],
                 ..*tx
             };
             return self.code(syntax, &tx, prediction);
         }
-        let (ist_probe, ist_rd) = if inter {
-            (4, self.preset.inter_ist_rd)
-        } else {
-            (2, self.preset.intra_ist_rd)
-        };
+        let scalar = self.scalar;
+        self.scalar |= plan.scalar_types;
+        let mut dct_cached = None;
+        if plan.can_eob_skip() {
+            let dct_tx = TransformBlock {
+                tx_type: TxType::DctDct,
+                ..*tx
+            };
+            let decision = self.code(syntax, &dct_tx, prediction)?;
+            if tx_choice::tx_eob_skip_accepts(plan.eob_skip, eob(&dct_tx, &decision.levels)?) {
+                #[cfg(test)]
+                tx_choice::record_eob_skip();
+                self.scalar = scalar;
+                if plan.scalar_types {
+                    return self.code(syntax, &dct_tx, prediction);
+                }
+                return Ok(decision);
+            }
+            dct_cached = Some(decision);
+        }
         let mut best: Option<(u128, TransformDecision)> = None;
-        let keep = match self.preset.tx_type_model_keep {
-            0 => count,
-            keep => usize::from(keep).min(count),
-        };
-        let offered = &tx_types[..count];
         let ranked;
-        let order = if keep < count {
-            ranked = self.model_order(syntax, tx, prediction, offered, keep)?;
+        let order = if plan.keep < plan.offered.len() {
+            ranked = self.model_order(syntax, tx, prediction, plan.offered, plan.keep)?;
             &*ranked
         } else {
-            offered
+            plan.offered
         };
-        let scalar_types = (keep > 1 || ist_sets > 0) && !self.preset.tcq_type_trellis;
-        let scalar = self.scalar;
-        self.scalar |= scalar_types;
         #[cfg(test)]
         let mut exact = Vec::new();
         for (tried, &tx_type) in order.iter().enumerate() {
-            if tried >= keep && best.is_some() {
+            if tried >= plan.keep && best.is_some() {
                 break;
             }
             let tx = TransformBlock { tx_type, ..*tx };
-            let decision = self.code(syntax, &tx, prediction)?;
-            let ist = ist_sets > 0
+            let decision = if tx_type == TxType::DctDct
+                && let Some(cached) = dct_cached.take()
+            {
+                cached
+            } else {
+                self.code(syntax, &tx, prediction)?
+            };
+            let ist = plan.ist_sets > 0
                 && eob(&tx, &decision.levels)? > 1
-                && syntax.ist_coded(&tx, ist_probe)?;
-            if count == 1 && !ist {
+                && syntax.ist_coded(&tx, plan.ist_probe)?;
+            if plan.offered.len() == 1 && !ist {
                 self.scalar = scalar;
-                if scalar_types {
+                if plan.scalar_types {
                     return self.code(syntax, &tx, prediction);
                 }
                 return Ok(decision);
@@ -1817,13 +1825,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                     Ok::<_, TileWriterError>(())
                 };
             consider(self, syntax, decision)?;
-            if ist && ist_rd {
-                for &ist in &*Self::ist_kernels(syntax, &tx, ist_sets)? {
+            if ist && plan.ist_rd {
+                for &ist in &*tx_choice::ist_kernels(syntax, &tx, plan.ist_sets)? {
                     let decision = self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?;
                     consider(self, syntax, decision)?;
                 }
             } else if ist {
-                let ist = self.ist_choice(syntax, &tx, prediction, ist_sets)?;
+                let ist = self.ist_choice(syntax, &tx, prediction, plan.ist_sets)?;
                 if ist != Ist::OFF {
                     let decision = self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?;
                     consider(self, syntax, decision)?;
@@ -1833,18 +1841,18 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.scalar = scalar;
         let (_, decision) = best.ok_or(TileWriterError::Shape("no luma transform type"))?;
         #[cfg(test)]
-        if !self.trial && ist_rd && decision.ist != Ist::OFF {
+        if !self.trial && plan.ist_rd && decision.ist != Ist::OFF {
             let plain = TransformBlock {
                 tx_type: decision.tx_type,
                 ..*tx
             };
-            if self.ist_choice(syntax, &plain, prediction, ist_sets)? != decision.ist {
+            if self.ist_choice(syntax, &plain, prediction, plan.ist_sets)? != decision.ist {
                 IST_RD_OTHER.set(IST_RD_OTHER.get() + 1);
             }
         }
         #[cfg(test)]
-        if keep == count && count > 1 {
-            let ranked = self.model_ranking(syntax, tx, prediction, &tx_types[..count])?;
+        if plan.keep == plan.offered.len() && plan.offered.len() > 1 {
+            let ranked = self.model_ranking(syntax, tx, prediction, plan.offered)?;
             let rank = ranked
                 .iter()
                 .position(|&(_, index)| tx_types[index] == decision.tx_type);
@@ -1855,11 +1863,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                     .map(|&(_, cost)| cost)
                     .min()
             };
-            if let (Some(all), Some(two)) = (best_of(count), best_of(2)) {
-                MODEL_RANKS.with_borrow_mut(|ranks| ranks.push((rank.unwrap_or(count), all, two)));
+            if let (Some(all), Some(two)) = (best_of(plan.offered.len()), best_of(2)) {
+                MODEL_RANKS.with_borrow_mut(|ranks| {
+                    ranks.push((rank.unwrap_or(plan.offered.len()), all, two));
+                });
             }
         }
-        if scalar_types {
+        if plan.scalar_types {
             return self.code(
                 syntax,
                 &TransformBlock {
@@ -2330,27 +2340,6 @@ impl SourceResidualCoder<'_> {
         }
         let error = u128::try_from((i128::from(error) << 16) + moved).unwrap_or(0);
         Ok(Some(error + u128::from(lambda_q8) * u128::from(rate.0)))
-    }
-
-    /// Every secondary transform of the first `sets` sets that `tx` can code.
-    fn ist_kernels(
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        sets: u8,
-    ) -> core::result::Result<splot_core::tile::InlineVec<Ist, 12>, TileWriterError> {
-        let mut out = splot_core::tile::InlineVec::empty(Ist::OFF);
-        for set in 0..sets.min(syntax.ist_sets(tx)?) {
-            for sec_tx_type in 1..=3 {
-                let ist = Ist { sec_tx_type, set };
-                if syntax
-                    .secondary_transform(&TransformBlock { ist, ..*tx })?
-                    .is_some()
-                {
-                    out.push(ist);
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// The secondary transform of the first `sets` sets whose outputs keep the
