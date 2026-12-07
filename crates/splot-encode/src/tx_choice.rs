@@ -163,11 +163,18 @@ pub(crate) fn ist_kernels(
 thread_local! {
     /// Luma transform blocks accepted early by `tx_eob_skip` (tests only).
     pub(crate) static TX_EOB_SKIPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Luma transform-type evaluations executed by `code_luma` and `model_order` (tests only).
+    pub(crate) static TX_TYPE_EVALS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn record_eob_skip() {
     TX_EOB_SKIPS.set(TX_EOB_SKIPS.get() + 1);
+}
+
+#[cfg(test)]
+pub(crate) fn record_tx_evals(count: usize) {
+    TX_TYPE_EVALS.set(TX_TYPE_EVALS.get() + count);
 }
 
 /// The buffers of [`reconstruct`]: the row-major reconstruction, then the

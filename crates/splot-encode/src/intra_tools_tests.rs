@@ -1598,14 +1598,31 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
         (units, recon)
     };
     let baseline = params_for(0, 2, true);
-    let (base_units, _) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, baseline);
-
     tx_choice::TX_EOB_SKIPS.set(0);
-    let (zero_units, _) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, baseline);
+    tx_choice::TX_TYPE_EVALS.set(0);
+    let (base_units, base_recon) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, baseline);
     assert_eq!(tx_choice::TX_EOB_SKIPS.get(), 0);
-    assert_eq!(zero_units, base_units);
+    let base_evals = tx_choice::TX_TYPE_EVALS.get();
+    assert!(base_evals > 0);
+    assert_same_samples(&decode(&base_units.concat()), &base_recon, "tx_eob_skip=0");
+
+    let scalar_baseline = params_for(0, 0, false);
+    tx_choice::TX_EOB_SKIPS.set(0);
+    tx_choice::TX_TYPE_EVALS.set(0);
+    let _ = stream(
+        1,
+        PixelFormat::Yuv420,
+        BitDepth::Eight,
+        200,
+        scalar_baseline,
+    );
+    assert_eq!(tx_choice::TX_EOB_SKIPS.get(), 0);
+    let scalar_base_evals = tx_choice::TX_TYPE_EVALS.get();
+    assert!(scalar_base_evals > 0);
 
     let mut skips_by_level = [0usize; 3];
+    let mut evals_by_level = [base_evals, 0, 0];
+    let mut scalar_evals_by_level = [scalar_base_evals, 0, 0];
     for level in [1u8, 2] {
         let model_params = params_for(level, 2, true);
         for (chroma, bit_depth, qp) in [
@@ -1614,14 +1631,17 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
             (PixelFormat::Yuv444, BitDepth::Eight, 200),
         ] {
             tx_choice::TX_EOB_SKIPS.set(0);
+            tx_choice::TX_TYPE_EVALS.set(0);
             let (units, recon) = stream(1, chroma, bit_depth, qp, model_params);
             let skips = tx_choice::TX_EOB_SKIPS.get();
+            let evals = tx_choice::TX_TYPE_EVALS.get();
             assert!(
                 skips > 0,
                 "tx_eob_skip={level} {chroma:?} {bit_depth:?}: expected early exits"
             );
             if chroma == PixelFormat::Yuv420 && bit_depth == BitDepth::Eight {
                 skips_by_level[usize::from(level)] = skips;
+                evals_by_level[usize::from(level)] = evals;
             }
             assert_same_samples(
                 &decode(&units.concat()),
@@ -1638,8 +1658,10 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
         }
         let scalar_params = params_for(level, 0, false);
         tx_choice::TX_EOB_SKIPS.set(0);
+        tx_choice::TX_TYPE_EVALS.set(0);
         let (units, recon) = stream(1, PixelFormat::Yuv420, BitDepth::Eight, 200, scalar_params);
         assert!(tx_choice::TX_EOB_SKIPS.get() > 0);
+        scalar_evals_by_level[usize::from(level)] = tx_choice::TX_TYPE_EVALS.get();
         assert_same_samples(
             &decode(&units.concat()),
             &recon,
@@ -1651,6 +1673,15 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
         "tx_eob_skip=2 ({}) should skip more blocks than tx_eob_skip=1 ({})",
         skips_by_level[2],
         skips_by_level[1]
+    );
+    assert!(
+        evals_by_level[1] < evals_by_level[0] && evals_by_level[2] < evals_by_level[1],
+        "model path should execute fewer luma transform evaluations as tx_eob_skip rises: {evals_by_level:?}"
+    );
+    assert!(
+        scalar_evals_by_level[1] < scalar_evals_by_level[0]
+            && scalar_evals_by_level[2] < scalar_evals_by_level[1],
+        "scalar_types path should execute fewer luma transform evaluations as tx_eob_skip rises: {scalar_evals_by_level:?}"
     );
 }
 

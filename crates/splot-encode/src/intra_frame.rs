@@ -1764,6 +1764,8 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 tx_type: TxType::DctDct,
                 ..*tx
             };
+            #[cfg(test)]
+            tx_choice::record_tx_evals(1);
             let decision = self.code(syntax, &dct_tx, prediction)?;
             if tx_choice::tx_eob_skip_accepts(plan.eob_skip, eob(&dct_tx, &decision.levels)?) {
                 #[cfg(test)]
@@ -1796,6 +1798,8 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             {
                 cached
             } else {
+                #[cfg(test)]
+                tx_choice::record_tx_evals(1);
                 self.code(syntax, &tx, prediction)?
             };
             let ist = plan.ist_sets > 0
@@ -2257,6 +2261,8 @@ impl SourceResidualCoder<'_> {
         types: &[TxType],
         keep: usize,
     ) -> core::result::Result<splot_core::tile::InlineVec<TxType, 16>, TileWriterError> {
+        #[cfg(test)]
+        tx_choice::record_tx_evals(types.len());
         let mut ranked = self.model_ranking(syntax, tx, prediction, types)?;
         let (best, rest) = ranked.split_at_mut(keep);
         best.sort_unstable_by_key(|&(_, index)| index);
