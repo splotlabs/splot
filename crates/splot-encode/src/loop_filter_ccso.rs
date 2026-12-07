@@ -503,35 +503,26 @@ fn ladder(count: usize) -> Vec<(u8, u8, u8)> {
 /// candidates with `ccso_max_band_log2` `4..=bo_band_log2`.
 #[inline(never)]
 fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Variant> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ladder.len() * 12);
+    let mut push = |candidate, bo_only, edge_clf, band_log2, stats_log2| {
+        out.push(Variant {
+            candidate,
+            bo_only,
+            edge_clf,
+            band_log2,
+            stats_log2,
+        });
+    };
     for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
         let edge = !fast && ccso_quant_step(scale, quant) != 0;
         let bo_only = !fast && (ext, quant) == (0, 0);
         for band_log2 in 0..4u8 {
             if bo_only {
-                out.push(Variant {
-                    candidate,
-                    bo_only: true,
-                    edge_clf: false,
-                    band_log2,
-                    stats_log2: 3,
-                });
+                push(candidate, true, false, band_log2, 3);
             }
-            out.push(Variant {
-                candidate,
-                bo_only: false,
-                edge_clf: false,
-                band_log2,
-                stats_log2: 3,
-            });
+            push(candidate, false, false, band_log2, 3);
             if edge {
-                out.push(Variant {
-                    candidate,
-                    bo_only: false,
-                    edge_clf: true,
-                    band_log2,
-                    stats_log2: 3,
-                });
+                push(candidate, false, true, band_log2, 3);
             }
         }
     }
@@ -539,13 +530,7 @@ fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Varian
         for (candidate, &(ext, _, quant)) in ladder.iter().enumerate() {
             if (ext, quant) == (0, 0) {
                 for band_log2 in 4..=bo_band_log2 {
-                    out.push(Variant {
-                        candidate,
-                        bo_only: true,
-                        edge_clf: false,
-                        band_log2,
-                        stats_log2: 6,
-                    });
+                    push(candidate, true, false, band_log2, 6);
                 }
             }
         }

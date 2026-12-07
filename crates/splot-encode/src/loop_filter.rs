@@ -527,47 +527,41 @@ pub(crate) fn finish_frame(
         });
     }
     let core = search.header(&params)?;
-    if fast_level >= 3 && !needs_tile_replay(&params) {
-        let recon = apply_loop_filters(seq, &core, &recorder, &recon, (&[], &[], None), &[])
-            .map_err(coding("loop filters"))?;
-        return Ok(FilteredFrame {
-            core,
-            filters: params,
-            tiles: bytes,
+    let (bytes, cdfs, recon, recorder, coded) = if fast_level >= 3 && !needs_tile_replay(&params) {
+        (bytes, cdfs, recon, recorder, FilterSyntax::default())
+    } else {
+        #[cfg(test)]
+        record_trial(search.trial_counts.as_ref(), |c| &c.tile_replays);
+        let writers = decisions
+            .into_iter()
+            .enumerate()
+            .map(|(tile, decisions)| {
+                let mut writer =
+                    KeyFrameTileWriter::with_start(seq, &core, refs, &pass.start, tile)?;
+                if let Some(ref actives) = pass.bru_tile_active {
+                    writer.set_bru_tile_active(actives.get(tile).copied());
+                }
+                writer.set_filter_syntax(syntax.clone());
+                Ok((writer, decisions))
+            })
+            .collect::<core::result::Result<Vec<_>, TileWriterError>>()
+            .map_err(coding("filter pass"))?;
+        let tiles = map_tiles(pool, writers, |(mut writer, decisions)| {
+            decisions
+                .replay(&mut writer)
+                .and_then(|()| CodedTile::finish(writer, FrameDecisions::default()))
+                .map_err(coding("filter pass"))
+        })?;
+        let MergedTiles {
+            bytes,
             cdfs,
             recon,
-            ccso_blocks: Vec::new(),
-        });
-    }
-    #[cfg(test)]
-    record_trial(search.trial_counts.as_ref(), |c| &c.tile_replays);
-    let writers = decisions
-        .into_iter()
-        .enumerate()
-        .map(|(tile, decisions)| {
-            let mut writer = KeyFrameTileWriter::with_start(seq, &core, refs, &pass.start, tile)?;
-            if let Some(ref actives) = pass.bru_tile_active {
-                writer.set_bru_tile_active(actives.get(tile).copied());
-            }
-            writer.set_filter_syntax(syntax.clone());
-            Ok((writer, decisions))
-        })
-        .collect::<core::result::Result<Vec<_>, TileWriterError>>()
-        .map_err(coding("filter pass"))?;
-    let tiles = map_tiles(pool, writers, |(mut writer, decisions)| {
-        decisions
-            .replay(&mut writer)
-            .and_then(|()| CodedTile::finish(writer, FrameDecisions::default()))
-            .map_err(coding("filter pass"))
-    })?;
-    let MergedTiles {
-        bytes,
-        cdfs,
-        recon,
-        recorder,
-        syntax: coded,
-        ..
-    } = MergedTiles::new(&core, tiles)?;
+            recorder,
+            syntax: coded,
+            ..
+        } = MergedTiles::new(&core, tiles)?;
+        (bytes, cdfs, recon, recorder, coded)
+    };
     let lr_on: Vec<(LrUnit, LrUnitType)> = coded.lr_on.into_iter().collect();
     let recon = apply_loop_filters(
         seq,
@@ -597,6 +591,7 @@ pub(crate) fn finish_frame(
 
 pub(super) use crate::error::coding;
 
+/// Search context for a frame's loop filters.
 struct Search<'a> {
     seq: &'a SequenceHeader,
     header: HeaderBuilder<'a>,
@@ -615,15 +610,6 @@ struct Search<'a> {
     is_non_ref: bool,
     #[cfg(test)]
     trial_counts: Option<std::sync::Arc<TrialCounts>>,
-}
-
-/// Candidate strengths, per-unit SSE table, chroma-tying mode, and set limit
-/// selected for a frame's CDEF search.
-struct CdefSearchPlan {
-    candidates: Vec<(u8, u8)>,
-    sse: Vec<Vec<(u64, u64)>>,
-    tie_chroma: bool,
-    max_sets: usize,
 }
 
 impl Search<'_> {
@@ -921,80 +907,36 @@ impl Search<'_> {
         })
     }
 
-    /// Evaluates the CDEF candidate list and SSE table according to
-    /// `self.fast_level`.
+    /// Selects up to `CDEF_REFINE_NEIGHBORS` closest unprobed pairs from
+    /// `cdef_pairs(count)` around the lowest-SSE coarse candidate.
     #[cold]
     #[inline(never)]
-    fn cdef_fast_candidates(
-        &self,
-        preset: &PresetParams,
-        deblocked: &DecodedFrame<u16>,
-        (count, on_skip, damping, has_chroma): (usize, bool, u8, bool),
-    ) -> Result<CdefSearchPlan> {
-        let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
-        let (mut candidates, tie_chroma, max_sets, do_refine) = match self.fast_level {
-            1 if count <= CDEF_COARSE.len() => (cdef_pairs(count), false, preset_max.min(4), false),
-            1 => (CDEF_COARSE.to_vec(), false, preset_max.min(4), true),
-            2 => (
-                if count < CDEF_COARSE.len() {
-                    cdef_pairs(count)
-                } else {
-                    CDEF_COARSE.to_vec()
-                },
-                true,
-                preset_max.min(2),
-                false,
-            ),
-            _ => (
-                vec![
-                    (0, 0),
-                    cdef_strength_for_qindex(self.qindex, self.recon.bit_depth()),
-                ],
-                true,
-                1,
-                false,
-            ),
-        };
-        let mut sse = self.cdef_candidate_sse(
-            candidates.clone(),
-            deblocked,
-            (on_skip, damping, has_chroma, true),
-        )?;
-        if do_refine {
-            let best_coarse = (0..candidates.len())
-                .min_by_key(|&i| sse[i].iter().map(|&(y, uv)| y + uv).sum::<u64>())
-                .unwrap_or(0);
-            let (best_pri, best_sec) = candidates[best_coarse];
-            let mut refine = Vec::with_capacity(CDEF_REFINE_NEIGHBORS);
-            for _ in 0..CDEF_REFINE_NEIGHBORS {
-                let next = cdef_pairs(count)
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, pair)| !candidates.contains(pair) && !refine.contains(pair))
-                    .min_by_key(|&(idx, (pri, sec))| {
-                        (pri.abs_diff(best_pri) + sec.abs_diff(best_sec), idx)
-                    })
-                    .map(|(_, pair)| pair);
-                if let Some(pair) = next {
-                    refine.push(pair);
-                }
-            }
-            if !refine.is_empty() {
-                let refine_sse = self.cdef_candidate_sse(
-                    refine.clone(),
-                    deblocked,
-                    (on_skip, damping, has_chroma, true),
-                )?;
-                candidates.extend(refine);
-                sse.extend(refine_sse);
+    fn cdef_refine_neighbors(
+        candidates: &[(u8, u8)],
+        sse: &[Vec<(u64, u64)>],
+        count: usize,
+    ) -> Vec<(u8, u8)> {
+        let best_coarse = (0..candidates.len())
+            .min_by_key(|&i| sse[i].iter().map(|&(y, uv)| y + uv).sum::<u64>())
+            .unwrap_or(0);
+        let (best_pri, best_sec) = candidates[best_coarse];
+        let pool = cdef_pairs(count);
+        let mut refine = Vec::with_capacity(CDEF_REFINE_NEIGHBORS);
+        for _ in 0..CDEF_REFINE_NEIGHBORS {
+            let next = pool
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, pair)| !candidates.contains(pair) && !refine.contains(pair))
+                .min_by_key(|&(idx, (pri, sec))| {
+                    (pri.abs_diff(best_pri) + sec.abs_diff(best_sec), idx)
+                })
+                .map(|(_, pair)| pair);
+            if let Some(pair) = next {
+                refine.push(pair);
             }
         }
-        Ok(CdefSearchPlan {
-            candidates,
-            sse,
-            tie_chroma,
-            max_sets,
-        })
+        refine
     }
 
     /// The CDEF strength sets and per-unit indices at `damping` that minimize
@@ -1016,27 +958,41 @@ impl Search<'_> {
         let units = rows * cols;
         let has_chroma = deblocked.plane(PlaneId::U).is_some();
         let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
-        let CdefSearchPlan {
-            candidates,
-            sse,
-            tie_chroma,
-            max_sets,
-        } = if self.fast_level == 0 {
-            let candidates = cdef_pairs(count);
-            let sse = self.cdef_candidate_sse(
-                candidates.clone(),
-                deblocked,
-                (on_skip, damping, has_chroma, false),
-            )?;
-            CdefSearchPlan {
-                candidates,
-                sse,
-                tie_chroma: false,
-                max_sets: MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths)),
-            }
-        } else {
-            self.cdef_fast_candidates(preset, deblocked, (count, on_skip, damping, has_chroma))?
+        let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
+        let (mut candidates, tie_chroma, max_sets, do_refine) = match self.fast_level {
+            0 => (cdef_pairs(count), false, preset_max, false),
+            1 if count <= CDEF_COARSE.len() => (cdef_pairs(count), false, preset_max.min(4), false),
+            1 => (CDEF_COARSE.to_vec(), false, preset_max.min(4), true),
+            2 if count < CDEF_COARSE.len() => (cdef_pairs(count), true, preset_max.min(2), false),
+            2 => (CDEF_COARSE.to_vec(), true, preset_max.min(2), false),
+            _ => (
+                vec![
+                    (0, 0),
+                    cdef_strength_for_qindex(self.qindex, self.recon.bit_depth()),
+                ],
+                true,
+                1,
+                false,
+            ),
         };
+        let reuse_zero = self.fast_level > 0;
+        let mut sse = self.cdef_candidate_sse(
+            candidates.clone(),
+            deblocked,
+            (on_skip, damping, has_chroma, reuse_zero),
+        )?;
+        if do_refine {
+            let refine = Self::cdef_refine_neighbors(&candidates, &sse, count);
+            if !refine.is_empty() {
+                let refine_sse = self.cdef_candidate_sse(
+                    refine.clone(),
+                    deblocked,
+                    (on_skip, damping, has_chroma, true),
+                )?;
+                candidates.extend(refine);
+                sse.extend(refine_sse);
+            }
+        }
         self.cancel.check()?;
         let pairs: Vec<(usize, usize)> = if tie_chroma {
             (0..candidates.len())
