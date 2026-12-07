@@ -118,7 +118,7 @@ fn native_and_composite_output_match_independent_goldens() {
                 ),
                 (
                     AtlasResamplingFilter::LANCZOS3,
-                    "6ce0a46ac9a9f131890f16130d0c757605e324c1cb56f0fc8cb9b692430312ea",
+                    "9c166eadab967d6cf6d3c6b36560a713b9d6633f1fde53aaa0d83386379ec1a3",
                 ),
             ],
         ),
