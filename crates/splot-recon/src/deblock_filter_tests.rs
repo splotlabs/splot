@@ -250,23 +250,20 @@ fn rejects_invalid_width_and_short_line() {
     let mut line = [0u8; 8];
     assert!(matches!(
         deblock_sample_filter(&mut line, &params(4, 0, 0, 2, 19, 51, 51, false, false)),
-        Err(ReconError::DeblockFilterInvalidWidth {
-            max_width_neg: 0,
-            max_width_pos: 2
-        })
+        Err(ReconError::InvalidParameter { .. })
     ));
     assert!(matches!(
         deblock_sample_filter(&mut line, &params(4, 0, 2, 9, 19, 51, 51, false, false)),
-        Err(ReconError::DeblockFilterInvalidWidth { .. })
+        Err(ReconError::InvalidParameter { .. })
     ));
     assert!(matches!(
         deblock_sample_filter(&mut line, &params(1, 0, 2, 2, 19, 51, 51, false, false)),
-        Err(ReconError::DeblockFilterLineTooShort { .. })
+        Err(ReconError::InvalidBounds { .. })
     ));
     let mut short = [0u8; 5];
     assert!(matches!(
         deblock_sample_filter(&mut short, &params(4, 0, 2, 2, 19, 51, 51, false, false)),
-        Err(ReconError::DeblockFilterLineTooShort { .. })
+        Err(ReconError::InvalidBounds { .. })
     ));
 }
 
@@ -479,12 +476,12 @@ fn filter_choice_invalid_width_and_short_line_error() {
     let line = [128u16; 17];
     assert!(matches!(
         deblock_filter_choice(&line, &line, &choice(8, 50, 500, 8, 9)),
-        Err(ReconError::DeblockFilterInvalidWidth { .. })
+        Err(ReconError::InvalidParameter { .. })
     ));
     let short = [128u16; 10];
     assert!(matches!(
         deblock_filter_choice(&short, &short, &choice(8, 50, 500, 8, 8)),
-        Err(ReconError::DeblockFilterLineTooShort { .. })
+        Err(ReconError::InvalidBounds { .. })
     ));
 }
 

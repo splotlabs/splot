@@ -10,9 +10,8 @@ use core::mem;
 
 use libfuzzer_sys::fuzz_target;
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FrameMut, FramePlanes, FrameRef, OutputIndex,
-    PixelFormat, Plane, PlaneId, PlaneMut, PlaneRect, PlaneRef, PlaneSize, ReconError, ReconSample,
-    SharedFrame,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, FrameRef, OutputIndex, PixelFormat,
+    Plane, PlaneId, PlaneMut, PlaneRect, PlaneRef, PlaneSize, ReconError, ReconSample, SharedFrame,
 };
 
 const MAX_LUMA_WIDTH: usize = 16;
@@ -198,26 +197,17 @@ fn exercise_mutable_views<T: ReconSample>() {
     let Some(mut samples) = samples_from_u16::<T>(&[0; 16]) else {
         return;
     };
-    let y = PlaneMut::new(&mut samples, 4, rect(0, 0, 4, 4))
+    let mut y = PlaneMut::new(&mut samples, 4, rect(0, 0, 4, 4))
         .unwrap_or_else(|err| panic!("fixed mutable-view plane should be valid: {err:?}"));
-    let mut frame = FrameMut::new(info, y, None, None)
-        .unwrap_or_else(|err| panic!("fixed mutable frame should be valid: {err:?}"));
-    assert_eq!(frame.info(), info);
-    assert!(frame.u().is_none());
-    assert!(frame.v().is_none());
-    assert_eq!(frame.y().visible_size(), size(4, 4));
-    assert_eq!(
-        frame.plane(PlaneId::Y).map(PlaneMut::visible_size),
-        Some(size(4, 4))
-    );
-    assert!(frame.plane_mut(PlaneId::U).is_none());
+    assert_eq!(y.visible_size(), size(4, 4));
     let mut rows_seen = 0;
-    for row in frame.y_mut().visible_rows_mut() {
+    for row in y.visible_rows_mut() {
         assert_eq!(row.len(), 4);
         rows_seen += 1;
     }
     assert_eq!(rows_seen, 4);
-    let frame_ref = frame.as_frame_ref();
+    let frame_ref = FrameRef::new(info, y.as_plane_ref(), None, None)
+        .unwrap_or_else(|err| panic!("fixed frame ref should be valid: {err:?}"));
     assert_eq!(frame_ref.info(), info);
     assert_eq!(frame_ref.y().visible_size(), size(4, 4));
     assert!(frame_ref.u().is_none());

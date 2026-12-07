@@ -24,7 +24,7 @@
 //! x86_64 and the portable ones elsewhere; blocks no kernel takes decline
 //! to the portable kernels.
 
-use super::ReferencePlaneView;
+use crate::PlaneSlice;
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
 use crate::format::ReconSample;
@@ -345,7 +345,7 @@ fn staged(
 /// does not cover it.
 pub(super) fn compound_windows(
     backend: SimdBackend,
-    views: [&ReferencePlaneView<'_, u8>; 2],
+    views: [&PlaneSlice<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
@@ -394,7 +394,7 @@ pub(super) fn program(
     )
 )]
 mod generic {
-    use super::super::ReferencePlaneView;
+    use crate::PlaneSlice;
     use super::super::block::{self, Block, Sink, Window};
     use super::super::cell::{self, Cell, Plane, Written};
     use splot_core::simd::SimdBackend;
@@ -454,7 +454,7 @@ mod generic {
 
     pub(super) fn compound_windows(
         backend: SimdBackend,
-        views: [&ReferencePlaneView<'_, u8>; 2],
+        views: [&PlaneSlice<'_, u8>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         forward: i32,

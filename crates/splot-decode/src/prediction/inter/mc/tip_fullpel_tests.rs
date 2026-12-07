@@ -485,7 +485,7 @@ fn refinemv_centre_predictions_match_the_whole_prediction() {
 fn search_window_matches_the_general_bilinear_prediction() {
     fn check<T: ReconSample>(samples: &[T], bit_depth: BitDepth, size: usize) {
         let (width, height) = (40, 36);
-        let view = ReferencePlaneView::new(samples, width, height).expect("view");
+        let view = PlaneSlice::from_contiguous(samples, width, height).expect("view");
         let inner = size as i32 - 1;
         let params = |x0: i32, y0: i32, h: i32, v: i32| SubpelPredictParams {
             interp: InterpolationFilter::Bilinear,
@@ -553,7 +553,7 @@ fn unclamped_8x8_matches_the_general_bilinear_prediction() {
     let samples: Vec<u16> = (0..width * height)
         .map(|index| ((index * 7919 + index / width * 104_729) % 1024) as u16)
         .collect();
-    let view = ReferencePlaneView::new(&samples, width, height).expect("view");
+    let view = PlaneSlice::from_contiguous(&samples, width, height).expect("view");
     let params = |x0: i32, y0: i32, h: i32, v: i32| SubpelPredictParams {
         interp: InterpolationFilter::Bilinear,
         w: 8,
@@ -611,7 +611,7 @@ fn kernel_timing_bilinear() {
         let samples: Vec<_> = (0..40 * 36)
             .map(|i| T::try_from_u16(((i * 7919) as u16) & bit_depth.max_sample()).unwrap())
             .collect();
-        let view = ReferencePlaneView::new(&samples, 40, 36).unwrap();
+        let view = PlaneSlice::from_contiguous(&samples, 40, 36).unwrap();
         for size in [8, 16, 24] {
             let params = SubpelPredictParams {
                 interp: InterpolationFilter::Bilinear,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::{FrameSize, InterControl, ReferenceHeaderState};
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSize, ReferencePlaneView, SubpelPredictParams,
+    BitDepth, InterpolationFilter, PlaneSize, PlaneSlice, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
 };
 
@@ -288,7 +288,7 @@ fn resample_step(
         source: Box::new(source),
     };
     let reference =
-        ReferencePlaneView::new(samples, from.width(), from.height()).map_err(failed)?;
+        PlaneSlice::from_contiguous(samples, from.width(), from.height()).map_err(failed)?;
     let axis = |from: usize, to: usize| {
         let step = scale_step(from, to);
         (step, (step - ONE) / 2)

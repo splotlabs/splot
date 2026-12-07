@@ -6,8 +6,8 @@
 //! Feature tracking: `DECODE-GENERAL-INTRA-FRAME-FRONTIER`.
 
 use crate::intra_dc_math::{
-    IntraEdgeError, IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples,
-    validate_output_shape, validate_sample_type,
+    IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples, validate_output_shape,
+    validate_sample_type,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u8x32, u16x8, u16x16, u32x8,
@@ -19,47 +19,6 @@ use splot_core::simd::SimdBackend;
 const DIP_FEATURE_COUNT: usize = 11;
 const DIP_GRID_SIDE: usize = 8;
 const DIP_MODE_COUNT: usize = 6;
-
-/// Edge identifier for DIP intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraDipEdge {
-    /// Left edge samples, including the bottom-left DIP extension.
-    Left,
-    /// Above edge samples, including the top-right DIP extension.
-    Above,
-    /// Top-left corner sample `AboveRow[-1]`.
-    TopLeft,
-}
-
-impl IntraDipEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-            Self::TopLeft => "top-left",
-        }
-    }
-}
-
-impl IntraEdgeError for IntraDipEdge {
-    fn length_mismatch(self, expected: usize, actual: usize) -> ReconError {
-        ReconError::IntraDipEdgeLengthMismatch {
-            edge: self,
-            expected,
-            actual,
-        }
-    }
-
-    fn sample_out_of_range(self, sample_index: usize, value: u16, max: u16) -> ReconError {
-        ReconError::IntraDipSampleOutOfRange {
-            edge: self,
-            sample_index,
-            value,
-            max,
-        }
-    }
-}
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.3 DIP prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,10 +74,7 @@ fn prepare_dip_inputs<T: ReconSample>(
 ) -> Result<PreparedDipInputs> {
     validate_sample_type::<T>(bit_depth)?;
     let Some(rows) = DIP_ROW_WEIGHTS[usize::from(dip_transpose)].get(dip_mode) else {
-        return Err(ReconError::UnsupportedIntraDipMode {
-            mode: dip_mode,
-            max: DIP_MODE_COUNT - 1,
-        });
+        return Err(ReconError::InvalidParameter { context: "UnsupportedIntraDipMode" });
     };
     validate_dip_edges(bit_depth, size, edges)?;
     validate_output_shape(
@@ -250,24 +206,9 @@ fn validate_dip_edges<T: ReconSample>(
     edges: IntraDipEdges<'_, T>,
 ) -> Result<()> {
     let extended = |edge: &[T], len: usize| edge.len().clamp(len, len + (len >> 2));
-    validate_intra_edge_samples(
-        IntraDipEdge::Left,
-        edges.left,
-        extended(edges.left, size.height()),
-        bit_depth,
-    )?;
-    validate_intra_edge_samples(
-        IntraDipEdge::Above,
-        edges.above,
-        extended(edges.above, size.width()),
-        bit_depth,
-    )?;
-    validate_intra_edge_samples(
-        IntraDipEdge::TopLeft,
-        core::slice::from_ref(&edges.top_left),
-        1,
-        bit_depth,
-    )
+    validate_intra_edge_samples(edges.left, extended(edges.left, size.height()), bit_depth)?;
+    validate_intra_edge_samples(edges.above, extended(edges.above, size.width()), bit_depth)?;
+    validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)
 }
 
 fn dip_features<T: ReconSample>(
@@ -721,10 +662,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            ReconError::UnsupportedIntraDipMode {
-                mode: DIP_MODE_COUNT,
-                max: DIP_MODE_COUNT - 1,
-            }
+            ReconError::InvalidParameter { context: "UnsupportedIntraDipMode" }
         );
     }
 
@@ -740,14 +678,7 @@ mod tests {
             8,
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ReconError::IntraDipEdgeLengthMismatch {
-                edge: IntraDipEdge::Left,
-                expected: 8,
-                actual: 7,
-            }
-        );
+        assert!(matches!(err, ReconError::BufferLengthMismatch { .. }));
     }
 
     #[test]

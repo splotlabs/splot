@@ -21,7 +21,7 @@
 use splot_core::write::BitWriter;
 use splot_core::write::global_motion::write_global_param;
 use splot_recon::{
-    BitDepth, InterpolationFilter, ReferencePlaneView, SubpelPredictParams, WarpPredictBlockParams,
+    BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, WarpPredictBlockParams,
     subpel_predict_block_into_with, warp_predict_block_into_with, warp_shear_is_valid,
 };
 
@@ -191,7 +191,7 @@ fn block_sad(
     (mx, my): (i32, i32),
     predicted: &mut [u16],
 ) -> Option<u64> {
-    let view = ReferencePlaneView::new(frames.reference, frames.width, frames.height).ok()?;
+    let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
         w: side,
@@ -225,7 +225,7 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
         return None;
     }
     let backend = crate::simd_backend()?;
-    let view = ReferencePlaneView::new(frames.reference, frames.width, frames.height).ok()?;
+    let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let max = i32::from(frames.bit_depth.max_sample());
     let mut predicted = [0; 64];
     let mut sad = 0;

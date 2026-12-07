@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use crate::intra_dc_math::validate_sample_type;
 use crate::{
-    DecodedFrame, DecodedFrameInfo, FrameMut, FramePlaneSamples, FramePlanes, FrameRef,
-    IntraRectBlockSize, PixelFormat, Plane, PlaneId, PlaneMut, PlaneRect, PlaneRef, PlaneSize,
+    DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, FrameRef, IntraRectBlockSize,
+    PixelFormat, Plane, PlaneId, PlaneMut, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice,
     ReconError, ReconSample, Result,
 };
 use splot_core::simd::SimdBackend;
@@ -32,12 +32,12 @@ mod workspace_intra_dc;
 #[path = "workspace_rows.rs"]
 mod workspace_rows;
 use crate::plane_buf::PlaneSamples;
-pub use owned_rect::{OwnedFrameRect, OwnedFrameRectRows};
+pub use owned_rect::OwnedFrameRect;
 pub use workspace_edges::CurrentFrameIntraEdges;
 pub use workspace_interintra::{
     InterIntraMode, wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
 };
-pub use workspace_rows::{CurrentFrameRectRowsMut, IntraBlockFrame, WorkspaceRectRows};
+pub use workspace_rows::IntraBlockFrame;
 
 #[inline]
 fn copy_u16_narrow_simd<S: fearless_simd::Simd>(simd: S, target: &mut [u8], samples: &[u16]) {
@@ -98,8 +98,8 @@ macro_rules! contiguous_rect_writer {
 /// partitioning above this type.
 ///
 /// Does not implement `Clone`: it owns the current-frame plane buffers. Borrow it
-/// as a [`FrameRef`]/[`FrameMut`] with [`CurrentFrameWorkspace::as_frame_ref`]/
-/// [`CurrentFrameWorkspace::as_frame_mut`] instead (see
+/// as a [`FrameRef`] with [`CurrentFrameWorkspace::as_frame_ref`] or
+/// [`CurrentFrameWorkspace::planes_mut`] instead (see
 /// [`docs/ARCHITECTURE.md`](../../../docs/ARCHITECTURE.md)).
 #[derive(Debug)]
 pub struct CurrentFrameWorkspace<T: ReconSample> {
@@ -160,9 +160,8 @@ impl<T: ReconSample> IntraPredictionScratch<T> {
         sample_count: usize,
     ) -> Result<Vec<T>> {
         if sample_count > MAX_INTRA_PREDICTION_SAMPLES {
-            return Err(ReconError::WorkspaceIntraPredictionScratchTooLarge {
-                sample_count,
-                max_sample_count: MAX_INTRA_PREDICTION_SAMPLES,
+            return Err(ReconError::InvalidBounds {
+                context: "intra prediction scratch exceeds max block",
             });
         }
         let mut buffer = mem::take(self.buffer_mut(slot));
@@ -229,7 +228,7 @@ impl<T: ReconSample> CurrentFramePlaneRect<'_, T> {
             })
     }
 
-    fn rect_rows(&self, rect: PlaneRect) -> Result<WorkspaceRectRows<'_, T>> {
+    fn rect_rows(&self, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         ensure_rect_in_storage(self.plane, self.storage_size, rect)?;
         self.ensure_rect(rect)?;
         let local = PlaneRect::new(
@@ -238,9 +237,10 @@ impl<T: ReconSample> CurrentFramePlaneRect<'_, T> {
             rect.width(),
             rect.height(),
         )?;
-        Ok(WorkspaceRectRows::Strided(
-            PlaneRef::from_parts(self.samples, self.stride(), local).visible_rows(),
-        ))
+        Ok(
+            PlaneSlice::from_parts(self.samples, self.stride(), self.storage_size, local)
+                .visible_rows(),
+        )
     }
 
     fn write_rect_with(
@@ -300,14 +300,12 @@ fn contiguous_span<T>(
     Ok((target, stride))
 }
 
-fn ensure_surface_rect(plane: PlaneId, band: PlaneRect, rect: PlaneRect) -> Result<()> {
+fn ensure_surface_rect(_plane: PlaneId, band: PlaneRect, rect: PlaneRect) -> Result<()> {
     if rect_is_within(rect, band) {
         Ok(())
     } else {
-        Err(ReconError::WorkspaceRowBandRectOutOfBounds {
-            plane,
-            band: band.into(),
-            rect: rect.into(),
+        Err(ReconError::InvalidBounds {
+            context: "workspace row band rectangle",
         })
     }
 }
@@ -400,7 +398,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     /// Returns the complete frame-plane storage size.
     ///
     /// # Errors
-    /// Returns [`ReconError::MissingWorkspacePlane`] for absent chroma planes.
+    /// Returns [`ReconError::MissingChromaPlane`] for absent chroma planes.
     pub fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> {
         match self {
             Self::Frame(workspace) => Ok(workspace.plane(plane)?.storage_size()),
@@ -414,7 +412,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     /// # Errors
     /// Returns [`ReconError`] when the plane is absent, the rectangle exceeds
     /// frame storage, or a row target would read outside its exclusive band.
-    pub fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<WorkspaceRectRows<'_, T>> {
+    pub fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         match self {
             Self::Frame(workspace) => workspace.rect_rows(plane, rect),
             Self::Rect(surface) => surface.plane(plane)?.rect_rows(rect),
@@ -498,16 +496,14 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         let rect = clamp_rect_to_storage(plane, storage, rect)?;
         self.rect_rows(plane, rect)?;
         if row_stride_samples < rect.width() {
-            return Err(ReconError::WorkspaceWriteStrideTooSmall {
-                plane,
+            return Err(ReconError::StrideTooSmall {
                 stride_samples: row_stride_samples,
-                width: rect.width(),
+                storage_width: rect.width(),
             });
         }
         let expected = required_row_strided_samples(rect, row_stride_samples)?;
         if samples.len() < expected {
-            return Err(ReconError::WorkspaceWriteLengthMismatch {
-                plane,
+            return Err(ReconError::BufferLengthMismatch {
                 expected,
                 actual: samples.len(),
             });
@@ -772,8 +768,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         let adjusted_height = size.height() >> height_shift;
         let expected = adjusted_width * adjusted_height;
         if residual.len() != expected {
-            return Err(ReconError::WorkspaceWriteLengthMismatch {
-                plane,
+            return Err(ReconError::BufferLengthMismatch {
                 expected,
                 actual: residual.len(),
             });
@@ -1036,7 +1031,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Returns an immutable workspace plane by identifier.
     ///
     /// # Errors
-    /// Returns [`ReconError::MissingWorkspacePlane`] for absent chroma planes in
+    /// Returns [`ReconError::MissingChromaPlane { .. }`] for absent chroma planes in
     /// monochrome workspaces.
     #[inline]
     pub fn plane(&self, plane: PlaneId) -> Result<&CurrentFramePlane<T>> {
@@ -1058,22 +1053,18 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         Ok(FrameRef::from_parts(self.info, y, u, v))
     }
 
-    /// Borrows the workspace as an exclusive [`FrameMut`] without copying.
-    ///
-    /// The Y/U/V planes are distinct fields, so the three exclusive plane views
-    /// borrow disjoint storage and may be written independently.
+    /// Borrows all present planes mutably as disjoint [`PlaneMut`] views without copying.
     ///
     /// # Errors
-    /// Returns [`ReconError`] for a band workspace, which does not store the
-    /// whole frame.
-    pub fn as_frame_mut(&mut self) -> Result<FrameMut<'_, T>> {
+    /// Returns [`ReconError`] for a band workspace, which does not store the whole frame.
+    pub fn planes_mut(&mut self) -> Result<[Option<PlaneMut<'_, T>>; 3]> {
         let (y, u, v) = map_planes(
             &mut self.y,
             self.u.as_mut(),
             self.v.as_mut(),
             CurrentFramePlane::as_plane_mut,
         )?;
-        Ok(FrameMut::from_parts(self.info, y, u, v))
+        Ok([Some(y), u, v])
     }
 
     /// Hands this workspace's sample buffers to the next frame that needs them.
@@ -1089,7 +1080,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Returns all backing samples for `plane`, including padding if present.
     ///
     /// # Errors
-    /// Returns [`ReconError::MissingWorkspacePlane`] for absent chroma planes in
+    /// Returns [`ReconError::MissingChromaPlane { .. }`] for absent chroma planes in
     /// monochrome workspaces.
     pub fn samples(&self, plane: PlaneId) -> Result<&[T]> {
         let plane = self.plane(plane)?;
@@ -1119,7 +1110,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// # Errors
     /// Returns [`ReconError`] when the plane is absent or `rect` falls outside
     /// the plane storage.
-    pub fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<WorkspaceRectRows<'_, T>> {
+    pub fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         self.plane(plane)?.rect_rows(rect)
     }
 
@@ -1225,10 +1216,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         plane_mut.ensure_rect(source)?;
         plane_mut.ensure_rect(target)?;
         if source.size() != target.size() {
-            return Err(ReconError::WorkspaceCopyShapeMismatch {
-                plane,
-                source_rect: source.size().into(),
-                target_rect: target.size().into(),
+            return Err(ReconError::InvalidBounds {
+                context: "workspace copy source and target shape mismatch",
             });
         }
 
@@ -1541,16 +1530,17 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         Ok(self.samples[index])
     }
 
-    /// Borrows this plane's storage as an immutable [`PlaneRef`] without copying.
+    /// Borrows this plane's storage as an immutable [`PlaneSlice`] without copying.
     ///
     /// # Errors
     /// Returns [`ReconError::WorkspaceRectOutOfBounds`] for a band, which does
     /// not store the whole plane.
-    pub fn as_plane_ref(&self) -> Result<PlaneRef<'_, T>> {
+    pub fn as_plane_ref(&self) -> Result<PlaneSlice<'_, T>> {
         self.ensure_whole_plane()?;
-        Ok(PlaneRef::from_parts(
+        Ok(PlaneSlice::from_parts(
             &self.samples,
             self.stride_samples(),
+            self.storage_size,
             self.visible_rect,
         ))
     }
@@ -1566,6 +1556,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         Ok(PlaneMut::from_parts(
             &mut self.samples,
             stride_samples,
+            self.storage_size,
             self.visible_rect,
         ))
     }
@@ -1587,7 +1578,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     /// # Errors
     /// Returns [`ReconError::WorkspaceRectOutOfBounds`] when `rect` falls
     /// outside the plane storage.
-    pub fn rect_rows(&self, rect: PlaneRect) -> Result<WorkspaceRectRows<'_, T>> {
+    pub fn rect_rows(&self, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         self.ensure_rect(rect)?;
         let local = PlaneRect::new(
             rect.x(),
@@ -1595,9 +1586,10 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             rect.width(),
             rect.height(),
         )?;
-        Ok(WorkspaceRectRows::Strided(
-            PlaneRef::from_parts(&self.samples, self.stride_samples(), local).visible_rows(),
-        ))
+        Ok(
+            PlaneSlice::from_parts(&self.samples, self.stride_samples(), self.storage_size, local)
+                .visible_rows(),
+        )
     }
 
     fn fill_rect(&mut self, rect: PlaneRect, sample: T) -> Result<()> {
@@ -1776,15 +1768,14 @@ fn chroma_plane_geometry(
 /// Validates a caller-supplied per-sample buffer against a block's rectangular
 /// sample count, then resolves the target rectangle.
 fn checked_sample_block_rect(
-    plane: PlaneId,
+    _plane: PlaneId,
     x: usize,
     y: usize,
     size: IntraRectBlockSize,
     actual: usize,
 ) -> Result<PlaneRect> {
     if actual != size.sample_count() {
-        return Err(ReconError::WorkspaceWriteLengthMismatch {
-            plane,
+        return Err(ReconError::BufferLengthMismatch {
             expected: size.sample_count(),
             actual,
         });
@@ -1815,7 +1806,7 @@ fn select_plane<'a, P>(
 ) -> Result<&'a P> {
     plane
         .select(y, u, v)
-        .ok_or(ReconError::MissingWorkspacePlane { plane })
+        .ok_or(ReconError::MissingChromaPlane { plane })
 }
 
 #[inline]
@@ -1827,7 +1818,7 @@ fn select_plane_mut<'a, P>(
 ) -> Result<&'a mut P> {
     plane
         .select(y, u, v)
-        .ok_or(ReconError::MissingWorkspacePlane { plane })
+        .ok_or(ReconError::MissingChromaPlane { plane })
 }
 
 #[inline]
@@ -2010,16 +2001,14 @@ fn validate_write_source_with<T: ReconSample>(
     max_sample: u16,
 ) -> Result<()> {
     if row_stride_samples < rect.width() {
-        return Err(ReconError::WorkspaceWriteStrideTooSmall {
-            plane,
+        return Err(ReconError::StrideTooSmall {
             stride_samples: row_stride_samples,
-            width: rect.width(),
+            storage_width: rect.width(),
         });
     }
     let expected = required_row_strided_samples(rect, row_stride_samples)?;
     if samples.len() < expected {
-        return Err(ReconError::WorkspaceWriteLengthMismatch {
-            plane,
+        return Err(ReconError::BufferLengthMismatch {
             expected,
             actual: samples.len(),
         });
@@ -2054,8 +2043,6 @@ fn validate_write_source_with<T: ReconSample>(
 }
 
 pub(crate) use crate::sample_range::samples_exceed;
-#[cfg(test)]
-pub(crate) use crate::sample_range::u16_samples_exceed;
 
 fn required_row_strided_samples(rect: PlaneRect, row_stride_samples: usize) -> Result<usize> {
     let row_offset = rect

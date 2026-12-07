@@ -193,7 +193,7 @@ fn full_pel_zero_fraction_is_exact_copy() {
     let ref_w = 16usize;
     let ref_h = 16usize;
     let samples: Vec<u16> = (0..(ref_w * ref_h) as u16).collect();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     let w = 8usize;
     let h = 8usize;
@@ -221,7 +221,7 @@ fn full_pel_into_clamps_vector_chunks_and_tail() {
     let ref_w = 16usize;
     let ref_h = 8usize;
     let samples = vec![1200u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = SubpelPredictParams {
         bit_depth: BitDepth::Ten,
         ..full_pel_params(
@@ -247,7 +247,7 @@ fn full_pel_flat_reference_returns_flat() {
     let ref_w = 12usize;
     let ref_h = 12usize;
     let samples = vec![100u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTapSharp,
@@ -280,7 +280,7 @@ fn half_pel_horizontal_worked_example() {
             samples[r * ref_w + c] = (10 * (c as u16 + 1)).min(255);
         }
     }
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTapSharp,
@@ -319,7 +319,7 @@ fn half_pel_vertical_with_horizontal_zero_phase_matches_reference() {
     let samples: Vec<u16> = (0..ref_w * ref_h)
         .map(|index| ((index * 17 + 23) % 256) as u16)
         .collect();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTapSharp,
         w: 8,
@@ -346,7 +346,7 @@ fn reference_border_extension_clips() {
     let ref_w = 8usize;
     let ref_h = 8usize;
     let samples: Vec<u16> = (0..(ref_w * ref_h) as u16).map(|v| v + 1).collect();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
@@ -374,7 +374,7 @@ fn bilinear_fixed_window_clips_physical_plane_borders() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 37 + index / ref_w * 19) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     for (h_phase, v_phase) in [(8, 0), (0, 8), (8, 8), (3, 13), (15, 1)] {
         for (x0, y0) in [
@@ -436,7 +436,7 @@ fn matches_independent_reference_over_many_cases() {
         let samples: Vec<u16> = (0..(ref_w * ref_h))
             .map(|_| (next() % 256) as u16)
             .collect();
-        let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
         let w = dims[(next() % dims.len() as u32) as usize];
         let h = dims[(next() % dims.len() as u32) as usize];
@@ -496,7 +496,7 @@ fn edge_positions_match_independent_reference() {
         let samples: Vec<u16> = (0..(ref_w * ref_h))
             .map(|_| (next() % 256) as u16)
             .collect();
-        let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
         let w = dims[(next() % dims.len() as u32) as usize];
         let h = dims[(next() % dims.len() as u32) as usize];
@@ -558,7 +558,7 @@ fn extreme_ten_bit_contrast_matches_independent_reference() {
                 .collect::<Vec<u16>>(),
         ),
     ] {
-        let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
         for phase_x in 0..16i32 {
             for phase_y in 0..16i32 {
                 let params = SubpelPredictParams {
@@ -652,10 +652,10 @@ fn scaled_steps_match_independent_reference() {
             bit_depth,
         };
         let out = if bit_depth == BitDepth::Eight {
-            let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+            let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
             subpel_predict_block(&view, &params).unwrap()
         } else {
-            let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+            let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
             subpel_predict_block(&view, &params).unwrap()
         };
         let want = reference_subpel(&samples, ref_w, ref_h, &params);
@@ -680,7 +680,7 @@ fn zero_phase_copy_matches_independent_reference() {
     let samples: Vec<u16> = (0..(ref_w * ref_h))
         .map(|_| (next() % 1024) as u16)
         .collect();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     for (base_x, base_y, w, h) in [
         (-5i32, -5i32, 8usize, 8usize),
@@ -729,8 +729,8 @@ fn strided_view_matches_contiguous_view() {
         strided[row * stride..row * stride + ref_w]
             .copy_from_slice(&contiguous[row * ref_w..(row + 1) * ref_w]);
     }
-    let flat = ReferencePlaneView::new(&contiguous, ref_w, ref_h).unwrap();
-    let view = ReferencePlaneView::from_strided(&strided, stride, ref_w, ref_h).unwrap();
+    let flat = PlaneSlice::from_contiguous(&contiguous, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_strided(&strided, stride, ref_w, ref_h).unwrap();
 
     for (base_x, base_y, phase) in [(-4i32, -4i32, 5i32), (3, 2, 0), (10, 6, 9), (14, 10, 15)] {
         let params = SubpelPredictParams {
@@ -758,7 +758,7 @@ fn strided_view_matches_contiguous_view() {
 #[test]
 fn published_view_clamps_reads_to_the_available_prefix() {
     let samples = [1u16, 2, 3, 4, 5, 6];
-    let view = ReferencePlaneView::from_published_strided(&samples, 3, 3, 4, 2).unwrap();
+    let view = PlaneSlice::from_published_strided(&samples, 3, 3, 4, 2).unwrap();
 
     assert_eq!(view.sample(3, 2), 6);
     assert_eq!(view.row(3), &[4, 5, 6]);
@@ -767,7 +767,7 @@ fn published_view_clamps_reads_to_the_available_prefix() {
 #[test]
 fn published_view_fast_path_stays_within_the_available_prefix() {
     let samples = vec![511u16; 16 * 2];
-    let view = ReferencePlaneView::from_published_strided(&samples, 16, 16, 16, 2).unwrap();
+    let view = PlaneSlice::from_published_strided(&samples, 16, 16, 16, 2).unwrap();
     let params = SubpelPredictParams {
         interp: InterpolationFilter::Bilinear,
         w: 16,
@@ -795,7 +795,7 @@ fn published_view_fast_path_stays_within_the_available_prefix() {
 fn published_view_zero_phase_copy_stays_within_the_available_prefix() {
     let mut samples = vec![1u16; 16 * 2];
     samples[16..].fill(2);
-    let view = ReferencePlaneView::from_published_strided(&samples, 16, 16, 16, 2).unwrap();
+    let view = PlaneSlice::from_published_strided(&samples, 16, 16, 16, 2).unwrap();
     let params = full_pel_params(InterpolationFilter::Bilinear, 8, 4, 0, 8, 16, 16);
 
     assert_eq!(
@@ -809,7 +809,7 @@ fn ten_bit_clip_uses_full_range() {
     let ref_w = 12usize;
     let ref_h = 12usize;
     let samples = vec![1200u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = SubpelPredictParams {
         bit_depth: BitDepth::Ten,
         start_x: (3 << SCALE_SUBPEL_BITS) + (8 << 6),
@@ -840,7 +840,7 @@ fn bilinear_2d_into_matches_reference_for_direct_and_clipped_blocks() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 73 + index / ref_w * 211) % 1200) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
 
     for (base_x, base_y, w, h, phase_x, phase_y) in [
         (3, 2, 6, 5, 1, 15),
@@ -877,7 +877,7 @@ fn single_prediction_strided_matches_contiguous_and_preserves_padding() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 73 + 19) & 1023) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let base = full_pel_params(
         InterpolationFilter::EightTap,
         8,
@@ -938,7 +938,7 @@ fn single_prediction_u8_matches_packed_u16_across_filters_phases_shapes_and_edge
         .iter()
         .map(|&sample| u16::from(sample))
         .collect::<Vec<_>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let filters = [
         InterpolationFilter::EightTap,
         InterpolationFilter::EightTapSmooth,
@@ -1057,7 +1057,7 @@ fn single_prediction_u8_matches_packed_u16_across_filters_phases_shapes_and_edge
 #[test]
 fn single_prediction_u8_rejects_destination_geometry_before_mutation() {
     let samples = vec![91u8; 32 * 32];
-    let view = ReferencePlaneView::new(&samples, 32, 32).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 32, 32).unwrap();
     let valid = full_pel_params(InterpolationFilter::EightTap, 17, 3, 2, 2, 32, 32);
     let sentinel = 0xa5;
 
@@ -1099,7 +1099,7 @@ fn single_prediction_into_rejects_short_output_without_writes() {
     let ref_w = 8usize;
     let ref_h = 8usize;
     let samples = vec![80u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = SubpelPredictParams {
         interp: InterpolationFilter::Bilinear,
         start_x: (2 << SCALE_SUBPEL_BITS) + (3 << 6),
@@ -1132,7 +1132,7 @@ fn compound_intermediate_keeps_unclipped_prescaled_predictor() {
     let ref_w = 8usize;
     let ref_h = 8usize;
     let samples = vec![255u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = full_pel_params(
         InterpolationFilter::EightTap,
         4,
@@ -1165,7 +1165,7 @@ fn compound_intermediate_into_matches_owned_copy_and_filtered() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 13 + 7) % 256) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let copy = full_pel_params(
         InterpolationFilter::EightTap,
         4,
@@ -1229,7 +1229,7 @@ fn compound_average_into_matches_materialized_second_predictor() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 73 + (index / ref_w) * 29) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let base = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
         w: 7,
@@ -1313,7 +1313,7 @@ fn clipped_one_axis_compound_average_preserves_column_order() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 73 + (index / ref_w) * 29) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let horizontal = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
         w: 16,
@@ -1365,7 +1365,7 @@ fn compound_average_u8_output_matches_u16_output() {
     let samples: Vec<u8> = (0..ref_w * ref_h)
         .map(|index| ((index * 37 + index / ref_w * 11) % 256) as u8)
         .collect();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
         w: 12,
@@ -1443,7 +1443,7 @@ fn compound_average_sink_matches_scalar_oracle_across_shapes_and_clamps() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 73 + index / ref_w * 29) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let pred0_pattern = |w: usize, h: usize| {
         (0..w * h)
             .map(|index| ((index * 97) % 4001) as i32 * 48 - 96_000)
@@ -1560,8 +1560,8 @@ fn fullpel_compound_average_matches_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     for (w, cwp_weight, last_y) in [
         (7, 8, 19),
         (7, 12, 19),
@@ -1625,8 +1625,8 @@ fn fullpel_compound_average_matches_materialized_predictors() {
 fn fullpel_average_of_samples_past_the_bit_depth_stays_clipped() {
     let left = [40_000u16; 9];
     let right = [50_001u16; 9];
-    let view0 = ReferencePlaneView::new(&left, 9, 1).unwrap();
-    let view1 = ReferencePlaneView::new(&right, 9, 1).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&left, 9, 1).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&right, 9, 1).unwrap();
     let params = SubpelPredictParams {
         bit_depth: BitDepth::Ten,
         ..full_pel_params(InterpolationFilter::EightTapSharp, 9, 1, 0, 0, 9, 1)
@@ -1657,8 +1657,8 @@ fn fullpel_compound_average_u8_matches_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 256) as u8)
         .collect::<Vec<_>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     let params0 = full_pel_params(InterpolationFilter::EightTapSharp, 7, 5, 6, 7, 24, 20);
     let params1 = SubpelPredictParams {
         start_x: 9 << SCALE_SUBPEL_BITS,
@@ -1712,8 +1712,8 @@ fn clipped_horizontal_compound_matches_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     let params0 = SubpelPredictParams {
         interp: InterpolationFilter::EightTapSharp,
         w: 8,
@@ -1786,8 +1786,8 @@ fn clipped_horizontal_compound_rows_match_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     let params0 = SubpelPredictParams {
         interp: InterpolationFilter::EightTapSharp,
         w: 8,
@@ -1847,8 +1847,8 @@ fn fused_two_axis_compound_matches_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     for width in [4, 8] {
         let params0 = SubpelPredictParams {
             interp: InterpolationFilter::EightTapSharp,
@@ -1908,8 +1908,8 @@ fn compound_fast_path_u8_matches_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 256) as u8)
         .collect::<Vec<_>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     for (w, h) in [
         (4, 4),
         (8, 8),
@@ -1993,8 +1993,8 @@ fn clipped_two_axis_compound_matches_materialized_predictors() {
     let samples1 = (0..ref_w * ref_h)
         .map(|index| ((index * 29 + 11) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view0 = ReferencePlaneView::new(&samples0, ref_w, ref_h).unwrap();
-    let view1 = ReferencePlaneView::new(&samples1, ref_w, ref_h).unwrap();
+    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
+    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
     for width in [4, 8] {
         for (start0, start1) in [(5i32, 11i32), (-8, -6), (30, 32)] {
             let params0 = SubpelPredictParams {
@@ -2063,7 +2063,7 @@ fn one_axis_compound_intermediates_match_independent_reference() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 73 + (index / ref_w) * 211) % 1024) as u16)
         .collect::<Vec<u16>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let filters = [
         InterpolationFilter::EightTap,
         InterpolationFilter::EightTapSmooth,
@@ -2127,7 +2127,7 @@ fn compound_intermediate_into_rejects_invalid_destination_without_writes() {
     let ref_w = 8usize;
     let ref_h = 8usize;
     let samples = vec![80u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = full_pel_params(
         InterpolationFilter::EightTap,
         4,
@@ -2209,10 +2209,7 @@ fn compound_weighted_average_blend_applies_cwp_weight() {
 fn compound_blend_rejects_length_mismatch() {
     assert!(matches!(
         blend_compound_average_equal(&[0], &[0, 1], BitDepth::Eight),
-        Err(ReconError::CompoundBlendLengthMismatch {
-            left_len: 1,
-            right_len: 2
-        })
+        Err(ReconError::BufferLengthMismatch { .. })
     ));
 }
 
@@ -2223,7 +2220,7 @@ fn small_block_uses_four_tap_filter() {
     let samples: Vec<u16> = (0..(ref_w * ref_h))
         .map(|i| ((i * 7) % 200 + 10) as u16)
         .collect();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
         w: 4,
@@ -2248,7 +2245,7 @@ fn small_block_uses_four_tap_filter() {
 #[test]
 fn rejects_zero_dimension() {
     let samples = vec![0u16; 16];
-    let view = ReferencePlaneView::new(&samples, 4, 4).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
     let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
     params.w = 0;
     assert!(matches!(
@@ -2260,7 +2257,7 @@ fn rejects_zero_dimension() {
 #[test]
 fn full_pel_256x256_block_copies_the_reference() {
     let samples: Vec<u16> = (0..256 * 256).map(|i| (i % 251) as u16).collect();
-    let view = ReferencePlaneView::new(&samples, 256, 256).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 256, 256).unwrap();
     let params = full_pel_params(InterpolationFilter::EightTap, 256, 256, 0, 0, 256, 256);
     assert_eq!(subpel_predict_block(&view, &params).unwrap(), samples);
 }
@@ -2268,31 +2265,31 @@ fn full_pel_256x256_block_copies_the_reference() {
 #[test]
 fn rejects_oversized_block() {
     let samples = vec![0u16; 16];
-    let view = ReferencePlaneView::new(&samples, 4, 4).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
     let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
     params.w = 257;
     assert!(matches!(
         subpel_predict_block(&view, &params),
-        Err(ReconError::SubpelBlockDimensionUnsupported { w: 257, h: 4 })
+        Err(ReconError::InvalidParameter { .. })
     ));
 }
 
 #[test]
 fn rejects_negative_step() {
     let samples = vec![0u16; 16];
-    let view = ReferencePlaneView::new(&samples, 4, 4).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
     let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
     params.step_y = -1;
     assert!(matches!(
         subpel_predict_block(&view, &params),
-        Err(ReconError::SubpelNegativeStep { .. })
+        Err(ReconError::InvalidParameter { .. })
     ));
 }
 
 #[test]
 fn rejects_overflowing_step_without_panic() {
     let samples = vec![0u16; 16];
-    let view = ReferencePlaneView::new(&samples, 4, 4).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
     let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
     params.step_y = i32::MAX;
     assert!(matches!(
@@ -2311,11 +2308,8 @@ fn rejects_overflowing_step_without_panic() {
 fn reference_plane_view_rejects_length_mismatch() {
     let samples = vec![0u16; 15];
     assert!(matches!(
-        ReferencePlaneView::new(&samples, 4, 4),
-        Err(ReconError::SubpelReferencePlaneMismatch {
-            expected: 16,
-            actual: 15
-        })
+        PlaneSlice::from_contiguous(&samples, 4, 4),
+        Err(ReconError::BufferLengthMismatch { .. })
     ));
 }
 
@@ -2323,7 +2317,7 @@ fn reference_plane_view_rejects_length_mismatch() {
 fn reference_plane_view_rejects_zero_dimension() {
     let samples: Vec<u16> = Vec::new();
     assert!(matches!(
-        ReferencePlaneView::new(&samples, 0, 4),
+        PlaneSlice::from_contiguous(&samples, 0, 4),
         Err(ReconError::ZeroDimension { .. })
     ));
 }
@@ -2389,7 +2383,7 @@ fn vertical_only_matches_independent_reference_across_shapes() {
                         last_y,
                         bit_depth,
                     };
-                    let view = ReferencePlaneView::new(samples, ref_w, ref_h).unwrap();
+                    let view = PlaneSlice::from_contiguous(samples, ref_w, ref_h).unwrap();
                     let out = subpel_predict_block(&view, &params).unwrap();
                     let want = reference_subpel(samples, ref_w, ref_h, &params);
                     assert_eq!(
@@ -2405,7 +2399,7 @@ fn vertical_only_matches_independent_reference_across_shapes() {
 #[test]
 fn unscaled_compound_entry_matches_two_call_path_and_declines_scaled() {
     let samples: Vec<u16> = (0..768).map(|i| (i * 37 + 5) % 1024).collect();
-    let view = ReferencePlaneView::new(&samples, 32, 24).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 32, 24).unwrap();
     let entry = |p0: &SubpelPredictParams, p1: &SubpelPredictParams, weight, out: &mut [u16]| {
         subpel_predict_block_compound_average_unscaled_strided_into_with(
             crate::test_backend(),

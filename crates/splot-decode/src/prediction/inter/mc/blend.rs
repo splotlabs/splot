@@ -39,10 +39,7 @@ pub(super) fn blend_compound_average<T: ReconSample>(
         });
     }
     if pred0.len() != pred1.len() {
-        return Err(ReconError::CompoundBlendLengthMismatch {
-            left_len: pred0.len(),
-            right_len: pred1.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     if pred0.len() != sample_count {
         return Err(ReconError::BufferLengthMismatch {
@@ -136,10 +133,7 @@ pub(super) fn blend_compound_diff_weighted<T: ReconSample>(
         });
     };
     if pred0.len() != pred1.len() {
-        return Err(ReconError::CompoundBlendLengthMismatch {
-            left_len: pred0.len(),
-            right_len: pred1.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     let sample_count = w.checked_mul(h).ok_or(ReconError::ArithmeticOverflow {
         context: "diff-weighted compound mask sample count",
@@ -359,10 +353,7 @@ pub(super) fn diff_weighted_mask_into(
     mask: &mut Vec<u16>,
 ) -> splot_recon::Result<()> {
     if pred0.len() != pred1.len() {
-        return Err(ReconError::CompoundBlendLengthMismatch {
-            left_len: pred0.len(),
-            right_len: pred1.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     let sample_count = w.checked_mul(h).ok_or(ReconError::ArithmeticOverflow {
         context: "diff-weighted compound mask sample count",

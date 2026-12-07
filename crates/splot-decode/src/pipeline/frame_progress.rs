@@ -61,13 +61,13 @@ fn plane_table<T: ReconSample>(
 ) -> crate::Result<[Option<PlaneStorage<T>>; 3]> {
     let mut planes = [None, None, None];
     let sizes = crate::filters::wienerns_lr::recon::plane_storage_sizes(workspace);
-    let mut frame = workspace.as_frame_mut()?;
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        let Some(view) = frame.plane_mut(plane) else {
+    let mut views = workspace.planes_mut()?;
+    for (idx, view) in views.iter_mut().enumerate() {
+        let Some(view) = view.as_mut() else {
             continue;
         };
         let stride = view.stride_samples();
-        let Some(size) = sizes[plane.index()] else {
+        let Some(size) = sizes[idx] else {
             continue;
         };
         let samples = view.samples_mut();
@@ -75,7 +75,7 @@ fn plane_table<T: ReconSample>(
         let Some(samples) = NonNull::new(samples.as_mut_ptr()) else {
             continue;
         };
-        planes[plane.index()] = Some(PlaneStorage {
+        planes[idx] = Some(PlaneStorage {
             samples,
             len,
             stride,

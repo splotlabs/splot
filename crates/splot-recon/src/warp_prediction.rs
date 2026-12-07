@@ -27,7 +27,7 @@ use crate::format::{BitDepth, ReconSample};
 use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2;
 use crate::math::{round2_i32, round2_signed, round2_signed_i32};
-use crate::subpel_mc::ReferencePlaneView;
+use crate::PlaneSlice;
 
 mod eight_bit;
 mod ext_unit;
@@ -151,7 +151,7 @@ impl PreparedWarpPrediction {
     pub fn predict_block_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
-        reference: &ReferencePlaneView<'_, T>,
+        reference: &PlaneSlice<'_, T>,
         block_x: i32,
         block_y: i32,
         is_compound: bool,
@@ -187,7 +187,7 @@ impl PreparedWarpPrediction {
     #[cfg(test)]
     pub(crate) fn predict_clipped_into<T: ReconSample>(
         &self,
-        reference: &ReferencePlaneView<'_, T>,
+        reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
         stride: usize,
@@ -214,7 +214,7 @@ impl PreparedWarpPrediction {
     pub fn predict_clipped_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
-        reference: &ReferencePlaneView<'_, T>,
+        reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
         stride: usize,
@@ -258,7 +258,7 @@ impl PreparedWarpPrediction {
         &self,
         backend: SimdBackend,
         simd: S,
-        reference: &ReferencePlaneView<'_, T>,
+        reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         (output, stride): (&mut [T], usize),
         max_sample: i16,
@@ -350,7 +350,7 @@ impl PreparedWarpPrediction {
     fn translation_two_tap_into<S: Simd, T: ReconSample>(
         &self,
         simd: S,
-        reference: &ReferencePlaneView<'_, T>,
+        reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
         stride: usize,
@@ -439,7 +439,7 @@ impl PreparedWarpPrediction {
 #[inline(always)]
 fn two_tap_strip<S, T, V, const N: usize>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     load: impl Fn(&[T], usize) -> V,
     [first_col, first_row, height, high]: [usize; 4],
     vertical_high: usize,
@@ -534,7 +534,7 @@ pub fn warp_shear_is_valid(warp_params: [i32; 6]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn ext_warp_predict_unit<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     i4: usize,
     j4: usize,
@@ -557,7 +557,7 @@ pub(crate) fn ext_warp_predict_unit<T: ReconSample>(
 /// the generated table, or arithmetic overflow.
 pub fn ext_warp_predict_unit_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     i4: usize,
     j4: usize,
@@ -639,7 +639,7 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
         usize::try_from(offs)
             .ok()
             .filter(|&offs| offs < EXT_WARPED_FILTERS.len())
-            .ok_or(ReconError::WarpFilterOffsetOutOfRange { offset: offs })
+            .ok_or(ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" })
     };
     let phase_x = phase(sx4)?;
     let phase_y = phase(sy4)?;
@@ -652,7 +652,7 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
 #[inline]
 fn ext_warp_intermediate<S: Simd, T: ReconSample>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     [ix4, iy4]: [i32; 2],
     phase_x: usize,
@@ -708,7 +708,7 @@ const _: () = {
 /// intermediate rows.
 fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     [x4, y4]: [i64; 2],
     [step_x, step_y]: [i64; 2],
@@ -722,7 +722,7 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
         usize::try_from(offset)
             .ok()
             .and_then(|offs| EXT_WARPED_FILTERS.get(offs))
-            .ok_or(ReconError::WarpFilterOffsetOutOfRange { offset })
+            .ok_or(ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" })
     };
     let fraction = (1 << WARPEDMODEL_PREC_BITS) - 1;
     let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
@@ -825,15 +825,15 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
 ///
 /// # Errors
 ///
-/// Returns [`ReconError::WarpSubsamplingUnsupported`] for non-AV2 subsampling
-/// factors, [`ReconError::WarpReferenceBoundsInvalid`] for a negative or empty
-/// reference rectangle, [`ReconError::WarpInvalidShear`] when setup-shear rejects
-/// the model, [`ReconError::WarpFilterOffsetOutOfRange`] for a derived filter row
+/// Returns [`ReconError::InvalidParameter { context: "WarpSubsamplingUnsupported" }`] for non-AV2 subsampling
+/// factors, [`ReconError::InvalidBounds { context: "WarpReferenceBoundsInvalid" }`] for a negative or empty
+/// reference rectangle, [`ReconError::InvalidParameter { context: "WarpInvalidShear" }`] when setup-shear rejects
+/// the model, [`ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" }`] for a derived filter row
 /// outside the generated table, and [`ReconError::ArithmeticOverflow`] if public
 /// caller inputs exceed the checked arithmetic envelope.
 #[cfg(test)]
 pub(crate) fn warp_predict_block<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     is_compound: bool,
 ) -> Result<Vec<i32>> {
@@ -855,7 +855,7 @@ pub(crate) fn warp_predict_block<T: ReconSample>(
 /// Returns the same errors as [`PreparedWarpPrediction::predict_block_into_with`].
 pub fn warp_predict_block_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     is_compound: bool,
 ) -> Result<Vec<i32>> {
@@ -870,7 +870,7 @@ pub fn warp_predict_block_with<T: ReconSample>(
 /// Returns the same errors as [`PreparedWarpPrediction::predict_block_into_with`].
 pub fn warp_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     is_compound: bool,
     output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
@@ -891,7 +891,7 @@ pub fn warp_predict_block_into_with<T: ReconSample>(
 fn warp_predict_section<S: Simd, T: ReconSample>(
     backend: SimdBackend,
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &Shear,
     round1: u32,
@@ -981,7 +981,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
 #[inline]
 fn row_invariant_intermediate<S: Simd, T: ReconSample>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     shear: &Shear,
     projected: &ProjectedCenter,
     (first_col, first_row): (usize, usize),
@@ -1065,7 +1065,7 @@ fn two_tap_horizontal<S: Simd, V: SimdInt<S, Element = i16>>(
 #[inline]
 fn two_tap_intermediate<S: Simd, T: ReconSample>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     (first_col, first_row): (usize, usize),
     high: usize,
     row_range: core::ops::Range<usize>,
@@ -1134,7 +1134,7 @@ fn two_tap_vertical<S: Simd, V: SimdInt<S, Element = i16>>(
 /// `last_col` as well. Sections at the final column fall to the clamped
 /// [`build_intermediate`], which yields the same samples.
 fn interior_warp_source_origin<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     projected: &ProjectedCenter,
 ) -> Option<(usize, usize)> {
@@ -1157,10 +1157,7 @@ fn interior_warp_source_origin<T: ReconSample>(
 
 fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
     if params.subsampling_x > 1 || params.subsampling_y > 1 {
-        return Err(ReconError::WarpSubsamplingUnsupported {
-            subsampling_x: params.subsampling_x,
-            subsampling_y: params.subsampling_y,
-        });
+        return Err(ReconError::InvalidParameter { context: "WarpSubsamplingUnsupported" });
     }
     let scales = [params.reference_scale_x, params.reference_scale_y];
     if scales
@@ -1176,12 +1173,7 @@ fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
         || params.first_x > params.last_x
         || params.first_y > params.last_y
     {
-        return Err(ReconError::WarpReferenceBoundsInvalid {
-            first_x: params.first_x,
-            first_y: params.first_y,
-            last_x: params.last_x,
-            last_y: params.last_y,
-        });
+        return Err(ReconError::InvalidBounds { context: "WarpReferenceBoundsInvalid" });
     }
     Ok(())
 }
@@ -1258,12 +1250,7 @@ fn setup_shear(warp_params: [i32; 6]) -> Result<Shear> {
     if 4 * shear.alpha.abs() + 7 * shear.beta.abs() >= WARP_SHEAR_LIMIT
         || 4 * shear.gamma.abs() + 4 * shear.delta.abs() >= WARP_SHEAR_LIMIT
     {
-        return Err(ReconError::WarpInvalidShear {
-            alpha: shear.alpha,
-            beta: shear.beta,
-            gamma: shear.gamma,
-            delta: shear.delta,
-        });
+        return Err(ReconError::InvalidParameter { context: "WarpInvalidShear" });
     }
     Ok(shear)
 }
@@ -1416,7 +1403,7 @@ fn clamped_span<S: Simd, T: ReconSample>(
 #[inline(never)]
 fn build_intermediate<S: Simd, T: ReconSample>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     [first_x, first_y, last_x, last_y]: [i32; 4],
     shear: &Shear,
     projected: &ProjectedCenter,
@@ -1439,7 +1426,7 @@ fn build_intermediate<S: Simd, T: ReconSample>(
 #[inline]
 fn build_interior_intermediate<S: Simd, T: ReconSample>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     shear: &Shear,
     projected: &ProjectedCenter,
     (first_col, first_row): (usize, usize),

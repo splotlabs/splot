@@ -1286,7 +1286,7 @@ fn edge_clipped_sheared_warp_writes_its_visible_sections() {
     let decoded = workspace.freeze().expect("freeze sheared warp workspace");
     let y = visible_samples(&decoded, PlaneId::Y);
     let reference_y = visible_samples(&reference, PlaneId::Y);
-    let view = ReferencePlaneView::new(&reference_y, width, height).expect("reference view");
+    let view = PlaneSlice::from_contiguous(&reference_y, width, height).expect("reference view");
     for (x, y0) in [(24, 8), (32, 8), (24, 16), (32, 16)] {
         let params = WarpPredictBlockParams {
             warp_params,
@@ -1618,7 +1618,8 @@ fn band_surface(
     }
     let (info, rows) = (workspace.info(), (luma.y(), luma.y() + luma.height()));
     let shift = info.pixel_format().subsampling_y();
-    let (y, u, v) = workspace.as_frame_mut().expect("frame").into_planes();
+    let [y, u, v] = workspace.planes_mut().expect("frame");
+    let y = y.expect("luma plane");
     let planes = [
         Some(band(y, rows, 0)),
         u.map(|u| band(u, rows, shift)),

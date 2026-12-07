@@ -16,7 +16,7 @@ use super::*;
 #[must_use]
 pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     backend: SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u8],
 ) -> bool {
@@ -35,40 +35,40 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
             != [x0 + 1, x0 + w as i32 - 1, y0 + 1, y0 + h as i32 - 1]
         || x0 + 1 < 0
         || y0 + 1 < 0
-        || params.last_x >= view.width as i32
-        || params.last_y >= view.readable_rows as i32
+        || params.last_x >= view.width() as i32
+        || params.last_y >= view.readable_rows() as i32
         || output.len() < w * h
     {
         return false;
     }
-    let origin = (y0 + 1) as usize * view.stride + (x0 + 1) as usize;
-    let last_load = origin + (h - 2) * view.stride + if w == 24 { 31 } else { 16 };
-    if last_load > view.samples.len() || u32::try_from(last_load).is_err() {
+    let origin = (y0 + 1) as usize * view.stride_samples() + (x0 + 1) as usize;
+    let last_load = origin + (h - 2) * view.stride_samples() + if w == 24 { 31 } else { 16 };
+    if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
         return false;
     }
-    let at = [origin, view.stride];
+    let at = [origin, view.stride_samples()];
     let phases = phases(params);
     if phases == [0, 0] {
-        let source = &view.samples[origin..];
+        let source = &view.samples()[origin..];
         if w == 16 {
-            copy_fullpel_rows::<16>(source, view.stride, h, output);
+            copy_fullpel_rows::<16>(source, view.stride_samples(), h, output);
         } else {
-            copy_fullpel_rows::<24>(source, view.stride, h, output);
+            copy_fullpel_rows::<24>(source, view.stride_samples(), h, output);
         }
         return true;
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        avx2::window(t, view.samples, at, [w, h], phases, output);
+        avx2::window(t, view.samples(), at, [w, h], phases, output);
         return true;
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        neon::window(t, view.samples, at, [w, h], phases, output);
+        neon::window(t, view.samples(), at, [w, h], phases, output);
         return true;
     }
     splot_core::with_simd!(backend, simd => {
-        generic::window(simd, view.samples, at, [w, h], phases, output);
+        generic::window(simd, view.samples(), at, [w, h], phases, output);
     });
     true
 }
@@ -99,7 +99,7 @@ pub(super) fn phases(params: &SubpelPredictParams) -> [u8; 2] {
 #[must_use]
 pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
     backend: SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     stride: usize,
@@ -123,7 +123,7 @@ type PreparedBilinearU8<'a> = (&'a [u8], ([usize; 2], [usize; 2]), [u8; 2]);
 
 #[inline]
 fn prepare_bilinear_u8<'a, T: ReconSample>(
-    view: &ReferencePlaneView<'a, T>,
+    view: &PlaneSlice<'a, T>,
     params: &SubpelPredictParams,
     output: &[u16],
     stride: usize,
@@ -144,19 +144,19 @@ fn prepare_bilinear_u8<'a, T: ReconSample>(
         || output.len() < (h - 1) * stride + w
         || x0 < params.first_x.max(0)
         || y0 < params.first_y.max(0)
-        || x0 + w as i32 > params.last_x.min(view.width as i32 - 1)
-        || y0 + h as i32 > params.last_y.min(view.readable_rows as i32 - 1)
+        || x0 + w as i32 > params.last_x.min(view.width() as i32 - 1)
+        || y0 + h as i32 > params.last_y.min(view.readable_rows() as i32 - 1)
     {
         return None;
     }
-    let origin = y0 as usize * view.stride + x0 as usize;
-    let last_load = origin + h * view.stride + w + 8;
-    if last_load > view.samples.len() || u32::try_from(last_load).is_err() {
+    let origin = y0 as usize * view.stride_samples() + x0 as usize;
+    let last_load = origin + h * view.stride_samples() + w + 8;
+    if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
         return None;
     }
     Some((
-        view.samples,
-        ([origin, view.stride], [w, h]),
+        view.samples(),
+        ([origin, view.stride_samples()], [w, h]),
         phases(params),
     ))
 }
@@ -182,7 +182,7 @@ pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
 #[must_use]
 pub fn refinemv_area_sad_u8_with<T: ReconSample>(
     backend: SimdBackend,
-    views: [&ReferencePlaneView<'_, T>; 2],
+    views: [&PlaneSlice<'_, T>; 2],
     corners: [[usize; 2]; 2],
     size: [usize; 2],
 ) -> Option<u32> {
@@ -195,7 +195,7 @@ pub fn refinemv_area_sad_u8_with<T: ReconSample>(
 
 #[inline]
 fn prepare_area_sad_u8<'a, T: ReconSample>(
-    views: [&ReferencePlaneView<'a, T>; 2],
+    views: [&PlaneSlice<'a, T>; 2],
     corners: [[usize; 2]; 2],
     [w, h]: [usize; 2],
 ) -> Option<([&'a [u8]; 2], [usize; 2])> {
@@ -208,14 +208,14 @@ fn prepare_area_sad_u8<'a, T: ReconSample>(
         planes.iter_mut().zip(&mut strides).zip(views).zip(corners)
     {
         let view = view.as_u8()?;
-        let start = y * view.stride + x;
-        if x + w > view.width || y + h - 2 >= view.readable_rows {
+        let start = y * view.stride_samples() + x;
+        if x + w > view.width() || y + h - 2 >= view.readable_rows() {
             return None;
         }
         *plane = view
-            .samples
-            .get(start..start + (h - 2) * view.stride + w.max(16))?;
-        *stride = view.stride;
+            .samples()
+            .get(start..start + (h - 2) * view.stride_samples() + w.max(16))?;
+        *stride = view.stride_samples();
     }
     Some((planes, strides))
 }

@@ -11,58 +11,6 @@ use super::*;
 /// The samples of the largest search window, `(16 + 8) x (16 + 8)`.
 pub const REFINEMV_SEARCH_AREA: usize = 24 * 24;
 
-mod private {
-    pub trait Sealed {}
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
-}
-
-/// A search-window sample: `u8` for windows of eight-bit samples, `u16`
-/// for windows of samples of any bit depth.
-pub trait WindowSample: Copy + Default + private::Sealed + 'static {
-    /// The samples as bytes when this type is `u8`.
-    #[doc(hidden)]
-    fn bytes(samples: &[Self]) -> Option<&[u8]>;
-    /// The samples as words when this type is `u16`.
-    #[doc(hidden)]
-    fn words(samples: &[Self]) -> Option<&[u16]>;
-    /// The mutable samples as bytes when this type is `u8`.
-    #[doc(hidden)]
-    fn bytes_mut(samples: &mut [Self]) -> Option<&mut [u8]>;
-    /// The mutable samples as words when this type is `u16`.
-    #[doc(hidden)]
-    fn words_mut(samples: &mut [Self]) -> Option<&mut [u16]>;
-}
-
-impl WindowSample for u8 {
-    fn bytes(samples: &[Self]) -> Option<&[u8]> {
-        Some(samples)
-    }
-    fn words(_: &[Self]) -> Option<&[u16]> {
-        None
-    }
-    fn bytes_mut(samples: &mut [Self]) -> Option<&mut [u8]> {
-        Some(samples)
-    }
-    fn words_mut(_: &mut [Self]) -> Option<&mut [u16]> {
-        None
-    }
-}
-
-impl WindowSample for u16 {
-    fn bytes(_: &[Self]) -> Option<&[u8]> {
-        None
-    }
-    fn words(samples: &[Self]) -> Option<&[u16]> {
-        Some(samples)
-    }
-    fn bytes_mut(_: &mut [Self]) -> Option<&mut [u8]> {
-        None
-    }
-    fn words_mut(samples: &mut [Self]) -> Option<&mut [u16]> {
-        Some(samples)
-    }
-}
 
 /// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of
 /// both references and runs the SAD search on them.
@@ -93,8 +41,8 @@ impl WindowSample for u16 {
 /// outside the view's published rows, width or storage.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn refinemv_search_windows<T: ReconSample, P: WindowSample>(
-    views: [&ReferencePlaneView<'_, T>; 2],
+pub(crate) fn refinemv_search_windows<T: ReconSample, P: ReconSample>(
+    views: [&PlaneSlice<'_, T>; 2],
     params: [&SubpelPredictParams; 2],
     allow_center: bool,
     bit_depth: BitDepth,
@@ -113,9 +61,9 @@ pub(crate) fn refinemv_search_windows<T: ReconSample, P: WindowSample>(
 /// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of
 /// both references and runs the SAD search on them using caller-selected `backend`.
 #[must_use]
-pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
+pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
-    views: [&ReferencePlaneView<'_, T>; 2],
+    views: [&PlaneSlice<'_, T>; 2],
     params: [&SubpelPredictParams; 2],
     allow_center: bool,
     bit_depth: BitDepth,
@@ -125,7 +73,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
     let bytes = T::u8_slice(&[]).is_some();
     if !matches!(size, [16 | 24, 16 | 24])
         || [params[1].w, params[1].h] != size
-        || (P::bytes(&[]).is_some() && (!bytes || bit_depth != BitDepth::Eight))
+        || (P::u8_slice(&[]).is_some() && (!bytes || bit_depth != BitDepth::Eight))
     {
         return None;
     }
@@ -133,7 +81,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
     let [first, second] = windows;
     let geometry = [size[0], size[1] - 4];
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
-    if allow_center && P::words(&[]).is_some() {
+    if allow_center && P::u16_slice(&[]).is_some() {
         for ((view, params), window) in views
             .into_iter()
             .zip(params)
@@ -141,7 +89,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
         {
             predict_centre(backend, view, params, size, window)?;
         }
-        let words = [&first[..], &second[..]].map(|window| P::words(window).unwrap_or_default());
+        let words = [&first[..], &second[..]].map(|window| P::u16_slice(window).unwrap_or_default());
         if centre_ends_search(backend, words, geometry, shift)? {
             return Some((0, 0));
         }
@@ -151,7 +99,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
         .zip(params)
         .zip([&mut *first, &mut *second])
     {
-        if let Some(output) = P::bytes_mut(window)
+        if let Some(output) = P::u8_slice_mut(window)
             && search_window::subpel_predict_bilinear_search_window_u8(
                 backend, view, params, output,
             )
@@ -160,7 +108,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
         }
         predict_window(backend, view, &plan(view, params, lanes)?, size, window);
     }
-    if let (Some(first), Some(second)) = (P::bytes(&first[..]), P::bytes(&second[..])) {
+    if let (Some(first), Some(second)) = (P::u8_slice(&first[..]), P::u8_slice(&second[..])) {
         return Some(search_bytes(
             backend,
             [first, second],
@@ -168,7 +116,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
             allow_center,
         ));
     }
-    let (first, second) = (P::words(&first[..])?, P::words(&second[..])?);
+    let (first, second) = (P::u16_slice(&first[..])?, P::u16_slice(&second[..])?);
     Some(search_words(
         backend,
         [first, second],
@@ -180,9 +128,9 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: WindowSample>(
 
 /// Predicts the `(w - 4) x (h - 4)` centre at `(2, 2)` of the `u16` window
 /// `params` into `window` at stride `w`, after the checks of [`plan`].
-fn predict_centre<T: ReconSample, P: WindowSample>(
+fn predict_centre<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     [w, h]: [usize; 2],
     window: &mut [P],
@@ -196,7 +144,7 @@ fn predict_centre<T: ReconSample, P: WindowSample>(
         start_y: params.start_y + inset,
         ..*params
     };
-    let output = P::words_mut(window)?.get_mut(2 * w + 2..)?;
+    let output = P::u16_slice_mut(window)?.get_mut(2 * w + 2..)?;
     subpel_predict_block_strided_into_with(backend, view, &centre, output, w).ok()
 }
 
@@ -370,7 +318,7 @@ pub(super) fn lanes_at<T, const N: usize>(source: &[T], at: u32) -> Option<&[T; 
 /// view's width, published rows and `u32`-indexed storage.
 #[inline]
 fn checked<T: ReconSample>(
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
 ) -> Option<()> {
     let unscaled = 1 << SCALE_SUBPEL_BITS;
@@ -383,10 +331,10 @@ fn checked<T: ReconSample>(
         && first_y >= 0
         && first_x <= last_x
         && first_y <= last_y
-        && ((x0 + w).max(first_x).min(last_x) as usize) < view.width
-        && ((y0 + h).max(first_y).min(last_y) as usize) < view.readable_rows
-        && u32::try_from(view.samples.len()).is_ok()
-        && u32::try_from(view.stride).is_ok())
+        && ((x0 + w).max(first_x).min(last_x) as usize) < view.width()
+        && ((y0 + h).max(first_y).min(last_y) as usize) < view.readable_rows()
+        && u32::try_from(view.samples().len()).is_ok()
+        && u32::try_from(view.stride_samples()).is_ok())
     .then_some(())
 }
 
@@ -394,7 +342,7 @@ fn checked<T: ReconSample>(
 /// samples, or `None` when the window is outside the contract.
 #[inline]
 pub(super) fn plan<T: ReconSample>(
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     lanes: i32,
 ) -> Option<Plan> {
@@ -403,9 +351,9 @@ pub(super) fn plan<T: ReconSample>(
     let [first_x, first_y, last_x, last_y] = params.bounds();
     let (w, h) = (params.w as i32, params.h as i32);
     let column = |j: i32| (x0 + j).max(first_x).min(last_x);
-    let row = |i: i32| i64::from((y0 + i).max(first_y).min(last_y)) * view.stride as i64;
+    let row = |i: i32| i64::from((y0 + i).max(first_y).min(last_y)) * view.stride_samples() as i64;
     let (top, bottom) = (row(0), row(h));
-    let room = view.samples.len() as i64 - i64::from(lanes) - bottom;
+    let room = view.samples().len() as i64 - i64::from(lanes) - bottom;
     let fit = |first: i32, last: i32| -> Option<i32> {
         let base = i64::from(first).min(room);
         (base > i64::from(last - lanes) && top + base >= 0).then_some(base as i32)
@@ -436,7 +384,7 @@ pub(super) fn plan<T: ReconSample>(
     }
     Some(Plan {
         rows: [y0, first_y, last_y],
-        stride: view.stride as u32,
+        stride: view.stride_samples() as u32,
         loads,
         taps,
         phases: search_window::phases(params),
@@ -444,32 +392,32 @@ pub(super) fn plan<T: ReconSample>(
 }
 
 /// Predicts one planned window of `size` into `window`.
-pub(super) fn predict_window<T: ReconSample, P: WindowSample>(
+pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     plan: &Plan,
     size: [usize; 2],
     window: &mut [P],
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        if let (Some(source), Some(output)) = (T::u8_slice(view.samples), P::bytes_mut(window)) {
+        if let (Some(source), Some(output)) = (T::u8_slice(view.samples()), P::u8_slice_mut(window)) {
             avx2::window_u8(t, source, plan, size, output);
             return;
         }
-        if let (Some(source), Some(output)) = (T::u16_slice(view.samples), P::words_mut(window)) {
+        if let (Some(source), Some(output)) = (T::u16_slice(view.samples()), P::u16_slice_mut(window)) {
             avx2::window_u16(t, source, plan, size, output);
             return;
         }
     }
     splot_core::with_simd!(backend, simd => {
-        generic::window(simd, view.samples, plan, size, window);
+        generic::window(simd, view.samples(), plan, size, window);
     });
 }
 
 /// The windows in generic `u16` lanes, eight columns per group.
 pub(super) mod generic {
-    use super::{Plan, ReconSample, WindowSample};
+    use super::{Plan, ReconSample};
     use fearless_simd::{Simd, i8x16, prelude::*, u8x16, u16x8, u64x2};
 
     /// Group column `j` of each lane: the left taps then the right taps of
@@ -536,7 +484,7 @@ pub(super) mod generic {
 
     /// The `w x h` window of `plan` from `source` into `output` at stride `w`.
     #[inline(never)]
-    pub(in crate::subpel_mc) fn window<S: Simd, T: ReconSample, P: WindowSample>(
+    pub(in crate::subpel_mc) fn window<S: Simd, T: ReconSample, P: ReconSample>(
         simd: S,
         source: &[T],
         plan: &Plan,
@@ -622,7 +570,7 @@ pub(super) mod generic {
     /// row once.
     #[expect(clippy::inline_always, reason = "per refine-MV window")]
     #[inline(always)]
-    fn rows<S: Simd, P: WindowSample>(
+    fn rows<S: Simd, P: ReconSample>(
         plan: &Plan,
         [groups, h]: [usize; 2],
         horizontal: impl Fn(u32) -> [u16x8<S>; 3],
@@ -643,7 +591,7 @@ pub(super) mod generic {
             let Some(line) = output.get_mut(row * width..(row + 1) * width) else {
                 return;
             };
-            if let Some(line) = P::bytes_mut(line) {
+            if let Some(line) = P::u8_slice_mut(line) {
                 let simd = lanes[0].simd;
                 if let Some(slot) = line.first_chunk_mut::<16>() {
                     simd.narrow_u16x8(lanes[0], lanes[1]).store_array(slot);
@@ -654,7 +602,7 @@ pub(super) mod generic {
                     let tail = simd.narrow_u16x8(lanes[2], lanes[2]);
                     *slot = tail.bitcast::<u64x2<S>>()[0].to_le_bytes();
                 }
-            } else if let Some(line) = P::words_mut(line) {
+            } else if let Some(line) = P::u16_slice_mut(line) {
                 for (slot, lanes) in line.as_chunks_mut::<8>().0.iter_mut().zip(lanes) {
                     lanes.store_array(slot);
                 }

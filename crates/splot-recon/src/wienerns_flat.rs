@@ -285,7 +285,7 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        WIENER_NS_LUMA_COEFFS, WienerNsLumaPaddedSource, WienerNsLumaScratch,
+        WIENER_NS_LUMA_COEFFS, WienerNsLumaScratch,
         wiener_ns_filter_luma_block, wiener_ns_filter_luma_block_padded_cells_into,
         wiener_ns_filter_luma_block_padded_u8_into,
     };
@@ -338,8 +338,7 @@ mod tests {
                     padded[(y + R as isize) as usize * stride + (x + R as isize) as usize]
                 };
                 let source_lines: Vec<_> = padded.chunks(stride).collect();
-                let source =
-                    WienerNsLumaPaddedSource::from_rows(&source_lines, 0, width, height).unwrap();
+                let source = (source_lines.as_slice(), 0);
                 let params = WienerNsLumaFilter {
                     width,
                     height,
@@ -358,7 +357,7 @@ mod tests {
                 wiener_ns_filter_luma_block_padded_cells_into(
                     &mut actual,
                     &params,
-                    &source,
+                    source,
                     &cells,
                     &mut scratch,
                 )
@@ -374,7 +373,7 @@ mod tests {
                     wiener_ns_filter_luma_block_padded_u8_into(
                         &mut narrow,
                         &params,
-                        &source,
+                        source,
                         &mut scratch,
                     )
                     .unwrap();

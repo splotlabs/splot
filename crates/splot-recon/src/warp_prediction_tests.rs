@@ -113,7 +113,7 @@ fn clipped_block_matches_clipped_sections_at_the_target_stride() {
     let samples = (0..ref_w * ref_h)
         .map(|index| ((index * 37) % 256) as u8)
         .collect::<Vec<u8>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(16, 24, ref_w as i32, ref_h as i32);
     params.warp_params = [0, 0, 1 << WARPEDMODEL_PREC_BITS, 384, -256, 70_000];
     let prepared = PreparedWarpPrediction::new(&params).unwrap();
@@ -216,7 +216,7 @@ fn identity_warp_flat_reference_returns_flat_block() {
     let ref_w = 16usize;
     let ref_h = 16usize;
     let samples = vec![77u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = default_params(4, 4, ref_w as i32, ref_h as i32);
 
     let out = crate::math::clip1_predicted_samples(
@@ -230,7 +230,7 @@ fn identity_warp_flat_reference_returns_flat_block() {
 fn compound_intermediate_flat_reference_is_scaled_by_filter_gain() {
     let (ref_w, ref_h) = (16usize, 16usize);
     let samples = vec![77u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = default_params(4, 4, ref_w as i32, ref_h as i32);
 
     let out = warp_predict_block(&view, &params, true).unwrap();
@@ -241,7 +241,7 @@ fn compound_intermediate_flat_reference_is_scaled_by_filter_gain() {
 fn compound_intermediate_affine_matches_round7_spec_trace() {
     let (ref_w, ref_h) = (32usize, 32usize);
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(10, 9, ref_w as i32, ref_h as i32);
     params.warp_params = [
         1 << WARPEDMODEL_PREC_BITS,
@@ -291,7 +291,7 @@ fn compound_intermediate_affine_matches_round7_spec_trace() {
 fn fixed_block_output_matches_vec_wrapper() {
     let (ref_w, ref_h) = (32usize, 32usize);
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(10, 9, ref_w as i32, ref_h as i32);
     params.warp_params = [
         1 << WARPEDMODEL_PREC_BITS,
@@ -321,7 +321,7 @@ fn fixed_block_output_matches_vec_wrapper() {
 fn ext_compound_intermediate_flat_reference_is_scaled_by_filter_gain() {
     let (ref_w, ref_h) = (32usize, 32usize);
     let samples = vec![77u16; ref_w * ref_h];
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = default_params(8, 12, ref_w as i32, ref_h as i32);
     let out = ext_warp_predict_unit(&view, &params, 0, 0, true).unwrap();
     assert_eq!(out, [16 * 77i32; 16]);
@@ -333,7 +333,7 @@ fn scaled_ext_warp_identity_samples_the_reference_at_scaled_steps() {
     let samples = (0..ref_h)
         .flat_map(|row| (0..ref_w).map(move |col| (row * ref_w + col) as u16))
         .collect::<Vec<_>>();
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(0, 0, ref_w as i32, ref_h as i32);
     params.reference_scale_x = 2 << REF_SCALE_SHIFT;
     params.reference_scale_y = 2 << REF_SCALE_SHIFT;
@@ -350,7 +350,7 @@ fn integer_translation_warp_matches_spec_trace() {
     let ref_w = 24usize;
     let ref_h = 24usize;
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(6, 5, ref_w as i32, ref_h as i32);
     params.warp_params[0] = 2 << WARPEDMODEL_PREC_BITS;
     params.warp_params[1] = 3 << WARPEDMODEL_PREC_BITS;
@@ -368,7 +368,7 @@ fn affine_warp_nontrivial_case_matches_spec_trace() {
     let ref_w = 32usize;
     let ref_h = 32usize;
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(10, 9, ref_w as i32, ref_h as i32);
     params.warp_params = [
         1 << WARPEDMODEL_PREC_BITS,
@@ -405,12 +405,12 @@ fn interior_intermediate_matches_the_clamped_pass_over_the_ten_bit_range() {
         })
         .collect::<Vec<u16>>();
     assert!(samples.contains(&1023));
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let samples8 = samples
         .iter()
         .map(|&sample| (sample >> 2) as u8)
         .collect::<Vec<u8>>();
-    let view8 = ReferencePlaneView::new(&samples8, ref_w, ref_h).unwrap();
+    let view8 = PlaneSlice::from_contiguous(&samples8, ref_w, ref_h).unwrap();
 
     let models = [
         IDENTITY_WARP_PARAMS,
@@ -511,14 +511,14 @@ fn interior_admission_reserves_the_column_after_the_last_tap() {
     let projected = project_section_center(&params).unwrap();
     let last_col = usize::try_from(projected.x4_int + 7).unwrap();
 
-    let tight = ReferencePlaneView::from_strided(&samples, stride, last_col + 1, ref_h).unwrap();
+    let tight = PlaneSlice::from_strided(&samples, stride, last_col + 1, ref_h).unwrap();
     assert_eq!(
         interior_warp_source_origin(&tight, &params, &projected),
         None,
         "a section whose taps end at the final column must not be admitted"
     );
 
-    let roomy = ReferencePlaneView::from_strided(&samples, stride, last_col + 2, ref_h).unwrap();
+    let roomy = PlaneSlice::from_strided(&samples, stride, last_col + 2, ref_h).unwrap();
     let (first_col, first_row) = interior_warp_source_origin(&roomy, &params, &projected).unwrap();
     assert!(
         first_col + 2 * WARPED_BLOCK_SIZE <= roomy.row(first_row).len(),
@@ -531,12 +531,12 @@ fn border_extension_clips_reference_reads() {
     let ref_w = 12usize;
     let ref_h = 12usize;
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let samples_u8 = samples
         .iter()
         .map(|&sample| sample as u8)
         .collect::<Vec<_>>();
-    let view_u8 = ReferencePlaneView::new(&samples_u8, ref_w, ref_h).unwrap();
+    let view_u8 = PlaneSlice::from_contiguous(&samples_u8, ref_w, ref_h).unwrap();
     let unit = 1 << WARPEDMODEL_PREC_BITS;
     let translations = [(-2, -1), (-20, -20), (6, 5), (20, 20)];
     for ([p2, p3, p4, p5], (translate_x, translate_y)) in
@@ -582,7 +582,7 @@ fn wide_reference_border_matches_the_scalar_trace() {
 
     fn check<T: ReconSample>(samples: &[T], depth: BitDepth) {
         let (width, height) = (38_400, 16);
-        let view = ReferencePlaneView::new(samples, width, height).unwrap();
+        let view = PlaneSlice::from_contiguous(samples, width, height).unwrap();
         let words: Vec<_> = samples.iter().map(|sample| sample.to_u16()).collect();
         let unit = 1 << WARPEDMODEL_PREC_BITS;
         let params = WarpPredictBlockParams {
@@ -617,38 +617,38 @@ fn wide_reference_border_matches_the_scalar_trace() {
 #[test]
 fn rejects_invalid_reference_bounds() {
     let samples = vec![0u16; 64];
-    let view = ReferencePlaneView::new(&samples, 8, 8).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 8, 8).unwrap();
     let mut params = default_params(0, 0, 8, 8);
     params.first_x = 4;
     params.last_x = 3;
     assert!(matches!(
         warp_predict_block(&view, &params, false),
-        Err(ReconError::WarpReferenceBoundsInvalid { .. })
+        Err(ReconError::InvalidBounds { .. })
     ));
 }
 
 #[test]
 fn rejects_unsupported_subsampling() {
     let samples = vec![0u16; 64];
-    let view = ReferencePlaneView::new(&samples, 8, 8).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 8, 8).unwrap();
     let mut params = default_params(0, 0, 8, 8);
     params.subsampling_x = 2;
     assert!(matches!(
         warp_predict_block(&view, &params, false),
-        Err(ReconError::WarpSubsamplingUnsupported { .. })
+        Err(ReconError::InvalidParameter { .. })
     ));
 }
 
 #[test]
 fn rejects_invalid_shear_without_predicting() {
     let samples = vec![0u16; 64];
-    let view = ReferencePlaneView::new(&samples, 8, 8).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 8, 8).unwrap();
     let mut params = default_params(0, 0, 8, 8);
     params.warp_params[3] = 1 << WARPEDMODEL_PREC_BITS;
 
     assert!(matches!(
         warp_predict_block(&view, &params, false),
-        Err(ReconError::WarpInvalidShear { .. })
+        Err(ReconError::InvalidParameter { .. })
     ));
     let prepare = |params: &WarpPredictBlockParams| {
         PreparedWarpPrediction::with_valid_shear(params).map(|prepared| prepared.is_some())
@@ -666,7 +666,7 @@ fn rejects_invalid_shear_without_predicting() {
 fn ext_warp_identity_reproduces_the_colocated_unit() {
     let (ref_w, ref_h) = (32usize, 32usize);
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = default_params(8, 12, ref_w as i32, ref_h as i32);
     for (i4, j4) in [(0usize, 0usize), (1, 1)] {
         let out = crate::math::clip1_predicted_samples(
@@ -688,7 +688,7 @@ fn ext_warp_identity_reproduces_the_colocated_unit() {
 fn ext_warp_integer_translation_shifts_the_source_window() {
     let (ref_w, ref_h) = (32usize, 32usize);
     let samples = build_ref(ref_w, ref_h);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(8, 12, ref_w as i32, ref_h as i32);
     params.warp_params[0] = 3 << WARPEDMODEL_PREC_BITS;
     params.warp_params[1] = 2 << WARPEDMODEL_PREC_BITS;
@@ -778,10 +778,10 @@ fn ext_warp_unit_matches_the_per_tap_sum_at_edges() {
                     round2_i32(sum, round1)
                 });
                 let got = if ten_bit {
-                    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+                    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
                     ext_warp_predict_unit(&view, &params, i4, j4, compound)
                 } else {
-                    let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+                    let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
                     ext_warp_predict_unit(&view, &params, i4, j4, compound)
                 };
                 assert_eq!(got.unwrap(), want, "{params:?} {i4} {j4} {compound}");
@@ -836,12 +836,12 @@ fn two_tap_phase_matches_the_two_tap_filter_rows() {
 fn zero_shear_two_tap_sections_match_the_spec_trace() {
     let (ref_w, ref_h) = (64usize, 64usize);
     let samples = noise_samples(ref_w * ref_h, 1023, 3);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let samples8 = samples
         .iter()
         .map(|&sample| (sample >> 2) as u8)
         .collect::<Vec<u8>>();
-    let view8 = ReferencePlaneView::new(&samples8, ref_w, ref_h).unwrap();
+    let view8 = PlaneSlice::from_contiguous(&samples8, ref_w, ref_h).unwrap();
     let wide8 = samples8.iter().map(|&s| u16::from(s)).collect::<Vec<u16>>();
     let unit = 1 << WARPEDMODEL_PREC_BITS;
     let models = [
@@ -930,9 +930,9 @@ fn zero_shear_two_tap_sections_match_the_spec_trace() {
 fn row_invariant_shear_sections_match_the_spec_trace() {
     let (ref_w, ref_h) = (64usize, 64usize);
     let samples = noise_samples(ref_w * ref_h, 1023, 11);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let samples8 = samples.iter().map(|&s| (s >> 2) as u8).collect::<Vec<u8>>();
-    let view8 = ReferencePlaneView::new(&samples8, ref_w, ref_h).unwrap();
+    let view8 = PlaneSlice::from_contiguous(&samples8, ref_w, ref_h).unwrap();
     let wide8 = samples8.iter().map(|&s| u16::from(s)).collect::<Vec<u16>>();
     let unit = 1 << WARPEDMODEL_PREC_BITS;
     let models = [
@@ -992,7 +992,7 @@ fn row_invariant_shear_sections_match_the_spec_trace() {
 /// view's samples), returning whether the block path accepted the block. A
 /// declined block must be left unwritten.
 fn block_matches_sections<T: ReconSample + PartialEq>(
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     trace: &[u16],
     params: &WarpPredictBlockParams,
     [x, y, width, height]: [usize; 4],
@@ -1044,13 +1044,13 @@ fn block_matches_sections<T: ReconSample + PartialEq>(
 fn translation_two_tap_block_matches_the_section_path() {
     let (ref_w, ref_h) = (176usize, 168usize);
     let samples = noise_samples(ref_w * ref_h, 1023, 7);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let wide8 = noise_samples(ref_w * ref_h, 255, 11);
     let samples8 = wide8
         .iter()
         .map(|&sample| sample as u8)
         .collect::<Vec<u8>>();
-    let view8 = ReferencePlaneView::new(&samples8, ref_w, ref_h).unwrap();
+    let view8 = PlaneSlice::from_contiguous(&samples8, ref_w, ref_h).unwrap();
     let sizes = [
         (8, 4),
         (8, 128),
@@ -1096,7 +1096,7 @@ fn translation_two_tap_block_matches_the_section_path() {
 fn translation_two_tap_block_declines_clipped_and_ragged_blocks() {
     let (ref_w, ref_h) = (64usize, 48usize);
     let samples = noise_samples(ref_w * ref_h, 1023, 5);
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let mut params = default_params(0, 0, ref_w as i32, ref_h as i32);
     params.bit_depth = BitDepth::Ten;
     for (integer_x, integer_y, block, taken) in [
@@ -1175,7 +1175,7 @@ fn eight_bit_sections_with_full_shear_match_the_spec_trace() {
     ];
     for samples in &textures {
         let bytes = samples.iter().map(|&s| s as u8).collect::<Vec<u8>>();
-        let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
         for warp_params in models {
             for (block_x, block_y) in [(24, 24), (16, 32), (32, 16)] {
                 let mut params = default_params(block_x, block_y, ref_w as i32, ref_h as i32);
@@ -1216,7 +1216,7 @@ fn eight_bit_kernels_match_the_spec_trace_for_random_models() {
     for seed in 0..48u32 {
         let samples = noise_samples(ref_w * ref_h, 255, seed);
         let bytes = samples.iter().map(|&s| s as u8).collect::<Vec<u8>>();
-        let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
         let mut warp_params = [
             translation(next(3), next(0xffff).abs(), 0),
             translation(next(3), next(0xffff).abs(), 0),
@@ -1298,7 +1298,7 @@ fn ten_bit_kernels_match_the_spec_trace(seed: u32, params: &WarpPredictBlockPara
             .map(|index| 1023 * ((index + index / ref_w) % 2) as u16)
             .collect(),
     };
-    let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
     let params = WarpPredictBlockParams {
         bit_depth: BitDepth::Ten,
         ..*params
@@ -1427,7 +1427,7 @@ fn clipped_windows_and_partial_rows_match_the_spec_trace_at_plane_edges() {
         let block = [x, y, width, height];
         let span = (height - 1) * stride + width;
         let got = if ten_bit {
-            let view = ReferencePlaneView::new(&samples, ref_w, ref_h).unwrap();
+            let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
             let mut got = vec![77u16; stride * height];
             prepared
                 .predict_clipped_into(&view, block, &mut got[..span], stride)
@@ -1435,7 +1435,7 @@ fn clipped_windows_and_partial_rows_match_the_spec_trace_at_plane_edges() {
             got
         } else {
             let bytes = samples.iter().map(|&s| s as u8).collect::<Vec<u8>>();
-            let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+            let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
             let mut got = vec![77u8; stride * height];
             prepared
                 .predict_clipped_into(&view, block, &mut got[..span], stride)
@@ -1475,7 +1475,7 @@ fn ten_bit_sheared_sections_match_the_spec_trace() {
     let mut checked = 0;
     for seed in 0..48usize {
         let samples = &textures[seed % textures.len()];
-        let view = ReferencePlaneView::new(samples, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(samples, ref_w, ref_h).unwrap();
         let warp_params = [
             translation(next(3), next(0xffff).abs(), 0),
             translation(next(3), next(0xffff).abs(), 0),
@@ -1506,7 +1506,7 @@ fn ten_bit_sheared_sections_match_the_spec_trace() {
 
 /// The scaled § 7.13.3.20 extended warp of a 4x4 unit, one sample at a time.
 fn scalar_ext_warp_scaled<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     x4: i64,
     y4: i64,
@@ -1522,7 +1522,7 @@ fn scalar_ext_warp_scaled<T: ReconSample>(
         usize::try_from(offset)
             .ok()
             .and_then(|offs| EXT_WARPED_FILTERS.get(offs))
-            .ok_or(ReconError::WarpFilterOffsetOutOfRange { offset })
+            .ok_or(ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" })
     };
     let fetch = |row: i64, col: i64| -> i32 {
         let rr = row.clamp(i64::from(params.first_y), i64::from(params.last_y));
@@ -1595,7 +1595,7 @@ fn scaled_both_ways<T: ReconSample>(
     params: &WarpPredictBlockParams,
     ([x4, y4], [step_x, step_y], round1): ([i64; 2], [i64; 2], u32),
 ) -> (Result<[i32; 16]>, Result<[i32; 16]>) {
-    let view = ReferencePlaneView::new(samples, width, height).unwrap();
+    let view = PlaneSlice::from_contiguous(samples, width, height).unwrap();
     (
         splot_core::with_simd!(crate::test_backend(), simd => {
             ext_warp_predict_scaled(simd, &view, params, [x4, y4], [step_x, step_y], round1)
@@ -1671,7 +1671,7 @@ fn scaled_extended_warp_matches_the_scalar_unit() {
 #[test]
 fn reference_scale_beyond_a_halving_is_an_error() {
     let samples = build_ref(32, 32);
-    let view = ReferencePlaneView::new(&samples, 32, 32).unwrap();
+    let view = PlaneSlice::from_contiguous(&samples, 32, 32).unwrap();
     let mut params = default_params(0, 0, 32, 32);
     params.reference_scale_x = MAX_REFERENCE_SCALE + 1;
     assert!(ext_warp_predict_unit(&view, &params, 0, 0, false).is_err());

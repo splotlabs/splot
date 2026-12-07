@@ -103,7 +103,7 @@ const TX_SIZE_LOG2_DIMS: [(u32, u32); 25] = [
 /// at compile time; [`tx_size_index`] owns the const-compatible shape search.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidTransformShiftShape`] if `(log2_width,
+/// Returns [`ReconError::InvalidParameter { context: "InvalidTransformShiftShape" }`] if `(log2_width,
 /// log2_height)` is not one of the 25 AV2 `TX_SIZES_ALL` transform shapes.
 pub const fn transform_shift(log2_width: u32, log2_height: u32) -> Result<(u8, u8)> {
     match tx_size_index(log2_width, log2_height) {
@@ -118,7 +118,7 @@ pub const fn transform_shift(log2_width: u32, log2_height: u32) -> Result<(u8, u
 /// identifies every ordinal.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidTransformShiftShape`] if `(log2_width,
+/// Returns [`ReconError::InvalidParameter { context: "InvalidTransformShiftShape" }`] if `(log2_width,
 /// log2_height)` is not one of the 25 AV2 `TX_SIZES_ALL` transform shapes.
 pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     let (w, h) = (
@@ -128,10 +128,7 @@ pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     if w < 5 && h < 5 {
         return Ok(TX_SIZE_BY_LOG2[w][h] as usize);
     }
-    Err(ReconError::InvalidTransformShiftShape {
-        log2_width,
-        log2_height,
-    })
+    Err(ReconError::InvalidParameter { context: "tx_size_index" })
 }
 
 /// [`TX_SIZE_LOG2_DIMS`] inverted: `[log2W - 2][log2H - 2]` is the ordinal,
@@ -219,7 +216,7 @@ const TRANSFORM_1D_TYPE: [[InverseTransform2dDim; 2]; 16] = [
 /// `col_type` fields of [`InverseTransform2dOuter`](crate::InverseTransform2dOuter).
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidPlaneTxType`] if `plane_tx_type` is not a valid
+/// Returns [`ReconError::InvalidParameter { context: "InvalidPlaneTxType" }`] if `plane_tx_type` is not a valid
 /// `TX_TYPES` index (`0..16`).
 pub const fn get_transform_1d_type(
     plane_tx_type: usize,
@@ -228,7 +225,7 @@ pub const fn get_transform_1d_type(
     use_ddt: bool,
 ) -> Result<InverseTransform2dDim> {
     if plane_tx_type >= TRANSFORM_1D_TYPE.len() {
-        return Err(ReconError::InvalidPlaneTxType { plane_tx_type });
+        return Err(ReconError::InvalidParameter { context: "InvalidPlaneTxType" });
     }
     let base = TRANSFORM_1D_TYPE[plane_tx_type][pass.dir_index()];
     if use_ddt && size != 4 {
@@ -336,21 +333,15 @@ mod tests {
     fn transform_shift_rejects_non_av2_shapes() {
         assert!(matches!(
             transform_shift(1, 1),
-            Err(ReconError::InvalidTransformShiftShape {
-                log2_width: 1,
-                log2_height: 1
-            })
+            Err(ReconError::InvalidParameter { context: "tx_size_index" })
         ));
         assert!(matches!(
             transform_shift(7, 7),
-            Err(ReconError::InvalidTransformShiftShape {
-                log2_width: 7,
-                log2_height: 7
-            })
+            Err(ReconError::InvalidParameter { context: "tx_size_index" })
         ));
         assert!(matches!(
             transform_shift(3, 7),
-            Err(ReconError::InvalidTransformShiftShape { .. })
+            Err(ReconError::InvalidParameter { context: "tx_size_index" })
         ));
     }
 
@@ -428,11 +419,11 @@ mod tests {
     fn get_transform_1d_type_rejects_out_of_range_plane_tx_type() {
         assert!(matches!(
             get_transform_1d_type(16, TransformPass::Row, 8, false),
-            Err(ReconError::InvalidPlaneTxType { plane_tx_type: 16 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             get_transform_1d_type(usize::MAX, TransformPass::Col, 8, true),
-            Err(ReconError::InvalidPlaneTxType { .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 

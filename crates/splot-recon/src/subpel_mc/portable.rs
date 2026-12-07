@@ -10,9 +10,10 @@
 //! two-pass value. § 6 Table 6.3 admits only 8- and 10-bit samples, so a
 //! horizontal value fits `i16`.
 
+use crate::PlaneSlice;
 use super::block::{self, Block, Sample, Sink, Taps};
 use super::{
-    INTER_ROUND0, NUM_PHASES, NUM_TAPS, ReferencePlaneView, SCALE_SUBPEL_BITS, SUBPEL_FILTERS,
+    INTER_ROUND0, NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS,
     SUBPEL_MASK, SubpelPredictParams, scaled_position,
 };
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
@@ -353,7 +354,7 @@ pub(super) const fn scaled_stage(rows: usize, w: usize) -> usize {
 /// The § 7.13.3.18 two-pass convolution of a scaled block into `sink`.
 pub(super) fn scaled<T: Lanes>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     sink: &mut Sink<'_>,
     (stage, rows): (&mut [i16], usize),
@@ -369,7 +370,7 @@ pub(super) fn scaled<T: Lanes>(
 #[inline(never)]
 fn scaled_with<S: Simd, T: Lanes>(
     simd: S,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     sink: &mut Sink<'_>,
     (stage, rows): (&mut [i16], usize),
@@ -423,7 +424,7 @@ fn scaled_with<S: Simd, T: Lanes>(
             let ref_row = ((start_y >> SCALE_SUBPEL_BITS) + r as i32 - 3).clamp(first_y, last_y);
             let source = usize::try_from(ref_row)
                 .ok()
-                .and_then(|row| reference.samples.get(row * reference.stride..));
+                .and_then(|row| reference.samples().get(row * reference.stride_samples()..));
             let edge = |column: i32| {
                 let sample = usize::try_from(column)
                     .ok()

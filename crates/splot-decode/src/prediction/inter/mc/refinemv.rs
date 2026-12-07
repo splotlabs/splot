@@ -95,7 +95,7 @@ pub(super) fn unscaled_area_bounds(
 /// output rows.
 pub(super) fn bilinear_search_window<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
@@ -115,7 +115,7 @@ pub(super) fn bilinear_search_window<T: ReconSample>(
 #[inline(never)]
 fn unclamped_8x8<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
@@ -169,7 +169,7 @@ fn unclamped_8x8<T: ReconSample>(
 #[inline(never)]
 fn search_window<T: ReconSample, const N: usize, const G: usize, const M: usize>(
     backend: splot_core::simd::SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
@@ -377,7 +377,7 @@ fn refined_mvs(candidates: [MotionVector; 2], dx: i32, dy: i32) -> [MotionVector
 /// reference samples, so the § 7.13.3.6 and optical-flow SADs read the
 /// references in place.
 pub(super) struct TipFullpelViews<'a, T: ReconSample> {
-    views: [ReferencePlaneView<'a, T>; 2],
+    views: [PlaneSlice<'a, T>; 2],
     /// The last column and storage row each reference's bounds clamp to.
     last: [(i32, i32); 2],
     shift: u32,

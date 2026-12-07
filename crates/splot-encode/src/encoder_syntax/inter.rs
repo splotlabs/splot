@@ -20,7 +20,7 @@ use splot_core::span::ByteOffset;
 use splot_core::symbol_encoder::SymbolSink;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
-    BitDepth, DecodedFrame, InterIntraMode, InterpolationFilter, ReferencePlaneView, SharedFrame,
+    BitDepth, DecodedFrame, InterIntraMode, InterpolationFilter, PlaneSlice, SharedFrame,
     SubpelPredictParams,
 };
 
@@ -1640,7 +1640,7 @@ impl IntraTileSyntax {
         ref_frame: usize,
         rect: (usize, usize, usize, usize),
         (mv, filter): (MotionVector, InterpolationFilter),
-        read: impl FnOnce(&ReferencePlaneView<'_, u16>, &SubpelPredictParams) -> R,
+        read: impl FnOnce(&PlaneSlice<'_, u16>, &SubpelPredictParams) -> R,
     ) -> Result<R> {
         let ref_frame = i8::try_from(ref_frame)
             .map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;

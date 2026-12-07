@@ -14,9 +14,10 @@
 
 use super::{
     INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND, InterpolationFilter, NUM_FILTER_TYPES,
-    NUM_PHASES, NUM_TAPS, ReferencePlaneView, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
+    NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
     SubpelPredictParams, plane_bounded, with_compound_pred0, with_subpel_intermediate,
 };
+use crate::PlaneSlice;
 use crate::format::ReconSample;
 use fearless_simd::{Simd, SimdBase, i8x16, prelude::*, u8x16, u16x8};
 
@@ -436,22 +437,22 @@ impl Window {
     fn emulate<'s, T: Sample>(
         &self,
         backend: splot_core::simd::SimdBackend,
-        view: &ReferencePlaneView<'_, T>,
+        view: &PlaneSlice<'_, T>,
         bounds: [i32; 4],
         storage: &'s mut [T],
     ) -> Option<Block<'s, T>> {
         let bound = |value: i32, size: usize| value.max(0).min(size as i32 - 1);
-        let (first_x, last_x) = (bound(bounds[0], view.width), bound(bounds[2], view.width));
+        let (first_x, last_x) = (bound(bounds[0], view.width()), bound(bounds[2], view.width()));
         let (first_y, last_y) = (
-            bound(bounds[1], view.readable_rows),
-            bound(bounds[3], view.readable_rows),
+            bound(bounds[1], view.readable_rows()),
+            bound(bounds[3], view.readable_rows()),
         );
         if first_x > last_x || first_y > last_y {
             return None;
         }
         let clip = [first_x, first_y, last_x, last_y];
         let stride = reach(usize::from(self.w));
-        if view.width * size_of::<T>() < 16 {
+        if view.width() * size_of::<T>() < 16 {
             splot_core::with_simd!(backend, simd => {
                 self.emulate_chunks::<_, T, true>(simd, view, clip, stride, storage)
             })?;
@@ -472,7 +473,7 @@ impl Window {
     pub(super) fn emulate_chunks<S: Simd, T: Sample, const PADDED: bool>(
         &self,
         simd: S,
-        view: &ReferencePlaneView<'_, T>,
+        view: &PlaneSlice<'_, T>,
         [first_x, first_y, last_x, last_y]: [i32; 4],
         stride: usize,
         storage: &mut [T],
@@ -482,7 +483,7 @@ impl Window {
         let lanes = u8x16::load_array(simd, core::array::from_fn(|lane| lane as u8));
         let within: i8x16<S> = (lanes >> (size as u32 - 1)).bitcast();
         let parity = lanes & u8x16::splat(simd, size as u8 - 1);
-        let last = (size * view.width).saturating_sub(16);
+        let last = (size * view.width()).saturating_sub(16);
         let plan = |chunk: usize| {
             let x = self.column + (chunk * per) as i32;
             let first = x.clamp(first_x, last_x);
@@ -519,17 +520,17 @@ impl Window {
     fn copy_rows<S: Simd, T: Sample, const C: usize, const PADDED: bool>(
         &self,
         simd: S,
-        view: &ReferencePlaneView<'_, T>,
+        view: &PlaneSlice<'_, T>,
         [first_y, last_y]: [i32; 2],
         stride: usize,
         storage: &mut [T],
         plans: [(usize, usize, u8x16<S>); C],
     ) -> Option<()> {
         let gather = |y: i32| -> Option<[u8x16<S>; C]> {
-            let row = y as usize * view.stride;
+            let row = y as usize * view.stride_samples();
             let mut values = [u8x16::splat(simd, 0); C];
             for (value, &(offset, _, indices)) in values.iter_mut().zip(&plans) {
-                let bytes = T::bytes::<S, PADDED>(simd, view.samples, row + offset)?;
+                let bytes = T::bytes::<S, PADDED>(simd, view.samples(), row + offset)?;
                 *value = simd.swizzle_dyn_u8x16(bytes, indices);
             }
             Some(values)
@@ -566,13 +567,13 @@ impl Window {
 pub(super) fn with_block<T: Sample, Res>(
     backend: splot_core::simd::SimdBackend,
     window: &Window,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     bounds: [i32; 4],
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
     if let Some(origin) = window.origin(view.geometry(), bounds) {
-        return Some(f(&window.block(view.samples, view.stride, origin)));
+        return Some(f(&window.block(view.samples(), view.stride_samples(), origin)));
     }
     emulated(backend, *window, view, bounds, slot, f)
 }
@@ -583,7 +584,7 @@ pub(super) fn with_block<T: Sample, Res>(
 fn emulated<T: Sample, Res>(
     backend: splot_core::simd::SimdBackend,
     window: Window,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     bounds: [i32; 4],
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
@@ -597,7 +598,7 @@ fn emulated<T: Sample, Res>(
 /// Predicts a validated block whose sink fits it.
 pub(super) fn predict<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     mut sink: Sink<'_>,
     scratch: Option<&mut [i16]>,
@@ -696,22 +697,22 @@ pub(super) fn is_cell(
 #[inline(always)]
 pub(super) fn compound<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
 ) -> bool {
-    let place = |window: &Window, view: &ReferencePlaneView<'_, T>, bounds: [i32; 4]| {
+    let place = |window: &Window, view: &PlaneSlice<'_, T>, bounds: [i32; 4]| {
         window.origin(view.geometry(), bounds)
     };
     if let (Some(first), Some(second)) = (
         place(&windows[0], references[0], bounds[0]),
         place(&windows[1], references[1], bounds[1]),
     ) {
-        let first = windows[0].block(references[0].samples, references[0].stride, first);
-        let second = windows[1].block(references[1].samples, references[1].stride, second);
+        let first = windows[0].block(references[0].samples(), references[0].stride_samples(), first);
+        let second = windows[1].block(references[1].samples(), references[1].stride_samples(), second);
         return compound_blocks(backend, [&first, &second], clip, output, stride);
     }
     compound_emulated(backend, references, windows, bounds, clip, output, stride)
@@ -722,7 +723,7 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
 #[inline(never)]
 fn compound_emulated<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -757,7 +758,7 @@ fn compound_emulated<T: Sample, O: ReconSample>(
 /// [`compound_emulated`] of each window copied with its reads clamped.
 pub(super) fn copied<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -783,7 +784,7 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
 /// pair it does not cover.
 fn clamped_cell<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -791,7 +792,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     if let ([Some(first), Some(second)], Some(output)) = (
-        references.map(ReferencePlaneView::as_u8),
+        references.map(PlaneSlice::as_u8),
         O::u8_slice_mut(&mut *output),
     ) {
         let views = [&first, &second];
@@ -800,7 +801,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
         );
     }
     if let ([Some(first), Some(second)], Some(output)) = (
-        references.map(ReferencePlaneView::as_u16),
+        references.map(PlaneSlice::as_u16),
         O::u16_slice_mut(&mut *output),
     ) {
         let views = [&first, &second];

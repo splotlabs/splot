@@ -161,10 +161,10 @@ pub const fn coefficient_scan_position(
 /// `Min(Tx_Height[txSz], 32)`, each 4, 8, 16, or 32.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidScanShape`] if `w` / `h` are not each 4/8/16/32.
+/// Returns [`ReconError::InvalidParameter { context: "InvalidScanShape" }`] if `w` / `h` are not each 4/8/16/32.
 #[inline]
 pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Result<&'static [u16]> {
-    let invalid = || ReconError::InvalidScanShape { w, h };
+    let invalid = || ReconError::InvalidParameter { context: "InvalidScanShape" };
     if !matches!(w, 4 | 8 | 16 | 32) || !matches!(h, 4 | 8 | 16 | 32) {
         return Err(invalid());
     }
@@ -190,8 +190,8 @@ pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Resu
 /// callers that already own scan storage.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidScanShape`] if `w` / `h` are not each 4/8/16/32,
-/// and [`ReconError::ScanLengthMismatch`] if `out` is not exactly `w * h` long.
+/// Returns [`ReconError::InvalidParameter { context: "InvalidScanShape" }`] if `w` / `h` are not each 4/8/16/32,
+/// and [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `out` is not exactly `w * h` long.
 #[cfg(test)]
 pub(crate) fn coefficient_scan_order(
     w: usize,
@@ -201,10 +201,7 @@ pub(crate) fn coefficient_scan_order(
 ) -> Result<()> {
     let scan = coefficient_scan_slice(w, h, class)?;
     if out.len() != scan.len() {
-        return Err(ReconError::ScanLengthMismatch {
-            expected: scan.len(),
-            out_len: out.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     out.copy_from_slice(scan); // splot-copy-ok: fill caller-owned scan storage
     Ok(())
@@ -295,15 +292,12 @@ mod tests {
         let mut out = [0u16; 20];
         assert!(matches!(
             coefficient_scan_order(5, 4, TransformClass::TwoD, &mut out),
-            Err(ReconError::InvalidScanShape { w: 5, h: 4 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         let mut short = [0u16; 15];
         assert!(matches!(
             coefficient_scan_order(4, 4, TransformClass::TwoD, &mut short),
-            Err(ReconError::ScanLengthMismatch {
-                expected: 16,
-                out_len: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -371,11 +365,11 @@ mod tests {
     fn scan_slice_rejects_an_invalid_shape() {
         assert!(matches!(
             coefficient_scan_slice(5, 4, TransformClass::TwoD),
-            Err(ReconError::InvalidScanShape { w: 5, h: 4 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             coefficient_scan_slice(4, 64, TransformClass::Vertical),
-            Err(ReconError::InvalidScanShape { w: 4, h: 64 })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 

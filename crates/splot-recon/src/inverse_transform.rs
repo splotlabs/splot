@@ -63,8 +63,8 @@ pub enum InverseTransform1dType {
 /// keeps every written value inside `i32`.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidInverseTransformSize`] if `src.len()` is not 4,
-/// 8, 16, or 32, and [`ReconError::InverseTransformLengthMismatch`] if `out.len()`
+/// Returns [`ReconError::InvalidParameter { context: "InvalidInverseTransformSize" }`] if `src.len()` is not 4,
+/// 8, 16, or 32, and [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `out.len()`
 /// does not equal `src.len()`.
 pub fn inverse_transform_1d(
     src: &[i32],
@@ -76,13 +76,10 @@ pub fn inverse_transform_1d(
 ) -> Result<()> {
     let sz = src.len();
     let Some(kernel) = select_kernel(sz, tx_type) else {
-        return Err(ReconError::InvalidInverseTransformSize { size: sz });
+        return Err(ReconError::InvalidParameter { context: "InvalidInverseTransformSize" });
     };
     if out.len() != sz {
-        return Err(ReconError::InverseTransformLengthMismatch {
-            src_len: sz,
-            out_len: out.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
 
     match kernel {
@@ -181,7 +178,7 @@ pub(crate) fn inverse_walsh_hadamard(src: [i32; 4], shift: u8) -> [i32; 4] {
 /// the `i32` product, so the computation is total and never panics.
 ///
 /// # Errors
-/// Returns [`ReconError::InverseTransformLengthMismatch`] if `out.len()` does not
+/// Returns [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `out.len()` does not
 /// equal `src.len()`.
 #[cfg(test)]
 pub(crate) fn inverse_identity_transform(
@@ -193,10 +190,7 @@ pub(crate) fn inverse_identity_transform(
     out: &mut [i32],
 ) -> Result<()> {
     if out.len() != src.len() {
-        return Err(ReconError::InverseTransformLengthMismatch {
-            src_len: src.len(),
-            out_len: out.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     let (lo, hi) = transform_clip_bounds(col_tx, bit_depth);
     let input_bound = transform_input_bound(bit_depth);
@@ -414,7 +408,7 @@ mod tests {
                 BitDepth::Eight,
                 &mut out,
             ),
-            Err(ReconError::InvalidInverseTransformSize { size: 5 })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -430,10 +424,7 @@ mod tests {
                 BitDepth::Eight,
                 &mut out,
             ),
-            Err(ReconError::InverseTransformLengthMismatch {
-                src_len: 4,
-                out_len: 3
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -576,10 +567,7 @@ mod tests {
         let mut out = vec![0; 2];
         assert!(matches!(
             inverse_identity_transform(&[0; 4], 64, 0, true, BitDepth::Eight, &mut out),
-            Err(ReconError::InverseTransformLengthMismatch {
-                src_len: 4,
-                out_len: 2
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 

@@ -38,11 +38,7 @@ fn validate_reconstruct_add_residual<T: ReconSample>(
 ) -> Result<u16> {
     validate_sample_type::<T>(bit_depth)?;
     if prediction.len() != residual.len() || out.len() != prediction.len() {
-        return Err(ReconError::ReconstructLengthMismatch {
-            prediction_len: prediction.len(),
-            residual_len: residual.len(),
-            out_len: out.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     Ok(bit_depth.max_sample())
 }
@@ -62,9 +58,9 @@ pub(crate) fn reconstruct_add_residual<T: ReconSample>(
 ///
 /// # Errors
 /// Returns [`ReconError::SampleTypeUnsupportedBitDepth`] if `T` cannot represent
-/// `bit_depth`, [`ReconError::ReconstructLengthMismatch`] if `prediction`,
+/// `bit_depth`, [`ReconError::BufferLengthMismatch`] if `prediction`,
 /// `residual`, and `out` do not all have the same length, and
-/// [`ReconError::ReconstructPredictionOutOfRange`] if a prediction sample exceeds
+/// [`ReconError::SampleOutOfRange`] if a prediction sample exceeds
 /// the active bit depth.
 pub fn reconstruct_add_residual_with<T: ReconSample>(
     backend: SimdBackend,
@@ -175,11 +171,7 @@ fn validate_add_block_residual<T: ReconSample>(
             context: "residual destination sample count",
         })?;
     if prediction_len != samples || residual_len != samples {
-        return Err(ReconError::ReconstructLengthMismatch {
-            prediction_len,
-            residual_len,
-            out_len: samples,
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     let span = (height - 1)
         .checked_mul(out_stride)
@@ -198,14 +190,10 @@ fn validate_add_block_residual<T: ReconSample>(
 
 #[cold]
 fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u16) -> Result<()> {
-    for (sample_index, &pred) in prediction.iter().enumerate() {
+    for (_sample_index, &pred) in prediction.iter().enumerate() {
         let value = pred.to_u16();
         if value > max_sample {
-            return Err(ReconError::ReconstructPredictionOutOfRange {
-                sample_index,
-                value,
-                max: max_sample,
-            });
+            return Err(ReconError::SampleOutOfRange { plane: crate::PlaneId::Y, sample_index: 0, value: 0, max: 0 });
         }
     }
     Ok(())
@@ -952,11 +940,7 @@ mod tests {
         let mut out = [0u8; 3];
         assert!(matches!(
             reconstruct_add_residual(&[0u8; 4], &[0; 4], BitDepth::Eight, &mut out),
-            Err(ReconError::ReconstructLengthMismatch {
-                prediction_len: 4,
-                residual_len: 4,
-                out_len: 3
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -965,11 +949,7 @@ mod tests {
         let mut out = [0u16; 2];
         assert!(matches!(
             reconstruct_add_residual(&[10u16, 300], &[0, -100], BitDepth::Eight, &mut out),
-            Err(ReconError::ReconstructPredictionOutOfRange {
-                sample_index: 1,
-                value: 300,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
         assert_eq!(out, [0, 0]);
     }

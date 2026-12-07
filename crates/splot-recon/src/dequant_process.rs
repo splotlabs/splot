@@ -166,8 +166,8 @@ pub struct QmUserPlane {
 /// whole-row prefix of `out`, and the rest of `out` is left untouched.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidDequantBlockShape`] if `tx_width` / `tx_height`
-/// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
+/// Returns [`ReconError::InvalidParameter { context: "InvalidDequantBlockShape" }`] if `tx_width` / `tx_height`
+/// are not each 4/8/16/32, and [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if
 /// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
 /// long.
 #[cfg(test)]
@@ -183,8 +183,8 @@ pub(crate) fn dequantize_block(
 /// block using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidDequantBlockShape`] if `tx_width` / `tx_height`
-/// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
+/// Returns [`ReconError::InvalidParameter { context: "InvalidDequantBlockShape" }`] if `tx_width` / `tx_height`
+/// are not each 4/8/16/32, and [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if
 /// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
 /// long.
 #[inline]
@@ -208,24 +208,15 @@ fn dequant_block_prefix(
 ) -> Result<usize> {
     let (tx_width, tx_height) = (params.tx_width, params.tx_height);
     if !matches!(tx_width, 4 | 8 | 16 | 32) || !matches!(tx_height, 4 | 8 | 16 | 32) {
-        return Err(ReconError::InvalidDequantBlockShape {
-            tx_width,
-            tx_height,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidDequantBlockShape" });
     }
     debug_assert!(tx_width <= MAX_DEQUANT_DIM && tx_height <= MAX_DEQUANT_DIM);
     let expected = tx_width * tx_height;
     if quant_len > expected || out_len != expected {
-        return Err(ReconError::DequantBlockLengthMismatch {
-            expected,
-            quant_len,
-            out_len,
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     if !params.dq_denom.max(1).is_power_of_two() {
-        return Err(ReconError::InvalidDequantDenominator {
-            dq_denom: params.dq_denom,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidDequantDenominator" });
     }
     Ok(quant_len.next_multiple_of(tx_width))
 }
@@ -437,24 +428,12 @@ fn user_quantization_matrix_weight(
     let position = user_row
         .checked_mul(user.width)
         .and_then(|base| base.checked_add(user_col))
-        .ok_or(ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: 0,
-            qm_offset: 0,
-            position: usize::MAX,
-        })?;
+        .ok_or(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" })?;
     if user_row >= user.height || user_col >= user.width {
-        return Err(ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: 0,
-            qm_offset: 0,
-            position,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" });
     }
     user.values.get(position).copied().map(i32::from).ok_or(
-        ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: 0,
-            qm_offset: 0,
-            position,
-        },
+        ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" },
     )
 }
 
@@ -500,39 +479,24 @@ pub struct QmWeightIndex {
 /// the intended region; the final matrix-row bound is a defensive backstop.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidQuantizerMatrixIndex`] if `row` / `col` are
+/// Returns [`ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" }`] if `row` / `col` are
 /// outside the `tx_width * tx_height` sub-block, or if `seg_level` or the derived
 /// position is out of range for the generated `Quantizer_Matrix`.
 pub fn quantization_matrix_weight(index: &QmWeightIndex) -> Result<i32> {
     if index.row >= index.tx_height || index.col >= index.tx_width {
-        return Err(ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: index.seg_level,
-            qm_offset: index.qm_offset,
-            position: index
-                .qm_offset
-                .saturating_add(index.row.saturating_mul(index.tx_width))
-                .saturating_add(index.col),
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" });
     }
     let level =
         QUANTIZER_MATRIX
             .get(index.seg_level)
-            .ok_or(ReconError::InvalidQuantizerMatrixIndex {
-                seg_level: index.seg_level,
-                qm_offset: index.qm_offset,
-                position: 0,
-            })?;
+            .ok_or(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" })?;
     let plane = &level[usize::from(index.plane_is_chroma)];
     let position = index
         .qm_offset
         .saturating_add(index.row.saturating_mul(index.tx_width))
         .saturating_add(index.col);
     plane.get(position).map(|&weight| i32::from(weight)).ok_or(
-        ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: index.seg_level,
-            qm_offset: index.qm_offset,
-            position,
-        },
+        ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" },
     )
 }
 
@@ -825,7 +789,7 @@ mod tests {
         let mut out = [0i32; 16];
         assert!(matches!(
             dequantize_block(&params, &[7i32; 16], &mut out),
-            Err(ReconError::InvalidDequantDenominator { dq_denom: 3 })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -834,10 +798,7 @@ mod tests {
         let mut out = [0i32; 20];
         assert!(matches!(
             dequantize_block(&params(5, 4), &[0i32; 20], &mut out),
-            Err(ReconError::InvalidDequantBlockShape {
-                tx_width: 5,
-                tx_height: 4
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -846,11 +807,7 @@ mod tests {
         let mut out = [0i32; 16];
         assert!(matches!(
             dequantize_block(&params(4, 4), &[0i32; 17], &mut out),
-            Err(ReconError::DequantBlockLengthMismatch {
-                expected: 16,
-                quant_len: 17,
-                out_len: 16
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -915,7 +872,7 @@ mod tests {
         };
         assert!(matches!(
             quantization_matrix_weight(&bad_level),
-            Err(ReconError::InvalidQuantizerMatrixIndex { seg_level: 99, .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -932,7 +889,7 @@ mod tests {
         };
         assert!(matches!(
             quantization_matrix_weight(&outside_row),
-            Err(ReconError::InvalidQuantizerMatrixIndex { qm_offset: 0, .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
         let outside_col = QmWeightIndex {
             col: 4,
@@ -941,7 +898,7 @@ mod tests {
         };
         assert!(matches!(
             quantization_matrix_weight(&outside_col),
-            Err(ReconError::InvalidQuantizerMatrixIndex { qm_offset: 0, .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 }

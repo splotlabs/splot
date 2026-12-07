@@ -13,7 +13,7 @@
 //! it; a shape these kernels do not cover, or a CPU without AVX2, declines
 //! to the portable kernels of [`super::generic`].
 
-use super::super::ReferencePlaneView;
+use crate::PlaneSlice;
 use super::super::block::{Block, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{self, Average, Out, Prep, Put};
@@ -141,7 +141,7 @@ pub(super) fn compound_strips<const P: usize>(
 /// `views`, or returns `false` without writing.
 pub(super) fn compound_windows(
     t: Avx2,
-    views: [&ReferencePlaneView<'_, u8>; 2],
+    views: [&PlaneSlice<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,

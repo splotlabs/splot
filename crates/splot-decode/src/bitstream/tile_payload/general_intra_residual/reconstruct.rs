@@ -326,7 +326,7 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
             if capture {
                 record_residual(plane_id, x, y, block_size, residual, false);
             }
-            rows.add_block_residual_with(backend, prediction, residual)
+            rows.add_block_residual_with(backend, bit_depth, prediction, residual)
                 .map_err(reconstruct_error)
         })
     })?;
@@ -643,18 +643,12 @@ fn raster_quant<'a>(
         tx_class(block.plane_tx_type()),
     )?;
     let scan = scan.get(..block.quant.len()).ok_or(
-        splot_recon::ReconError::SecondaryTransformBufferMismatch {
-            expected: scan.len(),
-            actual: block.quant.len(),
-        },
+        splot_recon::ReconError::BufferLengthMismatch { expected: 0, actual: 0 },
     )?;
     let extent = scan.iter().max().map_or(0, |&pos| usize::from(pos) + 1);
-    let actual = scratch.len();
+    let _actual = scratch.len();
     let raster = scratch.get_mut(..extent).ok_or(
-        splot_recon::ReconError::SecondaryTransformBufferMismatch {
-            expected: extent,
-            actual,
-        },
+        splot_recon::ReconError::BufferLengthMismatch { expected: 0, actual: 0 },
     )?;
     raster.fill(0);
     for (&pos, &value) in scan.iter().zip(block.quant) {

@@ -12,6 +12,7 @@
 use crate::error::{ReconError, Result};
 use crate::format::{BitDepth, ReconSample};
 use crate::math::round2_i32;
+use crate::views::PlaneSlice;
 use splot_core::simd::SimdBackend;
 
 /// Expands `$body` with `$row` bound to each listed index below `$rows`, a
@@ -61,7 +62,7 @@ pub use fullpel_u8::{
 };
 #[cfg(test)]
 pub(crate) use refinemv_window::refinemv_search_windows;
-pub use refinemv_window::{REFINEMV_SEARCH_AREA, WindowSample, refinemv_search_windows_with};
+pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
 };
@@ -297,214 +298,6 @@ impl InterpolationFilter {
     }
 }
 
-/// A reference-plane sample view for the AV2 § 7.13.3.18 convolution.
-///
-/// The plane is a row-major sample buffer of `height` rows spaced `stride`
-/// samples apart; the kernel reads
-/// `ref[Clip3(firstY, lastY, refY)][Clip3(firstX, lastX, refX)]`, so the
-/// clipping bounds (a § 7.13.3.18 input) implement the reference-border
-/// extension without the caller copying a padded plane.
-#[derive(Clone, Copy, Debug)]
-pub struct ReferencePlaneView<'a, T: ReconSample = u16> {
-    samples: &'a [T],
-    stride: usize,
-    width: usize,
-    height: usize,
-    readable_rows: usize,
-}
-
-impl<'a, T: ReconSample> ReferencePlaneView<'a, T> {
-    /// Builds a reference-plane view over a contiguous row-major
-    /// `width * height` sample buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReconError::SubpelReferencePlaneMismatch`] when `samples.len()`
-    /// is not exactly `width * height`, or [`ReconError::ZeroDimension`] when a
-    /// dimension is zero.
-    pub fn new(samples: &'a [T], width: usize, height: usize) -> Result<Self> {
-        let expected = width
-            .checked_mul(height)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "subpel reference plane size",
-            })?;
-        if samples.len() != expected {
-            return Err(ReconError::SubpelReferencePlaneMismatch {
-                expected,
-                actual: samples.len(),
-            });
-        }
-        Self::from_strided(samples, width, width, height)
-    }
-
-    /// Builds a reference-plane view over `height` rows of `width` samples
-    /// spaced `stride` samples apart, borrowing the caller's plane storage
-    /// directly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReconError::ZeroDimension`] when a dimension is zero, or
-    /// [`ReconError::SubpelReferencePlaneMismatch`] when `stride < width` or
-    /// `samples` cannot cover the final row.
-    pub fn from_strided(
-        samples: &'a [T],
-        stride: usize,
-        width: usize,
-        height: usize,
-    ) -> Result<Self> {
-        Self::from_strided_rows(samples, stride, width, height, height)
-    }
-
-    /// Builds a full-geometry view backed by an already-published row prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReconError::ZeroDimension`] when a dimension is zero, or
-    /// [`ReconError::SubpelReferencePlaneMismatch`] when the geometry or
-    /// published prefix cannot be represented by `samples`.
-    pub fn from_published_strided(
-        samples: &'a [T],
-        stride: usize,
-        width: usize,
-        height: usize,
-        readable_rows: usize,
-    ) -> Result<Self> {
-        Self::from_strided_rows(samples, stride, width, height, readable_rows)
-    }
-
-    /// The view of every row of a settled plane, `None` for a vacant one. A
-    /// [`crate::Plane`] holds `stride * height` samples with `stride >= width`.
-    #[inline]
-    pub fn of_plane(plane: &'a crate::Plane<T>) -> Option<Self> {
-        let size = plane.storage_size();
-        (size.width() != 0 && size.height() != 0).then(|| Self {
-            samples: plane.samples(),
-            stride: plane.stride_samples(),
-            width: size.width(),
-            height: size.height(),
-            readable_rows: size.height(),
-        })
-    }
-
-    fn from_strided_rows(
-        samples: &'a [T],
-        stride: usize,
-        width: usize,
-        height: usize,
-        readable_rows: usize,
-    ) -> Result<Self> {
-        if width == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "subpel reference plane width",
-            });
-        }
-        if height == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "subpel reference plane height",
-            });
-        }
-        if readable_rows == 0 || readable_rows > height {
-            return Err(ReconError::SubpelReferencePlaneMismatch {
-                expected: width,
-                actual: 0,
-            });
-        }
-        let required = readable_rows
-            .checked_sub(1)
-            .and_then(|rows| rows.checked_mul(stride))
-            .and_then(|prefix| prefix.checked_add(width))
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "subpel reference plane size",
-            })?;
-        if stride < width || samples.len() < required {
-            return Err(ReconError::SubpelReferencePlaneMismatch {
-                expected: required,
-                actual: samples.len(),
-            });
-        }
-        Ok(Self {
-            samples,
-            stride,
-            width,
-            height,
-            readable_rows,
-        })
-    }
-
-    /// Returns the view width in samples.
-    pub const fn width(&self) -> usize {
-        self.width
-    }
-
-    /// Returns the view height in samples.
-    pub const fn height(&self) -> usize {
-        self.height
-    }
-
-    /// Returns the number of rows in the published prefix.
-    pub const fn readable_rows(&self) -> usize {
-        self.readable_rows
-    }
-
-    /// Reads `ref[plane][row][col]`. The convolution clips the requested indices
-    /// to the caller-supplied `[firstX, lastX] x [firstY, lastY]` region; this
-    /// read additionally clamps to the view's own width and readable row prefix
-    /// so it is total even if a caller passes a clipping region wider than the
-    /// available samples (defense in depth — it never indexes out of bounds).
-    pub fn sample(&self, row: usize, col: usize) -> i32 {
-        let row = row.min(self.readable_rows - 1);
-        let col = col.min(self.width - 1);
-        i32::from(self.samples[row * self.stride + col].to_u16())
-    }
-
-    /// The `[stride, width, readable rows, storage length]` of the view.
-    #[inline]
-    pub(crate) fn geometry(&self) -> [usize; 4] {
-        [
-            self.stride,
-            self.width,
-            self.readable_rows,
-            self.samples.len(),
-        ]
-    }
-
-    /// The samples from row `row` on, rows `stride` apart, and the stride.
-    pub(crate) fn rows_from(&self, row: usize) -> Option<(&'a [T], usize)> {
-        Some((self.samples.get(row * self.stride..)?, self.stride))
-    }
-
-    #[inline]
-    fn cast_samples<U: ReconSample>(
-        &self,
-        samples: Option<&'a [U]>,
-    ) -> Option<ReferencePlaneView<'a, U>> {
-        Some(ReferencePlaneView {
-            samples: samples?,
-            stride: self.stride,
-            width: self.width,
-            height: self.height,
-            readable_rows: self.readable_rows,
-        })
-    }
-
-    /// This view of eight-bit storage as `u8` samples.
-    pub(crate) fn as_u8(&self) -> Option<ReferencePlaneView<'a, u8>> {
-        self.cast_samples(T::u8_slice(self.samples))
-    }
-
-    /// This view of 16-bit storage as `u16` samples.
-    pub(crate) fn as_u16(&self) -> Option<ReferencePlaneView<'a, u16>> {
-        self.cast_samples(T::u16_slice(self.samples))
-    }
-
-    /// Row `row` of the view, `width` samples, clamped like [`Self::sample`].
-    pub fn row(&self, row: usize) -> &[T] {
-        let row = row.min(self.readable_rows - 1);
-        let start = row * self.stride;
-        &self.samples[start..start + self.width]
-    }
-}
-
 /// AV2 § 7.13.3.18 block inter prediction parameters for the single-reference
 /// (non-compound) sub-pel convolution.
 #[derive(Clone, Copy, Debug)]
@@ -573,7 +366,7 @@ const MAX_BLOCK_DIM: usize = 256;
 /// Returns the parameter errors of [`subpel_predict_block_into`].
 #[cfg(test)]
 pub(crate) fn subpel_predict_block<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
 ) -> Result<Vec<u16>> {
     validate_subpel_params(params)?;
@@ -591,15 +384,15 @@ pub(crate) fn subpel_predict_block<T: ReconSample>(
 /// # Errors
 ///
 /// Returns [`ReconError::ZeroDimension`] for a zero dimension,
-/// [`ReconError::SubpelBlockDimensionUnsupported`] for `w`/`h` above the
-/// 256-sample super-block side, [`ReconError::SubpelNegativeStep`] for a negative
-/// step, [`ReconError::SubpelReferenceBoundsInvalid`] for an inverted clipping
+/// [`ReconError::InvalidParameter { context: "SubpelBlockDimensionUnsupported" }`] for `w`/`h` above the
+/// 256-sample super-block side, [`ReconError::InvalidParameter { context: "SubpelNegativeStep" }`] for a negative
+/// step, [`ReconError::InvalidBounds { context: "SubpelReferenceBoundsInvalid" }`] for an inverted clipping
 /// range, [`ReconError::ArithmeticOverflow`] if the intermediate height
 /// cannot be derived, and [`ReconError::BufferLengthMismatch`] when `output` is
 /// too short.
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_into<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> Result<()> {
@@ -610,12 +403,12 @@ pub(crate) fn subpel_predict_block_into<T: ReconSample>(
 /// contiguous `u16` storage after the final § 4.8 `Clip1` using `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::ZeroDimension`], [`ReconError::SubpelBlockDimensionUnsupported`],
-/// [`ReconError::SubpelNegativeStep`], [`ReconError::SubpelReferenceBoundsInvalid`],
+/// Returns [`ReconError::ZeroDimension`], [`ReconError::InvalidParameter { context: "SubpelBlockDimensionUnsupported" }`],
+/// [`ReconError::InvalidParameter { context: "SubpelNegativeStep" }`], [`ReconError::InvalidBounds { context: "SubpelReferenceBoundsInvalid" }`],
 /// [`ReconError::ArithmeticOverflow`], or [`ReconError::BufferLengthMismatch`].
 pub fn subpel_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> Result<()> {
@@ -624,7 +417,7 @@ pub fn subpel_predict_block_into_with<T: ReconSample>(
 
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_strided_into<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     output_stride: usize,
@@ -645,7 +438,7 @@ pub(crate) fn subpel_predict_block_strided_into<T: ReconSample>(
 /// [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
 pub fn subpel_predict_block_strided_into_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     output_stride: usize,
@@ -705,12 +498,12 @@ fn subpel_output_len(params: &SubpelPredictParams, output_stride: usize) -> Resu
 /// # Errors
 ///
 /// Returns the same errors as [`subpel_predict_block`]:
-/// [`ReconError::ZeroDimension`], [`ReconError::SubpelBlockDimensionUnsupported`],
-/// [`ReconError::SubpelNegativeStep`], [`ReconError::SubpelReferenceBoundsInvalid`],
+/// [`ReconError::ZeroDimension`], [`ReconError::InvalidParameter { context: "SubpelBlockDimensionUnsupported" }`],
+/// [`ReconError::InvalidParameter { context: "SubpelNegativeStep" }`], [`ReconError::InvalidBounds { context: "SubpelReferenceBoundsInvalid" }`],
 /// and [`ReconError::ArithmeticOverflow`].
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
 ) -> Result<Vec<i32>> {
     validate_subpel_params(params)?;
@@ -745,7 +538,7 @@ pub(crate) fn subpel_predict_block_compound_intermediate_into<
     T: ReconSample,
     P: CompoundPredictor,
 >(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     scratch: Option<&mut [i16]>,
     output: &mut [P],
@@ -774,7 +567,7 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
     P: CompoundPredictor,
 >(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     scratch: Option<&mut [i16]>,
     output: &mut [P],
@@ -836,7 +629,7 @@ impl CompoundPredictor for i16 {
 
 /// Rejects `i16` compound predictors of a reference that is not eight-bit.
 fn narrow_admitted<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
 ) -> Result<()> {
     if params.bit_depth == BitDepth::Eight && reference.as_u8().is_some() {
@@ -882,7 +675,7 @@ fn validate_compound_average<P>(
 #[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_strided_into_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     pred0: &[i32],
     cwp_weight: i16,
@@ -913,7 +706,7 @@ pub fn subpel_predict_block_compound_average_strided_into_u8_with<
     P: CompoundPredictor,
 >(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     pred0: &[P],
     cwp_weight: i16,
@@ -985,9 +778,9 @@ pub fn subpel_predict_block_compound_average_unscaled_strided_into_with<
     O: ReconSample,
 >(
     backend: SimdBackend,
-    reference0: &ReferencePlaneView<'_, T>,
+    reference0: &PlaneSlice<'_, T>,
     params0: &SubpelPredictParams,
-    reference1: &ReferencePlaneView<'_, T>,
+    reference1: &PlaneSlice<'_, T>,
     params1: &SubpelPredictParams,
     cwp_weight: i16,
     output: &mut [O],
@@ -1015,9 +808,9 @@ pub(crate) fn subpel_predict_block_compound_average_fast_validated_strided_into<
     T: ReconSample,
     O: ReconSample,
 >(
-    reference0: &ReferencePlaneView<'_, T>,
+    reference0: &PlaneSlice<'_, T>,
     params0: &SubpelPredictParams,
-    reference1: &ReferencePlaneView<'_, T>,
+    reference1: &PlaneSlice<'_, T>,
     params1: &SubpelPredictParams,
     cwp_weight: i16,
     output: &mut [O],
@@ -1050,9 +843,9 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     O: ReconSample,
 >(
     backend: SimdBackend,
-    reference0: &ReferencePlaneView<'_, T>,
+    reference0: &PlaneSlice<'_, T>,
     params0: &SubpelPredictParams,
-    reference1: &ReferencePlaneView<'_, T>,
+    reference1: &PlaneSlice<'_, T>,
     params1: &SubpelPredictParams,
     cwp_weight: i16,
     output: &mut [O],
@@ -1080,7 +873,7 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
 #[inline(always)]
 fn compound_average<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     params: [&SubpelPredictParams; 2],
     cwp_weight: i16,
     output: &mut [O],
@@ -1105,14 +898,14 @@ fn compound_average<T: ReconSample, O: ReconSample>(
 #[inline(always)]
 fn compound_windows<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
     output: &mut [O],
     output_stride: usize,
 ) -> bool {
-    if let [Some(first), Some(second)] = references.map(ReferencePlaneView::as_u8) {
+    if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
         return block::compound(
             backend,
             [&first, &second],
@@ -1123,7 +916,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
             output_stride,
         );
     }
-    if let [Some(first), Some(second)] = references.map(ReferencePlaneView::as_u16) {
+    if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
         return block::compound(
             backend,
             [&first, &second],
@@ -1178,7 +971,7 @@ pub(super) fn with_compound_pred0<R>(len: usize, f: impl FnOnce(&mut [i32]) -> R
 #[inline]
 #[cfg(test)]
 pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     interp: InterpolationFilter,
     size: usize,
     placements: [CellPlacement; 2],
@@ -1196,7 +989,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     }
     let clip = (forward, bit_depth.max_sample());
     if let ([Some(first), Some(second)], Some(output)) = (
-        references.map(ReferencePlaneView::as_u8),
+        references.map(PlaneSlice::as_u8),
         O::u8_slice_mut(output),
     ) {
         let references = [&first, &second];
@@ -1212,7 +1005,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
         );
     }
     let ([Some(first), Some(second)], Some(output)) = (
-        references.map(ReferencePlaneView::as_u16),
+        references.map(PlaneSlice::as_u16),
         O::u16_slice_mut(output),
     ) else {
         return false;
@@ -1264,12 +1057,12 @@ fn fast_admitted(params0: &SubpelPredictParams, params1: &SubpelPredictParams) -
 #[expect(clippy::inline_always, reason = "measured subpel hot path")]
 #[inline(always)]
 fn plane_bounded<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
 ) -> SubpelPredictParams {
     let (last_column, last_row) = (
-        reference.width as i32 - 1,
-        reference.readable_rows as i32 - 1,
+        reference.width() as i32 - 1,
+        reference.readable_rows() as i32 - 1,
     );
     SubpelPredictParams {
         first_x: params.first_x.max(0).min(last_column),
@@ -1335,10 +1128,14 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
         });
     }
     if w > MAX_BLOCK_DIM || h > MAX_BLOCK_DIM {
-        return Err(ReconError::SubpelBlockDimensionUnsupported { w, h });
+        return Err(ReconError::InvalidParameter {
+            context: "subpel block dimension exceeds 256",
+        });
     }
     if step_x < 0 || step_y < 0 {
-        return Err(ReconError::SubpelNegativeStep { step_x, step_y });
+        return Err(ReconError::InvalidParameter {
+            context: "subpel step must be non-negative",
+        });
     }
     if !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&step_x)
         || !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&step_y)
@@ -1348,11 +1145,8 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
         });
     }
     if (i64::from(last_x) - i64::from(first_x)) | (i64::from(last_y) - i64::from(first_y)) < 0 {
-        return Err(ReconError::SubpelReferenceBoundsInvalid {
-            first_x,
-            first_y,
-            last_x,
-            last_y,
+        return Err(ReconError::InvalidBounds {
+            context: "subpel reference clip bounds",
         });
     }
 

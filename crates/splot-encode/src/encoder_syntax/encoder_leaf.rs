@@ -1260,7 +1260,7 @@ impl EncoderInterTile {
         rect: (usize, usize, usize, usize),
         (mv, filter): (MotionVector, ReconInterpolationFilter),
         read: impl FnOnce(
-            &splot_recon::ReferencePlaneView<'_, u16>,
+            &splot_recon::PlaneSlice<'_, u16>,
             &splot_recon::SubpelPredictParams,
         ) -> R,
     ) -> Result<R> {

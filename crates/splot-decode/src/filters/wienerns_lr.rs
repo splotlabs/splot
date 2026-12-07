@@ -299,9 +299,7 @@ impl WienerNsLrTxSkipGrid {
     #[cfg(test)]
     pub(crate) fn lookup(&self, lookup: WienerNsLrTxSkipLookup) -> ReconResult<i32> {
         if lookup.row >= self.rows || lookup.col >= self.cols {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "LrTxSkip grid lookup",
-            });
+            return Err(ReconError::InvalidBounds { context: "LrTxSkip grid lookup" });
         }
         let index = wienerns_lr_tx_skip_grid_index(lookup.row, lookup.col, self.cols)?;
         let Some(value) = self.values.get(index) else {
@@ -321,9 +319,7 @@ impl WienerNsLrTxSkipGrid {
                 let start = wienerns_lr_tx_skip_grid_index(row, col, self.cols).ok()?;
                 self.values.get(start..start + (self.cols - col))
             })
-            .ok_or(ReconError::PcWienerInvalidBounds {
-                field: "LrTxSkip grid lookup",
-            })
+            .ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid lookup" })
     }
 
     pub(crate) fn into_values(self) -> Vec<u8> {
@@ -333,9 +329,7 @@ impl WienerNsLrTxSkipGrid {
 
 fn wienerns_lr_tx_skip_grid_len(rows: usize, cols: usize) -> ReconResult<usize> {
     if rows == 0 || cols == 0 {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "LrTxSkip grid dimensions",
-        });
+        return Err(ReconError::InvalidBounds { context: "LrTxSkip grid dimensions" });
     }
     rows.checked_mul(cols)
         .ok_or(ReconError::ArithmeticOverflow {
@@ -373,9 +367,7 @@ pub(crate) fn derive_cdef_skip_grid(
     let cells =
         derive_wienerns_lr_skip_grid(rows, cols, records, values, |record| record.skip_flag)?;
     crate::filters::cdef::CdefSkipGrid::new(rows, cols, cells.into_values()).map_err(|_| {
-        ReconError::PcWienerInvalidBounds {
-            field: "CDEF skip grid dimensions",
-        }
+        ReconError::InvalidBounds { context: "CDEF skip grid dimensions" }
     })
 }
 
@@ -512,9 +504,7 @@ fn write_tx_skip_slots(slots: &mut [u8], value: u8, populated: &mut usize) -> Re
             *slot = value;
             *populated += 1;
         } else if *slot != value {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "LrTxSkip conflicting transform records",
-            });
+            return Err(ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" });
         }
     }
     Ok(())
@@ -542,15 +532,11 @@ fn wienerns_lr_tx_skip_record_span(
     record: WienerNsLrTxSkipTransformRecord,
 ) -> ReconResult<(usize, usize, usize)> {
     if record.rows == 0 || record.cols == 0 {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "LrTxSkip transform record dimensions",
-        });
+        return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record dimensions" });
     }
     let (row, col) = (usize::from(record.row), usize::from(record.col));
     if row >= rows || col >= cols {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "LrTxSkip transform record bounds",
-        });
+        return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" });
     }
     let end_row = (row + usize::from(record.rows)).min(rows);
     let width = usize::from(record.cols).min(cols - col);

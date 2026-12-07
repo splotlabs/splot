@@ -20,52 +20,10 @@ use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8};
 use fearless_simd::{SimdCombine as _, u8x64};
 use splot_core::simd::SimdBackend;
 
-const MIN_SQUARE_BLOCK_LOG2: u8 = 2;
-const MAX_SQUARE_BLOCK_LOG2: u8 = 6;
 const MIN_RECT_BLOCK_LOG2: u8 = 2;
 const MAX_RECT_BLOCK_LOG2: u8 = 6;
 
-/// Square transform-block size supported by the first DC intra predictor.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct IntraSquareBlockSize {
-    log2_size: u8,
-}
-
-impl IntraSquareBlockSize {
-    /// Creates a square block size from AV2 transform-size log2 dimensions.
-    ///
-    /// # Errors
-    /// Returns [`ReconError::InvalidIntraSquareBlockLog2`] for values outside
-    /// the source-backed square transform-size range 4x4 through 64x64.
-    pub const fn new(log2_size: u8) -> Result<Self> {
-        if log2_size < MIN_SQUARE_BLOCK_LOG2 || log2_size > MAX_SQUARE_BLOCK_LOG2 {
-            return Err(ReconError::InvalidIntraSquareBlockLog2 {
-                log2_size,
-                min: MIN_SQUARE_BLOCK_LOG2,
-                max: MAX_SQUARE_BLOCK_LOG2,
-            });
-        }
-
-        Ok(Self { log2_size })
-    }
-
-    /// Returns `log2(width) == log2(height)`.
-    pub const fn log2_size(self) -> u8 {
-        self.log2_size
-    }
-
-    /// Returns the square block width and height in samples.
-    pub const fn side_len(self) -> usize {
-        1usize << self.log2_size
-    }
-
-    /// Returns the number of samples in the square block.
-    pub const fn sample_count(self) -> usize {
-        1usize << (2 * self.log2_size)
-    }
-}
-
-/// Rectangular transform-block size supported by DC intra prediction.
+/// Rectangular transform-block size supported by intra prediction.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct IntraRectBlockSize {
     log2_width: u8,
@@ -76,19 +34,15 @@ impl IntraRectBlockSize {
     /// Creates a rectangular block size from AV2 transform-size log2 dimensions.
     ///
     /// # Errors
-    /// Returns [`ReconError::InvalidIntraRectBlockLog2`] for values outside the
-    /// source-backed transform-size dimension range 4 through 64 samples.
+    /// Returns [`ReconError::InvalidParameter`] for values outside 2..=6 (4 through 64 samples).
     pub const fn new(log2_width: u8, log2_height: u8) -> Result<Self> {
         if log2_width < MIN_RECT_BLOCK_LOG2
             || log2_width > MAX_RECT_BLOCK_LOG2
             || log2_height < MIN_RECT_BLOCK_LOG2
             || log2_height > MAX_RECT_BLOCK_LOG2
         {
-            return Err(ReconError::InvalidIntraRectBlockLog2 {
-                log2_width,
-                log2_height,
-                min: MIN_RECT_BLOCK_LOG2,
-                max: MAX_RECT_BLOCK_LOG2,
+            return Err(ReconError::InvalidParameter {
+                context: "intra block log2 size outside 2..=6",
             });
         }
 
@@ -121,34 +75,6 @@ impl IntraRectBlockSize {
     /// Returns the number of samples in the rectangular block.
     pub const fn sample_count(self) -> usize {
         1usize << (self.log2_width + self.log2_height)
-    }
-}
-
-impl From<IntraSquareBlockSize> for IntraRectBlockSize {
-    fn from(size: IntraSquareBlockSize) -> Self {
-        Self {
-            log2_width: size.log2_size,
-            log2_height: size.log2_size,
-        }
-    }
-}
-
-/// Edge identifier for DC intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraDcEdge {
-    /// Left edge samples.
-    Left,
-    /// Above edge samples.
-    Above,
-}
-
-impl IntraDcEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-        }
     }
 }
 
@@ -196,40 +122,19 @@ impl<'a, T: ReconSample> IntraDcEdges<'a, T> {
     }
 }
 
-/// Computes the constant sample value for square AV2 §7.13.2.10 DC prediction.
-///
-/// Computes the scalar DC value without allocating an output block.
-///
-/// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, or storage conversion
-/// failure.
-pub fn predict_intra_dc_square_value<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraSquareBlockSize,
-    edges: IntraDcEdges<'_, T>,
-) -> Result<T> {
-    predict_intra_dc_rect_value(bit_depth, size.into(), edges)
-}
-
 /// Computes the constant sample value for rectangular AV2 §7.13.2.10 DC prediction.
 ///
-/// Computes the scalar DC value without allocating an output block. For rectangular
-/// both-edge prediction, the average uses the AV2 §7.13.3.22
-/// `resolve_divisor` / `approx_divide` path rather than ordinary division.
-///
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, arithmetic overflow, or
-/// storage conversion failure.
+/// Returns [`ReconError`] for invalid sample type/bit depth, wrong edge lengths, out-of-range
+/// edge samples, or overflow.
 pub fn predict_intra_dc_rect_value<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
 ) -> Result<T> {
     validate_sample_type::<T>(bit_depth)?;
-    let left_sum = validate_dc_edge(IntraDcEdge::Left, edges.left, size.height(), bit_depth)?;
-    let above_sum = validate_dc_edge(IntraDcEdge::Above, edges.above, size.width(), bit_depth)?;
+    let left_sum = validate_dc_edge(edges.left, size.height(), bit_depth)?;
+    let above_sum = validate_dc_edge(edges.above, size.width(), bit_depth)?;
 
     predict_intra_dc_rect_value_from_sums(bit_depth, size, left_sum, above_sum)
 }
@@ -554,8 +459,8 @@ mod tests {
         );
     }
 
-    fn size(log2_size: u8) -> IntraSquareBlockSize {
-        IntraSquareBlockSize::new(log2_size).unwrap()
+    fn size(log2_size: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(log2_size, log2_size).unwrap()
     }
 
     fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
@@ -565,25 +470,21 @@ mod tests {
     #[test]
     fn square_block_size_accepts_av2_square_transform_range() {
         let four = size(2);
-        assert_eq!(four.log2_size(), 2);
-        assert_eq!(four.side_len(), 4);
+        assert_eq!(four.log2_width(), 2);
+        assert_eq!(four.width(), 4);
         assert_eq!(four.sample_count(), 16);
         let sixty_four = size(6);
-        assert_eq!(sixty_four.side_len(), 64);
+        assert_eq!(sixty_four.width(), 64);
         assert_eq!(sixty_four.sample_count(), 4096);
     }
 
     #[test]
     fn square_block_size_rejects_out_of_range_log2_values() {
         assert!(matches!(
-            IntraSquareBlockSize::new(1),
-            Err(ReconError::InvalidIntraSquareBlockLog2 {
-                log2_size: 1,
-                min: 2,
-                max: 6
-            })
+            IntraRectBlockSize::new(1, 1),
+            Err(ReconError::InvalidParameter { .. })
         ));
-        assert!(IntraSquareBlockSize::new(7).is_err());
+        assert!(IntraRectBlockSize::new(7, 7).is_err());
     }
 
     #[test]
@@ -605,12 +506,7 @@ mod tests {
     fn rect_block_size_rejects_out_of_range_log2_values() {
         assert!(matches!(
             IntraRectBlockSize::new(1, 2),
-            Err(ReconError::InvalidIntraRectBlockLog2 {
-                log2_width: 1,
-                log2_height: 2,
-                min: 2,
-                max: 6
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(IntraRectBlockSize::new(2, 7).is_err());
     }
@@ -634,7 +530,7 @@ mod tests {
         let left = [10u8, 20, 30, 40];
         let above = [50u8, 60, 70, 80];
 
-        let sample = predict_intra_dc_square_value(
+        let sample = predict_intra_dc_rect_value(
             BitDepth::Eight,
             size(2),
             IntraDcEdges::both(&left, &above),
@@ -795,7 +691,7 @@ mod tests {
         let left = [0u8, 1, 2, 3, 4, 5, 6, 7];
         let above = [8u8, 9, 10, 11, 12, 13, 14, 15];
 
-        let square = predict_intra_dc_square_value(
+        let square = predict_intra_dc_rect_value(
             BitDepth::Eight,
             size(3),
             IntraDcEdges::both(&left, &above),
@@ -816,12 +712,8 @@ mod tests {
     fn dc_prediction_validates_edge_lengths() {
         let left = [1u8, 2, 3];
         assert!(matches!(
-            predict_intra_dc_square_value(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
-            Err(ReconError::IntraPredictionEdgeLengthMismatch {
-                edge: IntraDcEdge::Left,
-                expected: 4,
-                actual: 3
-            })
+            predict_intra_dc_rect_value(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -836,11 +728,7 @@ mod tests {
                 rect_size(2, 3),
                 IntraDcEdges::left(&left)
             ),
-            Err(ReconError::IntraPredictionEdgeLengthMismatch {
-                edge: IntraDcEdge::Left,
-                expected: 8,
-                actual: 4
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
             predict_intra_dc_rect_value(
@@ -848,11 +736,7 @@ mod tests {
                 rect_size(2, 3),
                 IntraDcEdges::above(&above)
             ),
-            Err(ReconError::IntraPredictionEdgeLengthMismatch {
-                edge: IntraDcEdge::Above,
-                expected: 4,
-                actual: 8
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -860,7 +744,7 @@ mod tests {
     fn dc_prediction_validates_sample_type_against_bit_depth() {
         let left = [1u8, 2, 3, 4];
         assert!(matches!(
-            predict_intra_dc_square_value(BitDepth::Ten, size(2), IntraDcEdges::left(&left)),
+            predict_intra_dc_rect_value(BitDepth::Ten, size(2), IntraDcEdges::left(&left)),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: BitDepth::Ten
@@ -872,13 +756,8 @@ mod tests {
     fn dc_prediction_validates_edge_samples_against_bit_depth() {
         let left = [256u16, 2, 3, 4];
         assert!(matches!(
-            predict_intra_dc_square_value(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Left,
-                sample_index: 0,
-                value: 256,
-                max: 255
-            })
+            predict_intra_dc_rect_value(BitDepth::Eight, size(2), IntraDcEdges::left(&left)),
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -891,12 +770,7 @@ mod tests {
                 rect_size(2, 3),
                 IntraDcEdges::above(&above)
             ),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Above,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -913,10 +787,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -927,10 +798,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 16,
-                actual: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -947,10 +815,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -961,10 +826,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 32,
-                actual: 31
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 

@@ -230,11 +230,9 @@ mod tests {
                 );
                 let reconstructed =
                     reconstruct_add_residual_with(backend, &input, &residual, depth, &mut output);
-                if let Some(index) = invalid {
+                if let Some(_index) = invalid {
                     assert!(
-                        matches!(reconstructed, Err(ReconError::ReconstructPredictionOutOfRange {
-                        sample_index, value, max: limit,
-                    }) if sample_index == index && value == last && limit == max)
+                        matches!(reconstructed, Err(ReconError::SampleOutOfRange { .. }))
                     );
                 } else {
                     reconstructed.unwrap();

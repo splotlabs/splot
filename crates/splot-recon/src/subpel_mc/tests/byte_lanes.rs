@@ -27,7 +27,7 @@ fn byte_lane_sinks_match_the_oracle_for_every_shape_and_phase() {
     ];
     for texture in &textures {
         let bytes = texture.iter().map(|&s| s as u8).collect::<Vec<_>>();
-        let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
         for (w, h) in [
             (4, 4),
             (4, 8),
@@ -154,7 +154,7 @@ fn byte_search_window_and_sads_match_the_general_path() {
     let texture: Vec<u8> = (0..ref_w * ref_h)
         .map(|i| ((i * 73 + i / ref_w * 29 + (i * i) % 7) % 256) as u8)
         .collect();
-    let view = ReferencePlaneView::new(&texture, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&texture, ref_w, ref_h).unwrap();
     for (w, h) in [(16, 16), (16, 24), (24, 16), (24, 24)] {
         for (x0, y0) in [(-1i32, -1i32), (5, 9), (ref_w as i32 - w as i32, 30)] {
             for phase in 0..256 {
@@ -381,7 +381,7 @@ fn byte_bilinear_blocks_match_the_general_path() {
     let texture: Vec<u8> = (0..ref_w * ref_h)
         .map(|i| ((i * 7919 + i / ref_w * 104_729) % 256) as u8)
         .collect();
-    let view = ReferencePlaneView::new(&texture, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&texture, ref_w, ref_h).unwrap();
     let params = |x0: i32, y0: i32, phase: i32, [w, h]: [usize; 2]| SubpelPredictParams {
         start_x: (x0 << 10) + ((phase % 16) << 6),
         start_y: (y0 << 10) + ((phase / 16) << 6),
@@ -433,7 +433,7 @@ fn clamped_cells_match_the_oracle() {
         .map(|i| ((i * 73 + i / ref_w * 29) % 256) as u16)
         .collect::<Vec<_>>();
     let bytes = texture.iter().map(|&s| s as u8).collect::<Vec<_>>();
-    let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
     for size in [4usize, 8] {
         for (dx, dy) in [
             (-3, 0),
@@ -525,7 +525,7 @@ fn block_entries_match<T: ReconSample>(bit_depth: BitDepth) {
         [0, 1].map(|r| core::array::from_fn(|p| plane(3 * r + p, sizes[p].0, sizes[p].1)));
     let views = refs.each_ref().map(|planes| {
         core::array::from_fn::<_, 3, _>(|p| {
-            ReferencePlaneView::new(&planes[p], sizes[p].0, sizes[p].1).unwrap()
+            PlaneSlice::from_contiguous(&planes[p], sizes[p].0, sizes[p].1).unwrap()
         })
     });
     let info = crate::DecodedFrameInfo::new(
@@ -665,9 +665,9 @@ fn compound_cell_programs_match_the_placement_entry() {
     let bytes = (0..ref_w * ref_h)
         .map(|i| ((i * 73 + i / ref_w * 29) % 256) as u8)
         .collect::<Vec<_>>();
-    let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
     let short =
-        ReferencePlaneView::from_published_strided(&bytes, ref_w, ref_w, ref_h, 20).unwrap();
+        PlaneSlice::from_published_strided(&bytes, ref_w, ref_w, ref_h, 20).unwrap();
     let mut seed = 7u32;
     let mut next = |range: i32| {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -746,7 +746,7 @@ fn placed_compound_cells_match_the_compound_entry() {
     let bytes = (0..ref_w * ref_h)
         .map(|i| ((i * 73 + i / ref_w * 29) % 256) as u8)
         .collect::<Vec<_>>();
-    let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
     let interp = InterpolationFilter::EightTapSharp;
     for size in [4usize, 8] {
         for (case, (x, y)) in [(12, 10), (9, 13), (16, 7), (1, 1)].into_iter().enumerate() {
@@ -846,7 +846,7 @@ fn full_sample_cells_match_the_materialized_average() {
     ];
     let views = textures
         .each_ref()
-        .map(|bytes| ReferencePlaneView::new(bytes, ref_w, ref_h).unwrap());
+        .map(|bytes| PlaneSlice::from_contiguous(bytes, ref_w, ref_h).unwrap());
     let interp = InterpolationFilter::EightTapSharp;
     for size in [4usize, 8] {
         let last = [(ref_w - size) as i32, (ref_h - size) as i32];
@@ -1020,7 +1020,7 @@ fn sixteen_bit_full_sample_cells_with_extrapolated_weights_match_the_oracle() {
             }
         })
         .collect();
-    let view = ReferencePlaneView::new(&texture, ref_w, ref_h).unwrap();
+    let view = PlaneSlice::from_contiguous(&texture, ref_w, ref_h).unwrap();
     let interp = InterpolationFilter::EightTap;
     for size in [4usize, 8] {
         let starts = [[3, 5], [ref_w - size, ref_h - size]];
@@ -1311,7 +1311,7 @@ fn sixteen_bit_compound_cells_match_the_oracle() {
         .enumerate()
     {
         let (depth, max) = (BitDepth::Ten, 1023u16);
-        let view = ReferencePlaneView::new(texture, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(texture, ref_w, ref_h).unwrap();
         let forward = [8, 4, 11, 0, 16][case % 5];
         let weights = (forward as i16, depth);
         let stride = 6 * size;
@@ -1407,7 +1407,7 @@ fn register_compound_cells_match_the_oracle() {
         .collect::<Vec<u16>>();
     for texture in [random, checker, stripes] {
         let bytes = texture.iter().map(|&s| s as u8).collect::<Vec<_>>();
-        let view = ReferencePlaneView::new(&bytes, ref_w, ref_h).unwrap();
+        let view = PlaneSlice::from_contiguous(&bytes, ref_w, ref_h).unwrap();
         for interp in [
             InterpolationFilter::EightTap,
             InterpolationFilter::EightTapSmooth,
@@ -1538,7 +1538,7 @@ fn sixteen_bit_register_cells_match_the_oracle() {
         .iter()
         .flat_map(|texture| [(ref_w, ref_h), (12, ref_h)].map(|shape| (texture, shape)))
     {
-        let view = ReferencePlaneView::new(&texture[..w * h], w, h).unwrap();
+        let view = PlaneSlice::from_contiguous(&texture[..w * h], w, h).unwrap();
         for interp in [
             InterpolationFilter::EightTap,
             InterpolationFilter::EightTapSmooth,

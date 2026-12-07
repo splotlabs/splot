@@ -37,7 +37,7 @@ pub const CCTX_MTX: [[i32; 2]; 6] = [
 ///
 /// # Errors
 /// Returns the errors of [`dequantize_block_with`](super::dequantize_block_with) for
-/// either block, and [`ReconError::InvalidDequantBlockShape`] if the V block
+/// either block, and [`ReconError::InvalidParameter { context: "InvalidDequantBlockShape" }`] if the V block
 /// does not have the shape of the U block.
 #[inline]
 pub fn dequantize_cctx_pair_with(
@@ -49,10 +49,7 @@ pub fn dequantize_cctx_pair_with(
 ) -> Result<usize> {
     let [u, v] = params;
     if (v.tx_width, v.tx_height) != (u.tx_width, u.tx_height) {
-        return Err(ReconError::InvalidDequantBlockShape {
-            tx_width: v.tx_width,
-            tx_height: v.tx_height,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidDequantBlockShape" });
     }
     let u_coded = dequant_block_prefix(u, quant[0].len(), u_out.len())?;
     let v_coded = dequant_block_prefix(v, quant[1].len(), v_out.len())?;
@@ -341,10 +338,7 @@ mod tests {
                 CCTX_MTX[0],
                 [&mut u_out, &mut v_out]
             ),
-            Err(ReconError::InvalidDequantBlockShape {
-                tx_width: 4,
-                tx_height: 8
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             pair(
@@ -353,11 +347,7 @@ mod tests {
                 CCTX_MTX[0],
                 [&mut u_out, &mut v_out[..16]]
             ),
-            Err(ReconError::DequantBlockLengthMismatch {
-                expected: 16,
-                quant_len: 17,
-                out_len: 16
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!((u_out, v_out), ([0; 16], [0; 32]));
     }

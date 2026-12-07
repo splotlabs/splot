@@ -352,7 +352,7 @@ impl<T: ReconSample> GridPass<'_, '_, T> {
                 (self.check_uniform, self.cwp_weight, frame),
             )
         {
-            let whole = |views: Option<&[ReferencePlaneView<'_, T>; 2]>,
+            let whole = |views: Option<&[PlaneSlice<'_, T>; 2]>,
                          (output, stride): &mut (&mut [T], usize)| {
                 views.map_or(Ok(true), |views| {
                     splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with(

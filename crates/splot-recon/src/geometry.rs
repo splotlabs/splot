@@ -98,6 +98,16 @@ impl PlaneRect {
         }
     }
 
+    /// Creates a positive visible rectangle without rechecking invariants.
+    pub(crate) const fn new_unchecked(x: usize, y: usize, width: usize, height: usize) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
     /// Returns the x origin in samples.
     pub const fn x(self) -> usize {
         self.x

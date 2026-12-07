@@ -19,7 +19,8 @@ use super::super::block::{Block, Geometry, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written, fullpel_u16_simd};
 use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
-use super::super::{CellPlacement, ReferencePlaneView};
+use super::super::CellPlacement;
+use crate::PlaneSlice;
 use core::arch::aarch64::*;
 use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, u16x8};
 
@@ -52,14 +53,14 @@ pub(super) fn compound_cell(
 #[inline]
 pub(super) fn compound_windows(
     t: Neon,
-    views: [&ReferencePlaneView<'_, u16>; 2],
+    views: [&PlaneSlice<'_, u16>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
     output: &mut [u16],
     stride: usize,
 ) -> bool {
-    let references = views.map(|view| (view.samples, view.geometry()));
+    let references = views.map(|view| (view.samples(), view.geometry()));
     let windows = [&windows[0], &windows[1]];
     windows_cell(t, references, windows, bounds, clip, output, stride)
 }
@@ -78,10 +79,10 @@ pub(super) fn program(
     let Some((views, ..)) = &planes[0] else {
         return [[0; 4]; 2];
     };
-    let geometry = views.each_ref().map(ReferencePlaneView::geometry);
+    let geometry = views.each_ref().map(PlaneSlice::geometry);
     let mut planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
-        Some(([views[0].samples, views[1].samples], &mut **output, *stride))
+        Some(([views[0].samples(), views[1].samples()], &mut **output, *stride))
     });
     run_cells(t, &mut planes, geometry, shape, cells, clip)
 }

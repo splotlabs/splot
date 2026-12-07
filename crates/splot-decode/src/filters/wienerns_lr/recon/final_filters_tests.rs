@@ -1368,8 +1368,8 @@ fn unsplit_luma_lr(
                 subclasses,
             };
             let (rows, col) = window.tail(PC_WIENER_FILTER_TAP_RADIUS).unwrap();
-            let source = PcWienerPaddedSource::from_rows(rows, col, width, height).unwrap();
-            pc_wiener_filter_block_padded_with(backend, &mut output, &params, &source).unwrap();
+            let source = (rows, col);
+            pc_wiener_filter_block_padded_with(backend, &mut output, &params, source).unwrap();
         } else {
             let num_classes = usize::from(plane.num_filter_classes.unwrap());
             let coeffs = luma_lr_frame_coeffs(plane, num_classes).unwrap();
@@ -1393,12 +1393,12 @@ fn unsplit_luma_lr(
                 subclasses: None,
             };
             let (rows, col) = window.tail(WIENER_NS_LUMA_TAP_RADIUS).unwrap();
-            let source = WienerNsLumaPaddedSource::from_rows(rows, col, width, height).unwrap();
+            let source = (rows, col);
             wiener_ns_filter_luma_block_padded_cells_into_with(
                 backend,
                 &mut output,
                 &params,
-                &source,
+                source,
                 subclasses,
                 &mut WienerNsLumaScratch::default(),
             )

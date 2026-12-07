@@ -506,9 +506,7 @@ fn cdef_and_lr_keep_distinct_empty_transform_predicates() {
 fn cdef_skip_grid_rejects_conflicting_overlapping_records() {
     assert!(matches!(
         derive_cdef_skip_grid(1, 2, &CONFLICTING_TX_SKIP_RECORDS, Vec::new()).unwrap_err(),
-        ReconError::PcWienerInvalidBounds {
-            field: "LrTxSkip conflicting transform records"
-        }
+        ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }
     ));
 }
 
@@ -583,9 +581,7 @@ fn tx_skip_grid_retention_clamps_right_edge_overhang() {
 fn tx_skip_grid_retention_rejects_conflicting_overlapping_records() {
     assert!(matches!(
         derive_wienerns_lr_tx_skip_grid_retention(1, 2, &CONFLICTING_TX_SKIP_RECORDS).unwrap_err(),
-        ReconError::PcWienerInvalidBounds {
-            field: "LrTxSkip conflicting transform records"
-        }
+        ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }
     ));
 }
 
@@ -604,9 +600,7 @@ fn tx_skip_grid_retention_rejects_out_of_frame_origin() {
 
     assert!(matches!(
         derive_wienerns_lr_tx_skip_grid_retention(4, 1, &records).unwrap_err(),
-        ReconError::PcWienerInvalidBounds {
-            field: "LrTxSkip transform record bounds"
-        }
+        ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" }
     ));
 }
 

@@ -6,7 +6,7 @@ use splot_recon::BitDepth;
 use splot_recon::{
     CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo,
     InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PreparedWarpPrediction, ReconError,
-    ReconSample, ReferencePlaneView, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
+    ReconSample, PlaneSlice, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
     WarpPredictBlockParams, ext_warp_predict_unit_with,
     subpel_predict_12x12_bilinear_overlap_into_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
@@ -555,7 +555,7 @@ pub(super) fn luma_view<T: ReconSample>(
     reference: ReferenceSamples<'_, T>,
     put: UnscaledPut,
     offset: ByteOffset,
-) -> Result<ReferencePlaneView<'_, T>> {
+) -> Result<PlaneSlice<'_, T>> {
     if let Some(view) = reference.settled_plane_view(PlaneId::Y) {
         return Ok(view);
     }
@@ -734,7 +734,7 @@ pub fn plane_prediction_u16(
     sub_x: u32,
     sub_y: u32,
     offset: ByteOffset,
-) -> Result<(ReferencePlaneView<'_, u16>, PlaneRect, SubpelPredictParams)> {
+) -> Result<(PlaneSlice<'_, u16>, PlaneRect, SubpelPredictParams)> {
     plane_prediction(
         info, reference, plane, rect, mv, interp, sub_x, sub_y, offset,
     )
@@ -752,7 +752,7 @@ pub(crate) fn plane_prediction<T: ReconSample>(
     sub_x: u32,
     sub_y: u32,
     offset: ByteOffset,
-) -> Result<(ReferencePlaneView<'_, T>, PlaneRect, SubpelPredictParams)> {
+) -> Result<(PlaneSlice<'_, T>, PlaneRect, SubpelPredictParams)> {
     let (plane_x, plane_y, block_w, block_h) = rect.plane_rect(plane, sub_x, sub_y);
     let scaling = reference.scaling(plane).with_mv(
         plane_x as i32,
@@ -1215,7 +1215,7 @@ impl Drop for CompoundPlanePrediction {
 }
 
 struct CompoundSubpelPlane<'a, T: ReconSample> {
-    views: [ReferencePlaneView<'a, T>; 2],
+    views: [PlaneSlice<'a, T>; 2],
     plane_x: usize,
     plane_y: usize,
     block_w: usize,
@@ -1266,7 +1266,7 @@ fn compound_plane_views<'a, T: ReconSample>(
     scalings: [PlaneScaling; 2],
     block_h: usize,
     offset: ByteOffset,
-) -> Result<[ReferencePlaneView<'a, T>; 2]> {
+) -> Result<[PlaneSlice<'a, T>; 2]> {
     if let (Some(view0), Some(view1)) = (
         block.reference0.settled_plane_view(plane),
         block.reference1.settled_plane_view(plane),
@@ -1658,11 +1658,11 @@ fn rows_view<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane: PlaneId,
     (first_row, rows, width): (usize, usize, usize),
-) -> Result<ReferencePlaneView<'_, T>> {
+) -> Result<PlaneSlice<'_, T>> {
     let source = workspace.plane(plane)?;
     let samples = source.rows(first_row, first_row + rows)?;
     let stride = source.stride_samples();
-    Ok(ReferencePlaneView::from_strided(
+    Ok(PlaneSlice::from_strided(
         samples, stride, width, rows,
     )?)
 }

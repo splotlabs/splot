@@ -7,7 +7,7 @@
 //! addresses and a `pshufb` column gather, so a border cell needs no copy.
 
 use super::{Horizontal, SKIPPED, load16, store_rows};
-use crate::subpel_mc::ReferencePlaneView;
+use crate::PlaneSlice;
 use crate::subpel_mc::block::{Block, Geometry, Taps, Window, is_cell};
 use crate::subpel_mc::cell::{Cell, Plane, Written};
 use core::arch::x86_64::*;
@@ -317,14 +317,14 @@ fearless_simd::kernel!(
 #[target_feature(enable = "avx2")]
 fn window_groups<const W: usize, const G: usize>(
     t: Avx2,
-    view: &ReferencePlaneView<'_, u8>,
+    view: &PlaneSlice<'_, u8>,
     window: &Window,
     bounds: [i32; 4],
 ) -> Option<[__m256i; G]> {
     let (reads, clamped) = reads::<W>(t, window, view.geometry(), bounds)?;
     groups::<W, G, false>(
         t,
-        view.samples,
+        view.samples(),
         (&reads, clamped),
         window.horizontal,
         window.vertical,
@@ -338,7 +338,7 @@ fearless_simd::kernel!(
     #[inline]
     pub(in crate::subpel_mc) fn compound_windows(
         t: Avx2,
-        views: [&ReferencePlaneView<'_, u8>; 2],
+        views: [&PlaneSlice<'_, u8>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         forward: i32,
@@ -366,7 +366,7 @@ fearless_simd::kernel!(
 #[target_feature(enable = "avx2")]
 fn windows_cell<const W: usize, const G: usize>(
     t: Avx2,
-    views: [&ReferencePlaneView<'_, u8>; 2],
+    views: [&PlaneSlice<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,

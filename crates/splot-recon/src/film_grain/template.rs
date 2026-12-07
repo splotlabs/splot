@@ -149,8 +149,8 @@ struct LumaTap<'a> {
     sub_y: usize,
 }
 
-const fn out_of_range(field: &'static str) -> ReconError {
-    ReconError::FilmGrainModelOutOfRange { field }
+const fn out_of_range(_field: &'static str) -> ReconError {
+    ReconError::InvalidParameter { context: "FilmGrainModelOutOfRange" }
 }
 
 fn load<S: Simd>(simd: S, grain: &[i16], at: usize) -> i16x16<S> {

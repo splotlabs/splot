@@ -307,7 +307,7 @@ fn templates_match_the_scalar_process_on_128_bit_vectors() {
 #[test]
 fn syntax_the_model_cannot_code_is_an_error() {
     let valid = || model(&mut TestRng(2), 2, [true; 3], false, Coefficients::Random);
-    let reject = |model: FilmGrainModel, field: &'static str| {
+    let reject = |model: FilmGrainModel, _field: &'static str| {
         let grain = ActiveFilmGrain {
             model: &model,
             grain_seed: 0,
@@ -315,7 +315,7 @@ fn syntax_the_model_cannot_code_is_an_error() {
         let result = baseline_simd!(simd => generate_grain(simd, &grain, 1, 1, 8, (-128, 127)));
         assert_eq!(
             result.err(),
-            Some(ReconError::FilmGrainModelOutOfRange { field })
+            Some(ReconError::InvalidParameter { context: "FilmGrainModelOutOfRange" })
         );
     };
 

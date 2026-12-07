@@ -24,7 +24,7 @@
 
 use splot_core::span::ByteOffset;
 use splot_recon::{
-    DecodedFrame, DecodedFrameInfo, PlaneId, PlaneSize, ReconSample, ReferencePlaneView,
+    DecodedFrame, DecodedFrameInfo, PlaneId, PlaneSize, ReconSample, PlaneSlice,
     SubpelPredictParams,
 };
 
@@ -178,7 +178,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         plane: PlaneId,
         last_row: i32,
         offset: ByteOffset,
-    ) -> Result<ReferencePlaneView<'a, T>> {
+    ) -> Result<PlaneSlice<'a, T>> {
         match self.settled_plane_view(plane) {
             Some(view) => Ok(view),
             None => self.banded_plane_view(plane, last_row, offset),
@@ -188,11 +188,11 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
     /// [`Self::plane_view`] of a settled reference, which needs no row bound;
     /// `None` for a publishing reference or a missing plane.
     #[inline]
-    pub(crate) fn settled_plane_view(self, plane: PlaneId) -> Option<ReferencePlaneView<'a, T>> {
+    pub(crate) fn settled_plane_view(self, plane: PlaneId) -> Option<PlaneSlice<'a, T>> {
         let SampleSource::Frozen(frame) = self.source else {
             return None;
         };
-        ReferencePlaneView::of_plane(frame.plane(plane)?)
+        PlaneSlice::of_plane(frame.plane(plane)?)
     }
 
     /// [`Self::plane_view`] through the published-row check.
@@ -201,7 +201,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         plane: PlaneId,
         last_row: i32,
         offset: ByteOffset,
-    ) -> Result<ReferencePlaneView<'a, T>> {
+    ) -> Result<PlaneSlice<'a, T>> {
         let (frame, forced_rows) = match self.source {
             SampleSource::Publishing(storage, rows) => {
                 let rows = rows.of(plane);
@@ -210,7 +210,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
                     .ok_or_else(|| missing_plane(offset))?;
                 let readable_rows = backing.rows;
                 ensure_published(rows, last_row, backing.size, offset)?;
-                return ReferencePlaneView::from_published_strided(
+                return PlaneSlice::from_published_strided(
                     backing.samples,
                     backing.stride,
                     backing.size.width(),
@@ -228,7 +228,7 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         if let Some(rows) = forced_rows {
             ensure_published(rows, last_row, size, offset)?;
         }
-        ReferencePlaneView::from_strided(
+        PlaneSlice::from_strided(
             backing.samples(),
             backing.stride_samples(),
             size.width(),

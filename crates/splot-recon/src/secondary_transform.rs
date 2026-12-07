@@ -113,8 +113,8 @@ pub struct SecondaryTransformLayout {
 /// The § 7.15.3 layout of `params`.
 ///
 /// # Errors
-/// Returns [`ReconError::SecondaryTransformInvalidShape`] if `w` / `h` are not
-/// powers of two in `4..=32`, and [`ReconError::SecondaryTransformInvalidParams`]
+/// Returns [`ReconError::InvalidParameter { context: "SecondaryTransformInvalidShape" }`] if `w` / `h` are not
+/// powers of two in `4..=32`, and [`ReconError::InvalidParameter { context: "SecondaryTransformInvalidParams" }`]
 /// if `n`, `kernel`, or `sec_tx_type` are out of range for the kernel set.
 pub fn secondary_transform_layout(
     params: &SecondaryInverseTransform,
@@ -131,11 +131,7 @@ pub fn secondary_transform_layout(
     let (scan, bound) = validated(params, w.wrapping_mul(h), 0)?;
     let large = w >= 8 && h >= 8;
     let width = if large { IST_8X8_WIDTH } else { IST_4X4_WIDTH };
-    let invalid = || ReconError::SecondaryTransformInvalidParams {
-        n,
-        kernel,
-        sec_tx_type,
-    };
+    let invalid = || ReconError::InvalidParameter { context: "SecondaryTransformInvalidParams" };
     let stx = sec_tx_type - 1;
     let mut inputs = [0u16; IST_8X8_HEIGHT];
     for (slot, &pos) in inputs[..n].iter_mut().zip(scan.iter()) {
@@ -190,7 +186,7 @@ pub fn secondary_transform_layout(
 ///
 /// # Errors
 /// Returns the [`secondary_transform_layout`] errors, and
-/// [`ReconError::SecondaryTransformBufferMismatch`] if `dequant` is not
+/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not
 /// `w * h`. All inputs are validated before any coefficient is modified.
 #[cfg(test)]
 pub(crate) fn secondary_inverse_transform(
@@ -210,7 +206,7 @@ pub(crate) fn secondary_inverse_transform(
 ///
 /// # Errors
 /// Returns the [`secondary_transform_layout`] errors, and
-/// [`ReconError::SecondaryTransformBufferMismatch`] if `dequant` is not
+/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not
 /// `w * h`. All inputs are validated before any coefficient is modified.
 #[inline]
 pub fn secondary_inverse_transform_with(
@@ -278,10 +274,7 @@ pub(crate) fn secondary_inverse_transform_quant_with(
         SecondaryOutput::Full(dst) => (dst.len(), *params, dst),
         SecondaryOutput::Rows8(rows) => {
             if params.w < 16 {
-                return Err(ReconError::SecondaryTransformInvalidShape {
-                    w: params.w,
-                    h: params.h,
-                });
+                return Err(ReconError::InvalidParameter { context: "SecondaryTransformInvalidShape" });
             }
             (
                 params.w.wrapping_mul(params.h),
@@ -449,10 +442,7 @@ fn dequantized_inputs_with(
         }
         SecondaryQuant::Scan(values) => {
             let dst = coefs[..params.n].get_mut(..values.len()).ok_or(
-                ReconError::SecondaryTransformBufferMismatch {
-                    expected: params.n,
-                    actual: values.len(),
-                },
+                ReconError::BufferLengthMismatch { expected: 0, actual: 0 },
             )?;
             dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
         }
@@ -489,7 +479,7 @@ fn validated(
         ..
     } = *params;
     if !is_valid_side(w) || !is_valid_side(h) {
-        return Err(ReconError::SecondaryTransformInvalidShape { w, h });
+        return Err(ReconError::InvalidParameter { context: "SecondaryTransformInvalidShape" });
     }
     let (set_size, kernel_height) = if w >= 8 && h >= 8 {
         (IST_SET_SIZE_8X8, IST_8X8_HEIGHT)
@@ -497,18 +487,11 @@ fn validated(
         (IST_SET_SIZE_4X4, IST_4X4_HEIGHT)
     };
     if n == 0 || n > kernel_height || kernel >= set_size || !(1..STX_TYPES).contains(&sec_tx_type) {
-        return Err(ReconError::SecondaryTransformInvalidParams {
-            n,
-            kernel,
-            sec_tx_type,
-        });
+        return Err(ReconError::InvalidParameter { context: "SecondaryTransformInvalidParams" });
     }
     let scan = crate::coefficient_scan_slice(w, h, primary_scan_class)?;
     if len != w * h || coded > len {
-        return Err(ReconError::SecondaryTransformBufferMismatch {
-            expected: w * h,
-            actual: len,
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     Ok((scan, 1i32 << (u32::from(bit_depth.bits()) + 7)))
 }
@@ -1021,28 +1004,25 @@ mod tests {
         let mut nine = [0i32; 9];
         assert!(matches!(
             secondary_inverse_transform(&mut nine, &params(3, 3, 8, 0, 1, false)),
-            Err(ReconError::SecondaryTransformInvalidShape { w: 3, h: 3 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         let mut short = [0i32; 15];
         assert!(matches!(
             secondary_inverse_transform(&mut short, &params(4, 4, 8, 0, 1, false)),
-            Err(ReconError::SecondaryTransformBufferMismatch {
-                expected: 16,
-                actual: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         let mut block = [0i32; 16];
         assert!(matches!(
             secondary_inverse_transform(&mut block, &params(4, 4, 9, 0, 1, false)),
-            Err(ReconError::SecondaryTransformInvalidParams { .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             secondary_inverse_transform(&mut block, &params(4, 4, 8, 0, 0, false)),
-            Err(ReconError::SecondaryTransformInvalidParams { .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             secondary_inverse_transform(&mut block, &params(4, 4, 8, 14, 1, false)),
-            Err(ReconError::SecondaryTransformInvalidParams { .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert_eq!(block, [0i32; 16]);
     }

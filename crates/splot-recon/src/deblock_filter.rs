@@ -126,8 +126,8 @@ pub struct DeblockSampleFilter {
 ///
 /// # Errors
 /// Returns [`ReconError::SampleTypeUnsupportedBitDepth`] if `T` cannot represent
-/// `bit_depth`, [`ReconError::DeblockFilterInvalidWidth`] if `max_width_neg` /
-/// `max_width_pos` are not in `1..=8`, and [`ReconError::DeblockFilterLineTooShort`]
+/// `bit_depth`, [`ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" }`] if `max_width_neg` /
+/// `max_width_pos` are not in `1..=8`, and [`ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }`]
 /// if `line` does not contain the previous- and current-side samples the filter
 /// reads and writes around `boundary`. All inputs are validated before any sample
 /// is modified.
@@ -188,12 +188,7 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
         .get()
         .checked_mul(3)
         .and_then(|offset| params.boundary.checked_add(offset))
-        .ok_or_else(|| ReconError::DeblockFilterLineTooShort {
-            boundary: crate::error::sat_u32(params.boundary),
-            max_width_neg: crate::error::sat_u32(params.max_width_neg),
-            width: crate::error::sat_u32(params.max_width_neg.max(params.max_width_pos)),
-            len: crate::error::sat_u32(samples.len()),
-        })?;
+        .ok_or_else(|| ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" })?;
     validate_sample_filter_span(
         samples.len(),
         &DeblockSampleFilter {
@@ -222,10 +217,7 @@ fn validate_sample_filter_span(
     if !(1..=MAX_DBL_FLT_LEN).contains(&max_width_neg)
         || !(1..=MAX_DBL_FLT_LEN).contains(&max_width_pos)
     {
-        return Err(ReconError::DeblockFilterInvalidWidth {
-            max_width_neg,
-            max_width_pos,
-        });
+        return Err(ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" });
     }
     let width = max_width_neg.max(max_width_pos);
     let low_extent = max_width_neg.max(2);
@@ -239,12 +231,7 @@ fn validate_sample_filter_span(
             .and_then(|span| boundary.checked_add(span))
             .is_some_and(|last| last < len);
     if !span_is_valid {
-        return Err(ReconError::DeblockFilterLineTooShort {
-            boundary: crate::error::sat_u32(boundary),
-            max_width_neg: crate::error::sat_u32(max_width_neg),
-            width: crate::error::sat_u32(width),
-            len: crate::error::sat_u32(len),
-        });
+        return Err(ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" });
     }
     Ok(())
 }
@@ -467,9 +454,9 @@ pub struct DeblockFilterChoice {
 /// lookup (`dist - 4 <= 4`) is always in bounds.
 ///
 /// # Errors
-/// Returns [`ReconError::DeblockFilterInvalidWidth`] if `max_width_neg` /
+/// Returns [`ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" }`] if `max_width_neg` /
 /// `max_width_pos` are not in `1..=8`, and
-/// [`ReconError::DeblockFilterLineTooShort`] if `s` or `t` does not contain the
+/// [`ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }`] if `s` or `t` does not contain the
 /// samples the cascade reads around `boundary`. All inputs are validated before
 /// any sample is read.
 #[cfg(any(test, feature = "test-oracle"))]
@@ -494,10 +481,7 @@ pub fn deblock_filter_choice<T: ReconSample>(
     if !(1..=MAX_DBL_FLT_LEN).contains(&max_width_neg)
         || !(1..=MAX_DBL_FLT_LEN).contains(&max_width_pos)
     {
-        return Err(ReconError::DeblockFilterInvalidWidth {
-            max_width_neg,
-            max_width_pos,
-        });
+        return Err(ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" });
     }
 
     let max_samples_neg = (max_width_neg + 1).clamp(3, MAX_DBL_FLT_LEN);
@@ -509,12 +493,7 @@ pub fn deblock_filter_choice<T: ReconSample>(
     };
     for line in [s, t] {
         if boundary < max_samples_neg || boundary + pos_span > line.len() {
-            return Err(ReconError::DeblockFilterLineTooShort {
-                boundary: crate::error::sat_u32(boundary),
-                max_width_neg: crate::error::sat_u32(max_width_neg),
-                width: crate::error::sat_u32(max_width_neg.max(max_width_pos)),
-                len: crate::error::sat_u32(line.len()),
-            });
+            return Err(ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" });
         }
     }
 
@@ -556,10 +535,7 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
     if !(1..=MAX_DBL_FLT_LEN).contains(&max_width_neg)
         || !(1..=MAX_DBL_FLT_LEN).contains(&max_width_pos)
     {
-        return Err(ReconError::DeblockFilterInvalidWidth {
-            max_width_neg,
-            max_width_pos,
-        });
+        return Err(ReconError::InvalidParameter { context: "DeblockFilterInvalidWidth" });
     }
 
     let stride = stride.get();
@@ -581,12 +557,7 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
                 .and_then(|span| line_boundary.checked_add(span))
                 .is_some_and(|last| last < samples.len());
         if !valid {
-            return Err(ReconError::DeblockFilterLineTooShort {
-                boundary: crate::error::sat_u32(line_boundary),
-                max_width_neg: crate::error::sat_u32(max_width_neg),
-                width: crate::error::sat_u32(max_width_neg.max(max_width_pos)),
-                len: crate::error::sat_u32(samples.len()),
-            });
+            return Err(ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" });
         }
     }
 

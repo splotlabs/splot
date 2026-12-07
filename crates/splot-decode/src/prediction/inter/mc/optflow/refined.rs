@@ -485,7 +485,7 @@ impl<T: ReconSample> RefinedPass<'_, '_, T> {
             && let Some([params0, params1]) =
                 uniform_fullpel_params(&prediction, self.cells, refine, sub, fullpel, weights)
         {
-            let whole = |views: Option<&[ReferencePlaneView<'_, T>; 2]>,
+            let whole = |views: Option<&[PlaneSlice<'_, T>; 2]>,
                          (output, stride): &mut (&mut [T], usize)| {
                 views.map_or(Ok(true), |views| {
                     subpel_predict_block_compound_average_fast_validated_strided_into_with(
@@ -747,7 +747,7 @@ fn run_program<T: ReconSample, const SIZE: usize>(
 #[inline(never)]
 fn predict_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    views: &[ReferencePlaneView<'_, T>; 2],
+    views: &[PlaneSlice<'_, T>; 2],
     (cell, placements, uniform, [col, row, width, height]): Target,
     cell_in: &CellInputs<'_, '_, T>,
     pred: &mut Pred,

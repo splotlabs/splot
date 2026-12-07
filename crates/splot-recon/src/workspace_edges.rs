@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Edge and row-view helpers for current-frame workspaces.
+//! Edge helpers for current-frame workspaces.
 
 use super::CurrentFramePlane;
-use crate::{IntraDcEdge, IntraDcEdges, PlaneRect, ReconError, ReconSample, Result};
+use crate::{IntraDcEdges, PlaneRect, ReconError, ReconSample, Result};
 
 const CURRENT_FRAME_INTRA_EDGE_CAPACITY: usize = 64;
 
@@ -46,8 +46,6 @@ impl<T: ReconSample> CurrentFrameIntraEdges<T> {
 }
 
 impl<T: ReconSample> CurrentFramePlane<T> {
-    /// The DC edges of `nominal` into caller storage, so the sample arrays
-    /// are written where they are read.
     pub(super) fn dc_edges_for_rect_into(
         &self,
         nominal: PlaneRect,
@@ -56,56 +54,41 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         edges.left_len = 0;
         edges.above_len = 0;
         let rect = self.clamp_rect_to_storage(nominal)?;
-        self.dc_edge_samples(
-            nominal,
-            rect,
-            IntraDcEdge::Left,
-            &mut edges.left,
-            &mut edges.left_len,
-        )?;
-        self.dc_edge_samples(
-            nominal,
-            rect,
-            IntraDcEdge::Above,
-            &mut edges.above,
-            &mut edges.above_len,
-        )
+        self.dc_edge_samples(nominal, rect, false, &mut edges.left, &mut edges.left_len)?;
+        self.dc_edge_samples(nominal, rect, true, &mut edges.above, &mut edges.above_len)
     }
 
     fn dc_edge_samples(
         &self,
         nominal: PlaneRect,
         rect: PlaneRect,
-        edge: IntraDcEdge,
+        is_above: bool,
         samples: &mut [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
         out_len: &mut usize,
     ) -> Result<()> {
-        if !dc_edge_available(nominal, edge) {
+        let available = if is_above { nominal.y() > 0 } else { nominal.x() > 0 };
+        if !available {
             return Ok(());
         }
-
-        let nominal_len = dc_edge_len(nominal, edge);
+        let nominal_len = if is_above { nominal.width() } else { nominal.height() };
         if nominal_len > CURRENT_FRAME_INTRA_EDGE_CAPACITY {
             return Err(ReconError::ArithmeticOverflow {
                 context: "workspace intra edge inline capacity",
             });
         }
-
-        let actual_len = match edge {
-            IntraDcEdge::Left => {
-                let column = self.left_column_start(rect)?;
-                let stride = self.stride_samples();
-                for (index, slot) in samples[..rect.height()].iter_mut().enumerate() {
-                    *slot = self.samples[column + index * stride];
-                }
-                rect.height()
+        let actual_len = if is_above {
+            let range = self.row_range(rect.y() - 1, rect.x(), rect.width())?;
+            // splot-copy-ok: materialize bounded above-edge scratch for intra prediction
+            samples[..rect.width()].copy_from_slice(&self.samples[range]);
+            rect.width()
+        } else {
+            let row = self.band_row(rect.y(), rect.height())?;
+            let column = row * self.stride_samples() + rect.x() - 1;
+            let stride = self.stride_samples();
+            for (index, slot) in samples[..rect.height()].iter_mut().enumerate() {
+                *slot = self.samples[column + index * stride];
             }
-            IntraDcEdge::Above => {
-                let range = self.row_range(rect.y() - 1, rect.x(), rect.width())?;
-                // splot-copy-ok: materialize bounded above-edge scratch for intra prediction
-                samples[..rect.width()].copy_from_slice(&self.samples[range]);
-                rect.width()
-            }
+            rect.height()
         };
         if actual_len < nominal_len {
             let last = samples[actual_len - 1];
@@ -113,26 +96,5 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         }
         *out_len = nominal_len;
         Ok(())
-    }
-
-    /// Returns the storage index of sample `(rect.x() - 1, rect.y())`, after one
-    /// check that all `rect.height()` rows of the left column are stored.
-    fn left_column_start(&self, rect: PlaneRect) -> Result<usize> {
-        let row = self.band_row(rect.y(), rect.height())?;
-        Ok(row * self.stride_samples() + rect.x() - 1)
-    }
-}
-
-const fn dc_edge_available(rect: PlaneRect, edge: IntraDcEdge) -> bool {
-    match edge {
-        IntraDcEdge::Left => rect.x() > 0,
-        IntraDcEdge::Above => rect.y() > 0,
-    }
-}
-
-const fn dc_edge_len(rect: PlaneRect, edge: IntraDcEdge) -> usize {
-    match edge {
-        IntraDcEdge::Left => rect.height(),
-        IntraDcEdge::Above => rect.width(),
     }
 }

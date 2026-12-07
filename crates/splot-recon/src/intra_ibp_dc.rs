@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `RECON-INTRA-IBP-DC-PREDICTION`.
 
-use crate::intra::{IntraDcEdge, IntraDcEdges, IntraRectBlockSize};
+use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
     IntraLaneSample, dc_midpoint, load_lanes, predict_intra_dc_rect_value_from_sums, round2_u32,
     store_lanes, validate_dc_edge, validate_output_shape, validate_sample_type,
@@ -65,8 +65,8 @@ pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
         "intra prediction output buffer length",
     )?;
     let (left, above) = (edges.left_samples(), edges.above_samples());
-    let left_sum = validate_dc_edge(IntraDcEdge::Left, left, size.height(), bit_depth)?;
-    let above_sum = validate_dc_edge(IntraDcEdge::Above, above, size.width(), bit_depth)?;
+    let left_sum = validate_dc_edge(left, size.height(), bit_depth)?;
+    let above_sum = validate_dc_edge(above, size.width(), bit_depth)?;
     let dc = predict_intra_dc_rect_value_from_sums::<T>(bit_depth, size, left_sum, above_sum)?;
     let wide = bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE;
     macro_rules! predict {
@@ -625,11 +625,7 @@ mod tests {
                 &mut pred,
                 4
             ),
-            Err(ReconError::IntraPredictionEdgeLengthMismatch {
-                edge: IntraDcEdge::Left,
-                expected: 4,
-                actual: 3
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(pred, [9u8; 16]);
 
@@ -643,12 +639,7 @@ mod tests {
                 &mut pred,
                 4
             ),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Above,
-                sample_index: 2,
-                value: 300,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
         assert_eq!(pred, [9u16; 16]);
 
@@ -684,10 +675,7 @@ mod tests {
                 &mut pred,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
         assert_eq!(pred, before);
         assert!(matches!(
@@ -698,10 +686,7 @@ mod tests {
                 &mut pred,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 16,
-                actual: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(pred, before);
         let mut pred = [9u8; 16];

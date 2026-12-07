@@ -330,7 +330,7 @@ mod tests {
                 &mut res,
                 &mut out,
             ),
-            Err(ReconError::DequantBlockLengthMismatch { .. })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(out, [7u8; 16], "output is untouched on a rejected input");
     }

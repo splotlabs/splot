@@ -8,7 +8,9 @@
 
 use splot_core::simd::SimdBackend;
 
-use crate::intra_dc_math::{validate_output_shape, validate_sample_type};
+use crate::intra_dc_math::{
+    validate_intra_edge_samples, validate_output_shape, validate_sample_type,
+};
 use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
 
 #[cfg(test)]
@@ -133,7 +135,7 @@ impl IntraDirectionalAngle {
     /// `shift`/`base`/`maxBase` projection in the predictor is angle-agnostic.
     ///
     /// # Errors
-    /// Returns [`ReconError::UnsupportedIntraDirectionalAngle`] for a `pAngle`
+    /// Returns [`ReconError::InvalidParameter { context: "UnsupportedIntraDirectionalAngle" }`] for a `pAngle`
     /// outside the one-sided ranges (the cardinals `90`/`180` and the zone-2
     /// middle band `90 < pAngle < 180` use dedicated primitives), or for a
     /// `pAngle` whose §9.2 derivative index falls outside the table.
@@ -141,7 +143,9 @@ impl IntraDirectionalAngle {
         if Self::derivative_for(p_angle).is_some() {
             Ok(Self { p_angle })
         } else {
-            Err(ReconError::UnsupportedIntraDirectionalAngle { p_angle })
+            Err(ReconError::InvalidParameter {
+                context: "unsupported one-sided intra directional angle",
+            })
         }
     }
 
@@ -165,14 +169,9 @@ impl IntraDirectionalAngle {
         self.p_angle
     }
 
-    /// Returns the required prepared edge for this pAngle: zone-1 (`pAngle < 90`)
-    /// reads the above row; zone-3 (`pAngle > 180`) reads the left column.
-    pub const fn required_edge(self) -> IntraDirectionalAngleEdge {
-        if self.p_angle < ZONE_1_MAX {
-            IntraDirectionalAngleEdge::Above
-        } else {
-            IntraDirectionalAngleEdge::Left
-        }
+    /// Returns whether this angle reads the above row (`pAngle < 90`); otherwise left column.
+    pub const fn uses_above_edge(self) -> bool {
+        self.p_angle < ZONE_1_MAX
     }
 
     const fn branch(self) -> DirectionalAngleBranch {
@@ -184,25 +183,6 @@ impl IntraDirectionalAngle {
             DirectionalAngleBranch::Above { derivative }
         } else {
             DirectionalAngleBranch::Left { derivative }
-        }
-    }
-}
-
-/// Edge identifier for one-sided directional-angle prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraDirectionalAngleEdge {
-    /// Left edge samples `LeftCol[0..w+h)`.
-    Left,
-    /// Above edge samples `AboveRow[0..w+h)`.
-    Above,
-}
-
-impl IntraDirectionalAngleEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
         }
     }
 }
@@ -282,13 +262,15 @@ impl IntraMiddleDirectionalAngle {
     /// wide-angle remap produce the other in-band pAngles.
     ///
     /// # Errors
-    /// Returns [`ReconError::UnsupportedIntraMiddleDirectionalAngle`] for a pAngle
+    /// Returns [`ReconError::InvalidParameter { context: "UnsupportedIntraMiddleDirectionalAngle" }`] for a pAngle
     /// outside the open zone-2 band (`pAngle <= 90` or `pAngle >= 180`).
     pub const fn try_from_p_angle(p_angle: u16) -> Result<Self> {
         if p_angle > ZONE_1_MAX && p_angle < ZONE_3_MIN {
             Ok(Self { p_angle })
         } else {
-            Err(ReconError::UnsupportedIntraMiddleDirectionalAngle { p_angle })
+            Err(ReconError::InvalidParameter {
+                context: "unsupported middle intra directional angle",
+            })
         }
     }
 
@@ -414,31 +396,23 @@ impl<'a, T: ReconSample> IntraMiddleDirectionalAngleIdifMrlEdges<'a, T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraDirectionalAngleIdifEdges<'a, T: ReconSample> {
     edge: &'a [T],
-    direction: IntraDirectionalAngleEdge,
+    is_above: bool,
 }
 
 impl<'a, T: ReconSample> IntraDirectionalAngleIdifEdges<'a, T> {
     /// Creates a zone-1 IDIF above-edge set from the prepared above samples.
-    ///
-    /// `above_idif` spans the logical range `-2 ..= w + h + 1` (length
-    /// `w + h + 4` for `mrlIndex == 0`): `slice[0]` is logical `-2`, `slice[1]`
-    /// the `-1` corner, `slice[index + 2]` logical index `index`.
     pub const fn above(above_idif: &'a [T]) -> Self {
         Self {
             edge: above_idif,
-            direction: IntraDirectionalAngleEdge::Above,
+            is_above: true,
         }
     }
 
     /// Creates a zone-3 IDIF left-edge set from the prepared left samples.
-    ///
-    /// `left_idif` spans the logical range `-2 ..= w + h + 1` (length
-    /// `w + h + 4` for `mrlIndex == 0`): `slice[0]` is logical `-2`, `slice[1]`
-    /// the `-1` corner, `slice[index + 2]` logical index `index`.
     pub const fn left(left_idif: &'a [T]) -> Self {
         Self {
             edge: left_idif,
-            direction: IntraDirectionalAngleEdge::Left,
+            is_above: false,
         }
     }
 }
@@ -777,26 +751,15 @@ fn validate_inputs<T: ReconSample>(
     )?;
     let expected_len = size.width() + size.height();
 
-    let edge_kind = angle.required_edge();
-    let edge = match edge_kind {
-        IntraDirectionalAngleEdge::Left => {
-            edges
-                .left
-                .ok_or(ReconError::IntraDirectionalAngleEdgeUnavailable {
-                    p_angle: angle.p_angle(),
-                    edge: edge_kind,
-                })?
-        }
-        IntraDirectionalAngleEdge::Above => {
-            edges
-                .above
-                .ok_or(ReconError::IntraDirectionalAngleEdgeUnavailable {
-                    p_angle: angle.p_angle(),
-                    edge: edge_kind,
-                })?
-        }
-    };
-    validate_directional_edge(edge_kind, edge, expected_len, bit_depth)?;
+    let edge = (if angle.uses_above_edge() {
+        edges.above
+    } else {
+        edges.left
+    })
+    .ok_or(ReconError::InvalidParameter {
+        context: "missing directional intra edge",
+    })?;
+    validate_intra_edge_samples(edge, expected_len, bit_depth)?;
 
     Ok(edge)
 }
@@ -817,28 +780,19 @@ fn validate_middle_inputs<T: ReconSample>(
         "intra prediction output buffer length",
     )?;
 
-    let left = edges.left_with_minus_one.ok_or(
-        ReconError::IntraMiddleDirectionalAngleEdgeUnavailable {
-            angle,
-            edge: IntraDirectionalAngleEdge::Left,
-        },
-    )?;
-    let above = edges.above_with_minus_one.ok_or(
-        ReconError::IntraMiddleDirectionalAngleEdgeUnavailable {
-            angle,
-            edge: IntraDirectionalAngleEdge::Above,
-        },
-    )?;
+    let left = edges
+        .left_with_minus_one
+        .ok_or(ReconError::InvalidParameter {
+            context: "missing middle directional intra left edge",
+        })?;
+    let above = edges
+        .above_with_minus_one
+        .ok_or(ReconError::InvalidParameter {
+            context: "missing middle directional intra above edge",
+        })?;
 
-    let left_len = size.height() + 1;
-    let above_len = size.width() + 1;
-    validate_middle_edge(IntraDirectionalAngleEdge::Left, left, left_len, bit_depth)?;
-    validate_middle_edge(
-        IntraDirectionalAngleEdge::Above,
-        above,
-        above_len,
-        bit_depth,
-    )?;
+    validate_intra_edge_samples(left, size.height() + 1, bit_depth)?;
+    validate_intra_edge_samples(above, size.width() + 1, bit_depth)?;
 
     validate_middle_index_bounds(size, angle, left.len(), above.len())?;
 
@@ -848,7 +802,7 @@ fn validate_middle_inputs<T: ReconSample>(
 fn validate_middle_idif_mrl_inputs<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
+    _angle: IntraMiddleDirectionalAngle,
     edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
     mrl_index: usize,
     output_len: usize,
@@ -862,28 +816,17 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
         "intra prediction output buffer length",
     )?;
 
-    let left = edges
-        .left_idif
-        .ok_or(ReconError::IntraMiddleDirectionalAngleEdgeUnavailable {
-            angle,
-            edge: IntraDirectionalAngleEdge::Left,
-        })?;
-    let above = edges
-        .above_idif
-        .ok_or(ReconError::IntraMiddleDirectionalAngleEdgeUnavailable {
-            angle,
-            edge: IntraDirectionalAngleEdge::Above,
-        })?;
+    let left = edges.left_idif.ok_or(ReconError::InvalidParameter {
+        context: "missing middle directional MRL IDIF left edge",
+    })?;
+    let above = edges.above_idif.ok_or(ReconError::InvalidParameter {
+        context: "missing middle directional MRL IDIF above edge",
+    })?;
 
     let left_len = required_middle_idif_mrl_left_len(size, mrl_index)?;
     let above_len = required_middle_idif_mrl_above_len(size, mrl_index)?;
-    validate_middle_edge(IntraDirectionalAngleEdge::Left, left, left_len, bit_depth)?;
-    validate_middle_edge(
-        IntraDirectionalAngleEdge::Above,
-        above,
-        above_len,
-        bit_depth,
-    )?;
+    validate_intra_edge_samples(left, left_len, bit_depth)?;
+    validate_intra_edge_samples(above, above_len, bit_depth)?;
 
     Ok(ValidatedMiddleInputs { left, above })
 }
@@ -936,74 +879,6 @@ fn validate_middle_index_bounds(
             )?;
         }
     }
-    Ok(())
-}
-
-pub(super) fn validate_directional_edge<T: ReconSample>(
-    edge: IntraDirectionalAngleEdge,
-    samples: &[T],
-    expected_len: usize,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    validate_angle_edge::<T, false>(edge, samples, expected_len, bit_depth)
-}
-
-fn validate_middle_edge<T: ReconSample>(
-    edge: IntraDirectionalAngleEdge,
-    samples: &[T],
-    expected_len: usize,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    validate_angle_edge::<T, true>(edge, samples, expected_len, bit_depth)
-}
-
-fn validate_angle_edge<T: ReconSample, const MIDDLE: bool>(
-    edge: IntraDirectionalAngleEdge,
-    samples: &[T],
-    expected_len: usize,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    if samples.len() != expected_len {
-        return Err(if MIDDLE {
-            ReconError::IntraMiddleDirectionalAngleEdgeLengthMismatch {
-                edge,
-                expected: expected_len,
-                actual: samples.len(),
-            }
-        } else {
-            ReconError::IntraDirectionalAngleEdgeLengthMismatch {
-                edge,
-                expected: expected_len,
-                actual: samples.len(),
-            }
-        });
-    }
-
-    let max = bit_depth.max_sample();
-    if !crate::sample_range::samples_exceed(samples, max) {
-        return Ok(());
-    }
-    for (sample_index, sample) in samples.iter().copied().enumerate() {
-        let value = sample.to_u16();
-        if value > max {
-            return Err(if MIDDLE {
-                ReconError::IntraMiddleDirectionalAngleSampleOutOfRange {
-                    edge,
-                    sample_index,
-                    value,
-                    max,
-                }
-            } else {
-                ReconError::IntraDirectionalAngleSampleOutOfRange {
-                    edge,
-                    sample_index,
-                    value,
-                    max,
-                }
-            });
-        }
-    }
-
     Ok(())
 }
 
@@ -1136,15 +1011,14 @@ fn validate_one_sided_idif_inputs<T: ReconSample>(
         stride_samples,
         "intra prediction output buffer length",
     )?;
-    let direction = angle.required_edge();
-    if edges.direction != direction {
-        return Err(ReconError::UnsupportedIntraDirectionalAngle {
-            p_angle: angle.p_angle(),
+    if edges.is_above != angle.uses_above_edge() {
+        return Err(ReconError::InvalidParameter {
+            context: "mismatched one-sided IDIF directional edge",
         });
     }
     let edge = edges.edge;
     let edge_len = required_one_sided_idif_edge_len(size, mrl_index)?;
-    validate_directional_edge(direction, edge, edge_len, bit_depth)?;
+    validate_intra_edge_samples(edge, edge_len, bit_depth)?;
     validate_one_sided_idif_index_bounds(size, angle, mrl_index, edge.len())?;
     Ok(edge)
 }

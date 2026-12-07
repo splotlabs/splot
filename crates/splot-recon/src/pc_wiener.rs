@@ -21,7 +21,7 @@ use splot_tables::tables::loop_restoration::{
 use crate::PlaneId;
 use crate::dequant::quantizer_value;
 use crate::intra_dc_math::validate_sample_type;
-use crate::loop_restoration::PaddedRows;
+use crate::loop_restoration::{row_slice, rows_cover};
 use crate::lr_madd::{LrBackend, LrSimdOp};
 use crate::math::{round2_i32, round2_signed_i32};
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
@@ -67,9 +67,6 @@ const PC_WIENER_PREC_FEATURE: u32 = 14;
 const QUANT_TABLE_BITS: u32 = 3;
 /// AV2 § 7.20.4 `PC_WIENER_LEAD`.
 const PC_WIENER_LEAD: isize = 1;
-/// AV2 § 7.20.4 `PC_WIENER_LAG`.
-#[cfg(test)]
-const PC_WIENER_LAG: isize = 4;
 /// AV2 § 7.20.4 `Pc_Wiener_Normalizer`.
 const PC_WIENER_NORMALIZER: [i32; PC_WIENER_NUM_FEATURES + 1] = [0, 3739, 3273, 3074, 7];
 /// AV2 § 3 `PC_WIENER_PREC_BITS`.
@@ -204,42 +201,6 @@ impl Default for PcWienerClassifyScratch {
     }
 }
 
-/// § 7.20.2-pre-resolved source samples for [`pc_wiener_classify_grid_padded_classes_into_with`].
-///
-/// Padded rows covering the classified block extended on every side, whose
-/// first sample is current-plane luma coordinate `(origin_x, origin_y)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PcWienerClassifyPaddedSource<'a, T> {
-    rows: PaddedRows<'a, T>,
-    origin_x: isize,
-    origin_y: isize,
-}
-
-impl<'a, T: ReconSample> PcWienerClassifyPaddedSource<'a, T> {
-    /// Wraps padded rows: row `i` starts at column `col` of `rows[i]`, and its
-    /// first sample is current-plane luma coordinate `(origin_x, origin_y + i)`.
-    /// Classification checks the sample range.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] if the sample storage cannot represent
-    /// `bit_depth`.
-    #[doc(hidden)]
-    pub fn from_rows(
-        rows: &'a [&'a [T]],
-        col: usize,
-        origin_x: isize,
-        origin_y: isize,
-        bit_depth: BitDepth,
-    ) -> Result<Self> {
-        validate_sample_type::<T>(bit_depth)?;
-        Ok(Self {
-            rows: PaddedRows::table(rows, col),
-            origin_x,
-            origin_y,
-        })
-    }
-}
-
 /// Caller-resolved parameters for AV2 § 7.20.4 PC-Wiener block filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PcWienerFilter<'a> {
@@ -255,60 +216,6 @@ pub struct PcWienerFilter<'a> {
     pub filter_set_index: usize,
     /// Row-major filter indices at 4×4 (`PC_WIENER_BLOCK_SIZE`) spacing.
     pub subclasses: &'a [u8],
-}
-
-#[cfg(test)]
-fn pc_wiener_classify<T, FS, FT>(
-    params: &PcWienerClassifyParams,
-    mut source_sample: FS,
-    mut tx_skip: FT,
-) -> Result<PcWienerClassification>
-where
-    T: ReconSample,
-    FS: FnMut(isize, isize) -> Result<T>,
-    FT: FnMut(PcWienerTxSkipLookup) -> Result<i32>,
-{
-    validate_sample_type::<T>(params.bit_depth)?;
-    validate_params(params)?;
-
-    let mut raw_features = [0i32; PC_WIENER_NUM_FEATURES];
-    let mut raw_tx_skip_sum = 0i32;
-    for dy in -PC_WIENER_LEAD..=PC_WIENER_LAG {
-        for dx in -PC_WIENER_LEAD..=PC_WIENER_LAG {
-            let feature_x = coordinate_add(params.x, dx, "PC-Wiener feature x")?;
-            let feature_y = coordinate_add(params.y, dy, "PC-Wiener feature y")?;
-            let feature = pc_wiener_features(params, feature_x, feature_y, &mut source_sample)?;
-            for (dst, src) in raw_features.iter_mut().zip(feature.values) {
-                *dst = dst.checked_add(src).ok_or(ReconError::ArithmeticOverflow {
-                    context: "PC-Wiener feature accumulation",
-                })?;
-            }
-            let lookup = tx_skip_lookup(params, feature.x, feature_y)?;
-            let skip = tx_skip(lookup)?;
-            if !(0..=1).contains(&skip) {
-                return Err(ReconError::PcWienerInvalidTxSkip {
-                    x: crate::error::sat_u32(lookup.x),
-                    y: crate::error::sat_u32(lookup.y),
-                    row: crate::error::sat_u32(lookup.row),
-                    col: crate::error::sat_u32(lookup.col),
-                    value: skip,
-                });
-            }
-            raw_tx_skip_sum =
-                raw_tx_skip_sum
-                    .checked_add(skip)
-                    .ok_or(ReconError::ArithmeticOverflow {
-                        context: "PC-Wiener tx-skip accumulation",
-                    })?;
-        }
-    }
-
-    finish_pc_wiener_classification(
-        raw_features,
-        raw_tx_skip_sum,
-        params.base_q_idx,
-        params.bit_depth,
-    )
 }
 
 /// Classifies a row-major grid of four-sample-spaced PC-Wiener cells.
@@ -401,7 +308,7 @@ fn pc_wiener_classify_grid_padded_into<'a, T, FT>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: &PcWienerClassifyPaddedSource<'_, T>,
+    source: (&[&[T]], usize, isize, isize),
     tx_skip: FT,
     scratch: &mut PcWienerClassifyScratch,
     output: &'a mut Vec<PcWienerClassification>,
@@ -434,7 +341,7 @@ pub(crate) fn pc_wiener_classify_grid_padded_classes_into<'a, 'g, T, FT>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: &PcWienerClassifyPaddedSource<'_, T>,
+    source: (&[&[T]], usize, isize, isize),
     tx_skip: FT,
     subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     scratch: &mut PcWienerClassifyScratch,
@@ -457,11 +364,13 @@ where
     )
 }
 
-/// Executes [`pc_wiener_classify_grid_padded_classes_into_with`] using startup-selected
-/// `backend`.
+/// Executes padded PC-Wiener classification using startup-selected `backend`.
+///
+/// `source` is `(rows, col, origin_x, origin_y)` where row `i` starts at `rows[i][col..]` and
+/// corresponds to current-plane luma coordinate `(origin_x, origin_y + i)`.
 ///
 /// # Errors
-/// Returns the same errors as [`pc_wiener_classify_grid_padded_classes_into_with`].
+/// Returns [`ReconError`] when bounds, bit depth, or source samples are invalid.
 #[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
@@ -469,7 +378,7 @@ pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: &PcWienerClassifyPaddedSource<'_, T>,
+    source: (&[&[T]], usize, isize, isize),
     tx_skip: FT,
     subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     scratch: &mut PcWienerClassifyScratch,
@@ -490,7 +399,7 @@ fn classify_grid_padded_classes_with_backend<'a, 'g, L, T, FT>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: &PcWienerClassifyPaddedSource<'_, T>,
+    source: (&[&[T]], usize, isize, isize),
     mut tx_skip: FT,
     subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     scratch: &mut PcWienerClassifyScratch,
@@ -536,7 +445,7 @@ fn classify_grid_padded_mapped_into<'a, 'g, L, T, FT, O>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: &PcWienerClassifyPaddedSource<'_, T>,
+    source: (&[&[T]], usize, isize, isize),
     tx_skip: FT,
     feature_rows: &mut Vec<u16>,
     skip_sums: &mut Vec<u8>,
@@ -575,12 +484,12 @@ where
                 cell_rows,
                 &geo,
                 |row| {
-                    region.row(row, geo.source_width).and_then($cast).ok_or(
-                        ReconError::BufferLengthMismatch {
+                    row_slice(region.0, region.1, row, geo.source_width)
+                        .and_then($cast)
+                        .ok_or(ReconError::BufferLengthMismatch {
                             expected: geo.source_width,
                             actual: 0,
-                        },
-                    )
+                        })
                 },
                 feature_rows,
                 skip_sums,
@@ -703,50 +612,54 @@ fn cache_row(cache: &[u16], row: usize, width: usize) -> Result<&[u16]> {
 /// The padded rows of `source` starting at the classification region,
 /// checked to cover all of it.
 fn padded_source_region<'a, T: ReconSample>(
-    source: &PcWienerClassifyPaddedSource<'a, T>,
+    (rows, col, origin_x, origin_y): (&'a [&'a [T]], usize, isize, isize),
     geo: &ClassifyGridGeometry,
-) -> Result<PaddedRows<'a, T>> {
+) -> Result<(&'a [&'a [T]], usize)> {
     let region_col = geo
         .source_start_x
-        .checked_sub(source.origin_x)
-        .and_then(|col| usize::try_from(col).ok())
-        .ok_or(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener padded source column",
+        .checked_sub(origin_x)
+        .and_then(|c| usize::try_from(c).ok())
+        .and_then(|c| col.checked_add(c))
+        .ok_or(ReconError::InvalidBounds {
+            context: "PC-Wiener padded source column",
         })?;
     let region_row = geo
         .source_start_y
-        .checked_sub(source.origin_y)
-        .and_then(|row| usize::try_from(row).ok())
-        .ok_or(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener padded source row",
+        .checked_sub(origin_y)
+        .and_then(|r| usize::try_from(r).ok())
+        .ok_or(ReconError::InvalidBounds {
+            context: "PC-Wiener padded source row",
         })?;
-    source
-        .rows
-        .offset(region_row, region_col)
-        .filter(|region| region.covers(geo.source_height, geo.source_width))
-        .ok_or(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener padded source rows",
-        })
+    let sliced = rows.get(region_row..).ok_or(ReconError::InvalidBounds {
+        context: "PC-Wiener padded source rows",
+    })?;
+    if !rows_cover(sliced, region_col, geo.source_height, geo.source_width) {
+        return Err(ReconError::InvalidBounds {
+            context: "PC-Wiener padded source rows",
+        });
+    }
+    Ok((sliced, region_col))
 }
 
 fn validate_padded_u16_source<L: LrBackend, T: ReconSample>(
     backend: L,
-    region: PaddedRows<'_, T>,
+    (rows, col): (&[&[T]], usize),
     geo: &ClassifyGridGeometry,
     bit_depth: BitDepth,
 ) -> Result<()> {
     let max_sample = bit_depth.max_sample();
     for row in 0..geo.source_height {
-        let Some(row_samples) = region.row(row, geo.source_width).and_then(T::u16_slice) else {
+        let Some(row_samples) = row_slice(rows, col, row, geo.source_width).and_then(T::u16_slice)
+        else {
             continue;
         };
         if backend.u16_samples_exceed(row_samples, max_sample)
-            && let Some(col) = row_samples.iter().position(|&value| value > max_sample)
+            && let Some(c) = row_samples.iter().position(|&value| value > max_sample)
         {
-            return Err(ReconError::PcWienerSourceSampleOutOfRange {
-                x: geo.source_start_x + col as isize,
-                y: geo.source_start_y + row as isize,
-                value: row_samples[col],
+            return Err(ReconError::SampleOutOfRange {
+                plane: crate::PlaneId::Y,
+                sample_index: row * geo.source_width + c,
+                value: row_samples[c],
                 max: max_sample,
             });
         }
@@ -859,9 +772,7 @@ where
                 || params.block_end_x < ((x + 4 * (cell_cols - 1)) >> 6) << 6
         })
     {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener block span",
-        });
+        return Err(ReconError::InvalidBounds { context: "PC-Wiener block span" });
     }
     let skip_sums = tx_skip::window_sums(
         backend,
@@ -976,15 +887,9 @@ type SubclassLut = (
     [u8; PC_WIENER_LUT_INPUTS],
 );
 
-pub(super) fn check_tx_skip_cells(run: PcWienerTxSkipRun, cells: &[u8]) -> Result<()> {
+pub(super) fn check_tx_skip_cells(_run: PcWienerTxSkipRun, cells: &[u8]) -> Result<()> {
     match cells.iter().position(|&value| value > 1) {
-        Some(index) => Err(ReconError::PcWienerInvalidTxSkip {
-            x: crate::error::sat_u32(run_x(run, index)),
-            y: crate::error::sat_u32(run.y),
-            row: crate::error::sat_u32(run.row),
-            col: crate::error::sat_u32(run.col + index),
-            value: i32::from(cells[index]),
-        }),
+        Some(_) => Err(ReconError::InvalidParameter { context: "PC-Wiener tx_skip" }),
         None => Ok(()),
     }
 }
@@ -1283,13 +1188,7 @@ where
     let col = x >> 2;
     let value = tx_skip(PcWienerTxSkipLookup { x, y, row, col })?;
     if !(0..=1).contains(&value) {
-        return Err(ReconError::PcWienerInvalidTxSkip {
-            x: crate::error::sat_u32(x),
-            y: crate::error::sat_u32(y),
-            row: crate::error::sat_u32(row),
-            col: crate::error::sat_u32(col),
-            value,
-        });
+        return Err(ReconError::InvalidParameter { context: "PcWienerInvalidTxSkip" });
     }
     Ok(value as u8)
 }
@@ -1334,28 +1233,6 @@ fn prepare_qval_offsets_cache(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn finish_pc_wiener_classification(
-    raw_features: [i32; PC_WIENER_NUM_FEATURES],
-    raw_tx_skip_sum: i32,
-    base_q_idx: u32,
-    bit_depth: BitDepth,
-) -> Result<PcWienerClassification> {
-    let normalized_tx_skip = raw_tx_skip_sum
-        .checked_mul(PC_WIENER_NORMALIZER[PC_WIENER_NUM_FEATURES])
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "PC-Wiener tx-skip normalization",
-        })?;
-    let offsets = qval_tx_skip_offsets(base_q_idx, normalized_tx_skip, bit_depth)?;
-    Ok(finish_pc_wiener_classification_with_lut_input(
-        raw_features,
-        raw_tx_skip_sum,
-        normalized_tx_skip,
-        bit_depth,
-        pc_wiener_lut_input(normalized_features(raw_features, bit_depth), &offsets),
-    ))
 }
 
 /// One cell of a grid classification, finished from its raw 6x6 window sums
@@ -1551,17 +1428,13 @@ pub fn pc_wiener_subclass_table(
     filter_set_index: usize,
 ) -> Result<&'static [u8; PC_WIENER_LUT_CLASSES]> {
     if filter_set_index >= PC_WIENER_SUB_CLASSIFY.len() {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener subclass table index",
-        });
+        return Err(ReconError::InvalidBounds { context: "PC-Wiener subclass table index" });
     }
     if num_classes == PC_WIENER_FULL_CLASSES {
         Ok(&PC_WIENER_SUB_CLASSIFY[filter_set_index])
     } else {
         let Some(target_index) = pc_wiener_subclass_target_index(num_classes) else {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "PC-Wiener subclass target count",
-            });
+            return Err(ReconError::InvalidBounds { context: "PC-Wiener subclass target count" });
         };
         Ok(&PC_WIENER_SUB_CLASSIFY2[filter_set_index][target_index])
     }
@@ -1625,62 +1498,6 @@ where
     Ok(())
 }
 
-/// § 7.20.2-pre-resolved source samples for [`pc_wiener_filter_block_padded_with`].
-///
-/// Rows covering the output block extended by [`PC_WIENER_FILTER_TAP_RADIUS`]
-/// on every side: sample `0` of row `0` is at block-relative
-/// `(-PC_WIENER_FILTER_TAP_RADIUS, -PC_WIENER_FILTER_TAP_RADIUS)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PcWienerPaddedSource<'a, T> {
-    rows: PaddedRows<'a, T>,
-}
-
-impl<'a, T: ReconSample> PcWienerPaddedSource<'a, T> {
-    /// Wraps padded rows: padded row `i` starts at column `col` of
-    /// `rows[i]`. Filtering checks the sample range.
-    ///
-    /// # Errors
-    /// Returns a typed error when a row cannot cover the block plus the
-    /// § 7.20.4 filter tap reach.
-    pub fn from_rows(rows: &'a [&'a [T]], col: usize, width: usize, height: usize) -> Result<Self> {
-        Self::check_table(PaddedRows::table(rows, col), width, height)
-    }
-
-    fn check_table(rows: PaddedRows<'a, T>, width: usize, height: usize) -> Result<Self> {
-        let covered = width
-            .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
-            .zip(height.checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS))
-            .is_some_and(|(padded_width, padded_rows)| rows.covers(padded_rows, padded_width));
-        if !covered {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "PC-Wiener padded source rows",
-            });
-        }
-        Ok(Self { rows })
-    }
-
-    fn validate_cover(&self, width: usize, height: usize) -> Result<()> {
-        Self::check_table(self.rows, width, height).map(drop)
-    }
-
-    fn sample(&self, x: isize, y: isize, width: usize) -> Result<T> {
-        const R: isize = PC_WIENER_FILTER_TAP_RADIUS as isize;
-        let index = |value: isize| {
-            usize::try_from(value + R).map_err(|_| ReconError::ArithmeticOverflow {
-                context: "PC-Wiener padded tap offset",
-            })
-        };
-        let (row, col) = (index(y)?, index(x)?);
-        self.rows
-            .row(row, width + 2 * PC_WIENER_FILTER_TAP_RADIUS)
-            .and_then(|row| row.get(col))
-            .copied()
-            .ok_or(ReconError::PcWienerInvalidBounds {
-                field: "PC-Wiener padded source rows",
-            })
-    }
-}
-
 struct PcWienerPaddedFilterSetup {
     classes: &'static [LaneClass; PC_WIENER_FULL_CLASSES],
     max_sample: u16,
@@ -1689,24 +1506,39 @@ struct PcWienerPaddedFilterSetup {
 #[cold]
 fn validate_pc_wiener_padded_range<T: ReconSample>(
     params: &PcWienerFilter<'_>,
-    source: &PcWienerPaddedSource<'_, T>,
+    (rows, col): (&[&[T]], usize),
 ) -> Result<()> {
-    let mut source_sample = |x, y| source.sample(x, y, params.width);
+    const R: isize = PC_WIENER_FILTER_TAP_RADIUS as isize;
+    let padded_w = params.width + 2 * PC_WIENER_FILTER_TAP_RADIUS;
+    let mut source_sample = |x: isize, y: isize| -> Result<T> {
+        let r = usize::try_from(y + R).map_err(|_| ReconError::ArithmeticOverflow {
+            context: "PC-Wiener padded tap offset",
+        })?;
+        let c = usize::try_from(x + R).map_err(|_| ReconError::ArithmeticOverflow {
+            context: "PC-Wiener padded tap offset",
+        })?;
+        row_slice(rows, col, r, padded_w)
+            .and_then(|row| row.get(c))
+            .copied()
+            .ok_or(ReconError::InvalidBounds {
+                context: "PC-Wiener padded source rows",
+            })
+    };
     for row in 0..params.height {
         let row = usize_to_isize(row, "PC-Wiener filter row")?;
-        for col in 0..params.width {
-            let col = usize_to_isize(col, "PC-Wiener filter column")?;
-            let _ = source_value(&mut source_sample, col, row, params.bit_depth)?;
+        for c in 0..params.width {
+            let c = usize_to_isize(c, "PC-Wiener filter column")?;
+            let _ = source_value(&mut source_sample, c, row, params.bit_depth)?;
             for &(dy, dx) in &PC_WIENER_CONFIG {
                 let _ = source_value(
                     &mut source_sample,
-                    coordinate_add(col, dx, "PC-Wiener filter x")?,
+                    coordinate_add(c, dx, "PC-Wiener filter x")?,
                     coordinate_add(row, dy, "PC-Wiener filter y")?,
                     params.bit_depth,
                 )?;
                 let _ = source_value(
                     &mut source_sample,
-                    coordinate_add(col, -dx, "PC-Wiener filter x")?,
+                    coordinate_add(c, -dx, "PC-Wiener filter x")?,
                     coordinate_add(row, -dy, "PC-Wiener filter y")?,
                     params.bit_depth,
                 )?;
@@ -1720,25 +1552,37 @@ fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
     backend: L,
     output_len: usize,
     params: &PcWienerFilter<'_>,
-    source: &PcWienerPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
 ) -> Result<PcWienerPaddedFilterSetup> {
     validate_sample_type::<T>(params.bit_depth)?;
     let _ = validate_pc_wiener_filter(output_len, params)?;
-    let classes = PC_WIENER_CLASSES.get(params.filter_set_index).ok_or(
-        ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener filter set index",
-        },
-    )?;
-    source.validate_cover(params.width, params.height)?;
+    let classes = PC_WIENER_CLASSES
+        .get(params.filter_set_index)
+        .ok_or(ReconError::InvalidBounds {
+            context: "PC-Wiener filter set index",
+        })?;
+    let padded_width = params
+        .width
+        .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "PC-Wiener padded width",
+        })?;
+    let padded_rows = params
+        .height
+        .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "PC-Wiener padded height",
+        })?;
+    if !rows_cover(source.0, source.1, padded_rows, padded_width) {
+        return Err(ReconError::InvalidBounds {
+            context: "PC-Wiener padded source rows",
+        });
+    }
 
     let max_sample = params.bit_depth.max_sample();
-    let padded_width = params.width + 2 * PC_WIENER_FILTER_TAP_RADIUS;
-    let padded_rows = params.height + 2 * PC_WIENER_FILTER_TAP_RADIUS;
     if T::MAX_VALUE > max_sample
         && (0..padded_rows).any(|row| {
-            source
-                .rows
-                .row(row, padded_width)
+            row_slice(source.0, source.1, row, padded_width)
                 .and_then(T::u16_slice)
                 .is_none_or(|samples| backend.u16_samples_exceed(samples, max_sample))
         })
@@ -1751,38 +1595,25 @@ fn prepare_pc_wiener_padded_filter<L: LrBackend, T: ReconSample>(
     })
 }
 
-/// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from a padded pre-resolved
-/// source.
-///
-/// Identical filter math and output as [`pc_wiener_filter_block`]; the § 7.20.2
-/// source-sample process is resolved by the caller into `source` instead of a
-/// per-tap callback. The up-front [`PcWienerPaddedSource::from_rows`] fits check
-/// proves every tap read in range, so the tap loop is pure index addition off
-/// each output sample's padded-window base.
-///
-/// # Errors
-/// Returns the same typed [`ReconError`] values as [`pc_wiener_filter_block`],
-/// including source samples outside the active bit-depth range.
 #[cfg(test)]
 pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
     output: &mut [T],
     params: &PcWienerFilter<'_>,
-    source: &PcWienerPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
 ) -> Result<()> {
     pc_wiener_filter_block_padded_with(crate::test_backend(), output, params, source)
 }
 
-/// Applies [`pc_wiener_filter_block_padded_with`] using startup-selected `backend`.
+/// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded pre-resolved rows `(rows, col)`.
 ///
 /// # Errors
-/// Returns the same typed [`ReconError`] values as
-/// [`pc_wiener_filter_block_padded_with`].
+/// Returns [`ReconError`] when parameters, bounds, or source samples are invalid.
 #[inline]
 pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &PcWienerFilter<'_>,
-    source: &PcWienerPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
 ) -> Result<()> {
     pc_wiener_filter_block_padded_with_backend(backend, output, params, source)
 }
@@ -1791,7 +1622,7 @@ fn pc_wiener_filter_block_padded_with_backend<L: LrBackend, T: ReconSample>(
     backend: L,
     output: &mut [T],
     params: &PcWienerFilter<'_>,
-    source: &PcWienerPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
 ) -> Result<()> {
     let setup = prepare_pc_wiener_padded_filter(backend, output.len(), params, source)?;
 
@@ -1800,7 +1631,7 @@ fn pc_wiener_filter_block_padded_with_backend<L: LrBackend, T: ReconSample>(
             backend,
             destination,
             params,
-            source.rows,
+            source,
             T::u16_slice,
             &setup,
         );
@@ -1813,16 +1644,12 @@ fn pc_wiener_filter_block_padded_with_backend<L: LrBackend, T: ReconSample>(
         backend,
         destination,
         params,
-        source.rows,
+        source,
         T::u8_slice,
         &setup,
     )
 }
 
-/// Filters a cell row in column groups of up to four 4x4 cells, each lane with
-/// its cell's taps; a 32-column chunk whose whole tap reach in the group holds
-/// one value takes it, as every `Pc_Wiener_Filters` row sums to zero (checked
-/// at compile time below).
 fn filter_pc_wiener_padded<
     'a,
     L: LrBackend,
@@ -1833,16 +1660,14 @@ fn filter_pc_wiener_padded<
     backend: L,
     destination: &mut [O],
     params: &PcWienerFilter<'_>,
-    source: PaddedRows<'a, S>,
+    source: (&'a [&'a [S]], usize),
     cast: impl Fn(&'a [S]) -> Option<&'a [T]>,
     setup: &PcWienerPaddedFilterSetup,
 ) -> Result<()> {
     const R: usize = PC_WIENER_FILTER_TAP_RADIUS;
     let padded_width = params.width + 2 * R;
     let subclass_cols = params.width.div_ceil(PC_WIENER_BLOCK_SIZE);
-    let rows_error = || ReconError::PcWienerInvalidBounds {
-        field: "PC-Wiener padded source rows",
-    };
+    let rows_error = || ReconError::InvalidBounds { context: "PC-Wiener padded source rows" };
     let mut flat = FlatChunks::<R>::new();
     let mut window = [&[][..]; PC_WIENER_BLOCK_SIZE + 2 * R];
     #[cfg(target_arch = "x86_64")]
@@ -1857,8 +1682,7 @@ fn filter_pc_wiener_padded<
         let group = PC_WIENER_BLOCK_SIZE.min(params.height - row);
         if row % PC_WIENER_BLOCK_SIZE == 0 {
             for (dy, slot) in window.iter_mut().enumerate() {
-                *slot = source
-                    .row(row + dy.min(group + 2 * R - 1), padded_width)
+                *slot = row_slice(source.0, source.1, row + dy.min(group + 2 * R - 1), padded_width)
                     .and_then(&cast)
                     .ok_or_else(rows_error)?;
             }
@@ -2040,9 +1864,7 @@ fn validate_pc_wiener_filter(
     params: &PcWienerFilter<'_>,
 ) -> Result<(usize, &'static [[i32; 13]; PC_WIENER_FULL_CLASSES])> {
     if params.width == 0 || params.height == 0 || params.output_stride < params.width {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener filter geometry",
-        });
+        return Err(ReconError::InvalidBounds { context: "PC-Wiener filter geometry" });
     }
     let sample_count = checked_area(params.width, params.height, "PC-Wiener filter sample count")?;
     let output_expected = (params.height - 1)
@@ -2071,9 +1893,7 @@ fn validate_pc_wiener_filter(
         });
     }
     let Some(filters) = PC_WIENER_FILTERS.get(params.filter_set_index) else {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener filter set index",
-        });
+        return Err(ReconError::InvalidBounds { context: "PC-Wiener filter set index" });
     };
     if usize::from(
         params.subclasses[..subclass_count]
@@ -2081,9 +1901,7 @@ fn validate_pc_wiener_filter(
             .fold(0, |max, &subclass| max.max(subclass)),
     ) >= filters.len()
     {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "PC-Wiener filter index",
-        });
+        return Err(ReconError::InvalidBounds { context: "PC-Wiener filter index" });
     }
     Ok((sample_count, filters))
 }
@@ -2124,81 +1942,6 @@ const fn pc_wiener_subclass_target_index(num_classes: usize) -> Option<usize> {
     }
 }
 
-#[cfg(test)]
-struct PcWienerFeatureValues {
-    x: isize,
-    values: [i32; PC_WIENER_NUM_FEATURES],
-}
-
-#[cfg(test)]
-fn pc_wiener_features<T, F>(
-    params: &PcWienerClassifyParams,
-    x: isize,
-    y: isize,
-    source_sample: &mut F,
-) -> Result<PcWienerFeatureValues>
-where
-    T: ReconSample,
-    F: FnMut(isize, isize) -> Result<T>,
-{
-    let block_end_plus_two = usize_to_isize(
-        params
-            .block_end_x
-            .checked_add(2)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "PC-Wiener block end plus two",
-            })?,
-        "PC-Wiener block end plus two",
-    )?;
-    let x = x.min(block_end_plus_two);
-
-    let m = source_value(source_sample, x, y, params.bit_depth)?;
-    let up = source_value(
-        source_sample,
-        x,
-        coordinate_add(y, -1, "PC-Wiener up y")?,
-        params.bit_depth,
-    )?;
-    let down = source_value(
-        source_sample,
-        x,
-        coordinate_add(y, 1, "PC-Wiener down y")?,
-        params.bit_depth,
-    )?;
-    let upright = source_value(
-        source_sample,
-        coordinate_add(x, 1, "PC-Wiener right x")?,
-        coordinate_add(y, -1, "PC-Wiener up y")?,
-        params.bit_depth,
-    )?;
-    let downleft = source_value(
-        source_sample,
-        coordinate_add(x, -1, "PC-Wiener left x")?,
-        coordinate_add(y, 1, "PC-Wiener down y")?,
-        params.bit_depth,
-    )?;
-    let downright = source_value(
-        source_sample,
-        coordinate_add(x, 1, "PC-Wiener right x")?,
-        coordinate_add(y, 1, "PC-Wiener down y")?,
-        params.bit_depth,
-    )?;
-    let upleft = source_value(
-        source_sample,
-        coordinate_add(x, -1, "PC-Wiener left x")?,
-        coordinate_add(y, -1, "PC-Wiener up y")?,
-        params.bit_depth,
-    )?;
-
-    let vert = up - 2 * m + down;
-    let anti_diag = upright - 2 * m + downleft;
-    let diag = upleft - 2 * m + downright;
-    Ok(PcWienerFeatureValues {
-        x,
-        values: [0, vert.abs(), anti_diag.abs(), diag.abs()],
-    })
-}
-
 #[inline]
 fn source_value<T, F>(source_sample: &mut F, x: isize, y: isize, bit_depth: BitDepth) -> Result<i32>
 where
@@ -2227,36 +1970,9 @@ where
     let value = source_sample(x, y)?.to_u16();
     let max = bit_depth.max_sample();
     if value > max {
-        return Err(ReconError::PcWienerSourceSampleOutOfRange { x, y, value, max });
+        return Err(ReconError::SampleOutOfRange { plane: crate::PlaneId::Y, sample_index: 0, value: 0, max: 0 });
     }
     Ok(value)
-}
-
-#[cfg(test)]
-fn tx_skip_lookup(
-    params: &PcWienerClassifyParams,
-    x: isize,
-    y: isize,
-) -> Result<PcWienerTxSkipLookup> {
-    let x = clip_isize_to_usize_range(
-        x,
-        params.block_start_x,
-        params.block_end_x,
-        "PC-Wiener tx-skip x bounds",
-    )?;
-    let y = clip_isize_to_usize_range(
-        y,
-        params.luma_stripe_start_y,
-        params.luma_stripe_end_y,
-        "PC-Wiener tx-skip stripe y bounds",
-    )?;
-    let y = y.clamp(params.tile_start_y, params.tile_end_y);
-    Ok(PcWienerTxSkipLookup {
-        x,
-        y,
-        row: y >> 2,
-        col: x >> 2,
-    })
 }
 
 /// Derives the four feature-indexed `get_qval_given_tskip` values for one
@@ -2272,23 +1988,6 @@ fn qval_tx_skip_offsets(
         *offset = qval_given_tx_skip(&terms, i)?;
     }
     Ok(offsets)
-}
-
-#[cfg(test)]
-fn pc_wiener_lut_input(
-    features: [i32; PC_WIENER_NUM_FEATURES],
-    qval_offsets: &[i32; PC_WIENER_NUM_FEATURES],
-) -> u16 {
-    let mut input = 0;
-    for (feature, (&value, &offset)) in features.iter().zip(qval_offsets).enumerate() {
-        let adjusted = value.wrapping_add(offset);
-        let rounded = adjusted
-            .wrapping_add(1 << (PC_WIENER_PREC_FEATURE - 1))
-            .wrapping_add(adjusted >> 31)
-            >> PC_WIENER_PREC_FEATURE;
-        input += (rounded.clamp(0, 255) >> 5) << (9 - 3 * feature);
-    }
-    input as u16
 }
 
 /// Feature-independent § 7.20.4 `get_qval_given_tskip` terms, derived once per
@@ -2351,38 +2050,16 @@ fn qval_given_tx_skip(terms: &QvalTxSkipTerms, feature_index: usize) -> Result<i
 
 fn validate_params(params: &PcWienerClassifyParams) -> Result<()> {
     if params.block_start_x > params.block_end_x {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "block x range",
-        });
+        return Err(ReconError::InvalidBounds { context: "block x range" });
     }
     if params.luma_stripe_start_y > params.luma_stripe_end_y {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "stripe y range",
-        });
+        return Err(ReconError::InvalidBounds { context: "stripe y range" });
     }
     if params.tile_start_y > params.tile_end_y {
-        return Err(ReconError::PcWienerInvalidBounds {
-            field: "tile y range",
-        });
+        return Err(ReconError::InvalidBounds { context: "tile y range" });
     }
     usize_to_isize(params.block_end_x, "PC-Wiener block end x")?;
     Ok(())
-}
-
-#[cfg(test)]
-fn clip_isize_to_usize_range(
-    value: isize,
-    low: usize,
-    high: usize,
-    field: &'static str,
-) -> Result<usize> {
-    if low > high {
-        return Err(ReconError::PcWienerInvalidBounds { field });
-    }
-    let low_i = usize_to_isize(low, field)?;
-    let high_i = usize_to_isize(high, field)?;
-    let clipped = value.clamp(low_i, high_i);
-    usize::try_from(clipped).map_err(|_| ReconError::PcWienerInvalidBounds { field })
 }
 
 #[inline]

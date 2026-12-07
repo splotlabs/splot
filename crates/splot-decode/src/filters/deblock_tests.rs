@@ -65,8 +65,8 @@ pub(super) fn with_plane_ctx<T: ReconSample, R>(
     f: impl FnOnce(&mut PlaneCtx<'_, '_, T>) -> R,
 ) -> R {
     let (width, height) = coded_plane_dimensions(ws, plane).unwrap();
-    let mut frame = ws.as_frame_mut().unwrap();
-    let view = frame.plane_mut(plane).unwrap();
+    let mut views = ws.planes_mut().unwrap();
+    let view = views[plane.index()].as_mut().unwrap();
     let stride = view.stride_samples();
     let mut band = PlaneBand::plane(view.samples_mut(), stride, width, height);
     let mut ctx = PlaneCtx::new(&mut band).unwrap();
@@ -1244,8 +1244,8 @@ fn with_plane_band<R>(
     f: impl FnOnce(&mut PlaneBand<'_, u8>) -> R,
 ) -> R {
     let (width, height) = coded_plane_dimensions(ws, plane).unwrap();
-    let mut frame = ws.as_frame_mut().unwrap();
-    let view = frame.plane_mut(plane).unwrap();
+    let mut views = ws.planes_mut().unwrap();
+    let view = views[plane.index()].as_mut().unwrap();
     let stride = view.stride_samples();
     f(&mut PlaneBand::plane(
         view.samples_mut(),

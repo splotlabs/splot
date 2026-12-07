@@ -6,7 +6,7 @@ use super::*;
 /// Writes one eight-bit single-reference prediction into row-strided `u8` storage.
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_strided_into_u8<T: ReconSample>(
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u8],
     output_stride: usize,
@@ -32,7 +32,7 @@ pub(crate) fn subpel_predict_block_strided_into_u8<T: ReconSample>(
 /// inverted reference clipping bounds before writing any sample.
 pub fn subpel_predict_block_strided_into_u8_with<T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u8],
     output_stride: usize,
@@ -118,8 +118,8 @@ pub fn subpel_put_block_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
     interp: InterpolationFilter,
-    (view, luma): (&ReferencePlaneView<'_, T>, UnscaledPut),
-    chroma: Option<([&ReferencePlaneView<'_, T>; 2], UnscaledPut)>,
+    (view, luma): (&PlaneSlice<'_, T>, UnscaledPut),
+    chroma: Option<([&PlaneSlice<'_, T>; 2], UnscaledPut)>,
 ) -> [bool; 2] {
     let max = surface.info().bit_depth().max_sample();
     let luma_put = luma.window(interp).is_some_and(|(window, bounds)| {
@@ -143,7 +143,7 @@ pub fn subpel_put_block_with<T: ReconSample>(
 }
 
 /// Both references' views of one plane.
-type Views<'a, 'b, T> = [&'a ReferencePlaneView<'b, T>; 2];
+type Views<'a, 'b, T> = [&'a PlaneSlice<'b, T>; 2];
 
 /// The COMPOUND_AVERAGE of an unscaled block from two references using `backend`.
 #[inline]
@@ -206,18 +206,18 @@ fn compound_pair<T: ReconSample>(
         .any(|window| window.horizontal.is_some() || window.vertical.is_some());
     if let (true, [Some(u0), Some(u1), Some(v0), Some(v1)], Some(u8_u), Some(u8_v)) = (
         filtered,
-        [u[0], u[1], v[0], v[1]].map(ReferencePlaneView::as_u8),
+        [u[0], u[1], v[0], v[1]].map(PlaneSlice::as_u8),
         T::u8_slice_mut(&mut *u_out),
         T::u8_slice_mut(&mut *v_out),
     ) {
         #[inline]
         fn place<'a>(
             window: &block::Window,
-            view: &ReferencePlaneView<'a, u8>,
+            view: &PlaneSlice<'a, u8>,
             bounds: [i32; 4],
         ) -> Option<block::Block<'a, u8>> {
             let origin = window.origin(view.geometry(), bounds)?;
-            Some(window.block(view.samples, view.stride, origin))
+            Some(window.block(view.samples(), view.stride_samples(), origin))
         }
         let [first, second] = &windows;
         if let (Some(a), Some(b), Some(c), Some(d)) = (
@@ -243,12 +243,12 @@ fn put_pair<T: ReconSample>(
     backend: SimdBackend,
     window: &block::Window,
     bounds: [i32; 4],
-    views: [&ReferencePlaneView<'_, T>; 2],
+    views: [&PlaneSlice<'_, T>; 2],
     max: u16,
     [(first, first_stride), (second, second_stride)]: [(&mut [T], usize); 2],
 ) -> bool {
     if let ([Some(u), Some(v)], Some(first), Some(second)) = (
-        views.map(ReferencePlaneView::as_u8),
+        views.map(PlaneSlice::as_u8),
         T::u8_slice_mut(&mut *first),
         T::u8_slice_mut(&mut *second),
     ) && let (Some(u_origin), Some(v_origin)) = (
@@ -256,8 +256,8 @@ fn put_pair<T: ReconSample>(
         window.origin(v.geometry(), bounds),
     ) {
         let blocks = [
-            window.block(u.samples, u.stride, u_origin),
-            window.block(v.samples, v.stride, v_origin),
+            window.block(u.samples(), u.stride_samples(), u_origin),
+            window.block(v.samples(), v.stride_samples(), v_origin),
         ];
         super::eight_bit::put_pair(
             backend,
@@ -287,7 +287,7 @@ fn put_window<T: ReconSample>(
     backend: SimdBackend,
     window: &block::Window,
     bounds: [i32; 4],
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     max: u16,
     output: &mut [T],
     stride: usize,
@@ -296,16 +296,16 @@ fn put_window<T: ReconSample>(
     let in_place = window.origin(view.geometry(), bounds);
     if let (Some(origin), Some(samples), Some(output)) = (
         in_place,
-        T::u8_slice(view.samples),
+        T::u8_slice(view.samples()),
         T::u8_slice_mut(&mut *output),
     ) {
-        let block = window.block(samples, view.stride, origin);
+        let block = window.block(samples, view.stride_samples(), origin);
         super::eight_bit::put(backend, &block, output, stride);
         return true;
     }
     if let (Some(origin), Some(samples), Some(output)) = (
         in_place,
-        T::u16_slice(view.samples),
+        T::u16_slice(view.samples()),
         T::u16_slice_mut(&mut *output),
     ) {
         let sink = &mut Sink::PutWide {
@@ -313,7 +313,7 @@ fn put_window<T: ReconSample>(
             stride,
             max,
         };
-        let block = window.block(samples, view.stride, origin);
+        let block = window.block(samples, view.stride_samples(), origin);
         if !super::sixteen_bit::predict(backend, &block, sink) {
             block::kernels(backend, &block, sink, None);
         }
@@ -329,7 +329,7 @@ fn put_emulated<T: ReconSample>(
     backend: SimdBackend,
     window: block::Window,
     bounds: [i32; 4],
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     max: u16,
     output: &mut [T],
     stride: usize,
@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn single_u8_rejects_bit_depth_and_inverted_bounds_before_mutation() -> Result<()> {
         let ten_bit_samples = [512u16; 16];
-        let ten_bit_view = ReferencePlaneView::new(&ten_bit_samples, 4, 4)?;
+        let ten_bit_view = PlaneSlice::from_contiguous(&ten_bit_samples, 4, 4)?;
         let sentinel = 0xa5;
         let mut output = [sentinel; 5];
         assert_eq!(
@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(output, [sentinel; 5]);
 
         let samples = [91u8; 16];
-        let view = ReferencePlaneView::new(&samples, 4, 4)?;
+        let view = PlaneSlice::from_contiguous(&samples, 4, 4)?;
         for invalid in [
             SubpelPredictParams {
                 first_x: 2,
@@ -428,15 +428,10 @@ mod tests {
                 ..params(BitDepth::Eight)
             },
         ] {
-            assert_eq!(
+            assert!(matches!(
                 subpel_predict_block_strided_into_u8(&view, &invalid, &mut output, 3),
-                Err(ReconError::SubpelReferenceBoundsInvalid {
-                    first_x: invalid.first_x,
-                    first_y: invalid.first_y,
-                    last_x: invalid.last_x,
-                    last_y: invalid.last_y,
-                })
-            );
+                Err(ReconError::InvalidBounds { .. })
+            ));
             assert_eq!(output, [sentinel; 5]);
         }
         Ok(())
@@ -445,7 +440,7 @@ mod tests {
     #[test]
     fn single_u8_fullpel_clamps_negative_bounds_before_index_conversion() -> Result<()> {
         let samples = (0..16u8).collect::<Vec<_>>();
-        let view = ReferencePlaneView::new(&samples, 4, 4)?;
+        let view = PlaneSlice::from_contiguous(&samples, 4, 4)?;
         let params = SubpelPredictParams {
             start_x: -2 * (1 << SCALE_SUBPEL_BITS),
             start_y: -2 * (1 << SCALE_SUBPEL_BITS),
@@ -466,7 +461,7 @@ mod tests {
     #[test]
     fn single_u8_filtered_clamps_negative_bounds_before_index_conversion() -> Result<()> {
         let samples = (0..16u8).map(|value| value * 13).collect::<Vec<_>>();
-        let view = ReferencePlaneView::new(&samples, 4, 4)?;
+        let view = PlaneSlice::from_contiguous(&samples, 4, 4)?;
         let negative = SubpelPredictParams {
             interp: InterpolationFilter::EightTapSharp,
             start_x: -2 * (1 << SCALE_SUBPEL_BITS) + 5 * (1 << 6),

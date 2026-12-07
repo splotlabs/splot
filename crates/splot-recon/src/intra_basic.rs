@@ -12,51 +12,9 @@ use splot_core::simd::SimdBackend;
 
 use crate::KernelSelection;
 use crate::intra_dc_math::{
-    IntraEdgeError, IntraLaneSample, validate_intra_edge_samples, validate_output_shape,
-    validate_sample_type,
+    IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
 use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
-
-/// Edge identifier for PAETH intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraPaethEdge {
-    /// Left edge samples.
-    Left,
-    /// Above edge samples.
-    Above,
-    /// Top-left corner sample.
-    TopLeft,
-}
-
-impl IntraPaethEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-            Self::TopLeft => "top-left",
-        }
-    }
-}
-
-impl IntraEdgeError for IntraPaethEdge {
-    fn length_mismatch(self, expected: usize, actual: usize) -> ReconError {
-        ReconError::IntraPaethEdgeLengthMismatch {
-            edge: self,
-            expected,
-            actual,
-        }
-    }
-
-    fn sample_out_of_range(self, sample_index: usize, value: u16, max: u16) -> ReconError {
-        ReconError::IntraPaethSampleOutOfRange {
-            edge: self,
-            sample_index,
-            value,
-            max,
-        }
-    }
-}
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.2 basic prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,14 +90,9 @@ fn prepare_paeth_inputs<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    validate_intra_edge_samples(IntraPaethEdge::Left, edges.left, size.height(), bit_depth)?;
-    validate_intra_edge_samples(IntraPaethEdge::Above, edges.above, size.width(), bit_depth)?;
-    validate_intra_edge_samples(
-        IntraPaethEdge::TopLeft,
-        core::slice::from_ref(&edges.top_left),
-        1,
-        bit_depth,
-    )?;
+    validate_intra_edge_samples(edges.left, size.height(), bit_depth)?;
+    validate_intra_edge_samples(edges.above, size.width(), bit_depth)?;
+    validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)?;
     validate_output_shape(
         size,
         output_len,
@@ -437,11 +390,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethEdgeLengthMismatch {
-                edge: IntraPaethEdge::Left,
-                expected: 8,
-                actual: 4
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
             predict_intra_paeth_rect_into(
@@ -451,11 +400,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethEdgeLengthMismatch {
-                edge: IntraPaethEdge::Above,
-                expected: 4,
-                actual: 8
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -471,12 +416,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethSampleOutOfRange {
-                edge: IntraPaethEdge::Above,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
         assert_eq!(output, [7u16; 32]);
 
@@ -488,12 +428,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethSampleOutOfRange {
-                edge: IntraPaethEdge::TopLeft,
-                sample_index: 0,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -530,10 +465,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -544,10 +476,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 32,
-                actual: 31
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 

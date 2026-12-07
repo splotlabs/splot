@@ -127,9 +127,9 @@ impl InverseTransform2dOuter {
     /// This is a `const fn` so a fixed transform shape resolves at compile time.
     ///
     /// # Errors
-    /// Returns [`ReconError::InvalidTransformShiftShape`] if `(log2_width,
+    /// Returns [`ReconError::InvalidParameter { context: "InvalidTransformShiftShape" }`] if `(log2_width,
     /// log2_height)` is not one of the AV2 `TX_SIZES_ALL` transform shapes, and
-    /// [`ReconError::InvalidPlaneTxType`] if `plane_tx_type` is not a `TX_TYPES`
+    /// [`ReconError::InvalidParameter { context: "InvalidPlaneTxType" }`] if `plane_tx_type` is not a `TX_TYPES`
     /// index (`0..16`). Neither the shape nor the type is consumed before both
     /// are validated, so a rejected call resolves no partial parameters.
     pub const fn resolve(
@@ -216,9 +216,9 @@ const _RESOLVE_CONST_EVAL_CHECK: () = assert!(matches!(
 /// `wrapping_add` (conformant residuals are `Clip3`-bounded and never overflow).
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidInverseTransform2dShape`] if `log2_width` /
+/// Returns [`ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" }`] if `log2_width` /
 /// `log2_height` are not each in `2..=6` (or not both `2` for lossless non-IDTX),
-/// and [`ReconError::InverseTransform2dOuterBufferMismatch`] if `dequant` is not
+/// and [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not
 /// a whole-row prefix of the adjusted `adjW * adjH` or `residual` is not the
 /// original `w * h`.
 #[cfg(test)]
@@ -233,9 +233,9 @@ pub(crate) fn inverse_transform_2d_outer(
 /// Applies the AV2 § 7.15.4 outer 2D inverse transform using `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidInverseTransform2dShape`] if `log2_width` /
+/// Returns [`ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" }`] if `log2_width` /
 /// `log2_height` are not each in `2..=6` (or not both `2` for lossless non-IDTX),
-/// and [`ReconError::InverseTransform2dOuterBufferMismatch`] if `dequant` is not
+/// and [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not
 /// a whole-row prefix of the adjusted `adjW * adjH` or `residual` is not the
 /// original `w * h`.
 #[inline]
@@ -271,12 +271,7 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     let adj_pels = adj_w * adj_h;
     let orig_pels = orig_w * orig_h;
     if !is_row_prefix(dequant.len(), adj_w, adj_pels) || residual.len() != orig_pels {
-        return Err(ReconError::InverseTransform2dOuterBufferMismatch {
-            dequant_expected: crate::error::sat_u32(adj_pels),
-            residual_expected: crate::error::sat_u32(orig_pels),
-            dequant_len: crate::error::sat_u32(dequant.len()),
-            residual_len: crate::error::sat_u32(residual.len()),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
 
     if orig_pels == adj_pels {
@@ -320,7 +315,7 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
 ///
 /// # Errors
 /// Returns the same shape and transform errors as [`inverse_transform_2d_outer_with`],
-/// [`ReconError::InverseTransform2dBufferMismatch`] when `dequant` is not a
+/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] when `dequant` is not a
 /// whole-row prefix of the adjusted size or `residual` does not match it.
 #[inline]
 pub fn inverse_transform_2d_outer_adjusted_with(
@@ -333,11 +328,7 @@ pub fn inverse_transform_2d_outer_adjusted_with(
     let (adj_w, adj_h, _, _) = transform_dimensions(params)?;
     let adj_pels = adj_w * adj_h;
     if !is_row_prefix(dequant.len(), adj_w, adj_pels) || residual.len() != adj_pels {
-        return Err(ReconError::InverseTransform2dBufferMismatch {
-            expected: adj_pels,
-            dequant_len: dequant.len(),
-            residual_len: residual.len(),
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
     inverse_transform_2d_outer_adjusted_inner(
         backend,
@@ -410,11 +401,7 @@ fn transform_dimensions(params: &InverseTransform2dOuter) -> Result<(usize, usiz
             && !params.plane_tx_type_is_idtx
             && (log2_w != MIN_LOG2_DIM || log2_h != MIN_LOG2_DIM))
     {
-        return Err(ReconError::InvalidInverseTransform2dShape {
-            log2_w,
-            log2_h,
-            lossless: params.lossless,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" });
     }
     Ok((
         1usize << log2_w.min(MAX_ADJ_LOG2_DIM),
@@ -1092,11 +1079,7 @@ mod tests {
                 &[0i32; 16],
                 &mut residual
             ),
-            Err(ReconError::InvalidInverseTransform2dShape {
-                log2_w: 7,
-                log2_h: 2,
-                lossless: false
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -1109,11 +1092,7 @@ mod tests {
                 &[0i32; 32],
                 &mut residual
             ),
-            Err(ReconError::InvalidInverseTransform2dShape {
-                log2_w: 3,
-                log2_h: 2,
-                lossless: true
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -1126,12 +1105,7 @@ mod tests {
                 &[0i32; 255],
                 &mut residual
             ),
-            Err(ReconError::InverseTransform2dOuterBufferMismatch {
-                dequant_expected: 256,
-                residual_expected: 512,
-                dequant_len: 255,
-                residual_len: 512
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -1239,14 +1213,11 @@ mod tests {
     fn resolve_rejects_invalid_shape_and_plane_tx_type_without_partial_state() {
         assert!(matches!(
             InverseTransform2dOuter::resolve(0, 7, 7, false, false, BitDepth::Eight, None),
-            Err(ReconError::InvalidTransformShiftShape {
-                log2_width: 7,
-                log2_height: 7
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             InverseTransform2dOuter::resolve(16, 2, 2, false, false, BitDepth::Eight, None),
-            Err(ReconError::InvalidPlaneTxType { plane_tx_type: 16 })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -1271,11 +1242,7 @@ mod tests {
                                 assert_eq!(resolved.plane_tx_type_is_idtx, plane_tx_type == 9);
                             }
                             Err(error) => assert!(
-                                matches!(
-                                    error,
-                                    ReconError::InvalidTransformShiftShape { .. }
-                                        | ReconError::InvalidPlaneTxType { .. }
-                                ),
+                                matches!(error, ReconError::InvalidParameter { .. }),
                                 "unexpected resolve error: {error:?}"
                             ),
                         }

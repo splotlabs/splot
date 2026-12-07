@@ -549,7 +549,7 @@ fn general_intra_reconstruction_failures_have_typed_taxonomy() {
     }
 
     let invariant_failures = [
-        splot_recon::ReconError::InvalidPlaneTxType { plane_tx_type: 16 },
+        splot_recon::ReconError::InvalidParameter { context: "InvalidPlaneTxType" },
         splot_recon::ReconError::WorkspaceRectOutOfBounds {
             plane: PlaneId::Y,
             storage: splot_recon::PlaneSize::new(4, 4)
@@ -576,9 +576,7 @@ fn general_intra_reconstruction_failures_have_typed_taxonomy() {
             plane: PlaneId::Y,
             context: "general-intra reconstruction test",
         },
-        splot_recon::ReconError::IntraPredictionAllocationFailed {
-            context: "general-intra prediction test",
-        },
+        splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "intra prediction" },
     ];
     for failure in resource_failures {
         let error = general_intra_reconstruction_error(failure);

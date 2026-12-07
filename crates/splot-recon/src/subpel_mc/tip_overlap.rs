@@ -35,7 +35,7 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
 /// overflows.
 pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
     backend: SimdBackend,
-    reference: &ReferencePlaneView<'a, T>,
+    reference: &PlaneSlice<'a, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
     stride: usize,
@@ -55,14 +55,14 @@ pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
             bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
         }
     });
-    carry.source = Some((reference.samples, ref_stride, geometry));
+    carry.source = Some((reference.samples(), ref_stride, geometry));
     Ok(true)
 }
 
 #[inline]
 #[expect(clippy::type_complexity)]
 fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
-    reference: &ReferencePlaneView<'a, T>,
+    reference: &PlaneSlice<'a, T>,
     params: &SubpelPredictParams,
     output: &'o mut [u16],
     stride: usize,
@@ -82,8 +82,8 @@ fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
     let y0 = params.start_y >> SCALE_SUBPEL_BITS;
     if x0 < params.first_x.max(0)
         || y0 < params.first_y.max(0)
-        || x0 + SIZE as i32 > params.last_x.min(reference.width as i32 - 1)
-        || y0 + SIZE as i32 > params.last_y.min(reference.readable_rows as i32 - 1)
+        || x0 + SIZE as i32 > params.last_x.min(reference.width() as i32 - 1)
+        || y0 + SIZE as i32 > params.last_y.min(reference.readable_rows() as i32 - 1)
     {
         return Ok(None);
     }
@@ -104,10 +104,10 @@ fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
     let v_phase = (params.start_y >> 6) & SUBPEL_MASK;
     let geometry = [x0, y0, h_phase, v_phase];
     let (x0, y0) = (x0 as usize, y0 as usize);
-    let ref_stride = reference.stride;
+    let ref_stride = reference.stride_samples();
     let origin = y0 * ref_stride + x0;
     let Some(window) = reference
-        .samples
+        .samples()
         .get(origin..origin + SIZE * ref_stride + SIZE + 1)
     else {
         return Ok(None);
@@ -115,7 +115,7 @@ fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
     let reuse = carry
         .source
         .is_some_and(|(samples, carry_stride, [x, y, h, v])| {
-            samples.as_ptr() == reference.samples.as_ptr()
+            samples.as_ptr() == reference.samples().as_ptr()
                 && carry_stride == ref_stride
                 && [x + 8, y, h, v] == geometry
         });
@@ -334,7 +334,7 @@ mod tests {
         let samples = (0..48 * 40)
             .map(|index| (index * 37 % 256) as u16)
             .collect::<Vec<u16>>();
-        let view = ReferencePlaneView::new(&samples, 48, 40).unwrap();
+        let view = PlaneSlice::from_contiguous(&samples, 48, 40).unwrap();
         let unit = |x: i32| SubpelPredictParams {
             start_x: (x << SCALE_SUBPEL_BITS) + (5 << 6),
             start_y: (8 << SCALE_SUBPEL_BITS) + (9 << 6),
@@ -406,8 +406,8 @@ mod tests {
     /// `setup`, returning its 12x12 block. `poison` overwrites the carried columns
     /// before `query`, so a block that took them differs from the prediction.
     fn carried_12x12<'a, T: ReconSample>(
-        setup: &[(ReferencePlaneView<'a, T>, SubpelPredictParams)],
-        (view, params): (ReferencePlaneView<'a, T>, SubpelPredictParams),
+        setup: &[(PlaneSlice<'a, T>, SubpelPredictParams)],
+        (view, params): (PlaneSlice<'a, T>, SubpelPredictParams),
         poison: bool,
     ) -> Vec<u16> {
         let stride = 16;
@@ -451,10 +451,10 @@ mod tests {
     /// past the right plane edge or the last readable row are declined.
     fn check_bilinear_12x12<T: ReconSample>(samples: &[T], copy: &[T], bit_depth: BitDepth) {
         let plane = |samples, stride| {
-            ReferencePlaneView::from_published_strided(samples, stride, 40, 40, 30).unwrap()
+            PlaneSlice::from_published_strided(samples, stride, 40, 40, 30).unwrap()
         };
         let (view, copied, restrided) = (plane(samples, 48), plane(copy, 48), plane(samples, 47));
-        let (width, rows) = (view.width as i32, view.readable_rows as i32);
+        let (width, rows) = (view.width() as i32, view.readable_rows() as i32);
         for (h_phase, v_phase) in (0..16).flat_map(|h| (0..16).map(move |v| (h, v))) {
             let at = |x: i32, y: i32, (h_phase, v_phase): (i32, i32)| SubpelPredictParams {
                 interp: InterpolationFilter::Bilinear,

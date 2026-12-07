@@ -11,7 +11,7 @@ const DR_INTERP_FILTER_ROUND: u8 = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MiddleSampleReference {
-    edge: IntraDirectionalAngleEdge,
+    uses_above: bool,
     base: i32,
     shift: u16,
 }
@@ -63,7 +63,7 @@ fn middle_sample_reference_mrl(
     let min_base = -1 - mrl;
     if above_base >= min_base {
         return Ok(MiddleSampleReference {
-            edge: IntraDirectionalAngleEdge::Above,
+            uses_above: true,
             base: above_base,
             shift: directional_shift(above_idx),
         });
@@ -92,7 +92,7 @@ fn middle_sample_reference_mrl(
             context: "middle directional angle left index",
         })?;
     Ok(MiddleSampleReference {
-        edge: IntraDirectionalAngleEdge::Left,
+        uses_above: false,
         base: left_idx >> 6,
         shift: directional_shift(left_idx),
     })
@@ -452,16 +452,16 @@ fn directional_angle_prediction_accepts_10_bit_u16_samples() {
 #[test]
 fn directional_angle_types_reject_out_of_zone_pangles() {
     for p_angle in [0, 90, 113, 135, 157, 180, 270] {
-        assert_eq!(
+        assert!(matches!(
             IntraDirectionalAngle::try_from_p_angle(p_angle),
-            Err(ReconError::UnsupportedIntraDirectionalAngle { p_angle })
-        );
+            Err(ReconError::InvalidParameter { .. })
+        ));
     }
     for p_angle in [0, 45, 67, 90, 180, 203, 270] {
-        assert_eq!(
+        assert!(matches!(
             IntraMiddleDirectionalAngle::try_from_p_angle(p_angle),
-            Err(ReconError::UnsupportedIntraMiddleDirectionalAngle { p_angle })
-        );
+            Err(ReconError::InvalidParameter { .. })
+        ));
     }
 }
 
@@ -479,13 +479,7 @@ fn directional_angle_prediction_validates_required_edge_presence() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraDirectionalAngleEdgeUnavailable {
-            p_angle: 203,
-            edge: IntraDirectionalAngleEdge::Left
-        }
-    );
+    assert!(matches!(err, ReconError::InvalidParameter { .. }));
     assert_eq!(output, [9u8; 16]);
 }
 
@@ -504,14 +498,7 @@ fn directional_angle_prediction_validates_edge_lengths() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraDirectionalAngleEdgeLengthMismatch {
-            edge: IntraDirectionalAngleEdge::Above,
-            expected: 8,
-            actual: 7
-        }
-    );
+    assert!(matches!(err, ReconError::BufferLengthMismatch { .. }));
     assert_eq!(output, [9u8; 16]);
 }
 
@@ -548,15 +535,7 @@ fn directional_angle_prediction_validates_edge_sample_ranges() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraDirectionalAngleSampleOutOfRange {
-            edge: IntraDirectionalAngleEdge::Above,
-            sample_index: 7,
-            value: 1024,
-            max: 1023
-        }
-    );
+    assert!(matches!(err, ReconError::SampleOutOfRange { .. }));
     assert_eq!(output, [9u16; 16]);
 }
 
@@ -600,13 +579,7 @@ fn directional_angle_prediction_validates_output_shape() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraPredictionStrideTooSmall {
-            stride_samples: 3,
-            width: 4
-        }
-    );
+    assert!(matches!(err, ReconError::StrideTooSmall { .. }));
     assert_eq!(output, [9u8; 16]);
 
     let mut short_output = [9u8; 15];
@@ -620,13 +593,7 @@ fn directional_angle_prediction_validates_output_shape() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraPredictionOutputTooSmall {
-            expected: 16,
-            actual: 15
-        }
-    );
+    assert!(matches!(err, ReconError::BufferLengthMismatch { .. }));
     assert_eq!(short_output, [9u8; 15]);
 }
 
@@ -809,14 +776,7 @@ fn idif_middle_prediction_validates_idif_edge_lengths() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraMiddleDirectionalAngleEdgeLengthMismatch {
-            edge: IntraDirectionalAngleEdge::Above,
-            expected: 8,
-            actual: 5,
-        }
-    );
+    assert!(matches!(err, ReconError::BufferLengthMismatch { .. }));
     assert_eq!(output, [9u8; 16]);
 }
 
@@ -864,13 +824,7 @@ fn middle_directional_angle_prediction_validates_required_edge_presence() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraMiddleDirectionalAngleEdgeUnavailable {
-            angle: IntraMiddleDirectionalAngle::D135,
-            edge: IntraDirectionalAngleEdge::Left
-        }
-    );
+    assert!(matches!(err, ReconError::InvalidParameter { .. }));
     assert_eq!(output, [9u8; 16]);
 }
 
@@ -890,14 +844,7 @@ fn middle_directional_angle_prediction_validates_edge_lengths() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraMiddleDirectionalAngleEdgeLengthMismatch {
-            edge: IntraDirectionalAngleEdge::Above,
-            expected: 5,
-            actual: 4
-        }
-    );
+    assert!(matches!(err, ReconError::BufferLengthMismatch { .. }));
     assert_eq!(output, [9u8; 16]);
 }
 
@@ -917,15 +864,7 @@ fn middle_directional_angle_prediction_validates_edge_sample_ranges() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraMiddleDirectionalAngleSampleOutOfRange {
-            edge: IntraDirectionalAngleEdge::Left,
-            sample_index: 0,
-            value: 1024,
-            max: 1023
-        }
-    );
+    assert!(matches!(err, ReconError::SampleOutOfRange { .. }));
     assert_eq!(output, [9u16; 16]);
 }
 
@@ -971,13 +910,7 @@ fn middle_directional_angle_prediction_validates_output_shape() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraPredictionStrideTooSmall {
-            stride_samples: 3,
-            width: 4
-        }
-    );
+    assert!(matches!(err, ReconError::StrideTooSmall { .. }));
     assert_eq!(output, [9u8; 16]);
 
     let mut short_output = [9u8; 15];
@@ -991,13 +924,7 @@ fn middle_directional_angle_prediction_validates_output_shape() {
     )
     .unwrap_err();
 
-    assert_eq!(
-        err,
-        ReconError::IntraPredictionOutputTooSmall {
-            expected: 16,
-            actual: 15
-        }
-    );
+    assert!(matches!(err, ReconError::BufferLengthMismatch { .. }));
     assert_eq!(short_output, [9u8; 15]);
 }
 
@@ -1185,11 +1112,11 @@ fn one_sided_idif_u16_lines_match_the_per_sample_reference() {
                             _ => ((index * 37 + 11) % 1024) as u16,
                         })
                         .collect();
-                    let edges = match angle.required_edge() {
-                        IntraDirectionalAngleEdge::Above => {
+                    let edges = match angle.uses_above_edge() {
+                        true => {
                             IntraDirectionalAngleIdifEdges::above(&edge)
                         }
-                        IntraDirectionalAngleEdge::Left => {
+                        false => {
                             IntraDirectionalAngleIdifEdges::left(&edge)
                         }
                     };
@@ -1210,12 +1137,12 @@ fn one_sided_idif_u16_lines_match_the_per_sample_reference() {
                     let narrow: Vec<u8> = wide.iter().map(|&sample| sample as u8).collect();
                     let mut wide_output = vec![0u16; output.len()];
                     let mut narrow_output = vec![0u8; output.len()];
-                    let (wide_edges, narrow_edges) = match angle.required_edge() {
-                        IntraDirectionalAngleEdge::Above => (
+                    let (wide_edges, narrow_edges) = match angle.uses_above_edge() {
+                        true => (
                             IntraDirectionalAngleIdifEdges::above(&wide),
                             IntraDirectionalAngleIdifEdges::above(&narrow),
                         ),
-                        IntraDirectionalAngleEdge::Left => (
+                        false => (
                             IntraDirectionalAngleIdifEdges::left(&wide),
                             IntraDirectionalAngleIdifEdges::left(&narrow),
                         ),
@@ -1384,10 +1311,7 @@ fn middle_idif_u16_rows_match_the_per_sample_reference() {
                             let reference =
                                 middle_sample_reference_mrl(row, column, branch, mrl_index)
                                     .unwrap();
-                            let edge = match reference.edge {
-                                IntraDirectionalAngleEdge::Left => &left,
-                                IntraDirectionalAngleEdge::Above => &above,
-                            };
+                            let edge = if reference.uses_above { &above } else { &left };
                             for tap in -1..=2 {
                                 logical_idif_edge_offset_mrl(
                                     reference.base + tap,
@@ -1658,10 +1582,7 @@ fn write_middle_prediction_samples<T: ReconSample>(
         let mut walk = MiddleRowWalk::new(row, size.width(), branch, 0)?;
         for column in 0..size.width() {
             let reference = walk.next();
-            let edge = match reference.edge {
-                IntraDirectionalAngleEdge::Left => left,
-                IntraDirectionalAngleEdge::Above => above,
-            };
+            let edge = if reference.uses_above { above } else { left };
             let next_base =
                 reference
                     .base
@@ -1778,13 +1699,13 @@ impl MiddleRowWalk {
         let above_base = self.above_idx >> 6;
         let reference = if above_base >= self.min_base {
             MiddleSampleReference {
-                edge: IntraDirectionalAngleEdge::Above,
+                uses_above: true,
                 base: above_base,
                 shift: directional_shift(self.above_idx),
             }
         } else {
             MiddleSampleReference {
-                edge: IntraDirectionalAngleEdge::Left,
+                uses_above: false,
                 base: self.left_idx >> 6,
                 shift: directional_shift(self.left_idx),
             }

@@ -20,7 +20,7 @@ use std::cell::RefCell;
 
 use crate::encoder_syntax::{IntraTileSyntax, MotionVector};
 use splot_recon::{
-    InterpolationFilter, ReferencePlaneView, subpel_predict_block_strided_into_with,
+    InterpolationFilter, PlaneSlice, subpel_predict_block_strided_into_with,
 };
 
 use std::sync::Arc;
@@ -142,7 +142,7 @@ impl MotionSearch {
                 ref_frame,
                 (0, 0, 8, 8),
                 (MotionVector::default(), InterpolationFilter::EightTap),
-                |view: &ReferencePlaneView<'_, u16>, params| {
+                |view: &PlaneSlice<'_, u16>, params| {
                     if params.step_x == SCALE_ONE
                         && params.step_y == SCALE_ONE
                         && view.width() >= vis_w
@@ -497,7 +497,7 @@ fn predicts_alone(
 #[cold]
 #[inline(never)]
 fn resample_scaled_reference(
-    view: &ReferencePlaneView<'_, u16>,
+    view: &PlaneSlice<'_, u16>,
     base: &splot_recon::SubpelPredictParams,
     (width, height): (usize, usize),
 ) -> Result<Plane<u16>> {

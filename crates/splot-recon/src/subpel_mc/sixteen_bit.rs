@@ -9,7 +9,7 @@
 //! ones on AArch64 and the portable ones elsewhere; full-sample blocks and
 //! blocks no kernel takes decline to the portable kernels.
 
-use super::ReferencePlaneView;
+use crate::PlaneSlice;
 use super::block::{Block, Sink, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
 use crate::format::ReconSample;
@@ -106,7 +106,7 @@ pub(super) fn compound(
 /// the cell kernel does not cover it.
 pub(super) fn compound_windows(
     backend: SimdBackend,
-    views: [&ReferencePlaneView<'_, u16>; 2],
+    views: [&PlaneSlice<'_, u16>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -134,7 +134,7 @@ pub(super) fn program(
 /// The kernels of this module on targets without [`neon`], and those
 /// [`avx2`] declines to: the portable kernels on a stage.
 mod generic {
-    use super::super::ReferencePlaneView;
+    use crate::PlaneSlice;
     use super::super::block::{self, Block, Sink, Window};
     use super::super::cell::{self, Cell, Plane, Written};
     use splot_core::simd::SimdBackend;
@@ -160,7 +160,7 @@ mod generic {
 
     pub(super) fn compound_windows(
         backend: SimdBackend,
-        views: [&ReferencePlaneView<'_, u16>; 2],
+        views: [&PlaneSlice<'_, u16>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         clip: (i32, u16),

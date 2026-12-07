@@ -9,7 +9,8 @@
 use super::super::super::block::{Block, Geometry, Taps, Window};
 use super::super::super::cell::{Cell as ProgramCell, Plane, Written, fullpel_u16_simd};
 use super::super::super::rows;
-use super::super::super::{CellPlacement, ReferencePlaneView};
+use super::super::super::CellPlacement;
+use crate::PlaneSlice;
 use super::{
     average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
@@ -129,7 +130,7 @@ fearless_simd::kernel!(
 /// takes.
 pub(in crate::subpel_mc::sixteen_bit) fn compound_windows(
     t: Avx2,
-    views: [&ReferencePlaneView<'_, u16>; 2],
+    views: [&PlaneSlice<'_, u16>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -143,7 +144,7 @@ fearless_simd::kernel!(
     #[inline]
     fn windows_cell(
         t: Avx2,
-        views: [&ReferencePlaneView<'_, u16>; 2],
+        views: [&PlaneSlice<'_, u16>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         clip: (i32, u16),

@@ -21,7 +21,7 @@ use super::{
     WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, two_tap_phase,
 };
 use crate::format::ReconSample;
-use crate::subpel_mc::ReferencePlaneView;
+use crate::PlaneSlice;
 
 /// One `Warped_Filters` row as bytes: taps in order (`natural`) and the even
 /// taps then the odd taps (`even_odd`).
@@ -102,7 +102,7 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     fn new(
-        reference: &ReferencePlaneView<'a, u8>,
+        reference: &PlaneSlice<'a, u8>,
         (first_col, first_row): (usize, usize),
     ) -> Option<Self> {
         let (rows, stride) = reference.rows_from(first_row)?;
@@ -119,7 +119,7 @@ impl<'a> Window<'a> {
 /// sixteen samples wide. Other shapes fall back to the general kernel.
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     shear: &Shear,
     projected: &ProjectedCenter,
     origin: Option<(usize, usize)>,
@@ -206,7 +206,7 @@ type Placed<'a> = (&'a RowProjection, [i32; 4], usize, usize);
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn sections(
-    reference: &ReferencePlaneView<'_, u8>,
+    reference: &PlaneSlice<'_, u8>,
     (projection, shear, sections, stride): Placed<'_>,
     output: &mut [u8],
     mut section: impl FnMut(&Window<'_>, [i32; 2], &mut [u8]),
@@ -239,7 +239,7 @@ fn sections(
 /// and an interior source position fits `i32`.
 pub(super) fn put_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &Shear,
     sections: usize,
@@ -288,7 +288,7 @@ pub(super) fn put_row<T: ReconSample>(
 mod avx2 {
     use super::{EVEN_ODD, NATURAL, Placed, WARPEDDIFF_PREC_BITS, Window, key, sections};
     use crate::gather::rows_u64;
-    use crate::subpel_mc::ReferencePlaneView;
+    use crate::PlaneSlice;
     use crate::warp_prediction::INTER_ROUND1_NON_COMPOUND;
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x8, u8x16, u8x32};
@@ -329,7 +329,7 @@ mod avx2 {
     fearless_simd::kernel!(
         pub(super) fn clipped(
             t: Avx2,
-            reference: &ReferencePlaneView<'_, u8>,
+            reference: &PlaneSlice<'_, u8>,
             params: &super::WarpPredictBlockParams,
             projected: &super::ProjectedCenter,
             shear: [i32; 4],
@@ -381,7 +381,7 @@ mod avx2 {
         #[inline]
         pub(super) fn put_row(
             t: Avx2,
-            reference: &ReferencePlaneView<'_, u8>,
+            reference: &PlaneSlice<'_, u8>,
             placed: Placed<'_>,
             output: &mut [u8],
         ) -> u64 {
@@ -564,7 +564,7 @@ mod avx2 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{EVEN_ODD, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap};
-    use crate::subpel_mc::ReferencePlaneView;
+    use crate::PlaneSlice;
     use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
     use core::arch::aarch64::*;
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdInto, i16x8, i32x4, u8x16};
@@ -613,7 +613,7 @@ mod neon {
         #[inline]
         pub(super) fn put_row(
             t: Neon,
-            reference: &ReferencePlaneView<'_, u8>,
+            reference: &PlaneSlice<'_, u8>,
             placed: Placed<'_>,
             output: &mut [u8],
         ) -> u64 {

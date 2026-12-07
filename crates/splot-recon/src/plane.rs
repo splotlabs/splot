@@ -5,13 +5,9 @@
 
 use core::mem;
 
-use crate::{PlaneBuf, PlaneRect, PlaneRef, PlaneSize, ReconError, ReconSample, Result};
+use crate::{PlaneBuf, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconError, ReconSample, Result};
 
 /// Immutable owned decoded plane with explicit storage and visible geometry.
-///
-/// Does not implement `Clone`: cloning would duplicate the backing sample
-/// buffer. Borrow it as a [`PlaneRef`] with [`Plane::as_plane_ref`] instead (see
-/// [`docs/ARCHITECTURE.md`](../../../docs/ARCHITECTURE.md)).
 #[derive(Debug, Eq, PartialEq)]
 pub struct Plane<T: ReconSample> {
     storage_size: PlaneSize,
@@ -24,24 +20,18 @@ impl<T: ReconSample> Plane<T> {
     /// A plane that holds no samples and allocates nothing.
     pub(crate) fn vacant() -> Self {
         Self {
-            storage_size: crate::PlaneSize::EMPTY,
+            storage_size: PlaneSize::EMPTY,
             stride_samples: 0,
-            visible_rect: crate::PlaneRect::EMPTY,
+            visible_rect: PlaneRect::EMPTY,
             samples: crate::plane_buf(),
         }
     }
 
     /// Creates a plane from owned sample storage.
     ///
-    /// `storage_size` describes the full rectangular backing storage.
-    /// `visible_rect` selects the decoded output region inside that backing
-    /// storage. Padding and stride samples remain owned by the plane but are
-    /// not part of visible decoded output.
-    ///
     /// # Errors
-    /// Returns a [`ReconError`] if the stride is too small, arithmetic
-    /// overflows, `samples.len()` does not match the derived backing length, or
-    /// `visible_rect` falls outside `storage_size`.
+    /// Returns [`ReconError`] if stride is too small, arithmetic overflows, `samples.len()` does
+    /// not match the derived backing length, or `visible_rect` falls outside `storage_size`.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "callers hand over plain Vec storage; it is copied into aligned storage"
@@ -79,8 +69,7 @@ impl<T: ReconSample> Plane<T> {
         ))
     }
 
-    /// The checks of [`Self::from_buf`] on a buffer of `len` samples, so a
-    /// caller can run them before it gives the buffer up.
+    /// Checks [`Self::from_buf`] preconditions on a buffer of `len` samples.
     pub(crate) fn check_buf(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -93,9 +82,7 @@ impl<T: ReconSample> Plane<T> {
                 storage_width: storage_size.width(),
             });
         }
-
         visible_rect.ensure_within(storage_size)?;
-
         let required_samples = stride_samples.checked_mul(storage_size.height()).ok_or(
             ReconError::ArithmeticOverflow {
                 context: "plane required sample count",
@@ -107,7 +94,6 @@ impl<T: ReconSample> Plane<T> {
                 actual: len,
             });
         }
-
         required_samples.checked_mul(mem::size_of::<T>()).ok_or(
             ReconError::ArithmeticOverflow {
                 context: "plane allocation byte count",
@@ -161,7 +147,7 @@ impl<T: ReconSample> Plane<T> {
         self.samples.len() * mem::size_of::<T>()
     }
 
-    /// Returns the complete backing sample buffer, including padding.
+    /// Returns the complete backing sample buffer starting at coded `(0, 0)`.
     pub fn samples(&self) -> &[T] {
         &self.samples
     }
@@ -172,128 +158,60 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// Iterates over visible decoded-output rows, excluding padding and stride.
-    pub const fn visible_rows(&self) -> VisibleRows<'_, T> {
-        VisibleRows {
-            plane: self,
-            next_row: 0,
-        }
+    pub fn visible_rows(&self) -> PlaneRefRows<'_, T> {
+        self.as_plane_ref().visible_rows()
     }
 
-    /// Borrows this plane's storage as an immutable [`PlaneRef`] without copying.
-    pub fn as_plane_ref(&self) -> PlaneRef<'_, T> {
-        PlaneRef::from_parts(&self.samples, self.stride_samples, self.visible_rect)
-    }
-}
-
-/// Iterator over visible decoded-output rows in a [`Plane`].
-#[derive(Clone, Debug)]
-pub struct VisibleRows<'a, T: ReconSample> {
-    plane: &'a Plane<T>,
-    next_row: usize,
-}
-
-impl<'a, T: ReconSample> Iterator for VisibleRows<'a, T> {
-    type Item = &'a [T];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.next_row >= self.plane.visible_rect.height() {
-            return None;
-        }
-
-        let source_row = self.plane.visible_rect.y() + self.next_row;
-        let start = source_row * self.plane.stride_samples + self.plane.visible_rect.x();
-        let end = start + self.plane.visible_rect.width();
-        self.next_row += 1;
-        Some(&self.plane.samples[start..end])
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.plane.visible_rect.height() - self.next_row;
-        (remaining, Some(remaining))
+    /// Borrows this plane's storage as an immutable [`PlaneSlice`] without copying.
+    #[inline]
+    pub fn as_plane_ref(&self) -> PlaneSlice<'_, T> {
+        PlaneSlice::from_parts(
+            &self.samples,
+            self.stride_samples,
+            self.storage_size,
+            self.visible_rect,
+        )
     }
 }
-
-impl<T: ReconSample> ExactSizeIterator for VisibleRows<'_, T> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn size(width: usize, height: usize) -> PlaneSize {
-        PlaneSize::new(width, height).unwrap()
-    }
-
-    fn rect(x: usize, y: usize, width: usize, height: usize) -> PlaneRect {
-        PlaneRect::new(x, y, width, height).unwrap()
-    }
-
     #[test]
-    fn plane_rejects_stride_smaller_than_storage_width() {
-        let storage = size(4, 2);
-        let visible = rect(0, 0, 4, 2);
+    fn plane_validates_geometry_and_iterates_visible_rows() {
+        let s = PlaneSize::new(4, 3).unwrap();
+        let v = PlaneRect::new(1, 1, 2, 2).unwrap();
         assert!(matches!(
-            Plane::from_vec(storage, 3, visible, vec![0_u8; 6]),
-            Err(ReconError::StrideTooSmall {
-                stride_samples: 3,
-                storage_width: 4
-            })
+            Plane::from_vec(s, 3, v, vec![0_u8; 9]),
+            Err(ReconError::StrideTooSmall { .. })
         ));
-    }
-
-    #[test]
-    fn plane_rejects_buffer_length_mismatch() {
-        let storage = size(4, 2);
-        let visible = rect(0, 0, 4, 2);
         assert!(matches!(
-            Plane::from_vec(storage, 4, visible, vec![0_u8; 7]),
-            Err(ReconError::BufferLengthMismatch {
-                expected: 8,
-                actual: 7
-            })
+            Plane::from_vec(s, 4, v, vec![0_u8; 7]),
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn plane_rejects_overflowing_required_sample_count() {
-        let storage = size(2, 2);
-        let visible = rect(0, 0, 1, 1);
         assert!(matches!(
-            Plane::<u8>::from_vec(storage, usize::MAX, visible, Vec::new()),
-            Err(ReconError::ArithmeticOverflow {
-                context: "plane required sample count"
-            })
+            Plane::<u8>::from_vec(s, usize::MAX, v, Vec::new()),
+            Err(ReconError::ArithmeticOverflow { .. })
         ));
-    }
-
-    #[test]
-    fn plane_rejects_visible_rectangle_outside_storage() {
-        let storage = size(4, 2);
-        let visible = rect(2, 0, 3, 1);
         assert!(matches!(
-            Plane::from_vec(storage, 4, visible, vec![0_u8; 8]),
+            Plane::from_vec(s, 4, PlaneRect::new(3, 0, 2, 1).unwrap(), vec![0_u8; 12]),
             Err(ReconError::VisibleRectOutOfBounds { .. })
         ));
-    }
-
-    #[test]
-    fn visible_rows_exclude_stride_and_padding() {
-        let storage = size(4, 3);
-        let visible = rect(1, 1, 2, 2);
         let samples = vec![0_u8, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23];
-        let plane = Plane::from_vec(storage, 4, visible, samples).unwrap();
-
-        assert_eq!(plane.required_samples(), 12);
-        assert_eq!(plane.allocation_bytes(), 12);
-        let rows: Vec<&[u8]> = plane.visible_rows().collect();
-        assert_eq!(rows, vec![&[11, 12][..], &[21, 22][..]]);
-    }
-
-    #[test]
-    fn allocation_bytes_use_sample_storage_type() {
-        let storage = size(2, 2);
-        let visible = rect(0, 0, 2, 2);
-        let plane = Plane::from_vec(storage, 2, visible, vec![0_u16; 4]).unwrap();
-        assert_eq!(plane.required_samples(), 4);
-        assert_eq!(plane.allocation_bytes(), 8);
+        let plane = Plane::from_vec(s, 4, v, samples).unwrap();
+        assert_eq!((plane.required_samples(), plane.allocation_bytes()), (12, 12));
+        assert_eq!(
+            plane.visible_rows().collect::<Vec<_>>(),
+            vec![&[11, 12][..], &[21, 22][..]]
+        );
+        let p16 = Plane::from_vec(
+            PlaneSize::new(2, 2).unwrap(),
+            2,
+            PlaneRect::new(0, 0, 2, 2).unwrap(),
+            vec![0_u16; 4],
+        )
+        .unwrap();
+        assert_eq!((p16.required_samples(), p16.allocation_bytes()), (4, 8));
     }
 }

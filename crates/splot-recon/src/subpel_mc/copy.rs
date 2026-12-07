@@ -9,7 +9,7 @@ use super::*;
 ///
 /// # Errors
 ///
-/// Returns [`ReconError::CompoundBlendLengthMismatch`] when `pred0` and `pred1`
+/// Returns [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] when `pred0` and `pred1`
 /// have different lengths.
 #[cfg(test)]
 pub(crate) fn blend_compound_average_weighted(
@@ -19,9 +19,9 @@ pub(crate) fn blend_compound_average_weighted(
     cwp_weight: i16,
 ) -> Result<Vec<u16>> {
     if pred0.len() != pred1.len() {
-        return Err(ReconError::CompoundBlendLengthMismatch {
-            left_len: pred0.len(),
-            right_len: pred1.len(),
+        return Err(ReconError::BufferLengthMismatch {
+            expected: pred0.len(),
+            actual: pred1.len(),
         });
     }
 
@@ -63,7 +63,7 @@ pub fn blend_compound_average_weighted_sample(
 ///
 /// # Errors
 ///
-/// Returns [`ReconError::CompoundBlendLengthMismatch`] when `pred0` and `pred1`
+/// Returns [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] when `pred0` and `pred1`
 /// have different lengths.
 #[cfg(test)]
 pub(crate) fn blend_compound_average_equal(
@@ -78,41 +78,6 @@ pub(super) const fn compound_inter_post_round() -> u32 {
     2 * FILTER_BITS - (INTER_ROUND0 + INTER_ROUND1_COMPOUND)
 }
 
-impl<T: ReconSample> ReferencePlaneView<'_, T> {
-    /// Returns the `width()` samples of row `row`, or `None` when the row is
-    /// past the published prefix a § 7.13.3.18 read may use.
-    #[must_use]
-    pub fn readable_row(&self, row: usize) -> Option<&[T]> {
-        if row >= self.readable_rows {
-            return None;
-        }
-        self.samples.get(row * self.stride..)?.get(..self.width)
-    }
-
-    /// The `len` samples from column `x` of each of `rows`, or `None` when a
-    /// row is past the published prefix or the span leaves the row.
-    #[must_use]
-    pub fn readable_spans<const N: usize>(
-        &self,
-        rows: [usize; N],
-        x: usize,
-        len: usize,
-    ) -> Option<[&[T]; N]> {
-        if x.checked_add(len)? > self.width {
-            return None;
-        }
-        let mut spans = [&self.samples[..0]; N];
-        for (span, row) in spans.iter_mut().zip(rows) {
-            if row >= self.readable_rows {
-                return None;
-            }
-            let start = row * self.stride + x;
-            *span = self.samples.get(start..start + len)?;
-        }
-        Some(spans)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,7 +86,7 @@ mod tests {
     #[test]
     fn readable_row_stops_at_the_published_prefix() -> Result<()> {
         let samples: Vec<u16> = (0..40).collect();
-        let view = ReferencePlaneView::from_published_strided(&samples, 10, 8, 4, 3)?;
+        let view = PlaneSlice::from_published_strided(&samples, 10, 8, 4, 3)?;
         assert_eq!(view.readable_row(0), Some(&samples[..8]));
         assert_eq!(view.readable_row(2), Some(&samples[20..28]));
         assert_eq!(view.readable_row(3), None);
@@ -145,7 +110,7 @@ mod tests {
         let samples = (0..width * height)
             .map(|i| T::try_from_u16(((i as u32 * 7919 + 13) % (max + 1)) as u16))
             .collect::<Result<Vec<T>>>()?;
-        let view = ReferencePlaneView::new(&samples, width, height)?;
+        let view = PlaneSlice::from_contiguous(&samples, width, height)?;
         for w in [4, 6, 8, 12, 16, 24, 32] {
             for x0 in -3..(width as i32 - w as i32 + 3) {
                 for (first, last) in [(x0 + 1, x0 + w as i32 - 1), (x0 + 5, x0 + 6), (0, 99)] {
@@ -177,7 +142,7 @@ mod tests {
     #[test]
     fn inverted_clip_ranges_are_errors() -> Result<()> {
         let samples = vec![100u8; 32 * 32];
-        let view = ReferencePlaneView::new(&samples, 32, 32)?;
+        let view = PlaneSlice::from_contiguous(&samples, 32, 32)?;
         for (vertical, phase_x, phase_y) in [(true, 0, 5), (false, 5, 0), (true, 5, 9)] {
             let mut params =
                 full_pel_params(InterpolationFilter::EightTapSharp, 8, 8, 8, 8, 32, 32);
@@ -191,11 +156,11 @@ mod tests {
             let mut predicted = vec![0u16; 64];
             assert!(matches!(
                 subpel_predict_block_into(&view, &params, &mut predicted),
-                Err(ReconError::SubpelReferenceBoundsInvalid { .. })
+                Err(ReconError::InvalidBounds { .. })
             ));
             assert!(matches!(
                 subpel_predict_block(&view, &params),
-                Err(ReconError::SubpelReferenceBoundsInvalid { .. })
+                Err(ReconError::InvalidBounds { .. })
             ));
         }
         Ok(())

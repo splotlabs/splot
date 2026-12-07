@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `RECON-CURRENT-FRAME-WORKSPACE`.
 
-use core::{fmt, slice};
+use core::fmt;
 
 use super::*;
 
@@ -64,17 +64,22 @@ impl<'a, T: ReconSample> OwnedPlaneRef<'a, T> {
         self.region.storage_size
     }
 
-    pub(super) fn rect_rows(&self, rect: PlaneRect) -> Result<WorkspaceRectRows<'a, T>> {
+    pub(super) fn rect_rows(&self, rect: PlaneRect) -> Result<PlaneRefRows<'a, T>> {
         ensure_rect_in_storage(self.region.plane, self.region.storage_size, rect)?;
         self.region.ensure_rect(rect)?;
-        let row_start = rect.y() - self.region.rect.y();
-        let row_end = row_start + rect.height();
-        let stride = self.region.rect.width();
-        Ok(WorkspaceRectRows::Owned(OwnedFrameRectRows {
-            rows: self.samples[row_start * stride..row_end * stride].chunks_exact(stride),
-            x: rect.x() - self.region.rect.x(),
-            width: rect.width(),
-        }))
+        let local = PlaneRect::new(
+            rect.x() - self.region.rect.x(),
+            rect.y() - self.region.rect.y(),
+            rect.width(),
+            rect.height(),
+        )?;
+        Ok(PlaneSlice::from_parts(
+            self.samples,
+            self.region.rect.width(),
+            self.region.rect.size(),
+            local,
+        )
+        .visible_rows())
     }
 }
 
@@ -419,26 +424,3 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         Ok(())
     }
 }
-
-/// Rows of one owned rectangle, clipped to a requested sub-rectangle.
-#[derive(Debug)]
-pub struct OwnedFrameRectRows<'a, T: ReconSample> {
-    rows: slice::ChunksExact<'a, T>,
-    x: usize,
-    width: usize,
-}
-
-impl<'a, T: ReconSample> Iterator for OwnedFrameRectRows<'a, T> {
-    type Item = &'a [T];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let row = self.rows.next()?;
-        Some(&row[self.x..self.x + self.width])
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.rows.size_hint()
-    }
-}
-
-impl<T: ReconSample> ExactSizeIterator for OwnedFrameRectRows<'_, T> {}

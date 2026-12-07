@@ -92,7 +92,7 @@ fn scalar_search(
 /// scalar search and the windows against the general prediction: but for
 /// the last row, which the scalar search cannot read, or for `u16` windows
 /// the centre `(w - 4) x (h - 4)` at `(2, 2)` after a centre exit.
-fn check<T: ReconSample, P: WindowSample + Into<u16>>(
+fn check<T: ReconSample, P: ReconSample + Into<u16>>(
     planes: [&[T]; 2],
     [width, height, stride]: [usize; 3],
     params: [SubpelPredictParams; 2],
@@ -100,7 +100,7 @@ fn check<T: ReconSample, P: WindowSample + Into<u16>>(
     label: &str,
 ) {
     let views =
-        planes.map(|plane| ReferencePlaneView::from_strided(plane, stride, width, height).unwrap());
+        planes.map(|plane| PlaneSlice::from_strided(plane, stride, width, height).unwrap());
     let size = [params[0].w, params[0].h];
     let expected: [Vec<u16>; 2] = [0, 1].map(|i| {
         let mut window = vec![0u16; size[0] * size[1]];
@@ -111,7 +111,7 @@ fn check<T: ReconSample, P: WindowSample + Into<u16>>(
     let shift = u32::from(bit_depth.bits() - 8);
     let pair = [&expected[0][..], &expected[1][..]];
     for allow_center in [false, true] {
-        let centre = allow_center && P::words(&[]).is_some() && centre_exits(pair, size, shift);
+        let centre = allow_center && P::u16_slice(&[]).is_some() && centre_exits(pair, size, shift);
         let [w, h] = size;
         let inside =
             |at: usize| !centre || (2..h - 2).contains(&(at / w)) && (2..w - 2).contains(&(at % w));
@@ -148,7 +148,7 @@ fn check<T: ReconSample, P: WindowSample + Into<u16>>(
         let actual: Vec<u16> = window[..expected.len()].iter().map(|&s| s.into()).collect();
         assert_eq!(&actual, expected, "clamped-path window {label}");
         baseline_simd!(simd => refinemv_window::generic::window(
-            simd, view.samples, &plan, size, &mut window,
+            simd, view.samples(), &plan, size, &mut window,
         ));
         let actual: Vec<u16> = window[..expected.len()].iter().map(|&s| s.into()).collect();
         assert_eq!(&actual, expected, "generic window {label}");
@@ -247,7 +247,7 @@ fn search_windows_keep_the_order_of_ties_and_extremes() {
                 }
             }
             let views = [&flat, &flat]
-                .map(|plane| ReferencePlaneView::from_strided(plane, 40, 40, 40).unwrap());
+                .map(|plane| PlaneSlice::from_strided(plane, 40, 40, 40).unwrap());
             for (allow_center, offset) in [(true, (0, 0)), (false, (-2, -2))] {
                 let mut windows = [[0u16; REFINEMV_SEARCH_AREA]; 2];
                 let found = refinemv_search_windows(
@@ -269,9 +269,9 @@ fn search_windows_reject_windows_outside_the_contract() {
     let geometry = [40, 40, 40];
     let words = plane(7, geometry, 1023);
     let bytes: Vec<u8> = words.iter().map(|&s| s as u8).collect();
-    let byte_view = ReferencePlaneView::from_strided(&bytes, 40, 40, 40).unwrap();
-    let word_view = ReferencePlaneView::from_strided(&words, 40, 40, 40).unwrap();
-    let partial = ReferencePlaneView::from_published_strided(&bytes, 40, 40, 40, 30).unwrap();
+    let byte_view = PlaneSlice::from_strided(&bytes, 40, 40, 40).unwrap();
+    let word_view = PlaneSlice::from_strided(&words, 40, 40, 40).unwrap();
+    let partial = PlaneSlice::from_published_strided(&bytes, 40, 40, 40, 30).unwrap();
     let params = window_params([24, 24], [6, 7], [3, 9], [40, 40], BitDepth::Eight);
     let mut cases = vec![
         SubpelPredictParams {

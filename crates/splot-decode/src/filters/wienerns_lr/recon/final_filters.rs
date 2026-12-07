@@ -15,11 +15,10 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, LrPlaneP
 use splot_recon::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
-    PcWienerClassifyPaddedSource, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,
-    PcWienerPaddedSource, PlaneId, PlaneRect, ReconError, ReconSample, Result as ReconResult,
-    WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_LUMA_COEFFS,
-    WIENER_NS_LUMA_TAP_RADIUS, WienerNsChromaFilter, WienerNsChromaPaddedSource,
-    WienerNsChromaScratch, WienerNsLumaFilter, WienerNsLumaPaddedSource, WienerNsLumaScratch,
+    PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter, PlaneId, PlaneRect,
+    ReconError, ReconSample, Result as ReconResult, WIENER_NS_CHROMA_COEFFS,
+    WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS,
+    WienerNsChromaFilter, WienerNsChromaScratch, WienerNsLumaFilter, WienerNsLumaScratch,
     pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_with,
     pc_wiener_filter_set_index, pc_wiener_subclass_table,
     wiener_ns_filter_chroma_block_padded_into_with,
@@ -725,9 +724,7 @@ impl LrWindowGeometry {
         let plane_width = curr_plane.width();
         let plane_height = curr_plane.frame_height();
         if cdef_plane.width() != plane_width || cdef_plane.frame_height() != plane_height {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "LR source frame bounds",
-            });
+            return Err(ReconError::InvalidBounds { context: "LR source frame bounds" });
         }
         let stride = width
             .checked_add(radius_x.checked_mul(2).ok_or(OVERFLOW_WINDOW)?)
@@ -741,9 +738,7 @@ impl LrWindowGeometry {
         let left = resolved.sample(isize::MIN, 0).x;
         let right = resolved.sample(isize::MAX, 0).x;
         if right >= plane_width {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "LR source frame bounds",
-            });
+            return Err(ReconError::InvalidBounds { context: "LR source frame bounds" });
         }
         let min_x = isize::try_from(left).map_err(|_| OVERFLOW_WINDOW)?;
         let max_x = isize::try_from(right).map_err(|_| OVERFLOW_WINDOW)?;
@@ -790,9 +785,7 @@ impl LrWindowGeometry {
             .ok_or(OVERFLOW_WINDOW)?;
         let sample = self.resolved.sample(0, y);
         if sample.y >= self.plane_height {
-            return Err(ReconError::PcWienerInvalidBounds {
-                field: "LR source frame bounds",
-            });
+            return Err(ReconError::InvalidBounds { context: "LR source frame bounds" });
         }
         match sample.source {
             LoopRestorationSource::CurrFrame => {
@@ -1356,10 +1349,7 @@ impl StripeChain<'_> {
                         filter_set_index,
                         subclasses: subclass_map,
                     };
-                    let padded_source =
-                        PcWienerPaddedSource::from_rows(rows, col + x, sub.width, block.height)
-                            .map_err(lr_window_error)?;
-                    pc_wiener_filter_block_padded_with(backend, output, &params, &padded_source)
+                    pc_wiener_filter_block_padded_with(backend, output, &params, (rows, col + x))
                         .map_err(lr_window_error)
                 },
             )?;
@@ -1454,7 +1444,7 @@ impl StripeChain<'_> {
                 )
                 .map_err(lr_window_error)?;
                 let chroma_rows = &chroma_window.rows[..chroma_window.len];
-                let padded_source = if params.reads_luma() {
+                let luma_source = if params.reads_luma() {
                     if luma_window.is_none() {
                         let luma_scratch = luma_scratch
                             .take()
@@ -1495,28 +1485,17 @@ impl StripeChain<'_> {
                         .as_ref()
                         .map(|window| &window.rows[..window.len])
                         .ok_or_else(super::lr_pipeline_state_error)?;
-                    WienerNsChromaPaddedSource::from_rows(
-                        (chroma_rows, 0),
-                        (luma_rows, 0),
-                        clipped.width,
-                        clipped.height,
-                        (sub_x as u8, sub_y as u8),
-                    )
+                    Some((luma_rows, 0))
                 } else {
-                    WienerNsChromaPaddedSource::chroma_from_rows(
-                        chroma_rows,
-                        0,
-                        clipped.width,
-                        clipped.height,
-                    )
-                }
-                .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
+                    None
+                };
                 with_reusable_scratch(&WIENER_NS_CHROMA_SCRATCH, |scratch| {
                     wiener_ns_filter_chroma_block_padded_into_with(
                         backend,
                         output,
                         &params,
-                        &padded_source,
+                        (chroma_rows, 0),
+                        luma_source,
                         scratch,
                     )
                 })
@@ -1628,10 +1607,7 @@ impl StripeChain<'_> {
                         coeffs_by_class: coeffs,
                         subclasses: None,
                     };
-                    let padded_source =
-                        WienerNsLumaPaddedSource::from_rows(rows, col + x, sub.width, sub.height)
-                            .map_err(lr_window_error)?;
-                    let source = &padded_source;
+                    let source = (rows, col + x);
                     with_reusable_scratch(&WIENER_NS_LUMA_SCRATCH, |scratch| {
                         if let Some(cells) = cell_subclass_map {
                             wiener_ns_filter_luma_block_padded_cells_into_with(
@@ -1725,14 +1701,12 @@ impl StripeChain<'_> {
             .map_err(|_| super::lr_pipeline_state_error())?;
         let subclass_table =
             pc_wiener_subclass_table(num_classes, filter_set_index).map_err(lr_window_error)?;
-        let padded_source = PcWienerClassifyPaddedSource::from_rows(
+        let source = (
             &window.rows[..window.len],
             0,
             window.origin_x,
             window.origin_y,
-            self.bit_depth,
-        )
-        .map_err(lr_window_error)?;
+        );
         let last_x = cell_cols
             .checked_sub(1)
             .and_then(|last| last.checked_mul(MI_SIZE))
@@ -1760,7 +1734,7 @@ impl StripeChain<'_> {
                 &params,
                 cell_cols,
                 cell_rows,
-                &padded_source,
+                source,
                 |run| tx_skip_grid.run(run.row, run.col, run.len),
                 subclass_table,
                 scratch,

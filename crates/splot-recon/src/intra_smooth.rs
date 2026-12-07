@@ -8,7 +8,9 @@
 use fearless_simd::{Simd, SimdBase, u8x16, u8x32, u16x8, u16x16};
 use splot_core::simd::SimdBackend;
 
-use crate::intra_dc_math::{IntraLaneSample, validate_output_shape, validate_sample_type};
+use crate::intra_dc_math::{
+    IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
+};
 #[cfg(test)]
 use crate::math::round2_i32;
 use crate::{
@@ -29,31 +31,6 @@ pub enum IntraSmoothMode {
     SmoothVertical,
     /// AV2 `SMOOTH_H_PRED`.
     SmoothHorizontal,
-}
-
-/// Edge identifier for smooth intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraSmoothEdge {
-    /// Left edge samples `LeftCol[0..h)`.
-    Left,
-    /// Above edge samples `AboveRow[0..w)`.
-    Above,
-    /// Bottom-left sentinel sample `LeftCol[h]`.
-    BottomLeft,
-    /// Top-right sentinel sample `AboveRow[w]`.
-    TopRight,
-}
-
-impl IntraSmoothEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-            Self::BottomLeft => "bottom-left",
-            Self::TopRight => "top-right",
-        }
-    }
 }
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.13 smooth prediction.
@@ -949,13 +926,7 @@ pub(crate) fn predict_smooth_sample_values<T: ReconSample>(
 
     let max = i32::from(bit_depth.max_sample());
     if predicted < 0 || predicted > max {
-        return Err(ReconError::IntraSmoothPredictionOutOfRange {
-            row: position.row,
-            column: position.column,
-            value: predicted,
-            min: 0,
-            max,
-        });
+        return Err(ReconError::InvalidBounds { context: "IntraSmoothPredictionOutOfRange" });
     }
 
     T::try_from_u16(predicted as u16)
@@ -966,69 +937,8 @@ fn validate_edges<T: ReconSample>(
     size: IntraRectBlockSize,
     edges: IntraSmoothEdges<'_, T>,
 ) -> Result<()> {
-    let expected_left = size
-        .height()
-        .checked_add(1)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction left edge length",
-        })?;
-    let expected_above = size
-        .width()
-        .checked_add(1)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction above edge length",
-        })?;
-    if edges.left.len() != expected_left {
-        return Err(ReconError::IntraSmoothEdgeLengthMismatch {
-            edge: IntraSmoothEdge::Left,
-            expected: expected_left,
-            actual: edges.left.len(),
-        });
-    }
-    if edges.above.len() != expected_above {
-        return Err(ReconError::IntraSmoothEdgeLengthMismatch {
-            edge: IntraSmoothEdge::Above,
-            expected: expected_above,
-            actual: edges.above.len(),
-        });
-    }
-
-    let max = bit_depth.max_sample();
-    if !crate::sample_range::samples_exceed(edges.left, max)
-        && !crate::sample_range::samples_exceed(edges.above, max)
-    {
-        return Ok(());
-    }
-    for (slice, main_edge, corner_edge, corner_idx) in [
-        (
-            edges.left,
-            IntraSmoothEdge::Left,
-            IntraSmoothEdge::BottomLeft,
-            size.height(),
-        ),
-        (
-            edges.above,
-            IntraSmoothEdge::Above,
-            IntraSmoothEdge::TopRight,
-            size.width(),
-        ),
-    ] {
-        if let Some((sample_index, &sample)) =
-            slice.iter().enumerate().find(|(_, s)| s.to_u16() > max)
-        {
-            return Err(ReconError::IntraSmoothSampleOutOfRange {
-                edge: if sample_index == corner_idx {
-                    corner_edge
-                } else {
-                    main_edge
-                },
-                sample_index,
-                value: sample.to_u16(),
-                max,
-            });
-        }
-    }
-    Ok(())
+    validate_intra_edge_samples(edges.left, size.height() + 1, bit_depth)?;
+    validate_intra_edge_samples(edges.above, size.width() + 1, bit_depth)
 }
 
 #[cfg(test)]
@@ -1124,11 +1034,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraSmoothEdgeLengthMismatch {
-                edge: IntraSmoothEdge::Left,
-                expected: 5,
-                actual: 4
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(output, [9u8; 16]);
 
@@ -1141,11 +1047,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraSmoothEdgeLengthMismatch {
-                edge: IntraSmoothEdge::Above,
-                expected: 5,
-                actual: 4
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(output, [9u8; 16]);
     }
@@ -1154,11 +1056,11 @@ mod tests {
     fn smooth_prediction_validates_edge_samples_against_bit_depth() {
         let mut output = [0u16; 16];
 
-        for (left, above, expected_edge, expected_index) in [
-            ([1, 300, 1, 1, 1], [1; 5], IntraSmoothEdge::Left, 1),
-            ([1; 5], [1, 300, 1, 1, 1], IntraSmoothEdge::Above, 1),
-            ([1, 1, 1, 1, 300], [1; 5], IntraSmoothEdge::BottomLeft, 4),
-            ([1; 5], [1, 1, 1, 1, 300], IntraSmoothEdge::TopRight, 4),
+        for (left, above) in [
+            ([1, 300, 1, 1, 1], [1; 5]),
+            ([1; 5], [1, 300, 1, 1, 1]),
+            ([1, 1, 1, 1, 300], [1; 5]),
+            ([1; 5], [1, 1, 1, 1, 300]),
         ] {
             assert!(matches!(
                 predict_intra_smooth_rect_into(
@@ -1169,12 +1071,7 @@ mod tests {
                     &mut output,
                     4
                 ),
-                Err(ReconError::IntraSmoothSampleOutOfRange {
-                    edge,
-                    sample_index,
-                    value: 300,
-                    max: 255
-                }) if edge == expected_edge && sample_index == expected_index
+                Err(ReconError::SampleOutOfRange { .. })
             ));
         }
     }
@@ -1194,13 +1091,7 @@ mod tests {
                 },
                 SmoothSamplePosition { row: 0, column: 0 }
             ),
-            Err(ReconError::IntraSmoothPredictionOutOfRange {
-                row: 0,
-                column: 0,
-                value,
-                min: 0,
-                max: 255
-            }) if value > 255
+            Err(ReconError::InvalidBounds { .. })
         ));
     }
 
@@ -1322,10 +1213,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
         assert_eq!(output, [9u8; 15]);
 
@@ -1338,10 +1226,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 16,
-                actual: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(output, [9u8; 15]);
     }

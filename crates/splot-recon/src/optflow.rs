@@ -6,7 +6,7 @@ use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2_signed_i32;
-use crate::{BitDepth, ReconError, Result, WindowSample};
+use crate::{BitDepth, ReconError, ReconSample, Result};
 
 #[cfg(target_arch = "x86_64")]
 mod x86_sums;
@@ -62,7 +62,7 @@ pub(crate) fn derive_optflow_mv_deltas(
 }
 
 #[inline]
-fn prepare_optflow_deltas<P: WindowSample>(
+fn prepare_optflow_deltas<P: ReconSample>(
     preds: [&[P]; 2],
     starts: [usize; 2],
     (stride, [width, height], unit_size): (usize, [usize; 2], usize),
@@ -85,11 +85,7 @@ fn prepare_optflow_deltas<P: WindowSample>(
         || !height.is_multiple_of(8)
         || !(unit_size == 8 || unit_size == 4 && width == 8 && height == 8)
     {
-        return Err(ReconError::InvalidOptflowUnitSize {
-            unit_size,
-            width,
-            height,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidOptflowUnitSize" });
     }
     if stride < width {
         return Err(ReconError::BufferLengthMismatch {
@@ -124,7 +120,7 @@ fn prepare_optflow_deltas<P: WindowSample>(
         downshift: u32::from(bit_depth.bits().saturating_sub(8)),
         max: bit_depth.max_sample(),
     };
-    if P::bytes(&[]).is_some() {
+    if P::u8_slice(&[]).is_some() {
         weights.downshift = 0;
     }
     Ok(Some(weights))
@@ -143,14 +139,14 @@ fn prepare_optflow_deltas<P: WindowSample>(
 /// # Errors
 ///
 /// Returns [`ReconError::ZeroDimension`] for an empty block,
-/// [`ReconError::InvalidOptflowUnitSize`] unless both dimensions are
+/// [`ReconError::InvalidParameter { context: "InvalidOptflowUnitSize" }`] unless both dimensions are
 /// multiples of 8 and the unit size is 8, or 4 in an 8x8 block,
 /// [`ReconError::BufferLengthMismatch`] when `stride` is below `width` or a
 /// prediction ends before the block's last sample, or the arithmetic errors
 /// of the solve.
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn derive_optflow_mv_deltas_into<'a, P: WindowSample>(
+pub(crate) fn derive_optflow_mv_deltas_into<'a, P: ReconSample>(
     preds: [&[P]; 2],
     starts: [usize; 2],
     stride: usize,
@@ -178,13 +174,13 @@ pub(crate) fn derive_optflow_mv_deltas_into<'a, P: WindowSample>(
 ///
 /// # Errors
 /// Returns [`ReconError::ZeroDimension`] for an empty block,
-/// [`ReconError::InvalidOptflowUnitSize`] unless both dimensions are
+/// [`ReconError::InvalidParameter { context: "InvalidOptflowUnitSize" }`] unless both dimensions are
 /// multiples of 8 and the unit size is 8, or 4 in an 8x8 block,
 /// [`ReconError::BufferLengthMismatch`] when `stride` is below `width` or a
 /// prediction ends before the block's last sample, or the arithmetic errors
 /// of the solve.
 #[expect(clippy::too_many_arguments)]
-pub fn derive_optflow_mv_deltas_into_with<'a, P: WindowSample>(
+pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
     preds: [&[P]; 2],
     starts: [usize; 2],
@@ -235,7 +231,7 @@ type Tile<'a, P> = ([&'a [P]; 2], [usize; 2], usize);
 /// one gradient unit (`W` and `H` 16, or 8 at a block narrower or lower
 /// than 16) at a time.
 #[inline]
-fn block_deltas<S: Simd, P: WindowSample>(
+fn block_deltas<S: Simd, P: ReconSample>(
     simd: S,
     (preds, starts, stride, [width, height], unit_size): Block<'_, P>,
     weights: Weights,
@@ -292,7 +288,7 @@ const LAST_LANE: [u8; 16] = [
 /// samples. An 8-wide unit fills the low eight lanes.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
-fn tile_sums<S: Simd, P: WindowSample, const W: usize, const H: usize>(
+fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     simd: S,
     (preds, at, stride): Tile<'_, P>,
     weights: Weights,
@@ -381,7 +377,7 @@ fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
 /// its four 4x4 units in raster order.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
-fn tile_8x8<S: Simd, P: WindowSample>(
+fn tile_8x8<S: Simd, P: ReconSample>(
     simd: S,
     (preds, at, stride): Tile<'_, P>,
     weights: Weights,
@@ -420,16 +416,16 @@ fn tile_8x8<S: Simd, P: WindowSample>(
 /// last samples instead, so that the loads need no per-row bounds branch.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
-fn sample_row<S: Simd, P: WindowSample>(simd: S, pred: &[P], at: usize, max: u16) -> u16x16<S> {
+fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16) -> u16x16<S> {
     let at = at.min(pred.len().saturating_sub(16));
     let Some(row) = pred.get(at..).and_then(<[P]>::first_chunk::<16>) else {
         return u16x16::splat(simd, 0);
     };
-    if let Some(&bytes) = P::bytes(row).and_then(<[u8]>::first_chunk) {
+    if let Some(&bytes) = P::u8_slice(row).and_then(<[u8]>::first_chunk) {
         let row = u8x16::load_array(simd, bytes);
         return row.combine(row).widen().0;
     }
-    let words = P::words(row).and_then(<[u16]>::first_chunk).copied();
+    let words = P::u16_slice(row).and_then(<[u16]>::first_chunk).copied();
     u16x16::load_array(simd, words.unwrap_or_default()).min(u16x16::splat(simd, max))
 }
 
@@ -437,7 +433,7 @@ fn sample_row<S: Simd, P: WindowSample>(simd: S, pred: &[P], at: usize, max: u16
 /// lanes, as [`sample_row`] reads them.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
-fn sample_pair<S: Simd, P: WindowSample>(
+fn sample_pair<S: Simd, P: ReconSample>(
     simd: S,
     pred: &[P],
     at: [usize; 2],
@@ -448,14 +444,14 @@ fn sample_pair<S: Simd, P: WindowSample>(
         let row = pred.get(at.min(last)..).and_then(<[P]>::first_chunk::<8>);
         row.map_or(&[][..], |row| &row[..])
     });
-    if let [Some(first), Some(second)] = rows.map(P::bytes) {
+    if let [Some(first), Some(second)] = rows.map(P::u8_slice) {
         let row =
             |bytes: &[u8]| u64::from_le_bytes(bytes.first_chunk().copied().unwrap_or_default());
         let rows = u64x2::load_array(simd, [row(first), row(second)]).bitcast::<u8x16<S>>();
         return rows.combine(rows).widen().0;
     }
     let [first, second] = rows.map(|row| {
-        let row = P::words(row).and_then(<[u16]>::first_chunk).copied();
+        let row = P::u16_slice(row).and_then(<[u16]>::first_chunk).copied();
         u16x8::load_array(simd, row.unwrap_or_default())
     });
     first.combine(second).min(u16x16::splat(simd, max))
@@ -613,14 +609,9 @@ fn strided_sample_out_of_range(
     for row in 0..8 {
         for lane in 0..8 {
             let source = row * stride + lane;
-            for (predictor, value) in [(0, pred0[source]), (1, pred1[source])] {
+            for (_predictor, value) in [(0, pred0[source]), (1, pred1[source])] {
                 if value > max_sample {
-                    return ReconError::OptflowPredictorSampleOutOfRange {
-                        predictor,
-                        sample_index: row * 8 + lane,
-                        value,
-                        max: max_sample,
-                    };
+                    return ReconError::SampleOutOfRange { plane: crate::PlaneId::Y, sample_index: 0, value: 0, max: 0 };
                 }
             }
         }
@@ -1543,7 +1534,7 @@ mod tests {
         for (size, unit_size) in [([16, 16], 4), ([12, 8], 8), ([8, 8], 2)] {
             assert!(matches!(
                 derive(&predictor, 16, size, unit_size),
-                Err(ReconError::InvalidOptflowUnitSize { .. })
+                Err(ReconError::InvalidParameter { .. })
             ));
         }
     }
@@ -1617,12 +1608,7 @@ mod tests {
                 BitDepth::Eight,
                 [1, -1],
             ),
-            Err(ReconError::OptflowPredictorSampleOutOfRange {
-                predictor: 1,
-                sample_index: 8,
-                value: 256,
-                max: 255,
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 }

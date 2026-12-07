@@ -797,11 +797,9 @@ pub(crate) fn deblock_tip_frame<T: ReconSample>(
             *dimension = Some(coded_plane_dimensions(workspace, plane_id)?);
         }
     }
-    let frame = workspace
-        .as_frame_mut()
+    let views = workspace
+        .planes_mut()
         .map_err(|_| DeblockError::Workspace)?;
-    let (y, u, v) = frame.into_planes();
-    let views = [Some(y), u, v];
     if views
         .iter()
         .zip(&dimensions)

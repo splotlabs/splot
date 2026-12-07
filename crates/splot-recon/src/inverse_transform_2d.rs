@@ -106,9 +106,9 @@ pub struct InverseTransform2d {
 /// maps an all-zero input row to all zeros.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidInverseTransform2dShape`] if `log2_width` /
+/// Returns [`ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" }`] if `log2_width` /
 /// `log2_height` are not each in `2..=6` (or not both `2` when lossless), and
-/// [`ReconError::InverseTransform2dBufferMismatch`] if `dequant` is not a
+/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not a
 /// whole-row prefix of `w * h` or `residual` is not exactly `w * h` long.
 #[cfg(test)]
 pub(crate) fn inverse_transform_2d(
@@ -122,9 +122,9 @@ pub(crate) fn inverse_transform_2d(
 /// Applies the § 7.15.4.1 2D inverse transform using `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::InvalidInverseTransform2dShape`] if `log2_width` /
+/// Returns [`ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" }`] if `log2_width` /
 /// `log2_height` are not each in `2..=6` (or not both `2` when lossless), and
-/// [`ReconError::InverseTransform2dBufferMismatch`] if `dequant` is not a
+/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not a
 /// whole-row prefix of `w * h` or `residual` is not exactly `w * h` long.
 #[inline]
 pub fn inverse_transform_2d_with(
@@ -159,22 +159,14 @@ fn prepare_inverse_transform_2d(
         || !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_h)
         || (params.lossless && (log2_w != MIN_LOG2_DIM || log2_h != MIN_LOG2_DIM))
     {
-        return Err(ReconError::InvalidInverseTransform2dShape {
-            log2_w,
-            log2_h,
-            lossless: params.lossless,
-        });
+        return Err(ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" });
     }
 
     let w = 1usize << log2_w.min(5);
     let h = 1usize << log2_h.min(5);
     let expected = w * h;
     if dequant_len > expected || !dequant_len.is_multiple_of(w) || residual_len != expected {
-        return Err(ReconError::InverseTransform2dBufferMismatch {
-            expected,
-            dequant_len,
-            residual_len,
-        });
+        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
     }
 
     let stage = if params.lossless {
@@ -203,7 +195,7 @@ pub(super) fn inverse_transform_2d_with_scratch_and_backend(
     residual: &mut [i32],
     intermediate: &mut [i32; MAX_DIM * MAX_DIM],
 ) -> Result<()> {
-    let (expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
+    let (_expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
     match stage {
         Transform2dStage::Walsh => {
             splot_core::with_simd!(backend, simd => walsh_hadamard_4x4(simd, dequant, residual));
@@ -213,11 +205,7 @@ pub(super) fn inverse_transform_2d_with_scratch_and_backend(
             if inverse_transform_2d_8bit_with(backend, transform, dequant, residual, intermediate) {
                 return Ok(());
             }
-            Err(ReconError::InverseTransform2dBufferMismatch {
-                expected,
-                dequant_len: dequant.len(),
-                residual_len: residual.len(),
-            })
+            Err(ReconError::BufferLengthMismatch { expected: _expected, actual: residual.len() })
         }
     }
 }
@@ -974,11 +962,7 @@ mod tests {
                 &[0i32; 16],
                 &mut residual
             ),
-            Err(ReconError::InvalidInverseTransform2dShape {
-                log2_w: 7,
-                log2_h: 2,
-                lossless: false
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -991,11 +975,7 @@ mod tests {
                 &[0i32; 32],
                 &mut residual
             ),
-            Err(ReconError::InvalidInverseTransform2dShape {
-                log2_w: 3,
-                log2_h: 2,
-                lossless: true
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -1008,11 +988,7 @@ mod tests {
                 &[0i32; 15],
                 &mut residual
             ),
-            Err(ReconError::InverseTransform2dBufferMismatch {
-                expected: 16,
-                dequant_len: 15,
-                residual_len: 16
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 }

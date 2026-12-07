@@ -11,7 +11,8 @@
 //! runs the cells it covers, then each cell left takes the placement path.
 
 use super::block::{self, Window};
-use super::{CellPlacement, InterpolationFilter, ReferencePlaneView};
+use super::{CellPlacement, InterpolationFilter};
+use crate::PlaneSlice;
 use crate::format::ReconSample;
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
@@ -64,7 +65,7 @@ impl CellSample for u16 {
 #[expect(clippy::too_many_arguments)]
 pub(super) fn compound_at<P: CellSample>(
     backend: SimdBackend,
-    references: [&ReferencePlaneView<'_, P>; 2],
+    references: [&PlaneSlice<'_, P>; 2],
     interp: InterpolationFilter,
     size: usize,
     placements: [CellPlacement; 2],
@@ -357,9 +358,9 @@ impl CompoundCells {
     }
 }
 
-type CellPlane<'a, 'b, T, O> = (&'a [ReferencePlaneView<'b, T>; 2], &'a mut [O], usize);
+type CellPlane<'a, 'b, T, O> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [O], usize);
 /// Both references' views, the output and its stride of one program plane.
-pub(super) type Plane<'a, 'b, P> = ([ReferencePlaneView<'b, P>; 2], &'a mut [P], usize);
+pub(super) type Plane<'a, 'b, P> = ([PlaneSlice<'b, P>; 2], &'a mut [P], usize);
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 /// A [`CompoundCells`] cell: output `[row, col]` and both placements.
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);

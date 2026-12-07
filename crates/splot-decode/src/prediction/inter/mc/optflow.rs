@@ -3,7 +3,7 @@
 
 use splot_recon::math::round2_signed_i32;
 use splot_recon::{
-    BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA, WindowSample,
+    BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA,
     derive_optflow_mv_delta_8x8_strided_into_with, derive_optflow_mv_deltas_into_with,
 };
 
@@ -219,7 +219,7 @@ fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {
 pub(super) struct LumaReference<'a, T: ReconSample> {
     samples: ReferenceSamples<'a, T>,
     scaling: PlaneScaling,
-    view: Option<ReferencePlaneView<'a, T>>,
+    view: Option<PlaneSlice<'a, T>>,
     bit_depth: splot_recon::BitDepth,
     offset: ByteOffset,
 }
@@ -257,14 +257,14 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
         samples: ReferenceSamples<'a, T>,
         last_row: i32,
         offset: ByteOffset,
-    ) -> Result<ReferencePlaneView<'a, T>> {
+    ) -> Result<PlaneSlice<'a, T>> {
         samples.plane_view(PlaneId::Y, last_row, offset)
     }
 
     /// The luma view, published down to `last_row`: the last fetched view
     /// when its published rows reach that row, else a new one (with the same
     /// errors as fetching it per unit).
-    fn view(&mut self, last_row: i32) -> Result<&ReferencePlaneView<'a, T>> {
+    fn view(&mut self, last_row: i32) -> Result<&PlaneSlice<'a, T>> {
         let fetch = || Self::fetch_view(self.samples, last_row, self.offset);
         match &mut self.view {
             Some(view) => {
@@ -416,7 +416,7 @@ pub(super) fn fullpel_center_ends_search<T: ReconSample>(
 /// for every searching block (§ 5.20.7.17 `is_refinemv_allowed_reference`,
 /// TIP `search_refinemv`), so a scaled one or a window the kernel rejects
 /// is a state error.
-pub(super) fn search_windows<T: ReconSample, P: WindowSample>(
+pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [LumaReference<'_, T>; 2],
     rect: McBlockRect,
@@ -461,7 +461,7 @@ pub(super) fn search_windows<T: ReconSample, P: WindowSample>(
     .ok_or_else(|| crate::DecodeHeaderStateError::InvalidBlockGeometry.into())
 }
 
-type GridPlane<'a, 'b, T> = (&'a [ReferencePlaneView<'b, T>; 2], &'a mut [T], usize);
+type GridPlane<'a, 'b, T> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [T], usize);
 
 /// Runs a program of the uniform cells of a grid plane (or U and V) into
 /// each plane and predicts each cell it declines through [`predict_grid_cell`].
@@ -658,7 +658,7 @@ struct GridBlock<'a, 'b, T: ReconSample> {
 #[inline(always)]
 fn predict_grid_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    views: &[ReferencePlaneView<'_, T>; 2],
+    views: &[PlaneSlice<'_, T>; 2],
     (params, uniform, [col, row, width, height]): GridCell<'_>,
     block: &GridBlock<'_, '_, T>,
     pred_scratch: &mut Pred,

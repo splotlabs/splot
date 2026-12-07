@@ -847,8 +847,7 @@ fn general_intra_residual_error(
 
 fn general_intra_reconstruction_error(error: splot_recon::ReconError) -> DecodeError {
     match error {
-        error @ (splot_recon::ReconError::WorkspaceAllocationFailed { .. }
-        | splot_recon::ReconError::IntraPredictionAllocationFailed { .. }) => error.into(),
+        error @ splot_recon::ReconError::WorkspaceAllocationFailed { .. } => error.into(),
         _ => crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState.into(),
     }
 }

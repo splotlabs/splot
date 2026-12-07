@@ -5,7 +5,7 @@
 //!
 //! Feature tracking: `RECON-INTRA-DC-SUBSAMPLED-PREDICTION`.
 
-use crate::intra::{IntraDcEdge, IntraDcEdges, IntraRectBlockSize};
+use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
     DcEdgeSum, approx_divide, clip1, dc_midpoint, fill_dc_rect_into, validate_dc_edge_sampled_sum,
     validate_sample_type,
@@ -24,22 +24,12 @@ pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
     validate_sample_type::<T>(bit_depth)?;
     let mut left = None;
     let mut above = None;
-    for (slot, edge, samples, dimension) in [
-        (
-            &mut left,
-            IntraDcEdge::Left,
-            edges.left_samples(),
-            size.height(),
-        ),
-        (
-            &mut above,
-            IntraDcEdge::Above,
-            edges.above_samples(),
-            size.width(),
-        ),
+    for (slot, samples, dimension) in [
+        (&mut left, edges.left_samples(), size.height()),
+        (&mut above, edges.above_samples(), size.width()),
     ] {
         let step = subsampled_step(dimension);
-        *slot = validate_dc_edge_sampled_sum(edge, samples, dimension, step, bit_depth)?;
+        *slot = validate_dc_edge_sampled_sum(samples, dimension, step, bit_depth)?;
     }
 
     predict_intra_dc_subsampled_rect_value_from_sums(bit_depth, left, above)
@@ -188,12 +178,7 @@ mod tests {
                 size,
                 IntraDcEdges::left(&left)
             ),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Left,
-                sample_index: 1,
-                value: 300,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -255,11 +240,7 @@ mod tests {
                 rect_size(2, 2),
                 IntraDcEdges::left(&left)
             ),
-            Err(ReconError::IntraPredictionEdgeLengthMismatch {
-                edge: IntraDcEdge::Left,
-                expected: 4,
-                actual: 3
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -273,12 +254,7 @@ mod tests {
                 rect_size(2, 2),
                 IntraDcEdges::above(&above)
             ),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Above,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -315,10 +291,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -329,10 +302,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 16,
-                actual: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 }

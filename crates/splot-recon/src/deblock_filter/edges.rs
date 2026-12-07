@@ -230,7 +230,7 @@ pub(crate) fn deblock_vertical_edges<T: ReconSample>(
 /// # Errors
 /// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold
 /// `bit_depth`, [`ReconError::StrideTooSmall`] when a row is narrower than
-/// the 16 samples one edge spans, and [`ReconError::DeblockFilterLineTooShort`]
+/// the 16 samples one edge spans, and [`ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }`]
 /// when a row's 16 samples leave its row or `samples`.
 pub fn deblock_vertical_edges_with<T: ReconSample>(
     backend: SimdBackend,
@@ -257,7 +257,7 @@ pub fn deblock_vertical_edges_with<T: ReconSample>(
 ///
 /// # Errors
 /// As [`deblock_vertical_edges_with`], for every column, and
-/// [`ReconError::DeblockFilterLineTooShort`] when `edges` holds fewer
+/// [`ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }`] when `edges` holds fewer
 /// segments than the columns name or a row of `live` columns overlaps the
 /// next.
 #[expect(clippy::too_many_arguments)]
@@ -418,13 +418,8 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
 }
 
 #[cold]
-fn too_short(boundary: usize, len: usize) -> ReconError {
-    ReconError::DeblockFilterLineTooShort {
-        boundary: crate::error::sat_u32(boundary),
-        max_width_neg: REACH as u32,
-        width: REACH as u32,
-        len: crate::error::sat_u32(len),
-    }
+fn too_short(_boundary: usize, _len: usize) -> ReconError {
+    ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }
 }
 
 /// Sample storage the chunk kernels filter in place.
