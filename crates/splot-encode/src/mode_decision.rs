@@ -522,7 +522,14 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         (self.coder.candidate, self.coder.trial) = (false, false);
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
-        let j = cost.cost(self.lambda);
+        let lambda = if planes.start > 0 {
+            let (sx, sy) = self.coder.source.subsampling();
+            self.lambda
+                .for_chroma(self.preset.chroma_lambda_pct, sx, sy)
+        } else {
+            self.lambda
+        };
+        let j = cost.cost(lambda);
         if let Some(trace) = &mut self.coder.trace {
             trace.mode_trial(leaf, choice, (planes, candidate), (cost, j));
         }

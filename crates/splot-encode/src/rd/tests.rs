@@ -151,6 +151,70 @@ fn rd_cost_is_exact_integer_arithmetic() {
     assert_eq!((a + b).distortion, 239);
 }
 
+/// `for_chroma` is exact identity at 100% for every subsampling, attenuates
+/// deviations by chroma density (`4:2:0` full, `4:2:2` half, `4:4:4` quarter),
+/// and `plane_coefficient_q8` leaves luma untouched.
+#[test]
+fn chroma_lambda_attenuates_by_subsampling_and_is_identity_at_100() {
+    let base = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+    for (sub_x, sub_y) in [(1, 1), (1, 0), (0, 0)] {
+        assert_eq!(base.for_chroma(100, sub_x, sub_y), base);
+        for plane in 0..3 {
+            assert_eq!(
+                base.plane_coefficient_q8(plane, 8, 100, (sub_x, sub_y)),
+                base.coefficient_q8(8)
+            );
+        }
+    }
+    let l420 = base.for_chroma(60, 1, 1);
+    let l422 = base.for_chroma(60, 1, 0);
+    let l444 = base.for_chroma(60, 0, 0);
+    assert_eq!(l420.scale_q16, base.scale_q16 * 60 / 100);
+    assert_eq!(l422.scale_q16, base.scale_q16 * 80 / 100);
+    assert_eq!(l444.scale_q16, base.scale_q16 * 90 / 100);
+    assert!(l420.sse_per_bit_q16() < l422.sse_per_bit_q16());
+    assert!(l422.sse_per_bit_q16() < l444.sse_per_bit_q16());
+    assert!(l444.sse_per_bit_q16() < base.sse_per_bit_q16());
+    assert_eq!(
+        base.for_chroma(160, 1, 1).scale_q16,
+        base.scale_q16 * 160 / 100
+    );
+    assert_eq!(
+        base.for_chroma(160, 1, 0).scale_q16,
+        base.scale_q16 * 130 / 100
+    );
+    assert_eq!(
+        base.for_chroma(160, 0, 0).scale_q16,
+        base.scale_q16 * 115 / 100
+    );
+    assert_eq!(
+        base.for_chroma(101, 0, 0).scale_q16,
+        base.scale_q16 * 401 / 400
+    );
+    assert_ne!(base.for_chroma(101, 0, 0).scale_q16, base.scale_q16);
+    assert_eq!(
+        base.for_chroma(101, 1, 0).scale_q16,
+        base.scale_q16 * 402 / 400
+    );
+    assert_eq!(
+        base.plane_coefficient_q8(0, 8, 60, (1, 1)),
+        base.coefficient_q8(8)
+    );
+    assert_eq!(
+        base.plane_coefficient_q8(1, 8, 60, (1, 1)),
+        l420.coefficient_q8(8)
+    );
+    assert_eq!(
+        base.plane_coefficient_q8(2, 8, 60, (0, 0)),
+        l444.coefficient_q8(8)
+    );
+    let tiny = Lambda {
+        scale_q16: 1,
+        step_sq_q12: base.step_sq_q12,
+    };
+    assert_eq!(tiny.for_chroma(25, 1, 1).scale_q16, 1);
+}
+
 fn headers(
     width: u32,
     height: u32,

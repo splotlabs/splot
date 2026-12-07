@@ -206,12 +206,53 @@ impl Lambda {
         }
     }
 
+    /// Subsampling-attenuated chroma multiplier: returns `self` unchanged when
+    /// `chroma_lambda_pct == 100`. Otherwise attenuates the adjustment from
+    /// 100% by chroma sample density (`w = 1 << (sub_x + sub_y)`): full at
+    /// 4:2:0 (`w = 4`), half at 4:2:2 (`w = 2`), and quarter at 4:4:4 (`w = 1`).
+    #[must_use]
+    pub(crate) const fn for_chroma(self, chroma_lambda_pct: u8, sub_x: u8, sub_y: u8) -> Self {
+        if chroma_lambda_pct == 100 {
+            return self;
+        }
+        let shift = sub_x.saturating_add(sub_y);
+        let w = 1u32 << if shift > 2 { 2 } else { shift };
+        let eff_q2 = 100 * (4 - w) + chroma_lambda_pct as u32 * w;
+        let scaled = self.scale_q16 as u64 * eff_q2 as u64 / 400;
+        let scale_q16 = if scaled == 0 {
+            1
+        } else if scaled > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            scaled as u32
+        };
+        Self { scale_q16, ..self }
+    }
+
     /// The RDOQ multiplier of a transform with `dq_denom`: `lambda` per 1/256
     /// bit in the squared error of its coefficients, Q16. Coefficient energy is
     /// `64 / dq_denom^2` times sample energy.
     #[must_use]
     pub(crate) const fn coefficient_q8(self, dq_denom: u32) -> u64 {
         self.sse_per_bit_q16() / (4 * dq_denom as u64 * dq_denom as u64)
+    }
+
+    /// Plane-aware RDOQ/TCQ coefficient multiplier: luma (`plane == 0`) keeps
+    /// `self`, while chroma (`plane > 0`) applies [`Self::for_chroma`].
+    #[must_use]
+    pub(crate) const fn plane_coefficient_q8(
+        self,
+        plane: usize,
+        dq_denom: u32,
+        chroma_lambda_pct: u8,
+        (sub_x, sub_y): (u8, u8),
+    ) -> u64 {
+        let lambda = if plane == 0 {
+            self
+        } else {
+            self.for_chroma(chroma_lambda_pct, sub_x, sub_y)
+        };
+        lambda.coefficient_q8(dq_denom)
     }
 
     /// `lambda` in squared-error units per bit, Q16.

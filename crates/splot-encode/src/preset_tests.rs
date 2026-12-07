@@ -36,6 +36,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.extended_sdp <= slow.extended_sdp);
         assert!(fast.rdoq <= slow.rdoq);
         assert!(fast.rdoq_every_type <= slow.rdoq_every_type);
+        assert!(fast.chroma_lambda_pct >= slow.chroma_lambda_pct);
         assert!(fast.parity_hiding <= slow.parity_hiding);
         assert!(at_most(&fast.tcq, &slow.tcq));
         assert!(fast.tcq_search_trellis <= slow.tcq_search_trellis);
@@ -377,6 +378,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("ssim_aq", "201")], "ssim_aq"),
         (&[("segmentation", "3")], "segmentation"),
         (&[("psy_rd", "201")], "psy_rd"),
+        (&[("chroma_lambda_pct", "24")], "chroma_lambda_pct"),
+        (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
         (&[("cdef_strengths", "0")], "cdef_strengths"),
         (&[("ccso_candidates", "113")], "ccso_candidates"),
         (&[("ccso_bo_band_log2", "7")], "ccso_bo_band_log2"),
