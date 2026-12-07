@@ -66,6 +66,23 @@ pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
 /// Approximate frame-header bits of one CDEF strength set.
 const CDEF_SET_HEADER_BITS: u32 = 12;
 
+#[cfg(test)]
+static PARALLEL_DEBLOCK_TRIALS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static PARALLEL_CDEF_TRIALS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn record_worker_trial(counter: &core::sync::atomic::AtomicUsize) {
+    if std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with("splot-worker-"))
+    {
+        counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The coding decisions of one tile, kept for the second pass.
 #[derive(Default)]
 pub(crate) struct FrameDecisions {
@@ -557,11 +574,18 @@ impl Search<'_> {
                 CdefOnSkipTxfm::Adaptive | CdefOnSkipTxfm::Disabled => &[false],
                 CdefOnSkipTxfm::AlwaysOn => &[true],
             };
-            let configs: Vec<(u8, bool)> = core::iter::once(derived)
-                .chain(dampings)
-                .flat_map(|damping| skip_trials.iter().map(move |&on_skip| (damping, on_skip)))
-                .collect();
-            let (_, cdef, indices) = self.cdef(preset, deblocked, &configs)?;
+            let mut best = self.cdef(preset, deblocked, skip_trials[0], derived)?;
+            for damping in core::iter::once(derived).chain(dampings) {
+                for &on_skip in skip_trials {
+                    if (damping, on_skip) != (derived, skip_trials[0]) {
+                        let trial = self.cdef(preset, deblocked, on_skip, damping)?;
+                        if trial.0 < best.0 {
+                            best = trial;
+                        }
+                    }
+                }
+            }
+            let (_, cdef, indices) = best;
             params.cdef_damping = cdef.cdef_damping;
             params.cdef_strengths = cdef.cdef_strengths;
             params.cdef_on_skip = cdef.cdef_on_skip;
@@ -663,6 +687,8 @@ impl Search<'_> {
     /// worker pool is present, preserving trial order.
     fn trial_sse(&self, trials: Vec<FrameFilterParams>, luma_only: bool) -> Result<Vec<[u64; 3]>> {
         map_tiles(self.pool, trials, |params| {
+            #[cfg(test)]
+            record_worker_trial(&PARALLEL_DEBLOCK_TRIALS);
             let frame = self.filtered(&params, self.recon, &[])?;
             Ok(if luma_only {
                 [self.sse(&frame, 0, (0, 0, usize::MAX, usize::MAX)), 0, 0]
@@ -762,14 +788,15 @@ impl Search<'_> {
         Ok(params)
     }
 
-    /// The CDEF strength sets and per-unit indices across `configs`
-    /// (`(damping, on_skip)`) that minimize SSE plus the approximate index rate
-    /// on the deblocked frame, and their RD cost.
+    /// The CDEF strength sets and per-unit indices at `damping` that minimize
+    /// SSE plus the approximate index rate on the deblocked frame, with CDEF
+    /// on skipped transform blocks when `on_skip`, and their RD cost.
     fn cdef(
         &self,
         preset: &PresetParams,
         deblocked: &DecodedFrame<u16>,
-        configs: &[(u8, bool)],
+        on_skip: bool,
+        damping: u8,
     ) -> Result<(u128, FrameFilterParams, Vec<Option<usize>>)> {
         let count = match preset.cdef_pairs {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
@@ -784,16 +811,10 @@ impl Search<'_> {
             1
         };
         let uv_strengths = |(pri, sec)| if chroma > 1 { (pri, sec) } else { (0, 0) };
-        let jobs: Vec<(u8, bool, u8, u8)> = configs
-            .iter()
-            .flat_map(|&(damping, on_skip)| {
-                candidates
-                    .iter()
-                    .map(move |&(pri, sec)| (damping, on_skip, pri, sec))
-            })
-            .collect();
         // sse[candidate][unit] as (luma, chroma).
-        let all_sse = map_tiles(self.pool, jobs, |(damping, on_skip, pri, sec)| {
+        let sse = map_tiles(self.pool, candidates.clone(), |(pri, sec)| {
+            #[cfg(test)]
+            record_worker_trial(&PARALLEL_CDEF_TRIALS);
             let (uv_pri, uv_sec) = uv_strengths((pri, sec));
             let set = CdefStrengthSet {
                 y_pri_strength: pri,
@@ -812,43 +833,15 @@ impl Search<'_> {
                 .map(|unit| self.cdef_unit_sse(&frame, unit / cols, unit % cols))
                 .collect::<Vec<_>>())
         })?;
+        self.cancel.check()?;
         let pairs: Vec<(usize, usize)> = (0..candidates.len())
             .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
             .collect();
-        let max_sets = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
-        let mut best = (u128::MAX, FrameFilterParams::default(), Vec::new());
-        for (&(damping, on_skip), sse) in configs.iter().zip(all_sse.chunks_exact(candidates.len()))
-        {
-            let trial = self.cdef_select(
-                (damping, on_skip),
-                &candidates,
-                &pairs,
-                sse,
-                (units, chroma, max_sets),
-            )?;
-            if trial.0 < best.0 {
-                best = trial;
-            }
-        }
-        Ok(best)
-    }
-
-    /// Picks up to `max_sets` CDEF strength sets for one `(damping, on_skip)`
-    /// configuration from its per-candidate unit `sse` table.
-    fn cdef_select(
-        &self,
-        (damping, on_skip): (u8, bool),
-        candidates: &[(u8, u8)],
-        pairs: &[(usize, usize)],
-        sse: &[Vec<(u64, u64)>],
-        (units, chroma, max_sets): (usize, usize, usize),
-    ) -> Result<(u128, FrameFilterParams, Vec<Option<usize>>)> {
-        let uv_strengths = |(pri, sec)| if chroma > 1 { (pri, sec) } else { (0, 0) };
         let cost = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
         let mut sets: Vec<(usize, usize)> = Vec::new();
         let mut unit_best = vec![u64::MAX; units];
         let mut best_total = u128::MAX;
-        while sets.len() < max_sets {
+        while sets.len() < MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths)) {
             let rate = cdef_rate(sets.len() + 1, units);
             let pick = pairs
                 .iter()

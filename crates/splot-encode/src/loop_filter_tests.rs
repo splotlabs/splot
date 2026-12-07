@@ -472,7 +472,24 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
             "case {index}: expected CDEF enabled"
         );
         for threads in [2, 8] {
+            let deblock_before =
+                super::PARALLEL_DEBLOCK_TRIALS.load(core::sync::atomic::Ordering::Relaxed);
+            let cdef_before =
+                super::PARALLEL_CDEF_TRIALS.load(core::sync::atomic::Ordering::Relaxed);
             let parallel = encode_with_threads(case, overrides, threads);
+            let deblock_ran = super::PARALLEL_DEBLOCK_TRIALS
+                .load(core::sync::atomic::Ordering::Relaxed)
+                - deblock_before;
+            let cdef_ran = super::PARALLEL_CDEF_TRIALS.load(core::sync::atomic::Ordering::Relaxed)
+                - cdef_before;
+            assert!(
+                deblock_ran >= 3,
+                "case {index} threads {threads}: expected worker-pool deblock trials, got {deblock_ran}"
+            );
+            assert!(
+                cdef_ran >= 12,
+                "case {index} threads {threads}: expected worker-pool CDEF trials, got {cdef_ran}"
+            );
             assert_eq!(
                 parallel.temporal_unit, baseline.temporal_unit,
                 "case {index} threads {threads}: temporal unit differs from 1T"
