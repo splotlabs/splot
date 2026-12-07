@@ -106,7 +106,8 @@ impl Lookahead {
                     .hme_depth_floor
                     .values()
                     .iter()
-                    .any(|&floor| floor > 0))
+                    .zip(preset.pd_window.values())
+                    .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
             last_ratio: 0,
             cancel: crate::cancel::CancelToken::default(),
@@ -549,6 +550,12 @@ pub(crate) mod tests {
         };
         let floor_only = PresetParams {
             hme_depth_floor: crate::preset::Levels::all(2),
+            pd_window: crate::preset::Levels::all(2),
+            ..off
+        };
+        let floor_without_pd = PresetParams {
+            hme_depth_floor: crate::preset::Levels::all(2),
+            pd_window: crate::preset::Levels::all(u8::MAX),
             ..off
         };
         for (preset, kept) in [
@@ -556,6 +563,7 @@ pub(crate) mod tests {
             (*config.preset.params(), true),
             (prune_only, true),
             (floor_only, true),
+            (floor_without_pd, false),
         ] {
             let mut lookahead = Lookahead::new(&config, &preset, None);
             lookahead.push(&frame(&config, 0, 0, 0), 0);
