@@ -394,7 +394,8 @@ pub(crate) struct FilteredFrame {
 }
 
 /// Builds the frame header with the given loop filters.
-pub(crate) type HeaderBuilder<'a> = &'a dyn Fn(&FrameFilterParams) -> Result<FrameHeaderCore>;
+pub(crate) type HeaderBuilder<'a> =
+    &'a (dyn Fn(&FrameFilterParams) -> Result<FrameHeaderCore> + Sync);
 
 /// Picks the frame's loop filters and, when any is on, codes the second pass
 /// of every tile, on `pool` when there is one.
@@ -556,18 +557,11 @@ impl Search<'_> {
                 CdefOnSkipTxfm::Adaptive | CdefOnSkipTxfm::Disabled => &[false],
                 CdefOnSkipTxfm::AlwaysOn => &[true],
             };
-            let mut best = self.cdef(preset, deblocked, skip_trials[0], derived)?;
-            for damping in core::iter::once(derived).chain(dampings) {
-                for &on_skip in skip_trials {
-                    if (damping, on_skip) != (derived, skip_trials[0]) {
-                        let trial = self.cdef(preset, deblocked, on_skip, damping)?;
-                        if trial.0 < best.0 {
-                            best = trial;
-                        }
-                    }
-                }
-            }
-            let (_, cdef, indices) = best;
+            let configs: Vec<(u8, bool)> = core::iter::once(derived)
+                .chain(dampings)
+                .flat_map(|damping| skip_trials.iter().map(move |&on_skip| (damping, on_skip)))
+                .collect();
+            let (_, cdef, indices) = self.cdef(preset, deblocked, &configs)?;
             params.cdef_damping = cdef.cdef_damping;
             params.cdef_strengths = cdef.cdef_strengths;
             params.cdef_on_skip = cdef.cdef_on_skip;
@@ -665,6 +659,19 @@ impl Search<'_> {
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)))
     }
 
+    /// Evaluates each deblocking trial on `self.recon` in parallel when a
+    /// worker pool is present, preserving trial order.
+    fn trial_sse(&self, trials: Vec<FrameFilterParams>, luma_only: bool) -> Result<Vec<[u64; 3]>> {
+        map_tiles(self.pool, trials, |params| {
+            let frame = self.filtered(&params, self.recon, &[])?;
+            Ok(if luma_only {
+                [self.sse(&frame, 0, (0, 0, usize::MAX, usize::MAX)), 0, 0]
+            } else {
+                self.plane_sse_all(&frame)
+            })
+        })
+    }
+
     /// Deblocking on every plane at the qindex-derived level, or with the
     /// per-plane `DfDeltaQ` of least SSE among the first 3 or 5 offsets of
     /// [`deblock_ladder`] at depth 1 or 2, or all that the sequence codes at
@@ -697,12 +704,14 @@ impl Search<'_> {
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
         let off = self.plane_sse_all(self.recon);
         let mut best: [(u64, Option<i32>); 3] = core::array::from_fn(|plane| (off[plane], None));
-        for &delta in &ladder {
-            let params = FrameFilterParams {
+        let trials: Vec<FrameFilterParams> = ladder
+            .iter()
+            .map(|&delta| FrameFilterParams {
                 deblocking_delta_q: on.deblocking.map(|on| if on { delta } else { 0 }),
                 ..on
-            };
-            let sse = self.plane_sse_all(&self.filtered(&params, self.recon, &[])?);
+            })
+            .collect();
+        for (&delta, sse) in ladder.iter().zip(self.trial_sse(trials, false)?) {
             for (best, sse) in best.iter_mut().zip(sse) {
                 if sse < best.0 {
                     *best = (sse, Some(delta));
@@ -720,16 +729,19 @@ impl Search<'_> {
         if preset.deblock_luma_split && luma.is_some() {
             let mut luma_sse = best[0].0;
             for direction in 0..2 {
-                for delta in core::iter::once(None).chain(ladder.iter().copied().map(Some)) {
-                    let mut trial = planes;
-                    trial[direction] = delta;
-                    if trial == planes || trial[..2] == [None, None] {
-                        continue;
-                    }
-                    let sse =
-                        self.plane_sse_all(&self.filtered(&params_of(trial), self.recon, &[])?)[0];
-                    if sse < luma_sse {
-                        (luma_sse, planes) = (sse, trial);
+                let candidates: Vec<[Option<i32>; 4]> = core::iter::once(None)
+                    .chain(ladder.iter().copied().map(Some))
+                    .filter_map(|delta| {
+                        let mut trial = planes;
+                        trial[direction] = delta;
+                        (trial != planes && trial[..2] != [None, None]).then_some(trial)
+                    })
+                    .collect();
+                let trials: Vec<FrameFilterParams> =
+                    candidates.iter().map(|&trial| params_of(trial)).collect();
+                for (trial, sse) in candidates.into_iter().zip(self.trial_sse(trials, true)?) {
+                    if sse[0] < luma_sse {
+                        (luma_sse, planes) = (sse[0], trial);
                     }
                 }
             }
@@ -750,21 +762,20 @@ impl Search<'_> {
         Ok(params)
     }
 
-    /// The CDEF strength sets and per-unit indices at `damping` that minimize
-    /// SSE plus the approximate index rate on the deblocked frame, with CDEF
-    /// on skipped transform blocks when `on_skip`, and their RD cost.
+    /// The CDEF strength sets and per-unit indices across `configs`
+    /// (`(damping, on_skip)`) that minimize SSE plus the approximate index rate
+    /// on the deblocked frame, and their RD cost.
     fn cdef(
         &self,
         preset: &PresetParams,
         deblocked: &DecodedFrame<u16>,
-        on_skip: bool,
-        damping: u8,
+        configs: &[(u8, bool)],
     ) -> Result<(u128, FrameFilterParams, Vec<Option<usize>>)> {
         let count = match preset.cdef_pairs {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
             pairs => usize::from(pairs),
         };
-        let candidates = &cdef_pairs(count);
+        let candidates = cdef_pairs(count);
         let (rows, cols) = self.cdef_grid();
         let units = rows * cols;
         let chroma = if deblocked.plane(PlaneId::U).is_some() {
@@ -773,9 +784,16 @@ impl Search<'_> {
             1
         };
         let uv_strengths = |(pri, sec)| if chroma > 1 { (pri, sec) } else { (0, 0) };
+        let jobs: Vec<(u8, bool, u8, u8)> = configs
+            .iter()
+            .flat_map(|&(damping, on_skip)| {
+                candidates
+                    .iter()
+                    .map(move |&(pri, sec)| (damping, on_skip, pri, sec))
+            })
+            .collect();
         // sse[candidate][unit] as (luma, chroma).
-        let mut sse = Vec::with_capacity(candidates.len());
-        for &(pri, sec) in candidates {
+        let all_sse = map_tiles(self.pool, jobs, |(damping, on_skip, pri, sec)| {
             let (uv_pri, uv_sec) = uv_strengths((pri, sec));
             let set = CdefStrengthSet {
                 y_pri_strength: pri,
@@ -790,20 +808,47 @@ impl Search<'_> {
                 ..FrameFilterParams::default()
             };
             let frame = self.filtered(&params, deblocked, &[])?;
-            sse.push(
-                (0..units)
-                    .map(|unit| self.cdef_unit_sse(&frame, unit / cols, unit % cols))
-                    .collect::<Vec<_>>(),
-            );
-        }
+            Ok((0..units)
+                .map(|unit| self.cdef_unit_sse(&frame, unit / cols, unit % cols))
+                .collect::<Vec<_>>())
+        })?;
         let pairs: Vec<(usize, usize)> = (0..candidates.len())
             .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
             .collect();
+        let max_sets = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
+        let mut best = (u128::MAX, FrameFilterParams::default(), Vec::new());
+        for (&(damping, on_skip), sse) in configs.iter().zip(all_sse.chunks_exact(candidates.len()))
+        {
+            let trial = self.cdef_select(
+                (damping, on_skip),
+                &candidates,
+                &pairs,
+                sse,
+                (units, chroma, max_sets),
+            )?;
+            if trial.0 < best.0 {
+                best = trial;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Picks up to `max_sets` CDEF strength sets for one `(damping, on_skip)`
+    /// configuration from its per-candidate unit `sse` table.
+    fn cdef_select(
+        &self,
+        (damping, on_skip): (u8, bool),
+        candidates: &[(u8, u8)],
+        pairs: &[(usize, usize)],
+        sse: &[Vec<(u64, u64)>],
+        (units, chroma, max_sets): (usize, usize, usize),
+    ) -> Result<(u128, FrameFilterParams, Vec<Option<usize>>)> {
+        let uv_strengths = |(pri, sec)| if chroma > 1 { (pri, sec) } else { (0, 0) };
         let cost = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
         let mut sets: Vec<(usize, usize)> = Vec::new();
         let mut unit_best = vec![u64::MAX; units];
         let mut best_total = u128::MAX;
-        while sets.len() < MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths)) {
+        while sets.len() < max_sets {
             let rate = cdef_rate(sets.len() + 1, units);
             let pick = pairs
                 .iter()

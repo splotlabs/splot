@@ -14,6 +14,7 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
+use splot_parallel::ThreadCount;
 use splot_recon::BitDepth;
 
 use super::ccso::{CcsoInput, class_sums};
@@ -431,4 +432,68 @@ fn large_chroma_lr_units_decode_to_the_encoder_recon() {
         let avm = avm_decode(&avmdec, &units, (case.0, case.1), case.2, "chroma-lr");
         assert!(avm == recon, "AVM output differs");
     }
+}
+
+/// Parallel CDEF (strength pairs, damping, and on-skip trials) and deblocking
+/// (delta-q ladder and split-luma trials) produce byte-identical frames and
+/// reconstructions across 1, 2, and 8 worker threads.
+#[test]
+fn parallel_cdef_and_deblocking_match_across_thread_counts() {
+    let encode_with_threads =
+        |case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)], threads: usize| {
+            let (width, height, bit_depth, preset, qp) = case;
+            let mut config = Config::new(width, height);
+            config.bit_depth = bit_depth;
+            config.preset = Preset::new(preset).unwrap();
+            config.rate_control = RateControlMode::ConstantQp { qp };
+            config.threads = ThreadCount::from(threads);
+            config.preset_overrides = overrides
+                .iter()
+                .map(|&(field, value)| (field.into(), value.into()))
+                .collect();
+            IntraFrameCoder::new(&config)
+                .unwrap()
+                .encode_frame(&source(&config, 7), &crate::gop::plan(0, config.keyint), qp)
+                .unwrap()
+        };
+
+    let check = |index: usize, case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)]| {
+        let baseline = encode_with_threads(case, overrides, 1);
+        let (_, core) = headers(&baseline.temporal_unit);
+        assert!(
+            core.deblocking_filter_params
+                .unwrap()
+                .apply_deblocking_filter
+                .contains(&true),
+            "case {index}: expected deblocking enabled"
+        );
+        assert!(
+            core.cdef_params.unwrap().cdef_frame_enable,
+            "case {index}: expected CDEF enabled"
+        );
+        for threads in [2, 8] {
+            let parallel = encode_with_threads(case, overrides, threads);
+            assert_eq!(
+                parallel.temporal_unit, baseline.temporal_unit,
+                "case {index} threads {threads}: temporal unit differs from 1T"
+            );
+            assert_eq!(
+                parallel.recon, baseline.recon,
+                "case {index} threads {threads}: recon differs from 1T"
+            );
+        }
+    };
+
+    check(0, (130, 130, BitDepth::Eight, 6, 180), &[]);
+    check(
+        1,
+        (130, 130, BitDepth::Ten, 6, 210),
+        &[
+            ("loop_filter_search", "3"),
+            ("deblock_luma_split", "true"),
+            ("cdef_damping_search", "true"),
+            ("cdef_on_skip", "true"),
+            ("cdef_pairs", "12"),
+        ],
+    );
 }
